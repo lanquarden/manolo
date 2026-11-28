@@ -46,6 +46,20 @@ test('room bindings are optional, exact, distinct from routes, and one agent per
     /exact Telegram private user\/chat pair/);
 });
 
+test('a browser owner name can never spell a transport or device principal', t => {
+  const { path, write } = fixture(t);
+  const load = config => { write(config); return loadRelayConfig(path, agentEnv); };
+  // `telegram:<id>` is the principal a messaging turn is filed under. A browser owner spelled the same way would be the
+  // same string as a transport user, so an unrelated browser session could read that user's history: the config refuses
+  // it at load, which is where every surface's owner grammar starts.
+  for (const name of ['telegram:101', 'discord:123456789012345678', 'device:tablet', 'anything:else', ':leading']) {
+    assert.throws(() => load({ ...base, owners: { [name]: { agent: 'primary', passwordEnv: 'OWNER_PASSWORD' } } }),
+      /Browser owner names must not contain a colon: owner/, name);
+  }
+  // The bare name a prefix could disguise is still a legal browser owner: refusing a namespace is not refusing an id.
+  assert.deepEqual([...load({ ...base, owners: { '101': { agent: 'primary', passwordEnv: 'OWNER_PASSWORD' } } }).owners.keys()], ['101']);
+});
+
 test('relay refuses XMPP rooms, missing mention identity, and a runtime-paired room agent', t => {
   const { dir, path, write } = fixture(t);
   write({ ...base, rooms: [room] });

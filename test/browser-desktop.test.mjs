@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { RELAY_ENV } from '../fixtures/admission.mjs';
 import { test } from 'node:test';
 import { readBrowserUrls } from '../src/browser-proxy.mjs';
 
@@ -26,7 +27,7 @@ async function until(check, description) {
 }
 
 function launch(t, env) {
-  const child = spawn(process.execPath, ['src/relay.mjs'], { cwd, env: { PATH: process.env.PATH, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, ['src/relay.mjs'], { cwd, env: { PATH: process.env.PATH, ...RELAY_ENV, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
   let log = '';
   child.stdout.on('data', chunk => { log += chunk; });
   child.stderr.on('data', chunk => { log += chunk; });
@@ -183,7 +184,7 @@ test('a browser URL for an unknown agent stops the relay at startup', async t =>
     cwd,
     env: {
       PATH: process.env.PATH, MANOLO_DATA_DIR: join(root, 'data'), MANOLO_RELAY_CONFIG: configPath, PORT: '0', MANOLO_INTERNAL_PORT: '0',
-      PRIMARY_TOKEN: secret(), OWNER_PASSWORD: secret(), MANOLO_BROWSER_URLS: '{"ghost":"http://127.0.0.1:5800"}',
+      ...RELAY_ENV, PRIMARY_TOKEN: secret(), OWNER_PASSWORD: secret(), MANOLO_BROWSER_URLS: '{"ghost":"http://127.0.0.1:5800"}',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });

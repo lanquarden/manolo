@@ -5,27 +5,11 @@ import { admittedRoom, ROOM_BACKLOG_LIMIT } from './telegram-room.mjs';
 import { openTaskStore } from './task-store.mjs';
 
 const active = "('submit','wait','send')";
-const conflict = () => Object.assign(new Error('Turn ID was already used'), { statusCode: 409 });
-const inboxError = (statusCode) => Object.assign(new Error('Inbox question request rejected'), { statusCode });
-const MAX_OPEN_QUESTIONS = 50;
-const MAX_QUESTION_HISTORY = 100;
-const MAX_WORKER_INPUT = 4000;
-const continuationId = id => `inbox-answer-${id}`;
-const webTools = row => {
-  if (row.state !== 'done' || typeof row.tools !== 'string') return {};
-  try {
-    const tools = JSON.parse(row.tools);
-    return Array.isArray(tools) && tools.length > 0 ? { tools } : {};
-  } catch {
-    return {};
-  }
-};
-const webActivity = row => row.state === 'submit' ? 'queued' : 'running';
-const webStatus = (row, includeActivity) => {
-  if (row.state === 'done') return { status: 'done', text: row.output, ...webTools(row) };
-  if (row.state === 'failed') return { status: 'failed', text: 'This turn could not be completed.' };
-  return { status: 'pending', ...(includeActivity && { activity: webActivity(row) }) };
-};
+const notifyConflict = () => Object.assign(new Error('Notification key was already used'), { statusCode: 409 });
+// The relay holds no Inbox question (design §2, §9/S1). A question is scoped to a turn that lives in the agent's pod, so
+// only the pod can say who asked it; what the relay keeps is the routing config that decides which owner it may address for
+// which agent. The table below is dropped on open, in the same pass as the turn tables, so a stale copy can never be served
+// as a fallback.
 
 export function openRelayStore(path) {
   const db = new DatabaseSync(path);
@@ -53,44 +37,38 @@ export function openRelayStore(path) {
     );
     CREATE INDEX IF NOT EXISTS discord_due ON discord_jobs(bot,state,next_at);
     CREATE INDEX IF NOT EXISTS discord_session ON discord_jobs(session_id,seq);
-    CREATE TABLE IF NOT EXISTS web_turns (
-      seq INTEGER PRIMARY KEY, id TEXT NOT NULL, owner TEXT NOT NULL, agent TEXT NOT NULL,
-      turn_id TEXT UNIQUE NOT NULL, session_id TEXT NOT NULL, input TEXT NOT NULL, created_at TEXT NOT NULL,
-      state TEXT NOT NULL CHECK(state IN ('submit','wait','done','failed')),
-      output TEXT, tools TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0
-    );
-    CREATE INDEX IF NOT EXISTS web_due ON web_turns(state,next_at);
-    CREATE INDEX IF NOT EXISTS web_session ON web_turns(session_id,seq);
-    CREATE TABLE IF NOT EXISTS web_tool_images (
-      turn_seq INTEGER NOT NULL, idx INTEGER NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL,
-      PRIMARY KEY (turn_seq, idx)
-    );
     CREATE TABLE IF NOT EXISTS relay_inbox (
       id TEXT PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL, body TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS relay_inbox_recipient ON relay_inbox(recipient, created_at);
-    CREATE TABLE IF NOT EXISTS relay_inbox_questions (
-      id TEXT PRIMARY KEY NOT NULL,
-      parent_turn_id TEXT NOT NULL UNIQUE REFERENCES web_turns(turn_id),
-      prompt_json TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','answered','declined')),
-      answer_json TEXT,
-      continuation_turn_id TEXT UNIQUE REFERENCES web_turns(turn_id),
-      CHECK((status = 'answered') = (answer_json IS NOT NULL)),
-      CHECK((status = 'answered') = (continuation_turn_id IS NOT NULL))
-    );
   `);
   const columns = new Set(db.prepare('PRAGMA table_info(telegram_jobs)').all().map(row => row.name));
-  const webColumns = new Set(db.prepare('PRAGMA table_info(web_turns)').all().map(row => row.name));
   db.exec('BEGIN IMMEDIATE');
   try {
-    if (!webColumns.has('tools')) db.exec('ALTER TABLE web_turns ADD COLUMN tools TEXT');
     if (!columns.has('voice_file_id')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN voice_file_id TEXT');
     if (!columns.has('reply_message_id')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN reply_message_id INTEGER');
     if (!columns.has('voice_reply')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN voice_reply INTEGER NOT NULL DEFAULT 0');
     // NULL is a private job; 0/1 records a room job's original entity wake signal.
     if (!columns.has('room_mentioned')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN room_mentioned INTEGER CHECK(room_mentioned IN (0,1))');
+    // A notification is an outbound job in the same durable queue, with no conversation turn and no inbound author.
+    // `notify_digest` is what marks it as one: it is the hash of the payload the key was first used for, so a replay of
+    // that payload is a no-op and a different payload under the same key is a conflict rather than a second message.
+    if (!columns.has('notify_digest')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN notify_digest TEXT');
+    const discordColumns = new Set(db.prepare('PRAGMA table_info(discord_jobs)').all().map(row => row.name));
+    if (!discordColumns.has('notify_digest')) db.exec('ALTER TABLE discord_jobs ADD COLUMN notify_digest TEXT');
+    db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS telegram_notify ON telegram_jobs(turn_id) WHERE notify_digest IS NOT NULL`);
+    db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS discord_notify ON discord_jobs(turn_id) WHERE notify_digest IS NOT NULL`);
+    // The state the relay is no longer allowed to hold, and a stale copy is what a fallback would serve: turns, their tool
+    // images, and the runtime pairing registry (the worker keeps `runtime_devices` on its own volume). `DROP` is the only
+    // thing the relay still does with any of these three, and it does it once, on open.
+    db.exec('DROP TABLE IF EXISTS web_tool_images');
+    db.exec('DROP TABLE IF EXISTS web_turns');
+    db.exec('DROP TABLE IF EXISTS runtime_devices');
+    // The Inbox question table is the pod's now (design §2/§9 S1). Opening a store that still has one drops it: a relay may
+    // not read a question back to answer a list load or an answer, so keeping the table would only be a fallback nobody may
+    // use. §11 prices the cutover in: open decisions are lost rather than resurrected from state the relay cannot scope.
+    db.exec('DROP TABLE IF EXISTS relay_inbox_questions');
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');
@@ -105,26 +83,10 @@ export function openRelayStore(path) {
     AND NOT EXISTS(SELECT 1 FROM ${table} p WHERE p.session_id=j.session_id AND p.${sequence}<j.${sequence} AND p.state IN ${states})
     ORDER BY j.${sequence} LIMIT 10`);
   const discordReady = selection('discord_jobs', 'AND j.bot=?', 'seq', active);
-  const webReady = selection('web_turns', '', 'seq', "('submit','wait')");
-  const webLookup = db.prepare('SELECT * FROM web_turns WHERE turn_id=?');
-  const addWebTurn = `INSERT INTO web_turns(id,owner,agent,turn_id,session_id,input,created_at,state)
-    VALUES(?,?,?,?,?,?,?,'submit')`;
-  const addContinuation = db.prepare(addWebTurn);
-  const addBrowserTurn = db.prepare(`${addWebTurn} ON CONFLICT(turn_id) DO NOTHING`);
-  const inboxById = db.prepare('SELECT id, parent_turn_id, prompt_json, status FROM relay_inbox_questions WHERE id=?');
-  const inboxByParent = db.prepare('SELECT id FROM relay_inbox_questions WHERE parent_turn_id=?');
-  const addQuestion = db.prepare('INSERT INTO relay_inbox_questions(id,parent_turn_id,prompt_json) VALUES(?,?,?)');
-  const inboxParent = 'FROM relay_inbox_questions q JOIN web_turns w ON w.turn_id=q.parent_turn_id';
-  const inboxScope = 'WHERE w.session_id=? AND w.owner=? AND w.agent=?';
-  const inboxContinuation = 'LEFT JOIN web_turns c ON c.turn_id=q.continuation_turn_id';
-  const countOpen = db.prepare(`SELECT count(*) AS count ${inboxParent} ${inboxScope} AND q.status='open'`);
-  const listQuestions = db.prepare(`SELECT q.id, q.prompt_json, q.status, w.id AS parent_id, c.id AS continuation_id
-    ${inboxParent} ${inboxContinuation} ${inboxScope} ORDER BY q.status='open' DESC, q.rowid DESC LIMIT ?`);
-  const ownedQuestion = db.prepare(`SELECT q.prompt_json, q.status, q.answer_json, w.id AS parent_id, w.session_id, c.id AS continuation_id
-    ${inboxParent} ${inboxContinuation} ${inboxScope} AND q.id=?`);
-  const closeQuestion = db.prepare(`UPDATE relay_inbox_questions SET status=?, answer_json=?, continuation_turn_id=?
-    WHERE id=? AND status='open'`);
-  function inboxTransaction(run) {
+  // One write per transaction, whichever table it touches: a question's answer and its continuation, or a notification
+  // and the key it claimed. `run` is deliberately synchronous - a network call inside a write transaction would block
+  // every other writer on this connection and cannot nest another `BEGIN IMMEDIATE`.
+  function transaction(run) {
     db.exec('BEGIN IMMEDIATE');
     try {
       const result = run();
@@ -135,11 +97,16 @@ export function openRelayStore(path) {
       throw error;
     }
   }
-  const clearToolImages = db.prepare('DELETE FROM web_tool_images WHERE turn_seq=?');
-  const addToolImage = db.prepare('INSERT OR REPLACE INTO web_tool_images(turn_seq,idx,mime,data) VALUES(?,?,?,?)');
-  const toolImage = db.prepare('SELECT mime, data FROM web_tool_images WHERE turn_seq=? AND idx=?');
+  const notifyLookup = db.prepare(`SELECT notify_digest AS digest FROM telegram_jobs WHERE turn_id=?
+    UNION ALL SELECT notify_digest AS digest FROM discord_jobs WHERE turn_id=?`);
+  const nextNotifyUpdateId = db.prepare('SELECT COALESCE(MIN(update_id), 0) - 1 AS id FROM telegram_jobs');
+  const addNotifyTelegram = db.prepare(`INSERT INTO telegram_jobs
+    (update_id,turn_id,session_id,user_id,chat_id,agent,input,state,output,next_at,attempts,notify_digest)
+    VALUES (?,?,?,?,?,?,'','send',?,0,0,?)`);
+  const addNotifyDiscord = db.prepare(`INSERT INTO discord_jobs
+    (event_id,bot,turn_id,session_id,user_id,chat_id,agent,input,state,output,next_at,attempts,notify_digest)
+    VALUES (?,?,?,?,?,?,?,'','send',?,0,0,?)`);
   const webSession = (owner, agent) => key('web-session', owner, agent);
-  const webId = (owner, agent, id) => key('web', owner, agent, id);
   const tasks = openTaskStore(db);
   return {
     db,
@@ -230,64 +197,7 @@ export function openRelayStore(path) {
       db.prepare(`UPDATE ${table} SET state=?, output=?, next_at=?, attempts=?${cleanup} WHERE ${column}=?`)
         .run(state, terminal ? null : output, next, attempts, id);
     },
-    webSubmit(owner, agent, id, text, { includeActivity = false } = {}) {
-      // The relay owns these IDs; a client cannot preempt an Inbox continuation.
-      if (!owner.startsWith('device:') && /^inbox-answer-[0-9a-f]{64}$/.test(id)) throw conflict();
-      const turnId = webId(owner, agent, id);
-      addBrowserTurn.run(id, owner, agent, turnId, webSession(owner, agent), text, new Date().toISOString());
-      const row = webLookup.get(turnId);
-      if (row.input !== text) throw conflict();
-      return webStatus(row, includeActivity);
-    },
-    webTurn(owner, agent, id, { includeActivity = false } = {}) {
-      const row = webLookup.get(webId(owner, agent, id));
-      return row && webStatus(row, includeActivity);
-    },
-    webHistory(owner, agent) {
-      return db.prepare('SELECT * FROM web_turns WHERE session_id=? ORDER BY seq DESC LIMIT 30').all(webSession(owner, agent)).reverse().map(row => ({
-        id: row.id, text: row.input, createdAt: row.created_at,
-        status: webStatus(row).status,
-        ...(['submit', 'wait'].includes(row.state) && { activity: webActivity(row) }),
-        ...(row.state === 'done' && { reply: row.output }), ...webTools(row),
-      }));
-    },
     webSession,
-    // Internal task routes derive the conversation scope from the originating turn, never from a caller-supplied owner.
-    webTurnRow(turnId) {
-      const row = webLookup.get(turnId);
-      return row && { id: row.id, owner: row.owner, agent: row.agent, sessionId: row.session_id };
-    },
-    webClientTurnId(owner, agent, turnId) {
-      const row = webLookup.get(turnId);
-      return row?.owner === owner && row.agent === agent ? row.id : undefined;
-    },
-    webReady(now) { return webReady.all(now); },
-    webAdvance(job, state, { output = null, tools = null, next = 0, attempts = 0 } = {}) {
-      let stored = tools;
-      if (Array.isArray(tools)) {
-        // Images are blobs served per turn, so the transcript JSON stays small enough for a history load.
-        clearToolImages.run(job.seq);
-        let index = 0;
-        stored = tools.map(tool => {
-          if (!Array.isArray(tool.images)) return tool;
-          const images = tool.images.flatMap(image => {
-            if (typeof image?.data !== 'string' || typeof image?.mimeType !== 'string') return [];
-            addToolImage.run(job.seq, index, image.mimeType, Buffer.from(image.data, 'base64'));
-            return [{ mimeType: image.mimeType, index: index++ }];
-          });
-          const { images: _ignored, ...rest } = tool;
-          return images.length > 0 ? { ...rest, images } : rest;
-        });
-      }
-      db.prepare('UPDATE web_turns SET state=?, output=?, tools=?, next_at=?, attempts=? WHERE seq=?')
-        .run(state, output, stored === null ? null : JSON.stringify(stored), next, attempts, job.seq);
-    },
-    webImage(owner, agent, id, index) {
-      const row = webLookup.get(webId(owner, agent, id));
-      if (!row) return undefined;
-      const image = toolImage.get(row.seq, index);
-      return image && { mimeType: image.mime, data: image.data };
-    },
     inbox(from, to, text, idempotencyKey) {
       const id = key('inbox', from, idempotencyKey);
       const createdAt = new Date().toISOString();
@@ -303,57 +213,31 @@ export function openRelayStore(path) {
       return db.prepare(`SELECT id, sender AS "from", body AS text, created_at AS createdAt
         FROM relay_inbox WHERE recipient=? ORDER BY created_at DESC, rowid DESC LIMIT 50`).all(agent);
     },
-    openInboxQuestion(agent, parentTurnId, prompt, idempotencyKey, isBrowserOwner) {
-      return inboxTransaction(() => {
-        const parent = webLookup.get(parentTurnId);
-        if (!parent || parent.agent !== agent || parent.owner.startsWith('device:') || !isBrowserOwner(parent.owner)) {
-          throw inboxError(404);
-        }
-        // Agent-scoped keys cannot be reused for another prompt or parent. A new key cannot
-        // generate a second question for the same original turn, even after it is answered.
-        const id = key('inbox-question', agent, idempotencyKey);
-        const quoted = JSON.stringify(prompt);
-        const previous = inboxById.get(id);
+    // An agent-initiated notification, enqueued into the transport queue the messaging loop already drains. Nothing is
+    // invented here: a notification is an outbound job (`state='send'` with its text as `output`) in the table that
+    // transport already uses, marked by `notify_digest` so the enqueue is idempotent by key across transports.
+    enqueueNotification({ agent, transport, key: notifyKey, digest, text, sessionId, userId, chatId, bot, room = false }) {
+      return transaction(() => {
+        const turnId = key('notify', agent, notifyKey);
+        const previous = notifyLookup.get(turnId, turnId);
         if (previous) {
-          if (previous.parent_turn_id !== parentTurnId || previous.prompt_json !== quoted) throw inboxError(409);
-          return { id, status: previous.status };
+          if (previous.digest !== digest) throw notifyConflict();
+          return { duplicate: true };
         }
-        if (inboxByParent.get(parentTurnId)) throw inboxError(409);
-        if (countOpen.get(parent.session_id, parent.owner, agent).count >= MAX_OPEN_QUESTIONS) throw inboxError(429);
-        addQuestion.run(id, parentTurnId, quoted);
-        return { id, status: 'open' };
-      });
-    },
-    inboxQuestions(owner, agent) {
-      return listQuestions.all(webSession(owner, agent), owner, agent, MAX_QUESTION_HISTORY).map(row => ({
-        id: row.id, parentTurnId: row.parent_id, prompt: JSON.parse(row.prompt_json), status: row.status,
-        ...(row.continuation_id && { continuationTurnId: row.continuation_id }),
-      }));
-    },
-    respondInboxQuestion(owner, agent, id, answer) {
-      return inboxTransaction(() => {
-        const question = ownedQuestion.get(webSession(owner, agent), owner, agent, id);
-        if (!question) throw inboxError(404);
-        const answerJson = answer === null ? null : JSON.stringify(answer);
-        const status = answer === null ? 'declined' : 'answered';
-        const receipt = continuationTurnId => ({ id, status, ...(continuationTurnId && { continuationTurnId }) });
-        if (question.status !== 'open') {
-          if (question.status !== status || question.answer_json !== answerJson) throw inboxError(409);
-          return receipt(question.continuation_id);
+        if (transport === 'telegram') {
+          // Telegram update IDs are positive and durable, so a notification takes the next negative one: it can never be
+          // mistaken for an inbound update or collide with one. A room notification is not a room *job* - there is no
+          // message it woke on and none it replies to - so `room_mentioned` and `reply_message_id` stay NULL and the
+          // room is named by `chat_id` alone.
+          addNotifyTelegram.run(nextNotifyUpdateId.get().id, turnId, sessionId, room ? chatId : userId, chatId, agent,
+            text, digest);
+        } else {
+          // Discord carries a per-message idempotency nonce and requires it to be a snowflake, so one is derived from
+          // the key. It is stable across retries of the same key, which is the only property the nonce needs.
+          const eventId = `1${BigInt(`0x${key('notify-event', turnId).slice(0, 15)}`).toString().padStart(18, '0').slice(0, 18)}`;
+          addNotifyDiscord.run(eventId, bot, turnId, sessionId, userId, chatId, agent, text, digest);
         }
-        let continuation = null;
-        let turnId = null;
-        if (status === 'answered') {
-          // Only ordinary user-turn text reaches the worker. Quoting keeps the previous
-          // assistant prompt separate from the owner's actual input, even with embedded newlines.
-          const text = `Previous assistant context (original web turn ${question.parent_id}; inbox question ${id}):\n${question.prompt_json}\n\nOwner input (answer):\n${answerJson}`;
-          if (text.length > MAX_WORKER_INPUT) throw inboxError(400);
-          continuation = continuationId(id);
-          turnId = webId(owner, agent, continuation);
-          addContinuation.run(continuation, owner, agent, turnId, question.session_id, text, new Date().toISOString());
-        }
-        if (closeQuestion.run(status, answerJson, turnId, id).changes !== 1) throw inboxError(409);
-        return receipt(continuation);
+        return { duplicate: false };
       });
     },
   };

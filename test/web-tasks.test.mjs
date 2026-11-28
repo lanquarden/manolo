@@ -112,6 +112,8 @@ test('the Tasks view groups active work, filters and pages history, answers the 
 }, async (t) => {
   const assets = new Map(await Promise.all([
     ['/', 'index.html', 'text/html'], ['/app.js', 'app.js', 'text/javascript'], ['/style.css', 'style.css', 'text/css'],
+    // app.js imports the pending-turn record it keeps across a reload, so a harness that serves the shell has to serve it too.
+    ['/pending-turn.mjs', 'pending-turn.mjs', 'text/javascript'],
     ['/theme.js', 'theme.js', 'text/javascript'],
   ].map(async ([path, file, type]) => [path, { type, body: await readFile(new URL(`../src/web/${file}`, import.meta.url)) }])));
   let historyPageGate;

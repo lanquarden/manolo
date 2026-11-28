@@ -6,6 +6,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { RELAY_ENV, workerEnv } from '../fixtures/admission.mjs';
 import { test } from 'node:test';
 
 const cwd = new URL('../', import.meta.url);
@@ -29,7 +30,9 @@ async function until(check, label) {
 }
 
 function start(t, filename, env) {
-  const child = spawn(process.execPath, [`src/${filename}.mjs`], { cwd, env: { PATH: process.env.PATH, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+  // A worker verifies admission with the published public keys, a relay mints with the private half.
+  const role = filename === 'relay' ? RELAY_ENV : workerEnv();
+  const child = spawn(process.execPath, [`src/${filename}.mjs`], { cwd, env: { PATH: process.env.PATH, ...role, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
   let log = '';
   child.stdout.on('data', chunk => { log += chunk; });
   child.stderr.on('data', chunk => { log += chunk; });

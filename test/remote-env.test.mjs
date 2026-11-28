@@ -9,10 +9,14 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parseRemoteEnvs } from '../src/remote-env.mjs';
+import { ownerHeaders, turnHeaders, workerEnv } from '../fixtures/admission.mjs';
 
 const workerPath = fileURLToPath(new URL('../src/worker.mjs', import.meta.url));
 const token = 'remote-env-bearer-long-enough-for-tests';
+const agentId = 'test-manolo';
+const owner = 'owner';
 const auth = { authorization: `Bearer ${token}` };
+const admission = (id, text) => turnHeaders({ turn: id, owner, agent: agentId, input: text });
 
 test('remote environments are validated before any connection is attempted', () => {
   const targets = parseRemoteEnvs(JSON.stringify({
@@ -50,8 +54,8 @@ async function dataDir(t) {
 function launch(t, dir, options = {}) {
   const child = spawn(process.execPath, [workerPath], {
     env: {
-      MANOLO_DATA_DIR: dir, MANOLO_MODE: 'fixture', MANOLO_AGENT_ID: 'test-manolo', MANOLO_AGENT_TOKEN: token,
-      PORT: '0', ...options,
+      MANOLO_DATA_DIR: dir, MANOLO_MODE: 'fixture', MANOLO_AGENT_ID: agentId, MANOLO_AGENT_TOKEN: token,
+      PORT: '0', ...workerEnv(), ...options,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -90,13 +94,14 @@ async function until(check, label) {
 }
 
 async function toolTurn(url, id, session, name, args) {
+  const text = `fixture-tool:${JSON.stringify({ name, args })}`;
   const started = await request(url, `/v1/turns/${id}`, {
-    method: 'PUT', headers: { ...auth, 'content-type': 'application/json' },
-    body: JSON.stringify({ sessionId: session, text: `fixture-tool:${JSON.stringify({ name, args })}` }),
+    method: 'PUT', headers: { ...auth, ...admission(id, text), 'content-type': 'application/json' },
+    body: JSON.stringify({ sessionId: session, text }),
   });
   assert.equal(started.status, 202, JSON.stringify(started.body));
   const body = await until(async () => {
-    const poll = await request(url, `/v1/turns/${id}`, { headers: auth });
+    const poll = await request(url, `/v1/turns/${id}`, { headers: { ...auth, ...ownerHeaders(owner) } });
     assert.equal(poll.status, 200);
     if (poll.body.status !== 'pending') return poll.body;
   }, `terminal turn ${id}`);

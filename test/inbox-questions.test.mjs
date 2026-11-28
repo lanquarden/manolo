@@ -1,229 +1,360 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { test } from 'node:test';
-import { key } from '../src/relay-config.mjs';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { openRelayStore } from '../src/relay-store.mjs';
+import { OWNER_HEADER } from '../src/authority.mjs';
+import { RELAY_ENV, turnHeaders, workerEnv } from '../fixtures/admission.mjs';
 
+// Inbox questions belong to the agent's pod (design §2, §9/S1). These tests drive the routes the worker now owns, then
+// prove the two windows the move has to close: an answer whose continuation was never admitted, and a question the relay
+// could still answer from its own copy.
+const workerPath = fileURLToPath(new URL('../src/worker.mjs', import.meta.url));
+const token = 'fixture-private-inbox-token';
+const agentId = 'canary';
+const relayKey = (...parts) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+const scopedTurn = (owner, id) => relayKey('web', owner, agentId, id);
 const addr = port => `http://127.0.0.1:${port}`;
-const basic = (name, password) => `Basic ${Buffer.from(`${name}:${password}`).toString('base64')}`;
-const workerTurnId = (owner, agent, id) => key('web', owner, agent, id);
+const basic = (user, password) => ({ authorization: `Basic ${Buffer.from(`${user}:${password}`).toString('base64')}` });
 
-async function until(check, description) {
-  for (const deadline = Date.now() + 5000; Date.now() < deadline; await sleep(25)) {
-    const result = await check();
-    if (result) return result;
+async function until(check, label, timeout = 10_000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const value = await check();
+    if (value) return value;
+    await sleep(25);
   }
-  assert.fail(`Timed out: ${description}`);
+  assert.fail(`Timed out: ${label}`);
 }
 
-async function request(base, path, authorization, body, headers = {}) {
-  const response = await fetch(`${base}${path}`, {
-    method: body === undefined ? 'GET' : 'POST',
-    headers: { ...(authorization && { authorization }), ...(body !== undefined && { 'content-type': 'application/json' }), ...headers },
-    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(3000),
+async function dataDir(t, name) {
+  const dir = await mkdtemp(join(tmpdir(), name));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function launch(t, dir, options = {}) {
+  const child = spawn(process.execPath, [workerPath], {
+    env: {
+      MANOLO_DATA_DIR: dir, MANOLO_MODE: 'fixture', MANOLO_AGENT_ID: agentId, MANOLO_AGENT_TOKEN: token,
+      MANOLO_CODING_TOOLS: '0', PORT: '0', ...workerEnv(['owner', 'tester']), ...options,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
+  let log = '';
+  child.stdout.setEncoding('utf8').on('data', chunk => { log += chunk; });
+  child.stderr.setEncoding('utf8').on('data', chunk => { log += chunk; });
+  const closed = once(child, 'exit');
+  t.after(() => { if (child.exitCode === null) child.kill('SIGKILL'); });
+  return {
+    logs: () => log,
+    kill: async signal => { child.kill(signal); await closed; },
+    async url() {
+      const port = await until(() => {
+        assert.equal(child.exitCode, null, log);
+        return /Manolo worker listening on (\d+)/.exec(log)?.[1];
+      }, 'worker listener');
+      return addr(port);
+    },
+  };
+}
+
+function call(base, path, { method = 'GET', owner, body, headers = {} } = {}) {
+  return fetch(`${base}${path}`, {
+    method, signal: AbortSignal.timeout(5000),
+    headers: {
+      authorization: `Bearer ${token}`, ...(owner && { [OWNER_HEADER]: owner }),
+      ...(body !== undefined && { 'content-type': 'application/json' }), ...headers,
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+}
+
+async function json(response) {
   return [response.status, await response.json()];
 }
 
-test('relay persists scoped inbox questions, responds exactly once, and dispatches in original web FIFO after restart', { timeout: 20000 }, async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'manolo-inbox-test-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const tokens = Object.fromEntries(['CANARY', 'OTHER', 'OWNER', 'TESTER'].map(name => [name, randomBytes(24).toString('hex')]));
-  const canary = `Bearer ${tokens.CANARY}`;
-  const other = `Bearer ${tokens.OTHER}`;
-  const owner = basic('owner', tokens.OWNER);
-  const tester = basic('tester', tokens.TESTER);
-  const mutation = { 'x-manolo-request': '1' };
-  const inbox = '/api/inbox';
-  const parent = workerTurnId('owner', 'canary', 'origin');
-  const later = workerTurnId('owner', 'canary', 'later');
-  const submissions = [];
-  let releaseParent = false;
-  const worker = createServer(async (req, res) => {
-    const id = req.url.split('/').at(-1);
-    if (req.method === 'PUT') {
-      let raw = '';
-      for await (const chunk of req) raw += chunk;
-      submissions.push({ id, ...JSON.parse(raw) });
-    }
-    res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify(id === parent && !releaseParent ? { status: 'pending' } : { status: 'done', text: 'ok' }));
-  }).listen(0, '127.0.0.1');
-  await once(worker, 'listening');
-  t.after(() => worker.close());
+// A turn this worker holds, admitted exactly as the relay admits one: bound by its scoped key and the owner assertion.
+async function submit(base, owner, id, text = 'Start here') {
+  const scoped = scopedTurn(owner, id);
+  const response = await call(base, `/v1/turns/${scoped}`, {
+    method: 'PUT',
+    owner,
+    body: { sessionId: relayKey('web-session', owner, agentId), text, clientId: id },
+    headers: turnHeaders({ turn: scoped, owner, agent: agentId, input: text }),
+  });
+  assert.equal(response.status, 202, await response.clone().text());
+  return scoped;
+}
 
-  const url = addr(worker.address().port);
-  const config = join(dir, 'config.json');
-  await writeFile(config, JSON.stringify({
-    agents: { canary: { url, tokenEnv: 'CANARY' }, other: { url, tokenEnv: 'OTHER' } },
-    owners: { owner: { agent: 'canary', passwordEnv: 'OWNER' }, tester: { agent: 'other', passwordEnv: 'TESTER' } },
-    routes: [], inbox: [{ from: 'other', to: 'canary' }],
+const ask = (base, owner, parentTurn, prompt = 'Which date?', idem = 'question-1') => call(base, '/v1/inbox/question', {
+  method: 'POST', owner, body: { turnId: parentTurn, prompt }, headers: { 'idempotency-key': idem },
+});
+
+test('the worker owns the question, isolates it by owner, and answers it exactly once', { timeout: 30_000 }, async t => {
+  const base = await launch(t, await dataDir(t, 'manolo-inbox-owner-'), { MANOLO_INBOX_DRAIN_MS: '50' }).url();
+  const parent = await submit(base, 'owner', 'origin');
+  const otherParent = await submit(base, 'tester', 'outside');
+
+  // The asking direction is still a tool call inside a turn: it is authorised by the worker's own token and scoped to the
+  // owner the relay resolved, and it refuses anything the relay would have refused.
+  assert.equal((await ask(base, undefined, parent)).status, 401, 'a request without a bearer is refused');
+  assert.equal((await fetch(`${base}/v1/inbox/question`, { method: 'POST' })).status, 401);
+  for (const headers of [{}, { 'idempotency-key': 'bad*key' }, { 'idempotency-key': 'x'.repeat(129) }]) {
+    assert.equal((await call(base, '/v1/inbox/question', {
+      method: 'POST', owner: 'owner', body: { turnId: parent, prompt: 'Which date?' }, headers,
+    })).status, 400);
+  }
+  for (const body of [{ turnId: parent }, { turnId: parent, prompt: ' ' }, { turnId: parent, prompt: 'x'.repeat(2001) },
+    { turnId: parent, prompt: 'Which date?', extra: true }, { turnId: 'origin', prompt: 'Which date?' }]) {
+    assert.equal((await call(base, '/v1/inbox/question', {
+      method: 'POST', owner: 'owner', body, headers: { 'idempotency-key': 'question-1' },
+    })).status, 400, JSON.stringify(body));
+  }
+  // A turn that belongs to another owner, another agent, or nobody is the same refusal: the question cannot be used to
+  // probe which turns exist.
+  assert.equal((await ask(base, 'owner', otherParent)).status, 404);
+  assert.equal((await ask(base, 'owner', 'f'.repeat(64))).status, 404);
+  assert.equal((await ask(base, 'tester', parent)).status, 404);
+  assert.equal((await ask(base, 'nobody', parent)).status, 403);
+
+  const [created, opened] = await json(await ask(base, 'owner', parent));
+  assert.equal(created, 200);
+  assert.deepEqual(opened, { id: opened.id, status: 'open' });
+  assert.equal(opened.id.length, 64);
+  // The same tool call is the same question; a different prompt or a second key for the same turn is a conflict.
+  assert.deepEqual(await json(await ask(base, 'owner', parent)), [200, opened]);
+  assert.equal((await ask(base, 'owner', parent, 'Different?')).status, 409);
+  assert.equal((await ask(base, 'owner', parent, 'Which date?', 'question-2')).status, 409);
+
+  // The list is owner-scoped: one owner's open item is another owner's empty Inbox, and a foreign answer is the same 404
+  // as a missing one.
+  assert.deepEqual(await json(await call(base, '/v1/inbox', { owner: 'owner' })), [200, {
+    questions: [{ id: opened.id, parentTurnId: 'origin', prompt: 'Which date?', status: 'open' }],
+  }]);
+  assert.deepEqual(await json(await call(base, '/v1/inbox', { owner: 'tester' })), [200, { questions: [] }]);
+  assert.equal((await call(base, '/v1/inbox')).status, 401);
+  assert.equal((await call(base, '/v1/inbox', { owner: 'nobody' })).status, 403);
+  assert.equal((await call(base, `/v1/inbox/${'f'.repeat(64)}/respond`, { method: 'POST', owner: 'owner', body: { answer: 'Tuesday' } })).status, 404);
+  assert.equal((await call(base, `/v1/inbox/${opened.id}/respond`, { method: 'POST', owner: 'tester', body: { answer: 'Tuesday' } })).status, 404);
+
+  const path = `/v1/inbox/${opened.id}/respond`;
+  for (const body of [{}, { answer: ' ' }, { decline: false }, { answer: 'Tuesday', decline: true }, { answer: 'x'.repeat(4001) }]) {
+    assert.equal((await call(base, path, { method: 'POST', owner: 'owner', body })).status, 400, JSON.stringify(body));
+  }
+  const answer = () => call(base, path, { method: 'POST', owner: 'owner', body: { answer: 'Tuesday' } });
+  const [first, second] = await Promise.all([answer(), answer()]);
+  const [[firstStatus, receipt], [secondStatus, duplicate]] = [await json(first), await json(second)];
+  assert.equal(firstStatus, 200);
+  assert.equal(secondStatus, 200);
+  assert.equal(receipt.status, 'answered');
+  assert.equal(receipt.continuationTurnId, `inbox-answer-${opened.id}`);
+  assert.deepEqual(duplicate, receipt, 'a concurrent replay is the same receipt');
+  assert.deepEqual(await json(await answer()), [200, receipt]);
+  assert.equal((await call(base, path, { method: 'POST', owner: 'owner', body: { answer: 'Wednesday' } })).status, 409);
+  assert.equal((await call(base, path, { method: 'POST', owner: 'owner', body: { decline: true } })).status, 409);
+  // The receipt is what the list reports, so the workspace cannot show an item as open once it is answered.
+  assert.deepEqual((await (await call(base, '/v1/inbox', { owner: 'owner' })).json()).questions, [
+    { id: opened.id, parentTurnId: 'origin', prompt: 'Which date?', status: 'answered', continuationTurnId: receipt.continuationTurnId },
+  ]);
+
+  // Exactly one continuation, on the parent's own conversation, carrying the parent's prompt and the owner's answer.
+  const continuation = await until(async () => {
+    const response = await call(base, `/v1/turns/${receipt.continuationTurnId}`, { owner: 'owner' });
+    if (response.status === 404) return undefined;
+    assert.equal(response.status, 200);
+    const turn = await response.json();
+    return turn.status !== 'pending' && turn;
+  }, 'the continuation is admitted');
+  assert.equal(continuation.status, 'done');
+  assert.match(continuation.text, /Tuesday/);
+  assert.equal((await call(base, `/v1/turns/${receipt.continuationTurnId}`, { owner: 'tester' })).status, 404,
+    'the continuation belongs to the owner who answered');
+  const history = (await (await call(base, '/v1/conversations', { owner: 'owner' })).json()).turns;
+  assert.deepEqual(history.map(row => row.id), ['origin', receipt.continuationTurnId], 'one continuation, one row');
+});
+
+// The window the move had to close (design §8 "Handoff windows"): the answer commits, the continuation is not admitted,
+// and the pod dies. What used to be lost here was the continuation - the item read "answered" while nothing owed a turn.
+test('an answered question is never stranded: the receipt commits, admission is refused, one restart admits one continuation', { timeout: 40_000 }, async t => {
+  const dir = await dataDir(t, 'manolo-inbox-strand-');
+  // The tick is off, so the answer commits its receipt and its intent and nothing else admits it: that is the outage this
+  // window is about, with the admission path refused rather than slow.
+  const before = launch(t, dir, { MANOLO_INBOX_DRAIN_MS: '0' });
+  const base = await before.url();
+  const parent = await submit(base, 'owner', 'origin', 'Start here');
+  const [asked, opened] = await json(await ask(base, 'owner', parent));
+  assert.equal(asked, 200);
+  const [answered, receipt] = await json(await call(base, `/v1/inbox/${opened.id}/respond`, {
+    method: 'POST', owner: 'owner', body: { answer: 'Tuesday' },
   }));
-  // Device submissions use the same store entrypoint but a reserved owner namespace.
-  const database = openRelayStore(join(dir, 'relay.sqlite'));
-  database.webSubmit('device:mic', 'canary', 'voice', 'Device input');
-  database.db.exec('DROP TABLE relay_inbox_questions'); // Simulate an existing pre-feature database.
-  database.db.close();
-  const start = async (enabled = true) => {
-    const child = spawn(process.execPath, ['src/relay.mjs'], {
-      cwd: new URL('../', import.meta.url), stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...tokens, MANOLO_DATA_DIR: dir, MANOLO_RELAY_CONFIG: config,
-        ...(enabled && { MANOLO_WORK_SESSION_AGENT: 'canary' }), PORT: '0', MANOLO_INTERNAL_PORT: '0' },
+  assert.equal(answered, 200);
+  assert.equal(receipt.status, 'answered');
+  // Committed, and owed: the receipt exists while the turn it names does not.
+  assert.equal((await call(base, `/v1/turns/${receipt.continuationTurnId}`, { owner: 'owner' })).status, 404);
+  assert.deepEqual((await (await call(base, '/v1/inbox', { owner: 'owner' })).json()).questions.map(row => row.status), ['answered']);
+  await before.kill('SIGKILL');
+
+  const after = launch(t, dir);
+  const restarted = await after.url();
+  // The restart admits what the receipt owed, under the continuation's own ID as the idempotency key.
+  const continuation = await until(async () => {
+    const response = await call(restarted, `/v1/turns/${receipt.continuationTurnId}`, { owner: 'owner' });
+    if (response.status === 404) return undefined;
+    assert.equal(response.status, 200);
+    const turn = await response.json();
+    return turn.status !== 'pending' && turn;
+  }, 'the restart admits the owed continuation');
+  assert.match(continuation.text, /Tuesday/);
+  // Exactly one: the intent is discharged once, the question is closed once, and a second answer is the same receipt.
+  const history = (await (await call(restarted, '/v1/conversations', { owner: 'owner' })).json()).turns;
+  assert.deepEqual(history.map(row => row.id), ['origin', receipt.continuationTurnId]);
+  assert.deepEqual(await json(await call(restarted, `/v1/inbox/${opened.id}/respond`, {
+    method: 'POST', owner: 'owner', body: { answer: 'Tuesday' },
+  })), [200, receipt]);
+  assert.equal((await call(restarted, `/v1/inbox/${opened.id}/respond`, {
+    method: 'POST', owner: 'owner', body: { answer: 'Wednesday' },
+  })).status, 409);
+  const questions = (await (await call(restarted, '/v1/inbox', { owner: 'owner' })).json()).questions;
+  assert.equal(questions.length, 1, 'the item exists once');
+  assert.equal(questions[0].status, 'answered');
+  assert.equal(questions[0].continuationTurnId, receipt.continuationTurnId);
+  // And the obligation is gone rather than retried: nothing is left pending in the pod's own state.
+  const intents = new DatabaseSync(join(dir, 'harness.sqlite')).prepare('SELECT state FROM inbox_continuations').all();
+  assert.deepEqual(intents.map(row => row.state), ['admitted']);
+  // A later turn opens a new question as before: one answer, one continuation, no accumulated debt.
+  await submit(restarted, 'owner', 'later', 'Start again');
+  const [againStatus, again] = await json(await ask(restarted, 'owner', scopedTurn('owner', 'later'), 'Anything else?', 'question-2'));
+  assert.equal(againStatus, 200);
+  const late = await until(async () => {
+    const response = await call(restarted, `/v1/inbox/${again.id}/respond`, { method: 'POST', owner: 'owner', body: { decline: true } });
+    assert.equal(response.status, 200);
+    return response.json();
+  }, 'the declined item is closed');
+  assert.deepEqual(late, { id: again.id, status: 'declined' });
+  assert.equal((await call(restarted, `/v1/turns/inbox-answer-${again.id}`, { owner: 'owner' })).status, 404,
+    'a decline owes no continuation');
+});
+
+test('the relay proxies the owner Inbox and keeps no question of its own', { timeout: 40_000 }, async t => {
+  const root = await dataDir(t, 'manolo-inbox-relay-');
+  const env = {
+    CANARY_TOKEN: randomBytes(24).toString('hex'),
+    OWNER_PASSWORD: randomBytes(24).toString('hex'),
+  };
+  const relayData = join(root, 'relay');
+  const conf = join(root, 'relay.json');
+  // A stable loopback address for the worker, so the relay can be restarted without reconfiguring it.
+  let internal = 'http://127.0.0.1:1';
+  const proxy = createServer(async (req, res) => {
+    try {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const response = await fetch(internal + req.url, {
+        method: req.method,
+        headers: Object.fromEntries(Object.entries(req.headers)
+          .filter(([name]) => ['authorization', 'content-type', 'idempotency-key', 'x-manolo-owner', 'x-manolo-admission'].includes(name))),
+        body: Buffer.concat(chunks),
+      });
+      res.writeHead(response.status, { 'content-type': 'application/json' });
+      res.end(await response.text());
+    } catch { res.writeHead(503).end(); }
+  }).listen(0, '127.0.0.1');
+  await once(proxy, 'listening');
+  t.after(() => { proxy.closeAllConnections(); proxy.close(); });
+
+  const start = async (file, extra) => {
+    const child = spawn(process.execPath, [fileURLToPath(new URL(`../src/${file}.mjs`, import.meta.url))], {
+      env: { PATH: process.env.PATH, ...(file === 'relay' ? RELAY_ENV : workerEnv()), ...extra },
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
-    const closed = once(child, 'exit');
-    const stop = async (signal = 'SIGKILL') => { child.kill(signal); await closed; };
-    t.after(() => stop());
     let log = '';
     child.stdout.setEncoding('utf8').on('data', chunk => { log += chunk; });
     child.stderr.setEncoding('utf8').on('data', chunk => { log += chunk; });
-    const port = name => until(() => {
-      assert.equal(child.exitCode, null, log);
-      return new RegExp(`${name} listening on .*:(\\d+)`).exec(log)?.[1];
-    }, `${name} listener`);
-    return { web: addr(await port('web')), internal: addr(await port('internal')), stop };
+    const closed = once(child, 'exit');
+    t.after(() => { if (child.exitCode === null) child.kill('SIGKILL'); });
+    return {
+      child, log: () => log,
+      stop: async () => { child.kill('SIGKILL'); await closed; },
+      port: async re => until(() => {
+        assert.equal(child.exitCode, null, log);
+        return Number(re.exec(log)?.[1]) || undefined;
+      }, `${file} listener`),
+    };
   };
-  const first = await start();
-  const create = (relay, body, idem = 'question-1', auth = canary) => request(relay.internal, '/v1/inbox/question', auth, body,
-    idem === null ? {} : { 'idempotency-key': idem });
-  const prompt = '  Which date?\n(Use local time.)  ';
-  const question = { turnId: parent, prompt };
-  assert.equal((await request(first.web, inbox))[0], 401);
-  assert.deepEqual(await request(first.web, inbox, owner), [200, { messages: [], questions: [], taskItems: [] }]);
-  assert.deepEqual(await request(first.web, inbox, tester), [200, { messages: [] }]);
-  assert.equal((await request(first.internal, '/v1/inbox', other, { to: 'canary', text: 'Existing message' }))[0], 200);
-  assert.equal((await request(first.web, '/api/turns', owner, { id: 'origin', text: 'Start here' }, mutation))[0], 200);
-  assert.equal((await request(first.web, '/api/turns', owner, { id: 'later', text: 'Already in FIFO' }, mutation))[0], 200);
-  assert.equal((await request(first.web, '/api/turns', tester, { id: 'outside', text: 'Other agent' }, mutation))[0], 200);
-  await until(() => submissions.find(row => row.id === parent), 'worker starts parent');
 
-  assert.equal((await create(first, question, 'test', null))[0], 401);
-  assert.equal((await create(first, question, 'test', other))[0], 403);
-  for (const id of ['origin', workerTurnId('device:mic', 'canary', 'voice'), workerTurnId('tester', 'other', 'outside')]) {
-    assert.equal((await create(first, { ...question, turnId: id }))[0], 404);
-  }
-  for (const idem of [null, '', 'contains*punctuation', 'x'.repeat(129)]) assert.equal((await create(first, question, idem))[0], 400);
-  for (const body of [{ ...question, owner: 'owner' }, { ...question, prompt: ' ' }, { ...question, prompt: 'x'.repeat(2001) }]) {
-    assert.equal((await create(first, body))[0], 400);
-  }
-  const [created, open] = await create(first, question);
-  assert.equal(created, 200);
-  const { id } = open;
-  assert.ok(id);
-  assert.deepEqual(open, { id, status: 'open' });
-  assert.deepEqual(await create(first, question), [200, open]);
-  assert.equal((await create(first, { ...question, prompt: 'Different' }))[0], 409);
-  assert.equal((await create(first, { ...question, turnId: later }))[0], 409);
-  assert.equal((await create(first, question, 'different-key-for-same-parent'))[0], 409);
-  const [listed, data] = await request(first.web, inbox, owner);
-  assert.equal(listed, 200);
-  assert.deepEqual(data.questions, [{ id, parentTurnId: 'origin', prompt, status: 'open' }]);
-  assert.equal(data.messages[0].text, 'Existing message');
-  const path = `${inbox}/questions/${id}/respond`;
-  const answer = '  Use Tuesday.  ';
-  assert.equal((await request(first.web, path, null, { answer }, mutation))[0], 401);
-  assert.equal((await request(first.web, path, owner, { answer }))[0], 403);
-  assert.equal((await request(first.web, path, tester, { answer }, mutation))[0], 404);
-  for (const invalid of [{}, { answer: ' ' }, { decline: false }, { answer, decline: true }, { answer: 'x'.repeat(4000) }]) {
-    assert.equal((await request(first.web, path, owner, invalid, mutation))[0], 400);
-  }
-  const response = () => request(first.web, path, owner, { answer }, mutation);
-  const [[answered, receipt], duplicate] = await Promise.all([response(), response()]);
-  const { continuationTurnId } = receipt;
-  assert.ok(continuationTurnId);
-  assert.equal(answered, 200);
-  assert.deepEqual(receipt, { id, status: 'answered', continuationTurnId });
-  assert.deepEqual(duplicate, [200, receipt]);
-  assert.equal((await request(first.web, '/api/turns', owner, { id: continuationTurnId, text: 'Spoof' }, mutation))[0], 409);
-  assert.equal((await request(first.web, path, owner, { answer: answer.trim() }, mutation))[0], 409);
-  assert.deepEqual(await create(first, question), [200, { id, status: 'answered' }]);
-  assert.equal((await create(first, question, 'new-key-after-answer'))[0], 409);
-  assert.ok(!submissions.some(row => row.id === later || row.id === workerTurnId('owner', 'canary', continuationTurnId)));
+  const worker = await start('worker', {
+    CANARY_TOKEN: env.CANARY_TOKEN, MANOLO_AGENT_ID: agentId, MANOLO_AGENT_TOKEN: env.CANARY_TOKEN,
+    MANOLO_DATA_DIR: join(root, 'worker'), MANOLO_MODE: 'fixture', MANOLO_CODING_TOOLS: '0',
+    MANOLO_FIXTURE_TOOLS: '1', PORT: '0', MANOLO_RELAY_URL: addr(proxy.address().port),
+  });
+  const workerUrl = addr(await worker.port(/worker listening on (\d+)/));
+  await (await import('node:fs/promises')).writeFile(conf, JSON.stringify({
+    agents: { canary: { url: workerUrl, tokenEnv: 'CANARY_TOKEN' } },
+    owners: { owner: { agent: 'canary', passwordEnv: 'OWNER_PASSWORD' } }, routes: [], inbox: [],
+  }));
+  const relay = await start('relay', {
+    ...env, MANOLO_RELAY_CONFIG: conf, MANOLO_DATA_DIR: relayData, MANOLO_WORK_SESSION_AGENT: agentId,
+    PORT: '0', MANOLO_INTERNAL_PORT: '0',
+  });
+  internal = addr(await relay.port(/internal listening on .*:(\d+)/));
+  const web = addr(await relay.port(/web listening on .*:(\d+)/));
+  const auth = basic('owner', env.OWNER_PASSWORD);
+  const mutation = { 'x-manolo-request': '1' };
+  const request = (path, method = 'GET', body) => fetch(`${web}${path}`, {
+    method, headers: { ...auth, ...(body && { 'content-type': 'application/json' }), ...mutation },
+    body: body && JSON.stringify(body), signal: AbortSignal.timeout(5000),
+  });
 
-  const [madeSecond, second] = await create(first, { turnId: later, prompt: 'Do you have more details?' }, 'question-2');
-  assert.equal(madeSecond, 200);
-  const declinePath = `${inbox}/questions/${second.id}/respond`;
-  const decline = { id: second.id, status: 'declined' };
-  assert.deepEqual(await request(first.web, declinePath, owner, { decline: true }, mutation), [200, decline]);
-  assert.equal((await request(first.web, declinePath, owner, { answer }, mutation))[0], 409);
-  await first.stop(); // Abrupt stop while parent still blocks the queued continuation.
+  // The asking turn's tool call still reaches this agent's worker through the relay, which is what keeps routing config the
+  // ceiling; the question itself is stored there.
+  const prompt = 'Which date should I use?';
+  const source = { id: 'source-turn', text: `fixture-tool:${JSON.stringify({ name: 'request_human_input', args: { prompt } })}` };
+  assert.equal((await request('/api/turns', 'POST', source)).status, 200);
+  const question = await until(async () => {
+    const response = await request('/api/inbox');
+    assert.equal(response.status, 200);
+    return (await response.json()).questions?.find(item => item.parentTurnId === source.id);
+  }, 'the relay serves the worker question');
+  assert.deepEqual(Object.keys(question).sort(), ['id', 'parentTurnId', 'prompt', 'status']);
+  assert.equal(question.prompt, prompt);
+  // The relay's own Inbox shape is unchanged: the transport messages it still holds, the questions the worker owns, and the
+  // Task items its ledger owns until S2.
+  const inbox = await (await request('/api/inbox')).json();
+  assert.deepEqual(Object.keys(inbox).sort(), ['messages', 'questions', 'taskItems']);
+  assert.deepEqual(inbox.messages, []);
+  assert.deepEqual(inbox.taskItems, []);
 
-  const restarted = await start();
-  assert.deepEqual(await request(restarted.web, path, owner, { answer }, mutation), [200, receipt]);
-  assert.equal((await request(restarted.web, path, owner, { decline: true }, mutation))[0], 409);
-  assert.deepEqual(await request(restarted.web, declinePath, owner, { decline: true }, mutation), [200, decline]);
-  const [, afterRestart] = await request(restarted.web, inbox, owner);
-  assert.deepEqual(afterRestart.messages, data.messages);
-  assert.deepEqual(afterRestart.questions.find(q => q.id === id), { ...receipt, parentTurnId: 'origin', prompt });
-  releaseParent = true;
-  const [, settled] = await until(async () => {
-    const result = await request(restarted.web, `/api/turns/${continuationTurnId}`, owner);
-    return result[1].status === 'done' && result;
-  }, 'continuation dispatch');
-  assert.equal(settled.text, 'ok');
-  const [, history] = await request(restarted.web, '/api/turns', owner);
-  assert.deepEqual(history.turns.map(row => row.id), ['origin', 'later', continuationTurnId]);
-  const ownSubmissions = submissions.filter(row => row.sessionId === key('web-session', 'owner', 'canary'));
-  assert.deepEqual(ownSubmissions.map(row => row.id), [parent, later, workerTurnId('owner', 'canary', continuationTurnId)]);
-  const { text, workSessions, ...transport } = ownSubmissions.at(-1);
-  assert.equal(workSessions, true);
-  assert.deepEqual(Object.keys(transport).sort(), ['id', 'sessionId'], 'no approval metadata travels to worker');
-  for (const part of ['Previous assistant context', 'Owner input', id, 'origin', JSON.stringify(prompt), JSON.stringify(answer)]) {
-    assert.ok(text.includes(part), `Continuation text contains ${part}`);
-  }
-  await restarted.stop('SIGTERM');
-  const disabled = await start(false);
-  assert.deepEqual(await request(disabled.web, inbox, owner), [200, { messages: data.messages }]);
-  assert.equal((await request(disabled.web, path, owner, { answer }, mutation))[0], 404);
-  assert.equal((await create(disabled, question))[0], 404);
-});
+  const receipt = await (await request(`/api/inbox/questions/${question.id}/respond`, 'POST', { answer: 'Tuesday' })).json();
+  assert.equal(receipt.status, 'answered');
+  assert.equal(receipt.continuationTurnId, `inbox-answer-${question.id}`);
+  // The answered question exists only on the worker: the relay has no table, no row, and no entrypoint that could make one.
+  const relayDb = join(relayData, 'relay.sqlite');
+  const relayTables = new DatabaseSync(relayDb).prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row => row.name);
+  assert.equal(relayTables.includes('relay_inbox_questions'), false, 'the relay schema has no Inbox question table');
+  const workerRow = new DatabaseSync(join(root, 'worker', 'harness.sqlite'))
+    .prepare('SELECT status, continuation FROM inbox_questions WHERE id=?').get(question.id);
+  assert.deepEqual({ ...workerRow }, { status: 'answered', continuation: receipt.continuationTurnId });
+  // And a second answer is the same receipt, so a replayed submission through the relay opens no second turn.
+  assert.deepEqual(await (await request(`/api/inbox/questions/${question.id}/respond`, 'POST', { answer: 'Tuesday' })).json(), receipt);
 
-test('a SQLite failure recording the response rolls back its continuation turn', () => {
-  const store = openRelayStore(':memory:');
+  // An unreachable worker is a 503 for the whole Inbox read and for the answer: never an empty list, never a silent pass.
+  await worker.stop();
+  assert.equal((await request('/api/inbox')).status, 503);
+  assert.equal((await request(`/api/inbox/questions/${question.id}/respond`, 'POST', { answer: 'Tuesday' })).status, 503);
+  // The relay's own state still answers its own questions, which is exactly the distinction the move makes: this store has
+  // no question to serve, so it says so rather than inventing one.
+  const store = openRelayStore(relayDb);
   try {
-    store.webSubmit('owner', 'canary', 'original', 'Start');
-    const { id } = store.openInboxQuestion('canary', workerTurnId('owner', 'canary', 'original'), 'When?', 'retry-key', () => true);
-    store.db.exec(`CREATE TRIGGER fail_response BEFORE UPDATE ON relay_inbox_questions BEGIN SELECT RAISE(ABORT, 'response write failed'); END`);
-    assert.throws(() => store.respondInboxQuestion('owner', 'canary', id, 'Tuesday'), /response write failed/);
-    assert.deepEqual(store.webHistory('owner', 'canary').map(row => row.id), ['original']);
-    assert.equal(store.inboxQuestions('owner', 'canary')[0].status, 'open');
-    store.db.exec('DROP TRIGGER fail_response');
-    const answer = 'Keep exact: \u0000\ud800\n';
-    const receipt = store.respondInboxQuestion('owner', 'canary', id, answer);
-    assert.equal(receipt.status, 'answered');
-    assert.deepEqual(store.respondInboxQuestion('owner', 'canary', id, answer), receipt);
-    assert.throws(() => store.respondInboxQuestion('owner', 'canary', id, answer.replace('\ud800', '\ufffd')), { statusCode: 409 });
-    const history = store.webHistory('owner', 'canary');
-    assert.deepEqual(history.map(row => row.id), ['original', receipt.continuationTurnId]);
-    assert.ok(history.at(-1).text.endsWith(JSON.stringify(answer)));
-  } finally {
-    store.db.close();
-  }
-});
-
-test('active question cap is scoped to an owner and a replay does not consume capacity', () => {
-  const store = openRelayStore(':memory:');
-  try {
-    const ask = (owner, i) => store.openInboxQuestion('canary', workerTurnId(owner, 'canary', `turn-${i}`), 'When?', `${owner}-${i}`, () => true);
-    for (let i = 0; i <= 50; i++) store.webSubmit('owner', 'canary', `turn-${i}`, 'Start');
-    for (let i = 0; i < 50; i++) assert.equal(ask('owner', i).status, 'open');
-    assert.equal(ask('owner', 0).status, 'open');
-    assert.throws(() => ask('owner', 50), { statusCode: 429 });
-    store.webSubmit('old-owner', 'canary', 'turn-0', 'Start');
-    assert.equal(ask('old-owner', 0).status, 'open');
-    assert.equal(store.inboxQuestions('old-owner', 'canary').length, 1);
-    const { id } = ask('owner', 0);
-    assert.throws(() => store.respondInboxQuestion('old-owner', 'canary', id, null), { statusCode: 404 });
-    store.respondInboxQuestion('owner', 'canary', id, null);
-    assert.equal(ask('owner', 50).status, 'open');
-    assert.equal(store.inboxQuestions('owner', 'canary').filter(row => row.status === 'open').length, 50);
-  } finally {
-    store.db.close();
-  }
+    assert.deepEqual(store.db.prepare('PRAGMA table_info(relay_inbox_questions)').all(), []);
+    assert.equal(store.inboxQuestions, undefined);
+  } finally { store.db.close(); }
 });

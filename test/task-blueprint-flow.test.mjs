@@ -11,6 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
+import { RELAY_ENV, workerEnv } from '../fixtures/admission.mjs';
 
 const cwd = new URL('../', import.meta.url);
 const exec = promisify(execFile);
@@ -41,8 +42,10 @@ async function until(check, label) {
 }
 
 function start(t, filename, env) {
+  // A worker verifies admission with the published public keys, a relay mints with the private half.
+  const role = filename === 'relay' ? RELAY_ENV : workerEnv();
   const child = spawn(process.execPath, [`src/${filename}.mjs`], {
-    cwd, env: { PATH: process.env.PATH, ...env }, stdio: ['ignore', 'pipe', 'pipe'],
+    cwd, env: { PATH: process.env.PATH, ...role, ...env }, stdio: ['ignore', 'pipe', 'pipe'],
   });
   let log = '';
   child.stdout.on('data', chunk => { log += chunk; });
@@ -115,7 +118,7 @@ test('Blueprint snapshots pin profiles and tools; model/reasoning reach the requ
       const response = await fetch(internal + req.url, {
         method: req.method,
         headers: Object.fromEntries(Object.entries(req.headers)
-          .filter(([name]) => ['authorization', 'content-type', 'idempotency-key'].includes(name))),
+          .filter(([name]) => ['authorization', 'content-type', 'idempotency-key', 'x-manolo-owner', 'x-manolo-admission'].includes(name))),
         body: Buffer.concat(chunks),
       });
       res.writeHead(response.status, { 'content-type': 'application/json' });
@@ -323,7 +326,7 @@ test('a workspace lost after the Inbox answer reached the child resumes the same
       const response = await fetch(internal + req.url, {
         method: req.method,
         headers: Object.fromEntries(Object.entries(req.headers)
-          .filter(([name]) => ['authorization', 'content-type', 'idempotency-key'].includes(name))),
+          .filter(([name]) => ['authorization', 'content-type', 'idempotency-key', 'x-manolo-owner', 'x-manolo-admission'].includes(name))),
         body: Buffer.concat(chunks),
       });
       res.writeHead(response.status, { 'content-type': 'application/json' });
@@ -466,7 +469,7 @@ test('a workspace lost during a live initial submission is observed by the start
       const response = await fetch(internal + req.url, {
         method: req.method,
         headers: Object.fromEntries(Object.entries(req.headers)
-          .filter(([name]) => ['authorization', 'content-type', 'idempotency-key'].includes(name))),
+          .filter(([name]) => ['authorization', 'content-type', 'idempotency-key', 'x-manolo-owner', 'x-manolo-admission'].includes(name))),
         body: body.length ? body : undefined,
       });
       res.writeHead(response.status, { 'content-type': 'application/json' });
@@ -493,7 +496,7 @@ test('a workspace lost during a live initial submission is observed by the start
       const response = await fetch(workerUrl + req.url, {
         method: req.method,
         headers: Object.fromEntries(Object.entries(req.headers)
-          .filter(([name]) => ['authorization', 'content-type', 'idempotency-key'].includes(name))),
+          .filter(([name]) => ['authorization', 'content-type', 'idempotency-key', 'x-manolo-owner', 'x-manolo-admission'].includes(name))),
         body: body.length ? body : undefined,
       });
       const text = await response.text();

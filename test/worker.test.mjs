@@ -10,10 +10,16 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { PROTOCOL_VERSION } from '../src/protocol.mjs';
 import { sealBlueprintSnapshot } from '../src/work-blueprints.mjs';
+import { ownerHeaders, turnHeaders, workerEnv } from '../fixtures/admission.mjs';
 
 const workerPath = fileURLToPath(new URL('../src/worker.mjs', import.meta.url));
 const token = 'fixture-private-bearer-long-enough';
+const agentId = 'test-manolo';
+// A worker has no owner state of its own: this is the owner the relay would have asserted for the direct-drive requests
+// below, and it is in the fixture's configured owner list.
+const owner = 'owner';
 const auth = { authorization: `Bearer ${token}` };
 
 async function until(check, label) {
@@ -36,8 +42,8 @@ function launch(t, dir, options = {}) {
   // Inherit no workstation credentials, NODE_OPTIONS, HOME, or proxy settings.
   const child = spawn(process.execPath, [workerPath], {
     env: {
-      MANOLO_DATA_DIR: dir, MANOLO_MODE: 'fixture', MANOLO_AGENT_ID: 'test-manolo', MANOLO_AGENT_TOKEN: token,
-      PORT: '0', ...options,
+      MANOLO_DATA_DIR: dir, MANOLO_MODE: 'fixture', MANOLO_AGENT_ID: agentId, MANOLO_AGENT_TOKEN: token,
+      PORT: '0', ...workerEnv(), ...options,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -69,13 +75,16 @@ async function request(url, path, opts) {
   return { code: response.status, body: await response.json() };
 }
 
+// A direct worker admission carries the owner and the token the relay would have minted for this exact turn and text.
+const admission = (id, text) => turnHeaders({ turn: id, owner, agent: agentId, input: text });
 function put(url, id, sessionId, text, fields) {
   return request(url, `/v1/turns/${id}`, {
-    method: 'PUT', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify({ sessionId, text, ...fields }),
+    method: 'PUT', headers: { ...auth, ...admission(id, text), 'content-type': 'application/json' },
+    body: JSON.stringify({ sessionId, text, ...fields }),
   });
 }
 function get(url, id) {
-  return request(url, `/v1/turns/${id}`, { headers: auth });
+  return request(url, `/v1/turns/${id}`, { headers: { ...auth, ...ownerHeaders(owner) } });
 }
 async function settled(url, id) {
   return until(async () => {
@@ -301,7 +310,7 @@ test('room admission permanently disables conversation tools, including unoffere
   const url = await launch(t, dir, { ...inspectSetup, MANOLO_FIXTURE_TOOLS: '1',
     MANOLO_RELAY_URL: `http://127.0.0.1:${mock.address().port}`, MANOLO_AGENT_INSTRUCTIONS: 'Private operator marker' }).start();
   const admit = (id, body, headers = auth) => request(url, `/v1/turns/${id}`, {
-    method: 'PUT', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify(body),
+    method: 'PUT', headers: { ...headers, ...admission(id, body.text), 'content-type': 'application/json' }, body: JSON.stringify(body),
   });
   const room = { instructions: 'Shared room marker' };
   const payload = { sessionId: 'room', text: setupCommand, room };
@@ -346,20 +355,20 @@ test('auth, request boundaries, and secret-safe responses', { timeout: 15_000 },
   const dir = await dataDir(t);
   const worker = launch(t, dir);
   const url = await worker.start();
-  assert.deepEqual(await request(url, '/healthz'), { code: 200, body: { status: 'ok' } });
+  assert.deepEqual(await request(url, '/healthz'), { code: 200, body: { status: 'ok', component: 'worker', protocol: PROTOCOL_VERSION } });
   assert.equal((await request(url, '/v1/turns/unknown')).code, 401);
   assert.equal((await request(url, '/v1/turns/unknown', { method: 'PUT', headers: { authorization: 'Bearer wrong' }, body: 'not JSON' })).code, 401);
   assert.equal((await get(url, 'unknown')).code, 404);
   assert.equal((await get(url, 'invalid%2Fid')).code, 404);
   assert.equal((await put(url, 'bad-session', '../bad', 'text')).code, 400);
   assert.equal((await put(url, 'oversize-text', 'session', '🙂'.repeat(2001))).code, 400);
-  const raw = body => request(url, '/v1/turns/bad', { method: 'PUT', headers: auth, body });
+  const raw = body => request(url, '/v1/turns/bad', { method: 'PUT', headers: { ...auth, ...ownerHeaders(owner) }, body });
   assert.equal((await raw('{wrong')).code, 400);
   assert.equal((await raw(Buffer.from([0xff]))).code, 400);
   assert.equal((await raw(JSON.stringify({ sessionId: 's', text: 'x', agent: 'spoof' }))).code, 400);
   assert.equal((await raw(' '.repeat(40 * 1024))).code, 413);
   const stream = new ReadableStream({ start(controller) { controller.enqueue(Buffer.alloc(40 * 1024, 0x20)); controller.close(); } });
-  assert.equal((await request(url, '/v1/turns/huge', { method: 'PUT', headers: auth, duplex: 'half', body: stream })).code, 413);
+  assert.equal((await request(url, '/v1/turns/huge', { method: 'PUT', headers: { ...auth, ...ownerHeaders(owner) }, duplex: 'half', body: stream })).code, 413);
   const maxUnits = '🙂'.repeat(2000);
   assert.ok((await put(url, '__proto__', '__proto__', maxUnits)).code < 300);
   assert.deepEqual(await settled(url, '__proto__'), expected(maxUnits));
@@ -398,7 +407,8 @@ test('racing PUTs preserve one input per ID and separate answers/sessions', { ti
   assert.deepEqual(await settled(url, 'history-a'), { status: 'done', text: JSON.stringify(admissions.filter(row => row.conversation_id === a[0].conversation_id).map(row => row.request_id === 'once' ? 'first' : row.request_id)) });
   await put(url, 'fails', 'c', 'fixture:fail');
   await put(url, 'after-failure', 'c', 'still answered');
-  assert.deepEqual(await settled(url, 'fails'), { status: 'failed' });
+  // A failed turn reads as the store projects it: the reason the browser is shown, not Pi's bare state.
+  assert.deepEqual(await settled(url, 'fails'), { status: 'failed', text: 'This turn could not be completed.' });
   assert.deepEqual(await settled(url, 'after-failure'), expected('still answered'));
 });
 
@@ -609,8 +619,12 @@ test('coding tools work in the data-volume workspace and keep the shell environm
   await writeFile(join(workspace, 'pixel.bmp'), bmp2x2());
   await tool('image', 'read', { path: 'pixel.bmp' });
   const image = await toolTurn(url, 'image', 'read');
-  assert.equal(image.tool.images?.[0]?.mimeType, 'image/png');
-  assert.ok(image.tool.images[0].data.length > 0);
+  // The transcript keeps an image reference; the bytes are served by the turn's own image route.
+  assert.deepEqual(image.tool.images, [{ mimeType: 'image/png', index: 0 }]);
+  const pixels = await fetch(`${url}/v1/turns/image/images/0`, { headers: { ...auth, ...ownerHeaders(owner) } });
+  assert.equal(pixels.status, 200);
+  assert.equal(pixels.headers.get('content-type'), 'image/png');
+  assert.ok((await pixels.arrayBuffer()).byteLength > 0);
 
   // The shell allowlist: the token, an unlisted name and an unlisted worker variable stay out; listed names remain.
   for (const [id, name] of [['no-token', 'MANOLO_AGENT_TOKEN'], ['no-unlisted', 'MANOLO_TEST_UNLISTED'], ['no-worker', 'MANOLO_MODE'], ['no-data', 'MANOLO_DATA_DIR']]) {
@@ -825,7 +839,7 @@ test('live-mode startup validates the pinned provider catalog and explicit keys 
   assert.deepEqual(await noKey.closed, [1, null]);
   const worker = launch(t, dir, { ...opts, OPENAI_API_KEY: 'test-not-a-real-key' });
   const url = await worker.start();
-  assert.deepEqual(await request(url, '/healthz'), { code: 200, body: { status: 'ok' } });
+  assert.deepEqual(await request(url, '/healthz'), { code: 200, body: { status: 'ok', component: 'worker', protocol: PROTOCOL_VERSION } });
   assert.deepEqual(await worker.stop(), [0, null]);
   assert.doesNotMatch(worker.logs(), /test-not-a-real-key/);
 });
@@ -891,9 +905,10 @@ test('repository skills reach a private prompt but never a room', { timeout: 20_
   assert.equal(JSON.parse(setup.text).instructionsSha256, createHash('sha256').update(instructions).digest('hex'));
 
   // A room shares one conversation with several people: the private checkout's skills stay out of its prompt.
+  const roomText = 'fixture:instructions';
   const admitted = await request(url, '/v1/turns/room-skills', {
-    method: 'PUT', headers: { ...auth, 'content-type': 'application/json' },
-    body: JSON.stringify({ sessionId: 'room-skills', text: 'fixture:instructions', room: { instructions: 'Room only.' } }),
+    method: 'PUT', headers: { ...auth, ...admission('room-skills', roomText), 'content-type': 'application/json' },
+    body: JSON.stringify({ sessionId: 'room-skills', text: roomText, room: { instructions: 'Room only.' } }),
   });
   assert.equal(admitted.code, 202, JSON.stringify(admitted.body));
   const roomInstructions = (await settled(url, 'room-skills')).text;

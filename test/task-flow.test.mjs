@@ -12,6 +12,7 @@ import { test } from 'node:test';
 import { key } from '../src/relay-config.mjs';
 import { loadWorkBlueprints, sealBlueprintSnapshot } from '../src/work-blueprints.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
+import { RELAY_ENV, workerEnv } from '../fixtures/admission.mjs';
 
 const cwd = new URL('../', import.meta.url);
 const secret = () => randomBytes(24).toString('hex');
@@ -42,8 +43,10 @@ async function until(check, label) {
 }
 
 function start(t, filename, env) {
+  // A worker verifies admission with the published public keys, a relay mints with the private half.
+  const role = filename === 'relay' ? RELAY_ENV : workerEnv();
   const child = spawn(process.execPath, [`src/${filename}.mjs`], {
-    cwd, env: { PATH: process.env.PATH, ...env }, stdio: ['ignore', 'pipe', 'pipe'],
+    cwd, env: { PATH: process.env.PATH, ...role, ...env }, stdio: ['ignore', 'pipe', 'pipe'],
   });
   let log = '';
   child.stdout.on('data', chunk => { log += chunk; });
@@ -84,7 +87,7 @@ test('a durable Task queues, parks on Inbox, survives relay and worker restart, 
       const response = await fetch(internal + req.url, {
         method: req.method,
         headers: Object.fromEntries(Object.entries(req.headers)
-          .filter(([name]) => ['authorization', 'content-type', 'idempotency-key'].includes(name))),
+          .filter(([name]) => ['authorization', 'content-type', 'idempotency-key', 'x-manolo-owner', 'x-manolo-admission'].includes(name))),
         body: Buffer.concat(chunks),
       });
       const body = await response.text();
@@ -542,6 +545,14 @@ test('a definitively lost execution fails the Task, keeps the answer, and never 
   const server = createServer(async (req, res) => {
     const json = (body, status = 200) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
     if (req.url === '/v1/task-protocol') return json({ version: 2 });
+    // `/api/inbox` reads this agent's Inbox questions from the worker that owns them, so a stub worker answers that one
+    // read with none rather than making the whole Inbox a 503.
+    if (req.url === '/v1/inbox') return json({ questions: [] });
+    // A Task is scoped to the turn that created it, and that turn state lives on the worker: the scope route answers
+    // which owner and which client-visible ID a relay-scoped turn key belongs to.
+    if (/^\/v1\/turns\/[0-9a-f]{64}\/scope$/.test(req.url)) return json({ owner: 'owner', id: 'origin' });
+    // The stub keeps no turn store, so its history is the one originating turn this relay admitted.
+    if (req.url === '/v1/conversations') return json({ turns: [{ id: 'origin', text: 'Start', createdAt: new Date(0).toISOString(), status: 'done', reply: 'ok' }] });
     if (req.url.startsWith('/v1/turns/')) { for await (const chunk of req) void chunk; return json({ status: 'done', text: 'ok' }); }
     const read = async () => { let body = ''; for await (const chunk of req) body += chunk; return body ? JSON.parse(body) : {}; };
     const dispatch = /^\/v1\/tasks\/([0-9a-f]{32})\/executions(?:\/v2)?$/.exec(req.url);
@@ -597,6 +608,14 @@ test('a legacy row without the finish protocol still settles a queued Task', { t
   const server = createServer(async (req, res) => {
     const json = (body, status = 200) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
     if (req.url === '/v1/task-protocol') return json({ version: 2 });
+    // `/api/inbox` reads this agent's Inbox questions from the worker that owns them, so a stub worker answers that one
+    // read with none rather than making the whole Inbox a 503.
+    if (req.url === '/v1/inbox') return json({ questions: [] });
+    // A Task is scoped to the turn that created it, and that turn state lives on the worker: the scope route answers
+    // which owner and which client-visible ID a relay-scoped turn key belongs to.
+    if (/^\/v1\/turns\/[0-9a-f]{64}\/scope$/.test(req.url)) return json({ owner: 'owner', id: 'origin' });
+    // The stub keeps no turn store, so its history is the one originating turn this relay admitted.
+    if (req.url === '/v1/conversations') return json({ turns: [{ id: 'origin', text: 'Start', createdAt: new Date(0).toISOString(), status: 'done', reply: 'ok' }] });
     if (req.url.startsWith('/v1/turns/')) { for await (const chunk of req) void chunk; return json({ status: 'done', text: 'ok' }); }
     if (/^\/v1\/tasks\/[0-9a-f]{32}\/executions(?:\/v2)?$/.test(req.url)) {
       let body = ''; for await (const chunk of req) body += chunk;
@@ -643,6 +662,14 @@ test('an unavailable pinned profile blocks and later resumes the same assignment
   const server = createServer(async (req, res) => {
     const json = (body, status = 200) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
     if (req.url === '/v1/task-protocol') return json({ version: 2 });
+    // `/api/inbox` reads this agent's Inbox questions from the worker that owns them, so a stub worker answers that one
+    // read with none rather than making the whole Inbox a 503.
+    if (req.url === '/v1/inbox') return json({ questions: [] });
+    // A Task is scoped to the turn that created it, and that turn state lives on the worker: the scope route answers
+    // which owner and which client-visible ID a relay-scoped turn key belongs to.
+    if (/^\/v1\/turns\/[0-9a-f]{64}\/scope$/.test(req.url)) return json({ owner: 'owner', id: 'origin' });
+    // The stub keeps no turn store, so its history is the one originating turn this relay admitted.
+    if (req.url === '/v1/conversations') return json({ turns: [{ id: 'origin', text: 'Start', createdAt: new Date(0).toISOString(), status: 'done', reply: 'ok' }] });
     if (req.url.startsWith('/v1/turns/')) { for await (const chunk of req) void chunk; return json({ status: 'done', text: 'ok' }); }
     if (/^\/v1\/tasks\/[0-9a-f]{32}\/executions(?:\/v2)?$/.test(req.url)) {
       let body = ''; for await (const chunk of req) body += chunk;
@@ -691,6 +718,11 @@ test('a new-style Task is blocked before an old worker is asked to run a substit
   const server = createServer(async (req, res) => {
     const json = (body, status = 200) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
     if (req.url === '/v1/task-protocol') return protocol === 2 ? json({ version: 2 }) : json({}, 404);
+    // A Task is scoped to the turn that created it, and that turn state lives on the worker: the scope route answers
+    // which owner and which client-visible ID a relay-scoped turn key belongs to.
+    if (/^\/v1\/turns\/[0-9a-f]{64}\/scope$/.test(req.url)) return json({ owner: 'owner', id: 'origin' });
+    // The stub keeps no turn store, so its history is the one originating turn this relay admitted.
+    if (req.url === '/v1/conversations') return json({ turns: [{ id: 'origin', text: 'Start', createdAt: new Date(0).toISOString(), status: 'done', reply: 'ok' }] });
     if (req.url.startsWith('/v1/turns/')) { for await (const chunk of req) void chunk; return json({ status: 'done', text: 'ok' }); }
     if (/^\/v1\/tasks\/[0-9a-f]{32}\/executions(?:\/v2)?$/.test(req.url)) {
       let body = ''; for await (const chunk of req) body += chunk;
@@ -739,6 +771,14 @@ test('a lost dispatch acknowledgement retries the same execution and accepts a f
   const server = createServer(async (req, res) => {
     const json = (body, status = 200) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
     if (req.url === '/v1/task-protocol') return json({ version: 2 });
+    // `/api/inbox` reads this agent's Inbox questions from the worker that owns them, so a stub worker answers that one
+    // read with none rather than making the whole Inbox a 503.
+    if (req.url === '/v1/inbox') return json({ questions: [] });
+    // A Task is scoped to the turn that created it, and that turn state lives on the worker: the scope route answers
+    // which owner and which client-visible ID a relay-scoped turn key belongs to.
+    if (/^\/v1\/turns\/[0-9a-f]{64}\/scope$/.test(req.url)) return json({ owner: 'owner', id: 'origin' });
+    // The stub keeps no turn store, so its history is the one originating turn this relay admitted.
+    if (req.url === '/v1/conversations') return json({ turns: [{ id: 'origin', text: 'Start', createdAt: new Date(0).toISOString(), status: 'done', reply: 'ok' }] });
     if (req.url.startsWith('/v1/turns/')) { for await (const chunk of req) void chunk; return json({ status: 'done', text: 'ok' }); }
     const read = async () => { let body = ''; for await (const chunk of req) body += chunk; return body ? JSON.parse(body) : {}; };
     const dispatch = /^\/v1\/tasks\/([0-9a-f]{32})\/executions(?:\/v2)?$/.exec(req.url);
@@ -794,6 +834,14 @@ test('a lost resume acknowledgement is retried under the same IDs and is never r
   const server = createServer(async (req, res) => {
     const json = (body, status = 200) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
     if (req.url === '/v1/task-protocol') return json({ version: 2 });
+    // `/api/inbox` reads this agent's Inbox questions from the worker that owns them, so a stub worker answers that one
+    // read with none rather than making the whole Inbox a 503.
+    if (req.url === '/v1/inbox') return json({ questions: [] });
+    // A Task is scoped to the turn that created it, and that turn state lives on the worker: the scope route answers
+    // which owner and which client-visible ID a relay-scoped turn key belongs to.
+    if (/^\/v1\/turns\/[0-9a-f]{64}\/scope$/.test(req.url)) return json({ owner: 'owner', id: 'origin' });
+    // The stub keeps no turn store, so its history is the one originating turn this relay admitted.
+    if (req.url === '/v1/conversations') return json({ turns: [{ id: 'origin', text: 'Start', createdAt: new Date(0).toISOString(), status: 'done', reply: 'ok' }] });
     if (req.url.startsWith('/v1/turns/')) { for await (const chunk of req) void chunk; return json({ status: 'done', text: 'ok' }); }
     const read = async () => { let body = ''; for await (const chunk of req) body += chunk; return body ? JSON.parse(body) : {}; };
     const dispatch = /^\/v1\/tasks\/([0-9a-f]{32})\/executions(?:\/v2)?$/.exec(req.url);
@@ -863,6 +911,14 @@ test('a settle that carries the worker receipt records the delivery when the res
   const server = createServer(async (req, res) => {
     const json = (body, status = 200) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
     if (req.url === '/v1/task-protocol') return json({ version: 2 });
+    // `/api/inbox` reads this agent's Inbox questions from the worker that owns them, so a stub worker answers that one
+    // read with none rather than making the whole Inbox a 503.
+    if (req.url === '/v1/inbox') return json({ questions: [] });
+    // A Task is scoped to the turn that created it, and that turn state lives on the worker: the scope route answers
+    // which owner and which client-visible ID a relay-scoped turn key belongs to.
+    if (/^\/v1\/turns\/[0-9a-f]{64}\/scope$/.test(req.url)) return json({ owner: 'owner', id: 'origin' });
+    // The stub keeps no turn store, so its history is the one originating turn this relay admitted.
+    if (req.url === '/v1/conversations') return json({ turns: [{ id: 'origin', text: 'Start', createdAt: new Date(0).toISOString(), status: 'done', reply: 'ok' }] });
     if (req.url.startsWith('/v1/turns/')) { for await (const chunk of req) void chunk; return json({ status: 'done', text: 'ok' }); }
     const read = async () => { let body = ''; for await (const chunk of req) body += chunk; return body ? JSON.parse(body) : {}; };
     const dispatch = /^\/v1\/tasks\/([0-9a-f]{32})\/executions(?:\/v2)?$/.exec(req.url);
@@ -928,6 +984,14 @@ test('an ambiguous resume acknowledgement is retried with the same IDs and answe
   const server = createServer(async (req, res) => {
     const json = (body, status = 200) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
     if (req.url === '/v1/task-protocol') return json({ version: 2 });
+    // `/api/inbox` reads this agent's Inbox questions from the worker that owns them, so a stub worker answers that one
+    // read with none rather than making the whole Inbox a 503.
+    if (req.url === '/v1/inbox') return json({ questions: [] });
+    // A Task is scoped to the turn that created it, and that turn state lives on the worker: the scope route answers
+    // which owner and which client-visible ID a relay-scoped turn key belongs to.
+    if (/^\/v1\/turns\/[0-9a-f]{64}\/scope$/.test(req.url)) return json({ owner: 'owner', id: 'origin' });
+    // The stub keeps no turn store, so its history is the one originating turn this relay admitted.
+    if (req.url === '/v1/conversations') return json({ turns: [{ id: 'origin', text: 'Start', createdAt: new Date(0).toISOString(), status: 'done', reply: 'ok' }] });
     if (req.url.startsWith('/v1/turns/')) { for await (const chunk of req) void chunk; return json({ status: 'done', text: 'ok' }); }
     const read = async () => { let body = ''; for await (const chunk of req) body += chunk; return body ? JSON.parse(body) : {}; };
     const dispatch = /^\/v1\/tasks\/([0-9a-f]{32})\/executions(?:\/v2)?$/.exec(req.url);
@@ -1000,6 +1064,14 @@ test('a relay restart between claim and dispatch re-drives the same execution id
   const server = createServer(async (req, res) => {
     const json = (body, status = 200) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
     if (req.url === '/v1/task-protocol') return json({ version: 2 });
+    // `/api/inbox` reads this agent's Inbox questions from the worker that owns them, so a stub worker answers that one
+    // read with none rather than making the whole Inbox a 503.
+    if (req.url === '/v1/inbox') return json({ questions: [] });
+    // A Task is scoped to the turn that created it, and that turn state lives on the worker: the scope route answers
+    // which owner and which client-visible ID a relay-scoped turn key belongs to.
+    if (/^\/v1\/turns\/[0-9a-f]{64}\/scope$/.test(req.url)) return json({ owner: 'owner', id: 'origin' });
+    // The stub keeps no turn store, so its history is the one originating turn this relay admitted.
+    if (req.url === '/v1/conversations') return json({ turns: [{ id: 'origin', text: 'Start', createdAt: new Date(0).toISOString(), status: 'done', reply: 'ok' }] });
     if (req.url.startsWith('/v1/turns/')) { for await (const chunk of req) void chunk; return json({ status: 'done', text: 'ok' }); }
     const read = async () => { let body = ''; for await (const chunk of req) body += chunk; return body ? JSON.parse(body) : {}; };
     const dispatch = /^\/v1\/tasks\/([0-9a-f]{32})\/executions(?:\/v2)?$/.exec(req.url);
@@ -1049,6 +1121,14 @@ test('cancelling a Task retries the worker stop, reports it as unconfirmed, and 
   const server = createServer(async (req, res) => {
     const json = (body, status = 200) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
     if (req.url === '/v1/task-protocol') return json({ version: 2 });
+    // `/api/inbox` reads this agent's Inbox questions from the worker that owns them, so a stub worker answers that one
+    // read with none rather than making the whole Inbox a 503.
+    if (req.url === '/v1/inbox') return json({ questions: [] });
+    // A Task is scoped to the turn that created it, and that turn state lives on the worker: the scope route answers
+    // which owner and which client-visible ID a relay-scoped turn key belongs to.
+    if (/^\/v1\/turns\/[0-9a-f]{64}\/scope$/.test(req.url)) return json({ owner: 'owner', id: 'origin' });
+    // The stub keeps no turn store, so its history is the one originating turn this relay admitted.
+    if (req.url === '/v1/conversations') return json({ turns: [{ id: 'origin', text: 'Start', createdAt: new Date(0).toISOString(), status: 'done', reply: 'ok' }] });
     if (req.url.startsWith('/v1/turns/')) { for await (const chunk of req) void chunk; return json({ status: 'done', text: 'ok' }); }
     const read = async () => { let body = ''; for await (const chunk of req) body += chunk; return body ? JSON.parse(body) : {}; };
     const dispatch = /^\/v1\/tasks\/([0-9a-f]{32})\/executions(?:\/v2)?$/.exec(req.url);
@@ -1180,6 +1260,14 @@ test('a legacy finish rollout still requires finish and pull-request evidence fo
   const server = createServer(async (req, res) => {
     const json = (body, status = 200) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
     if (req.url === '/v1/task-protocol') return json({ version: 2 });
+    // `/api/inbox` reads this agent's Inbox questions from the worker that owns them, so a stub worker answers that one
+    // read with none rather than making the whole Inbox a 503.
+    if (req.url === '/v1/inbox') return json({ questions: [] });
+    // A Task is scoped to the turn that created it, and that turn state lives on the worker: the scope route answers
+    // which owner and which client-visible ID a relay-scoped turn key belongs to.
+    if (/^\/v1\/turns\/[0-9a-f]{64}\/scope$/.test(req.url)) return json({ owner: 'owner', id: 'origin' });
+    // The stub keeps no turn store, so its history is the one originating turn this relay admitted.
+    if (req.url === '/v1/conversations') return json({ turns: [{ id: 'origin', text: 'Start', createdAt: new Date(0).toISOString(), status: 'done', reply: 'ok' }] });
     if (req.url.startsWith('/v1/turns/')) { for await (const chunk of req) void chunk; return json({ status: 'done', text: 'ok' }); }
     let body = '';
     for await (const chunk of req) body += chunk;
@@ -1264,6 +1352,14 @@ test('a worker downgraded between the protocol probe and dispatch is blocked, ne
     const json = (body, status = 200) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
     // The probe still reports a modern worker: the replacement happens after it, before the assignment arrives.
     if (req.url === '/v1/task-protocol') return json({ version: 2 });
+    // `/api/inbox` reads this agent's Inbox questions from the worker that owns them, so a stub worker answers that one
+    // read with none rather than making the whole Inbox a 503.
+    if (req.url === '/v1/inbox') return json({ questions: [] });
+    // A Task is scoped to the turn that created it, and that turn state lives on the worker: the scope route answers
+    // which owner and which client-visible ID a relay-scoped turn key belongs to.
+    if (/^\/v1\/turns\/[0-9a-f]{64}\/scope$/.test(req.url)) return json({ owner: 'owner', id: 'origin' });
+    // The stub keeps no turn store, so its history is the one originating turn this relay admitted.
+    if (req.url === '/v1/conversations') return json({ turns: [{ id: 'origin', text: 'Start', createdAt: new Date(0).toISOString(), status: 'done', reply: 'ok' }] });
     if (req.url.startsWith('/v1/turns/')) { for await (const chunk of req) void chunk; return json({ status: 'done', text: 'ok' }); }
     let body = '';
     for await (const chunk of req) body += chunk;
@@ -1332,6 +1428,14 @@ test('an accepted finish survives a lost resume acknowledgement and a lost execu
   const server = createServer(async (req, res) => {
     const json = (body, status = 200) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
     if (req.url === '/v1/task-protocol') return json({ version: 2 });
+    // `/api/inbox` reads this agent's Inbox questions from the worker that owns them, so a stub worker answers that one
+    // read with none rather than making the whole Inbox a 503.
+    if (req.url === '/v1/inbox') return json({ questions: [] });
+    // A Task is scoped to the turn that created it, and that turn state lives on the worker: the scope route answers
+    // which owner and which client-visible ID a relay-scoped turn key belongs to.
+    if (/^\/v1\/turns\/[0-9a-f]{64}\/scope$/.test(req.url)) return json({ owner: 'owner', id: 'origin' });
+    // The stub keeps no turn store, so its history is the one originating turn this relay admitted.
+    if (req.url === '/v1/conversations') return json({ turns: [{ id: 'origin', text: 'Start', createdAt: new Date(0).toISOString(), status: 'done', reply: 'ok' }] });
     if (req.url.startsWith('/v1/turns/')) { for await (const chunk of req) void chunk; return json({ status: 'done', text: 'ok' }); }
     let body = '';
     for await (const chunk of req) body += chunk;
@@ -1395,6 +1499,14 @@ test('a delayed dispatch acknowledgement never clears a block the worker reporte
   const server = createServer(async (req, res) => {
     const json = (body, status = 200) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
     if (req.url === '/v1/task-protocol') return json({ version: 2 });
+    // `/api/inbox` reads this agent's Inbox questions from the worker that owns them, so a stub worker answers that one
+    // read with none rather than making the whole Inbox a 503.
+    if (req.url === '/v1/inbox') return json({ questions: [] });
+    // A Task is scoped to the turn that created it, and that turn state lives on the worker: the scope route answers
+    // which owner and which client-visible ID a relay-scoped turn key belongs to.
+    if (/^\/v1\/turns\/[0-9a-f]{64}\/scope$/.test(req.url)) return json({ owner: 'owner', id: 'origin' });
+    // The stub keeps no turn store, so its history is the one originating turn this relay admitted.
+    if (req.url === '/v1/conversations') return json({ turns: [{ id: 'origin', text: 'Start', createdAt: new Date(0).toISOString(), status: 'done', reply: 'ok' }] });
     if (req.url.startsWith('/v1/turns/')) { for await (const chunk of req) void chunk; return json({ status: 'done', text: 'ok' }); }
     const read = async () => { let body = ''; for await (const chunk of req) body += chunk; return body ? JSON.parse(body) : {}; };
     const dispatch = /^\/v1\/tasks\/([0-9a-f]{32})\/executions(?:\/v2)?$/.exec(req.url);
@@ -1661,6 +1773,14 @@ test('the relay offers the admission contract and refuses runless results only a
   const fake = createServer(async (req, res) => {
     const json = (value, status = 200) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(value)); };
     if (req.url === '/v1/task-protocol') return json({ version: 2 });
+    // `/api/inbox` reads this agent's Inbox questions from the worker that owns them, so a stub worker answers that one
+    // read with none rather than making the whole Inbox a 503.
+    if (req.url === '/v1/inbox') return json({ questions: [] });
+    // A Task is scoped to the turn that created it, and that turn state lives on the worker: the scope route answers
+    // which owner and which client-visible ID a relay-scoped turn key belongs to.
+    if (/^\/v1\/turns\/[0-9a-f]{64}\/scope$/.test(req.url)) return json({ owner: 'owner', id: 'origin' });
+    // The stub keeps no turn store, so its history is the one originating turn this relay admitted.
+    if (req.url === '/v1/conversations') return json({ turns: [{ id: 'origin', text: 'Start', createdAt: new Date(0).toISOString(), status: 'done', reply: 'ok' }] });
     if (req.url.startsWith('/v1/turns/')) { for await (const chunk of req) void chunk; return json({ status: 'done', text: 'ok' }); }
     let raw = '';
     for await (const chunk of req) raw += chunk;

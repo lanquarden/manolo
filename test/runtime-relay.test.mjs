@@ -7,6 +7,7 @@ import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { test } from 'node:test';
+import { RELAY_ENV, workerEnv } from '../fixtures/admission.mjs';
 
 const token = 'a-private-test-worker-token-1234567890';
 const other = 'a-different-test-worker-token-1234567890';
@@ -27,8 +28,10 @@ async function until(check, label) {
 }
 
 function launch(t, file, env, args = [], input) {
+  // Only the relay mints admissions and only a worker verifies them; a runtime companion gets neither.
+  const admission = file === 'src/relay.mjs' ? RELAY_ENV : file === 'src/worker.mjs' ? workerEnv() : {};
   const proc = spawn(process.execPath, [file, ...args], {
-    env: { PATH: process.env.PATH, HOME: process.env.HOME, ...env }, stdio: ['pipe', 'pipe', 'pipe'],
+    env: { PATH: process.env.PATH, HOME: process.env.HOME, ...admission, ...env }, stdio: ['pipe', 'pipe', 'pipe'],
   });
   proc.stdin.end(input);
   let logs = '';
@@ -78,8 +81,13 @@ test('authenticated web turn executes on a paired machine, reconnects and revoke
   await once(reservation, 'listening');
   const internalPort = reservation.address().port;
   const internal = `http://127.0.0.1:${internalPort}`;
+  // The worker hosts the paired machines now, so the runtime agent is its own id: it serves the pairing registry, the
+  // companion's long poll and the in-pod `runtime_exec` tool, and the relay only proxies to it.
   const worker = launch(t, 'src/worker.mjs', { MANOLO_MODE: 'fixture', MANOLO_FIXTURE_INSPECT_SETUP: '1', MANOLO_FIXTURE_TOOLS: '1',
-    MANOLO_DATA_DIR: join(dir, 'worker'), MANOLO_AGENT_ID: 'primary', MANOLO_AGENT_TOKEN: token,
+    MANOLO_DATA_DIR: join(dir, 'worker'), MANOLO_AGENT_ID: 'primary', MANOLO_AGENT_TOKEN: token, MANOLO_RUNTIME_AGENT: 'primary',
+    // This case exercises command execution, which is gated off by default (design §13.16), so it turns the gate on
+    // explicitly. `test/worker-device.test.mjs` asserts the default refusal.
+    MANOLO_RUNTIME_EXEC: 'on',
     MANOLO_RELAY_URL: internal, PORT: '0' });
   const workerPort = await worker.port(/Manolo worker listening on (\d+)/);
   const config = join(dir, 'config.json');
@@ -142,6 +150,10 @@ test('authenticated web turn executes on a paired machine, reconnects and revoke
   const uncertain = await unknown;
   assert.equal(uncertain.text, 'Fixture tool failed');
   assert.match(JSON.stringify(uncertain.tools), /outcome unknown/i);
+  // The command was handed over and never answered, which is exactly the case a retry could run twice on a household
+  // machine. The same origin answers a reconnecting companion with nothing: the invocation is not offered again, by the
+  // relay or by the worker behind it.
+  assert.deepEqual(await (await poll()).json(), { job: null }, 'an interrupted command is never replayed');
   pending = poll();
   await until(async () => (await list())[0].online, 'before revoke');
   assert.equal((await post(`${relay.web}/api/runtimes/${id}/revoke`, owner, {})).status, 200);

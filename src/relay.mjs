@@ -1,16 +1,18 @@
-import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, createPrivateKey, createPublicKey, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { ADMISSION_HEADER, OWNER_HEADER, createAdmission } from './authority.mjs';
 import { createDashboard } from './dashboard.mjs';
 import { DESKTOP_PATH, isDesktopPath, proxyDesktop, readBrowserUrls, upgradeDesktop } from './browser-proxy.mjs';
-import { createDeviceHandler } from './device-api.mjs';
 import { edgeKey, ID, key, loadRelayConfig, routeKey, SNOWFLAKE } from './relay-config.mjs';
 import { openRelayStore } from './relay-store.mjs';
-import { createRuntimeRelay } from './runtime-relay.mjs';
+import { createDeviceIngress, createRuntimeIngress } from './relay-proxy.mjs';
+import { isBrowserOwner, isPrincipal, transportPrincipal } from './principal.mjs';
 import { createSpeechFromEnv, readBounded } from './speech.mjs';
+import { COMPONENT, healthz, protocolWatch } from './protocol.mjs';
 import { createTelegramTransport } from './telegram.mjs';
 import { admittedRoom, roomBotUsername } from './telegram-room.mjs';
 import { createTelegramXmppTransport } from './telegram-xmpp.mjs';
@@ -29,6 +31,40 @@ const isLoopback = host => host === '127.0.0.1' || host === '::1' || host === 'l
 const loopbackOnly = [webHost, internalHost, deviceHost].every(isLoopback);
 if (demo && !loopbackOnly && !demoNetwork) throw new Error('MANOLO_DEMO requires loopback listeners or MANOLO_DEMO_ALLOW_NETWORK=1');
 if (demo && !loopbackOnly) console.warn('WARNING: weak demo passwords on a non-loopback listener; use only for an isolated smoke test');
+// The owner grammar is shared (`src/principal.mjs`) and it is not the bare identifier grammar: a paired device is admitted
+// as `device:<subject>` and a messaging turn as `telegram:<userId>`/`discord:<userId>`, so anything that reaches a worker
+// as an owner has to be a bounded principal. Nothing here derives an owner from a request body; this only refuses a
+// malformed one before it is signed. "Browser owner" is a narrower question - no namespace, ever - and it is asked only
+// where the answer decides whether a browser session exists at all.
+const isOwnerId = isPrincipal;
+
+/**
+ * The relay is the only component that may mint owner admission (docs/relay-split.md §1): it signs a turn's admission with
+ * an Ed25519 private key that never leaves this process, and every worker holds only the matching public half. A missing or
+ * unusable key therefore fails startup here, with the variable named, instead of surfacing as a refused turn later.
+ */
+function admissionAuthority(env) {
+  const raw = env.MANOLO_ADMISSION_PRIVATE_KEY;
+  const kid = env.MANOLO_ADMISSION_KID;
+  if (typeof raw !== 'string' || raw.trim() === '') {
+    throw new Error('Set MANOLO_ADMISSION_PRIVATE_KEY to the Ed25519 admission signing key');
+  }
+  if (typeof kid !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(kid)) {
+    throw new Error('Set MANOLO_ADMISSION_KID to the published admission key id');
+  }
+  try {
+    // A JSON JWK is what the deployment carries; a PEM is accepted because that is what an operator's tooling emits.
+    const source = raw.trimStart().startsWith('{') ? JSON.parse(raw) : raw;
+    const privateKey = typeof source === 'string' ? createPrivateKey(source) : createPrivateKey({ key: source, format: 'jwk' });
+    // The published set is derived from the signing key, so the relay cannot mint under a kid no worker pins. Only the
+    // public half is published; deriving it here is also what keeps a second, differently-shaped secret out of the chart.
+    const publicKeys = { [kid]: createPublicKey(privateKey).export({ format: 'jwk' }) };
+    return createAdmission({ privateKey, publicKeys, kid });
+  } catch (error) {
+    throw new Error(`MANOLO_ADMISSION_PRIVATE_KEY is not a usable Ed25519 signing key: ${error.message}`);
+  }
+}
+
 const config = loadRelayConfig(process.env.MANOLO_RELAY_CONFIG, process.env, { demo });
 const browserUrls = readBrowserUrls(process.env.MANOLO_BROWSER_URLS);
 for (const agent of browserUrls.keys()) {
@@ -51,6 +87,17 @@ const taskFinishMode = process.env.MANOLO_TASK_FINISH ?? 'required';
 if (taskFinishMode !== 'required' && taskFinishMode !== 'legacy') throw new Error('MANOLO_TASK_FINISH must be required or legacy');
 const taskFinishRequired = taskFinishMode === 'required';
 const rooms = [...config.rooms.values()];
+// Where this relay can deliver an agent-initiated notification: the same configured routes and rooms that admit inbound
+// traffic, indexed by the destination a worker names (the chat it already talks to, never an arbitrary chat id). The
+// index names the owning agent, so a worker token can only reach its own agent's destinations.
+const notifyDestinations = new Map();
+for (const [id, agentName] of config.routes) {
+  const [transport, userId, chatId] = JSON.parse(id);
+  notifyDestinations.set(`${transport}:${chatId}`, { agent: agentName, transport, userId, chatId, room: false });
+}
+for (const [chatId, room] of config.rooms) {
+  notifyDestinations.set(`telegram:${chatId}`, { agent: room.agent, transport: 'telegram', chatId, room: true });
+}
 const telegramMode = process.env.MANOLO_TELEGRAM_MODE;
 const useXmpp = telegramMode === 'xmpp';
 if (rooms.length && telegramMode !== undefined && telegramMode !== 'direct') {
@@ -65,6 +112,7 @@ if (runtimeAgent && (demo || !config.agents.has(runtimeAgent) || ![...config.own
 }
 const dataDir = process.env.MANOLO_DATA_DIR;
 if (!dataDir) throw new Error('Set MANOLO_DATA_DIR');
+const admission = admissionAuthority(process.env);
 const telegramToken = process.env.MANOLO_TELEGRAM_TOKEN;
 const discordToken = process.env.MANOLO_DISCORD_TOKEN;
 const stop = new AbortController();
@@ -84,9 +132,9 @@ mkdirSync(dataDir, { recursive: true, mode: 0o700 });
 const writerLock = new DatabaseSync(join(dataDir, 'writer-lock.sqlite'), { timeout: 0 });
 try { writerLock.exec('BEGIN EXCLUSIVE'); } catch { throw new Error('Relay data directory already has a writer or cannot be locked'); }
 const store = openRelayStore(join(dataDir, 'relay.sqlite'));
-// Live progress is presentation only: kept in memory, replaced on every worker poll and dropped as soon as a turn ends.
-const liveTurns = new Map();
-const webLiveId = (owner, id) => key('web', owner.name, owner.agent, id);
+// The relay-scoped turn key: `:id` on the worker's turn route, the turn the admission token binds, and the key of the
+// worker's own row. It is derived here and never rendered to the browser, which keeps the ID it generated instead.
+const webTurnKey = (owner, id) => key('web', owner.name, owner.agent, id);
 // MCP OAuth: the authorization server redirects the owner's browser to <publicUrl>/mcp/oauth/callback, and the state
 // names the owner's worker. Entries expire, so an abandoned sign-in cannot be replayed against a later one.
 const mcpSignIns = new Map();
@@ -100,21 +148,25 @@ const takeSignIn = state => {
   mcpSignIns.delete(state);
   return Date.now() - entry.at > 15 * 60_000 ? undefined : entry;
 };
-const setLive = (id, live) => {
-  if (!liveTurns.has(id) && liveTurns.size >= 100) liveTurns.delete(liveTurns.keys().next().value);
-  liveTurns.set(id, live);
-};
 const telegramTyping = telegram && typeof telegram.typing === 'function'
   ? createTypingActivity(telegram.typing.bind(telegram), stop.signal) : null;
 if (telegram) store.bindBot(botScope);
 const dashboard = createDashboard(store.db);
 const devicePath = process.env.MANOLO_DEVICE_CONFIG;
 const deviceConfig = devicePath ? JSON.parse(readFileSync(devicePath, 'utf8')) : null;
-const deviceOwner = subject => `device:${subject}`;
-const device = devicePath ? createDeviceHandler({
-  ...deviceConfig,
-  submit: (subject, agent, id, text) => store.webSubmit(deviceOwner(subject), agent, id, text),
-  get: (subject, agent, id) => store.webTurn(deviceOwner(subject), agent, id),
+// The Device API is the agent's now (design §2, §9/S1). The relay keeps the ingress - the configured issuer keys and the
+// grant list, which is the device ceiling - and forwards the request to the worker that holds the turns. The device's own
+// credential stops here: what crosses is a relay-signed assertion of what the relay admitted, so a pod holds no bearer it
+// could replay at another agent where the same subject has a grant. The worker applies its own grant list and answers with
+// the Device API's own wire.
+const device = deviceConfig ? createDeviceIngress({
+  device: deviceConfig, agents: config.agents, forward: forwardToWorker,
+  // The relay verified the device credential and its grant, so what crosses to the pod is an assertion of *what it
+  // admitted* rather than the credential itself: this subject, this agent, this operation and this turn. The admission
+  // token is minted here too, for the same reason a web submission gets one - it is what the in-pod runtime tool presents
+  // inside a device turn - and it binds the same relay-scoped key the worker files the row under.
+  mint: claims => admission.mintDevice(claims),
+  admit: ({ owner, agent, clientId, input }) => admission.mint({ turn: key('web', owner, agent, clientId), owner, agent, input }),
 }) : null;
 if (device && Object.values(deviceConfig.grants).some(grant => Object.keys(grant).some(agent => !config.agents.has(agent)))) {
   throw new Error('Device grant references an unknown agent');
@@ -122,14 +174,25 @@ if (device && Object.values(deviceConfig.grants).some(grant => Object.keys(grant
 if (runtimeAgent && Object.values(deviceConfig?.grants ?? {}).some(grant => grant[runtimeAgent]?.includes('submit'))) {
   throw new Error('A runtime agent cannot accept Device API submissions');
 }
-const runtimes = runtimeAgent ? createRuntimeRelay(store.db, runtimeAgent, { readJson, respond, signal: stop.signal }) : null;
-const runtimeOwner = name => config.owners.get(name)?.agent === runtimeAgent;
+// Paired machines, and the pairing and revocation approvals (design §4, §7). The worker owns the registry, the pairing
+// code and the long poll; the relay owns the approval, because it is the only component that knows which owner asked. A
+// code minted for one owner can therefore only be spent by a pairing that names that owner, this agent and this exact
+// material.
+const runtimes = runtimeAgent ? createRuntimeIngress({
+  agent: runtimeAgent,
+  forward: forwardToWorker,
+  mint: claims => admission.mintApproval(claims),
+  ownerAllowed: name => config.owners.get(name)?.agent === runtimeAgent,
+}) : null;
 const WEB = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
   ['/style.css', ['style.css', 'text/css; charset=utf-8']],
   ['/theme.js', ['theme.js', 'text/javascript; charset=utf-8']],
   ['/markdown.mjs', ['markdown.mjs', 'text/javascript; charset=utf-8']],
+  // The pending-turn record app.js keeps across a reload (design §8 "Handoff windows"). Served from this image so the
+  // page's CSP stays `script-src 'self'`.
+  ['/pending-turn.mjs', ['pending-turn.mjs', 'text/javascript; charset=utf-8']],
 ].map(([path, [file, type]]) => [path, { type, body: readFileSync(new URL(`./web/${file}`, import.meta.url)) }]));
 // Markdown and Mermaid rendering run in the browser with the same pinned packages the worker uses. Serving them from the
 // image keeps the page's CSP at `script-src 'self'`: no CDN, no inline script.
@@ -172,10 +235,19 @@ function recordLoginFailure(address) {
   entry.count += 1;
 }
 
-const fail = (statusCode) => Object.assign(new Error('Request rejected'), { statusCode });
+// A refusal, with the status the surface answers and - where the caller must be able to tell one 503 from another - a
+// body of its own. Without a body the generic shape below is what a client already sees, so nothing existing changes.
+const fail = (statusCode, body) => Object.assign(new Error('Request rejected'), { statusCode, ...(body && { body }) });
 const digest = (s) => createHash('sha256').update(s).digest();
 const equal = (a, b) => timingSafeEqual(digest(a), digest(b));
 const isText = value => typeof value === 'string' && value.length > 0 && value.length <= 4000 && value.trim().length > 0;
+// An Inbox question lives in the agent's pod now, so the relay's relation to it is a proxy's: it validates what it forwards
+// and what it forwards back. These are the pool's own bounds, restated where this process checks its answer.
+const MAX_INBOX_PROMPT = 2000;
+const QUESTION_ID = /^[0-9a-f]{64}$/;
+const QUESTION_STATUS = new Set(['open', 'answered', 'declined']);
+// The header a worker uses to report which Task notices an admission actually carried (design §6 "Notice binding").
+const NOTICES_HEADER = 'x-manolo-notices';
 // Reserve room for the IDs and the owner's answer in the worker's 4000-unit input.
 const isInboxPrompt = value => isText(value) && value.length <= 2000 && JSON.stringify(value).length <= 2500;
 const ownFields = (obj, ...fields) => obj !== null && typeof obj === 'object' && !Array.isArray(obj) &&
@@ -190,13 +262,22 @@ const isTaskInput = value => typeof value === 'string' && value.trim().length > 
 const isTaskNote = value => typeof value === 'string' && value.trim().length > 0 && value.length <= MAX_TASK_NOTE;
 const isTaskPrompt = value => typeof value === 'string' && value.trim().length > 0 && value.length <= MAX_TASK_PROMPT;
 
-// A Task operation is scoped by the originating browser turn, never by an owner or scope the caller names.
-function taskTurnScope(turnId, agent) {
+// A Task operation is scoped by the originating browser turn, never by an owner or scope the caller names. The turn
+// itself lives on the worker now, so the worker answers which owner and which client-visible ID a relay-scoped turn key
+// belongs to. The relay still decides here whether that owner may be addressed at all for this agent, and a turn this
+// owner does not have - like a device submission - stays indistinguishable from a missing one.
+async function taskTurnScope(turnId, agent) {
   if (typeof turnId !== 'string' || !ID.test(turnId)) throw fail(400);
-  const turn = store.webTurnRow(turnId);
-  if (!turn || turn.agent !== agent || turn.owner.startsWith('device:')) throw fail(404);
-  if (config.owners.get(turn.owner)?.agent !== agent) throw fail(404);
-  return { turn, scope: store.webSession(turn.owner, agent) };
+  // Anything that is not a turn key this relay could have minted is a turn the caller does not have.
+  if (!/^[0-9a-f]{64}$/.test(turnId)) throw fail(404);
+  const resolved = await workerApi(agent, `/v1/turns/${turnId}/scope`);
+  const owner = resolved?.owner;
+  const id = resolved?.id;
+  if (typeof owner !== 'string' || !isBrowserOwner(owner) || typeof id !== 'string' || !ID.test(id)) {
+    throw fail(404);
+  }
+  if (config.owners.get(owner)?.agent !== agent) throw fail(404);
+  return { turn: { id, owner }, scope: store.webSession(owner, agent) };
 }
 
 // A new-style Task carries a pinned snapshot/profile, review binding, or the finish protocol. The relay asks the worker
@@ -229,6 +310,7 @@ async function workerTaskProtocol(agent) {
 
 async function workerTaskRequest(agent, path, { method = 'GET', body, timeout = 15_000 } = {}) {
   const { url, token } = config.agents.get(agent);
+  await speaks(agent);
   const response = await fetch(`${url}${path}`, {
     method, redirect: 'error', signal: AbortSignal.any([stop.signal, AbortSignal.timeout(timeout)]),
     headers: { authorization: `Bearer ${token}`, ...(body !== undefined && { 'content-type': 'application/json' }) },
@@ -362,7 +444,13 @@ function relayTools(value) {
     if (Array.isArray(item.images)) {
       const images = item.images.slice(0, 2).flatMap(image => {
         if (!image || typeof image !== 'object' || !TOOL_IMAGE_TYPE.test(image.mimeType ?? '')) return [];
-        if (typeof image.data !== 'string' || image.data.length > MAX_TOOL_IMAGE || image.data.length > imageBudget) return [];
+        // A stored transcript names each image by index and the bytes are served by the image route; a live one carries
+        // them inline and they are bounded before they reach the browser.
+        if (typeof image.data !== 'string') {
+          return Number.isSafeInteger(image.index) && image.index >= 0 && image.index <= 999
+            ? [{ mimeType: image.mimeType, index: image.index }] : [];
+        }
+        if (image.data.length > MAX_TOOL_IMAGE || image.data.length > imageBudget) return [];
         if (!/^[A-Za-z0-9+/]+={0,2}$/.test(image.data)) return [];
         imageBudget -= image.data.length;
         return [{ mimeType: image.mimeType, data: image.data }];
@@ -412,36 +500,124 @@ function relayLive(value) {
   return Object.keys(live).length > 0 ? live : undefined;
 }
 
-async function workerWorkSessions(owner, id) {
+// Tool transcripts the worker stored keep their images out of the JSON: a row carries `{mimeType, index}` and the bytes
+// are served by the image route. The relay re-checks and re-bounds every field before the browser renders it.
+function relayStoredTools(value) {
+  if (!Array.isArray(value)) return [];
+  return value.slice(0, MAX_TURN_TOOLS).flatMap(item => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return [];
+    const name = clipText(item.name, 64);
+    if (!name) return [];
+    const tool = { name, status: TOOL_STATUS.has(item.status) ? item.status : 'pending' };
+    for (const field of ['args', 'output', 'diff']) {
+      const text = clipText(item[field], 8000);
+      if (text !== undefined) tool[field] = text;
+    }
+    if (Number.isFinite(item.durationMs)) tool.durationMs = Math.round(item.durationMs);
+    if (Array.isArray(item.diagnostics)) {
+      const diagnostics = item.diagnostics.slice(0, 20).flatMap(each => {
+        if (!each || typeof each !== 'object') return [];
+        const message = clipText(each.message, 500);
+        if (!message) return [];
+        return [{ severity: TOOL_SEVERITY.has(each.severity) ? each.severity : 'info', code: clipText(each.code, 64) ?? '', message }];
+      });
+      if (diagnostics.length) tool.diagnostics = diagnostics;
+    }
+    if (Array.isArray(item.images)) {
+      const images = item.images.slice(0, 2).flatMap(image => {
+        if (!image || typeof image !== 'object' || !TOOL_IMAGE_TYPE.test(image.mimeType ?? '')) return [];
+        if (!Number.isSafeInteger(image.index) || image.index < 0 || image.index > 999) return [];
+        return [{ mimeType: image.mimeType, index: image.index }];
+      });
+      if (images.length) tool.images = images;
+    }
+    return [tool];
+  });
+}
+
+// The browser's history, from the worker's own projection of the owner's turns. Same rows, same field names, same order;
+// a row that does not survive the checks is dropped rather than rendered, and a response with no list at all is an outage.
+function relayHistory(payload) {
+  if (!Array.isArray(payload?.turns)) throw fail(503);
+  return payload.turns.slice(0, 30).flatMap(row => {
+    if (!row || typeof row !== 'object' || Array.isArray(row) || typeof row.id !== 'string' || !ID.test(row.id) ||
+        typeof row.text !== 'string' || typeof row.createdAt !== 'string' ||
+        !['pending', 'done', 'failed'].includes(row.status)) return [];
+    const tools = row.status === 'done' ? relayStoredTools(row.tools) : [];
+    const live = row.status === 'pending' ? relayLive(row.live) : undefined;
+    return [{
+      id: row.id, text: row.text.slice(0, 4000), createdAt: row.createdAt.slice(0, 40), status: row.status,
+      ...(row.status === 'pending' && { activity: row.activity === 'running' ? 'running' : 'queued' }),
+      ...(row.status === 'done' && typeof row.reply === 'string' && { reply: row.reply.slice(0, 16000) }),
+      ...(tools.length > 0 && { tools }),
+      ...(live !== undefined && { live }),
+    }];
+  });
+}
+
+// The Inbox-question list, from the state that owns it. Same rows and same field names the relay served from its own
+// table; a row that does not survive these checks is dropped rather than rendered, and a response with no list at all is
+// an outage rather than an empty Inbox.
+function relayQuestions(payload) {
+  if (!Array.isArray(payload?.questions)) throw fail(503);
+  return payload.questions.slice(0, 100).flatMap(row => {
+    if (!row || typeof row !== 'object' || Array.isArray(row) || typeof row.id !== 'string' || !QUESTION_ID.test(row.id) ||
+        typeof row.parentTurnId !== 'string' || !ID.test(row.parentTurnId) || typeof row.prompt !== 'string' ||
+        !QUESTION_STATUS.has(row.status) ||
+        (row.continuationTurnId !== undefined &&
+          (typeof row.continuationTurnId !== 'string' || !INBOX_CONTINUATION.test(row.continuationTurnId)))) return [];
+    return [{
+      id: row.id, parentTurnId: row.parentTurnId, prompt: row.prompt.slice(0, MAX_INBOX_PROMPT), status: row.status,
+      ...(row.continuationTurnId !== undefined && { continuationTurnId: row.continuationTurnId }),
+    }];
+  });
+}
+
+// One question's receipt, as the browser has always received it: the judgement that closed the item, and the continuation
+// it owes when there is one. Anything else is a version skew and a 503, never a partly-trusted receipt.
+function relayReceipt(id, payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload) || payload.id !== id ||
+      !['answered', 'declined'].includes(payload.status) ||
+      (payload.continuationTurnId !== undefined &&
+        (typeof payload.continuationTurnId !== 'string' || !INBOX_CONTINUATION.test(payload.continuationTurnId)))) throw fail(503);
+  return {
+    id: payload.id, status: payload.status,
+    ...(payload.continuationTurnId !== undefined && { continuationTurnId: payload.continuationTurnId }),
+  };
+}
+
+// The receipt the asking tool accepts: an ID and the question's status, nothing else.
+function relayQuestion(payload) {
+  const status = payload?.status;
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload) ||
+      typeof payload.id !== 'string' || !QUESTION_ID.test(payload.id) || !QUESTION_STATUS.has(status)) throw fail(503);
+  return { id: payload.id, status };
+}
+
+// Task notices are marked delivered only for the admission the worker says carried them, and only for the ones this relay
+// offered. A notice that appeared after the turn was admitted is still owed to the next turn.
+function markDeliveredNotices(sent, carried, turnId) {
+  if (!Array.isArray(carried) || carried.length === 0) return 0;
+  const offered = new Set(sent.map(note => note.seq));
+  const delivered = carried.filter(seq => offered.has(seq));
+  return delivered.length === 0 ? 0 : store.tasks.markNoticesDelivered(delivered, turnId);
+}
+
+// The Sessions projection for the owner's own agent. The worker holds the work-session store and resolves each session's
+// parent turn to the ID the browser knows, so nothing here reads a relay row: a version skew is a 503, a session outside
+// the owner's scope is the same 404 whether it exists or not.
+async function workerSessions(owner, id) {
   if (!workSessionsEnabled(owner.agent)) throw fail(404);
-  const { url, token } = config.agents.get(owner.agent);
-  // Never accept a worker scope or an internal turn ID from the browser.
-  const scope = store.webSession(owner.name, owner.agent);
-  const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(5000)]);
-  let payload;
-  try {
-    const result = await fetch(`${url}/v1/work-sessions/${scope}${id ? `/${id}` : ''}`, {
-      redirect: 'error', headers: { authorization: `Bearer ${token}` }, signal,
-    });
-    if (result.status === 404) {
-      void result.body?.cancel().catch(() => {});
-      throw fail(404);
-    }
-    if (!result.ok) {
-      void result.body?.cancel().catch(() => {});
-      throw fail(503);
-    }
-    payload = JSON.parse((await readBounded(result, 1_048_576, signal)).toString('utf8'));
-  } catch (error) {
-    throw fail(error.statusCode === 404 ? 404 : 503);
-  }
+  const payload = await workerApi(owner.agent, `/v1/sessions${id ? `/${id}` : ''}`, {
+    owner: owner.name, maxBytes: 1_048_576, timeout: 8000,
+  });
   const summary = row => {
     if (!row || typeof row.id !== 'string' || !ID.test(row.id) || typeof row.parentTurnId !== 'string' ||
-        !['queued', 'running', 'waiting', 'done', 'failed'].includes(row.status) || row.target !== 'pod') return null;
-    const parentTurnId = store.webClientTurnId(owner.name, owner.agent, row.parentTurnId);
-    if (!parentTurnId) return null;
+        !ID.test(row.parentTurnId) || !['queued', 'running', 'waiting', 'done', 'failed'].includes(row.status) ||
+        row.target !== 'pod') return null;
     const blueprint = row.blueprint;
-    return { id: row.id, parentTurnId, status: row.status, target: row.target, title: clipText(row.title, 120) ?? 'Work session',
+    return { id: row.id, parentTurnId: row.parentTurnId, status: row.status, target: row.target,
+      title: clipText(row.title, 120) ?? 'Work session',
       ...(typeof blueprint?.id === 'string' && BLUEPRINT_ID.test(blueprint.id) &&
         typeof blueprint?.revision === 'string' && /^[0-9a-f]{64}$/.test(blueprint.revision) &&
         { blueprint: { id: blueprint.id, revision: blueprint.revision } }),
@@ -461,33 +637,100 @@ async function workerWorkSessions(owner, id) {
   return { session };
 }
 
-async function worker(agent, id, input) {
-  const { url, token } = config.agents.get(agent);
+// Tool images are blobs. The relay streams the worker's answer and never re-encodes it, and the owner assertion is the
+// only thing addressing the image - so an owner's foreign turn and a missing one are the same 404.
+async function workerImage(owner, id, index) {
+  const { url, token } = config.agents.get(owner.agent);
+  await speaks(owner.agent);
+  const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(8000)]);
   let result;
   try {
-    result = await fetch(`${url}/v1/turns/${id}`, {
-      method: input ? 'PUT' : 'GET', redirect: 'error',
-      headers: { authorization: `Bearer ${token}`, ...(input && { 'content-type': 'application/json' }) },
-      body: input ? JSON.stringify(input) : undefined,
-      signal: AbortSignal.any([stop.signal, AbortSignal.timeout(8000)]),
+    result = await fetch(`${url}/v1/turns/${id}/images/${index}`, {
+      redirect: 'error', headers: { authorization: `Bearer ${token}`, [OWNER_HEADER]: owner.name }, signal,
     });
   } catch { throw fail(503); }
   if (!result.ok) {
     await result.body?.cancel();
+    throw fail(result.status === 404 ? 404 : 503);
+  }
+  const type = result.headers.get('content-type') ?? '';
+  if (!TOOL_IMAGE_TYPE.test(type)) {
+    await result.body?.cancel();
+    throw fail(503);
+  }
+  let data;
+  try { data = Buffer.from(await result.arrayBuffer()); } catch { throw fail(503); }
+  if (data.length === 0 || data.length > MAX_TURN_IMAGE) throw fail(503);
+  return { type, data };
+}
+
+// Every relay-to-worker turn request asserts the owner the relay itself established, and a submission also carries a
+// freshly minted admission token bound to this turn, this owner, this agent and the exact submitted text. Reads assert the
+// owner alone; the worker scopes its row to it. Both are set here because this is the one function every relay turn call
+// passes through: the web submit, the Inbox-answer continuation, the messaging dispatch and the device submission all end
+// in this call. The owner is never taken from a request body - a caller here has already resolved it from config or from
+// the transport identity the route check admitted.
+//
+// A submission names two turn IDs, because they answer two questions. `id` is the relay-scoped key the admission is bound
+// to and the key Pi admits the turn under, so two owners of one agent cannot collide; the worker refuses a submission whose
+// `clientId` does not derive it, which is what keeps one admission to one row. `clientId` is the turn the owner was shown;
+// it travels in the body so the worker files its row - and answers every client-facing read - under that ID. `clientId` is
+// always the ID of the turn this relay admitted, never a field a client supplied; a caller whose owner is a messaging
+// transport principal derives `id` from that principal and names the durable job's own ID as `clientId`.
+async function worker(agent, id, input, owner, clientId = id) {
+  const { url, token } = config.agents.get(agent);
+  if (!isOwnerId(owner)) throw new TypeError('A turn needs the owner the relay established');
+  await speaks(agent);
+  const body = input && { ...input, clientId };
+  // The two addresses are the two IDs: a submission names the relay-scoped key Pi admits the turn under, and a read names
+  // the client-visible ID its owner knows. A caller with one ID uses it for both.
+  const target = input ? id : clientId;
+  let result;
+  try {
+    result = await fetch(`${url}/v1/turns/${target}`, {
+      method: input ? 'PUT' : 'GET', redirect: 'error',
+      headers: {
+        authorization: `Bearer ${token}`,
+        [OWNER_HEADER]: owner,
+        // The token signs the text the worker will verify, so it is that same string, not a re-encoding of the body.
+        ...(input && {
+          'content-type': 'application/json',
+          [ADMISSION_HEADER]: admission.mint({ turn: id, owner, agent, input: input.text }),
+        }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.any([stop.signal, AbortSignal.timeout(8000)]),
+    });
+  } catch { throw fail(503); }
+  // A refusal is not a success: the worker's 4xx is final for this turn and the caller reports the turn as failed.
+  if (!result.ok) {
+    await result.body?.cancel();
     throw fail(result.status >= 400 && result.status < 500 ? result.status : 503);
   }
+  // Which notices this admission actually carried, as the worker recorded them in the same transaction as its turn row.
+  // An old worker sends no header at all, which is not the same as "carried nothing": the caller then stamps nothing and
+  // the notices are offered again on the next turn.
+  const reported = result.headers.get(NOTICES_HEADER);
+  const notices = reported === null ? undefined : reported.split(',').filter(part => /^\d{1,12}$/.test(part)).map(Number);
+  const carried = { ...(notices !== undefined && { notices }) };
   let turn;
   try { turn = await result.json(); } catch { throw fail(503); }
   if (!['pending', 'done', 'failed'].includes(turn?.status)) throw fail(503);
   if (turn.status === 'done' && typeof turn.text === 'string') {
     const tools = relayTools(turn.tools);
-    return { status: 'done', text: turn.text.slice(0, 16000), ...(tools.length > 0 && { tools }) };
+    return { status: 'done', text: turn.text.slice(0, 16000), ...(tools.length > 0 && { tools }), ...carried };
   }
   if (turn.status === 'pending') {
     const live = relayLive(turn.live);
-    return live === undefined ? { status: 'pending' } : { status: 'pending', live };
+    return {
+      status: 'pending',
+      // The worker reports the activity of the turn in its own projection; it is queued until the turn has output.
+      ...(turn.activity === 'running' || turn.activity === 'queued' ? { activity: turn.activity } : {}),
+      ...(live !== undefined && { live }),
+      ...carried,
+    };
   }
-  return { status: 'failed', text: 'This turn could not be completed.' };
+  return { status: 'failed', text: 'This turn could not be completed.', ...carried };
 }
 
 const escapeHtml = value => value.replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
@@ -543,21 +786,77 @@ async function login(req, res) {
 }
 
 // Owner-facing MCP management talks to the owner's own worker. The relay holds the agent token; the browser never does.
-async function workerApi(agent, path, { method = 'GET', body, maxBytes = 256 * 1024 } = {}) {
+// A request forwarded to one agent's worker, byte for byte: the path as it arrived, the method, the caller's own
+// credential and a body the relay already bounded. Responses are read here, bounded, and written by the caller, so a
+// worker cannot stream an unbounded answer into the relay. An unreachable worker throws, and every caller turns that into
+// a 503 - never into an empty success.
+async function forwardToWorker(agent, {
+  method = 'GET', path, authorization, owner, contentType, body, headers, timeout = 15_000,
+} = {}) {
+  const worker = config.agents.get(agent);
+  if (!worker) throw fail(404);
+  await speaks(agent);
+  let response;
+  try {
+    response = await fetch(`${worker.url}${path}`, {
+      method,
+      redirect: 'error',
+      headers: {
+        // A caller that brought its own credential keeps it - a device JWT, a companion's runtime key - and anything else
+        // is sent as this process, which is what the owner routes and an execution require.
+        authorization: authorization ?? `Bearer ${worker.token}`,
+        ...(owner !== undefined && { [OWNER_HEADER]: owner }),
+        ...(contentType !== undefined && { 'content-type': contentType }),
+        ...headers,
+      },
+      ...(body !== undefined && { body }),
+      signal: AbortSignal.any([stop.signal, AbortSignal.timeout(timeout)]),
+    });
+  } catch { throw fail(503); }
+  let payload;
+  try {
+    payload = await readBounded(response, 512 * 1024, AbortSignal.timeout(timeout));
+  } catch { throw fail(503); }
+  return { status: response.status, headers: response.headers, body: payload };
+}
+
+// The relay refuses to serve a worker whose wire it does not speak (design §8). Every forward, every turn read, every
+// dispatch and every task call passes through here first, so a rolling upgrade that leaves a pod a version behind answers
+// `503 protocol_skew` with the two numbers, instead of a 404 from a route that moved or a turn that is admitted and never
+// answered. The probe is unauthenticated on the worker and cached for seconds, never forever: a matching worker costs one
+// extra request per window, and a skewing one is re-checked so an upgrade is noticed without restarting the relay.
+//
+// Nothing else changes: a worker that reports no version at all is not skew - it is older than the contract, or down - and
+// the request is what refuses it, with the answer that surface already used.
+async function speaks(agent) {
+  const worker = config.agents.get(agent);
+  if (!worker) throw fail(404);
+  const skew = await protocolWatch.check(worker.url);
+  if (skew) throw fail(503, skew);
+}
+
+async function workerApi(agent, path, { method = 'GET', body, maxBytes = 256 * 1024, owner, timeout = 30_000 } = {}) {
   const { url, token } = config.agents.get(agent);
+  await speaks(agent);
   let response;
   try {
     response = await fetch(`${url}${path}`, {
       method, redirect: 'error',
-      headers: { authorization: `Bearer ${token}`, ...(body !== undefined && { 'content-type': 'application/json' }) },
+      headers: {
+        authorization: `Bearer ${token}`,
+        // Turn state is owner-scoped on the worker. The assertion is the owner this relay established, never one taken
+        // from a request body, and it is re-checked on the worker against its configured owner set.
+        ...(owner !== undefined && { [OWNER_HEADER]: owner }),
+        ...(body !== undefined && { 'content-type': 'application/json' }),
+      },
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(30_000),
+      signal: AbortSignal.timeout(timeout),
     });
   } catch { throw fail(503); }
   // A worker is trusted, but a version skew or a bug must not be able to stream an unbounded body into the relay.
   let result;
   try {
-    result = JSON.parse((await readBounded(response, maxBytes, AbortSignal.timeout(30_000))).toString('utf8'));
+    result = JSON.parse((await readBounded(response, maxBytes, AbortSignal.timeout(timeout))).toString('utf8'));
   } catch { throw fail(503); }
   if (!response.ok) throw fail(response.status >= 400 && response.status < 500 ? response.status : 503);
   return result;
@@ -721,7 +1020,11 @@ async function web(req, res, path, search = '') {
     if (code === '') return page(400, 'The authorization server returned no code.');
     try {
       const result = await workerApi(owner.agent, '/v1/mcp/callback', { method: 'POST', body: { code, state } });
-      return page(200, `Signed in. ${result.server ? `The ${result.server} server is reconnecting.` : ''} You can close this tab.`);
+      // `result.server` is the worker's own name for the MCP server - worker-controlled text on the relay's own origin.
+      // The page is served without a script policy that would help here, so the value is escaped rather than trusted: this
+      // is the one place a worker's string reaches relay HTML, and escaping it is what keeps it a string.
+      return page(200, `Signed in. ${typeof result.server === 'string' && result.server !== ''
+        ? `The ${escapeHtml(result.server)} server is reconnecting.` : ''} You can close this tab.`);
     } catch {
       return page(502, 'The agent could not complete the sign-in. Try again from the workspace.');
     }
@@ -733,14 +1036,24 @@ async function web(req, res, path, search = '') {
   }
   if (runtimes && owner.agent === runtimeAgent && /^\/api\/runtimes(?:\/|$)/.test(path)) {
     if (req.method !== 'GET' && req.headers['x-manolo-request'] !== '1') throw fail(403);
-    return runtimes.owner(req, res, path);
+    // The worker answers the inventory, mints the pairing code and applies the revocation; the relay supplies the owner
+    // assertion and, for a revocation, the approval bound to that exact device.
+    return runtimes.owner(req, res, path, owner.name);
   }
   if (req.method === 'GET' && path === '/api/dashboard') return respond(res, 200, dashboard.state(owner.agent));
-  if (req.method === 'GET' && path === '/api/inbox') return respond(res, 200, {
-    messages: store.messages(owner.agent),
-    ...(workSessionsEnabled(owner.agent) && { questions: store.inboxQuestions(owner.name, owner.agent) }),
-    ...(workSessionsEnabled(owner.agent) && { taskItems: store.tasks.openItems(store.webSession(owner.name, owner.agent)) }),
-  });
+  if (req.method === 'GET' && path === '/api/inbox') {
+    const work = workSessionsEnabled(owner.agent);
+    // Inbox questions are the agent's own state now, so the list is the owner's worker's answer, scoped by the owner this
+    // relay established (design §2, §4). An unreachable worker is a 503 and never an empty list: a household that cannot
+    // see an open decision would read "nothing to answer" into an outage. The relay's own rows here are the agent-to-agent
+    // inbox and the Task items it still owns until S2.
+    const questions = work && await workerApi(owner.agent, '/v1/inbox', { owner: owner.name, maxBytes: 262_144, timeout: 8000 });
+    return respond(res, 200, {
+      messages: store.messages(owner.agent),
+      ...(work && { questions: relayQuestions(questions) }),
+      ...(work && { taskItems: store.tasks.openItems(store.webSession(owner.name, owner.agent)) }),
+    });
+  }
   // Tasks are scoped to the signed-in owner's own conversation; the relay never takes an owner from the request.
   if (req.method === 'GET' && path === '/api/tasks/events') {
     if (!workSessionsEnabled(owner.agent)) throw fail(404);
@@ -782,32 +1095,24 @@ async function web(req, res, path, search = '') {
     return respond(res, 200, { task, ...(transcript && { transcript }) });
   }
   const session = /^\/api\/sessions(?:\/([A-Za-z0-9_-]{1,128}))?$/.exec(path);
-  if (req.method === 'GET' && session) return respond(res, 200, await workerWorkSessions(owner, session[1]));
+  if (req.method === 'GET' && session) return respond(res, 200, await workerSessions(owner, session[1]));
+  // Turn state belongs to the agent's pod. Every read below forwards the owner this relay established and returns the
+  // worker's answer: a browser sees the ID it generated, never the relay-scoped key underneath it.
   if (req.method === 'GET' && path === '/api/turns') {
-    const turns = store.webHistory(owner.name, owner.agent).map(turn => {
-      const live = turn.status === 'pending' && liveTurns.get(webLiveId(owner, turn.id));
-      return live ? { ...turn, live } : turn;
-    });
-    return respond(res, 200, { turns });
+    const payload = await workerApi(owner.agent, '/v1/conversations', { owner: owner.name, maxBytes: 2_097_152, timeout: 8000 });
+    return respond(res, 200, { turns: relayHistory(payload) });
   }
   const image = /^\/api\/turn-image\/([A-Za-z0-9_-]{1,128})\/(\d{1,3})$/.exec(path);
   if (req.method === 'GET' && image) {
-    const blob = store.webImage(owner.name, owner.agent, image[1], Number(image[2]));
-    if (!blob) throw fail(404);
+    const blob = await workerImage(owner, image[1], Number(image[2]));
     res.writeHead(200, {
-      'content-type': blob.mimeType, 'content-length': blob.data.length, 'cache-control': 'no-store',
+      'content-type': blob.type, 'content-length': blob.data.length, 'cache-control': 'no-store',
       'x-content-type-options': 'nosniff',
     });
     return res.end(blob.data);
   }
   const turn = /^\/api\/turns\/([A-Za-z0-9_-]{1,128})$/.exec(path);
-  if (req.method === 'GET' && turn) {
-    const result = store.webTurn(owner.name, owner.agent, turn[1], { includeActivity: true });
-    if (!result) throw fail(404);
-    const live = result.status === 'pending' && liveTurns.get(webLiveId(owner, turn[1]));
-    if (live) result.live = live;
-    return respond(res, 200, result);
-  }
+  if (req.method === 'GET' && turn) return respond(res, 200, await worker(owner.agent, turn[1], undefined, owner.name));
   if (req.method === 'POST' || req.method === 'PUT') {
     if (req.headers['x-manolo-request'] !== '1') throw fail(403);
     const taskCancel = /^\/api\/tasks\/([0-9a-f]{32})\/cancel$/.exec(path);
@@ -836,7 +1141,14 @@ async function web(req, res, path, search = '') {
       const answer = ownFields(body, 'answer') && isText(body.answer) ? body.answer
         : ownFields(body, 'decline') && body.decline === true ? null : undefined;
       if (answer === undefined) throw fail(400);
-      return respond(res, 200, store.respondInboxQuestion(owner.name, owner.agent, question[1], answer));
+      // The worker owns the receipt and the continuation it owes, and commits both in one transaction (design §8 "Handoff
+      // windows"). The relay therefore submits nothing here: a replay of the same answer returns the recorded receipt and
+      // opens no second turn, and an outage between the answer and its continuation can no longer strand the answer,
+      // because the worker drains the intent it already committed. An unreachable worker is a 503, never a silent success.
+      const receipt = await workerApi(owner.agent, `/v1/inbox/${question[1]}/respond`, {
+        method: 'POST', owner: owner.name, body: answer === null ? { decline: true } : { answer },
+      });
+      return respond(res, 200, relayReceipt(question[1], receipt));
     }
     if (req.method === 'PUT' && path === '/api/dashboard/draft') return respond(res, 200, dashboard.draft(owner.agent, await readJson(req, 256 * 1024)));
     if (req.method === 'POST' && ['/api/dashboard/publish', '/api/dashboard/rollback'].includes(path)) {
@@ -848,7 +1160,36 @@ async function web(req, res, path, search = '') {
     if (req.method === 'POST' && path === '/api/turns') {
       const body = await readJson(req);
       if (!ownFields(body, 'id', 'text') || typeof body.id !== 'string' || !ID.test(body.id) || !isText(body.text)) throw fail(400);
-      return respond(res, 200, store.webSubmit(owner.name, owner.agent, body.id, body.text, { includeActivity: true }));
+      // The relay mints Inbox continuation IDs, so a browser claiming one is refused here and never becomes a turn. The
+      // worker refuses the same ID for defence in depth.
+      if (INBOX_CONTINUATION.test(body.id)) throw fail(409);
+      // Submitted straight to the worker: no relay row and no queue, so an unreachable worker is this caller's 503 and not
+      // a turn parked behind a restart. The browser keeps the ID it generated and the reply is read back by that ID.
+      const scope = store.webSession(owner.name, owner.agent);
+      const notices = workSessionsEnabled(owner.agent) ? store.tasks.pendingNotices(scope) : [];
+      // The paired runtimes this turn may be offered are the worker's own inventory now, so they are read from the worker at
+      // admission instead of from a relay copy. Only the runtime agent's own owner is asked at all, and an unreachable
+      // inventory yields none: the turn is admitted without runtime authority rather than with a device the worker does
+      // not hold.
+      const targets = runtimes && owner.agent === runtimeAgent ? await runtimes.targets(owner.name) : [];
+      const result = await worker(owner.agent, webTurnKey(owner, body.id), {
+        sessionId: scope, text: body.text,
+        ...(workSessionsEnabled(owner.agent) && { workSessions: true }),
+        // Undelivered Task notices ride along with the next orchestrator turn, and each travels with its own identity. The
+        // same event never becomes a chat turn of its own.
+        ...(notices.length > 0 && { taskNotices: notices.map(note => note.text), noticeIds: notices.map(note => note.seq) }),
+        ...(targets.length > 0 && { runtimes: targets }),
+      }, owner.name, body.id);
+      // Stamped only for the notices this admission actually carried, as the worker recorded them in the same transaction
+      // as the turn row. A replay of a turn that already exists carries nothing, so a notice that appeared since then stays
+      // owed to the next turn rather than being marked delivered by a turn that never saw it. A worker that reports nothing
+      // stamps nothing: an at-least-once redelivery is the cost of losing a stamp, and losing a notice is not.
+      if (notices.length > 0) markDeliveredNotices(notices, result.notices, body.id);
+      // An admission is always queued: the browser polls for the live output from here on, exactly as before.
+      if (result.status === 'pending') return respond(res, 200, { status: 'pending', activity: 'queued' });
+      // A replay of a finished turn answers with the worker's own projection, so the transcript and its image references are
+      // the stored ones and never Pi's inline bytes.
+      return respond(res, 200, await worker(owner.agent, webTurnKey(owner, body.id), undefined, owner.name, body.id));
     }
   }
   throw fail(404);
@@ -858,7 +1199,29 @@ async function internal(req, res, path) {
   const agent = agentAuth(req);
   if (!agent) throw fail(401);
   if (runtimes && req.method === 'POST' && path === '/v1/runtime/execute') {
-    return runtimes.execute(req, res, agent, runtimeOwner);
+    return runtimes.execute(req, res, agent);
+  }
+  // The only path by which an agent reaches a transport (design §3): a worker names a destination it is already
+  // configured to talk to, never a chat id it invents. `key` is the idempotency scope, so a worker outbox that retries
+  // an enqueue is a no-op, and the same key with a different payload is refused instead of becoming a second message.
+  if (req.method === 'POST' && path === '/v1/notify') {
+    const body = await readJson(req);
+    if (!ownFields(body, 'key', 'transport', 'target', 'text') || typeof body.key !== 'string' || !ID.test(body.key) ||
+        typeof body.transport !== 'string' || !config.transports.has(body.transport) ||
+        typeof body.target !== 'string' || !ID.test(body.target) || !isText(body.text)) throw fail(400);
+    const destination = notifyDestinations.get(`${body.transport}:${body.target}`);
+    if (!destination || destination.agent !== agent) throw fail(400);
+    const digest = createHash('sha256').update(JSON.stringify([body.transport, body.target, body.text])).digest('hex');
+    // The same durable queue the messaging loop drains, addressed the way that loop addresses one of this agent's
+    // destinations. The text never reaches a log line here or anywhere below.
+    const sessionId = destination.room
+      ? key('telegram-room', botScope, destination.chatId, agent)
+      : key(destination.transport, destination.transport === 'discord' ? discordScope : botScope,
+        destination.userId, destination.chatId, agent);
+    return respond(res, 202, { ok: true, ...store.enqueueNotification({
+      agent, transport: destination.transport, key: body.key, digest, text: body.text,
+      sessionId, userId: destination.userId, chatId: destination.chatId, bot: discordScope, room: destination.room,
+    }) });
   }
   if (req.method === 'PUT' && path === '/v1/dashboard/draft') {
     const { draft } = dashboard.draft(agent, await readJson(req, 256 * 1024));
@@ -871,10 +1234,31 @@ async function internal(req, res, path) {
     const idem = req.headersDistinct['idempotency-key'];
     if (idem?.length !== 1 || !ID.test(idem[0])) throw fail(400);
     const body = await readJson(req);
+    // The parent turn lives on the worker now, so the scope is resolved there and the relay still decides which owners it
+    // may address for this agent. A turn another agent admitted is refused before it is stored.
     if (!ownFields(body, 'turnId', 'prompt') || typeof body.turnId !== 'string' || !ID.test(body.turnId) ||
         !isInboxPrompt(body.prompt)) throw fail(400);
-    return respond(res, 200, store.openInboxQuestion(agent, body.turnId, body.prompt, idem[0],
-      name => config.owners.get(name)?.agent === agent));
+    if (!/^[0-9a-f]{64}$/.test(body.turnId)) throw fail(404);
+    const parent = await workerApi(agent, `/v1/turns/${body.turnId}/scope`);
+    const parentOwner = parent?.owner;
+    if (typeof parentOwner !== 'string' || !isBrowserOwner(parentOwner) ||
+        typeof parent.id !== 'string' || !ID.test(parent.id) || config.owners.get(parentOwner)?.agent !== agent) {
+      throw fail(404);
+    }
+    // The question is stored by the worker that holds the parent turn, under the owner this relay just resolved and the
+    // idempotency key the asking turn supplied, so a replay of the same tool call is the same question (design §2, §4).
+    // The relay still decides *whether* this agent may address that owner at all - the check above - and the worker
+    // applies its own owner set on top. An unreachable worker is this tool call's unknown outcome, never a silent success.
+    const opened = await forwardToWorker(agent, {
+      method: 'POST', path: '/v1/inbox/question', owner: parentOwner, contentType: 'application/json',
+      headers: { 'idempotency-key': idem[0] },
+      body: JSON.stringify({ turnId: body.turnId, prompt: body.prompt }),
+    });
+    // A refusal this call cannot interpret is an outage, not a receipt: the asking tool only ever sees a validated one.
+    if (opened.status !== 200) throw fail(opened.status >= 400 && opened.status < 500 ? opened.status : 503);
+    let receipt;
+    try { receipt = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(opened.body)); } catch { throw fail(503); }
+    return respond(res, 200, relayQuestion(receipt));
   }
   const taskRoute = /^\/v1\/tasks(?:\/([0-9a-f]{32})(?:\/(cancel|inbox|progress|settle|finish|heartbeat|state|block))?)?$/.exec(path);
   if (taskRoute) {
@@ -915,7 +1299,7 @@ async function internal(req, res, path) {
         throw fail(400);
       }
       const operationKey = idempotencyKey();
-      const { turn, scope } = taskTurnScope(body.turnId, agent);
+      const { turn, scope } = await taskTurnScope(body.turnId, agent);
       if (body.reviewOf) {
         const source = store.tasks.get(scope, body.reviewOf);
         if (!source || source.status !== 'done') throw fail(409);
@@ -946,7 +1330,7 @@ async function internal(req, res, path) {
     }
     if (req.method === 'GET' && taskId === undefined) {
       const query = new URLSearchParams(new URL(req.url, 'http://local.invalid').search);
-      const { scope } = taskTurnScope(query.get('turnId'), agent);
+      const { scope } = await taskTurnScope(query.get('turnId'), agent);
       const blueprint = query.get('blueprint') ?? undefined;
       if (blueprint !== undefined && !BLUEPRINT_ID.test(blueprint)) throw fail(400);
       return respond(res, 200, {
@@ -958,7 +1342,7 @@ async function internal(req, res, path) {
     }
     if (req.method === 'GET' && action === undefined) {
       const query = new URLSearchParams(new URL(req.url, 'http://local.invalid').search);
-      const { scope } = taskTurnScope(query.get('turnId'), agent);
+      const { scope } = await taskTurnScope(query.get('turnId'), agent);
       const task = store.tasks.get(scope, taskId);
       if (!task) throw fail(404);
       return respond(res, 200, task);
@@ -977,7 +1361,7 @@ async function internal(req, res, path) {
     if (req.method === 'POST' && action === 'cancel') {
       const body = await readJson(req);
       if (!ownFields(body, 'turnId')) throw fail(400);
-      const { scope } = taskTurnScope(body.turnId, agent);
+      const { scope } = await taskTurnScope(body.turnId, agent);
       const result = store.tasks.cancel(scope, taskId);
       if (result.stopPending) {
         void runStop({ id: taskId, agent, execution_id: result.executionId });
@@ -1089,13 +1473,16 @@ function serve(handler, port, host, onUpgrade) {
     limits(res, handler === web);
     try {
       const url = new URL(req.url, 'http://local.invalid');
-      if (handler !== device && url.pathname === '/healthz' && req.method === 'GET') return respond(res, 200, { ok: true });
+      if (handler !== device && url.pathname === '/healthz' && req.method === 'GET') {
+        return respond(res, 200, healthz(COMPONENT.relay));
+      }
       await handler(req, res, url.pathname, url.search);
     } catch (error) {
       if (res.headersSent || res.destroyed) return res.destroy();
       const status = Number.isInteger(error.statusCode) && error.statusCode >= 400 && error.statusCode <= 599 ? error.statusCode : 500;
       if (status === 500) console.error('Relay request failed unexpectedly');
-      respond(res, status, { error: status >= 500 ? 'Service unavailable' : 'Request rejected' }, !req.readableEnded ? { connection: 'close' } : undefined);
+      respond(res, status, error.body ?? { error: status >= 500 ? 'Service unavailable' : 'Request rejected' },
+        !req.readableEnded ? { connection: 'close' } : undefined);
     }
   });
   if (onUpgrade) server.on('upgrade', onUpgrade);
@@ -1134,25 +1521,41 @@ async function pollTelegram() {
 }
 
 const isFinal = err => err.permanent || (err.statusCode >= 400 && err.statusCode < 500 && ![408, 429].includes(err.statusCode));
+// The relay's own Inbox-answer turns. A browser cannot submit one: its submission is refused before admission.
+const INBOX_CONTINUATION = /^inbox-answer-[0-9a-f]{64}$/;
 const retryAt = attempts => Date.now() + Math.min(2 ** Math.min(attempts, 9) * 1000, 300_000);
 
 async function runMessage(transport, adapter, job) {
   const { agent, user_id: userId, chat_id: chatId, turn_id: id, session_id: sessionId } = job;
   const advance = (...args) => store.advance(transport, job, ...args);
   const typing = transport === 'telegram' ? telegramTyping : null;
+  // A messaging turn belongs to the person the transport says it is, and the route or room check below is what admits
+  // them. That user id is the only principal a messaging turn has - there is no browser session - so it is the owner the
+  // relay asserts to the worker, never anything the message itself claims. It is asserted as a *transport* principal,
+  // `telegram:<userId>` or `discord:<userId>`, and never as the bare user id: a bare id is a legal browser owner name, so
+  // spelling a messaging turn that way made one Telegram user's history readable by an unrelated browser owner on the same
+  // agent. A notification has no author: it was admitted by the agent's own token against a configured destination, and
+  // only that destination is rechecked here.
+  const owner = transportPrincipal(transport, String(userId));
+  const notify = job.notify_digest != null;
   // Recheck durable jobs against the current config before worker admission and before every delivery.
   const isRoom = transport === 'telegram' && job.room_mentioned != null;
   const room = isRoom ? config.rooms.get(chatId) : undefined;
-  const allowed = isRoom
-    ? room?.agent === agent && admittedRoom(room, userId, job.room_mentioned === 1) &&
-      sessionId === key('telegram-room', botScope, chatId, agent) &&
-      !job.voice_file_id && !job.voice_reply && Number.isSafeInteger(job.reply_message_id) && job.reply_message_id > 0
-    : config.routes.get(routeKey({ transport, userId, chatId })) === agent;
+  const allowed = notify
+    // An outbound notification owes no turn, has no author to admit, and has nothing to reply to: the destination is
+    // the whole check, re-read from the config that admitted it.
+    ? (config.rooms.get(chatId)?.agent === agent && sessionId === key('telegram-room', botScope, chatId, agent)) ||
+      config.routes.get(routeKey({ transport, userId, chatId })) === agent
+    : isOwnerId(owner) && (isRoom
+      ? room?.agent === agent && admittedRoom(room, userId, job.room_mentioned === 1) &&
+        sessionId === key('telegram-room', botScope, chatId, agent) &&
+        !job.voice_file_id && !job.voice_reply && Number.isSafeInteger(job.reply_message_id) && job.reply_message_id > 0
+      : config.routes.get(routeKey({ transport, userId, chatId })) === agent);
   if (!allowed) {
     typing?.end(chatId);
     return advance('dead');
   }
-  if (job.state === 'send') typing?.end(chatId);
+  if (notify || job.state === 'send') typing?.end(chatId);
   else typing?.begin(chatId);
   try {
     if (job.voice_file_id) {
@@ -1167,9 +1570,14 @@ async function runMessage(transport, adapter, job) {
       else await adapter.send(delivery, stop.signal);
       return advance('sent');
     }
-    const turn = await worker(agent, id, job.state === 'submit' ? {
+    // A messaging turn names the same two IDs a web turn does (design §4 "Two turn ids"). The durable job's id is the turn
+    // the transport thread shows, so it is the client-visible ID; the relay-scoped key the worker admits it under is
+    // derived from this principal, this agent and that ID, exactly as a browser submission's is. That derivation is what
+    // keeps two principals' identical IDs apart in one worker's turn table, and a read still names the visible ID alone.
+    const submission = job.state === 'submit' ? {
       sessionId, text: job.input, ...(isRoom && { room: { instructions: room.instructions } }),
-    } : undefined);
+    } : undefined;
+    const turn = await worker(agent, submission ? key('web', owner, agent, id) : id, submission, owner, id);
     if (turn.status === 'pending') return advance('wait', null, Date.now() + 1000);
     typing?.end(chatId);
     return advance('send', turn.text || 'The agent returned no text.');
@@ -1187,44 +1595,6 @@ async function runMessage(transport, adapter, job) {
   }
 }
 
-async function runWebTurn(job) {
-  const advance = (...args) => store.webAdvance(job, ...args);
-  const allowed = job.owner.startsWith('device:')
-    ? Object.hasOwn(deviceConfig?.grants ?? {}, job.owner.slice(7)) &&
-      deviceConfig.grants[job.owner.slice(7)][job.agent]?.includes('submit')
-    : config.owners.get(job.owner)?.agent === job.agent;
-  if (!allowed) {
-    liveTurns.delete(job.turn_id);
-    return advance('failed');
-  }
-  // Undelivered Task notices ride along with the next orchestrator turn, so the model does not have to poll. They are
-  // recorded as delivered only once the worker accepted this admission, and the same event never becomes a chat turn.
-  const notices = job.state === 'submit' && !job.owner.startsWith('device:')
-    ? store.tasks.pendingNotices(store.webSession(job.owner, job.agent)) : [];
-  try {
-    const turn = await worker(job.agent, job.turn_id, job.state === 'submit' ? {
-      sessionId: job.session_id, text: job.input,
-      ...(workSessionsEnabled(job.agent) && !job.owner.startsWith('device:') && { workSessions: true }),
-      ...(notices.length > 0 && { taskNotices: notices.map(note => note.text) }),
-      ...(runtimes && job.agent === runtimeAgent && runtimeOwner(job.owner) && { runtimes: runtimes.targets() }),
-    } : undefined);
-    if (notices.length > 0) store.tasks.markNoticesDelivered(notices.map(note => note.seq), job.turn_id);
-    if (turn.status === 'pending') {
-      if (turn.live) setLive(job.turn_id, turn.live);
-      else liveTurns.delete(job.turn_id);
-      return advance('wait', { next: Date.now() + 500 });
-    }
-    liveTurns.delete(job.turn_id);
-    advance(turn.status, { output: turn.status === 'done' ? turn.text : null, tools: turn.tools ?? null });
-  } catch (err) {
-    if (stop.signal.aborted) return;
-    if (isFinal(err)) {
-      liveTurns.delete(job.turn_id);
-      return advance('failed');
-    }
-    advance(job.state, { next: retryAt(job.attempts + 1), attempts: job.attempts + 1 });
-  }
-}
 
 // Only a well-formed refusal that no retry can fix is definitive. Anything else - a transport error, a 5xx, a timeout,
 // a missing or malformed acknowledgement - is ambiguous and is retried under the same execution identity.
@@ -1495,7 +1865,8 @@ const listeners = [
 ];
 if (device) listeners.push(serve(device, Number(process.env.MANOLO_DEVICE_PORT ?? 8083), deviceHost));
 if (runtimes) listeners.push(serve(runtimes.device, Number(process.env.MANOLO_RUNTIME_PORT ?? 8084), runtimeHost));
-const loops = [drain(store.webReady, runWebTurn), runTasks()];
+// The relay queues transport work only: a turn belongs to the agent's pod, so there is no web turn queue to drain.
+const loops = [runTasks()];
 if (telegram) loops.push(pollTelegram(), drain(store.due, job => runMessage('telegram', telegram, job)));
 if (discordScope) loops.push(runDiscord(), drain(now => discordClient ? store.discordReady(now, discordScope) : [], job => runMessage('discord', discordClient, job)));
 for (const loop of loops) loop.catch(() => { if (!stop.signal.aborted) { console.error('Relay loop stopped unexpectedly'); process.exit(1); } });

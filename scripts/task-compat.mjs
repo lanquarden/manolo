@@ -12,7 +12,7 @@
 
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -26,6 +26,14 @@ import { promisify } from 'node:util';
 const exec = promisify(execFile);
 const repo = dirname(dirname(fileURLToPath(import.meta.url)));
 const secret = () => randomBytes(24).toString('hex');
+// One admission keypair for the run: a candidate relay mints with it and a candidate worker verifies with it. A ref that
+// predates admission ignores both variables, which is what keeps a mixed-version pairing a real pairing.
+const admissionPair = generateKeyPairSync('ed25519');
+const admission = {
+  privateKey: JSON.stringify(admissionPair.privateKey.export({ format: 'jwk' })),
+  publicKeys: JSON.stringify({ compat: admissionPair.publicKey.export({ format: 'jwk' }) }),
+};
+const ADMISSION_HEADERS = ['x-manolo-owner', 'x-manolo-admission'];
 const addr = port => `http://127.0.0.1:${port}`;
 const basic = (user, password) => ({ authorization: `Basic ${Buffer.from(`${user}:${password}`).toString('base64')}` });
 const mutation = { 'x-manolo-request': '1' };
@@ -102,7 +110,7 @@ function forwarder(target, record) {
       const response = await fetch(target() + req.url, {
         method: req.method,
         headers: Object.fromEntries(Object.entries(req.headers)
-          .filter(([name]) => ['authorization', 'content-type', 'idempotency-key'].includes(name))),
+          .filter(([name]) => ['authorization', 'content-type', 'idempotency-key', ...ADMISSION_HEADERS].includes(name))),
         body: body.length ? body : undefined,
         signal: AbortSignal.timeout(20_000),
       });
@@ -162,6 +170,7 @@ async function pairing({ relaySide, workerSide, finishMode, expect }) {
       MANOLO_AGENT_ID: 'canary', MANOLO_AGENT_TOKEN: token, MANOLO_DATA_DIR: workerData,
       MANOLO_MODE: 'fixture', MANOLO_CODING_TOOLS: '0', MANOLO_FIXTURE_TOOLS: '1', PORT: '0',
       MANOLO_RELAY_URL: addr(toRelay.address().port),
+      MANOLO_ADMISSION_PUBLIC_KEYS: admission.publicKeys, MANOLO_OWNERS: 'owner',
     });
     workerUrl = addr(await worker.port(/worker listening on (\d+)/));
     await writeFile(configPath, JSON.stringify({
@@ -171,6 +180,7 @@ async function pairing({ relaySide, workerSide, finishMode, expect }) {
     relay = launch('relay', relaySide, {
       CANARY_TOKEN: token, OWNER_PASSWORD: password, MANOLO_RELAY_CONFIG: configPath,
       MANOLO_DATA_DIR: relayData, MANOLO_WORK_SESSION_AGENT: 'canary', PORT: '0', MANOLO_INTERNAL_PORT: '0',
+      MANOLO_ADMISSION_PRIVATE_KEY: admission.privateKey, MANOLO_ADMISSION_KID: 'compat',
       ...(finishMode && { MANOLO_TASK_FINISH: finishMode }),
     });
     const web = addr(await relay.port(/web listening on .*:(\d+)/));

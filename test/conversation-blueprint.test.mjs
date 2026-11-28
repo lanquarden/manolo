@@ -7,9 +7,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { test } from 'node:test';
+import { ownerHeaders, turnHeaders, workerEnv } from '../fixtures/admission.mjs';
 
 const cwd = new URL('../', import.meta.url);
 const token = randomBytes(24).toString('hex');
+const agentId = 'canary';
+const owner = 'owner';
+const admission = (id, text) => turnHeaders({ turn: id, owner, agent: agentId, input: text });
 
 async function until(check, label) {
   const deadline = Date.now() + 15_000;
@@ -40,7 +44,7 @@ test('the conversation Blueprint is reapplied each turn, retries keep the old se
     env: {
       PATH: process.env.PATH, MANOLO_AGENT_ID: 'canary', MANOLO_AGENT_TOKEN: token,
       MANOLO_DATA_DIR: join(root, 'data'), MANOLO_MODE: 'fixture', MANOLO_FIXTURE_INSPECT_SETUP: '1',
-      MANOLO_BLUEPRINTS_DIR: bundles, PORT: '0',
+      MANOLO_BLUEPRINTS_DIR: bundles, PORT: '0', ...workerEnv(),
     },
   });
   let log = '';
@@ -55,13 +59,13 @@ test('the conversation Blueprint is reapplied each turn, retries keep the old se
   const url = `http://127.0.0.1:${port}`;
   const put = async (id, text) => {
     const response = await fetch(`${url}/v1/turns/${id}`, {
-      method: 'PUT', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      method: 'PUT', headers: { authorization: `Bearer ${token}`, ...admission(id, text), 'content-type': 'application/json' },
       body: JSON.stringify({ sessionId: 'session', text }), signal: AbortSignal.timeout(5000),
     });
     assert.ok([200, 202].includes(response.status), await response.clone().text());
   };
   const get = id => until(async () => {
-    const response = await fetch(`${url}/v1/turns/${id}`, { headers: { authorization: `Bearer ${token}` } });
+    const response = await fetch(`${url}/v1/turns/${id}`, { headers: { authorization: `Bearer ${token}`, ...ownerHeaders(owner) } });
     const body = await response.json();
     return body.status === 'done' && body;
   }, `turn ${id}`);
@@ -134,7 +138,7 @@ test('removing the whole conversation Blueprint restores the worker default mode
     env: {
       PATH: process.env.PATH, MANOLO_AGENT_ID: 'canary', MANOLO_AGENT_TOKEN: token,
       MANOLO_DATA_DIR: join(root, 'data'), MANOLO_MODE: 'fixture', MANOLO_THINKING_LEVEL: 'high',
-      MANOLO_BLUEPRINTS_DIR: bundles, PORT: '0',
+      MANOLO_BLUEPRINTS_DIR: bundles, PORT: '0', ...workerEnv(),
     },
   });
   let log = '';
@@ -149,14 +153,14 @@ test('removing the whole conversation Blueprint restores the worker default mode
   const url = `http://127.0.0.1:${port}`;
   const put = async (sessionId, id, text) => {
     const response = await fetch(`${url}/v1/turns/${id}`, {
-      method: 'PUT', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      method: 'PUT', headers: { authorization: `Bearer ${token}`, ...admission(id, text), 'content-type': 'application/json' },
       body: JSON.stringify({ sessionId, text }), signal: AbortSignal.timeout(5000),
     });
     assert.ok([200, 202].includes(response.status), await response.clone().text());
   };
   const model = async id => {
     const body = await until(async () => {
-      const response = await fetch(`${url}/v1/turns/${id}`, { headers: { authorization: `Bearer ${token}` } });
+      const response = await fetch(`${url}/v1/turns/${id}`, { headers: { authorization: `Bearer ${token}`, ...ownerHeaders(owner) } });
       const value = await response.json();
       return value.status === 'done' && value;
     }, `turn ${id}`);
