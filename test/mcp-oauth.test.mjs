@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { PROTOCOL_VERSION } from '../src/protocol.mjs';
 import { RELAY_ENV, ownerHeaders, turnHeaders, workerEnv } from '../fixtures/admission.mjs';
 
 const cwd = new URL('../', import.meta.url);
@@ -252,7 +253,7 @@ test('a worker-controlled server name cannot become markup on the relay origin',
       res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify(body));
     };
-    if (req.url === '/healthz') return json({ status: 'ok', component: 'worker', protocol: 1 });
+    if (req.url === '/healthz') return json({ status: 'ok', component: 'worker', protocol: PROTOCOL_VERSION });
     // The sign-in the owner starts, and the callback exchange the authorization server redirects into. The worker names the
     // server it just reconnected, and that name is what the relay page must not trust.
     if (req.url === '/v1/mcp/sign-in') return json({ state: 'state-1' });

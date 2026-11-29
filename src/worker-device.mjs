@@ -20,10 +20,13 @@ import { ENROL_ACTION, REVOKE_ACTION, RUNTIME_NAME, enrolDigest, revokeDigest } 
 //   held a grant, which is exactly what a pod-local check cannot prevent.
 // * **Owner authority at execution.** The token proves who admitted which input, so an execute is refused unless a real
 //   admission token for *this* turn, this agent and the text this worker actually admitted is presented. The in-pod tool
-//   presents the token stored with the row at admission; the HTTP route presents the one on the request. Either way the
-//   check is the same, and local liveness is answered from this worker's own turn store (§1 "pod-local liveness").
+//   presents the token stored with the row at admission; the HTTP route presents the one the caller sent, and a caller that
+//   sent one is never given the stored one instead. Either way the check is the same, and liveness is answered by the turn
+//   service that owns the submission (§1 "pod-local liveness"), never by this worker's projection row.
 // * **A per-invocation receipt.** A replay inside the token's lifetime would otherwise run the same command twice on a
-//   household machine, so the invocation is recorded durably *before* it is dispatched and a second copy is refused.
+//   household machine, so the invocation is recorded durably *before* it is dispatched and a second copy is refused. A
+//   receipt is dropped only once no token could still authorise its invocation, so no amount of traffic can evict one that
+//   still protects something.
 // * **Never replay a handoff.** A command handed to a companion whose connection then failed may already have run. The
 //   device stays busy until its result or its deadline, and no poller is ever given that command again - not even the
 //   same companion reconnecting. `unknown` is the only honest answer, and the tool above says so as well.
@@ -54,11 +57,22 @@ const MAX_SUBMISSION_TEXT = 4000;
 // are not, because their callers are a companion that has no session and a device with no worker token.
 const RUNTIME_ROUTE = /^\/v1\/runtime\/(enroll|poll|result)$/;
 const REVOKE_ROUTE = /^\/api\/runtimes\/([0-9a-f-]{36})\/revoke$/;
+// A pairing claim is addressed by the id the worker minted for it, so the owner's refusal names one claim and cannot be
+// widened by a pattern.
+const DENY_ROUTE = /^\/api\/runtimes\/pending\/([0-9a-f-]{36})\/deny$/;
 const EXECUTE_FIELDS = ['turn', 'target', 'command', 'cwd', 'timeoutMs'];
-// A receipt only has to outlive the token that could authorise a replay. After the longest lifetime plus the widest skew
-// no token can verify at all, so a receipt older than that protects nothing and is dropped instead of accumulating.
-const RECEIPT_TTL_MS = MAX_TTL_MS + MAX_SKEW_MS;
-const MAX_RECEIPTS = 4096;
+// A receipt only has to outlive the token that could authorise a replay, and exactly one token can: the one stored at
+// admission. After the longest lifetime plus skew in both directions - an issue time behind this clock and an expiry
+// ahead of it - that token cannot verify at all, so a receipt older than that protects nothing and is dropped instead of
+// accumulating. This is the *only* thing that ever removes a receipt: an earlier version also evicted the oldest rows once
+// a count bound was reached, which could drop the receipt of an invocation whose token still verified - and then the same
+// command could run twice on a paired machine, which is exactly what a receipt exists to prevent. Bounded by time, a row's
+// lifetime is at most the token window, so the table cannot grow without a clock.
+const RECEIPT_TTL_MS = MAX_TTL_MS + 2 * MAX_SKEW_MS;
+// How many *unspent* pairing claims this process will hold at once. Only one code is live at a time, so this is slack
+// rather than a working set: it is what stops a flood of enrolments for a live code from growing memory, and the oldest
+// claim is the one dropped. A claim's real lifetime is the code's, which is always shorter (below).
+const MAX_CLAIMS = 8;
 
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -125,12 +139,14 @@ async function readSubmission(req) {
  * the relay minted with it so a privileged operation inside that turn has one, and `get` returns that turn's
  * `{status, text?}` or nothing. A config that also carries `issuer`, `audience` and `keys` - the relay's own fields - is
  * accepted and not read here: verifying a device credential is the relay's job, and a second key set in the pod would be a
- * second authority rather than a second check. `store` is this worker's turn store, which is what answers local liveness
- * for an execution and supplies the input text an admission token was signed over. `runtime` enables the runtime routes;
- * the worker only offers them when it is the configured runtime agent.
+ * second authority rather than a second check. `store` is this worker's turn store, which resolves a turn key to its scope
+ * and supplies the input text an admission token was signed over; `turnState(piTurnId)` answers the authoritative state of
+ * that submission from the turn service, which is what decides liveness for an execution (`'pending'` is live, anything
+ * else - including a failed lookup - is refused). `runtime` enables the runtime routes; the worker only offers them when it
+ * is the configured runtime agent.
  */
 export function createWorkerDevice({
-  agent, owners, admission, store, db, device, runtime = false, now = Date.now, pollMs = 8000, signal,
+  agent, owners, admission, store, db, turnState, device, runtime = false, now = Date.now, pollMs = 8000, signal,
   execEnabled = false, turnKey,
 } = {}) {
   if (!isId(agent)) throw new TypeError('A worker device surface needs its agent id');
@@ -258,7 +274,12 @@ export function createWorkerDevice({
       throw new TypeError('Runtime execution needs a database for its device registry and receipts');
     }
     if (!store || typeof store.scopeOf !== 'function' || typeof store.row !== 'function') {
-      throw new TypeError('Runtime execution needs the worker turn store for local liveness');
+      throw new TypeError('Runtime execution needs the worker turn store for the turn scope and its stored admission');
+    }
+    // Liveness is asked of the turn service, which owns the submission; the store's row is a projection and is not asked.
+    // A surface without one cannot decide liveness at all, so it refuses to exist rather than trusting the projection.
+    if (typeof turnState !== 'function') {
+      throw new TypeError('Runtime execution needs the turn service to answer a submission\u2019s liveness');
     }
     // Devices survive a restart; a pending enrolment does not (below). A receipt is what stops a replay, so it is durable
     // too - and it is a *receipt*, not a queue: nothing here is ever re-dispatched from it.
@@ -287,13 +308,26 @@ export function createWorkerDevice({
       receipt: db.prepare('INSERT INTO runtime_receipts(id,turn,target,digest,created_at) VALUES(?,?,?,?,?) ON CONFLICT(digest) DO NOTHING'),
       receiptFind: db.prepare('SELECT id FROM runtime_receipts WHERE digest=?'),
       expire: db.prepare('DELETE FROM runtime_receipts WHERE created_at < ?'),
-      count: db.prepare('SELECT count(*) AS rows FROM runtime_receipts'),
-      oldest: db.prepare('DELETE FROM runtime_receipts WHERE id IN (SELECT id FROM runtime_receipts ORDER BY created_at LIMIT ?)'),
     };
     // A pending enrolment lives in this variable and nowhere else, exactly as it did on the relay: single use, short
     // lived, and gone when the process is. A restart therefore cancels a pairing in progress and leaves paired devices
-    // alone, which is today's behaviour kept deliberately.
+    // alone, which is today's behaviour kept deliberately. It names the owner who minted the code as well, so only that
+    // owner's approval or refusal can reach the claim the code carries.
     let enrollment;
+    // The claims a live code has collected: `codeHash -> { pairingId, digest, expires }`. This is the record the owner is
+    // shown and the one an approval is verified against, so nothing the enrolment request says after this point can change
+    // what was sanctioned. A claim never outlives the code that admitted it, and it is removed the moment it is spent - by
+    // approval or by the owner's refusal. The digest is the material itself; a second device cannot reuse a claim without
+    // matching it, and the claim carries no key to leak.
+    const claims = new Map();
+    const pruneClaims = at => {
+      for (const [hash, claim] of claims) if (!Number.isSafeInteger(claim.expires) || claim.expires <= at) claims.delete(hash);
+    };
+    const rememberClaim = (hash, claim) => {
+      pruneClaims(clock());
+      if (!claims.has(hash) && claims.size >= MAX_CLAIMS) claims.delete(claims.keys().next().value);
+      claims.set(hash, claim);
+    };
     const polls = new Map();
     const calls = new Map();
     const list = () => statements.all.all(agent).map(({ id, name }) => ({ id, name, online: polls.has(id) || calls.has(id) }));
@@ -325,9 +359,10 @@ export function createWorkerDevice({
 
     function takeReceipt({ turn, target, digest }) {
       const at = clock();
+      // Age is the only bound: past the token window a receipt protects nothing and is dropped, and nothing younger is
+      // ever evicted - not even under far more traffic than a household produces - because evicting a younger one would
+      // let its invocation run a second time.
       statements.expire.run(at - RECEIPT_TTL_MS);
-      const { rows } = statements.count.get();
-      if (rows >= MAX_RECEIPTS) statements.oldest.run(rows - MAX_RECEIPTS + 1);
       return statements.receipt.run(randomUUID(), turn, target, digest, at).changes === 1;
     }
 
@@ -343,18 +378,36 @@ export function createWorkerDevice({
         if (!exact(body, 'code', 'name', 'key') || typeof body.code !== 'string' || !RUNTIME_KEY.test(body.code) ||
             typeof body.name !== 'string' || !RUNTIME_NAME.test(body.name) || typeof body.key !== 'string' ||
             !RUNTIME_KEY.test(body.key)) throw fail(400);
-        // Pairing is the privileged action, so the owner's approval is checked against the exact pairing material. The
-        // limit is real and stated: this approval binds fields (`name`, `key`) that the relay cannot know when it mints -
-        // it only mints the code - so it can only be honoured once the pairing request itself travels with the approval,
-        // which is the wiring for the stage that cuts the relay over. Until then the pairing code is the control, and this
-        // check refuses every enrolment that arrives without an approval rather than pretending to enforce one (§13.15).
-        approved(req, { action: ENROL_ACTION, digest: enrolDigest({ agent, code: body.code, name: body.name, key: body.key }) });
+        // The code has to be live before anything is recorded: a spent, expired or never-minted code is refused whatever
+        // else the request says, so a claim can never be created for a pairing that is over.
         if (enrollment === undefined || clock() >= enrollment.expires ||
             !timingSafeEqual(Buffer.from(sha(body.code)), Buffer.from(enrollment.hash))) throw fail(401);
+        const codeHash = enrollment.hash;
+        const digest = enrolDigest({ agent, code: body.code, name: body.name, key: body.key });
+        // One claim per code. The first device to present a live code fixes the material the owner will be shown, and a
+        // second device presenting the same code with anything different is refused rather than silently replacing it -
+        // otherwise the material the owner approved could change between the approval and the enrolment.
+        let claim = claims.get(codeHash);
+        if (claim && claim.digest !== digest) throw fail(409);
+        if (!claim) {
+          claim = { pairingId: randomUUID(), digest, expires: enrollment.expires };
+          rememberClaim(codeHash, claim);
+        }
+        // Nothing about this device has reached the owner yet, so there is nothing an owner could have sanctioned: the
+        // claim is recorded and the request is parked until a person confirms the name and key fingerprint they are shown.
+        if (req.headers[APPROVAL_HEADER] === undefined) {
+          return respond(req, res, 428, { status: 'approval_required', pairingId: claim.pairingId });
+        }
+        // The approval is verified against the *claim*, never against this request body: the body's digest has already been
+        // proven equal to the claim's above, so an approval minted for one device cannot be spent on another, and a claim
+        // that has been spent or has expired has nothing for an approval to authorise (`fail(401)` above).
+        approved(req, { action: ENROL_ACTION, digest: claim.digest, owner: enrollment.owner });
         if (list().length >= MAX_RUNTIMES) throw fail(409);
         const id = randomUUID();
         if (!statements.add.run(id, agent, body.name, sha(body.key)).changes) throw fail(409);
-        // Single use: the code is spent only once the device row exists, and a failed insert leaves it usable.
+        // Single use: the code and its claim are spent only once the device row exists, and a failed insert leaves both
+        // usable.
+        claims.delete(codeHash);
         enrollment = undefined;
         return respond(req, res, 200, { id, name: body.name });
       }
@@ -407,9 +460,26 @@ export function createWorkerDevice({
         if (list().length >= MAX_RUNTIMES) throw fail(409);
         const code = randomBytes(32).toString('base64url');
         const expires = clock() + ENROL_TTL_MS;
-        // Process-local on purpose: a pairing in progress does not survive a restart.
-        enrollment = { hash: sha(code), expires };
+        // Process-local on purpose: a pairing in progress does not survive a restart. The new code replaces the old one, so
+        // a claim collected for the code it replaces is unreachable and dropped here rather than lingering.
+        enrollment = { hash: sha(code), expires, owner: asserted };
+        pruneClaims(clock());
+        for (const hash of claims.keys()) if (hash !== enrollment.hash) claims.delete(hash);
         return respond(req, res, 200, { code, expires });
+      }
+      // The owner's refusal of a pairing claim. It is the one direction that needs no approval: withdrawing a request to
+      // pair can only leave the device unpaired. Refusing is final for that claim *and* for the code that carried it - the
+      // code is spent, so the same one cannot be presented again by another device after the owner said no.
+      const deny = DENY_ROUTE.exec(path);
+      if (req.method === 'POST' && deny) {
+        if (!exact(await readJson(req, 1024))) throw fail(400);
+        const found = [...claims].find(([, claim]) => claim.pairingId === deny[1] && Number.isSafeInteger(claim.expires) &&
+          claim.expires > clock());
+        if (!found || enrollment === undefined || enrollment.owner !== asserted) throw fail(404);
+        const [codeHash] = found;
+        claims.delete(codeHash);
+        if (enrollment.hash === codeHash) enrollment = undefined;
+        return respond(req, res, 200, { ok: true });
       }
       const revoke = REVOKE_ROUTE.exec(path);
       if (req.method === 'POST' && revoke) {
@@ -423,12 +493,16 @@ export function createWorkerDevice({
     }
 
     // One invocation, from either caller, and every check is here so neither caller can skip one the other makes: the
-    // fields, the scope, this worker's own row, the token against that row's input, and local liveness.
+    // fields, the scope, this worker's own row, the token against that row's input, and authoritative liveness.
     //
-    // Two callers reach it. `executeRequest` is the worker-authenticated route (`POST /v1/runtime/execute`), which carries
-    // the token on the request. `execute` is the in-pod `runtime_exec` tool: it holds no token of its own and presents the
-    // one this worker stored when the relay admitted the turn, so the token is the admission's, not the tool's - a tool
-    // that kept a token past its turn still cannot use it, because the row has moved on.
+    // Two callers reach it, and they present different things:
+    //
+    // * `execute` is the in-pod `runtime_exec` tool. It holds no credential of its own and presents no token, so the only
+    //   token it can be checked against is the one this worker stored when the turn was admitted (`token` is absent).
+    // * `executeRequest` is the worker-authenticated route (`POST /v1/runtime/execute`), forwarded from the relay with the
+    //   caller's own admission header. It always presents a token, and that token is the only one verified: a token that
+    //   does not verify is a refusal. Substituting the stored one here made a caller a confused deputy - it could not tell
+    //   that the credential it presented had been silently ignored, and a fresh-but-different token was never checked.
     async function perform({ turn, target, command, cwd, timeoutMs = 30_000, token, res: request }) {
       if (typeof turn !== 'string' || !/^[0-9a-f]{64}$/.test(turn) ||
           typeof target !== 'string' || !RUNTIME_NAME.test(target) || typeof command !== 'string' || !command.trim() ||
@@ -443,21 +517,47 @@ export function createWorkerDevice({
       const row = store.row({ owner: scope.owner, agent, id: scope.id });
       if (!row) throw fail(403);
       // The stored token is read through the same scope as the row, so the only token this can present is the one minted
-      // for this very turn. It is never logged, never returned, and never part of a turn read.
-      const presented = token === undefined ? store.admission({ owner: scope.owner, agent, id: scope.id }) : token;
+      // for this very turn. It is never logged, never returned, and never part of a turn read. It is also the *only* token
+      // that may authorise an execution, whether it is presented by the in-pod tool or by a caller: a token minted later
+      // for the same turn - which a still-pending turn can keep obtaining from a relay that re-mints on a replayed `PUT` -
+      // is refused, so the authority an execution spends is always the one the admission carried and receipts only have to
+      // outlive that single token (design §4 "Runtime execution", §13.16).
+      const stored = store.admission({ owner: scope.owner, agent, id: scope.id });
+      if (typeof stored !== 'string' || stored === '') throw fail(403);
+      // A caller that presents a token is checked on it first: it has to verify for this turn, this agent and the input
+      // this worker actually admitted, which is where an expired, foreign or differently-bound token is refused. Then it
+      // has to *be* the token the admission carried - byte identity, not an equivalent claim, because a re-mint for the
+      // same turn, owner, agent and input still differs in its window and signature, and that difference is exactly what
+      // tells the admission's token from a later one.
+      if (token !== undefined) {
+        try {
+          admission.verify({ token: String(token), turn, agent, input: row.input });
+        } catch {
+          throw fail(403);
+        }
+        if (!timingSafeEqual(Buffer.from(sha(stored)), Buffer.from(sha(String(token))))) throw fail(403);
+      }
+      // The token spent is always the stored one, so the authority an execution uses is the admission's and never a
+      // later mint: that is also what lets a receipt be bounded by one token window rather than an unbounded supply.
+      const presented = stored;
       let claims;
       try {
-        // Verified against the input this worker actually admitted, not against anything the request claims: a token for
-        // a different turn, a different agent or different text cannot be replayed onto this command. A token that expired
-        // while the turn ran is refused here too - the turn continues, but a new privileged operation needs a new token.
         claims = admission.verify({ token: presented, turn, agent, input: row.input });
       } catch {
         throw fail(403);
       }
       if (claims.owner !== row.owner || !owners.has(claims.owner)) throw fail(403);
-      // Local liveness (§1, §4): the turn must still be running here. A finished, failed or unknown turn is refused
-      // because this row says so - there is no relay lease in this design to ask, and none is wanted.
-      if (row.state !== 'submit' && row.state !== 'wait') throw fail(403);
+      // Local liveness (§1, §4), asked of the turn service that owns the submission - the same answer `GET /v1/turns/:id`
+      // gives - and not of this worker's projection row. The row is written when a read happens to refresh it, so a turn
+      // Pi had already finished could still look `submit` and authorise a command. Only a live submission (a non-terminal
+      // one, which the service reports as pending) may dispatch; anything else, including a callback that fails, refuses.
+      let state;
+      try {
+        state = await turnState(store.piTurn(row));
+      } catch {
+        state = undefined;
+      }
+      if (state !== 'pending') throw fail(403);
 
       // A receipt is written before dispatch and never removed by one, so the same invocation is refused as a replay
       // whatever the device is doing now - which is the case that matters, because the first attempt's outcome may be
@@ -499,9 +599,14 @@ export function createWorkerDevice({
     async function executeRequest(req, res) {
       // Gated before the body is even read, so a disabled worker dispatches nothing and says why (design §13.16).
       if (!execEnabled) return respond(req, res, 503, { error: 'runtime_exec_disabled' });
+      // This route is a caller with its own credential, so it must present one. A request without the header is refused
+      // rather than answered with the token this worker stored at admission: an execution with no presented token is the
+      // in-pod tool's shape, and the tool never arrives over HTTP.
+      const presented = req.headers[ADMISSION_HEADER];
+      if (typeof presented !== 'string' || presented === '') throw fail(403);
       const body = await readJson(req, 64 * 1024);
       if (!isObject(body) || !onlyFields(body, EXECUTE_FIELDS)) throw fail(400);
-      const result = await perform({ ...body, token: req.headers[ADMISSION_HEADER], res });
+      const result = await perform({ ...body, token: presented, res });
       if (res.destroyed) return;
       if (result.status === 'replayed') return respond(req, res, 409, { error: 'runtime_invocation_replayed' });
       return respond(req, res, 200, result);
@@ -566,7 +671,7 @@ export function createWorkerDevice({
         await runtimeSurface.executeRequest(req, res);
         return true;
       }
-      if (path === '/api/runtimes' || path === '/api/runtimes/enroll' || REVOKE_ROUTE.test(path)) {
+      if (path === '/api/runtimes' || path === '/api/runtimes/enroll' || REVOKE_ROUTE.test(path) || DENY_ROUTE.test(path)) {
         await runtimeSurface.owner(req, res, path, owner);
         return true;
       }

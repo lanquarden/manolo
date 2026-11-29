@@ -397,12 +397,22 @@ refreshInboxButton.addEventListener('click', refreshInbox);
 const runtimeSection = byId('paired-runtimes');
 const runtimeControls = byId('runtime-controls');
 const runtimeList = byId('runtime-list');
+const runtimeRequests = byId('runtime-requests');
+const runtimeRequestsHelp = byId('runtime-requests-help');
 const runtimeStatus = byId('runtime-status');
 const runtimePairing = byId('runtime-pairing');
 const runtimeCode = byId('runtime-code');
 const runtimeCodeExpiry = byId('runtime-code-expiry');
 const runtimesPath = '/api/runtimes';
+const runtimeRequestsPath = `${runtimesPath}/pending`;
 let runtimeCodeTimer;
+let runtimeRequestsTimer;
+let renderedRuntimeRequests;
+// A pairing request is only ever described by what the owner needs to judge it: the name the device claims and a short
+// fingerprint of its key. The key itself is never sent to the browser, so a compromised page cannot walk away with one.
+const PENDING_FIELDS = request => request !== null && typeof request === 'object' &&
+  typeof request.pairingId === 'string' && request.pairingId !== '' && typeof request.name === 'string' &&
+  typeof request.fingerprint === 'string' && /^[0-9a-f]{16}$/.test(request.fingerprint) && Number.isFinite(request.expiresAt);
 
 function clearRuntimeCode() {
   clearTimeout(runtimeCodeTimer);
@@ -411,6 +421,86 @@ function clearRuntimeCode() {
   runtimeCodeExpiry.textContent = '';
   runtimeCodeExpiry.removeAttribute('datetime');
 }
+
+// Grouped so a fingerprint can be read aloud and compared with what the companion printed.
+const fingerprintLabel = fingerprint => fingerprint.match(/.{1,4}/g).join(' ');
+
+function renderRuntimeRequests(requests) {
+  // A poll that finds the same claims must not replace the button under the owner's pointer.
+  const rendered = JSON.stringify(requests);
+  if (rendered === renderedRuntimeRequests) return;
+  renderedRuntimeRequests = rendered;
+  const rows = requests.map(({ pairingId, name, fingerprint, expiresAt }) => {
+    const row = document.createElement('li');
+    const expiry = textNode('time', new Date(expiresAt).toLocaleTimeString());
+    expiry.dateTime = new Date(expiresAt).toISOString();
+    const approve = textNode('button', 'Approve');
+    approve.type = 'button';
+    approve.setAttribute('aria-label', `Approve ${name}`);
+    approve.addEventListener('click', () => {
+      void runtimeAction('Approving pairing…', async () => {
+        let paired;
+        try {
+          paired = await api(`${runtimeRequestsPath}/${encodeURIComponent(pairingId)}/approve`, 'POST', {});
+        } catch (error) {
+          // The claim expired with its code, or was decided in another tab. Either way it is gone, so the list is reloaded
+          // instead of the panel being hidden as a stale-row 404.
+          if (error.status !== 404) throw error;
+          await loadRuntimes('That pairing is no longer pending.');
+          return;
+        }
+        if (typeof paired?.id !== 'string' || !paired.id) throw new Error('Unexpected approval response');
+        await loadRuntimes(`${name} paired.`);
+      });
+    });
+    const deny = textNode('button', 'Deny');
+    deny.type = 'button';
+    deny.setAttribute('aria-label', `Deny ${name}`);
+    deny.addEventListener('click', () => {
+      if (!window.confirm(`Deny pairing for “${name}”? The pairing code stops working.`)) return;
+      void runtimeAction('Denying pairing…', async () => {
+        try {
+          await api(`${runtimeRequestsPath}/${encodeURIComponent(pairingId)}/deny`, 'POST', {});
+        } catch (error) {
+          // Already decided in another tab, or expired with its code: the row goes either way.
+          if (error.status !== 404) throw error;
+        }
+        await loadRuntimes(`${name} denied.`);
+      });
+    });
+    row.append(textNode('span', `${name} — key ${fingerprintLabel(fingerprint)} — expires `), expiry, approve, deny);
+    return row;
+  });
+  runtimeRequests.replaceChildren(...rows);
+  runtimeRequests.hidden = rows.length === 0;
+  runtimeRequestsHelp.hidden = rows.length === 0;
+}
+
+// The pending list is refreshed on the runtimes panel's own cadence, so a device that presents a code appears without the
+// owner having to guess that they must press Refresh.
+async function loadRuntimeRequests() {
+  try {
+    const requests = await api(runtimeRequestsPath);
+    if (!Array.isArray(requests)) return;
+    renderRuntimeRequests(requests.filter(PENDING_FIELDS));
+  } catch {
+    // A transient failure leaves the rows that are already shown; the next tick tries again.
+  }
+}
+
+function pollRuntimeRequests() {
+  clearTimeout(runtimeRequestsTimer);
+  runtimeRequestsTimer = setTimeout(async () => {
+    if (!runtimeSection.hidden && !runtimeControls.disabled && document.visibilityState === 'visible') {
+      await loadRuntimeRequests();
+    }
+    pollRuntimeRequests();
+  }, 4000);
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') void loadRuntimeRequests();
+});
 
 async function runtimeAction(progress, action, hideOnNotFound = false) {
   if (runtimeControls.disabled) return;
@@ -431,7 +521,7 @@ async function runtimeAction(progress, action, hideOnNotFound = false) {
 }
 
 async function loadRuntimes(message = '') {
-  const { runtimes } = await api(runtimesPath);
+  const [{ runtimes }, requests] = await Promise.all([api(runtimesPath), api(runtimeRequestsPath).catch(() => [])]);
   const rows = runtimes.map(({ id, name, online }) => {
     const row = document.createElement('li');
     const revoke = textNode('button', 'Revoke');
@@ -457,6 +547,7 @@ async function loadRuntimes(message = '') {
     return row;
   });
   runtimeList.replaceChildren(...rows);
+  renderRuntimeRequests((Array.isArray(requests) ? requests : []).filter(PENDING_FIELDS));
   runtimeStatus.textContent = message || (rows.length ? '' : 'No paired runtimes.');
   runtimeSection.hidden = false;
 }
@@ -1756,4 +1847,5 @@ void refreshHistory();
 void refreshTasks();
 void refreshTaskNotices();
 void refreshRuntimes();
+pollRuntimeRequests();
 void refreshMcp();

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { contentText, createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, getCurrentSystemMessage, getSupportedThinkingLevels } from '@earendil-works/pi-ai';
-import { defineDoc, defineExtension, defineTool, ProviderDoc, wrapTool } from '@earendil-works/pi-durable';
+import { defineDoc, defineExtension, defineTool, LiveDoc, ProviderDoc, wrapTool } from '@earendil-works/pi-durable';
 import { createBashTool, createEditTool, createReadTool, createWriteTool } from '@earendil-works/pi-durable/tools';
 import { WORK_TOOL_NAMES } from './work-sessions.mjs';
 
@@ -311,15 +311,82 @@ export function installCodingTools(registry, { images, env = [], timeoutSeconds 
   }));
 }
 
+// The runtime scope of one conversation's admissions, **per submission** (design §1, §4). It used to be a single
+// conversation-wide `{turn, targets}`, which meant a follow-up submission overwrote the scope the turn still running was
+// using - a later turn could widen or empty what an in-flight `runtime_exec` saw. The scope is now keyed by the Pi
+// submission the admission created (`slots`), so an admission writes only its own entry and a tool call reads only its
+// own: the entry a running turn was admitted with cannot be changed by anything admitted afterwards.
+//
+// `slots` rather than a document family, because a conversation's scopes are all read and written at admission, which is
+// one commit: keeping them in one document makes the write atomic and lets the bound be enforced where the writes happen.
+// A document stored by the previous shape has no `slots`, so every read finds nothing and execution fails closed - which
+// is the right answer for a scope this worker cannot place in a submission.
 export const RuntimeAccess = defineDoc({
-  kind: 'manolo.runtime-access', scope: 'conversation', version: 1, initial: () => ({ targets: [] }), checkpointWhen: () => true,
+  kind: 'manolo.runtime-access', scope: 'conversation', version: 1, initial: () => ({ slots: {} }), checkpointWhen: () => true,
 });
+// How many submissions' scopes one conversation keeps. The bound is a safety valve, not a cache policy, and dropping an
+// entry costs an authority (a tool call refuses) rather than granting one - so it is never paid with a *live* turn.
+export const MAX_RUNTIME_SCOPES = 8;
+
+/**
+ * The value an admission writes: its own submission's scope, with settled entries dropped past the bound.
+ * `previous` is the stored document (or the commit's draft), so a caller cannot write a scope it did not read first.
+ *
+ * **Only a settled slot is ever evicted.** `live` is the set of submissions the turn service still holds - a run's placed
+ * inputs - and an entry it names is a turn that may still call `runtime_exec`, so dropping one would deny a live turn its
+ * authority. When the bound is reached and every slot is live, nothing is evicted and `undefined` is returned: the caller
+ * must then admit the turn *without* a runtime scope, which is a refusal of this admission's authority rather than a
+ * silent theft of somebody else's. Both outcomes fail closed; only one of them breaks work that is still running.
+ *
+ * An old-shape document (no `slots`) carries no scope any read can place in a submission, so admission starts from empty
+ * and every existing turn fails closed until it is admitted again - which is the right answer for scope material this
+ * worker cannot attribute.
+ */
+export function runtimeScopes(previous, { submission, turn, targets, live }) {
+  const slots = { ...(previous?.slots ?? {}) };
+  // A submission ID is unique, so re-writing one is a no-op rather than a refresh; deleting first keeps it counted once
+  // and makes the entry the newest for eviction purposes.
+  delete slots[submission];
+  const entries = Object.entries(slots);
+  const room = MAX_RUNTIME_SCOPES - 1;
+  let kept = entries;
+  if (entries.length > room) {
+    // A caller that cannot say what is live makes every slot live: an unrecognised entry is not evidence that its turn is
+    // finished, and confusing the two is how a running turn loses its runtime.
+    const isLive = id => (Array.isArray(live) ? live.includes(id) : true);
+    const evictable = new Set(entries.filter(([id]) => !isLive(id)).slice(0, entries.length - room).map(([id]) => id));
+    kept = entries.filter(([id]) => !evictable.has(id));
+    if (kept.length > room) return undefined;
+  }
+  return Object.fromEntries([...kept, [submission, { submission, turn, targets }]]);
+}
+
+/** The scope of one submission, or nothing when this document does not hold it. */
+export function runtimeScopeOf(access, submission) {
+  const entry = access?.slots?.[submission];
+  return entry?.submission === submission ? entry : undefined;
+}
 
 // The in-pod runtime tool (design §4 "Runtime execution"). It calls the worker's device module in this process instead of
 // its own listener: no HTTP hop, no second credential, and the admission token it presents is the one the worker stored
 // when the relay admitted this very turn. What the tool can therefore never do is decide its own authority - the module
 // re-derives the turn from this worker's store, verifies the stored token against that row, and refuses anything whose
 // turn is no longer running.
+//
+// Which turn, though, is not the conversation's newest admission: it is the submission of this tool call's own run. A
+// conversation can hold a running turn and a queued follow-up at once, and reading "the latest scope" would hand the new
+// turn's authority to the running one's tool call. So the lookup is the same shape the work-session tools use: the run's
+// placed input, and only while it answers exactly one, bound to this tool task's own slot so a replay reads the same
+// submission. Anything else - two inputs, an unplaced input, no slot for this task - resolves nothing and the call is
+// refused.
+async function runtimeScopeFor(api, context) {
+  const live = await api.snapshot(LiveDoc, api.conversationId, context);
+  const inputs = live?.run?.inputs;
+  if (!Array.isArray(inputs) || inputs.length !== 1) return undefined;
+  if (!live.tools?.some(slot => slot.taskId === api.taskId)) return undefined;
+  return runtimeScopeOf(await api.snapshot(RuntimeAccess, api.conversationId, context), inputs[0]);
+}
+
 export function installRuntimeTools(registry, { execute }) {
   if (!execute) return;
   const exec = defineTool({
@@ -333,8 +400,10 @@ export function installRuntimeTools(registry, { execute }) {
       },
     },
     async execute({ target, command, cwd, timeoutSeconds = 30 }, api, context) {
-      const access = await api.snapshot(RuntimeAccess, api.conversationId, context);
-      if (!access?.turn || !access.targets.includes(target)) throw new Error('This runtime is not available for this turn.');
+      const access = await runtimeScopeFor(api, context);
+      if (!access?.turn || !Array.isArray(access.targets) || !access.targets.includes(target)) {
+        throw new Error('This runtime is not available for this turn.');
+      }
       const timeoutMs = timeoutSeconds * 1000;
       // The invocation keeps running after an abort: the command may already have reached the machine, and the receipt
       // that refuses a replay is taken before dispatch. The tool reports the loss, and says not to retry.

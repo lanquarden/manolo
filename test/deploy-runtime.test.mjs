@@ -155,6 +155,15 @@ test('the chart refuses private key material, unpublished kids and malformed pri
     // A worker started with `envFrom` the relay's own Secret imports MANOLO_ADMISSION_PRIVATE_KEY: every pod would hold the
     // power to mint owner admission for any turn, which is the one thing an asymmetric token exists to prevent.
     [{ agents: { ...base.agents, canary: { ...base.agents.canary, secret: 'manolo-relay' } } }, /relay's own Secret/],
+    // The same Secret through a volume mount, which never shows up as an env var: a Blueprint bundle mounted from the
+    // relay's Secret hands the pod the admission private key just as surely as `envFrom` does, so it is refused at render.
+    [{
+      agents: { ...base.agents, canary: { ...base.agents.canary, blueprintsMount: { secret: 'manolo-relay' } } },
+    }, /blueprintsMount.secret is the relay's own Secret/],
+    [{
+      runtimeAgent: 'primary', runtimeIngressFrom: [{ podSelector: { matchLabels: { app: 'companion' } } }],
+      agents: { ...base.agents, primary: { ...base.agents.primary, blueprintsMount: { secret: 'manolo-relay' } } },
+    }, /blueprintsMount.secret is the relay's own Secret/],
     // An empty owner list on a worker the relay addresses is a pod that boots and refuses every turn. A worker nobody
     // addresses may keep one, which is the fail-closed default; these two are indistinguishable in a manifest and fatal at
     // the first turn, so the render refuses them.

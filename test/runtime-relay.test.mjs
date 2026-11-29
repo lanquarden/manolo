@@ -114,10 +114,30 @@ test('authenticated web turn executes on a paired machine, reconnects and revoke
   assert.equal((await post(`${relay.web}/api/runtimes/enroll`, basic('tester'), {})).status, 404);
   const off = await run('off', 'fixture:setup');
   assert.ok(!JSON.parse(off.text).tools.includes('runtime_exec'));
+  const pendingPairings = async () => (await fetch(`${relay.web}/api/runtimes/pending`, { headers: { authorization: owner } })).json();
   const { code } = await (await post(`${relay.web}/api/runtimes/enroll`, owner, {})).json();
   const key = randomKey();
-  const { id } = await (await post(runtimeUrl('enroll'), '', { code, name: 'beast-test', key })).json();
+  // A code entitles a companion to ask; the owner decides. The companion's request is parked with the device name and a key
+  // fingerprint in the workspace, and nothing is paired - or signed - until that owner confirms it (design §14.22).
+  const asked = await post(runtimeUrl('enroll'), '', { code, name: 'beast-test', key });
+  assert.equal(asked.status, 428);
+  assert.deepEqual(await asked.json(), { status: 'approval_required', pairingId: (await pendingPairings())[0].pairingId });
+  const shown = await pendingPairings();
+  assert.equal(shown.length, 1);
+  assert.deepEqual(Object.keys(shown[0]).sort(), ['expiresAt', 'fingerprint', 'name', 'pairingId']);
+  assert.equal(shown[0].name, 'beast-test');
+  assert.match(shown[0].fingerprint, /^[0-9a-f]{16}$/);
+  assert.ok(!JSON.stringify(shown).includes(key), 'the device key never reaches the browser');
+  const approvalPath = `${relay.web}/api/runtimes/pending/${shown[0].pairingId}`;
+  const { id, name } = await (await post(`${approvalPath}/approve`, owner, {})).json();
+  assert.equal(name, 'beast-test');
+  assert.match(id, /^[0-9a-f-]{36}$/);
+  // Approving twice is the same pairing, and the device is enrolled exactly once.
+  assert.deepEqual(await (await post(`${approvalPath}/approve`, owner, {})).json(), { id, name });
+  assert.deepEqual(await pendingPairings(), []);
+  assert.deepEqual(await list(), [{ id, name: 'beast-test', online: false }]);
   const bearer = `Bearer ${key}`;
+  // The code is spent with the claim: a second device cannot present it, whatever it calls itself.
   assert.equal((await post(runtimeUrl('enroll'), '', { code, name: 'second', key: randomKey() })).status, 401);
   assert.equal((await post(runtimeUrl('poll'), owner, {})).status, 401);
   assert.equal((await post(internal + '/v1/runtime/execute', `Bearer ${other}`, {})).status, 403);
@@ -165,6 +185,10 @@ test('authenticated web turn executes on a paired machine, reconnects and revoke
   const companionEnv = { MANOLO_RUNTIME_STATE: join(dir, 'companion'), MANOLO_RUNTIME_ALLOW_LOOPBACK_HTTP: '1' };
   const secondCode = (await (await post(`${relay.web}/api/runtimes/enroll`, owner, {})).json()).code;
   const paired = launch(t, 'src/runtime-companion.mjs', companionEnv, ['pair', relay.device, 'local-companion'], `${secondCode}\n`);
+  // The shipped companion waits for the owner rather than failing on a parked enrolment, so the workspace decides while
+  // its request is outstanding - and the companion's own wire is unchanged: it posted a code once and receives `{id, name}`.
+  const waiting = await until(async () => (await pendingPairings()).find(item => item.name === 'local-companion'), 'the companion\u2019s pairing claim');
+  assert.equal((await post(`${relay.web}/api/runtimes/pending/${waiting.pairingId}/approve`, owner, {})).status, 200);
   assert.deepEqual(await paired.exited, [0, null], paired.logs());
   const companion = launch(t, 'src/runtime-companion.mjs', companionEnv, ['run']);
   await until(async () => (await list())[0].online, 'real companion online');

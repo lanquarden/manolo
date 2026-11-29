@@ -6,7 +6,11 @@
 // unreachable - and the request itself is what refuses it, with the answer that surface has always used. Only a worker
 // that says it speaks another number is refused here, because only then is this process's own wire the wrong one.
 
-export const PROTOCOL_VERSION = 1;
+// The wire version. `2` is S1b: an S1 worker and an S1b relay do not merely differ in detail, they disagree about what a
+// pairing success *is* - S1 forwarded a worker's `200` to the companion, S1b reports success only for a claim the relay
+// approved itself - so an S1 worker under an S1b relay would keep pairing machines on its own word. A number that does not
+// move with that change is a number that cannot refuse it (design §8, §14.23).
+export const PROTOCOL_VERSION = 2;
 
 // The two components that speak it. The name is the whole of what `/healthz` adds besides the number: a probe and an
 // operator both need to know which process answered.
@@ -18,7 +22,7 @@ export const healthz = component => ({ status: 'ok', component, protocol: PROTOC
 
 // The refusal, and its whole contract: `error` is the machine-readable reason, `protocol` is what this relay speaks and
 // `worker` is what the worker reported. Documented in §8, and asserted by `test/protocol.test.mjs`.
-export const protocolSkew = worker => ({ error: 'protocol_skew', protocol: PROTOCOL_VERSION, worker });
+export const protocolSkew = (worker, protocol = PROTOCOL_VERSION) => ({ error: 'protocol_skew', protocol, worker });
 
 const HEALTHZ_BODY_LIMIT = 1024;
 
@@ -51,8 +55,10 @@ async function readSmall(answer) {
  * re-checked within seconds instead of being trusted until the relay restarts.
  *
  * The clock and the fetch are injected so the re-check can be proven without waiting for wall time or spawning a process.
+ * `speaks` is the number the probing side speaks, defaulted to this module's: a comparison is symmetric - a relay one
+ * version behind refuses a worker one version ahead - and both directions are what a rolled-back rollout is.
  */
-export function createProtocolWatch({ fetchImpl = globalThis.fetch, now = Date.now, compatibleMs = 30_000, skewMs = 2_000, timeoutMs = 2_000 } = {}) {
+export function createProtocolWatch({ fetchImpl = globalThis.fetch, now = Date.now, compatibleMs = 30_000, skewMs = 2_000, timeoutMs = 2_000, speaks = PROTOCOL_VERSION } = {}) {
   const seen = new Map();
   // `{ state: 'compatible' | 'skew' | 'unknown', worker? }`. A probe that fails is `unknown`, never `compatible`: the two
   // are only the same to a caller that does not care whether the worker answered.
@@ -65,12 +71,12 @@ export function createProtocolWatch({ fetchImpl = globalThis.fetch, now = Date.n
       });
       const reported = JSON.parse(await readSmall(answer))?.protocol;
       if (!Number.isSafeInteger(reported)) return { state: 'unknown' };
-      return reported === PROTOCOL_VERSION ? { state: 'compatible' } : { state: 'skew', worker: reported };
+      return reported === speaks ? { state: 'compatible' } : { state: 'skew', worker: reported };
     } catch {
       return { state: 'unknown' };
     }
   };
-  const answerOf = entry => entry.state === 'skew' ? protocolSkew(entry.worker) : undefined;
+  const answerOf = entry => entry.state === 'skew' ? protocolSkew(entry.worker, speaks) : undefined;
   return {
     async check(url, { headers, signal } = {}) {
       const cached = seen.get(url);

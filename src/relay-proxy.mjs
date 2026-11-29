@@ -1,4 +1,5 @@
 import { ADMISSION_HEADER, APPROVAL_HEADER, DEVICE_GET, DEVICE_HEADER, DEVICE_SUBMIT } from './authority.mjs';
+import { createHash, randomUUID } from 'node:crypto';
 import { DEVICE_ROUTE, authenticateDevice, loadDeviceGrants, loadDeviceKeys } from './device-auth.mjs';
 import { devicePrincipal } from './principal.mjs';
 import { ENROL_ACTION, REVOKE_ACTION, RUNTIME_NAME, enrolDigest, revokeDigest } from './runtime-action.mjs';
@@ -19,11 +20,20 @@ import { ENROL_ACTION, REVOKE_ACTION, RUNTIME_NAME, enrolDigest, revokeDigest } 
 //   the config does not name never reaches a pod, and a credential never crosses to one: a compromised pod holds a
 //   signature it could not have minted, for one agent and one turn, instead of a bearer it could replay elsewhere. The
 //   pairing approval can only be minted for the owner who started the pairing, for this agent, and bound to the exact
-//   pairing material.
+//   pairing material — and only after that owner has confirmed the claim the worker recorded for it (design §14.22).
 // * **Fail closed on silence.** An unreachable worker is a 503, never an empty success and never a queued write.
+// * **The relay is the authority for a pairing.** A worker's `200` on an enrolment is not an approval: it is reported to
+//   the companion only when this process approved that very claim itself and holds the result, and a `200` nobody approved
+//   is refused and logged once. The claim id an owner acts on is minted here, not accepted from the worker, so a stale
+//   browser click can only decide the claim it was shown.
 
 const MAX_DEVICE_BODY = 32 * 1024;
 const MAX_RUNTIME_BODY = 64 * 1024;
+// The owner's decision on a claim this relay recorded, addressed by the id it minted for that claim.
+const PENDING_APPROVE_ROUTE = /^\/api\/runtimes\/pending\/([0-9a-f-]{36})\/approve$/;
+const PENDING_DENY_ROUTE = /^\/api\/runtimes\/pending\/([0-9a-f-]{36})\/deny$/;
+const PENDING_PATH = '/api/runtimes/pending';
+const PAIRING_ID = /^[0-9a-f-]{36}$/;
 // The runtime routes as the relay serves them. `execute` is worker-authenticated; `enroll`, `poll` and `result` are not,
 // because their callers are a companion with no session and a device with no worker token.
 const COMPANION_ROUTE = /^\/v1\/runtime\/(enroll|poll|result)$/;
@@ -220,11 +230,13 @@ export function createDeviceIngress({ device, agents, forward, mint, admit }) {
 
 /**
  * The runtime ingress: the companion's three routes, the owner's runtime inventory and pairing, and the agent's execute.
- * The pairing approval is minted here - the relay is the only component that knows who is asking - and the worker
- * verifies it against the exact action it is about to perform.
+ * The pairing approval is minted here - the relay is the only component that knows who is asking - but only *after* the
+ * owner has confirmed the device: a companion's enrolment records a claim in the worker, the owner sees the device's name
+ * and key fingerprint, and the approval is minted over the recorded claim when they approve it (design §1, §4, §13.15).
+ * The relay therefore never signs pairing material no owner has been shown, and the key itself never reaches a browser.
  *
  * `mint({owner, agent, action, digest})` returns an approval token; `forward(agent, request)` proxies; `ownerAllowed(name)`
- * says whether this owner is the runtime agent's own.
+ * says whether this owner is the runtime agent's own;
  */
 export function createRuntimeIngress({ agent, forward, mint, ownerAllowed }) {
   // Construction is where trusted configuration is checked, exactly as it was on the runtime relay this replaces: a
@@ -238,6 +250,26 @@ export function createRuntimeIngress({ agent, forward, mint, ownerAllowed }) {
   // belongs to did not. Nothing about a paired device - its id, its name, its key, whether it is online - is here.
   const pairings = new Map();
   const MAX_PAIRINGS = 32;
+  // The claims a live code has collected, by the id **this process** minted for each: what the owner is shown and, when
+  // they approve, what the approval is minted over. The digest material (`code`, `name`, `key`) is held here because it
+  // exists nowhere else - the worker records the digest, not the key - and it is what the relay retries the enrolment
+  // with. A claim is frozen the moment it is recorded: nothing about the material an owner is shown can change after they
+  // have seen it, and the id is the relay's own rather than one the worker supplied, so a stale click cannot make this
+  // process sign material for a device nobody confirmed. It expires with the code, and is never rendered with its key:
+  // the browser sees `fingerprint`, a short hash of it.
+  const pending = new Map();
+  // The enrolment each decided claim produced, kept beside the (immutable) claim until it expires: that is what makes a
+  // second approval idempotent and what lets the companion's own unchanged retry collect a pairing whose approval answer
+  // was lost. Stored apart from the claim so a late `428` for the same code cannot unset a decision already made.
+  const settled = new Map();
+  const MAX_PENDING = 32;
+  // One decision per claim at a time. Two concurrent approvals would otherwise both read "undecided", both mint, and the
+  // second could replace the first's result; a refusal could likewise land in the middle of an approval the worker is
+  // already acting on.
+  const decisions = new Map();
+  const FINGERPRINT_HEX = 16;
+  // Domain-separated, so the digest a browser sees cannot be confused with any other hash this system takes of a key.
+  const fingerprint = key => createHash('sha256').update(`manolo.runtime.fingerprint\u0000${key}`).digest('hex').slice(0, FINGERPRINT_HEX);
 
   const remember = (code, owner, expires) => {
     if (pairings.size >= MAX_PAIRINGS) pairings.delete(pairings.keys().next().value);
@@ -254,6 +286,63 @@ export function createRuntimeIngress({ agent, forward, mint, ownerAllowed }) {
     }
     return entry;
   };
+  const prunePending = () => {
+    for (const [id, claim] of pending) {
+      if (Number.isSafeInteger(claim.expires) && claim.expires > Date.now()) continue;
+      pending.delete(id);
+      settled.delete(id);
+    }
+  };
+  // An unknown or expired id is the same answer: the claim the owner is acting on no longer exists, so nothing is signed.
+  const claimById = id => {
+    prunePending();
+    return pending.get(id);
+  };
+  const resultOf = claim => (claim === undefined ? undefined : settled.get(claim.pairingId));
+  const claimByCode = code => {
+    prunePending();
+    return [...pending.values()].find(claim => claim.code === code);
+  };
+  // The companion's retry is matched against the claim the relay recorded - the same code, name and key it forwarded - and
+  // never against what this request says, so a retry that changes the material is not the claim that was decided.
+  const claimFor = claimed => {
+    const claim = claimByCode(claimed.code);
+    return claim !== undefined && claim.name === claimed.name && claim.key === claimed.key ? claim : undefined;
+  };
+  // Decisions on one claim run one after another. `previous.then(run, run)` runs the next decision whether or not the
+  // previous one refused, and the queue holds a promise that never rejects, so one failure cannot poison the next.
+  const serialized = (id, run) => {
+    const next = (decisions.get(id) ?? Promise.resolve()).then(run, run);
+    const tail = next.then(() => {}, () => {});
+    decisions.set(id, tail);
+    void tail.then(() => { if (decisions.get(id) === tail) decisions.delete(id); });
+    return next;
+  };
+  // Recorded once per code, and frozen: a second `428` for the same code keeps the claim the owner was shown rather than
+  // replacing it, and nothing can change the material an approval will be minted over. Only a settled record is ever
+  // dropped for room - an undecided claim is a decision the owner is being asked to make - and a full set of undecided
+  // claims refuses the park instead of forgetting one of them.
+  const rememberClaim = ({ entry, claimed, workerId }) => {
+    prunePending();
+    const existing = claimByCode(claimed.code);
+    if (existing !== undefined) return existing;
+    if (pending.size >= MAX_PENDING) {
+      const decided = [...pending.values()].find(claim => resultOf(claim) !== undefined);
+      if (decided === undefined) return undefined;
+      pending.delete(decided.pairingId);
+      settled.delete(decided.pairingId);
+    }
+    const claim = Object.freeze({
+      pairingId: randomUUID(), workerId, owner: entry.owner, code: claimed.code, name: claimed.name, key: claimed.key,
+      digest: enrolDigest({ agent, code: claimed.code, name: claimed.name, key: claimed.key }),
+      fingerprint: fingerprint(claimed.key), expires: entry.expires,
+    });
+    pending.set(claim.pairingId, claim);
+    return claim;
+  };
+  // Said once per process: a worker answering success for an unapproved enrolment is the failure this surface exists to
+  // catch, and one line is what an operator needs. Never the key, never the digest, never a token.
+  let refusedUnapproved = false;
 
   // Forwarded as the worker's own caller: this process holds the worker token, the caller of this route does not.
   const asWorker = (path, { owner, method = 'GET', body, contentType, headers } = {}) =>
@@ -282,6 +371,87 @@ export function createRuntimeIngress({ agent, forward, mint, ownerAllowed }) {
     try {
       if (req.method === 'GET' && path === '/api/runtimes') {
         answer = await asWorker(path, { owner: asserted });
+      } else if (req.method === 'GET' && path === PENDING_PATH) {
+        // What the owner is being asked to confirm: the name the device claims and a short fingerprint of its key. The key
+        // never crosses into the browser, so a browser compromise cannot yield a pairing credential, and the fingerprint is
+        // only a way to tell two devices apart. A claim that has been decided is no longer offered, whatever its result.
+        prunePending();
+        return write(res, 200, [...pending.values()]
+          .filter(claim => claim.owner === asserted && resultOf(claim) === undefined)
+          .sort((left, right) => left.expires - right.expires)
+          .map(claim => ({ pairingId: claim.pairingId, name: claim.name, fingerprint: claim.fingerprint, expiresAt: claim.expires })));
+      } else if (req.method === 'POST' && (PENDING_APPROVE_ROUTE.test(path) || PENDING_DENY_ROUTE.test(path))) {
+        const read = await readBody(req, 1024);
+        if (read.error) throw fail(read.error);
+        if (!exact(parseJson(read.bytes), [])) throw fail(400);
+        // The id is the one this relay minted when it recorded the claim. An id the worker supplied names nothing here, and
+        // an unknown or expired one is refused before anything is signed or forwarded.
+        const id = (PENDING_APPROVE_ROUTE.exec(path) ?? PENDING_DENY_ROUTE.exec(path))[1];
+        const known = claimById(id);
+        // Only the owner the code was minted for can decide its claim.
+        if (!known || known.owner !== asserted) throw fail(404);
+        const decision = await serialized(known.pairingId, async () => {
+          // Read again under the claim's own lock: the queue may have been entered before an earlier decision settled it.
+          const claim = claimById(id);
+          if (!claim || claim.owner !== asserted) throw fail(404);
+          const enrolled = resultOf(claim);
+          if (PENDING_DENY_ROUTE.test(path)) {
+            // A claim that has already been approved is not pending: the device is paired, and taking it away is a
+            // revocation - a different action with its own approval - not the withdrawal of a request.
+            if (enrolled !== undefined) throw fail(404);
+            // Refusal is final for this claim and this code: the relay forgets both first, so no approval can be minted
+            // even if the worker is unreachable, and then tells the worker to drop the claim it recorded. A worker that
+            // refuses (already gone, or restarted) changes nothing that matters - the pairing cannot complete either way.
+            pending.delete(id);
+            settled.delete(id);
+            pairings.delete(claim.code);
+            try {
+              await asWorker(`${PENDING_PATH}/${claim.workerId}/deny`, {
+                owner: asserted, method: 'POST', body: Buffer.from('{}'), contentType: 'application/json',
+              });
+            } catch {
+              // Best effort by design: the relay's own record is already gone.
+            }
+            return { status: 200, body: { ok: true } };
+          }
+          // Approving twice is the same pairing: a claim that has already been enrolled answers with the enrolment it
+          // produced and mints nothing, so a second click cannot create a second device.
+          if (enrolled !== undefined) return { status: 200, body: enrolled };
+          // The approval is minted over the claim the owner was shown, for the owner who asked for the code and this
+          // agent, and the enrolment is retried here, by the relay, so the companion's contract does not change: it
+          // presented a code and a name, and the device ends up paired with the same wire, one owner decision later.
+          const approval = mint({ owner: claim.owner, agent, action: ENROL_ACTION, digest: claim.digest });
+          const retried = await asWorker('/v1/runtime/enroll', {
+            method: 'POST',
+            body: Buffer.from(JSON.stringify({ code: claim.code, name: claim.name, key: claim.key })),
+            contentType: 'application/json',
+            headers: { [APPROVAL_HEADER]: approval },
+          });
+          if (retried.status !== 200) {
+            // The worker refused the claim (expired with the code, spent, or a name/key already paired). The claim is gone
+            // whatever the reason, so the owner is told the pairing is no longer pending rather than left to retry a
+            // decision that can never land.
+            pending.delete(id);
+            settled.delete(id);
+            pairings.delete(claim.code);
+            throw fail(404);
+          }
+          const paired = parseJson(retried.body);
+          if (!isObject(paired) || typeof paired.id !== 'string' || typeof paired.name !== 'string') {
+            pending.delete(id);
+            settled.delete(id);
+            pairings.delete(claim.code);
+            throw fail(503);
+          }
+          // The result is kept until the code expires: that is what makes a second approval idempotent, and what lets the
+          // companion's own unchanged retry receive the `{id, name}` its enrolment would have returned had it been
+          // approved while the request was open.
+          settled.set(claim.pairingId, { id: paired.id, name: paired.name });
+          // The code is spent, so no other device can present it and no second claim can be created for it.
+          pairings.delete(claim.code);
+          return { status: 200, body: settled.get(claim.pairingId) };
+        });
+        return write(res, decision.status, decision.body);
       } else if (req.method === 'POST' && path === '/api/runtimes/enroll') {
         // An empty body is the whole request, checked before anything is minted or forwarded.
         const read = await readBody(req, 1024);
@@ -328,55 +498,97 @@ export function createRuntimeIngress({ agent, forward, mint, ownerAllowed }) {
     if (read.error === 415) return rejectIn(res, 415, 'unsupported_media_type');
     if (read.error === 413) return rejectIn(res, 413, 'payload_too_large');
     if (read.error === 400) return rejectIn(res, 400, 'bad_request');
-    let headers;
     let body = read.bytes;
+    let claimed;
+    let entry;
     if (path === '/v1/runtime/enroll') {
-      // Pairing is the privileged action: the relay proves the owner sanctioned *this* pairing material, and the worker
-      // verifies that approval against the body it is about to act on. The code is what names the owner.
-      const claimed = parseJson(body);
+      claimed = parseJson(body);
       if (!exact(claimed, ENROL_FIELDS) || typeof claimed.code !== 'string' || !PAIRING_KEY.test(claimed.code) ||
           typeof claimed.name !== 'string' || !RUNTIME_NAME.test(claimed.name) ||
           typeof claimed.key !== 'string' || !PAIRING_KEY.test(claimed.key)) {
         return rejectIn(res, 400, 'bad_request');
       }
-      const entry = pairing(claimed.code);
-      // An unknown or expired code is the same answer the relay gave before it held any device state: the pairing cannot
-      // be completed. No approval is minted, so nothing reaches the worker at all.
+      // A companion whose enrolment was parked until the owner decided retries the identical request. The decision and its
+      // result are replayed here - the same `{id, name}`, no second enrolment, nothing minted - which is how an unchanged
+      // companion collects the 200 its enrolment would have returned had it been approved while the request was open. A
+      // retry that changes the name or the key is not that claim, and falls through to the ordinary path, which refuses the
+      // settled code it is carrying.
+      const decided = claimFor(claimed);
+      if (decided !== undefined && resultOf(decided) !== undefined) return write(res, 200, resultOf(decided));
+      // An unknown or expired code is the same answer the relay gave before it held any device state: the pairing cannot be
+      // completed. Nothing is forwarded, so no claim is recorded for a code the worker would refuse anyway.
+      entry = pairing(claimed.code);
       if (!entry) return rejectIn(res, 401, 'Request rejected');
-      headers = {
-        [APPROVAL_HEADER]: mint({
-          owner: entry.owner, agent, action: ENROL_ACTION,
-          digest: enrolDigest({ agent, code: claimed.code, name: claimed.name, key: claimed.key }),
-        }),
-      };
     }
     let answer;
     try {
       answer = await forward(agent, {
         method: 'POST', path, body, contentType: read.type,
-        // The companion's own key travels unchanged; it is the pairing credential, and the worker is what checks it.
-        ...(path === '/v1/runtime/enroll'
-          ? { headers }
-          : { authorization: req.headersDistinct.authorization?.[0] }),
+        // The companion's own key travels unchanged; it is the pairing credential, and the worker is what checks it. The
+        // enrolment itself carries no approval: nothing about this device has been shown to the owner yet, so there is
+        // nothing an owner could have sanctioned. The worker records the claim and answers 428 with the id the owner's
+        // decision will name.
+        ...(path === '/v1/runtime/enroll' ? {} : { authorization: req.headersDistinct.authorization?.[0] }),
       });
     } catch (error) {
       return structured(error, res, () => rejectIn(res, 503, 'Service unavailable'));
     }
-    // A spent code is spent: the pairing is over, and a replay is refused by the worker rather than re-approved here.
-    if (path === '/v1/runtime/enroll' && answer.status === 200) pairings.delete(parseJson(body).code);
+    if (path === '/v1/runtime/enroll' && answer.status === 428) {
+      const asked = parseJson(answer.body);
+      // The worker parked the claim it recorded, and this is where the relay records its own view of it: the material the
+      // worker hashed, the fingerprint of the key (never the key itself, outside this process) and an id minted here. The
+      // worker's own id is kept only to withdraw the claim it recorded; what the owner sees, and what a decision names, is
+      // this process's. A `428` for a code that already has a claim cannot replace or unset it, so a late park cannot undo
+      // a decision the owner already made.
+      if (isObject(asked) && asked.status === 'approval_required' && typeof asked.pairingId === 'string' &&
+          PAIRING_ID.test(asked.pairingId) && Number.isSafeInteger(entry.expires)) {
+        const claim = rememberClaim({ entry, claimed, workerId: asked.pairingId });
+        if (claim === undefined) return rejectIn(res, 503, 'Service unavailable');
+        // A park that arrives *after* the owner decided - a request that was in flight while the approval landed - is
+        // answered with the decision rather than with a notice that would leave the companion waiting on a claim that is
+        // already over. It changes nothing about the claim: the material and the result are the ones already recorded.
+        const paired = resultOf(claim);
+        if (paired !== undefined) return write(res, 200, paired);
+        return write(res, 428, { status: 'approval_required', pairingId: claim.pairingId });
+      }
+    }
+    // A worker's `200` is not an approval. Enrolment succeeds for the companion only for a claim this relay approved itself
+    // and holds the result of - the one path in which a person was shown this device's name and key fingerprint. A worker
+    // that reports success for an enrolment nobody approved is refused instead of passed through, because a compromised
+    // pod could otherwise activate a machine on the strength of its own answer.
+    if (path === '/v1/runtime/enroll' && answer.status === 200) {
+      const approved = claimFor(claimed);
+      const paired = resultOf(approved);
+      if (paired !== undefined) return write(res, 200, paired);
+      // Once per process, and never with any key material: the fact is what an operator needs, the device is not.
+      if (!refusedUnapproved) {
+        refusedUnapproved = true;
+        console.warn('Manolo relay: a runtime worker reported a completed enrolment this relay never approved; refusing it.');
+      }
+      return rejectIn(res, 503, 'Service unavailable');
+    }
     return pass(res, answer);
   }
 
   // The agent's own execution, relayed. The relay decides nothing about it beyond which agent may ask: the admission
-  // token that arrives is verified by the worker against its own turn store, and the turn's liveness is the worker's own
-  // row - there is no relay lease to consult (design §1, §4).
+  // token that arrives is verified by the worker against its own turn store, and liveness is the worker's own turn
+  // service - there is no relay lease to consult (design §1, §4).
   async function execute(req, res, caller) {
     if (caller !== agent) throw fail(403);
     const read = await readBody(req, MAX_RUNTIME_BODY);
     if (read.error) throw fail(read.error);
+    // The caller's own admission token crosses unchanged, and is the only token the worker will verify for this request.
+    // It used to be dropped here, which left the worker with nothing presented and made it fall back to the token it stored
+    // when the turn was admitted - so a caller could not tell that the credential it presented had been ignored, and a
+    // fresh-but-different token was never checked. Exactly one value is forwarded; an ambiguous or duplicated header is
+    // forwarded as none, which the worker refuses.
+    const admission = req.headersDistinct[ADMISSION_HEADER];
     let answer;
     try {
-      answer = await forward(agent, { method: 'POST', path: '/v1/runtime/execute', body: read.bytes, contentType: read.type });
+      answer = await forward(agent, {
+        method: 'POST', path: '/v1/runtime/execute', body: read.bytes, contentType: read.type,
+        headers: admission?.length === 1 ? { [ADMISSION_HEADER]: admission[0] } : {},
+      });
     } catch (error) {
       // A structured refusal about the worker (a version skew) keeps its own status and body; anything else is the
       // runtime surface's own 503.

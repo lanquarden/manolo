@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -12,7 +12,7 @@ import { test } from 'node:test';
 import { key } from '../src/relay-config.mjs';
 import { loadWorkBlueprints, sealBlueprintSnapshot } from '../src/work-blueprints.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
-import { RELAY_ENV, workerEnv } from '../fixtures/admission.mjs';
+import { RELAY_ENV, turnHeaders, workerEnv } from '../fixtures/admission.mjs';
 
 const cwd = new URL('../', import.meta.url);
 const secret = () => randomBytes(24).toString('hex');
@@ -1872,4 +1872,97 @@ test('the relay offers the admission contract and refuses runless results only a
   assert.equal((await call(parked.id, 'settle', { executionId: parkedExecution, outcome: 'done', summary: 'answered', run: 1 }, 'parked-settle')).status, 200);
   assert.equal(read(parked.id).status, 'done');
   await relay.relay.end();
+});
+
+// A turn's `(owner, clientId)` is immutable once admitted, so the scope a Task request is filed under is a pure function of
+// the turn key and the agent - which is why the relay resolves it once and reuses it instead of costing a worker
+// round-trip on every create, list and settle.
+test('the turn scope a Task request is filed under is resolved once and then reused', { timeout: 60_000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'manolo-task-scope-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const env = { CANARY_TOKEN: secret(), OWNER_PASSWORD: secret() };
+  const configPath = join(root, 'relay.json');
+  const paths = [];
+  // Every request the relay makes to the worker crosses this proxy, so the count is observed rather than assumed.
+  let workerUrl = 'http://127.0.0.1:1';
+  const proxy = createServer(async (req, res) => {
+    paths.push(req.url);
+    try {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const response = await fetch(workerUrl + req.url, {
+        method: req.method,
+        headers: Object.fromEntries(Object.entries(req.headers)
+          .filter(([name]) => ['authorization', 'content-type', 'idempotency-key', 'x-manolo-owner', 'x-manolo-admission'].includes(name))),
+        // A GET carries no body, and a request built with an empty one is refused before it is sent.
+        ...(chunks.length > 0 && { body: Buffer.concat(chunks) }),
+      });
+      const body = await response.text();
+      res.writeHead(response.status, { 'content-type': 'application/json' });
+      res.end(body);
+    } catch {
+      res.writeHead(503).end();
+    }
+  }).listen(0, '127.0.0.1');
+  await once(proxy, 'listening');
+  t.after(() => proxy.close());
+
+  const worker = start(t, 'worker', {
+    MANOLO_AGENT_ID: 'canary', MANOLO_AGENT_TOKEN: env.CANARY_TOKEN, MANOLO_DATA_DIR: join(root, 'worker'),
+    MANOLO_MODE: 'fixture', MANOLO_CODING_TOOLS: '0', PORT: '0',
+  });
+  workerUrl = addr(await worker.port(/worker listening on (\d+)/));
+  await writeFile(configPath, JSON.stringify({
+    agents: { canary: { url: addr(proxy.address().port), tokenEnv: 'CANARY_TOKEN' } },
+    owners: { owner: { agent: 'canary', passwordEnv: 'OWNER_PASSWORD' } }, routes: [], inbox: [],
+  }));
+  const relay = start(t, 'relay', {
+    ...env, MANOLO_RELAY_CONFIG: configPath, MANOLO_DATA_DIR: join(root, 'relay'),
+    MANOLO_WORK_SESSION_AGENT: 'canary', PORT: '0', MANOLO_INTERNAL_PORT: '0',
+  });
+  const internal = addr(await relay.port(/internal listening on .*:(\d+)/));
+
+  // A turn on the worker, admitted under a browser owner this relay serves: the same shape the web proxy produces.
+  const clientId = 'scope-turn';
+  const turn = createHash('sha256').update(JSON.stringify(['web', 'owner', 'canary', clientId])).digest('hex');
+  const admitted = await fetch(`${workerUrl}/v1/turns/${turn}`, {
+    method: 'PUT',
+    headers: {
+      'content-type': 'application/json',
+      // The relay's worker credential plus the owner and admission a web admission carries.
+      authorization: `Bearer ${env.CANARY_TOKEN}`,
+      ...turnHeaders({ turn, owner: 'owner', agent: 'canary', input: 'Plan the day' }),
+    },
+    body: JSON.stringify({ sessionId: createHash('sha256').update(JSON.stringify(['web-session', 'owner', 'canary'])).digest('hex'),
+      text: 'Plan the day', clientId }),
+  });
+  assert.equal(admitted.status, 202, await admitted.clone().text());
+  const scopePath = `/v1/turns/${turn}/scope`;
+  // The relay's own worker credential, as the orchestrator's Task tools present it.
+  const asAgent = { authorization: `Bearer ${env.CANARY_TOKEN}` };
+  const create = (key, title) => fetch(`${internal}/v1/tasks`, {
+    method: 'POST',
+    headers: { ...asAgent, 'content-type': 'application/json', 'idempotency-key': key },
+    // `notBefore` keeps the scheduler out of the way: this case is about the scope lookup, not about dispatching.
+    body: JSON.stringify({ turnId: turn, title, task: 'Write the plan', notBefore: Date.now() + 3_600_000 }),
+  });
+  const created = await create('scope-op-one', 'First');
+  assert.equal(created.status, 200, await created.clone().text());
+  assert.equal(paths.filter(path => path === scopePath).length, 1, 'the first Task request resolves the scope');
+
+  // A second Task on the same turn, and the ledger list, answer from the cache: the turn cannot have changed owner or
+  // client id since it was admitted.
+  assert.equal((await create('scope-op-two', 'Second')).status, 200);
+  const listed = await fetch(`${internal}/v1/tasks?turnId=${turn}`, { headers: asAgent });
+  assert.equal(listed.status, 200, await listed.clone().text());
+  assert.deepEqual((await listed.json()).tasks.map(row => row.title).sort(), ['First', 'Second']);
+  assert.equal(paths.filter(path => path === scopePath).length, 1, 'and nothing asks the worker again');
+
+  // A turn the worker does not hold is still refused, and is not cached: the answer stays 404 rather than becoming a
+  // remembered success or a remembered refusal.
+  const unknown = createHash('sha256').update('no such turn').digest('hex');
+  const missing = () => fetch(`${internal}/v1/tasks?turnId=${unknown}`, { headers: asAgent });
+  assert.equal((await missing()).status, 404);
+  assert.equal((await missing()).status, 404);
+  assert.equal(paths.filter(path => path === `/v1/turns/${unknown}/scope`).length, 2, 'a refusal is not cached');
 });

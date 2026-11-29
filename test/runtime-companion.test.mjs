@@ -186,6 +186,27 @@ test('pairs on stdin, persists restricted state, and executes authenticated jobs
   assert.doesNotMatch(environment, /launcher-secret-marker|MANOLO_RUNTIME_STATE|MANOLO_RUNTIME_ALLOW_LOOPBACK_HTTP/);
 });
 
+test('a parked enrolment waits for the owner instead of failing', options, async t => {
+  let asked = 0;
+  const f = await fixture(t, ({ path }) => {
+    assert.equal(path, route('enroll'));
+    asked += 1;
+    // The worker parks the claim and answers 428 until a person confirms the name and fingerprint in the workspace. The
+    // companion neither learns why nor sends anything new: it repeats the same request until it is answered.
+    return asked < 2 ? [428, { status: 'approval_required', pairingId: id(9) }] : enrolled;
+  });
+  const result = await f.cli(['pair', f.origin, 'beast'], { input: `${code}\n` }).done;
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /Waiting for the owner to approve this device/);
+  assert.equal(asked, 2);
+  const [first, second] = f.requests.filter(request => request.path === route('enroll')).map(({ body }) => body);
+  // The retried request is byte-for-byte the one the owner's decision was taken about - no approval ever travels here.
+  assert.deepEqual(second, first);
+  const state = JSON.parse(await readFile(join(f.state, 'pairing.json'), 'utf8'));
+  assert.deepEqual(state, { origin: f.origin, key: first.key });
+  assertSecretFree(result, code, first.key);
+});
+
 test('requires HTTPS by default, does not forward enrollment through redirects, and refuses exposed local state', options, async t => {
   let redirect = true;
   const f = await fixture(t, () => redirect ? [307, undefined, { location: '/must-not-follow' }] : enrolled);
