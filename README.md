@@ -41,6 +41,10 @@ Use Node 24. Open the printed URL, which redirects to the sign-in page, and sign
 3. Create a bot with BotFather, start a DM to it, and obtain your numeric user/chat ID from a trusted Bot API `getUpdates` response. Use a bot with no webhook or other poller. Put exactly one entry in `relayConfig.routes`, e.g. `{transport: telegram, userId: '123456', chatId: '123456', agent: primary}` with your actual ID. Telegram retains undelivered updates for a limited time; the PoC has no automated cursor repair for a bot left idle for a week or more.
 4. Review the rendered manifests before registering a release in Flux. Use a port-forward for the first browser smoke test (`kubectl -n manolo port-forward svc/manolo-relay 8080:8080`), never plaintext Basic Auth on a shared network. A family rollout should put the UI behind HTTPS and integrate the internal OIDC gateway rather than distribute permanent Basic credentials. Then verify a real Telegram DM on the new bot, a denied sender, a directed inbox note, and a canary-pod restart before adding any family accounts. Scale, backups and data retention should be settled before migration; worker PVCs contain conversation data.
 
+### Update a development worker in place
+
+See [In-place worker updates](docs/worker-updates.md) to enable the launcher, stage a reviewed worker commit, activate it after current work drains, or roll back its code without recreating the pod.
+
 ### MCP configuration
 
 Each worker keeps its servers in `<data>/mcp.json`; Helm's `agents.<id>.mcpServers` is only a **seed** for a fresh volume. Edit the file in the Dashboard's **MCP servers** card (or let the agent write it) and the change applies in place:

@@ -1,0 +1,29 @@
+# In-place development worker updates
+
+Use this for a dedicated Manolo development worker with its own PVC. An update replaces the **worker process** inside the running container; it does not replace the pod, browser sidecar, relay, or any other worker. There is a brief interruption at the switch. Helm, Kubernetes credentials, a registry push, and a fresh image pull are not needed for each compatible change.
+
+## Bootstrap once
+
+1. From a clean checkout of the reviewed upstream `main` commit containing the launcher, build and publish the normal image with `--build-arg MANOLO_BUILD_REVISION="$(git rev-parse HEAD)"`. The revision must describe the content you actually built. Verify the published image digest as for an ordinary rollout.
+2. Set that digest on the development worker and set `agents.<id>.inPlaceUpdates: true` in Helm. Leave this off elsewhere. The paired runtime worker cannot opt in. Roll out the chart normally once; no new Secrets, RBAC or mounts are needed.
+3. Verify `manolo-update status` shows `active: "image"`, the expected `imageRevision`, and `busy: false`.
+
+## Develop → review → activate
+
+1. Have Manolo develop and test in a separate checkout in its workspace, then open a PR. Review and merge as usual. Use the resulting **full upstream `main` SHA**, not the PR head or a moving branch name.
+2. Ask Manolo to run `manolo-update stage <sha>` and report the SHA. Staging fetches public upstream `main` without GitHub credentials, extracts `src/` into a side-by-side tree on the PVC, and uses the image's dependencies. It doesn't run candidate code, build an image, or restart anything.
+3. After Manolo's staging turn has answered, run from your workstation (substitute your worker name and reviewed SHA):
+
+   ```sh
+   kubectl -n manolo exec deploy/manolo-canary -c worker -- manolo-update activate <sha>
+   kubectl -n manolo exec deploy/manolo-canary -c worker -- manolo-update status
+   ```
+
+   Activate from **outside** a Manolo turn: running it synchronously in that turn would make the drain wait for its own caller. During draining, new writes get `503 worker_updating`; poll existing work or retry new work after the switch. If work hasn't drained after 45 seconds, the launcher abandons the switch and resumes admission on the same process. There is no force option.
+4. Confirm `active` matches the SHA and send a smoke turn. A candidate that fails startup/health checks is not left running; the launcher tries the last healthy code and then the image. `manolo-update rollback` selects the previous revision; `manolo-update rollback image` selects the baked worker. Both drain first. These commands replace **code only** and never rewind SQLite or the workspace.
+
+## When to use a normal rollout instead
+
+- Stage checks commit ancestry and rejects changes to image/dependency manifests, deployment files, launcher code, the protocol file, stores, and relay entrypoint/config/web files. This is a guardrail, not proof of compatibility. Use a normal rollout for any change that also needs a relay update, data migration (including Pi task or document formats), different dependencies, image tooling, or runtime configuration. The health check is a startup check, not a substitute for the PR tests or a smoke turn.
+- A new image built from a different commit starts in its own release directory, not on the old image's overlay. To disable the path entirely, remove `inPlaceUpdates` or set it to `false` and do a normal rollout. Old staged trees are kept under `/data/.manolo-update/<imageRevision>/`; they cost disk space but don't affect another image's selection.
+- Staging and activation are separate operator steps, **not a security boundary**. The development worker has the same Unix identity as the launcher and can write to the update directory and use its local socket. Treat its PVC and credentials as belonging to the development worker; never grant it upstream merge or cluster access for this workflow.
