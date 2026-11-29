@@ -883,6 +883,8 @@ async function workerApi(agent, path, { method = 'GET', body, maxBytes = 256 * 1
 
 // The panel renders what it gets, so the relay projects a worker's inventory onto the fields it reads: a version skew or
 // a malformed row becomes 503 instead of a null a template would dereference.
+const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
 function capabilityInventory(value) {
   const text = (item, key, limit = 4096) => (typeof item?.[key] === 'string' ? item[key].slice(0, limit) : undefined);
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw fail(503);
@@ -910,19 +912,41 @@ function capabilityInventory(value) {
       ...(text(item, 'description', 200) !== undefined && { description: text(item, 'description', 200) }),
       ...(text(item, 'source', 64) !== undefined && { source: text(item, 'source', 64) }),
     }, 128),
-    // The catalog for creating work, forwarded exactly as the worker filtered it. The limit is the validated configured
-    // maximum for both Blueprint formats, so this projection can never hide a row that create_task still accepts.
-    blueprints: rows('blueprints', item => typeof item?.id === 'string' && {
-      id: item.id.slice(0, 64),
-      ...(text(item, 'description', 200) !== undefined && { description: text(item, 'description', 200) }),
-      ...(text(item, 'profile', 64) !== undefined && { profile: text(item, 'profile', 64) }),
+    // The catalog for creating work, forwarded as the worker filtered it. The limit is the validated configured maximum
+    // for both Blueprint formats, so this projection can never hide a row that create_task still accepts. `tools` stays
+    // absent when the worker omitted the detail, and stays `null` when the Blueprint uses the worker's default set.
+    blueprints: rows('blueprints', item => {
+      if (typeof item?.id !== 'string') return undefined;
+      const profile = item.profile && typeof item.profile === 'object' && typeof item.profile.id === 'string'
+        ? {
+          id: item.profile.id.slice(0, 64),
+          ...(text(item.profile, 'model', 128) !== undefined && { model: text(item.profile, 'model', 128) }),
+          ...(THINKING_LEVELS.includes(item.profile.thinkingLevel) && { thinkingLevel: item.profile.thinkingLevel }),
+        } : undefined;
+      const repository = item.repository && typeof item.repository === 'object' && typeof item.repository.name === 'string'
+        ? { name: item.repository.name.slice(0, 64), base: text(item.repository, 'base', 128) ?? '' } : undefined;
+      const files = Array.isArray(item.files) ? item.files.slice(0, 8).flatMap(file =>
+        typeof file?.path === 'string'
+          ? [{ path: file.path.slice(0, 256), bytes: Number.isSafeInteger(file.bytes) && file.bytes >= 0 ? file.bytes : 0 }]
+          : []) : undefined;
+      const tools = Array.isArray(item.tools)
+        ? item.tools.slice(0, 64).flatMap(tool => typeof tool === 'string' ? [tool.slice(0, 64)] : []) : item.tools;
+      return {
+        id: item.id.slice(0, 64),
+        ...(item.role === 'task' || item.role === 'conversation' ? { role: item.role } : {}),
+        ...(text(item, 'description', 200) !== undefined && { description: text(item, 'description', 200) }),
+        ...(profile && { profile }),
+        ...(tools === null && { tools: null }),
+        ...(Array.isArray(tools) && { tools }),
+        ...(files !== undefined && { files }),
+        ...(repository && { repository }),
+      };
     }, TASK_CATALOG_LIMIT),
     profiles: optionalRows('profiles', item => typeof item?.id === 'string' && {
       id: item.id.slice(0, 64),
       ...(text(item, 'description', 200) !== undefined && { description: text(item, 'description', 200) }),
       ...(text(item, 'model', 128) !== undefined && { model: text(item, 'model', 128) }),
-      ...(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(item?.thinkingLevel) &&
-        { thinkingLevel: item.thinkingLevel }),
+      ...(THINKING_LEVELS.includes(item?.thinkingLevel) && { thinkingLevel: item.thinkingLevel }),
     }, TASK_PROFILE_LIMIT),
     agentsFiles: rows('agentsFiles', item => typeof item?.path === 'string' && {
       path: item.path.slice(0, 1024),

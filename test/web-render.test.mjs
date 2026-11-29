@@ -3,6 +3,9 @@ import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { readCapabilities } from '../src/capabilities.mjs';
+import { loadWorkBlueprints } from '../src/work-blueprints.mjs';
 
 // The same Chromium-driven helper the other web tests use: this file only needs a page, not chat recovery.
 const chromium = process.env.CHROMIUM_BIN ?? 'chromium';
@@ -133,6 +136,25 @@ test('model markdown, Mermaid, the theme picker and the capabilities review rend
     ['/vendor/pele.js', await readFile(new URL('../node_modules/pele/dist/pele.js', import.meta.url))],
   ]);
   const turns = [{ id: 'saved', text: 'Write the deploy notes', createdAt: 1, status: 'done', reply: MARKDOWN }];
+  // The rendered list is driven by the repository's own example bundle, not a hand-written stand-in: the id, role,
+  // profile, tools, repository and file sizes all come from examples/blueprints/manolo plus the profile the worker
+  // would resolve. Skills and AGENTS.md are workspace facts, so those two keep their fixture values.
+  const bundleDir = fileURLToPath(new URL('../examples/blueprints/manolo', import.meta.url));
+  const loaded = loadWorkBlueprints(undefined, { dir: bundleDir });
+  const resolvedProfiles = new Map([...loaded.profiles].map(([id, profile]) => [id, {
+    id, description: profile.description,
+    model: { provider: profile.provider ?? 'model-proxy', modelId: profile.model }, thinkingLevel: profile.thinkingLevel,
+  }]));
+  const capabilities = await readCapabilities({
+    workspaceDir: bundleDir,
+    registry: { snapshot: () => ({ tools: () => [{ extension: { name: 'coding-tools' }, tool: { name: 'bash', description: 'Run a shell command' } }] }) },
+    cfg: { agentId: 'primary', instructions: 'You are Manolo, a private assistant.' },
+    blueprints: new Map([...loaded.blueprints].filter(([, blueprint]) => blueprint.role === 'task')),
+    profiles: resolvedProfiles,
+  });
+  capabilities.skills = [{ name: 'statechart', description: 'Draw a system as a Mermaid statechart', path: '.agents/skills/statechart/SKILL.md', source: 'workspace' }];
+  capabilities.agentsFiles = [{ path: 'AGENTS.md', bytes: 42 }];
+  const identityBytes = Buffer.byteLength(await readFile(new URL('../examples/blueprints/manolo/IDENTITY.md', import.meta.url), 'utf8'));
   const server = createServer(async (req, res) => {
     const { url, method } = req;
     const json = (body, status = 200) => {
@@ -153,16 +175,7 @@ test('model markdown, Mermaid, the theme picker and the capabilities review rend
     if (url === '/api/inbox') return json({ messages: [], questions: [] });
     if (url === '/api/sessions') return json({ sessions: [] });
     if (url === '/api/mcp') return json({ servers: [], error: null, config: '{"mcpServers":{}}' });
-    if (url === '/api/capabilities') {
-      return json({
-        agent: { id: 'primary', instructions: 'You are Manolo, a private assistant.' },
-        tools: [{ name: 'bash', description: 'Run a shell command', source: 'coding-tools' }],
-        blueprints: [{ id: 'review', description: 'Review short project notes', profile: 'fast' }],
-        profiles: [{ id: 'fast', description: 'Fast alias', model: 'manolo-fixture/fixture-fast', thinkingLevel: 'low' }],
-        agentsFiles: [{ path: 'AGENTS.md', bytes: 42 }],
-        skills: [{ name: 'statechart', description: 'Draw a system as a Mermaid statechart', path: '.agents/skills/statechart/SKILL.md', source: '.agents' }],
-      });
-    }
+    if (url === '/api/capabilities') return json(capabilities);
     if (url === '/api/turns' && method === 'GET') return json({ turns });
     return json({}, 404);
   });
@@ -218,16 +231,33 @@ test('model markdown, Mermaid, the theme picker and the capabilities review rend
   await waitFor(run, `document.getElementById('theme-select')?.value === 'solarized-light'`);
   assert.equal(await run(`document.getElementById('theme-select').value`), 'solarized-light');
 
-  // Capabilities: instructions, tools, blueprints, skills and AGENTS.md in one review surface.
+  // Capabilities: one collapsed row per Task Blueprint in the example bundle, plus the agent prompt and the workspace
+  // facts that have no Blueprint home.
   await run(`document.getElementById('capabilities-tab').click()`);
   await waitFor(run, `document.getElementById('capability-instructions').textContent.includes('You are Manolo')`);
   assert.equal(await run(`document.getElementById('capabilities-panel').hidden`), false);
-  assert.equal(await run(`document.getElementById('capability-tools').textContent.includes('bash')`), true);
-  assert.equal(await run(`document.getElementById('capability-blueprints').textContent.includes('review')`), true);
-  // The creation catalog (Blueprint plus the profile it pins) is its own surface, with the model and reasoning level.
-  assert.equal(await run(`document.getElementById('capability-profiles').textContent.includes('fast')`), true);
-  assert.equal(await run(`document.getElementById('capability-profiles').textContent.includes('manolo-fixture/fixture-fast')`), true);
-  assert.equal(await run(`document.getElementById('capability-profiles').textContent.includes('low')`), true);
+  assert.equal(await run(`document.querySelectorAll('#capability-blueprints .blueprint-row').length`), 2);
+  assert.equal(await run(`document.querySelectorAll('#capability-blueprints details[open]').length`), 0, 'rows start collapsed');
+  assert.equal(await run(`document.getElementById('capability-blueprints').textContent.includes('general')`), true);
+  assert.equal(await run(`document.getElementById('capability-blueprints').textContent.includes('manolo-repo')`), true);
+  // The summary line carries the id, the role and the model profile, which is what the owner scans for.
+  assert.equal(await run(`document.querySelector('#capability-blueprints .blueprint-row summary').textContent.includes('task')`), true);
+  assert.equal(await run(`document.querySelector('#capability-blueprints .blueprint-row summary').textContent.includes('profile standard')`), true);
+  // Expanding the repository Blueprint reveals its resolved configuration and the files with their sizes.
+  const repositoryRow = `[...document.querySelectorAll('#capability-blueprints .blueprint-row')].find(row => row.querySelector('summary').textContent.includes('manolo-repo'))`;
+  await run(`${repositoryRow}.querySelector('summary').click()`);
+  assert.equal(await run(`${repositoryRow}.open`), true);
+  assert.equal(await run(`${repositoryRow}.textContent.includes('model-proxy/manolo-default')`), true);
+  assert.equal(await run(`${repositoryRow}.textContent.includes('medium')`), true);
+  assert.equal(await run(`${repositoryRow}.textContent.includes('base main')`), true);
+  assert.equal(await run(`${repositoryRow}.textContent.includes('IDENTITY.md')`), true);
+  assert.equal(await run(`${repositoryRow}.textContent.includes('MANOLO.md')`), true);
+  assert.equal(await run(`${repositoryRow}.textContent.includes('${identityBytes} B')`), true);
+  assert.equal(await run(`[...${repositoryRow}.querySelectorAll('.blueprint-tools .badge')].map(badge => badge.textContent).join(',')`),
+    'read,write,edit,bash,report_progress,post_inbox,finish');
+  // A refresh replaces the rows; the expanded Blueprint stays expanded.
+  await run(`document.getElementById('refresh-capabilities').click()`);
+  await waitFor(run, `document.querySelectorAll('#capability-blueprints .blueprint-row').length === 2 && ${repositoryRow}.open === true`);
   // The Tasks view says plainly that its Blueprint selector filters History rather than listing the creation catalog.
   assert.equal(await run(`document.body.textContent.includes('These filters narrow History only')`), true);
   assert.equal(await run(`document.getElementById('capability-skills').textContent.includes('.agents/skills/statechart/SKILL.md')`), true);
