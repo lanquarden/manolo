@@ -11,7 +11,8 @@ export const ENROL_ACTION = 'runtime.enrol';
 export const REVOKE_ACTION = 'runtime.revoke';
 
 const actionDigest = parts => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
-// A pairing approval covers the pairing material the worker is about to act on, which only exists once the companion sends
-// it; a revocation's covers the device id.
+// A pairing approval covers the pairing material the worker has *recorded as a claim*, which the owner is shown as a name
+// and a key fingerprint before it is signed; a revocation's covers the device id. The digest is derived here so the relay
+// and the worker cannot disagree about what was approved.
 export const enrolDigest = ({ agent, code, name, key }) => actionDigest(['manolo.runtime.enrol', agent, code, name, key]);
 export const revokeDigest = ({ agent, id }) => actionDigest(['manolo.runtime.revoke', agent, id]);

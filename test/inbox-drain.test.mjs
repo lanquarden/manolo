@@ -32,10 +32,11 @@ async function store(t) {
 // One answered question: the receipt and the continuation intent committed together, which is what the drainer owes a turn
 // for. The prompt is the owner's own words, and the test asserts they never reach a log line.
 const answer = 'YES-MARKER: yes, water the garden';
-function owed(inbox) {
+// A second question is a second parent turn and a second key, which is what makes it a separate obligation.
+function owed(inbox, variant = '1') {
   const asked = inbox.ask({
-    agent: agentId, owner, parentTurn: 'a'.repeat(64), parentClientId: 'parent-1', prompt: 'Shall I water the garden?',
-    idempotencyKey: 'ask-1',
+    agent: agentId, owner, parentTurn: variant.repeat(64), parentClientId: `parent-${variant}`,
+    prompt: 'Shall I water the garden?', idempotencyKey: `ask-${variant}`,
   });
   const receipt = inbox.respond({ owner, agent: agentId, id: asked.id, answer });
   assert.ok(receipt.continuationTurnId, 'an answer owes exactly one continuation');
@@ -150,4 +151,30 @@ test('a discharged intent is admitted once and stops being drained', async t => 
   assert.equal(admitted[0].continuation, true);
   assert.equal(inbox.intent(continuation).state, 'admitted');
   assert.deepEqual(lines, []);
+});
+
+// With no tick - `MANOLO_INBOX_DRAIN_MS=0` - traffic is the only thing that drains. A pass that read `pending()` before an
+// answer committed would miss it, so a request that lands during a pass asks for one more pass instead of being dropped;
+// this is what turns an ordinary turn or Inbox read into a guarantee rather than a race.
+test('an obligation that commits during a pass is drained by the same drain, not a later one', async t => {
+  const { turns, inbox } = await store(t);
+  const first = owed(inbox);
+  let second;
+  let passes = 0;
+  const drainer = createInboxDrainer({
+    inbox,
+    turns: {
+      put: async () => {
+        passes += 1;
+        // The second answer commits while the first is being admitted, which the running pass's snapshot cannot contain.
+        second ??= owed(inbox, 'b');
+        return { status: 'pending' };
+      },
+    },
+    store: turns, agent: agentId, record: () => {}, log: quiet().log,
+  });
+  await drainer.drain();
+  assert.equal(inbox.intent(first).state, 'admitted');
+  assert.equal(inbox.intent(second).state, 'admitted', 'the coalesced pass discharged what arrived mid-pass');
+  assert.ok(passes >= 2, 'the second pass is the one that saw it');
 });

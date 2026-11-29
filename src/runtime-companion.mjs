@@ -11,6 +11,10 @@ import { setTimeout as sleep } from 'node:timers/promises';
 const KEY = /^[A-Za-z0-9_-]{43}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const REQUEST_MS = 15_000; // Includes the relay's up-to-8-second long poll.
+// A pairing code lives for ten minutes; the wait for a person is bounded by the same window, checked in this client so an
+// unattended prompt cannot spin forever.
+const PAIRING_WAIT_MS = 10 * 60_000;
+const APPROVAL_POLL_MS = 2000;
 const DRAIN_MS = 250;
 const OUTPUT_LIMIT = 8_000;
 const STATE_FILE = 'pairing.json';
@@ -18,6 +22,9 @@ const SHELL_ENV = ['PATH', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'LANG', 'LC_ALL
 
 // Only locally authored, secret-free diagnostics may reach the terminal.
 class CompanionError extends Error {}
+// A parked enrolment is not a failure: the owner has not decided yet, so the same request is retried unchanged until they
+// do. It is a separate class so no other refusal can be mistaken for it.
+class PendingError extends CompanionError {}
 class RevokedError extends CompanionError {
   constructor() { super('Runtime key rejected (HTTP 401); stopping. Pair again to reconnect.'); }
 }
@@ -54,6 +61,12 @@ async function post(origin, operation, body, { key, signal, timeout = REQUEST_MS
     throw new CompanionError(`Runtime ${operation} request failed.`);
   }
   const needsJson = operation !== 'result';
+  // 428 is the worker saying the code is live but the device has not been confirmed by a person yet. It is answered as its
+  // own outcome, so pairing waits instead of failing; every other refusal keeps the answers this client already gave.
+  if (operation === 'enroll' && response.status === 428) {
+    await response.body?.cancel().catch(() => {});
+    throw new PendingError('Runtime enroll awaiting owner approval.');
+  }
   if ((needsJson && response.status !== 200) || (!needsJson && !response.ok)) {
     await response.body?.cancel().catch(() => {});
     if (key && response.status === 401) throw new RevokedError();
@@ -143,7 +156,26 @@ async function pair(directory, originInput, name) {
   const origin = relayOrigin(originInput);
   const code = await readCode();
   const key = randomBytes(32).toString('base64url');
-  const paired = await post(origin, 'enroll', { code, name, key });
+  // The pairing code entitles the device to *ask*; a person decides. Nothing about this device reaches the agent until the
+  // owner approves the name and key fingerprint shown in the workspace, so the request is retried unchanged until then - the
+  // wire stays exactly what it was, and the code's lifetime bounds the wait.
+  const deadline = Date.now() + PAIRING_WAIT_MS;
+  let announced = false;
+  let paired;
+  for (;;) {
+    try {
+      paired = await post(origin, 'enroll', { code, name, key });
+      break;
+    } catch (error) {
+      if (!(error instanceof PendingError)) throw error;
+      if (!announced) {
+        process.stderr.write('Waiting for the owner to approve this device in the workspace…\n');
+        announced = true;
+      }
+      if (Date.now() >= deadline) throw new CompanionError('The owner did not approve this device before the pairing code expired.');
+      await sleep(APPROVAL_POLL_MS);
+    }
+  }
   if (typeof paired?.id !== 'string' || !paired.id || typeof paired.name !== 'string') {
     throw new CompanionError('Invalid runtime enroll response.');
   }
