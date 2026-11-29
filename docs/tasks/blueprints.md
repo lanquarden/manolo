@@ -81,11 +81,10 @@ discovery stays restricted to the profiles the current manifest declares. An una
 repository, or missing worktree blocks the Task with a visible reason and the same execution identity; restoring the
 worker or workspace resumes it.
 
-A new-style assignment (a pinned snapshot, profile, review binding, or finish protocol) is dispatched to the versioned
-route `POST /v1/tasks/<id>/executions/v2`, and only that route accepts it. The plain `/executions` route refuses such a
-body. A worker replaced between the `/v1/task-protocol` probe and the dispatch therefore cannot accept the assignment
-with substituted defaults, and the relay never retries it on the old path: it blocks and holds the same execution.
-Legacy tasks without those fields still use the old dispatch path.
+The assignment is not dispatched over a wire any more: the ledger, the scheduler and the child admission are one process,
+so the snapshot, profile, review binding and finish rule travel from the ledger row straight into the child's own commit.
+There is no versioned admission route and no capability probe to negotiate with; a pinned snapshot that this worker cannot
+serve is refused as a blocked Task with the same execution identity, never substituted with defaults.
 
 ## Profiles
 
@@ -232,11 +231,10 @@ These are measured limits of this slice, not silent downgrades:
   is dropped, so it is not discoverable; a Task pinned to it is refused.
 - Terminal cleanup is opportunistic in the worker that observes the terminal outcome. A worker crash before cleanup
   leaves the worktree and tombstone untouched for recovery; nothing recreates it.
-- A mixed-version rollout needs `MANOLO_TASK_FINISH=legacy` until every worker can call `finish`; then return it to
-  `required`. In `legacy` mode a new unstructured Task is itself marked `finish_required=0` — an explicit override for a
-  worker that predates `finish` — while a structured new-style Task (snapshot, profile, review binding, or pull request)
-  always records `finish_required=1`. The override is narrow by construction: a bare settle is accepted only for a row
-  that carries none of those fields and no pull-request requirement, whatever its `finish_required` says.
+- There is no mixed-version Task rollout: the child admission happens inside the pod, so a Task cannot be handed to a build
+  that speaks a different contract. New Tasks always record `finish_required=1`, and a bare settle is accepted only for a
+  legacy row that carries none of the pinned fields and no pull-request requirement, whatever its `finish_required` says.
+  `MANOLO_TASK_FINISH` was removed with the wire; the chart still templates its `taskFinish` value, and it is inert.
 - A worktree preserved for ignored or unhanded work stays until an operator removes it, because cleanup is
   opportunistic. A workspace lost repeatedly stops continuing after five attempts.
 
@@ -250,8 +248,7 @@ Worker environment:
 | `MANOLO_WORK_BLUEPRINTS` | Legacy text map; still accepted beside a bundle directory. |
 | `MANOLO_PROVIDER`, `MANOLO_MODEL`, `MANOLO_THINKING_LEVEL` | Default model and reasoning when no profile applies. |
 | `MANOLO_MODEL_PROXY_URL`, `MANOLO_MODEL_PROXY_KEY` | Proxy runtime; the proxy's `GET /v1/models` list is the authorized catalog, and profiles are resolved from it. |
-| `MANOLO_TASK_FINISH` | Relay-side finish enforcement. `required` (default) refuses a success settle with no finish. `legacy` is only for a mixed-version rollout with a worker that predates `finish`: new unstructured Tasks are marked `finish_required=0`, while structured and pull-request Tasks still require `finish`. |
-| `/v1/task-protocol` | Worker capability handshake. Version 2 is required before a new-style snapshot/profile/review/finish assignment is sent, and the assignment itself goes to the versioned `/v1/tasks/<id>/executions/v2` route. |
+| `MANOLO_TASK_TICK_MS` | Scheduler interval. Claims, lease renewal, reclaim, abort debts and owed admissions are driven from this tick, not from a transport. `0` runs recovery once and starts no tick. |
 
 The Task surfaces remain gated by `MANOLO_WORK_SESSION_AGENT`. An unconfigured worker keeps its old default model, no
 Blueprint, and the default tool set, but still requires `finish` for new Tasks. Drop `MANOLO_BLUEPRINTS_DIR` to return to
@@ -263,6 +260,5 @@ demo credential guard would reject simply flipping it.
 The Helm chart wires the same settings with safe defaults. `agents.<id>.blueprintsDir` points at a bundle directory
 already inside the container; `agents.<id>.blueprintsMount.configMap` or `.secret` renders an operator-owned bundle
 read-only at `/blueprints` and sets `MANOLO_BLUEPRINTS_DIR` for that worker. The two are mutually exclusive, a mount
-name must be a Kubernetes object name, and unset means no bundle and no extra volume. `taskFinish` sets the relay's
-`MANOLO_TASK_FINISH` (`required` or `legacy`, and `legacy` only with Tasks enabled). A configured directory without a
+name must be a Kubernetes object name, and unset means no bundle and no extra volume. A configured directory without a
 readable `manifest.json` fails worker startup, and `test/deploy-blueprints.test.mjs` renders and validates the chart.

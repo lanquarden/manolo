@@ -18,7 +18,7 @@ import { admittedRoom, roomBotUsername } from './telegram-room.mjs';
 import { createTelegramXmppTransport } from './telegram-xmpp.mjs';
 import { createTypingActivity } from './typing-activity.mjs';
 import { createWebSessions } from './web-session.mjs';
-import { BLUEPRINT_ID, TASK_CATALOG_LIMIT, TASK_PROFILE_LIMIT, verifyBlueprintSnapshot, verifyProfileSnapshot } from './work-blueprints.mjs';
+import { BLUEPRINT_ID, TASK_CATALOG_LIMIT, TASK_PROFILE_LIMIT } from './work-blueprints.mjs';
 
 const webHost = process.env.HOST ?? '127.0.0.1';
 const internalHost = process.env.MANOLO_INTERNAL_HOST ?? '127.0.0.1';
@@ -81,11 +81,9 @@ for (const name of workSessionAgents) {
   if (name === runtimeAgent) throw new Error('A runtime agent cannot host work sessions');
 }
 const workSessionsEnabled = agentName => workSessionAgents.has(agentName);
-// Required by default. `legacy` exists only for a mixed-version rollout: an old worker that never calls finish can
-// still settle new Tasks while the worker is upgraded. New workers keep their own corrective/finish behavior either way.
-const taskFinishMode = process.env.MANOLO_TASK_FINISH ?? 'required';
-if (taskFinishMode !== 'required' && taskFinishMode !== 'legacy') throw new Error('MANOLO_TASK_FINISH must be required or legacy');
-const taskFinishRequired = taskFinishMode === 'required';
+// The finish protocol is the only success path a Task has. The relay-wide `MANOLO_TASK_FINISH=legacy` rollout override died
+// with the wire: it existed to let a pre-finish worker settle a bare final, and no such worker can be dispatched now that the
+// admission happens inside the pod that holds the tool.
 const rooms = [...config.rooms.values()];
 // Where this relay can deliver an agent-initiated notification: the same configured routes and rooms that admit inbound
 // traffic, indexed by the destination a worker names (the chat it already talks to, never an arbitrary chat id). The
@@ -248,108 +246,14 @@ const isText = value => typeof value === 'string' && value.length > 0 && value.l
 const MAX_INBOX_PROMPT = 2000;
 const QUESTION_ID = /^[0-9a-f]{64}$/;
 const QUESTION_STATUS = new Set(['open', 'answered', 'declined']);
-// The header a worker uses to report which Task notices an admission actually carried (design §6 "Notice binding").
-const NOTICES_HEADER = 'x-manolo-notices';
 // Reserve room for the IDs and the owner's answer in the worker's 4000-unit input.
 const isInboxPrompt = value => isText(value) && value.length <= 2000 && JSON.stringify(value).length <= 2500;
 const ownFields = (obj, ...fields) => obj !== null && typeof obj === 'object' && !Array.isArray(obj) &&
   fields.length === Object.keys(obj).length && fields.every(field => Object.hasOwn(obj, field));
-const TASK_ID = /^[0-9a-f]{32}$/;
-const MAX_TASK_TITLE = 120;
-const MAX_TASK_INPUT = 4000;
-const MAX_TASK_NOTE = 500;
-const MAX_TASK_PROMPT = 2000;
-const isTaskTitle = value => typeof value === 'string' && value.trim().length > 0 && value.length <= MAX_TASK_TITLE;
-const isTaskInput = value => typeof value === 'string' && value.trim().length > 0 && value.length <= MAX_TASK_INPUT;
-const isTaskNote = value => typeof value === 'string' && value.trim().length > 0 && value.length <= MAX_TASK_NOTE;
-const isTaskPrompt = value => typeof value === 'string' && value.trim().length > 0 && value.length <= MAX_TASK_PROMPT;
 
-// A Task operation is scoped by the originating browser turn, never by an owner or scope the caller names. The turn
-// itself lives on the worker now, so the worker answers which owner and which client-visible ID a relay-scoped turn key
-// belongs to. The relay still decides here whether that owner may be addressed at all for this agent, and a turn this
-// owner does not have - like a device submission - stays indistinguishable from a missing one.
-//
-// That answer is immutable once the turn is admitted: a turn's `(owner, clientId)` cannot change, so the scope is a pure
-// function of `(agent, turn key)` and it is cached rather than costing a worker round-trip on every Task create, list and
-// settle. The cache is bounded and insertion-ordered: a hit moves the entry to the newest position, and adding an entry to
-// a full cache drops the oldest one. No TTL is needed, because nothing it holds can go stale; a relay restart drops the
-// whole cache, and a turn the worker does not hold (a 404) is not cached, so a Task for a turn admitted a moment later
-// still resolves.
-const turnScopes = new Map();
-const MAX_TURN_SCOPES = 512;
-
-async function taskTurnScope(turnId, agent) {
-  if (typeof turnId !== 'string' || !ID.test(turnId)) throw fail(400);
-  // Anything that is not a turn key this relay could have minted is a turn the caller does not have.
-  if (!/^[0-9a-f]{64}$/.test(turnId)) throw fail(404);
-  const key = `${agent}:${turnId}`;
-  const cached = turnScopes.get(key);
-  if (cached) {
-    // Re-inserted so eviction order is least-recently-used rather than first-seen.
-    turnScopes.delete(key);
-    turnScopes.set(key, cached);
-    return cached;
-  }
-  const resolved = await workerApi(agent, `/v1/turns/${turnId}/scope`);
-  const owner = resolved?.owner;
-  const id = resolved?.id;
-  if (typeof owner !== 'string' || !isBrowserOwner(owner) || typeof id !== 'string' || !ID.test(id)) {
-    throw fail(404);
-  }
-  if (config.owners.get(owner)?.agent !== agent) throw fail(404);
-  // Frozen because it is shared between requests: the answer is immutable, and a caller that tried to edit its copy would
-  // fail loudly here instead of corrupting a later request's scope.
-  const scope = Object.freeze({ turn: Object.freeze({ id, owner }), scope: store.webSession(owner, agent) });
-  if (turnScopes.size >= MAX_TURN_SCOPES) turnScopes.delete(turnScopes.keys().next().value);
-  turnScopes.set(key, scope);
-  return scope;
-}
-
-// A new-style Task carries a pinned snapshot/profile, review binding, or the finish protocol. The relay asks the worker
-// for its protocol before sending those fields. A worker with no route is old and is never fed a newer assignment that
-// it might silently run with substituted defaults.
-const workerProtocols = new Map();
-async function workerTaskProtocol(agent) {
-  const cached = workerProtocols.get(agent);
-  // A negative result is short-lived so a worker upgrade is noticed without a relay restart.
-  if (cached && Date.now() - cached.at < (cached.version === 2 ? 30_000 : 2_000)) return cached.version;
-  let version = 0;
-  try {
-    const { url, token } = config.agents.get(agent);
-    const response = await fetch(`${url}/v1/task-protocol`, {
-      redirect: 'error', signal: AbortSignal.any([stop.signal, AbortSignal.timeout(3000)]),
-      headers: { authorization: `Bearer ${token}` },
-    });
-    if (response.ok) {
-      const body = JSON.parse((await readBounded(response, 8192, AbortSignal.timeout(3000))).toString('utf8'));
-      if (body?.version === 2) version = 2;
-    } else {
-      await response.body?.cancel().catch(() => {});
-    }
-  } catch {
-    version = 0;
-  }
-  workerProtocols.set(agent, { version, at: Date.now() });
-  return version;
-}
-
-async function workerTaskRequest(agent, path, { method = 'GET', body, timeout = 15_000 } = {}) {
-  const { url, token } = config.agents.get(agent);
-  await speaks(agent);
-  const response = await fetch(`${url}${path}`, {
-    method, redirect: 'error', signal: AbortSignal.any([stop.signal, AbortSignal.timeout(timeout)]),
-    headers: { authorization: `Bearer ${token}`, ...(body !== undefined && { 'content-type': 'application/json' }) },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  let payload;
-  try {
-    payload = JSON.parse((await readBounded(response, 512 * 1024, AbortSignal.timeout(timeout))).toString('utf8'));
-  } catch {
-    payload = undefined;
-  }
-  return { ok: response.ok, status: response.status, body: payload };
-}
-
+// The relay no longer resolves a Task's scope, dispatches an execution or negotiates a protocol: the ledger and the child
+// execution are the pod's own state (design §4/S2), and the six browser routes below are proxies to it. What the relay still
+// decides is what it always decided for a proxied surface - whether this owner may be addressed for this agent at all.
 
 function respond(res, status, body, additional) {
   res.writeHead(status, { 'content-type': 'application/json', ...additional });
@@ -619,13 +523,110 @@ function relayQuestion(payload) {
   return { id: payload.id, status };
 }
 
-// Task notices are marked delivered only for the admission the worker says carried them, and only for the ones this relay
-// offered. A notice that appeared after the turn was admitted is still owed to the next turn.
-function markDeliveredNotices(sent, carried, turnId) {
-  if (!Array.isArray(carried) || carried.length === 0) return 0;
-  const offered = new Set(sent.map(note => note.seq));
-  const delivered = carried.filter(seq => offered.has(seq));
-  return delivered.length === 0 ? 0 : store.tasks.markNoticesDelivered(delivered, turnId);
+// The Task notice projection is the pod's: its admission selects and stamps, `turn_notices` is the authority, and the
+// ledger's `task_events` is repaired from it at startup (design §6). The relay neither offers nor stamps a notice.
+
+// The Task projections. The ledger is the pod's now, so the relay forwards a read and returns what the browser already
+// reads - the same fields, bounded and type-checked, so a version skew or a bug in a worker cannot hand a template a value
+// it would dereference and cannot stream an unbounded body onto the page. A malformed answer is a 503, never a partial row.
+const TASK_STATUS = new Set(['queued', 'running', 'waiting', 'done', 'failed', 'cancelled']);
+const taskItemView = item => {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return undefined;
+  // `taskId` is part of the Inbox list's shape, not of a Task's own item rows, so it is passed through when the worker sends
+  // it and never required here. The Inbox projection validates it separately.
+  if (typeof item.id !== 'string' || !/^[0-9a-f]{32}$/.test(item.id) ||
+      !['question', 'report'].includes(item.kind) || typeof item.prompt !== 'string' ||
+      !['open', 'answered', 'declined', 'cancelled', 'fenced'].includes(item.status)) return undefined;
+  return {
+    id: item.id, ...(typeof item.taskId === 'string' && /^[0-9a-f]{32}$/.test(item.taskId) && { taskId: item.taskId }),
+    kind: item.kind, prompt: item.prompt.slice(0, 2000), status: item.status,
+    ...(typeof item.response === 'string' && { response: item.response.slice(0, 4000) }),
+    ...(clipText(item.respondedAt, 40) !== undefined && { respondedAt: item.respondedAt.slice(0, 40) }),
+    ...(clipText(item.deliveredAt, 40) !== undefined && { deliveredAt: item.deliveredAt.slice(0, 40) }),
+    ...(clipText(item.createdAt, 40) !== undefined && { createdAt: item.createdAt.slice(0, 40) }),
+  };
+};
+// One Task row: the fields the workspace renders, and nothing a template would have to guard.
+function taskRowView(row, detail = false) {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return undefined;
+  if (typeof row.id !== 'string' || !/^[0-9a-f]{32}$/.test(row.id) || typeof row.title !== 'string' ||
+      !TASK_STATUS.has(row.status) || typeof row.createdAt !== 'string') return undefined;
+  const summary = {
+    id: row.id, title: row.title.slice(0, 120), status: row.status, scheduled: row.scheduled === true,
+    notBefore: clipText(row.notBefore, 40) ?? null, createdAt: row.createdAt.slice(0, 40),
+    updatedAt: clipText(row.updatedAt, 40),
+    ...(row.blueprint && typeof row.blueprint === 'object' && typeof row.blueprint.id === 'string' && {
+      blueprint: { id: row.blueprint.id.slice(0, 64), revision: clipText(row.blueprint.revision, 64) },
+    }),
+    ...(row.profile && typeof row.profile === 'object' && typeof row.profile.id === 'string' && { profile: row.profile }),
+    ...(row.review && typeof row.review === 'object' && { review: row.review }),
+    ...(row.handoff && typeof row.handoff === 'object' && { handoff: row.handoff }),
+    ...(row.finish && typeof row.finish === 'object' && { finish: row.finish }),
+    ...(clipText(row.blocked, 500) !== undefined && { blocked: row.blocked.slice(0, 500) }),
+    ...(row.requiresPullRequest === true && { requiresPullRequest: true }),
+    ...(typeof row.originTurnId === 'string' && { originTurnId: row.originTurnId.slice(0, 128) }),
+    ...(clipText(row.outcome, 2500) !== undefined && { outcome: row.outcome.slice(0, 2500) }),
+    ...(clipText(row.failure, 2500) !== undefined && { failure: row.failure.slice(0, 2500) }),
+    ...(typeof row.executionId === 'string' && /^[0-9a-f]{32}$/.test(row.executionId) && { executionId: row.executionId }),
+    ...(row.abortPending === true && { abortPending: true }),
+    ...(clipText(row.stopConfirmedAt, 40) !== undefined && { stopConfirmedAt: row.stopConfirmedAt.slice(0, 40) }),
+    ...(clipText(row.progress, 500) !== undefined && { progress: row.progress.slice(0, 500) }),
+    ...(taskItemView(row.inboxItem) && { inboxItem: taskItemView(row.inboxItem) }),
+  };
+  if (!detail) return summary;
+  const items = Array.isArray(row.items) ? row.items.slice(0, 20).map(taskItemView).filter(Boolean) : [];
+  return {
+    ...summary,
+    input: clipText(row.input, 4000) ?? '',
+    items,
+    ...(taskItemView(row.activeItem) && { activeItem: taskItemView(row.activeItem) }),
+    progress: Array.isArray(row.progress)
+      ? row.progress.slice(0, 50).flatMap(note => (note && typeof note.note === 'string' && typeof note.at === 'string'
+        ? [{ note: note.note.slice(0, 500), at: note.at.slice(0, 40) }] : []))
+      : [],
+  };
+}
+// The Tasks half of the browser Inbox: the open items of this owner's own conversation, in the shape the panel already
+// reads. The pod sends the list already filtered by `open`; this only validates and bounds what it forwards.
+function relayTaskItems(payload) {
+  if (!payload || typeof payload !== 'object' || !Array.isArray(payload.items)) throw fail(503);
+  return payload.items.slice(0, 20).flatMap(item => (item && typeof item === 'object' &&
+    typeof item.id === 'string' && /^[0-9a-f]{32}$/.test(item.id) &&
+    typeof item.taskId === 'string' && /^[0-9a-f]{32}$/.test(item.taskId) &&
+    ['question', 'report'].includes(item.kind) && typeof item.prompt === 'string' && typeof item.createdAt === 'string'
+    ? [{
+      id: item.id, taskId: item.taskId, taskTitle: clipText(item.taskTitle, 120) ?? '',
+      kind: item.kind, prompt: item.prompt.slice(0, 2000), createdAt: item.createdAt.slice(0, 40),
+    }]
+    : []));
+}
+function relayTaskEvents(payload) {
+  if (!payload || typeof payload !== 'object' || !Array.isArray(payload.events)) throw fail(503);
+  return {
+    events: payload.events.slice(0, 20).flatMap(event => (event && typeof event.text === 'string' &&
+      typeof event.createdAt === 'string' && typeof event.taskId === 'string' && typeof event.kind === 'string'
+      ? [{ taskId: event.taskId.slice(0, 32), kind: event.kind.slice(0, 32), text: event.text.slice(0, 500), createdAt: event.createdAt.slice(0, 40) }]
+      : [])),
+  };
+}
+function relayTaskList(payload) {
+  if (!payload || typeof payload !== 'object' || !Array.isArray(payload.active) || !Array.isArray(payload.history)) throw fail(503);
+  return {
+    active: payload.active.slice(0, 100).map(row => taskRowView(row)).filter(Boolean),
+    history: payload.history.slice(0, 100).map(row => taskRowView(row)).filter(Boolean),
+    ...(typeof payload.historyCursor === 'string' && /^[0-9]{1,16}$/.test(payload.historyCursor) && { historyCursor: payload.historyCursor }),
+    blueprints: Array.isArray(payload.blueprints)
+      ? payload.blueprints.filter(id => typeof id === 'string' && BLUEPRINT_ID.test(id)).slice(0, 32) : [],
+  };
+}
+function relayTaskDetail(payload) {
+  const task = payload && typeof payload === 'object' ? taskRowView(payload.task, true) : undefined;
+  if (!task) throw fail(503);
+  const transcript = Array.isArray(payload.transcript)
+    ? payload.transcript.slice(0, 100).flatMap(entry => (entry && ['user', 'assistant'].includes(entry.role) && typeof entry.text === 'string'
+      ? [{ role: entry.role, text: entry.text.slice(0, 16000) }] : []))
+    : [];
+  return { task, ...(transcript.length > 0 && { transcript }) };
 }
 
 // The Sessions projection for the owner's own agent. The worker holds the work-session store and resolves each session's
@@ -732,18 +733,12 @@ async function worker(agent, id, input, owner, clientId = id) {
     await result.body?.cancel();
     throw fail(result.status >= 400 && result.status < 500 ? result.status : 503);
   }
-  // Which notices this admission actually carried, as the worker recorded them in the same transaction as its turn row.
-  // An old worker sends no header at all, which is not the same as "carried nothing": the caller then stamps nothing and
-  // the notices are offered again on the next turn.
-  const reported = result.headers.get(NOTICES_HEADER);
-  const notices = reported === null ? undefined : reported.split(',').filter(part => /^\d{1,12}$/.test(part)).map(Number);
-  const carried = { ...(notices !== undefined && { notices }) };
   let turn;
   try { turn = await result.json(); } catch { throw fail(503); }
   if (!['pending', 'done', 'failed'].includes(turn?.status)) throw fail(503);
   if (turn.status === 'done' && typeof turn.text === 'string') {
     const tools = relayTools(turn.tools);
-    return { status: 'done', text: turn.text.slice(0, 16000), ...(tools.length > 0 && { tools }), ...carried };
+    return { status: 'done', text: turn.text.slice(0, 16000), ...(tools.length > 0 && { tools }) };
   }
   if (turn.status === 'pending') {
     const live = relayLive(turn.live);
@@ -752,10 +747,9 @@ async function worker(agent, id, input, owner, clientId = id) {
       // The worker reports the activity of the turn in its own projection; it is queued until the turn has output.
       ...(turn.activity === 'running' || turn.activity === 'queued' ? { activity: turn.activity } : {}),
       ...(live !== undefined && { live }),
-      ...carried,
     };
   }
-  return { status: 'failed', text: 'This turn could not be completed.', ...carried };
+  return { status: 'failed', text: 'This turn could not be completed.' };
 }
 
 const escapeHtml = value => value.replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
@@ -1068,26 +1062,32 @@ async function web(req, res, path, search = '') {
   if (req.method === 'GET' && path === '/api/dashboard') return respond(res, 200, dashboard.state(owner.agent));
   if (req.method === 'GET' && path === '/api/inbox') {
     const work = workSessionsEnabled(owner.agent);
-    // Inbox questions are the agent's own state now, so the list is the owner's worker's answer, scoped by the owner this
-    // relay established (design §2, §4). An unreachable worker is a 503 and never an empty list: a household that cannot
-    // see an open decision would read "nothing to answer" into an outage. The relay's own rows here are the agent-to-agent
-    // inbox and the Task items it still owns until S2.
-    const questions = work && await workerApi(owner.agent, '/v1/inbox', { owner: owner.name, maxBytes: 262_144, timeout: 8000 });
+    // Inbox questions and Task items are both the agent's own state now, so both lists are the owner's worker's answer,
+    // scoped by the owner this relay established (design §9). An unreachable worker is a 503 and never an empty list: a
+    // household that cannot see an open decision would read "nothing to answer" into an outage.
+    const [questions, items] = work
+      ? await Promise.all([
+        workerApi(owner.agent, '/v1/inbox', { owner: owner.name, maxBytes: 262_144, timeout: 8000 }),
+        workerApi(owner.agent, '/v1/tasks/inbox', { owner: owner.name, maxBytes: 262_144, timeout: 8000 }),
+      ])
+      : [undefined, undefined];
     return respond(res, 200, {
       messages: store.messages(owner.agent),
       ...(work && { questions: relayQuestions(questions) }),
-      ...(work && { taskItems: store.tasks.openItems(store.webSession(owner.name, owner.agent)) }),
+      ...(work && { taskItems: relayTaskItems(items) }),
     });
   }
-  // Tasks are scoped to the signed-in owner's own conversation; the relay never takes an owner from the request.
+  // Tasks are the pod's state; these six routes are proxies, and none of them names an owner the request could choose.
   if (req.method === 'GET' && path === '/api/tasks/events') {
     if (!workSessionsEnabled(owner.agent)) throw fail(404);
-    return respond(res, 200, { events: store.tasks.notices(store.webSession(owner.name, owner.agent)) });
+    return respond(res, 200, relayTaskEvents(await workerApi(owner.agent, '/v1/tasks/events', {
+      owner: owner.name, maxBytes: 262_144, timeout: 8000,
+    })));
   }
   if (req.method === 'GET' && path === '/api/tasks') {
     if (!workSessionsEnabled(owner.agent)) throw fail(404);
-    // Active work and History are separate reads: terminal traffic can never crowd active Tasks out of the view, and
-    // History is filtered and paged by the ledger rather than by the browser.
+    // Active work and History are separate reads: terminal traffic can never crowd active Tasks out of the view. The
+    // query is validated here and answered by the ledger that owns it.
     const query = new URLSearchParams(search);
     const status = query.get('status') ?? 'history';
     if (!['history', 'done', 'failed', 'cancelled'].includes(status)) throw fail(400);
@@ -1096,28 +1096,18 @@ async function web(req, res, path, search = '') {
     const text = query.get('text')?.slice(0, 120) || undefined;
     const cursor = query.get('cursor') ?? undefined;
     if (cursor !== undefined && !/^[0-9]{1,16}$/.test(cursor)) throw fail(400);
-    const scope = store.webSession(owner.name, owner.agent);
-    const history = store.tasks.history(scope, { status, blueprint, text, cursor });
-    return respond(res, 200, {
-      active: store.tasks.active(scope),
-      history: history.tasks,
-      ...(history.nextCursor && { historyCursor: history.nextCursor }),
-      blueprints: store.tasks.blueprints(scope),
-    });
+    const forwarded = new URLSearchParams({ status, ...(blueprint && { blueprint }), ...(text && { text }), ...(cursor && { cursor }) });
+    return respond(res, 200, relayTaskList(await workerApi(owner.agent, `/v1/tasks?${forwarded}`, {
+      owner: owner.name, maxBytes: 1_048_576, timeout: 8000,
+    })));
   }
   const taskDetail = /^\/api\/tasks\/([0-9a-f]{32})$/.exec(path);
   if (req.method === 'GET' && taskDetail) {
     if (!workSessionsEnabled(owner.agent)) throw fail(404);
-    const task = store.tasks.get(store.webSession(owner.name, owner.agent), taskDetail[1]);
-    if (!task) throw fail(404);
-    let transcript;
-    try {
-      const execution = await workerTaskRequest(owner.agent, `/v1/tasks/${taskDetail[1]}/transcript`, { timeout: 5000 });
-      if (execution.ok && Array.isArray(execution.body?.transcript)) transcript = execution.body.transcript;
-    } catch {
-      // The Task detail is still useful without the child transcript.
-    }
-    return respond(res, 200, { task, ...(transcript && { transcript }) });
+    // The child transcript is the pod's own record now, so it arrives in the same answer instead of a second hop.
+    return respond(res, 200, relayTaskDetail(await workerApi(owner.agent, `/v1/tasks/${taskDetail[1]}`, {
+      owner: owner.name, maxBytes: 1_048_576, timeout: 8000,
+    })));
   }
   const session = /^\/api\/sessions(?:\/([A-Za-z0-9_-]{1,128}))?$/.exec(path);
   if (req.method === 'GET' && session) return respond(res, 200, await workerSessions(owner, session[1]));
@@ -1143,21 +1133,24 @@ async function web(req, res, path, search = '') {
     const taskCancel = /^\/api\/tasks\/([0-9a-f]{32})\/cancel$/.exec(path);
     if (req.method === 'POST' && taskCancel) {
       if (!workSessionsEnabled(owner.agent)) throw fail(404);
-      const result = store.tasks.cancel(store.webSession(owner.name, owner.agent), taskCancel[1]);
-      // The ledger cancellation is final; stopping the worker is a durable, retried step reported separately.
-      if (result.stopPending) {
-        void runStop({ id: taskCancel[1], agent: owner.agent, execution_id: result.executionId });
-      }
-      return respond(res, 200, result.task);
+      // The cancellation is the ledger's decision and the abort behind it is the pod's owed step, so the relay forwards and
+      // returns the tombstone exactly as the ledger recorded it.
+      return respond(res, 200, await workerApi(owner.agent, `/v1/tasks/${taskCancel[1]}/cancel`, {
+        method: 'POST', owner: owner.name, maxBytes: 131_072, timeout: 8000,
+      }));
     }
     const taskRespond = /^\/api\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/respond$/.exec(path);
     if (req.method === 'POST' && taskRespond) {
       if (!workSessionsEnabled(owner.agent)) throw fail(404);
       const body = await readJson(req);
-      const answer = body && ownFields(body, 'answer') && isTaskInput(body.answer) ? body.answer
+      const answer = body && ownFields(body, 'answer') && typeof body.answer === 'string' && body.answer.trim().length > 0 &&
+        body.answer.length <= 4000 ? body.answer
         : body && ownFields(body, 'decline') && body.decline === true ? null : undefined;
       if (answer === undefined) throw fail(400);
-      return respond(res, 200, store.tasks.respond(store.webSession(owner.name, owner.agent), taskRespond[2], answer));
+      // The receipt is the pod's: a replay returns the recorded one and a different judgement of a closed item is a conflict.
+      return respond(res, 200, await workerApi(owner.agent, `/v1/tasks/${taskRespond[1]}/inbox/${taskRespond[2]}/respond`, {
+        method: 'POST', owner: owner.name, body: answer === null ? { decline: true } : { answer }, maxBytes: 131_072, timeout: 8000,
+      }));
     }
     const question = /^\/api\/inbox\/questions\/([0-9a-f]{64})\/respond$/.exec(path);
     if (req.method === 'POST' && question) {
@@ -1191,7 +1184,6 @@ async function web(req, res, path, search = '') {
       // Submitted straight to the worker: no relay row and no queue, so an unreachable worker is this caller's 503 and not
       // a turn parked behind a restart. The browser keeps the ID it generated and the reply is read back by that ID.
       const scope = store.webSession(owner.name, owner.agent);
-      const notices = workSessionsEnabled(owner.agent) ? store.tasks.pendingNotices(scope) : [];
       // The paired runtimes this turn may be offered are the worker's own inventory now, so they are read from the worker at
       // admission instead of from a relay copy. Only the runtime agent's own owner is asked at all, and an unreachable
       // inventory yields none: the turn is admitted without runtime authority rather than with a device the worker does
@@ -1200,16 +1192,11 @@ async function web(req, res, path, search = '') {
       const result = await worker(owner.agent, webTurnKey(owner, body.id), {
         sessionId: scope, text: body.text,
         ...(workSessionsEnabled(owner.agent) && { workSessions: true }),
-        // Undelivered Task notices ride along with the next orchestrator turn, and each travels with its own identity. The
-        // same event never becomes a chat turn of its own.
-        ...(notices.length > 0 && { taskNotices: notices.map(note => note.text), noticeIds: notices.map(note => note.seq) }),
         ...(targets.length > 0 && { runtimes: targets }),
       }, owner.name, body.id);
-      // Stamped only for the notices this admission actually carried, as the worker recorded them in the same transaction
-      // as the turn row. A replay of a turn that already exists carries nothing, so a notice that appeared since then stays
-      // owed to the next turn rather than being marked delivered by a turn that never saw it. A worker that reports nothing
-      // stamps nothing: an at-least-once redelivery is the cost of losing a stamp, and losing a notice is not.
-      if (notices.length > 0) markDeliveredNotices(notices, result.notices, body.id);
+      // Undelivered Task notices ride along with the turn, but they are selected, attached and stamped by the pod's own
+      // admission (design §6, §9): the relay neither reads `task_events` nor learns which notice a turn carried. The shape
+      // of this request and of its answer is unchanged.
       // An admission is always queued: the browser polls for the live output from here on, exactly as before.
       if (result.status === 'pending') return respond(res, 200, { status: 'pending', activity: 'queued' });
       // A replay of a finished turn answers with the worker's own projection, so the transcript and its image references are
@@ -1285,203 +1272,8 @@ async function internal(req, res, path) {
     try { receipt = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(opened.body)); } catch { throw fail(503); }
     return respond(res, 200, relayQuestion(receipt));
   }
-  const taskRoute = /^\/v1\/tasks(?:\/([0-9a-f]{32})(?:\/(cancel|inbox|progress|settle|finish|heartbeat|state|block))?)?$/.exec(path);
-  if (taskRoute) {
-    if (!workSessionAgents.size) throw fail(404);
-    if (!workSessionsEnabled(agent)) throw fail(403);
-    const [, taskId, action] = taskRoute;
-    const idem = req.headersDistinct['idempotency-key'];
-    const idempotencyKey = () => {
-      if (idem?.length !== 1 || !ID.test(idem[0])) throw fail(400);
-      return key('task-operation', agent, idem[0]);
-    };
-    if (req.method === 'POST' && taskId === undefined) {
-      // A pinned Blueprint snapshot travels with the Task. The extra budget is for explicit Markdown text, never files.
-      const body = await readJson(req, 64 * 1024);
-      let blueprintSnapshot;
-      let profile;
-      let review;
-      try {
-        if (body && Object.hasOwn(body, 'blueprint') && body.blueprint && Object.hasOwn(body.blueprint, 'snapshot')) {
-          blueprintSnapshot = verifyBlueprintSnapshot(body.blueprint.snapshot);
-        }
-        if (body && Object.hasOwn(body, 'profile')) profile = verifyProfileSnapshot(body.profile);
-      } catch {
-        throw fail(400);
-      }
-      if (body && Object.hasOwn(body, 'reviewOf') &&
-          (typeof body.reviewOf !== 'string' || !TASK_ID.test(body.reviewOf))) throw fail(400);
-      if (body && Object.hasOwn(body, 'requiresPullRequest') && typeof body.requiresPullRequest !== 'boolean') throw fail(400);
-      if (!body || typeof body !== 'object' || Array.isArray(body) ||
-          Object.keys(body).some(field => !['turnId', 'title', 'task', 'blueprint', 'profile', 'reviewOf', 'requiresPullRequest', 'notBefore'].includes(field)) ||
-          typeof body.turnId !== 'string' || !isTaskTitle(body.title) || !isTaskInput(body.task) ||
-          (Object.hasOwn(body, 'blueprint') && (!body.blueprint || typeof body.blueprint !== 'object' ||
-            !ownFields(body.blueprint, 'id', 'revision', ...(blueprintSnapshot ? ['snapshot'] : [])) || typeof body.blueprint.id !== 'string' ||
-            !BLUEPRINT_ID.test(body.blueprint.id) || typeof body.blueprint.revision !== 'string' ||
-            !/^[0-9a-f]{64}$/.test(body.blueprint.revision) ||
-            (blueprintSnapshot && (blueprintSnapshot.id !== body.blueprint.id || blueprintSnapshot.revision !== body.blueprint.revision)))) ||
-          (Object.hasOwn(body, 'notBefore') && (!Number.isSafeInteger(body.notBefore) || body.notBefore < 0))) {
-        throw fail(400);
-      }
-      const operationKey = idempotencyKey();
-      const { turn, scope } = await taskTurnScope(body.turnId, agent);
-      if (body.reviewOf) {
-        const source = store.tasks.get(scope, body.reviewOf);
-        if (!source || source.status !== 'done') throw fail(409);
-        if (!source.handoff?.commit || !/^[0-9a-f]{40,64}$/.test(source.handoff.commit) ||
-            !/^[0-9a-f]{40,64}$/.test(source.handoff.base ?? '')) throw fail(409);
-        if (!blueprintSnapshot?.repository) throw fail(409);
-        if (!source.handoff.handoff || source.handoff.handoff !== blueprintSnapshot.repository.handoff) throw fail(409);
-        review = {
-          sourceTaskId: source.id, commit: source.handoff.commit, baseSha: source.handoff.base,
-          ...(source.handoff.branch && { branch: source.handoff.branch }),
-          ...(source.handoff.handoff && { handoff: source.handoff.handoff }),
-        };
-      }
-      // A structured new-style Task pins a snapshot, profile, review binding, or required evidence. It always needs the
-      // finish protocol, even during a mixed-version rollout. `MANOLO_TASK_FINISH=legacy` is an explicit, relay-wide
-      // override for a worker that predates `finish`: it marks a new *unstructured* Task `finish_required=0` so an old
-      // worker can still settle its bare final. The override is narrow by construction and enforced in the ledger, not
-      // here: `settle` accepts a bare success only for a row that records no snapshot, no profile, no review binding, and
-      // no pull-request requirement, so structured evidence can never be bypassed by the rollout mode or a migrated row.
-      const structured = Boolean(blueprintSnapshot || profile || review || body.requiresPullRequest === true);
-      const task = store.tasks.create({
-        owner: turn.owner, agent, scope, originTurnId: turn.id, title: body.title, input: body.task,
-        blueprint: body.blueprint, blueprintSnapshot, profile, review,
-        requiresPr: body.requiresPullRequest === true,
-        finishRequired: taskFinishRequired || structured, notBefore: body.notBefore ?? 0, key: operationKey,
-      });
-      return respond(res, 200, task);
-    }
-    if (req.method === 'GET' && taskId === undefined) {
-      const query = new URLSearchParams(new URL(req.url, 'http://local.invalid').search);
-      const { scope } = await taskTurnScope(query.get('turnId'), agent);
-      const blueprint = query.get('blueprint') ?? undefined;
-      if (blueprint !== undefined && !BLUEPRINT_ID.test(blueprint)) throw fail(400);
-      return respond(res, 200, {
-        tasks: store.tasks.list(scope, {
-          status: query.get('status') ?? undefined, blueprint,
-          text: query.get('text')?.slice(0, 120) || undefined,
-        }),
-      });
-    }
-    if (req.method === 'GET' && action === undefined) {
-      const query = new URLSearchParams(new URL(req.url, 'http://local.invalid').search);
-      const { scope } = await taskTurnScope(query.get('turnId'), agent);
-      const task = store.tasks.get(scope, taskId);
-      if (!task) throw fail(404);
-      return respond(res, 200, task);
-    }
-    if (req.method === 'GET' && action === 'state') {
-      const meta = store.tasks.meta(taskId);
-      if (!meta || meta.agent !== agent) throw fail(404);
-      const query = new URLSearchParams(new URL(req.url, 'http://local.invalid').search);
-      const executionId = query.get('executionId');
-      if (executionId !== null && (!TASK_ID.test(executionId) || meta.executionId !== executionId)) throw fail(409);
-      return respond(res, 200, {
-        status: meta.status, executionId: meta.executionId, finishAccepted: meta.finishAccepted,
-        finishSummary: meta.finishSummary, evidence: meta.handoff, blocked: meta.blocked,
-      });
-    }
-    if (req.method === 'POST' && action === 'cancel') {
-      const body = await readJson(req);
-      if (!ownFields(body, 'turnId')) throw fail(400);
-      const { scope } = await taskTurnScope(body.turnId, agent);
-      const result = store.tasks.cancel(scope, taskId);
-      if (result.stopPending) {
-        void runStop({ id: taskId, agent, execution_id: result.executionId });
-      }
-      return respond(res, 200, result.task);
-    }
-    // The worker's own calls: the execution ID it was given fences every one of them.
-    const meta = taskId && store.tasks.meta(taskId);
-    if (taskId !== undefined && action !== undefined && action !== 'cancel' && (!meta || meta.agent !== agent)) throw fail(404);
-    if (req.method === 'POST' && action === 'inbox') {
-      const operationKey = idempotencyKey();
-      const body = await readJson(req);
-      const inboxFields = ['executionId', 'kind', 'prompt', ...(body?.run === undefined ? [] : ['run'])];
-      if (!ownFields(body, ...inboxFields) || typeof body.executionId !== 'string' ||
-          !TASK_ID.test(body.executionId) || !['question', 'report'].includes(body.kind) || !isTaskPrompt(body.prompt) ||
-          (body.run !== undefined && (!Number.isSafeInteger(body.run) || body.run < 1))) throw fail(400);
-      return respond(res, 200, store.tasks.park({
-        taskId, executionId: body.executionId, kind: body.kind, prompt: body.prompt, key: operationKey, run: body.run,
-      }));
-    }
-    if (req.method === 'POST' && action === 'progress') {
-      const operationKey = idempotencyKey();
-      const body = await readJson(req);
-      if (!ownFields(body, 'executionId', 'note') || typeof body.executionId !== 'string' ||
-          !TASK_ID.test(body.executionId) || !isTaskNote(body.note)) throw fail(400);
-      return respond(res, 200, store.tasks.progress({ taskId, executionId: body.executionId, note: body.note, key: operationKey }));
-    }
-    if (req.method === 'POST' && action === 'finish') {
-      const operationKey = idempotencyKey();
-      const body = await readJson(req);
-      const finishFields = ['executionId', 'summary',
-        ...(body?.evidence === undefined ? [] : ['evidence']), ...(body?.run === undefined ? [] : ['run'])];
-      if (!ownFields(body, ...finishFields)) throw fail(400);
-      if (typeof body.executionId !== 'string' || !TASK_ID.test(body.executionId) || typeof body.summary !== 'string' ||
-          body.summary.length > 2500 ||
-          (body.run !== undefined && (!Number.isSafeInteger(body.run) || body.run < 1)) ||
-          (body.evidence !== undefined && (typeof body.evidence !== 'object' || body.evidence === null ||
-            Object.keys(body.evidence).some(field => !['commit', 'base', 'branch', 'handoff', 'review', 'pullRequest'].includes(field)) ||
-            ['commit', 'branch', 'handoff'].some(field => body.evidence[field] !== undefined &&
-              (typeof body.evidence[field] !== 'string' || body.evidence[field].length > 2048)) ||
-            (body.evidence.commit !== undefined && !/^[0-9a-f]{40,64}$/.test(body.evidence.commit)) ||
-            (body.evidence.base !== undefined && body.evidence.base !== null && !/^[0-9a-f]{40,64}$/.test(body.evidence.base)) ||
-            (body.evidence.review !== undefined && (typeof body.evidence.review !== 'object' || body.evidence.review === null)) ||
-            (body.evidence.pullRequest !== undefined && (!body.evidence.pullRequest ||
-              typeof body.evidence.pullRequest.url !== 'string' || !/^https:\/\/github\.com\//.test(body.evidence.pullRequest.url) ||
-              typeof body.evidence.pullRequest.commit !== 'string' || !/^[0-9a-f]{40,64}$/.test(body.evidence.pullRequest.commit)))))) throw fail(400);
-      return respond(res, 200, store.tasks.acceptFinish({
-        taskId, executionId: body.executionId, summary: body.summary, evidence: body.evidence, key: operationKey, run: body.run,
-      }));
-    }
-    if (req.method === 'POST' && action === 'settle') {
-      const operationKey = idempotencyKey();
-      const body = await readJson(req);
-      // The worker's own delivery receipts ride along with the outcome. They are the only evidence that an Inbox answer
-      // reached the child; the ledger never infers a delivery from the settle itself.
-      const delivered = body?.deliveredItems ?? [];
-      // The settlement names the admission it belongs to. The ledger refuses one for a submission a recovery has already
-      // replaced, so an outcome that was in flight when the relay opened a block or a continuation landed cannot end the
-      // live work that replaced it. The field is optional, so a worker that predates it keeps the unversioned contract.
-      const fields = ['executionId', 'outcome', 'summary',
-        ...(body?.deliveredItems === undefined ? [] : ['deliveredItems']), ...(body?.run === undefined ? [] : ['run'])];
-      if (!ownFields(body, ...fields) || typeof body.executionId !== 'string' ||
-          !TASK_ID.test(body.executionId) || !['done', 'failed'].includes(body.outcome) ||
-          typeof body.summary !== 'string' || body.summary.length > MAX_TASK_INPUT ||
-          (body.run !== undefined && (!Number.isSafeInteger(body.run) || body.run < 1)) ||
-          !Array.isArray(delivered) || delivered.length > 10 ||
-          !delivered.every(id => typeof id === 'string' && TASK_ID.test(id))) throw fail(400);
-      return respond(res, 200, store.tasks.settle({
-        taskId, executionId: body.executionId, outcome: body.outcome, summary: body.summary,
-        deliveredItems: delivered, key: operationKey, run: body.run,
-      }));
-    }
-    // The child reports a recoverable workspace loss mid-run instead of spending a corrective turn or failing the Task.
-    // It names its admission when the versioned contract is negotiated, and it says whether that admission is retired: a
-    // dispatch retry that only observes an unavailable workspace for a submission that is still live must not fence the
-    // run out, or the child could never finish it once the workspace came back.
-    if (req.method === 'POST' && action === 'block') {
-      const body = await readJson(req);
-      const blockFields = ['executionId', 'reason',
-        ...(body?.run === undefined ? [] : ['run']), ...(body?.withdrawn === undefined ? [] : ['withdrawn'])];
-      if (!ownFields(body, ...blockFields) || typeof body.executionId !== 'string' ||
-          !TASK_ID.test(body.executionId) || !isTaskNote(body.reason) ||
-          (body.run !== undefined && (!Number.isSafeInteger(body.run) || body.run < 1)) ||
-          (body.withdrawn !== undefined && typeof body.withdrawn !== 'boolean')) throw fail(400);
-      return respond(res, 200, { ok: store.tasks.block(taskId, body.executionId, body.reason, Date.now(), 60_000, {
-        run: body.run, withdraw: body.withdrawn === true,
-      }) });
-    }
-    if (req.method === 'POST' && action === 'heartbeat') {
-      const body = await readJson(req);
-      if (!ownFields(body, 'executionId') || typeof body.executionId !== 'string' || !TASK_ID.test(body.executionId)) throw fail(400);
-      return respond(res, 200, { ok: store.tasks.heartbeat({ taskId, executionId: body.executionId }) });
-    }
-    throw fail(404);
-  }
+  // The worker-facing Task surface is gone: the ledger, the scheduler and the child execution are one process now, so
+  // there is no write for another process to make and no protocol for two of them to negotiate (design §6, §10).
   if (req.method === 'POST' && path === '/v1/inbox') {
     const body = await readJson(req);
     if (!ownFields(body, 'to', 'text') || typeof body.to !== 'string' || !ID.test(body.to) || !isText(body.text)) throw fail(400);
@@ -1621,238 +1413,8 @@ async function runMessage(transport, adapter, job) {
 }
 
 
-// Only a well-formed refusal that no retry can fix is definitive. Anything else - a transport error, a 5xx, a timeout,
-// a missing or malformed acknowledgement - is ambiguous and is retried under the same execution identity.
-const DEFINITIVE_START = new Map([
-  ['blueprint_revision_unavailable', 'The pinned blueprint revision is no longer available.'],
-  ['unknown_blueprint', 'The pinned blueprint is no longer configured for this worker.'],
-  ['another_execution_current', 'The worker already has a different execution for this Task.'],
-  ['invalid_task', 'The worker refused the Task assignment as invalid.'],
-  ['invalid_blueprint', 'The pinned Blueprint snapshot is invalid.'],
-]);
-// These are recoverable by restoring the worker/profile/tool/workspace, not by substituting another selection. The Task
-// stays running and blocked, with the same execution identity, and dispatch is retried.
-const BLOCKING_START = new Map([
-  ['profile_unavailable', 'The pinned model profile is temporarily unavailable on the worker. Restore it; the same assignment will resume.'],
-  ['unknown_tool', 'A tool pinned by the Blueprint is not installed on the worker. Install it; the same assignment will resume.'],
-  ['invalid_repository', 'The pinned repository configuration is invalid for this worker.'],
-  ['worktree_missing', 'The Task worktree is missing or was replaced. Restore it; the Task will resume.'],
-  ['git_failed', 'The worker could not prepare the Task worktree.'],
-  ['invalid_review', 'The review binding needs a repository Blueprint and exact commit.'],
-  ['review_commit_missing', 'The exact review commit is not available from the configured handoff remote.'],
-  ['worker_protocol', 'The worker does not support this Task protocol. Upgrade it; the Task will resume.'],
-]);
-const DEFINITIVE_RESUME = new Set(['unknown_execution', 'no_parked_call']);
-// The versioned admission contract this relay speaks. It is offered in every dispatch and resume request, so a worker can
-// negotiate it before it writes anything under it: a worker that is not told this relay speaks it keeps the older
-// unversioned reports, which an older relay accepts and which this ledger still accepts for a row that never negotiated.
-// The offer is additive on the request, so an older worker ignores it and keeps working exactly as before.
-const TASK_ADMISSION = 2;
-// A start is acknowledged only by a parsed worker reply naming a state a worker reports for an admitted execution. A 200
-// with an empty or unfamiliar body does not prove the child was admitted, so the dispatch stays owed.
-const START_ACK = new Set(['running', 'parked', 'settled', 'failed', 'cancelled']);
-
-// One scheduler pass per Task: a claimed row is either a fresh execution or the delivery of an Inbox response to the
-// parked one. Nothing here starts a second execution while the previous one can still be live.
-async function runTask(task) {
-  const executionId = task.execution_id;
-  // The exact dispatch obligation this pass is driving. A late answer or report from an earlier one (an RPC that was in
-  // flight when the worker reported a block, a newer response, or an accepted finish) carries a stale epoch and can
-  // neither clear the newer recovery nor reset its backoff.
-  const epoch = task.dispatch_epoch;
-  if (task.execution_kind === 'resume') {
-    const item = store.tasks.inboxItem(task.resume_item_id);
-    if (!item) {
-      store.tasks.resumeUnavailable({
-        taskId: task.id, executionId, itemId: task.resume_item_id,
-        reason: 'The Inbox item for this resume is missing; the Task was stopped.',
-      });
-      return;
-    }
-    // The item's delivery time is the durable resume receipt. A retried delivery reads it instead of calling again.
-    if (item.delivered_at !== null) {
-      store.tasks.resumeDelivered({ taskId: task.id, executionId, itemId: item.id, epoch });
-      return;
-    }
-    let result;
-    try {
-      result = await workerTaskRequest(task.agent, `/v1/tasks/${task.id}/resume`, {
-        method: 'POST',
-        body: {
-          executionId, itemId: item.id, status: item.status, response: item.response ?? '',
-          // A resume can admit a continuation of the same execution; the offer lets the worker report which admission it
-          // made current, so a settlement from the admission it replaced is fenced out.
-          admission: TASK_ADMISSION,
-        },
-      });
-    } catch {
-      store.tasks.retryDispatch(task.id, executionId, Date.now(), 'The worker could not be reached for the resume.', { epoch });
-      return;
-    }
-    if (result.ok && result.body?.delivered === true) {
-      store.tasks.resumeDelivered({ taskId: task.id, executionId, itemId: item.id, epoch, run: result.body.run });
-      return;
-    }
-    if (result.ok && result.body?.delivered === false && result.body.reason === 'not_yet_parked') {
-      // The execution is live but had not stored its park marker when the answer arrived, so the answer may still reach
-      // it. That is ambiguous, not a lost call: retry the same delivery under the same IDs.
-      store.tasks.retryDispatch(task.id, executionId, Date.now(), 'The execution had not parked for the response yet.', { epoch });
-      return;
-    }
-    if (result.ok && result.body?.delivered === false && result.body.reason === 'worktree_missing') {
-      // A lost or replaced worktree is recoverable. Keep the answered item and block; restoring the workspace retries
-      // the same resume instead of terminally failing the Task.
-      store.tasks.block(task.id, executionId, result.body.message ?? 'The Task worktree is missing; restore it and the response will resume.', Date.now(), 60_000, { epoch });
-      return;
-    }
-    if (result.ok && result.body?.delivered === false && DEFINITIVE_RESUME.has(result.body.reason)) {
-      // An accepted finish is the durable boundary even when the execution that accepted it has ended before the answer
-      // was delivered. Settle from the receipt instead of failing a finished Task.
-      if (store.tasks.meta(task.id)?.finishAccepted) {
-        store.tasks.retryDispatch(task.id, executionId, Date.now(), 'The accepted finish was reconciled after the execution ended.', { epoch });
-        return;
-      }
-      // Never replace the child for Inbox input: end the Task clearly and keep the response on the item.
-      store.tasks.resumeUnavailable({
-        taskId: task.id, executionId, itemId: item.id,
-        reason: 'The execution that asked for your input is no longer available. Your response is saved in the Task.',
-      });
-      return;
-    }
-    store.tasks.retryDispatch(task.id, executionId, Date.now(), 'The worker did not confirm the resume.', { epoch });
-    return;
-  }
-  // A new-style assignment must not reach a worker that would ignore its snapshot/profile/review fields or its finish
-  // protocol. Version 2 is required for those fields; a legacy Task (no snapshot/profile/review and no finish protocol)
-  // may still use the old path.
-  const requiresV2 = Boolean(task.blueprint_snapshot || task.profile_snapshot || task.review_snapshot ||
-    task.requires_pr === 1 || task.finish_required === 1);
-  if (requiresV2 && await workerTaskProtocol(task.agent) < 2) {
-    store.tasks.block(task.id, executionId, 'The worker does not support the Task protocol needed by this assignment. Upgrade it; the same assignment will resume.', Date.now(), 60_000, { epoch });
-    return;
-  }
-  // The versioned path is the contract. If the probe said v2 but the worker was replaced in between, the v2 POST is
-  // refused or missing; the assignment is then held (blocked) and is never downgraded onto the old path.
-  const dispatchPath = requiresV2 ? `/v1/tasks/${task.id}/executions/v2` : `/v1/tasks/${task.id}/executions`;
-  let result;
-  try {
-    result = await workerTaskRequest(task.agent, dispatchPath, {
-      method: 'POST',
-      body: {
-        executionId,
-        // The versioned admission contract is offered on both routes: it is about how a result names the submission that
-        // wrote it, not about the shape of the assignment. A worker that is not offered it keeps the older reports.
-        admission: TASK_ADMISSION,
-        // The two routes carry two contracts. The versioned route carries the explicit protocol, pinned snapshot,
-        // profile, review binding, and finish/PR requirements; the plain route carries only the legacy shape, so a worker
-        // holding either contract cannot misread the other.
-        task: requiresV2 ? {
-          protocol: 2,
-          finishRequired: true,
-          title: task.title, input: task.input,
-          ...(task.context && { context: task.context }),
-          ...(task.blueprint_id && {
-            blueprint: {
-              id: task.blueprint_id, revision: task.blueprint_revision,
-              ...(task.blueprint_snapshot && { snapshot: JSON.parse(task.blueprint_snapshot) }),
-            },
-          }),
-          ...(task.profile_snapshot && { profile: JSON.parse(task.profile_snapshot) }),
-          ...(task.review_snapshot && { review: JSON.parse(task.review_snapshot) }),
-          ...(task.requires_pr === 1 && { requiresPullRequest: true }),
-        } : {
-          title: task.title, input: task.input,
-          ...(task.context && { context: task.context }),
-          ...(task.blueprint_id && { blueprint: { id: task.blueprint_id, revision: task.blueprint_revision } }),
-        },
-      },
-    });
-  } catch {
-    store.tasks.retryDispatch(task.id, executionId, Date.now(), 'The worker could not be reached.', { epoch });
-    return;
-  }
-  if (requiresV2 && !result.ok && [404, 405, 415, 422].includes(result.status)) {
-    // A worker that no longer has the v2 route is not fed the same assignment through the old path.
-    store.tasks.block(task.id, executionId, BLOCKING_START.get('worker_protocol'), Date.now(), 60_000, { epoch });
-    return;
-  }
-  if (result.ok && result.body?.status === 'blocked') {
-    // A blocked answer names the admission that reported it and whether that admission is retired. Only a withdrawal
-    // fences the run out; an observation of a temporarily unavailable workspace on a submission that is still live keeps
-    // the run's authority so it can finish once the workspace is back. A worker that reports neither keeps the older
-    // execution-ID-only behaviour.
-    store.tasks.block(task.id, executionId, result.body.message ?? BLOCKING_START.get(result.body.reason) ?? 'The Task is blocked on a recoverable worker condition.', Date.now(), 60_000, {
-      epoch, run: result.body.run, withdraw: result.body.withdrawn === true,
-    });
-    return;
-  }
-  if (result.ok && START_ACK.has(result.body?.status)) {
-    // Only a parsed acknowledgement naming a state the worker reports: the child is admitted, and a later restart must
-    // not re-drive this dispatch. Anything else leaves the dispatch owed and retried under the same identity. The worker
-    // also returns the admission run it made current, so a continuation it admitted while handling this RPC fences out a
-    // settlement from the admission it replaced.
-    store.tasks.ackDispatch(task.id, executionId, epoch, Date.now(), result.body.run);
-    return;
-  }
-  if (result.body?.reason === 'task_cancelled') {
-    // The Task was cancelled while the dispatch was in flight; the ledger already decided.
-    store.tasks.ackDispatch(task.id, executionId, epoch);
-    return;
-  }
-  const definitive = DEFINITIVE_START.get(result.body?.reason);
-  if (definitive) {
-    store.tasks.failExecution(task.id, executionId, definitive);
-    return;
-  }
-  const blocking = BLOCKING_START.get(result.body?.reason);
-  if (blocking) {
-    store.tasks.block(task.id, executionId, blocking, Date.now(), 60_000, { epoch, run: result.body?.run });
-    return;
-  }
-  store.tasks.retryDispatch(task.id, executionId, Date.now(), 'The worker did not accept the execution.', { epoch });
-}
-
-// Cancelling is a ledger decision; this is the separate, retried step that asks the worker to stop. A dispatch that was
-// never sent is already stopped by the cleared pending marker, and a dispatch that races this stop is refused by the
-// worker's cancelled-execution tombstone. Neither step rolls back work already done outside Manolo.
-async function runStop(task) {
-  const executionId = task.execution_id;
-  if (!executionId) {
-    store.tasks.ackStop(task.id);
-    return;
-  }
-  let result;
-  try {
-    result = await workerTaskRequest(task.agent, `/v1/tasks/${task.id}/cancel`, {
-      method: 'POST', body: { executionId },
-    });
-  } catch {
-    store.tasks.retryStop(task.id);
-    return;
-  }
-  if (result.ok && result.body?.ok === true) {
-    store.tasks.ackStop(task.id);
-    return;
-  }
-  store.tasks.retryStop(task.id);
-}
-
-async function runTasks() {
-  while (!stop.signal.aborted) {
-    const now = Date.now();
-    // Snapshot pending work before claiming, so a freshly claimed row is driven once by this pass, not twice.
-    const pending = store.tasks.dueDispatch(now);
-    const stops = store.tasks.dueStop(now);
-    const claimed = [];
-    for (let slot = 0; slot < 4; slot++) {
-      const task = store.tasks.claim(now);
-      if (!task) break;
-      claimed.push(task);
-    }
-    await Promise.all([...pending.map(runTask), ...claimed.map(runTask), ...stops.map(runStop)]);
-    await sleep(300, undefined, { signal: stop.signal });
-  }
-}
+// The Task scheduler lives in the pod now (design §4, §5). The relay kept it while it owned the ledger; what is left here is
+// transport work, and `runTasks`/`runTask`/`runStop` have no successor in this process.
 
 async function drain(read, run) {
   while (!stop.signal.aborted) {
@@ -1890,8 +1452,9 @@ const listeners = [
 ];
 if (device) listeners.push(serve(device, Number(process.env.MANOLO_DEVICE_PORT ?? 8083), deviceHost));
 if (runtimes) listeners.push(serve(runtimes.device, Number(process.env.MANOLO_RUNTIME_PORT ?? 8084), runtimeHost));
-// The relay queues transport work only: a turn belongs to the agent's pod, so there is no web turn queue to drain.
-const loops = [runTasks()];
+// The relay queues transport work only: a turn and a Task both belong to the agent's pod, so there is no web turn queue and
+// no Task scheduler to drain here.
+const loops = [];
 if (telegram) loops.push(pollTelegram(), drain(store.due, job => runMessage('telegram', telegram, job)));
 if (discordScope) loops.push(runDiscord(), drain(now => discordClient ? store.discordReady(now, discordScope) : [], job => runMessage('discord', discordClient, job)));
 for (const loop of loops) loop.catch(() => { if (!stop.signal.aborted) { console.error('Relay loop stopped unexpectedly'); process.exit(1); } });

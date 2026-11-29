@@ -11,6 +11,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { PROTOCOL_VERSION } from '../src/protocol.mjs';
+import { openTaskStore } from '../src/task-store.mjs';
 import { sealBlueprintSnapshot } from '../src/work-blueprints.mjs';
 import { ownerHeaders, turnHeaders, workerEnv } from '../fixtures/admission.mjs';
 
@@ -1055,19 +1056,6 @@ test('a pinned model profile keeps resolving from the trusted proxy catalog afte
   await once(proxy, 'listening');
   t.after(() => proxy.close());
 
-  // Task RPCs go to this stub relay; bookkeeping is not under test here.
-  const relay = createServer(async (req, res) => {
-    let body = '';
-    for await (const chunk of req) body += chunk;
-    const json = value => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(value)); };
-    if (req.method === 'GET' && req.url.includes('/state')) return json({ status: 'running', finishAccepted: false });
-    if (req.url.endsWith('/settle')) return json({ status: 'failed' });
-    return json({ ok: true, accepted: true, status: 'running' });
-  });
-  relay.listen(0, '127.0.0.1');
-  await once(relay, 'listening');
-  t.after(() => { relay.closeAllConnections(); relay.close(); });
-
   const pinned = sealBlueprintSnapshot({
     id: 'general', role: 'task', description: 'Fast Task', instructions: 'Work.', files: [],
     tools: ['report_progress', 'post_inbox', 'finish'],
@@ -1076,20 +1064,20 @@ test('a pinned model profile keeps resolving from the trusted proxy catalog afte
   const settings = {
     MANOLO_MODE: 'live', MANOLO_PROVIDER: 'model-proxy', MANOLO_MODEL: 'served-model',
     MANOLO_MODEL_PROXY_URL: `http://127.0.0.1:${proxy.address().port}/v1`, MANOLO_MODEL_PROXY_KEY: 'synthetic-proxy-key',
-    MANOLO_RELAY_URL: `http://127.0.0.1:${relay.address().port}`, MANOLO_CODING_TOOLS: '0',
-    MANOLO_BLUEPRINTS_DIR: bundles,
+    MANOLO_CODING_TOOLS: '0', MANOLO_BLUEPRINTS_DIR: bundles,
   };
-  const dispatch = (url, execution) => request(url, `/v1/tasks/${randomBytes(16).toString('hex')}/executions/v2`, {
-    method: 'POST', headers: { ...auth, 'content-type': 'application/json' },
-    body: JSON.stringify({
-      executionId: execution,
-      admission: 2,
-      task: {
-        protocol: 2, finishRequired: true, title: 'Pinned', input: 'Do the work.',
-        blueprint: { id: 'general', revision: pinned.revision, snapshot: pinned },
-      },
-    }),
-  });
+  // A Task is queued by writing the row the relay used to call in over the wire: the ledger is this pod's own database now
+  // (design §4/S2), and the scheduler claims it like any other Task.
+  const queue = (executionId) => {
+    const ledger = openTaskStore(new DatabaseSync(join(dir, 'harness.sqlite')));
+    try {
+      return ledger.create({
+        owner, agent: agentId, scope: 'scope', originTurnId: 'turn', title: 'Pinned', input: 'Do the work.',
+        blueprint: { id: 'general', revision: pinned.revision }, blueprintSnapshot: pinned, finishRequired: true,
+        key: `pinned-${executionId}`, now: Date.now(),
+      }).id;
+    } finally { ledger.db.close(); }
+  };
   assert.ok(catalog.length > 128, `${catalog.length} served models`);
   const assertPinnedRequest = body => {
     assert.equal(body.model, 'z-alt-model');
@@ -1097,9 +1085,8 @@ test('a pinned model profile keeps resolving from the trusted proxy catalog afte
   };
 
   const first = launch(t, dir, settings);
-  const firstUrl = await first.start();
-  const accepted = await dispatch(firstUrl, randomBytes(16).toString('hex'));
-  assert.equal(accepted.code, 200, JSON.stringify(accepted.body));
+  await first.start();
+  queue(randomBytes(16).toString('hex'));
   await until(() => requests.length > 0, 'the first Task reaches the proxy');
   assertPinnedRequest(requests[0]);
   await first.stop();
@@ -1109,11 +1096,7 @@ test('a pinned model profile keeps resolving from the trusted proxy catalog afte
   const restarted = launch(t, dir, { ...settings, MANOLO_BLUEPRINTS_DIR: '' });
   const restartedUrl = await restarted.start();
   const before = requests.length;
-  const again = await dispatch(restartedUrl, randomBytes(16).toString('hex'));
-  assert.equal(again.code, 200, JSON.stringify(again.body));
-  // The dispatch acknowledgement also names the admission that is current, so the relay can fence a settlement from an
-  // admission a recovery has replaced.
-  assert.deepEqual(again.body, { status: 'running', run: 1 });
+  queue(randomBytes(16).toString('hex'));
   await until(() => requests.length > before, 'the pinned Task still reaches the proxy after the bundle is removed');
   assertPinnedRequest(requests.at(-1));
   // Discovery stays restricted to the current manifest: no bundle means no advertised catalog or profile.

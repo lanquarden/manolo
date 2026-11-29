@@ -124,7 +124,7 @@ export async function createTaskLedgerHarness(t, { now = LEDGER_T0, scope = 'sco
     // back to `Date.now()` here.
     claim(now = clock.now) { return store.claim(now); },
 
-    row(taskId) { return store.db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId); },
+    row(taskId) { return store.db.prepare('SELECT * FROM task_ledger WHERE id=?').get(taskId); },
     items(taskId) {
       return store.db.prepare('SELECT * FROM task_inbox_items WHERE task_id=? ORDER BY rowid').all(taskId);
     },
