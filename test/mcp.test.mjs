@@ -8,11 +8,15 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { exposureFor, parseMcpConfig } from '../src/mcp-config.mjs';
+import { ownerHeaders, turnHeaders, workerEnv } from '../fixtures/admission.mjs';
 
 const workerPath = fileURLToPath(new URL('../src/worker.mjs', import.meta.url));
 const serverPath = fileURLToPath(new URL('../fixtures/mcp-server.mjs', import.meta.url));
 const token = 'fixture-private-bearer-long-enough';
+const agentId = 'test-manolo';
+const owner = 'owner';
 const auth = { authorization: `Bearer ${token}` };
+const admission = (id, text) => turnHeaders({ turn: id, owner, agent: agentId, input: text });
 const secret = 'mcp-fixture-secret-value-0123456789';
 
 const fixtureServer = (extra = {}) => ({ command: process.execPath, args: [serverPath], env: { MCP_TEST_SECRET: '${MCP_TEST_SECRET}' }, ...extra });
@@ -26,8 +30,8 @@ async function dataDir(t) {
 function launch(t, dir, options = {}) {
   const child = spawn(process.execPath, [workerPath], {
     env: {
-      MANOLO_DATA_DIR: dir, MANOLO_MODE: 'fixture', MANOLO_AGENT_ID: 'test-manolo', MANOLO_AGENT_TOKEN: token,
-      PORT: '0', MCP_TEST_SECRET: secret, PATH: process.env.PATH, ...options,
+      MANOLO_DATA_DIR: dir, MANOLO_MODE: 'fixture', MANOLO_AGENT_ID: agentId, MANOLO_AGENT_TOKEN: token,
+      PORT: '0', MCP_TEST_SECRET: secret, PATH: process.env.PATH, ...workerEnv(), ...options,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -67,7 +71,8 @@ async function until(check, label) {
 
 function put(url, id, sessionId, text) {
   return request(url, `/v1/turns/${id}`, {
-    method: 'PUT', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify({ sessionId, text }),
+    method: 'PUT', headers: { ...auth, ...admission(id, text), 'content-type': 'application/json' },
+    body: JSON.stringify({ sessionId, text }),
   });
 }
 
@@ -75,7 +80,7 @@ async function toolTurn(url, id, name, args, session = 'mcp') {
   const started = await put(url, id, session, `fixture-tool:${JSON.stringify({ name, args })}`);
   assert.equal(started.status, 202, JSON.stringify(started.body));
   const body = await until(async () => {
-    const poll = await request(url, `/v1/turns/${id}`, { headers: auth });
+    const poll = await request(url, `/v1/turns/${id}`, { headers: { ...auth, ...ownerHeaders(owner) } });
     assert.equal(poll.status, 200);
     if (poll.body.status !== 'pending') return poll.body;
   }, `terminal turn ${id}`);
@@ -85,11 +90,10 @@ async function toolTurn(url, id, name, args, session = 'mcp') {
   return tool;
 }
 
-async function declaredTools(url, id) {
-  const started = await put(url, id, 'setup', 'fixture:setup');
+async function declaredTools(url, id) {  const started = await put(url, id, 'setup', 'fixture:setup');
   assert.equal(started.status, 202);
   const body = await until(async () => {
-    const poll = await request(url, `/v1/turns/${id}`, { headers: auth });
+    const poll = await request(url, `/v1/turns/${id}`, { headers: { ...auth, ...ownerHeaders(owner) } });
     if (poll.body.status !== 'pending') return poll.body;
   }, `setup turn ${id}`);
   return JSON.parse(body.text).tools;
@@ -173,12 +177,20 @@ test('MCP tools appear, run, stay redacted, and follow a live configuration chan
 
   const image = await toolTurn(url, 'image', 'mcp__fixture__image', {});
   assert.equal(image.status, 'ok', image.output);
-  assert.equal(image.images?.[0]?.mimeType, 'image/png');
+  // The transcript keeps an image reference; the bytes are served by the turn's own image route, so they are read back
+  // from there exactly as the browser reads them.
+  assert.deepEqual(image.images, [{ mimeType: 'image/png', index: 0 }]);
+  const stored = async (turn, index) => {
+    const response = await fetch(`${url}/v1/turns/${turn}/images/${index}`, { headers: { ...auth, ...ownerHeaders(owner) } });
+    assert.equal(response.status, 200);
+    return Buffer.from(await response.arrayBuffer());
+  };
+  assert.ok((await stored('image', 0)).length > 0);
 
   // The fit hook applies to every tool result the model gets, not just `read`: a 2400x1200 MCP image is resized.
   const wide = await toolTurn(url, 'wide', 'mcp__fixture__wide', {});
   assert.equal(wide.status, 'ok', wide.output);
-  const resized = Buffer.from(wide.images[0].data, 'base64');
+  const resized = await stored('wide', 0);
   assert.equal(resized.subarray(1, 4).toString('ascii'), 'PNG');
   const width = resized.readUInt32BE(16);
   const height = resized.readUInt32BE(20);

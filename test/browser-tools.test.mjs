@@ -8,12 +8,17 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { ownerHeaders, turnHeaders, workerEnv } from '../fixtures/admission.mjs';
 
 const workerPath = fileURLToPath(new URL('../src/worker.mjs', import.meta.url));
 const chromium = process.env.CHROMIUM_BIN ?? 'chromium';
 const missingChromium = spawnSync(chromium, ['--version']).error?.code === 'ENOENT';
 const token = 'fixture-private-bearer-long-enough';
+const agentId = 'test-manolo';
+const owner = 'owner';
 const auth = { authorization: `Bearer ${token}` };
+// A direct worker admission carries the owner and the token a relay would have minted for this exact turn and text.
+const admission = (id, text) => turnHeaders({ turn: id, owner, agent: agentId, input: text });
 
 // The sidecar is a long-lived Chromium with a persistent profile. The test only needs the same DevTools endpoint the
 // worker talks to, so it starts a headless Chromium with a throwaway profile instead of the container image.
@@ -51,8 +56,8 @@ async function dataDir(t) {
 function launch(t, dir, options = {}) {
   const child = spawn(process.execPath, [workerPath], {
     env: {
-      MANOLO_DATA_DIR: dir, MANOLO_MODE: 'fixture', MANOLO_AGENT_ID: 'test-manolo', MANOLO_AGENT_TOKEN: token,
-      PORT: '0', ...options,
+      MANOLO_DATA_DIR: dir, MANOLO_MODE: 'fixture', MANOLO_AGENT_ID: agentId, MANOLO_AGENT_TOKEN: token,
+      PORT: '0', ...workerEnv(), ...options,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -88,13 +93,14 @@ function request(url, path, options) {
 }
 
 async function toolTurn(url, id, name, args) {
+  const text = `fixture-tool:${JSON.stringify({ name, args })}`;
   const response = await request(url, `/v1/turns/${id}`, {
-    method: 'PUT', headers: { ...auth, 'content-type': 'application/json' },
-    body: JSON.stringify({ sessionId: 'browser', text: `fixture-tool:${JSON.stringify({ name, args })}` }),
+    method: 'PUT', headers: { ...auth, ...admission(id, text), 'content-type': 'application/json' },
+    body: JSON.stringify({ sessionId: 'browser', text }),
   });
   assert.equal(response.status, 202);
   const body = await until(async () => {
-    const poll = await request(url, `/v1/turns/${id}`, { headers: auth });
+    const poll = await request(url, `/v1/turns/${id}`, { headers: { ...auth, ...ownerHeaders(owner) } });
     assert.equal(poll.status, 200);
     const turn = await poll.json();
     if (turn.status !== 'pending') return turn;
@@ -166,8 +172,11 @@ test('the browser tools drive a real Chromium and are absent without an endpoint
 
   const shot = await call('screenshot', 'browser_screenshot', {});
   assert.equal(shot.status, 'ok', shot.output);
-  assert.equal(shot.images?.[0]?.mimeType, 'image/jpeg');
-  assert.ok(shot.images[0].data.length > 1000);
+  // The transcript keeps an image reference; the bytes are served by the turn's own image route.
+  assert.deepEqual(shot.images, [{ mimeType: 'image/jpeg', index: 0 }]);
+  const screenshot = await request(url, '/v1/turns/screenshot/images/0', { headers: { ...auth, ...ownerHeaders(owner) } });
+  assert.equal(screenshot.status, 200);
+  assert.ok(Buffer.from(await screenshot.arrayBuffer()).length > 1000);
 
   // Following a link and switching tabs both come back as a snapshot of the tab in focus.
   const followed = await call('follow', 'browser_open', { url: `${page.url}next` });
@@ -192,13 +201,14 @@ test('the browser tools drive a real Chromium and are absent without an endpoint
   const plainStart = launch(t, plainDir, { MANOLO_RELAY_URL: `http://127.0.0.1:${relay.address().port}`, MANOLO_FIXTURE_TOOLS: '1', MANOLO_FIXTURE_INSPECT_SETUP: '1' });
   const plainUrl = await plainStart();
   const inspect = async (worker, id) => {
+    const text = 'fixture:setup';
     const response = await request(worker, `/v1/turns/${id}`, {
-      method: 'PUT', headers: { ...auth, 'content-type': 'application/json' },
-      body: JSON.stringify({ sessionId: 'setup', text: 'fixture:setup' }),
+      method: 'PUT', headers: { ...auth, ...admission(id, text), 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'setup', text }),
     });
     assert.equal(response.status, 202);
     return until(async () => {
-      const poll = await request(worker, `/v1/turns/${id}`, { headers: auth });
+      const poll = await request(worker, `/v1/turns/${id}`, { headers: { ...auth, ...ownerHeaders(owner) } });
       const turn = await poll.json();
       if (turn.status !== 'pending') return JSON.parse(turn.text).tools;
     }, `setup inspection ${id}`);
@@ -216,7 +226,7 @@ test('a browser endpoint outside the pod’s loopback stops the worker at startu
   const child = spawn(process.execPath, [workerPath], {
     env: {
       MANOLO_DATA_DIR: dir, MANOLO_MODE: 'fixture', MANOLO_AGENT_ID: 'test-manolo', MANOLO_AGENT_TOKEN: token,
-      PORT: '0', MANOLO_BROWSER_CDP: 'http://manolo-primary:9222',
+      PORT: '0', ...workerEnv(), MANOLO_BROWSER_CDP: 'http://manolo-primary:9222',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });

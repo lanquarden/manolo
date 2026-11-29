@@ -1,3 +1,5 @@
+import { clearPendingTurn, newTurnId, readPendingTurn, writePendingTurn } from './pending-turn.mjs';
+
 const byId = (id) => document.getElementById(id);
 const POLL_INTERVAL_MS = 800;
 const POLL_WINDOW_MS = 10 * 60_000;
@@ -503,6 +505,25 @@ const HISTORY_LIMIT = 30;
 let turns = new Map();
 let unconfirmedTurn;
 let historyLoaded = false;
+// The pending turn is filed under the owner and agent the session reported, so one browser signed into two conversations
+// keeps two separate records. A browser that refuses storage keeps the id in memory, exactly as it did before.
+let chatScope;
+const pendingStorage = () => {
+  try {
+    return typeof localStorage === 'undefined' ? undefined : localStorage;
+  } catch {
+    return undefined;
+  }
+};
+const storedPending = () => (chatScope ? readPendingTurn(pendingStorage(), chatScope.owner, chatScope.agent) : undefined);
+const rememberPending = (turn) => {
+  if (!chatScope) return;
+  writePendingTurn(pendingStorage(), chatScope.owner, chatScope.agent, turn);
+};
+const forgetPending = (id) => {
+  if (!chatScope) return;
+  clearPendingTurn(pendingStorage(), chatScope.owner, chatScope.agent, id);
+};
 let chatBusy = false;
 const chatRows = new Map();
 
@@ -890,9 +911,15 @@ async function refreshHistory() {
   try {
     const history = await api('/api/turns');
     const saved = new Map(history.turns.map((turn) => [turn.id, turn]));
-    const notSaved = unconfirmedTurn && !saved.has(unconfirmedTurn.id);
-    if (notSaved && !chatInput.value) chatInput.value = unconfirmedTurn.text;
-    unconfirmedTurn = undefined;
+    // The turn this browser was submitting when the page went away. Its ID is the admission key, so the record survives a
+    // reload; once the turn is in history it is confirmed and the record is dropped. Until then it is offered back as the
+    // unconfirmed submission it is, and a retry reuses that same ID rather than orphaning an admitted turn.
+    const owed = storedPending();
+    if (owed && saved.has(owed.id)) forgetPending(owed.id);
+    const unconfirmed = owed && !saved.has(owed.id) ? owed : undefined;
+    const notSaved = Boolean(unconfirmed) || Boolean(unconfirmedTurn && !saved.has(unconfirmedTurn.id));
+    if (notSaved && !chatInput.value) chatInput.value = (unconfirmed ?? unconfirmedTurn).text;
+    unconfirmedTurn = unconfirmed;
     turns = saved;
     historyLoaded = true;
     renderHistory();
@@ -913,6 +940,8 @@ async function refreshHistory() {
 
 function recordTurnStatus(id, result) {
   if (!['done', 'failed', 'pending'].includes(result?.status)) throw new Error('Unexpected turn status');
+  // Any answer about this turn means it is admitted, so the pending record has done its job.
+  forgetPending(id);
   if (unconfirmedTurn?.id === id) unconfirmedTurn = undefined;
   const turn = turns.get(id);
   if (result.status === 'pending') {
@@ -961,6 +990,7 @@ async function runTurn(turn, submit) {
     const rejected = error.status >= 400 && error.status < 500 && ![408, 429].includes(error.status);
     if (submit && unconfirmedTurn?.id === id && rejected) {
       unconfirmedTurn = undefined;
+      forgetPending(id);
       turns.delete(id);
       if (!chatInput.value) chatInput.value = text;
       renderHistory();
@@ -982,11 +1012,19 @@ chatForm.addEventListener('submit', (event) => {
   event.preventDefault();
   const text = chatInput.value.trim();
   if (chatBusy || !historyLoaded || pendingTurn() || !text) return;
-  if (typeof crypto.randomUUID !== 'function') {
+  // A retry of a submission whose answer was lost is the same turn: the ID this browser already persisted is what the
+  // worker admitted under, so reusing it is what makes the retry idempotent instead of a second turn. Text that has changed
+  // since is a different submission and gets a different ID.
+  const owed = storedPending();
+  const id = owed && owed.text === text ? owed.id : newTurnId(globalThis.crypto);
+  if (!id) {
     chatStatus.textContent = 'Chat requires HTTPS or localhost.';
     return;
   }
-  const turn = { id: crypto.randomUUID(), text, status: 'pending', activity: 'queued' };
+  const turn = { id, text, status: 'pending', activity: 'queued' };
+  // Written before the request, because the window this closes is the request being lost: a reload between here and the
+  // reply has to find the ID that was sent.
+  rememberPending({ id, text });
   turns.set(turn.id, turn);
   unconfirmedTurn = turn;
   chatInput.value = '';
@@ -1004,7 +1042,10 @@ const signOutButton = byId('sign-out');
 const sessionStatus = byId('session-status');
 let signingOut = false;
 
-function showSignedIn(user) {
+function showSignedIn(user, agent) {
+  // The scope a pending submission is filed under. An agent name this page cannot use leaves the record keyed by the owner
+  // alone, which is still one conversation per browser.
+  chatScope = { owner: user, agent: typeof agent === 'string' && agent ? agent : 'agent' };
   sessionUser.textContent = user;
   sessionUser.dataset.state = 'signed-in';
   signOutButton.disabled = false;
@@ -1013,9 +1054,9 @@ function showSignedIn(user) {
 async function loadSession() {
   try {
     const session = await api(SESSION_PATH);
-    const { user } = session;
+    const { user, agent } = session;
     if (typeof user !== 'string' || !user.trim()) throw new Error('Unexpected session response');
-    showSignedIn(user);
+    showSignedIn(user, agent);
     applyBrowserAvailability(Boolean(session.browser));
   } catch (error) {
     if (error.status === 401) return redirectToLogin();

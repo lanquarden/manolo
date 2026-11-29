@@ -9,6 +9,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { discoverSkills, MAX_SKILL_SECTION_CHARS, readCapabilities, skillSection } from '../src/capabilities.mjs';
+import { RELAY_ENV, ownerHeaders, turnHeaders, workerEnv } from '../fixtures/admission.mjs';
 
 const cwd = new URL('../', import.meta.url);
 const workerPath = fileURLToPath(new URL('../src/worker.mjs', import.meta.url));
@@ -174,7 +175,9 @@ test('the skills prompt section is bounded and lists every skill', () => {
 
 // A minimal runnable relay and worker pair: enough to prove the owner route forwards and a stopped worker is a 503.
 function startProcess(t, command, args, env) {
-  const child = spawn(command, args, { cwd, env: { PATH: process.env.PATH, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+  // A worker verifies admission with public keys, a relay mints with the private half; give each the fixture's half.
+  const role = args.some(arg => arg.endsWith('relay.mjs')) ? RELAY_ENV : workerEnv();
+  const child = spawn(command, args, { cwd, env: { PATH: process.env.PATH, ...role, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
   let log = '';
   child.stdout.setEncoding('utf8').on('data', chunk => { log += chunk; });
   child.stderr.setEncoding('utf8').on('data', chunk => { log += chunk; });
@@ -434,8 +437,10 @@ test('the owner API and inspect advertise the complete configured Task catalog, 
   assert.deepEqual(workerBody.blueprints.map(blueprint => blueprint.id), expected);
 
   // inspect_manolo is the model-facing catalog: it reports every configured Task id and keeps the delegate list apart.
+  const inspectText = `fixture-tool:${JSON.stringify({ name: 'inspect_manolo', args: {} })}`;
+  const inspectHeaders = turnHeaders({ turn: 'inspect-catalog', owner: 'owner', agent: 'primary', input: inspectText });
   const turn = await fetch(`http://127.0.0.1:${workerPort}/v1/turns/inspect-catalog`, {
-    method: 'PUT', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    method: 'PUT', headers: { authorization: `Bearer ${token}`, ...inspectHeaders, 'content-type': 'application/json' },
     body: JSON.stringify({ sessionId: 'catalog', text: `fixture-tool:${JSON.stringify({ name: 'inspect_manolo', args: {} })}`, workSessions: true }),
     signal: AbortSignal.timeout(10_000),
   });
@@ -443,7 +448,7 @@ test('the owner API and inspect advertise the complete configured Task catalog, 
   const inspected = await (async () => {
     for (let attempt = 0; attempt < 200; attempt += 1) {
       const response = await fetch(`http://127.0.0.1:${workerPort}/v1/turns/inspect-catalog`, {
-        headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5_000),
+        headers: { authorization: `Bearer ${token}`, ...ownerHeaders('owner') }, signal: AbortSignal.timeout(5_000),
       });
       const body = await response.json();
       if (body.status !== 'pending') return body;

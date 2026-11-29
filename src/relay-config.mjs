@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { BROWSER_OWNER } from './principal.mjs';
 import { isRoomChatId, isRoomMemberId, normalizeRoomInstructions } from './telegram-room.mjs';
 
 export const ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -24,6 +25,16 @@ function object(value, label, shape) {
 
 function identifier(value, label) {
   invariant(typeof value === 'string' && ID.test(value), `Invalid identifier: ${label}`);
+  return value;
+}
+
+// A browser owner is the one principal that may never carry a namespace prefix: `telegram:<id>` and `device:<subject>` are
+// transport and device principals, and a browser session that could spell one would make an unrelated browser owner
+// indistinguishable from that transport user (design §4, §7). Refused here, at config load, rather than left to whichever
+// surface happens to compare the string first.
+function browserOwner(value, label) {
+  invariant(!String(value).includes(':'), `Browser owner names must not contain a colon: ${label}`);
+  invariant(typeof value === 'string' && BROWSER_OWNER.test(value), `Invalid identifier: ${label}`);
   return value;
 }
 
@@ -59,7 +70,7 @@ export function loadRelayConfig(path, env = process.env, { demo = false } = {}) 
     return id;
   }
   const owners = new Map(Object.entries(object(raw.owners, 'owners')).map(([name, entry]) => {
-    identifier(name, 'owner');
+    browserOwner(name, 'owner');
     object(entry, 'owner', ['agent', 'passwordEnv']);
     return [name, { agent: agentId(entry.agent), password: credential(entry.passwordEnv) }];
   }));

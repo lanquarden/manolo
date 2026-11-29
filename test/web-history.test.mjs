@@ -137,6 +137,8 @@ test('browser history renders, recovers pending turns, and refreshes across tabs
   const finishSubmit = Promise.withResolvers();
   const assets = new Map(await Promise.all([
     ['/', 'index.html', 'text/html'], ['/app.js', 'app.js', 'text/javascript'], ['/style.css', 'style.css', 'text/css'],
+    // app.js imports the pending-turn record it keeps across a reload, so a harness that serves the shell has to serve it too.
+    ['/pending-turn.mjs', 'pending-turn.mjs', 'text/javascript'],
   ].map(async ([path, file, type]) => [path, { type, body: await readFile(new URL(`../src/web/${file}`, import.meta.url)) }])));
   const server = createServer(async (req, res) => {
     const { url, method } = req;
@@ -361,6 +363,8 @@ test('browser Sessions links work to turns and reads transcripts with owner auth
   let detailStatus = 200;
   const assets = new Map(await Promise.all([
     ['/', 'index.html', 'text/html'], ['/app.js', 'app.js', 'text/javascript'], ['/style.css', 'style.css', 'text/css'],
+    // app.js imports the pending-turn record it keeps across a reload, so a harness that serves the shell has to serve it too.
+    ['/pending-turn.mjs', 'pending-turn.mjs', 'text/javascript'],
   ].map(async ([path, file, type]) => [path, { type, body: await readFile(new URL(`../src/web/${file}`, import.meta.url)) }])));
   const auth = `Basic ${Buffer.from('owner:browser-test').toString('base64')}`;
   const server = createServer(async (req, res) => {
@@ -502,6 +506,8 @@ test('browser Inbox answers and declines questions without sending Chat drafts',
   let chatPosts = 0;
   const assets = new Map(await Promise.all([
     ['/', 'index.html', 'text/html'], ['/app.js', 'app.js', 'text/javascript'], ['/style.css', 'style.css', 'text/css'],
+    // app.js imports the pending-turn record it keeps across a reload, so a harness that serves the shell has to serve it too.
+    ['/pending-turn.mjs', 'pending-turn.mjs', 'text/javascript'],
   ].map(async ([path, file, type]) => [path, { type, body: await readFile(new URL(`../src/web/${file}`, import.meta.url)) }])));
   const server = createServer(async (req, res) => {
     const { url, method, headers } = req;
@@ -646,6 +652,8 @@ test('workspace shows the signed-in user and signs out of the browser session', 
   let logoutStatus = 503;
   const assets = new Map(await Promise.all([
     ['/', 'index.html', 'text/html'], ['/app.js', 'app.js', 'text/javascript'], ['/style.css', 'style.css', 'text/css'],
+    // app.js imports the pending-turn record it keeps across a reload, so a harness that serves the shell has to serve it too.
+    ['/pending-turn.mjs', 'pending-turn.mjs', 'text/javascript'],
     ['/login', 'login.html', 'text/html'], ['/theme.js', 'theme.js', 'text/javascript'],
   ].map(async ([path, file, type]) => [path, { type, body: await readFile(new URL(`../src/web/${file}`, import.meta.url)) }])));
   const server = createServer((req, res) => {
@@ -726,6 +734,8 @@ test('workspace whose session probe returns 401 goes to the sign-in page', {
   let loginPages = 0;
   const assets = new Map(await Promise.all([
     ['/', 'index.html', 'text/html'], ['/app.js', 'app.js', 'text/javascript'], ['/style.css', 'style.css', 'text/css'],
+    // app.js imports the pending-turn record it keeps across a reload, so a harness that serves the shell has to serve it too.
+    ['/pending-turn.mjs', 'pending-turn.mjs', 'text/javascript'],
     ['/login', 'login.html', 'text/html'], ['/theme.js', 'theme.js', 'text/javascript'],
   ].map(async ([path, file, type]) => [path, { type, body: await readFile(new URL(`../src/web/${file}`, import.meta.url)) }])));
   const server = createServer((req, res) => {
@@ -768,4 +778,88 @@ test('workspace whose session probe returns 401 goes to the sign-in page', {
   assert.equal(await login.run(`document.querySelector('#chat-panel')`), null);
   assert.equal(loginPages, 2); // The workspace redirect plus this explicit visit.
   assert.equal(sessionProbes, 1);
+});
+
+// The pending turn id (design §8 "Handoff windows": *worker commits admission, proxy dies before replying*). The ID lives
+// only in the tab, so a reload in the middle of a submission used to mint a new one and orphan the admitted turn. This is
+// the browser half: the record survives the reload, the retry is that same turn, and a confirmed turn clears it.
+test('a reload in the middle of a submission keeps the turn id and the retry is the same turn', {
+  skip: missingChromium && 'chromium unavailable (set CHROMIUM_BIN)', timeout: 30_000,
+}, async (t) => {
+  const assets = new Map(await Promise.all([
+    ['/', 'index.html', 'text/html'], ['/app.js', 'app.js', 'text/javascript'], ['/style.css', 'style.css', 'text/css'],
+    ['/pending-turn.mjs', 'pending-turn.mjs', 'text/javascript'],
+  ].map(async ([path, file, type]) => [path, { type, body: await readFile(new URL(`../src/web/${file}`, import.meta.url)) }])));
+  const ownerName = 'browser-owner';
+  const agent = 'browser';
+  const text = 'Which date should I use?';
+  const turns = [];
+  const posts = [];
+  const firstPost = Promise.withResolvers();
+  const server = createServer(async (req, res) => {
+    const { url, method } = req;
+    const json = (body, status = 200) => {
+      res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      res.end(JSON.stringify(body));
+    };
+    const asset = assets.get(url);
+    if (asset) {
+      res.writeHead(200, { 'content-type': asset.type, 'cache-control': 'no-store' });
+      res.end(asset.body);
+      return;
+    }
+    if (url === '/api/session') return json({ user: ownerName, agent, via: 'cookie', browser: true });
+    if (url === '/api/dashboard') return json({ history: [] });
+    if (url === '/api/inbox') return json({ messages: [] });
+    if (url === '/api/sessions') return json({}, 404);
+    if (url === '/api/turns' && method === 'GET') return json({ turns });
+    if (url === '/api/turns' && method === 'POST') {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      const submitted = JSON.parse(body);
+      posts.push(submitted);
+      if (posts.length === 1) {
+        // The admission reaches the worker and the reply never comes back: the page is reloaded exactly here.
+        firstPost.resolve();
+        return;
+      }
+      turns.push({ id: submitted.id, text: submitted.text, createdAt: 1, status: 'pending', activity: 'running' });
+      return json({ status: 'pending', activity: 'running' });
+    }
+    if (url.startsWith('/api/turns/')) return json({ status: 'pending', activity: 'running' });
+    return json({}, 404);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  const openTab = await openBrowser(t);
+  const tab = await openTab(`http://127.0.0.1:${server.address().port}/`);
+  await tab.resize(1200, 800);
+  const { run } = tab;
+  await waitFor(run, `document.querySelector('#session-user').textContent === ${JSON.stringify(ownerName)}`);
+  await waitFor(run, `document.querySelector('#send-chat').disabled === false`);
+  const pending = `localStorage.getItem('manolo.pending-turn.v1.${ownerName}.${agent}')`;
+
+  await run(fill(text));
+  await run(click('send-chat'));
+  await firstPost.promise;
+  // The record is written before the request, so the reload finds the ID that was actually sent.
+  assert.equal(JSON.parse(await run(pending)).text, text);
+  const sent = posts[0].id;
+  assert.match(sent, /^[0-9a-f-]{36}$/);
+
+  await tab.reload();
+  await waitFor(run, `document.querySelector('#send-chat').disabled === false`);
+  // The owed submission survives: its text comes back, and the record still names the turn the worker may hold.
+  await waitFor(run, `document.querySelector('#chat-text').value === ${JSON.stringify(text)}`);
+  assert.equal(JSON.parse(await run(pending)).id, sent);
+
+  await run(click('send-chat'));
+  for (let i = 0; i < 100 && posts.length < 2; i++) await sleep(50);
+  assert.equal(posts.length, 2, 'the retry was submitted');
+  assert.equal(posts[1].id, sent, 'the retry reuses the ID that was already sent, so it is the same turn');
+  assert.equal(posts[1].text, text);
+  // Confirmed by the worker's answer, so the record is dropped: it is history now, not something to send again.
+  for (let i = 0; i < 100 && await run(pending); i++) await sleep(50);
+  assert.equal(await run(pending), null);
 });

@@ -20,6 +20,19 @@ webProxyAuthHeader: ''
 runtimeAgent: ''
 # Required when runtimeAgent is set. Supply restricted Kubernetes NetworkPolicy peers.
 runtimeIngressFrom: []
+# The gate on in-pod command execution (`runtime_exec` and POST /v1/runtime/execute), one of `on` or `off`. It is off by
+# default, deliberately: execution authority is not yet trusted to the pod (docs/relay-split.md §13.16), so an execution is
+# refused with `503 runtime_exec_disabled` instead of dispatching. Enrolment, polling, the runtime inventory and revocation
+# are not gated. S1b restores the default once that authority is fixed. `runtimeExec: on` requires runtimeAgent.
+runtimeExec: "off"
+# The Ed25519 admission authority (docs/relay-split.md §1, §11). The relay is the only component that may mint owner
+# admission: it reads the private half from the relay Secret as MANOLO_ADMISSION_PRIVATE_KEY, and that value never
+# appears in this file or in any worker's manifest. Every worker holds only the published half below, which verifies a
+# turn it could not admit. Rotate by publishing both kids, then switching admissionKid, then retiring the old key.
+admissionKid: '' # Must equal the kid of the key in the relay Secret, e.g. 2026-06.
+# The published key set, as the worker parses it: {kid: <Ed25519 public JWK>}. Public material only - a JWK carrying `d`
+# is a signing key, and the chart refuses to render one into a worker.
+admissionPublicKeys: {}
 # Enable work-session delegation for these agents' authenticated web turns only, as a
 # comma-separated list of agent IDs (for example "primary,canary"). Update the relay and
 # each listed worker's image before opting in.
@@ -51,6 +64,20 @@ agents:
     # and provider key are refused even when named here.
     bashEnv: []
     workBlueprints: {} # Optional named, non-secret instructions for delegated work.
+    # The principals this worker acts for, from the relay's own config: a browser owner is a bare name, and a messaging
+    # or device turn is namespaced (`telegram:<id>`, `discord:<id>`, `device:<subject>`) because the relay asserts those on
+    # a transport's or a device's behalf. A principal missing here is refused by the worker even when the relay addresses
+    # it to this agent, which is what keeps the deploy's ceiling above the agent's own. Empty admits nobody - so a worker
+    # the relay addresses at all must name at least one principal, and the chart refuses to render the combination.
+    owners: [owner]
+    # Serve the Device API from this worker: the agent's own grant ceiling, as one JSON document of
+    # {grants: {subject: {<agent>: [actions]}}}. Name one mounted source - the object stays operator-managed state-of-config:
+    #   deviceConfig: {configMap: manolo-device-grants}            (key defaults to devices.json)
+    #   deviceConfig: {secret: manolo-device-grants, key: grants.json}
+    # The relay's ingress still owns the device credential and its own copy of this ceiling (it names the issuer keys it
+    # verifies, so that document is the operator's, not the chart's); what is mounted here is one narrower file the pod
+    # consults itself. Unset serves no device routes, which is the fail-closed default.
+    deviceConfig: {}
     # Optional operator-managed Blueprint bundle directory (manifest.json plus Markdown files). Set one of:
     #   blueprintsDir: /some/path/inside/the/container   (for example an image-baked or separately mounted checkout)
     #   blueprintsMount: {configMap: my-blueprints}      (rendered at /blueprints, read-only)
@@ -88,6 +115,8 @@ agents:
     codingTools: true
     bashEnv: []
     workBlueprints: {}
+    owners: [tester] # Principals this worker acts for; the grammar and the reason for it are on primary above.
+    deviceConfig: {} # Device API ceiling as one mounted source; see primary above.
     browser:
       enabled: false
       image: ""

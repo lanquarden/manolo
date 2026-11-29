@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -9,6 +9,13 @@ const root = await mkdtemp(join(tmpdir(), 'manolo-demo-'));
 const children = [];
 const secret = () => randomBytes(24).toString('hex');
 const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot };
+// The relay mints owner admission and each worker verifies it, so the demo runs with the same asymmetric pair a
+// deployment does - generated here because this is a throwaway offline instance.
+const admissionPair = generateKeyPairSync('ed25519');
+const admission = {
+  privateKey: JSON.stringify(admissionPair.privateKey.export({ format: 'jwk' })),
+  publicKeys: JSON.stringify({ demo: admissionPair.publicKey.export({ format: 'jwk' }) }),
+};
 const primary = secret();
 const canary = secret();
 const owner = 'owner';
@@ -60,7 +67,10 @@ function ready(p, pattern) {
 try {
   const agents = {};
   for (const [id, token, tokenEnv] of [['primary', primary, 'PRIMARY_TOKEN'], ['canary', canary, 'CANARY_TOKEN']]) {
-    const p = run('worker', { MANOLO_AGENT_ID: id, MANOLO_AGENT_TOKEN: token, MANOLO_DATA_DIR: join(root, id), MANOLO_MODE: 'fixture', PORT: '0' });
+    const p = run('worker', {
+      MANOLO_AGENT_ID: id, MANOLO_AGENT_TOKEN: token, MANOLO_DATA_DIR: join(root, id), MANOLO_MODE: 'fixture', PORT: '0',
+      MANOLO_ADMISSION_PUBLIC_KEYS: admission.publicKeys, MANOLO_OWNERS: `${owner},${tester}`,
+    });
     agents[id] = { url: `http://${host}:${await ready(p, /worker listening on (\d+)/)}`, tokenEnv };
   }
   await writeFile(config, JSON.stringify({
@@ -69,6 +79,7 @@ try {
   }));
   const relay = run('relay', {
     MANOLO_RELAY_CONFIG: config, MANOLO_DATA_DIR: join(root, 'relay'), MANOLO_DEMO: '1', MANOLO_COOKIE_SECURE: '0',
+    MANOLO_ADMISSION_PRIVATE_KEY: admission.privateKey, MANOLO_ADMISSION_KID: 'demo',
     PRIMARY_TOKEN: primary, CANARY_TOKEN: canary, OWNER_PASSWORD: owner, TESTER_PASSWORD: tester,
     PORT: '0', MANOLO_INTERNAL_PORT: '0',
   });
