@@ -1,0 +1,248 @@
+#!/usr/bin/env node
+import { fork } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { chmodSync, lstatSync, readFileSync, rmSync } from 'node:fs';
+import { createConnection, createServer } from 'node:net';
+import { join, resolve } from 'node:path';
+import { PROTOCOL_VERSION } from '../src/protocol.mjs';
+import { COMMIT, IMAGE, openReleases, stageRelease } from './worker-releases.mjs';
+
+// A single, bounded JSON line on a socket accessible only inside this dev worker's filesystem.
+function readLine(socket, max, timeout) {
+  return new Promise((resolve, reject) => {
+    let line = '';
+    const timer = setTimeout(() => done(new Error('Update control timed out.')), timeout);
+    const done = (error, value) => {
+      clearTimeout(timer);
+      socket.off('data', data);
+      socket.off('close', closed);
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const data = chunk => {
+      line += chunk;
+      if (line.length > max) return done(new Error('Invalid update control message.'));
+      const end = line.indexOf('\n');
+      if (end >= 0) done(undefined, line.slice(0, end));
+    };
+    const closed = () => done(new Error('Update control socket closed.'));
+    socket.setEncoding('utf8').on('data', data).once('close', closed);
+  });
+}
+
+export async function request(socketPath, command) {
+  const socket = createConnection(socketPath);
+  try {
+    const reply = await Promise.race([
+      new Promise((_, reject) => socket.once('error', reject)),
+      readLine(socket, 8192, 95_000),
+      new Promise((_, reject) => socket.once('connect', () => {
+        try { socket.write(`${JSON.stringify(command)}\n`); } catch (error) { reject(error); }
+      })),
+    ]);
+    const result = JSON.parse(reply);
+    if (result.error) throw new Error(result.error);
+    return result;
+  } finally { socket.destroy(); }
+}
+
+function messageFrom(child, accept, timeout, send) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => done(new Error('Worker did not respond in time.')), timeout);
+    const done = (error, value) => {
+      clearTimeout(timer);
+      child.off('message', message);
+      child.off('exit', exited);
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const message = value => { if (accept(value)) done(undefined, value); };
+    const exited = () => done(new Error('Worker exited before responding.'));
+    child.on('message', message).once('exit', exited);
+    if (send) child.send(send, error => { if (error) done(error); });
+  });
+}
+
+export async function supervise(store, { drainMs = 45_000, bootMs = 8_000 } = {}) {
+  if (process.env.MANOLO_RUNTIME_AGENT) throw new Error('In-place updates are not supported on the paired runtime worker.');
+  let child;
+  let port;
+  let active = IMAGE;
+  let previous = IMAGE;
+  let busy = true;
+  let stopping = false;
+
+  async function stop() {
+    const worker = child;
+    if (!worker) return false;
+    worker.stopped ??= (async () => {
+      if (worker.pid && worker.exitCode === null && worker.signalCode === null) {
+        const killed = setTimeout(() => worker.kill('SIGKILL'), 6_000);
+        worker.kill('SIGTERM');
+        try { await worker.exited; } finally { clearTimeout(killed); }
+      }
+      if (child === worker) child = undefined;
+      return worker.exitCode === 0;
+    })();
+    return worker.stopped;
+  }
+
+  async function launch(revision) {
+    if (stopping) throw new Error('Launcher is stopping.');
+    if (!store.available(revision)) throw new Error('Staged revision is missing.');
+    const worker = fork(join(store.checkout(revision), 'src/worker.mjs'), [], {
+      cwd: store.app, execArgv: [], env: { ...process.env, MANOLO_WORKER_SUPERVISED: '1' },
+    });
+    child = worker;
+    worker.exited = new Promise(resolve => worker.once('close', resolve));
+    worker.on('error', error => console.error(`Manolo worker process error: ${error.code ?? error.message}`));
+    worker.once('exit', () => {
+      if (child === worker && !busy && !stopping) {
+        console.error(`Manolo worker ${active} exited unexpectedly.`);
+        process.exit(1);
+      }
+    });
+    try {
+      const ready = await messageFrom(worker, value => value?.type === 'ready', bootMs);
+      if (!Number.isInteger(ready.port) || ready.port < 1 || ready.port > 65535) throw new Error('Invalid worker port.');
+      // Check the listener as well as the child's IPC handshake. No live turns or credentials are used in the probe.
+      const response = await fetch(`http://127.0.0.1:${ready.port}/healthz`, { signal: AbortSignal.timeout(1_500) });
+      const health = await response.json();
+      if (!response.ok || health.status !== 'ok' || health.component !== 'worker' || health.protocol !== PROTOCOL_VERSION ||
+          worker.exitCode !== null || worker.signalCode !== null) {
+        throw new Error('Worker health check failed.');
+      }
+      port = ready.port;
+      active = revision;
+    } catch (error) {
+      await stop();
+      throw error;
+    }
+  }
+
+  async function enable() {
+    if (stopping) throw new Error('Launcher is stopping.');
+    await messageFrom(child, value => value?.type === 'enabled', 2_000, { type: 'enable' });
+  }
+
+  const status = () => ({ active, previous, imageRevision: store.base, pid: child?.pid, port, busy });
+  async function control({ action, revision }) {
+    if (action === 'status') return status();
+    if (!['activate', 'rollback'].includes(action)) throw new Error('Invalid update command.');
+    if (busy || stopping) throw new Error('Worker startup or update is in progress.');
+    const next = action === 'rollback' ? (revision === IMAGE ? IMAGE : previous) : revision;
+    if (action === 'activate' && (typeof next !== 'string' || !COMMIT.test(next))) throw new Error('activate needs a full staged commit SHA.');
+    if (!store.available(next)) throw new Error('Revision has not been staged for this image.');
+    if (next === active) return status();
+    busy = true;
+    const old = active;
+    const oldPrevious = previous;
+    try {
+      const id = randomUUID();
+      try {
+        const answer = await messageFrom(child, value => value?.id === id, drainMs + 1_000, { type: 'drain', id, timeout: drainMs });
+        if (answer.type !== 'drained') throw new Error('Drain refused.');
+      } catch {
+        if (child?.connected) child.send({ type: 'resume' }, () => {});
+        if (child?.exitCode !== null || child?.signalCode !== null) await recoverOrExit(old, oldPrevious);
+        throw new Error('Worker did not drain; update abandoned. Check active work and try again.');
+      }
+      try {
+        if (!await stop()) throw new Error('Worker shutdown was not clean.');
+        await launch(next);
+        store.select(next, old);
+        await enable();
+        previous = old;
+      } catch (error) {
+        console.error(`Manolo could not switch to worker ${next}: ${error.message}`);
+        await stop();
+        await recoverOrExit(old, oldPrevious);
+        throw new Error(`Switch failed; running ${active} instead.`);
+      }
+    } finally { busy = false; }
+    return status();
+  }
+
+  async function recoverOrExit(preferred, fallback) {
+    if (stopping) throw new Error('Launcher is stopping.');
+    for (const revision of new Set([preferred, fallback, IMAGE])) {
+      try {
+        await launch(revision);
+        previous = revision === preferred ? fallback : IMAGE;
+        store.select(revision, previous);
+        await enable();
+        return;
+      } catch (error) {
+        await stop();
+        console.error(`Manolo could not start worker ${revision}: ${error.message}`);
+      }
+    }
+    console.error('Neither the selected worker nor the image worker could start.');
+    process.exit(1);
+  }
+
+  const server = createServer(async socket => {
+    socket.on('error', () => socket.destroy());
+    let answer;
+    try { answer = await control(JSON.parse(await readLine(socket, 1024, 2_000))); }
+    catch (error) { answer = { error: error.message }; }
+    socket.end(`${JSON.stringify(answer)}\n`);
+  });
+  const shutdown = async () => {
+    if (stopping) return;
+    stopping = true;
+    server.close();
+    await stop();
+    process.exit(0);
+  };
+  process.on('SIGTERM', shutdown).on('SIGINT', shutdown);
+
+  // On an unclean container exit the socket file can outlive the server on the PVC. Never unlink a live supervisor.
+  try {
+    if (!lstatSync(store.socket).isSocket()) throw new Error('Update control path is not a socket.');
+    const live = await new Promise((resolve, reject) => {
+      const probe = createConnection(store.socket);
+      probe.once('connect', () => { probe.destroy(); resolve(true); });
+      probe.once('error', error => { if (error.code === 'ECONNREFUSED') resolve(false); else reject(error); });
+    });
+    if (live) throw new Error('An update launcher is already running.');
+    rmSync(store.socket);
+  } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  await new Promise((resolve, reject) => server.once('error', reject).listen(store.socket, resolve));
+  chmodSync(store.socket, 0o600);
+
+  let saved = { active: IMAGE, previous: IMAGE };
+  try { saved = store.read(); } catch { console.error('Invalid worker selection; starting the image worker.'); }
+  await recoverOrExit(saved.active, saved.previous);
+  busy = false;
+}
+
+async function main([action, revision, ...rest]) {
+  const usage = 'Usage: manolo-update status | stage <commit> | activate <commit> | rollback [image]';
+  if (action === '--help' || action === '-h') { console.log(usage); return; }
+  if (rest.length || !['status', 'stage', 'activate', 'rollback', 'supervise'].includes(action) ||
+      (['status', 'supervise'].includes(action) && revision !== undefined) ||
+      (action === 'rollback' && revision !== undefined && revision !== IMAGE) ||
+      (['stage', 'activate'].includes(action) && !COMMIT.test(revision ?? ''))) throw new Error(usage);
+  const app = resolve(import.meta.dirname, '..');
+  const base = readFileSync(join(import.meta.dirname, 'build-revision'), 'utf8').trim();
+  const store = openReleases(app, process.env.MANOLO_DATA_DIR || '/data', base);
+  if (action === 'supervise') return supervise(store);
+  if (action === 'stage') {
+    await request(store.socket, { action: 'status' });
+    try { stageRelease(store, revision); }
+    catch (error) {
+      // A subprocess error can include unbounded/implementation-specific diagnostics; retain the operation and exit code.
+      if (error.cmd || error.stderr) throw new Error(`Could not stage ${revision}; check GitHub connectivity and the worker’s disk space.`, { cause: error });
+      throw error;
+    }
+    console.log(`Staged ${revision}. It is not running yet.`);
+    return;
+  }
+  console.log(JSON.stringify(await request(store.socket, { action, revision }), null, 2));
+}
+
+if (import.meta.main) main(process.argv.slice(2)).catch(error => {
+  console.error(error.code === 'ENOENT' && error.syscall === 'connect' ? 'No update launcher on this worker.' : error.message);
+  process.exit(1);
+});

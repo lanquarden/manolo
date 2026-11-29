@@ -59,6 +59,7 @@ agents:
     provider: ""
     model: ""
     instructions: "" # Non-secret behavior instructions; changing this restarts only this worker.
+    inPlaceUpdates: false # Dedicated development worker only; see docs/worker-updates.md.
     codingTools: true # Set false to keep the pod shell and file tools unavailable to this agent.
     # Extra environment names the worker's bash tool receives. Only an allowlist reaches the shell; the agent token
     # and provider key are refused even when named here.
@@ -107,6 +108,7 @@ agents:
   canary:
     image: ""
     secret: manolo-canary
+    inPlaceUpdates: false
     tokenEnv: MANOLO_CANARY_TOKEN
     storage: 2Gi
     provider: ""

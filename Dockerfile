@@ -35,6 +35,11 @@ RUN set -eux; \
 COPY --chmod=644 package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
 COPY src/ ./src/
+COPY --chmod=755 tools/ ./tools/
+# Optional for ordinary image deployments; required for the opt-in development launcher.
+ARG MANOLO_BUILD_REVISION=""
+RUN printf '%s\n' "$MANOLO_BUILD_REVISION" > /app/tools/build-revision \
+    && ln -s /app/tools/manolo-update.mjs /usr/local/bin/manolo-update
 ENV NODE_ENV=production MANOLO_DATA_DIR=/data HOST=0.0.0.0
 # A restrictive checkout umask must not hide the app from the runtime user.
 RUN chmod -R a+rX /app/src && install -d -o node -g node /data

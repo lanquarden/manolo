@@ -326,7 +326,15 @@ spec:
       containers:
         - name: {{ $w.kind }}
           image: {{ include "manolo.image" $w.image | quote }}
+          {{- if and (eq $w.kind "worker") (hasKey $w "inPlaceUpdates") (not (kindIs "bool" $w.inPlaceUpdates)) }}
+          {{- fail (printf "agents.%s.inPlaceUpdates must be a boolean" $w.agentId) }}
+          {{- end }}
+          {{- if and (eq $w.kind "worker") $w.inPlaceUpdates }}
+          {{- if eq $w.agentId $runtimeAgent }}{{ fail "inPlaceUpdates is not supported on the paired runtime worker" }}{{ end }}
+          args: ["manolo-update", "supervise"]
+          {{- else }}
           args: ["node", "src/{{ $w.kind }}.mjs"]
+          {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             capabilities: {drop: [ALL]}

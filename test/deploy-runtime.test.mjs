@@ -134,6 +134,30 @@ test('the chart deploys the split: admission keys, owners, runtime host and the 
   assert.doesNotMatch(none.stdout, /MANOLO_RUNTIME_AGENT/);
 });
 
+test('in-place supervision is opt-in per worker and unavailable on the paired runtime worker', {
+  skip: missingHelm && 'helm unavailable', timeout: 60_000,
+}, async t => {
+  const defaults = await render(t, base);
+  assert.equal(defaults.status, 0, defaults.stderr);
+  assert.doesNotMatch(defaults.stdout, /manolo-update/);
+
+  const optedIn = { ...base, agents: { ...base.agents, canary: { ...base.agents.canary, inPlaceUpdates: true } } };
+  const rendered = await render(t, optedIn);
+  assert.equal(rendered.status, 0, rendered.stderr);
+  const dev = workload(rendered.stdout, 'manolo-canary');
+  assert.match(dev, /args: \["manolo-update", "supervise"\]/);
+  assert.match(dev, /automountServiceAccountToken: false/);
+  assert.match(dev, /readOnlyRootFilesystem: true/);
+  assert.match(workload(rendered.stdout, 'manolo-primary'), /args: \["node", "src\/worker\.mjs"\]/);
+  assert.match(workload(rendered.stdout, 'manolo-relay'), /args: \["node", "src\/relay\.mjs"\]/);
+  const runtime = await render(t, {
+    ...optedIn, runtimeAgent: 'canary', runtimeIngressFrom: [{ podSelector: { matchLabels: { app: 'companion' } } }],
+    agents: { ...optedIn.agents, canary: { ...optedIn.agents.canary, deviceConfig: {} } },
+  });
+  assert.notEqual(runtime.status, 0);
+  assert.match(runtime.stderr, /inPlaceUpdates is not supported on the paired runtime worker/);
+});
+
 test('the chart refuses private key material, unpublished kids and malformed principals', {
   skip: missingHelm && 'helm unavailable', timeout: 60_000,
 }, async t => {
