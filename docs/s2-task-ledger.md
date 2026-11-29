@@ -80,7 +80,15 @@ Resume is thus *implicit*: Pi has already re-driven interrupted work by the time
 
 ## 6. Notices
 
-`task_events.delivered_at` and `turn_id` are stamped in the same transaction that admits the turn carrying them, keyed by submission rather than conversation, so the once-only assertion (the next turn gets them, the one after does not) still holds without the relay's injector. The worker already stamps carried sequences this way; what moves is the **selection** (`pendingNotices`) and the ledger write. `POST /v1/notify` remains for notices that must reach a transport; it dedupes the enqueue by key and cannot close the window where a transport accepted a message and the process died before recording it — that window is accepted and documented, not papered over.
+"The same transaction" turns out not to be available, and the design must say what replaces it. The ledger opens its own handle, Pi exposes no raw SQL inside `harness.commit`, and there is no savepoint probe, so a notice can never be stamped in the transaction that admits the turn. **`turn_notices` is the authority** — it is written atomically with the turn row already — and the ledger's `task_events.submission_id` stamp is a **projection** of it, repaired at startup for any turn that was admitted without its stamp landing. That is the same shape S1b settled on for liveness: one authoritative record, one projection, and a repair path, rather than pretending two connections share a transaction.
+
+The crash before `turn_notices` exists is covered by Pi's own turn document. Pi serialises the absence check and
+admission; only the winner can reserve notices in the ledger. The turn document commits the exact notice sequences with
+the submission ID. Startup repairs a reservation only when that receipt matches; a reservation that didn't travel with
+the submission is released. Claims from before the `before_admission` column are classified against their own Pi turn
+before HTTP or Inbox admissions start, so an admitted one repairs and an expired, unadmitted one can be offered again.
+
+Once-only delivery is then provable without the relay's injector: the next turn receives the notices recorded in `turn_notices` for that conversation, the one after receives none, and a crash between admission and stamping is repaired rather than redelivering. `POST /v1/notify` remains for notices that must reach a transport; it dedupes the enqueue by key and cannot close the window where a transport accepted a message and the process died before recording it — that window is accepted and documented, not papered over.
 
 ## 7. Test migration rule
 
@@ -137,6 +145,10 @@ Survives unchanged in meaning: statuses, `taskView`, blueprint/profile snapshots
 
 **D6 — one busy timeout, shared.** The ledger opens its own SQLite handle, and the tests that drive a wire path open a second one; neither sets `busy_timeout`, so a concurrent write can surface as `SQLITE_BUSY`. S2a sets the timeout where the ledger is opened rather than letting callers discover it, because S2b multiplies the number of handles that write the same file.
 
+**D8 — notices: authority plus projection, not one transaction.** `turn_notices` is written atomically with the turn and is the authority; the ledger's submission stamp is repaired at startup. See §6. This is a correction of the design's own wording, made before code rather than during it.
+
+**D9 — the slice lands as one commit.** S2b's first two steps are not independently landable: the ledger is opened by the relay's store and feeds the browser routes, so removing either owner alone turns those routes red. The landing order inside the single commit is: store API → `task-loop.mjs` → `task-tools.mjs` → worker routes → relay proxies → tests. The suite must be green before and after, with nothing else running on the machine, because a load-sensitive failure is indistinguishable from a regression inside a diff this size.
+
 **D2 — `admission_contract` dies.** It negotiated versions because a newer relay could admit an execution a rolled-back worker could not serve. One process has no peer to negotiate with; an upgrade replaces code while rows persist, which is an ordinary migration, and the fence covers the submission half. `protocol.mjs` already refuses a mismatched *peer*, the only place that question still means anything.
 
 **D3 — one obligation row per intent, not an epoch.** `dispatch_epoch` existed so an acknowledgement of an older outbound RPC could not clear a newer obligation. Locally there is no acknowledgement: the obligation is the row, so "is this current" is a read, not an echoed counter.
@@ -162,3 +174,96 @@ The harness is new rather than `taskRaceHarness` reused, and that was the right 
 **S2b — the wire dies.** Move the tick, claim, cancel and notice stamping into the pod; delete the relay loop, the write surface and `/v1/tasks/*`; swap the six browser routes to proxies; delete the WIRE tests, which by then have a green local twin.
 
 The cut line: **S2a ends when every transition in §4 has a green local crash test and the relay is still the driver.** S2b begins at the first deleted relay task line. If S2a cannot make a transition provable locally, that is a design answer owed before S2b, not a deletion to be discovered later.
+
+**S2b is therefore one commit, not two.** The internal landing order in §11 D9 is the only order that can be written; it cannot be *shipped* in pieces because the ledger's owner and the browser routes are the same fact. The bisectable midpoint this note promised is S2a, not mid-S2b.
+
+## 14. What implementing S2b changed in this note
+
+Five things were only discoverable while building it. Each is recorded here because the note is the review artifact, and a
+decision taken in code without one would be a decision nobody reviewed.
+
+**D10 — the ledger's row table is `task_ledger`, not `tasks`.** Pi Durable's own storage keeps a `tasks` table in
+`harness.sqlite` (its scheduler's records), so a ledger that opened `tasks` in the same file either failed Pi's migration or -
+worse - would have been silently adopted by it. The rename is unconditional for a new file, and a table of the ledger's own
+shape (`scope`, `origin_turn_id`) written under the old name by an earlier build is moved in place before the schema is
+created. The rest of the ledger's tables did not collide and kept their names.
+
+**D11 — `acceptFinish` and `park` are fenced by the exact submission too.** §4 T4 named `settle`; a retirement that left only
+`settle` fenced still let a late finish mark the continuation complete, and a park from a withdrawn submission could suspend
+its replacement. Both now take the admission identity, and the ledger records `admission_withdrawn` so that a *retired*
+execution refuses every report - named or unnamed - until a newer admission is recorded. That column is what separates "this
+claim has admitted nothing yet" from "this execution's admission ended", which `admitted_submission_id IS NULL` alone cannot.
+
+**D12 — the projectors are stated, not inferred.** The tick claims, renews, reclaims and re-drives in one pass, and its order
+is the protocol: `dueLease` (ask Pi) → `dueAbort` → `dueIntents` → `claim`. A tick that skipped the last step would leave a
+newly created Task queued for ever, because nothing else calls `claim`; a tick that reclaimed before reattaching would treat a
+finished child as a lost one.
+
+**D13 — the submission identity is text.** Pi's own ids are opaque, and a storage may hand them back as numbers; a TEXT column
+round-trips a number as `12.0`, which no `===` against the child's own record would match. The ledger stores the identity as
+text and every comparison across the boundary is by text.
+
+**D14 — the relay's item projection is not the Inbox projection.** A Task's own item rows carry no `taskId` (the Task owns
+them); only the Inbox list's shape does. A relay that demanded `taskId` of both dropped every item from a Task detail, which is
+a shape bug a proxy must not have.
+
+The deleted `MANOLO_TASK_FINISH` rollout override is recorded in §10: it existed so a pre-finish worker could settle a bare
+final, and no such worker can be dispatched now that the admission happens inside the pod.
+
+**D15 — the fence has no unnamed path, and the admission window is a column.** §11 D1 said the clear-first step makes the
+window fail closed, but a NULL identity with no other evidence was still accepted by an *unnamed* settlement on a
+first-attempt row, so the only unnamed path through the fence was the first-attempt window itself. Two facts fix it:
+`admission_pending` is set by the same transaction that authorises an admission and clears the old identity, and cleared only
+by the identity that admission records; and the fence refuses a NULL identity outright. There is therefore no unnamed write
+of any kind - `settle`, `park`, `acceptFinish` and `progress` all name their submission (D19) - and a corrective admission that replaces a
+submission refuses reports for the whole window instead of leaving the old identity readable (which was the second hole: the
+replaced submission could settle the replacement).
+D15 also separates the two readers. The authorisation is one ledger read (`admissionTarget`), and a dispatch consults it
+before Pi is asked anything; a cancellation that commits before an admission is therefore refused by the tombstone even when
+Pi's own document still describes the execution as running, which is the only ordering Pi cannot answer for.
+
+**D16 — a refusal never pays a debt.** §4 T6 makes the abort debt a row discharged by reason, but three admission paths were
+still calling `dischargeAbort('never_admitted')` when they refused a cancelled row. That recorded a stop that never happened
+for a submission Pi may still be running. The debt is now paid only by `abortTask`: a completed abort, or a definitively
+absent record. Everything else - a refusal, a caught error, a read that threw - leaves it owed. This is the same rule D4
+states, applied to the paths that could quietly break it.
+
+**D17 — selection needs a durable claim, not just a projection read.** §6 said selection and stamping are the admission's, but
+selection was a pure read of the projection, so two admissions of one conversation could select the same sequence before
+either committed. `task_notice_claims` is the receipt that serialises them, keyed by the turn's stored key, and it also
+survives the gap a crash leaves between Pi admitting the turn and the turn row committing - which is the one window
+`turn_notices` cannot speak for. A turn's claim is frozen once it exists, so a retry re-offers exactly what the first attempt
+selected and never a notice that arrived afterwards; the retry stamps that frozen set for the submission Pi holds, and a
+replay of a turn that existed before the notices did releases what it claimed. `turn_notices` stays the authority (§11 D8),
+and the repair now reads both the authority and the claims.
+
+**D18 — the dead index, the dead protocol field and the dead notice header are gone.** §5 closed `TaskIndex`/`MAX_IDS` as a
+question, but the column was still being written by every admission; since the ledger is the index, nothing writes it. The
+`TASK_PROTOCOL` field travelled with the assignment and was read by nobody. The worker's `x-manolo-notices` header reported
+what the ledger had already stamped, and nothing read it; the caller's `taskNotices`/`noticeIds` fields were validated and
+then overwritten by the pod's own selection. All of them are deleted rather than documented as inert, because each one is a
+second owner of a fact this slice consolidated.
+
+**D19 — the last three writes outside the rule, and the identity at the boundary.** Three reports still had a path around
+what D1/D15 say the fence is, and one comparison disagreed with D13.
+
+`progress` wrote a note and renewed the claim lease without naming a submission, and did so while `admission_pending` was
+set: the one unnamed write left, and the one whose *renewal* could keep an admission Pi may never have placed alive. It now
+names its submission and is fenced exactly like `settle`, `park` and `acceptFinish`, and its renewal runs only after the
+fence - so a lease can only be extended for an identity this ledger has already recorded, never for one in flight. The cost
+is stated: a note that arrives in the few milliseconds between Pi admitting a submission and `recordAdmission` is refused,
+because the ledger cannot yet attribute it to anything.
+
+A replayed `settle` re-read the row instead of its own receipt, and accepted silence. A row that had since recorded another
+identity answered the replay, and stamped the delivery evidence the replay carried; a replay with no identity was answered
+as if it were the settlement. The receipt now records the identity that produced it, and a replay is answered by that
+identity alone: NULL, an admission in flight, or another submission is refused exactly as a fresh write is, and only the
+receipt's own submission may stamp evidence a retry brings.
+
+The notice claim must be bound to the submission that carried it, not just made when a snapshot said the turn was
+absent. §6 describes the admission receipt and the startup classification of legacy claims.
+
+The submission identity was also compared inconsistently at one boundary: `turnSubmission` accepted a string only, so a
+numeric id from Pi read as "cannot name the submission" and the repair released the claim of a notice the turn *had* carried.
+`submissionIdentity` is now the one normal form (D13) for the fence, the admission, the stamp, the tool comparison and that
+reader.

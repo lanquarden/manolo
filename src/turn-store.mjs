@@ -223,7 +223,7 @@ export function openTurnStore(path) {
   return {
     db,
     admit({ owner: ownerName, agent, clientId: id, piTurn, text, now, includeActivity = false, continuation = false, admission,
-      notices = [], stampNotices = true } = {}) {
+      notices = [], recoverNotices = false } = {}) {
       owner(ownerName);
       agentName(agent);
       clientId(id);
@@ -255,18 +255,11 @@ export function openTurnStore(path) {
         const row = byKey.get(key);
         // The client generated this ID; identical text is the same admission, different text is an ambiguous replay.
         if (row.input !== text) throw conflict();
-        // Stamped only by the transaction that created the row *and* admitted the turn in Pi. A replay attaches nothing
-        // and stamps nothing, so a notice offered to a turn that already exists stays owed to the next one. Repeating the
-        // insert is harmless, and it is what lets the same turn report the notices it carried when its first report was
-        // lost with the relay's stamp.
-        //
-        // `stampNotices` is the caller's own fact: whether the turn service admitted a new Pi turn for this call. It is
-        // false when Pi already held the submission - the process died before this row was written and the relay is
-        // retrying - and then the row and the token are still recorded while *none* of the retry's notices are. Those
-        // notices were never attached to the turn Pi admitted, so marking them delivered here would lose them: they stay
-        // owed to the conversation's next turn instead. Defaulting to true keeps a caller that has no separate Pi
-        // admission step (a continuation, a device turn, a direct caller) exactly as it was.
-        if (created && stampNotices) for (const seq of notices) addNotice.run(key, seq);
+        // Ordinary replays cannot add notices. Recovery may restore a receipt co-committed by the row's own Pi
+        // submission, including when a replay created the turn row first.
+        if (created || (recoverNotices && (row.pi_turn || row.client_id) === turnId)) {
+          for (const seq of notices) addNotice.run(key, seq);
+        }
         if (admission !== undefined) {
           if (typeof admission !== 'string' || admission.length === 0 || admission.length > MAX_ADMISSION) {
             throw bad(400, 'Invalid admission token');
@@ -282,6 +275,14 @@ export function openTurnStore(path) {
       owner(ownerName);
       agentName(agent);
       return noticesOf.all(turnKey(ownerName, agent, clientId(id))).map(row => row.seq);
+    },
+    // The stored key this store will file a turn under, derived exactly as every read derives it. A Task notice is claimed
+    // against this key by whoever selects it, before the turn exists: the claim has to name the same turn the authority
+    // (`turn_notices.turn`) will, or the projection could never be repaired from it.
+    key({ owner: ownerName, agent, id } = {}) {
+      owner(ownerName);
+      agentName(agent);
+      return turnKey(ownerName, agent, clientId(id));
     },
     turn({ owner: ownerName, agent, id, includeActivity = false } = {}) {
       owner(ownerName);

@@ -134,6 +134,8 @@ export function installWorkSessions(registry, { cfg, model, thinkingLevel, Turns
   }
 
   async function launch(api, ctx, { id, conversationId }) {
+    // The handle names an immutable conversation, not a liveness decision. The commit rechecks the owning
+    // record and request identity, and Pi decides busy/idempotency when it admits the child.
     const conversation = await api.conversation(conversationId, ctx);
     if (!conversation) throw new Error('Work session conversation unavailable.');
     await api.commit(async tx => {
@@ -197,7 +199,8 @@ export function installWorkSessions(registry, { cfg, model, thinkingLevel, Turns
       const deadline = AbortSignal.timeout(WAIT_MS);
       const signal = ctx.abortSignal ? AbortSignal.any([ctx.abortSignal, deadline]) : deadline;
       try {
-        // Wait on the child's persisted settlement, never on the parent or while holding a transaction.
+        // Acquiring the immutable handle doesn't decide liveness: Pi checks settlement and registers the wait
+        // together. The resulting view is read again below, never inferred from this handle.
         await submission.wait(withAbortSignal(signal, ctx));
       } catch (error) {
         ctx.abortSignal?.throwIfAborted();

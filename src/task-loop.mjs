@@ -1,0 +1,137 @@
+// The pod's Task scheduler (design §4, §5). The relay's `runTasks` loop is gone with the wire, and what replaces it is the
+// order below: the tombstone first, then the obligations it wrote, then a read of what is actually live, then the tick.
+//
+// The loop owns *when*; `task-tools.mjs` owns *what* (admitting a submission, continuing a blocked execution, aborting a
+// conversation). That split is deliberate: the recovery order is the protocol, so it is one readable function here, and
+// every step it calls is idempotent, because a crash between any two of them re-runs the same order on the same rows.
+//
+//   before ingress: repair notices
+//   start:  re-abort -> reconcile intents -> reattach -> tick every intervalMs
+//   tick:   renew or reclaim live leases -> discharge or retry abort debts -> drive owed admissions -> claim new work
+//
+// Nothing here decides that an execution died. A lease expiry only decides what to *ask* Pi, and Pi's own answer - an abort
+// that reports `already_placed`, `aborted` or `settled` - is what authorises a renewal, a re-submission or an outcome
+// (design §11 D5). Every write goes through the ledger, which is the only owner of Task state.
+
+import { repairNotices as repairNoticeProjection } from './task-notices.mjs';
+
+export function createTaskLoop({ store, tasks, now = Date.now, intervalMs = 500, limit = 8, onError = () => {} }) {
+  let timer;
+  let stopping = false;
+  let ticking = false;
+  let current;
+
+  // One pass at a time. A pass awaits Pi, so without this guard a slow read would overlap the next tick and the same
+  // submission could be asked about twice - which is survivable (every step is idempotent) but makes the failure modes of a
+  // slow harness indistinguishable from a bug in the order.
+  async function guarded(pass) {
+    if (ticking) return current;
+    ticking = true;
+    current = pass();
+    try {
+      await current;
+    } catch (error) {
+      onError(error);
+    } finally {
+      ticking = false;
+    }
+  }
+
+  // Step 2 of §5: every cancelled row that still owes an abort is handed to Pi before anything is read from it, so the
+  // replay Pi's own `resume()` performs is fenced by a tombstone that is already durable. A row whose debt cannot be
+  // discharged stays owed and is retried behind a local backoff; one that can never be met again is discharged by reason.
+  async function reAbort() {
+    for (const task of store.dueAbort(now())) {
+      if (stopping) return;
+      const result = await tasks.abort(task).catch(() => ({ outcome: 'retry' }));
+      if (result.outcome === 'discharged') store.dischargeAbort({ taskId: task.id, reason: result.reason, now: now() });
+      else store.retryAbort({ taskId: task.id, now: now() });
+    }
+  }
+
+  // Step 3 of §5: every running row whose admission never recorded a submission re-drives with its recorded execution
+  // identity. A start is re-admitted under the requestId it was minted with (Pi returns the existing submission if it
+  // already holds it) and a resume re-delivers its answer to the parked call; neither mints a second child.
+  async function reconcileIntents() {
+    for (const task of store.dueIntents(now(), limit)) {
+      if (stopping) return;
+      await tasks.dispatch(task).catch(() => ({ outcome: 'retry' }));
+    }
+  }
+
+  // Step 4 of §5: for each admitted execution, read the submission the ledger recorded. A child that finished during the
+  // crash is settled from its own result before anything is reclaimed, and a child Pi still owns has its lease renewed and
+  // its watcher attached. Only the executor can answer this, so the whole decision is one call.
+  async function reattach() {
+    for (const task of store.dueLease(now(), limit)) {
+      if (stopping) return;
+      await tasks.reattach(task).catch(() => ({ outcome: 'retry' }));
+    }
+  }
+
+  // The projection repair of §6: `turn_notices` is the authority and `task_events.delivered_at` is its projection. A crash
+  // between admitting the turn that carried a notice and stamping the message row is repaired here, from the authority,
+  // instead of the notice being redelivered to the next turn.
+  async function repairNotices() {
+    return repairNoticeProjection({
+      ledger: store, now: now(),
+      resolveAdmission: turn => tasks.turnAdmission(turn),
+    });
+  }
+
+  // New work. The claim is one transaction that mints the execution and records the admission it owes, so this pass only
+  // has to hand each claimed row to the executor; a failure there leaves the obligation durable for the next pass.
+  async function claimNew() {
+    for (let slot = 0; slot < limit; slot += 1) {
+      if (stopping) return;
+      const task = store.claim(now());
+      if (!task) return;
+      await tasks.dispatch(task).catch(() => ({ outcome: 'retry' }));
+    }
+  }
+
+  // Step 5, and the steady state: lease, debt, obligation, new work. The lease pass asks Pi about every live submission whose
+  // claim horizon has passed; the tick renews the ones still owned and reclaims only the ones Pi says are not.
+  async function tick() {
+    for (const task of store.dueLease(now(), limit)) {
+      if (stopping) return;
+      await tasks.reattach(task).catch(() => ({ outcome: 'retry' }));
+    }
+    await reAbort();
+    await reconcileIntents();
+    await claimNew();
+  }
+
+  return {
+    async start() {
+      await reAbort();
+      await reconcileIntents();
+      await reattach();
+      const beat = () => { void guarded(tick); };
+      // `intervalMs` of 0 means "no tick", the same convention the Inbox drainer uses: the recovery passes above still ran,
+      // which is what a test needs when it drives the tick itself.
+      if (intervalMs > 0) {
+        timer = setInterval(beat, Math.max(intervalMs, 20));
+        timer.unref?.();
+      }
+      // One pass straight away, so a restart does not wait a whole interval before settling work that already finished.
+      beat();
+    },
+    // The passes are exposed for the crash tests: a test drives one step at a time and asserts what it wrote, rather than
+    // sleeping and hoping a timer ran.
+    tick: () => guarded(tick),
+    // The pass that is running, so a caller can wait for the immediate one `start` fires instead of polling a clock. It
+    // never throws: the pass's own errors are the loop's, reported through `onError`.
+    idle: () => (ticking && current ? current.catch(() => {}) : Promise.resolve()),
+    claimNew,
+    reAbort,
+    reconcileIntents,
+    reattach,
+    repairNotices,
+    stop() {
+      stopping = true;
+      if (timer) clearInterval(timer);
+      timer = undefined;
+    },
+  };
+}

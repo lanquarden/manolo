@@ -2,7 +2,6 @@ import { DatabaseSync } from 'node:sqlite';
 import { validTranscript, validVoiceFileId } from './speech.mjs';
 import { key, routeKey, SNOWFLAKE } from './relay-config.mjs';
 import { admittedRoom, ROOM_BACKLOG_LIMIT } from './telegram-room.mjs';
-import { openTaskStore } from './task-store.mjs';
 
 const active = "('submit','wait','send')";
 const notifyConflict = () => Object.assign(new Error('Notification key was already used'), { statusCode: 409 });
@@ -69,6 +68,12 @@ export function openRelayStore(path) {
     // not read a question back to answer a list load or an answer, so keeping the table would only be a fallback nobody may
     // use. §11 prices the cutover in: open decisions are lost rather than resurrected from state the relay cannot scope.
     db.exec('DROP TABLE IF EXISTS relay_inbox_questions');
+    // So is the Task ledger (design §4/S2). The relay held it while it drove the scheduler; it now holds no Task row, no
+    // notice and no receipt, and the tables are dropped on open for the same reason the turn tables are: a copy would only
+    // be a fallback that reads as truth. Production held zero Tasks at the cutover, so nothing is migrated.
+    for (const table of ['task_events', 'task_operations', 'task_progress', 'task_inbox_items', 'tasks']) {
+      db.exec(`DROP TABLE IF EXISTS ${table}`);
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');
@@ -107,10 +112,9 @@ export function openRelayStore(path) {
     (event_id,bot,turn_id,session_id,user_id,chat_id,agent,input,state,output,next_at,attempts,notify_digest)
     VALUES (?,?,?,?,?,?,?,'','send',?,0,0,?)`);
   const webSession = (owner, agent) => key('web-session', owner, agent);
-  const tasks = openTaskStore(db);
+
   return {
     db,
-    tasks,
     cursor,
     bindBot(bot) {
       if (!/^[1-9][0-9]*$/.test(bot ?? '')) throw new Error('Expected a Telegram bot token with a numeric bot ID');
