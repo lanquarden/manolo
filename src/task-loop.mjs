@@ -15,7 +15,7 @@
 
 import { repairNotices as repairNoticeProjection } from './task-notices.mjs';
 
-export function createTaskLoop({ store, tasks, now = Date.now, intervalMs = 500, limit = 8, onError = () => {} }) {
+export function createTaskLoop({ store, tasks, now = Date.now, intervalMs = 500, limit = 8, onError = () => {}, paused = () => false }) {
   let timer;
   let stopping = false;
   let ticking = false;
@@ -107,7 +107,7 @@ export function createTaskLoop({ store, tasks, now = Date.now, intervalMs = 500,
       await reAbort();
       await reconcileIntents();
       await reattach();
-      const beat = () => { void guarded(tick); };
+      const beat = () => { if (!paused()) void guarded(tick); };
       // `intervalMs` of 0 means "no tick", the same convention the Inbox drainer uses: the recovery passes above still ran,
       // which is what a test needs when it drives the tick itself.
       if (intervalMs > 0) {

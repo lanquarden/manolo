@@ -31,6 +31,7 @@ import { openInboxStore } from './inbox-store.mjs';
 import { createInboxDrainer } from './inbox-drain.mjs';
 import { openTaskStore } from './task-store.mjs';
 import { createTaskLoop } from './task-loop.mjs';
+import { connectWorkerUpdate } from './worker-update-control.mjs';
 import { selectNotices, stampCarried } from './task-notices.mjs';
 
 const ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -657,7 +658,7 @@ async function readJsonBody(req, maxBytes = 32 * 1024) {
 }
 
 function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
-  store, ledger, admission, owners, agentId, device, runtimeAgent, signal, runtimeHost, inboxDrainMs = 1000, execEnabled = false,
+  store, ledger, admission, owners, agentId, device, runtimeAgent, signal, runtimeHost, inboxDrainMs = 1000, execEnabled = false, maintenance,
 }) {
   const expected = digest(token);
   // Inbox questions are pod state, opened on the turn store's own connection: a question is scoped to a turn this pod
@@ -814,7 +815,12 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
   // on a timer with no caller to catch anything, so its loop is its own module: nothing a single intent does may escape it
   // and nothing it does may reject (`src/inbox-drain.mjs`).
   const inboxDrainer = createInboxDrainer({ inbox, turns, store, agent: agentId, record });
-  const drainInbox = () => inboxDrainer.drain();
+  async function drainInbox() {
+    if (!maintenance) return inboxDrainer.drain();
+    if (maintenance.paused) return;
+    maintenance.inbox++;
+    try { await inboxDrainer.drain(); } finally { maintenance.inbox--; }
+  }
   const startInbox = () => {
     // Once at startup - after the harness is resumed, so an owed continuation is admitted before anything else is served -
     // and then on a tick. `MANOLO_INBOX_DRAIN_MS=0` keeps the tick out of the way; admission on startup still happens, and
@@ -828,6 +834,14 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
   };
 
   const server = createServer({ maxHeaderSize: 8192, headersTimeout: 10_000, requestTimeout: 15_000, connectionsCheckingInterval: 1_000 }, async (req, res) => {
+    const write = maintenance && !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
+    const probation = maintenance && !maintenance.enabled && !(req.method === 'GET' && req.url === '/healthz');
+    if (probation || (write && maintenance.paused)) {
+      res.setHeader('connection', 'close');
+      res.setHeader('retry-after', '5');
+      return reply(res, 503, { error: 'worker_updating' });
+    }
+    if (write) maintenance.writes++;
     try {
       // Unauthenticated and tiny, and the same shape the relay reports (src/protocol.mjs): the component name and the
       // wire version, which is what the relay reads before it forwards a turn here.
@@ -1261,6 +1275,8 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         console.error('Manolo worker request failed.');
         reply(res, 500, { error: 'worker request failed' });
       }
+    } finally {
+      if (write) maintenance.writes--;
     }
   });
   // Started by the listener once the harness is resumed: the drain admits real turns, so it cannot run before the turn
@@ -1484,6 +1500,8 @@ async function main() {
   // A pending long poll ends on shutdown instead of holding the listener open: the runtime surface aborts on this signal,
   // answering `job: null` to a waiting companion and `unknown` to a command that may be in flight.
   const runtimeStop = new AbortController();
+  const maintenance = process.connected && process.env.MANOLO_WORKER_SUPERVISED === '1'
+    ? { enabled: false, paused: true, writes: 0, inbox: 0 } : undefined;
   const server = httpWorker(
     turnService(harness, model, thinkingLevel, cfg.instructions, redact, runtimeExec, workSessions.extension, tasks.orchestrator, readSkillSection, conversationSelection),
     workSessions, tasks, cfg.token, mcp,
@@ -1491,7 +1509,7 @@ async function main() {
     {
       store: turnStore, ledger, admission: cfg.admission, owners: cfg.owners, agentId: cfg.agentId,
       device: cfg.device, runtimeAgent: cfg.runtimeAgent, signal: runtimeStop.signal, runtimeHost,
-      inboxDrainMs: cfg.inboxDrainMs, execEnabled: cfg.runtimeExec,
+      inboxDrainMs: cfg.inboxDrainMs, execEnabled: cfg.runtimeExec, maintenance,
     },
   );
   mcp.watch();
@@ -1525,18 +1543,27 @@ async function main() {
   const taskLoop = createTaskLoop({
     store: ledger, tasks, intervalMs: cfg.taskTickMs,
     onError: () => console.error('Manolo task scheduler pass failed.'),
+    paused: () => maintenance?.paused,
   });
   // Classify and repair claims before any HTTP/Inbox admission can change Pi's answer. Do not serve if that read fails.
   await taskLoop.repairNotices();
-  server.listen(cfg.port, cfg.host, () => {
+  let startup;
+  const startWork = () => {
     harness.resume();
     // An answer whose continuation was committed but not admitted is owed a turn before this worker serves anything new:
     // the drain runs once here and then on its own tick.
     server.startInbox();
     // Recover the Task ledger before serving: a tombstone first, then the admissions that were owed, then a read of what is
     // actually live. Nothing is reclaimed by a lease alone.
-    void taskLoop.start().catch(() => console.error('Manolo task recovery failed.'));
-    console.log(`Manolo worker listening on ${server.address().port}`);
+    startup = taskLoop.start();
+    void startup.catch(() => console.error('Manolo task recovery failed.'));
+  };
+  const ready = connectWorkerUpdate({ maintenance, startWork, startup: () => startup, taskLoop, harness, context });
+  server.listen(cfg.port, cfg.host, () => {
+    if (!maintenance) startWork();
+    const { port } = server.address();
+    ready(port);
+    console.log(`Manolo worker listening on ${port}`);
   });
   runtimeStop.signal.addEventListener('abort', () => taskLoop.stop(), { once: true });
 }
