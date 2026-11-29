@@ -327,27 +327,18 @@
       </header>
       <div class="view-scroll">
         <div class="view-content">
-          <p class="view-description">What this agent is made of: the instructions that define it, the tools it can call, its work blueprints, the AGENTS.md files present in its workspace and the skills found in the repository.</p>
+          <p class="view-description">What this agent is made of: one row per Blueprint in the Task catalog. Expand a row to review the role, model profile, exact tools, repository binding and instruction files behind it. Skills and AGENTS.md come from the workspace, not from a Blueprint.</p>
           <p id="capabilities-status" class="status" role="status"></p>
+          <section class="capability-section" aria-labelledby="capability-blueprints-heading">
+            <h2 id="capability-blueprints-heading">Task Blueprints</h2>
+            <p class="capability-note">The catalog <code>create_task</code> can pin. Each Task keeps the revision it was given. Open a row to see its configuration.</p>
+            <div id="capability-blueprints" class="blueprint-list"></div>
+          </section>
           <div class="capabilities-grid">
-            <section class="panel-card" aria-labelledby="capability-instructions-heading">
+            <section class="panel-card capability-wide" aria-labelledby="capability-instructions-heading">
               <h2 id="capability-instructions-heading">Instructions</h2>
               <p class="capability-note">The main agent is itself a blueprint: this is the text every turn starts from.</p>
               <pre id="capability-instructions" class="capability-pre"></pre>
-            </section>
-            <section class="panel-card" aria-labelledby="capability-tools-heading">
-              <h2 id="capability-tools-heading">Tools</h2>
-              <ul id="capability-tools" class="revision-list"></ul>
-            </section>
-            <section class="panel-card" aria-labelledby="capability-blueprints-heading">
-              <h2 id="capability-blueprints-heading">Task Blueprints</h2>
-              <p class="capability-note">The catalog <code>create_task</code> can pin. Each Task keeps the revision it was given.</p>
-              <ul id="capability-blueprints" class="revision-list"></ul>
-            </section>
-            <section class="panel-card" aria-labelledby="capability-profiles-heading">
-              <h2 id="capability-profiles-heading">Model profiles</h2>
-              <p class="capability-note">Named model and reasoning selections a Task can pin instead of the worker default.</p>
-              <ul id="capability-profiles" class="revision-list"></ul>
             </section>
             <section class="panel-card" aria-labelledby="capability-skills-heading">
               <h2 id="capability-skills-heading">Skills</h2>

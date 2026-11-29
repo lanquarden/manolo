@@ -1188,6 +1188,9 @@ if (themeSelect && globalThis.manoloTheme) {
 const capabilitiesStatus = byId('capabilities-status');
 const capabilitiesButton = byId('refresh-capabilities');
 let capabilitiesLoaded = false;
+// Blueprint ids the owner expanded. Re-rendering after a refresh replaces the rows, so the set is re-applied; a full page
+// reload starts collapsed again.
+const expandedBlueprints = new Set();
 
 function capabilityList(id, rows, empty, render) {
   const list = byId(id);
@@ -1200,30 +1203,90 @@ function capabilityList(id, rows, empty, render) {
   }
 }
 
+function configCell(list, term) {
+  const cell = document.createElement('dd');
+  list.append(textNode('dt', term), cell);
+  return cell;
+}
+
+function configText(list, term, text) {
+  configCell(list, term).append(textNode('span', text));
+}
+
+function renderBlueprints(blueprints) {
+  const list = byId('capability-blueprints');
+  const ids = new Set(blueprints.map(blueprint => blueprint.id));
+  for (const id of expandedBlueprints) if (!ids.has(id)) expandedBlueprints.delete(id);
+  list.replaceChildren(...blueprints.map(blueprint => {
+    const row = document.createElement('details');
+    row.className = 'blueprint-row';
+    row.open = expandedBlueprints.has(blueprint.id);
+    row.addEventListener('toggle', () => {
+      if (row.open) expandedBlueprints.add(blueprint.id);
+      else expandedBlueprints.delete(blueprint.id);
+    });
+    const summary = document.createElement('summary');
+    summary.className = 'blueprint-summary';
+    summary.append(textNode('span', blueprint.id, 'capability-name'), textNode('span', blueprint.role ?? 'task', 'badge'));
+    // The same profile create_task pins, so this row and the tool cannot disagree about a Blueprint.
+    summary.append(textNode('span', blueprint.profile?.id ? `profile ${blueprint.profile.id}` : 'no profile', 'badge'));
+    row.append(summary);
+    if (blueprint.description) row.append(textNode('p', blueprint.description, 'capability-detail blueprint-description'));
+    // The payload drops the expanded detail before it drops a selectable Blueprint id; say so instead of implying empty.
+    if (blueprint.tools === undefined) {
+      row.append(textNode('p', 'Configuration omitted to keep the panel within its size budget.', 'capability-detail'));
+      return row;
+    }
+    const config = document.createElement('dl');
+    config.className = 'blueprint-config';
+    configText(config, 'Role', blueprint.role ?? 'task');
+    if (blueprint.profile?.id) {
+      configText(config, 'Profile', blueprint.profile.id);
+      configText(config, 'Model', blueprint.profile.model ?? 'Not listed');
+      configText(config, 'Reasoning', blueprint.profile.thinkingLevel ?? 'Profile default');
+    } else {
+      configText(config, 'Profile', 'None (worker default)');
+    }
+    const tools = configCell(config, 'Tools');
+    if (blueprint.tools === null) {
+      // A legacy text Blueprint keeps the worker's default selection instead of naming exact tools.
+      tools.append(textNode('span', 'Worker default tool set', 'capability-detail'));
+    } else if (blueprint.tools.length === 0) {
+      tools.append(textNode('span', 'No tools', 'capability-detail'));
+    } else {
+      const badges = document.createElement('span');
+      badges.className = 'blueprint-tools';
+      for (const tool of blueprint.tools) badges.append(textNode('span', tool, 'badge'));
+      tools.append(badges);
+    }
+    const repository = configCell(config, 'Repository');
+    if (blueprint.repository) {
+      repository.append(textNode('span', blueprint.repository.name, 'capability-name'), textNode('span', `base ${blueprint.repository.base}`, 'badge'));
+    } else repository.append(textNode('span', 'None (pod workspace)', 'capability-detail'));
+    const files = configCell(config, 'Instruction files');
+    const fileRows = blueprint.files ?? [];
+    if (fileRows.length === 0) {
+      files.append(textNode('span', 'No instruction files', 'capability-detail'));
+    } else {
+      const lines = document.createElement('span');
+      lines.className = 'blueprint-files';
+      for (const file of fileRows) {
+        const line = document.createElement('span');
+        line.className = 'blueprint-file';
+        line.append(textNode('span', file.path, 'capability-path'), textNode('span', `${file.bytes} B`, 'badge'));
+        lines.append(line);
+      }
+      files.append(lines);
+    }
+    row.append(config);
+    return row;
+  }));
+  if (blueprints.length === 0) list.append(textNode('p', 'No blueprints configured.', 'capability-empty'));
+}
+
 function renderCapabilities(state) {
   byId('capability-instructions').textContent = state.agent?.instructions || '(none)';
-  capabilityList('capability-tools', state.tools ?? [], 'No tools installed.', tool => {
-    const item = document.createElement('li');
-    item.append(textNode('span', tool.name, 'capability-name'), textNode('span', tool.source ?? '', 'badge'));
-    if (tool.description) item.append(textNode('p', tool.description, 'capability-detail'));
-    return item;
-  });
-  capabilityList('capability-blueprints', state.blueprints ?? [], 'No blueprints configured.', blueprint => {
-    const item = document.createElement('li');
-    item.append(textNode('span', blueprint.id, 'capability-name'));
-    // The profile is the same one create_task pins, so the panel and the tool cannot disagree about a Blueprint.
-    if (blueprint.profile) item.append(textNode('span', blueprint.profile, 'badge'));
-    if (blueprint.description) item.append(textNode('p', blueprint.description, 'capability-detail'));
-    return item;
-  });
-  capabilityList('capability-profiles', state.profiles ?? [], 'No model profiles configured.', profile => {
-    const item = document.createElement('li');
-    item.append(textNode('span', profile.id, 'capability-name'));
-    if (profile.thinkingLevel) item.append(textNode('span', profile.thinkingLevel, 'badge'));
-    if (profile.model) item.append(textNode('p', profile.model, 'capability-path'));
-    if (profile.description) item.append(textNode('p', profile.description, 'capability-detail'));
-    return item;
-  });
+  renderBlueprints(state.blueprints ?? []);
   capabilityList('capability-skills', state.skills ?? [], 'No skills in this repository.', skill => {
     const item = document.createElement('li');
     item.append(textNode('span', skill.name, 'capability-name'), textNode('span', 'SKILL.md', 'badge'));

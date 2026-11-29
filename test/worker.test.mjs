@@ -1002,7 +1002,10 @@ test('the model proxy catalog is authoritative: unserved aliases and their Bluep
   const capabilities = (await request(url, '/v1/capabilities', { headers: auth })).body;
   assert.deepEqual(capabilities.profiles.map(profile => profile.id), ['served']);
   assert.deepEqual(capabilities.blueprints.map(blueprint => blueprint.id), ['general']);
-  assert.equal(capabilities.blueprints[0].profile, 'served');
+  assert.equal(capabilities.blueprints[0].role, 'task');
+  assert.deepEqual(capabilities.blueprints[0].profile, { id: 'served', model: 'model-proxy/served-model', thinkingLevel: 'high' });
+  assert.deepEqual(capabilities.blueprints[0].tools, ['report_progress', 'post_inbox', 'finish']);
+  assert.deepEqual(capabilities.blueprints[0].files, [{ path: 'IDENTITY.md', bytes: Buffer.byteLength('Task identity.\n') }]);
   await worker.stop();
 
   // A configured default the proxy does not serve fails startup instead of advertising a dead model.

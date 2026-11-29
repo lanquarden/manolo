@@ -219,7 +219,10 @@ function blueprintConfig(root, id, value, profiles, repositories) {
     ...(profile && { profile }),
     ...(repo && { repository: { ...repo } }),
   };
-  return { ...pinned, ...(repo && { repositoryConfig: repo }), revision: hash(pinned) };
+  // Display-only sizes for the owner's capability review. They sit outside `pinned` on purpose: an existing manifest
+  // keeps the revision it had before this field existed, so a Task queued earlier still verifies.
+  const fileBytes = files.map(file => ({ path: file.path, bytes: Buffer.byteLength(file.text) }));
+  return { ...pinned, ...(repo && { repositoryConfig: repo }), ...(fileBytes.length > 0 && { fileBytes }), revision: hash(pinned) };
 }
 
 function legacyBlueprints(raw) {
