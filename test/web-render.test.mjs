@@ -155,6 +155,10 @@ test('model markdown, Mermaid, the theme picker and the capabilities review rend
   capabilities.skills = [{ name: 'statechart', description: 'Draw a system as a Mermaid statechart', path: '.agents/skills/statechart/SKILL.md', source: 'workspace' }];
   capabilities.agentsFiles = [{ path: 'AGENTS.md', bytes: 42 }];
   const identityBytes = Buffer.byteLength(await readFile(new URL('../examples/blueprints/manolo/IDENTITY.md', import.meta.url), 'utf8'));
+  const prior = { revision: 4, digest: 'a'.repeat(64), spec: { title: 'Prior overview', widgets: [] } };
+  const draft = { revision: 5, digest: 'b'.repeat(64), spec: { title: 'New overview', widgets: [] } };
+  const dashboardWrites = [];
+  let dashboard = { current: prior, draft, history: [] };
   const server = createServer(async (req, res) => {
     const { url, method } = req;
     const json = (body, status = 200) => {
@@ -171,7 +175,16 @@ test('model markdown, Mermaid, the theme picker and the capabilities review rend
       return res.end(vendor.get(url));
     }
     if (url === '/api/session') return json({ user: 'owner', agent: 'primary', via: 'cookie', browser: false });
-    if (url === '/api/dashboard') return json({ history: [] });
+    if (url === '/api/dashboard') return json(dashboard);
+    if (method === 'POST' && (url === '/api/dashboard/publish' || url === '/api/dashboard/rollback')) {
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      dashboardWrites.push({ url, body: JSON.parse(raw) });
+      dashboard = url.endsWith('/publish')
+        ? { current: draft, draft: null, history: [prior] }
+        : { current: { ...prior, revision: 6 }, draft: null, history: [draft, prior] };
+      return json(dashboard);
+    }
     if (url === '/api/inbox') return json({ messages: [], questions: [] });
     if (url === '/api/sessions') return json({ sessions: [] });
     if (url === '/api/mcp') return json({ servers: [], error: null, config: '{"mcpServers":{}}' });
@@ -231,8 +244,19 @@ test('model markdown, Mermaid, the theme picker and the capabilities review rend
   await waitFor(run, `document.getElementById('theme-select')?.value === 'solarized-light'`);
   assert.equal(await run(`document.getElementById('theme-select').value`), 'solarized-light');
 
-  // Capabilities: one collapsed row per Task Blueprint in the example bundle, plus the agent prompt and the workspace
-  // facts that have no Blueprint home.
+  // Dashboard confirmation sends the exact version the browser displayed, including the current publication.
+  await run(`document.getElementById('dashboard-tab').click()`);
+  await waitFor(run, `document.querySelector('#draft-dashboard h3')?.textContent === 'New overview'`);
+  await run(`document.getElementById('publish-dashboard').click()`);
+  await waitFor(run, `document.querySelector('#published-dashboard h3')?.textContent === 'New overview'`);
+  await run(`document.querySelector('#dashboard-history button').click()`);
+  await waitFor(run, `document.querySelector('#published-dashboard h3')?.textContent === 'Prior overview'`);
+  assert.deepEqual(dashboardWrites, [
+    { url: '/api/dashboard/publish', body: { revision: draft.revision, digest: draft.digest, currentRevision: prior.revision } },
+    { url: '/api/dashboard/rollback', body: { revision: prior.revision, digest: prior.digest, currentRevision: draft.revision } },
+  ]);
+
+  // Capabilities: one collapsed row per Task Blueprint, plus the agent prompt and workspace facts.
   await run(`document.getElementById('capabilities-tab').click()`);
   await waitFor(run, `document.getElementById('capability-instructions').textContent.includes('You are Manolo')`);
   assert.equal(await run(`document.getElementById('capabilities-panel').hidden`), false);

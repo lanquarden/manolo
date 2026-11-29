@@ -559,14 +559,23 @@ export function installRelayTools(registry, { relay, agentId, token }) {
           if (hasFields(args, 'to', 'text') && typeof args.to === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(args.to) &&
               boundedText(args.text, 4000)) return { to: args.to, text: args.text };
         }),
-      relayTool('write_dashboard_draft', 'Replace your dashboard draft (does not publish). Use plain text only.',
-        draftSchema, 'PUT', '/v1/dashboard/draft', args => {
-          if (!hasFields(args, 'title', 'widgets') || !boundedText(args.title, 120) || !Array.isArray(args.widgets) || args.widgets.length > 20) return;
-          if (!args.widgets.every(widget => hasFields(widget, 'kind', 'text') &&
-              ['note', 'heading'].includes(widget.kind) && boundedText(widget.text, 2000))) return;
-          return { title: args.title, widgets: args.widgets.map(({ kind, text }) => ({ kind, text })) };
-        }),
     ],
+  }));
+}
+
+export function installDashboardTool(registry, { agentId, dashboard }) {
+  registry.install(defineExtension({
+    name: 'manolo-dashboard',
+    tools: [defineTool({
+      name: 'write_dashboard_draft',
+      description: 'Replace your local dashboard draft (does not publish). Use plain text only.',
+      parameters: draftSchema,
+      replay: 'unsafe', // Re-running a draft after an interruption could replace a newer human edit.
+      execute(args) {
+        const { draft } = dashboard.draft(agentId, args);
+        return { output: [{ type: 'text', text: `Saved dashboard draft revision ${draft.revision}.` }] };
+      },
+    })],
   }));
 }
 

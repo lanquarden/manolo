@@ -4,8 +4,8 @@ import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { ADMISSION_HEADER, OWNER_HEADER, createAdmission } from './authority.mjs';
-import { createDashboard } from './dashboard.mjs';
+import { ADMISSION_HEADER, APPROVAL_HEADER, OWNER_HEADER, createAdmission } from './authority.mjs';
+import { dashboardApprovalDigest, dashboardConfirmation, dashboardView } from './dashboard.mjs';
 import { DESKTOP_PATH, isDesktopPath, proxyDesktop, readBrowserUrls, upgradeDesktop } from './browser-proxy.mjs';
 import { edgeKey, ID, key, loadRelayConfig, routeKey, SNOWFLAKE } from './relay-config.mjs';
 import { openRelayStore } from './relay-store.mjs';
@@ -149,7 +149,6 @@ const takeSignIn = state => {
 const telegramTyping = telegram && typeof telegram.typing === 'function'
   ? createTypingActivity(telegram.typing.bind(telegram), stop.signal) : null;
 if (telegram) store.bindBot(botScope);
-const dashboard = createDashboard(store.db);
 const devicePath = process.env.MANOLO_DEVICE_CONFIG;
 const deviceConfig = devicePath ? JSON.parse(readFileSync(devicePath, 'utf8')) : null;
 // The Device API is the agent's now (design §2, §9/S1). The relay keeps the ingress - the configured issuer keys and the
@@ -876,7 +875,7 @@ async function speaks(agent) {
   if (skew) throw fail(503, skew);
 }
 
-async function workerApi(agent, path, { method = 'GET', body, maxBytes = 256 * 1024, owner, timeout = 30_000 } = {}) {
+async function workerApi(agent, path, { method = 'GET', body, maxBytes = 256 * 1024, owner, approval, timeout = 30_000 } = {}) {
   const { url, token } = config.agents.get(agent);
   await speaks(agent);
   let response;
@@ -888,6 +887,7 @@ async function workerApi(agent, path, { method = 'GET', body, maxBytes = 256 * 1
         // Turn state is owner-scoped on the worker. The assertion is the owner this relay established, never one taken
         // from a request body, and it is re-checked on the worker against its configured owner set.
         ...(owner !== undefined && { [OWNER_HEADER]: owner }),
+        ...(approval !== undefined && { [APPROVAL_HEADER]: approval }),
         ...(body !== undefined && { 'content-type': 'application/json' }),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -901,6 +901,12 @@ async function workerApi(agent, path, { method = 'GET', body, maxBytes = 256 * 1
   } catch { throw fail(503); }
   if (!response.ok) throw fail(response.status >= 400 && response.status < 500 ? response.status : 503);
   return result;
+}
+
+async function dashboardApi(owner, path, options) {
+  const result = await workerApi(owner.agent, path, { ...options, owner: owner.name, maxBytes: 512 * 1024, timeout: 8000 });
+  try { return dashboardView(result); }
+  catch { throw fail(503); }
 }
 
 // The panel renders what it gets, so the relay projects a worker's inventory onto the fields it reads: a version skew or
@@ -1105,7 +1111,9 @@ async function web(req, res, path, search = '') {
     // assertion and, for a revocation, the approval bound to that exact device.
     return runtimes.owner(req, res, path, owner.name);
   }
-  if (req.method === 'GET' && path === '/api/dashboard') return respond(res, 200, dashboard.state(owner.agent));
+  if (req.method === 'GET' && path === '/api/dashboard') {
+    return respond(res, 200, await dashboardApi(owner, '/v1/dashboard'));
+  }
   if (req.method === 'GET' && path === '/api/inbox') {
     const work = workSessionsEnabled(owner.agent);
     // Inbox questions and Task items are both the agent's own state now, so both lists are the owner's worker's answer,
@@ -1217,12 +1225,17 @@ async function web(req, res, path, search = '') {
       });
       return respond(res, 200, relayReceipt(question[1], receipt));
     }
-    if (req.method === 'PUT' && path === '/api/dashboard/draft') return respond(res, 200, dashboard.draft(owner.agent, await readJson(req, 256 * 1024)));
+    if (req.method === 'PUT' && path === '/api/dashboard/draft') {
+      const body = await readJson(req, 128 * 1024);
+      return respond(res, 200, await dashboardApi(owner, '/v1/dashboard/draft', { method: 'PUT', body }));
+    }
     if (req.method === 'POST' && ['/api/dashboard/publish', '/api/dashboard/rollback'].includes(path)) {
-      const body = await readJson(req);
-      if (!ownFields(body, 'revision') || !Number.isSafeInteger(body.revision) || body.revision < 1) throw fail(400);
+      const body = dashboardConfirmation(await readJson(req));
       const operation = path.split('/').at(-1);
-      return respond(res, 200, dashboard[operation](owner.agent, body.revision));
+      const approval = admission.mintApproval({
+        owner: owner.name, agent: owner.agent, action: `dashboard.${operation}`, digest: dashboardApprovalDigest(body),
+      });
+      return respond(res, 200, await dashboardApi(owner, `/v1/dashboard/${operation}`, { method: 'POST', body, approval }));
     }
     if (req.method === 'POST' && path === '/api/turns') {
       const body = await readJson(req);
@@ -1283,10 +1296,6 @@ async function internal(req, res, path) {
       agent, transport: destination.transport, key: body.key, digest, text: body.text,
       sessionId, userId: destination.userId, chatId: destination.chatId, bot: discordScope, room: destination.room,
     }) });
-  }
-  if (req.method === 'PUT' && path === '/v1/dashboard/draft') {
-    const { draft } = dashboard.draft(agent, await readJson(req, 256 * 1024));
-    return respond(res, 200, { revision: draft.revision });
   }
   if (req.method === 'POST' && path === '/v1/inbox/question') {
     if (!workSessionAgents.size) throw fail(404);

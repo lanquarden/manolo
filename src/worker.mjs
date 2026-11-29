@@ -11,7 +11,7 @@ import { createNodePhotonImages } from '@earendil-works/pi-durable/images/node';
 import { SqliteStorage } from '@earendil-works/pi-durable/storage/sqlite';
 import { openNodeSqliteDatabase } from '@earendil-works/pi-durable/storage/sqlite/node';
 import { createFitImagesExtension } from '@earendil-works/pi-durable/images/fit';
-import { createWorkerModels, DEFAULT_BASH_TIMEOUT_SECONDS, installCodingTools, installRelayTools, installRuntimeTools, resolveProfiles, RuntimeAccess, runtimeScopes } from './worker-runtime.mjs';
+import { createWorkerModels, DEFAULT_BASH_TIMEOUT_SECONDS, installCodingTools, installDashboardTool, installRelayTools, installRuntimeTools, resolveProfiles, RuntimeAccess, runtimeScopes } from './worker-runtime.mjs';
 import { installBrowserTools } from './browser-tools.mjs';
 import { createMcp } from './mcp.mjs';
 import { RemoteEnvError, WorkspaceTarget, createRemoteTargets, installWorkspaceTools, parseRemoteEnvs } from './remote-env.mjs';
@@ -23,8 +23,9 @@ import { BLUEPRINT_ID, loadWorkBlueprints } from './work-blueprints.mjs';
 import { openTaskGit } from './task-git.mjs';
 import { discoverSkills, readCapabilities, skillSection } from './capabilities.mjs';
 import { normalizeRoomInstructions } from './telegram-room.mjs';
-import { ADMISSION_HEADER, OWNER_HEADER, createAdmission } from './authority.mjs';
-import { isPrincipal } from './principal.mjs';
+import { ADMISSION_HEADER, APPROVAL_HEADER, OWNER_HEADER, createAdmission } from './authority.mjs';
+import { isBrowserOwner, isPrincipal } from './principal.mjs';
+import { createDashboard, dashboardApprovalDigest, dashboardConfirmation } from './dashboard.mjs';
 import { COMPONENT, healthz } from './protocol.mjs';
 import { openTurnStore } from './turn-store.mjs';
 import { openInboxStore } from './inbox-store.mjs';
@@ -603,7 +604,7 @@ async function readJsonBody(req, maxBytes = 32 * 1024) {
 }
 
 function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
-  store, ledger, admission, owners, agentId, device, runtimeAgent, signal, runtimeHost, inboxDrainMs = 1000, execEnabled = false, maintenance,
+  store, ledger, dashboard, admission, owners, agentId, device, runtimeAgent, signal, runtimeHost, inboxDrainMs = 1000, execEnabled = false, maintenance,
 }) {
   const expected = digest(token);
   // Inbox questions are pod state, opened on the turn store's own connection: a question is scoped to a turn this pod
@@ -814,6 +815,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       const taskItems = path === TASK_INBOX_PATH;
       const anyTaskPath = taskCollection || taskEvents || taskItems || taskOwner !== null;
       const capabilitiesPath = req.url === CAPABILITIES_PATH;
+      const dashboardPath = /^\/v1\/dashboard(?:\/(draft|publish|rollback))?$/.exec(path);
       const inboxPath = path === INBOX_PATH;
       const inboxAsk = path === INBOX_ASK_PATH;
       const inboxRespond = INBOX_RESPOND_PATH.exec(path);
@@ -823,7 +825,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       const ownerRuntimes = runtimeSurface && (path === '/api/runtimes' || path === '/api/runtimes/enroll' ||
         /^\/api\/runtimes\/[0-9a-f-]{36}\/revoke$/.test(path) || /^\/api\/runtimes\/pending\/[0-9a-f-]{36}\/deny$/.test(path));
       if (!match && !live && !image && !scope && !conversationsPath && !sessionsPath && !sessionPath && !work && !anyTaskPath &&
-          !mcpMatch && !capabilitiesPath && !executePath && !ownerRuntimes &&
+          !mcpMatch && !capabilitiesPath && !dashboardPath && !executePath && !ownerRuntimes &&
           !inboxPath && !inboxAsk && !inboxRespond) {
         throw new RequestError(404, 'not found');
       }
@@ -838,6 +840,29 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         const asserted = ownerRuntimes ? ownerOf(req) : undefined;
         if (await workerDevice.internal(req, res, path, asserted)) return;
         throw new RequestError(404, 'not found');
+      }
+      if (dashboardPath) {
+        const owner = ownerOf(req);
+        if (!isBrowserOwner(owner)) throw new RequestError(403, 'forbidden');
+        const operation = dashboardPath[1];
+        const method = operation === undefined ? 'GET' : operation === 'draft' ? 'PUT' : 'POST';
+        if (req.method !== method) {
+          res.setHeader('allow', method);
+          throw new RequestError(405, 'method not allowed');
+        }
+        try {
+          if (operation === undefined) return reply(res, 200, dashboard.state(agentId));
+          if (operation === 'draft') return reply(res, 200, dashboard.draft(agentId, await readJsonBody(req, 128 * 1024)));
+          const confirmation = dashboardConfirmation(await readJsonBody(req));
+          admission.verifyApproval({
+            token: req.headers[APPROVAL_HEADER], action: `dashboard.${operation}`, owner, agent: agentId,
+            digest: dashboardApprovalDigest(confirmation),
+          });
+          return reply(res, 200, dashboard[operation](agentId, confirmation.revision, confirmation));
+        } catch (error) {
+          if (Number.isInteger(error.statusCode)) throw new RequestError(error.statusCode, 'dashboard request rejected');
+          throw error;
+        }
       }
       if (inboxPath || inboxRespond || inboxAsk) {
         const owner = ownerOf(req);
@@ -1279,7 +1304,16 @@ async function main() {
   if (cfg.codingTools) installCodingTools(registry, { images, env: cfg.bashEnv, timeoutSeconds: cfg.timeoutSeconds });
   // Fits the images of every result the model gets, not just `read`: MCP tools, browser screenshots and code mode.
   registry.install(createFitImagesExtension(images));
+  // Open all pod state after taking the writer lock, including the dashboard shared by the tool and owner HTTP surface.
+  process.umask(0o077);
+  await mkdir(cfg.dataDir, { recursive: true, mode: 0o700 });
+  await mkdir(cfg.workspaceDir, { recursive: true, mode: 0o700 });
+  const lock = lockWriter(cfg.dataDir);
+  const dashboardDb = new DatabaseSync(join(cfg.dataDir, 'dashboard.sqlite'));
+  const dashboard = createDashboard(dashboardDb);
   installRelayTools(registry, cfg);
+  // Keep the existing tool exposure (live deployments with a relay, or an explicit fixture opt-in).
+  if (cfg.relay) installDashboardTool(registry, { agentId: cfg.agentId, dashboard });
   installBrowserTools(registry, { endpoint: cfg.browserCdp });
   // The tool inventory is built once, before the listener and the turn store exist, so the `runtime_exec` tool reaches the
   // device module through this holder. It calls that module in this process (design §4), presenting the admission token
@@ -1293,16 +1327,6 @@ async function main() {
   // Only offered when the operator configured a machine to work on; the pod stays the default environment.
   const remoteTargets = createRemoteTargets({ targets: cfg.remoteTargets });
   if (cfg.remoteTargets.size > 0) installWorkspaceTools(registry, { targets: remoteTargets });
-  // The order below is the protocol, not a preference (design §5, §11 D9). The restrictive umask, then the data directory
-  // with the permissions it is meant to have, then the writer lock, and only then anything that opens or migrates a ledger
-  // in it. Every step has to precede the one after: a directory created by a component's own `mkdir` inherits the ambient
-  // umask, and a ledger opened before the lock would migrate a file another process may already own - MCP state, the turn
-  // store, the Pi harness and the Task ledger all live in this one volume.
-  process.umask(0o077);
-  await mkdir(cfg.dataDir, { recursive: true, mode: 0o700 });
-  // The workspace is the tools' default cwd: it survives restarts and belongs to this agent alone.
-  await mkdir(cfg.workspaceDir, { recursive: true, mode: 0o700 });
-  const lock = lockWriter(cfg.dataDir);
   const mcp = await createMcp({
     dataDir: cfg.dataDir, workspaceDir: cfg.workspaceDir, registry, env: process.env, publicUrl: cfg.publicUrl,
     codemode: cfg.codemode,
@@ -1466,7 +1490,7 @@ async function main() {
     workSessions, tasks, cfg.token, mcp,
     () => readCapabilities({ workspaceDir: cfg.workspaceDir, registry, cfg, blueprints: taskBlueprints, profiles, workSessionRules: WORK_PARENT_RULES, redact: capabilityRedact }),
     {
-      store: turnStore, ledger, admission: cfg.admission, owners: cfg.owners, agentId: cfg.agentId,
+      store: turnStore, ledger, dashboard, admission: cfg.admission, owners: cfg.owners, agentId: cfg.agentId,
       device: cfg.device, runtimeAgent: cfg.runtimeAgent, signal: runtimeStop.signal, runtimeHost,
       inboxDrainMs: cfg.inboxDrainMs, execEnabled: cfg.runtimeExec, maintenance,
     },
@@ -1483,6 +1507,7 @@ async function main() {
         await harness.close(context);
         turnStore.db.close();
         ledger.db.close();
+        dashboardDb.close();
         lock.close();
         clearTimeout(deadline);
       } catch {
