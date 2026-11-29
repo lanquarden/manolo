@@ -315,8 +315,13 @@ export const RuntimeAccess = defineDoc({
   kind: 'manolo.runtime-access', scope: 'conversation', version: 1, initial: () => ({ targets: [] }), checkpointWhen: () => true,
 });
 
-export function installRuntimeTools(registry, { relay, token }) {
-  if (!relay) return;
+// The in-pod runtime tool (design §4 "Runtime execution"). It calls the worker's device module in this process instead of
+// its own listener: no HTTP hop, no second credential, and the admission token it presents is the one the worker stored
+// when the relay admitted this very turn. What the tool can therefore never do is decide its own authority - the module
+// re-derives the turn from this worker's store, verifies the stored token against that row, and refuses anything whose
+// turn is no longer running.
+export function installRuntimeTools(registry, { execute }) {
+  if (!execute) return;
   const exec = defineTool({
     name: 'runtime_exec', callers: ['model'], replay: 'unsafe',
     description: 'Run a shell command on a paired runtime listed in this turn’s instructions. Use ordinary bash for the pod. Relative cwd is resolved on the runtime under its home directory. Never retry an unknown outcome automatically.',
@@ -331,20 +336,19 @@ export function installRuntimeTools(registry, { relay, token }) {
       const access = await api.snapshot(RuntimeAccess, api.conversationId, context);
       if (!access?.turn || !access.targets.includes(target)) throw new Error('This runtime is not available for this turn.');
       const timeoutMs = timeoutSeconds * 1000;
-      const deadline = AbortSignal.timeout(timeoutMs + 5000);
-      const signal = context.abortSignal ? AbortSignal.any([deadline, context.abortSignal]) : deadline;
-      let result;
-      try {
-        const response = await fetch(`${relay}/v1/runtime/execute`, {
-          method: 'POST', redirect: 'error', signal,
-          headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-          body: JSON.stringify({ turn: access.turn, target, command, cwd, timeoutMs }),
-        });
-        if (response.status >= 400 && response.status < 500) {
-          await response.body?.cancel();
-          result = { status: 'denied' };
-        } else result = await readRelayJson(response);
-      } catch { result = { status: 'unknown' }; }
+      // The invocation keeps running after an abort: the command may already have reached the machine, and the receipt
+      // that refuses a replay is taken before dispatch. The tool reports the loss, and says not to retry.
+      const running = execute({ turn: access.turn, target, command, cwd, timeoutMs }).catch(() => ({ status: 'unknown' }));
+      const signal = context.abortSignal;
+      const aborted = signal && new Promise(resolve => {
+        if (signal.aborted) resolve({ status: 'unknown' });
+        else signal.addEventListener('abort', () => resolve({ status: 'unknown' }), { once: true });
+      });
+      const result = await (aborted ? Promise.race([running, aborted]) : running);
+      // A gated worker says so, and says that nothing ran: this is a control an operator turned off, not an outcome nobody
+      // can name, so it must never be reported as one (design §13.16).
+      if (result?.status === 'disabled') throw new Error('Runtime execution is disabled on this worker (MANOLO_RUNTIME_EXEC); no command was run.');
+      if (result?.status === 'replayed') throw new Error(`${target}: this command was already dispatched; do not retry automatically.`);
       if (result?.status === 'denied') throw new Error('Runtime request was denied before dispatch.');
       if (result?.status === 'unavailable') throw new Error(`${target} is offline or busy; command was not dispatched.`);
       if (result?.status !== 'completed' || typeof result.output !== 'string' || result.output.length > 8000 ||

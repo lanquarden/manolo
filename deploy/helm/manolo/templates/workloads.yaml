@@ -87,6 +87,22 @@
 {{- end -}}
 {{- $runtimeAgent := .Values.runtimeAgent -}}
 {{- if not (kindIs "string" $runtimeAgent) -}}{{ fail "runtimeAgent must be a string" }}{{- end -}}
+{{- /* The gate on in-pod runtime execution (docs/relay-split.md §13.16, §14 row 20). Execution authority is not yet
+       trusted to the pod, so this is off unless an operator says otherwise, and the value is rendered explicitly so the
+       refusal is visible in the manifest rather than implied by an absent variable. */ -}}
+{{- $runtimeExec := "off" -}}
+{{- if hasKey .Values "runtimeExec" -}}
+{{- /* YAML 1.1 reads bare `on`/`off` as booleans, so both spellings mean what the operator meant. */ -}}
+{{- if kindIs "bool" .Values.runtimeExec -}}
+{{- $runtimeExec = ternary "on" "off" .Values.runtimeExec -}}
+{{- else -}}
+{{- $runtimeExec = toString .Values.runtimeExec -}}
+{{- end -}}
+{{- end -}}
+{{- if not (has $runtimeExec (list "on" "off")) -}}{{ fail "runtimeExec must be on or off" }}{{- end -}}
+{{- if and (eq $runtimeExec "on") (not $runtimeAgent) -}}
+{{- fail "runtimeExec=on requires runtimeAgent: there is no in-pod execution path to enable without it" }}
+{{- end -}}
 {{- if not (kindIs "slice" .Values.relayConfig.rooms) -}}{{ fail "relayConfig.rooms must be a list" }}{{- end -}}
 {{- $roomIds := dict -}}
 {{- range .Values.relayConfig.rooms -}}
@@ -140,6 +156,90 @@
 {{- if not $restricted -}}{{ fail (printf "%s must not be empty or allow unrestricted ingress" $path) }}{{- end -}}
 {{- end -}}
 {{- end -}}
+{{- /* The admission authority (docs/relay-split.md §11). The relay signs with the private half it reads from the relay
+       Secret, and publishes nothing but its kid here; every worker is given the public half, which is what lets it verify
+       a turn it could not admit. Private material in that set would hand every pod the relay's exclusive power, so it is a
+       render failure here rather than a runtime surprise there. */ -}}
+{{- $admissionKid := .Values.admissionKid -}}
+{{- if not (and (kindIs "string" $admissionKid) (regexMatch "^[A-Za-z0-9_-]{1,64}$" $admissionKid)) -}}
+{{- fail "admissionKid must be the kid of the Ed25519 admission key carried by the relay Secret" -}}
+{{- end -}}
+{{- $admissionPublicKeys := .Values.admissionPublicKeys -}}
+{{- if not (kindIs "map" $admissionPublicKeys) -}}{{ fail "admissionPublicKeys must be a mapping of kid to public JWK" }}{{- end -}}
+{{- if not (hasKey $admissionPublicKeys $admissionKid) -}}
+{{- fail (printf "admissionPublicKeys must publish the key the relay signs with (kid %q)" $admissionKid) -}}
+{{- end -}}
+{{- range $kid, $jwk := $admissionPublicKeys -}}
+{{- if not (regexMatch "^[A-Za-z0-9_-]{1,64}$" $kid) -}}{{ fail (printf "admissionPublicKeys.%s is not a key id" $kid) }}{{- end -}}
+{{- if not (kindIs "map" $jwk) -}}{{ fail (printf "admissionPublicKeys.%s must be an Ed25519 public JWK" $kid) }}{{- end -}}
+{{- if or (hasKey $jwk "d") (hasKey $jwk "p") (hasKey $jwk "q") (hasKey $jwk "dp") (hasKey $jwk "dq") (hasKey $jwk "qi") -}}
+{{- fail (printf "admissionPublicKeys.%s carries private key material; a worker holds only the public half" $kid) -}}
+{{- end -}}
+{{- if or (ne (toString $jwk.kty) "OKP") (ne (toString $jwk.crv) "Ed25519") (not (kindIs "string" $jwk.x)) -}}
+{{- fail (printf "admissionPublicKeys.%s must be an Ed25519 public JWK" $kid) }}{{- end -}}
+{{- end -}}
+
+{{- /* Which principals each worker acts for, and an optional mounted Device API ceiling. Both are operator config: which
+       owner, transport user or paired device may reach this agent is policy, not pod state, and an unlisted principal is
+       refused by the worker even when the relay addresses it there. */ -}}
+{{- $deviceFiles := dict -}}
+{{- $principal := "^(?:(?:device|telegram|discord):)?[A-Za-z0-9_-]{1,128}$" -}}
+{{- range $id, $agent := .Values.agents -}}
+{{- $owners := $agent.owners | default list -}}
+{{- if not (kindIs "slice" $owners) -}}{{ fail (printf "agents.%s.owners must be a list of principals" $id) }}{{- end -}}
+{{- if gt (len $owners) 64 -}}{{ fail (printf "agents.%s.owners must be at most 64 principals" $id) }}{{- end -}}
+{{- range $owners -}}
+{{- if not (and (kindIs "string" .) (regexMatch $principal .)) -}}
+{{- fail (printf "agents.%s.owners entry %q is not an owner or a device:/telegram:/discord: principal" $id (toString .)) -}}
+{{- end -}}
+{{- end -}}
+{{- /* The relay Secret carries the private admission key, which is the one thing a worker must never hold: it would hand
+       that pod the power to mint owner admission for any turn. A worker is started with `envFrom` its own Secret, so a
+       worker Secret that is the relay's own imports the private key wholesale - a render failure here rather than a
+       running pod that can mint what only the relay may mint. */ -}}
+{{- if and (kindIs "string" $agent.secret) (eq $agent.secret $.Values.relaySecret) -}}
+{{- fail (printf "agents.%s.secret is the relay's own Secret (%s), which carries the private admission key; a worker holds only the published half" $id $agent.secret) -}}
+{{- end -}}
+{{- /* An empty owner set is a bootable pod that refuses every turn, so it is refused here whenever the relay addresses this
+       worker at all - through an owner, a route or a room. A worker the relay never addresses may keep an empty set: that
+       is fail-closed, and it is what an agent with no owner-facing surface looks like. */ -}}
+{{- if eq (len $owners) 0 -}}
+{{- $addressed := false -}}
+{{- range $name, $owner := $.Values.relayConfig.owners -}}
+{{- if and (kindIs "map" $owner) (eq (toString $owner.agent) $id) -}}{{- $addressed = true -}}{{- end -}}
+{{- end -}}
+{{- range $route := ($.Values.relayConfig.routes | default list) -}}
+{{- if and (kindIs "map" $route) (eq (toString $route.agent) $id) -}}{{- $addressed = true -}}{{- end -}}
+{{- end -}}
+{{- range $room := ($.Values.relayConfig.rooms | default list) -}}
+{{- if and (kindIs "map" $room) (eq (toString $room.agent) $id) -}}{{- $addressed = true -}}{{- end -}}
+{{- end -}}
+{{- if $addressed -}}
+{{- fail (printf "agents.%s.owners is empty but the relay addresses it (an owner, a route or a room); every turn to it would be refused" $id) -}}
+{{- end -}}
+{{- end -}}
+{{- $devices := $agent.deviceConfig | default dict -}}
+{{- if not (kindIs "map" $devices) -}}{{ fail (printf "agents.%s.deviceConfig must be a mapping" $id) }}{{- end -}}
+{{- range $field, $_ := $devices -}}
+{{- if not (has $field (list "configMap" "secret" "key")) -}}{{ fail (printf "agents.%s.deviceConfig.%s is not a supported field" $id $field) }}{{- end -}}
+{{- end -}}
+{{- if and (hasKey $devices "configMap") (hasKey $devices "secret") -}}{{ fail (printf "agents.%s.deviceConfig needs one source, not both" $id) }}{{- end -}}
+{{- range $source := list "configMap" "secret" -}}
+{{- $name := get $devices $source -}}
+{{- if and $name (not (and (kindIs "string" $name) (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" $name))) -}}
+{{- fail (printf "agents.%s.deviceConfig.%s must be a Kubernetes object name" $id $source) -}}
+{{- end -}}
+{{- end -}}
+{{- $file := get $devices "key" | default "devices.json" -}}
+{{- if not (and (kindIs "string" $file) (regexMatch "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" $file)) -}}
+{{- fail (printf "agents.%s.deviceConfig.key must be a file name inside the mounted object" $id) -}}
+{{- end -}}
+{{- if or (hasKey $devices "configMap") (hasKey $devices "secret") -}}
+{{- if eq $id $runtimeAgent -}}{{ fail (printf "agents.%s is the runtime agent and cannot also accept Device API submissions" $id) }}{{- end -}}
+{{- $_ := set $deviceFiles $id $file -}}
+{{- end -}}
+{{- end -}}
+
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -247,6 +347,8 @@ spec:
             - {name: PORT, value: {{ $w.port | quote }}}
             {{- if eq $w.kind "relay" }}
             - {name: MANOLO_RELAY_CONFIG, value: /config/relay.json}
+            # The kid the relay signs admission under; the private half only ever arrives from the Secret above.
+            - {name: MANOLO_ADMISSION_KID, value: {{ $admissionKid | quote }}}
             {{- if $workSessionAgent }}
             - {name: MANOLO_WORK_SESSION_AGENT, value: {{ $workSessionAgent | quote }}}
             {{- end }}
@@ -271,6 +373,27 @@ spec:
             {{- else }}
             - {name: MANOLO_AGENT_ID, value: {{ $w.agentId | quote }}}
             - {name: MANOLO_RELAY_URL, value: "http://manolo-relay:8082"}
+            # The published half of the admission key set: enough to verify the owner the relay asserted, and nothing that
+            # could mint one. What this worker will act for is the owner list below it.
+            - {name: MANOLO_ADMISSION_PUBLIC_KEYS, value: {{ $admissionPublicKeys | mustToJson | quote }}}
+            {{- with $w.owners }}
+            - {name: MANOLO_OWNERS, value: {{ join "," . | quote }}}
+            {{- end }}
+            {{- if eq $w.agentId $runtimeAgent }}
+            # This worker hosts the paired machines: the runtime registry, the companion's routes and `runtime_exec` live
+            # here, and the relay forwards its runtime surface to this agent.
+            - {name: MANOLO_RUNTIME_AGENT, value: {{ $w.agentId | quote }}}
+            # The gate on command execution alone (docs/relay-split.md §13.16). Off by default: enrolment, polling, the
+            # inventory and revocation keep working, and an execution is refused with `runtime_exec_disabled` instead of
+            # dispatching. It is rendered either way so the refusal is visible in the manifest.
+            - {name: MANOLO_RUNTIME_EXEC, value: {{ $runtimeExec | quote }}}
+            {{- end }}
+            {{- $deviceFile := get $deviceFiles ($w.agentId | default "") }}
+            {{- with $deviceFile }}
+            # The Device API's own ceiling for this agent, rendered from values and mounted read-only. Unset means this
+            # worker serves no device routes at all.
+            - {name: MANOLO_DEVICE_CONFIG, value: {{ printf "/devices/%s" . | quote }}}
+            {{- end }}
             {{- if $browser }}
             # Chromium's native debugger binds loopback in the shared pod netns, so only this container can drive it.
             - {name: MANOLO_BROWSER_CDP, value: "http://127.0.0.1:9222"}
@@ -352,6 +475,9 @@ spec:
             {{- if or ($w.blueprintsMount | default dict).configMap ($w.blueprintsMount | default dict).secret }}
             - {name: blueprints, mountPath: /blueprints, readOnly: true}
             {{- end }}
+            {{- if hasKey $deviceFiles ($w.agentId | default "") }}
+            - {name: devices, mountPath: /devices, readOnly: true}
+            {{- end }}
         {{- with $browser }}
         # Root is required by the image init; Chromium itself runs as UID/GID 1000.
         # The web frontend on 5800 is reachable only from the relay, and raw VNC is
@@ -426,6 +552,18 @@ spec:
         - name: blueprints
           secret: {secretName: {{ ($w.blueprintsMount | default dict).secret | quote }}}
         {{- end }}
+        {{- $deviceSource := $w.deviceConfig | default dict }}
+        {{- if or $deviceSource.configMap $deviceSource.secret }}
+        {{- $deviceKey := get $deviceSource "key" | default "devices.json" }}
+        # One file, not a directory: MANOLO_DEVICE_CONFIG names exactly one document, so nothing else in the operator's
+        # object can be mistaken for it.
+        - name: devices
+          {{- if $deviceSource.configMap }}
+          configMap: {name: {{ $deviceSource.configMap | quote }}, items: [{key: {{ $deviceKey | quote }}, path: {{ $deviceKey | quote }}}]}
+          {{- else }}
+          secret: {secretName: {{ $deviceSource.secret | quote }}, items: [{key: {{ $deviceKey | quote }}, path: {{ $deviceKey | quote }}}]}
+          {{- end }}
+        {{- end }}
         {{- with $browser }}
         - name: browser
           persistentVolumeClaim: {claimName: {{ $w.name }}-browser}
@@ -450,19 +588,6 @@ spec:
     {{- with $browser }}
     - {name: desktop, port: 5800, targetPort: desktop}
     {{- end }}
-{{- end }}
-{{- if $runtimeAgent }}
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: manolo-runtimes
-  namespace: {{ .Release.Namespace }}
-spec:
-  type: ClusterIP
-  selector: {app.kubernetes.io/name: manolo-relay}
-  ports:
-    - {name: runtimes, port: 8084, targetPort: runtimes}
 {{- end }}
 {{- if $runtimeAgent }}
 ---

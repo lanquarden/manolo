@@ -8,9 +8,12 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { ownerHeaders, turnHeaders, workerEnv } from '../fixtures/admission.mjs';
 
 const workerPath = fileURLToPath(new URL('../src/worker.mjs', import.meta.url));
 const token = 'fixture-private-worker-inbox-token';
+const agentId = 'test-manolo';
+const owner = 'owner';
 const name = 'request_human_input';
 const receipt = { id: 'inbox-question-123', status: 'open' };
 const fixtureTool = (toolName, args) => `fixture-tool:${JSON.stringify({ name: toolName, args })}`;
@@ -55,8 +58,8 @@ function json(res, value, code = 200) {
 async function startWorker(t, dir, relay) {
   const child = spawn(process.execPath, [workerPath], {
     env: {
-      MANOLO_DATA_DIR: dir, MANOLO_MODE: 'fixture', MANOLO_AGENT_ID: 'test-manolo', MANOLO_AGENT_TOKEN: token,
-      MANOLO_FIXTURE_INSPECT_SETUP: '1', MANOLO_CODING_TOOLS: '0', PORT: '0',
+      MANOLO_DATA_DIR: dir, MANOLO_MODE: 'fixture', MANOLO_AGENT_ID: agentId, MANOLO_AGENT_TOKEN: token,
+      MANOLO_FIXTURE_INSPECT_SETUP: '1', MANOLO_CODING_TOOLS: '0', PORT: '0', ...workerEnv(),
       ...(relay && { MANOLO_RELAY_URL: relay.url, MANOLO_FIXTURE_TOOLS: '1' }),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -78,7 +81,11 @@ async function startWorker(t, dir, relay) {
 async function turn(worker, id, body) {
   const response = await fetch(`${worker.url}/v1/turns/${id}`, {
     method: body ? 'PUT' : 'GET', signal: AbortSignal.timeout(3_000),
-    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(body),
+    headers: {
+      authorization: `Bearer ${token}`,
+      ...ownerHeaders(owner), ...(body && turnHeaders({ turn: id, owner, agent: agentId, input: body.text })),
+      'content-type': 'application/json',
+    }, body: JSON.stringify(body),
   });
   return { code: response.status, body: await response.json() };
 }

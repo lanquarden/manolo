@@ -9,8 +9,13 @@ const chart = new URL('../deploy/helm/manolo', import.meta.url).pathname;
 const helm = spawnSync('helm', ['version', '--short'], { encoding: 'utf8' });
 const missingHelm = helm.error?.code === 'ENOENT';
 const digest = letter => `example.com/manolo@sha256:${letter.repeat(64)}`;
+// The admission key set is part of the chart's contract now (docs/relay-split.md §11): the relay is started with the kid
+// its Secret-sourced signing key is published under, and every worker with the matching public half. Neither value is
+// secret, and `test/deploy-runtime.test.mjs` owns the assertions about which component gets which.
 const base = {
   relayImage: digest('a'),
+  admissionKid: 'fixture-1',
+  admissionPublicKeys: { 'fixture-1': { kty: 'OKP', crv: 'Ed25519', x: '11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo' } },
   agents: {
     primary: { image: digest('b'), secret: 'manolo-primary', tokenEnv: 'MANOLO_PRIMARY_TOKEN', fixture: true },
     canary: { image: digest('c'), secret: 'manolo-canary', tokenEnv: 'MANOLO_CANARY_TOKEN', fixture: true },

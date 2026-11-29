@@ -6,9 +6,11 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
+import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { test } from 'node:test';
 import { openRelayStore } from '../src/relay-store.mjs';
+import { RELAY_ENV, workerEnv } from '../fixtures/admission.mjs';
 
 const cwd = new URL('../', import.meta.url);
 const secret = () => randomBytes(24).toString('hex');
@@ -47,7 +49,9 @@ function bmp2x2() {
 }
 
 function start(t, filename, env) {
-  const child = spawn(process.execPath, [`src/${filename}.mjs`], { cwd, env: { PATH: process.env.PATH, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+  // A worker verifies admission with the published public keys, a relay mints with the private half.
+  const role = filename === 'relay' ? RELAY_ENV : workerEnv();
+  const child = spawn(process.execPath, [`src/${filename}.mjs`], { cwd, env: { PATH: process.env.PATH, ...role, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
   let log = '';
   child.stdout.on('data', chunk => { log += chunk; });
   child.stderr.on('data', chunk => { log += chunk; });
@@ -433,27 +437,40 @@ test('real relay and Pi worker processes: message recovery, private routing, web
   assert.deepEqual(publication.current.spec, spec);
   assert.deepEqual(sent.map(m => m.chat_id).sort(), ['101', '202'], 'browser and inbox do not trigger Telegram delivery');
 
-  // Leave a durable browser turn parked behind an unavailable canary, kill the relay before
-  // the worker accepts it, then restart. The caller never resubmits POST.
+  // The worker is unreachable for a moment. A web submission is now refused visibly: the relay holds no turn rows, so there
+  // is nothing to park and nothing stale to serve, and the browser keeps the ID it generated. This replaced a test that
+  // killed the relay and proved a queued turn survived the restart - the guarantee this slice removes.
   await relay.end();
   const canaryUrl = conf.agents.canary.url;
   conf.agents.canary.url = addr(2);
   await writeFile(configPath, JSON.stringify(conf));
   const parked = launchRelay(relayInternalPort);
   const parkedWeb = addr(await parked.port(/web listening on .*:(\d+)/));
-  const queued = await request(parkedWeb, '/api/turns', tester, 'POST', { id: 'parked', text: 'durable browser request' }, mutation);
-  assert.deepEqual(await queued.json(), { status: 'pending', activity: 'queued' });
-  assert.deepEqual((await history(parkedWeb, tester)).map(({ id, status }) => [id, status]), [['parked', 'pending']]);
+  const refused = await request(parkedWeb, '/api/turns', tester, 'POST', { id: 'parked', text: 'browser request with a kept id' }, mutation);
+  assert.equal(refused.status, 503);
+  assert.deepEqual(await refused.json(), { error: 'Service unavailable' });
+  assert.equal((await request(parkedWeb, '/api/turns', tester)).status, 503, 'a read is an outage, never a stale local row');
+  assert.equal((await request(parkedWeb, '/api/turns/parked', tester)).status, 503, 'and never a 404 for an outage');
   await parked.end('SIGKILL');
   conf.agents.canary.url = canaryUrl;
   await writeFile(configPath, JSON.stringify(conf));
   const recovered = launchRelay(relayInternalPort);
   const recoveredWeb = addr(await recovered.port(/web listening on .*:(\d+)/));
+  // The same ID the browser already generated is admitted once the worker is back: nothing was consumed by the refusal.
+  assert.equal((await request(recoveredWeb, '/api/turns', tester, 'POST', { id: 'parked', text: 'browser request with a kept id' }, mutation)).status, 200);
+  // The relay that took the recovered submission holds no turn table at all: the turn above lives on the worker, which is
+  // where the history read below is answered from.
+  const relaySchema = new DatabaseSync(join(root, 'relay', 'relay.sqlite'), { readOnly: true });
+  try {
+    for (const table of ['web_turns', 'web_tool_images']) {
+      assert.deepEqual(relaySchema.prepare(`PRAGMA table_info(${table})`).all(), [], `the relay has no ${table}`);
+    }
+  } finally { relaySchema.close(); }
   const canaryHistory = await until(async () => {
     const h = await history(recoveredWeb, tester);
     return h[0]?.status === 'done' && h;
-  }, 'browser turn completes after relay restart');
-  assert.match(canaryHistory[0].reply, /durable browser request/);
+  }, 'browser turn completes after the worker returns');
+  assert.match(canaryHistory[0].reply, /browser request with a kept id/);
   const persisted = await history(recoveredWeb, owner);
   assert.equal(persisted.length, 5);
   assert.deepEqual(persisted.find(({ id }) => id === 'draft-tool')?.tools?.map(({ name }) => name), ['write_dashboard_draft']);
@@ -472,9 +489,14 @@ test('slow accepted turns show activity without sending a holding message', { ti
     for await (const chunk of req) body += chunk;
     const payload = body && JSON.parse(body);
     res.setHeader('content-type', 'application/json');
-    if (req.url.startsWith('/v1/turns/')) {
+    if (req.url === '/v1/conversations') {
+      // The owner's history is the worker's own projection of its turn store, not the relay's.
+      res.end(JSON.stringify({ turns: [{ id: 'web-activity', text: 'Slow', createdAt: new Date(0).toISOString(),
+        status: ready ? 'done' : 'pending', ...(ready ? { reply: 'Final answer' } : { activity: 'running' }) }] }));
+    } else if (req.url.startsWith('/v1/turns/')) {
       res.statusCode = ready ? 200 : 202;
-      res.end(JSON.stringify(ready ? { status: 'done', text: 'Final answer' } : { status: 'pending' }));
+      // A turn queued on the worker reports the activity its own projection holds: queued until it has output.
+      res.end(JSON.stringify(ready ? { status: 'done', text: 'Final answer' } : { status: 'pending', activity: 'running' }));
     } else if (req.url.endsWith('/getUpdates')) {
       res.end(JSON.stringify({ ok: true, result: payload.offset === 0
         ? [update(1, 101, 'Allowed'), update(2, 999, 'Denied')]
@@ -614,7 +636,7 @@ test('web work session stays linked to its original turn and readable only in it
   assert.equal((await request(newWeb, `/api/sessions/${active.id}`, other)).status, 404);
 });
 
-test('web inbox answer queues one continuation in the original conversation across a relay restart', { timeout: 30000 }, async t => {
+test('web inbox answer opens exactly one continuation in the original conversation across a relay restart', { timeout: 30000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'manolo-human-input-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const env = { CANARY_TOKEN: secret(), OWNER_PASSWORD: secret() };
@@ -629,7 +651,7 @@ test('web inbox answer queues one continuation in the original conversation acro
       const response = await fetch(internal + req.url, {
         method: req.method,
         headers: Object.fromEntries(Object.entries(req.headers).filter(([key]) =>
-          ['authorization', 'content-type', 'idempotency-key'].includes(key))),
+          ['authorization', 'content-type', 'idempotency-key', 'x-manolo-owner', 'x-manolo-admission'].includes(key))),
         body: Buffer.concat(chunks),
       });
       res.writeHead(response.status, { 'content-type': 'application/json' });
@@ -682,8 +704,12 @@ test('web inbox answer queues one continuation in the original conversation acro
   const second = await launchRelay();
   assert.deepEqual(await (await respond(second.web, { answer })).json(), receipt);
   assert.equal((await respond(second.web, { answer: 'Use Wednesday.' })).status, 409);
+  // The answer no longer waits for its continuation: the worker commits the receipt and the intent to admit the turn in
+  // one transaction, and admits that turn on its own tick. So the browser is answered immediately and a relay restart
+  // between the two can no longer strand an answered question - the continuation simply arrives a moment later.
   const continuation = await until(async () => {
     const response = await request(second.web, `/api/turns/${receipt.continuationTurnId}`, auth);
+    if (response.status === 404) return undefined;
     assert.equal(response.status, 200);
     const turn = await response.json();
     return turn.status !== 'pending' && turn;

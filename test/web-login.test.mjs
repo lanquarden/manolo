@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { test } from 'node:test';
+import { RELAY_ENV, workerEnv } from '../fixtures/admission.mjs';
 
 const cwd = new URL('../', import.meta.url);
 const secret = () => randomBytes(24).toString('hex');
@@ -37,7 +38,8 @@ async function until(check, label) {
 }
 
 function start(t, filename, env) {
-  const child = spawn(process.execPath, [`src/${filename}.mjs`], { cwd, env: { PATH: process.env.PATH, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const role = filename === 'relay' ? RELAY_ENV : workerEnv();
+  const child = spawn(process.execPath, [`src/${filename}.mjs`], { cwd, env: { PATH: process.env.PATH, ...role, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
   let log = '';
   child.stdout.on('data', chunk => { log += chunk; });
   child.stderr.on('data', chunk => { log += chunk; });
@@ -125,7 +127,9 @@ test('the sign-in page is public, sets a session cookie, and the workspace shows
   assert.match(workspace.headers.get('content-security-policy'), /script-src 'self'/);
   const session = await request(web, '/api/session', { headers: { cookie } });
   assert.deepEqual(await session.json(), { user: 'owner', agent: 'primary', via: 'cookie', browser: false });
-  assert.equal((await request(web, '/api/turns', { headers: { cookie } })).status, 200);
+  // The turn history is the worker's now, and this relay's agents point at nothing: the signed-in read is an outage, not a
+  // stale local list, and the duplicate-cookie cases below are still refused before any worker is asked.
+  assert.equal((await request(web, '/api/turns', { headers: { cookie } })).status, 503);
   assert.equal((await request(web, '/api/turns', { headers: { cookie: `${cookie}x` } })).status, 401);
   assert.equal((await request(web, '/api/turns', { headers: { cookie: 'manolo_session=' } })).status, 401);
   assert.equal((await request(web, '/api/turns', { headers: { cookie: `${cookie}; manolo_session=other` } })).status, 401,

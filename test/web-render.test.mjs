@@ -125,6 +125,8 @@ test('model markdown, Mermaid, the theme picker and the capabilities review rend
     ['/', 'index.html', 'text/html'], ['/app.js', 'app.js', 'text/javascript'],
     ['/style.css', 'style.css', 'text/css'], ['/theme.js', 'theme.js', 'text/javascript'],
     ['/markdown.mjs', 'markdown.mjs', 'text/javascript'],
+    // app.js imports the pending-turn record it keeps across a reload.
+    ['/pending-turn.mjs', 'pending-turn.mjs', 'text/javascript'],
   ].map(async ([path, file, type]) => [path, { type, body: await readFile(new URL(`../src/web/${file}`, import.meta.url)) }])));
   const vendor = new Map([
     ['/vendor/markdown-it.min.js', await readFile(new URL('../node_modules/markdown-it/dist/markdown-it.min.js', import.meta.url))],
@@ -211,6 +213,9 @@ test('model markdown, Mermaid, the theme picker and the capabilities review rend
   assert.equal(await run(`localStorage.getItem('manolo.theme')`), 'solarized-light');
   await reload();
   await waitFor(run, `document.documentElement.dataset.theme === 'solarized-light'`);
+  // The attribute is applied by the pre-paint theme script; the picker is set later, when the workspace module evaluates.
+  // Waiting for it keeps this an assertion about the reloaded state rather than a race with the module graph.
+  await waitFor(run, `document.getElementById('theme-select')?.value === 'solarized-light'`);
   assert.equal(await run(`document.getElementById('theme-select').value`), 'solarized-light');
 
   // Capabilities: instructions, tools, blueprints, skills and AGENTS.md in one review surface.

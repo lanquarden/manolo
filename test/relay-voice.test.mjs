@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { test } from 'node:test';
+import { RELAY_ENV, workerEnv } from '../fixtures/admission.mjs';
 
 const voiceInput = '[Telegram voice note — automatically transcribed; respond to the transcript, not as if the user sent typed text.]\n\nauthorized voice transcript';
 const audio = Buffer.concat([Buffer.from('OggS'), Buffer.alloc(24), Buffer.from('OpusHead')]);
@@ -25,7 +26,9 @@ async function until(predicate, label) {
 }
 
 function launch(t, env, role = 'relay') {
-  const child = spawn(process.execPath, [`src/${role}.mjs`], { cwd: new URL('../', import.meta.url), env, stdio: ['ignore', 'pipe', 'pipe'] });
+  // A worker verifies admission with the published public keys, a relay mints with the private half.
+  const admission = role === 'relay' ? RELAY_ENV : workerEnv();
+  const child = spawn(process.execPath, [`src/${role}.mjs`], { cwd: new URL('../', import.meta.url), env: { ...admission, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
   let output = '';
   child.stdout.on('data', chunk => { output += chunk; });
   child.stderr.on('data', chunk => { output += chunk; });
