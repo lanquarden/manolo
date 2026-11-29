@@ -1419,8 +1419,8 @@ function taskSummary(raw) {
     // active list and the Task detail, not only an event in the conversation.
     blocked: typeof raw.blocked === 'string' && raw.blocked.trim() ? raw.blocked : undefined,
     inboxItem,
-    // Cancelling the ledger row and stopping the worker are separate facts.
-    stopPending: raw.stopPending === true,
+    // Cancelling the ledger row and stopping the worker are separate facts: `abortPending` is the owed stop.
+    abortPending: raw.abortPending === true,
     stopConfirmedAt: typeof raw.stopConfirmedAt === 'string' ? raw.stopConfirmedAt : undefined,
   };
 }
@@ -1447,7 +1447,7 @@ function taskMeta(task) {
       ? [textNode('span', task.inboxItem.kind === 'question' ? 'Waiting for your answer' : 'Waiting for your review', 'plain-text')]
       : []),
     ...(task.status === 'cancelled'
-      ? [textNode('span', task.stopPending
+      ? [textNode('span', task.abortPending
         ? 'Worker stop not confirmed yet'
         : task.stopConfirmedAt ? `Worker stopped ${new Date(task.stopConfirmedAt).toLocaleString()}` : 'Cancelled before dispatch',
       'plain-text')]
@@ -1717,7 +1717,7 @@ cancelTaskButton.addEventListener('click', async () => {
   taskDetailStatus.textContent = 'Cancelling…';
   try {
     const result = await api(`${TASKS_PATH}/${encodeURIComponent(id)}/cancel`, 'POST', {});
-    taskDetailStatus.textContent = result?.stopPending
+    taskDetailStatus.textContent = result?.abortPending
       ? 'Task cancelled. The worker stop is not confirmed yet; it is retried and shown in the Task.'
       : 'Task cancelled.';
     await refreshTasks();

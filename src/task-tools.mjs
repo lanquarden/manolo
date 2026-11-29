@@ -6,11 +6,13 @@ import {
 } from '@earendil-works/pi-durable';
 import { getSupportedThinkingLevels } from '@earendil-works/pi-ai';
 import { GITHUB_OPERATING_POLICY, githubRepository, validatePullRequestEvidence } from './github-policy.mjs';
+import { submissionIdentity } from './task-store.mjs';
 import { BLUEPRINT_ID, blueprintSnapshot, sealBlueprintSnapshot, verifyBlueprintSnapshot, verifyProfileSnapshot } from './work-blueprints.mjs';
 
-// Durable Tasks on the worker side. The relay owns the ledger and the scheduler; this module executes one Task per
-// child conversation, parks a tool call on the Inbox response, reports progress and the outcome, and reattaches its
-// watchers after a restart. Nothing here inserts a turn into the originating conversation.
+// Durable Tasks inside the pod. The ledger is this process's own database (design §4/S2): this module owns *what* an
+// obligation means - admit a submission, continue a blocked execution, abort a conversation, report progress, finish - and
+// `src/task-loop.mjs` owns *when*. Nothing here calls the relay, retries a lost HTTP reply, or negotiates a contract,
+// because there is no second process to lose a reply to.
 
 const MAX_TITLE = 120;
 const MAX_TASK = 4000;
@@ -18,24 +20,21 @@ const MAX_PROMPT = 2000;
 const MAX_NOTE = 500;
 const MAX_RESULT = 2500;
 const MAX_TRANSCRIPT = 16_000;
-const MAX_IDS = 500;
-const RELAY_TIMEOUT_MS = 8_000;
-const HEARTBEAT_MS = 15_000;
-const SETTLE_RETRY_MS = [1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
-const BLOCK_REPORT_ATTEMPTS = 6;
-// After the inline burst, an unacknowledged block intent is driven by a live recovery loop: bounded backoff, one
-// publication per intent, and no busy loop. The last step repeats for as long as the intent is current.
-const BLOCK_RECOVERY_BACKOFF_MS = [5_000, 15_000, 30_000, 60_000, 120_000, 300_000];
 const MAX_CONTINUATIONS = 5;
 const CONTINUE_TEXT = 'Your Task workspace was unavailable and is available again. Continue this Task in the same execution; call the finish tool when the work is complete and verified.';
 const EXECUTION_ID = /^[0-9a-f]{32}$/;
 const ID = /^[0-9a-f]{32}$/;
+// How many times a settlement is attempted when the ledger itself is momentarily busy. It is not a retry ladder over a
+// network: a refusal from the ledger is a decision and is never retried, only a lock is, and the ledger's own busy timeout
+// is what makes this rare. `isLocked` is the only error this loop may retry.
+const SETTLE_ATTEMPTS = 3;
+const SETTLE_RETRY_MS = [50, 250];
+const isLocked = error => /SQLITE_BUSY|database is locked/i.test(String(error?.message ?? ''));
 const unsafe = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]|\p{Bidi_Control}/gu;
 
 export const TASK_ORCHESTRATOR_TOOLS = ['create_task', 'list_tasks', 'get_task', 'cancel_task'];
 export const TASK_WORKER_TOOLS = ['report_progress', 'post_inbox', 'finish'];
 export const TASK_TOOL_NAMES = [...TASK_ORCHESTRATOR_TOOLS, ...TASK_WORKER_TOOLS];
-const TASK_PROTOCOL = 2;
 const CORRECTIVE_TEXT = 'You ended this Task without calling finish. Call the finish tool now with a concise summary of the work and the verification you performed. Do not start new work unless it is needed to make finish valid. A second final message without finish fails this Task.';
 
 export const TASK_PARENT_RULES = '\n\nYou can create durable Tasks with create_task. A Task keeps its own identity and runs in a separate pod session; it can wait for a person in Inbox without blocking this conversation. Use create_task for delegated work the user should be able to follow, list_tasks and get_task to read status, and cancel_task to stop one. Task notifications also arrive in this conversation; do not poll to learn that input is needed.';
@@ -45,7 +44,6 @@ export const TASK_CHILD_POLICY = `\n\n${GITHUB_OPERATING_POLICY}`;
 const doc = kind => defineDocFamily({ kind, scope: 'session', version: 1, family: true, initial: () => ({}), checkpointWhen: () => true });
 const TaskRun = doc('manolo.task-run');
 const TaskExecution = doc('manolo.task-execution');
-const TaskIndex = doc('manolo.task-index');
 export const TaskWorkspace = defineDoc({
   kind: 'manolo.task-workspace', scope: 'conversation', version: 1, initial: () => ({}), checkpointWhen: () => true,
 });
@@ -77,84 +75,20 @@ function toolResult(value, isError = false) {
 
 const idempotency = (...parts) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 
-export function installTasks(registry, { cfg, model, thinkingLevel, models, profiles = new Map(), Turns, redact, blueprints = new Map(), taskGit, settleRetryMs = SETTLE_RETRY_MS, heartbeatMs = HEARTBEAT_MS, blockRecoveryBackoffMs = BLOCK_RECOVERY_BACKOFF_MS }) {
+// `store` is the ledger (this module never opens one itself), `scopeOfTurn` resolves a turn the pod holds to the owner and
+// scope a Task belongs to, and `scopeOfOwner` derives the same scope from an owner a browser route asserted. Both are
+// supplied by the process that owns the turn store; neither is a Task concept, which is why they are injected rather than
+// imported.
+export function installTasks(registry, {
+  store, scopeOfTurn, scopeOfOwner, cfg, model, thinkingLevel, models, profiles = new Map(), Turns, redact,
+  blueprints = new Map(), taskGit, now = () => Date.now(),
+}) {
   let harness;
-  // A watcher belongs to one admitted submission, not to an execution identity. A repaired execution that admits a
-  // continuation therefore always gets its own watcher even while the previous one is still tearing down, and the stale
+  // A watcher belongs to one admitted submission, not to an execution identity. A continued execution that admits a newer
+  // submission therefore always gets its own watcher even while the previous one is still tearing down, and the stale
   // watcher is fenced by the submission it was admitted for.
   const watchers = new Map();
   const watcherKey = (executionId, submissionId) => `${executionId}:${submissionId}`;
-  // Durable block intents that the relay has not acknowledged yet. Their driver is not an execution: it publishes one
-  // report per intent, never admits work, and stops as soon as the submission it belongs to is no longer current.
-  const recoveries = new Map();
-  const publishing = new Set();
-  let draining = false;
-  const waitFor = ms => new Promise(resolve => { const timer = setTimeout(resolve, Math.max(1, ms)); timer.unref?.(); });
-
-  async function relay(path, { method = 'POST', body, key, timeout = RELAY_TIMEOUT_MS } = {}) {
-    if (!cfg.relay) throw new Error('Task orchestration needs a relay URL.');
-    const response = await fetch(`${cfg.relay}${path}`, {
-      method, redirect: 'error', signal: AbortSignal.timeout(timeout),
-      headers: {
-        authorization: `Bearer ${cfg.token}`,
-        ...(body !== undefined && { 'content-type': 'application/json' }),
-        ...(key !== undefined && { 'idempotency-key': key }),
-      },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    // Never echo a relay body or URL: a rejection may carry text this process must not surface.
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => {});
-      return { ok: false, status: response.status };
-    }
-    let value;
-    try {
-      value = await response.json();
-    } catch {
-      return { ok: false, status: 503 };
-    }
-    return { ok: true, status: response.status, body: value };
-  }
-
-
-  async function relayState(taskId, executionId, timeout = RELAY_TIMEOUT_MS) {
-    return relay(`/v1/tasks/${taskId}/state?executionId=${encodeURIComponent(executionId)}`, { method: 'GET', timeout });
-  }
-
-  // The admission run of one execution. The initial admission is run 1; every new child submission admitted for the same
-  // execution (a corrective turn, or a continuation after a recoverable block) is one higher. The number is durable in the
-  // execution record and travels with every settlement, so the relay can refuse an outcome for a submission that a newer
-  // recovery already replaced, even when that report was already in flight when it happened.
-  const admissionRun = execution => Number.isSafeInteger(execution?.run) && execution.run >= 1 ? execution.run : 1;
-  // The versioned admission contract is negotiated, never assumed. The relay offers the contract it speaks on every dispatch
-  // and resume; the execution records that offer durably, and from then on every report it writes names its admission. A
-  // worker that was not offered it keeps the older unversioned reports, so a relay that predates the field is never fed one
-  // it would reject, and a fenced mutation is never silently retried in a weaker legacy form.
-  const ADMISSION_CONTRACT = 2;
-  const offersAdmission = offered => Number.isSafeInteger(offered) && offered >= ADMISSION_CONTRACT;
-  const speaksAdmission = execution => Number.isSafeInteger(execution?.admission) && execution.admission >= ADMISSION_CONTRACT;
-  // The fields that name the admission, or nothing at all for an execution that never negotiated the contract.
-  const runFields = (execution, run = admissionRun(execution)) => speaksAdmission(execution) ? { run } : {};
-  // A submission is only live while its execution is running. A blocked execution has ended its submission and is waiting
-  // for the relay's recovery obligation; a settled, failed or cancelled one is terminal. None of them has an owner left.
-  const liveState = state => state === undefined || state === 'running' || state === 'parked';
-
-  function isLiveOwner(current, executionId, submissionId) {
-    if (submissionId === undefined) return false;
-    if (!current || current.executionId !== executionId || current.submissionId !== submissionId) return false;
-    if (!liveState(current.state) || current.blockIntent !== undefined) return false;
-    return true;
-  }
-
-  // Only the owner of the current, live submission may report a block or a terminal outcome for it. The durable record is
-  // read again at the moment of the report, so a continuation admitted while a slow report was in flight keeps the execution
-  // it already owns and the stale reporter stops instead of settling work that is live again. A blocked execution is not
-  // owned by anyone: its submission ended and the relay's recovery obligation decides what happens next.
-  async function ownsSubmission(taskId, executionId, submissionId) {
-    if (submissionId === undefined) return false;
-    const current = await harness.snapshot(TaskExecution, taskId, context).catch(() => undefined);
-    return isLiveOwner(current, executionId, submissionId);
-  }
 
   // Authority comes from the placed input of this exact tool run, as in work sessions: the current turn must be a
   // flagged web turn whose submission is still the one in the conversation. A model cannot name another owner or turn.
@@ -165,7 +99,11 @@ export function installTasks(registry, { cfg, model, thinkingLevel, models, prof
       if (input?.type === 'input' && input.status === 'placed' && input.conversationId === api.conversationId && input.requestId) {
         const turn = await tx.doc(Turns, input.requestId, null);
         if (turn.workSessions === true && turn.submissionId === input.id && turn.conversationId === api.conversationId) {
-          return { id: input.requestId };
+          // The scope a Task is filed under is the pod's own derivation of this turn's owner, never anything the model or
+          // the caller names. A turn the pod cannot place belongs to nobody it may write for.
+          const scope = scopeOfTurn(input.requestId);
+          if (!scope) throw new Error('Tasks are not available for this turn.');
+          return { id: input.requestId, owner: scope.owner, scope: scope.scope };
         }
       }
     }
@@ -222,8 +160,8 @@ export function installTasks(registry, { cfg, model, thinkingLevel, models, prof
     return { model: { provider, modelId: pinned.model }, ...(pinned.thinkingLevel ? { thinkingLevel: pinned.thinkingLevel } : {}) };
   }
 
-  // Exact tools, resolved by name at dispatch. An unknown name fails closed instead of quietly falling back to the
-  // default set. A legacy Blueprint (tools: null) keeps the runtime default set.
+  // Exact tools, resolved by name. An unknown name fails closed instead of quietly falling back to the default set. A
+  // legacy Blueprint (tools: null) keeps the runtime default set.
   function toolsFor(blueprint) {
     if (!blueprint || blueprint.tools === null || blueprint.tools === undefined) return undefined;
     // The orchestrator's own tools are never inherited by a Task child, even if a manifest names them.
@@ -254,6 +192,26 @@ export function installTasks(registry, { cfg, model, thinkingLevel, models, prof
       : 'No named model profile is configured.',
     'Choose the Blueprint that fits the work; use the default generic Task when nothing specialized applies. State the profile when a Blueprint does not pin one. If repository routing is consequential and ambiguous, ask the owner instead of guessing.',
   ].join(' ');
+
+  // Creating a review Task binds it to the exact commit the source Task handed off (design §3 "Create-time verification").
+  // The relay used to do this before it wrote a row; it is one check now, in the process that owns the row.
+  function reviewBinding(scope, reviewOf, blueprintSnapshot) {
+    const source = store.get(scope, reviewOf);
+    if (!source || source.status !== 'done') throw Object.assign(new Error('A review Task needs a finished source Task.'), { statusCode: 409 });
+    if (!source.handoff?.commit || !/^[0-9a-f]{40,64}$/.test(source.handoff.commit) ||
+        !/^[0-9a-f]{40,64}$/.test(source.handoff.base ?? '')) {
+      throw Object.assign(new Error('The source Task recorded no handed-off commit to review.'), { statusCode: 409 });
+    }
+    if (!blueprintSnapshot?.repository) throw Object.assign(new Error('A review Task needs a repository Blueprint binding.'), { statusCode: 409 });
+    if (!source.handoff.handoff || source.handoff.handoff !== blueprintSnapshot.repository.handoff) {
+      throw Object.assign(new Error('The source Task handed off to a different repository.'), { statusCode: 409 });
+    }
+    return {
+      sourceTaskId: source.id, commit: source.handoff.commit, baseSha: source.handoff.base,
+      ...(source.handoff.branch && { branch: source.handoff.branch }),
+      ...(source.handoff.handoff && { handoff: source.handoff.handoff }),
+    };
+  }
 
   const createTask = defineTool({
     name: 'create_task', callers: ['model'], replay: 'safe',
@@ -295,21 +253,26 @@ export function installTasks(registry, { cfg, model, thinkingLevel, models, prof
       // The resolved profile overrides the Blueprint's profile and is always pinned by value. A later config edit
       // cannot change what this Task runs.
       if (snapshot && pinnedProfile) snapshot = sealBlueprintSnapshot({ ...snapshot, profile: pinnedProfile });
-      const turnId = await api.commit(async tx => (await parentTurn(tx, api)).id, ctx);
-      const result = await relay('/v1/tasks', {
-        key: idempotency('create_task', cfg.agentId, turnId, api.taskId),
-        body: {
-          turnId, title, task, notBefore: when,
-          ...(snapshot
-            ? { blueprint: { id: snapshot.id, revision: snapshot.revision, snapshot } }
-            : selected && { blueprint: { id: selected.id, revision: selected.revision } }),
-          ...(pinnedProfile && { profile: pinnedProfile }),
-          ...(reviewOf && { reviewOf }),
-          ...(requiresPullRequest === true && { requiresPullRequest: true }),
-        },
+      const turn = await api.commit(async tx => parentTurn(tx, api), ctx);
+      const review = reviewOf === undefined ? undefined : reviewBinding(turn.scope, reviewOf, snapshot);
+      const created = store.create({
+        owner: turn.owner, agent: cfg.agentId, scope: turn.scope, originTurnId: turn.id,
+        title, input: task, notBefore: when,
+        blueprint: snapshot
+          ? { id: snapshot.id, revision: snapshot.revision }
+          : selected && { id: selected.id, revision: selected.revision },
+        blueprintSnapshot: snapshot,
+        profile: pinnedProfile,
+        review,
+        requiresPr: requiresPullRequest === true,
+        // A structured Task - a pinned snapshot, a profile, a review binding, or required evidence - always needs a finish.
+        // A bare Task does too: the finish protocol is the only success path this codebase has left (the relay's rollout
+        // override for a pre-finish worker died with the wire).
+        finishRequired: true,
+        key: idempotency('create_task', cfg.agentId, turn.id, api.taskId),
+        now: now(),
       });
-      if (!result.ok) return toolResult({ error: 'The relay did not queue the task; do not retry automatically.' }, true);
-      return toolResult(result.body);
+      return toolResult(created);
     },
   });
 
@@ -322,11 +285,10 @@ export function installTasks(registry, { cfg, model, thinkingLevel, models, prof
       text: { type: 'string', maxLength: 120 },
     }, []),
     async execute({ status, blueprint, text }, api, ctx) {
-      const turnId = await api.commit(async tx => (await parentTurn(tx, api)).id, ctx);
-      const query = new URLSearchParams({ turnId, ...(status && { status }), ...(blueprint && { blueprint }), ...(text && { text }) });
-      const result = await relay(`/v1/tasks?${query}`, { method: 'GET' });
-      if (!result.ok) return toolResult({ error: 'The relay did not return tasks.' }, true);
-      return toolResult(result.body);
+      const turn = await api.commit(async tx => parentTurn(tx, api), ctx);
+      return toolResult({
+        tasks: store.list(turn.scope, { status, blueprint, text: text?.slice(0, 120) }, now()),
+      });
     },
   });
 
@@ -335,10 +297,10 @@ export function installTasks(registry, { cfg, model, thinkingLevel, models, prof
     description: 'Read one Task: status, blueprint, progress notes, the open or answered Inbox item, and the outcome.',
     parameters: schema({ id: { type: 'string', pattern: ID.source } }),
     async execute({ id }, api, ctx) {
-      const turnId = await api.commit(async tx => (await parentTurn(tx, api)).id, ctx);
-      const result = await relay(`/v1/tasks/${id}?turnId=${encodeURIComponent(turnId)}`, { method: 'GET' });
-      if (!result.ok) return toolResult({ error: result.status === 404 ? 'No such task.' : 'The relay did not return the task.' }, true);
-      return toolResult(result.body);
+      const turn = await api.commit(async tx => parentTurn(tx, api), ctx);
+      const task = store.get(turn.scope, id, now());
+      if (!task) return toolResult({ error: 'No such task.' }, true);
+      return toolResult(task);
     },
   });
 
@@ -347,13 +309,18 @@ export function installTasks(registry, { cfg, model, thinkingLevel, models, prof
     description: 'Cancel a non-terminal Task, close its pending Inbox item, and refuse later execution updates. It does not undo actions already taken outside Manolo.',
     parameters: schema({ id: { type: 'string', pattern: ID.source } }),
     async execute({ id }, api, ctx) {
-      const turnId = await api.commit(async tx => (await parentTurn(tx, api)).id, ctx);
-      const result = await relay(`/v1/tasks/${id}/cancel`, {
-        key: idempotency('cancel_task', cfg.agentId, turnId, api.taskId),
-        body: { turnId },
-      });
-      if (!result.ok) return toolResult({ error: result.status === 409 ? 'The task is already terminal.' : 'The relay did not cancel the task.' }, true);
-      return toolResult(result.body);
+      const turn = await api.commit(async tx => parentTurn(tx, api), ctx);
+      let result;
+      try {
+        result = store.cancel(turn.scope, id, now());
+      } catch (error) {
+        if (error?.statusCode === 404) return toolResult({ error: 'No such task.' }, true);
+        return toolResult({ error: 'The task is already terminal.' }, true);
+      }
+      // The tombstone is the answer. Stopping the durable conversation behind it is an owed step (design §4 T6), so it is
+      // driven here and, if it cannot complete, left as the visible debt the scheduler retries.
+      if (result.abortPending) void abortTask({ ...store.task(id) }).catch(() => {});
+      return toolResult(result.task);
     },
   });
 
@@ -368,11 +335,16 @@ export function installTasks(registry, { cfg, model, thinkingLevel, models, prof
       if (!note) throw new Error('A non-empty progress note is required.');
       const run = await api.commit(tx => readRun(api, tx), ctx);
       if (run.yielded !== undefined) return toolResult({ error: 'This execution already yielded; no progress was recorded.' }, true);
-      const result = await relay(`/v1/tasks/${run.taskId}/progress`, {
-        key: idempotency('progress', run.taskId, api.taskId),
-        body: { executionId: run.executionId, note },
-      });
-      if (!result.ok) return toolResult({ error: 'The relay did not record this progress.' }, true);
+      try {
+        // A note is a report from one submission, so it names the admission it belongs to, exactly like a park or a finish.
+        const execution = await harness.snapshot(TaskExecution, run.taskId, context).catch(() => undefined);
+        store.progress({
+          taskId: run.taskId, executionId: run.executionId, note, submissionId: execution?.submissionId,
+          key: idempotency('progress', run.taskId, api.taskId), now: now(),
+        });
+      } catch {
+        return toolResult({ error: 'This progress could not be recorded for the current execution.' }, true);
+      }
       return toolResult({ ok: true });
     },
   });
@@ -388,17 +360,19 @@ export function installTasks(registry, { cfg, model, thinkingLevel, models, prof
       if (run.yielded !== undefined && run.yielded !== api.taskId) {
         return toolResult({ error: 'This execution already yielded; no Inbox item was opened.' }, true);
       }
-      // An Inbox item suspends the Task, so it names its admission once the versioned contract is negotiated: a park
-      // from a withdrawn submission must not suspend the live one.
-      const execution = await harness.snapshot(TaskExecution, run.taskId, context).catch(() => undefined);
-      const result = await relay(`/v1/tasks/${run.taskId}/inbox`, {
-        key: idempotency('inbox', run.taskId, api.taskId),
-        body: { executionId: run.executionId, kind, prompt, ...runFields(execution) },
-      });
-      if (!result.ok) {
-        return toolResult({ error: result.status === 409 ? 'This Task already has an open Inbox item or is no longer running.' : 'The relay did not open an Inbox item.' }, true);
+      let parked;
+      try {
+        // A park suspends the Task, so it names its admission for the same reason a finish does.
+        const execution = await harness.snapshot(TaskExecution, run.taskId, context).catch(() => undefined);
+        parked = store.park({
+          taskId: run.taskId, executionId: run.executionId, kind, prompt,
+          submissionId: execution?.submissionId,
+          key: idempotency('inbox', run.taskId, api.taskId), now: now(),
+        });
+      } catch (error) {
+        return toolResult({ error: error?.statusCode === 409 ? 'This Task already has an open Inbox item or is no longer running.' : 'The Inbox item could not be opened.' }, true);
       }
-      const itemId = result.body.itemId;
+      const itemId = parked.itemId;
       // A replay after the wake reads the delivered value; a fresh call parks. Both paths use the same receipt.
       const signal = await api.readSignal(TaskInboxResponse, itemId, ctx);
       if (signal !== undefined) {
@@ -457,11 +431,11 @@ export function installTasks(registry, { cfg, model, thinkingLevel, models, prof
         return toolResult({ accepted: true, ...(value.replay && { replay: true }) });
       };
       if (execution.finishAccepted) return remember({ replay: true, summary: execution.finishSummary ?? summary, evidence: execution.finishEvidence });
-      // A lost acknowledgement is reconciled from authoritative relay state before any Git is sampled again. The
-      // accepted finish is the durable boundary; later workspace changes cannot invalidate it.
-      const authoritative = await relayState(run.taskId, run.executionId).catch(() => undefined);
-      if (authoritative?.ok && authoritative.body?.finishAccepted) {
-        return remember({ replay: true, summary: authoritative.body.finishSummary ?? summary, evidence: authoritative.body.evidence });
+      // A finish that is already authoritative is reconciled from the ledger before any Git is sampled again. The accepted
+      // finish is the durable boundary; later workspace changes cannot invalidate it.
+      const authoritative = store.meta(run.taskId);
+      if (authoritative?.finishAccepted) {
+        return remember({ replay: true, summary: authoritative.finishSummary ?? summary, evidence: authoritative.handoff });
       }
       let check = { ok: true };
       try {
@@ -499,17 +473,25 @@ export function installTasks(registry, { cfg, model, thinkingLevel, models, prof
         ...(check.review && { review: check.review }),
         ...(pullRequest && { pullRequest }),
       };
-      const result = await relay(`/v1/tasks/${run.taskId}/finish`, {
-        key: idempotency('finish', run.taskId, run.executionId),
-        body: { executionId: run.executionId, summary, ...(evidence.commit && { evidence }), ...runFields(execution) },
-      });
-      if (result.ok) return remember({ summary, evidence });
-      // A rejection or transport ambiguity after the commit is reconciled from state, never guessed from the failure.
-      const after = await relayState(run.taskId, run.executionId).catch(() => undefined);
-      if (after?.ok && after.body?.finishAccepted) {
-        return remember({ replay: true, summary: after.body.finishSummary ?? summary, evidence: after.body.evidence });
+      try {
+        store.acceptFinish({
+          taskId: run.taskId, executionId: run.executionId, summary,
+          ...(evidence.commit && { evidence }),
+          // The fence: this finish belongs to the submission the execution is admitted under, and the ledger refuses one from
+          // a submission a retirement withdrew.
+          submissionId: execution.submissionId,
+          key: idempotency('finish', run.taskId, run.executionId), now: now(),
+        });
+      } catch (error) {
+        // A refusal is reconciled from authoritative state, never guessed from the failure: a finish that already landed
+        // under another operation key is the same acceptance, and a terminal or superseded execution is a real refusal.
+        const after = store.meta(run.taskId);
+        if (after?.finishAccepted) {
+          return remember({ replay: true, summary: after.finishSummary ?? summary, evidence: after.handoff });
+        }
+        return toolResult({ error: 'This finish was refused; this execution is no longer current or the Task is terminal.' }, true);
       }
-      return toolResult({ error: result.status === 409 ? 'The relay refused this finish; this execution is no longer current or the Task is terminal.' : 'The finish outcome is unknown; call finish again to reconcile it.' }, true);
+      return remember({ summary, evidence });
     },
   });
 
@@ -561,9 +543,8 @@ export function installTasks(registry, { cfg, model, thinkingLevel, models, prof
     return boundedPlain(redact(message.content.filter(block => block.type === 'text').map(block => block.text).join('')), MAX_RESULT);
   }
 
-  // The child's own durable receipts are the only proof that an Inbox answer reached it: the delivery recorded by
-  // `resume`, and the marker the woken tool call writes when it consumes the signal. The relay stamps delivery from
-  // this evidence and from nothing else.
+  // The child's own durable receipts are the only proof that an Inbox answer reached it: the delivery recorded by the
+  // resume, and the marker the woken tool call writes when it consumes the signal.
   async function deliveryEvidence(taskId, executionId) {
     const execution = await harness.snapshot(TaskExecution, taskId, context);
     if (!execution || execution.executionId !== executionId) return [];
@@ -572,48 +553,69 @@ export function installTasks(registry, { cfg, model, thinkingLevel, models, prof
     return [...new Set(items.filter(itemId => ID.test(itemId)))].slice(-10);
   }
 
-  // Settle returns only an authoritative terminal state. A rejection, a timeout, or an exhausted retry budget is
-  // ambiguous: the local execution stays running, no workspace is cleaned, and a later restart reattaches the same
-  // watcher. An accepted finish is authoritative even when a failure report races it.
-  async function settle(taskId, executionId, outcome, summary, { submissionId } = {}) {
+  function liveState(state) {
+    return state === undefined || state === 'running' || state === 'parked';
+  }
+
+  // One representation for Pi's identity on both sides of every comparison: a storage may hand it back as a number, and a
+  // TEXT column recorded it as text.
+  const sameSubmission = (left, right) =>
+    submissionIdentity(left) !== undefined && submissionIdentity(left) === submissionIdentity(right);
+
+  function isLiveOwner(current, executionId, submissionId) {
+    if (submissionId === undefined) return false;
+    if (!current || current.executionId !== executionId || !sameSubmission(current.submissionId, submissionId)) return false;
+    if (!liveState(current.state) || current.blockIntent !== undefined) return false;
+    return true;
+  }
+
+  // Only the owner of the current, live submission may report a block or a terminal outcome for it. The durable record is
+  // read again at the moment of the report, so a continuation admitted while a slow report was in flight keeps the execution
+  // it already owns and the stale reporter stops instead of settling work that is live again.
+  async function ownsSubmission(taskId, executionId, submissionId) {
+    if (submissionId === undefined) return false;
+    const current = await harness.snapshot(TaskExecution, taskId, context).catch(() => undefined);
+    return isLiveOwner(current, executionId, submissionId);
+  }
+
+  // Settle returns only an authoritative terminal state. The ledger is in this process, so a rejection is a *decision* -
+  // an exact fence refusing a submission that is no longer current - and is never retried; only a momentarily locked
+  // database is. An accepted finish is authoritative even when a failure report races it.
+  async function settleOutcome(taskId, executionId, outcome, summary, { submissionId } = {}) {
     let desired = outcome;
     let text = summary;
     const deliveredItems = await deliveryEvidence(taskId, executionId).catch(() => []);
-    for (let attempt = 0; ; attempt++) {
-      // Re-read before every attempt, not once before the first: a continuation admitted while an earlier attempt was in
-      // flight owns this execution now, and the relay only knows the execution identity. The attempt also carries the
-      // admission it reports for, so a settlement that is already on the wire cannot end a newer admission at the ledger.
+    for (let attempt = 0; ; attempt += 1) {
       const current = await harness.snapshot(TaskExecution, taskId, context).catch(() => undefined);
       if (!isLiveOwner(current, executionId, submissionId)) return { state: undefined };
-      let result;
+      const meta = store.meta(taskId);
+      if (!meta) return { state: undefined };
+      if (meta.finishAccepted && desired !== 'done') {
+        desired = 'done';
+        text = meta.finishSummary ?? text;
+      }
+      let receipt;
       try {
-        result = await relay(`/v1/tasks/${taskId}/settle`, {
-          key: idempotency('settle', taskId, executionId, desired),
-          body: { executionId, outcome: desired, summary: text, deliveredItems, ...runFields(current) },
+        receipt = store.settle({
+          taskId, executionId, outcome: desired, summary: text, deliveredItems, submissionId,
+          key: idempotency('settle', taskId, executionId, desired), now: now(),
         });
-      } catch {
-        result = { ok: false, status: 0 };
-      }
-      if (result.ok && ['done', 'failed', 'cancelled'].includes(result.body?.status)) {
-        return { state: result.body.status, summary: text };
-      }
-      const authoritative = await relayState(taskId, executionId).catch(() => undefined);
-      if (authoritative?.ok) {
-        if (authoritative.body.finishAccepted && desired !== 'done') {
-          desired = 'done';
-          text = authoritative.body.finishSummary ?? text;
-          continue;
+      } catch (error) {
+        const after = store.meta(taskId);
+        if (after && ['done', 'failed', 'cancelled'].includes(after.status)) {
+          return { state: after.status, summary: after.finishSummary ?? text };
         }
-        if (['done', 'failed', 'cancelled'].includes(authoritative.body.status)) {
-          return { state: authoritative.body.status, summary: authoritative.body.finishSummary ?? text };
-        }
+        if (after?.finishAccepted && desired !== 'done') continue;
+        // A refusal is a decision, not a transient: only a lock is retried, and only for a bounded number of attempts.
+        if (!isLocked(error) || attempt + 1 >= SETTLE_ATTEMPTS) return { state: undefined };
+        await sleep(SETTLE_RETRY_MS[Math.min(attempt, SETTLE_RETRY_MS.length - 1)]).catch(() => {});
+        continue;
       }
-      if (attempt >= settleRetryMs.length) return { state: undefined };
-      await sleep(settleRetryMs[attempt]).catch(() => {});
+      return { state: receipt.status, summary: text };
     }
   }
 
-  async function finish(taskId, executionId, state, summary) {
+  async function finishLocal(taskId, executionId, state, summary) {
     await harness.commit(async tx => {
       const execution = await tx.doc(TaskExecution, taskId, null);
       // A cancellation is a tombstone: the aborted run settling afterwards must not relabel it.
@@ -637,34 +639,43 @@ export function installTasks(registry, { cfg, model, thinkingLevel, models, prof
     const before = await harness.snapshot(TaskExecution, taskId, context);
     if (!isLiveOwner(before, executionId, submissionId) || before.finishAccepted ||
         (before.correctives ?? 0) >= 1 || !before.conversationId) return undefined;
-    // The conversation handle must be opened outside the commit; opening it inside waits on the commit itself.
+    // Opening a conversation handle outside commit does not test liveness. The commit rechecks the owning
+    // submission, and Pi checks the handle's exact conversation and its busy state at admit.
     const conversation = await harness.conversation(before.conversationId, context);
     if (!conversation) return undefined;
-    return harness.commit(async tx => {
+    // The corrective submission replaces the one that ended, so it opens the same window: the old identity is cleared before
+    // Pi commits and the new one is recorded after, and the fence refuses every report in between.
+    const authorised = store.beginAdmission({ taskId, executionId, now: now() });
+    if (!authorised.allowed) return undefined;
+    const admitted = await harness.commit(async tx => {
       const execution = await tx.doc(TaskExecution, taskId, null);
       if (!isLiveOwner(execution, executionId, submissionId) || execution.finishAccepted) return undefined;
       if ((execution.correctives ?? 0) >= 1) return undefined;
       const run = await tx.doc(TaskRun, before.conversationId, null);
       if (run.yielded !== undefined || run.state === 'cancelled') return undefined;
-      const next = admissionRun(execution) + 1;
-      const admitted = await conversation.admit(tx, {
+      if (!store.admissionTarget({ taskId, executionId }).allowed) return undefined;
+      const next = (execution.run ?? 1) + 1;
+      const id = await conversation.admit(tx, {
         type: 'input', content: CORRECTIVE_TEXT, requestId: `task-${taskId}-${executionId}-corrective-1`, whenBusy: 'reject',
       });
       execution.correctives = 1;
-      execution.submissionId = admitted;
+      execution.submissionId = id;
       execution.run = next;
       execution.state = 'running';
       Object.assign(run, { taskId, executionId, state: 'running' });
       delete run.yielded;
       delete run.itemId;
-      return { submissionId: admitted, run: next };
+      return id;
     }, context);
+    // The admission is durable in Pi before the ledger records it, so a crash in between is reconciled on restart from the
+    // execution's own record (see `reattach`) rather than losing the submission the child is actually running under.
+    if (admitted) store.recordAdmission({ taskId, executionId, submissionId: admitted, now: now() });
+    return admitted;
   }
 
-
-  // A Task workspace that disappeared or was switched while the execution was live is a recoverable block, not a
-  // failure and not a corrective turn. The execution keeps its identity and conversation; the relay shows the reason and
-  // retries the same dispatch, and a restored workspace continues the same Task instead of failing it.
+  // A Task workspace that disappeared or was switched while the execution was live is a recoverable block, not a failure
+  // and not a corrective turn. The execution keeps its identity and conversation, the reason is durable on the record and
+  // in the ledger, and a restored workspace continues the same Task instead of failing it.
   async function workspaceState(execution) {
     if (!taskGit || !execution?.workspace) return { ok: true };
     try {
@@ -675,107 +686,8 @@ export function installTasks(registry, { cfg, model, thinkingLevel, models, prof
     }
   }
 
-  async function reportBlocked(taskId, executionId, submissionId, state) {
-    // The intent is durable on this worker before the relay is told. A dispatch retry that lands while the report is in
-    // flight (or after it was lost) must not answer "running" for a submission that has already ended: it promotes the
-    // same intent to the blocked state and answers "blocked", so the relay keeps a retry obligation instead of clearing
-    // one that a later local block would need.
-    const reason = boundedPlain(state.message ?? state.reason ?? 'The Task workspace is unavailable.', MAX_NOTE);
-    const intent = { reason: state.reason ?? 'worktree_missing', message: reason };
-    const written = await harness.commit(async tx => {
-      const record = await tx.doc(TaskExecution, taskId, null);
-      if (record.executionId !== executionId || record.submissionId !== submissionId) return false;
-      if (record.state === 'cancelled' || record.finishAccepted) return false;
-      record.blockIntent = intent;
-      return true;
-    }, context).catch(() => false);
-    if (!written) return false;
-    // The first publications happen inline, so a brief transport window is covered without waiting for the driver. Whatever
-    // is still unacknowledged after that burst is handed to the recovery driver, which keeps publishing while this worker
-    // is alive: the relay has already cleared its retry obligation and would not ask again on its own.
-    for (let attempt = 0; attempt < BLOCK_REPORT_ATTEMPTS; attempt += 1) {
-      const outcome = await publishBlock(taskId, executionId, submissionId).catch(() => 'retry');
-      if (outcome === 'reported') return true;
-      // The submission is no longer current, or the block already became authoritative: nothing left to publish.
-      if (outcome === 'stale') return false;
-      if (attempt + 1 < BLOCK_REPORT_ATTEMPTS) await sleep(settleRetryMs[Math.min(attempt, settleRetryMs.length - 1)]).catch(() => {});
-    }
-    // An unacknowledged report keeps its durable intent, leaves the execution running, and is re-published by the driver
-    // (or by a dispatch retry or a restart), so the Task is never stranded with no relay obligation.
-    scheduleRecovery(taskId, executionId, submissionId);
-    return false;
-  }
-
-  // Exactly one publication of one intent at a time. The intent and the submission it belongs to are re-read inside the
-  // attempt, so a continuation, a cancellation, or an accepted finish can never be reported as blocked afterwards.
-  async function publishBlock(taskId, executionId, submissionId) {
-    const key = watcherKey(executionId, submissionId);
-    // A dispatch retry or a restart may already be publishing this intent; a second body would only duplicate it.
-    if (publishing.has(key)) return 'retry';
-    publishing.add(key);
-    try {
-      const current = await harness.snapshot(TaskExecution, taskId, context).catch(() => undefined);
-      if (!current || current.executionId !== executionId || current.submissionId !== submissionId) return 'stale';
-      // A finished or cancelled execution has no recoverable block left to publish.
-      if (current.state === 'cancelled' || current.state === 'settled' || current.state === 'failed' || current.finishAccepted) return 'stale';
-      const intent = current.blockIntent;
-      if (intent === undefined) return 'stale';
-      const reason = boundedPlain(intent.message ?? intent.reason ?? 'The Task workspace is unavailable.', MAX_NOTE);
-      // The submission this intent belongs to has ended, so the report declares the admission retired: only a newer
-      // admission may settle this execution afterwards. A dispatch retry that only observes an unavailable workspace for
-      // a still-live submission answers without that declaration instead.
-      const result = await relay(`/v1/tasks/${taskId}/block`, {
-        key: idempotency('block', taskId, executionId, intent.reason),
-        body: { executionId, reason, ...runFields(current), ...(speaksAdmission(current) && { withdrawn: true }) },
-      }).catch(() => ({ ok: false }));
-      if (!result.ok) return 'retry';
-      return await promoteBlocked(taskId, executionId, submissionId, intent) ? 'reported' : 'stale';
-    } finally {
-      publishing.delete(key);
-    }
-  }
-
-  // The recovery driver. One publication in flight per intent, one attempt per intent per pass so a Task that keeps
-  // failing cannot starve the others, and a bounded backoff between passes. It ends when no current intent is left, so an
-  // idle worker holds no timer; a restart re-arms it from the durable intents.
-  function scheduleRecovery(taskId, executionId, submissionId) {
-    const key = watcherKey(executionId, submissionId);
-    if (recoveries.has(key)) return;
-    recoveries.set(key, { taskId, executionId, submissionId, attempt: 0, nextAt: 0 });
-    void drainRecoveries();
-  }
-
-  async function drainRecoveries() {
-    if (draining) return;
-    draining = true;
-    try {
-      while (recoveries.size) {
-        const entries = [...recoveries.entries()];
-        const now = Date.now();
-        const due = entries.filter(([, entry]) => entry.nextAt <= now);
-        if (due.length === 0) {
-          const soonest = Math.min(...entries.map(([, entry]) => entry.nextAt));
-          await waitFor(soonest - now);
-          continue;
-        }
-        for (const [key, entry] of due) {
-          if (!recoveries.has(key)) continue;
-          const outcome = await publishBlock(entry.taskId, entry.executionId, entry.submissionId).catch(() => 'retry');
-          if (outcome === 'reported' || outcome === 'stale' || !recoveries.has(key)) {
-            recoveries.delete(key);
-            continue;
-          }
-          entry.attempt += 1;
-          entry.nextAt = Date.now() + blockRecoveryBackoffMs[Math.min(entry.attempt - 1, blockRecoveryBackoffMs.length - 1)];
-        }
-      }
-    } finally {
-      draining = false;
-    }
-  }
-
-  // The intent becomes the durable blocked state exactly once, for the submission that reported it. A newer submission
-  // of the same execution is never relabelled, so a continuation that was admitted meanwhile keeps its own watcher.
+  // The intent becomes the durable blocked state exactly once, for the submission that reported it. A newer submission of
+  // the same execution is never relabelled, so a continuation that was admitted meanwhile keeps its own watcher.
   async function promoteBlocked(taskId, executionId, submissionId, intent) {
     const changed = await harness.commit(async tx => {
       const record = await tx.doc(TaskExecution, taskId, null);
@@ -787,6 +699,27 @@ export function installTasks(registry, { cfg, model, thinkingLevel, models, prof
       return true;
     }, context).catch(() => false);
     return changed;
+  }
+
+  // The block, in the two places it has to be durable. The execution's intent is what makes it recoverable inside the pod;
+  // the ledger's `blocked_reason` and withdrawn submission identity are what the scheduler reads and what refuses a
+  // settlement from the submission that has ended. A retry of a dispatch that is still in flight cannot clear it, because
+  // nothing acknowledges it any more - there is no wire for an acknowledgement to travel over.
+  async function reportBlocked(taskId, executionId, submissionId, state) {
+    const reason = boundedPlain(state.message ?? state.reason ?? 'The Task workspace is unavailable.', MAX_NOTE);
+    const intent = { reason: state.reason ?? 'worktree_missing', message: reason };
+    const written = await harness.commit(async tx => {
+      const record = await tx.doc(TaskExecution, taskId, null);
+      if (record.executionId !== executionId || record.submissionId !== submissionId) return false;
+      if (record.state === 'cancelled' || record.finishAccepted) return false;
+      record.blockIntent = intent;
+      return true;
+    }, context).catch(() => false);
+    if (!written) return false;
+    const promoted = await promoteBlocked(taskId, executionId, submissionId, intent);
+    if (!promoted) return false;
+    store.block({ taskId, executionId, reason, withdraw: true, now: now() });
+    return true;
   }
 
   // Continue a blocked execution in its own conversation after the workspace is restored. The conversation already holds
@@ -801,15 +734,20 @@ export function installTasks(registry, { cfg, model, thinkingLevel, models, prof
     // still lost would spend a continuation on a run that is blocked before its first tool call.
     const workspace = await workspaceState(execution);
     if (!workspace.ok) return { ok: false, reason: workspace.reason ?? 'worktree_missing', message: workspace.message };
+    // Pre-open the handle, not a liveness check: the mutation rechecks the blocked record and Pi checks busy at admit.
     const conversation = execution.conversationId ? await harness.conversation(execution.conversationId, context) : undefined;
     if (!conversation) return { ok: false, reason: 'unknown_execution' };
+    // A continuation is a replacement admission for the same execution, so it opens the admission window like any other.
+    const authorised = store.beginAdmission({ taskId, executionId, now: now() });
+    if (!authorised.allowed) return { ok: false, reason: 'unknown_execution' };
     const admitted = await harness.commit(async tx => {
       const record = await tx.doc(TaskExecution, taskId, null);
       if (record.executionId !== executionId || record.state !== 'blocked') return undefined;
       const run = await tx.doc(TaskRun, record.conversationId, null);
       if (run.yielded !== undefined) return undefined;
+      if (!store.admissionTarget({ taskId, executionId }).allowed) return undefined;
       const next = (record.continuations ?? 0) + 1;
-      const nextRun = admissionRun(record) + 1;
+      const nextRun = (record.run ?? 1) + 1;
       // The conversation already holds the assignment, the work so far, and the tool receipts, so the continuation is a
       // short instruction rather than a replay of the original request (which could repeat destructive steps).
       const submissionId = await conversation.admit(tx, {
@@ -826,20 +764,21 @@ export function installTasks(registry, { cfg, model, thinkingLevel, models, prof
       Object.assign(run, { taskId, executionId, state: 'running' });
       delete run.yielded;
       delete run.itemId;
-      return { submissionId, run: nextRun };
+      return submissionId;
     }, context);
     if (!admitted) return { ok: false, reason: 'not_blocked' };
-    watch(taskId, executionId, admitted.submissionId);
-    return { ok: true, submissionId: admitted.submissionId, run: admitted.run };
+    store.recordAdmission({ taskId, executionId, submissionId: admitted, itemId, clearBlock: true, now: now() });
+    watch(taskId, executionId, admitted);
+    return { ok: true, submissionId: admitted };
   }
 
   async function applyTerminal(taskId, executionId, confirmation, submissionId) {
-    // The terminal report landed for this submission, but a newer one may have been admitted while the settle retried.
+    // The terminal report landed for this submission, but a newer one may have been admitted while it settled.
     // Cleaning or relabelling the execution then would end work that is live again.
     if (!(await ownsSubmission(taskId, executionId, submissionId))) return;
     const state = confirmation.state;
     const localState = state === 'done' ? 'settled' : state === 'cancelled' ? 'cancelled' : 'failed';
-    await finish(taskId, executionId, localState, confirmation.summary);
+    await finishLocal(taskId, executionId, localState, confirmation.summary);
     await taskGit?.cleanup(taskId, { terminal: true, successful: state === 'done' }).catch(() => {});
   }
 
@@ -852,110 +791,90 @@ export function installTasks(registry, { cfg, model, thinkingLevel, models, prof
     void (async () => {
       try {
         const current = submissionId;
-        for (;;) {
-          // A watcher is only worth attaching to a live, current submission. A dispatch retry that stalled in an
-          // asynchronous workspace check can hand over a submission that ended (or was blocked or replaced) while it
-          // waited, and a watcher for it must not wait on an expired submission and report an outcome for dead work.
-          const attached = await harness.snapshot(TaskExecution, taskId, context).catch(() => undefined);
-          if (!isLiveOwner(attached, executionId, current)) return;
-          const submission = await harness.submission(current, context);
-          if (!submission) return;
-          let settled;
-          for (;;) {
-            const beat = new AbortController();
-            let finished = false;
-            const wait = submission.wait(context).then(value => { finished = true; return value; },
-              () => { finished = true; return undefined; });
-            const timer = sleep(heartbeatMs, undefined, { signal: beat.signal }).then(() => null, () => null);
-            const result = await Promise.race([wait, timer]);
-            beat.abort();
-            if (finished) {
-              settled = result;
-              break;
-            }
-            await relay(`/v1/tasks/${taskId}/heartbeat`, { body: { executionId } });
-          }
-          if (!settled) return;
-          let execution = await harness.snapshot(TaskExecution, taskId, context);
-          // This watcher owns exactly the submission it was admitted for, and only while that submission is live. A
-          // continuation or corrective admitted meanwhile has its own owner, and a blocked, settled, failed or cancelled
-          // execution has no owner left: a late result here must not settle, continue, or downgrade that newer work.
-          if (!isLiveOwner(execution, executionId, current)) return;
-          // A restart can lose the local finish marker after the relay accepted it. Reconcile before deciding that a
-          // bare final needs a corrective turn or that a failed provider stop wins.
-          if (!execution.finishAccepted) {
-            const remote = await relayState(taskId, executionId).catch(() => undefined);
-            if (remote?.ok && remote.body?.finishAccepted) {
-              await harness.commit(async tx => {
-                const record = await tx.doc(TaskExecution, taskId, null);
-                if (record.executionId !== executionId || record.submissionId !== current || record.state === 'cancelled') return;
-                record.finishAccepted = true;
-                record.finishSummary = remote.body.finishSummary;
-                record.finishEvidence = remote.body.evidence;
-              }, context);
-            }
-            // The relay read is a yield point: a continuation admitted while it was in flight now owns the execution, and
-            // this watcher must not act on the snapshot it took before the call.
+        // A watcher is only worth attaching to a live, current submission. A recovery that resolved after the execution
+        // changed can hand over a submission that has already ended, and a watcher for it must not report an outcome for
+        // dead work.
+        const attached = await harness.snapshot(TaskExecution, taskId, context).catch(() => undefined);
+        if (!isLiveOwner(attached, executionId, current)) return;
+        const submission = await harness.submission(current, context);
+        if (!submission) return;
+        // The handle is only the immutable submission ID; wait checks settlement and registers atomically in Pi.
+        // A replacement is harmless here because the result is fenced again below, and in the ledger when it settles.
+        const settled = await submission.wait(context).catch(() => undefined);
+        if (!settled) return;
+        let execution = await harness.snapshot(TaskExecution, taskId, context);
+        // This watcher owns exactly the submission it was admitted for, and only while that submission is live. A
+        // continuation or corrective admitted meanwhile has its own owner, and a blocked, settled, failed or cancelled
+        // execution has no owner left: a late result here must not settle, continue, or downgrade that newer work.
+        if (!isLiveOwner(execution, executionId, current)) return;
+        // A restart can lose the local finish marker after the ledger accepted it. Reconcile before deciding that a bare
+        // final needs a corrective turn or that a failed provider stop wins. The ledger read is a yield point.
+        if (!execution.finishAccepted) {
+          const meta = store.meta(taskId);
+          if (meta?.finishAccepted) {
+            await harness.commit(async tx => {
+              const record = await tx.doc(TaskExecution, taskId, null);
+              if (record.executionId !== executionId || record.submissionId !== current || record.state === 'cancelled') return;
+              record.finishAccepted = true;
+              record.finishSummary = meta.finishSummary;
+              record.finishEvidence = meta.handoff;
+            }, context);
             if (!(await ownsSubmission(taskId, executionId, current))) return;
             execution = await harness.snapshot(TaskExecution, taskId, context);
             if (!isLiveOwner(execution, executionId, current)) return;
           }
-          // An accepted finish wins over a failed provider stop: the Task is already complete.
-          if (execution.finishAccepted) {
-            const summary = execution.finishSummary ?? await readResult(settled.conversationId, settled.answer);
-            const confirmation = await settle(taskId, executionId, 'done', summary || '(No outcome text.)', { submissionId: current });
-            if (confirmation.state) await applyTerminal(taskId, executionId, confirmation, current);
-            return;
-          }
-          // An active workspace that was lost or switched mid-run is a recoverable block: no corrective turn and no
-          // terminal failure are spent on it, and a restored workspace continues this same Task.
-          const workspace = await workspaceState(execution);
-          // The workspace check is asynchronous. A block promoted, a continuation admitted, or a cancellation that landed
-          // while it ran replaces this submission, so nothing is reported for it afterwards.
-          if (!(await ownsSubmission(taskId, executionId, current))) return;
-          if (!workspace.ok) {
-            // A block whose report never landed keeps its durable intent; the recovery driver, a dispatch retry or a
-            // restart promotes and re-reports it instead of acknowledging a submission that has already ended.
-            await reportBlocked(taskId, executionId, current, workspace);
-            return;
-          }
-          if (settled.status !== 'done') {
-            const confirmation = await settle(taskId, executionId, 'failed', 'The Task execution ended without an answer.', { submissionId: current });
-            if (confirmation.state) await applyTerminal(taskId, executionId, confirmation, current);
-            return;
-          }
-          // Legacy/in-flight executions created before the finish protocol settle from a bare final turn.
-          if (!execution.finishRequired) {
-            const summary = await readResult(settled.conversationId, settled.answer);
-            const confirmation = await settle(taskId, executionId, 'done', summary || '(No outcome text.)', { submissionId: current });
-            if (confirmation.state) await applyTerminal(taskId, executionId, confirmation, current);
-            return;
-          }
-          const next = await correctiveTurn(taskId, executionId, current).catch(() => undefined);
-          if (next) {
-            // The corrective submission is a new owner, not an extension of this one. Hand the watch over under its own
-            // submission key and stop here; if a dispatch retry already took that key it owns the submission, and a
-            // second watcher would race it into a block and a settle for the same work.
-            watch(taskId, executionId, next.submissionId);
-            return;
-          }
-          const latest = await harness.snapshot(TaskExecution, taskId, context);
-          // Nothing is settled unless this watcher still owns the current submission. A newer continuation may already be
-          // live, and a failure report for the old submission would end it at the relay.
-          if (!isLiveOwner(latest, executionId, current)) return;
-          if (latest.finishAccepted) {
-            const summary = latest.finishSummary ?? await readResult(settled.conversationId, settled.answer);
-            const confirmation = await settle(taskId, executionId, 'done', summary || '(No outcome text.)', { submissionId: current });
-            if (confirmation.state) await applyTerminal(taskId, executionId, confirmation, current);
-            return;
-          }
-          const summary = 'The Task ended without calling its finish tool after one corrective turn.';
-          const confirmation = await settle(taskId, executionId, 'failed', summary, { submissionId: current });
+        }
+        // An accepted finish wins over a failed provider stop: the Task is already complete.
+        if (execution.finishAccepted) {
+          const summary = execution.finishSummary ?? await readResult(settled.conversationId, settled.answer);
+          const confirmation = await settleOutcome(taskId, executionId, 'done', summary || '(No outcome text.)', { submissionId: current });
           if (confirmation.state) await applyTerminal(taskId, executionId, confirmation, current);
           return;
         }
+        // An active workspace that was lost or switched mid-run is a recoverable block: no corrective turn and no
+        // terminal failure are spent on it, and a restored workspace continues this same Task.
+        const workspace = await workspaceState(execution);
+        // The workspace check is asynchronous. A block promoted, a continuation admitted, or a cancellation that landed
+        // while it ran replaces this submission, so nothing is reported for it afterwards.
+        if (!(await ownsSubmission(taskId, executionId, current))) return;
+        if (!workspace.ok) {
+          await reportBlocked(taskId, executionId, current, workspace);
+          return;
+        }
+        if (settled.status !== 'done') {
+          const confirmation = await settleOutcome(taskId, executionId, 'failed', 'The Task execution ended without an answer.', { submissionId: current });
+          if (confirmation.state) await applyTerminal(taskId, executionId, confirmation, current);
+          return;
+        }
+        // Legacy/in-flight executions created before the finish protocol settle from a bare final turn.
+        if (!execution.finishRequired) {
+          const summary = await readResult(settled.conversationId, settled.answer);
+          const confirmation = await settleOutcome(taskId, executionId, 'done', summary || '(No outcome text.)', { submissionId: current });
+          if (confirmation.state) await applyTerminal(taskId, executionId, confirmation, current);
+          return;
+        }
+        const next = await correctiveTurn(taskId, executionId, current).catch(() => undefined);
+        if (next) {
+          // The corrective submission is a new owner, not an extension of this one. Hand the watch over under its own
+          // submission key and stop here.
+          watch(taskId, executionId, next);
+          return;
+        }
+        const latest = await harness.snapshot(TaskExecution, taskId, context);
+        // Nothing is settled unless this watcher still owns the current submission. A newer continuation may already be
+        // live, and a failure report for the old submission would end it at the ledger.
+        if (!isLiveOwner(latest, executionId, current)) return;
+        if (latest.finishAccepted) {
+          const summary = latest.finishSummary ?? await readResult(settled.conversationId, settled.answer);
+          const confirmation = await settleOutcome(taskId, executionId, 'done', summary || '(No outcome text.)', { submissionId: current });
+          if (confirmation.state) await applyTerminal(taskId, executionId, confirmation, current);
+          return;
+        }
+        const summary = 'The Task ended without calling its finish tool after one corrective turn.';
+        const confirmation = await settleOutcome(taskId, executionId, 'failed', summary, { submissionId: current });
+        if (confirmation.state) await applyTerminal(taskId, executionId, confirmation, current);
       } catch {
-        // A missing submission or a closed Harness leaves the Task running for a restart to reattach.
+        // A missing submission or a closed Harness leaves the Task running for the scheduler to reattach.
       } finally {
         watchers.delete(key);
       }
@@ -967,147 +886,78 @@ export function installTasks(registry, { cfg, model, thinkingLevel, models, prof
     return `Task: ${title}\n\n${input}${extra ? `\n\n${extra}` : ''}`;
   }
 
-  // Record the admission contract the relay offered, before anything is answered or written under it. The record is
-  // durable, so a restart keeps speaking the same contract for executions it already negotiated.
-  async function negotiate(taskId, executionId, offered) {
-    if (!offersAdmission(offered)) return false;
-    const current = await harness.snapshot(TaskExecution, taskId, context).catch(() => undefined);
-    if (!current || current.executionId !== executionId || speaksAdmission(current)) return false;
-    await harness.commit(async tx => {
-      const record = await tx.doc(TaskExecution, taskId, null);
-      if (record.executionId === executionId) record.admission = ADMISSION_CONTRACT;
-    }, context).catch(() => {});
-    return true;
+  // The ledger row is the assignment. It is the only copy that exists now - the relay used to hold one and the worker was
+  // told by it - so the shape below is what `dispatch` resolves and nothing else.
+  function assignmentFrom(task) {
+    const snapshot = task.blueprint_snapshot ? JSON.parse(task.blueprint_snapshot) : undefined;
+    return {
+      title: task.title, input: task.input,
+      ...(task.context && { context: task.context }),
+      ...(task.blueprint_id && { blueprint: { id: task.blueprint_id, revision: task.blueprint_revision, ...(snapshot && { snapshot }) } }),
+      ...(task.profile_snapshot && { profile: JSON.parse(task.profile_snapshot) }),
+      ...(task.review_snapshot && { review: JSON.parse(task.review_snapshot) }),
+      ...(task.requires_pr === 1 && { requiresPullRequest: true }),
+      finishRequired: task.finish_required === 1,
+    };
   }
 
-  async function dispatch({ taskId, executionId, task, admission: offered }) {
-    if (!ID.test(taskId) || !EXECUTION_ID.test(executionId)) throw Object.assign(new Error('Invalid execution'), { status: 400 });
-    if (!task || typeof task.title !== 'string' || typeof task.input !== 'string') throw Object.assign(new Error('Invalid task'), { status: 400 });
-    let existing = await harness.snapshot(TaskExecution, taskId, context);
-    if (existing?.executionId === executionId) {
-      // The relay offers the admission contract on every dispatch. Record it first, so this answer and every later report
-      // for this execution name their admission; a retry that lost the original acknowledgement negotiates the same way.
-      if (await negotiate(taskId, executionId, offered)) {
-        existing = await harness.snapshot(TaskExecution, taskId, context).catch(() => existing);
-      }
-      // A dispatch retry reuses the execution ID: the same child submission, never a second one.
-      if (existing.state === 'blocked') {
-        const continued = await continueExecution(taskId, executionId);
-        if (continued.ok) return { status: 'running', ...runFields(existing, continued.run) };
-        // A competing dispatch already continued it; that dispatch owns the watcher, so this retry only acknowledges.
-        if (continued.reason === 'not_blocked') {
-          const latest = await harness.snapshot(TaskExecution, taskId, context).catch(() => undefined);
-          return { status: 'running', ...runFields(latest ?? existing) };
-        }
-        // A blocked execution ended its submission: the admission stays withdrawn, so only a newer one may settle it.
-        return {
-          status: 'blocked', reason: continued.reason ?? 'worktree_missing', withdrawn: true, ...runFields(existing),
-          message: continued.reason === 'continuation_limit'
-            ? 'The Task workspace was lost repeatedly; the Task was not resumed. Restore it and start a new Task, or finish it explicitly.'
-            : continued.message ?? 'The blocked Task execution could not be resumed; restore its workspace.',
-        };
-      }
-      // The durable intent left by a report whose acknowledgement was delayed or lost. The submission it belongs to has
-      // ended, so acknowledging this retry as "running" would let the relay clear the retry obligation that the block
-      // still needs. Promote the intent here and answer truthfully; the relay records the block and drives the retry.
-      if (existing.blockIntent !== undefined && existing.submissionId !== undefined) {
-        const intent = existing.blockIntent;
-        await promoteBlocked(taskId, executionId, existing.submissionId, intent);
-        return {
-          status: 'blocked', reason: intent.reason ?? 'worktree_missing', withdrawn: true, ...runFields(existing),
-          message: intent.message ?? 'The Task workspace is unavailable.',
-        };
-      }
-      // The workspace must still prove its identity; a replaced directory blocks recoverably instead of being recreated
-      // or failed, so a retry never acknowledges a runnable execution whose child cannot work.
-      const workspace = await workspaceState(existing);
-      // The workspace check is asynchronous, and this retry may have been waiting in it while the execution changed. The
-      // record is read again underneath it: a block promoted, a continuation admitted, or a cancellation that landed
-      // meanwhile means this retry must not attach a watcher to a submission that is no longer live. Answering "running"
-      // here would also clear the relay's retry obligation for work that already ended.
-      const current = await harness.snapshot(TaskExecution, taskId, context).catch(() => undefined);
-      // An unreadable record reports no admission: the relay keeps whatever fence it has instead of being told about one
-      // this retry could not verify.
-      if (!current) return { status: 'running' };
-      if (current.executionId !== executionId) return { status: 'running', ...runFields(current) };
-      if (current.state === 'cancelled') {
-        throw Object.assign(new Error('Task is cancelled'), { status: 409, reason: 'task_cancelled' });
-      }
-      if (current.blockIntent !== undefined && current.submissionId !== undefined) {
-        // The durable intent left while this retry was in flight: promote it and answer truthfully, so the relay records
-        // the block and keeps the retry obligation instead of clearing it.
-        const intent = current.blockIntent;
-        await promoteBlocked(taskId, executionId, current.submissionId, intent);
-        return {
-          status: 'blocked', reason: intent.reason ?? 'worktree_missing', withdrawn: true, ...runFields(current),
-          message: intent.message ?? 'The Task workspace is unavailable.',
-        };
-      }
-      if (current.state === 'blocked') {
-        return {
-          status: 'blocked', reason: 'worktree_missing', withdrawn: true, ...runFields(current),
-          message: current.blockedReason ?? 'The Task execution is blocked; restore its workspace.',
-        };
-      }
-      if (!workspace.ok) {
-        // A live submission with a temporarily unavailable workspace is an observation, not a retirement: the child is
-        // still running in its conversation and may finish once the workspace is restored, so its admission must keep the
-        // authority to do so. Retiring it here would fence out a settlement no later admission would ever override and
-        // strand the Task. Only an execution with no live submission left is withdrawn.
-        return {
-          status: 'blocked', reason: workspace.reason, message: workspace.message,
-          withdrawn: !isLiveOwner(current, executionId, current.submissionId), ...runFields(current),
-        };
-      }
-      if (isLiveOwner(current, executionId, current.submissionId)) {
-        watch(taskId, executionId, current.submissionId);
-        return { status: current.state ?? 'running', ...runFields(current) };
-      }
-      // The execution is terminal locally, so there is no submission left to watch; the relay already knows the outcome.
-      if (current.state === 'settled' || current.state === 'failed') return { status: current.state, ...runFields(current) };
-      return { status: 'running', ...runFields(current) };
+  // The definitive refusals: a retry cannot fix them, so the Task ends with the reason instead of running something else.
+  const DEFINITIVE_START = new Map([
+    ['blueprint_revision_unavailable', 'The pinned blueprint revision is no longer available.'],
+    ['unknown_blueprint', 'The pinned blueprint is no longer configured for this worker.'],
+    ['invalid_blueprint', 'The pinned Blueprint snapshot is invalid.'],
+    ['another_execution_current', 'The worker already has a different execution for this Task.'],
+    ['invalid_task', 'The worker refused the Task assignment as invalid.'],
+  ]);
+  // The recoverable ones: restore the worker/profile/tool/workspace and the same execution resumes.
+  const BLOCKING_START = new Map([
+    ['profile_unavailable', 'The pinned model profile is temporarily unavailable on this worker. Restore it; the same assignment will resume.'],
+    ['unknown_tool', 'A tool pinned by the Blueprint is not installed on this worker. Install it; the same assignment will resume.'],
+    ['invalid_repository', 'The pinned repository configuration is invalid for this worker.'],
+    ['worktree_missing', 'The Task worktree is missing or was replaced. Restore it; the Task will resume.'],
+    ['git_failed', 'The worker could not prepare the Task worktree.'],
+    ['invalid_review', 'The review binding needs a repository Blueprint and exact commit.'],
+    ['review_commit_missing', 'The exact review commit is not available from the configured handoff remote.'],
+  ]);
+  const START_BACKOFF_MS = 60_000;
+
+  function refuseStart(taskId, executionId, reason, error) {
+    const reasonCode = error?.reason ?? (error?.blueprintRevision ? 'blueprint_revision_unavailable' : 'invalid_task');
+    const definitive = DEFINITIVE_START.get(reasonCode);
+    if (definitive) {
+      store.reclaimLost({ taskId, executionId, reason: definitive, now: now() });
+      return 'failed';
     }
-    // These two checks are repeated inside the admission commit below. Here they only avoid creating a conversation for
-    // a dispatch that is already known to be refused.
-    if (existing?.state === 'cancelled') {
-      // The relay cancelled this Task before this dispatch arrived. Never start work for it.
-      throw Object.assign(new Error('Task is cancelled'), { status: 409, reason: 'task_cancelled' });
-    }
-    if (existing && ['running', 'parked'].includes(existing.state)) {
-      // One Task has one execution identity. A different one here means a stale or conflicting dispatch, and replacing
-      // the live execution would duplicate work.
-      throw Object.assign(new Error('Another execution is current'), { status: 409, reason: 'another_execution_current' });
-    }
+    const blocking = BLOCKING_START.get(reasonCode);
+    store.block({
+      taskId, executionId, withdraw: true, retryAfterMs: START_BACKOFF_MS, now: now(),
+      reason: blocking ?? boundedPlain(error?.message ?? reason ?? 'The Task execution could not be started.', MAX_NOTE),
+    });
+    return 'blocked';
+  }
+
+  // The fresh admission, under the requestId the ledger's execution identity already determines. A retry of the same
+  // execution therefore returns the same child; the *only* new child a Task ever gets is a restart requestId, and that
+  // exists only after Pi answered that the first was never placed (design §4 T4).
+  async function startExecution(task, executionId) {
     let pinned;
+    let workspace;
     try {
-      pinned = resolvePinned(task);
+      pinned = resolvePinned(assignmentFrom(task));
     } catch (error) {
-      const reason = error.reason ?? (error.blueprintRevision ? 'blueprint_revision_unavailable' : 'unknown_blueprint');
-      throw Object.assign(new Error(error.message), { status: 409, reason });
+      return refuseStart(task.id, executionId, 'The Task assignment could not be resolved.', error);
     }
     const { blueprint, selected, tools } = pinned;
-    // A newer relay states finishRequired explicitly. An older relay that already sent a snapshot/profile does not, so
-    // infer the new protocol from those fields; a truly legacy assignment stays on the old bare-final path.
-    const finishRequired = Object.hasOwn(task, 'finishRequired')
-      ? task.finishRequired === true
-      : Boolean(task.blueprint?.snapshot || task.profile || task.review);
-    const protocol = task.protocol === TASK_PROTOCOL || task.blueprint?.snapshot || task.profile || task.review
-      ? TASK_PROTOCOL : 1;
-    // Repository Tasks get a real persistent worktree; every other Task gets its own private directory. Neither can
-    // fall back to the shared worker workspace.
-    let workspace;
     if (taskGit) {
       try {
-        if (task.review) {
+        if (task.review_snapshot) {
           if (!blueprint?.repository) throw Object.assign(new Error('A review Task needs a repository Blueprint binding.'), { code: 'invalid_review' });
-          workspace = await taskGit.prepareReview(taskId, blueprint.repository, task.review);
+          workspace = await taskGit.prepareReview(task.id, blueprint.repository, JSON.parse(task.review_snapshot));
         } else {
-          workspace = blueprint?.repository ? await taskGit.prepare(taskId, blueprint.repository) : await taskGit.prepareScratch(taskId);
+          workspace = blueprint?.repository ? await taskGit.prepare(task.id, blueprint.repository) : await taskGit.prepareScratch(task.id);
         }
       } catch (error) {
-        throw Object.assign(new Error(error.message ?? 'The Task workspace is unavailable.'), {
-          status: 409, reason: error.code ?? 'worktree_missing',
-        });
+        return refuseStart(task.id, executionId, 'The Task workspace is unavailable.', Object.assign(error, { reason: error.code ?? 'worktree_missing' }));
       }
     }
     const workspaceText = workspace?.kind === 'worktree'
@@ -1116,56 +966,79 @@ export function installTasks(registry, { cfg, model, thinkingLevel, models, prof
         : `Your Task workspace is ${workspace.path}, branch ${workspace.branch}, based on ${workspace.baseSha}. Work and commit only there. Do not fetch or rebase. To hand off a commit, push it to ${workspace.handoff ?? 'the configured handoff remote'} on branch ${workspace.branch} (for example git push ${workspace.handoff ?? '<handoff>'} HEAD:refs/heads/${workspace.branch}); finish verifies that branch without writing to it.`
       : workspace ? `Your Task workspace is ${workspace.path}. Work only there.` : '';
     const instructions = `${TASK_CHILD_RULES}${TASK_CHILD_POLICY}${blueprint ? `\n\nApply the following Blueprint only within those limits:\n${redact(blueprint.instructions)}` : ''}${workspaceText ? `\n\n${workspaceText}` : ''}`;
-    const conversationId = await harness.commit(async tx => {
-      const { id } = await tx.createConversation({ ownership: { kind: 'ownerless' } });
-      await configure(tx, id, {
-        model: selected.model, ...(selected.thinkingLevel ? { thinkingLevel: selected.thinkingLevel } : {}),
-        instructions, compaction: { enabled: false }, extensions: { add: [worker] },
-        // `tools` enables the listed registrations; `modelTools` is what actually offers deferred ones to the model.
-        ...(tools !== undefined && { tools, modelTools: tools }),
-      });
-      if (workspace) Object.assign(await tx.doc(TaskWorkspace, id, null), {
-        path: workspace.path,
-        ...(workspace.kind === 'worktree' && {
-          branch: workspace.branch, baseSha: workspace.baseSha, expectedHead: workspace.expectedHead,
-          ...(workspace.handoff && { handoff: workspace.handoff }),
-          ...(workspace.remote && { remote: workspace.remote }),
-          ...(workspace.review && { review: workspace.review }),
-        }),
-      });
-      return id;
-    }, context);
-    const conversation = await harness.conversation(conversationId, context);
-    if (!conversation) throw Object.assign(new Error('Task conversation unavailable'), { status: 503 });
+    // Open the exact conversation handle outside Pi's commit; this is not an admission decision. The commit
+    // rechecks the execution and Pi checks the immutable conversation identity and busy state at admit.
+    const existing = await harness.snapshot(TaskExecution, task.id, context);
+    let conversationId = existing?.executionId === executionId ? existing.conversationId : undefined;
+    let conversation;
+    if (conversationId) {
+      conversation = await harness.conversation(conversationId, context);
+    } else {
+      conversationId = await harness.commit(async tx => {
+        const { id } = await tx.createConversation({ ownership: { kind: 'ownerless' } });
+        await configure(tx, id, {
+          model: selected.model, ...(selected.thinkingLevel ? { thinkingLevel: selected.thinkingLevel } : {}),
+          instructions, compaction: { enabled: false }, extensions: { add: [worker] },
+          // `tools` enables the listed registrations; `modelTools` is what actually offers deferred ones to the model.
+          ...(tools !== undefined && { tools, modelTools: tools }),
+        });
+        if (workspace) Object.assign(await tx.doc(TaskWorkspace, id, null), {
+          path: workspace.path,
+          ...(workspace.kind === 'worktree' && {
+            branch: workspace.branch, baseSha: workspace.baseSha, expectedHead: workspace.expectedHead,
+            ...(workspace.handoff && { handoff: workspace.handoff }),
+            ...(workspace.remote && { remote: workspace.remote }),
+            ...(workspace.review && { review: workspace.review }),
+          }),
+        });
+        return id;
+      }, context);
+      conversation = await harness.conversation(conversationId, context);
+    }
+    if (!conversation) {
+      store.deferIntent({ taskId: task.id, executionId, ms: START_BACKOFF_MS, now: now() });
+      return 'retry';
+    }
     const text = executionText({ title: boundedPlain(redact(task.title), MAX_TITLE), input: boundedPlain(redact(task.input), MAX_TASK), context: task.context });
-    // Admission is one commit, and the tombstone and the current identity are read inside it. A cancellation that
-    // commits before this point is seen here and the work is refused; one that commits after it stops what this commit
-    // admitted. No ordering leaves acknowledged work behind a confirmed stop.
+    // The taskId appears only while this Task has restarted: the initial requestId is the one Pi may already hold, and a
+    // restart is a genuinely new submission because Pi answered that the first was never placed.
+    const restarted = (task.attempts ?? 0) > 0;
+    const requestId = restarted ? `task-${task.id}-${executionId}-restart-${task.attempts}` : `task-${task.id}-${executionId}`;
+    // The admission is authorised by the ledger and by nothing else, in the same read that opens its window. A cancellation
+    // that committed before this is refused here however stale the dispatch is, and the identity of the submission this
+    // replaces is cleared first, so the fence refuses every report for the whole window (design §4 T6, §11 D1). Pi's own
+    // document is checked inside the commit below as well, because the abort debt is what updates it.
+    const authorised = store.beginAdmission({ taskId: task.id, executionId, now: now() });
+    if (!authorised.allowed) {
+      // The tombstone already decided; the abort debt it left is the loop's, not this path's. Discharging it here would
+      // record a stop that never happened for a submission that may be running.
+      if (authorised.reason === 'cancelled') return 'cancelled';
+      if (authorised.reason === 'finished') return 'finished';
+      return 'refused';
+    }
     const admission = await harness.commit(async tx => {
-      const execution = await tx.doc(TaskExecution, taskId, null);
+      const execution = await tx.doc(TaskExecution, task.id, null);
       if (execution.state === 'cancelled') return { refused: 'task_cancelled' };
+      if (execution.executionId !== undefined && execution.executionId !== executionId) return { refused: 'another_execution_current' };
       if (execution.executionId === executionId && execution.submissionId) {
-        // A competing admission of this same dispatch already committed: it is the same child submission, not a second.
-        return { submissionId: execution.submissionId, run: admissionRun(execution) };
-      }
-      if (execution.executionId !== undefined && execution.executionId !== executionId) {
-        // A different identity never overwrites the current execution, which may already be running or parked.
-        return { refused: 'another_execution_current' };
+        return { submissionId: execution.submissionId };
       }
       const run = await tx.doc(TaskRun, conversationId, null);
-      const index = await tx.doc(TaskIndex, 'all', null);
+      // A cancellation may have committed while this mutation was queued. If it lands after this read, abortTask's
+      // Pi mutation runs behind this one and observes the new submission before discharging the debt.
+      const target = store.admissionTarget({ taskId: task.id, executionId });
+      if (!target.allowed) return { refused: target.reason === 'cancelled' ? 'task_cancelled' : 'not_current' };
       // Admit before the commit's first table write, as the harness requires; then record the identity it returns.
-      const admitted = await conversation.admit(tx, { type: 'input', content: text, requestId: `task-${taskId}-${executionId}`, whenBusy: 'reject' });
+      const admitted = await conversation.admit(tx, { type: 'input', content: text, requestId, whenBusy: 'reject' });
       delete execution.itemId;
       delete execution.result;
       Object.assign(execution, {
-        taskId, executionId, conversationId, submissionId: admitted, state: 'running', run: 1,
+        taskId: task.id, executionId, conversationId, submissionId: admitted, state: 'running', run: 1,
         title: boundedPlain(redact(task.title), MAX_TITLE), input: text,
-        finishRequired, protocol,
-        ...(offersAdmission(offered) && { admission: ADMISSION_CONTRACT }),
-        ...(task.review && { review: task.review }),
-        ...(task.requiresPullRequest === true && { requiresPullRequest: true }),
-        ...(task.profile && { profile: task.profile }),
+        finishRequired: task.finish_required === 1,
+        ...(task.review_snapshot && { review: JSON.parse(task.review_snapshot) }),
+        ...(task.requires_pr === 1 && { requiresPullRequest: true }),
+        ...(task.profile_snapshot && { profile: JSON.parse(task.profile_snapshot) }),
         ...(workspace && { workspace: {
           kind: workspace.kind, path: workspace.path,
           ...(workspace.branch && { branch: workspace.branch }),
@@ -1179,25 +1052,128 @@ export function installTasks(registry, { cfg, model, thinkingLevel, models, prof
       });
       delete run.yielded;
       delete run.itemId;
-      Object.assign(run, { taskId, executionId, state: 'running' });
-      index.ids = [taskId, ...(index.ids ?? []).filter(id => id !== taskId)].slice(0, MAX_IDS);
-      return { submissionId: admitted, run: 1 };
+      Object.assign(run, { taskId: task.id, executionId, state: 'running' });
+      return { submissionId: admitted };
     }, context);
     if (admission.refused) {
-      throw Object.assign(
-        new Error(admission.refused === 'task_cancelled' ? 'Task is cancelled' : 'Another execution is current'),
-        { status: 409, reason: admission.refused },
-      );
+      // The tombstone already decided; the abort debt the cancellation left is the loop's, not this path's, because the
+      // submission it names is Pi's to stop and this path admitted nothing to stop.
+      if (admission.refused === 'task_cancelled') return 'cancelled';
+      if (admission.refused === 'not_current') return 'refused';
+      store.reclaimLost({ taskId: task.id, executionId, reason: DEFINITIVE_START.get('another_execution_current'), now: now() });
+      return 'failed';
     }
-    watch(taskId, executionId, admission.submissionId);
-    // The record was just written with the contract this dispatch negotiated, so the answer names the same admission every
-    // later report for it will name. An unreadable record reports none instead of one this reply cannot verify.
-    const record = await harness.snapshot(TaskExecution, taskId, context).catch(() => undefined);
-    return { status: 'running', ...(record ? runFields(record) : {}) };
+    store.recordAdmission({ taskId: task.id, executionId, submissionId: admission.submissionId, now: now() });
+    watch(task.id, executionId, admission.submissionId);
+    return 'admitted';
   }
 
-  // Record the delivery in the execution's own durable receipt before reporting it, so a replay after the park marker is
-  // cleared, or after a lost acknowledgement, is answered from the receipt instead of being judged a missing execution.
+  // Deliver the answer an Inbox item was queued for. The item is the durable receipt; a delivered one is re-recorded rather
+  // than re-signalled, and a child that has not parked yet is deferred locally instead of being declared lost.
+  async function deliverResume(task, executionId) {
+    const taskId = task.id;
+    const itemId = task.resume_item_id;
+    const record = await harness.snapshot(TaskExecution, taskId, context);
+    if (!record || record.executionId !== executionId) {
+      store.resumeUnavailable({ taskId, executionId, itemId, reason: 'The execution this answer was for is no longer available; the Task was stopped.', now: now() });
+      return 'failed';
+    }
+    // The tombstone is already Pi's: nothing is delivered, and the conversation's stop is the loop's debt to pay.
+    if (record.state === 'cancelled') return 'cancelled';
+    const item = store.inboxItem(itemId);
+    if (!item) {
+      store.resumeUnavailable({ taskId, executionId, itemId, reason: 'The Inbox item for this resume is missing; the Task was stopped.', now: now() });
+      return 'failed';
+    }
+    if (item.delivered_at) {
+      store.recordAdmission({ taskId, executionId, submissionId: record.submissionId, itemId, now: now() });
+      return 'delivered';
+    }
+    // A lost worktree is not recreated under a resumed Task. Stop with an explicit recovery reason instead.
+    try {
+      if (taskGit && record.workspace) await taskGit.assertWorkspace(taskId);
+    } catch (error) {
+      store.block({ taskId, executionId, reason: error.message ?? 'The Task worktree is missing.', withdraw: true, now: now() });
+      return 'blocked';
+    }
+    const value = item.status === 'declined'
+      ? 'The owner declined the pending Inbox item.'
+      : `The owner answered the pending Inbox item:\n${boundedPlain(String(item.response ?? ''), MAX_TASK)}`;
+    if (record.state === 'blocked' || record.blockIntent !== undefined) {
+      // The workspace was lost while this answer was queued. Restoring it continues the same execution with the answer
+      // rather than losing it, and the answer is recorded as delivered by that continuation.
+      if (record.blockIntent !== undefined && record.state !== 'blocked') await promoteBlocked(taskId, executionId, record.submissionId, record.blockIntent);
+      const continued = await continueExecution(taskId, executionId, { note: value, itemId });
+      if (continued.ok) return 'delivered';
+      if (continued.reason === 'not_blocked') {
+        // A competing pass already continued it; the answer is delivered by that continuation's own receipt.
+        const latest = await harness.snapshot(TaskExecution, taskId, context).catch(() => undefined);
+        if (latest && (latest.deliveredItems ?? []).includes(itemId)) {
+          store.recordAdmission({ taskId, executionId, submissionId: latest.submissionId, itemId, now: now() });
+          return 'delivered';
+        }
+      }
+      if (continued.reason === 'continuation_limit') {
+        store.resumeUnavailable({ taskId, executionId, itemId, reason: 'The Task workspace was lost repeatedly; the Task was not resumed.', now: now() });
+        return 'failed';
+      }
+      store.block({ taskId, executionId, reason: continued.message ?? 'The Task execution is blocked; restore its workspace.', withdraw: true, now: now() });
+      return 'blocked';
+    }
+    if (!record.conversationId) {
+      store.resumeUnavailable({ taskId, executionId, itemId, reason: 'The execution this answer was for is no longer available; the Task was stopped.', now: now() });
+      return 'failed';
+    }
+    const run = await harness.snapshot(TaskRun, record.conversationId, context);
+    const toolTaskId = run?.yielded;
+    if (run?.resumedItem === itemId) {
+      // The child already consumed this item; the acknowledgement was lost. This is a delivery, not a missing call.
+      await recordDelivery(taskId, executionId, itemId);
+      store.recordAdmission({ taskId, executionId, submissionId: record.submissionId, itemId, now: now() });
+      return 'delivered';
+    }
+    // The park marker is written after the item exists, so an answer can arrive while the execution is live but has not
+    // parked yet. That call is not lost, so the obligation waits rather than declaring the answer undeliverable.
+    if (toolTaskId === undefined) {
+      store.deferIntent({ taskId, executionId, ms: 1_000, now: now() });
+      return 'retry';
+    }
+    if (run.itemId !== itemId) {
+      store.resumeUnavailable({ taskId, executionId, itemId, reason: 'The execution is no longer parked on this item; the Task was stopped.', now: now() });
+      return 'failed';
+    }
+    const signalValue = item.status === 'declined' ? { status: 'declined' } : { status: 'answered', response: boundedPlain(String(item.response ?? ''), MAX_TASK) };
+    let result;
+    try {
+      result = await harness.signal(toolTaskId, TaskInboxResponse, itemId, signalValue, context);
+    } catch {
+      // Unknown outcome: the same delivery is retried under the same item rather than replacing the execution.
+      store.deferIntent({ taskId, executionId, ms: 1_000, now: now() });
+      return 'retry';
+    }
+    if (result === 'delivered' || result === 'duplicate') {
+      await recordDelivery(taskId, executionId, itemId);
+      store.recordAdmission({ taskId, executionId, submissionId: record.submissionId, itemId, now: now() });
+      watch(taskId, executionId, record.submissionId);
+      return 'delivered';
+    }
+    // The signal was refused. The child may have consumed it just before this call, so check the durable marker once.
+    const after = await harness.snapshot(TaskRun, record.conversationId, context);
+    if (after?.resumedItem === itemId) {
+      await recordDelivery(taskId, executionId, itemId);
+      store.recordAdmission({ taskId, executionId, submissionId: record.submissionId, itemId, now: now() });
+      return 'delivered';
+    }
+    if (result === 'closed' || result === 'not_found') {
+      store.resumeUnavailable({ taskId, executionId, itemId, reason: 'The execution is no longer parked on this item; the Task was stopped.', now: now() });
+      return 'failed';
+    }
+    store.deferIntent({ taskId, executionId, ms: 1_000, now: now() });
+    return 'retry';
+  }
+
+  // Record the delivery in the execution's own durable receipt, so a replay after the park marker is cleared is answered
+  // from the receipt instead of being judged a missing execution.
   async function recordDelivery(taskId, executionId, itemId) {
     await harness.commit(async tx => {
       const record = await tx.doc(TaskExecution, taskId, null);
@@ -1208,114 +1184,230 @@ export function installTasks(registry, { cfg, model, thinkingLevel, models, prof
     }, context);
   }
 
-  async function resume({ taskId, executionId, itemId, status, response, admission: offered }) {
-    if (!ID.test(taskId) || !EXECUTION_ID.test(executionId) || !ID.test(itemId)) {
-      throw Object.assign(new Error('Invalid resume'), { status: 400 });
+  // One owed admission (design §4 T1, T3). The ledger has already decided *that* this execution owes one and *which*
+  // identity it is; this only decides whether it is a start, a resume, or the continuation of a blocked execution.
+  async function dispatch(task) {
+    const taskId = task.id;
+    const executionId = task.execution_id;
+    if (!ID.test(taskId) || !EXECUTION_ID.test(executionId)) {
+      if (ID.test(taskId)) store.reclaimLost({ taskId, executionId, reason: 'The Task has no valid execution identity.', now: now() });
+      return { outcome: 'refused' };
     }
-    let execution = await harness.snapshot(TaskExecution, taskId, context);
-    if (!execution || execution.executionId !== executionId) return { delivered: false, reason: 'unknown_execution' };
-    // The relay offers the admission contract on every resume too, and a resume can admit a continuation of this same
-    // execution. Negotiating here keeps every later report for it attributable.
-    if (await negotiate(taskId, executionId, offered)) {
-      execution = await harness.snapshot(TaskExecution, taskId, context).catch(() => execution);
+    // The ledger authorises the obligation before Pi is consulted at all. A row the owner cancelled owes no admission,
+    // however stale the dispatch that carries it: the tombstone is the ledger's fact and this is the first read of it.
+    const target = store.admissionTarget({ taskId, executionId });
+    if (!target.allowed) {
+      // The debt the cancellation left is owed to the abort, not to this refusal: see `abortTask` for what pays it.
+      if (target.reason === 'cancelled') return { outcome: 'cancelled' };
+      return { outcome: target.reason === 'finished' ? 'finished' : 'refused' };
     }
-    if (execution.state === 'cancelled') return { delivered: false, reason: 'no_parked_call' };
-    if ((execution.deliveredItems ?? []).includes(itemId)) return { delivered: true, replay: true, ...runFields(execution) };
-    // A lost worktree is not recreated under a resumed Task. Stop with an explicit recovery reason instead.
-    try {
-      if (taskGit && execution.workspace) await taskGit.assertWorkspace(taskId);
-    } catch (error) {
-      return { delivered: false, reason: 'worktree_missing', message: error.message };
+    const record = await harness.snapshot(TaskExecution, taskId, context);
+    if (record && record.executionId !== undefined && record.executionId !== executionId) {
+      store.reclaimLost({ taskId, executionId, reason: DEFINITIVE_START.get('another_execution_current'), now: now() });
+      return { outcome: 'failed' };
     }
-    if (execution.state === 'blocked') {
-      // The Task was blocked on its workspace while this answer was queued. The workspace is back, so the answer
-      // continues the same execution instead of being lost or failing the Task.
-      const value = status === 'declined'
-        ? 'The owner declined the pending Inbox item.'
-        : `The owner answered the pending Inbox item:\n${boundedPlain(String(response ?? ''), MAX_TASK)}`;
-      const continued = await continueExecution(taskId, executionId, { note: value, itemId });
-      if (continued.ok) {
-        await recordDelivery(taskId, executionId, itemId);
-        return { delivered: true, ...runFields(execution, continued.run) };
+    // A resume whose child this pod no longer records is a stated failure, never a fresh conversation. Starting one would
+    // mint a second child for an execution that was already answered, and the answer would never be delivered to anyone.
+    if (!record && task.execution_kind === 'resume' && task.resume_item_id) {
+      store.resumeUnavailable({
+        taskId, executionId, itemId: task.resume_item_id, now: now(),
+        reason: 'The execution this answer was for is no longer available; the Task was stopped.',
+      });
+      return { outcome: 'failed' };
+    }
+    if (record?.executionId === executionId) {
+      // Pi's record already carries the tombstone, so nothing is admitted; the conversation's stop is the loop's debt to pay.
+      if (record.state === 'cancelled') return { outcome: 'cancelled' };
+      // A durable block intent that was written but never promoted (a crash in between) is promoted here, so the recovery
+      // the intent was recorded for is the one that runs.
+      if (record.blockIntent !== undefined && record.state !== 'blocked') {
+        await promoteBlocked(taskId, executionId, record.submissionId, record.blockIntent);
       }
-      return {
-        delivered: false,
-        // A missing workspace keeps the answered item and blocks the same execution; a competing dispatch that already
-        // continued it leaves the answer to the next attempt rather than declaring it undeliverable.
-        ...(continued.reason === 'worktree_missing'
-          ? { reason: 'worktree_missing', ...(continued.message && { message: continued.message }) }
-          : { reason: continued.reason === 'continuation_limit' ? 'worktree_missing' : 'not_yet_parked' }),
-      };
+      const current = await harness.snapshot(TaskExecution, taskId, context);
+      if (current?.state === 'blocked') {
+        const continued = await continueExecution(taskId, executionId);
+        if (continued.ok) return { outcome: 'continued' };
+        if (continued.reason === 'continuation_limit') {
+          store.reclaimLost({
+            taskId, executionId, now: now(),
+            reason: 'The Task workspace was lost repeatedly; the same execution was not resumed. Restore it and start a new Task, or finish it explicitly.',
+          });
+          return { outcome: 'failed' };
+        }
+        store.block({ taskId, executionId, reason: continued.message ?? 'The Task execution is blocked; restore its workspace.', withdraw: true, now: now() });
+        return { outcome: 'blocked' };
+      }
+      if (task.execution_kind === 'resume' && task.resume_item_id) return { outcome: await deliverResume(task, executionId) };
+      // The execution exists and its submission does too: the ledger lost the stamp, not the child. Reattach instead of
+      // admitting a second submission for the same execution.
+      if (current?.submissionId) {
+        store.recordAdmission({ taskId, executionId, submissionId: current.submissionId, now: now() });
+        watch(taskId, executionId, current.submissionId);
+        return { outcome: 'attached' };
+      }
+      return { outcome: await startExecution(task, executionId) };
     }
-    if (!execution.conversationId) return { delivered: false, reason: 'unknown_execution' };
-    const run = await harness.snapshot(TaskRun, execution.conversationId, context);
-    if (!run) return { delivered: false, reason: 'unknown_execution' };
-    if (run.resumedItem === itemId) {
-      // The child already consumed this item; the acknowledgement was lost. This is a delivery, not a missing call.
-      await recordDelivery(taskId, executionId, itemId);
-      return { delivered: true, replay: true, ...runFields(execution) };
-    }
-    const toolTaskId = run.yielded;
-    // The relay only learns about an item from this execution's own park RPC, and the park marker is stored after that
-    // RPC returns. An answer can therefore arrive while the execution is still live but has not parked yet. That call is
-    // not lost, so the relay retries instead of declaring the answer undeliverable.
-    if (toolTaskId === undefined) return { delivered: false, reason: 'not_yet_parked' };
-    if (run.itemId !== itemId) return { delivered: false, reason: 'no_parked_call' };
-    const value = status === 'declined' ? { status: 'declined' } : { status: 'answered', response: boundedPlain(String(response ?? ''), MAX_TASK) };
-    let result;
-    try {
-      result = await harness.signal(toolTaskId, TaskInboxResponse, itemId, value, context);
-    } catch {
-      // Unknown outcome: the relay retries the same delivery under the same IDs rather than replacing the execution.
-      throw Object.assign(new Error('Resume outcome unknown'), { status: 503 });
-    }
-    if (result === 'delivered' || result === 'duplicate') {
-      await recordDelivery(taskId, executionId, itemId);
-      return { delivered: true, ...runFields(execution) };
-    }
-    // The signal was refused. The child may have consumed it just before this call, so check the durable marker once.
-    const after = await harness.snapshot(TaskRun, execution.conversationId, context);
-    if (after?.resumedItem === itemId) {
-      await recordDelivery(taskId, executionId, itemId);
-      return { delivered: true, replay: true, ...runFields(execution) };
-    }
-    return { delivered: false, reason: result === 'closed' || result === 'not_found' ? 'no_parked_call' : result };
+    return { outcome: await startExecution(task, executionId) };
   }
 
-  async function cancel({ taskId, executionId }) {
-    // One atomic decision: the tombstone and the conversation to stop come out of the same commit. A dispatch whose
-    // admission commits before this one is stopped below; one that commits after it reads the tombstone and is refused,
-    // so work can never be admitted behind a stop the relay records as confirmed.
-    const decision = await harness.commit(async tx => {
-      const record = await tx.doc(TaskExecution, taskId, null);
-      if (executionId && record.executionId !== undefined && record.executionId !== executionId) return { stale: true };
-      const conversationId = record.conversationId;
-      record.state = 'cancelled';
-      if (conversationId) {
-        const run = await tx.doc(TaskRun, conversationId, null);
-        if (run.executionId === record.executionId) run.state = 'cancelled';
-      }
-      return { conversationId };
-    }, context);
-    if (decision.stale) return { ok: true };
-    // A cancelled execution is never re-reported: its block intent dies with the tombstone instead of publishing an
-    // obligation for work the owner already stopped.
-    for (const [key, entry] of recoveries) if (entry.taskId === taskId) recoveries.delete(key);
-    // Nothing was admitted, so the tombstone is the whole stop.
-    if (!decision.conversationId) return { ok: true };
-    const conversation = await harness.conversation(decision.conversationId, context);
-    // A conversation this harness does not hold cannot be running here either.
-    if (!conversation) return { ok: true };
+  // A live execution the lease has stopped vouching for. The lease is not evidence of death (design §11 D5): Pi is asked by
+  // attempting to abort the submission the ledger admitted, and its answer is the only thing that may authorise a renewal,
+  // a re-submission, or an outcome.
+  async function reattach(task) {
+    const taskId = task.id;
+    const executionId = task.execution_id;
+    const submissionId = task.admitted_submission_id;
+    if (!submissionId) return { outcome: 'none' };
+    const fence = { taskId, executionId, expectedSubmissionId: submissionId };
+    // A read that errored is not a record that is gone. Both used to arrive here as `undefined`, which let a transient
+    // harness failure be read as a lost execution; the two are separated once, here, and the error is a retry.
+    let record;
     try {
-      // Stop the run and any parked call: a cancelled Task must not keep working on its own.
+      record = await harness.snapshot(TaskExecution, taskId, context);
+    } catch {
+      return { outcome: 'retry' };
+    }
+    if (record?.state === 'cancelled') {
+      // The tombstone wins over every other obligation; the abort debt is the loop's.
+      return { outcome: 'cancelled' };
+    }
+    // A block that was written durably but never promoted is promoted before anything is read as live, so a submission
+    // that has ended is never mistaken for one that is merely slow.
+    if (record?.blockIntent !== undefined && record.state === 'running' && record.submissionId) {
+      if (!(await promoteBlocked(taskId, executionId, record.submissionId, record.blockIntent))) return { outcome: 'retry' };
+      const blocked = store.block({
+        ...fence, reason: record.blockedReason ?? record.blockIntent.message ?? 'The Task workspace is unavailable.',
+        withdraw: true, now: now(),
+      });
+      return { outcome: blocked ? 'blocked' : 'retry' };
+    }
+    // A block promoted in Pi but never stamped on the ledger row is repaired here. Without this the row is still `running`
+    // with a submission that has already ended and no intent to continue it, so it would stay running for ever while the
+    // probe below asked Pi about work that is not there. The block is written with `withdraw`, which is what re-opens the
+    // intent for the continuation (design §8).
+    if (record?.state === 'blocked') {
+      const blocked = store.block({
+        ...fence, withdraw: true, now: now(),
+        reason: record.blockedReason ?? record.blockIntent?.message ?? 'The Task workspace is unavailable.',
+      });
+      return { outcome: blocked ? 'blocked' : 'retry' };
+    }
+    // The execution may have admitted a submission after the ledger's stamp was lost. Pi's own record is what it holds, so
+    // the ledger is reconciled to it - the run belongs to the execution record (design §8).
+    if (record?.submissionId && !sameSubmission(record.submissionId, submissionId) && ['running', 'parked'].includes(record.state)) {
+      let live;
+      try {
+        live = await harness.submission(record.submissionId, context);
+      } catch {
+        return { outcome: 'retry' };
+      }
+      if (live) {
+        if (!store.recordAdmission({ ...fence, submissionId: record.submissionId, now: now() })) return { outcome: 'retry' };
+        watch(taskId, executionId, record.submissionId);
+        return { outcome: 'attached' };
+      }
+    }
+    // Only Pi's own answer that it does not hold this submission is evidence of loss. A read that threw is retried, because
+    // failing a Task on a transient read is exactly the "never inferred from a caught error" rule of design §4 T6.
+    let submission;
+    try {
+      submission = await harness.submission(submissionId, context);
+    } catch {
+      return { outcome: 'retry' };
+    }
+    if (!submission) {
+      // A record that is genuinely gone is a stated failure, never a row left running for ever and never a fresh child.
+      const lost = store.reclaimLost({
+        ...fence, now: now(), reason: 'The execution this Task recorded is no longer available to this worker.',
+      });
+      return { outcome: lost ? 'lost' : 'retry' };
+    }
+    // The lookup only opens a handle. Pi's abort tests/withdraws that exact ID in one mutation, and the ledger
+    // compares the probed identity inside its subsequent write. `already_placed` and `settled` mean this ledger
+    // has nothing to replace: reattach and let the watcher settle it if it has finished. Only `aborted` says nothing was
+    // ever placed, and only that answer may re-submit.
+    let answer;
+    try {
+      answer = await submission.abort(context);
+    } catch {
+      return { outcome: 'retry' };
+    }
+    if (answer === 'aborted') {
+      // Nothing ran, so the execution's own record of a submission is withdrawn with the ledger's (design §8: the run is
+      // reconciled to the authority that decided). Without this, the next intent would find a submission id in the record
+      // and reattach to a submission Pi has already withdrawn, instead of admitting the restart requestId.
+      await harness.commit(async tx => {
+        const current = await tx.doc(TaskExecution, taskId, null);
+        if (current.executionId === executionId && sameSubmission(current.submissionId, submissionId)) {
+          delete current.submissionId;
+          current.state = 'running';
+        }
+      }, context).catch(() => {});
+      const restarted = store.reclaimResubmit({ ...fence, now: now() });
+      return { outcome: restarted ? 'resubmit' : 'retry' };
+    }
+    if (!store.reclaimReattach({ ...fence, now: now() })) return { outcome: 'retry' };
+    watch(taskId, executionId, submissionId);
+    return { outcome: answer === 'settled' ? 'settled' : 'attached' };
+  }
+
+  // The other side of a cancellation: stop the durable conversation the tombstone recorded. The debt is discharged only on
+  // a completed abort, or on a reason that can never be met again - a conversation this harness does not hold, or an
+  // execution that was never admitted here. A caught error is never evidence of not-found (design §4 T6).
+  async function abortTask(task) {
+    const taskId = task.id;
+    const executionId = task.execution_id ?? task.executionId;
+    if (!executionId) return { outcome: 'discharged', reason: 'no_execution' };
+    // Read, capture the admitted IDs and write Pi's tombstone in one mutation. Any queued admission checks the
+    // cancelled ledger row in its own mutation; one already past that check must publish before this one can read it.
+    let stopped;
+    try {
+      stopped = await harness.commit(async tx => {
+        const current = await tx.doc(TaskExecution, taskId, null);
+        if (current.executionId !== executionId) return undefined;
+        const { conversationId, submissionId } = current;
+        current.state = 'cancelled';
+        delete current.blockIntent;
+        if (conversationId) {
+          const run = await tx.doc(TaskRun, conversationId, null);
+          if (run.executionId === executionId) run.state = 'cancelled';
+        }
+        return { conversationId, submissionId };
+      }, context);
+    } catch {
+      return { outcome: 'retry' };
+    }
+    if (!stopped) return { outcome: 'discharged', reason: 'never_admitted' };
+    // Withdraw either exact submission that might still be queued, then let Pi abort the conversation's live run.
+    const admitted = task.admitted_submission_id ?? task.submissionId;
+    const queued = [stopped.submissionId, admitted].filter((id, i, ids) => id && (i === 0 || !sameSubmission(id, ids[0])));
+    for (const id of queued) {
+      // A submission read that errored is retried, not skipped: skipping it would abort the conversation while leaving a
+      // queued submission behind, and the debt would be recorded as paid.
+      let submission;
+      try {
+        submission = await harness.submission(id, context);
+      } catch {
+        return { outcome: 'retry' };
+      }
+      if (submission) {
+        try { await submission.abort(context); } catch { return { outcome: 'retry' }; }
+      }
+    }
+    const { conversationId } = stopped;
+    if (!conversationId) return { outcome: 'discharged', reason: 'no_conversation' };
+    // Handles only open exact, immutable IDs. Only abort itself decides liveness; a missing ID cannot be reused,
+    // and the tombstones above prevent a fresh admission for this execution during the probe.
+    const conversation = await harness.conversation(conversationId, context);
+    if (!conversation) return { outcome: 'discharged', reason: 'conversation_missing' };
+    try {
       await conversation.abort(context);
     } catch {
-      // No confirmed stop. The relay retries this same cancellation rather than recording one that did not happen.
-      throw Object.assign(new Error('Stop outcome unknown'), { status: 503 });
+      return { outcome: 'retry' };
     }
     // Cleanup never removes dirty or local-only work.
     await taskGit?.cleanup(taskId, { terminal: true }).catch(() => {});
-    return { ok: true };
+    return { outcome: 'discharged', reason: 'aborted' };
   }
 
   async function transcript(taskId) {
@@ -1336,28 +1428,18 @@ export function installTasks(registry, { cfg, model, thinkingLevel, models, prof
     orchestrator,
     worker,
     attach(openHarness) { harness = openHarness; },
-    // Reattach after a restart: a run that was admitted before the process died still has to report its outcome, and a
-    // parked call wakes from the durable signal. A block intent that was never acknowledged is re-reported first, so the
-    // relay's retry obligation exists before anything can mistake this execution for runnable.
-    async start() {
-      const index = await harness.snapshot(TaskIndex, 'all', context);
-      for (const taskId of index?.ids ?? []) {
-        let execution = await harness.snapshot(TaskExecution, taskId, context);
-        if (!execution?.submissionId) continue;
-        if (execution.blockIntent !== undefined && execution.state === 'running') {
-          await reportBlocked(taskId, execution.executionId, execution.submissionId, execution.blockIntent).catch(() => {});
-          // The replay either promoted the block (a dispatch or the relay continues it) or kept the intent durable, so
-          // this execution is not advertised as runnable either way.
-          execution = await harness.snapshot(TaskExecution, taskId, context).catch(() => undefined);
-          if (!execution || execution.blockIntent !== undefined) continue;
-        }
-        if (!['running', 'parked'].includes(execution.state)) continue;
-        watch(taskId, execution.executionId, execution.submissionId);
-      }
-    },
     dispatch,
-    resume,
-    cancel,
+    reattach,
+    abort: abortTask,
     transcript,
+    // The submission a turn was admitted under, which is what the notice projection is keyed by. Read from Pi's own record:
+    // a turn whose submission cannot be named leaves its notices owed rather than stamping a guess. Pi's own ids are opaque
+    // and a storage may hand one back as a number, so it is normalised to the one text form the ledger compares (design §11
+    // D13): returning `undefined` for a numeric id would leave every notice owed and release the claim that reserved it.
+    async turnAdmission(turn) {
+      const record = await harness.snapshot(Turns, turn, context);
+      const submissionId = submissionIdentity(record?.submissionId);
+      return submissionId === undefined ? undefined : { submissionId, noticeReceipt: record.noticeReceipt };
+    },
   };
 }

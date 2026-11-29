@@ -1,9 +1,13 @@
 import { randomBytes } from 'node:crypto';
 import { githubRepository, validatePullRequestEvidence } from './github-policy.mjs';
 
-// The durable Task ledger. The relay owns it: a Task keeps its identity through queuing, one execution at a time,
-// pauses for a person, and a terminal outcome. The scheduler claims eligible rows here; the worker executes them and
-// reports back with the execution ID it was given, which fences every late or stale update.
+// The durable Task ledger, and the only owner of Task state (design §4/S2). The pod holds it: a Task keeps its identity
+// through queuing, one execution at a time, pauses for a person, and a terminal outcome. The scheduler is local
+// (`src/task-loop.mjs`), so every obligation here is a row read in this database rather than an RPC another process has to
+// survive: a claim commits the execution identity *and* the fact that an admission is owed, a block commits its reason and
+// re-opens that same obligation, a cancellation commits its tombstone and leaves an abort debt, and a claim lease is what
+// decides which live execution the tick has to ask Pi about. Nothing in this file reads `Date.now()`: every mutator takes
+// `now`, so a crash test can own the clock.
 export const TASK_STATUSES = ['queued', 'running', 'waiting', 'done', 'failed', 'cancelled'];
 const TERMINAL = new Set(['done', 'failed', 'cancelled']);
 const MAX_TITLE = 120;
@@ -16,44 +20,37 @@ const MAX_LIST = 100;
 const MAX_ITEMS = 20;
 const MAX_PROGRESS = 50;
 const MAX_NOTICES = 8;
-const MAX_DISPATCH_ATTEMPTS = 12;
-const MAX_STOP_ATTEMPTS = 60;
-// The claim lease: how long one claim is presumed to cover an execution that reports nothing. It is recorded, never
-// enforced (S2a, design §4 T4 and §11 D5). A worker that is alive reports a heartbeat every 15 seconds, so a lease of a
-// couple of minutes outlives eight missed beats rather than one. Nothing reads this column yet: when the ledger moves into
-// the pod, the tick renews the lease of every live submission and a reclaim is decided by Pi's abort-answer, never by an
-// expiry alone, so this value is a recording horizon and not a deadline anything may act on.
+// The claim lease: how long one claim is presumed to cover an execution that has not been read back yet. It is not
+// evidence of death (design §11 D5). The tick reads every live submission and renews the lease of one Pi still holds; only
+// an execution whose submission is genuinely gone is reclaimed, and even then only Pi's own abort answer may authorise a
+// new submission. A value this long outlives a slow tool call without ever being the thing that decides.
 const CLAIM_LEASE_MS = 120_000;
 // How long a second connection to the same ledger waits for a write lock before SQLite gives up on it. The ledger opens
-// its own handle and a wire test opens another one, so two writers of the same file is the normal case, not a corner:
-// without this a concurrent write surfaces as `SQLITE_BUSY` ("database is locked") inside whichever transaction lost the
-// race, and the caller sees a failure that has nothing to do with what it asked. The wait is bounded rather than
-// infinite so a genuinely stuck writer is still an error. It is set here, where the ledger is opened, so that no caller
-// has to know it exists, and it deliberately applies to every handle `openTaskStore` is given (design §11 D6).
+// its own handle beside the harness's, so two writers of one file is the normal case, not a corner: without this a
+// concurrent write surfaces as `SQLITE_BUSY` inside whichever transaction lost the race (design §11 D6).
 const BUSY_TIMEOUT_MS = 5_000;
 const HISTORY_PAGE = 25;
 const ACTIVE_LIMIT = 100;
 const unsafe = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]|\p{Bidi_Control}/gu;
 
 const bad = (statusCode, message) => Object.assign(new Error(message), { statusCode });
-const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const newId = () => randomBytes(16).toString('hex');
+// Pi's submission ids are opaque, and a storage may hand one back as a number (design §11 D13). Every identity that crosses
+// this boundary is normalised once, here, and compared as text - so a numeric id names the submission a TEXT column
+// recorded as `12`, never `undefined`.
+export function submissionIdentity(value) {
+  if (value === undefined || value === null || value === '') return undefined;
+  return String(value);
+}
 const iso = ms => new Date(ms).toISOString();
 const plain = (text, max) => {
   const cleaned = String(text).toWellFormed().replace(unsafe, '');
   return cleaned.length > max ? `${cleaned.slice(0, max - 1).toWellFormed()}…` : cleaned;
 };
+// Local retry policy for an obligation that could not be discharged yet. It is a backoff, not a budget: the design's debt
+// is bounded by *reason* - an obligation that can never be met again is settled as a stated failure - never by counting
+// attempts (design §11 D4).
 const delay = attempts => Math.min(2 ** Math.min(attempts, 8) * 1000, 120_000);
-// The admission run a worker reports for one execution: the initial admission is 1 and every new child submission of the
-// same execution is one higher. It is optional on every route, so a worker that predates it keeps writing unversioned
-// reports; when it is present the ledger fences on it.
-const admissionRun = run => Number.isSafeInteger(run) && run >= 1 ? run : undefined;
-// The versioned admission contract, number 2. A worker negotiates it with the relay before it writes anything under it,
-// and the ledger records the first versioned report on the row. From then on a result that names no admission is refused
-// instead of being attributed to whatever admission happens to be current: after a takeover a late runless result may
-// belong to the submission that takeover replaced, and accepting it would end live work. A row that never negotiated
-// keeps the older runless contract, so a pre-upgrade Task and a pre-upgrade worker still complete.
-const ADMISSION_CONTRACT = 2;
 
 // A Task is "scheduled" while it is queued and its not-before time is still ahead. That is a view of one row, not a
 // second state: the scheduler only ever claims `queued` rows whose time has come.
@@ -76,12 +73,9 @@ export function taskView(row, now = Date.now()) {
     originTurnId: row.origin_turn_id,
     ...(row.outcome && { outcome: row.outcome }),
     ...(row.failure && { failure: row.failure }),
-    ...(row.heartbeat_at && { heartbeatAt: iso(row.heartbeat_at) }),
     ...(row.status === 'running' && { executionId: row.execution_id }),
-    // Cancelling is a ledger decision; stopping the worker is a separate, retried step.
-    ...(row.status === 'cancelled' && { stopPending: row.stop_pending === 1 }),
-    // The abort owed to the durable conversation after that tombstone, visible for the same reason the stop is: it is a
-    // debt until it is discharged, not a detail of the retry ladder that carries it (design §4 T6).
+    // Cancelling is a ledger decision; aborting the durable conversation is a separate, owed step (design §4 T6). One
+    // flag says it, because it is one fact: the row is cancelled, and the abort is still owed until it is discharged.
     ...(row.status === 'cancelled' && { abortPending: row.abort_pending === 1 }),
     ...(row.stop_confirmed_at && { stopConfirmedAt: row.stop_confirmed_at }),
   };
@@ -113,8 +107,19 @@ export function openTaskStore(db) {
   // Design §11 D6: one busy timeout, set by whoever opens the ledger. `PRAGMA busy_timeout` is per connection, so this
   // has to run on the handle the store is opening with, before the first write - the migration below is itself a write.
   db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
+  // A ledger written by an earlier build of this slice called its table `tasks`; in a file that also holds Pi's own storage
+  // that name is Pi's, so a table of the ledger's shape is moved to its own name first. The shape - `scope`, `origin_turn_id`
+  // - is what tells the two apart, and nothing is renamed on a guess.
+  const legacyTable = db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='tasks'`).get();
+  if (legacyTable) {
+    const legacyColumns = new Set(db.prepare('PRAGMA table_info(tasks)').all().map(column => column.name));
+    if (legacyColumns.has('scope') && legacyColumns.has('origin_turn_id')) {
+      db.exec('ALTER TABLE tasks RENAME TO task_ledger');
+    }
+  }
+
   db.exec(`
-    CREATE TABLE IF NOT EXISTS tasks (
+    CREATE TABLE IF NOT EXISTS task_ledger (
       id TEXT PRIMARY KEY NOT NULL,
       scope TEXT NOT NULL,
       owner TEXT NOT NULL,
@@ -139,28 +144,25 @@ export function openTaskStore(db) {
       execution_kind TEXT NOT NULL DEFAULT 'start' CHECK(execution_kind IN ('start','resume')),
       resume_item_id TEXT,
       admitted_submission_id TEXT,
+      admission_withdrawn INTEGER NOT NULL DEFAULT 0,
+      admission_pending INTEGER NOT NULL DEFAULT 0,
       context TEXT,
       claim_at INTEGER,
-      heartbeat_at INTEGER,
       claim_expires INTEGER,
-      dispatch_attempts INTEGER NOT NULL DEFAULT 0,
       next_at INTEGER NOT NULL DEFAULT 0,
-      dispatch_pending INTEGER NOT NULL DEFAULT 0,
-      dispatch_epoch INTEGER NOT NULL DEFAULT 0,
-      run_fence INTEGER NOT NULL DEFAULT 0,
-      admission_contract INTEGER NOT NULL DEFAULT 0,
+      attempts INTEGER NOT NULL DEFAULT 0,
       stop_pending INTEGER NOT NULL DEFAULT 0,
       abort_pending INTEGER NOT NULL DEFAULT 0,
-      stop_attempts INTEGER NOT NULL DEFAULT 0,
-      stop_next_at INTEGER NOT NULL DEFAULT 0,
+      abort_attempts INTEGER NOT NULL DEFAULT 0,
+      abort_reason TEXT,
       stop_confirmed_at TEXT,
       outcome TEXT,
       failure TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
-    CREATE INDEX IF NOT EXISTS tasks_due ON tasks(status, not_before, next_at);
-    CREATE INDEX IF NOT EXISTS tasks_scope ON tasks(scope, created_at);
+    CREATE INDEX IF NOT EXISTS task_ledger_due ON task_ledger(status, not_before, next_at);
+    CREATE INDEX IF NOT EXISTS task_ledger_scope ON task_ledger(scope, created_at);
     CREATE TABLE IF NOT EXISTS task_inbox_items (
       id TEXT PRIMARY KEY NOT NULL,
       task_id TEXT NOT NULL,
@@ -197,30 +199,55 @@ export function openTaskStore(db) {
       text TEXT NOT NULL,
       created_at TEXT NOT NULL,
       delivered_at TEXT,
-      turn_id TEXT
+      turn_id TEXT,
+      submission_id TEXT
     );
     CREATE INDEX IF NOT EXISTS task_events_scope ON task_events(scope, delivered_at, seq);
+    CREATE TABLE IF NOT EXISTS task_notice_claims (
+      seq INTEGER PRIMARY KEY NOT NULL,
+      turn TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      before_admission INTEGER NOT NULL DEFAULT 0,
+      pi_turn TEXT
+    );
+    CREATE INDEX IF NOT EXISTS task_notice_claims_turn ON task_notice_claims(turn, seq);
   `);
 
-  // A relay database from the first slice keeps its Tasks: add the delivery and stop bookkeeping in place.
-  const taskColumns = new Set(db.prepare('PRAGMA table_info(tasks)').all().map(column => column.name));
+  // A ledger written by an earlier slice keeps its Tasks. The columns below are additive; the ones the relay's wire needed
+  // (`dispatch_*`, `run_fence`, `admission_contract`, `stop_attempts`, `stop_next_at`, `heartbeat_at`) stay declared so a
+  // pre-existing row still reads, and nothing writes them again: the obligation they carried is `dueIntents`, the fence is
+  // `admitted_submission_id`, and the debt is `dueAbort`.
+  const taskColumns = new Set(db.prepare('PRAGMA table_info(task_ledger)').all().map(column => column.name));
+  const eventColumns = new Set(db.prepare('PRAGMA table_info(task_events)').all().map(column => column.name));
+  const claimColumns = new Set(db.prepare('PRAGMA table_info(task_notice_claims)').all().map(column => column.name));
   db.exec('BEGIN IMMEDIATE');
   try {
     for (const [name, definition] of [
       ['blueprint_snapshot', 'TEXT'],
       ['profile_snapshot', 'TEXT'],
+      // Legacy columns from the relay slice, inert on purpose (see above).
       ['dispatch_pending', 'INTEGER NOT NULL DEFAULT 0'],
       ['dispatch_epoch', 'INTEGER NOT NULL DEFAULT 0'],
+      ['dispatch_attempts', 'INTEGER NOT NULL DEFAULT 0'],
       ['run_fence', 'INTEGER NOT NULL DEFAULT 0'],
       ['admission_contract', 'INTEGER NOT NULL DEFAULT 0'],
-      // S2a (design §13): three additive columns the ledger records but nothing decides on. A row from an earlier relay
-      // keeps its Tasks and gains them here, as every earlier column did.
-      ['admitted_submission_id', 'TEXT'],
-      ['claim_expires', 'INTEGER'],
-      ['abort_pending', 'INTEGER NOT NULL DEFAULT 0'],
-      ['stop_pending', 'INTEGER NOT NULL DEFAULT 0'],
+      ['heartbeat_at', 'INTEGER'],
       ['stop_attempts', 'INTEGER NOT NULL DEFAULT 0'],
       ['stop_next_at', 'INTEGER NOT NULL DEFAULT 0'],
+      // The live columns: the submission fence, the claim lease, the abort debt and the restart count.
+      ['admitted_submission_id', 'TEXT'],
+      // 1 while this execution has had an admission withdrawn and has not admitted a replacement: the fence refuses every
+      // report in that window, named or unnamed (§11 D1).
+      ['admission_withdrawn', 'INTEGER NOT NULL DEFAULT 0'],
+      // 1 from the moment an admission is authorised until the identity it placed is recorded. The fence refuses every
+      // report in that window, so an admission that replaces a submission can never be settled by the one it replaces.
+      ['admission_pending', 'INTEGER NOT NULL DEFAULT 0'],
+      ['claim_expires', 'INTEGER'],
+      ['abort_pending', 'INTEGER NOT NULL DEFAULT 0'],
+      ['abort_reason', 'TEXT'],
+      ['abort_attempts', 'INTEGER NOT NULL DEFAULT 0'],
+      ['attempts', 'INTEGER NOT NULL DEFAULT 0'],
+      ['stop_pending', 'INTEGER NOT NULL DEFAULT 0'],
       ['stop_confirmed_at', 'TEXT'],
       // Tasks created before the finish protocol are legacy rows: they may settle from a worker that never calls finish.
       ['finish_required', 'INTEGER NOT NULL DEFAULT 0'],
@@ -231,29 +258,36 @@ export function openTaskStore(db) {
       ['review_snapshot', 'TEXT'],
       ['requires_pr', 'INTEGER NOT NULL DEFAULT 0'],
     ]) {
-      if (!taskColumns.has(name)) db.exec(`ALTER TABLE tasks ADD COLUMN ${name} ${definition}`);
+      if (!taskColumns.has(name)) db.exec(`ALTER TABLE task_ledger ADD COLUMN ${name} ${definition}`);
     }
+    if (!eventColumns.has('submission_id')) db.exec('ALTER TABLE task_events ADD COLUMN submission_id TEXT');
+    // -1 is migration debt, not a delivery decision. Startup backfills these rows from Pi before accepting new turns.
+    // Keep the marker across a death during migration; all new claims write their own classification explicitly.
+    if (!claimColumns.has('before_admission')) db.exec('ALTER TABLE task_notice_claims ADD COLUMN before_admission INTEGER NOT NULL DEFAULT -1');
+    if (!claimColumns.has('pi_turn')) db.exec('ALTER TABLE task_notice_claims ADD COLUMN pi_turn TEXT');
     // A ledger written by an earlier candidate can hold a resume that was already delivered: the response reached the
-    // child, the slot was cleared, but `execution_kind` stayed 'resume' with no item left to deliver. The scheduler would
-    // read that as an empty resume and fail the Task. The recorded delivery on this Task's own item is the durable
-    // evidence, so the row goes back to a plain start of the SAME execution instead. Nothing is invented for a row without
-    // that evidence: it keeps its shape and is still reported as an unavailable resume.
-    db.exec(`UPDATE tasks SET execution_kind='start', context=NULL,
-      dispatch_pending = CASE WHEN status='running' THEN 1 ELSE dispatch_pending END,
-      dispatch_attempts = CASE WHEN status='running' THEN 0 ELSE dispatch_attempts END,
-      dispatch_epoch = CASE WHEN status='running' THEN dispatch_epoch + 1 ELSE dispatch_epoch END,
+    // child, the slot was cleared, but `execution_kind` stayed 'resume' with no item left to deliver. The loop would read
+    // that as an empty resume and fail the Task. The recorded delivery on this Task's own item is the durable evidence, so
+    // the row goes back to a plain start of the SAME execution instead. Nothing is invented for a row without that
+    // evidence: it keeps its shape and is still reported as an unavailable resume.
+    db.exec(`UPDATE task_ledger SET execution_kind='start', context=NULL,
       next_at = CASE WHEN status='running' THEN 0 ELSE next_at END
       WHERE execution_kind='resume' AND resume_item_id IS NULL AND execution_id IS NOT NULL
         AND status IN ('queued','running')
-        AND EXISTS (SELECT 1 FROM task_inbox_items i WHERE i.task_id = tasks.id AND i.delivered_at IS NOT NULL)`);
+        AND EXISTS (SELECT 1 FROM task_inbox_items i WHERE i.task_id = task_ledger.id AND i.delivered_at IS NOT NULL)`);
+    // A row cancelled by the relay slice left `stop_attempts` behind and no abort debt. The debt is the same fact as the
+    // unconfirmed stop, so it is written for exactly the rows that still owe one.
+    db.exec(`UPDATE task_ledger SET abort_pending = CASE WHEN execution_id IS NOT NULL AND stop_confirmed_at IS NULL THEN 1 ELSE abort_pending END,
+      stop_pending = CASE WHEN execution_id IS NOT NULL AND stop_confirmed_at IS NULL THEN 1 ELSE stop_pending END
+      WHERE status='cancelled' AND stop_confirmed_at IS NULL AND execution_id IS NOT NULL AND abort_pending = 0`);
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');
     throw error;
   }
 
-  const row = db.prepare('SELECT * FROM tasks WHERE id=?');
-  const scoped = db.prepare('SELECT * FROM tasks WHERE id=? AND scope=?');
+  const row = db.prepare('SELECT * FROM task_ledger WHERE id=?');
+  const scoped = db.prepare('SELECT * FROM task_ledger WHERE id=? AND scope=?');
   const itemList = db.prepare('SELECT *, rowid AS seqrowid FROM task_inbox_items WHERE task_id=? ORDER BY rowid DESC LIMIT ?');
   const lastProgress = db.prepare('SELECT note FROM task_progress WHERE task_id=? ORDER BY seq DESC LIMIT 1');
   const lastItem = db.prepare('SELECT id, kind, prompt, status FROM task_inbox_items WHERE task_id=? ORDER BY rowid DESC LIMIT 1');
@@ -263,11 +297,16 @@ export function openTaskStore(db) {
   const addEvent = db.prepare('INSERT INTO task_events(task_id,scope,kind,text,created_at) VALUES(?,?,?,?,?)');
   const openItem = db.prepare(`SELECT * FROM task_inbox_items WHERE task_id=? AND status='open'`);
   const item = db.prepare('SELECT * FROM task_inbox_items WHERE id=?');
-  const setStatus = db.prepare(`UPDATE tasks SET status=?, execution_kind=?, resume_item_id=?, context=?, claim_at=?, heartbeat_at=?,
-    next_at=?, dispatch_pending=0, claim_expires=NULL, updated_at=? WHERE id=?`);
+  const hasTable = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
+  const rowPiTurn = "NULLIF(t.pi_turn, ''), t.client_id";
+  // A migrated claim names the store's key, not necessarily Pi's ID. Use the same turn row as authority repair,
+  // without overwriting the claim's NULL pi_turn, which marks the legacy receipt format.
+  function noticeClaimTurnLookup() {
+    return hasTable.get('turns')
+      ? { id: `COALESCE(c.pi_turn, ${rowPiTurn}, c.turn)`, join: 'LEFT JOIN turns t ON t.id = c.turn AND c.pi_turn IS NULL' }
+      : { id: 'COALESCE(c.pi_turn, c.turn)', join: '' };
+  }
 
-  const ACTIVE_STATES = ['queued', 'running', 'waiting'];
-  const HISTORY_STATES = ['done', 'failed', 'cancelled'];
   const summary = (task, now) => ({
     ...taskView(task, now),
     ...(lastProgress.get(task.id) && { progress: lastProgress.get(task.id).note }),
@@ -285,7 +324,7 @@ export function openTaskStore(db) {
     if (text) { filters.push('(title LIKE ? OR input LIKE ?)'); values.push(`%${text}%`, `%${text}%`); }
     if (before !== undefined) { filters.push('rowid<?'); values.push(before); }
     return {
-      sql: `SELECT *, rowid AS seqrowid FROM tasks WHERE ${filters.join(' AND ')} ORDER BY ${order} LIMIT ?`,
+      sql: `SELECT *, rowid AS seqrowid FROM task_ledger WHERE ${filters.join(' AND ')} ORDER BY ${order} LIMIT ?`,
       values: [...values, Math.min(Math.max(limit, 1), MAX_LIST)],
     };
   }
@@ -314,29 +353,8 @@ export function openTaskStore(db) {
     return value;
   }
 
-  // A report that names its admission marks the row as writing under the versioned contract, before anything else is done
-  // with it: a finish that lands before the dispatch acknowledgement, or whose acknowledgement was lost, still records
-  // that this execution speaks the contract. Returns true when the report was versioned at all.
-  function markAdmission(taskId, run) {
-    if (admissionRun(run) === undefined) return false;
-    db.prepare('UPDATE tasks SET admission_contract=? WHERE id=? AND admission_contract<?')
-      .run(ADMISSION_CONTRACT, taskId, ADMISSION_CONTRACT);
-    return true;
-  }
-
-  // Once an execution has negotiated the versioned contract, a result that names no admission cannot be attributed: after
-  // a takeover it may belong to the admission the takeover withdrew. It is refused rather than applied to the live one.
-  function requireAdmission(task, versioned, what) {
-    if (!versioned && task.admission_contract >= ADMISSION_CONTRACT) {
-      throw bad(409, `This execution reports versioned admissions; this ${what} does not name one`);
-    }
-  }
-
-  // The current execution is the only writer allowed to change a non-terminal Task. The Task stays `running` while the
-  // relay retries an unacknowledged dispatch or resume, so a valid write from that same execution is accepted instead of
-  // being rejected by a transient delivery state. A yielded Task (`waiting`) still refuses progress and new items, and a
-  // stale execution or a terminal Task always conflicts. `allowQueued` is for a settle that legitimately lands while a
-  // response is queued for the same execution, before the scheduler claims it again.
+  // The current execution is the only writer allowed to change a non-terminal Task. `allowQueued` is for a settle that
+  // legitimately lands while a response is queued for the same execution, before the loop claims it again.
   function fenced(taskId, executionId, { allowQueued = false } = {}) {
     const task = row.get(taskId);
     if (!task) throw bad(404, 'Task not found');
@@ -346,6 +364,115 @@ export function openTaskStore(db) {
     if (allowQueued && task.status === 'queued') return task;
     throw bad(409, 'Execution is not running');
   }
+
+  // The fence, in one place and exact (design §11 D1). The ledger owns the identity of the submission it admitted, and every
+  // fenced write must name exactly that one: a named identity must equal the recorded one, and silence is never agreement.
+  // Three states refuse instead of passing:
+  //
+  //   - `admission_withdrawn` - the submission existed and ended, so nothing may speak for this execution until a newer one
+  //     is recorded;
+  //   - `admission_pending` - an admission is in flight and the identity of the submission it will place is not known yet,
+  //     so no report can be attributed to it;
+  //   - NULL with neither flag - the window a claim opens, before anything was admitted. This is the only "fence with no
+  //     opinion" state, and it still refuses: a caller that cannot name its submission is not the execution's writer.
+  //
+  // There is therefore no unnamed path through the fence at all. `settle`, `park`, `acceptFinish` and `progress` all require
+  // the exact identity, and a receipt replay is answered by the identity the receipt itself recorded rather than by re-reading
+  // a row that may since have moved on. `progress` is the fourth fenced write: a note is not exempt from attribution just
+  // because it is only a liveness signal, and its lease renewal is the same write's - so a renewal can only ever extend a
+  // lease for an admission this ledger has already recorded, never keep an admission in flight alive.
+  function submissionFence(task, submissionId) {
+    // A withdrawn admission is not "no admission yet": the submission existed and ended, so nothing may speak for this
+    // execution until a newer one is recorded. This is what separates a retirement from a claim's empty window.
+    if ((task.admission_withdrawn ?? 0) === 1) throw bad(409, 'This execution has no admission to settle');
+    // An admission is between its authorisation and its recording. Fail closed rather than treating the cleared identity as
+    // "no submission yet": the caller could be reporting for the submission this one replaces.
+    if ((task.admission_pending ?? 0) === 1) throw bad(409, 'An admission is in progress for this execution');
+    const admitted = submissionIdentity(task.admitted_submission_id);
+    if (admitted === undefined) throw bad(409, 'This execution has not admitted a submission yet');
+    // The identity is stored as text, so it is compared as text: Pi's own ids are opaque, and some storages hand them back
+    // as numbers, which a TEXT column would round-trip as `12.0`.
+    if (submissionIdentity(submissionId) !== admitted) {
+      throw bad(409, 'This settlement does not name the submission this execution admitted');
+    }
+    return admitted;
+  }
+
+  function settleIn({ taskId, executionId, outcome, summary, deliveredItems = [], key, submissionId, now, settledBy }) {
+    const task = row.get(taskId);
+    // Delivery is recorded only from the child's own durable receipt for that item. A settle can land while the answer is
+    // still queued, so the settle alone proves nothing about delivery; the outcome is recorded either way, and the two
+    // facts never collapse into one. The accepted finish may already have cleared the resume slot, so the receipt is
+    // matched against this Task's items, not only the current resume slot.
+    const stampDeliveries = () => {
+      if (!task || task.execution_id !== executionId) return;
+      for (const itemId of deliveredItems) {
+        db.prepare(`UPDATE task_inbox_items SET delivered_at=? WHERE id=? AND task_id=? AND delivered_at IS NULL`)
+          .run(iso(now), itemId, taskId);
+      }
+    };
+    const previous = receipt(key, taskId, 'settle');
+    if (previous) {
+      // A replay repeats no outward effect and is answered by its own receipt, never by the row: the row the first attempt
+      // produced is terminal, and the identity that produced it is the one the receipt recorded. The two refusals a fresh
+      // write makes still apply - an admission in flight cannot be attributed to anything, and a settlement that does not
+      // name the recorded submission is not this settlement, however far the row has moved since.
+      if (!task) throw bad(404, 'Task not found');
+      if ((task.admission_pending ?? 0) === 1) throw bad(409, 'An admission is in progress for this execution');
+      const recorded = submissionIdentity(previous.submissionId);
+      if (recorded === undefined || submissionIdentity(submissionId) !== recorded) {
+        throw bad(409, 'This settlement does not name the submission that produced its receipt');
+      }
+      // Evidence that arrives with a retried settle is still recorded, but only for the submission the receipt says settled.
+      if (deliveredItems.length > 0) stampDeliveries();
+      return previous;
+    }
+    const fencedTask = fenced(taskId, executionId, { allowQueued: true });
+    if (!['done', 'failed'].includes(outcome)) throw bad(400, 'Invalid outcome');
+    const settledSubmission = submissionFence(fencedTask, submissionId);
+    // Only after the fence has spoken: a report from a submission this execution never admitted stamps nothing.
+    stampDeliveries();
+    // A bare final turn is success only for a genuinely legacy assignment: a row that records no pinned snapshot, no
+    // profile, no review binding, and no pull-request requirement. Anything structured succeeds only through an
+    // accepted finish, whose evidence this ledger validated. This is independent of `finish_required`, so a migrated or
+    // hand-edited row can never bare-settle its way around a required pull request or a pinned assignment.
+    const legacyBareFinal = fencedTask.finish_required === 0 && fencedTask.requires_pr !== 1 &&
+      !fencedTask.blueprint_snapshot && !fencedTask.profile_snapshot && !fencedTask.review_snapshot;
+    if (outcome === 'done' && !fencedTask.finish_accepted_at && !legacyBareFinal) {
+      throw bad(409, 'Finish is required before a Task can succeed');
+    }
+    // An accepted finish is a one-way terminal boundary. A later failure report cannot downgrade it; the child must retry
+    // the done settle instead.
+    if (outcome !== 'done' && fencedTask.finish_accepted_at) {
+      throw bad(409, 'Finish was accepted; this Task cannot be recorded as failed');
+    }
+    // A terminal row holds no lease and no fence: the claim it recorded was the claim that just ended.
+    db.prepare(`UPDATE task_ledger SET status=?, outcome=?, failure=?, execution_kind='start', resume_item_id=NULL, context=NULL,
+      admission_pending=0, claim_at=NULL, claim_expires=NULL, next_at=0, blocked_reason=NULL, updated_at=? WHERE id=?`)
+      .run(outcome, outcome === 'done' ? plain(summary, MAX_SUMMARY) : null,
+        outcome === 'failed' ? plain(summary, MAX_SUMMARY) : null, iso(now), taskId);
+    addEvent.run(taskId, fencedTask.scope, 'outcome',
+      outcome === 'done' ? `Task “${fencedTask.title}” finished.` : `Task “${fencedTask.title}” failed.`, iso(now));
+    return remember(key, taskId, 'settle', { status: outcome, submissionId: settledSubmission, ...(settledBy && { settledBy }) }, now);
+  }
+
+  // The authorisation of one admission, in one ledger read (the closure form, so `beginAdmission` below cannot be called
+  // with a different receiver). The tombstone is the ledger's own fact, so a dispatch that races a cancellation is refused
+  // here - before anything is asked of Pi, and never by consulting Pi's document, which the abort debt updates later
+  // (design §4 T6).
+  function admissionTarget(taskId, executionId) {
+    const task = row.get(taskId);
+    if (!task) return { allowed: false, reason: 'missing' };
+    if (task.status === 'cancelled') return { allowed: false, reason: 'cancelled' };
+    if (task.status !== 'running' || task.execution_id !== executionId) return { allowed: false, reason: 'not_current' };
+    if (task.finish_accepted_at) return { allowed: false, reason: 'finished' };
+    return { allowed: true, task };
+  }
+
+  // Compare the exact submission after a Pi probe, inside the ledger write. An execution can still own a newer
+  // submission (or an admission in flight) without changing execution_id.
+  const matchesAdmission = (task, expected) =>
+    expected === undefined || (task.admission_pending === 0 && task.admitted_submission_id === expected);
 
   return {
     db,
@@ -361,7 +488,7 @@ export function openTaskStore(db) {
         }
         const id = newId();
         const createdAt = iso(now);
-        db.prepare(`INSERT INTO tasks(id,scope,owner,agent,origin_turn_id,title,input,blueprint_id,blueprint_revision,
+        db.prepare(`INSERT INTO task_ledger(id,scope,owner,agent,origin_turn_id,title,input,blueprint_id,blueprint_revision,
           blueprint_snapshot,profile_snapshot,review_snapshot,requires_pr,status,finish_required,not_before,execution_kind,created_at,updated_at)
           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?, 'queued', ?, ?, 'start', ?, ?)`)
           .run(id, scope, owner, agent, originTurnId, plain(title, MAX_TITLE), plain(input, MAX_INPUT),
@@ -400,7 +527,7 @@ export function openTaskStore(db) {
     },
 
     blueprints(scope) {
-      return db.prepare(`SELECT DISTINCT blueprint_id FROM tasks WHERE scope=? AND blueprint_id IS NOT NULL
+      return db.prepare(`SELECT DISTINCT blueprint_id FROM task_ledger WHERE scope=? AND blueprint_id IS NOT NULL
         ORDER BY blueprint_id LIMIT 32`).all(scope).map(row => row.blueprint_id);
     },
 
@@ -413,159 +540,189 @@ export function openTaskStore(db) {
     // Open Inbox items of one conversation, for the web Inbox. Only the owner's own scope is visible.
     openItems(scope) {
       return db.prepare(`SELECT i.id, i.task_id, i.kind, i.prompt, i.created_at, t.title FROM task_inbox_items i
-        JOIN tasks t ON t.id=i.task_id WHERE t.scope=? AND i.status='open' ORDER BY i.rowid DESC LIMIT ?`)
+        JOIN task_ledger t ON t.id=i.task_id WHERE t.scope=? AND i.status='open' ORDER BY i.rowid DESC LIMIT ?`)
         .all(scope, MAX_ITEMS).map(item => ({
           id: item.id, taskId: item.task_id, taskTitle: item.title, kind: item.kind, prompt: item.prompt,
           createdAt: item.created_at,
         }));
     },
 
-    // The one place a Task becomes eligible for execution. The claim and the execution identity land together, so a
-    // dispatch retry reuses the same execution ID and the worker admits the same child submission instead of a second.
+    // The one place a Task becomes eligible for execution. The claim and the execution identity land together, and so does
+    // the *obligation*: `admitted_submission_id` is cleared here, before anything is admitted, so the fence fails closed for
+    // the whole window, and `next_at=0` makes the row due for `dueIntents` in the same transaction. A crash after this
+    // commit therefore leaves a running row owing one admission under an identity that is already recorded - never a lost
+    // claim and never a second execution.
     claim(now) {
       return transaction(() => {
-        const next = db.prepare(`SELECT * FROM tasks WHERE status='queued' AND not_before<=? AND next_at<=?
+        const next = db.prepare(`SELECT * FROM task_ledger WHERE status='queued' AND not_before<=? AND next_at<=?
           ORDER BY not_before, rowid LIMIT 1`).get(now, now);
         if (!next) return undefined;
-        // A retry of a dispatch that may already have reached the worker keeps its execution identity, so the worker
-        // admits the same child submission instead of starting a second one. Only a Task without one mints a new ID.
+        // A retry of a resume keeps its execution identity, so the same child is continued instead of a second one being
+        // started. Only a Task without one mints a new ID - and a new execution is a new run, so its restart count starts
+        // over and the fence it inherits is none.
         const executionId = next.execution_id ?? newId();
-        // A new execution identity starts a new admission sequence, so its fence starts over, and it has not negotiated
-        // the versioned admission contract yet: a fresh execution may legitimately run on a worker that was rolled back.
-        // A retry of the same execution keeps both what it already earned.
-        const runFence = next.execution_id == null ? 0 : next.run_fence ?? 0;
-        const admissionContract = next.execution_id == null ? 0 : next.admission_contract ?? 0;
-        // `dispatch_pending` is the durable marker that an outbound RPC is owed for this execution identity. It survives
-        // a relay restart, so a claim committed just before a crash is re-driven with the same IDs instead of being lost.
-        // The claim is not an acknowledgement: a visible block stays until the matching dispatch/resume ACK clears it.
-        // Each claim opens a new dispatch obligation. Its epoch travels with the RPC the relay sends, so a late
-        // acknowledgement of an older obligation can never clear a newer one.
-        //
-        // The claim also opens the window design §11 D1 names: the identity of the submission about to be admitted is
-        // cleared here, before anything is admitted, so no settlement can be attributed to the submission this claim is
-        // replacing. Recording the new identity is not possible from this process: the worker holds it and never reports it
-        // (see `ackDispatch`), so the column stays NULL and refuses everything, which is the fail-closed side of D1.
-        const changed = db.prepare(`UPDATE tasks SET status='running', execution_id=?, claim_at=?, heartbeat_at=?, next_at=0,
-          claim_expires=?, admitted_submission_id=NULL,
-          dispatch_pending=1, dispatch_attempts=0, dispatch_epoch=dispatch_epoch+1, run_fence=?, admission_contract=?,
-          updated_at=? WHERE id=? AND status='queued' AND not_before<=?`)
-          .run(executionId, now, now, now + CLAIM_LEASE_MS, runFence, admissionContract, iso(now), next.id, now);
+        const fresh = next.execution_id == null;
+        const changed = db.prepare(`UPDATE task_ledger SET status='running', execution_id=?, claim_at=?, claim_expires=?,
+          admitted_submission_id=NULL, next_at=0, attempts=?, updated_at=?
+          WHERE id=? AND status='queued' AND not_before<=?`)
+          .run(executionId, now, now + CLAIM_LEASE_MS, fresh ? 0 : (next.attempts ?? 0), iso(now), next.id, now);
         if (changed.changes !== 1) return undefined;
         return row.get(next.id);
       });
     },
 
-    // An unacknowledged dispatch or resume keeps the Task running with the same execution identity and stays pending.
-    // It is retried after a backoff; nothing about the execution is replaced.
-    retryDispatch(taskId, executionId, now, reason = null, { epoch } = {}) {
+    // The admissions this ledger owes: a running row with no recorded submission. That is the durable start/resume intent
+    // (design §4 T1, T3) - the column the relay's `dispatch_pending`/`dispatch_epoch` pair existed to simulate across a wire
+    // that no longer exists. `next_at` is local backoff, so a transient refusal is retried without replacing the execution.
+    dueIntents(now, limit = 8) {
+      return db.prepare(`SELECT * FROM task_ledger WHERE status='running' AND admitted_submission_id IS NULL AND next_at<=?
+        ORDER BY claim_at, rowid LIMIT ?`).all(now, Math.min(Math.max(limit, 1), 32));
+    },
+
+    admissionTarget({ taskId, executionId }) {
+      return admissionTarget(taskId, executionId);
+    },
+
+    // Opening the admission window. The clear-first transaction of design §11 D1 happens here, together with the read that
+    // authorises it: the old identity is gone before Pi commits, so nothing stale can settle against the new submission,
+    // and `admission_pending` makes the window refuse instead of reading as "no admission yet".
+    beginAdmission({ taskId, executionId, now = Date.now() }) {
       return transaction(() => {
-        const task = row.get(taskId);
-        if (!task || task.status !== 'running' || task.execution_id !== executionId) return false;
-        // The accepted finish is the durable terminal boundary. A lost acknowledgement, an exhausted retry budget, or a
-        // lost answer must not downgrade it to a failure: settle it from the receipt instead, whatever obligation the
-        // caller thought it was retrying.
-        if (task.finish_accepted_at) {
-          db.prepare(`UPDATE tasks SET status='done', outcome=?, failure=NULL, execution_kind='start', resume_item_id=NULL,
-            context=NULL, claim_at=NULL, claim_expires=NULL, dispatch_pending=0, dispatch_epoch=dispatch_epoch+1, next_at=0, blocked_reason=NULL, updated_at=? WHERE id=?`)
-            .run(plain(task.finish_summary ?? 'The Task finished.', MAX_SUMMARY), iso(now), taskId);
-          addEvent.run(taskId, task.scope, 'outcome', `Task “${task.title}” finished.`, iso(now));
-          return 'settled';
-        }
-        // The retry belongs to the obligation that failed. A newer block, response, or finish already replaced it, so this
-        // late report must not reset its backoff or hide it.
-        if (epoch !== undefined && task.dispatch_epoch !== epoch) return false;
-        const attempts = task.dispatch_attempts + 1;
-        if (attempts > MAX_DISPATCH_ATTEMPTS) {
-          db.prepare(`UPDATE tasks SET status='failed', failure=?, outcome=NULL, execution_kind='start', resume_item_id=NULL,
-            context=NULL, claim_at=NULL, claim_expires=NULL, dispatch_pending=0, next_at=0, updated_at=? WHERE id=?`).run(
-            plain(reason ?? 'The worker did not accept the execution.', MAX_NOTE), iso(now), taskId);
-          addEvent.run(taskId, task.scope, 'outcome', `Task “${task.title}” failed.`, iso(now));
-          return 'failed';
-        }
-        db.prepare(`UPDATE tasks SET dispatch_pending=1, dispatch_attempts=?, next_at=?, updated_at=? WHERE id=?`)
-          .run(attempts, now + delay(attempts), iso(now), taskId);
-        return 'pending';
+        const target = admissionTarget(taskId, executionId);
+        if (!target.allowed) return target;
+        db.prepare(`UPDATE task_ledger SET admitted_submission_id=NULL, admission_pending=1, admission_withdrawn=0,
+          updated_at=? WHERE id=?`).run(iso(now), taskId);
+        return { allowed: true };
       });
     },
 
-    // A running Task whose outbound RPC is owed and due: a dispatch, or the delivery of an Inbox response.
-    dueDispatch(now, limit = 4) {
-      return db.prepare(`SELECT * FROM tasks WHERE status='running' AND dispatch_pending=1 AND next_at<=?
-        ORDER BY claim_at, rowid LIMIT ?`).all(now, Math.min(Math.max(limit, 1), 16));
-    },
-
-    // The worker accepted the RPC for exactly this dispatch obligation. A late acknowledgement from an earlier attempt
-    // (an answer still in flight when the worker reported a block, a newer response, or an accepted finish) must not
-    // clear the newer recovery, so the epoch identifies the obligation, not only the execution identity. The worker also
-    // reports the admission that is current after handling the RPC: that is the durable record of a continuation admitted
-    // for the same execution, and it becomes the fence, so a settlement from an older admission is refused instead of
-    // ending live work. The fence only ever moves forward, so an acknowledgement that repeats an admission keeps it
-    // current but never reopens one that a block or a takeover already withdrew.
-    //
-    // What the acknowledgement does NOT carry is the identity of the submission that admission placed: `run` is the
-    // admission's ordinal (1, 2, 3 ...), and the submission id belongs to the pod's own record. So `admitted_submission_id`
-    // is not written here. The column stays NULL after a claim, which is the state design §11 D1 calls fail-closed, and it
-    // is filled on the first acknowledgement that names a submission - which only the pod can send, because only the pod
-    // knows one. Writing the ordinal into it would put a value the fence could never match in a column the fence compares
-    // exactly, so the column is left alone instead.
-    ackDispatch(taskId, executionId, epoch, now = Date.now(), run) {
-      if (!Number.isSafeInteger(epoch)) return false;
+    // An admission that landed, in this process, under this execution. The identity is recorded *after* the admission and is
+    // the only value a settlement may name from then on (design §11 D1). `itemId` is the answer a resume delivered: its
+    // receipt and the cleared resume slot are the durable proof, and they commit here with the identity. `clearBlock`
+    // is passed by a continuation, which is what a visible block was waiting for.
+    recordAdmission({ taskId, executionId, submissionId, itemId, clearBlock = false, expectedSubmissionId, now = Date.now() }) {
       return transaction(() => {
-        const changed = db.prepare(`UPDATE tasks SET dispatch_pending=0, dispatch_attempts=0, next_at=0, blocked_reason=NULL, updated_at=?
-          WHERE id=? AND execution_id=? AND status='running' AND dispatch_pending=1 AND dispatch_epoch=?`)
-          .run(iso(now), taskId, executionId, epoch);
-        if (changed.changes !== 1) return false;
-        if (markAdmission(taskId, run)) {
-          db.prepare('UPDATE tasks SET run_fence=MAX(run_fence,?) WHERE id=?').run(run, taskId);
+        const task = row.get(taskId);
+        if (!task || task.status !== 'running' || task.execution_id !== executionId || !matchesAdmission(task, expectedSubmissionId)) return false;
+        // An admission records the identity Pi gave it. Nothing is recorded from silence: `undefined` is not a submission,
+        // and turning it into the text "undefined" would fabricate one.
+        const admitted = submissionIdentity(submissionId);
+        if (admitted === undefined) return false;
+        db.prepare(`UPDATE task_ledger SET admitted_submission_id=?, admission_withdrawn=0, admission_pending=0, claim_expires=?,
+          next_at=0, blocked_reason=CASE WHEN ? THEN NULL ELSE blocked_reason END, updated_at=? WHERE id=?`)
+          .run(admitted, now + CLAIM_LEASE_MS, clearBlock ? 1 : 0, iso(now), taskId);
+        if (itemId) {
+          db.prepare(`UPDATE task_inbox_items SET delivered_at=? WHERE id=? AND task_id=? AND delivered_at IS NULL`)
+            .run(iso(now), itemId, taskId);
+          // Clearing the resume slot also returns the Task to a plain start, so a later recovery reattaches to the same
+          // admitted execution instead of scheduling an empty resume with no item left to deliver.
+          db.prepare(`UPDATE task_ledger SET resume_item_id=NULL, execution_kind='start' WHERE id=? AND resume_item_id=?`)
+            .run(taskId, itemId);
         }
         return true;
       });
     },
 
-    // A recoverable refusal (an unavailable profile, a lost worktree, a worker that predates this Task protocol) keeps
-    // the Task running but blocks dispatch with a visible reason. It is retried with a bounded backoff; restoring the
-    // worker/profile/workspace makes the same execution eligible again. It never substitutes another selection.
-    block(taskId, executionId, reason, now = Date.now(), retryAfterMs = 60_000, { epoch, run, withdraw = false } = {}) {
+    // Every live execution whose lease has run out. The tick reads each one back from Pi: this is a question, never a
+    // verdict (design §11 D5).
+    dueLease(now, limit = 8) {
+      return db.prepare(`SELECT * FROM task_ledger WHERE status='running' AND admitted_submission_id IS NOT NULL
+        AND (claim_expires IS NULL OR claim_expires<=?) ORDER BY claim_expires, rowid LIMIT ?`)
+        .all(now, Math.min(Math.max(limit, 1), 32));
+    },
+
+    // Pi still holds the submission: renew the lease the claim recorded. This is the replacement for the deleted heartbeat
+    // loop - a renewal site that is the scheduler's, not the child's - and it is the only thing a lease expiry may lead to
+    // when the child is alive.
+    reclaimReattach({ taskId, executionId, expectedSubmissionId, now = Date.now() }) {
+      const changed = db.prepare(`UPDATE task_ledger SET claim_expires=?, updated_at=? WHERE id=? AND execution_id=? AND status='running'
+        AND (? IS NULL OR (admission_pending=0 AND admitted_submission_id=?))`)
+        .run(now + CLAIM_LEASE_MS, iso(now), taskId, executionId, expectedSubmissionId ?? null, expectedSubmissionId ?? null);
+      return changed.changes === 1;
+    },
+
+    // Pi answered `aborted`: the submission was withdrawn before it was ever placed, so nothing ran and nothing was
+    // delivered. The *initial* requestId is spent, so a new submission is only ever admitted under a restart requestId
+    // derived from this count (design §4 T4). The obligation is re-opened and the fence cleared; a settlement from the
+    // submission that never ran is refused from that instant.
+    reclaimResubmit({ taskId, executionId, expectedSubmissionId, now = Date.now() }) {
       return transaction(() => {
         const task = row.get(taskId);
-        if (!task || task.status !== 'running' || task.execution_id !== executionId || task.finish_accepted_at) return false;
-        if (epoch !== undefined && task.dispatch_epoch !== epoch) return false;
+        if (!task || task.status !== 'running' || task.execution_id !== executionId || !matchesAdmission(task, expectedSubmissionId)) return false;
+        const attempts = (task.attempts ?? 0) + 1;
+        // A withdrawn submission is not a settlement's business until the restart admission lands.
+        db.prepare(`UPDATE task_ledger SET admitted_submission_id=NULL, admission_withdrawn=1, admission_pending=0, attempts=?,
+          claim_expires=NULL, next_at=?, updated_at=? WHERE id=?`).run(attempts, now + delay(attempts), iso(now), taskId);
+        return true;
+      });
+    },
+
+    // A record that is genuinely gone. The Task ends with that reason; nothing is replaced by a fresh execution, because a
+    // new child would be a different run of work nobody can prove the state of (design §5 "When Pi cannot answer").
+    reclaimLost({ taskId, executionId, reason, expectedSubmissionId, now = Date.now() }) {
+      return transaction(() => {
+        const task = row.get(taskId);
+        if (!task || task.status !== 'running' || task.execution_id !== executionId || !matchesAdmission(task, expectedSubmissionId)) return false;
+        db.prepare(`UPDATE task_ledger SET status='failed', outcome=NULL, failure=?, execution_kind='start', resume_item_id=NULL,
+          admission_pending=0, context=NULL, claim_at=NULL, claim_expires=NULL, next_at=0, blocked_reason=NULL, updated_at=? WHERE id=?`)
+          .run(plain(reason, MAX_NOTE), iso(now), taskId);
+        addEvent.run(taskId, task.scope, 'outcome', `Task “${task.title}” failed: ${plain(reason, MAX_NOTE)}`, iso(now));
+        return true;
+      });
+    },
+
+    // An obligation that is owed but not yet due: a resume whose child has not parked, a pre-admission refusal that has to
+    // wait for a workspace. It is not a block - nothing is wrong with the Task that the owner should read - so it records no
+    // reason and shows nothing; only the retry horizon moves.
+    deferIntent({ taskId, executionId, ms = 1_000, now = Date.now() }) {
+      const changed = db.prepare(`UPDATE task_ledger SET next_at=?, updated_at=?
+        WHERE id=? AND execution_id=? AND status='running' AND admitted_submission_id IS NULL`)
+        .run(now + Math.min(Math.max(ms, 100), 300_000), iso(now), taskId, executionId);
+      return changed.changes === 1;
+    },
+
+    // A recoverable refusal (an unavailable profile, a lost worktree, a workspace that moved) keeps the Task running with a
+    // visible reason. `withdraw` is the worker's own distinction between a retirement and an observation: a submission that
+    // has ended is withdrawn - its identity cleared, which refuses any settlement still in flight from it, and the intent
+    // re-opened so the same execution is continued after the backoff - while a temporary condition on a live submission is
+    // only recorded, leaving that submission the authority to finish.
+    block({ taskId, executionId, reason, now = Date.now(), retryAfterMs = 60_000, withdraw = false, expectedSubmissionId }) {
+      return transaction(() => {
+        const task = row.get(taskId);
+        if (!task || task.status !== 'running' || task.execution_id !== executionId || task.finish_accepted_at ||
+            !matchesAdmission(task, expectedSubmissionId)) return false;
         const first = task.blocked_reason !== reason;
-        const versioned = markAdmission(taskId, run);
-        // A block schedules a new recovery obligation, so it opens its own epoch: the dispatch or resume RPC that is still
-        // in flight belongs to the previous one and its acknowledgement must not clear this block.
-        //
-        // The run it names is only withdrawn when the worker says that admission is retired: its submission has ended and
-        // nothing will write from it again. Then only a newer admission may settle this Task, and a settlement from the
-        // retired run that is already in flight is refused. A block that reports a temporary condition on a submission
-        // that is still live is an observation: it is visible and it schedules the retry, but it leaves that submission's
-        // authority alone, so restoring the condition lets the very same run finish instead of stranding it behind a fence
-        // that no later admission will ever move.
-        const runFence = versioned ? (withdraw ? run + 1 : run) : 0;
-        db.prepare(`UPDATE tasks SET blocked_reason=?, dispatch_pending=1, dispatch_attempts=0, dispatch_epoch=dispatch_epoch+1,
-          run_fence=MAX(run_fence,?), next_at=?, updated_at=? WHERE id=?`)
-          .run(plain(reason, MAX_NOTE), runFence, now + Math.min(Math.max(retryAfterMs, 1_000), 300_000), iso(now), taskId);
+        const backoff = Math.min(Math.max(retryAfterMs, 1_000), 300_000);
+        db.prepare(`UPDATE task_ledger SET blocked_reason=?, next_at=CASE WHEN ? THEN ? ELSE next_at END,
+          admitted_submission_id=CASE WHEN ? THEN NULL ELSE admitted_submission_id END,
+          admission_withdrawn=CASE WHEN ? THEN 1 ELSE admission_withdrawn END,
+          admission_pending=CASE WHEN ? THEN 0 ELSE admission_pending END,
+          claim_expires=CASE WHEN ? THEN NULL ELSE claim_expires END, updated_at=? WHERE id=?`)
+          .run(plain(reason, MAX_NOTE), withdraw ? 1 : 0, now + backoff, withdraw ? 1 : 0, withdraw ? 1 : 0, withdraw ? 1 : 0,
+            withdraw ? 1 : 0, iso(now), taskId);
         if (first) addEvent.run(taskId, task.scope, 'blocked', `Task “${task.title}” is blocked: ${plain(reason, MAX_NOTE)}`, iso(now));
         return true;
       });
     },
 
-    park({ taskId, executionId, kind, prompt, key, now = Date.now(), run }) {
+    park({ taskId, executionId, kind, prompt, key, submissionId, now = Date.now() }) {
       return transaction(() => {
         const previous = receipt(key, taskId, 'inbox');
         if (previous) return previous;
         const task = fenced(taskId, executionId);
-        // An Inbox item is a durable suspension of the Task, so it belongs to exactly one admission: a park that cannot name
-        // it after the versioned contract is negotiated may be a withdrawn submission's, and it would suspend the live one.
-        const versioned = markAdmission(taskId, run);
-        requireAdmission(task, versioned, 'Inbox item');
-        if (versioned && task.run_fence > run) throw bad(409, 'This Inbox item belongs to a submission that is no longer current');
+        // An Inbox item suspends the Task, so it belongs to exactly one admission: a park from a submission a retirement
+        // withdrew must not suspend the one that replaced it (§11 D1).
+        submissionFence(task, submissionId);
         if (task.finish_accepted_at) throw bad(409, 'Finish was accepted; this execution cannot open another Inbox item');
         if (openItem.get(taskId)) throw bad(409, 'This task already has an open Inbox item');
         const id = newId();
         db.prepare('INSERT INTO task_inbox_items(id,task_id,kind,prompt,status,created_at) VALUES(?,?,?,?, \'open\', ?)')
           .run(id, taskId, kind, plain(prompt, MAX_PROMPT), iso(now));
-        setStatus.run('waiting', 'resume', id, null, null, now, 0, iso(now), taskId);
+        // A parked Task is waiting for a person, and a person may take a day: the lease is released rather than allowed to
+        // expire on work nobody is running (design §4 T2).
+        db.prepare(`UPDATE task_ledger SET status='waiting', execution_kind='resume', resume_item_id=?, context=?, claim_at=NULL,
+          claim_expires=NULL, next_at=0, updated_at=? WHERE id=?`)
+          .run(id, null, iso(now), taskId);
         const text = kind === 'question'
           ? `Task “${task.title}” is waiting for input: ${plain(prompt, MAX_NOTE)}`
           : `Task “${task.title}” submitted a report for review: ${plain(prompt, MAX_NOTE)}`;
@@ -574,82 +731,44 @@ export function openTaskStore(db) {
       });
     },
 
-    progress({ taskId, executionId, note, key, now = Date.now() }) {
+    // A progress note is a report from one submission, so it is fenced exactly like every other write: an unnamed note is
+    // refused, and so is one from the submission an admission is in the middle of replacing. The lease renewal below is the
+    // same write's, which is why it cannot be used to keep an admission alive: by the time it runs, the admission this note
+    // names is already recorded, never in flight.
+    progress({ taskId, executionId, note, key, submissionId, now = Date.now() }) {
       return transaction(() => {
         const previous = receipt(key, taskId, 'progress');
         if (previous) return previous;
         const task = fenced(taskId, executionId);
+        submissionFence(task, submissionId);
         if (task.finish_accepted_at) throw bad(409, 'Finish was accepted; this execution can no longer report progress');
         db.prepare('INSERT INTO task_progress(task_id,execution_id,note,created_at) VALUES(?,?,?,?)')
           .run(taskId, executionId, plain(note, MAX_NOTE), iso(now));
-        // A report from the execution itself is the existing liveness signal, so it renews the claim lease beside the
-        // heartbeat it already records.
-        db.prepare('UPDATE tasks SET heartbeat_at=?, claim_expires=?, updated_at=? WHERE id=?')
-          .run(now, now + CLAIM_LEASE_MS, iso(now), taskId);
+        // A report from the execution itself is a liveness signal, so it renews the lease. The tick is the other renewal
+        // site and the only one that runs when the child says nothing.
+        db.prepare('UPDATE task_ledger SET claim_expires=?, updated_at=? WHERE id=? AND status=\'running\'')
+          .run(now + CLAIM_LEASE_MS, iso(now), taskId);
         return remember(key, taskId, 'progress', { ok: true }, now);
       });
     },
 
-    heartbeat({ taskId, executionId, now = Date.now() }) {
-      // The worker's own heartbeat route is the only periodic report a running execution makes, so it is what renews the
-      // claim lease. Nothing enforces the lease yet; recording the renewal now is what makes it enforceable later.
-      const changed = db.prepare(`UPDATE tasks SET heartbeat_at=?, claim_expires=? WHERE id=? AND status='running' AND execution_id=?`)
-        .run(now, now + CLAIM_LEASE_MS, taskId, executionId);
-      return changed.changes === 1;
-    },
-
-    // The worker refused an execution for a reason no retry can fix, such as a pinned blueprint revision it no longer
-    // has. The Task ends failed with that reason instead of running something else.
-    failExecution(taskId, executionId, reason, now = Date.now()) {
-      return transaction(() => {
-        const task = row.get(taskId);
-        if (!task || task.status !== 'running' || task.execution_id !== executionId || task.finish_accepted_at) return false;
-        db.prepare(`UPDATE tasks SET status='failed', outcome=NULL, failure=?, execution_kind='start', resume_item_id=NULL,
-          context=NULL, claim_at=NULL, claim_expires=NULL, dispatch_pending=0, dispatch_epoch=dispatch_epoch+1, next_at=0, blocked_reason=NULL, updated_at=? WHERE id=?`).run(plain(reason, MAX_NOTE), iso(now), taskId);
-        addEvent.run(taskId, task.scope, 'outcome', `Task “${task.title}” failed.`, iso(now));
-        return true;
-      });
-    },
-
-    meta(id) {
-      const task = row.get(id);
-      return task && {
-        agent: task.agent, scope: task.scope, status: task.status, executionId: task.execution_id,
-        finishAccepted: Boolean(task.finish_accepted_at), finishSummary: task.finish_summary ?? null,
-        blocked: task.blocked_reason ?? null, handoff: task.handoff_evidence ? JSON.parse(task.handoff_evidence) : null,
-        review: task.review_snapshot ? JSON.parse(task.review_snapshot) : null,
-        requiresPullRequest: task.requires_pr === 1, finishRequired: task.finish_required === 1,
-        repository: task.blueprint_snapshot ? (JSON.parse(task.blueprint_snapshot).repository ?? null) : null,
-      };
-    },
-
-    inboxItem(itemId) {
-      return item.get(itemId);
-    },
-
-    // The worker's explicit finish, recorded before it reports the outcome. Replaying the same finish returns the same
-    // receipt; a finish from an older or stale execution is refused. Acceptance does not settle the Task: the worker's
-    // final turn still has to end, and only `settle` records the terminal outcome.
-    acceptFinish({ taskId, executionId, summary, evidence, key, now = Date.now(), run }) {
+    // The child's explicit finish, recorded before it reports the outcome. Replaying the same finish returns the same
+    // receipt; a finish from an older or stale execution is refused. Acceptance does not settle the Task: the child's final
+    // turn still has to end, and only `settle` records the terminal outcome.
+    acceptFinish({ taskId, executionId, summary, evidence, key, submissionId, now = Date.now() }) {
       return transaction(() => {
         const previous = receipt(key, taskId, 'finish');
         if (previous) return previous;
         const task = fenced(taskId, executionId, { allowQueued: true });
         if (task.status !== 'running') throw bad(409, 'Execution is not running');
+        // Acceptance is the durable terminal boundary, so it belongs to exactly one submission: a finish from a submission a
+        // retirement withdrew must not mark the continuation complete (§11 D1).
+        submissionFence(task, submissionId);
         // Acceptance is the durable terminal boundary. A repeated finish from the same execution is a replay even with a
         // different operation key, so a lost acknowledgement is recoverable from authoritative state.
         if (task.finish_accepted_at) {
           return { accepted: true, replay: true, summary: task.finish_summary ?? null,
             ...(task.handoff_evidence && { evidence: JSON.parse(task.handoff_evidence) }) };
-        }
-        // A finish belongs to one admission. A recovery block withdraws the admission that reported it, so a finish from
-        // that run that is already in flight is refused instead of marking a newer continuation complete. The report also
-        // records the versioned contract on the row, before acceptance, so a lost dispatch acknowledgement cannot leave a
-        // negotiated execution looking legacy to a later runless result.
-        const versioned = markAdmission(taskId, run);
-        requireAdmission(task, versioned, 'finish');
-        if (versioned && task.run_fence > run) {
-          throw bad(409, 'This finish belongs to a submission that is no longer current');
         }
         // A pull request is mandatory evidence for this Task, whatever the rollout mode says about finish enforcement.
         if (task.requires_pr === 1) {
@@ -665,81 +784,15 @@ export function openTaskStore(db) {
             throw bad(409, error.message);
           }
         }
-        db.prepare(`UPDATE tasks SET finish_accepted_at=?, finish_summary=?, handoff_evidence=?, blocked_reason=NULL,
-          dispatch_pending=0, dispatch_attempts=0, dispatch_epoch=dispatch_epoch+1, run_fence=MAX(run_fence,?), next_at=0,
-          execution_kind='start', resume_item_id=NULL, updated_at=? WHERE id=?`)
-          .run(iso(now), plain(summary, MAX_SUMMARY), evidence === undefined ? null : JSON.stringify(evidence),
-            admissionRun(run) ?? 0, iso(now), taskId);
+        db.prepare(`UPDATE task_ledger SET finish_accepted_at=?, finish_summary=?, handoff_evidence=?, blocked_reason=NULL,
+          next_at=0, execution_kind='start', resume_item_id=NULL, updated_at=? WHERE id=?`)
+          .run(iso(now), plain(summary, MAX_SUMMARY), evidence === undefined ? null : JSON.stringify(evidence), iso(now), taskId);
         return remember(key, taskId, 'finish', { accepted: true, ...(evidence && { evidence }) }, now);
       });
     },
 
-    settle({ taskId, executionId, outcome, summary, deliveredItems = [], key, submissionId, now = Date.now(), run }) {
-      return transaction(() => {
-        const task = row.get(taskId);
-        // Delivery is recorded only from the worker's own receipt for that item. A settle can land while the answer is
-        // still queued, or while the resume RPC is in flight, so the settle alone proves nothing about delivery; the
-        // outcome is recorded below either way, and the two facts never collapse into one. The accepted finish may already
-        // have cleared the resume obligation, so the receipt is matched against this Task's items, not only the current
-        // resume slot.
-        if (task && task.execution_id === executionId) {
-          for (const itemId of deliveredItems) {
-            db.prepare(`UPDATE task_inbox_items SET delivered_at=? WHERE id=? AND task_id=? AND delivered_at IS NULL`)
-              .run(iso(now), itemId, taskId);
-          }
-        }
-        // Stamping is idempotent and stays ahead of the receipt, so evidence that arrives with a retried settle is still
-        // recorded when the first attempt's receipt answers the call.
-        const previous = receipt(key, taskId, 'settle');
-        if (previous) return previous;
-        const fencedTask = fenced(taskId, executionId, { allowQueued: true });
-        if (!['done', 'failed'].includes(outcome)) throw bad(400, 'Invalid outcome');
-        // Design §11 D1: the ledger owns the identity of the submission it admitted, and a settlement is permitted only
-        // when the caller names exactly that one. Both halves fail closed. A row whose identity is NULL - the window D1a
-        // opens, because a claim clears the column before anything is admitted - refuses every named settlement rather
-        // than reading the absent identity as "no constraint"; and a row that has recorded an identity refuses an unnamed
-        // one instead of treating silence as agreement. Today no caller on the wire can name a submission (the dispatch
-        // acknowledgement carries only the admission ordinal, D1a), so nothing is enforced for it and no behaviour moves;
-        // the pod is what starts naming one in S2b, and the exact comparison is already here.
-        const admittedSubmissionId = fencedTask.admitted_submission_id;
-        if ((submissionId !== undefined || admittedSubmissionId !== null) && admittedSubmissionId !== submissionId) {
-          throw bad(409, 'This settlement does not name the submission this execution admitted');
-        }
-        // The settlement names the admission it belongs to. A recovery block, or a continuation admitted after one, moves
-        // the fence forward, so a settlement that was already in flight when that happened is refused here: the relay is
-        // authoritative about which submission is live and does not rely on the worker noticing its own staleness. An
-        // accepted finish is exempt, because it is a one-way boundary that no later admission can replace and it still has
-        // to be settled from its own admission. The versioned contract is recorded before the decision, so a settle that
-        // arrives before the dispatch acknowledgement still makes every later runless result attributable.
-        const versioned = markAdmission(taskId, run);
-        requireAdmission(fencedTask, versioned, 'settlement');
-        if (versioned && fencedTask.run_fence > run && !fencedTask.finish_accepted_at) {
-          throw bad(409, 'This settlement belongs to a submission that is no longer current');
-        }
-        // A bare final turn is success only for a genuinely legacy assignment: a row that records no pinned snapshot, no
-        // profile, no review binding, and no pull-request requirement. Anything structured succeeds only through an
-        // accepted finish, whose evidence this ledger validated. This is independent of `finish_required`, so a migrated or
-        // hand-edited row can never bare-settle its way around a required pull request or a pinned assignment.
-        const legacyBareFinal = fencedTask.finish_required === 0 && fencedTask.requires_pr !== 1 &&
-          !fencedTask.blueprint_snapshot && !fencedTask.profile_snapshot && !fencedTask.review_snapshot;
-        if (outcome === 'done' && !fencedTask.finish_accepted_at && !legacyBareFinal) {
-          throw bad(409, 'Finish is required before a Task can succeed');
-        }
-        // An accepted finish is a one-way terminal boundary. A later failure report cannot downgrade it; the worker must
-        // retry the done settle instead.
-        if (outcome !== 'done' && fencedTask.finish_accepted_at) {
-          throw bad(409, 'Finish was accepted; this Task cannot be recorded as failed');
-        }
-        // A terminal row holds no lease: the claim it recorded was the claim that just ended.
-        db.prepare(`UPDATE tasks SET status=?, outcome=?, failure=?, execution_kind='start', resume_item_id=NULL, context=NULL,
-          claim_at=NULL, claim_expires=NULL, dispatch_pending=0, dispatch_epoch=dispatch_epoch+1, run_fence=MAX(run_fence,?), next_at=0,
-          blocked_reason=NULL, updated_at=? WHERE id=?`)
-          .run(outcome, outcome === 'done' ? plain(summary, MAX_SUMMARY) : null,
-            outcome === 'failed' ? plain(summary, MAX_SUMMARY) : null, admissionRun(run) ?? 0, iso(now), taskId);
-        addEvent.run(taskId, fencedTask.scope, 'outcome',
-          outcome === 'done' ? `Task “${fencedTask.title}” finished.` : `Task “${fencedTask.title}” failed.`, iso(now));
-        return remember(key, taskId, 'settle', { status: outcome }, now);
-      });
+    settle({ taskId, executionId, outcome, summary, deliveredItems = [], key, submissionId, now = Date.now() }) {
+      return transaction(() => settleIn({ taskId, executionId, outcome, summary, deliveredItems, key, submissionId, now }));
     },
 
     // A response is the one authoritative transition from waiting to eligible. It closes the item, queues the SAME Task
@@ -768,56 +821,24 @@ export function openTaskStore(db) {
         const context = response === null
           ? `The owner declined the ${record.kind} “${record.prompt}”. Continue without that input, or finish and explain what is blocked.`
           : `The owner answered the ${record.kind} “${record.prompt}”:\n${response}`;
-        db.prepare(`UPDATE tasks SET status='queued', execution_kind='resume', resume_item_id=?, context=?, next_at=0,
-          dispatch_pending=0, dispatch_epoch=dispatch_epoch+1, updated_at=? WHERE id=?`).run(itemId, plain(context, MAX_CONTEXT), iso(now), task.id);
+        db.prepare(`UPDATE task_ledger SET status='queued', execution_kind='resume', resume_item_id=?, context=?, next_at=0,
+          updated_at=? WHERE id=?`).run(itemId, plain(context, MAX_CONTEXT), iso(now), task.id);
         addEvent.run(task.id, task.scope, 'response',
           `Task “${task.title}” received your ${status === 'declined' ? 'decline' : 'answer'} and is queued to resume.`, iso(now));
         return receiptFor();
       });
     },
 
-    // The durable resume receipt: an item's `delivered_at` records that its response reached the child. A retried
-    // delivery checks this first, so a lost acknowledgement never becomes a second delivery or a replacement child.
-    resumeDelivered({ taskId, executionId, itemId, epoch, now = Date.now(), run }) {
-      return transaction(() => {
-        const task = row.get(taskId);
-        if (!task || task.execution_id !== executionId) return false;
-        if (task.status === 'cancelled') return false;
-        // A delivery that continues the same execution from a newer admission is the same kind of takeover as a dispatch
-        // acknowledgement: recording the run it made current fences out a settlement from the admission it replaced. The
-        // fence only moves forward, so an older report can never reopen a withdrawn admission.
-        if (markAdmission(taskId, run)) {
-          db.prepare('UPDATE tasks SET run_fence=MAX(run_fence,?) WHERE id=?').run(run, taskId);
-        }
-        // A fast finish can settle the Task before this report lands; the delivery still happened and is recorded.
-        db.prepare(`UPDATE task_inbox_items SET delivered_at=? WHERE id=? AND task_id=? AND delivered_at IS NULL`).run(iso(now), itemId, taskId);
-        // Clearing the resume slot also returns the Task to a plain execution obligation. The answer has reached the
-        // child, so a later recovery (a workspace block, a restart) must reattach to that same admitted execution instead
-        // of scheduling an empty resume with no item left to deliver. A late acknowledgement of an older item never clears
-        // a newer response, and one that belongs to an older dispatch obligation never clears the newer recovery it was
-        // superseded by: the slot is cleared, but the block and its scheduled retry stay exactly as they are.
-        if (task.status === 'running' && task.resume_item_id === itemId) {
-          db.prepare(`UPDATE tasks SET resume_item_id=NULL, execution_kind='start', updated_at=? WHERE id=? AND resume_item_id=?`)
-            .run(iso(now), taskId, itemId);
-          if (epoch === undefined || task.dispatch_epoch === epoch) {
-            db.prepare(`UPDATE tasks SET dispatch_pending=0, next_at=0, blocked_reason=NULL, updated_at=? WHERE id=?`)
-              .run(iso(now), taskId);
-          }
-        }
-        return true;
-      });
-    },
-
     // The worker definitively reports that this execution can no longer receive the response (it was lost, wiped, or
-    // already ended). The first slice never launches a replacement child for Inbox input: the Task ends failed with a
-    // clear reason and the owner's response stays recorded on the item.
+    // already ended). No replacement child is launched for Inbox input: the Task ends failed with a clear reason and the
+    // owner's response stays recorded on the item.
     resumeUnavailable({ taskId, executionId, itemId, reason, now = Date.now() }) {
       return transaction(() => {
         const task = row.get(taskId);
         if (!task || task.execution_id !== executionId || TERMINAL.has(task.status)) return false;
         const record = item.get(itemId);
-        db.prepare(`UPDATE tasks SET status='failed', outcome=NULL, failure=?, execution_kind='start', resume_item_id=NULL,
-          context=NULL, claim_at=NULL, claim_expires=NULL, dispatch_pending=0, dispatch_epoch=dispatch_epoch+1, next_at=0, blocked_reason=NULL, updated_at=? WHERE id=?`)
+        db.prepare(`UPDATE task_ledger SET status='failed', outcome=NULL, failure=?, execution_kind='start', resume_item_id=NULL,
+          context=NULL, admission_pending=0, claim_at=NULL, claim_expires=NULL, next_at=0, blocked_reason=NULL, updated_at=? WHERE id=?`)
           .run(plain(reason, MAX_NOTE), iso(now), taskId);
         addEvent.run(taskId, task.scope, 'outcome',
           `Task “${task.title}” failed: its execution is no longer available.` +
@@ -826,60 +847,60 @@ export function openTaskStore(db) {
       });
     },
 
+    // Cancellation is a ledger decision, taken first by design (design §4 T6): the tombstone commits, and only then is the
+    // durable conversation aborted. `abort_pending` is the debt it leaves behind, and it names the submission that has to
+    // be stopped. A repeated cancellation is harmless and returns the same tombstone.
     cancel(scope, id, now = Date.now()) {
       return transaction(() => {
         const task = scoped.get(id, scope);
         if (!task) throw bad(404, 'Task not found');
         if (TERMINAL.has(task.status)) {
           if (task.status === 'cancelled') {
-            return { task: taskView(task, now), executionId: task.execution_id ?? null, stopPending: task.stop_pending === 1 };
+            return { task: taskView(task, now), executionId: task.execution_id ?? null, abortPending: task.abort_pending === 1 };
           }
           throw bad(409, 'Task is already terminal');
         }
         const open = openItem.get(id);
         if (open) db.prepare(`UPDATE task_inbox_items SET status='cancelled', responded_at=? WHERE id=?`).run(iso(now), open.id);
-        // Cancellation is a ledger decision. Stopping the worker is a separate step, owed while an execution may exist
-        // and retried until the worker confirms. Clearing the pending dispatch marker also stops a dispatch that has not
-        // been sent yet; a dispatch that already reached the worker is stopped by the same step.
-        //
-        // `abort_pending` is that same debt stated as a fact about the conversation rather than about the retry ladder: a
-        // cancelled row is owed an abort until `ackStop` reports the stop was confirmed, and the retry counter beside it
-        // may be exhausted without the debt having been paid (design §4 T6). It is set from the same decision as the stop,
-        // because a Task that never had an execution has nothing to abort.
-        const stopPending = task.execution_id === null ? 0 : 1;
-        db.prepare(`UPDATE tasks SET status='cancelled', execution_kind='start', resume_item_id=NULL, context=NULL, claim_at=NULL,
-          claim_expires=NULL, dispatch_pending=0, dispatch_epoch=dispatch_epoch+1, next_at=0, blocked_reason=NULL,
-          stop_pending=?, abort_pending=?, stop_attempts=0, stop_next_at=0, updated_at=? WHERE id=?`)
-          .run(stopPending, stopPending, iso(now), id);
+        // A Task that never had an execution has nothing to abort, so it owes no debt. (The legacy `stop_pending` column is
+        // not written again: `abort_pending` is the one fact this cancels, and nothing reads the other.) The claim lease
+        // goes with the claim the cancellation ended: nothing may reclaim a row the owner has already stopped.
+        const owed = task.execution_id === null ? 0 : 1;
+        db.prepare(`UPDATE task_ledger SET status='cancelled', execution_kind='start', resume_item_id=NULL, context=NULL,
+          admission_pending=0, claim_at=NULL, claim_expires=NULL, next_at=0, blocked_reason=NULL,
+          abort_pending=?, updated_at=? WHERE id=?`).run(owed, iso(now), id);
         addEvent.run(id, task.scope, 'outcome', `Task “${task.title}” was cancelled.`, iso(now));
-        return { task: taskView(row.get(id), now), executionId: task.execution_id ?? null, stopPending: stopPending === 1 };
+        return { task: taskView(row.get(id), now), executionId: task.execution_id ?? null, abortPending: owed === 1 };
       });
     },
 
-    // A cancelled Task whose worker stop is not confirmed yet. Retries are bounded and then leave `stopPending` set as a
-    // visible, durable fact instead of claiming the worker stopped.
-    dueStop(now, limit = 4) {
-      return db.prepare(`SELECT * FROM tasks WHERE status='cancelled' AND stop_pending=1 AND stop_next_at<=?
-        AND stop_attempts<? ORDER BY rowid LIMIT ?`).all(now, MAX_STOP_ATTEMPTS, Math.min(Math.max(limit, 1), 16));
+    // A cancelled Task whose abort is still owed. It is due for as long as the debt is recorded - there is no attempt
+    // counter to exhaust, and no give-up that leaves the row silently looking stopped (design §11 D4).
+    dueAbort(now, limit = 4) {
+      return db.prepare(`SELECT * FROM task_ledger WHERE status='cancelled' AND abort_pending=1 AND next_at<=?
+        ORDER BY rowid LIMIT ?`).all(now, Math.min(Math.max(limit, 1), 16));
     },
 
-    // A confirmed stop discharges the abort debt with it: the two are one obligation seen from two sides, so `ackStop` is
-    // the only place `abort_pending` is cleared, and it clears it on the same fact - the worker said the execution stopped.
-    // The predicate accepts a row whose retry ladder already gave up but whose debt is still recorded, because a debt is
-    // owed until it is paid, not until the attempts run out.
-    ackStop(taskId, now = Date.now()) {
-      const changed = db.prepare(`UPDATE tasks SET stop_pending=0, abort_pending=0, stop_confirmed_at=?, updated_at=?
-        WHERE id=? AND status='cancelled' AND (stop_pending=1 OR abort_pending=1)`).run(iso(now), iso(now), taskId);
+    // The debt is discharged by a reason, not by an exhausted ladder. `aborted`/`settled` are Pi's answers; `not_found` and
+    // `no_execution` are the definitive ones that can never be met again; anything else stays owed and is retried with a
+    // local backoff. A definitive not-found is only ever recorded from Pi's own answer, never inferred from a caught error.
+    dischargeAbort({ taskId, reason, now = Date.now() }) {
+      const changed = db.prepare(`UPDATE task_ledger SET abort_pending=0, stop_confirmed_at=?, abort_reason=?,
+        updated_at=? WHERE id=? AND status='cancelled' AND abort_pending=1`)
+        .run(iso(now), plain(reason, MAX_NOTE), iso(now), taskId);
       return changed.changes === 1;
     },
 
-    retryStop(taskId, now = Date.now()) {
+    // An abort that could not be completed yet stays owed; the retry is behind a local backoff so a dead conversation is
+    // not re-aborted in a hot loop.
+    retryAbort({ taskId, now = Date.now() }) {
       return transaction(() => {
         const task = row.get(taskId);
-        if (!task || task.status !== 'cancelled' || task.stop_pending !== 1) return false;
-        const attempts = task.stop_attempts + 1;
-        db.prepare(`UPDATE tasks SET stop_attempts=?, stop_next_at=?, updated_at=? WHERE id=?`)
-          .run(attempts, now + delay(attempts), iso(now), taskId);
+        if (!task || task.status !== 'cancelled' || task.abort_pending !== 1) return false;
+        // A retry of one debt, never of the execution: the restart count belongs to the submission fence, so the abort's
+        // own backoff is counted apart from it.
+        const attempts = (task.abort_attempts ?? 0) + 1;
+        db.prepare('UPDATE task_ledger SET abort_attempts=?, next_at=?, updated_at=? WHERE id=?').run(attempts, now + delay(attempts), iso(now), taskId);
         return true;
       });
     },
@@ -898,14 +919,131 @@ export function openTaskStore(db) {
       }));
     },
 
-    markNoticesDelivered(seqs, turnId, now = Date.now()) {
-      if (seqs.length === 0) return 0;
-      const update = db.prepare('UPDATE task_events SET delivered_at=?, turn_id=? WHERE seq=? AND delivered_at IS NULL');
-      return transaction(() => seqs.reduce((count, seq) => count + update.run(iso(now), turnId, seq).changes, 0));
+    // What one turn may carry, claimed in the same transaction that selects it (design §6). Selection alone was not enough:
+    // two admissions of the same conversation could both read the same undelivered rows before either committed, and the
+    // same sequence then reached two turns. The claim is the durable receipt that serialises them - a sequence one turn has
+    // claimed is not offered to another - and it survives the gap between Pi admitting the turn and the turn row committing,
+    // which is exactly where a stamp has nowhere to land yet.
+    //
+    // A claim is only sound for a turn Pi does not hold yet (`beforeAdmission`): that is the turn the prompt is being built
+    // for, so the notices it selects are the notices that admission carries. A retry of a turn Pi already holds was never
+    // prompted with anything this call selects, so it claims nothing - otherwise the claim it made here would outlive the
+    // attempt and be read later as "the notices that turn carried", which the turn never carried.
+    //
+    // A turn's claim is frozen once it exists: the retry of that turn re-offers the set the first attempt selected (those are
+    // the notices the turn Pi holds was prompted with) and never a notice that arrived afterwards, which belongs to the next
+    // turn and was never in that prompt. Only a claim made before that admission is ever honoured (`noticeClaimsFor`,
+    // `noticeClaims`), so an older turn's retry can never pick up a claim a later attempt made.
+    claimNotices(scope, { turn, piTurn = null, beforeAdmission = false, limit = MAX_NOTICES, now = Date.now() } = {}) {
+      if (typeof turn !== 'string' || turn.length === 0 || turn.length > 128) throw bad(400, 'A turn is required to claim notices');
+      // Pi already holds this turn: it carried what its own admission attached, so nothing selected now was ever in it.
+      if (beforeAdmission !== true) return [];
+      if (piTurn !== null && (typeof piTurn !== 'string' || piTurn.length === 0 || piTurn.length > 128)) {
+        throw bad(400, 'Invalid Pi turn for notice claim');
+      }
+      return transaction(() => {
+        const claimed = db.prepare(`SELECT e.seq, e.task_id, e.kind, e.text, e.created_at FROM task_notice_claims c
+          JOIN task_events e ON e.seq = c.seq WHERE c.turn = ? AND (c.pi_turn IS NULL OR c.pi_turn = ?) AND c.before_admission = 1
+            AND e.scope = ? AND e.delivered_at IS NULL ORDER BY e.seq LIMIT ?`)
+          .all(turn, piTurn, scope, Math.min(Math.max(limit, 1), MAX_NOTICES));
+        if (claimed.length > 0) return claimed;
+        const claim = db.prepare('INSERT OR IGNORE INTO task_notice_claims(seq, turn, created_at, before_admission, pi_turn) VALUES(?,?,?,1,?)');
+        const offered = db.prepare(`SELECT seq, task_id, kind, text, created_at FROM task_events
+          WHERE scope=? AND delivered_at IS NULL AND seq NOT IN (SELECT seq FROM task_notice_claims)
+          ORDER BY seq LIMIT ?`).all(scope, Math.min(Math.max(limit, 1), MAX_NOTICES));
+        for (const event of offered) claim.run(event.seq, turn, iso(now), piTurn);
+        return offered;
+      });
+    },
+
+    // The sequences one turn has claimed: what a retry may stamp for it, and what a repair reads back. Only a claim made
+    // before that turn was admitted names notices the turn carried; a claim made later belongs to no turn's prompt.
+    noticeClaimsFor(turn, { legacyOnly = false } = {}) {
+      return db.prepare(`SELECT seq FROM task_notice_claims WHERE turn=? AND before_admission=1
+        AND (? = 0 OR pi_turn IS NULL) ORDER BY seq`).all(turn, Number(legacyOnly)).map(row => row.seq);
+    },
+
+    unclassifiedNoticeTurns() {
+      const { id, join } = noticeClaimTurnLookup();
+      return db.prepare(`SELECT DISTINCT c.turn, ${id} AS admission_turn FROM task_notice_claims c ${join}
+        WHERE c.before_admission=-1 ORDER BY c.turn LIMIT 512`).all();
+    },
+
+    classifyNoticeTurn(turn, held) {
+      db.prepare('UPDATE task_notice_claims SET before_admission=? WHERE turn=? AND before_admission=-1')
+        .run(held ? 1 : 0, turn);
+    },
+
+    // Claims with no notice authority row: resolve Pi's ID again so repair can resume after a crash during classification.
+    noticeClaims(after = null) {
+      const { id, join } = noticeClaimTurnLookup();
+      const authority = hasTable.get('turn_notices');
+      return db.prepare(`SELECT c.seq, c.turn, c.created_at, c.before_admission, c.pi_turn, ${id} AS admission_turn
+        FROM task_notice_claims c ${join} WHERE (? IS NULL OR c.seq > ?)
+        ${authority ? 'AND NOT EXISTS (SELECT 1 FROM turn_notices n WHERE n.seq = c.seq)' : ''}
+        ORDER BY c.seq LIMIT 512`).all(after, after);
+    },
+
+    // A claim a turn can no longer honour (it was never admitted and the retry never came) is released, so the notice is
+    // offered again instead of being stranded. The caller decides that; this only records the decision.
+    releaseNotices({ seqs, turn }) {
+      if (!Array.isArray(seqs) || seqs.length === 0) return 0;
+      const drop = db.prepare('DELETE FROM task_notice_claims WHERE seq=? AND turn=?');
+      return transaction(() => seqs.reduce((count, seq) => count + drop.run(seq, turn).changes, 0));
+    },
+
+    // The delivery stamp, keyed by the admission that carried the notice. `turn_notices` is the authority - it is written
+    // in the same transaction as the turn row - and this table is its projection, repaired from that authority at startup
+    // (design §6, §11 D8). Only an undelivered row is stamped, so a replay stamps nothing twice, and the claim that
+    // reserved the sequence for this turn is released with it.
+    stampNotices({ seqs, submissionId, turnId, turn, now = Date.now() }) {
+      if (!Array.isArray(seqs) || seqs.length === 0) return 0;
+      // Pi's identity is normalised once, where it is written: the projection records the same text the fence compares.
+      const submission = submissionIdentity(submissionId);
+      if (submission === undefined) return 0;
+      const update = db.prepare('UPDATE task_events SET delivered_at=?, turn_id=?, submission_id=? WHERE seq=? AND delivered_at IS NULL');
+      const release = db.prepare('DELETE FROM task_notice_claims WHERE seq=? AND turn=?');
+      return transaction(() => seqs.reduce((count, seq) => {
+        const changed = update.run(iso(now), turnId, submission, seq).changes;
+        if (typeof turn === 'string' && turn.length > 0) release.run(seq, turn);
+        return count + changed;
+      }, 0));
+    },
+
+    // Every notice the authority says an admitted turn carried but the projection has not recorded: the repair input for
+    // startup. A ledger file without a turn store (a direct-store test) has no authority and therefore nothing to repair.
+    unstampedNotices(after = null) {
+      if (!hasTable.get('turn_notices')) return [];
+      return db.prepare(`SELECT DISTINCT n.seq, n.turn, COALESCE(${rowPiTurn}, n.turn) AS pi_turn
+        FROM turn_notices n LEFT JOIN turns t ON t.id = n.turn JOIN task_events e ON e.seq = n.seq
+        WHERE e.delivered_at IS NULL AND (? IS NULL OR n.seq > ?) ORDER BY n.seq LIMIT 512`).all(after, after);
     },
 
     status(id) {
       return row.get(id)?.status;
+    },
+
+    // The raw row, for the two callers that must act on the *execution* the row records rather than on its projection: the
+    // cancellation route and the scheduler hand this to the abort, which needs the identity exactly as the ledger holds it.
+    task(id) {
+      return row.get(id);
+    },
+
+    meta(id) {
+      const task = row.get(id);
+      return task && {
+        id: task.id, agent: task.agent, scope: task.scope, status: task.status, executionId: task.execution_id,
+        submissionId: task.admitted_submission_id ?? null, attempts: task.attempts ?? 0,
+        finishAccepted: Boolean(task.finish_accepted_at), finishSummary: task.finish_summary ?? null,
+        blocked: task.blocked_reason ?? null, handoff: task.handoff_evidence ? JSON.parse(task.handoff_evidence) : null,
+        review: task.review_snapshot ? JSON.parse(task.review_snapshot) : null,
+        requiresPullRequest: task.requires_pr === 1, finishRequired: task.finish_required === 1,
+        repository: task.blueprint_snapshot ? (JSON.parse(task.blueprint_snapshot).repository ?? null) : null,
+      };
+    },
+
+    inboxItem(itemId) {
+      return item.get(itemId);
     },
   };
 }

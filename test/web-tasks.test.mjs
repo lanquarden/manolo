@@ -95,7 +95,7 @@ for (let index = 0; index < 30; index++) {
     ...(index % 3 === 0 ? { failure: 'Something failed.' } : {}),
   });
 }
-history[1].stopPending = true;
+history[1].abortPending = true;
 history[2].title = 'Old report';
 history[2].outcome = 'Sent the summary.';
 history[2].status = 'done';
@@ -173,7 +173,7 @@ test('the Tasks view groups active work, filters and pages history, answers the 
       cancellations.push({ taskId: cancel[1], headers: req.headers });
       const task = active.find(row => row.id === cancel[1]);
       task.status = 'cancelled';
-      task.stopPending = true;
+      task.abortPending = true;
       delete task.progress;
       active.splice(active.indexOf(task), 1);
       history.unshift(task);
@@ -253,7 +253,7 @@ test('the Tasks view groups active work, filters and pages history, answers the 
   assert.equal(listRequests.at(-1).cursor, '25', 'the next page is requested by cursor');
   const beforePoll = listRequests.length;
   active.find(row => row.status === 'running').progress = 'New milestone from background refresh';
-  history[1].stopPending = false;
+  history[1].abortPending = false;
   history[1].stopConfirmedAt = '2026-01-02T00:01:00.000Z';
   await waitFor(run, `document.querySelector('#task-tree').textContent.includes('New milestone from background refresh')`);
   assert.ok(await run(`document.querySelector('#task-history').textContent.includes('Worker stopped')`));
