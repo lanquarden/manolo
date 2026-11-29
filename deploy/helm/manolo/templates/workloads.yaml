@@ -186,6 +186,7 @@
 {{- $principal := "^(?:(?:device|telegram|discord):)?[A-Za-z0-9_-]{1,128}$" -}}
 {{- range $id, $agent := .Values.agents -}}
 {{- $owners := $agent.owners | default list -}}
+{{- $mount := $agent.blueprintsMount | default dict -}}
 {{- if not (kindIs "slice" $owners) -}}{{ fail (printf "agents.%s.owners must be a list of principals" $id) }}{{- end -}}
 {{- if gt (len $owners) 64 -}}{{ fail (printf "agents.%s.owners must be at most 64 principals" $id) }}{{- end -}}
 {{- range $owners -}}
@@ -199,6 +200,12 @@
        running pod that can mint what only the relay may mint. */ -}}
 {{- if and (kindIs "string" $agent.secret) (eq $agent.secret $.Values.relaySecret) -}}
 {{- fail (printf "agents.%s.secret is the relay's own Secret (%s), which carries the private admission key; a worker holds only the published half" $id $agent.secret) -}}
+{{- end -}}
+{{- /* The same Secret reaches a pod through a Blueprint bundle mount, and it is the same key: a `blueprintsMount.secret`
+       naming the relay Secret mounts it as a volume, which hands this worker the admission private key without ever setting
+       it as an env var. Refused for the same reason, and for every worker rather than only the runtime one. */ -}}
+{{- if and (hasKey $mount "secret") (eq (toString $mount.secret) $.Values.relaySecret) -}}
+{{- fail (printf "agents.%s.blueprintsMount.secret is the relay's own Secret (%s), which carries the private admission key; a worker holds only the published half" $id $mount.secret) -}}
 {{- end -}}
 {{- /* An empty owner set is a bootable pod that refuses every turn, so it is refused here whenever the relay addresses this
        worker at all - through an owner, a route or a room. A worker the relay never addresses may keep an empty set: that

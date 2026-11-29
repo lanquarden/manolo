@@ -174,10 +174,12 @@ if (device && Object.values(deviceConfig.grants).some(grant => Object.keys(grant
 if (runtimeAgent && Object.values(deviceConfig?.grants ?? {}).some(grant => grant[runtimeAgent]?.includes('submit'))) {
   throw new Error('A runtime agent cannot accept Device API submissions');
 }
-// Paired machines, and the pairing and revocation approvals (design §4, §7). The worker owns the registry, the pairing
-// code and the long poll; the relay owns the approval, because it is the only component that knows which owner asked. A
-// code minted for one owner can therefore only be spent by a pairing that names that owner, this agent and this exact
-// material.
+// Paired machines, and the pairing and revocation approvals (design §4, §7, §14.22). The worker owns the registry, the
+// pairing code and the long poll; the relay owns the approval, because it is the only component that knows which owner
+// asked. A code minted for one owner can therefore only be spent by a pairing that names that owner, this agent and this
+// exact material - and only once that owner has confirmed the device's name and key fingerprint, because the approval is
+// not minted when the companion presents the code (the worker parks the claim and answers 428) but when the owner approves
+// the claim they were shown.
 const runtimes = runtimeAgent ? createRuntimeIngress({
   agent: runtimeAgent,
   forward: forwardToWorker,
@@ -266,10 +268,28 @@ const isTaskPrompt = value => typeof value === 'string' && value.trim().length >
 // itself lives on the worker now, so the worker answers which owner and which client-visible ID a relay-scoped turn key
 // belongs to. The relay still decides here whether that owner may be addressed at all for this agent, and a turn this
 // owner does not have - like a device submission - stays indistinguishable from a missing one.
+//
+// That answer is immutable once the turn is admitted: a turn's `(owner, clientId)` cannot change, so the scope is a pure
+// function of `(agent, turn key)` and it is cached rather than costing a worker round-trip on every Task create, list and
+// settle. The cache is bounded and insertion-ordered: a hit moves the entry to the newest position, and adding an entry to
+// a full cache drops the oldest one. No TTL is needed, because nothing it holds can go stale; a relay restart drops the
+// whole cache, and a turn the worker does not hold (a 404) is not cached, so a Task for a turn admitted a moment later
+// still resolves.
+const turnScopes = new Map();
+const MAX_TURN_SCOPES = 512;
+
 async function taskTurnScope(turnId, agent) {
   if (typeof turnId !== 'string' || !ID.test(turnId)) throw fail(400);
   // Anything that is not a turn key this relay could have minted is a turn the caller does not have.
   if (!/^[0-9a-f]{64}$/.test(turnId)) throw fail(404);
+  const key = `${agent}:${turnId}`;
+  const cached = turnScopes.get(key);
+  if (cached) {
+    // Re-inserted so eviction order is least-recently-used rather than first-seen.
+    turnScopes.delete(key);
+    turnScopes.set(key, cached);
+    return cached;
+  }
   const resolved = await workerApi(agent, `/v1/turns/${turnId}/scope`);
   const owner = resolved?.owner;
   const id = resolved?.id;
@@ -277,7 +297,12 @@ async function taskTurnScope(turnId, agent) {
     throw fail(404);
   }
   if (config.owners.get(owner)?.agent !== agent) throw fail(404);
-  return { turn: { id, owner }, scope: store.webSession(owner, agent) };
+  // Frozen because it is shared between requests: the answer is immutable, and a caller that tried to edit its copy would
+  // fail loudly here instead of corrupting a later request's scope.
+  const scope = Object.freeze({ turn: Object.freeze({ id, owner }), scope: store.webSession(owner, agent) });
+  if (turnScopes.size >= MAX_TURN_SCOPES) turnScopes.delete(turnScopes.keys().next().value);
+  turnScopes.set(key, scope);
+  return scope;
 }
 
 // A new-style Task carries a pinned snapshot/profile, review binding, or the finish protocol. The relay asks the worker

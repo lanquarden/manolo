@@ -223,6 +223,8 @@
                 </div>
                 <p>The agent chooses which runtime to use.</p>
                 <ul id="runtime-list" class="revision-list"></ul>
+                <p id="runtime-requests-help" hidden>Devices asking to pair. Check the name and the key fingerprint yourself before approving — approving enrols that device until you revoke it.</p>
+                <ul id="runtime-requests" class="revision-list" aria-label="Pairing requests awaiting your decision" hidden></ul>
                 <div><button id="generate-pairing-code" type="button">Generate pairing code</button></div>
                 <p id="runtime-pairing" hidden>Pairing code: <code id="runtime-code" class="plain-text"></code><br>Expires at <time id="runtime-code-expiry"></time>.</p>
                 <p id="runtime-status" class="status" role="status"></p>

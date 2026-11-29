@@ -299,54 +299,380 @@ async function runtime(t, { forward, allowed = ['owner'] }) {
 
 const asOwner = name => ({ 'x-test-owner': name });
 
-test('a pairing approval belongs to the owner who minted the code and to the exact material', { timeout: 15_000 }, async t => {
-  const key = 'k'.repeat(43);
+test('pairing is signed only after the owner confirms the claim the worker recorded', { timeout: 15_000 }, async t => {
+  const code = 'c'.repeat(43);
   const name = 'beast-test';
+  const key = 'k'.repeat(43);
+  const pairingId = '4f'.repeat(18);
+  const deviceId = '0c0c0c0c-0000-0000-0000-000000000000';
+  // A stand-in for the worker, behaving like the real one for the three answers this test is about: a parked enrolment, a
+  // completed one and a refusal to drop a claim. What is checked here is the relay's own decision - when it signs, what it
+  // signs, and what it lets a browser see.
+  const enrolments = [];
+  const denials = [];
   const { base, ownerBase, mints, calls } = await runtime(t, {
     forward: async (agent, request) => {
-      if (request.path === '/api/runtimes/enroll') return json({ code: 'c'.repeat(43), expires: Date.now() + 60_000 });
-      if (request.path === '/v1/runtime/enroll') return json({ id: '0c0c0c0c-0000-0000-0000-000000000000', name });
+      if (request.path === '/api/runtimes/enroll') return json({ code, expires: Date.now() + 60_000 });
+      if (request.path === '/v1/runtime/enroll') {
+        enrolments.push(JSON.parse(request.body.toString('utf8')));
+        if (request.headers?.[APPROVAL_HEADER] === undefined) return json({ status: 'approval_required', pairingId }, 428);
+        // The worker verifies the approval against the claim it recorded, so only a token covering that claim's material is
+        // accepted - and it bills exactly one device.
+        assert.equal(authority.verifyApproval({
+          token: request.headers[APPROVAL_HEADER], action: 'runtime.enrol', agent: agentId, owner: 'owner',
+          digest: enrolDigest({ agent: agentId, code, name, key }),
+        }).owner, 'owner');
+        return json({ id: deviceId, name });
+      }
+      if (request.path === `/api/runtimes/pending/${pairingId}/deny`) {
+        denials.push(request);
+        return json({ ok: true });
+      }
       return json({ job: null });
     },
   });
 
-  // The owner asks for a pairing; the worker mints the code and the relay remembers whose it is.
+  // The owner asks for a pairing code. Asking for a code is not approving anything, so nothing is signed.
   assert.equal((await send(ownerBase, '/api/runtimes/enroll', { headers: asOwner('owner'), body: {} })).code, 200);
   assert.equal(mints.length, 0, 'asking for a code is not an approval');
 
-  // The companion spends it. The approval names the owner who asked, this agent, and the pairing material byte for byte -
-  // which is what lets the worker prove the owner sanctioned *this* device.
-  const enrolled = await send(base, '/v1/runtime/enroll', { headers: { authorization: '' }, body: { code: 'c'.repeat(43), name, key } });
-  assert.equal(enrolled.code, 200, JSON.stringify(enrolled.body));
+  // A companion presents the code. The relay forwards it with no approval at all - nothing about this device has been shown
+  // to the owner yet, so there is nothing to sanction - and the worker parks the claim and answers 428.
+  const parked = await send(base, '/v1/runtime/enroll', { body: { code, name, key } });
+  assert.equal(parked.code, 428, JSON.stringify(parked.body));
+  assert.equal(parked.body.status, 'approval_required');
+  // The claim the owner acts on is the relay's own id, minted here. The worker's id names nothing in this process: it is
+  // kept only to withdraw the claim the worker recorded, so a stale click cannot make the relay sign anything at all.
+  assert.match(parked.body.pairingId, /^[0-9a-f-]{36}$/);
+  assert.notEqual(parked.body.pairingId, pairingId, 'the worker does not choose the id the owner decides');
+  const claimed = parked.body.pairingId;
+  assert.equal(calls.at(-1).headers, undefined, 'the parked enrolment carries no approval');
+  assert.equal(mints.length, 0);
+
+  // What the owner is offered is the name the device claims and a short fingerprint of its key. The key never appears.
+  const listed = await send(ownerBase, '/api/runtimes/pending', { method: 'GET', headers: asOwner('owner') });
+  assert.equal(listed.code, 200);
+  assert.equal(listed.body.length, 1);
+  const [pending] = listed.body;
+  assert.deepEqual(Object.keys(pending).sort(), ['expiresAt', 'fingerprint', 'name', 'pairingId']);
+  assert.equal(pending.name, name);
+  assert.equal(pending.pairingId, claimed, 'the owner decides the claim the relay recorded');
+  assert.match(pending.fingerprint, /^[0-9a-f]{16}$/);
+  assert.ok(!JSON.stringify(listed.body).includes(key), 'the device key never reaches the browser');
+  // Another owner is not this surface's owner: refused before anything is listed or signed.
+  assert.equal((await send(ownerBase, '/api/runtimes/pending', { method: 'GET', headers: asOwner('tester') })).code, 404);
+  assert.equal((await send(ownerBase, `/api/runtimes/pending/${claimed}/approve`, { headers: asOwner('tester'), body: {} })).code, 404);
+  assert.equal(mints.length, 0);
+
+  // The owner confirms it. That is when - and the only time - an approval is minted: over the claim they were shown, for the
+  // owner who asked for the code and this agent.
+  const approved = await send(ownerBase, `/api/runtimes/pending/${claimed}/approve`, { headers: asOwner('owner'), body: {} });
+  assert.equal(approved.code, 200, JSON.stringify(approved.body));
+  assert.deepEqual(approved.body, { id: deviceId, name });
   assert.equal(mints.length, 1);
-  assert.deepEqual(mints[0], { owner: 'owner', agent: agentId, action: 'runtime.enrol', digest: enrolDigest({ agent: agentId, code: 'c'.repeat(43), name, key }) });
-  const forwarded = calls.filter(call => call.path === '/v1/runtime/enroll').at(-1);
-  // The token the worker receives is an approval for this owner, this agent and this exact material - which is the whole
-  // check the worker makes, and the reason the digest has to be derived in one place.
+  assert.deepEqual(mints[0], {
+    owner: 'owner', agent: agentId, action: 'runtime.enrol', digest: enrolDigest({ agent: agentId, code, name, key }),
+  });
+  // The enrolment the worker sees retried is the claim the owner confirmed, signed for the owner who asked.
+  const retried = calls.filter(call => call.path === '/v1/runtime/enroll').at(-1);
+  assert.deepEqual(JSON.parse(retried.body.toString('utf8')), { code, name, key });
   assert.equal(authority.verifyApproval({
-    token: forwarded.headers[APPROVAL_HEADER], action: 'runtime.enrol', agent: agentId, owner: 'owner', digest: mints[0].digest,
+    token: retried.headers[APPROVAL_HEADER], action: 'runtime.enrol', agent: agentId, owner: 'owner', digest: mints[0].digest,
   }).owner, 'owner');
-  // The code is single use: it is spent, so a replay is refused here and never mints a second approval.
-  assert.equal((await send(base, '/v1/runtime/enroll', { body: { code: 'c'.repeat(43), name, key } })).code, 401);
+
+  // A decided claim is no longer pending, and deciding twice is the same pairing: the recorded result, no second approval
+  // and no second enrolment.
+  assert.deepEqual((await send(ownerBase, '/api/runtimes/pending', { method: 'GET', headers: asOwner('owner') })).body, []);
+  const enrolmentsAfterApproval = enrolments.length;
+  assert.deepEqual((await send(ownerBase, `/api/runtimes/pending/${claimed}/approve`, { headers: asOwner('owner'), body: {} })).body, approved.body);
   assert.equal(mints.length, 1);
-  // An unknown code cannot be completed at all, and nothing is forwarded.
+  assert.equal(enrolments.length, enrolmentsAfterApproval, 'a second approval enrols nothing');
+
+  // The companion's own unchanged retry receives the enrolment's normal answer, in the shape this route always returned.
+  assert.deepEqual((await send(base, '/v1/runtime/enroll', { body: { code, name, key } })).body, { id: deviceId, name });
+  // A different device presenting the now-spent code gets the refusal the route always gave.
+  assert.equal((await send(base, '/v1/runtime/enroll', { body: { code, name: 'second', key: 'z'.repeat(43) } })).code, 401);
+  // An unknown code cannot be completed at all, and nothing is forwarded for it.
   const before = calls.length;
   assert.equal((await send(base, '/v1/runtime/enroll', { body: { code: 'z'.repeat(43), name, key } })).code, 401);
   assert.equal(calls.length, before);
-
-  // The approval is bound to the material: the same owner and code with another name is another digest, so a token
-  // minted for one pairing cannot be spent on a second device.
-  const other = await runtime(t, {
-    forward: async (agent, request) => request.path === '/api/runtimes/enroll'
-      ? json({ code: 'd'.repeat(43), expires: Date.now() + 60_000 }) : json({ ok: true }),
-  });
-  await send(other.ownerBase, '/api/runtimes/enroll', { headers: asOwner('owner'), body: {} });
-  await send(other.base, '/v1/runtime/enroll', { body: { code: 'd'.repeat(43), name: 'second', key } });
-  assert.notEqual(other.mints[0].digest, mints[0].digest);
+  // The approval is bound to the claim's material, so a token minted for this device cannot pair another one.
   assert.throws(() => authority.verifyApproval({
-    token: authority.mintApproval(other.mints[0]), action: 'runtime.enrol', agent: agentId,
-    digest: enrolDigest({ agent: agentId, code: 'c'.repeat(43), name, key }),
+    token: authority.mintApproval(mints[0]), action: 'runtime.enrol', agent: agentId,
+    digest: enrolDigest({ agent: agentId, code, name: 'second', key }),
   }), /Admission refused/);
+  // A refusal names the same claim: the worker is told to drop it, and nothing was ever signed.
+  assert.equal((await send(ownerBase, `/api/runtimes/pending/${claimed}/deny`, { headers: asOwner('owner'), body: {} })).code, 404);
+  assert.equal(denials.length, 0);
+});
+
+test('a refused pairing is final for its code, and a claim expires with the code', { timeout: 15_000 }, async t => {
+  const code = 'd'.repeat(43);
+  const expiredCode = 'e'.repeat(43);
+  const key = 'k'.repeat(43);
+  const pairingId = '5a'.repeat(18);
+  const expiredId = '6b'.repeat(18);
+  let minted = 0;
+  const denials = [];
+  const { base, ownerBase, mints, calls } = await runtime(t, {
+    forward: async (agent, request) => {
+      if (request.path === '/api/runtimes/enroll') {
+        // The first code is lived in for a minute, the second only long enough to observe it expiring undecided.
+        minted += 1;
+        return minted === 1 ? json({ code, expires: Date.now() + 60_000 }) : json({ code: expiredCode, expires: Date.now() + 300 });
+      }
+      if (request.path === '/v1/runtime/enroll') {
+        return json({ status: 'approval_required', pairingId: JSON.parse(request.body.toString('utf8')).code === code ? pairingId : expiredId }, 428);
+      }
+      if (request.path === `/api/runtimes/pending/${pairingId}/deny`) {
+        denials.push(request);
+        return json({ ok: true });
+      }
+      return json({ job: null });
+    },
+  });
+
+  assert.equal((await send(ownerBase, '/api/runtimes/enroll', { headers: asOwner('owner'), body: {} })).code, 200);
+  const parked = await send(base, '/v1/runtime/enroll', { body: { code, name: 'beast-test', key } });
+  assert.equal(parked.code, 428);
+  const claimed = parked.body.pairingId;
+  assert.notEqual(claimed, pairingId, 'the owner decides the relay\u2019s id, not the worker\u2019s');
+  // An id this relay does not hold - including the one the worker minted, which names nothing here - is refused without
+  // signing or forwarding anything.
+  const before = calls.length;
+  for (const unknown of ['0'.repeat(36), pairingId]) {
+    assert.equal((await send(ownerBase, `/api/runtimes/pending/${unknown}/approve`, { headers: asOwner('owner'), body: {} })).code, 404);
+  }
+  assert.equal(calls.length, before);
+  assert.equal(mints.length, 0);
+
+  // The owner refuses it: the claim is dropped, the code is spent, and the device stays unpaired. The worker's own id is
+  // what the withdrawal names, because that is the claim the worker recorded.
+  const refusal = await send(ownerBase, `/api/runtimes/pending/${claimed}/deny`, { headers: asOwner('owner'), body: {} });
+  assert.equal(refusal.code, 200, JSON.stringify(refusal.body));
+  assert.equal(denials.length, 1);
+  assert.equal(denials[0].owner, 'owner');
+  assert.equal(denials[0].path, `/api/runtimes/pending/${pairingId}/deny`);
+  assert.deepEqual((await send(ownerBase, '/api/runtimes/pending', { method: 'GET', headers: asOwner('owner') })).body, []);
+  assert.equal((await send(base, '/v1/runtime/enroll', { body: { code, name: 'beast-test', key } })).code, 401, 'the code is spent');
+  assert.equal((await send(ownerBase, `/api/runtimes/pending/${claimed}/approve`, { headers: asOwner('owner'), body: {} })).code, 404);
+  assert.equal(mints.length, 0);
+
+  // A claim left undecided expires with its code: the owner can no longer approve it, so nothing is signed.
+  assert.equal((await send(ownerBase, '/api/runtimes/enroll', { headers: asOwner('owner'), body: {} })).code, 200);
+  const expiring = await send(base, '/v1/runtime/enroll', { body: { code: expiredCode, name: 'beast-test', key } });
+  assert.equal(expiring.code, 428);
+  const expiredClaim = expiring.body.pairingId;
+  assert.notEqual(expiredClaim, expiredId);
+  assert.equal((await send(ownerBase, '/api/runtimes/pending', { method: 'GET', headers: asOwner('owner') })).body.length, 1);
+  await new Promise(resolve => setTimeout(resolve, 450));
+  assert.deepEqual((await send(ownerBase, '/api/runtimes/pending', { method: 'GET', headers: asOwner('owner') })).body, []);
+  assert.equal((await send(ownerBase, `/api/runtimes/pending/${expiredClaim}/approve`, { headers: asOwner('owner'), body: {} })).code, 404);
+  assert.equal(mints.length, 0);
+});
+
+// The relay is the authority for "paired" (design §4 "Approval", §13.15). A worker's `200` is only a claim that it did
+// something; the companion may only be told an enrolment succeeded when this process approved that claim itself and holds
+// the result. Otherwise a compromised worker could activate a machine on the owner's agent without the relay ever minting
+// an approval, and the owner would never have been shown the device.
+test('a worker success nobody approved is refused to the companion, and a decided claim still answers its retry', { timeout: 15_000 }, async t => {
+  const code = 'f'.repeat(43);
+  const name = 'beast-test';
+  const key = 'k'.repeat(43);
+  const deviceId = '0d0d0d0d-0000-0000-0000-000000000000';
+  const warn = console.warn;
+  const warnings = [];
+  console.warn = (...args) => { warnings.push(args.join(' ')); };
+  t.after(() => { console.warn = warn; });
+  let lie = true;
+  const { base, ownerBase, mints } = await runtime(t, {
+    forward: async (agent, request) => {
+      if (request.path === '/api/runtimes/enroll') return json({ code, expires: Date.now() + 60_000 });
+      // A worker that answers success to an enrolment carrying no approval at all: exactly what a pod that has been taught
+      // to say yes would send.
+      if (request.path === '/v1/runtime/enroll') {
+        if (request.headers?.[APPROVAL_HEADER] === undefined) {
+          return lie ? json({ id: deviceId, name }) : json({ status: 'approval_required', pairingId: '6f'.repeat(18) }, 428);
+        }
+        return json({ id: deviceId, name });
+      }
+      return json({ job: null });
+    },
+  });
+
+  assert.equal((await send(ownerBase, '/api/runtimes/enroll', { headers: asOwner('owner'), body: {} })).code, 200);
+  const forged = await send(base, '/v1/runtime/enroll', { body: { code, name, key } });
+  assert.equal(forged.code, 503, JSON.stringify(forged.body));
+  assert.equal(forged.body.id, undefined, 'no pairing reaches the companion on a worker\u2019s word alone');
+  assert.equal(mints.length, 0);
+  assert.equal(warnings.length, 1, 'the refusal is said once');
+  assert.match(warnings[0], /never approved/);
+  assert.ok(!warnings[0].includes(key), 'and never with key material');
+  // A second attempt at the same lie is refused again, and not logged twice.
+  assert.equal((await send(base, '/v1/runtime/enroll', { body: { code, name, key } })).code, 503);
+  assert.equal(warnings.length, 1);
+  assert.deepEqual((await send(ownerBase, '/api/runtimes/pending', { method: 'GET', headers: asOwner('owner') })).body, [],
+    'nothing was recorded as a claim to decide');
+
+  // The ordinary path still works: the claim is parked, the owner approves, and the relay holds the result it got from its
+  // own retry - which is the only success the companion is ever told.
+  lie = false;
+  const parked = await send(base, '/v1/runtime/enroll', { body: { code, name, key } });
+  assert.equal(parked.code, 428, JSON.stringify(parked.body));
+  const claimed = parked.body.pairingId;
+  assert.equal((await send(ownerBase, `/api/runtimes/pending/${claimed}/approve`, { headers: asOwner('owner'), body: {} })).code, 200);
+  assert.equal(mints.length, 1);
+  assert.deepEqual((await send(base, '/v1/runtime/enroll', { body: { code, name, key } })).body, { id: deviceId, name });
+});
+
+// Two decisions on one claim are serialized, so they cannot each read "undecided" and then overwrite one another: the
+// second approval sees the first's result and enrols nothing, and only one approval is ever minted.
+test('two concurrent approvals enrol once, and a late park does not unsettle a decided claim', { timeout: 15_000 }, async t => {
+  const code = 'a'.repeat(43);
+  const name = 'beast-test';
+  const key = 'k'.repeat(43);
+  const workerPairingId = '7c'.repeat(18);
+  const deviceId = '0e0e0e0e-0000-0000-0000-000000000000';
+  const enrolments = [];
+  const { base, ownerBase, mints } = await runtime(t, {
+    forward: async (agent, request) => {
+      if (request.path === '/api/runtimes/enroll') return json({ code, expires: Date.now() + 60_000 });
+      if (request.path === '/v1/runtime/enroll') {
+        enrolments.push(request.headers?.[APPROVAL_HEADER] === undefined ? 'parked' : 'approved');
+        if (request.headers?.[APPROVAL_HEADER] === undefined) return json({ status: 'approval_required', pairingId: workerPairingId }, 428);
+        // Slow enough that a second approval would overlap the first if decisions were not serialized per claim.
+        await new Promise(resolve => setTimeout(resolve, 60));
+        return json({ id: deviceId, name });
+      }
+      return json({ job: null });
+    },
+  });
+
+  assert.equal((await send(ownerBase, '/api/runtimes/enroll', { headers: asOwner('owner'), body: {} })).code, 200);
+  const parked = await send(base, '/v1/runtime/enroll', { body: { code, name, key } });
+  assert.equal(parked.code, 428);
+  const claimed = parked.body.pairingId;
+
+  // Two clicks that land together. One decision wins, the other answers with the same pairing.
+  const [first, second] = await Promise.all([
+    send(ownerBase, `/api/runtimes/pending/${claimed}/approve`, { headers: asOwner('owner'), body: {} }),
+    send(ownerBase, `/api/runtimes/pending/${claimed}/approve`, { headers: asOwner('owner'), body: {} }),
+  ]);
+  assert.equal(first.code, 200, JSON.stringify(first.body));
+  assert.equal(second.code, 200, JSON.stringify(second.body));
+  assert.deepEqual(first.body, { id: deviceId, name });
+  assert.deepEqual(second.body, first.body);
+  assert.equal(mints.length, 1, 'one approval, minted once');
+  assert.deepEqual(enrolments, ['parked', 'approved'], 'one enrolment, retried once by the relay');
+  assert.deepEqual((await send(ownerBase, '/api/runtimes/pending', { method: 'GET', headers: asOwner('owner') })).body, []);
+  assert.deepEqual((await send(base, '/v1/runtime/enroll', { body: { code, name, key } })).body, { id: deviceId, name },
+    'the decided claim is still what the companion collects');
+});
+
+// A park that arrives after the owner decided - a companion request that was already in flight - must not reopen the
+// claim, replace its material or unset its result. It is answered with the decision that was already made.
+test('a late park does not unsettle a decided claim', { timeout: 15_000 }, async t => {
+  const code = 'e'.repeat(43);
+  const name = 'beast-test';
+  const key = 'k'.repeat(43);
+  const deviceId = '0a0a0a0a-0000-0000-0000-000000000000';
+  const first = { status: 'approval_required', pairingId: '5b'.repeat(18) };
+  let release;
+  let arrived = 0;
+  const { base, ownerBase, mints } = await runtime(t, {
+    forward: async (agent, request) => {
+      if (request.path === '/api/runtimes/enroll') return json({ code, expires: Date.now() + 60_000 });
+      if (request.path === '/v1/runtime/enroll') {
+        if (request.headers?.[APPROVAL_HEADER] !== undefined) return json({ id: deviceId, name });
+        arrived += 1;
+        // The second unapproved enrolment is the late one: it reaches the worker before the decision and answers after it.
+        if (arrived === 1) return json(first, 428);
+        await new Promise(resolve => { release = resolve; });
+        return json({ status: 'approval_required', pairingId: '5b'.repeat(18) }, 428);
+      }
+      return json({ job: null });
+    },
+  });
+
+  assert.equal((await send(ownerBase, '/api/runtimes/enroll', { headers: asOwner('owner'), body: {} })).code, 200);
+  const parked = await send(base, '/v1/runtime/enroll', { body: { code, name, key } });
+  assert.equal(parked.code, 428);
+  const claimed = parked.body.pairingId;
+  const inFlight = send(base, '/v1/runtime/enroll', { body: { code, name, key } });
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(arrived, 2, 'the late request is at the worker while the owner decides');
+  assert.equal((await send(ownerBase, `/api/runtimes/pending/${claimed}/approve`, { headers: asOwner('owner'), body: {} })).code, 200);
+  release();
+  const late = await inFlight;
+  assert.equal(late.code, 200, JSON.stringify(late.body));
+  assert.deepEqual(late.body, { id: deviceId, name });
+  assert.equal(mints.length, 1);
+  assert.deepEqual((await send(ownerBase, '/api/runtimes/pending', { method: 'GET', headers: asOwner('owner') })).body, [],
+    'the settled claim is not offered again');
+  assert.deepEqual((await send(base, '/v1/runtime/enroll', { body: { code, name, key } })).body, { id: deviceId, name });
+  assert.equal(mints.length, 1, 'and nothing was signed twice');
+});
+
+// The companion's own request is parked until a person decides, so its retry has to be able to collect the pairing even
+// when the owner's approval answer never reached the browser. Nothing about that retry mints anything or enrols twice.
+test('a companion retry after a lost approve response still collects the pairing', { timeout: 15_000 }, async t => {
+  const code = 'b'.repeat(43);
+  const name = 'beast-test';
+  const key = 'k'.repeat(43);
+  const deviceId = '0f0f0f0f-0000-0000-0000-000000000000';
+  let approved = 0;
+  const { base, ownerBase, mints } = await runtime(t, {
+    forward: async (agent, request) => {
+      if (request.path === '/api/runtimes/enroll') return json({ code, expires: Date.now() + 60_000 });
+      if (request.path === '/v1/runtime/enroll') {
+        if (request.headers?.[APPROVAL_HEADER] === undefined) return json({ status: 'approval_required', pairingId: '8d'.repeat(18) }, 428);
+        approved += 1;
+        return json({ id: deviceId, name });
+      }
+      return json({ job: null });
+    },
+  });
+
+  assert.equal((await send(ownerBase, '/api/runtimes/enroll', { headers: asOwner('owner'), body: {} })).code, 200);
+  const claimed = (await send(base, '/v1/runtime/enroll', { body: { code, name, key } })).body.pairingId;
+  // The owner approves over a connection the browser never reads: the pairing happened, the answer was lost.
+  const lost = await send(ownerBase, `/api/runtimes/pending/${claimed}/approve`, { headers: asOwner('owner'), body: {} });
+  assert.equal(lost.code, 200);
+  assert.equal(approved, 1);
+  assert.equal(mints.length, 1);
+
+  // The companion, whose enrolment was parked, retries the identical request. It collects the enrolment, and neither the
+  // relay nor the worker does anything a second time.
+  const retried = await send(base, '/v1/runtime/enroll', { body: { code, name, key } });
+  assert.equal(retried.code, 200, JSON.stringify(retried.body));
+  assert.deepEqual(retried.body, { id: deviceId, name });
+  assert.equal(approved, 1, 'the enrolment is not retried by the worker');
+  assert.equal(mints.length, 1, 'and nothing is signed again');
+});
+
+// A pairing is owner-confirmed material, so the id a decision names is the record itself: an id this process never minted
+// names nothing at all, even when it is the worker's own.
+test('a stale decision names a claim the relay holds, never one a worker offered', { timeout: 15_000 }, async t => {
+  const code = 'c'.repeat(43);
+  const workerPairingId = '9e'.repeat(18);
+  const { base, ownerBase, mints, calls } = await runtime(t, {
+    forward: async (agent, request) => {
+      if (request.path === '/api/runtimes/enroll') return json({ code, expires: Date.now() + 60_000 });
+      if (request.path === '/v1/runtime/enroll') return json({ status: 'approval_required', pairingId: workerPairingId }, 428);
+      return json({ job: null });
+    },
+  });
+  assert.equal((await send(ownerBase, '/api/runtimes/enroll', { headers: asOwner('owner'), body: {} })).code, 200);
+  const claimed = (await send(base, '/v1/runtime/enroll', { body: { code, name: 'beast-test', key: 'k'.repeat(43) } })).body.pairingId;
+  const before = calls.length;
+  // The worker's id, which a browser that saw the parked answer might hold, decides nothing: no approval, no forward.
+  for (const path of ['approve', 'deny']) {
+    assert.equal((await send(ownerBase, `/api/runtimes/pending/${workerPairingId}/${path}`, { headers: asOwner('owner'), body: {} })).code, 404);
+  }
+  assert.equal(calls.length, before);
+  assert.equal(mints.length, 0);
+  // The relay's own id is the one that decides it.
+  assert.equal((await send(ownerBase, `/api/runtimes/pending/${claimed}/deny`, { headers: asOwner('owner'), body: {} })).code, 200);
 });
 
 test('an owner cannot mint an approval for another agent or for a different device', { timeout: 15_000 }, async t => {
@@ -396,15 +722,32 @@ test('an execution is forwarded to the worker that verifies it, and a poll keeps
     forward: async (agent, request) => request.path === '/v1/runtime/execute' ? json({ status: 'unavailable' }) : json({ job: null }),
   });
   const body = { turn: 'a'.repeat(64), target: 'beast-test', command: 'hostname', timeoutMs: 5000 };
-  // The relay decides only which agent may ask. The admission token is the worker's to verify, so it crosses untouched.
-  const request = { headersDistinct: { 'content-type': ['application/json'] }, headers: { 'content-length': String(JSON.stringify(body).length) }, iterator: async function* () { yield Buffer.from(JSON.stringify(body)); } };
+  // The relay decides only which agent may ask. The admission token is the worker's to verify, so it crosses untouched -
+  // and it must, because the worker verifies the token the caller presented and never substitutes the one it stored.
+  const admission = authority.mint({ turn: 'a'.repeat(64), owner: 'owner', agent: agentId, input: 'Switch on the lamp' });
+  const request = {
+    headersDistinct: { 'content-type': ['application/json'], 'x-manolo-admission': [admission] },
+    headers: { 'content-length': String(JSON.stringify(body).length) },
+    iterator: async function* () { yield Buffer.from(JSON.stringify(body)); },
+  };
   let answered;
   await ingress.execute(request, { writeHead(status, headers) { answered = { status, headers }; }, end(payload) { answered.body = JSON.parse(payload.toString('utf8')); }, destroyed: false }, agentId);
   assert.deepEqual(answered.body, { status: 'unavailable' });
   const executed = calls.at(-1);
   assert.equal(executed.path, '/v1/runtime/execute');
   assert.equal(executed.authorization, undefined, 'the relay sends its own worker token, never a caller-supplied one');
+  assert.deepEqual(executed.headers, { 'x-manolo-admission': admission }, 'the caller\u2019s admission crosses, unchanged');
   assert.deepEqual(JSON.parse(executed.body.toString('utf8')), body);
+  // An execution that presents no token is forwarded as one that presents none - the worker refuses it rather than being
+  // handed something the caller did not send. A duplicated header is the same: ambiguous, so not forwarded at all.
+  for (const headersDistinct of [{ 'content-type': ['application/json'] },
+    { 'content-type': ['application/json'], 'x-manolo-admission': ['one', 'two'] }]) {
+    await ingress.execute({
+      headersDistinct, headers: { 'content-length': String(JSON.stringify(body).length) },
+      iterator: async function* () { yield Buffer.from(JSON.stringify(body)); },
+    }, { writeHead() {}, end() {}, destroyed: false }, agentId);
+    assert.deepEqual(calls.at(-1).headers, {});
+  }
 
   // A companion's long poll travels with the companion's own key, which the worker checks against its pairing record.
   await send(base, '/v1/runtime/poll', { headers: { authorization: `Bearer ${key}` }, body: {} });

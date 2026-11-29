@@ -124,6 +124,33 @@ test('a worker that reports no version, or cannot be reached, is not skew', asyn
   assert.equal(await missing.check('http://no-healthz'), undefined);
 });
 
+// S1b has to be separable from S1 on the wire, not just in behaviour: an S1 worker still forwards its own `200` as a
+// pairing success, and an S1b relay reports success only for a claim it approved itself. Both advertise `1` before this
+// bump, so neither could refuse the other. The number moves, and both directions refuse.
+test('S1b is protocol 2, and a v1 worker and a v2 relay refuse each other', async t => {
+  // The promotion itself: a version that did not move is a version that cannot separate the two changes.
+  assert.equal(PROTOCOL_VERSION, 2);
+  assert.deepEqual(healthz(COMPONENT.relay), { status: 'ok', component: 'relay', protocol: 2 });
+
+  // A worker that is still S1 (version 1) under this relay.
+  const oldWorker = createProtocolWatch({ fetchImpl: stub({ protocol: 1 }).fetchImpl, now: () => 0 });
+  t.after(() => oldWorker.forget());
+  assert.deepEqual(await oldWorker.check('http://s1-worker'), { error: 'protocol_skew', protocol: 2, worker: 1 });
+
+  // The reverse, which is a rolled-back relay: a worker that speaks 2 under a relay that speaks 1.
+  const oldRelay = createProtocolWatch({ fetchImpl: stub({ protocol: 2 }).fetchImpl, now: () => 0, speaks: 1 });
+  t.after(() => oldRelay.forget());
+  assert.deepEqual(await oldRelay.check('http://s1b-worker'), { error: 'protocol_skew', protocol: 1, worker: 2 });
+
+  // Each speaks to its own: the refusal is the disagreement, not the version number.
+  const same = createProtocolWatch({ fetchImpl: stub({ protocol: 2 }).fetchImpl, now: () => 0 });
+  t.after(() => same.forget());
+  assert.equal(await same.check('http://s1b-worker'), undefined);
+  const sameOld = createProtocolWatch({ fetchImpl: stub({ protocol: 1 }).fetchImpl, now: () => 0, speaks: 1 });
+  t.after(() => sameOld.forget());
+  assert.equal(await sameOld.check('http://s1-worker'), undefined);
+});
+
 test('the relay reports its version and refuses a skewing worker end to end, then serves it once upgraded', { timeout: 20_000 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'manolo-protocol-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -180,6 +207,14 @@ test('the relay reports its version and refuses a skewing worker end to end, the
   const refused = await on('/api/turns/t1', basic);
   assert.equal(refused.status, 503);
   assert.deepEqual(await refused.json(), { error: 'protocol_skew', protocol: PROTOCOL_VERSION, worker: PROTOCOL_VERSION + 1 });
+
+  // The same worker rolled back to S1, which is the other half of this boundary: version 1 is refused by name too, and the
+  // answer says which side reported what.
+  reported = 1;
+  await sleep(2_100);
+  const oldWorker = await on('/api/turns/t1', basic);
+  assert.equal(oldWorker.status, 503);
+  assert.deepEqual(await oldWorker.json(), { error: 'protocol_skew', protocol: 2, worker: 1 });
 
   // The worker is upgraded. The refusal is still cached for its short window, then the very next request is served
   // normally - the relay does not refuse until it restarts.

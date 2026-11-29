@@ -358,3 +358,60 @@ test('the relay proxies the owner Inbox and keeps no question of its own', { tim
     assert.equal(store.inboxQuestions, undefined);
   } finally { store.db.close(); }
 });
+
+// An answered question must not depend on a periodic timer (design §8 "Handoff windows"). `MANOLO_INBOX_DRAIN_MS=0` means
+// "no periodic tick", and other tests rely on that to hold an obligation open - so progress without one has to come from
+// ordinary traffic: a completed turn admission drains what is owed, and so does an Inbox read. Nothing restarts here and no
+// tick ever runs; what admits the continuation is the turn the owner submits next.
+test('with the drain tick off, ordinary traffic admits what an answer owes', { timeout: 30_000 }, async t => {
+  const dir = await dataDir(t, 'manolo-inbox-traffic-');
+  const base = await launch(t, dir, { MANOLO_INBOX_DRAIN_MS: '0' }).url();
+  const parent = await submit(base, 'owner', 'origin', 'Start here');
+  const [, opened] = await json(await ask(base, 'owner', parent));
+  const [answered, receipt] = await json(await call(base, `/v1/inbox/${opened.id}/respond`, {
+    method: 'POST', owner: 'owner', body: { answer: 'Tuesday' },
+  }));
+  assert.equal(answered, 200);
+  // Committed and owed: with no tick and no traffic yet, the continuation is not admitted.
+  assert.equal((await call(base, `/v1/turns/${receipt.continuationTurnId}`, { owner: 'owner' })).status, 404);
+
+  // One ordinary turn is now enough. Nothing restarts, nothing ticks, and the answer still reaches its conversation.
+  await submit(base, 'owner', 'next', 'Anything else');
+  const continuation = await until(async () => {
+    const response = await call(base, `/v1/turns/${receipt.continuationTurnId}`, { owner: 'owner' });
+    if (response.status === 404) return undefined;
+    assert.equal(response.status, 200);
+    const turn = await response.json();
+    return turn.status !== 'pending' && turn;
+  }, 'the admission drains the owed continuation');
+  assert.equal(continuation.status, 'done');
+  assert.match(continuation.text, /Tuesday/);
+  assert.deepEqual((await (await call(base, '/v1/inbox', { owner: 'owner' })).json()).questions[0].continuationTurnId,
+    receipt.continuationTurnId);
+
+  // The read is the second trigger, and it is the read alone: this answer is committed after the last admission, so nothing
+  // but the list request following it can admit the continuation - and the tick is still off.
+  await submit(base, 'owner', 'second', 'One more');
+  const [, second] = await json(await ask(base, 'owner', scopedTurn('owner', 'second'), 'Which time?', 'question-2'));
+  const [, secondReceipt] = await json(await call(base, `/v1/inbox/${second.id}/respond`, {
+    method: 'POST', owner: 'owner', body: { answer: 'Nine' },
+  }));
+  assert.equal(secondReceipt.status, 'answered');
+  assert.equal((await call(base, `/v1/turns/${secondReceipt.continuationTurnId}`, { owner: 'owner' })).status, 404);
+  // The list itself is the traffic: it answers with the item, and the obligation is discharged behind it.
+  assert.equal((await (await call(base, '/v1/inbox', { owner: 'owner' })).json()).questions.length, 2);
+  const secondContinuation = await until(async () => {
+    const response = await call(base, `/v1/turns/${secondReceipt.continuationTurnId}`, { owner: 'owner' });
+    if (response.status === 404) return undefined;
+    assert.equal(response.status, 200);
+    const turn = await response.json();
+    return turn.status !== 'pending' && turn;
+  }, 'the Inbox read drains the owed continuation');
+  assert.match(secondContinuation.text, /Nine/);
+  // Still exactly one continuation per answer: an obligation is discharged once, not once per drain. The continuations
+  // are the admitted turns that were owed; the others are the turns this test submitted itself.
+  const history = (await (await call(base, '/v1/conversations', { owner: 'owner' })).json()).turns.map(row => row.id);
+  assert.deepEqual(history.filter(id => id.startsWith('inbox-answer-')),
+    [receipt.continuationTurnId, secondReceipt.continuationTurnId]);
+  assert.deepEqual(history.filter(id => !id.startsWith('inbox-answer-')), ['origin', 'next', 'second']);
+});

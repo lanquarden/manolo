@@ -8,10 +8,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
-import { ADMISSION_HEADER, APPROVAL_HEADER, DEVICE_GET, DEVICE_HEADER, DEVICE_SUBMIT, OWNER_HEADER, createAdmission } from '../src/authority.mjs';
+import { ADMISSION_HEADER, APPROVAL_HEADER, DEVICE_GET, DEVICE_HEADER, DEVICE_SUBMIT, MAX_SKEW_MS, MAX_TTL_MS, OWNER_HEADER, createAdmission } from '../src/authority.mjs';
 import { openTurnStore } from '../src/turn-store.mjs';
 import { createWorkerDevice, enrolDigest, revokeDigest } from '../src/worker-device.mjs';
-import { installRuntimeTools, RuntimeAccess } from '../src/worker-runtime.mjs';
+import { LiveDoc } from '@earendil-works/pi-durable';
+import { installRuntimeTools, MAX_RUNTIME_SCOPES, RuntimeAccess, runtimeScopeOf, runtimeScopes } from '../src/worker-runtime.mjs';
 import { fileURLToPath } from 'node:url';
 import { KID, authority, authority as admission, privateKeyJwk, publicKeysJwk, workerEnv } from '../fixtures/admission.mjs';
 
@@ -59,6 +60,11 @@ async function surface(t, options = {}) {
   const calls = [];
   const tokens = [];
   const deviceTurns = new Map();
+  // The turn service's own answer, kept apart from the projection in the store: `piStates` is what an execution asks for
+  // liveness, so a test can finish a turn in Pi (`finishInPi`) without any read refreshing the row — which is exactly the
+  // case the projection trusted. A turn this double was never told about is answered `pending`, the live state it has while
+  // its row exists.
+  const piStates = new Map();
   const grant = {
     // The grant list is the worker's half of the device config. The issuer's keys and audience in the same file are the
     // relay's, and this surface neither reads nor needs them.
@@ -80,6 +86,10 @@ async function surface(t, options = {}) {
     owners: new Set(['alice', 'bob', 'device:tablet', 'device:laptop']),
     admission, store, db: store.db, runtime: true, pollMs: options.pollMs ?? 120, device: grant,
     turnKey, execEnabled: options.execEnabled ?? true,
+    turnState: options.turnState ?? (async piTurn => piStates.get(piTurn) ?? 'pending'),
+    // A test that needs the clock to move states it: a claim's lifetime is measured against this, and the module never
+    // reads the wall clock by another route.
+    ...(options.now && { now: options.now }),
   });
   let handler = create();
   const server = createServer(async (req, res) => {
@@ -131,19 +141,31 @@ async function surface(t, options = {}) {
     },
     // The in-pod tool's entry point: the same module, called in this process, presenting the token it stored at admission.
     execute: args => handler.execute(args),
+    // What the turn service says about a submission, distinct from the row the store projects: a turn can be finished in Pi
+    // with no read in between, so the row still says `submit`.
+    finishInPi(piTurn, state = 'done') { piStates.set(piTurn, state); },
     // A restart is a new module instance on the same volume: devices survive, a pending enrolment does not.
     restart() { handler = create(); },
   };
 }
 
 function seedRow(store, { owner = 'alice', id, text, state = 'submit' }) {
-  store.admit({ owner, agent: agentId, clientId: id, text });
+  // The relay admits a turn with a token, so a fixture row carries the one its tests present: an execution spends the
+  // token stored at admission and nothing else (design §4 "Runtime execution"), and a row admitted without one could not
+  // execute at all. `admission` is what `store.admission()` reads back for this row.
+  const admission = authority.mint({ turn: createdKey(owner, id), owner, agent: agentId, input: text });
+  store.admit({ owner, agent: agentId, clientId: id, text, admission });
   const row = store.row({ owner, agent: agentId, id });
   if (state !== 'submit') store.advance({ id: row.id, state, output: state === 'done' ? 'Fixture reply' : null });
-  return store.row({ owner, agent: agentId, id });
+  return { ...store.row({ owner, agent: agentId, id }), admission };
 }
+// The relay-scoped key a browser turn is filed under, derived the way the relay mints it.
+const createdKey = (owner, id) => createHash('sha256').update(JSON.stringify(['web', owner, agentId, id])).digest('hex');
 
-// The whole pairing flow over the wire: the owner mints a code, the companion spends the code and the owner's approval.
+// The whole pairing flow over the wire. The owner mints a code; a companion records a claim for it and the owner confirms
+// that claim. Production splits those two requests (the relay shows the owner the claim's name and key fingerprint, then
+// retries the enrolment with the approval); this helper presents both at once, which the worker accepts because the claim
+// it records is derived from exactly the material the approval covers.
 async function pair(api, { owner = 'alice', name = 'beast-test', key = randomKey() } = {}) {
   const minted = await api.send('/api/runtimes/enroll', { worker: true, headers: { [OWNER_HEADER]: owner }, body: {} });
   assert.equal(minted.code, 200, JSON.stringify(minted.body));
@@ -330,10 +352,97 @@ test('a submission presenting an admission token that does not verify is refused
   assert.deepEqual(api.tokens, [valid]);
 });
 
+test('a presented token is the only one verified, and a request without one is refused rather than given the stored one', { timeout: 20_000 }, async t => {
+  const api = await surface(t);
+  const text = 'Open the garage';
+  const id = 'garage';
+  const scoped = createHash('sha256').update(JSON.stringify(['web', 'alice', agentId, id])).digest('hex');
+  // The relay admitted this turn and the worker stored the token it minted. A from-scratch token, valid for this very turn,
+  // and one that does not verify for it: the point is which of the two the route acts on when a caller presents one.
+  const stored = authority.mint({ turn: scoped, owner: 'alice', agent: agentId, input: text });
+  api.store.admit({ owner: 'alice', agent: agentId, clientId: id, piTurn: scoped, text, admission: stored });
+  const row = api.store.row({ owner: 'alice', agent: agentId, id });
+  assert.equal(row.id, scoped);
+  const { key } = await pair(api);
+  const polling = api.send('/v1/runtime/poll', { headers: { authorization: `Bearer ${key}` }, body: {} });
+  await online(api, 'beast-test');
+
+  // A caller that presents a token cannot have the stored one substituted for it: an unverifiable token is a refusal, even
+  // though a perfectly valid stored token exists for this turn. Each of these would previously have dispatched.
+  const invocation = { turn: scoped, target: 'beast-test', command: 'hostname', timeoutMs: 5000 };
+  const refused = {
+    anotherInput: authority.mint({ turn: scoped, owner: 'alice', agent: agentId, input: `${text} ` }),
+    anotherOwner: authority.mint({ turn: scoped, owner: 'bob', agent: agentId, input: text }),
+    notAToken: 'not-a-token',
+  };
+  for (const [name, token] of Object.entries(refused)) {
+    const answer = await api.send('/v1/runtime/execute', { worker: true, headers: { [ADMISSION_HEADER]: token }, body: invocation });
+    assert.equal(answer.code, 403, name);
+    assert.deepEqual(answer.body, { error: 'request rejected' }, name);
+  }
+  // Nor is a request that presents nothing accepted: the HTTP route is a caller with a credential, and only the in-pod tool
+  // has none. Answering it with the stored token would be the same confused deputy by another route.
+  assert.equal((await api.send('/v1/runtime/execute', { worker: true, headers: {}, body: invocation })).code, 403);
+  // Nothing above reached the paired device, which is what the waiting poll says.
+  assert.deepEqual((await polling).body, { job: null });
+
+  // The in-pod tool presents no header at all and is the one caller allowed the token stored with the row: it still works.
+  const polling2 = api.send('/v1/runtime/poll', { headers: { authorization: `Bearer ${key}` }, body: {} });
+  await online(api, 'beast-test');
+  const executing = api.execute({ turn: scoped, target: 'beast-test', command: 'hostname', timeoutMs: 5000 });
+  const { body: polled } = await polling2;
+  assert.equal(polled.job.command, 'hostname');
+  assert.equal((await api.send('/v1/runtime/result', {
+    headers: { authorization: `Bearer ${key}` }, body: { id: polled.job.id, exitCode: 0, output: 'beast\n', timedOut: false },
+  })).code, 200);
+  assert.deepEqual(await executing, { status: 'completed', exitCode: 0, output: 'beast\n', timedOut: false });
+});
+
+// Execution authority is pinned to the admission that carried it (design §4 "Runtime execution"). A relay that re-mints on
+// a replayed `PUT` can produce a token that verifies for this very turn at any time while it is still pending, so a token
+// by itself no longer proves the admission it claims: only the one stored with the row does. That is also what lets a
+// receipt be bounded by a single token window rather than by an unbounded supply of fresh authority.
+test('only the token stored at admission authorises an execution, never one minted later for the same turn', { timeout: 20_000 }, async t => {
+  const api = await surface(t);
+  const text = 'Lock the door';
+  const row = seedRow(api.store, { id: 'remint', text });
+  const stored = row.admission;
+  const { key } = await pair(api);
+  const polling = api.send('/v1/runtime/poll', { headers: { authorization: `Bearer ${key}` }, body: {} });
+  await online(api, 'beast-test');
+  const invocation = { turn: row.id, target: 'beast-test', command: 'hostname', timeoutMs: 5000 };
+
+  // A later mint for the same turn, owner, agent and input. It verifies on its own terms - a relay could mint it, and a
+  // worker would accept its window, signature and claims - and it still authorises nothing, because it is not the token
+  // this admission carried. Only the window differs, which is enough to tell the two apart.
+  const reminted = authority.mint({ turn: row.id, owner: 'alice', agent: agentId, input: text, ttlMs: 60_000 });
+  assert.notEqual(reminted, stored);
+  assert.equal(authority.verify({ token: reminted, turn: row.id, agent: agentId, input: text }).owner, 'alice');
+  const refused = await api.send('/v1/runtime/execute', {
+    worker: true, headers: { [ADMISSION_HEADER]: reminted }, body: invocation,
+  });
+  assert.equal(refused.code, 403);
+  assert.deepEqual(refused.body, { error: 'request rejected' });
+  assert.deepEqual((await polling).body, { job: null }, 'nothing was dispatched on the strength of a later mint');
+
+  // The admission's own token still works over the same route, for the same invocation.
+  const polling2 = api.send('/v1/runtime/poll', { headers: { authorization: `Bearer ${key}` }, body: {} });
+  await online(api, 'beast-test');
+  const executing = api.send('/v1/runtime/execute', {
+    worker: true, headers: { [ADMISSION_HEADER]: stored }, body: invocation,
+  });
+  const { body: polled } = await polling2;
+  assert.equal(polled.job.command, 'hostname');
+  assert.equal((await api.send('/v1/runtime/result', {
+    headers: { authorization: `Bearer ${key}` }, body: { id: polled.job.id, exitCode: 0, output: 'locked\n', timedOut: false },
+  })).code, 200);
+  assert.deepEqual((await executing).body, { status: 'completed', exitCode: 0, output: 'locked\n', timedOut: false });
+});
+
 test('a live turn executes once on a paired runtime, and the invocation receipt refuses the replay', { timeout: 20_000 }, async t => {
   const api = await surface(t);
   const row = seedRow(api.store, { id: 'lamp', text: 'Switch on the lamp' });
-  const token = authority.mint({ turn: row.id, owner: 'alice', agent: agentId, input: 'Switch on the lamp' });
+  const token = row.admission;
   const { key, enrolled } = await pair(api);
   assert.equal(enrolled.code, 200, JSON.stringify(enrolled.body));
   assert.equal(enrolled.body.name, 'beast-test');
@@ -384,7 +493,8 @@ test('an expired, foreign, unknown or completed turn never executes a command', 
     wrongTurn: authority.mint({ turn: other.id, owner: 'alice', agent: agentId, input: 'Someone else asked' }),
     wrongAgent: authority.mint({ turn: live.id, owner: 'alice', agent: 'canary', input: 'Open the blinds' }),
     wrongInput: authority.mint({ turn: live.id, owner: 'alice', agent: agentId, input: 'Open the blinds ' }),
-    completed: authority.mint({ turn: done.id, owner: 'alice', agent: agentId, input: 'Already finished' }),
+    // The token the finished turn was admitted with: refused by liveness, not by the token's identity.
+    completed: done.admission,
     expired: stale.mint({ turn: live.id, owner: 'alice', agent: agentId, input: 'Open the blinds', ttlMs: 1000 }),
     // An approval is a different purpose and can never stand in for an admission.
     approval: authority.mintApproval({
@@ -418,10 +528,104 @@ test('an expired, foreign, unknown or completed turn never executes a command', 
   assert.deepEqual((await polling).body, { job: null });
 });
 
+// Liveness is the turn service's answer, so an execution must refuse on anything that is not a live submission - including a
+// lookup that fails, which is silence and never an assumption. Proven here at the unit level: the end-to-end case below
+// covers a turn Pi finished without a read, and these are the two answers a service can give that are not `pending`.
+test('an execution is refused when the turn service throws or answers anything but pending', { timeout: 20_000 }, async t => {
+  const answers = {
+    throwing: async () => { throw new Error('the turn service is unavailable'); },
+    done: async () => 'done',
+    queued: async () => 'queued',
+    nothing: async () => undefined,
+  };
+  for (const [label, turnState] of Object.entries(answers)) {
+    const api = await surface(t, { turnState });
+    const row = seedRow(api.store, { id: `state-${label}`, text: 'Open the gate' });
+    const { key } = await pair(api);
+    const polling = api.send('/v1/runtime/poll', { headers: { authorization: `Bearer ${key}` }, body: {} });
+    await online(api, 'beast-test');
+    const answer = await api.send('/v1/runtime/execute', {
+      worker: true, headers: { [ADMISSION_HEADER]: row.admission },
+      body: { turn: row.id, target: 'beast-test', command: 'hostname', timeoutMs: 5000 },
+    });
+    assert.equal(answer.code, 403, label);
+    assert.deepEqual((await polling).body, { job: null }, `${label} dispatched nothing`);
+    // Nothing was dispatched, so no receipt was taken: a later attempt is not a replay of work that never happened.
+    assert.equal(api.store.db.prepare('SELECT count(*) AS rows FROM runtime_receipts').get().rows, 0, label);
+  }
+});
+
+// The receipt is what stops a replay, so it can only be dropped once no token could still authorise its invocation. The
+// count bound this replaced evicted the oldest rows whenever the table grew past a fixed size, which could drop a receipt
+// minutes inside its token's life - and then the same command could run twice on a paired machine. Age is now the only
+// bound, and the two halves below are the two directions of that: traffic cannot evict a live receipt, and a receipt past
+// the token window is pruned.
+test('a receipt outlives any amount of traffic and is pruned by age only', { timeout: 30_000 }, async t => {
+  const api = await surface(t);
+  const row = seedRow(api.store, { id: 'receipts', text: 'Check the printer' });
+  const token = row.admission;
+  const { key } = await pair(api);
+  const headers = { [ADMISSION_HEADER]: token };
+  const receiptCount = () => api.store.db.prepare('SELECT count(*) AS rows FROM runtime_receipts').get().rows;
+  const hasReceipt = digest => api.store.db.prepare('SELECT id FROM runtime_receipts WHERE digest=?').get(digest) !== undefined;
+  const receipts = api.store.db.prepare('INSERT INTO runtime_receipts(id,turn,target,digest,created_at) VALUES(?,?,?,?,?)');
+  // One round of an execution on the paired device: the poll is answered by this test, so the invocation completes.
+  const runOnce = async command => {
+    const polling = api.send('/v1/runtime/poll', { headers: { authorization: `Bearer ${key}` }, body: {} });
+    await online(api, 'beast-test');
+    const executing = api.send('/v1/runtime/execute', {
+      worker: true, headers, body: { turn: row.id, target: 'beast-test', command, timeoutMs: 5000 },
+    });
+    const { body: polled } = await polling;
+    assert.equal(polled.job.command, command);
+    assert.equal((await api.send('/v1/runtime/result', {
+      headers: { authorization: `Bearer ${key}` }, body: { id: polled.job.id, exitCode: 0, output: 'ok\n', timedOut: false },
+    })).code, 200);
+    assert.deepEqual((await executing).body, { status: 'completed', exitCode: 0, output: 'ok\n', timedOut: false });
+  };
+  // The receipt's identity, derived the way the module derives it from the invocation.
+  const digestOf = command => createHash('sha256')
+    .update(JSON.stringify(['manolo.runtime.execute', row.id, 'beast-test', command, null, 5000])).digest('hex');
+
+  await runOnce('hostname');
+  const first = digestOf('hostname');
+  assert.ok(hasReceipt(first));
+
+  // A busy worker: far more receipts than the old fixed bound allowed, all younger than the first one and all still inside
+  // the token window. Under a count bound this traffic evicts the first receipt while its token still verifies.
+  const at = Date.now();
+  for (let index = 0; index < 5000; index += 1) {
+    receipts.run(`filler-${index}`, row.id, 'beast-test', String(index).padStart(64, '0'), at);
+  }
+  assert.ok(receiptCount() > 4096, 'more receipts than the removed count bound');
+  // Any further invocation is a `takeReceipt` call, which is where the count bound used to evict the oldest rows.
+  await runOnce('uptime');
+  assert.ok(hasReceipt(first), 'the first invocation’s receipt survived the traffic');
+  assert.equal((await api.send('/v1/runtime/execute', {
+    worker: true, headers, body: { turn: row.id, target: 'beast-test', command: 'hostname', timeoutMs: 5000 },
+  })).code, 409, 'and the invocation it protects is still refused as a replay');
+
+  // The other direction: a receipt has to outlive the one token that could still authorise its invocation, which is a token
+  // minted on the relay's clock and accepted on this one - a maximum lifetime with the widest skew at both ends. A receipt
+  // just inside that window is kept even though it is older than the lifetime alone; past it, nothing could verify and it is
+  // dropped by the next invocation.
+  const window = MAX_TTL_MS + 2 * MAX_SKEW_MS;
+  const young = 'd'.repeat(64);
+  receipts.run('young', row.id, 'beast-test', young, at - (MAX_TTL_MS + MAX_SKEW_MS) - 1000);
+  const expired = 'e'.repeat(64);
+  receipts.run('expired', row.id, 'beast-test', expired, at - window - 1000);
+  assert.ok(hasReceipt(young));
+  assert.ok(hasReceipt(expired));
+  await runOnce('whoami');
+  assert.equal(hasReceipt(expired), false, 'an expired receipt is pruned by age');
+  assert.ok(hasReceipt(young), 'a receipt inside the longest token window is not');
+  assert.ok(hasReceipt(first), 'nor is one well inside it');
+});
+
 test('a command handed off ambiguously is never repeated to a reconnecting companion', { timeout: 20_000 }, async t => {
   const api = await surface(t);
   const row = seedRow(api.store, { id: 'handoff', text: 'Restart the printer' });
-  const token = authority.mint({ turn: row.id, owner: 'alice', agent: agentId, input: 'Restart the printer' });
+  const token = row.admission;
   const { key } = await pair(api);
   const polling = api.send('/v1/runtime/poll', { headers: { authorization: `Bearer ${key}` }, body: {} });
   await online(api, 'beast-test');
@@ -447,6 +651,95 @@ test('a command handed off ambiguously is never repeated to a reconnecting compa
   assert.deepEqual((await api.send('/v1/runtime/poll', { headers: { authorization: `Bearer ${key}` }, body: {} })).body, { job: null });
 });
 
+test('a claim is the record the owner confirms, and an approval is only good for that claim', { timeout: 15_000 }, async t => {
+  const api = await surface(t);
+  const key = randomKey();
+  const minted = await api.send('/api/runtimes/enroll', { worker: true, headers: { [OWNER_HEADER]: 'alice' }, body: {} });
+  const { code } = minted.body;
+  const digestFor = (name, deviceKey) => enrolDigest({ agent: agentId, code, name, key: deviceKey });
+  const approvalFor = (name, deviceKey) => authority.mintApproval({
+    owner: 'alice', agent: agentId, action: 'runtime.enrol', digest: digestFor(name, deviceKey),
+  });
+
+  // The first device to present a live code fixes the claim - its own name and key - and no approval exists anywhere yet.
+  const first = await api.send('/v1/runtime/enroll', { body: { code, name: 'beast-test', key } });
+  assert.equal(first.code, 428, JSON.stringify(first.body));
+  assert.equal(first.body.status, 'approval_required');
+  assert.match(first.body.pairingId, /^[0-9a-f-]{36}$/);
+  // The same device asking again is answered with the same claim, so a retrying companion and a reloading workspace agree.
+  assert.deepEqual((await api.send('/v1/runtime/enroll', { body: { code, name: 'beast-test', key } })).body, first.body);
+  // A second device presenting the same code cannot take the claim over: the material the owner is looking at is fixed.
+  const rival = randomKey();
+  assert.equal((await api.send('/v1/runtime/enroll', { body: { code, name: 'other-device', key: rival } })).code, 409);
+  // Nor can an approval - even one minted for the rival's material, and even one minted for the claim - enrol it: the
+  // approval is verified against the claim the worker recorded, not against the body that arrived with it.
+  for (const token of [approvalFor('other-device', rival), approvalFor('beast-test', key)]) {
+    assert.equal((await api.send('/v1/runtime/enroll', {
+      headers: { [APPROVAL_HEADER]: token }, body: { code, name: 'other-device', key: rival },
+    })).code, 409);
+  }
+  // The approval for the recorded claim enrols it, once.
+  const enrolled = await api.send('/v1/runtime/enroll', {
+    headers: { [APPROVAL_HEADER]: approvalFor('beast-test', key) }, body: { code, name: 'beast-test', key },
+  });
+  assert.equal(enrolled.code, 200, JSON.stringify(enrolled.body));
+  assert.equal(enrolled.body.name, 'beast-test');
+  // Spent: the claim and the code are gone, so the same approval enrols nothing a second time.
+  assert.equal((await api.send('/v1/runtime/enroll', {
+    headers: { [APPROVAL_HEADER]: approvalFor('beast-test', key) }, body: { code, name: 'beast-test', key },
+  })).code, 401);
+  const list = await api.send('/api/runtimes', { method: 'GET', worker: true, headers: { [OWNER_HEADER]: 'alice' } });
+  assert.deepEqual(list.body.runtimes.map(({ name }) => name), ['beast-test']);
+});
+
+test('the owner can refuse a claim, and refusing it spends the code', { timeout: 15_000 }, async t => {
+  const api = await surface(t);
+  const key = randomKey();
+  const { code } = (await api.send('/api/runtimes/enroll', { worker: true, headers: { [OWNER_HEADER]: 'alice' }, body: {} })).body;
+  const parked = await api.send('/v1/runtime/enroll', { body: { code, name: 'beast-test', key } });
+  assert.equal(parked.code, 428);
+  const deny = (id, owner) => api.send(`/api/runtimes/pending/${id}/deny`, { worker: true, headers: { [OWNER_HEADER]: owner }, body: {} });
+
+  // An id nobody holds is refused, and so is a refusal asserted by an owner the code was not minted for.
+  assert.equal((await deny('0'.repeat(36), 'alice')).code, 404);
+  assert.equal((await deny(parked.body.pairingId, 'bob')).code, 404);
+  assert.equal((await deny(parked.body.pairingId, 'alice')).code, 200);
+  // Refusing is final for the claim and for the code: the same claim cannot be refused twice, the approval that would have
+  // enrolled it now fails, and the code cannot be presented by another device either.
+  assert.equal((await deny(parked.body.pairingId, 'alice')).code, 404);
+  const approval = authority.mintApproval({
+    owner: 'alice', agent: agentId, action: 'runtime.enrol', digest: enrolDigest({ agent: agentId, code, name: 'beast-test', key }),
+  });
+  assert.equal((await api.send('/v1/runtime/enroll', {
+    headers: { [APPROVAL_HEADER]: approval }, body: { code, name: 'beast-test', key },
+  })).code, 401);
+  assert.equal((await api.send('/v1/runtime/enroll', { body: { code, name: 'other', key: randomKey() } })).code, 401);
+  const list = await api.send('/api/runtimes', { method: 'GET', worker: true, headers: { [OWNER_HEADER]: 'alice' } });
+  assert.deepEqual(list.body.runtimes, [], 'the refused device is not paired');
+});
+
+test('an expired claim cannot be approved, and it is forgotten rather than kept', { timeout: 15_000 }, async t => {
+  let at = Date.now();
+  const api = await surface(t, { now: () => at });
+  const key = randomKey();
+  const { code } = (await api.send('/api/runtimes/enroll', { worker: true, headers: { [OWNER_HEADER]: 'alice' }, body: {} })).body;
+  const parked = await api.send('/v1/runtime/enroll', { body: { code, name: 'beast-test', key } });
+  assert.equal(parked.code, 428);
+  const approval = authority.mintApproval({
+    owner: 'alice', agent: agentId, action: 'runtime.enrol', digest: enrolDigest({ agent: agentId, code, name: 'beast-test', key }),
+  });
+  // Past the code's own lifetime the claim is expired with it: the approval authorises material that is no longer pending.
+  at += 10 * 60_000 + 1000;
+  assert.equal((await api.send('/v1/runtime/enroll', {
+    headers: { [APPROVAL_HEADER]: approval }, body: { code, name: 'beast-test', key },
+  })).code, 401);
+  assert.equal((await api.send(`/api/runtimes/pending/${parked.body.pairingId}/deny`, {
+    worker: true, headers: { [OWNER_HEADER]: 'alice' }, body: {},
+  })).code, 404);
+  const list = await api.send('/api/runtimes', { method: 'GET', worker: true, headers: { [OWNER_HEADER]: 'alice' } });
+  assert.deepEqual(list.body.runtimes, []);
+});
+
 test('a long poll with nothing to hand over answers an empty job inside its timeout', { timeout: 15_000 }, async t => {
   const api = await surface(t, { pollMs: 150 });
   const { key } = await pair(api);
@@ -470,11 +763,18 @@ test('pairing needs the owner approval of the exact fields, is single use, and d
   const approval = ({ action = 'runtime.enrol', digest = exact, owner = 'alice', agent = agentId, mints = authority, ttlMs } = {}) =>
     mints.mintApproval({ owner, agent, action, digest, ...(ttlMs !== undefined && { ttlMs }) });
 
-  // No approval, a malformed one, the wrong purpose, another owner, another action and a different pairing request are all
-  // refused, and none of them spends the code.
+  // A pairing request with no approval is no longer refused: it is *parked*. Nothing about this device has reached the
+  // owner, so there is nothing an owner could have sanctioned - the worker records the claim the owner will be shown and
+  // answers 428 with the id their decision names (design §14.22). This is the assertion that used to demand a 403.
   const body = { code, name: 'beast-test', key };
+  const unapproved = await api.send('/v1/runtime/enroll', { headers: {}, body });
+  assert.equal(unapproved.code, 428, JSON.stringify(unapproved.body));
+  assert.equal(unapproved.body.status, 'approval_required');
+  assert.match(unapproved.body.pairingId, /^[0-9a-f-]{36}$/);
+
+  // A malformed approval, the wrong purpose, another owner, another action and a different pairing request are all refused,
+  // and none of them spends the code: the claim recorded above is still the one the owner can approve.
   const refusals = [
-    {},
     { [APPROVAL_HEADER]: 'not-a-token' },
     { [APPROVAL_HEADER]: approval({ action: 'dashboard.publish' }) },
     { [APPROVAL_HEADER]: approval({ owner: 'mallory' }) },
@@ -514,7 +814,7 @@ test('pairing needs the owner approval of the exact fields, is single use, and d
   // already holds still authenticates after the restart, it comes back online on the same route, and a valid admission
   // executes on it - no re-pairing and no new origin.
   const row = seedRow(api.store, { id: 'after-restart', text: 'Set the thermostat' });
-  const token = authority.mint({ turn: row.id, owner: 'alice', agent: agentId, input: 'Set the thermostat' });
+  const token = row.admission;
   const polling = api.send('/v1/runtime/poll', { headers: { authorization: `Bearer ${key}` }, body: {} });
   await online(api, 'beast-test');
   const executing = api.send('/v1/runtime/execute', {
@@ -561,7 +861,7 @@ test('revocation is owner-approval bound and takes the device out of every surfa
   // §10/S1's "an unpairing is refused": once a device is unpaired nothing executes on it, and because an unknown target is
   // never dispatched no receipt is written - so repeating the same command is still `unavailable`, never a replay.
   const row = seedRow(api.store, { id: 'after-revoke', text: 'Water the plants' });
-  const token = authority.mint({ turn: row.id, owner: 'alice', agent: agentId, input: 'Water the plants' });
+  const token = row.admission;
   const invocation = {
     worker: true, headers: { [ADMISSION_HEADER]: token },
     body: { turn: row.id, target: 'beast-test', command: 'hostname' },
@@ -670,8 +970,10 @@ test('the in-pod runtime tool presents the token stored at admission, and a fini
     error => error.statusCode === 403);
 
   // The turn finishes. The tool would still hold the token - it is not the tool's to lose - and it is refused anyway,
-  // because this worker's own row says the turn is no longer running. A different command, so the receipt is not the reason.
+  // because the turn service says the submission is over, not because this worker's row happens to say so. A different
+  // command, so the receipt is not the reason.
   api.store.advance({ id: row.id, state: 'done', output: 'done' });
+  api.finishInPi(scoped);
   await assert.rejects(() => api.execute({ turn: scoped, target: 'beast-test', command: 'uptime', timeoutMs: 5000 }),
     error => error.statusCode === 403);
 });
@@ -829,7 +1131,7 @@ test('the worker executes on a paired runtime only while its own turn row says t
 test('command execution is gated off by default, and refuses instead of dispatching', { timeout: 20_000 }, async t => {
   const api = await surface(t, { execEnabled: false });
   const row = seedRow(api.store, { id: 'lamp', text: 'Switch on the lamp' });
-  const token = authority.mint({ turn: row.id, owner: 'alice', agent: agentId, input: 'Switch on the lamp' });
+  const token = row.admission;
   // Pairing still works with the gate off, which is the point: the rest of the runtime surface is untouched.
   const { key, enrolled } = await pair(api);
   assert.equal(enrolled.code, 200, JSON.stringify(enrolled.body));
@@ -859,9 +1161,20 @@ test('the in-pod tool reports a gated worker as disabled, never as an unknown ou
   const registry = { install(extension) { installed = extension; } };
   const tool = installRuntimeTools(registry, { execute: async () => ({ status: 'disabled' }) });
   assert.equal(installed.tools[0], tool);
+  // The tool reads the scope of the submission its own run answers, so the double is the two documents a tool call sees:
+  // the conversation's live state (one placed input, this tool task's slot) and the access that admission wrote for it.
   const api = {
     conversationId: 'conversation-1',
-    snapshot: async doc => doc === RuntimeAccess ? { turn: 'a'.repeat(64), targets: ['beast-test'] } : undefined,
+    taskId: 'task-1',
+    snapshot: async (doc, conversationId, context) => {
+      assert.equal(conversationId, 'conversation-1');
+      assert.ok(context);
+      return doc === LiveDoc
+        ? { run: { inputs: ['submission-1'] }, tools: [{ taskId: 'task-1' }] }
+        : doc === RuntimeAccess
+          ? { slots: { 'submission-1': { submission: 'submission-1', turn: 'a'.repeat(64), targets: ['beast-test'] } } }
+          : undefined;
+    },
   };
   await assert.rejects(
     () => tool.execute({ target: 'beast-test', command: 'hostname' }, api, {}),
@@ -896,4 +1209,152 @@ test('the worker starts with execution gated off unless MANOLO_RUNTIME_EXEC says
   assert.equal(refused.code, 503);
   assert.deepEqual(refused.body, { error: 'runtime_exec_disabled' });
   assert.equal((await call('/healthz')).code, 200, 'the worker is still alive');
+});
+
+// Liveness is the turn service's answer, not this worker's projection row. The row is written when a read happens to
+// refresh it, so a turn Pi has already finished can still say `submit`; the case below finishes a turn in Pi and never
+// reads it, which is exactly the case that used to authorise a command.
+test('a turn Pi has finished refuses an execution even though no read refreshed the row', { timeout: 30_000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'manolo-worker-device-live-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const { call, asWorker } = await launchWorker(t, dir, {
+    ...workerEnv(['owner']),
+    MANOLO_DATA_DIR: join(dir, 'data'), MANOLO_MODE: 'fixture', MANOLO_AGENT_ID: agentId,
+    MANOLO_AGENT_TOKEN: workerToken, MANOLO_RUNTIME_AGENT: agentId, PORT: '0',
+    MANOLO_RUNTIME_EXEC: 'on',
+    // Long enough that the first execution arrives while Pi is still answering.
+    MANOLO_FIXTURE_DELAY_MS: '1200',
+  });
+  const scoped = relayKey('web', 'owner', agentId, 'b1');
+  const text = 'Switch on the lamp';
+  const token = authority.mint({ turn: scoped, owner: 'owner', agent: agentId, input: text });
+  assert.equal((await call(`/v1/turns/${scoped}`, {
+    method: 'PUT',
+    headers: { ...asWorker('owner'), [ADMISSION_HEADER]: token },
+    body: { sessionId: relayKey('web-session', 'owner', agentId), text, clientId: 'b1' },
+  })).code, 202);
+  const execute = command => call('/v1/runtime/execute', {
+    method: 'POST', headers: { ...asWorker(), [ADMISSION_HEADER]: token },
+    body: { turn: scoped, target: 'beast-test', command, timeoutMs: 5000 },
+  });
+  // While Pi is still answering, the same route answers as a live turn does: no paired device named here, so the answer is
+  // `unavailable` - not the refusal.
+  assert.deepEqual((await execute('hostname')).body, { status: 'unavailable' });
+
+  // Pi finishes the turn. Nothing reads it, so nothing refreshes the worker's row: the execution must be refused on the
+  // turn service's answer rather than on the projection. A different command, so a receipt is not the reason.
+  await sleep(2500);
+  const refused = await execute('uptime');
+  assert.equal(refused.code, 403, JSON.stringify(refused.body));
+
+  // And the turn really had finished: reading it now says so, and the read is what would have refreshed the row the
+  // refusal above could not rely on.
+  assert.deepEqual((await call('/v1/turns/b1', { headers: asWorker('owner') })).body,
+    { status: 'done', text: 'Fixture: Switch on the lamp' });
+});
+
+// The runtime scope an admission writes belongs to the submission it created, not to the conversation: a follow-up turn
+// admitted while a turn is running must not change what that turn's `runtime_exec` resolves. Turn A is admitted with
+// `beast-test`, turn B with a runtime A was never offered, and A's tool still resolves `beast-test`.
+test('a follow-up admission cannot change the runtime scope a running turn resolves', { timeout: 40_000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'manolo-worker-device-scope-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const { call, asWorker } = await launchWorker(t, dir, {
+    ...workerEnv(['owner']),
+    MANOLO_DATA_DIR: join(dir, 'data'), MANOLO_MODE: 'fixture', MANOLO_AGENT_ID: agentId,
+    MANOLO_AGENT_TOKEN: workerToken, MANOLO_RUNTIME_AGENT: agentId, PORT: '0',
+    MANOLO_RUNTIME_EXEC: 'on', MANOLO_FIXTURE_TOOLS: '1', MANOLO_RELAY_URL: 'http://127.0.0.1:1',
+    // The window in which B is admitted, after A's admission and before A's model answers with its tool call.
+    MANOLO_FIXTURE_DELAY_MS: '900',
+  });
+  const code = (await call('/api/runtimes/enroll', { method: 'POST', headers: asWorker('owner'), body: {} })).body.code;
+  const key = randomKey();
+  assert.equal((await call('/v1/runtime/enroll', {
+    method: 'POST',
+    headers: { [APPROVAL_HEADER]: authority.mintApproval({
+      owner: 'owner', agent: agentId, action: 'runtime.enrol', digest: enrolDigest({ agent: agentId, code, name: 'beast-test', key }),
+    }) },
+    body: { code, name: 'beast-test', key },
+  })).code, 200);
+  const polling = call('/v1/runtime/poll', { method: 'POST', headers: { authorization: `Bearer ${key}` }, body: {} });
+  await until(async () => (await call('/api/runtimes', { headers: asWorker('owner') }))
+    .body.runtimes.some(entry => entry.online), 'the paired runtime to be online');
+
+  const admit = (clientId, runtimes, text) => {
+    const scoped = relayKey('web', 'owner', agentId, clientId);
+    return call(`/v1/turns/${scoped}`, {
+      method: 'PUT',
+      headers: { ...asWorker('owner'), [ADMISSION_HEADER]: authority.mint({ turn: scoped, owner: 'owner', agent: agentId, input: text }) },
+      body: { sessionId: relayKey('web-session', 'owner', agentId), text, clientId, runtimes },
+    });
+  };
+  const aText = `fixture-tool:${JSON.stringify({ name: 'runtime_exec', args: { target: 'beast-test', command: 'hostname' } })}`;
+  assert.equal((await admit('a', ['beast-test'], aText)).code, 202);
+  // A follow-up submission on the same conversation while A is answering: a scope A was never offered.
+  assert.equal((await admit('b', ['somewhere-else'], 'fixture:history')).code, 202);
+
+  // A's tool resolved the runtime it was admitted with, which is only possible if B's admission did not overwrite it.
+  const { body: polled } = await polling;
+  assert.equal(polled.job.command, 'hostname');
+  await call('/v1/runtime/result', {
+    method: 'POST', headers: { authorization: `Bearer ${key}` },
+    body: { id: polled.job.id, exitCode: 0, output: 'beast\n', timedOut: false },
+  });
+  const finished = await until(async () => {
+    const read = await call('/v1/turns/a', { headers: asWorker('owner') });
+    return read.code === 200 && read.body.status === 'done' ? read.body : undefined;
+  }, 'turn A to finish');
+  assert.equal(finished.text, 'Fixture tool succeeded');
+  assert.match(finished.tools[0].output, /\[beast-test\]/);
+  // B is its own turn, still queued or answering: admitting it did not replace A, and it never ran A's command.
+  const b = await call('/v1/turns/b', { headers: asWorker('owner') });
+  assert.equal(b.code, 200);
+  assert.ok(['pending', 'done'].includes(b.body.status), JSON.stringify(b.body));
+  assert.ok(!JSON.stringify(b.body).includes('beast-test'));
+});
+
+// The runtime scope document holds one slot per admission (design §1, §4). The bound exists so a conversation cannot grow
+// it without limit, and the choice made at the bound is deliberate: **only a settled slot is ever evicted**. A live slot
+// belongs to a turn that may still call `runtime_exec`, so dropping it would deny a running turn its authority; reaching
+// the bound with every slot live refuses the *new* admission's scope instead, which denies an authority rather than taking
+// one. Both answers fail closed; only one of them breaks work that is still running.
+test('the runtime scope cap evicts only settled submissions and never a live one', () => {
+  const turn = 'a'.repeat(64);
+  const scope = submission => ({ submission, turn, targets: ['beast-test'] });
+  const live = [];
+  let slots;
+  // Nine admissions: each is told which submissions the turn service still holds, and every one of them is live.
+  for (let index = 0; index < MAX_RUNTIME_SCOPES; index += 1) {
+    const submission = `submission-${index}`;
+    live.push(submission);
+    slots = runtimeScopes({ slots }, { submission, turn, targets: ['beast-test'], live });
+    assert.ok(slots, `submission ${index} was admitted with a scope`);
+    assert.deepEqual(runtimeScopeOf({ slots }, submission), scope(submission));
+  }
+  assert.equal(Object.keys(slots).length, MAX_RUNTIME_SCOPES);
+  // The ninth. Every slot is live, so it is refused its own scope and no live turn is dropped for it.
+  assert.equal(runtimeScopes({ slots }, { submission: 'submission-9', turn, targets: ['beast-test'], live }), undefined);
+  const kept = { slots };
+  assert.deepEqual(runtimeScopeOf(kept, live[0]), scope(live[0]), 'the oldest live slot still resolves');
+  for (const submission of live) assert.deepEqual(runtimeScopeOf(kept, submission), scope(submission));
+  assert.equal(runtimeScopeOf(kept, 'submission-9'), undefined);
+
+  // A caller that cannot say what is live makes every slot live: an entry it does not recognise is not evidence that its
+  // turn is finished, so nothing is evicted and the admission is refused.
+  assert.equal(runtimeScopes({ slots }, { submission: 'submission-9', turn, targets: [] }), undefined);
+
+  // With one slot settled, room is made by dropping *that* one - the oldest settled entry - and the live slots stay.
+  const afterSettlement = runtimeScopes({ slots }, { submission: 'submission-9', turn, targets: [], live: live.slice(1) });
+  assert.equal(runtimeScopeOf({ slots: afterSettlement }, live[0]), undefined, 'the settled slot is the one evicted');
+  assert.deepEqual(runtimeScopeOf({ slots: afterSettlement }, live[1]), scope(live[1]));
+  assert.deepEqual(runtimeScopeOf({ slots: afterSettlement }, live[7]), scope(live[7]));
+  assert.deepEqual(runtimeScopeOf({ slots: afterSettlement }, 'submission-9'), { submission: 'submission-9', turn, targets: [] });
+
+  // A document in the previous shape has no `slots`, so no read can place a submission in it and every call fails closed.
+  assert.equal(runtimeScopeOf({ turn, targets: ['beast-test'] }, live[0]), undefined);
+  assert.equal(runtimeScopeOf({}, live[0]), undefined);
+  assert.equal(runtimeScopeOf(undefined, live[0]), undefined);
+  // It is also not mistaken for a slot once a new admission writes: that admission gets its own entry and nothing else.
+  const fromOld = runtimeScopes({ turn, targets: ['beast-test'] }, { submission: 'fresh', turn, targets: ['beast-test'], live: [] });
+  assert.deepEqual(Object.keys(fromOld), ['fresh']);
 });

@@ -10,7 +10,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { key } from '../src/relay-config.mjs';
-import { RELAY_ENV, workerEnv } from '../fixtures/admission.mjs';
+import { OWNER_HEADER } from '../src/authority.mjs';
+import { RELAY_ENV, turnHeaders, workerEnv } from '../fixtures/admission.mjs';
 
 // Notice binding (design §6 "Notice binding"). A Task notice is delivered once, by the turn that actually carried it. The
 // window this closes: the relay used to stamp "delivered" for the notices it *offered*, so a replay of a turn that already
@@ -155,4 +156,112 @@ test('a replayed turn does not consume a Task notice, and the notice reaches the
       LEFT JOIN turn_notices n ON n.turn = t.id GROUP BY t.id ORDER BY t.rowid`).all();
     assert.deepEqual(perTurn.map(row => [row.turn, row.seqs]), [['early', null], ['carrying', String(first)], ['later', String(second)]]);
   } finally { turns.close(); }
+});
+
+// The window the worker-side stamp leaves open (design §6 "Notice binding"): Pi admits the turn, the process dies before
+// the projection row is written, and the relay retries the submission with the notices it still believes are owed. The
+// retry finds the turn already admitted, so it carries none of them - and a store that stamped them anyway would mark
+// delivered a notice that turn never saw, and the conversation would never hear about it. So the admission path is told
+// which of the two calls it is: a genuine admission stamps its notices, and a retry stamps nothing while still recording
+// the row and the token. The notices stay owed to the next turn.
+test('a retry that finds the turn already admitted stamps none of the notices it offers', { timeout: 60_000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'manolo-notice-retry-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const data = join(root, 'worker');
+  const agent = 'canary';
+  const workerToken = 'fixture-notice-retry-token';
+  const worker = start(t, 'worker', {
+    MANOLO_AGENT_ID: agent, MANOLO_AGENT_TOKEN: workerToken, MANOLO_DATA_DIR: data, MANOLO_MODE: 'fixture',
+    MANOLO_CODING_TOOLS: '0', MANOLO_FIXTURE_TOOLS: '1', MANOLO_FIXTURE_INSPECT_SETUP: '1', PORT: '0',
+    // The tick is off on purpose: what is asserted here is the admission path, not a period the test outlasts.
+    MANOLO_INBOX_DRAIN_MS: '0',
+  });
+  const base = addr(await worker.port(/worker listening on (\d+)/));
+  const session = key('web-session', 'owner', agent);
+  const scoped = clientId => key('web', 'owner', agent, clientId);
+  const notices = ['NOTICE-FIRST: the review task finished', 'NOTICE-SECOND: the export task finished'];
+
+  // One submission exactly as the relay makes it: bound to the scoped key, the owner assertion, and the notice text it
+  // was assembled with. `reported` is the worker's own answer for which notices the turn actually carries.
+  const submit = async (clientId, offer = []) => {
+    const id = scoped(clientId);
+    const response = await fetch(`${base}/v1/turns/${id}`, {
+      method: 'PUT', signal: AbortSignal.timeout(5000),
+      headers: {
+        authorization: `Bearer ${workerToken}`, 'content-type': 'application/json',
+        ...turnHeaders({ turn: id, owner: 'owner', agent, input: instructionsProbe }),
+      },
+      body: JSON.stringify({
+        sessionId: session, text: instructionsProbe, workSessions: true, clientId,
+        ...(offer.length > 0 && { noticeIds: offer, taskNotices: offer.map(seq => notices[seq]) }),
+      }),
+    });
+    const body = await response.text();
+    assert.ok([200, 202].includes(response.status), body);
+    return response.headers.get('x-manolo-notices') ?? '';
+  };
+  const settled = clientId => until(async () => {
+    const response = await fetch(`${base}/v1/turns/${clientId}`, {
+      headers: { authorization: `Bearer ${workerToken}`, [OWNER_HEADER]: 'owner' },
+    });
+    if (response.status === 404) return undefined;
+    assert.equal(response.status, 200, await response.clone().text());
+    const turn = await response.json();
+    return turn.status !== 'pending' && turn;
+  }, `settled turn ${clientId}`);
+  // The three rows one admission writes, and the one write that survives the harness: Pi's own submission.
+  const database = () => {
+    const db = new DatabaseSync(join(data, 'harness.sqlite'));
+    db.exec('PRAGMA busy_timeout = 5000');
+    return db;
+  };
+  const stored = clientId => {
+    const db = database();
+    try {
+      const id = scoped(clientId);
+      const count = sql => db.prepare(sql).get(id).n;
+      return {
+        row: count('SELECT count(*) AS n FROM turns WHERE id=?') === 1,
+        token: count('SELECT count(*) AS n FROM turn_admissions WHERE turn=?') === 1,
+        notices: db.prepare('SELECT seq FROM turn_notices WHERE turn=? ORDER BY seq').all(id).map(row => row.seq),
+      };
+    } finally { db.close(); }
+  };
+  // The crash the fix is about, made observable: the projection row, the token and the notice stamps are gone, while the
+  // turn Pi admitted is not - which is exactly the state a relay retry arrives into.
+  const beforeTheRow = clientId => {
+    const db = database();
+    try {
+      const id = scoped(clientId);
+      db.prepare('DELETE FROM turn_notices WHERE turn=?').run(id);
+      db.prepare('DELETE FROM turn_admissions WHERE turn=?').run(id);
+      db.prepare('DELETE FROM turns WHERE id=?').run(id);
+    } finally { db.close(); }
+  };
+
+  // A genuinely new admission carries the notice it was assembled with: that is the baseline the retry is measured against.
+  assert.equal(await submit('carrying', [0]), '0');
+  const carrying = await settled('carrying');
+  assert.match(carrying.text, /NOTICE-FIRST/, carrying.text);
+  assert.deepEqual(stored('carrying'), { row: true, token: true, notices: [0] });
+
+  // Pi holds the turn; the row does not. The relay retries, offering the notice it still thinks is owed plus the one that
+  // appeared while the pod was down. The retry carries neither, so it must report neither and stamp neither.
+  beforeTheRow('carrying');
+  assert.deepEqual(stored('carrying'), { row: false, token: false, notices: [] });
+  assert.equal(await submit('carrying', [0, 1]), '', 'a retry carries no notices, so it reports none');
+  assert.deepEqual(stored('carrying'), { row: true, token: true, notices: [] },
+    'the row and the token are recorded for the retry; the notices it offered are not');
+
+  // An identical replay, now that the row exists, stamps nothing either: the guarantee that a replay cannot stamp twice.
+  assert.equal(await submit('carrying', [0, 1]), '');
+  assert.deepEqual(stored('carrying'), { row: true, token: true, notices: [] });
+
+  // What the turn never carried is still owed, and the next turn carries both notices and reports them.
+  assert.equal(await submit('later', [0, 1]), '0,1');
+  const later = await settled('later');
+  assert.match(later.text, /NOTICE-FIRST/, later.text);
+  assert.match(later.text, /NOTICE-SECOND/, later.text);
+  assert.deepEqual(stored('later'), { row: true, token: true, notices: [0, 1] });
+  assert.deepEqual(stored('carrying').notices, [], 'the retried turn never claims a notice it did not carry');
 });
