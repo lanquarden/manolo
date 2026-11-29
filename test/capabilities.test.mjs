@@ -9,6 +9,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { discoverSkills, MAX_SKILL_SECTION_CHARS, readCapabilities, skillSection } from '../src/capabilities.mjs';
+import { loadWorkBlueprints } from '../src/work-blueprints.mjs';
 import { RELAY_ENV, ownerHeaders, turnHeaders, workerEnv } from '../fixtures/admission.mjs';
 
 const cwd = new URL('../', import.meta.url);
@@ -146,7 +147,7 @@ test('capabilities carry the owner-visible prompt and tool sources inside the by
     workSessionRules: 'Delegate carefully.',
   });
   assert.deepEqual(result.agent, { id: 'primary', instructions: 'x'.repeat(4000), workSessionRules: 'Delegate carefully.' });
-  assert.deepEqual(result.blueprints, [{ id: 'review', description: 'Review short notes' }]);
+  assert.deepEqual(result.blueprints, [{ id: 'review', role: 'task', description: 'Review short notes', tools: null, files: [] }]);
   assert.deepEqual(result.tools[0], { name: 'tool-000', description: 'First line of tool-000.', source: 'fixture-tools' });
   assert.ok(result.tools.length > 0 && result.tools.length <= 128, JSON.stringify(result.tools.length));
   assert.deepEqual(result.tools.map(tool => tool.name), names.slice(0, result.tools.length), 'the list keeps discovery order');
@@ -250,7 +251,8 @@ test('the relay forwards capabilities for the owner and reports a stopped worker
   assert.deepEqual(body.blueprints, workerInventory.blueprints);
   assert.deepEqual(body.profiles.map(profile => [profile.id, profile.model, profile.thinkingLevel]),
     [['fast', 'manolo-fixture/fixture-fast', 'low']]);
-  assert.deepEqual(body.blueprints.map(blueprint => [blueprint.id, blueprint.profile]), [['general', 'fast']]);
+  assert.deepEqual(body.blueprints.map(blueprint => [blueprint.id, blueprint.profile]),
+    [['general', { id: 'fast', model: 'manolo-fixture/fixture-fast', thinkingLevel: 'low' }]]);
   // The route is read-only, like the capability view itself.
   const post = await fetch(`${url}/api/capabilities`, {
     method: 'POST', headers: { ...basic, 'x-manolo-request': '1' }, signal: AbortSignal.timeout(5000),
@@ -478,5 +480,77 @@ test('the byte budget shrinks catalog descriptions instead of hiding a configure
   });
   assert.deepEqual(result.blueprints.map(blueprint => blueprint.id), blueprintIds);
   assert.deepEqual(result.profiles.map(profile => profile.id), profileIds);
+  assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 8192);
+});
+
+test('a Blueprint row carries its resolved configuration, never instruction text, a remote or an absolute path', async t => {
+  const root = await temp(t);
+  await mkdir(join(root, '.git'), { recursive: true });
+  const identity = '# Identity\n\nYou are the repository Task agent.\n';
+  const guidance = '# Guidance\n\nPrefer small commits.\n';
+  await writeFile(join(root, 'IDENTITY.md'), identity);
+  await writeFile(join(root, 'AGENTS.md'), guidance);
+  await writeFile(join(root, 'manifest.json'), JSON.stringify({
+    version: 1,
+    profiles: { standard: { description: 'Default', provider: 'model-proxy', model: 'manolo-default', thinkingLevel: 'medium' } },
+    repositories: { manolo: { remote: '/srv/private/git/manolo.git', base: 'main', handoff: '/srv/private/git/handoff.git' } },
+    blueprints: {
+      general: {
+        description: 'Generic repository Task', role: 'task', profile: 'standard', repository: 'manolo',
+        files: ['IDENTITY.md', 'AGENTS.md'], tools: ['read', 'bash', 'report_progress', 'post_inbox', 'finish'],
+      },
+    },
+  }));
+  const loaded = loadWorkBlueprints(undefined, { dir: root });
+  const profiles = new Map([...loaded.profiles].map(([id, profile]) => [id, {
+    id, description: profile.description,
+    model: { provider: profile.provider ?? 'model-proxy', modelId: profile.model }, thinkingLevel: profile.thinkingLevel,
+  }]));
+  const result = await readCapabilities({
+    workspaceDir: root, registry: fakeRegistry([]), cfg: { agentId: 'primary', instructions: 'Base prompt' },
+    blueprints: loaded.blueprints, profiles,
+  });
+  assert.deepEqual(result.blueprints, [{
+    id: 'general',
+    role: 'task',
+    description: 'Generic repository Task',
+    profile: { id: 'standard', model: 'model-proxy/manolo-default', thinkingLevel: 'medium' },
+    tools: ['read', 'bash', 'report_progress', 'post_inbox', 'finish'],
+    files: [
+      { path: 'IDENTITY.md', bytes: Buffer.byteLength(identity) },
+      { path: 'AGENTS.md', bytes: Buffer.byteLength(guidance) },
+    ],
+    repository: { name: 'manolo', base: 'main' },
+  }]);
+  const rows = JSON.stringify(result.blueprints);
+  // The payload reports names, descriptions, relative paths and sizes: no prompt text, remote, handoff or revision hash.
+  assert.doesNotMatch(rows, /repository Task agent|Prefer small commits|\/srv\/private/);
+  assert.equal(rows.includes('"instructions"'), false);
+  assert.equal(rows.includes('"revision"'), false);
+  assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 8192);
+});
+
+test('the byte budget keeps every Blueprint id and omits expanded detail instead of hiding a row', async () => {
+  const ids = Array.from({ length: 36 }, (_, index) => `task-${String(index).padStart(2, '0')}`);
+  const toolNames = Array.from({ length: 64 }, (_, index) => `tool-${String(index).padStart(2, '0')}`);
+  const files = Array.from({ length: 8 }, (_, index) => ({ path: `part-${index}.md`, bytes: 1024 }));
+  const result = await readCapabilities({
+    workspaceDir: await mkdtemp(join(tmpdir(), 'manolo-capabilities-detail-budget-')),
+    registry: fakeRegistry(Array.from({ length: 128 }, (_, index) => ({ name: `tool-${index}`, description: 't'.repeat(160) }))),
+    cfg: { agentId: 'primary', instructions: 'i'.repeat(4000) },
+    blueprints: new Map(ids.map(id => [id, {
+      id, role: 'task', description: 'd'.repeat(160), tools: toolNames, fileBytes: files,
+      profile: { id: 'standard', description: 'p'.repeat(160), model: 'm'.repeat(120), thinkingLevel: 'medium' },
+      repository: { name: 'sample', base: 'main', remote: '/srv/private/sample.git' },
+    }])),
+    profiles: new Map([['standard', {
+      id: 'standard', description: 'p'.repeat(160), model: { provider: 'fixture', modelId: 'm' }, thinkingLevel: 'medium',
+    }]]),
+  });
+  assert.deepEqual(result.blueprints.map(blueprint => blueprint.id), ids);
+  assert.ok(result.blueprints.every(blueprint => blueprint.role === 'task'));
+  assert.ok(result.blueprints.every(blueprint => blueprint.tools === undefined),
+    'omitted detail stays distinguishable from an empty tool list');
+  assert.equal(JSON.stringify(result).includes('part-0.md'), false);
   assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 8192);
 });

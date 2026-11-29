@@ -47,6 +47,11 @@ test('a Blueprint bundle pins explicit text, tools, profile, and repository, con
   assert.match(general.instructions, /guidance only/);
   assert.equal(general.repositoryConfig.handoff, '/srv/git/sample.git');
   assert.match(general.revision, /^[0-9a-f]{64}$/);
+  // Sizes for the owner's review stay outside the pinned revision, so an existing manifest keeps its revision.
+  assert.deepEqual(general.fileBytes, [
+    { path: 'IDENTITY.md', bytes: Buffer.byteLength('You are the repository Task agent.\n') },
+    { path: 'AGENTS.md', bytes: Buffer.byteLength('Prefer small commits.\n') },
+  ]);
   assert.equal(loaded.conversation.id, 'main');
 
   const snapshot = blueprintSnapshot(general);
