@@ -15,6 +15,9 @@ webIngressFrom: []
 # header from an authenticating gateway as an already-verified owner name. Enable it only
 # when the relay is reachable exclusively through that gateway.
 webProxyAuthHeader: ''
+# Optional Ed25519 public JWK x value: enable worker-hosted signed-in workspace assets and verify staged UI approvals.
+# The private key stays off cluster. See docs/worker-updates.md.
+workspacePublicKey: ''
 # Optional cluster-internal runtime companion listener. The agent must be web-only
 # (not targeted by relayConfig.routes or relayConfig.rooms), and relayDemoCredentials must be disabled.
 runtimeAgent: ''

@@ -360,6 +360,12 @@ spec:
           env:
             - {name: HOME, value: /data}
             - {name: PORT, value: {{ $w.port | quote }}}
+            {{- if and $.Values.workspacePublicKey (or (eq $w.kind "relay") $w.inPlaceUpdates) }}
+            {{- if not (regexMatch "^[A-Za-z0-9_-]{43}$" (toString $.Values.workspacePublicKey)) }}
+            {{- fail "workspacePublicKey must be an Ed25519 public JWK x value" }}
+            {{- end }}
+            - {name: MANOLO_WORKSPACE_PUBLIC_KEY, value: {{ $.Values.workspacePublicKey | quote }}}
+            {{- end }}
             {{- if eq $w.kind "relay" }}
             - {name: MANOLO_RELAY_CONFIG, value: /config/relay.json}
             # The kid the relay signs admission under; the private half only ever arrives from the Secret above.

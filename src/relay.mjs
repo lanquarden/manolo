@@ -18,6 +18,8 @@ import { admittedRoom, roomBotUsername } from './telegram-room.mjs';
 import { createTelegramXmppTransport } from './telegram-xmpp.mjs';
 import { createTypingActivity } from './typing-activity.mjs';
 import { createWebSessions } from './web-session.mjs';
+import { createRelayWorkspace } from './relay-workspace.mjs';
+import { WORKSPACE_PATH, WORKSPACE_WIRE_LIMIT } from './workspace-release.mjs';
 import { BLUEPRINT_ID, TASK_CATALOG_LIMIT, TASK_PROFILE_LIMIT } from './work-blueprints.mjs';
 
 const webHost = process.env.HOST ?? '127.0.0.1';
@@ -183,16 +185,8 @@ const runtimes = runtimeAgent ? createRuntimeIngress({
   mint: claims => admission.mintApproval(claims),
   ownerAllowed: name => config.owners.get(name)?.agent === runtimeAgent,
 }) : null;
-const WEB = new Map([
-  ['/', ['index.html', 'text/html; charset=utf-8']],
-  ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
-  ['/style.css', ['style.css', 'text/css; charset=utf-8']],
-  ['/theme.js', ['theme.js', 'text/javascript; charset=utf-8']],
-  ['/markdown.mjs', ['markdown.mjs', 'text/javascript; charset=utf-8']],
-  // The pending-turn record app.js keeps across a reload (design §8 "Handoff windows"). Served from this image so the
-  // page's CSP stays `script-src 'self'`.
-  ['/pending-turn.mjs', ['pending-turn.mjs', 'text/javascript; charset=utf-8']],
-].map(([path, [file, type]]) => [path, { type, body: readFileSync(new URL(`./web/${file}`, import.meta.url)) }]));
+const workspace = createRelayWorkspace(process.env.MANOLO_WORKSPACE_PUBLIC_KEY, owner =>
+  workerApi(owner.agent, WORKSPACE_PATH, { owner: owner.name, maxBytes: WORKSPACE_WIRE_LIMIT, timeout: 5000 }));
 // Markdown and Mermaid rendering run in the browser with the same pinned packages the worker uses. Serving them from the
 // image keeps the page's CSP at `script-src 'self'`: no CDN, no inline script.
 const VENDOR = new Map([
@@ -201,7 +195,7 @@ const VENDOR = new Map([
 ].map(([path, [file, type]]) => [path, { type, body: readFileSync(new URL(file, import.meta.url)) }]));
 
 // Browser sign-in. The relay keeps sessions in memory; a restart signs everyone out.
-const loginPage = readFileSync(new URL('./web/login.html', import.meta.url), 'utf8');
+const loginPage = readFileSync(new URL('./relay-web/login.html', import.meta.url), 'utf8');
 const LOGIN_CSP = "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 const sessions = createWebSessions();
 const COOKIE = 'manolo_session';
@@ -1002,19 +996,8 @@ async function web(req, res, path, search = '') {
     if (owner.token !== undefined) sessions.revoke(owner.token);
     return respond(res, 200, { ok: true }, { 'set-cookie': clearedCookie() });
   }
-  // The stylesheet is public so the sign-in form is not a bare page. It holds no data.
-  if (req.method === 'GET' && path === '/style.css') {
-    const { type, body } = WEB.get(path);
-    res.writeHead(200, { 'content-type': type, 'cache-control': 'no-store' });
-    return res.end(body);
-  }
-  // The theme runs before the workspace loads, so the first paint already has the owner's choice. It is public for the
-  // same reason the stylesheet is: it holds no data, and the sign-in page uses it too.
-  if (req.method === 'GET' && path === '/theme.js') {
-    const { type, body } = WEB.get(path);
-    res.writeHead(200, { 'content-type': type, 'cache-control': 'no-store' });
-    return res.end(body);
-  }
+  // The public sign-in assets always come from the relay image, not from a worker.
+  if (req.method === 'GET' && (path === '/style.css' || path === '/theme.js')) return workspace.loginAsset(res, path);
   if (req.method === 'GET' && VENDOR.has(path)) {
     const { type, body } = VENDOR.get(path);
     res.writeHead(200, { 'content-type': type, 'cache-control': 'public, max-age=86400, immutable', 'x-content-type-options': 'nosniff' });
@@ -1100,11 +1083,7 @@ async function web(req, res, path, search = '') {
       return page(502, 'The agent could not complete the sign-in. Try again from the workspace.');
     }
   }
-  if (req.method === 'GET' && WEB.has(path)) {
-    const { type, body } = WEB.get(path);
-    res.writeHead(200, { 'content-type': type });
-    return res.end(body);
-  }
+  if (req.method === 'GET' && !path.startsWith('/api/') && await workspace.serve(res, path, owner)) return;
   if (runtimes && owner.agent === runtimeAgent && /^\/api\/runtimes(?:\/|$)/.test(path)) {
     if (req.method !== 'GET' && req.headers['x-manolo-request'] !== '1') throw fail(403);
     // The worker answers the inventory, mints the pairing code and applies the revocation; the relay supplies the owner

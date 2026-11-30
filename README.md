@@ -47,7 +47,7 @@ Use a normal image rollout: update the workers before the relay, then reload the
 
 ### Update a development worker in place
 
-See [In-place worker updates](docs/worker-updates.md) to enable the launcher, stage a reviewed worker commit, activate it after current work drains, or roll back its code without recreating the pod.
+See [In-place worker and workspace updates](docs/worker-updates.md) to enable the launcher, stage a reviewed commit, and activate or roll back worker code and approved workspace assets without recreating the pod.
 
 ### MCP configuration
 

@@ -33,6 +33,7 @@ import { createInboxDrainer } from './inbox-drain.mjs';
 import { openTaskStore } from './task-store.mjs';
 import { createTaskLoop } from './task-loop.mjs';
 import { connectWorkerUpdate } from './worker-update-control.mjs';
+import { workspaceBundle, WORKSPACE_PATH } from './workspace-release.mjs';
 import { selectNotices, stampCarried } from './task-notices.mjs';
 import { clip, toolTranscript } from './tool-transcript.mjs';
 
@@ -779,6 +780,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
     signal.addEventListener('abort', () => clearInterval(timer), { once: true });
   };
 
+  let workspace;
   const server = createServer({ maxHeaderSize: 8192, headersTimeout: 10_000, requestTimeout: 15_000, connectionsCheckingInterval: 1_000 }, async (req, res) => {
     const write = maintenance && !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
     const probation = maintenance && !maintenance.enabled && !(req.method === 'GET' && req.url === '/healthz');
@@ -815,6 +817,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       const taskItems = path === TASK_INBOX_PATH;
       const anyTaskPath = taskCollection || taskEvents || taskItems || taskOwner !== null;
       const capabilitiesPath = req.url === CAPABILITIES_PATH;
+      const workspacePath = req.method === 'GET' && req.url === WORKSPACE_PATH;
       const dashboardPath = /^\/v1\/dashboard(?:\/(draft|publish|rollback))?$/.exec(path);
       const inboxPath = path === INBOX_PATH;
       const inboxAsk = path === INBOX_ASK_PATH;
@@ -825,7 +828,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       const ownerRuntimes = runtimeSurface && (path === '/api/runtimes' || path === '/api/runtimes/enroll' ||
         /^\/api\/runtimes\/[0-9a-f-]{36}\/revoke$/.test(path) || /^\/api\/runtimes\/pending\/[0-9a-f-]{36}\/deny$/.test(path));
       if (!match && !live && !image && !scope && !conversationsPath && !sessionsPath && !sessionPath && !work && !anyTaskPath &&
-          !mcpMatch && !capabilitiesPath && !dashboardPath && !executePath && !ownerRuntimes &&
+          !mcpMatch && !capabilitiesPath && !workspacePath && !dashboardPath && !executePath && !ownerRuntimes &&
           !inboxPath && !inboxAsk && !inboxRespond) {
         throw new RequestError(404, 'not found');
       }
@@ -833,6 +836,20 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       if (!bearer || !timingSafeEqual(digest(bearer[1]), expected)) {
         res.setHeader('www-authenticate', 'Bearer');
         throw new RequestError(401, 'unauthorized');
+      }
+      if (workspacePath) {
+        if (!isBrowserOwner(ownerOf(req))) throw new RequestError(403, 'forbidden');
+        if (!workspace) {
+          const { assets, id } = workspaceBundle();
+          const dir = process.env.MANOLO_WORKSPACE_APPROVAL_DIR;
+          let approval;
+          if (dir) {
+            try { approval = readFileSync(join(dir, `workspace-${id}.sig`), 'utf8'); }
+            catch (error) { if (error.code !== 'ENOENT') throw error; }
+          }
+          workspace = { assets, approval };
+        }
+        return reply(res, 200, workspace);
       }
       if (executePath || ownerRuntimes) {
         // An execution is decided entirely in this process: the admission token, the turn's local liveness and a receipt
