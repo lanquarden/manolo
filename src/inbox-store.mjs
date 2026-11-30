@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isPrincipal } from './principal.mjs';
+import { withImmediateTransaction } from './sqlite.mjs';
 
 // Inbox questions belong to the agent's pod (design §2, §9/S1). This replaces `relay_inbox_questions`: the question's
 // parent turn lives here, so the row no longer needs an owner copied in from another table and the relay keeps no row at
@@ -93,17 +94,6 @@ export function openInboxStore(db) {
     );
     CREATE INDEX IF NOT EXISTS inbox_continuations_due ON inbox_continuations(state, next_at);
   `);
-  const write = run => {
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      const result = run();
-      db.exec('COMMIT');
-      return result;
-    } catch (error) {
-      db.exec('ROLLBACK');
-      throw error;
-    }
-  };
   const byId = db.prepare('SELECT * FROM inbox_questions WHERE id=?');
   const byParent = db.prepare('SELECT id FROM inbox_questions WHERE parent_turn=?');
   const insertQuestion = db.prepare(`INSERT INTO inbox_questions
@@ -147,7 +137,7 @@ export function openInboxStore(db) {
       if (typeof idempotencyKey !== 'string' || !KEY.test(idempotencyKey) || idempotencyKey.length > MAX_IDEMPOTENCY_KEY) throw bad(400);
       const id = questionIdOf(agent, idempotencyKey);
       const quoted = JSON.stringify(prompt);
-      return write(() => {
+      return withImmediateTransaction(db, () => {
         // An agent-scoped key cannot be reused for another prompt or parent, and a new key cannot open a second question
         // for the same original turn - not even after the first one was answered. Both are still `409`, as they were when
         // the relay held the row.
@@ -184,7 +174,7 @@ export function openInboxStore(db) {
       const input = stamp(now);
       const answerJson = answer === null ? null : JSON.stringify(answer);
       const status = answer === null ? 'declined' : 'answered';
-      return write(() => {
+      return withImmediateTransaction(db, () => {
         const question = owned.get(owner, agent, id);
         // A foreign question and a missing one are the same answer, so an ID cannot be probed across owners.
         if (!question) throw bad(404);

@@ -13,6 +13,13 @@ import { createDeviceIngress, createRuntimeIngress } from './relay-proxy.mjs';
 import { isBrowserOwner, isPrincipal, transportPrincipal } from './principal.mjs';
 import { createSpeechFromEnv, readBounded } from './speech.mjs';
 import { COMPONENT, healthz, protocolWatch } from './protocol.mjs';
+import { isObject, matchingContentType, ownFields, parseUtf8Json, readBoundedBody } from './http-body.mjs';
+import {
+  MAX_TURN_INPUT, MAX_TURN_HISTORY, MAX_TURN_TOOLS, MAX_TOOL_DIAGNOSTICS, MAX_TOOL_IMAGES,
+  MAX_TOOL_IMAGE_BASE64, MAX_TURN_IMAGE_BASE64, TOOL_IMAGE_TYPE, TASK_STATUSES,
+  MAX_TASK_TITLE, MAX_TASK_INPUT, MAX_TASK_PROMPT, MAX_TASK_NOTE, MAX_TASK_SUMMARY,
+  MAX_TASK_LIST, MAX_TASK_ITEMS, MAX_TASK_PROGRESS,
+} from './view-limits.mjs';
 import { createTelegramTransport } from './telegram.mjs';
 import { admittedRoom, roomBotUsername } from './telegram-room.mjs';
 import { createTelegramXmppTransport } from './telegram-xmpp.mjs';
@@ -242,8 +249,7 @@ const QUESTION_ID = /^[0-9a-f]{64}$/;
 const QUESTION_STATUS = new Set(['open', 'answered', 'declined']);
 // Reserve room for the IDs and the owner's answer in the worker's 4000-unit input.
 const isInboxPrompt = value => isText(value) && value.length <= 2000 && JSON.stringify(value).length <= 2500;
-const ownFields = (obj, ...fields) => obj !== null && typeof obj === 'object' && !Array.isArray(obj) &&
-  fields.length === Object.keys(obj).length && fields.every(field => Object.hasOwn(obj, field));
+
 
 // The relay no longer resolves a Task's scope, dispatches an execution or negotiates a protocol: the ledger and the child
 // execution are the pod's own state (design §4/S2), and the six browser routes below are proxies to it. What the relay still
@@ -264,18 +270,12 @@ function limits(res, web) {
 }
 
 async function readJson(req, maxBytes = 32 * 1024) {
-  if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') throw fail(415);
-  if (Number(req.headers['content-length']) > maxBytes) throw fail(413);
-  let size = 0;
-  const chunks = [];
-  for await (const part of req.iterator({ destroyOnReturn: false })) {
-    size += part.length;
-    if (size > maxBytes) throw fail(413);
-    chunks.push(part);
-  }
+  if (!matchingContentType(req, 'application/json')) throw fail(415);
+  const bytes = await readBoundedBody(req, maxBytes);
+  if (!bytes) throw fail(413);
   let value;
-  try { value = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw fail(400); }
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw fail(400);
+  try { value = JSON.parse(bytes.toString('utf8')); } catch { throw fail(400); }
+  if (!isObject(value)) throw fail(400);
   return value;
 }
 
@@ -333,61 +333,62 @@ function agentAuth(req) {
 
 const TOOL_STATUS = new Set(['ok', 'error', 'pending']);
 const TOOL_SEVERITY = new Set(['info', 'warn', 'error']);
-const TOOL_IMAGE_TYPE = /^image\/(png|jpeg|gif|webp)$/;
-const MAX_TURN_TOOLS = 24;
-const MAX_TOOL_IMAGE = 4_500_000;
-const MAX_TURN_IMAGE = 8_000_000;
+const MAX_TURN_BLOB_BYTES = 8_000_000;
 const MAX_PROMPT_IMAGES = 4;
 // A pasted image is base64 in the same body as the text it belongs to: the turn store's per-turn bytes, encoded, plus the
 // JSON around them. Nothing else on this relay accepts a body this large.
 const MAX_TURN_IMAGE_BYTES = 12_000_000;
 const MAX_TURN_BODY_BYTES = 32 * 1024 + MAX_TURN_IMAGE_BYTES;
+
 const clipText = (value, limit) => typeof value === 'string' ? value.slice(0, limit) : undefined;
 
-// The worker is the only source of tool transcripts, but the relay still bounds and reshapes what it stores and serves.
-function relayTools(value) {
+function relayDiagnostics(value) {
   if (!Array.isArray(value)) return [];
-  let imageBudget = MAX_TURN_IMAGE;
-  const tools = value.slice(0, MAX_TURN_TOOLS).flatMap(item => {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) return [];
+  return value.slice(0, MAX_TOOL_DIAGNOSTICS).flatMap(each => {
+    if (!each || typeof each !== 'object') return [];
+    const message = clipText(each.message, 500);
+    if (!message) return [];
+    return [{ severity: TOOL_SEVERITY.has(each.severity) ? each.severity : 'info', code: clipText(each.code, 64) ?? '', message }];
+  });
+}
+
+// Completed tool calls share a projection. Only a turn result may carry image data; history and Task transcripts use
+// references to their respective image routes. Apply the bounds here even though the worker also bounds its output.
+function relayTools(value, mode = 'history') {
+  if (!Array.isArray(value)) return [];
+  let imageBudget = MAX_TURN_IMAGE_BASE64;
+  return value.slice(0, MAX_TURN_TOOLS).flatMap(item => {
+    if (!isObject(item)) return [];
     const name = clipText(item.name, 64);
     if (!name) return [];
     const tool = { name, status: TOOL_STATUS.has(item.status) ? item.status : 'pending' };
-    const args = clipText(item.args, 2000);
-    if (args !== undefined) tool.args = args;
-    const output = clipText(item.output, 8000);
-    if (output !== undefined) tool.output = output;
-    const diff = clipText(item.diff, 8000);
-    if (diff !== undefined) tool.diff = diff;
-    if (Number.isFinite(item.durationMs)) tool.durationMs = Math.round(item.durationMs);
-    if (Array.isArray(item.diagnostics)) {
-      const diagnostics = item.diagnostics.slice(0, 20).flatMap(each => {
-        if (!each || typeof each !== 'object') return [];
-        const message = clipText(each.message, 500);
-        if (!message) return [];
-        return [{ severity: TOOL_SEVERITY.has(each.severity) ? each.severity : 'info', code: clipText(each.code, 64) ?? '', message }];
-      });
-      if (diagnostics.length) tool.diagnostics = diagnostics;
+    for (const field of ['args', 'output', 'diff']) {
+      const text = clipText(item[field], mode === 'result' && field === 'args' ? 2000 : 8000);
+      if (text !== undefined) tool[field] = text;
     }
+    if (Number.isFinite(item.durationMs)) tool.durationMs = Math.round(item.durationMs);
+    const diagnostics = relayDiagnostics(item.diagnostics);
+    if (diagnostics.length) tool.diagnostics = diagnostics;
     if (Array.isArray(item.images)) {
-      const images = item.images.slice(0, 2).flatMap(image => {
+      const images = item.images.slice(0, MAX_TOOL_IMAGES).flatMap(image => {
         if (!image || typeof image !== 'object' || !TOOL_IMAGE_TYPE.test(image.mimeType ?? '')) return [];
-        // A stored transcript names each image by index and the bytes are served by the image route; a live one carries
-        // them inline and they are bounded before they reach the browser.
-        if (typeof image.data !== 'string') {
-          return Number.isSafeInteger(image.index) && image.index >= 0 && image.index <= 999
-            ? [{ mimeType: image.mimeType, index: image.index }] : [];
+        if (mode === 'result' && typeof image.data === 'string') {
+          if (image.data.length > MAX_TOOL_IMAGE_BASE64 || image.data.length > imageBudget ||
+              !/^[A-Za-z0-9+/]+={0,2}$/.test(image.data)) return [];
+          imageBudget -= image.data.length;
+          return [{ mimeType: image.mimeType, data: image.data }];
         }
-        if (image.data.length > MAX_TOOL_IMAGE || image.data.length > imageBudget) return [];
-        if (!/^[A-Za-z0-9+/]+={0,2}$/.test(image.data)) return [];
-        imageBudget -= image.data.length;
-        return [{ mimeType: image.mimeType, data: image.data }];
+        if (!Number.isSafeInteger(image.index) || image.index < 0 || image.index > (mode === 'task' ? 999_999 : 999)) return [];
+        if (mode === 'task') {
+          if (!Number.isSafeInteger(image.entryId) || image.entryId < 1) return [];
+          return [{ mimeType: image.mimeType, entryId: image.entryId, index: image.index }];
+        }
+        return [{ mimeType: image.mimeType, index: image.index }];
       });
       if (images.length) tool.images = images;
     }
     return [tool];
   });
-  return tools;
 }
 
 // What the browser may attach to a turn: the same four types, the same base64 alphabet, the same per-image characters and
@@ -396,12 +397,12 @@ function relayTools(value) {
 function relayTurnImages(value) {
   if (value === undefined) return [];
   if (!Array.isArray(value) || value.length > MAX_PROMPT_IMAGES) throw fail(400);
-  let budget = MAX_TURN_IMAGE;
+  let budget = MAX_TURN_BLOB_BYTES;
   return value.map(image => {
     if (!image || typeof image !== 'object' || Array.isArray(image)) throw fail(400);
     const { mimeType, data } = image;
     if (typeof mimeType !== 'string' || !TOOL_IMAGE_TYPE.test(mimeType) ||
-        typeof data !== 'string' || data.length > MAX_TOOL_IMAGE || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) throw fail(400);
+        typeof data !== 'string' || data.length > MAX_TOOL_IMAGE_BASE64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) throw fail(400);
     const bytes = Buffer.from(data, 'base64');
     if (bytes.length === 0) throw fail(400);
     if (bytes.length > budget) throw fail(413);
@@ -444,15 +445,8 @@ function relayLive(value) {
       if (output) tool.output = output;
       if (Number.isSafeInteger(slot.droppedLines) && slot.droppedLines > 0) tool.droppedLines = slot.droppedLines;
       if (Number.isSafeInteger(slot.droppedBytes) && slot.droppedBytes > 0) tool.droppedBytes = slot.droppedBytes;
-      if (Array.isArray(slot.diagnostics)) {
-        const diagnostics = slot.diagnostics.slice(0, 20).flatMap(each => {
-          if (!each || typeof each !== 'object') return [];
-          const message = clipText(each.message, 500);
-          if (!message) return [];
-          return [{ severity: TOOL_SEVERITY.has(each.severity) ? each.severity : 'info', code: clipText(each.code, 64) ?? '', message }];
-        });
-        if (diagnostics.length) tool.diagnostics = diagnostics;
-      }
+      const diagnostics = relayDiagnostics(slot.diagnostics);
+      if (diagnostics.length) tool.diagnostics = diagnostics;
       return [tool];
     });
     if (tools.length) live.tools = tools;
@@ -460,58 +454,20 @@ function relayLive(value) {
   return Object.keys(live).length > 0 ? live : undefined;
 }
 
-// Tool transcripts the worker stored keep their images out of the JSON: a row carries `{mimeType, index}` and the bytes
-// are served by the image route. The relay re-checks and re-bounds every field before the browser renders it.
-function relayStoredTools(value, { taskImages = false } = {}) {
-  if (!Array.isArray(value)) return [];
-  return value.slice(0, MAX_TURN_TOOLS).flatMap(item => {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) return [];
-    const name = clipText(item.name, 64);
-    if (!name) return [];
-    const tool = { name, status: TOOL_STATUS.has(item.status) ? item.status : 'pending' };
-    for (const field of ['args', 'output', 'diff']) {
-      const text = clipText(item[field], 8000);
-      if (text !== undefined) tool[field] = text;
-    }
-    if (Number.isFinite(item.durationMs)) tool.durationMs = Math.round(item.durationMs);
-    if (Array.isArray(item.diagnostics)) {
-      const diagnostics = item.diagnostics.slice(0, 20).flatMap(each => {
-        if (!each || typeof each !== 'object') return [];
-        const message = clipText(each.message, 500);
-        if (!message) return [];
-        return [{ severity: TOOL_SEVERITY.has(each.severity) ? each.severity : 'info', code: clipText(each.code, 64) ?? '', message }];
-      });
-      if (diagnostics.length) tool.diagnostics = diagnostics;
-    }
-    if (Array.isArray(item.images)) {
-      const images = item.images.slice(0, 2).flatMap(image => {
-        if (!image || typeof image !== 'object' || !TOOL_IMAGE_TYPE.test(image.mimeType ?? '')) return [];
-        if (!Number.isSafeInteger(image.index) || image.index < 0 || image.index > (taskImages ? 999_999 : 999)) return [];
-        if (taskImages) {
-          if (!Number.isSafeInteger(image.entryId) || image.entryId < 1) return [];
-          return [{ mimeType: image.mimeType, entryId: image.entryId, index: image.index }];
-        }
-        return [{ mimeType: image.mimeType, index: image.index }];
-      });
-      if (images.length) tool.images = images;
-    }
-    return [tool];
-  });
-}
 
 // The browser's history, from the worker's own projection of the owner's turns. Same rows, same field names, same order;
 // a row that does not survive the checks is dropped rather than rendered, and a response with no list at all is an outage.
 function relayHistory(payload) {
   if (!Array.isArray(payload?.turns)) throw fail(503);
-  return payload.turns.slice(0, 30).flatMap(row => {
+  return payload.turns.slice(0, MAX_TURN_HISTORY).flatMap(row => {
     if (!row || typeof row !== 'object' || Array.isArray(row) || typeof row.id !== 'string' || !ID.test(row.id) ||
         typeof row.text !== 'string' || typeof row.createdAt !== 'string' ||
         !['pending', 'done', 'failed'].includes(row.status)) return [];
-    const tools = row.status === 'done' ? relayStoredTools(row.tools) : [];
+    const tools = row.status === 'done' ? relayTools(row.tools) : [];
     const live = row.status === 'pending' ? relayLive(row.live) : undefined;
     const images = relayPromptImages(row.images);
     return [{
-      id: row.id, text: row.text.slice(0, 4000), createdAt: row.createdAt.slice(0, 40), status: row.status,
+      id: row.id, text: row.text.slice(0, MAX_TURN_INPUT), createdAt: row.createdAt.slice(0, 40), status: row.status,
       ...(images.length > 0 && { images }),
       ...(row.status === 'pending' && { activity: row.activity === 'running' ? 'running' : 'queued' }),
       ...(row.status === 'done' && typeof row.reply === 'string' && { reply: row.reply.slice(0, 16000) }),
@@ -566,18 +522,17 @@ function relayQuestion(payload) {
 // The Task projections. The ledger is the pod's now, so the relay forwards a read and returns what the browser already
 // reads - the same fields, bounded and type-checked, so a version skew or a bug in a worker cannot hand a template a value
 // it would dereference and cannot stream an unbounded body onto the page. A malformed answer is a 503, never a partial row.
-const TASK_STATUS = new Set(['queued', 'running', 'waiting', 'done', 'failed', 'cancelled']);
+const isTaskId = value => typeof value === 'string' && /^[0-9a-f]{32}$/.test(value);
+const isTaskItem = item => isObject(item) && isTaskId(item.id) && ['question', 'report'].includes(item.kind) &&
+  typeof item.prompt === 'string';
 const taskItemView = item => {
-  if (!item || typeof item !== 'object' || Array.isArray(item)) return undefined;
+  if (!isTaskItem(item) || !['open', 'answered', 'declined', 'cancelled', 'fenced'].includes(item.status)) return;
   // `taskId` is part of the Inbox list's shape, not of a Task's own item rows, so it is passed through when the worker sends
   // it and never required here. The Inbox projection validates it separately.
-  if (typeof item.id !== 'string' || !/^[0-9a-f]{32}$/.test(item.id) ||
-      !['question', 'report'].includes(item.kind) || typeof item.prompt !== 'string' ||
-      !['open', 'answered', 'declined', 'cancelled', 'fenced'].includes(item.status)) return undefined;
   return {
-    id: item.id, ...(typeof item.taskId === 'string' && /^[0-9a-f]{32}$/.test(item.taskId) && { taskId: item.taskId }),
-    kind: item.kind, prompt: item.prompt.slice(0, 2000), status: item.status,
-    ...(typeof item.response === 'string' && { response: item.response.slice(0, 4000) }),
+    id: item.id, ...(isTaskId(item.taskId) && { taskId: item.taskId }),
+    kind: item.kind, prompt: item.prompt.slice(0, MAX_TASK_PROMPT), status: item.status,
+    ...(typeof item.response === 'string' && { response: item.response.slice(0, MAX_TASK_INPUT) }),
     ...(clipText(item.respondedAt, 40) !== undefined && { respondedAt: item.respondedAt.slice(0, 40) }),
     ...(clipText(item.deliveredAt, 40) !== undefined && { deliveredAt: item.deliveredAt.slice(0, 40) }),
     ...(clipText(item.createdAt, 40) !== undefined && { createdAt: item.createdAt.slice(0, 40) }),
@@ -585,11 +540,11 @@ const taskItemView = item => {
 };
 // One Task row: the fields the workspace renders, and nothing a template would have to guard.
 function taskRowView(row, detail = false) {
-  if (!row || typeof row !== 'object' || Array.isArray(row)) return undefined;
-  if (typeof row.id !== 'string' || !/^[0-9a-f]{32}$/.test(row.id) || typeof row.title !== 'string' ||
-      !TASK_STATUS.has(row.status) || typeof row.createdAt !== 'string') return undefined;
+  if (!isObject(row) || !isTaskId(row.id) || typeof row.title !== 'string' ||
+      !TASK_STATUSES.includes(row.status) || typeof row.createdAt !== 'string') return;
+  const inboxItem = taskItemView(row.inboxItem);
   const summary = {
-    id: row.id, title: row.title.slice(0, 120), status: row.status, scheduled: row.scheduled === true,
+    id: row.id, title: row.title.slice(0, MAX_TASK_TITLE), status: row.status, scheduled: row.scheduled === true,
     notBefore: clipText(row.notBefore, 40) ?? null, createdAt: row.createdAt.slice(0, 40),
     updatedAt: clipText(row.updatedAt, 40),
     ...(row.blueprint && typeof row.blueprint === 'object' && typeof row.blueprint.id === 'string' && {
@@ -599,27 +554,28 @@ function taskRowView(row, detail = false) {
     ...(row.review && typeof row.review === 'object' && { review: row.review }),
     ...(row.handoff && typeof row.handoff === 'object' && { handoff: row.handoff }),
     ...(row.finish && typeof row.finish === 'object' && { finish: row.finish }),
-    ...(clipText(row.blocked, 500) !== undefined && { blocked: row.blocked.slice(0, 500) }),
+    ...(typeof row.blocked === 'string' && { blocked: row.blocked.slice(0, MAX_TASK_NOTE) }),
     ...(row.requiresPullRequest === true && { requiresPullRequest: true }),
     ...(typeof row.originTurnId === 'string' && { originTurnId: row.originTurnId.slice(0, 128) }),
-    ...(clipText(row.outcome, 2500) !== undefined && { outcome: row.outcome.slice(0, 2500) }),
-    ...(clipText(row.failure, 2500) !== undefined && { failure: row.failure.slice(0, 2500) }),
-    ...(typeof row.executionId === 'string' && /^[0-9a-f]{32}$/.test(row.executionId) && { executionId: row.executionId }),
+    ...(typeof row.outcome === 'string' && { outcome: row.outcome.slice(0, MAX_TASK_SUMMARY) }),
+    ...(typeof row.failure === 'string' && { failure: row.failure.slice(0, MAX_TASK_SUMMARY) }),
+    ...(isTaskId(row.executionId) && { executionId: row.executionId }),
     ...(row.abortPending === true && { abortPending: true }),
     ...(clipText(row.stopConfirmedAt, 40) !== undefined && { stopConfirmedAt: row.stopConfirmedAt.slice(0, 40) }),
-    ...(clipText(row.progress, 500) !== undefined && { progress: row.progress.slice(0, 500) }),
-    ...(taskItemView(row.inboxItem) && { inboxItem: taskItemView(row.inboxItem) }),
+    ...(typeof row.progress === 'string' && { progress: row.progress.slice(0, MAX_TASK_NOTE) }),
+    ...(inboxItem && { inboxItem }),
   };
   if (!detail) return summary;
-  const items = Array.isArray(row.items) ? row.items.slice(0, 20).map(taskItemView).filter(Boolean) : [];
+  const items = Array.isArray(row.items) ? row.items.slice(0, MAX_TASK_ITEMS).map(taskItemView).filter(Boolean) : [];
+  const activeItem = taskItemView(row.activeItem);
   return {
     ...summary,
-    input: clipText(row.input, 4000) ?? '',
+    input: clipText(row.input, MAX_TASK_INPUT) ?? '',
     items,
-    ...(taskItemView(row.activeItem) && { activeItem: taskItemView(row.activeItem) }),
+    ...(activeItem && { activeItem }),
     progress: Array.isArray(row.progress)
-      ? row.progress.slice(0, 50).flatMap(note => (note && typeof note.note === 'string' && typeof note.at === 'string'
-        ? [{ note: note.note.slice(0, 500), at: note.at.slice(0, 40) }] : []))
+      ? row.progress.slice(0, MAX_TASK_PROGRESS).flatMap(note => (note && typeof note.note === 'string' && typeof note.at === 'string'
+        ? [{ note: note.note.slice(0, MAX_TASK_NOTE), at: note.at.slice(0, 40) }] : []))
       : [],
   };
 }
@@ -627,13 +583,10 @@ function taskRowView(row, detail = false) {
 // reads. The pod sends the list already filtered by `open`; this only validates and bounds what it forwards.
 function relayTaskItems(payload) {
   if (!payload || typeof payload !== 'object' || !Array.isArray(payload.items)) throw fail(503);
-  return payload.items.slice(0, 20).flatMap(item => (item && typeof item === 'object' &&
-    typeof item.id === 'string' && /^[0-9a-f]{32}$/.test(item.id) &&
-    typeof item.taskId === 'string' && /^[0-9a-f]{32}$/.test(item.taskId) &&
-    ['question', 'report'].includes(item.kind) && typeof item.prompt === 'string' && typeof item.createdAt === 'string'
+  return payload.items.slice(0, MAX_TASK_ITEMS).flatMap(item => (isTaskItem(item) && isTaskId(item.taskId) && typeof item.createdAt === 'string'
     ? [{
-      id: item.id, taskId: item.taskId, taskTitle: clipText(item.taskTitle, 120) ?? '',
-      kind: item.kind, prompt: item.prompt.slice(0, 2000), createdAt: item.createdAt.slice(0, 40),
+      id: item.id, taskId: item.taskId, taskTitle: clipText(item.taskTitle, MAX_TASK_TITLE) ?? '',
+      kind: item.kind, prompt: item.prompt.slice(0, MAX_TASK_PROMPT), createdAt: item.createdAt.slice(0, 40),
     }]
     : []));
 }
@@ -649,20 +602,23 @@ function relayTaskEvents(payload) {
 function relayTaskList(payload) {
   if (!payload || typeof payload !== 'object' || !Array.isArray(payload.active) || !Array.isArray(payload.history)) throw fail(503);
   return {
-    active: payload.active.slice(0, 100).map(row => taskRowView(row)).filter(Boolean),
-    history: payload.history.slice(0, 100).map(row => taskRowView(row)).filter(Boolean),
+    active: payload.active.slice(0, MAX_TASK_LIST).map(row => taskRowView(row)).filter(Boolean),
+    history: payload.history.slice(0, MAX_TASK_LIST).map(row => taskRowView(row)).filter(Boolean),
     ...(typeof payload.historyCursor === 'string' && /^[0-9]{1,16}$/.test(payload.historyCursor) && { historyCursor: payload.historyCursor }),
     blueprints: Array.isArray(payload.blueprints)
       ? payload.blueprints.filter(id => typeof id === 'string' && BLUEPRINT_ID.test(id)).slice(0, 32) : [],
   };
 }
+function relayConversation(transcript) {
+  return transcript.slice(0, 100).flatMap(entry => {
+    if (!entry || !['user', 'assistant'].includes(entry.role) || typeof entry.text !== 'string') return [];
+    return [{ role: entry.role, text: entry.text.slice(0, 16000) }];
+  });
+}
 function relayTaskDetail(payload) {
   const task = payload && typeof payload === 'object' ? taskRowView(payload.task, true) : undefined;
   if (!task) throw fail(503);
-  const transcript = Array.isArray(payload.transcript)
-    ? payload.transcript.slice(0, 100).flatMap(entry => (entry && ['user', 'assistant'].includes(entry.role) && typeof entry.text === 'string'
-      ? [{ role: entry.role, text: entry.text.slice(0, 16000) }] : []))
-    : [];
+  const transcript = Array.isArray(payload.transcript) ? relayConversation(payload.transcript) : [];
   return { task, ...(transcript.length > 0 && { transcript }) };
 }
 
@@ -670,7 +626,7 @@ function relayTaskTranscript(payload) {
   if (!Array.isArray(payload?.entries)) throw fail(503);
   const entries = payload.entries.slice(0, 100).flatMap(entry => {
     if (!entry || !['user', 'assistant', 'event'].includes(entry.role) || typeof entry.text !== 'string') return [];
-    const tools = entry.role === 'assistant' ? relayStoredTools(entry.tools, { taskImages: true }) : [];
+    const tools = entry.role === 'assistant' ? relayTools(entry.tools, 'task') : [];
     return [{ role: entry.role, text: entry.text.slice(0, 16001), ...(tools.length && { tools }) }];
   });
   return { entries, truncated: payload.truncated === true };
@@ -703,10 +659,7 @@ async function workerSessions(owner, id) {
   const row = payload?.session;
   const session = summary(row);
   if (!session || session.id !== id || !Array.isArray(row.transcript)) throw fail(404);
-  session.transcript = row.transcript.slice(0, 100).flatMap(entry => {
-    if (!entry || !['user', 'assistant'].includes(entry.role) || typeof entry.text !== 'string') return [];
-    return [{ role: entry.role, text: entry.text.slice(0, 16000) }];
-  });
+  session.transcript = relayConversation(row.transcript);
   return { session };
 }
 
@@ -733,7 +686,7 @@ async function workerImage(owner, path) {
   }
   let data;
   try { data = Buffer.from(await result.arrayBuffer()); } catch { throw fail(503); }
-  if (data.length === 0 || data.length > MAX_TURN_IMAGE) throw fail(503);
+  if (data.length === 0 || data.length > MAX_TURN_BLOB_BYTES) throw fail(503);
   return { type, data };
 }
 
@@ -792,7 +745,7 @@ async function worker(agent, id, input, owner, clientId = id) {
   try { turn = await result.json(); } catch { throw fail(503); }
   if (!['pending', 'done', 'failed'].includes(turn?.status)) throw fail(503);
   if (turn.status === 'done' && typeof turn.text === 'string') {
-    const tools = relayTools(turn.tools);
+    const tools = relayTools(turn.tools, 'result');
     return { status: 'done', text: turn.text.slice(0, 16000), ...(tools.length > 0 && { tools }) };
   }
   if (turn.status === 'pending') {
@@ -823,17 +776,10 @@ function sendLogin(res, status, message) {
 }
 
 async function readLoginForm(req) {
-  if (req.headersDistinct['content-type']?.length !== 1 ||
-      req.headersDistinct['content-type'][0].split(';')[0].trim().toLowerCase() !== 'application/x-www-form-urlencoded') throw fail(415);
-  if (Number(req.headers['content-length']) > 4096) throw fail(413);
-  let size = 0;
-  const chunks = [];
-  for await (const part of req.iterator({ destroyOnReturn: false })) {
-    size += part.length;
-    if (size > 4096) throw fail(413);
-    chunks.push(part);
-  }
-  const form = new URLSearchParams(Buffer.concat(chunks).toString('utf8'));
+  if (!matchingContentType(req, 'application/x-www-form-urlencoded', { single: true })) throw fail(415);
+  const bytes = await readBoundedBody(req, 4096);
+  if (!bytes) throw fail(413);
+  const form = new URLSearchParams(bytes.toString('utf8'));
   return { username: form.get('username') ?? '', password: form.get('password') ?? '' };
 }
 
@@ -1373,7 +1319,7 @@ async function internal(req, res, path) {
     // A refusal this call cannot interpret is an outage, not a receipt: the asking tool only ever sees a validated one.
     if (opened.status !== 200) throw fail(opened.status >= 400 && opened.status < 500 ? opened.status : 503);
     let receipt;
-    try { receipt = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(opened.body)); } catch { throw fail(503); }
+    try { receipt = parseUtf8Json(opened.body); } catch { throw fail(503); }
     return respond(res, 200, relayQuestion(receipt));
   }
   // The worker-facing Task surface is gone: the ledger, the scheduler and the child execution are one process now, so

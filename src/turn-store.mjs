@@ -1,6 +1,10 @@
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { isPrincipal } from './principal.mjs';
+import { withImmediateTransaction } from './sqlite.mjs';
+import {
+  MAX_TURN_INPUT, MAX_TURN_HISTORY, MAX_TURN_TOOLS, MAX_TOOL_IMAGE_BASE64, TOOL_IMAGE_TYPE,
+} from './view-limits.mjs';
 
 // The worker-side owner of web turn state (design §2, §4 and §9/S1). It replaces the relay's `web_turns`,
 // `web_tool_images` and `liveTurns`: one volume, one writer, and no relay import.
@@ -17,16 +21,11 @@ import { isPrincipal } from './principal.mjs';
 // bare-key writer, and it is the worker's own turn loop acting on a row it just admitted.
 export const TURN_STATES = ['submit', 'wait', 'done', 'failed'];
 const PENDING = ['submit', 'wait'];
-const MAX_INPUT = 4000;
 const MAX_OUTPUT = 32_000;
-const MAX_HISTORY = 30;
 const MAX_HISTORY_LIMIT = 100;
-const MAX_TOOLS = 24;
 const MAX_TURN_IMAGES = 100;
 const MAX_IMAGE_INDEX = 999;
-// Base64 characters of one image, and decoded bytes of all images in one turn. Mirrors the relay's old bounds.
-const MAX_TOOL_IMAGE = 4_500_000;
-const MAX_TURN_IMAGE = 8_000_000;
+const MAX_STORED_IMAGE_BYTES = 8_000_000;
 const MAX_LIVE_TURNS = 100;
 const MAX_LIVE_BYTES = 256 * 1024;
 // The transcript is read on every history load, so its text stays small once the images are out of it.
@@ -37,7 +36,6 @@ const MAX_ADMISSION = 4096;
 // The worker's own bound on the Task notices one admission may carry (`MAX_TASK_NOTICES` in the worker), restated so a
 // caller cannot hand this store a list the worker route would never have accepted.
 const MAX_NOTICES = 8;
-const TOOL_IMAGE_TYPE = /^image\/(png|jpeg|gif|webp)$/;
 // The images the owner pasted into the composer share `turn_images` with the tool images, under indices past the tool
 // range (a turn stores at most `MAX_TURN_IMAGES` of those, so 0-99). A tool result can then never address, overwrite or
 // clear an attachment the owner sent, and the two kinds stay distinguishable by index alone: `turns.images` names the
@@ -45,6 +43,7 @@ const TOOL_IMAGE_TYPE = /^image\/(png|jpeg|gif|webp)$/;
 const PROMPT_IMAGE_BASE = 900;
 const MAX_PROMPT_IMAGES = 4;
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
+
 const NAME = /^[A-Za-z0-9_-]{1,128}$/;
 const TURN_KEY = /^[0-9a-f]{64}$/;
 // The relay owns Inbox continuation IDs; a browser cannot preempt one. Kept from the relay's own admission rule.
@@ -60,11 +59,11 @@ const bad = (statusCode, message) => Object.assign(new Error(message), { statusC
 export function promptImages(value) {
   if (value === undefined) return [];
   if (!Array.isArray(value) || value.length > MAX_PROMPT_IMAGES) throw bad(400, 'Invalid turn images');
-  let budget = MAX_TURN_IMAGE;
+  let budget = MAX_STORED_IMAGE_BYTES;
   return value.map(image => {
     const mimeType = typeof image?.mimeType === 'string' && TOOL_IMAGE_TYPE.test(image.mimeType) ? image.mimeType : undefined;
     const data = typeof image?.data === 'string' && BASE64.test(image.data) ? image.data : undefined;
-    if (!mimeType || !data || data.length > MAX_TOOL_IMAGE) throw bad(400, 'Invalid turn image');
+    if (!mimeType || !data || data.length > MAX_TOOL_IMAGE_BASE64) throw bad(400, 'Invalid turn image');
     const blob = Buffer.from(data, 'base64');
     if (blob.length === 0) throw bad(400, 'Invalid turn image');
     if (blob.length > budget) throw bad(413, 'Turn images are too large');
@@ -199,17 +198,7 @@ export function openTurnStore(path) {
   // Which indices of `turn_images` are the prompt's. A row written before pasted images existed has none, and answers a
   // history without them rather than guessing.
   if (!columns.has('images')) db.exec('ALTER TABLE turns ADD COLUMN images TEXT');
-  const write = run => {
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      const result = run();
-      db.exec('COMMIT');
-      return result;
-    } catch (error) {
-      db.exec('ROLLBACK');
-      throw error;
-    }
-  };
+
   const insert = db.prepare(`INSERT INTO turns(id,client_id,owner,agent,session_id,input,created_at,state,pi_turn)
     VALUES(?,?,?,?,?,?,?,'submit',?) ON CONFLICT(id) DO NOTHING`);
   const byKey = db.prepare('SELECT * FROM turns WHERE id=?');
@@ -241,16 +230,16 @@ export function openTurnStore(path) {
   const inlineImages = tools => tools.some(tool => Array.isArray(tool?.images) && tool.images.some(image => typeof image?.data === 'string'));
   const referencesImages = tools => tools.some(tool => Array.isArray(tool?.images) && tool.images.length > 0);
   function extract(key, tools) {
-    const selected = tools.slice(0, MAX_TOOLS).filter(isObject);
+    const selected = tools.slice(0, MAX_TURN_TOOLS).filter(isObject);
     if (inlineImages(selected)) {
       const images = [];
-      let budget = MAX_TURN_IMAGE;
+      let budget = MAX_STORED_IMAGE_BYTES;
       const stored = selected.map(tool => {
         if (!Array.isArray(tool.images)) return tool;
         const kept = tool.images.flatMap(image => {
           const mime = typeof image?.mimeType === 'string' && TOOL_IMAGE_TYPE.test(image.mimeType) ? image.mimeType : undefined;
           const data = typeof image?.data === 'string' ? image.data : undefined;
-          if (!mime || !data || data.length > MAX_TOOL_IMAGE || images.length >= MAX_TURN_IMAGES) return [];
+          if (!mime || !data || data.length > MAX_TOOL_IMAGE_BASE64 || images.length >= MAX_TURN_IMAGES) return [];
           const blob = Buffer.from(data, 'base64');
           if (blob.length === 0 || blob.length > budget) return [];
           budget -= blob.length;
@@ -277,7 +266,7 @@ export function openTurnStore(path) {
       // The turn Pi admitted, named by the caller that admitted it. It defaults to the client-visible ID, which is what a
       // caller with no separate scope has.
       const turnId = piTurn === undefined ? id : clientId(piTurn);
-      if (typeof text !== 'string' || text.length === 0 || text.length > MAX_INPUT || text.trim().length === 0) {
+      if (typeof text !== 'string' || text.length === 0 || text.length > MAX_TURN_INPUT || text.trim().length === 0) {
         throw bad(400, 'Invalid turn text');
       }
       // The submitted text is what the admission token signed, as a digest of these exact bytes, and what every replay
@@ -302,7 +291,7 @@ export function openTurnStore(path) {
       const attachments = promptImages(images);
       const references = attachments.map((image, index) => ({ mimeType: image.mimeType, index: PROMPT_IMAGE_BASE + index }));
       const key = turnKey(ownerName, agent, id);
-      return write(() => {
+      return withImmediateTransaction(db, () => {
         const created = insert.run(key, id, ownerName, agent, sessionKeyOf(ownerName, agent), text, stamp(now), turnId).changes === 1;
         const row = byKey.get(key);
         // The client generated this ID; identical text is the same admission, different text is an ambiguous replay.
@@ -377,7 +366,7 @@ export function openTurnStore(path) {
     piTurn(row) {
       return row && typeof row.pi_turn === 'string' && row.pi_turn !== '' ? row.pi_turn : row?.client_id;
     },
-    history({ owner: ownerName, agent, limit = MAX_HISTORY } = {}) {
+    history({ owner: ownerName, agent, limit = MAX_TURN_HISTORY } = {}) {
       owner(ownerName);
       agentName(agent);
       if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_HISTORY_LIMIT) throw bad(400, 'Invalid history limit');
@@ -403,7 +392,7 @@ export function openTurnStore(path) {
       const extracted = Array.isArray(tools) ? extract(key, tools) : { images: [], stored: tools, reset: false };
       const stored = extracted.stored === null || extracted.stored === undefined ? null : JSON.stringify(extracted.stored);
       if (stored !== null && Buffer.byteLength(stored) > MAX_TRANSCRIPT_BYTES) throw bad(413, 'Tool transcript is too large');
-      return write(() => {
+      return withImmediateTransaction(db, () => {
         if (extracted.reset) clearImages.run(key, PROMPT_IMAGE_BASE);
         for (const image of extracted.images) addImage.run(...image);
         if (update.run(state, text, stored, next, attempts, key).changes !== 1) throw bad(404, 'Unknown turn');

@@ -423,6 +423,8 @@ test('real relay and Pi worker processes: message recovery, private routing, web
   await runTool('image-tool', 'read', { path: 'pixel.bmp' });
   const imageTurn = await (await request(web, '/api/turns/image-tool', owner)).json();
   assert.deepEqual(imageTurn.tools[0].images, [{ mimeType: 'image/png', index: 0 }]);
+  assert.deepEqual((await history(web, owner)).find(({ id }) => id === 'image-tool').tools[0].images,
+    imageTurn.tools[0].images);
   const served = await request(web, '/api/turn-image/image-tool/0', owner);
   assert.equal(served.status, 200);
   assert.equal(served.headers.get('content-type'), 'image/png');

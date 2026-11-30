@@ -253,6 +253,8 @@ test('the Tasks view groups active work, filters and pages history, answers the 
     'Task “Pick a moving date” is waiting for input: Which weekday suits you?',
     'Task “Old report” finished.',
   ]);
+  assert.deepEqual(await run(`[...document.querySelectorAll('#chat-log > .task-notice time')].map(time => time.getAttribute('datetime'))`),
+    ['2026-01-01T11:01:00.000Z', '2026-01-01T11:02:00.000Z']);
 
   // 2. The Tasks tab: active groups, then blueprint groups, then titles.
   await run(`document.getElementById('tasks-tab').click()`);
@@ -276,6 +278,8 @@ test('the Tasks view groups active work, filters and pages history, answers the 
   await waitFor(run, `document.querySelectorAll('#task-history .task-link').length === 25`);
   assert.equal(await run(`document.querySelector('#task-history-more').hidden`), false);
   assert.deepEqual(listRequests.at(-1), { status: 'history' });
+  const runningLink = `document.querySelector('.task-group[data-group="running"] .task-link')`;
+  await run(`window.focusedTaskLink = ${runningLink}; window.focusedTaskLink.focus()`);
   let releasePage;
   historyPageGate = new Promise(resolve => { releasePage = resolve; });
   const beforePaging = listRequests.length;
@@ -290,11 +294,13 @@ test('the Tasks view groups active work, filters and pages history, answers the 
   await waitFor(run, `document.querySelectorAll('#task-history .task-link').length === 30`);
   assert.equal(await run(`document.querySelector('#task-history-more').hidden`), true);
   assert.equal(listRequests.at(-1).cursor, '25', 'the next page is requested by cursor');
+  assert.ok(await run(`document.activeElement === window.focusedTaskLink && document.activeElement === ${runningLink}`));
   const beforePoll = listRequests.length;
   active.find(row => row.status === 'running').progress = 'New milestone from background refresh';
   history[1].abortPending = false;
   history[1].stopConfirmedAt = '2026-01-02T00:01:00.000Z';
   await waitFor(run, `document.querySelector('#task-tree').textContent.includes('New milestone from background refresh')`);
+  assert.ok(await run(`document.activeElement !== window.focusedTaskLink && document.activeElement === ${runningLink}`));
   assert.ok(await run(`document.querySelector('#task-history').textContent.includes('Worker stopped')`));
   assert.ok(listRequests.length > beforePoll);
   assert.equal(await run(`document.querySelectorAll('#task-history .task-link').length`), 30, 'an active poll keeps loaded History pages');
@@ -321,6 +327,7 @@ test('the Tasks view groups active work, filters and pages history, answers the 
   await run(`document.querySelector('.task-group[data-group="waiting"] .task-link').click()`);
   await waitFor(run, `document.getElementById('task-detail').hidden === false && document.getElementById('task-detail-inbox-body').textContent.includes('Which weekday suits you?')`);
   assert.equal(await run(`document.getElementById('task-detail-title').textContent`), 'Pick a moving date');
+  assert.equal(await run(`document.activeElement.id`), 'task-detail-title');
   assert.ok(await run(`document.getElementById('task-detail-meta').textContent.includes('Blueprint: moving')`));
   assert.equal(await run(`document.getElementById('task-transcript-details').hidden`), true);
   assert.match(await run(`document.getElementById('task-transcript').textContent`), /Do the work/);
@@ -347,8 +354,10 @@ test('the Tasks view groups active work, filters and pages history, answers the 
   // 6. Cancelling from the detail reports the ledger cancellation and an unconfirmed worker stop.
   await run(`document.getElementById('back-to-tasks').click()`);
   await waitFor(run, `document.getElementById('tasks-list-view').hidden === false`);
-  await run(`document.querySelector('.task-group[data-group="running"] .task-link').click()`);
+  assert.equal(await run(`document.activeElement.id`), 'refresh-tasks');
+  await run(`${runningLink}.click()`);
   await waitFor(run, `document.getElementById('cancel-task').hidden === false`);
+  assert.equal(await run(`document.querySelector('#task-progress time').dateTime`), '2026-01-01T10:05:00.000Z');
   await run(`document.getElementById('cancel-task').click()`);
   await waitFor(run, `document.getElementById('task-detail-status').textContent.includes('worker stop is not confirmed')`);
   assert.ok(await run(`document.getElementById('task-detail-meta').textContent.includes('Blocked: The Task worktree is missing. Restore it; the Task will resume.')`),

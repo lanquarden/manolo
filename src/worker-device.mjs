@@ -3,6 +3,7 @@ import {
   ADMISSION_HEADER, APPROVAL_HEADER, DEVICE_GET, DEVICE_HEADER, DEVICE_SUBMIT, MAX_SKEW_MS, MAX_TTL_MS,
 } from './authority.mjs';
 import { DEVICE_ROUTE, loadDeviceGrants } from './device-auth.mjs';
+import { hasBody, isObject, matchingContentType, ownFields as exact, readBoundedBody } from './http-body.mjs';
 import { devicePrincipal } from './principal.mjs';
 import { ENROL_ACTION, REVOKE_ACTION, RUNTIME_NAME, enrolDigest, revokeDigest } from './runtime-action.mjs';
 
@@ -75,14 +76,12 @@ const RECEIPT_TTL_MS = MAX_TTL_MS + 2 * MAX_SKEW_MS;
 const MAX_CLAIMS = 8;
 
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+
 const isConfigObject = value => isObject(value) && [null, Object.prototype].includes(Object.getPrototypeOf(value));
 const isId = value => typeof value === 'string' && ID.test(value);
 const isNonemptyString = value => typeof value === 'string' && value.trim().length > 0;
 const onlyFields = (object, fields) => Object.keys(object).every(field => fields.includes(field));
-const exact = (object, ...fields) => isObject(object) && Object.keys(object).length === fields.length &&
-  fields.every(field => Object.hasOwn(object, field));
-const hasBody = req => req.headers['transfer-encoding'] !== undefined || Number(req.headers['content-length']) > 0;
+
 const sha = value => createHash('sha256').update(value).digest('hex');
 // The digest a caller mints an approval for, and the receipt that closes a replay inside the token's lifetime. The two
 // privileged actions and their contract live in `src/runtime-action.mjs`, because the relay mints what this verifies.
@@ -111,19 +110,12 @@ function respond(req, res, status, body, headers) {
 
 // The device submission body, unchanged from the relay's Device API: a client-chosen turn id and the text, nothing else.
 async function readSubmission(req) {
-  const types = req.headersDistinct['content-type'];
-  if (types?.length !== 1 || types[0].split(';')[0].trim().toLowerCase() !== 'application/json') return { error: 415 };
-  if (Number(req.headers['content-length']) > MAX_SUBMISSION_BYTES) return { error: 413 };
-  let size = 0;
-  const chunks = [];
+  if (!matchingContentType(req, 'application/json', { single: true })) return { error: 415 };
   try {
-    for await (const chunk of req.iterator({ destroyOnReturn: false })) {
-      size += chunk.length;
-      if (size > MAX_SUBMISSION_BYTES) return { error: 413 };
-      chunks.push(chunk);
-    }
-    const body = JSON.parse(utf8.decode(Buffer.concat(chunks)));
-    if (isObject(body) && onlyFields(body, ['id', 'text']) && Object.hasOwn(body, 'id') && Object.hasOwn(body, 'text') &&
+    const bytes = await readBoundedBody(req, MAX_SUBMISSION_BYTES);
+    if (!bytes) return { error: 413 };
+    const body = JSON.parse(utf8.decode(bytes));
+    if (exact(body, 'id', 'text') &&
         isId(body.id) && isNonemptyString(body.text) && body.text.length <= MAX_SUBMISSION_TEXT) return body;
   } catch {
     // Malformed JSON, invalid UTF-8, or an incomplete body never reaches a hook.
@@ -683,18 +675,11 @@ export function createWorkerDevice({
 // A JSON body for the runtime routes, bounded before it is parsed. Kept local because the runtime contract is the relay's
 // (design §4), not the worker's turn body.
 async function readJson(req, maxBytes) {
-  const type = req.headersDistinct['content-type'];
-  if (type?.length !== 1 || type[0].split(';')[0].trim().toLowerCase() !== 'application/json') throw fail(415);
-  if (Number(req.headers['content-length']) > maxBytes) throw fail(413);
-  let size = 0;
-  const chunks = [];
+  if (!matchingContentType(req, 'application/json', { single: true })) throw fail(415);
   try {
-    for await (const chunk of req.iterator({ destroyOnReturn: false })) {
-      size += chunk.length;
-      if (size > maxBytes) throw fail(413);
-      chunks.push(chunk);
-    }
-    return JSON.parse(utf8.decode(Buffer.concat(chunks)));
+    const bytes = await readBoundedBody(req, maxBytes);
+    if (!bytes) throw fail(413);
+    return JSON.parse(utf8.decode(bytes));
   } catch (error) {
     if (error?.statusCode) throw error;
     throw fail(400);
