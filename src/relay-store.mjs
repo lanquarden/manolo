@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { validTranscript, validVoiceFileId } from './speech.mjs';
 import { key, routeKey, SNOWFLAKE } from './relay-config.mjs';
+import { withImmediateTransaction } from './sqlite.mjs';
 import { admittedRoom, ROOM_BACKLOG_LIMIT } from './telegram-room.mjs';
 
 const active = "('submit','wait','send')";
@@ -43,8 +44,7 @@ export function openRelayStore(path) {
     CREATE INDEX IF NOT EXISTS relay_inbox_recipient ON relay_inbox(recipient, created_at);
   `);
   const columns = new Set(db.prepare('PRAGMA table_info(telegram_jobs)').all().map(row => row.name));
-  db.exec('BEGIN IMMEDIATE');
-  try {
+  withImmediateTransaction(db, () => {
     if (!columns.has('voice_file_id')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN voice_file_id TEXT');
     if (!columns.has('reply_message_id')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN reply_message_id INTEGER');
     if (!columns.has('voice_reply')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN voice_reply INTEGER NOT NULL DEFAULT 0');
@@ -74,11 +74,7 @@ export function openRelayStore(path) {
     for (const table of ['task_events', 'task_operations', 'task_progress', 'task_inbox_items', 'tasks']) {
       db.exec(`DROP TABLE IF EXISTS ${table}`);
     }
-    db.exec('COMMIT');
-  } catch (error) {
-    db.exec('ROLLBACK');
-    throw error;
-  }
+  });
   const cursor = () => db.prepare('SELECT cursor FROM telegram_state WHERE id=1').get().cursor;
   const add = db.prepare(`INSERT INTO telegram_jobs
     (update_id,turn_id,session_id,user_id,chat_id,agent,input,voice_file_id,reply_message_id,voice_reply,room_mentioned,state)
@@ -88,20 +84,6 @@ export function openRelayStore(path) {
     AND NOT EXISTS(SELECT 1 FROM ${table} p WHERE p.session_id=j.session_id AND p.${sequence}<j.${sequence} AND p.state IN ${states})
     ORDER BY j.${sequence} LIMIT 10`);
   const discordReady = selection('discord_jobs', 'AND j.bot=?', 'seq', active);
-  // One write per transaction, whichever table it touches: a question's answer and its continuation, or a notification
-  // and the key it claimed. `run` is deliberately synchronous - a network call inside a write transaction would block
-  // every other writer on this connection and cannot nest another `BEGIN IMMEDIATE`.
-  function transaction(run) {
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      const result = run();
-      db.exec('COMMIT');
-      return result;
-    } catch (error) {
-      db.exec('ROLLBACK');
-      throw error;
-    }
-  }
   const notifyLookup = db.prepare(`SELECT notify_digest AS digest FROM telegram_jobs WHERE turn_id=?
     UNION ALL SELECT notify_digest AS digest FROM discord_jobs WHERE turn_id=?`);
   const nextNotifyUpdateId = db.prepare('SELECT COALESCE(MIN(update_id), 0) - 1 AS id FROM telegram_jobs');
@@ -124,8 +106,7 @@ export function openRelayStore(path) {
       }
     },
     ingest(updates, routes, botScope, rooms) {
-      db.exec('BEGIN IMMEDIATE');
-      try {
+      withImmediateTransaction(db, () => {
         let next = cursor();
         for (const { updateId, envelope } of updates) {
           if (!Number.isSafeInteger(updateId) || updateId < next || updateId >= Number.MAX_SAFE_INTEGER) continue;
@@ -158,11 +139,7 @@ export function openRelayStore(path) {
           }
         }
         db.prepare('UPDATE telegram_state SET cursor=? WHERE id=1').run(next);
-        db.exec('COMMIT');
-      } catch (error) {
-        db.exec('ROLLBACK');
-        throw error;
-      }
+      });
     },
     ingestDiscord(envelope, routes, bot) {
       const { transport, eventId, userId, chatId, text } = envelope;
@@ -221,7 +198,7 @@ export function openRelayStore(path) {
     // invented here: a notification is an outbound job (`state='send'` with its text as `output`) in the table that
     // transport already uses, marked by `notify_digest` so the enqueue is idempotent by key across transports.
     enqueueNotification({ agent, transport, key: notifyKey, digest, text, sessionId, userId, chatId, bot, room = false }) {
-      return transaction(() => {
+      return withImmediateTransaction(db, () => {
         const turnId = key('notify', agent, notifyKey);
         const previous = notifyLookup.get(turnId, turnId);
         if (previous) {

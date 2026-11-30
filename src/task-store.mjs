@@ -1,5 +1,13 @@
 import { randomBytes } from 'node:crypto';
 import { githubRepository, validatePullRequestEvidence } from './github-policy.mjs';
+import { withImmediateTransaction } from './sqlite.mjs';
+import {
+  TASK_STATUSES, MAX_TASK_TITLE as MAX_TITLE, MAX_TASK_INPUT as MAX_INPUT, MAX_TASK_PROMPT as MAX_PROMPT,
+  MAX_TASK_NOTE as MAX_NOTE, MAX_TASK_SUMMARY as MAX_SUMMARY, MAX_TASK_LIST as MAX_LIST,
+  MAX_TASK_ITEMS as MAX_ITEMS, MAX_TASK_PROGRESS as MAX_PROGRESS,
+} from './view-limits.mjs';
+
+export { TASK_STATUSES } from './view-limits.mjs';
 
 // The durable Task ledger, and the only owner of Task state (design §4/S2). The pod holds it: a Task keeps its identity
 // through queuing, one execution at a time, pauses for a person, and a terminal outcome. The scheduler is local
@@ -8,17 +16,8 @@ import { githubRepository, validatePullRequestEvidence } from './github-policy.m
 // re-opens that same obligation, a cancellation commits its tombstone and leaves an abort debt, and a claim lease is what
 // decides which live execution the tick has to ask Pi about. Nothing in this file reads `Date.now()`: every mutator takes
 // `now`, so a crash test can own the clock.
-export const TASK_STATUSES = ['queued', 'running', 'waiting', 'done', 'failed', 'cancelled'];
 const TERMINAL = new Set(['done', 'failed', 'cancelled']);
-const MAX_TITLE = 120;
-const MAX_INPUT = 4000;
-const MAX_PROMPT = 2000;
-const MAX_NOTE = 500;
-const MAX_SUMMARY = 2500;
 const MAX_CONTEXT = 4000;
-const MAX_LIST = 100;
-const MAX_ITEMS = 20;
-const MAX_PROGRESS = 50;
 const MAX_NOTICES = 8;
 // The claim lease: how long one claim is presumed to cover an execution that has not been read back yet. It is not
 // evidence of death (design §11 D5). The tick reads every live submission and renews the lease of one Pi still holds; only
@@ -220,8 +219,8 @@ export function openTaskStore(db) {
   const taskColumns = new Set(db.prepare('PRAGMA table_info(task_ledger)').all().map(column => column.name));
   const eventColumns = new Set(db.prepare('PRAGMA table_info(task_events)').all().map(column => column.name));
   const claimColumns = new Set(db.prepare('PRAGMA table_info(task_notice_claims)').all().map(column => column.name));
-  db.exec('BEGIN IMMEDIATE');
-  try {
+  const transaction = run => withImmediateTransaction(db, run);
+  transaction(() => {
     for (const [name, definition] of [
       ['blueprint_snapshot', 'TEXT'],
       ['profile_snapshot', 'TEXT'],
@@ -280,11 +279,7 @@ export function openTaskStore(db) {
     db.exec(`UPDATE task_ledger SET abort_pending = CASE WHEN execution_id IS NOT NULL AND stop_confirmed_at IS NULL THEN 1 ELSE abort_pending END,
       stop_pending = CASE WHEN execution_id IS NOT NULL AND stop_confirmed_at IS NULL THEN 1 ELSE stop_pending END
       WHERE status='cancelled' AND stop_confirmed_at IS NULL AND execution_id IS NOT NULL AND abort_pending = 0`);
-    db.exec('COMMIT');
-  } catch (error) {
-    db.exec('ROLLBACK');
-    throw error;
-  }
+  });
 
   const row = db.prepare('SELECT * FROM task_ledger WHERE id=?');
   const scoped = db.prepare('SELECT * FROM task_ledger WHERE id=? AND scope=?');
@@ -327,18 +322,6 @@ export function openTaskStore(db) {
       sql: `SELECT *, rowid AS seqrowid FROM task_ledger WHERE ${filters.join(' AND ')} ORDER BY ${order} LIMIT ?`,
       values: [...values, Math.min(Math.max(limit, 1), MAX_LIST)],
     };
-  }
-
-  function transaction(run) {
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      const result = run();
-      db.exec('COMMIT');
-      return result;
-    } catch (error) {
-      db.exec('ROLLBACK');
-      throw error;
-    }
   }
 
   function receipt(key, taskId, kind) {

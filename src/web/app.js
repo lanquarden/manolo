@@ -23,6 +23,14 @@ function textNode(tag, text, className) {
   return node;
 }
 
+function timeNode(value) {
+  const date = new Date(value);
+  const valid = !Number.isNaN(date.getTime());
+  const time = textNode('time', valid ? date.toLocaleString() : '');
+  if (valid) time.dateTime = date.toISOString();
+  return time;
+}
+
 async function api(path, method = 'GET', body, timeout = REQUEST_TIMEOUT_MS) {
   const options = {
     method,
@@ -320,10 +328,7 @@ async function refreshInbox() {
     const nextQuestions = questions?.map(inboxQuestion);
     const entries = messages.map(({ from, text, createdAt }) => {
       const item = document.createElement('li');
-      const date = new Date(createdAt);
-      const time = textNode('time', Number.isNaN(date.getTime()) ? '' : date.toLocaleString());
-      if (!Number.isNaN(date.getTime())) time.dateTime = date.toISOString();
-      item.append(textNode('strong', from), time, textNode('div', text, 'plain-text'));
+      item.append(textNode('strong', from), timeNode(createdAt), textNode('div', text, 'plain-text'));
       return item;
     });
     byId('inbox').replaceChildren(...entries);
@@ -1053,13 +1058,10 @@ function noticeRow(notice) {
   if (cached) return cached;
   const row = document.createElement('li');
   row.className = 'task-notice';
-  const time = new Date(notice.createdAt);
-  const stamp = textNode('time', Number.isNaN(time.getTime()) ? '' : time.toLocaleString());
-  if (!Number.isNaN(time.getTime())) stamp.dateTime = time.toISOString();
   const view = textNode('button', 'View task');
   view.type = 'button';
   view.addEventListener('click', () => void openTaskById(notice.taskId));
-  row.append(stamp, textNode('span', notice.text, 'plain-text'), view);
+  row.append(timeNode(notice.createdAt), textNode('span', notice.text, 'plain-text'), view);
   noticeRows.set(key, row);
   return row;
 }
@@ -1804,7 +1806,7 @@ const TASK_STATUS_LABEL = new Map([
   ['queued', 'Queued'], ['running', 'Running'], ['waiting', 'Waiting for input'],
   ['done', 'Done'], ['failed', 'Failed'], ['cancelled', 'Cancelled'],
 ]);
-const TASK_GROUPS = [['scheduled', 'Scheduled'], ['queued', 'Queued'], ['running', 'Running'], ['waiting', 'Waiting for input']];
+const TASK_GROUPS = ['scheduled', 'queued', 'running', 'waiting'];
 const TASK_ID = /^[0-9a-f]{32}$/;
 const TASK_TERMINAL = new Set(['done', 'failed', 'cancelled']);
 const tasksTab = byId('tasks-tab');
@@ -1814,6 +1816,7 @@ const taskTree = byId('task-tree');
 const taskHistory = byId('task-history');
 const tasksStatus = byId('tasks-status');
 const taskHistoryEmpty = byId('task-history-empty');
+const taskHistoryMore = byId('task-history-more');
 const taskFilterStatus = byId('task-filter-status');
 const taskFilterBlueprint = byId('task-filter-blueprint');
 const taskFilterText = byId('task-filter-text');
@@ -1841,7 +1844,6 @@ let historyPaged = false;
 let taskBlueprints = [];
 let selectedTask;
 let tasksError = '';
-let tasksBlocked = false;
 let tasksRefreshTimer;
 let historyTimer;
 let historyRequest;
@@ -1895,68 +1897,61 @@ function blueprintLabel(task) {
 }
 
 function taskMeta(task) {
-  return [
-    textNode('span', `Status: ${TASK_STATUS_LABEL.get(task.status) ?? 'Unknown'}`),
-    textNode('span', `Blueprint: ${blueprintLabel(task)}`, 'plain-text'),
-    ...(task.scheduled && task.notBefore ? [textNode('span', `Scheduled for ${new Date(task.notBefore).toLocaleString()}`)] : []),
-    ...(task.blocked ? [textNode('span', `Blocked: ${task.blocked}`, 'plain-text')] : []),
-    ...(task.progress ? [textNode('span', `Latest: ${task.progress}`, 'plain-text')] : []),
-    ...(task.status === 'waiting' && task.inboxItem?.status === 'open'
-      ? [textNode('span', task.inboxItem.kind === 'question' ? 'Waiting for your answer' : 'Waiting for your review', 'plain-text')]
-      : []),
-    ...(task.status === 'cancelled'
-      ? [textNode('span', task.abortPending
-        ? 'Worker stop not confirmed yet'
-        : task.stopConfirmedAt ? `Worker stopped ${new Date(task.stopConfirmedAt).toLocaleString()}` : 'Cancelled before dispatch',
-      'plain-text')]
-      : []),
-    ...(task.outcome ? [textNode('span', `Outcome: ${task.outcome}`, 'plain-text')] : []),
-    ...(task.failure ? [textNode('span', `Failed: ${task.failure}`, 'plain-text')] : []),
-  ];
-}
-
-function taskButton(task, className) {
-  const button = textNode('button', task.title, className);
-  button.type = 'button';
-  button.dataset.taskId = task.id;
-  button.addEventListener('click', () => void openTaskById(task.id));
-  return button;
+  const meta = [textNode('span', `Status: ${TASK_STATUS_LABEL.get(task.status) ?? 'Unknown'}`)];
+  const add = text => meta.push(textNode('span', text, 'plain-text'));
+  add(`Blueprint: ${blueprintLabel(task)}`);
+  if (task.scheduled && task.notBefore) meta.push(textNode('span', `Scheduled for ${new Date(task.notBefore).toLocaleString()}`));
+  if (task.blocked) add(`Blocked: ${task.blocked}`);
+  if (task.progress) add(`Latest: ${task.progress}`);
+  if (task.status === 'waiting' && task.inboxItem?.status === 'open') {
+    add(task.inboxItem.kind === 'question' ? 'Waiting for your answer' : 'Waiting for your review');
+  }
+  if (task.status === 'cancelled') {
+    add(task.abortPending ? 'Worker stop not confirmed yet'
+      : task.stopConfirmedAt ? `Worker stopped ${new Date(task.stopConfirmedAt).toLocaleString()}` : 'Cancelled before dispatch');
+  }
+  if (task.outcome) add(`Outcome: ${task.outcome}`);
+  if (task.failure) add(`Failed: ${task.failure}`);
+  return meta;
 }
 
 function taskRow(task) {
-  const row = document.createElement('li');
-  const meta = document.createElement('div');
-  meta.className = 'session-meta';
+  const button = textNode('button', task.title, 'task-link');
+  button.type = 'button';
+  button.dataset.taskId = task.id;
+  button.addEventListener('click', () => void openTaskById(task.id));
+  const meta = textNode('div', '', 'session-meta');
   meta.append(...taskMeta(task));
-  row.append(taskButton(task, 'task-link'), meta);
+  const row = document.createElement('li');
+  row.append(button, meta);
   return row;
 }
 
 function renderTaskTree() {
-  const groups = new Map(TASK_GROUPS.map(([id, label]) => [id, { label, byBlueprint: new Map() }]));
+  const groups = new Map(TASK_GROUPS.map(id => [id, new Map()]));
   for (const task of activeTasks ?? []) {
-    const group = taskGroup(task);
-    if (!group) continue;
-    const entry = groups.get(group);
+    const byBlueprint = groups.get(taskGroup(task));
+    if (!byBlueprint) continue;
     const blueprint = blueprintLabel(task);
-    if (!entry.byBlueprint.has(blueprint)) entry.byBlueprint.set(blueprint, []);
-    entry.byBlueprint.get(blueprint).push(task);
+    if (!byBlueprint.has(blueprint)) byBlueprint.set(blueprint, []);
+    byBlueprint.get(blueprint).push(task);
   }
-  const key = JSON.stringify([...groups].map(([id, entry]) => [id, [...entry.byBlueprint]]));
+  const key = JSON.stringify([...groups].map(([id, byBlueprint]) => [id, [...byBlueprint]]));
   if (key === renderedTreeKey) return;
   renderedTreeKey = key;
   const focused = taskTree.contains(document.activeElement) ? document.activeElement.dataset.taskId : undefined;
   const sections = [];
-  for (const [id, entry] of groups) {
-    if (entry.byBlueprint.size === 0) continue;
+  for (const [id, byBlueprint] of groups) {
+    if (!byBlueprint.size) continue;
     const section = document.createElement('section');
     section.className = 'task-group';
     section.dataset.group = id;
-    const count = [...entry.byBlueprint.values()].reduce((total, rows) => total + rows.length, 0);
+    const count = [...byBlueprint.values()].reduce((total, rows) => total + rows.length, 0);
     const heading = document.createElement('h2');
-    heading.append(textNode('span', entry.label), textNode('span', String(count), 'badge'));
+    const label = id === 'scheduled' ? 'Scheduled' : TASK_STATUS_LABEL.get(id);
+    heading.append(textNode('span', label), textNode('span', String(count), 'badge'));
     section.append(heading);
-    for (const [blueprint, rows] of [...entry.byBlueprint].sort(([left], [right]) => left.localeCompare(right))) {
+    for (const [blueprint, rows] of [...byBlueprint].sort(([left], [right]) => left.localeCompare(right))) {
       const block = document.createElement('div');
       block.className = 'task-blueprint';
       block.append(textNode('h3', blueprint));
@@ -1978,17 +1973,14 @@ function renderTaskTree() {
 }
 
 function renderTaskHistory() {
-  const rows = (historyTasks ?? []).map(taskRow);
-  taskHistory.replaceChildren(...rows);
-  byId('task-history-more').hidden = !historyCursor;
-  taskHistoryEmpty.hidden = rows.length > 0 || !historyTasks;
+  taskHistory.replaceChildren(...(historyTasks ?? []).map(taskRow));
+  taskHistoryMore.hidden = !historyCursor;
+  taskHistoryEmpty.hidden = historyTasks?.length !== 0;
 }
 
 function renderTaskFilters() {
   const current = taskFilterBlueprint.value;
-  const options = [new Option('All', '')];
-  for (const blueprint of taskBlueprints) options.push(new Option(blueprint, blueprint));
-  taskFilterBlueprint.replaceChildren(...options);
+  taskFilterBlueprint.replaceChildren(new Option('All', ''), ...taskBlueprints.map(blueprint => new Option(blueprint, blueprint)));
   taskFilterBlueprint.value = taskBlueprints.includes(current) ? current : '';
 }
 
@@ -2002,8 +1994,7 @@ function renderTasks() {
 
 function scheduleTasksRefresh() {
   clearTimeout(tasksRefreshTimer);
-  if (tasksBlocked || tasksPanel.hidden) return;
-  if (!(activeTasks ?? []).some(task => !TASK_TERMINAL.has(task.status))) return;
+  if (tasksPanel.hidden || !activeTasks?.some(task => !TASK_TERMINAL.has(task.status))) return;
   tasksRefreshTimer = setTimeout(() => {
     if (!tasksPanel.hidden) void refreshTasks({ background: true });
   }, 4000);
@@ -2045,28 +2036,25 @@ async function refreshTasks({ append = false, background = false } = {}) {
       historyPaged = append;
     }
     taskBlueprints = Array.isArray(result.blueprints) ? result.blueprints.filter(name => typeof name === 'string') : [];
-    tasksBlocked = false;
     tasksError = '';
     renderTasks();
     if (selectedTask) void refreshTaskDetail();
-    scheduleTasksRefresh();
   } catch (error) {
     if (historyRequest !== request) return;
     const unavailable = [404, 405, 501].includes(error.status);
     const denied = error.status === 401 || error.status === 403;
-    tasksBlocked = unavailable || denied;
     tasksError = unavailable ? 'Tasks are not available on this relay.'
       : denied ? 'Sign in as an owner and try again.'
       : `${failure(error)} Use “Refresh” to try again.`;
-    if (tasksBlocked) {
+    if (unavailable || denied) {
       activeTasks = undefined;
       historyTasks = undefined;
       renderedTreeKey = undefined;
       if (selectedTask) clearTaskDetail(tasksError);
     }
     renderTasks();
-    scheduleTasksRefresh();
   }
+  scheduleTasksRefresh();
 }
 
 function closeTaskTranscript() {
@@ -2131,26 +2119,19 @@ async function refreshTaskDetail() {
     taskDetailMeta.replaceChildren(...taskMeta(task));
     // The ledger names the item the owner should act on: the newest open item, else the newest item.
     const active = raw.activeItem && validTaskId(raw.activeItem.id) ? raw.activeItem : undefined;
-    if (active) {
-      taskDetailInbox.hidden = false;
-      taskDetailInboxBody.textContent = `${active.kind === 'question' ? 'Question' : 'Report'} · ${active.status}: ${active.prompt}`;
-      taskDetailInboxForm.replaceChildren();
-      if (active.status === 'open') {
-        taskDetailInboxForm.append(taskItemForm({ id: active.id, taskId: task.id, taskTitle: task.title, kind: active.kind, prompt: active.prompt },
-          message => { taskDetailStatus.textContent = message; }));
-      } else if (typeof active.response === 'string') {
-        taskDetailInboxForm.append(textNode('p', `Your response: ${active.response}`, 'plain-text'));
-      }
-    } else {
-      taskDetailInbox.hidden = true;
-      taskDetailInboxForm.replaceChildren();
+    taskDetailInbox.hidden = !active;
+    if (active) taskDetailInboxBody.textContent = `${active.kind === 'question' ? 'Question' : 'Report'} · ${active.status}: ${active.prompt}`;
+    taskDetailInboxForm.replaceChildren();
+    if (active?.status === 'open') {
+      taskDetailInboxForm.append(taskItemForm({ id: active.id, taskId: task.id, taskTitle: task.title, kind: active.kind, prompt: active.prompt },
+        message => { taskDetailStatus.textContent = message; }));
+    } else if (typeof active?.response === 'string') {
+      taskDetailInboxForm.append(textNode('p', `Your response: ${active.response}`, 'plain-text'));
     }
     const notes = Array.isArray(raw.progress) ? raw.progress : [];
     taskProgressList.replaceChildren(...notes.map(note => {
       const row = document.createElement('li');
-      const time = new Date(note.at);
-      row.append(textNode('time', Number.isNaN(time.getTime()) ? '' : time.toLocaleString()), textNode('span', note.note, 'plain-text'));
-      if (!Number.isNaN(time.getTime())) row.querySelector('time').dateTime = time.toISOString();
+      row.append(timeNode(note.at), textNode('span', note.note, 'plain-text'));
       return row;
     }));
     if (notes.length === 0) taskProgressList.append(textNode('li', 'No progress notes yet.'));
@@ -2187,7 +2168,6 @@ async function openTaskById(id) {
 }
 
 byId('back-to-tasks').addEventListener('click', () => {
-  selectedTask = undefined;
   clearTaskDetail('');
   taskDetail.hidden = true;
   tasksListView.hidden = false;
@@ -2197,7 +2177,7 @@ byId('refresh-tasks').addEventListener('click', () => {
   tasksError = '';
   void refreshTasks();
 });
-byId('task-history-more').addEventListener('click', () => void refreshTasks({ append: true }));
+taskHistoryMore.addEventListener('click', () => void refreshTasks({ append: true }));
 taskFilterStatus.addEventListener('change', () => void refreshTasks());
 taskFilterBlueprint.addEventListener('change', () => void refreshTasks());
 taskFilterText.addEventListener('input', () => {

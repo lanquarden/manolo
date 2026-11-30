@@ -1,14 +1,11 @@
 import { AssistantEntry, CompactionEntry, ToolResultEntry, UserEntry } from '@earendil-works/pi-durable';
+import {
+  MAX_TURN_TOOLS, MAX_TOOL_DIAGNOSTICS, MAX_TOOL_IMAGES, MAX_TOOL_IMAGE_BASE64, MAX_TURN_IMAGE_BASE64, TOOL_IMAGE_TYPE,
+} from './view-limits.mjs';
 
-const MAX_TRANSCRIPT_TOOLS = 24;
 const MAX_TOOL_ARGS = 2000;
 const MAX_TOOL_OUTPUT = 6000;
 const MAX_TOOL_DIFF = 6000;
-const MAX_TOOL_DIAGNOSTICS = 20;
-const MAX_TOOL_IMAGES = 2;
-const MAX_TOOL_IMAGE_BASE64 = 4_500_000;
-const MAX_TURN_IMAGE_BASE64 = 8_000_000;
-const TOOL_IMAGE_TYPE = /^image\/(?:png|jpeg|gif|webp)$/;
 
 export function validToolImage(block) {
   return block?.type === 'image' && TOOL_IMAGE_TYPE.test(block.mimeType) && typeof block.data === 'string' &&
@@ -21,7 +18,7 @@ export function clip(text, limit) {
 
 // Tool calls and results for one turn, as the browser transcript shows them. Entries are immutable, so this is a read,
 // never a replay. Every string is redacted with the worker's secrets before it leaves the process.
-export function toolTranscript(entries, redact, { onCall, imageFor, maxTools = MAX_TRANSCRIPT_TOOLS } = {}) {
+export function toolTranscript(entries, redact, { onCall, imageFor, maxTools = MAX_TURN_TOOLS } = {}) {
   const tools = [];
   const byCall = new Map();
   let imageBudget = MAX_TURN_IMAGE_BASE64;
