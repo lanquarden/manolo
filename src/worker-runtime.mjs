@@ -1,23 +1,27 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { contentText, createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, getCurrentSystemMessage, getSupportedThinkingLevels } from '@earendil-works/pi-ai';
-import { defineDoc, defineExtension, defineTool, LiveDoc, ProviderDoc, wrapTool } from '@earendil-works/pi-durable';
+import { contentText, createAssistantMessageEventStream, createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, getCurrentSystemMessage, getSupportedThinkingLevels } from '@earendil-works/pi-ai';
+import { clampMaxTokensToContext } from '@earendil-works/pi-ai/api/simple-options';
+import { estimateContextTokens } from '@earendil-works/pi-ai/utils/estimate';
+import { DEFAULT_COMPACTION_POLICY, defineDoc, defineExtension, defineTool, LiveDoc, ProviderDoc, wrapTool } from '@earendil-works/pi-durable';
 import { createBashTool, createEditTool, createReadTool, createWriteTool } from '@earendil-works/pi-durable/tools';
 import { WORK_TOOL_NAMES } from './work-sessions.mjs';
 
-// The proxy exposes an OpenAI-compatible model list. It is read once at startup: the ids it returns are the ids a profile
-// may resolve to. The read is bounded by bytes, not by a count of entries: the list is the proxy's own authority on what it
-// serves, and dropping its tail could not resolve a model the proxy still serves. A request that fails, is oversized, or
-// does not parse means the catalog is unknown, and only the explicit default is advertised rather than every alias the
-// manifest happens to name.
+// The model list is bounded by bytes, not by entry count: dropping its tail could deny a pinned model the proxy still serves.
 const MAX_PROXY_CATALOG_BYTES = 512 * 1024;
+const PROXY_MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
+const positiveLimit = value => Number.isSafeInteger(value) && value > 0 ? value : undefined;
+function lowerLimit(a, b) {
+  return a === undefined ? b : b === undefined ? a : Math.min(a, b);
+}
+function lowerLimits(a, b) {
+  return { contextWindow: lowerLimit(a?.contextWindow, b?.contextWindow), maxTokens: lowerLimit(a?.maxTokens, b?.maxTokens) };
+}
 
-async function proxyCatalog(url, apiKey) {
+async function readProxyCatalog(url, apiKey, signal) {
   try {
-    const response = await fetch(`${url.href}/models`, {
-      headers: { authorization: `Bearer ${apiKey}` }, redirect: 'error', signal: AbortSignal.timeout(5_000),
-    });
+    const response = await fetch(url, { headers: { authorization: `Bearer ${apiKey}` }, redirect: 'error', signal });
     if (!response.ok || !response.body) {
       await response.body?.cancel().catch(() => {});
       return undefined;
@@ -29,13 +33,60 @@ async function proxyCatalog(url, apiKey) {
       if (bytes > MAX_PROXY_CATALOG_BYTES) return undefined;
       chunks.push(chunk);
     }
-    const body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, bytes)));
-    if (!Array.isArray(body?.data)) return undefined;
-    const ids = body.data.map(entry => entry?.id).filter(id => typeof id === 'string' && id.length <= 128);
-    return new Set(ids);
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, bytes)));
   } catch {
     return undefined;
   }
+}
+
+async function proxyCatalog(url, apiKey, defaultId) {
+  const signal = AbortSignal.timeout(5_000);
+  const body = await readProxyCatalog(new URL('/v1/models', url), apiKey, signal);
+  if (!Array.isArray(body?.data)) return undefined;
+  const listed = new Map();
+  for (const entry of body.data) {
+    const id = entry?.id;
+    if (typeof id !== 'string' || !PROXY_MODEL_ID.test(id)) continue;
+    listed.set(id, lowerLimits(listed.get(id), {
+      contextWindow: lowerLimit(positiveLimit(entry.context_length), positiveLimit(entry.max_context_length)),
+      maxTokens: positiveLimit(entry.max_completion_tokens),
+    }));
+  }
+  if (!listed.has(defaultId)) throw new Error('The model proxy does not serve the configured model.');
+  if ([...listed.values()].some(limits => !limits.contextWindow || !limits.maxTokens)) {
+    // CLIProxyAPI's OpenAI list can be ID-only. Its Gemini-shaped view exposes ContextLength/MaxCompletionTokens
+    // as inputTokenLimit/outputTokenLimit. Treat the former as a conservative Pi context bound; do not add output to it.
+    // This view contributes metadata only. It cannot extend the authorized catalog, even if its key filter differs.
+    const metadata = await readProxyCatalog(new URL('/v1beta/models', url), apiKey, signal);
+    for (const entry of Array.isArray(metadata?.models) ? metadata.models : []) {
+      if (typeof entry?.name !== 'string' || !entry.name.startsWith('models/')) continue;
+      const id = entry.name.slice('models/'.length);
+      if (!listed.has(id)) continue;
+      listed.set(id, lowerLimits(listed.get(id), {
+        contextWindow: positiveLimit(entry.inputTokenLimit), maxTokens: positiveLimit(entry.outputTokenLimit),
+      }));
+    }
+  }
+  return listed;
+}
+
+function proxyLimitsError(message) {
+  return Object.assign(new Error(message), { code: 'MANOLO_MODEL_PROXY_LIMITS' });
+}
+
+function configuredProxyLimits(raw) {
+  if (raw === undefined || raw === '') return new Map();
+  const invalid = () => proxyLimitsError('MANOLO_MODEL_PROXY_LIMITS must map exact proxy model IDs to integer contextWindow and maxTokens limits (0 < maxTokens < contextWindow).');
+  let map;
+  try { map = JSON.parse(raw); } catch { throw invalid(); }
+  if (!map || typeof map !== 'object' || Array.isArray(map)) throw invalid();
+  return new Map(Object.entries(map).map(([id, limits]) => {
+    if (!PROXY_MODEL_ID.test(id) || !hasFields(limits, 'contextWindow', 'maxTokens') ||
+        !positiveLimit(limits.contextWindow) || !positiveLimit(limits.maxTokens) || limits.maxTokens >= limits.contextWindow) {
+      throw invalid();
+    }
+    return [id, limits];
+  }));
 }
 
 // Explicit API-key providers only. No OAuth, CLI credential stores, cloud profiles, or token files.
@@ -194,53 +245,92 @@ export async function createWorkerModels(cfg, env, profileModelIds = []) {
   return { models, model: { provider: providerId, modelId }, thinkingLevel, apiKey, credentialEnv: keyName };
 }
 
+function proxyCompactionOverrides(catalogModels) {
+  const defaults = DEFAULT_COMPACTION_POLICY;
+  const defaultMinimumWindow = defaults.keepRecentTokens + defaults.reserveTokens + defaults.backgroundTokens;
+  return Object.fromEntries(catalogModels.flatMap(({ id, provider, contextWindow }) => {
+    if (contextWindow >= defaultMinimumWindow) return [];
+    const quarter = Math.floor(contextWindow / 4);
+    // Leave a removable prefix well before the blocking threshold. The reserve is independent of the model's output
+    // ceiling: it is time to compact, not a request to consume the entire advertised output budget.
+    return [[`${provider}/${id}`, {
+      keepRecentTokens: Math.min(defaults.keepRecentTokens, quarter),
+      reserveTokens: Math.min(defaults.reserveTokens, Math.max(2, quarter)),
+      backgroundTokens: Math.min(defaults.backgroundTokens, quarter),
+    }]];
+  }));
+}
+
+function proxyContextOverflow(model) {
+  const events = createAssistantMessageEventStream();
+  const error = {
+    role: 'assistant', api: model.api, provider: model.provider, model: model.id, content: [], timestamp: Date.now(),
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: model.cost },
+    stopReason: 'error', errorMessage: 'Context window exceeded: estimated input leaves no room for model output.',
+  };
+  events.push({ type: 'error', reason: 'error', error });
+  return events;
+}
+
 async function createProxyModels(modelId, env) {
   const credentialEnv = 'MANOLO_MODEL_PROXY_KEY';
   const apiKey = env[credentialEnv]?.trim();
   const url = URL.parse(env.MANOLO_MODEL_PROXY_URL ?? '');
-  if (!apiKey || !modelId || !/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(modelId) || !url ||
+  if (!apiKey || !modelId || !PROXY_MODEL_ID.test(modelId) || !url ||
       !['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash ||
       url.pathname !== '/v1') throw new Error('Invalid model proxy configuration');
-  // The proxy is the authority on what it serves. A configured alias that the proxy does not list is not advertised to
-  // the model, the capability panel, or a profile; a proxy that cannot answer the catalog request serves only the
-  // explicitly configured default model, so a stale alias can never look reachable.
-  const listed = await proxyCatalog(url, apiKey);
-  if (listed && !listed.has(modelId)) throw new Error('The model proxy does not serve the configured model.');
+  const configured = configuredProxyLimits(env.MANOLO_MODEL_PROXY_LIMITS);
+  const listed = await proxyCatalog(url, apiKey, modelId);
+  const provider = 'model-proxy';
+  const thinkingLevel = env.MANOLO_THINKING_LEVEL;
+  const catalogModels = [];
+  // An exact served ID with known budgets stays available for pinned Tasks even after its Blueprint profile is removed.
+  // If discovery is unavailable, only the explicitly configured default can be trusted; limits never authorize an alias.
+  for (const id of new Set([modelId, ...(listed ? [...listed.keys()].sort() : [])])) {
+    const { contextWindow, maxTokens } = lowerLimits(listed?.get(id), configured.get(id));
+    if (!contextWindow || contextWindow < 2 || !maxTokens) {
+      if (id === modelId) throw proxyLimitsError('The configured model has no usable proxy token limits. Set MANOLO_MODEL_PROXY_LIMITS or expose the model limits in the proxy catalog.');
+      continue;
+    }
+    catalogModels.push({
+      id, name: id, provider, baseUrl: url.href, api: 'openai-completions',
+      input: ['text'], reasoning: true, contextWindow, maxTokens,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      compat: {
+        supportsStore: false, supportsDeveloperRole: false, supportsReasoningEffort: true,
+        // The OpenCode Go plugin passes Chat Completions bodies through. Its DeepSeek route expects max_tokens.
+        ...(id.startsWith('opencode-go/') && { maxTokensField: 'max_tokens' }),
+      },
+    });
+  }
+  if (thinkingLevel && !getSupportedThinkingLevels(catalogModels[0]).includes(thinkingLevel)) throw new Error('Unsupported proxy thinking level');
   // Reuse only the Chat Completions transport, never OpenRouter's URL, catalog or OAuth resolver.
   const { openrouterProvider } = await import('@earendil-works/pi-ai/providers/openrouter');
   const transport = openrouterProvider();
-  const provider = 'model-proxy';
-  const thinkingLevel = env.MANOLO_THINKING_LEVEL;
-  const catalogModelFor = id => ({
-    id, name: id, provider, baseUrl: url.href, api: 'openai-completions',
-    input: ['text'], reasoning: true, contextWindow: 128_000, maxTokens: 8192,
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    compat: { supportsStore: false, supportsDeveloperRole: false, supportsReasoningEffort: true },
-  });
-  // The proxy's own list is the authorized runtime catalog. A Task that pinned an exact served alias keeps resolving it
-  // after the manifest profile that introduced it is edited or removed, because membership is the trusted upstream list
-  // itself, not a manifest role alias and not an arbitrary prefix of it. Discovery stays restricted to the profiles the
-  // current manifest declares (`resolveProfiles`), so widening membership never advertises an unconfigured role; a model
-  // the proxy stopped serving is absent and therefore unresolvable, never assumed.
-  const served = listed
-    ? [...listed].filter(id => /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/.test(id)).sort()
-    : [];
-  const catalogIds = [...new Set([modelId, ...served])];
-  const catalogModels = catalogIds.map(catalogModelFor);
-  if (thinkingLevel && !getSupportedThinkingLevels(catalogModels[0]).includes(thinkingLevel)) throw new Error('Unsupported proxy thinking level');
-  // Reuse only the Chat Completions transport, never OpenRouter's URL, catalog or OAuth resolver.
-  const optionsFor = opts => ({ ...opts, headers: { ...opts?.headers, 'user-agent': 'Manolo/1.0',
-    ...(opts?.sessionId && { 'x-opencode-session': opts.sessionId }) } });
+  const stream = (simple, model, transcript, opts) => {
+    const inputTokens = estimateContextTokens(transcript).tokens;
+    // Pi's transport floors its request at one output token, even when no room is left. Report a standard overflow
+    // instead of sending an impossible request, so Pi Durable can use its normal compact-and-retry path.
+    if (inputTokens >= model.contextWindow) return proxyContextOverflow(model);
+    const maxTokens = Math.min(model.maxTokens, positiveLimit(opts?.maxTokens) ?? model.maxTokens);
+    const options = { ...opts, maxTokens,
+      headers: { ...opts?.headers, 'user-agent': 'Manolo/1.0', ...(opts?.sessionId && { 'x-opencode-session': opts.sessionId }) },
+    };
+    // Pi's simple stream already estimates remaining context; the raw transport does not.
+    return simple ? transport.streamSimple(model, transcript, options)
+      : transport.stream(model, transcript, { ...options, maxTokens: clampMaxTokensToContext(model, transcript, maxTokens) });
+  };
   const models = createModels();
   models.setProvider({
     id: provider, name: 'Model proxy', baseUrl: url.href,
     auth: { apiKey: { name: 'Model proxy key', resolve: async () => ({ auth: { apiKey }, source: credentialEnv }) } },
     getModels: () => catalogModels,
-    stream: (model, transcript, options) => transport.stream(model, transcript, optionsFor(options)),
-    streamSimple: (model, transcript, options) => transport.streamSimple(model, transcript, optionsFor(options)),
+    stream: (model, transcript, options) => stream(false, model, transcript, options),
+    streamSimple: (model, transcript, options) => stream(true, model, transcript, options),
   });
   if ((await models.checkAuth(provider))?.type !== 'api_key') throw new Error('Model proxy key unavailable');
-  return { models, model: { provider, modelId }, thinkingLevel, apiKey, credentialEnv };
+  return { models, model: { provider, modelId }, thinkingLevel, apiKey, credentialEnv,
+    compactionModelOverrides: proxyCompactionOverrides(catalogModels) };
 }
 
 function schema(properties) {

@@ -185,6 +185,11 @@
             <ol id="task-progress" class="task-progress"></ol>
             <h3>Execution</h3>
             <ol id="task-transcript" class="task-transcript"></ol>
+            <button id="task-transcript-toggle" type="button" aria-expanded="false" aria-controls="task-transcript-details">Details</button>
+            <div id="task-transcript-details" hidden>
+              <p id="task-transcript-status" class="status" role="status"></p>
+              <ol id="task-transcript-entries" class="task-transcript"></ol>
+            </div>
             <p id="task-outcome" class="plain-text"></p>
             <button id="cancel-task" type="button" hidden>Cancel task</button>
           </div>

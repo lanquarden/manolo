@@ -58,6 +58,9 @@ agents:
     storage: 2Gi
     provider: ""
     model: ""
+    # For model-proxy only: per-ID token budgets when discovery omits them, or lower operator caps.
+    # Example: {"my/model": {contextWindow: 32000, maxTokens: 4000}}. Does not grant access to a route.
+    modelProxyLimits: {}
     instructions: "" # Non-secret behavior instructions; changing this restarts only this worker.
     inPlaceUpdates: false # Dedicated development worker only; see docs/worker-updates.md.
     codingTools: true # Set false to keep the pod shell and file tools unavailable to this agent.
@@ -113,6 +116,7 @@ agents:
     storage: 2Gi
     provider: ""
     model: ""
+    modelProxyLimits: {}
     instructions: ""
     codingTools: true
     bashEnv: []

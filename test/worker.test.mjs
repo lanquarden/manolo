@@ -782,6 +782,11 @@ test('an idle fixture worker can rebind to a proxy without losing history', { ti
       res.end(JSON.stringify({ data: [{ id: 'opencode-go/deepseek-v4.1-flash' }] }));
       return;
     }
+    if (req.method === 'GET' && req.url === '/v1beta/models') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ models: [{ name: 'models/opencode-go/deepseek-v4.1-flash', inputTokenLimit: 1_000_000, outputTokenLimit: 384_000 }] }));
+      return;
+    }
     let data = '';
     for await (const chunk of req) data += chunk;
     requests.push({ url: req.url, headers: req.headers, body: JSON.parse(data) });
@@ -812,9 +817,103 @@ test('an idle fixture worker can rebind to a proxy without losing history', { ti
   assert.ok(requests[0].headers['x-opencode-session']);
   assert.equal(requests[0].headers['x-opencode-session'], requests[1].headers['x-opencode-session']);
   assert.equal(requests[0].body.model, 'opencode-go/deepseek-v4.1-flash');
+  assert.equal(requests[0].body.max_tokens, 384_000);
+  assert.equal(requests[0].body.max_completion_tokens, undefined);
   assert.match(JSON.stringify(requests[0].body.messages), /Before migration/);
   await worker.stop();
   await launch(t, dir, settings).start();
+});
+
+test('the worker compacts a narrow proxy conversation with that model’s own reserve', { timeout: 30_000 }, async t => {
+  const proxyModel = 'small-model';
+  const requests = [];
+  const proxy = createServer(async (req, res) => {
+    if (req.method === 'GET' && req.url === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: proxyModel, context_length: 16_000, max_completion_tokens: 8_000 }] }));
+      return;
+    }
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    requests.push(JSON.parse(body));
+    const event = (delta, finish_reason) => `data: ${JSON.stringify({ id: 'chunk', choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(event({ role: 'assistant', content: 'Proxy reply' }, null) + event({}, 'stop') + 'data: [DONE]\n\n');
+  });
+  proxy.listen(0, '127.0.0.1');
+  await once(proxy, 'listening');
+  t.after(() => proxy.close());
+  const worker = launch(t, await dataDir(t), {
+    MANOLO_MODE: 'live', MANOLO_PROVIDER: 'model-proxy', MANOLO_MODEL: proxyModel, MANOLO_CODING_TOOLS: '0',
+    MANOLO_MODEL_PROXY_URL: `http://127.0.0.1:${proxy.address().port}/v1`, MANOLO_MODEL_PROXY_KEY: 'synthetic-proxy-key',
+  });
+  const url = await worker.start();
+  // Pi Durable needs >20k recent tokens to cut with its default policy, which cannot fit this model at all.
+  // Ten 1k-token prompts cross the tailored background threshold and leave both a kept tail and an old prefix.
+  for (let i = 0; i < 10; i += 1) {
+    await put(url, `small-${i}`, 'chat', `${i}: ${'x'.repeat(3500)}`);
+    assert.deepEqual(await settled(url, `small-${i}`), { status: 'done', text: 'Proxy reply' });
+  }
+  const summary = await until(() => requests.find(body => body.messages.some(message =>
+    message.role === 'system' && message.content.includes('context summarization assistant'))), 'narrow model compaction request');
+  assert.equal(summary.model, proxyModel);
+  assert.equal(summary.max_completion_tokens, 3200, 'Pi Durable requests 80% of this model’s 4000-token reserve');
+});
+
+test('a Task compacts with a narrow proxy window and keeps its pre-compaction tool history', { timeout: 20_000 }, async t => {
+  const dir = await dataDir(t);
+  const requests = [];
+  let rounds = 0;
+  const proxy = createServer(async (req, res) => {
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ data: [{ id: 'task-small', context_length: 16_000, max_completion_tokens: 8_000 }] }));
+    }
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    const compacting = body.messages.some(message => message.role === 'system' && message.content.includes('context summarization assistant'));
+    requests.push({ compacting, maxTokens: body.max_completion_tokens });
+    const event = (delta, finish_reason) => `data: ${JSON.stringify({ id: 'chunk', choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
+    const call = (name, args) => event({ role: 'assistant', tool_calls: [
+      { index: 0, id: `call-${rounds}`, type: 'function', function: { name, arguments: JSON.stringify(args) } },
+    ] }, null) + event({}, 'tool_calls');
+    let output;
+    if (compacting) output = event({ role: 'assistant', content: 'Summary: shell checks ran.' }, null) + event({}, 'stop');
+    else if (++rounds <= 2) output = call('bash', { command: `printf 'round-${rounds} '; head -c 23000 /dev/zero | tr '\\000' x` });
+    else if (rounds === 3) output = call('finish', { summary: 'Verified.' });
+    else output = event({ role: 'assistant', content: 'Verified.' }, null) + event({}, 'stop');
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(output + 'data: [DONE]\n\n');
+  }).listen(0, '127.0.0.1');
+  await once(proxy, 'listening');
+  t.after(() => proxy.close());
+  const url = await launch(t, dir, {
+    MANOLO_MODE: 'live', MANOLO_PROVIDER: 'model-proxy', MANOLO_MODEL: 'task-small', MANOLO_CODING_TOOLS: '1',
+    MANOLO_MODEL_PROXY_URL: `http://127.0.0.1:${proxy.address().port}/v1`, MANOLO_MODEL_PROXY_KEY: 'synthetic-proxy-key',
+  }).start();
+  const ledger = openTaskStore(new DatabaseSync(join(dir, 'harness.sqlite')));
+  let taskId;
+  try {
+    const scope = createHash('sha256').update(JSON.stringify(['web-session', owner, agentId])).digest('hex');
+    taskId = ledger.create({ owner, agent: agentId, scope, originTurnId: 'turn',
+      title: 'Task compaction', input: 'Check the two shell outputs.', finishRequired: true, key: 'compact-task', now: Date.now() }).id;
+  } finally { ledger.db.close(); }
+  const headers = { ...auth, ...ownerHeaders(owner) };
+  await until(async () => {
+    const current = await request(url, `/v1/tasks/${taskId}`, { headers });
+    assert.equal(current.code, 200, JSON.stringify(current.body));
+    assert.notEqual(current.body.task.status, 'failed', JSON.stringify(current.body.task));
+    return current.body.task.status === 'done';
+  }, 'Task finish');
+  const summaries = requests.filter(row => row.compacting);
+  assert.ok(summaries.some(row => row.maxTokens === 3200));
+  const detail = await request(url, `/v1/tasks/${taskId}?details=1`, { headers });
+  assert.equal(detail.code, 200);
+  const entries = detail.body.entries;
+  const compacted = entries.findIndex(row => row.role === 'event');
+  const firstBash = entries.findIndex(row => row.tools?.some(tool => tool.name === 'bash' && tool.output?.startsWith('round-1 ')));
+  assert.ok(firstBash >= 0 && compacted > firstBash, JSON.stringify(entries.map(row => [row.role, row.tools?.map(tool => tool.name)])));
 });
 
 test('a model rebind refuses to resume unfinished work under the new provider', { timeout: 15_000 }, async t => {
@@ -827,6 +926,7 @@ test('a model rebind refuses to resume unfinished work under the new provider', 
   const worker = launch(t, dir, {
     MANOLO_MODE: 'live', MANOLO_PROVIDER: 'model-proxy', MANOLO_MODEL: 'opencode-go/deepseek-v4.1-flash',
     MANOLO_MODEL_PROXY_URL: 'http://127.0.0.1:9/v1', MANOLO_MODEL_PROXY_KEY: 'synthetic-proxy-key',
+    MANOLO_MODEL_PROXY_LIMITS: JSON.stringify({ 'opencode-go/deepseek-v4.1-flash': { contextWindow: 1_000_000, maxTokens: 384_000 } }),
     MANOLO_REBIND_FROM: 'manolo-fixture/fixture',
   });
   assert.notEqual((await worker.closed)[0], 0);
@@ -943,7 +1043,7 @@ test('the worker exposes a bounded, read-only capabilities inventory behind its 
   assert.equal(body.agent.id, 'test-manolo');
   assert.equal(body.agent.instructions, workerRules);
   assert.match(body.agent.workSessionRules, /delegate_work/);
-  assert.deepEqual(body.blueprints, [{ id: 'review', description: 'Review notes' }]);
+  assert.deepEqual(body.blueprints, [{ id: 'review', role: 'task', description: 'Review notes', tools: null, files: [] }]);
   assert.deepEqual(body.agentsFiles, [{ path: 'AGENTS.md', bytes: Buffer.byteLength(guidance) }]);
   assert.deepEqual(body.skills, [{ name: 'alpha', description: 'Summarise notes.', path: '.agents/skills/alpha/SKILL.md', source: 'workspace' }]);
   const read = body.tools.find(tool => tool.name === 'read');
@@ -979,7 +1079,7 @@ test('the model proxy catalog is authoritative: unserved aliases and their Bluep
     if (req.method === 'GET' && req.url === '/v1/models') {
       catalogRequests.push(req.headers.authorization);
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ object: 'list', data: [{ id: 'served-model' }] }));
+      res.end(JSON.stringify({ object: 'list', data: [{ id: 'served-model', context_length: 50_000, max_completion_tokens: 10_000 }] }));
       return;
     }
     let body = '';
@@ -1045,7 +1145,9 @@ test('a pinned model profile keeps resolving from the trusted proxy catalog afte
   const proxy = createServer(async (req, res) => {
     if (req.method === 'GET' && req.url === '/v1/models') {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ object: 'list', data: catalog.map(id => ({ id })) }));
+      res.end(JSON.stringify({ object: 'list', data: catalog.map(id => ({
+        id, context_length: 50_000, max_completion_tokens: id === 'z-alt-model' ? 11_000 : 22_000,
+      })) }));
       return;
     }
     let body = '';
@@ -1085,6 +1187,7 @@ test('a pinned model profile keeps resolving from the trusted proxy catalog afte
   const assertPinnedRequest = body => {
     assert.equal(body.model, 'z-alt-model');
     assert.equal(body.reasoning_effort, 'low');
+    assert.equal(body.max_completion_tokens, 11_000);
   };
 
   const first = launch(t, dir, settings);

@@ -5,6 +5,7 @@ WORKDIR /app
 # Nothing in src/ shells out to these; the coding tools reach them as the node user.
 # Versions are pinned so a rebuild does not silently change what is in the pod.
 ARG MISE_VERSION=2026.11.11
+ARG RTK_VERSION=1.2.1
 ARG YQ_VERSION=v4.54.3
 RUN set -eux; \
     apt-get update; \
@@ -13,6 +14,7 @@ RUN set -eux; \
         curl \
         git \
         jq \
+        ripgrep \
         unzip \
         wget \
         xz-utils; \
@@ -30,7 +32,11 @@ RUN set -eux; \
     tar -xzf /tmp/mise.tar.gz -C /tmp mise/bin/mise; \
     install -m 0755 /tmp/mise/bin/mise /usr/local/bin/mise; \
     rm -rf /tmp/mise /tmp/mise.tar.gz; \
-    git --version; jq --version; yq --version; mise --version; curl --version | head -1; wget --version | head -1
+    export MISE_DATA_DIR=/tmp/rtk-mise/data MISE_CACHE_DIR=/tmp/rtk-mise/cache; \
+    mise install "aqua:rtk-ai/rtk@${RTK_VERSION}"; \
+    install -m 0755 "$(mise where "aqua:rtk-ai/rtk@${RTK_VERSION}")/rtk" /usr/local/bin/rtk; \
+    rm -rf /tmp/rtk-mise; \
+    git --version; jq --version; yq --version; mise --version; rtk --version; curl --version | head -1; wget --version | head -1
 
 COPY --chmod=644 package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force

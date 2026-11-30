@@ -31,6 +31,24 @@ async function render(t, overrides) {
   return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
 }
 
+test('the chart wires exact model-proxy token budgets to only the configured worker', {
+  skip: missingHelm && 'helm unavailable', timeout: 60_000,
+}, async t => {
+  const primary = {
+    ...base.agents.primary, fixture: false, provider: 'model-proxy', model: 'vendor/model',
+    modelProxyUrl: 'http://proxy:8317/v1', modelProxyLimits: { 'vendor/model': { contextWindow: 32_000, maxTokens: 4_000 } },
+  };
+  const overrides = { ...base, agents: { ...base.agents, primary } };
+  const chart = await render(t, overrides);
+  assert.equal(chart.status, 0, chart.stderr);
+  const tokenBudgets = [...chart.stdout.matchAll(/name: MANOLO_MODEL_PROXY_LIMITS, value: (".*")\}/g)];
+  assert.equal(tokenBudgets.length, 1);
+  assert.deepEqual(JSON.parse(JSON.parse(tokenBudgets[0][1])), primary.modelProxyLimits);
+  const defaults = await render(t, base);
+  assert.equal(defaults.status, 0, defaults.stderr);
+  assert.doesNotMatch(defaults.stdout, /MANOLO_MODEL_PROXY_LIMITS/);
+});
+
 test('the chart mounts an optional operator Blueprint bundle, wires the finish mode, and keeps safe defaults', {
   skip: missingHelm && 'helm unavailable', timeout: 60_000,
 }, async t => {

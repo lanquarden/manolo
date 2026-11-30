@@ -1,0 +1,108 @@
+import { AssistantEntry, CompactionEntry, ToolResultEntry, UserEntry } from '@earendil-works/pi-durable';
+
+const MAX_TRANSCRIPT_TOOLS = 24;
+const MAX_TOOL_ARGS = 2000;
+const MAX_TOOL_OUTPUT = 6000;
+const MAX_TOOL_DIFF = 6000;
+const MAX_TOOL_DIAGNOSTICS = 20;
+const MAX_TOOL_IMAGES = 2;
+const MAX_TOOL_IMAGE_BASE64 = 4_500_000;
+const MAX_TURN_IMAGE_BASE64 = 8_000_000;
+const TOOL_IMAGE_TYPE = /^image\/(?:png|jpeg|gif|webp)$/;
+
+export function validToolImage(block) {
+  return block?.type === 'image' && TOOL_IMAGE_TYPE.test(block.mimeType) && typeof block.data === 'string' &&
+    block.data.length <= MAX_TOOL_IMAGE_BASE64 && /^[A-Za-z0-9+/]+={0,2}$/.test(block.data);
+}
+
+export function clip(text, limit) {
+  return text.length > limit ? `${text.slice(0, limit)}…` : text;
+}
+
+// Tool calls and results for one turn, as the browser transcript shows them. Entries are immutable, so this is a read,
+// never a replay. Every string is redacted with the worker's secrets before it leaves the process.
+export function toolTranscript(entries, redact, { onCall, imageFor, maxTools = MAX_TRANSCRIPT_TOOLS } = {}) {
+  const tools = [];
+  const byCall = new Map();
+  let imageBudget = MAX_TURN_IMAGE_BASE64;
+  for (const entry of entries) {
+    const message = entry.model?.[0];
+    if (AssistantEntry.is(entry)) {
+      for (const block of message?.content ?? []) {
+        if (block.type !== 'toolCall' || tools.length >= maxTools) continue;
+        const tool = { name: clip(redact(block.name), 64), status: 'pending', args: clip(redact(JSON.stringify(block.arguments ?? {})), MAX_TOOL_ARGS) };
+        tools.push(tool);
+        onCall?.(entry, tool);
+        byCall.set(block.id, tool);
+      }
+      continue;
+    }
+    if (!ToolResultEntry.is(entry) || message?.role !== 'toolResult') continue;
+    const tool = byCall.get(message.toolCallId);
+    if (!tool) continue;
+    tool.status = message.isError ? 'error' : 'ok';
+    const text = message.content.filter(block => block.type === 'text').map(block => block.text).join('\n');
+    if (text) tool.output = clip(redact(text), MAX_TOOL_OUTPUT);
+    if (Number.isFinite(message.durationMs)) tool.durationMs = Math.round(message.durationMs);
+    const details = message.details;
+    const diff = typeof details?.patch === 'string' ? details.patch : typeof details?.diff === 'string' ? details.diff : undefined;
+    if (diff) tool.diff = clip(redact(diff), MAX_TOOL_DIFF);
+    const structured = Array.isArray(entry.data?.diagnostics) ? entry.data.diagnostics : [];
+    const diagnostics = structured.slice(0, MAX_TOOL_DIAGNOSTICS).flatMap(each => {
+      const message = typeof each?.message === 'string' ? clip(redact(each.message), 500) : '';
+      if (!message) return [];
+      const severity = ['info', 'warn', 'error'].includes(each.severity) ? each.severity : 'info';
+      return [{ severity, code: clip(redact(String(each.code ?? '')), 64), message }];
+    });
+    if (diagnostics.length) tool.diagnostics = diagnostics;
+    for (const [index, block] of message.content.entries()) {
+      if (block.type !== 'image' || !validToolImage(block) || block.data.length > imageBudget) continue;
+      const image = imageFor ? imageFor(entry, index, block) : { mimeType: block.mimeType, data: block.data };
+      if (!image) continue;
+      imageBudget -= block.data.length;
+      (tool.images ??= []).push(image);
+      if (tool.images.length >= MAX_TOOL_IMAGES) break;
+    }
+  }
+  return tools;
+}
+
+// Project raw Pi history, not the context view: compaction changes what the model sees, not what an owner can review.
+export function conversationTranscript(page, redact) {
+  const entries = [...page.items].reverse();
+  const tools = new Map();
+  const maxTools = 100;
+  toolTranscript(entries, redact, {
+    maxTools,
+    onCall(entry, tool) {
+      if (!tools.has(entry.id)) tools.set(entry.id, []);
+      tools.get(entry.id).push(tool);
+    },
+    imageFor(entry, index, block) {
+      return { mimeType: block.mimeType, entryId: entry.id, index };
+    },
+  });
+  const rows = entries.flatMap(entry => {
+    if (CompactionEntry.is(entry)) return [{ role: 'event', text: 'Model context compacted.' }];
+    const role = UserEntry.is(entry) ? 'user' : AssistantEntry.is(entry) ? 'assistant' : undefined;
+    if (!role) return [];
+    const message = entry.model?.[0];
+    if (message?.role !== role) return [];
+    const raw = typeof message.content === 'string' ? message.content
+      : message.content.filter(block => block.type === 'text').map(block => block.text).join(role === 'user' ? '\n' : '');
+    const text = clip(redact(raw || (message.stopReason === 'error' ? message.errorMessage ?? 'Model request failed.' : '')), 16000);
+    const calls = tools.get(entry.id);
+    return text || calls?.length ? [{ role, text, ...(calls?.length && { tools: calls }) }] : [];
+  });
+  // Leave headroom under the relay's wire cap even for strings that expand in UTF-8 or when JSON-escaped.
+  let bytes = 0;
+  let start = rows.length;
+  while (start > 0 && start > rows.length - 100) {
+    bytes += Buffer.byteLength(JSON.stringify(rows[start - 1])) + 1;
+    if (bytes > 768 * 1024) break;
+    start--;
+  }
+  const omittedTools = entries.reduce((count, entry) => count + (AssistantEntry.is(entry)
+    ? (entry.model?.[0]?.content ?? []).filter(block => block.type === 'toolCall').length : 0), 0) > maxTools;
+  return { entries: rows.slice(start), truncated: Boolean(page.next || start > 0 || omittedTools) };
+}
