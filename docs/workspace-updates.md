@@ -22,7 +22,7 @@ Enable `inPlaceUpdates` on Pepijn in Helm and roll the relay and worker with the
 
 ## Apply a merged UI to Pepijn
 
-After a merge to `main`, the **Workspace artifact (signed)** job signs and uploads `workspace-<full merged sha>`, also containing `workspace.json`. Tests run on the PR, not again on `main`. Signing and the image push run independently. Require the **Tests** check before merging to `main`, and use PRs for all changes. A signed artifact is a candidate, not an instruction to apply it.
+After a merge to `main`, the **Workspace artifact (signed)** job signs and uploads `workspace-<full merged sha>`, also containing `workspace.json`. Tests run on the PR, not again on `main`. Signing runs even when CI [skips the image build](worker-updates.md#bootstrap-once) for a UI-only change. Require the **Tests** check before merging to `main`, and use PRs for all changes. A signed artifact is a candidate, not an instruction to apply it.
 
 1. Use the **full merged SHA on upstream `main`**, not a PR head, an Actions PR merge SHA, a tag, or a moving ref. From a Manolo checkout on the **operator workstation** with GitHub artifact access and Kubernetes access to `manolo`, run:
 
@@ -50,7 +50,7 @@ After a merge to `main`, the **Workspace artifact (signed)** job signs and uploa
 
 ## Promote after testing
 
-Release only after an intentional release tag. Keep the tested SHA and signed artifact before the Actions download expires. On the workstation, compare `jq -r '.manifest.revision' workspace.json` to the release tag's commit. Compare `jq -r '.manifest.bundleId' workspace.json` to Pepijn's `ui status`. Upload the **same file** to the intended GitHub Release (`gh release upload "$tag" workspace.json -R lanquarden/manolo`); do not rebuild or re-sign it. Merging does not create a release, and neither a merge nor a release automatically updates a worker.
+For a release, push a `v*` tag at the tested commit and wait for CI to publish the full image and report its digest. Keep the tested SHA and signed artifact before the Actions download expires. On the workstation, compare `jq -r '.manifest.revision' workspace.json` to the release tag's commit. Compare `jq -r '.manifest.bundleId' workspace.json` to Pepijn's `ui status`. Upload the **same file** to the intended GitHub Release (`gh release upload "$tag" workspace.json -R lanquarden/manolo`); do not rebuild or re-sign it. Merging does not create a release, and neither a merge nor a release automatically updates a worker.
 
 ## Give the agent the handoff skill
 

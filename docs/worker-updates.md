@@ -6,7 +6,7 @@ For a UI-only update from a CI artifact, use [Workspace UI updates](workspace-up
 
 ## Bootstrap once
 
-1. From a clean checkout of the reviewed upstream `main` commit containing the launcher, build and publish the normal image with `--build-arg MANOLO_BUILD_REVISION="$(git rev-parse HEAD)"`. The revision must describe the content you actually built. Verify the published image digest as for an ordinary rollout.
+1. Use the CI **Image** job's published digest for the reviewed upstream `main` commit containing the launcher. On `main`, CI only builds when an image input other than the six hot-loadable workspace assets changes. A release tag pushed as `v*` (for example `v1.2.0`) always builds the full image, including the baked workspace; use a manual **Run workflow** to force another build. For a local build, pass `--build-arg MANOLO_BUILD_REVISION="$(git rev-parse HEAD)"` from a clean checkout. Verify the digest and its baked revision before rolling out.
 2. Set that digest on the development worker and set `agents.<id>.inPlaceUpdates: true` in Helm. Leave this off elsewhere. The paired runtime worker cannot opt in. Roll out the chart normally once; no new Secrets, RBAC or mounts are needed.
 3. Verify `manolo-update status` shows `active: "image"`, the expected `imageRevision`, and `busy: false`.
 
