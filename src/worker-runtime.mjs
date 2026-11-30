@@ -137,7 +137,7 @@ export async function createWorkerModels(cfg, env, profileModelIds = []) {
         const tools = system?.toolsAdded?.map(tool => tool.name) ?? [];
         return fauxAssistantMessage(JSON.stringify({ instructionsSha256, tools }));
       }
-      if (inspectSetup && text === 'fixture:instructions') {
+      if (inspectSetup && directive('fixture:instructions')) {
         const system = getCurrentSystemMessage(messages);
         // The admitted prompt text itself, for tests that assert repository skills reach a private turn and not a room.
         return fauxAssistantMessage((system?.sections?.instructions ?? '').slice(0, 4000));

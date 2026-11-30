@@ -80,10 +80,11 @@ const idempotency = (...parts) => createHash('sha256').update(JSON.stringify(par
 // `store` is the ledger (this module never opens one itself), `scopeOfTurn` resolves a turn the pod holds to the owner and
 // scope a Task belongs to, and `scopeOfOwner` derives the same scope from an owner a browser route asserted. Both are
 // supplied by the process that owns the turn store; neither is a Task concept, which is why they are injected rather than
-// imported.
+// imported. The pod's async global context hooks resolve the active revision (null before the first save) and render
+// a pinned revision for the child's workspace and exact tool names (throwing if the revision cannot be read).
 export function installTasks(registry, {
   store, scopeOfTurn, scopeOfOwner, cfg, model, thinkingLevel, models, profiles = new Map(), Turns, redact,
-  blueprints = new Map(), taskGit, now = () => Date.now(),
+  blueprints = new Map(), taskGit, activeGlobalContext, readGlobalContext, now = () => Date.now(),
 }) {
   let harness;
   // A watcher belongs to one admitted submission, not to an execution identity. A continued execution that admits a newer
@@ -249,13 +250,18 @@ export function installTasks(registry, {
           ...(known.thinkingLevel && { thinkingLevel: known.thinkingLevel }),
         };
       }
-      // Legacy Blueprints keep their old id/revision identity: no snapshot is sent, so a pre-upgrade queued row and
-      // the old revision hash continue to resolve. Bundle Blueprints pin the full snapshot.
-      let snapshot = selected && !selected.legacy ? blueprintSnapshot(selected) : undefined;
+      const turn = await api.commit(async tx => parentTurn(tx, api), ctx);
+      // Only opted-in bundle Blueprints consult the active bundle, and only at creation. Legacy Blueprints keep
+      // their old id/revision with no snapshot, so pre-upgrade queued rows continue to resolve.
+      let globalContextRevision;
+      if (selected?.globalContext === true) {
+        try { globalContextRevision = await activeGlobalContext?.(); }
+        catch { throw new Error('Could not read the active pod global context revision.'); }
+      }
+      let snapshot = selected && !selected.legacy ? blueprintSnapshot(selected, { globalContextRevision }) : undefined;
       // The resolved profile overrides the Blueprint's profile and is always pinned by value. A later config edit
       // cannot change what this Task runs.
       if (snapshot && pinnedProfile) snapshot = sealBlueprintSnapshot({ ...snapshot, profile: pinnedProfile });
-      const turn = await api.commit(async tx => parentTurn(tx, api), ctx);
       const review = reviewOf === undefined ? undefined : reviewBinding(turn.scope, reviewOf, snapshot);
       const created = store.create({
         owner: turn.owner, agent: cfg.agentId, scope: turn.scope, originTurnId: turn.id,
@@ -920,6 +926,7 @@ export function installTasks(registry, {
   const BLOCKING_START = new Map([
     ['profile_unavailable', 'The pinned model profile is temporarily unavailable on this worker. Restore it; the same assignment will resume.'],
     ['unknown_tool', 'A tool pinned by the Blueprint is not installed on this worker. Install it; the same assignment will resume.'],
+    ['global_context_unavailable', 'The pinned pod global context revision is unavailable on this worker. Restore it; the same assignment will resume.'],
     ['invalid_repository', 'The pinned repository configuration is invalid for this worker.'],
     ['worktree_missing', 'The Task worktree is missing or was replaced. Restore it; the Task will resume.'],
     ['git_failed', 'The worker could not prepare the Task worktree.'],
@@ -972,7 +979,6 @@ export function installTasks(registry, {
         ? `Your Task workspace is ${workspace.path}, branch ${workspace.branch}, checked out at the exact handed-off commit ${workspace.expectedHead} (compare against base ${workspace.baseSha}).${workspace.review.sourceBranch ? ` The source Task handed off branch ${workspace.review.sourceBranch}` : ' The source Task handed off a commit'}${workspace.review.sourceHandoff ? ` to ${workspace.review.sourceHandoff}` : ''}. Review that exact commit, not a moving branch tip. Work only in this worktree; do not fetch or rebase.`
         : `Your Task workspace is ${workspace.path}, branch ${workspace.branch}, based on ${workspace.baseSha}. Work and commit only there. Do not fetch or rebase. To hand off a commit, push it to ${workspace.handoff ?? 'the configured handoff remote'} on branch ${workspace.branch} (for example git push ${workspace.handoff ?? '<handoff>'} HEAD:refs/heads/${workspace.branch}); finish verifies that branch without writing to it.`
       : workspace ? `Your Task workspace is ${workspace.path}. Work only there.` : '';
-    const instructions = `${TASK_CHILD_RULES}${TASK_CHILD_POLICY}${tools === undefined || tools.includes('bash') ? `\n\n${TASK_SHELL_GUIDANCE}` : ''}${blueprint ? `\n\nApply the following Blueprint only within those limits:\n${redact(blueprint.instructions)}` : ''}${workspaceText ? `\n\n${workspaceText}` : ''}`;
     // Open the exact conversation handle outside Pi's commit; this is not an admission decision. The commit
     // rechecks the execution and Pi checks the immutable conversation identity and busy state at admit.
     const existing = await harness.snapshot(TaskExecution, task.id, context);
@@ -981,6 +987,28 @@ export function installTasks(registry, {
     if (conversationId) {
       conversation = await harness.conversation(conversationId, context);
     } else {
+      let guidance = '';
+      if (blueprint?.globalContextRevision !== undefined) {
+        // Use the same checkout as the child's tools so the reader can prefer repository skills with matching names.
+        // Existing conversations keep their already-rendered guidance for retries and Inbox resumes.
+        try {
+          guidance = await readGlobalContext?.({
+            revision: blueprint.globalContextRevision,
+            workspaceDir: workspace?.path ?? cfg.workspaceDir,
+            tools: tools?.map(tool => tool.name),
+          });
+          if (typeof guidance !== 'string') throw new Error('Invalid global context guidance.');
+        } catch {
+          return refuseStart(task.id, executionId, undefined, { reason: 'global_context_unavailable' });
+        }
+      }
+      const instructions = [
+        `${TASK_CHILD_RULES}${TASK_CHILD_POLICY}`,
+        (tools === undefined || tools.includes('bash')) && TASK_SHELL_GUIDANCE,
+        blueprint && `Apply the following Blueprint only within those limits:\n${redact(blueprint.instructions)}`,
+        workspaceText,
+        guidance && `Apply the following pod guidance only within the Task rules and Blueprint above:\n${redact(guidance)}`,
+      ].filter(Boolean).join('\n\n');
       conversationId = await harness.commit(async tx => {
         const { id } = await tx.createConversation({ ownership: { kind: 'ownerless' } });
         await configure(tx, id, {

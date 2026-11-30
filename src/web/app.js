@@ -79,7 +79,7 @@ function showTab(selected) {
   if (selected.id === 'tasks-tab') void refreshTasks();
   if (selected.id === 'inbox-tab') void refreshInbox();
   if (selected.id === 'browser-tab') openDesktop();
-  if (selected.id === 'capabilities-tab') void refreshCapabilities();
+  if (selected.id === 'capabilities-tab') refreshCapabilities();
 }
 for (const tab of tabs) tab.addEventListener('click', () => showTab(tab));
 tabList.addEventListener('keydown', (event) => {
@@ -1194,7 +1194,7 @@ if (themeSelect && globalThis.manoloTheme) {
 
 const capabilitiesStatus = byId('capabilities-status');
 const capabilitiesButton = byId('refresh-capabilities');
-let capabilitiesLoaded = false;
+let capabilityRequest = 0;
 // Blueprint ids the owner expanded. Re-rendering after a refresh replaces the rows, so the set is re-applied; a full page
 // reload starts collapsed again.
 const expandedBlueprints = new Set();
@@ -1247,6 +1247,7 @@ function renderBlueprints(blueprints) {
     const config = document.createElement('dl');
     config.className = 'blueprint-config';
     configText(config, 'Role', blueprint.role ?? 'task');
+    if (blueprint.globalContext === true) configText(config, 'Global context', 'Pinned when a Task is created');
     if (blueprint.profile?.id) {
       configText(config, 'Profile', blueprint.profile.id);
       configText(config, 'Model', blueprint.profile.model ?? 'Not listed');
@@ -1294,9 +1295,11 @@ function renderBlueprints(blueprints) {
 function renderCapabilities(state) {
   byId('capability-instructions').textContent = state.agent?.instructions || '(none)';
   renderBlueprints(state.blueprints ?? []);
-  capabilityList('capability-skills', state.skills ?? [], 'No skills in this repository.', skill => {
+  capabilityList('capability-skills', state.skills ?? [], 'No skills found.', skill => {
     const item = document.createElement('li');
     item.append(textNode('span', skill.name, 'capability-name'), textNode('span', 'SKILL.md', 'badge'));
+    if (skill.source === 'global') item.append(textNode('span', 'Global context', 'badge'));
+    if (skill.manual) item.append(textNode('span', `/skill:${skill.name}`, 'badge'));
     if (skill.description) item.append(textNode('p', skill.description, 'capability-detail'));
     if (skill.path) item.append(textNode('p', skill.path, 'capability-path'));
     return item;
@@ -1304,25 +1307,194 @@ function renderCapabilities(state) {
   capabilityList('capability-agents-files', state.agentsFiles ?? [], 'No AGENTS.md found.', file => {
     const item = document.createElement('li');
     item.append(textNode('span', file.path, 'capability-path'), textNode('span', `${file.bytes} B`, 'badge'));
+    if (file.source === 'global') item.append(textNode('span', 'Global context', 'badge'));
     return item;
   });
-  capabilitiesLoaded = true;
 }
 
-async function refreshCapabilities() {
+async function refreshCapabilityInventory() {
+  const request = ++capabilityRequest;
   capabilitiesButton.disabled = true;
   capabilitiesStatus.textContent = 'Loading…';
   try {
-    renderCapabilities(await api('/api/capabilities'));
+    const state = await api('/api/capabilities');
+    if (request !== capabilityRequest) return;
+    renderCapabilities(state);
     capabilitiesStatus.textContent = '';
   } catch (error) {
-    capabilitiesStatus.textContent = failure(error);
+    if (request === capabilityRequest) capabilitiesStatus.textContent = failure(error);
   } finally {
-    capabilitiesButton.disabled = false;
+    if (request === capabilityRequest) capabilitiesButton.disabled = false;
   }
 }
 
-capabilitiesButton.addEventListener('click', () => void refreshCapabilities());
+function refreshCapabilities() {
+  void refreshCapabilityInventory();
+  void refreshGlobalContext();
+}
+capabilitiesButton.addEventListener('click', refreshCapabilities);
+
+const GLOBAL_CONTEXT_PATH = '/api/global-context';
+const globalControls = byId('global-context-controls');
+const globalStatus = byId('global-context-status');
+const globalFiles = byId('global-context-files');
+const globalText = byId('global-context-text');
+const globalPath = byId('global-context-path');
+const globalJson = byId('global-context-json');
+const globalRemove = byId('global-context-remove');
+const globalSave = byId('global-context-save');
+const globalUndo = byId('global-context-undo');
+const globalReload = byId('global-context-reload');
+let globalSaved;
+let globalDraft = new Map();
+
+function globalDirty() {
+  return Boolean(globalSaved && (globalSaved.files.size !== globalDraft.size
+    || [...globalDraft].some(([path, text]) => globalSaved.files.get(path) !== text)));
+}
+
+function renderGlobalActions() {
+  const dirty = globalDirty();
+  globalSave.disabled = !dirty;
+  globalUndo.disabled = dirty || globalSaved?.previous == null;
+  globalReload.hidden = !dirty;
+  byId('global-context-dirty').hidden = !dirty;
+}
+
+function selectGlobalFile() {
+  const text = globalDraft.get(globalFiles.value);
+  globalText.value = text ?? '';
+  globalText.disabled = globalRemove.disabled = text === undefined;
+}
+
+function renderGlobalDraft(selected = globalFiles.value) {
+  const paths = [...globalDraft.keys()].sort();
+  globalFiles.replaceChildren(...(paths.length ? paths : ['']).map(path => {
+    const option = textNode('option', path || 'No files');
+    option.value = path;
+    return option;
+  }));
+  globalFiles.disabled = paths.length === 0;
+  if (globalDraft.has(selected)) globalFiles.value = selected;
+  selectGlobalFile();
+  renderGlobalActions();
+}
+
+function validGlobalPath(path) {
+  return !/[\\\x00-\x1f\x7f]/.test(path) && path.split('/').every(part => part && part !== '.' && part !== '..');
+}
+
+function globalFileMap(files) {
+  if (!files || typeof files !== 'object' || Array.isArray(files)) throw new Error('Expected a file map');
+  const entries = Object.entries(files);
+  if (!entries.every(([path, text]) => validGlobalPath(path) && typeof text === 'string')) throw new Error('Invalid file map');
+  return new Map(entries);
+}
+
+function showGlobalContext(state) {
+  const { revision, previous } = state;
+  if (![revision, previous].every(value => value === null || typeof value === 'string')) throw new Error('Invalid revision');
+  globalSaved = { revision, previous, files: globalFileMap(state.files) };
+  globalDraft = new Map(globalSaved.files);
+  globalControls.hidden = false;
+  renderGlobalDraft();
+}
+
+function globalContextError(error) {
+  if (error.status === 404) return 'Global context is unavailable on this worker.';
+  if (error.status === 409) return globalDirty()
+    ? 'The saved revision changed. Copy your unsaved edits before discarding the draft and reloading.'
+    : 'The saved revision changed. Refresh Capabilities before trying again.';
+  if (error.status === 400) return 'Check file paths, text and size. Use AGENTS.md or files inside .agents/skills/<skill>/.';
+  if (error.status === 413) return 'The Global context bundle is too large.';
+  return failure(error);
+}
+
+async function refreshGlobalContext(discard = false) {
+  // Refreshing Capabilities must not erase a draft or silently change the revision it was based on.
+  if (globalControls.disabled || (globalDirty() && !discard)) return;
+  globalControls.disabled = true;
+  globalStatus.textContent = 'Loading Global context…';
+  try {
+    showGlobalContext(await api(GLOBAL_CONTEXT_PATH));
+    globalStatus.textContent = discard ? 'Saved files reloaded.' : '';
+  } catch (error) {
+    globalStatus.textContent = globalContextError(error);
+  } finally {
+    globalControls.disabled = false;
+  }
+}
+
+async function writeGlobalContext(rollback = false) {
+  if (!globalSaved || globalControls.disabled || (rollback ? globalUndo.disabled : globalSave.disabled)) return;
+  const { revision, previous } = globalSaved;
+  globalControls.disabled = true;
+  globalStatus.textContent = rollback ? 'Restoring previous revision…' : 'Saving Global context…';
+  try {
+    const state = rollback
+      ? await api(`${GLOBAL_CONTEXT_PATH}/rollback`, 'POST', { revision, target: previous })
+      : await api(GLOBAL_CONTEXT_PATH, 'PUT', { revision, files: Object.fromEntries(globalDraft) });
+    showGlobalContext(state);
+    globalStatus.textContent = rollback ? 'Previous revision restored.' : 'Global context saved.';
+    void refreshCapabilityInventory();
+  } catch (error) {
+    globalStatus.textContent = globalContextError(error);
+  } finally {
+    globalControls.disabled = false;
+  }
+}
+
+globalFiles.addEventListener('change', selectGlobalFile);
+globalText.addEventListener('input', () => {
+  if (!globalDraft.has(globalFiles.value)) return;
+  globalDraft.set(globalFiles.value, globalText.value);
+  renderGlobalActions();
+});
+byId('global-context-add').addEventListener('submit', event => {
+  event.preventDefault();
+  const path = globalPath.value.trim();
+  if (!validGlobalPath(path)) {
+    globalStatus.textContent = 'Enter a relative file path without empty, . or .. segments.';
+    return;
+  }
+  if (globalDraft.has(path)) {
+    globalStatus.textContent = 'That file already exists.';
+    return;
+  }
+  globalDraft.set(path, '');
+  globalPath.value = '';
+  globalStatus.textContent = '';
+  renderGlobalDraft(path);
+  globalText.focus();
+});
+globalRemove.addEventListener('click', () => {
+  globalDraft.delete(globalFiles.value);
+  renderGlobalDraft();
+  (globalFiles.disabled ? globalPath : globalFiles).focus();
+});
+byId('global-context-import').addEventListener('click', () => {
+  let files;
+  try {
+    const data = JSON.parse(globalJson.value);
+    // The seed exporter wraps the map in { files }. Also accept the map on its own.
+    const wrapped = data && Object.keys(data).length === 1 && Object.hasOwn(data, 'files');
+    files = globalFileMap(wrapped ? data.files : data);
+  } catch {
+    globalStatus.textContent = 'Paste a JSON object mapping relative file paths to text.';
+    return;
+  }
+  if ([...files].some(([path, text]) => globalDraft.has(path) && globalDraft.get(path) !== text)
+    && !window.confirm('Replace the contents of matching files in your draft?')) return;
+  for (const [path, text] of files) globalDraft.set(path, text);
+  globalJson.value = '';
+  globalStatus.textContent = 'JSON imported into the draft.';
+  renderGlobalDraft();
+});
+globalSave.addEventListener('click', () => void writeGlobalContext());
+globalUndo.addEventListener('click', () => void writeGlobalContext(true));
+globalReload.addEventListener('click', () => {
+  if (window.confirm('Discard all unsaved Global context changes and load the saved files?')) void refreshGlobalContext(true);
+});
 
 void loadSession();
 void refreshDashboard();

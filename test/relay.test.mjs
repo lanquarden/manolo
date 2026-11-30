@@ -349,6 +349,19 @@ test('real relay and Pi worker processes: message recovery, private routing, web
   const owner = basic('owner', env.OWNER_PASSWORD);
   const tester = basic('tester', env.TESTER_PASSWORD);
   const mutation = { 'x-manolo-request': '1' };
+  const globalPath = '/api/global-context';
+  const globalPayload = { revision: null, files: { 'AGENTS.md': 'Primary agent only.' } };
+  assert.equal((await request(web, globalPath, {})).status, 401);
+  assert.equal((await request(web, globalPath, owner, 'PUT', globalPayload)).status, 403);
+  const savedGlobal = await request(web, globalPath, owner, 'PUT', globalPayload, mutation);
+  assert.equal(savedGlobal.status, 200);
+  const globalState = await savedGlobal.json();
+  assert.deepEqual((await (await request(web, globalPath, owner)).json()).files, globalPayload.files);
+  assert.deepEqual(await (await request(web, globalPath, tester)).json(), { revision: null, previous: null, files: {} });
+  assert.equal((await request(web, globalPath, owner, 'PUT', globalPayload, mutation)).status, 409);
+  assert.equal((await request(web, `${globalPath}/rollback`, owner, 'POST', { revision: globalState.revision, target: globalState.previous }, mutation)).status, 200);
+  assert.deepEqual((await (await request(web, globalPath, owner)).json()).files, {});
+
   const page = await request(web, '/', owner);
   assert.equal(page.status, 200);
   assert.match(page.headers.get('content-security-policy'), /script-src 'self'/);

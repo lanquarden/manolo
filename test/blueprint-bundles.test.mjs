@@ -75,6 +75,35 @@ test('a Blueprint bundle pins explicit text, tools, profile, and repository, con
   assert.equal(verifyProfileSnapshot(pinned.profile).thinkingLevel, 'low');
 });
 
+test('Task global context is opt-in and changes only opted-in snapshots', async t => {
+  const { root, manifest } = await bundle(t);
+  const load = () => loadWorkBlueprints(undefined, { dir: root }).blueprints.get('general');
+  const original = blueprintSnapshot(load());
+  const save = () => writeFile(join(root, 'manifest.json'), JSON.stringify(manifest));
+  manifest.blueprints.general.globalContext = false;
+  await save();
+  assert.deepEqual(blueprintSnapshot(load()), original);
+  assert.equal(Object.hasOwn(original, 'globalContextRevision'), false);
+
+  manifest.blueprints.general.globalContext = true;
+  await save();
+  const optedIn = load();
+  assert.equal(optedIn.globalContext, true);
+  assert.throws(() => blueprintSnapshot(optedIn), /global context revision/i);
+  const empty = blueprintSnapshot(optedIn, { globalContextRevision: null });
+  assert.deepEqual(verifyBlueprintSnapshot(empty), original);
+  const revision = 'a'.repeat(64);
+  const pinned = blueprintSnapshot(optedIn, { globalContextRevision: revision });
+  assert.equal(verifyBlueprintSnapshot(pinned).globalContextRevision, revision);
+  assert.notEqual(pinned.revision, original.revision);
+  assert.throws(() => verifyBlueprintSnapshot({ ...pinned, globalContextRevision: 'b'.repeat(64) }), /revision does not match/);
+  for (const bad of [[], 'A'.repeat(64), 'a'.repeat(63), `${revision}\n`]) {
+    assert.throws(() => blueprintSnapshot(optedIn, { globalContextRevision: bad }), /global context revision/i);
+    assert.throws(() => verifyBlueprintSnapshot(sealBlueprintSnapshot({ ...pinned, globalContextRevision: bad })), /Invalid Blueprint snapshot/);
+  }
+  assert.throws(() => verifyBlueprintSnapshot(sealBlueprintSnapshot({ ...pinned, globalContextRevision: null })), /Invalid Blueprint snapshot/);
+});
+
 test('invalid bundles fail closed: lifecycle tools, profiles, paths, and non-owned GitHub handoffs', async t => {
   const { root, manifest } = await bundle(t);
   const write = async value => writeFile(join(root, 'manifest.json'), JSON.stringify(value));
@@ -90,6 +119,9 @@ test('invalid bundles fail closed: lifecycle tools, profiles, paths, and non-own
   await invalid(value => { value.blueprints.general.repository = 'missing'; }, /unknown repository/);
   await invalid(value => { value.repositories.sample.handoff = 'https://github.com/someone-else/fork.git'; }, /not an owned account/);
   await invalid(value => { value.blueprints.general.tools.push('read'); }, /repeats a tool/);
+  await invalid(value => { value.blueprints.general.globalContext = 'true'; }, /globalContext.*boolean/);
+  await invalid(value => { value.blueprints.main.globalContext = true; }, /globalContext.*task/);
+  await invalid(value => { value.blueprints.main.globalContext = false; }, /globalContext.*task/);
 
   await symlink('/etc/hostname', join(root, 'LINK.md'));
   await invalid(value => { value.blueprints.general.files = ['LINK.md']; }, /regular file|stay inside/);
