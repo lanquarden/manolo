@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
-import { AssistantEntry, configure, createRegistry, defineDoc, defineDocFamily, Harness, LiveDoc, ToolResultEntry } from '@earendil-works/pi-durable';
+import { AssistantEntry, configure, createRegistry, defineDoc, defineDocFamily, Harness, LiveDoc } from '@earendil-works/pi-durable';
 import { NodeExecutionEnv } from '@earendil-works/pi-durable/env/node';
 import { createNodePhotonImages } from '@earendil-works/pi-durable/images/node';
 import { SqliteStorage } from '@earendil-works/pi-durable/storage/sqlite';
@@ -33,6 +33,7 @@ import { openTaskStore } from './task-store.mjs';
 import { createTaskLoop } from './task-loop.mjs';
 import { connectWorkerUpdate } from './worker-update-control.mjs';
 import { selectNotices, stampCarried } from './task-notices.mjs';
+import { clip, toolTranscript } from './tool-transcript.mjs';
 
 const ID = /^[A-Za-z0-9_-]{1,128}$/;
 const MAX_OWNERS = 64;
@@ -80,14 +81,7 @@ const ROOM_RULES = 'This is a shared Telegram room. Answer in text for the whole
 const PENDING = { status: 'pending' };
 const FAILED = { status: 'failed' };
 const MAX_TURN_ENTRIES = 200;
-const MAX_TRANSCRIPT_TOOLS = 24;
-const MAX_TOOL_ARGS = 2000;
-const MAX_TOOL_OUTPUT = 6000;
-const MAX_TOOL_DIFF = 6000;
 const MAX_TOOL_DIAGNOSTICS = 20;
-const MAX_TOOL_IMAGES = 2;
-const MAX_TOOL_IMAGE_BASE64 = 4_500_000;
-const MAX_TURN_IMAGE_BASE64 = 8_000_000;
 const MAX_LIVE_TEXT = 16_000;
 const MAX_LIVE_THINKING = 16_000;
 const MAX_LIVE_TOOL_OUTPUT = 4000;
@@ -105,56 +99,7 @@ const Turns = index('manolo.turns');
 
 class ConfigurationError extends Error {}
 
-function clip(text, limit) {
-  return text.length > limit ? `${text.slice(0, limit)}…` : text;
-}
 
-// Tool calls and results for one turn, as the browser transcript shows them. Entries are immutable, so this is a read,
-// never a replay. Every string is redacted with the worker's secrets before it leaves the process.
-function toolTranscript(entries, redact) {
-  const tools = [];
-  const byCall = new Map();
-  let imageBudget = MAX_TURN_IMAGE_BASE64;
-  for (const entry of entries) {
-    const message = entry.model?.[0];
-    if (AssistantEntry.is(entry)) {
-      for (const block of message?.content ?? []) {
-        if (block.type !== 'toolCall' || tools.length >= MAX_TRANSCRIPT_TOOLS) continue;
-        const tool = { name: clip(block.name, 64), status: 'pending', args: clip(redact(JSON.stringify(block.arguments ?? {})), MAX_TOOL_ARGS) };
-        tools.push(tool);
-        byCall.set(block.id, tool);
-      }
-      continue;
-    }
-    if (!ToolResultEntry.is(entry) || message?.role !== 'toolResult') continue;
-    const tool = byCall.get(message.toolCallId);
-    if (!tool) continue;
-    tool.status = message.isError ? 'error' : 'ok';
-    const text = message.content.filter(block => block.type === 'text').map(block => block.text).join('\n');
-    if (text) tool.output = clip(redact(text), MAX_TOOL_OUTPUT);
-    if (Number.isFinite(message.durationMs)) tool.durationMs = Math.round(message.durationMs);
-    const details = message.details;
-    const diff = typeof details?.patch === 'string' ? details.patch : typeof details?.diff === 'string' ? details.diff : undefined;
-    if (diff) tool.diff = redact(clip(diff, MAX_TOOL_DIFF));
-    const structured = Array.isArray(entry.data?.diagnostics) ? entry.data.diagnostics : [];
-    const diagnostics = structured.slice(0, MAX_TOOL_DIAGNOSTICS).flatMap(each => {
-      const message = typeof each?.message === 'string' ? redact(clip(each.message, 500)) : '';
-      if (!message) return [];
-      const severity = ['info', 'warn', 'error'].includes(each.severity) ? each.severity : 'info';
-      return [{ severity, code: clip(String(each.code ?? ''), 64), message }];
-    });
-    if (diagnostics.length) tool.diagnostics = diagnostics;
-    const images = message.content.filter(block => block.type === 'image' &&
-      typeof block.data === 'string' && block.data.length <= Math.min(MAX_TOOL_IMAGE_BASE64, imageBudget));
-    if (images.length) {
-      tool.images = images.slice(0, MAX_TOOL_IMAGES).map(block => {
-        imageBudget -= block.data.length;
-        return { mimeType: block.mimeType, data: block.data };
-      });
-    }
-  }
-  return tools;
-}
 // What the browser shows while a turn is still running: the streamed answer and reasoning so far, and the current tool
 // round with each call's running output. Read from `pi.live`, which the Harness commits about every 100 ms; nothing here
 // is replayed or invented. Redacted like the final transcript.
@@ -1031,7 +976,18 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
           }
           const detail = ledger.get(scope, taskId);
           if (!detail) throw new RequestError(404, 'task not found');
-          // The child transcript is this pod's own record, so the second hop the relay used to make is gone.
+          if (query.get('details') === '1') return reply(res, 200, await tasks.detailedTranscript(taskId));
+          if (query.has('image')) {
+            const ref = /^([1-9][0-9]{0,15})\.(0|[1-9][0-9]{0,5})$/.exec(query.get('image'));
+            if (!ref || !Number.isSafeInteger(Number(ref[1]))) throw new RequestError(404, 'image not found');
+            const blob = await tasks.transcriptImage(taskId, Number(ref[1]), Number(ref[2]));
+            if (!blob) throw new RequestError(404, 'image not found');
+            res.writeHead(200, {
+              'content-type': blob.mimeType, 'content-length': blob.data.length, 'cache-control': 'no-store',
+              'x-content-type-options': 'nosniff',
+            });
+            return res.end(blob.data);
+          }
           const transcript = await tasks.transcript(taskId).catch(() => undefined);
           return reply(res, 200, { task: detail, ...(transcript?.transcript && { transcript: transcript.transcript }) });
         }
@@ -1296,7 +1252,9 @@ async function main() {
     [...declaredProfiles.values()].map(profile => profile.model)).catch(error => {
     // A proxy catalog mismatch is a configuration fact, not a credential detail. Surface it so the operator can fix the
     // alias; everything else keeps the generic message that never echoes environment values.
-    if (error?.message === 'The model proxy does not serve the configured model.') throw new ConfigurationError(error.message);
+    if (error?.code === 'MANOLO_MODEL_PROXY_LIMITS' || error?.message === 'The model proxy does not serve the configured model.') {
+      throw new ConfigurationError(error.message);
+    }
     throw new ConfigurationError('Invalid MANOLO_PROVIDER, MANOLO_MODEL, MANOLO_THINKING_LEVEL, or missing upstream API key.');
   });
   const { models, model, thinkingLevel, apiKey, credentialEnv } = runtime;
@@ -1478,6 +1436,7 @@ async function main() {
     settings: () => ({
       extensions: registry.snapshot().installed().filter(extension => !orchestrationNames.has(extension.name)),
       followUpMode: 'one-at-a-time', afterFailedRun: 'continue',
+      ...(runtime.compactionModelOverrides && { compaction: { modelOverrides: runtime.compactionModelOverrides } }),
       stream: { timeoutMs: 60_000, cacheRetention: 'none' },
       ...(cfg.mode === 'fixture' ? { retry: { baseDelayMs: 20 } } : {}),
     }),

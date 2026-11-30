@@ -862,18 +862,18 @@ function renderThinking(thinking) {
   return details;
 }
 
-function renderToolImage(turnId, image) {
+function renderToolImage(src) {
   const frame = document.createElement('figure');
   frame.className = 'tool-image';
   const img = document.createElement('img');
-  img.src = `/api/turn-image/${encodeURIComponent(turnId)}/${image.index}`;
+  img.src = src;
   img.alt = 'Image returned by a tool';
   img.loading = 'lazy';
   frame.append(img);
   return frame;
 }
 
-function renderTools(tools, turnId) {
+function renderTools(tools, imageUrl) {
   const list = document.createElement('ul');
   list.className = 'chat-tools';
   for (const tool of tools) {
@@ -891,7 +891,8 @@ function renderTools(tools, turnId) {
     const preview = (tool.args ?? '').replace(/\s+/g, ' ').trim();
     if (preview) summary.append(textNode('span', preview.slice(0, 90), 'tool-preview'));
     details.append(summary);
-    for (const image of tool.images ?? []) details.append(renderToolImage(turnId, image));
+    for (const image of tool.images ?? []) details.append(renderToolImage(imageUrl(image)));
+    if (Number.isFinite(tool.durationMs)) details.append(textNode('p', `${tool.durationMs} ms`, 'tool-dropped'));
     if (tool.args) details.append(textNode('pre', tool.args, 'tool-args'));
     if (tool.diff) details.append(textNode('pre', tool.diff, 'tool-diff'));
     if (tool.output) details.append(textNode('pre', tool.output, 'tool-output'));
@@ -939,8 +940,9 @@ function renderChatAnswer({ id, status, activity, reply, tools, live }) {
   answer.className = 'chat-answer';
   answer.dataset.state = status;
   answer.append(textNode('strong', 'Manolo'));
+  const imageUrl = image => `/api/turn-image/${encodeURIComponent(id)}/${image.index}`;
   if (status === 'done') {
-    if (Array.isArray(tools) && tools.length > 0) answer.append(renderTools(tools, id));
+    if (Array.isArray(tools) && tools.length > 0) answer.append(renderTools(tools, imageUrl));
     answer.append(mountMarkdown(textNode('div', reply ?? '(No reply text.)', 'plain-text'), reply));
   } else {
     const message = status === 'failed' ? 'Turn failed.' : pendingActivityLabel(activity);
@@ -948,7 +950,7 @@ function renderChatAnswer({ id, status, activity, reply, tools, live }) {
     if (status === 'failed' && reply) answer.append(textNode('div', reply, 'plain-text'));
     if (status === 'pending' && live) {
       if (live.thinking) answer.append(renderThinking(live.thinking));
-      if (live.tools?.length) answer.append(renderTools(live.tools, id));
+      if (live.tools?.length) answer.append(renderTools(live.tools, imageUrl));
       if (live.text) answer.append(textNode('div', live.text, 'chat-stream plain-text'));
       if (live.retry) answer.append(textNode('div', 'Retrying the model request…', 'chat-turn-state'));
     }
@@ -1436,6 +1438,11 @@ const taskDetailInboxBody = byId('task-detail-inbox-body');
 const taskDetailInboxForm = byId('task-detail-inbox-form');
 const taskProgressList = byId('task-progress');
 const taskTranscriptList = byId('task-transcript');
+const taskTranscriptToggle = byId('task-transcript-toggle');
+const taskTranscriptDetails = byId('task-transcript-details');
+const taskTranscriptStatus = byId('task-transcript-status');
+const taskTranscriptEntries = byId('task-transcript-entries');
+let taskTranscriptRequest;
 const taskOutcome = byId('task-outcome');
 const cancelTaskButton = byId('cancel-task');
 let activeTasks;
@@ -1674,7 +1681,44 @@ async function refreshTasks({ append = false, background = false } = {}) {
   }
 }
 
+function closeTaskTranscript() {
+  taskTranscriptRequest = undefined;
+  taskTranscriptToggle.setAttribute('aria-expanded', 'false');
+  taskTranscriptToggle.textContent = 'Details';
+  taskTranscriptDetails.hidden = true;
+  taskTranscriptEntries.replaceChildren();
+  taskTranscriptStatus.textContent = '';
+}
+
+taskTranscriptToggle.addEventListener('click', async () => {
+  const id = selectedTask;
+  if (!id || !taskTranscriptDetails.hidden) return closeTaskTranscript();
+  const request = taskTranscriptRequest = Symbol();
+  taskTranscriptToggle.setAttribute('aria-expanded', 'true');
+  taskTranscriptToggle.textContent = 'Hide details';
+  taskTranscriptDetails.hidden = false;
+  taskTranscriptStatus.textContent = 'Loading detailed transcript…';
+  const url = `${TASKS_PATH}/${encodeURIComponent(id)}`;
+  try {
+    const { entries, truncated } = await api(`${url}?details=1`);
+    if (taskTranscriptRequest !== request) return;
+    if (!Array.isArray(entries)) throw new Error('Unexpected Task transcript');
+    taskTranscriptEntries.replaceChildren(...entries.map(entry => {
+      const row = document.createElement('li');
+      if (entry.role !== 'event') row.append(textNode('strong', entry.role === 'assistant' ? 'Manolo' : 'Task'));
+      if (entry.tools?.length) row.append(renderTools(entry.tools, image => `${url}?image=${image.entryId}.${image.index}`));
+      if (entry.text) row.append(textNode('div', entry.text, 'plain-text'));
+      return row;
+    }));
+    taskTranscriptStatus.textContent = truncated ? 'This transcript is limited to recent execution history.'
+      : entries.length === 0 ? 'No detailed transcript yet.' : '';
+  } catch (error) {
+    if (taskTranscriptRequest === request) taskTranscriptStatus.textContent = `${failure(error)} Reopen Details to try again.`;
+  }
+});
+
 function clearTaskDetail(message) {
+  closeTaskTranscript();
   selectedTask = undefined;
   taskDetailTitle.textContent = 'Task';
   taskDetailMeta.replaceChildren();
@@ -1745,6 +1789,7 @@ async function refreshTaskDetail() {
 async function openTaskById(id) {
   if (!validTaskId(id)) return;
   if (tasksPanel.hidden) showTab(tasksTab);
+  if (selectedTask !== id) closeTaskTranscript();
   selectedTask = id;
   tasksListView.hidden = true;
   taskDetail.hidden = false;

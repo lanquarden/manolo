@@ -2,11 +2,12 @@ import { createHash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
 import {
-  AssistantEntry, configure, defineDoc, defineDocFamily, defineExtension, defineSignal, defineTool, hook, LiveDoc, ToolTask,
+  AssistantEntry, configure, defineDoc, defineDocFamily, defineExtension, defineSignal, defineTool, hook, LiveDoc, ToolResultEntry, ToolTask,
 } from '@earendil-works/pi-durable';
 import { getSupportedThinkingLevels } from '@earendil-works/pi-ai';
 import { GITHUB_OPERATING_POLICY, githubRepository, validatePullRequestEvidence } from './github-policy.mjs';
 import { submissionIdentity } from './task-store.mjs';
+import { conversationTranscript, validToolImage } from './tool-transcript.mjs';
 import { BLUEPRINT_ID, blueprintSnapshot, sealBlueprintSnapshot, verifyBlueprintSnapshot, verifyProfileSnapshot } from './work-blueprints.mjs';
 
 // Durable Tasks inside the pod. The ledger is this process's own database (design §4/S2): this module owns *what* an
@@ -21,6 +22,7 @@ const MAX_NOTE = 500;
 const MAX_RESULT = 2500;
 const MAX_TRANSCRIPT = 16_000;
 const MAX_CONTINUATIONS = 5;
+const TASK_SHELL_GUIDANCE = 'When RTK is installed, prefer rtk for verbose shell commands (for example rtk git diff, rtk rg, or rtk test). Use the original command when you need exact output or RTK does not support it.';
 const CONTINUE_TEXT = 'Your Task workspace was unavailable and is available again. Continue this Task in the same execution; call the finish tool when the work is complete and verified.';
 const EXECUTION_ID = /^[0-9a-f]{32}$/;
 const ID = /^[0-9a-f]{32}$/;
@@ -658,6 +660,7 @@ export function installTasks(registry, {
       const id = await conversation.admit(tx, {
         type: 'input', content: CORRECTIVE_TEXT, requestId: `task-${taskId}-${executionId}-corrective-1`, whenBusy: 'reject',
       });
+      await configure(tx, before.conversationId, { compaction: null });
       execution.correctives = 1;
       execution.submissionId = id;
       execution.run = next;
@@ -754,6 +757,7 @@ export function installTasks(registry, {
         type: 'input', requestId: `task-${taskId}-${executionId}-continue-${next}`, whenBusy: 'reject',
         content: `${CONTINUE_TEXT}${note ? `\n\n${note}` : ''}`,
       });
+      await configure(tx, record.conversationId, { compaction: null });
       record.continuations = next;
       record.submissionId = submissionId;
       record.run = nextRun;
@@ -842,7 +846,10 @@ export function installTasks(registry, {
           return;
         }
         if (settled.status !== 'done') {
-          const confirmation = await settleOutcome(taskId, executionId, 'failed', 'The Task execution ended without an answer.', { submissionId: current });
+          const detail = settled.reason === 'model_error' && typeof settled.detail === 'string'
+            ? boundedPlain(redact(settled.detail), MAX_RESULT - 24) : '';
+          const confirmation = await settleOutcome(taskId, executionId, 'failed',
+            detail ? `Model request failed: ${detail}` : 'The Task execution ended without an answer.', { submissionId: current });
           if (confirmation.state) await applyTerminal(taskId, executionId, confirmation, current);
           return;
         }
@@ -965,7 +972,7 @@ export function installTasks(registry, {
         ? `Your Task workspace is ${workspace.path}, branch ${workspace.branch}, checked out at the exact handed-off commit ${workspace.expectedHead} (compare against base ${workspace.baseSha}).${workspace.review.sourceBranch ? ` The source Task handed off branch ${workspace.review.sourceBranch}` : ' The source Task handed off a commit'}${workspace.review.sourceHandoff ? ` to ${workspace.review.sourceHandoff}` : ''}. Review that exact commit, not a moving branch tip. Work only in this worktree; do not fetch or rebase.`
         : `Your Task workspace is ${workspace.path}, branch ${workspace.branch}, based on ${workspace.baseSha}. Work and commit only there. Do not fetch or rebase. To hand off a commit, push it to ${workspace.handoff ?? 'the configured handoff remote'} on branch ${workspace.branch} (for example git push ${workspace.handoff ?? '<handoff>'} HEAD:refs/heads/${workspace.branch}); finish verifies that branch without writing to it.`
       : workspace ? `Your Task workspace is ${workspace.path}. Work only there.` : '';
-    const instructions = `${TASK_CHILD_RULES}${TASK_CHILD_POLICY}${blueprint ? `\n\nApply the following Blueprint only within those limits:\n${redact(blueprint.instructions)}` : ''}${workspaceText ? `\n\n${workspaceText}` : ''}`;
+    const instructions = `${TASK_CHILD_RULES}${TASK_CHILD_POLICY}${tools === undefined || tools.includes('bash') ? `\n\n${TASK_SHELL_GUIDANCE}` : ''}${blueprint ? `\n\nApply the following Blueprint only within those limits:\n${redact(blueprint.instructions)}` : ''}${workspaceText ? `\n\n${workspaceText}` : ''}`;
     // Open the exact conversation handle outside Pi's commit; this is not an admission decision. The commit
     // rechecks the execution and Pi checks the immutable conversation identity and busy state at admit.
     const existing = await harness.snapshot(TaskExecution, task.id, context);
@@ -978,7 +985,7 @@ export function installTasks(registry, {
         const { id } = await tx.createConversation({ ownership: { kind: 'ownerless' } });
         await configure(tx, id, {
           model: selected.model, ...(selected.thinkingLevel ? { thinkingLevel: selected.thinkingLevel } : {}),
-          instructions, compaction: { enabled: false }, extensions: { add: [worker] },
+          instructions, extensions: { add: [worker] },
           // `tools` enables the listed registrations; `modelTools` is what actually offers deferred ones to the model.
           ...(tools !== undefined && { tools, modelTools: tools }),
         });
@@ -1030,6 +1037,7 @@ export function installTasks(registry, {
       if (!target.allowed) return { refused: target.reason === 'cancelled' ? 'task_cancelled' : 'not_current' };
       // Admit before the commit's first table write, as the harness requires; then record the identity it returns.
       const admitted = await conversation.admit(tx, { type: 'input', content: text, requestId, whenBusy: 'reject' });
+      await configure(tx, conversationId, { compaction: null });
       delete execution.itemId;
       delete execution.result;
       Object.assign(execution, {
@@ -1145,6 +1153,8 @@ export function installTasks(registry, {
     const signalValue = item.status === 'declined' ? { status: 'declined' } : { status: 'answered', response: boundedPlain(String(item.response ?? ''), MAX_TASK) };
     let result;
     try {
+      // Older parked Tasks stored an explicit compaction opt-out. Clear it before the tool wakes the model.
+      await harness.commit(tx => configure(tx, record.conversationId, { compaction: null }), context);
       result = await harness.signal(toolTaskId, TaskInboxResponse, itemId, signalValue, context);
     } catch {
       // Unknown outcome: the same delivery is retried under the same item rather than replacing the execution.
@@ -1424,6 +1434,25 @@ export function installTasks(registry, {
     };
   }
 
+  async function detailedTranscript(taskId) {
+    const execution = await harness.snapshot(TaskExecution, taskId, context);
+    const conversation = execution?.conversationId && await harness.conversation(execution.conversationId, context);
+    if (!conversation) return { entries: [], truncated: false };
+    // One conversation belongs to one execution, including its corrective and continuation submissions.
+    const page = await conversation.entries({ order: 'descending' }, 200, undefined, context);
+    return conversationTranscript(page, redact);
+  }
+
+  async function transcriptImage(taskId, entryId, index) {
+    const execution = await harness.snapshot(TaskExecution, taskId, context);
+    if (!execution?.conversationId) return undefined;
+    const entry = await harness.commit(tx => tx.entry(ToolResultEntry, entryId), context);
+    if (entry?.conversationId !== execution.conversationId) return undefined;
+    const block = entry.model?.[0]?.content?.[index];
+    if (!validToolImage(block)) return undefined;
+    return { mimeType: block.mimeType, data: Buffer.from(block.data, 'base64') };
+  }
+
   return {
     orchestrator,
     worker,
@@ -1432,6 +1461,8 @@ export function installTasks(registry, {
     reattach,
     abort: abortTask,
     transcript,
+    detailedTranscript,
+    transcriptImage,
     // The submission a turn was admitted under, which is what the notice projection is keyed by. Read from Pi's own record:
     // a turn whose submission cannot be named leaves its notices owed rather than stamping a guess. Pi's own ids are opaque
     // and a storage may hand one back as a number, so it is normalised to the one text form the ledger compares (design §11

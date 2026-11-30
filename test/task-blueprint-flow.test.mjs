@@ -74,7 +74,8 @@ async function seedRemote(root) {
   await exec('git', ['config', 'user.email', 'test@example.invalid'], { cwd: source });
   await exec('git', ['config', 'user.name', 'Test'], { cwd: source });
   await writeFile(join(source, 'README.md'), 'base\n');
-  await exec('git', ['add', 'README.md'], { cwd: source });
+  await writeFile(join(source, 'pixel.bmp'), Buffer.from('Qk1GAAAAAAAAADYAAAAoAAAAAgAAAAIAAAABABgAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/AP8AAAD/AAD///8AAA==', 'base64'));
+  await exec('git', ['add', 'README.md', 'pixel.bmp'], { cwd: source });
   await exec('git', ['commit', '-m', 'base'], { cwd: source });
   const remote = join(root, 'remote.git');
   await exec('git', ['clone', '--bare', source, remote]);
@@ -177,6 +178,17 @@ test('Blueprint snapshots pin profiles and tools; model/reasoning reach the requ
   await createTask('bare-one', { title: 'Bare then finish', task: 'fixture:bare', blueprint: 'general' });
   const corrected = await settled('Bare then finish');
   assert.equal(corrected.outcome, 'corrective finish');
+  const readDetails = async id => {
+    const response = await request(web, `/api/tasks/${id}?details=1`, auth);
+    assert.equal(response.status, 200, await response.clone().text());
+    return response.json();
+  };
+  const correctedDetails = await readDetails(corrected.id);
+  assert.equal(correctedDetails.truncated, false);
+  assert.equal(correctedDetails.entries.filter(entry => entry.role === 'user').length, 2,
+    'the transcript covers both admitted submissions in the same conversation');
+  assert.ok(correctedDetails.entries.some(entry => entry.tools?.some(tool => tool.name === 'finish' && tool.status === 'ok')));
+  assert.equal((await request(web, `/api/tasks/${'f'.repeat(32)}?details=1`, auth)).status, 404);
 
   // A second bare final fails the Task instead of restarting it.
   await createTask('bare-two', { title: 'Bare forever', task: 'fixture:bare-forever', blueprint: 'general' });
@@ -188,6 +200,7 @@ test('Blueprint snapshots pin profiles and tools; model/reasoning reach the requ
     'git config user.email test@example.invalid',
     'git config user.name Test',
     'echo work > work.txt',
+    'printf transcript-marker',
     'git add work.txt',
     'git commit -m task-work',
     `git push ${remote} HEAD:refs/heads/$(git rev-parse --abbrev-ref HEAD)`,
@@ -195,6 +208,16 @@ test('Blueprint snapshots pin profiles and tools; model/reasoning reach the requ
   await createTask('repo-one', { title: 'Repo task', task: fixtureTool('bash', { command }), blueprint: 'repo' });
   const repoTask = await settled('Repo task');
   assert.equal(repoTask.status, 'done');
+  const summary = await (await request(web, `/api/tasks/${repoTask.id}`, auth)).json();
+  assert.deepEqual(summary.transcript.map(entry => entry.role), ['user', 'assistant']);
+  assert.ok(summary.transcript.every(entry => !entry.tools));
+  const repoDetails = await readDetails(repoTask.id);
+  const bash = repoDetails.entries.flatMap(entry => entry.tools ?? []).find(tool => tool.name === 'bash');
+  assert.equal(bash.status, 'ok');
+  assert.match(bash.args, /printf transcript-marker/);
+  assert.match(bash.output, /transcript-marker/);
+  const other = { authorization: `Bearer ${token}`, 'x-manolo-owner': 'other' };
+  assert.equal((await request(workerUrl, `/v1/tasks/${repoTask.id}?details=1`, other)).status, 404);
   const head = (await exec('git', ['--git-dir', remote, 'rev-parse', `refs/heads/task/${repoTask.id}`])).stdout.trim();
   assert.match(head, /^[0-9a-f]{40,64}$/);
   const files = (await exec('git', ['--git-dir', remote, 'ls-tree', '--name-only', `task/${repoTask.id}`])).stdout;
@@ -207,6 +230,20 @@ test('Blueprint snapshots pin profiles and tools; model/reasoning reach the requ
   assert.equal(repoTask.handoff.commit, head);
   assert.equal(repoTask.handoff.branch, `task/${repoTask.id}`);
   assert.match(repoTask.handoff.handoff, /remote\.git$/);
+
+  await createTask('repo-image', { title: 'Image task', task: fixtureTool('read', { path: 'pixel.bmp' }), blueprint: 'repo' });
+  const imageTask = await settled('Image task');
+  const imageDetails = await readDetails(imageTask.id);
+  const images = imageDetails.entries.flatMap(entry => entry.tools ?? []).find(tool => tool.name === 'read')?.images;
+  assert.equal(images?.[0].mimeType, 'image/png', JSON.stringify(imageDetails));
+  assert.equal(images[0].data, undefined, 'image bytes are fetched separately');
+  const selector = `?image=${images[0].entryId}.${images[0].index}`;
+  const image = await request(web, `/api/tasks/${imageTask.id}${selector}`, auth);
+  assert.equal(image.status, 200);
+  assert.equal(image.headers.get('content-type'), 'image/png');
+  assert.ok((await image.arrayBuffer()).byteLength > 0);
+  assert.equal((await request(workerUrl, `/v1/tasks/${imageTask.id}${selector}`, other)).status, 404);
+  assert.equal((await request(web, `/api/tasks/${repoTask.id}${selector}`, auth)).status, 404);
 
   // A review Task binds the exact handed-off commit and base, in its own worktree, and exposes that evidence.
   await createTask('review-one', { title: 'Review task', task: 'fixture:finish', blueprint: 'repo', reviewOf: repoTask.id });

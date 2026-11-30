@@ -462,7 +462,7 @@ body.login-page {
 #task-detail { display: grid; gap: .7rem; }
 #task-detail > button:first-child { justify-self: start; }
 #task-detail h3 { font-size: .95rem; }
-.task-progress li, .task-transcript li { display: grid; gap: .2rem; padding: .6rem .8rem; border: 1px solid var(--line); border-radius: .6rem; background: var(--surface); }
+.task-progress li, .task-transcript > li { display: grid; gap: .2rem; padding: .6rem .8rem; border: 1px solid var(--line); border-radius: .6rem; background: var(--surface); }
 .task-progress time, .task-notice time { color: var(--muted); font-size: .78rem; }
 .task-transcript strong { color: var(--muted); font-size: .82rem; }
 #task-outcome:empty { display: none; }

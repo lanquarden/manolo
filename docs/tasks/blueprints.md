@@ -75,8 +75,8 @@ mutable path. A Task queued before an edit keeps its old text and policy, and a 
 
 A saved snapshot is self-contained: it survives an edit or removal of the manifest Blueprint, and of the named profile
 it pinned. The worker validates the pinned provider, model, and reasoning level against the catalog it can actually
-reach, never against a current alias, and never substitutes. On a `model-proxy` worker that catalog is the proxy's own
-`GET /v1/models` list, so a pinned alias keeps resolving after the manifest profile that introduced it is removed;
+reach, never against a current alias, and never substitutes. On a `model-proxy` worker a pinned model with usable token
+limits stays available as long as the proxy's `GET /v1/models` list includes it, even if the manifest profile is removed;
 discovery stays restricted to the profiles the current manifest declares. An unavailable pinned profile, unknown tool, invalid
 repository, or missing worktree blocks the Task with a visible reason and the same execution identity; restoring the
 worker or workspace resumes it.
@@ -95,12 +95,20 @@ configured provider (or `model-proxy`). A different provider requires its own wo
 The `model-proxy` catalog is authoritative. The worker reads the proxy's OpenAI-compatible `GET /v1/models` at startup
 and advertises only the ids it lists; a configured alias the proxy does not serve is not offered, its profile is
 dropped, and a Blueprint pinned to it is not discoverable. A configured default model that the catalog omits fails
-startup. A proxy that cannot answer the catalog request serves only the explicitly configured default model, so no
-unverified alias is ever advertised. The served ids are also the authorized runtime catalog an already-pinned Task is
-validated against, which is deliberately wider than today's role aliases: `create_task`, `inspect_manolo`, the
-capability API, and the Tasks view list only the profiles the manifest declares, while a pinned profile that the proxy
-still serves keeps running after its alias is edited or removed. A model or reasoning level the trusted catalog does not
-support fails closed.
+startup. If the list cannot be read, only the default is usable, and only with explicitly configured limits. The
+authorized runtime catalog is wider than today's profile aliases: `create_task`, `inspect_manolo`, the capability API,
+and the Tasks view list only profiles the manifest declares.
+
+Proxy token budgets are read at startup. Manolo uses `context_length` (also capped by `max_context_length`) and
+`max_completion_tokens` from `/v1/models`. If limits are missing, CLIProxyAPI's `/v1beta/models` can supply
+`inputTokenLimit` and `outputTokenLimit` for the exact authorized ID; it cannot add routes. The reported input limit
+is used conservatively as a combined context ceiling, without adding the output allowance. For routes that omit
+metadata, set `MANOLO_MODEL_PROXY_LIMITS` with verified limits keyed by exact proxy model ID. Configuration can
+lower an advertised limit, not raise it. A default without both limits fails startup; another route without them is
+unavailable until configured. Before upgrading, check the catalog with the worker's inference key and supply any
+missing limits needed by deployed profiles. Restart workers after changing limits. Pi Durable compacts against the
+selected model's context ceiling, with smaller reserves and retained tails for narrow windows. The worker caps each
+request by both the output limit and the estimated room left; upstream tokenization is still authoritative.
 
 `create_task` accepts `profile` to override the Blueprint profile, or to pin a profile with no Blueprint. The
 orchestrator sees short Blueprint and profile descriptions in the tool description and in `inspect_manolo`, chooses the
@@ -248,12 +256,13 @@ Worker environment:
 | `MANOLO_WORK_BLUEPRINTS` | Legacy text map; still accepted beside a bundle directory. |
 | `MANOLO_PROVIDER`, `MANOLO_MODEL`, `MANOLO_THINKING_LEVEL` | Default model and reasoning when no profile applies. |
 | `MANOLO_MODEL_PROXY_URL`, `MANOLO_MODEL_PROXY_KEY` | Proxy runtime; the proxy's `GET /v1/models` list is the authorized catalog, and profiles are resolved from it. |
+| `MANOLO_MODEL_PROXY_LIMITS` | Optional JSON map, for example `{"vendor/model":{"contextWindow":32000,"maxTokens":4000}}`. Both are positive integers, with `maxTokens` below `contextWindow`. In Helm, set `agents.<id>.modelProxyLimits` to the equivalent mapping. |
 | `MANOLO_TASK_TICK_MS` | Scheduler interval. Claims, lease renewal, reclaim, abort debts and owed admissions are driven from this tick, not from a transport. `0` runs recovery once and starts no tick. |
 
 The Task surfaces remain gated by `MANOLO_WORK_SESSION_AGENT`. An unconfigured worker keeps its old default model, no
 Blueprint, and the default tool set, but still requires `finish` for new Tasks. Drop `MANOLO_BLUEPRINTS_DIR` to return to
 the legacy behavior without changing the ledger; pinned snapshots already stored on Tasks remain runnable, and on a
-`model-proxy` worker a pinned profile keeps resolving as long as the proxy still serves that model. Nothing here is
+`model-proxy` worker a pinned profile keeps resolving as long as the model is served and has usable token budgets. Nothing here is
 enabled in the checked-in production configuration yet: the Tasks rollout still needs `MANOLO_WORK_SESSION_AGENT`, and a
 demo credential guard would reject simply flipping it.
 
