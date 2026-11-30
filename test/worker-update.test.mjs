@@ -33,6 +33,7 @@ function upstream(t, workspace = false) {
   git('config', 'user.email', 'fixture@example.invalid');
   cpSync(join(app, 'src'), join(repo, 'src'), { recursive: true });
   cpSync(join(app, 'package-lock.json'), join(repo, 'package-lock.json'));
+  cpSync(join(app, 'package.json'), join(repo, 'package.json'));
   const commit = message => { git('add', '.'); git('commit', '-m', message); return git('rev-parse', 'HEAD'); };
   const base = commit('Image baseline');
   if (workspace) {
@@ -179,7 +180,7 @@ test('a signed UI-only release switches and rolls back on the same relay and wor
   await once(reservation, 'listening');
   const { port } = reservation.address();
   await new Promise(resolve => reservation.close(resolve));
-  const { store, initial, control } = await launch(t, root, base, { drainMs: 5_000, fixtureDelay: 0, port, uiKey });
+  const { store, initial, control } = await launch(t, root, base, { drainMs: 5_000, fixtureDelay: 1_500, port, uiKey });
   assert.equal(initial.port, port);
   const workerUrl = `http://127.0.0.1:${port}`;
   const cfg = join(root, 'relay.json');
@@ -221,6 +222,37 @@ test('a signed UI-only release switches and rolls back on the same relay and wor
   assert.equal((await get(oldPath, false)).status, 401);
   assert.equal((await fetch(`${workerUrl}/v1/workspace`)).status, 401);
   assert.equal((await get('/v1/workspace')).status, 404);
+
+  const build = (revision, signed = true) => execFileSync(process.execPath,
+    [join(app, 'tools/workspace-artifact.mjs'), 'build', revision, ...(signed ? [pem] : [])], { cwd: repo, encoding: 'utf8' });
+  const signed = build(ui);
+  const incompatible = build(relayChange);
+  const activate = (revision, artifact) => request(store.socket, { action: 'ui-activate', revision, artifact });
+  await assert.rejects(activate(ui, JSON.parse(build(ui, false))), /manifest is not signed/);
+  await assert.rejects(activate(base, JSON.parse(signed)), /different commit/);
+  await assert.rejects(activate(relayChange, JSON.parse(incompatible)), /does not match the running backend/);
+  const tampered = JSON.parse(signed);
+  tampered.assets['style.css'] = Buffer.from('tampered').toString('base64');
+  await assert.rejects(activate(ui, tampered), /not approved/);
+  assert.equal(await stylePath(), oldPath);
+
+  assert.equal((await turn(port, 'before-ui-switch', 'keep working')).code, 202);
+  const hot = execFileSync(process.execPath, [join(app, 'tools/manolo-update.mjs'), 'ui', 'activate', ui], {
+    env: { ...process.env, MANOLO_DATA_DIR: root }, input: signed, encoding: 'utf8',
+  });
+  assert.equal(JSON.parse(hot).active.revision, ui);
+  assert.equal((await control('status')).pid, initial.pid, 'UI switch must not restart the worker');
+  assert.equal((await control('status')).active, 'image', 'worker code must not switch with the UI');
+  assert.equal((await turn(port, 'before-ui-switch')).body.status, 'pending');
+  assert.equal((await turn(port, 'after-ui-switch', 'still accepting')).code, 202);
+  const previewPath = await stylePath();
+  assert.notEqual(previewPath, oldPath);
+  assert.match(await (await get(previewPath)).text(), /approved UI-only release/);
+  assert.equal((await control('ui-rollback')).active, 'bundled');
+  assert.equal(await stylePath(), oldPath);
+  assert.equal((await control('status')).pid, initial.pid);
+  assert.equal(await answer(port, 'before-ui-switch'), 'Fixture: keep working');
+
   assert.throws(() => stageRelease(store, relayChange, repo), /normal deployment.*relay-web\/login.html/);
   stageRelease(store, ui, repo);
   await assert.rejects(control('activate', ui), /needs a workspace approval/);
