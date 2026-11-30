@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 import { fork } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, lstatSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createConnection, createServer } from 'node:net';
 import { join, resolve } from 'node:path';
 import { PROTOCOL_VERSION } from '../src/protocol.mjs';
+import { approvedWorkspace, workspaceBundle, workspacePublicKey } from '../src/workspace-release.mjs';
 import { COMMIT, IMAGE, openReleases, stageRelease } from './worker-releases.mjs';
 
 // A single, bounded JSON line on a socket accessible only inside this dev worker's filesystem.
@@ -65,6 +66,31 @@ function messageFrom(child, accept, timeout, send) {
 
 export async function supervise(store, { drainMs = 45_000, bootMs = 8_000 } = {}) {
   if (process.env.MANOLO_RUNTIME_AGENT) throw new Error('In-place updates are not supported on the paired runtime worker.');
+  const uiKey = workspacePublicKey(process.env.MANOLO_WORKSPACE_PUBLIC_KEY);
+  const bundleId = release => workspaceBundle(name => readFileSync(join(store.checkout(release), 'src', 'web', name))).id;
+  const bakedWorkspace = uiKey ? bundleId(IMAGE) : undefined;
+  function checkWorkspace(release, approval) {
+    if (!uiKey) {
+      if (approval !== undefined) throw new Error('Workspace signing is not configured for this worker.');
+      return;
+    }
+    const id = bundleId(release);
+    const file = join(store.releases, `workspace-${id}.sig`);
+    if (approval !== undefined) {
+      if (!approvedWorkspace(id, approval, uiKey)) throw new Error('Workspace approval does not match this release.');
+      const temp = `${file}-${randomUUID()}`;
+      try {
+        writeFileSync(temp, approval, { flag: 'wx', mode: 0o600 });
+        renameSync(temp, file);
+      } finally { rmSync(temp, { force: true }); }
+    }
+    if (id === bakedWorkspace) return;
+    let signature;
+    try { signature = readFileSync(file, 'utf8'); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if (!approvedWorkspace(id, signature, uiKey)) throw new Error('This release needs a workspace approval before activation.');
+  }
+
   let child;
   let port;
   let active = IMAGE;
@@ -90,8 +116,11 @@ export async function supervise(store, { drainMs = 45_000, bootMs = 8_000 } = {}
   async function launch(revision) {
     if (stopping) throw new Error('Launcher is stopping.');
     if (!store.available(revision)) throw new Error('Staged revision is missing.');
+    checkWorkspace(revision);
     const worker = fork(join(store.checkout(revision), 'src/worker.mjs'), [], {
-      cwd: store.app, execArgv: [], env: { ...process.env, MANOLO_WORKER_SUPERVISED: '1' },
+      cwd: store.app, execArgv: [], env: {
+        ...process.env, MANOLO_WORKER_SUPERVISED: '1', MANOLO_WORKSPACE_APPROVAL_DIR: uiKey ? store.releases : '',
+      },
     });
     child = worker;
     worker.exited = new Promise(resolve => worker.once('close', resolve));
@@ -126,13 +155,14 @@ export async function supervise(store, { drainMs = 45_000, bootMs = 8_000 } = {}
   }
 
   const status = () => ({ active, previous, imageRevision: store.base, pid: child?.pid, port, busy });
-  async function control({ action, revision }) {
+  async function control({ action, revision, uiApproval }) {
     if (action === 'status') return status();
     if (!['activate', 'rollback'].includes(action)) throw new Error('Invalid update command.');
     if (busy || stopping) throw new Error('Worker startup or update is in progress.');
     const next = action === 'rollback' ? (revision === IMAGE ? IMAGE : previous) : revision;
     if (action === 'activate' && (typeof next !== 'string' || !COMMIT.test(next))) throw new Error('activate needs a full staged commit SHA.');
     if (!store.available(next)) throw new Error('Revision has not been staged for this image.');
+    checkWorkspace(next, uiApproval);
     if (next === active) return status();
     busy = true;
     const old = active;
@@ -218,9 +248,10 @@ export async function supervise(store, { drainMs = 45_000, bootMs = 8_000 } = {}
 }
 
 async function main([action, revision, ...rest]) {
-  const usage = 'Usage: manolo-update status | stage <commit> | activate <commit> | rollback [image]';
+  const usage = 'Usage: manolo-update status | stage <commit> | activate <commit> [--ui-approval-stdin] | rollback [image]';
   if (action === '--help' || action === '-h') { console.log(usage); return; }
-  if (rest.length || !['status', 'stage', 'activate', 'rollback', 'supervise'].includes(action) ||
+  const readApproval = action === 'activate' && rest.length === 1 && rest[0] === '--ui-approval-stdin';
+  if ((rest.length && !readApproval) || !['status', 'stage', 'activate', 'rollback', 'supervise'].includes(action) ||
       (['status', 'supervise'].includes(action) && revision !== undefined) ||
       (action === 'rollback' && revision !== undefined && revision !== IMAGE) ||
       (['stage', 'activate'].includes(action) && !COMMIT.test(revision ?? ''))) throw new Error(usage);
@@ -239,7 +270,17 @@ async function main([action, revision, ...rest]) {
     console.log(`Staged ${revision}. It is not running yet.`);
     return;
   }
-  console.log(JSON.stringify(await request(store.socket, { action, revision }), null, 2));
+  let uiApproval;
+  if (readApproval) {
+    let input = '';
+    for await (const chunk of process.stdin) {
+      input += chunk;
+      if (input.length > 128) throw new Error('Invalid workspace approval.');
+    }
+    uiApproval = input.trim();
+    if (!/^[A-Za-z0-9_-]{86}$/.test(uiApproval)) throw new Error('Invalid workspace approval.');
+  }
+  console.log(JSON.stringify(await request(store.socket, { action, revision, uiApproval }), null, 2));
 }
 
 if (import.meta.main) main(process.argv.slice(2)).catch(error => {

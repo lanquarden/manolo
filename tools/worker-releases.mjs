@@ -9,7 +9,7 @@ export const UPSTREAM = 'https://github.com/lanquarden/manolo.git';
 const UNCHANGED = [
   'Dockerfile', '.dockerignore', 'package.json', 'package-lock.json', 'deploy/', 'tools/',
   'src/protocol.mjs', 'src/worker-update-control.mjs', 'src/*-store.mjs',
-  'src/relay.mjs', 'src/relay-config.mjs', 'src/web/',
+  'src/relay*.mjs', 'src/relay-web/', 'src/web-session.mjs', 'src/workspace-release.mjs',
 ];
 
 export function openReleases(app, data, base) {

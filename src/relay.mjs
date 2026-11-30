@@ -4,8 +4,8 @@ import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { ADMISSION_HEADER, OWNER_HEADER, createAdmission } from './authority.mjs';
-import { createDashboard } from './dashboard.mjs';
+import { ADMISSION_HEADER, APPROVAL_HEADER, OWNER_HEADER, createAdmission } from './authority.mjs';
+import { dashboardApprovalDigest, dashboardConfirmation, dashboardView } from './dashboard.mjs';
 import { DESKTOP_PATH, isDesktopPath, proxyDesktop, readBrowserUrls, upgradeDesktop } from './browser-proxy.mjs';
 import { edgeKey, ID, key, loadRelayConfig, routeKey, SNOWFLAKE } from './relay-config.mjs';
 import { openRelayStore } from './relay-store.mjs';
@@ -18,6 +18,8 @@ import { admittedRoom, roomBotUsername } from './telegram-room.mjs';
 import { createTelegramXmppTransport } from './telegram-xmpp.mjs';
 import { createTypingActivity } from './typing-activity.mjs';
 import { createWebSessions } from './web-session.mjs';
+import { createRelayWorkspace } from './relay-workspace.mjs';
+import { WORKSPACE_PATH, WORKSPACE_WIRE_LIMIT } from './workspace-release.mjs';
 import { BLUEPRINT_ID, TASK_CATALOG_LIMIT, TASK_PROFILE_LIMIT } from './work-blueprints.mjs';
 
 const webHost = process.env.HOST ?? '127.0.0.1';
@@ -149,7 +151,6 @@ const takeSignIn = state => {
 const telegramTyping = telegram && typeof telegram.typing === 'function'
   ? createTypingActivity(telegram.typing.bind(telegram), stop.signal) : null;
 if (telegram) store.bindBot(botScope);
-const dashboard = createDashboard(store.db);
 const devicePath = process.env.MANOLO_DEVICE_CONFIG;
 const deviceConfig = devicePath ? JSON.parse(readFileSync(devicePath, 'utf8')) : null;
 // The Device API is the agent's now (design §2, §9/S1). The relay keeps the ingress - the configured issuer keys and the
@@ -184,16 +185,8 @@ const runtimes = runtimeAgent ? createRuntimeIngress({
   mint: claims => admission.mintApproval(claims),
   ownerAllowed: name => config.owners.get(name)?.agent === runtimeAgent,
 }) : null;
-const WEB = new Map([
-  ['/', ['index.html', 'text/html; charset=utf-8']],
-  ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
-  ['/style.css', ['style.css', 'text/css; charset=utf-8']],
-  ['/theme.js', ['theme.js', 'text/javascript; charset=utf-8']],
-  ['/markdown.mjs', ['markdown.mjs', 'text/javascript; charset=utf-8']],
-  // The pending-turn record app.js keeps across a reload (design §8 "Handoff windows"). Served from this image so the
-  // page's CSP stays `script-src 'self'`.
-  ['/pending-turn.mjs', ['pending-turn.mjs', 'text/javascript; charset=utf-8']],
-].map(([path, [file, type]]) => [path, { type, body: readFileSync(new URL(`./web/${file}`, import.meta.url)) }]));
+const workspace = createRelayWorkspace(process.env.MANOLO_WORKSPACE_PUBLIC_KEY, owner =>
+  workerApi(owner.agent, WORKSPACE_PATH, { owner: owner.name, maxBytes: WORKSPACE_WIRE_LIMIT, timeout: 5000 }));
 // Markdown and Mermaid rendering run in the browser with the same pinned packages the worker uses. Serving them from the
 // image keeps the page's CSP at `script-src 'self'`: no CDN, no inline script.
 const VENDOR = new Map([
@@ -202,7 +195,7 @@ const VENDOR = new Map([
 ].map(([path, [file, type]]) => [path, { type, body: readFileSync(new URL(file, import.meta.url)) }]));
 
 // Browser sign-in. The relay keeps sessions in memory; a restart signs everyone out.
-const loginPage = readFileSync(new URL('./web/login.html', import.meta.url), 'utf8');
+const loginPage = readFileSync(new URL('./relay-web/login.html', import.meta.url), 'utf8');
 const LOGIN_CSP = "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 const sessions = createWebSessions();
 const COOKIE = 'manolo_session';
@@ -876,7 +869,7 @@ async function speaks(agent) {
   if (skew) throw fail(503, skew);
 }
 
-async function workerApi(agent, path, { method = 'GET', body, maxBytes = 256 * 1024, owner, timeout = 30_000 } = {}) {
+async function workerApi(agent, path, { method = 'GET', body, maxBytes = 256 * 1024, owner, approval, timeout = 30_000 } = {}) {
   const { url, token } = config.agents.get(agent);
   await speaks(agent);
   let response;
@@ -888,6 +881,7 @@ async function workerApi(agent, path, { method = 'GET', body, maxBytes = 256 * 1
         // Turn state is owner-scoped on the worker. The assertion is the owner this relay established, never one taken
         // from a request body, and it is re-checked on the worker against its configured owner set.
         ...(owner !== undefined && { [OWNER_HEADER]: owner }),
+        ...(approval !== undefined && { [APPROVAL_HEADER]: approval }),
         ...(body !== undefined && { 'content-type': 'application/json' }),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -901,6 +895,12 @@ async function workerApi(agent, path, { method = 'GET', body, maxBytes = 256 * 1
   } catch { throw fail(503); }
   if (!response.ok) throw fail(response.status >= 400 && response.status < 500 ? response.status : 503);
   return result;
+}
+
+async function dashboardApi(owner, path, options) {
+  const result = await workerApi(owner.agent, path, { ...options, owner: owner.name, maxBytes: 512 * 1024, timeout: 8000 });
+  try { return dashboardView(result); }
+  catch { throw fail(503); }
 }
 
 // The panel renders what it gets, so the relay projects a worker's inventory onto the fields it reads: a version skew or
@@ -996,19 +996,8 @@ async function web(req, res, path, search = '') {
     if (owner.token !== undefined) sessions.revoke(owner.token);
     return respond(res, 200, { ok: true }, { 'set-cookie': clearedCookie() });
   }
-  // The stylesheet is public so the sign-in form is not a bare page. It holds no data.
-  if (req.method === 'GET' && path === '/style.css') {
-    const { type, body } = WEB.get(path);
-    res.writeHead(200, { 'content-type': type, 'cache-control': 'no-store' });
-    return res.end(body);
-  }
-  // The theme runs before the workspace loads, so the first paint already has the owner's choice. It is public for the
-  // same reason the stylesheet is: it holds no data, and the sign-in page uses it too.
-  if (req.method === 'GET' && path === '/theme.js') {
-    const { type, body } = WEB.get(path);
-    res.writeHead(200, { 'content-type': type, 'cache-control': 'no-store' });
-    return res.end(body);
-  }
+  // The public sign-in assets always come from the relay image, not from a worker.
+  if (req.method === 'GET' && (path === '/style.css' || path === '/theme.js')) return workspace.loginAsset(res, path);
   if (req.method === 'GET' && VENDOR.has(path)) {
     const { type, body } = VENDOR.get(path);
     res.writeHead(200, { 'content-type': type, 'cache-control': 'public, max-age=86400, immutable', 'x-content-type-options': 'nosniff' });
@@ -1094,18 +1083,16 @@ async function web(req, res, path, search = '') {
       return page(502, 'The agent could not complete the sign-in. Try again from the workspace.');
     }
   }
-  if (req.method === 'GET' && WEB.has(path)) {
-    const { type, body } = WEB.get(path);
-    res.writeHead(200, { 'content-type': type });
-    return res.end(body);
-  }
+  if (req.method === 'GET' && !path.startsWith('/api/') && await workspace.serve(res, path, owner)) return;
   if (runtimes && owner.agent === runtimeAgent && /^\/api\/runtimes(?:\/|$)/.test(path)) {
     if (req.method !== 'GET' && req.headers['x-manolo-request'] !== '1') throw fail(403);
     // The worker answers the inventory, mints the pairing code and applies the revocation; the relay supplies the owner
     // assertion and, for a revocation, the approval bound to that exact device.
     return runtimes.owner(req, res, path, owner.name);
   }
-  if (req.method === 'GET' && path === '/api/dashboard') return respond(res, 200, dashboard.state(owner.agent));
+  if (req.method === 'GET' && path === '/api/dashboard') {
+    return respond(res, 200, await dashboardApi(owner, '/v1/dashboard'));
+  }
   if (req.method === 'GET' && path === '/api/inbox') {
     const work = workSessionsEnabled(owner.agent);
     // Inbox questions and Task items are both the agent's own state now, so both lists are the owner's worker's answer,
@@ -1217,12 +1204,17 @@ async function web(req, res, path, search = '') {
       });
       return respond(res, 200, relayReceipt(question[1], receipt));
     }
-    if (req.method === 'PUT' && path === '/api/dashboard/draft') return respond(res, 200, dashboard.draft(owner.agent, await readJson(req, 256 * 1024)));
+    if (req.method === 'PUT' && path === '/api/dashboard/draft') {
+      const body = await readJson(req, 128 * 1024);
+      return respond(res, 200, await dashboardApi(owner, '/v1/dashboard/draft', { method: 'PUT', body }));
+    }
     if (req.method === 'POST' && ['/api/dashboard/publish', '/api/dashboard/rollback'].includes(path)) {
-      const body = await readJson(req);
-      if (!ownFields(body, 'revision') || !Number.isSafeInteger(body.revision) || body.revision < 1) throw fail(400);
+      const body = dashboardConfirmation(await readJson(req));
       const operation = path.split('/').at(-1);
-      return respond(res, 200, dashboard[operation](owner.agent, body.revision));
+      const approval = admission.mintApproval({
+        owner: owner.name, agent: owner.agent, action: `dashboard.${operation}`, digest: dashboardApprovalDigest(body),
+      });
+      return respond(res, 200, await dashboardApi(owner, `/v1/dashboard/${operation}`, { method: 'POST', body, approval }));
     }
     if (req.method === 'POST' && path === '/api/turns') {
       const body = await readJson(req);
@@ -1283,10 +1275,6 @@ async function internal(req, res, path) {
       agent, transport: destination.transport, key: body.key, digest, text: body.text,
       sessionId, userId: destination.userId, chatId: destination.chatId, bot: discordScope, room: destination.room,
     }) });
-  }
-  if (req.method === 'PUT' && path === '/v1/dashboard/draft') {
-    const { draft } = dashboard.draft(agent, await readJson(req, 256 * 1024));
-    return respond(res, 200, { revision: draft.revision });
   }
   if (req.method === 'POST' && path === '/v1/inbox/question') {
     if (!workSessionAgents.size) throw fail(404);

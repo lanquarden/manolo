@@ -137,7 +137,7 @@ function renderDashboard() {
     const restore = textNode('button', `Restore revision ${version.revision}`);
     restore.type = 'button';
     restore.addEventListener('click', () => updateDashboard(
-      '/api/dashboard/rollback', 'POST', { revision: version.revision }, 'Revision restored.',
+      '/api/dashboard/rollback', 'POST', dashboardConfirmation(version), 'Revision restored.',
     ));
     row.append(restore);
     history.append(row);
@@ -156,7 +156,8 @@ async function updateDashboard(path, method, body, success) {
     if (path.endsWith('/draft')) draftEdited = false;
   } catch (error) {
     const messages = {
-      400: 'Draft rejected. Use the required fields and bounded plain text.',
+      400: path.endsWith('/draft') ? 'Draft rejected. Use the required fields and bounded plain text.'
+        : 'Refresh the dashboard before confirming a revision.',
       409: 'The dashboard changed or is busy. Refresh before retrying.',
       413: 'Draft is too large. Shorten the specification and try again.',
     };
@@ -170,10 +171,14 @@ function refreshDashboard() {
   return updateDashboard('/api/dashboard', 'GET', undefined, '');
 }
 
+function dashboardConfirmation(version) {
+  return { revision: version.revision, digest: version.digest, currentRevision: dashboard.current?.revision ?? null };
+}
+
 byId('refresh-dashboard').addEventListener('click', refreshDashboard);
 publishButton.addEventListener('click', () => {
   if (dashboard?.draft) {
-    void updateDashboard('/api/dashboard/publish', 'POST', { revision: dashboard.draft.revision }, 'Draft published.');
+    void updateDashboard('/api/dashboard/publish', 'POST', dashboardConfirmation(dashboard.draft), 'Draft published.');
   }
 });
 draftInput.addEventListener('input', () => { draftEdited = true; });

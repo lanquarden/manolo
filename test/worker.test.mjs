@@ -13,7 +13,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { PROTOCOL_VERSION } from '../src/protocol.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
 import { sealBlueprintSnapshot } from '../src/work-blueprints.mjs';
-import { ownerHeaders, turnHeaders, workerEnv } from '../fixtures/admission.mjs';
+import { authority, ownerHeaders, turnHeaders, workerEnv } from '../fixtures/admission.mjs';
+import { APPROVAL_HEADER } from '../src/authority.mjs';
+import { dashboardApprovalDigest, dashboardView } from '../src/dashboard.mjs';
 
 const workerPath = fileURLToPath(new URL('../src/worker.mjs', import.meta.url));
 const token = 'fixture-private-bearer-long-enough';
@@ -556,27 +558,46 @@ test('relay tools use fixed authenticated requests and do not replay an interrup
   await tool('inbox', 'send_inbox', inbox);
   await toolTurn(url, 'inbox', 'send_inbox');
   await tool('draft', 'write_dashboard_draft', draft);
-  await toolTurn(url, 'draft', 'write_dashboard_draft');
+  const saved = await toolTurn(url, 'draft', 'write_dashboard_draft');
+  assert.equal(saved.tool.status, 'ok');
+  const dashboard = base => request(base, '/v1/dashboard', { headers: { ...auth, ...ownerHeaders(owner) } });
+  const preview = dashboardView((await dashboard(url)).body);
+  assert.deepEqual(preview.draft.spec, draft);
+  assert.equal(preview.current, null);
+  const confirmation = { revision: preview.draft.revision, digest: preview.draft.digest, currentRevision: null };
+  const approval = (action, approvedOwner = owner) => authority.mintApproval({
+    owner: approvedOwner, agent: agentId, action, digest: dashboardApprovalDigest(confirmation),
+  });
+  const publish = (body, token) => request(url, '/v1/dashboard/publish', {
+    method: 'POST', body: JSON.stringify(body),
+    headers: { ...auth, ...ownerHeaders(owner), 'content-type': 'application/json', ...(token && { [APPROVAL_HEADER]: token }) },
+  });
+  assert.equal((await publish(confirmation)).code, 403, 'the worker bearer and asserted owner do not authorize publication');
+  assert.equal((await publish(confirmation, approval('dashboard.rollback'))).code, 403);
+  assert.equal((await publish(confirmation, approval('dashboard.publish', 'other'))).code, 403);
+  assert.equal((await publish({ ...confirmation, revision: confirmation.revision + 1 }, approval('dashboard.publish'))).code, 403);
+  assert.equal((await publish(confirmation, approval('dashboard.publish'))).code, 200);
+  assert.equal((await publish(confirmation, approval('dashboard.publish'))).code, 409);
   await tool('unknown-tool', 'powershell', { command: 'not offered' });
   await toolTurn(url, 'unknown-tool', 'powershell');
   await tool('no-sender', 'send_inbox', { ...inbox, sender: 'forged' });
   await toolTurn(url, 'no-sender', 'send_inbox');
   assert.deepEqual(calls.map(({ method, path, body }) => ({ method, path, body })), [
     { method: 'POST', path: '/v1/inbox', body: inbox },
-    { method: 'PUT', path: '/v1/dashboard/draft', body: draft },
   ]);
 
   const interrupted = { ...inbox, text: 'commit but do not acknowledge' };
   await tool('interrupted-tool', 'send_inbox', interrupted);
-  await until(() => calls.length === 3, 'side effect recorded by loopback relay');
+  await until(() => calls.length === 2, 'side effect recorded by loopback relay');
   assert.deepEqual(await worker.stop('SIGKILL'), [null, 'SIGKILL']);
   const next = await launch(t, dir, opts).start();
   await toolTurn(next, 'interrupted-tool', 'send_inbox');
   const retried = await put(next, 'interrupted-tool', 'tools', toolInput('send_inbox', interrupted));
   assert.equal(retried.code, 200);
   assert.equal(retried.body.status, 'done');
-  assert.equal(calls.length, 3);
-  assert.equal(new Set(calls.map(call => call.key)).size, 3);
+  assert.equal(calls.length, 2, 'the dashboard tool never called the relay');
+  assert.equal(new Set(calls.map(call => call.key)).size, 2);
+  assert.deepEqual(dashboardView((await dashboard(next)).body).current, preview.draft, 'publication survived worker death');
   for (const call of calls) {
     assert.equal(call.auth, auth.authorization);
     assert.match(call.key, /^[a-f0-9]{64}$/);

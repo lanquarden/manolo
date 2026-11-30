@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
+import { generateKeyPairSync } from 'node:crypto';
 import { once } from 'node:events';
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
-import { ownerHeaders, turnHeaders, workerEnv } from '../fixtures/admission.mjs';
+import { ownerHeaders, RELAY_ENV, turnHeaders, workerEnv } from '../fixtures/admission.mjs';
 import { request } from '../tools/manolo-update.mjs';
 import { openReleases, stageRelease } from '../tools/worker-releases.mjs';
 
@@ -21,7 +23,7 @@ function temp(t) {
   return path;
 }
 
-function upstream(t) {
+function upstream(t, workspace = false) {
   const repo = temp(t);
   const git = (...args) => execFileSync('git', ['-C', repo, ...args], {
     encoding: 'utf8', env: { PATH: process.env.PATH, HOME: repo, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
@@ -33,6 +35,14 @@ function upstream(t) {
   cpSync(join(app, 'package-lock.json'), join(repo, 'package-lock.json'));
   const commit = message => { git('add', '.'); git('commit', '-m', message); return git('rev-parse', 'HEAD'); };
   const base = commit('Image baseline');
+  if (workspace) {
+    const style = join(repo, 'src/web/style.css');
+    writeFileSync(style, `${readFileSync(style, 'utf8')}\n/* approved UI-only release */\n`);
+    const ui = commit('UI-only change');
+    const login = join(repo, 'src/relay-web/login.html');
+    writeFileSync(login, `${readFileSync(login, 'utf8')}\n<!-- needs a relay deployment -->\n`);
+    return { repo, base, ui, relayChange: commit('Relay-owned login change') };
+  }
   const workerRuntime = join(repo, 'src/worker-runtime.mjs');
   const before = readFileSync(workerRuntime, 'utf8');
   assert.match(before, /Fixture: /);
@@ -62,14 +72,15 @@ async function until(check, label, timeout = 7_000) {
   assert.fail(`Timed out waiting for ${label}`);
 }
 
-async function launch(t, data, base, { drainMs, fixtureDelay }) {
+async function launch(t, data, base, { drainMs, fixtureDelay, port = 0, uiKey }) {
   const store = openReleases(app, data, base);
   const source = `import { supervise } from ${JSON.stringify(new URL('../tools/manolo-update.mjs', import.meta.url).href)};
     import { openReleases } from ${JSON.stringify(new URL('../tools/worker-releases.mjs', import.meta.url).href)};
     await supervise(openReleases(${JSON.stringify(app)}, process.env.MANOLO_DATA_DIR, ${JSON.stringify(base)}), { drainMs: ${drainMs} });`;
   const child = spawn(process.execPath, ['--input-type=module', '-e', source], {
     stdio: ['ignore', 'pipe', 'pipe'], env: {
-      PATH: process.env.PATH, MANOLO_MODE: 'fixture', HOST: '127.0.0.1', PORT: '0', MANOLO_DATA_DIR: data,
+      PATH: process.env.PATH, MANOLO_MODE: 'fixture', HOST: '127.0.0.1', PORT: String(port), MANOLO_DATA_DIR: data,
+      ...(uiKey && { MANOLO_WORKSPACE_PUBLIC_KEY: uiKey }),
       MANOLO_AGENT_ID: agent, MANOLO_AGENT_TOKEN: token, MANOLO_FIXTURE_DELAY_MS: String(fixtureDelay), ...workerEnv(),
     },
   });
@@ -77,7 +88,7 @@ async function launch(t, data, base, { drainMs, fixtureDelay }) {
   child.stdout.on('data', b => { logs += b; });
   child.stderr.on('data', b => { logs += b; });
   const exit = once(child, 'close');
-  const control = (action, revision) => request(store.socket, { action, revision });
+  const control = (action, revision, uiApproval) => request(store.socket, { action, revision, uiApproval });
   const stop = async () => {
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
     const timer = setTimeout(() => child.kill('SIGKILL'), 8_000);
@@ -154,6 +165,78 @@ test('in-place activation drains a real worker, preserves the turn, persists the
   assert.equal(await answer(rolled.port, 'after'), 'Updated fixture: new code');
   assert.equal((await turn(rolled.port, 'rolled', 'image again')).code, 202);
   assert.equal(await answer(rolled.port, 'rolled'), 'Fixture: image again');
+});
+
+test('a signed UI-only release switches and rolls back on the same relay and worker listener', { timeout: 35_000 }, async t => {
+  const { repo, base, ui, relayChange } = upstream(t, true);
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const uiKey = publicKey.export({ format: 'jwk' }).x;
+  const root = temp(t);
+  const pem = join(root, 'signing.pem');
+  writeFileSync(pem, privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+  const approve = revision => execFileSync(process.execPath, [join(app, 'tools/sign-workspace.mjs'), revision, pem], { cwd: repo, encoding: 'utf8' }).trim();
+  const reservation = createServer().listen(0, '127.0.0.1');
+  await once(reservation, 'listening');
+  const { port } = reservation.address();
+  await new Promise(resolve => reservation.close(resolve));
+  const { store, initial, control } = await launch(t, root, base, { drainMs: 5_000, fixtureDelay: 0, port, uiKey });
+  assert.equal(initial.port, port);
+  const workerUrl = `http://127.0.0.1:${port}`;
+  const cfg = join(root, 'relay.json');
+  const password = 'test-workspace-password-is-long-enough';
+  writeFileSync(cfg, JSON.stringify({
+    agents: { [agent]: { url: workerUrl, tokenEnv: 'DEV_TOKEN' } },
+    owners: { [owner]: { agent, passwordEnv: 'OWNER_PASSWORD' } }, routes: [], inbox: [],
+  }));
+  const relay = spawn(process.execPath, ['src/relay.mjs'], {
+    cwd: app, stdio: ['ignore', 'pipe', 'pipe'], env: {
+      PATH: process.env.PATH, ...RELAY_ENV, MANOLO_RELAY_CONFIG: cfg, MANOLO_DATA_DIR: join(root, 'relay'),
+      MANOLO_WORKSPACE_PUBLIC_KEY: uiKey, DEV_TOKEN: token, OWNER_PASSWORD: password,
+      HOST: '127.0.0.1', PORT: '0', MANOLO_INTERNAL_PORT: '0',
+    },
+  });
+  let logs = '';
+  relay.stdout.on('data', b => { logs += b; });
+  relay.stderr.on('data', b => { logs += b; });
+  const exited = once(relay, 'exit');
+  t.after(async () => { relay.kill('SIGKILL'); await exited; });
+  const url = await until(() => {
+    assert.equal(relay.exitCode, null, logs);
+    const webPort = /web listening on 127\.0\.0\.1:(\d+)/.exec(logs)?.[1];
+    return webPort && `http://127.0.0.1:${webPort}`;
+  }, 'relay readiness');
+  const authorization = `Basic ${Buffer.from(`${owner}:${password}`).toString('base64')}`;
+  const get = (path, authenticated = true) => fetch(`${url}${path}`, {
+    headers: authenticated ? { authorization } : {}, signal: AbortSignal.timeout(4_000),
+  });
+  const stylePath = async () => {
+    const page = await get('/');
+    assert.equal(page.status, 200);
+    assert.match(page.headers.get('content-security-policy'), /script-src 'self'/);
+    const html = await page.text();
+    assert.match(html, /src="\/workspace\/[0-9a-f]{64}\/app\.js"/);
+    return /href="(\/workspace\/[0-9a-f]{64}\/style\.css)"/.exec(html)[1];
+  };
+  const oldPath = await stylePath();
+  assert.equal((await get(oldPath, false)).status, 401);
+  assert.equal((await fetch(`${workerUrl}/v1/workspace`)).status, 401);
+  assert.equal((await get('/v1/workspace')).status, 404);
+  assert.throws(() => stageRelease(store, relayChange, repo), /normal deployment.*relay-web\/login.html/);
+  stageRelease(store, ui, repo);
+  await assert.rejects(control('activate', ui), /needs a workspace approval/);
+  await assert.rejects(control('activate', ui, approve(base)), /approval does not match/);
+  assert.equal((await control('status')).pid, initial.pid, 'refusals must not interrupt the worker');
+  const active = await control('activate', ui, approve(ui));
+  assert.equal(active.active, ui);
+  assert.equal(active.port, port);
+  const newPath = await stylePath();
+  assert.notEqual(newPath, oldPath);
+  assert.match(await (await get(newPath)).text(), /approved UI-only release/);
+  assert.doesNotMatch(await (await get(oldPath)).text(), /approved UI-only release/);
+  assert.doesNotMatch(await (await get('/style.css', false)).text(), /approved UI-only release/, 'login assets remain on the relay');
+  assert.equal((await control('rollback', 'image')).active, 'image');
+  assert.equal(await stylePath(), oldPath, 'the existing relay serves the baked UI after rollback');
+  assert.equal((await control('activate', ui)).active, ui, 'approval follows the asset bytes and survives rollback');
 });
 
 test('a drain timeout leaves the running worker and its admitted turn alone, then reopens admissions', { timeout: 20_000 }, async t => {

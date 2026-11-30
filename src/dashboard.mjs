@@ -1,4 +1,7 @@
+import { createHash } from 'node:crypto';
+
 const MAX_HISTORY = 20;
+const DIGEST = /^[a-f0-9]{64}$/;
 const MAX_WIDGETS = 20;
 const MAX_TITLE = 120;
 const MAX_TEXT = 2_000;
@@ -75,6 +78,41 @@ function validateSpec(spec) {
   return json;
 }
 
+const sha256 = value => createHash('sha256').update(value).digest('hex');
+
+// Browser confirmation names the revision, the exact preview, and the publication it would replace. Binding the
+// last field makes even a rollback approval unusable after a successful write or an intervening publication.
+export function dashboardConfirmation(value) {
+  if (!hasExactFields(value, ['revision', 'digest', 'currentRevision'])) {
+    throw statusError(400, 'Dashboard confirmation is required.');
+  }
+  validateRevision(value.revision);
+  if (value.currentRevision !== null) validateRevision(value.currentRevision);
+  if (typeof value.digest !== 'string' || !DIGEST.test(value.digest)) throw statusError(400, 'Invalid preview digest.');
+  return { revision: value.revision, digest: value.digest, currentRevision: value.currentRevision };
+}
+
+export function dashboardApprovalDigest({ revision, digest, currentRevision }) {
+  return sha256(JSON.stringify([revision, digest, currentRevision]));
+}
+
+// Revalidate the worker's projection at the trusted web boundary and derive the preview digest from what is rendered.
+export function dashboardView(value) {
+  const version = item => {
+    validateRevision(item?.revision);
+    const json = validateSpec(item.spec);
+    return { revision: item.revision, spec: JSON.parse(json), digest: sha256(json) };
+  };
+  if (!value || !Array.isArray(value.history) || value.history.length > MAX_HISTORY) {
+    throw statusError(400, 'Invalid dashboard state.');
+  }
+  return {
+    current: value.current === null ? null : version(value.current),
+    draft: value.draft === null ? null : version(value.draft),
+    history: value.history.map(version),
+  };
+}
+
 export function createDashboard(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS manolo_dashboard_agents (
@@ -116,6 +154,13 @@ export function createDashboard(db) {
   const nextPublication = db.prepare(`
     SELECT COALESCE(MAX(published_order), 0) + 1 AS next
     FROM manolo_dashboard_revisions WHERE agent_id = ?
+  `);
+  const currentPublication = db.prepare(`
+    SELECT revision FROM manolo_dashboard_revisions
+    WHERE agent_id = ? AND published_order IS NOT NULL ORDER BY published_order DESC LIMIT 1
+  `);
+  const lookupDraft = db.prepare(`
+    SELECT spec FROM manolo_dashboard_revisions WHERE agent_id = ? AND revision = ? AND published_order IS NULL
   `);
   const promoteDraft = db.prepare(`
     UPDATE manolo_dashboard_revisions SET published_order = ?
@@ -160,6 +205,14 @@ export function createDashboard(db) {
     }
   }
 
+  function guardConfirmation(agentId, row, confirmation) {
+    if (!confirmation) return; // Direct store callers need not participate in the HTTP approval protocol.
+    if (!row || sha256(row.spec) !== confirmation.digest ||
+        (currentPublication.get(agentId)?.revision ?? null) !== confirmation.currentRevision) {
+      throw statusError(409, 'Dashboard changed since the preview.');
+    }
+  }
+
   return {
     state(agentId) {
       validateAgent(agentId);
@@ -176,11 +229,12 @@ export function createDashboard(db) {
       });
     },
 
-    publish(agentId, revision) {
+    publish(agentId, revision, confirmation) {
       validateAgent(agentId);
       validateRevision(revision);
       return change(agentId, () => {
         const { next } = nextPublication.get(agentId);
+        if (confirmation) guardConfirmation(agentId, lookupDraft.get(agentId, revision), confirmation);
         if (promoteDraft.run(next, agentId, revision).changes !== 1) {
           throw statusError(409, 'That revision is no longer the draft.');
         }
@@ -188,12 +242,13 @@ export function createDashboard(db) {
       });
     },
 
-    rollback(agentId, revision) {
+    rollback(agentId, revision, confirmation) {
       validateAgent(agentId);
       validateRevision(revision);
       return change(agentId, () => {
         const target = lookupPublication.get(agentId, revision);
         if (!target) throw statusError(404, 'Published revision not found.');
+        guardConfirmation(agentId, target, confirmation);
         const { next } = nextPublication.get(agentId);
         if (target.published_order === next - 1) {
           throw statusError(409, 'That revision is already current.');
