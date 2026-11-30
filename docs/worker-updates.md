@@ -5,6 +5,8 @@ Use this for a dedicated Manolo development worker with its own PVC. An update r
 ## Bootstrap once
 
 1. From a clean checkout of the reviewed upstream `main` commit containing the launcher, build and publish the normal image with `--build-arg MANOLO_BUILD_REVISION="$(git rev-parse HEAD)"`. The revision must describe the content you actually built. Verify the published image digest as for an ordinary rollout.
+
+   `.github/workflows/ci.yaml` runs the tests on every pull request. On a commit that lands on `main` it also builds and publishes `sha-<commit>`, failing the run if `/app/tools/build-revision` inside the image does not read back as that commit, then signs the workspace bundle the commit serves. The approval arrives as an artifact named `workspace-<bundle id>.sig`, and the digest appears in the run summary and on its own `digest:` log line. The workspace tests run against the Chrome that the workflow installs, and a run in which they skip fails instead of passing with nothing rendered.
 2. Set that digest on the development worker and set `agents.<id>.inPlaceUpdates: true` in Helm. Leave this off elsewhere. The paired runtime worker cannot opt in. Roll out the chart normally once; no new Secrets, RBAC or mounts are needed.
 3. Verify `manolo-update status` shows `active: "image"`, the expected `imageRevision`, and `busy: false`.
 
