@@ -4,7 +4,7 @@ Use this path to try a workspace UI change in Pepijn without replacing the worke
 
 ## Review a PR offline
 
-The separate workspace CI job runs only after Tests passes. On a pull request, it uploads a short-lived, **unsigned** artifact named `workspace-preview-<Actions SHA>` containing `workspace.json`. Use the SHA of the tested Actions run (which can be a synthetic merge commit), not the PR head SHA.
+On a pull request, the workspace preview job waits for **Tests** to pass, then uploads a short-lived, **unsigned** artifact named `workspace-preview-<Actions SHA>` containing `workspace.json`. Use the SHA of the tested Actions run (which can be a synthetic merge commit), not the PR head SHA.
 
 From a **trusted checkout** with dependencies installed, download by Actions run ID and start the read-only fixture server:
 
@@ -22,7 +22,7 @@ Enable `inPlaceUpdates` on Pepijn in Helm and roll the relay and worker with the
 
 ## Apply a merged UI to Pepijn
 
-After Tests passes on `main`, the **Workspace artifact (signed)** job signs and uploads `workspace-<full merged sha>`, also containing `workspace.json`. This job does not wait for or depend on an image push. A signed artifact is a candidate, not an instruction to apply it.
+After a merge to `main`, the **Workspace artifact (signed)** job signs and uploads `workspace-<full merged sha>`, also containing `workspace.json`. Tests run on the PR, not again on `main`. Signing and the image push run independently. Require the **Tests** check before merging to `main`, and use PRs for all changes. A signed artifact is a candidate, not an instruction to apply it.
 
 1. Use the **full merged SHA on upstream `main`**, not a PR head, an Actions PR merge SHA, a tag, or a moving ref. From a Manolo checkout on the **operator workstation** with GitHub artifact access and Kubernetes access to `manolo`, run:
 

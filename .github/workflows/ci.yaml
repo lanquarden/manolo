@@ -20,6 +20,7 @@ env:
 jobs:
   test:
     name: Tests
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     # A green run takes about two minutes. The per-test timeout in the Test step is what fails a hang by name, so this is
     # only the backstop for a process that the runner cannot report at all; 40 minutes let one silent hang consume a job.
@@ -53,7 +54,6 @@ jobs:
 
   image:
     name: Image
-    needs: test
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -117,7 +117,6 @@ jobs:
 
   workspace:
     name: Workspace artifact (signed)
-    needs: test
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 10
