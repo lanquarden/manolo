@@ -41,7 +41,7 @@ Owner authority does not require relay-side state. The relay is the only compone
 | `tasks`, `task_inbox_items`, `task_progress`, `task_events` | relay SQLite | **worker** | S2 |
 | `task_operations` | relay SQLite | **worker**, narrowed — see §6 | S2 |
 | Dashboard drafts | relay SQLite | **worker** | S3 |
-| Published dashboard revisions | relay SQLite | **worker** | S3 |
+| Published dashboard revisions | relay SQLite | **worker** | S5 |
 | `relay_inbox` (agent→agent) | relay SQLite | **A2A**, no store | S4 |
 | Admission tokens | — | **relay**, stateless | S1 |
 | Authority leases | — | **not built** (§1) | — |
@@ -220,7 +220,7 @@ A question carries a conversation, a task, a prompt, a status, an expiry and who
 
 **S2**: the entire relay↔worker task protocol listed in §6, plus the relay's task scheduler loop and write surface.
 
-**S3**: the relay's dashboard tables and the two publish paths.
+**S5**: the relay stops opening dashboard tables and drops the agent draft HTTP hop. Owner dashboard URLs stay as worker proxies.
 
 **S4**: `relay_inbox` and `POST /v1/inbox`, replaced by A2A.
 
@@ -239,7 +239,7 @@ Acceptance: one answer commits once across a restart; identical retry returns th
 
 **S4 — A2A.** Card, `SendMessage`/`GetTask`/`CancelTask`, per-edge credentials, peer dedupe, version rejection; removes `relay_inbox`.
 
-**S5 — dashboards fully in the pod.** Drafts and published revisions move; publish binds a previewed digest with an owner approval; rollback addresses a publication id.
+**S5 — dashboards fully in the pod (shipped independently of S3/S4).** Drafts and published revisions live in the agent's `dashboard.sqlite`. The owner previews relay-validated plain text. Publish and rollback require an approval signed by the relay over the action, owner, agent, target revision, preview digest and current publication. The worker checks the digest and current publication in the same transaction as the write. Existing relay dashboard rows are not migrated. This moves no messaging state and does not make the combined relay rollable.
 
 **Rollback.** S1 and S2 are one-way once they take live writes. The offline PVC is a hostage, not a restore: it cannot recover worker-only writes and may reinstate stale policy. After the switch, recover forward. S4/S5 reversals are feature reversals on the new architecture.
 

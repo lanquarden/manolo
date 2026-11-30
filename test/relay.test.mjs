@@ -433,8 +433,23 @@ test('real relay and Pi worker processes: message recovery, private routing, web
   }, 'live turn completes');
   assert.equal(completedLive.live, undefined);
   assert.equal(completedLive.tools[0].status, 'ok');
-  const publication = await (await request(web, '/api/dashboard/publish', owner, 'POST', { revision: draft.revision }, mutation)).json();
-  assert.deepEqual(publication.current.spec, spec);
+  const confirmation = ({ revision, digest }, currentRevision) => ({ revision, digest, currentRevision });
+  const publish = (body, headers = mutation) => request(web, '/api/dashboard/publish', owner, 'POST', body, headers);
+  assert.equal((await publish(confirmation(draft, null), {})).status, 403, 'a publish needs the browser write guard');
+  assert.equal((await publish(confirmation({ ...draft, digest: 'a'.repeat(64) }, null))).status, 409,
+    'the revision alone cannot approve changed bytes');
+  const publication = await (await publish(confirmation(draft, null))).json();
+  assert.deepEqual(publication.current, draft);
+  const edit = await request(web, '/api/dashboard/draft', owner, 'PUT', { ...spec, title: 'Next dashboard' }, mutation);
+  assert.equal(edit.status, 200);
+  const replacement = (await edit.json()).draft;
+  const second = await (await publish(confirmation(replacement, draft.revision))).json();
+  assert.equal(second.current.spec.title, 'Next dashboard');
+  const rollback = () => request(web, '/api/dashboard/rollback', owner, 'POST', confirmation(draft, replacement.revision), mutation);
+  const restored = await (await rollback()).json();
+  assert.deepEqual(restored.current.spec, spec);
+  assert.notEqual(restored.current.revision, draft.revision, 'rollback creates a new publication');
+  assert.equal((await rollback()).status, 409, 'a stale rollback does not create another publication');
   assert.deepEqual(sent.map(m => m.chat_id).sort(), ['101', '202'], 'browser and inbox do not trigger Telegram delivery');
 
   // The worker is unreachable for a moment. A web submission is now refused visibly: the relay holds no turn rows, so there
@@ -462,10 +477,11 @@ test('real relay and Pi worker processes: message recovery, private routing, web
   // where the history read below is answered from.
   const relaySchema = new DatabaseSync(join(root, 'relay', 'relay.sqlite'), { readOnly: true });
   try {
-    for (const table of ['web_turns', 'web_tool_images']) {
+    for (const table of ['web_turns', 'web_tool_images', 'manolo_dashboard_agents', 'manolo_dashboard_revisions']) {
       assert.deepEqual(relaySchema.prepare(`PRAGMA table_info(${table})`).all(), [], `the relay has no ${table}`);
     }
   } finally { relaySchema.close(); }
+  assert.deepEqual((await (await request(recoveredWeb, '/api/dashboard', owner)).json()).current, restored.current);
   const canaryHistory = await until(async () => {
     const h = await history(recoveredWeb, tester);
     return h[0]?.status === 'done' && h;

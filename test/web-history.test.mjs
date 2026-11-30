@@ -654,7 +654,7 @@ test('workspace shows the signed-in user and signs out of the browser session', 
     ['/', 'index.html', 'text/html'], ['/app.js', 'app.js', 'text/javascript'], ['/style.css', 'style.css', 'text/css'],
     // app.js imports the pending-turn record it keeps across a reload, so a harness that serves the shell has to serve it too.
     ['/pending-turn.mjs', 'pending-turn.mjs', 'text/javascript'],
-    ['/login', 'login.html', 'text/html'], ['/theme.js', 'theme.js', 'text/javascript'],
+    ['/login', '../relay-web/login.html', 'text/html'], ['/theme.js', 'theme.js', 'text/javascript'],
   ].map(async ([path, file, type]) => [path, { type, body: await readFile(new URL(`../src/web/${file}`, import.meta.url)) }])));
   const server = createServer((req, res) => {
     const { url, method, headers } = req;
@@ -736,7 +736,7 @@ test('workspace whose session probe returns 401 goes to the sign-in page', {
     ['/', 'index.html', 'text/html'], ['/app.js', 'app.js', 'text/javascript'], ['/style.css', 'style.css', 'text/css'],
     // app.js imports the pending-turn record it keeps across a reload, so a harness that serves the shell has to serve it too.
     ['/pending-turn.mjs', 'pending-turn.mjs', 'text/javascript'],
-    ['/login', 'login.html', 'text/html'], ['/theme.js', 'theme.js', 'text/javascript'],
+    ['/login', '../relay-web/login.html', 'text/html'], ['/theme.js', 'theme.js', 'text/javascript'],
   ].map(async ([path, file, type]) => [path, { type, body: await readFile(new URL(`../src/web/${file}`, import.meta.url)) }])));
   const server = createServer((req, res) => {
     const { url } = req;

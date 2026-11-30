@@ -62,6 +62,21 @@ const env = (manifest, name) => {
   return quoted === undefined ? undefined : JSON.parse(quoted);
 };
 
+test('workspace verification key goes only to the relay and supervised workers', {
+  skip: missingHelm && 'helm unavailable', timeout: 60_000,
+}, async t => {
+  const values = { ...base, agents: { ...base.agents, canary: { ...base.agents.canary, inPlaceUpdates: true } } };
+  const result = await render(t, { ...values, workspacePublicKey: PUBLIC_X });
+  assert.equal(result.status, 0, result.stderr);
+  for (const name of ['manolo-relay', 'manolo-canary']) {
+    assert.equal(env(workload(result.stdout, name), 'MANOLO_WORKSPACE_PUBLIC_KEY'), PUBLIC_X);
+  }
+  assert.equal(env(workload(result.stdout, 'manolo-primary'), 'MANOLO_WORKSPACE_PUBLIC_KEY'), undefined);
+  const invalid = await render(t, { ...values, workspacePublicKey: 'private-key-pem-is-not-a-public-key' });
+  assert.notEqual(invalid.status, 0);
+  assert.match(invalid.stderr, /workspacePublicKey must be an Ed25519 public JWK x value/);
+});
+
 test('the chart deploys the split: admission keys, owners, runtime host and the device ceiling', {
   skip: missingHelm && 'helm unavailable', timeout: 60_000,
 }, async t => {
