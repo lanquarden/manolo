@@ -1,0 +1,138 @@
+name: ci
+
+"on":
+  pull_request:
+    branches: ["main"]
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain
+        uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+        with:
+          cache: true
+      - name: Install
+        run: npm ci
+      - name: Test
+        run: |
+          set -o pipefail
+          command -v "$CHROMIUM_BIN" > /dev/null || { echo "::error::CHROMIUM_BIN does not resolve ($CHROMIUM_BIN)"; exit 1; }
+          node --test --test-reporter=tap | tee "$RUNNER_TEMP/tests.tap"
+          # The workspace tests skip themselves when they cannot start a browser, which is how a run looks green while
+          # nothing was rendered. The toolchain installs Chrome, so a skip is a failure here.
+          if grep -qE '# SKIP.*chromium unavailable' "$RUNNER_TEMP/tests.tap"; then
+            echo "::error::A workspace test skipped although Chrome is installed."
+            exit 1
+          fi
+
+  image:
+    name: Image
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: docker build --build-arg MANOLO_BUILD_REVISION="$GITHUB_SHA" -t "$IMAGE:sha-$GITHUB_SHA" .
+      # `manolo-update` reads /app/tools/build-revision for its ancestry and staged-file checks, so the image must carry
+      # the commit it claims.
+      - name: Check the baked revision
+        run: |
+          baked=$(docker run --rm --entrypoint cat "$IMAGE:sha-$GITHUB_SHA" /app/tools/build-revision)
+          test "$baked" = "$GITHUB_SHA" || { echo "::error::build-revision is '$baked', not '$GITHUB_SHA'"; exit 1; }
+      - name: Sign in to the registry
+        run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push
+        run: |
+          docker push "$IMAGE:sha-$GITHUB_SHA"
+          digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:sha-$GITHUB_SHA" | cut -d@ -f2)
+          echo "digest: $IMAGE@$digest"
+          {
+            echo "### Image"
+            echo
+            echo "\`$IMAGE@$digest\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  approve:
+    name: Workspace approval
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+      - name: Name the workspace bundle
+        id: bundle
+        run: |
+          id=$(node --input-type=module <<'EOF'
+          import { execFileSync } from 'node:child_process';
+          import { workspaceBundle } from './src/workspace-release.mjs';
+          const revision = process.env.GITHUB_SHA;
+          const { id } = workspaceBundle(name => execFileSync('git', ['show', `${revision}:src/web/${name}`]));
+          process.stdout.write(id);
+          EOF
+          )
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "bundle: $id"
+      - name: Sign the bundle
+        env:
+          KEY: ${{ secrets.MANOLO_WORKSPACE_SIGNING_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "::warning::MANOLO_WORKSPACE_SIGNING_KEY is not set; no workspace approval was produced."
+            exit 0
+          fi
+          umask 077
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/workspace-key.pem"
+          node tools/sign-workspace.mjs "$GITHUB_SHA" "$RUNNER_TEMP/workspace-key.pem" \
+            > "$RUNNER_TEMP/workspace-${{ steps.bundle.outputs.id }}.sig"
+          {
+            echo "### Workspace approval"
+            echo
+            echo "\`workspace-${{ steps.bundle.outputs.id }}.sig\`"
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/workspace-${{ steps.bundle.outputs.id }}.sig"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the approval
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workspace-approval
+          path: ${{ runner.temp }}/workspace-*.sig
+          if-no-files-found: warn

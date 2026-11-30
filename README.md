@@ -5,12 +5,13 @@ A small, separate replacement candidate for the household’s OpenClaw setup. On
 ## Try it without API keys
 
 ```sh
+mise install
 npm ci
 npm test
 npm run demo
 ```
 
-Use Node 24. Open the printed URL, which redirects to the sign-in page, and sign in with `owner`/`owner` (primary) or `tester`/`tester` (canary). Those short logins work only because the demo runs the relay with `MANOLO_DEMO=1`, which relaxes the 32-character password minimum and is refused unless every listener is loopback. The demo turns off the `Secure` cookie attribute because it serves plain HTTP on loopback; every real deployment keeps it on. The demo runs two real Pi Durable workers with a deterministic fixture model; use a separate browser profile to switch Basic Auth users. It opens only loopback listeners, contacts no provider or Telegram endpoint, and deletes its temporary state when stopped. The integration tests use a local fake Telegram API and kill/restart actual processes against their actual SQLite files.
+`mise install` provides Node 24 and the Chrome the workspace tests drive; `CHROMIUM_BIN` comes from `mise.toml`, so those tests run instead of skipping. Open the printed URL, which redirects to the sign-in page, and sign in with `owner`/`owner` (primary) or `tester`/`tester` (canary). Those short logins work only because the demo runs the relay with `MANOLO_DEMO=1`, which relaxes the 32-character password minimum and is refused unless every listener is loopback. The demo turns off the `Secure` cookie attribute because it serves plain HTTP on loopback; every real deployment keeps it on. The demo runs two real Pi Durable workers with a deterministic fixture model; use a separate browser profile to switch Basic Auth users. It opens only loopback listeners, contacts no provider or Telegram endpoint, and deletes its temporary state when stopped. The integration tests use a local fake Telegram API and kill/restart actual processes against their actual SQLite files.
 
 ## What the PoC can do
 
