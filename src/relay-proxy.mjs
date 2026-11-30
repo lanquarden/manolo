@@ -1,6 +1,7 @@
 import { ADMISSION_HEADER, APPROVAL_HEADER, DEVICE_GET, DEVICE_HEADER, DEVICE_SUBMIT } from './authority.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { DEVICE_ROUTE, authenticateDevice, loadDeviceGrants, loadDeviceKeys } from './device-auth.mjs';
+import { hasBody, isObject, matchingContentType, ownFields, parseUtf8Json, readBoundedBody } from './http-body.mjs';
 import { devicePrincipal } from './principal.mjs';
 import { ENROL_ACTION, REVOKE_ACTION, RUNTIME_NAME, enrolDigest, revokeDigest } from './runtime-action.mjs';
 
@@ -44,10 +45,7 @@ const TURN_ID = /^[A-Za-z0-9_-]{1,128}$/;
 // The Device API's own text bound, restated here because the relay refuses an over-long submission before it mints for it.
 const MAX_SUBMISSION_TEXT = 4000;
 const PAIRING_KEY = /^[A-Za-z0-9_-]{43}$/;
-const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
-const exact = (value, fields) => isObject(value) && Object.keys(value).length === fields.length &&
-  fields.every(field => Object.hasOwn(value, field));
-const hasBody = req => req.headers['transfer-encoding'] !== undefined || Number(req.headers['content-length']) > 0;
+
 
 // A proxy refusal, in the vocabulary the surface it answers already used. The worker's own vocabulary is passed through
 // untouched; these are only the answers the relay makes without asking the worker.
@@ -111,30 +109,21 @@ function pass(res, answer) {
   res.end(answer.body);
 }
 
-// The request body, bounded before it is forwarded. `json` is false for the Device API, whose body the worker validates:
-// this reads bytes, it does not interpret them.
+// Bound the bytes before forwarding; each route still decides which JSON fields to accept.
 async function readBody(req, max) {
-  const types = req.headersDistinct['content-type'];
-  const type = types?.length === 1 ? types[0] : undefined;
-  if (type === undefined || type.split(';')[0].trim().toLowerCase() !== 'application/json') return { error: 415 };
-  if (Number(req.headers['content-length']) > max) return { error: 413 };
-  let size = 0;
-  const chunks = [];
+  const type = matchingContentType(req, 'application/json', { single: true });
+  if (!type) return { error: 415 };
   try {
-    for await (const chunk of req.iterator({ destroyOnReturn: false })) {
-      size += chunk.length;
-      if (size > max) return { error: 413 };
-      chunks.push(chunk);
-    }
+    const bytes = await readBoundedBody(req, max);
+    return bytes ? { bytes, type } : { error: 413 };
   } catch {
     return { error: 400 };
   }
-  return { bytes: Buffer.concat(chunks), type };
 }
 
 function parseJson(bytes) {
   try {
-    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    return parseUtf8Json(bytes);
   } catch {
     return undefined;
   }
@@ -383,7 +372,7 @@ export function createRuntimeIngress({ agent, forward, mint, ownerAllowed }) {
       } else if (req.method === 'POST' && (PENDING_APPROVE_ROUTE.test(path) || PENDING_DENY_ROUTE.test(path))) {
         const read = await readBody(req, 1024);
         if (read.error) throw fail(read.error);
-        if (!exact(parseJson(read.bytes), [])) throw fail(400);
+        if (!ownFields(parseJson(read.bytes))) throw fail(400);
         // The id is the one this relay minted when it recorded the claim. An id the worker supplied names nothing here, and
         // an unknown or expired one is refused before anything is signed or forwarded.
         const id = (PENDING_APPROVE_ROUTE.exec(path) ?? PENDING_DENY_ROUTE.exec(path))[1];
@@ -456,7 +445,7 @@ export function createRuntimeIngress({ agent, forward, mint, ownerAllowed }) {
         // An empty body is the whole request, checked before anything is minted or forwarded.
         const read = await readBody(req, 1024);
         if (read.error) throw fail(read.error);
-        if (!exact(parseJson(read.bytes), [])) throw fail(400);
+        if (!ownFields(parseJson(read.bytes))) throw fail(400);
         answer = await asWorker(path, { owner: asserted, method: 'POST', body: Buffer.from('{}'), contentType: 'application/json' });
         // The code belongs to the owner who minted it, so the approval the companion's enrolment carries can only name
         // this owner - never the companion's, which has no session at all.
@@ -470,7 +459,7 @@ export function createRuntimeIngress({ agent, forward, mint, ownerAllowed }) {
         const id = REVOKE_ROUTE.exec(path)[1];
         const read = await readBody(req, 1024);
         if (read.error) throw fail(read.error);
-        if (!exact(parseJson(read.bytes), [])) throw fail(400);
+        if (!ownFields(parseJson(read.bytes))) throw fail(400);
         // The approval names this owner, this agent and this device id, and the worker recomputes the digest from the id in
         // the route. An owner cannot mint one for an agent that is not theirs (refused above) or for a device this route
         // does not name.
@@ -503,7 +492,7 @@ export function createRuntimeIngress({ agent, forward, mint, ownerAllowed }) {
     let entry;
     if (path === '/v1/runtime/enroll') {
       claimed = parseJson(body);
-      if (!exact(claimed, ENROL_FIELDS) || typeof claimed.code !== 'string' || !PAIRING_KEY.test(claimed.code) ||
+      if (!ownFields(claimed, ...ENROL_FIELDS) || typeof claimed.code !== 'string' || !PAIRING_KEY.test(claimed.code) ||
           typeof claimed.name !== 'string' || !RUNTIME_NAME.test(claimed.name) ||
           typeof claimed.key !== 'string' || !PAIRING_KEY.test(claimed.key)) {
         return rejectIn(res, 400, 'bad_request');

@@ -28,6 +28,7 @@ import { ADMISSION_HEADER, APPROVAL_HEADER, OWNER_HEADER, createAdmission } from
 import { isBrowserOwner, isPrincipal } from './principal.mjs';
 import { createDashboard, dashboardApprovalDigest, dashboardConfirmation } from './dashboard.mjs';
 import { COMPONENT, healthz } from './protocol.mjs';
+import { matchingContentType, ownFields, parseUtf8Json, readBoundedBody } from './http-body.mjs';
 import { openTurnStore, promptImages } from './turn-store.mjs';
 import { openInboxStore } from './inbox-store.mjs';
 import { createInboxDrainer } from './inbox-drain.mjs';
@@ -56,8 +57,7 @@ const INBOX_RESPOND_PATH = /^\/v1\/inbox\/([0-9a-f]{64})\/respond$/;
 const STORED_TURN_KEY = /^[0-9a-f]{64}$/;
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9_-]{1,128}$/;
 const MAX_INBOX_ANSWER = 4000;
-const ownFields = (obj, ...fields) => obj !== null && typeof obj === 'object' && !Array.isArray(obj) &&
-  fields.length === Object.keys(obj).length && fields.every(field => Object.hasOwn(obj, field));
+
 const CONVERSATIONS_PATH = '/v1/conversations';
 const SESSIONS_PATH = '/v1/sessions';
 const SESSION_PATH = /^\/v1\/sessions\/([A-Za-z0-9_-]{1,128})$/;
@@ -560,18 +560,13 @@ export function turnService(harness, model, thinkingLevel, instructions, redact,
 }
 
 async function readTurn(req, maxBytes = MAX_BODY_BYTES) {
-  if (Number(req.headers['content-length']) > maxBytes) throw new RequestError(413, 'body too large');
-  let bytes = 0;
-  const chunks = [];
   // Leave the socket available for the 413; the handler closes it rather than reusing an unread request.
-  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
-    bytes += chunk.length;
-    if (bytes > maxBytes) throw new RequestError(413, 'body too large');
-    chunks.push(chunk);
-  }
+  const raw = await readBoundedBody(req, maxBytes);
+  if (!raw) throw new RequestError(413, 'body too large');
+  const bytes = raw.length;
   let body;
   try {
-    body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
+    body = parseUtf8Json(raw);
   } catch {
     // A body over the turn limit is refused as too large whether or not it parses, exactly as before the image envelope.
     if (bytes > MAX_BODY_BYTES) throw new RequestError(413, 'body too large');
@@ -624,17 +619,11 @@ const MCP_PATH = /^\/v1\/mcp(?:\/([a-z-]+))?$/;
 const CAPABILITIES_PATH = '/v1/capabilities';
 
 async function readJsonBody(req, maxBytes = 32 * 1024) {
-  if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') throw new RequestError(415, 'expected JSON');
-  if (Number(req.headers['content-length']) > maxBytes) throw new RequestError(413, 'body too large');
-  let bytes = 0;
-  const chunks = [];
-  for await (const chunk of req) {
-    bytes += chunk.length;
-    if (bytes > maxBytes) throw new RequestError(413, 'body too large');
-    chunks.push(chunk);
-  }
+  if (!matchingContentType(req, 'application/json')) throw new RequestError(415, 'expected JSON');
+  const bytes = await readBoundedBody(req, maxBytes, { destroyOnReturn: true });
+  if (!bytes) throw new RequestError(413, 'body too large');
   try {
-    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
+    return parseUtf8Json(bytes);
   } catch {
     throw new RequestError(400, 'invalid JSON');
   }
