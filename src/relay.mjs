@@ -337,6 +337,11 @@ const TOOL_IMAGE_TYPE = /^image\/(png|jpeg|gif|webp)$/;
 const MAX_TURN_TOOLS = 24;
 const MAX_TOOL_IMAGE = 4_500_000;
 const MAX_TURN_IMAGE = 8_000_000;
+const MAX_PROMPT_IMAGES = 4;
+// A pasted image is base64 in the same body as the text it belongs to: the turn store's per-turn bytes, encoded, plus the
+// JSON around them. Nothing else on this relay accepts a body this large.
+const MAX_TURN_IMAGE_BYTES = 12_000_000;
+const MAX_TURN_BODY_BYTES = 32 * 1024 + MAX_TURN_IMAGE_BYTES;
 const clipText = (value, limit) => typeof value === 'string' ? value.slice(0, limit) : undefined;
 
 // The worker is the only source of tool transcripts, but the relay still bounds and reshapes what it stores and serves.
@@ -383,6 +388,38 @@ function relayTools(value) {
     return [tool];
   });
   return tools;
+}
+
+// What the browser may attach to a turn: the same four types, the same base64 alphabet, the same per-image characters and
+// per-turn bytes the tool-image path uses. The relay is the first process to see these bytes, so it bounds them here; the
+// worker checks the same bounds again and the turn store checks them before it writes a blob.
+function relayTurnImages(value) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > MAX_PROMPT_IMAGES) throw fail(400);
+  let budget = MAX_TURN_IMAGE;
+  return value.map(image => {
+    if (!image || typeof image !== 'object' || Array.isArray(image)) throw fail(400);
+    const { mimeType, data } = image;
+    if (typeof mimeType !== 'string' || !TOOL_IMAGE_TYPE.test(mimeType) ||
+        typeof data !== 'string' || data.length > MAX_TOOL_IMAGE || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) throw fail(400);
+    const bytes = Buffer.from(data, 'base64');
+    if (bytes.length === 0) throw fail(400);
+    if (bytes.length > budget) throw fail(413);
+    budget -= bytes.length;
+    return { mimeType, data };
+  });
+}
+// The prompt's images in a stored row are references - `{mimeType, index}` - exactly as a tool transcript's are: their
+// bytes are served by the image route of that turn. A row that carries inline data, or an index outside that route's own
+// range, is dropped rather than forwarded, because no read path here is allowed to carry base64.
+function relayPromptImages(value) {
+  if (!Array.isArray(value)) return [];
+  return value.slice(0, MAX_PROMPT_IMAGES).flatMap(image => {
+    if (!image || typeof image !== 'object' || Array.isArray(image) || !TOOL_IMAGE_TYPE.test(image.mimeType ?? '')) return [];
+    if (typeof image.data !== 'undefined') return [];
+    return Number.isSafeInteger(image.index) && image.index >= 0 && image.index <= 999
+      ? [{ mimeType: image.mimeType, index: image.index }] : [];
+  });
 }
 
 const LIVE_STATUS = new Set(['pending', 'running', 'done']);
@@ -472,8 +509,10 @@ function relayHistory(payload) {
         !['pending', 'done', 'failed'].includes(row.status)) return [];
     const tools = row.status === 'done' ? relayStoredTools(row.tools) : [];
     const live = row.status === 'pending' ? relayLive(row.live) : undefined;
+    const images = relayPromptImages(row.images);
     return [{
       id: row.id, text: row.text.slice(0, 4000), createdAt: row.createdAt.slice(0, 40), status: row.status,
+      ...(images.length > 0 && { images }),
       ...(row.status === 'pending' && { activity: row.activity === 'running' ? 'running' : 'queued' }),
       ...(row.status === 'done' && typeof row.reply === 'string' && { reply: row.reply.slice(0, 16000) }),
       ...(tools.length > 0 && { tools }),
@@ -1239,8 +1278,13 @@ async function web(req, res, path, search = '') {
       return respond(res, 200, await dashboardApi(owner, `/v1/dashboard/${operation}`, { method: 'POST', body, approval }));
     }
     if (req.method === 'POST' && path === '/api/turns') {
-      const body = await readJson(req);
-      if (!ownFields(body, 'id', 'text') || typeof body.id !== 'string' || !ID.test(body.id) || !isText(body.text)) throw fail(400);
+      const body = await readJson(req, MAX_TURN_BODY_BYTES);
+      // `images` is the one optional field beside the ID and the text: what the owner pasted. Its bounds are checked here
+      // before anything is forwarded, so an oversized or foreign type never reaches the pod that stores it.
+      const fields = ownFields(body, 'id', 'text') ? ['id', 'text']
+        : ownFields(body, 'id', 'text', 'images') ? ['id', 'text', 'images'] : undefined;
+      if (!fields || typeof body.id !== 'string' || !ID.test(body.id) || !isText(body.text)) throw fail(400);
+      const images = fields.includes('images') ? relayTurnImages(body.images) : [];
       // The relay mints Inbox continuation IDs, so a browser claiming one is refused here and never becomes a turn. The
       // worker refuses the same ID for defence in depth.
       if (INBOX_CONTINUATION.test(body.id)) throw fail(409);
@@ -1254,6 +1298,7 @@ async function web(req, res, path, search = '') {
       const targets = runtimes && owner.agent === runtimeAgent ? await runtimes.targets(owner.name) : [];
       const result = await worker(owner.agent, webTurnKey(owner, body.id), {
         sessionId: scope, text: body.text,
+        ...(images.length > 0 && { images }),
         ...(workSessionsEnabled(owner.agent) && { workSessions: true }),
         ...(targets.length > 0 && { runtimes: targets }),
       }, owner.name, body.id);

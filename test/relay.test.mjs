@@ -504,6 +504,23 @@ test('real relay and Pi worker processes: message recovery, private routing, web
   assert.equal(persisted.length, 5);
   assert.deepEqual(persisted.find(({ id }) => id === 'draft-tool')?.tools?.map(({ name }) => name), ['write_dashboard_draft']);
   assert.equal((await request(recoveredWeb, '/api/turns/parked', owner)).status, 404);
+  // A pasted image is admitted with its turn: the text is what the admission signs, the image rides beside it, the pod
+  // stores it, and it is served back from the same image route a tool's images use. None of its bytes come back in JSON.
+  const pixel = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8AAAwAB/AF+A0kAAAAASUVORK5CYII=';
+  const withImage = await request(recoveredWeb, '/api/turns', owner, 'POST',
+    { id: 'web-image', text: 'What is in this picture?', images: [{ mimeType: 'image/png', data: pixel }] }, mutation);
+  assert.equal(withImage.status, 200, await withImage.text());
+  const pictured = await until(async () => {
+    const row = (await history(recoveredWeb, owner)).find(({ id }) => id === 'web-image');
+    return row?.status === 'done' && row;
+  }, 'a turn with a pasted image completes');
+  assert.deepEqual(pictured.images, [{ mimeType: 'image/png', index: 900 }], 'the row names the prompt image, not its bytes');
+  const servedImage = await request(recoveredWeb, '/api/turn-image/web-image/900', owner);
+  assert.equal(servedImage.status, 200);
+  assert.equal(servedImage.headers.get('content-type'), 'image/png');
+  assert.deepEqual(Buffer.from(await servedImage.arrayBuffer()), Buffer.from(pixel, 'base64'));
+  assert.equal(JSON.stringify(await history(recoveredWeb, owner)).includes(pixel), false,
+    'no base64 of an attachment is part of the history');
   assert.equal(discordSent.length, 2, 'replayed gateway events do not send a second reply');
 });
 
@@ -755,4 +772,67 @@ test('web inbox answer opens exactly one continuation in the original conversati
   assert.equal(priorTurns[0], source.text);
   assert.equal(priorTurns.length, 2);
   assert.match(priorTurns[1], /Use Tuesday\./);
+});
+
+test('a pasted image is bounded here, forwarded with its turn, and never read back as base64', { timeout: 20000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'manolo-turn-images-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const accepted = [];
+  let turns = [];
+  // A stand-in for the pod: it records the admission it was handed and answers a history it was told to answer.
+  const mock = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    res.setHeader('content-type', 'application/json');
+    if (req.method === 'PUT' && req.url.startsWith('/v1/turns/')) {
+      accepted.push(JSON.parse(body));
+      res.statusCode = 202;
+      res.end(JSON.stringify({ status: 'pending' }));
+    } else if (req.url === '/v1/conversations') {
+      res.end(JSON.stringify({ turns }));
+    } else if (req.method === 'GET' && req.url.startsWith('/v1/turns/')) {
+      res.end(JSON.stringify({ status: 'pending' }));
+    } else {
+      res.writeHead(404).end();
+    }
+  });
+  mock.listen(0, '127.0.0.1');
+  await once(mock, 'listening');
+  t.after(() => mock.close());
+  const base = addr(mock.address().port);
+  const env = { PRIMARY_TOKEN: secret(), OWNER_PASSWORD: secret() };
+  const config = join(root, 'relay.json');
+  await writeFile(config, JSON.stringify({
+    agents: { primary: { url: base, tokenEnv: 'PRIMARY_TOKEN' } },
+    owners: { owner: { agent: 'primary', passwordEnv: 'OWNER_PASSWORD' } }, routes: [], inbox: [],
+  }));
+  const relay = start(t, 'relay', { ...env, MANOLO_RELAY_CONFIG: config, MANOLO_DATA_DIR: root,
+    MANOLO_TELEGRAM_TOKEN: '123456:fixture-key-not-real', MANOLO_TELEGRAM_BASE_URL: base,
+    PORT: '0', MANOLO_INTERNAL_PORT: '0' });
+  const web = addr(await relay.port(/web listening on .*:(\d+)/));
+  const auth = basic('owner', env.OWNER_PASSWORD);
+  const mutation = { 'x-manolo-request': '1' };
+  const png = Buffer.from('a small png').toString('base64');
+  const submit = (id, images) => request(web, '/api/turns', auth, 'POST', { id, text: 'What is this?', images }, mutation);
+  const sent = await submit('web-image', [{ mimeType: 'image/png', data: png }]);
+  const sentBody = await sent.text();
+  assert.equal(sent.status, 200, sentBody);
+  assert.deepEqual(JSON.parse(sentBody), { status: 'pending', activity: 'queued' });
+  // Forwarded exactly as the browser sent it, beside the text and the client-visible ID - the relay adds nothing.
+  assert.deepEqual(accepted.at(-1), { sessionId: accepted.at(-1).sessionId, text: 'What is this?', clientId: 'web-image',
+    images: [{ mimeType: 'image/png', data: png }] });
+  assert.match(accepted.at(-1).sessionId, /^[0-9a-f]{64}$/);
+  // The same bounds the tool path uses, refused here so nothing unbounded is ever forwarded.
+  assert.equal((await submit('bad-type', [{ mimeType: 'image/svg+xml', data: png }])).status, 400);
+  assert.equal((await submit('bad-base64', [{ mimeType: 'image/png', data: 'not base64!' }])).status, 400);
+  assert.equal((await submit('empty-image', [{ mimeType: 'image/png', data: '' }])).status, 400);
+  assert.equal((await submit('too-many', Array.from({ length: 5 }, () => ({ mimeType: 'image/png', data: png })))).status, 400);
+  assert.equal((await submit('too-big', [{ mimeType: 'image/png', data: 'A'.repeat(4_500_001) }])).status, 400);
+  assert.equal(accepted.length, 1, 'a refused attachment is never forwarded');
+  // A read path carries references only: a row that offers inline bytes, or a type this route does not serve, loses them.
+  turns = [{ id: 'web-image', text: 'What is this?', createdAt: new Date(0).toISOString(), status: 'done', reply: 'A picture.',
+    images: [{ mimeType: 'image/png', index: 900 }, { mimeType: 'image/png', data: png }, { mimeType: 'image/svg+xml', index: 901 }] }];
+  const history = (await (await request(web, '/api/turns', auth)).json()).turns;
+  assert.deepEqual(history.find(row => row.id === 'web-image').images, [{ mimeType: 'image/png', index: 900 }]);
+  assert.equal(JSON.stringify(history).includes(png), false, 'no base64 of an attachment reaches the browser with history');
 });

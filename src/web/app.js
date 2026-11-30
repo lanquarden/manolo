@@ -867,6 +867,35 @@ function renderThinking(thinking) {
   return details;
 }
 
+// The prompt's own images: the ones the owner pasted into the composer. A turn this browser is still showing from memory
+// carries the preview of the bytes it just sent; one loaded from history carries only the index the turn store filed them
+// under, and those bytes come from the same image route a tool's images do. No base64 of an attachment is ever part of
+// history or of the transcript the model answered.
+function renderPromptImages(images, id) {
+  const list = document.createElement('ul');
+  list.className = 'chat-prompt-images';
+  for (const image of images) {
+    const item = document.createElement('li');
+    const img = document.createElement('img');
+    img.src = Number.isSafeInteger(image.index)
+      ? `/api/turn-image/${encodeURIComponent(id)}/${image.index}`
+      : String(image.preview ?? '');
+    img.alt = 'Image attached to this message';
+    img.loading = 'lazy';
+    item.append(img);
+    list.append(item);
+  }
+  return list;
+}
+
+function renderPrompt(text, images, id) {
+  const prompt = document.createElement('div');
+  prompt.className = 'chat-prompt plain-text';
+  prompt.append(textNode('p', text));
+  if (Array.isArray(images) && images.length > 0) prompt.append(renderPromptImages(images, id));
+  return prompt;
+}
+
 function renderToolImage(src) {
   const frame = document.createElement('figure');
   frame.className = 'tool-image';
@@ -972,12 +1001,12 @@ function renderHistory() {
     chatRows.delete(id);
   }
   for (const turn of visible) {
-    const { id, text } = turn;
+    const { id, text, images } = turn;
     let view = chatRows.get(id);
     if (!view) {
       const row = document.createElement('li');
       row.className = 'chat-turn';
-      const prompt = textNode('div', text, 'chat-prompt plain-text');
+      const prompt = renderPrompt(text, images, id);
       const answer = renderChatAnswer(turn);
       const links = document.createElement('div');
       links.className = 'chat-session-links';
@@ -989,7 +1018,12 @@ function renderHistory() {
       renderChatSessionLinks(id, view);
     } else if (view.turn !== turn) {
       // Keep work links intact (including keyboard focus) while live chat updates the answer.
-      view.prompt.textContent = text;
+      // The prompt is rebuilt only when it changed, so a poll that only advances the answer does not reload its images.
+      if (view.turn.text !== text || view.turn.images !== images) {
+        const prompt = renderPrompt(text, images, id);
+        view.prompt.replaceWith(prompt);
+        view.prompt = prompt;
+      }
       const answer = renderChatAnswer(turn);
       view.answer.replaceWith(answer);
       view.answer = answer;
@@ -1140,8 +1174,11 @@ async function runTurn(turn, submit) {
   chatStatus.textContent = 'Waiting for Manolo…';
   const { id, text } = turn;
   const path = `/api/turns/${encodeURIComponent(id)}`;
+  // Only the bytes this page still holds go back on the wire: a turn rebuilt from history carries indices, and its images
+  // are already stored.
+  const images = (turn.images ?? []).filter(image => typeof image.data === 'string').map(({ mimeType, data }) => ({ mimeType, data }));
   try {
-    let result = submit ? await api('/api/turns', 'POST', { id, text }) : await api(path);
+    let result = submit ? await api('/api/turns', 'POST', { id, text, ...(images.length > 0 && { images }) }) : await api(path);
     recordTurnStatus(id, result);
     // Stream while the turn runs: poll the relay faster than history refreshes, but never more than the window.
     const deadline = performance.now() + POLL_WINDOW_MS;
@@ -1174,6 +1211,102 @@ async function runTurn(turn, submit) {
 }
 
 const chatForm = byId('chat-form');
+const attachmentsList = byId('chat-attachments');
+
+// What a pasted image is held to, in the same bounds the turn store enforces: four of the types the image route serves,
+// base64 within its per-image characters and its per-turn bytes. The browser refuses here so the owner is told why, not so
+// the bounds are enforced: the relay and the pod check them again.
+const PROMPT_IMAGE_TYPES = new Map([
+  ['image/png', 'PNG'], ['image/jpeg', 'JPEG'], ['image/gif', 'GIF'], ['image/webp', 'WebP'],
+]);
+const MAX_PROMPT_IMAGES = 4;
+const MAX_PROMPT_IMAGE_CHARS = 4_500_000;
+const MAX_PROMPT_IMAGE_BYTES = 8_000_000;
+// The bytes the composer is holding. They live in this page only: nothing is written to storage, history or a transcript.
+let attachments = [];
+
+const base64Chars = bytes => Math.ceil(bytes / 3) * 4;
+const attachmentBytes = () => attachments.reduce((total, image) => total + image.bytes, 0);
+
+// Why an image cannot be attached, or nothing when it can. One plain sentence for the owner, never silence.
+function attachmentRefusal(file) {
+  if (!PROMPT_IMAGE_TYPES.has(file.type)) return `That image is not supported. Attach a ${[...PROMPT_IMAGE_TYPES.values()].join(', ')}.`;
+  if (file.size === 0) return 'That image is empty.';
+  if (base64Chars(file.size) > MAX_PROMPT_IMAGE_CHARS) return 'That image is too large. Attach an image under about 3 MB.';
+  if (attachmentBytes() + file.size > MAX_PROMPT_IMAGE_BYTES) return 'Those images are too large together. Attach fewer or smaller images.';
+  if (attachments.length >= MAX_PROMPT_IMAGES) return `You can attach up to ${MAX_PROMPT_IMAGES} images to one message.`;
+  return '';
+}
+
+function renderAttachments() {
+  attachmentsList.replaceChildren(...attachments.map((image, index) => {
+    const item = document.createElement('li');
+    item.className = 'chat-attachment';
+    const preview = document.createElement('img');
+    preview.src = image.preview;
+    preview.alt = '';
+    const name = textNode('span', image.name || `${PROMPT_IMAGE_TYPES.get(image.mimeType)} image`, 'chat-attachment-name');
+    const remove = textNode('button', 'Remove', 'chat-attachment-remove');
+    remove.type = 'button';
+    remove.setAttribute('aria-label', `Remove ${image.name || 'attached image'} ${index + 1}`);
+    remove.addEventListener('click', () => {
+      attachments = attachments.filter(each => each !== image);
+      renderAttachments();
+      chatInput.focus();
+    });
+    item.append(preview, name, remove);
+    return item;
+  }));
+  attachmentsList.hidden = attachments.length === 0;
+}
+
+const readImage = file => new Promise((resolve, reject) => {
+  const reader = new FileReader();
+  reader.onload = () => resolve(String(reader.result));
+  reader.onerror = () => reject(reader.error ?? new Error('Unreadable image'));
+  reader.readAsDataURL(file);
+});
+
+async function attach(files) {
+  const refusals = [];
+  for (const file of files) {
+    const refusal = attachmentRefusal(file);
+    if (refusal) {
+      refusals.push(refusal);
+      continue;
+    }
+    try {
+      const url = await readImage(file);
+      const separator = url.indexOf(',');
+      // Only the base64 a data URL carries is an image this composer can send; anything else is reported, not dropped.
+      if (separator < 0 || !url.slice(0, separator).endsWith(';base64')) throw new Error('Unreadable image');
+      const data = url.slice(separator + 1);
+      if (data.length > MAX_PROMPT_IMAGE_CHARS) {
+        refusals.push('That image is too large. Attach an image under about 3 MB.');
+        continue;
+      }
+      attachments.push({ mimeType: file.type, data, preview: url, name: file.name, bytes: file.size });
+    } catch {
+      refusals.push('That image could not be read. Try pasting it again.');
+    }
+  }
+  renderAttachments();
+  // The refusal is spoken through the same role=status line every other composer message uses.
+  if (refusals.length > 0) chatStatus.textContent = refusals.join(' ');
+}
+
+chatInput.addEventListener('paste', (event) => {
+  // Every pasted file is considered, so a type this composer does not take is refused out loud rather than ignored.
+  const files = [...(event.clipboardData?.items ?? [])]
+    .filter(item => item.kind === 'file')
+    .map(item => item.getAsFile())
+    .filter(file => file !== null);
+  if (files.length === 0) return;
+  // The pasted image is this composer's, not the textarea's: pasted text still inserts as it did.
+  event.preventDefault();
+  void attach(files);
+});
+
 chatInput.addEventListener('keydown', (event) => {
   if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) {
     event.preventDefault();
@@ -1193,13 +1326,17 @@ chatForm.addEventListener('submit', (event) => {
     chatStatus.textContent = 'Chat requires HTTPS or localhost.';
     return;
   }
-  const turn = { id, text, status: 'pending', activity: 'queued' };
+  const images = attachments.map(({ mimeType, data }) => ({ mimeType, data }));
+  const turn = { id, text, status: 'pending', activity: 'queued',
+    ...(images.length > 0 && { images: attachments.map(({ mimeType, data, preview }) => ({ mimeType, data, preview })) }) };
   // Written before the request, because the window this closes is the request being lost: a reload between here and the
   // reply has to find the ID that was sent.
   rememberPending({ id, text });
   turns.set(turn.id, turn);
   unconfirmedTurn = turn;
   chatInput.value = '';
+  attachments = [];
+  renderAttachments();
   renderHistory();
   void runTurn(turn, true);
 });
