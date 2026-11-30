@@ -476,7 +476,7 @@ body.login-page {
 #cancel-task { justify-self: start; }
 #task-history-more { margin-top: .7rem; }
 #task-history-more[hidden] { display: none; }
-.task-notices { display: grid; gap: .4rem; margin: .8rem 0 0; padding: 0; list-style: none; }
-.task-notices:empty { display: none; }
-.task-notice { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .7rem; padding: .5rem .8rem; border: 1px dashed var(--line); border-radius: .6rem; color: var(--muted); font-size: .84rem; }
-.task-notice .plain-text { flex: 1 1 14rem; min-inline-size: 0; overflow-wrap: anywhere; }
+/* A Task notice sits where it happened in the conversation, so it reads in time order with the turns around it. */
+#chat-log > .task-notice { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .7rem; padding: .5rem .8rem; border: 1px dashed var(--line); border-radius: .6rem; color: var(--muted); font-size: .84rem; }
+#chat-log > .task-notice .plain-text { flex: 1 1 14rem; min-inline-size: 0; overflow-wrap: anywhere; }
+#chat-log > .task-notice time { font-variant-numeric: tabular-nums; }

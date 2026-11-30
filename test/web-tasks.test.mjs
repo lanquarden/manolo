@@ -132,7 +132,11 @@ test('the Tasks view groups active work, filters and pages history, answers the 
     }
     if (url === '/api/session') return json({ user: 'owner', agent: 'browser', via: 'cookie', browser: false });
     if (url === '/api/dashboard') return json({ history: [] });
-    if (url === '/api/turns') return json({ turns: [] });
+    // One finished turn between the two Task events, so the timeline has something to interleave with.
+    if (url === '/api/turns') {
+      return json({ turns: [{ id: 'c'.repeat(32), text: 'Start the summary.', status: 'done', reply: 'On it.',
+        createdAt: '2026-01-01T11:01:30.000Z' }] });
+    }
     if (url === '/api/inbox') {
       return json({
         messages: [],
@@ -213,11 +217,13 @@ test('the Tasks view groups active work, filters and pages history, answers the 
   const openTab = await openBrowser(t);
   const { run } = await openTab(url);
   await waitFor(run, `document.querySelector('#session-user')?.dataset.state === 'signed-in'`);
-  await waitFor(run, `document.querySelector('#task-notices')?.childElementCount === 2`);
+  await waitFor(run, `document.querySelectorAll('#chat-log > .task-notice').length === 2 && document.querySelectorAll('#chat-log > .chat-turn').length === 1`);
 
-  // 1. The chat carries durable Task notices with a way into the Task, not a synthetic user turn.
-  assert.equal(await run(`document.querySelector('#chat-log').childElementCount`), 0);
-  assert.deepEqual(await run(`[...document.querySelectorAll('#task-notices .task-notice .plain-text')].map(node => node.textContent)`), [
+  // 1. A durable Task notice takes its place in the conversation by time, with a way into the Task, not a synthetic
+  // user turn and not a strip above the composer.
+  assert.deepEqual(await run(`[...document.querySelectorAll('#chat-log > li')].map(node => node.classList.contains('task-notice') ? 'notice' : 'turn')`),
+    ['notice', 'turn', 'notice']);
+  assert.deepEqual(await run(`[...document.querySelectorAll('#chat-log > .task-notice .plain-text')].map(node => node.textContent)`), [
     'Task “Pick a moving date” is waiting for input: Which weekday suits you?',
     'Task “Old report” finished.',
   ]);
@@ -338,7 +344,7 @@ test('the Tasks view groups active work, filters and pages history, answers the 
 
   // 8. A notice opens its Task even when it is not on the loaded History page.
   await run(`document.getElementById('chat-tab').click()`);
-  await run(`[...document.querySelectorAll('#task-notices .task-notice button')].at(-1).click()`);
+  await run(`[...document.querySelectorAll('#chat-log > .task-notice button')].at(-1).click()`);
   await waitFor(run, `document.getElementById('tasks-panel').hidden === false && document.getElementById('task-detail-title').textContent === 'Old report'`);
   await waitFor(run, `document.getElementById('task-detail-meta').textContent.includes('Outcome: Sent the summary.')`);
   assert.equal(await run(`document.getElementById('cancel-task').hidden`), true);

@@ -971,7 +971,7 @@ function renderHistory() {
     row.remove();
     chatRows.delete(id);
   }
-  for (const [index, turn] of visible.entries()) {
+  for (const turn of visible) {
     const { id, text } = turn;
     let view = chatRows.get(id);
     if (!view) {
@@ -995,10 +995,84 @@ function renderHistory() {
       view.answer = answer;
       view.turn = turn;
     }
-    const atIndex = chatLog.children[index];
-    if (view.row !== atIndex) chatLog.insertBefore(view.row, atIndex ?? null);
   }
-  chatEmpty.hidden = !historyLoaded || visible.length > 0;
+  timelineTurns = visible;
+  renderTimeline();
+}
+
+// A Task notice is a recorded event with its own time, so it belongs between the turns it fell between instead of in a
+// strip above the composer. One list holds both kinds of row, and each keeps its node while its content is refreshed, so
+// a notice a reader is about to click does not move out from under the pointer.
+let timelineTurns = [];
+let taskNotices = [];
+const noticeRows = new Map();
+
+const noticeKey = notice => `${notice.taskId}\u0000${notice.createdAt}\u0000${notice.text}`;
+const eventTime = value => {
+  const at = Date.parse(value ?? '');
+  return Number.isNaN(at) ? undefined : at;
+};
+
+function noticeRow(notice) {
+  const key = noticeKey(notice);
+  const cached = noticeRows.get(key);
+  if (cached) return cached;
+  const row = document.createElement('li');
+  row.className = 'task-notice';
+  const time = new Date(notice.createdAt);
+  const stamp = textNode('time', Number.isNaN(time.getTime()) ? '' : time.toLocaleString());
+  if (!Number.isNaN(time.getTime())) stamp.dateTime = time.toISOString();
+  const view = textNode('button', 'View task');
+  view.type = 'button';
+  view.addEventListener('click', () => void openTaskById(notice.taskId));
+  row.append(stamp, textNode('span', notice.text, 'plain-text'), view);
+  noticeRows.set(key, row);
+  return row;
+}
+
+function setTaskNotices(notices) {
+  taskNotices = notices;
+  const live = new Set(notices.map(noticeKey));
+  for (const key of noticeRows.keys()) if (!live.has(key)) noticeRows.delete(key);
+}
+
+// A row with no usable timestamp keeps its arrival order at the end, rather than sorting as if it came from 1970.
+function timelineOrder(a, b) {
+  if (a.at === undefined || b.at === undefined) return a.at === b.at ? 0 : a.at === undefined ? 1 : -1;
+  return a.at - b.at;
+}
+
+function timelineNodes() {
+  const items = [
+    ...timelineTurns.flatMap(turn => {
+      const view = chatRows.get(turn.id);
+      return view ? [{ at: eventTime(turn.createdAt), row: view.row }] : [];
+    }),
+    ...taskNotices.map(notice => ({ at: eventTime(notice.createdAt), row: noticeRow(notice) })),
+  ];
+  return items
+    .map((item, index) => ({ ...item, index }))
+    .sort((a, b) => timelineOrder(a, b) || a.index - b.index)
+    .map(item => item.row);
+}
+
+function renderTimeline() {
+  // Move only the rows that are out of place: insertBefore re-inserts a node even when it is already in the list, and
+  // that would drop the focus of a button a reader is on.
+  let cursor = chatLog.firstElementChild;
+  for (const row of timelineNodes()) {
+    if (row === cursor) {
+      cursor = row.nextElementSibling;
+      continue;
+    }
+    chatLog.insertBefore(row, cursor);
+  }
+  while (cursor) {
+    const next = cursor.nextElementSibling;
+    cursor.remove();
+    cursor = next;
+  }
+  chatEmpty.hidden = !historyLoaded || timelineTurns.length > 0 || taskNotices.length > 0;
   scrollChatToEnd();
 }
 
@@ -2103,28 +2177,15 @@ function renderInboxTaskItems(items) {
 
 // Durable Task notices in the originating conversation: recorded events, never a synthetic chat turn.
 async function refreshTaskNotices() {
-  const list = byId('task-notices');
   try {
     const { events } = await api(`${TASKS_PATH}/events`);
     if (!Array.isArray(events)) throw new Error('Unexpected task events');
-    const rows = events.slice(-10).map(event => {
-      if (!validTaskId(event.taskId) || typeof event.text !== 'string') return undefined;
-      const row = document.createElement('li');
-      row.className = 'task-notice';
-      const time = new Date(event.createdAt);
-      const stamp = textNode('time', Number.isNaN(time.getTime()) ? '' : time.toLocaleString());
-      if (!Number.isNaN(time.getTime())) stamp.dateTime = time.toISOString();
-      const view = textNode('button', 'View task');
-      view.type = 'button';
-      view.addEventListener('click', () => void openTaskById(event.taskId));
-      row.append(stamp, textNode('span', event.text, 'plain-text'), view);
-      return row;
-    }).filter(Boolean);
-    list.replaceChildren(...rows);
+    setTaskNotices(events.slice(-10).filter(event => validTaskId(event.taskId) && typeof event.text === 'string'));
   } catch {
     // An older relay has no task notices; the chat stays as it is.
-    list.replaceChildren();
+    setTaskNotices([]);
   }
+  renderTimeline();
 }
 
 void refreshInbox();
