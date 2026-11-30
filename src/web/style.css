@@ -140,6 +140,9 @@ textarea::placeholder { color: var(--muted); }
 .chat-user, .chat-prompt { justify-self: end; }
 .chat-user, .chat-answer strong { color: var(--muted); font-size: .8rem; font-weight: 650; }
 .chat-prompt { min-width: 0; max-width: min(90%, 38rem); padding: .65rem .9rem; border: 1px solid var(--line); border-radius: .85rem .85rem .25rem .85rem; background: var(--raised); }
+.chat-prompt p { margin: 0; }
+.chat-prompt-images { display: flex; flex-wrap: wrap; gap: .35rem; margin: .5rem 0 0; padding: 0; list-style: none; }
+.chat-prompt-images img { display: block; max-width: 100%; max-height: 18rem; border: 1px solid var(--line); border-radius: .5rem; }
 .chat-answer { position: relative; display: grid; gap: .2rem; margin-top: .85rem; padding-inline-start: 2.25rem; min-width: 0; }
 .chat-answer::before { content: "M"; position: absolute; inset: 0 auto auto 0; display: grid; place-items: center; inline-size: 1.6rem; block-size: 1.6rem; border-radius: .44rem; color: var(--violet); background: var(--violet-wash); font-size: .76rem; font-weight: 700; }
 .chat-answer strong { min-height: 1.6rem; align-content: center; color: var(--ink); }
@@ -173,6 +176,13 @@ textarea::placeholder { color: var(--muted); }
 
 .composer-wrap { width: 100%; max-width: var(--measure); margin: 0 auto; padding: .3rem 1rem max(.45rem, env(safe-area-inset-bottom)); }
 .composer { display: grid; border: 1px solid var(--line); border-radius: .85rem; background: var(--surface); }
+/* The images the owner attached, above the text they belong to. Each chip is a picture, its name and one button that
+   removes it; the button is a real button, so it is reachable by Tab and operable by Enter or Space. */
+.chat-attachments { display: flex; flex-wrap: wrap; gap: .4rem; margin: 0; padding: .55rem .6rem 0; list-style: none; }
+.chat-attachment { display: flex; align-items: center; gap: .45rem; max-width: 100%; padding: .25rem .3rem .25rem .25rem; border: 1px solid var(--line); border-radius: .55rem; background: var(--raised); }
+.chat-attachment img { display: block; inline-size: 1.9rem; block-size: 1.9rem; border-radius: .35rem; object-fit: cover; }
+.chat-attachment-name { min-width: 0; max-width: 12rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: .78rem; }
+.chat-attachment-remove { flex: none; min-height: 1.7rem; padding: 0 .45rem; border: 1px solid var(--line); border-radius: .4rem; background: var(--surface); color: var(--ink); font-size: .76rem; }
 .composer:focus-within { border-color: var(--focus); }
 .composer textarea { min-height: 3.2rem; max-height: min(26dvh, 12rem); padding: .75rem .9rem .3rem; border: 0; background: transparent; resize: none; outline: none; }
 .composer-actions { display: flex; justify-content: space-between; align-items: center; gap: .5rem; padding: .25rem .55rem .55rem .9rem; }

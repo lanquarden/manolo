@@ -331,3 +331,50 @@ test('a replay stamps no notices, whatever notice set it offers', t => {
   store.admit({ owner: 'owner', agent: 'primary', clientId: 't3', text: 'third', notices: [5, 5] });
   assert.deepEqual(store.notices({ owner: 'owner', agent: 'primary', id: 't3' }), [5]);
 });
+
+test('a pasted image is stored with its turn, referenced without its bytes, and no transcript clears it', t => {
+  const { store } = opened(t);
+  const id = turnId('owner', 'primary', 'pasted');
+  const first = png('one');
+  const second = png('two');
+  const scope = { owner: 'owner', agent: 'primary', id: 'pasted' };
+  store.admit({ owner: 'owner', agent: 'primary', clientId: 'pasted', text: 'look at this', images: [first, second] });
+  const refs = [{ mimeType: 'image/png', index: 900 }, { mimeType: 'image/png', index: 901 }];
+  // The row names the prompt's images and carries none of their bytes.
+  const entry = store.entry(scope);
+  assert.deepEqual(entry.images, refs);
+  assert.equal(JSON.stringify(entry).includes(first.data), false);
+  assert.equal(JSON.stringify(store.history({ owner: 'owner', agent: 'primary' })).includes(first.data), false);
+  assert.deepEqual([...store.image({ ...scope, index: 900 }).data], [...Buffer.from('one')]);
+  assert.deepEqual([...store.image({ ...scope, index: 901 }).data], [...Buffer.from('two')]);
+  // The same turn replayed with the same images is the same admission; a different set is an ambiguous replay.
+  store.admit({ owner: 'owner', agent: 'primary', clientId: 'pasted', text: 'look at this', images: [first, second] });
+  assert.equal(store.db.prepare('SELECT count(*) AS n FROM turn_images WHERE turn_seq=?').get(id).n, 2, 'the replay stored nothing twice');
+  assert.throws(() => store.admit({ owner: 'owner', agent: 'primary', clientId: 'pasted', text: 'look at this', images: [png('other')] }),
+    { statusCode: 409 });
+  assert.throws(() => store.admit({ owner: 'owner', agent: 'primary', clientId: 'pasted', text: 'look at this' }), { statusCode: 409 });
+  // A tool result occupies the tool range only: it can neither land on a prompt index nor clear one.
+  store.advance({ id, state: 'done', output: 'seen', tools: [{ name: 'read', status: 'ok', images: [png('tool')] }] });
+  assert.deepEqual(store.turn(scope).tools, [{ name: 'read', status: 'ok', images: [{ mimeType: 'image/png', index: 0 }] }]);
+  assert.deepEqual([...store.image({ ...scope, index: 900 }).data], [...Buffer.from('one')]);
+  // A transcript that names no image at all clears the tool range and leaves the owner's attachments alone.
+  store.advance({ id, state: 'done', output: 'again', tools: [{ name: 'bash', status: 'ok' }] });
+  assert.equal(store.image({ ...scope, index: 0 }), undefined);
+  assert.equal(store.image({ ...scope, index: 900 }).mimeType, 'image/png');
+  assert.deepEqual(store.entry(scope).images, refs, 'the row still knows which indices are the prompt\'s');
+  // Bounded like the tool path: type, alphabet, per-image characters, per-turn bytes and count, all refused before a write.
+  const admitWith = images => store.admit({ owner: 'owner', agent: 'primary', clientId: 'refused', text: 'x', images });
+  assert.throws(() => admitWith([{ mimeType: 'image/svg+xml', data: first.data }]), { statusCode: 400 });
+  assert.throws(() => admitWith([{ mimeType: 'image/png', data: 'not base64!' }]), { statusCode: 400 });
+  assert.throws(() => admitWith([{ mimeType: 'image/png', data: '' }]), { statusCode: 400 });
+  assert.throws(() => admitWith([{ mimeType: 'image/png', data: 'A'.repeat(4_500_001) }]), { statusCode: 400 });
+  assert.throws(() => admitWith([first, first, first, first, first]), { statusCode: 400 });
+  assert.throws(() => admitWith([png('x'), 'not an image']), { statusCode: 400 });
+  const big = Buffer.alloc(3_000_000, 7).toString('base64');
+  assert.throws(() => admitWith([{ mimeType: 'image/png', data: big }, { mimeType: 'image/png', data: big },
+    { mimeType: 'image/png', data: big }]), { statusCode: 413 });
+  assert.equal(store.row({ owner: 'owner', agent: 'primary', id: 'refused' }), undefined, 'a refused image writes no row');
+  // A turn without images is exactly the turn it always was.
+  store.admit({ owner: 'owner', agent: 'primary', clientId: 'plain', text: 'no image' });
+  assert.deepEqual(store.entry({ owner: 'owner', agent: 'primary', id: 'plain' }).images, undefined);
+});
