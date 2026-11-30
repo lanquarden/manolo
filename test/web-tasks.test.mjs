@@ -104,12 +104,13 @@ const events = [
   { taskId: history[2].id, kind: 'outcome', text: 'Task “Old report” finished.', createdAt: '2026-01-01T11:02:00.000Z' },
 ];
 const responses = [];
+const sentTurns = [];
 const cancellations = [];
 const listRequests = [];
 const detailedRequests = [];
 
-test('the Tasks view groups active work, filters and pages history, answers the newest Task item, and shows durable notices', {
-  skip: missingChromium && 'chromium unavailable (set CHROMIUM_BIN)', timeout: 40_000,
+test('the Tasks view groups active work, filters and pages history, answers the newest Task item, shows durable notices, and sends a pasted image', {
+  skip: missingChromium && 'chromium unavailable (set CHROMIUM_BIN)', timeout: 50_000,
 }, async (t) => {
   const assets = new Map(await Promise.all([
     ['/', 'index.html', 'text/html'], ['/app.js', 'app.js', 'text/javascript'], ['/style.css', 'style.css', 'text/css'],
@@ -133,6 +134,12 @@ test('the Tasks view groups active work, filters and pages history, answers the 
     if (url === '/api/session') return json({ user: 'owner', agent: 'browser', via: 'cookie', browser: false });
     if (url === '/api/dashboard') return json({ history: [] });
     // One finished turn between the two Task events, so the timeline has something to interleave with.
+    if (url === '/api/turns' && method === 'POST') {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      sentTurns.push(JSON.parse(body));
+      return json({ id: sentTurns.at(-1).id, status: 'done', text: 'Got the picture.' });
+    }
     if (url === '/api/turns') {
       return json({ turns: [{ id: 'c'.repeat(32), text: 'Start the summary.', status: 'done', reply: 'On it.',
         createdAt: '2026-01-01T11:01:30.000Z' }] });
@@ -348,4 +355,33 @@ test('the Tasks view groups active work, filters and pages history, answers the 
   await waitFor(run, `document.getElementById('tasks-panel').hidden === false && document.getElementById('task-detail-title').textContent === 'Old report'`);
   await waitFor(run, `document.getElementById('task-detail-meta').textContent.includes('Outcome: Sent the summary.')`);
   assert.equal(await run(`document.getElementById('cancel-task').hidden`), true);
+
+  // 9. A pasted image becomes a chip in the composer, and the turn it is sent with carries the bytes. The paste is a
+  // real ClipboardEvent over a DataTransfer, which is the shape the composer listens for, not a call into its handler.
+  await run(`document.getElementById('chat-tab').click()`);
+  const claimed = await run(`(() => {
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const bytes = Uint8Array.from(atob(png), character => character.charCodeAt(0));
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([bytes], 'tiny.png', { type: 'image/png' }));
+    const paste = new ClipboardEvent('paste', { clipboardData: transfer, bubbles: true, cancelable: true });
+    document.getElementById('chat-text').dispatchEvent(paste);
+    return paste.defaultPrevented;
+  })()`);
+  assert.equal(claimed, true, 'the composer takes the pasted image instead of letting it into the textarea');
+  await waitFor(run, `document.querySelectorAll('#chat-attachments .chat-attachment').length === 1`);
+  assert.equal(await run(`document.getElementById('chat-attachments').hidden`), false);
+  assert.equal(await run(`document.querySelector('#chat-attachments .chat-attachment img').src.startsWith('data:image/png;base64,')`), true);
+  assert.equal(await run(`document.querySelector('#chat-attachments .chat-attachment-name').textContent`), 'tiny.png');
+  await run(`document.getElementById('chat-text').value = 'Look at this'`);
+  await run(`document.getElementById('chat-form').requestSubmit()`);
+  await waitFor(run, `document.getElementById('chat-log').textContent.includes('Got the picture.')`);
+  assert.equal(sentTurns.length, 1);
+  assert.equal(sentTurns[0].text, 'Look at this');
+  assert.equal(sentTurns[0].images?.length, 1, 'the request body carries the pasted image');
+  assert.equal(sentTurns[0].images[0].mimeType, 'image/png');
+  assert.equal(Buffer.from(sentTurns[0].images[0].data, 'base64').subarray(1, 4).toString(), 'PNG');
+  assert.equal(await run(`document.querySelectorAll('#chat-attachments .chat-attachment').length`), 0, 'the chip is cleared once sent');
+  assert.equal(await run(`document.querySelector('#chat-log .chat-prompt-images img').src.startsWith('data:image/png;base64,')`), true,
+    'the sent turn previews the bytes this page still holds');
 });
