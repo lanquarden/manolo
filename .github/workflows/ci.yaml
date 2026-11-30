@@ -88,9 +88,10 @@ jobs:
             echo "\`$IMAGE@$digest\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  approve:
-    name: Workspace approval
-    needs: image
+  workspace-preview:
+    name: Workspace preview (unsigned)
+    needs: test
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -102,43 +103,51 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "24"
-      - name: Name the workspace bundle
-        id: bundle
-        run: |
-          id=$(node --input-type=module <<'EOF'
-          import { execFileSync } from 'node:child_process';
-          import { workspaceBundle } from './src/workspace-release.mjs';
-          const revision = process.env.GITHUB_SHA;
-          const { id } = workspaceBundle(name => execFileSync('git', ['show', `${revision}:src/web/${name}`]));
-          process.stdout.write(id);
-          EOF
-          )
-          echo "id=$id" >> "$GITHUB_OUTPUT"
-          echo "bundle: $id"
-      - name: Sign the bundle
+          package-manager-cache: false
+      # Treat PR output as untrusted: use an isolated preview harness, never the live owner origin.
+      - name: Build the unsigned workspace artifact
+        run: node tools/workspace-artifact.mjs build "$GITHUB_SHA" > "$RUNNER_TEMP/workspace.json"
+      - name: Upload the preview
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workspace-preview-${{ github.sha }}
+          path: ${{ runner.temp }}/workspace.json
+          if-no-files-found: error
+          retention-days: 7
+
+  workspace:
+    name: Workspace artifact (signed)
+    needs: test
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Build and sign the workspace artifact
         env:
           KEY: ${{ secrets.MANOLO_WORKSPACE_SIGNING_KEY }}
         run: |
           if [ -z "$KEY" ]; then
-            echo "::warning::MANOLO_WORKSPACE_SIGNING_KEY is not set; no workspace approval was produced."
-            exit 0
+            echo "::error::MANOLO_WORKSPACE_SIGNING_KEY is not set; cannot publish a signed workspace artifact."
+            exit 1
           fi
           umask 077
-          printf '%s\n' "$KEY" > "$RUNNER_TEMP/workspace-key.pem"
-          node tools/sign-workspace.mjs "$GITHUB_SHA" "$RUNNER_TEMP/workspace-key.pem" \
-            > "$RUNNER_TEMP/workspace-${{ steps.bundle.outputs.id }}.sig"
-          {
-            echo "### Workspace approval"
-            echo
-            echo "\`workspace-${{ steps.bundle.outputs.id }}.sig\`"
-            echo
-            echo '```'
-            cat "$RUNNER_TEMP/workspace-${{ steps.bundle.outputs.id }}.sig"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-      - name: Upload the approval
+          key_file=$(mktemp "$RUNNER_TEMP/workspace-key.XXXXXX")
+          trap 'rm -f -- "$key_file"' EXIT
+          printf '%s\n' "$KEY" > "$key_file"
+          unset KEY
+          node tools/workspace-artifact.mjs build "$GITHUB_SHA" "$key_file" > "$RUNNER_TEMP/workspace.json"
+      - name: Upload the signed artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: workspace-approval
-          path: ${{ runner.temp }}/workspace-*.sig
-          if-no-files-found: warn
+          name: workspace-${{ github.sha }}
+          path: ${{ runner.temp }}/workspace.json
+          if-no-files-found: error

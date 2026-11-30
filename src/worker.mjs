@@ -34,7 +34,8 @@ import { createInboxDrainer } from './inbox-drain.mjs';
 import { openTaskStore } from './task-store.mjs';
 import { createTaskLoop } from './task-loop.mjs';
 import { connectWorkerUpdate } from './worker-update-control.mjs';
-import { workspaceBundle, WORKSPACE_PATH } from './workspace-release.mjs';
+import { workspaceBundle, workspacePublicKey, WORKSPACE_PATH } from './workspace-release.mjs';
+import { openWorkspaceSelection } from './workspace-artifact.mjs';
 import { selectNotices, stampCarried } from './task-notices.mjs';
 import { clip, toolTranscript } from './tool-transcript.mjs';
 
@@ -816,6 +817,10 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
   };
 
   let workspace;
+  const approvalDir = process.env.MANOLO_WORKSPACE_APPROVAL_DIR;
+  const previewBackend = process.env.MANOLO_WORKSPACE_PREVIEW_BACKEND;
+  const previewKey = previewBackend && workspacePublicKey(process.env.MANOLO_WORKSPACE_PUBLIC_KEY);
+  const workspacePreview = approvalDir && previewKey && openWorkspaceSelection(approvalDir, previewBackend, previewKey);
   const server = createServer({ maxHeaderSize: 8192, headersTimeout: 10_000, requestTimeout: 15_000, connectionsCheckingInterval: 1_000 }, async (req, res) => {
     const write = maintenance && !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
     const probation = maintenance && !maintenance.enabled && !(req.method === 'GET' && req.url === '/healthz');
@@ -875,12 +880,13 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       }
       if (workspacePath) {
         if (!isBrowserOwner(ownerOf(req))) throw new RequestError(403, 'forbidden');
+        const preview = workspacePreview ? workspacePreview.serve() : undefined;
+        if (preview) return reply(res, 200, preview);
         if (!workspace) {
           const { assets, id } = workspaceBundle();
-          const dir = process.env.MANOLO_WORKSPACE_APPROVAL_DIR;
           let approval;
-          if (dir) {
-            try { approval = readFileSync(join(dir, `workspace-${id}.sig`), 'utf8'); }
+          if (approvalDir) {
+            try { approval = readFileSync(join(approvalDir, `workspace-${id}.sig`), 'utf8'); }
             catch (error) { if (error.code !== 'ENOENT') throw error; }
           }
           workspace = { assets, approval };

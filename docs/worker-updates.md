@@ -2,11 +2,11 @@
 
 Use this for a dedicated Manolo development worker with its own PVC. An update replaces the **worker process** inside the running container; it does not replace the pod, browser sidecar, relay, or any other worker. There is a brief interruption at the switch. Helm, Kubernetes credentials, a registry push, and a fresh image pull are not needed for each compatible change.
 
+For a UI-only update from a CI artifact, use [Workspace UI updates](workspace-updates.md) instead. That path does not switch the worker process.
+
 ## Bootstrap once
 
 1. From a clean checkout of the reviewed upstream `main` commit containing the launcher, build and publish the normal image with `--build-arg MANOLO_BUILD_REVISION="$(git rev-parse HEAD)"`. The revision must describe the content you actually built. Verify the published image digest as for an ordinary rollout.
-
-   `.github/workflows/ci.yaml` runs the tests on every pull request. On a commit that lands on `main` it also builds and publishes `sha-<commit>`, failing the run if `/app/tools/build-revision` inside the image does not read back as that commit, then signs the workspace bundle the commit serves. The approval arrives as an artifact named `workspace-<bundle id>.sig`, and the digest appears in the run summary and on its own `digest:` log line. The workspace tests run against the Chrome that the workflow installs, and a run in which they skip fails instead of passing with nothing rendered.
 2. Set that digest on the development worker and set `agents.<id>.inPlaceUpdates: true` in Helm. Leave this off elsewhere. The paired runtime worker cannot opt in. Roll out the chart normally once; no new Secrets, RBAC or mounts are needed.
 3. Verify `manolo-update status` shows `active: "image"`, the expected `imageRevision`, and `busy: false`.
 
@@ -24,11 +24,13 @@ Use this for a dedicated Manolo development worker with its own PVC. An update r
    Activate from **outside** a Manolo turn: running it synchronously in that turn would make the drain wait for its own caller. During draining, new writes get `503 worker_updating`; poll existing work or retry new work after the switch. If work hasn't drained after 45 seconds, the launcher abandons the switch and resumes admission on the same process. There is no force option.
 4. Confirm `active` matches the SHA and send a smoke turn. A candidate that fails startup/health checks is not left running; the launcher tries the last healthy code and then the image. `manolo-update rollback` selects the previous revision; `manolo-update rollback image` selects the baked worker. Both drain first. These commands replace **code only** and never rewind SQLite or the workspace.
 
-## Update the signed-in workspace without rolling pods
+## Legacy: approve workspace assets when activating worker code
 
-The workspace files in `src/web/` follow the active worker revision when worker-hosted UI is enabled. The relay still owns the public URL, login, owner routing, authorization, and messaging. The login page and pinned third-party browser dependencies stay on the relay image.
+This section covers `activate <sha> --ui-approval-stdin`: a detached signature for the staged worker's UI supplied as part of a worker process switch. It does not consume the CI `workspace.json` used for a UI-only update.
 
-1. **Bootstrap once:** create a dedicated Ed25519 workspace signing key on the operator workstation. Keep its private half off cluster and out of the repo, CI logs, and agent workspace. To create a new key and print the Helm value:
+In this flow the workspace files in `src/web/` follow the active worker revision when worker-hosted UI is enabled. The relay still owns the public URL, login, owner routing, authorization, and messaging. The login page and pinned third-party browser dependencies stay on the relay image.
+
+1. **Key setup for legacy local signing:** if there is no trusted workspace key configured, create a dedicated Ed25519 workspace signing key on the operator workstation. Keep its private half off cluster and out of the repo, CI logs, and agent workspace. To create a new key and print the Helm value:
 
    ```sh
    key=/path/to/new/workspace-ui.pem
@@ -37,7 +39,7 @@ The workspace files in `src/web/` follow the active worker revision when worker-
    ```
 
    Roll the relay and workers that have browser owners from the same verified image, with Helm `workspacePublicKey` set to that public value and `inPlaceUpdates: true` on the development worker. Setting the key enables the worker-hosted UI; unset it to serve the baked UI directly from the relay. Wait for both workloads to be ready before testing the workspace. Never reuse the relay admission key.
-2. **For UI changes**, stage the reviewed upstream SHA as above. In a checkout with that commit, sign the exact UI bytes and pass only the detached approval into the normal activation:
+2. **When the staged worker changes the UI**, stage the reviewed upstream SHA as above. Use the signer corresponding to the pinned public key. If that is the operator's local key, sign the exact UI bytes in a checkout with that commit and pass only the detached approval into the normal activation:
 
    ```sh
    approval=$(node tools/sign-workspace.mjs "$sha" "$key") &&
