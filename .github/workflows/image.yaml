@@ -1,0 +1,124 @@
+name: image
+
+# One image per commit that lands on main, built from that commit and published only if the tests pass. The same run
+# signs the workspace bundle the commit would serve, so a web change staged into an agent pod can be approved without
+# rebuilding the image. Nothing here writes to the repository.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      # The browser tests skip without chromium, exactly as they do in a pod. They are not run here, and the run says so
+      # rather than implying a workspace change was rendered in a browser.
+      - run: npm test
+
+  image:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the commit the image will claim
+        run: docker build --build-arg MANOLO_BUILD_REVISION="$GITHUB_SHA" -t "$IMAGE:sha-$GITHUB_SHA" .
+      - name: Fail when the image does not carry this commit
+        # A stale --build-arg once shipped an image whose content and baked revision disagreed, and `manolo-update stage`
+        # trusts that revision for its ancestry and freeze checks. Cheap to check, expensive to discover later.
+        run: |
+          baked=$(docker run --rm --entrypoint cat "$IMAGE:sha-$GITHUB_SHA" /app/tools/build-revision)
+          if [ "$baked" != "$GITHUB_SHA" ]; then
+            echo "::error::build-revision is '$baked', not '$GITHUB_SHA'"
+            exit 1
+          fi
+      - name: Sign in to the registry
+        run: echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push and report the digest
+        id: push
+        run: |
+          docker push "$IMAGE:sha-$GITHUB_SHA"
+          digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:sha-$GITHUB_SHA" | cut -d@ -f2)
+          # The step summary is for a reader; the plain line is what a script (or an agent) greps out of the log.
+          {
+            echo "### Image"
+            echo
+            echo "\`$IMAGE@$digest\`"
+            echo
+            echo "Set it as \`relayImage\` and on the workers in home-ops. Relay and worker must come from the same commit."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "digest: $IMAGE@$digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+  sign:
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Name the workspace bundle this commit serves
+        id: bundle
+        run: |
+          id=$(node --input-type=module <<'EOF'
+          import { execFileSync } from 'node:child_process';
+          import { workspaceBundle } from './src/workspace-release.mjs';
+          const revision = process.env.GITHUB_SHA;
+          const { id } = workspaceBundle(name => execFileSync('git', ['show', `${revision}:src/web/${name}`]));
+          process.stdout.write(id);
+          EOF
+          )
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "bundle: $id"
+      - name: Sign it with the workspace key
+        env:
+          KEY: ${{ secrets.MANOLO_WORKSPACE_SIGNING_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "::warning::MANOLO_WORKSPACE_SIGNING_KEY is not set; no workspace approval was produced."
+            exit 0
+          fi
+          umask 077
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/workspace-key.pem"
+          node tools/sign-workspace.mjs "$GITHUB_SHA" "$RUNNER_TEMP/workspace-key.pem" \
+            > "$RUNNER_TEMP/workspace-${{ steps.bundle.outputs.id }}.sig"
+          {
+            echo "### Workspace approval"
+            echo
+            echo "\`workspace-${{ steps.bundle.outputs.id }}.sig\` — place it in the worker's approval directory to let a pod"
+            echo "serve this bundle from a staged release instead of the image."
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/workspace-${{ steps.bundle.outputs.id }}.sig"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: workspace-approval
+          path: ${{ runner.temp }}/workspace-*.sig
+          if-no-files-found: warn
