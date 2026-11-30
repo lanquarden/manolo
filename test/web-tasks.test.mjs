@@ -106,6 +106,7 @@ const events = [
 const responses = [];
 const cancellations = [];
 const listRequests = [];
+const detailedRequests = [];
 
 test('the Tasks view groups active work, filters and pages history, answers the newest Task item, and shows durable notices', {
   skip: missingChromium && 'chromium unavailable (set CHROMIUM_BIN)', timeout: 40_000,
@@ -179,8 +180,14 @@ test('the Tasks view groups active work, filters and pages history, answers the 
       history.unshift(task);
       return json(task);
     }
-    const detail = /^\/api\/tasks\/([0-9a-f]{32})$/.exec(url);
+    const detail = /^\/api\/tasks\/([0-9a-f]{32})(\?details=1)?$/.exec(url);
     if (detail && method === 'GET') {
+      if (detail[2]) {
+        detailedRequests.push(detail[1]);
+        return json({ entries: [{ role: 'assistant', text: 'Checked the dates.', tools: [
+          { name: 'bash', status: 'ok', args: '{"command":"date"}', output: '<b>Tuesday</b>', durationMs: 12 },
+        ] }] });
+      }
       const task = [...active, ...history].find(row => row.id === detail[1]);
       if (!task) return json({}, 404);
       const items = task.id === '4'.repeat(32)
@@ -283,6 +290,19 @@ test('the Tasks view groups active work, filters and pages history, answers the 
   await waitFor(run, `document.getElementById('task-detail').hidden === false && document.getElementById('task-detail-inbox-body').textContent.includes('Which weekday suits you?')`);
   assert.equal(await run(`document.getElementById('task-detail-title').textContent`), 'Pick a moving date');
   assert.ok(await run(`document.getElementById('task-detail-meta').textContent.includes('Blueprint: moving')`));
+  assert.equal(await run(`document.getElementById('task-transcript-details').hidden`), true);
+  assert.match(await run(`document.getElementById('task-transcript').textContent`), /Do the work/);
+  assert.deepEqual(detailedRequests, []);
+  await run(`document.getElementById('task-transcript-toggle').click()`);
+  await waitFor(run, `document.querySelector('#task-transcript-entries details.chat-tool')`);
+  assert.deepEqual(detailedRequests, ['4'.repeat(32)]);
+  assert.equal(await run(`document.getElementById('task-transcript-toggle').getAttribute('aria-expanded')`), 'true');
+  assert.equal(await run(`document.querySelector('#task-transcript-entries details.chat-tool').open`), false);
+  await run(`document.querySelector('#task-transcript-entries details summary').click()`);
+  assert.equal(await run(`document.querySelector('#task-transcript-entries .tool-output').textContent`), '<b>Tuesday</b>');
+  assert.equal(await run(`document.querySelector('#task-transcript-entries .tool-output b') === null`), true);
+  await run(`document.getElementById('task-transcript-toggle').click()`);
+  assert.equal(await run(`document.getElementById('task-transcript-details').hidden`), true);
   await run(`document.querySelector('#task-detail-inbox-form textarea').value = 'Tuesday'`);
   await run(`document.querySelector('#task-detail-inbox-form form').requestSubmit()`);
   await waitFor(run, `document.getElementById('task-detail-status').textContent.includes('Answer sent')`);

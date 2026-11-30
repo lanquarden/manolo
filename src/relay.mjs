@@ -431,7 +431,7 @@ function relayLive(value) {
 
 // Tool transcripts the worker stored keep their images out of the JSON: a row carries `{mimeType, index}` and the bytes
 // are served by the image route. The relay re-checks and re-bounds every field before the browser renders it.
-function relayStoredTools(value) {
+function relayStoredTools(value, { taskImages = false } = {}) {
   if (!Array.isArray(value)) return [];
   return value.slice(0, MAX_TURN_TOOLS).flatMap(item => {
     if (!item || typeof item !== 'object' || Array.isArray(item)) return [];
@@ -455,7 +455,11 @@ function relayStoredTools(value) {
     if (Array.isArray(item.images)) {
       const images = item.images.slice(0, 2).flatMap(image => {
         if (!image || typeof image !== 'object' || !TOOL_IMAGE_TYPE.test(image.mimeType ?? '')) return [];
-        if (!Number.isSafeInteger(image.index) || image.index < 0 || image.index > 999) return [];
+        if (!Number.isSafeInteger(image.index) || image.index < 0 || image.index > (taskImages ? 999_999 : 999)) return [];
+        if (taskImages) {
+          if (!Number.isSafeInteger(image.entryId) || image.entryId < 1) return [];
+          return [{ mimeType: image.mimeType, entryId: image.entryId, index: image.index }];
+        }
         return [{ mimeType: image.mimeType, index: image.index }];
       });
       if (images.length) tool.images = images;
@@ -629,6 +633,16 @@ function relayTaskDetail(payload) {
   return { task, ...(transcript.length > 0 && { transcript }) };
 }
 
+function relayTaskTranscript(payload) {
+  if (!Array.isArray(payload?.entries)) throw fail(503);
+  const entries = payload.entries.slice(0, 100).flatMap(entry => {
+    if (!entry || !['user', 'assistant', 'event'].includes(entry.role) || typeof entry.text !== 'string') return [];
+    const tools = entry.role === 'assistant' ? relayStoredTools(entry.tools, { taskImages: true }) : [];
+    return [{ role: entry.role, text: entry.text.slice(0, 16001), ...(tools.length && { tools }) }];
+  });
+  return { entries, truncated: payload.truncated === true };
+}
+
 // The Sessions projection for the owner's own agent. The worker holds the work-session store and resolves each session's
 // parent turn to the ID the browser knows, so nothing here reads a relay row: a version skew is a 503, a session outside
 // the owner's scope is the same 404 whether it exists or not.
@@ -665,13 +679,13 @@ async function workerSessions(owner, id) {
 
 // Tool images are blobs. The relay streams the worker's answer and never re-encodes it, and the owner assertion is the
 // only thing addressing the image - so an owner's foreign turn and a missing one are the same 404.
-async function workerImage(owner, id, index) {
+async function workerImage(owner, path) {
   const { url, token } = config.agents.get(owner.agent);
   await speaks(owner.agent);
   const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(8000)]);
   let result;
   try {
-    result = await fetch(`${url}/v1/turns/${id}/images/${index}`, {
+    result = await fetch(`${url}${path}`, {
       redirect: 'error', headers: { authorization: `Bearer ${token}`, [OWNER_HEADER]: owner.name }, signal,
     });
   } catch { throw fail(503); }
@@ -688,6 +702,14 @@ async function workerImage(owner, id, index) {
   try { data = Buffer.from(await result.arrayBuffer()); } catch { throw fail(503); }
   if (data.length === 0 || data.length > MAX_TURN_IMAGE) throw fail(503);
   return { type, data };
+}
+
+function respondImage(res, { type, data }) {
+  res.writeHead(200, {
+    'content-type': type, 'content-length': data.length, 'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+  });
+  return res.end(data);
 }
 
 // Every relay-to-worker turn request asserts the owner the relay itself established, and a submission also carries a
@@ -1128,10 +1150,18 @@ async function web(req, res, path, search = '') {
   const taskDetail = /^\/api\/tasks\/([0-9a-f]{32})$/.exec(path);
   if (req.method === 'GET' && taskDetail) {
     if (!workSessionsEnabled(owner.agent)) throw fail(404);
-    // The child transcript is the pod's own record now, so it arrives in the same answer instead of a second hop.
-    return respond(res, 200, relayTaskDetail(await workerApi(owner.agent, `/v1/tasks/${taskDetail[1]}`, {
+    const workerPath = `/v1/tasks/${taskDetail[1]}`;
+    const query = new URLSearchParams(search);
+    if (query.has('image')) {
+      const ref = query.get('image');
+      if (!/^[1-9][0-9]{0,15}\.(0|[1-9][0-9]{0,5})$/.test(ref)) throw fail(404);
+      return respondImage(res, await workerImage(owner, `${workerPath}?image=${ref}`));
+    }
+    const details = query.get('details') === '1';
+    const payload = await workerApi(owner.agent, details ? `${workerPath}?details=1` : workerPath, {
       owner: owner.name, maxBytes: 1_048_576, timeout: 8000,
-    })));
+    });
+    return respond(res, 200, details ? relayTaskTranscript(payload) : relayTaskDetail(payload));
   }
   const session = /^\/api\/sessions(?:\/([A-Za-z0-9_-]{1,128}))?$/.exec(path);
   if (req.method === 'GET' && session) return respond(res, 200, await workerSessions(owner, session[1]));
@@ -1143,12 +1173,7 @@ async function web(req, res, path, search = '') {
   }
   const image = /^\/api\/turn-image\/([A-Za-z0-9_-]{1,128})\/(\d{1,3})$/.exec(path);
   if (req.method === 'GET' && image) {
-    const blob = await workerImage(owner, image[1], Number(image[2]));
-    res.writeHead(200, {
-      'content-type': blob.type, 'content-length': blob.data.length, 'cache-control': 'no-store',
-      'x-content-type-options': 'nosniff',
-    });
-    return res.end(blob.data);
+    return respondImage(res, await workerImage(owner, `/v1/turns/${image[1]}/images/${Number(image[2])}`));
   }
   const turn = /^\/api\/turns\/([A-Za-z0-9_-]{1,128})$/.exec(path);
   if (req.method === 'GET' && turn) return respond(res, 200, await worker(owner.agent, turn[1], undefined, owner.name));

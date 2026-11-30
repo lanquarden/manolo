@@ -461,6 +461,10 @@ spec:
             - {name: MANOLO_MODEL, value: {{ required (printf "%s model required outside fixture mode" $w.agentId) $w.model | quote }}}
             {{- if eq $w.provider "model-proxy" }}
             - {name: MANOLO_MODEL_PROXY_URL, value: {{ required (printf "%s modelProxyUrl required for model-proxy" $w.agentId) $w.modelProxyUrl | quote }}}
+            {{- with $w.modelProxyLimits }}
+            {{- if not (kindIs "map" .) }}{{ fail "agents.<id>.modelProxyLimits must be a mapping" }}{{ end }}
+            - {name: MANOLO_MODEL_PROXY_LIMITS, value: {{ mustToJson . | quote }}}
+            {{- end }}
             {{- end }}
             {{- with $w.rebindFrom }}
             - {name: MANOLO_REBIND_FROM, value: {{ . | quote }}}
