@@ -425,6 +425,13 @@ body.login-page {
 .capability-path { color: var(--muted); font-family: ui-monospace, monospace; font-size: .78rem; overflow-wrap: anywhere; }
 .capability-empty { color: var(--muted); font-size: .82rem; }
 #capability-skills li, #capability-agents-files li { display: grid; gap: .25rem; }
+.global-context { margin-block-end: 1rem; }
+#global-context-controls { display: grid; gap: .5rem; min-inline-size: 0; margin: 0; padding: 0; border: 0; }
+#global-context-controls label { color: var(--muted); font-size: .82rem; }
+#global-context-controls textarea { font: .85rem/1.5 ui-monospace, monospace; }
+.global-context-row { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+.global-context-row :is(select, input) { flex: 1 1 14rem; min-inline-size: 0; }
+#global-context-import { margin-block-start: .4rem; }
 
 /* Blueprint rows: a native <details> each, so the list stays keyboard accessible without extra script and scans as one
    collapsed row per Blueprint. The explicit ::before marker keeps the disclosure affordance when the summary is flex. */

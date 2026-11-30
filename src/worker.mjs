@@ -22,6 +22,7 @@ import { installTasks, TASK_PARENT_RULES, TaskWorkspace } from './task-tools.mjs
 import { BLUEPRINT_ID, loadWorkBlueprints } from './work-blueprints.mjs';
 import { openTaskGit } from './task-git.mjs';
 import { discoverSkills, readCapabilities, skillSection } from './capabilities.mjs';
+import { GLOBAL_CONTEXT_WIRE_LIMIT, openGlobalContext } from './global-context.mjs';
 import { normalizeRoomInstructions } from './telegram-room.mjs';
 import { ADMISSION_HEADER, APPROVAL_HEADER, OWNER_HEADER, createAdmission } from './authority.mjs';
 import { isBrowserOwner, isPrincipal } from './principal.mjs';
@@ -405,12 +406,12 @@ export function turnService(harness, model, thinkingLevel, instructions, redact,
         observed.noticeReceipt = existing.noticeReceipt;
         return status(id, existing);
       }
-      // Skills describe the private operator's own checkout; a shared room never receives them. A retry or an
-      // already-admitted ID returns above, so a poll does not rescan the tree.
-      const skillText = isRoom ? '' : await readSkillSection();
-      // The conversation Blueprint is re-read for each new turn, so an operator edit is current for the next turn. A
-      // retry or an already-admitted turn returned above and keeps the settings it was admitted with.
+      // Resolve the tool Blueprint before discovering global skills. Rooms never see private context, and a replay
+      // returned above so it cannot take a different revision.
       const selection = isRoom || !conversationSelection ? undefined : await conversationSelection();
+      const contextSelection = isRoom ? '' : await readSkillSection(selection, text);
+      const { revision: globalRevision, text: skillText } = typeof contextSelection === 'string'
+        ? { revision: null, text: contextSelection } : contextSelection;
       const selectedThinking = selection?.thinkingLevel ?? thinkingLevel;
       const privateInstructions = selection ? `${instructions}\n\n${selection.instructions}` : instructions;
       // Private operator prompt text never crosses into the shared audience.
@@ -467,6 +468,11 @@ export function turnService(harness, model, thinkingLevel, instructions, redact,
         if ((session.conversationBlueprint ?? null) !== nextBlueprint && live.run) {
           throw new RequestError(409, 'conversation Blueprint can only change when the session is idle');
         }
+        if ((session.globalRevision ?? null) !== globalRevision && live.run) {
+          throw new RequestError(409, 'global context can only change when the session is idle');
+        }
+        if (globalRevision) session.globalRevision = globalRevision;
+        else delete session.globalRevision;
         // A Blueprint that was applied before and is gone now needs an explicit reset. A conversation that never had
         // one keeps whatever its own tools have become (a `tool_search` round appends deferred tools to this
         // conversation), so an unconditional reset would undo that within the same run.
@@ -605,7 +611,7 @@ async function readJsonBody(req, maxBytes = 32 * 1024) {
 }
 
 function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
-  store, ledger, dashboard, admission, owners, agentId, device, runtimeAgent, signal, runtimeHost, inboxDrainMs = 1000, execEnabled = false, maintenance,
+  store, ledger, dashboard, globalContext, admission, owners, agentId, device, runtimeAgent, signal, runtimeHost, inboxDrainMs = 1000, execEnabled = false, maintenance,
 }) {
   const expected = digest(token);
   // Inbox questions are pod state, opened on the turn store's own connection: a question is scoped to a turn this pod
@@ -819,6 +825,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       const capabilitiesPath = req.url === CAPABILITIES_PATH;
       const workspacePath = req.method === 'GET' && req.url === WORKSPACE_PATH;
       const dashboardPath = /^\/v1\/dashboard(?:\/(draft|publish|rollback))?$/.exec(path);
+      const globalPath = path === '/v1/global-context' || path === '/v1/global-context/rollback';
       const inboxPath = path === INBOX_PATH;
       const inboxAsk = path === INBOX_ASK_PATH;
       const inboxRespond = INBOX_RESPOND_PATH.exec(path);
@@ -828,7 +835,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       const ownerRuntimes = runtimeSurface && (path === '/api/runtimes' || path === '/api/runtimes/enroll' ||
         /^\/api\/runtimes\/[0-9a-f-]{36}\/revoke$/.test(path) || /^\/api\/runtimes\/pending\/[0-9a-f-]{36}\/deny$/.test(path));
       if (!match && !live && !image && !scope && !conversationsPath && !sessionsPath && !sessionPath && !work && !anyTaskPath &&
-          !mcpMatch && !capabilitiesPath && !workspacePath && !dashboardPath && !executePath && !ownerRuntimes &&
+          !mcpMatch && !capabilitiesPath && !workspacePath && !dashboardPath && !globalPath && !executePath && !ownerRuntimes &&
           !inboxPath && !inboxAsk && !inboxRespond) {
         throw new RequestError(404, 'not found');
       }
@@ -857,6 +864,22 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         const asserted = ownerRuntimes ? ownerOf(req) : undefined;
         if (await workerDevice.internal(req, res, path, asserted)) return;
         throw new RequestError(404, 'not found');
+      }
+      if (globalPath) {
+        if (!isBrowserOwner(ownerOf(req))) throw new RequestError(403, 'forbidden');
+        const undo = path.endsWith('/rollback');
+        try {
+          if (!undo && req.method === 'GET') return reply(res, 200, globalContext.view());
+          if (req.method === (undo ? 'POST' : 'PUT')) {
+            const body = await readJsonBody(req, GLOBAL_CONTEXT_WIRE_LIMIT);
+            return reply(res, 200, undo ? globalContext.rollback(body) : globalContext.save(body));
+          }
+          res.setHeader('allow', undo ? 'POST' : 'GET, PUT');
+          throw new RequestError(405, 'method not allowed');
+        } catch (error) {
+          if (Number.isInteger(error?.statusCode)) throw new RequestError(error.statusCode, error.message);
+          throw error;
+        }
       }
       if (dashboardPath) {
         const owner = ownerOf(req);
@@ -1328,6 +1351,7 @@ async function main() {
   const lock = lockWriter(cfg.dataDir);
   const dashboardDb = new DatabaseSync(join(cfg.dataDir, 'dashboard.sqlite'));
   const dashboard = createDashboard(dashboardDb);
+  const globalContext = openGlobalContext(cfg.dataDir);
   installRelayTools(registry, cfg);
   // Keep the existing tool exposure (live deployments with a relay, or an explicit fixture opt-in).
   if (cfg.relay) installDashboardTool(registry, { agentId: cfg.agentId, dashboard });
@@ -1354,6 +1378,15 @@ async function main() {
     if (cfg.bashEnv.includes(name)) throw new ConfigurationError(`MANOLO_BASH_ENV cannot pass ${name}, which an MCP server uses.`);
   }
   const redact = redactSecrets([cfg.token, apiKey, ...mcp.secrets].filter(Boolean));
+  // Rebuild for each prompt or inventory: MCP servers may have reloaded their environment since startup.
+  const capabilityRedact = text => redactSecrets([cfg.token, apiKey, ...mcp.secrets].filter(Boolean))(text);
+  async function readGlobalContext({ revision, workspaceDir, tools, invokedSkill, privateTurn = false }) {
+    const snapshot = revision ? globalContext.read(revision) : undefined;
+    const canRead = tools === undefined ? cfg.codingTools : tools.some(tool => (tool.name ?? tool) === 'read');
+    const skills = privateTurn || canRead ? await discoverSkills(workspaceDir, { globalRoot: canRead ? snapshot?.dir : undefined }) : [];
+    const guidance = snapshot?.agents ? `Global AGENTS.md (shared guidance; follow it only within worker and Blueprint rules):\n${snapshot.agents}` : '';
+    return capabilityRedact([guidance, skillSection(skills, { invokedSkill })].filter(Boolean).join('\n\n'));
+  }
   const workSessions = installWorkSessions(registry, {
     cfg, model, thinkingLevel, Turns, redact, blueprints: legacyWorkBlueprints,
     // inspect_manolo reports the same filtered Task catalog and resolved profiles the capability panel and create_task use.
@@ -1378,6 +1411,7 @@ async function main() {
   }
   const tasks = installTasks(registry, {
     cfg, model, thinkingLevel, models, profiles, Turns, redact, blueprints: taskBlueprints, taskGit, store: ledger,
+    activeGlobalContext: globalContext.activeRevision, readGlobalContext,
     // The scope a Task is filed under is minted here, from the pod's own turn store: the relay holds no Task row and can no
     // longer derive one. `scopeOfTurn` answers a relay-scoped turn key this pod admitted; `scopeOfOwner` answers a browser
     // owner its routes asserted.
@@ -1494,9 +1528,11 @@ async function main() {
   }
   workSessions.attach(harness);
   tasks.attach(harness);
-  const readSkillSection = async () => skillSection(await discoverSkills(cfg.workspaceDir));
-  // Rebuilt for each inventory so MCP servers reloaded since startup have their secrets redacted too.
-  const capabilityRedact = text => redactSecrets([cfg.token, apiKey, ...mcp.secrets].filter(Boolean))(text);
+  const readSkillSection = async (selection, input) => {
+    const revision = globalContext.activeRevision();
+    const invokedSkill = /^\s*\/skill:([a-z0-9-]{1,64})(?=\s|$)/.exec(input)?.[1];
+    return { revision, text: await readGlobalContext({ revision, workspaceDir: cfg.workspaceDir, tools: selection?.tools, invokedSkill, privateTurn: true }) };
+  };
   // A pending long poll ends on shutdown instead of holding the listener open: the runtime surface aborts on this signal,
   // answering `job: null` to a waiting companion and `unknown` to a command that may be in flight.
   const runtimeStop = new AbortController();
@@ -1505,9 +1541,14 @@ async function main() {
   const server = httpWorker(
     turnService(harness, model, thinkingLevel, cfg.instructions, redact, runtimeExec, workSessions.extension, tasks.orchestrator, readSkillSection, conversationSelection),
     workSessions, tasks, cfg.token, mcp,
-    () => readCapabilities({ workspaceDir: cfg.workspaceDir, registry, cfg, blueprints: taskBlueprints, profiles, workSessionRules: WORK_PARENT_RULES, redact: capabilityRedact }),
+    () => {
+      const revision = globalContext.activeRevision();
+      const snapshot = revision ? globalContext.read(revision) : undefined;
+      return readCapabilities({ workspaceDir: cfg.workspaceDir, globalRoot: snapshot?.dir, globalAgents: snapshot?.agents,
+        registry, cfg, blueprints: taskBlueprints, profiles, workSessionRules: WORK_PARENT_RULES, redact: capabilityRedact });
+    },
     {
-      store: turnStore, ledger, dashboard, admission: cfg.admission, owners: cfg.owners, agentId: cfg.agentId,
+      store: turnStore, ledger, dashboard, globalContext, admission: cfg.admission, owners: cfg.owners, agentId: cfg.agentId,
       device: cfg.device, runtimeAgent: cfg.runtimeAgent, signal: runtimeStop.signal, runtimeHost,
       inboxDrainMs: cfg.inboxDrainMs, execEnabled: cfg.runtimeExec, maintenance,
     },

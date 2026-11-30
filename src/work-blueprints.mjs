@@ -31,6 +31,7 @@ const THINKING_LEVELS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhi
 const unsafeText = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]|\p{Bidi_Control}/u;
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const invalid = message => new Error(message);
+const isSha256 = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 
 // A Git branch name this service will fetch or check out. It follows check-ref-format's shape rules for the parts a
 // manifest can supply: no empty component, no leading/trailing or doubled separator, no dot component, no component that
@@ -169,11 +170,15 @@ function renderInstructions(files) {
 
 function blueprintConfig(root, id, value, profiles, repositories) {
   if (!BLUEPRINT_ID.test(id) || !isObject(value)) throw invalid('A Blueprint needs a valid id and an object value.');
-  const allowed = new Set(['description', 'role', 'files', 'tools', 'profile', 'repository']);
+  const allowed = new Set(['description', 'role', 'files', 'tools', 'profile', 'repository', 'globalContext']);
   if (Object.keys(value).some(field => !allowed.has(field))) throw invalid(`Blueprint ${id} has an unknown field.`);
   const description = cleanText(value.description, MAX_DESCRIPTION, `Blueprint ${id} description`);
   const role = value.role ?? 'task';
   if (!ROLES.has(role)) throw invalid(`Blueprint ${id} role must be conversation or task.`);
+  if (Object.hasOwn(value, 'globalContext')) {
+    if (role !== 'task') throw invalid(`Blueprint ${id} globalContext is only allowed for the task role.`);
+    if (typeof value.globalContext !== 'boolean') throw invalid(`Blueprint ${id} globalContext must be a boolean.`);
+  }
   const refs = value.files ?? [];
   if (!Array.isArray(refs) || refs.length > MAX_FILES || refs.some(ref => typeof ref !== 'string')) {
     throw invalid(`Blueprint ${id} files must be an array of at most ${MAX_FILES} paths.`);
@@ -213,11 +218,13 @@ function blueprintConfig(root, id, value, profiles, repositories) {
   if (instructions.length > MAX_INSTRUCTIONS) throw invalid(`Blueprint ${id} instructions exceed ${MAX_INSTRUCTIONS} characters.`);
   const repo = repository === undefined ? undefined : repositories.get(repository);
   const fileHashes = files.map(file => ({ path: file.path, sha256: createHash('sha256').update(file.text).digest('hex') }));
-  // The revision covers exactly the pinned snapshot fields, including the resolved profile and repository values.
+  // For an opting-in Blueprint the manifest revision covers the opt-in; a new Task replaces it with the exact
+  // global context revision it pins. Omitted and false are identical, preserving existing snapshot hashes.
   const pinned = {
     id, role, description, instructions, tools, files: fileHashes,
     ...(profile && { profile }),
     ...(repo && { repository: { ...repo } }),
+    ...(value.globalContext === true && { globalContext: true }),
   };
   // Display-only sizes for the owner's capability review. They sit outside `pinned` on purpose: an existing manifest
   // keeps the revision it had before this field existed, so a Task queued earlier still verifies.
@@ -327,11 +334,16 @@ export function verifyProfileSnapshot(value) {
   return value;
 }
 
-export function blueprintSnapshot(blueprint) {
-  if (!blueprint || blueprint.role !== 'task' || !BLUEPRINT_ID.test(blueprint.id) || !/^[0-9a-f]{64}$/.test(blueprint.revision)) {
+export function blueprintSnapshot(blueprint, { globalContextRevision } = {}) {
+  if (!blueprint || blueprint.role !== 'task' || !BLUEPRINT_ID.test(blueprint.id) || !isSha256(blueprint.revision)) {
     throw invalid('Only a task Blueprint can be pinned on a Task.');
   }
-  return {
+  const optsIn = blueprint.globalContext === true;
+  if (optsIn && globalContextRevision !== null && !isSha256(globalContextRevision)) {
+    throw invalid('This Task Blueprint requires a valid active global context revision (SHA-256 or null).');
+  }
+  if (!optsIn && globalContextRevision !== undefined) throw invalid('This Task Blueprint does not opt in to a global context revision.');
+  const snapshot = {
     id: blueprint.id,
     revision: blueprint.revision,
     role: 'task',
@@ -343,14 +355,18 @@ export function blueprintSnapshot(blueprint) {
     ...(blueprint.repositoryConfig && { repository: { ...blueprint.repositoryConfig } }),
     files: (blueprint.files ?? []).map(file => ({ ...file })),
     ...(blueprint.legacy && { legacy: true }),
+    // A null active revision pins the absence of a bundle; dispatch has nothing to look up.
+    ...(optsIn && globalContextRevision !== null && { globalContextRevision }),
   };
+  return optsIn ? sealBlueprintSnapshot(snapshot) : snapshot;
 }
 
-// Relay and worker both verify a pinned snapshot without trusting the path it came from. The hash must cover the
+// The worker verifies a pinned snapshot without trusting the path it came from. The hash must cover the
 // exact fields the receiver is about to use, so a tampered tool list or profile cannot ride a valid-looking id.
 export function verifyBlueprintSnapshot(value) {
   if (!isObject(value) || value.role !== 'task' || !BLUEPRINT_ID.test(value.id) ||
-      typeof value.revision !== 'string' || !/^[0-9a-f]{64}$/.test(value.revision) ||
+      !isSha256(value.revision) ||
+      (Object.hasOwn(value, 'globalContextRevision') && !isSha256(value.globalContextRevision)) ||
       typeof value.description !== 'string' || value.description.length > MAX_DESCRIPTION ||
       typeof value.instructions !== 'string' || !value.instructions.trim() || value.instructions.length > MAX_INSTRUCTIONS ||
       (value.tools !== null && (!Array.isArray(value.tools) || value.tools.length > MAX_TOOLS ||

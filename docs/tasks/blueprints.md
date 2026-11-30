@@ -46,8 +46,12 @@ conversation and is never offered as a delegation target. The sample bundle in
 [`examples/blueprints/manolo`](../../examples/blueprints/manolo) includes the conversation Blueprint, a generic Task, and
 a Manolo repository Task.
 
-The legacy `MANOLO_WORK_BLUEPRINTS` text map still loads and keeps the old behavior: no explicit tool set and no
-profile. Duplicate ids between the two formats are refused.
+The optional boolean `globalContext` is accepted only on `task` Blueprints. Set `"globalContext": true` to include
+pod global guidance. Omit it or set it to `false` to keep the Task isolated from that guidance. This field does not
+control conversation context.
+
+The legacy `MANOLO_WORK_BLUEPRINTS` text map still loads and keeps the old behavior: no explicit tool set, profile,
+or pod global guidance. Duplicate ids between the two formats are refused.
 
 ## Conversation Blueprint
 
@@ -70,12 +74,19 @@ configured Task bundle cannot run as an ungoverned work-session child.
 
 A Task pins a **snapshot** at creation: role, description, rendered instruction text, exact tool names, the resolved
 profile values, the resolved repository values, and file hashes. The revision is the SHA-256 of that canonical content,
-so editing a file or profile is a new revision. The relay stores the snapshot; dispatch reads the snapshot, not a
-mutable path. A Task queued before an edit keeps its old text and policy, and a retry keeps its history.
+so editing a file or profile is a new revision. The worker ledger stores the snapshot; dispatch reads the snapshot, not
+a mutable path. A Task queued before an edit keeps its old text and policy, and a retry keeps its history.
 
-A saved snapshot is self-contained: it survives an edit or removal of the manifest Blueprint, and of the named profile
-it pinned. The worker validates the pinned provider, model, and reasoning level against the catalog it can actually
-reach, never against a current alias, and never substitutes. On a `model-proxy` worker a pinned model with usable token
+For an opted-in Blueprint, `create_task` includes the active pod global context bundle's SHA-256 revision as
+`globalContextRevision` in the snapshot hash. Before the first bundle exists, creation pins no guidance; saving a
+bundle later does not change that Task. If the worker cannot determine the active revision, creation fails. At first
+admission the worker reads the pinned revision; if it is unavailable, the Task blocks until that revision is restored.
+It never uses the latest bundle instead. Existing Tasks and non-opted-in Blueprints keep their original behavior and
+revision hashes.
+
+The saved Blueprint policy survives an edit or removal of the manifest Blueprint and the named profile it pinned.
+The worker validates the pinned provider, model, and reasoning level against the catalog it can actually reach,
+never against a current alias, and never substitutes. On a `model-proxy` worker a pinned model with usable token
 limits stays available as long as the proxy's `GET /v1/models` list includes it, even if the manifest profile is removed;
 discovery stays restricted to the profiles the current manifest declares. An unavailable pinned profile, unknown tool, invalid
 repository, or missing worktree blocks the Task with a visible reason and the same execution identity; restoring the
@@ -118,9 +129,11 @@ A consequential repository ambiguity is a question for the owner, not a guess.
 ## Instructions and precedence
 
 The child receives, in order: the Task worker rules, the trusted GitHub policy, the Blueprint text, and the workspace
-description. Repository files such as `AGENTS.md` are part of the Blueprint text when the manifest names them; they can
-guide the work but cannot change tools, model, profile, repository binding, or the finish rules. The manifest is the
-single source of truth for policy.
+description. An opted-in Task receives its pinned pod guidance below those rules. For Tasks with the `read` tool,
+skill discovery uses the Task's own workspace: if a repository skill and a pod skill share a name, the repository
+skill wins.
+Repository files such as `AGENTS.md` are part of the Blueprint text when the manifest names them. Repository and pod
+guidance cannot change tools, model, profile, repository binding, or the finish rules.
 
 ## Finish gate
 

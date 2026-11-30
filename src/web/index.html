@@ -332,8 +332,42 @@
       </header>
       <div class="view-scroll">
         <div class="view-content">
-          <p class="view-description">What this agent is made of: one row per Blueprint in the Task catalog. Expand a row to review the role, model profile, exact tools, repository binding and instruction files behind it. Skills and AGENTS.md come from the workspace, not from a Blueprint.</p>
+          <p class="view-description">Review this agent’s Task Blueprints, instructions, and file inventory.</p>
           <p id="capabilities-status" class="status" role="status"></p>
+          <section class="panel-card global-context" aria-labelledby="global-context-heading">
+            <h2 id="global-context-heading">Global context</h2>
+            <p class="capability-note">Files for this agent’s new private turns. Tasks can opt in through their Blueprint. Shared rooms don’t use these files.</p>
+            <p id="global-context-status" class="status" role="status"></p>
+            <fieldset id="global-context-controls" aria-labelledby="global-context-heading" hidden>
+              <label for="global-context-files">Files</label>
+              <div class="global-context-row">
+                <select id="global-context-files"></select>
+                <button id="global-context-remove" type="button">Remove file</button>
+              </div>
+              <label for="global-context-text">File contents</label>
+              <textarea id="global-context-text" rows="8" spellcheck="false"></textarea>
+              <form id="global-context-add">
+                <label for="global-context-path">New file path</label>
+                <div class="global-context-row">
+                  <input id="global-context-path" type="text" placeholder="AGENTS.md or .agents/skills/foo/SKILL.md" required>
+                  <button type="submit">Add file</button>
+                </div>
+              </form>
+              <details>
+                <summary>Import JSON</summary>
+                <p class="capability-note">Paste a seed bundle (<code>{"files":{…}}</code>) or a file map such as <code>{"AGENTS.md":"# Instructions"}</code>. Imports go into your draft until you save.</p>
+                <label class="visually-hidden" for="global-context-json">JSON file map</label>
+                <textarea id="global-context-json" rows="4" spellcheck="false"></textarea>
+                <button id="global-context-import" type="button">Import into draft</button>
+              </details>
+              <div class="global-context-row">
+                <button id="global-context-save" type="button" class="primary-button">Save changes</button>
+                <button id="global-context-undo" type="button">Restore previous revision</button>
+                <button id="global-context-reload" type="button" class="quiet-button" hidden>Discard draft and reload</button>
+              </div>
+              <p id="global-context-dirty" class="capability-note" hidden>Unsaved changes</p>
+            </fieldset>
+          </section>
           <section class="capability-section" aria-labelledby="capability-blueprints-heading">
             <h2 id="capability-blueprints-heading">Task Blueprints</h2>
             <p class="capability-note">The catalog <code>create_task</code> can pin. Each Task keeps the revision it was given. Open a row to see its configuration.</p>
@@ -347,7 +381,7 @@
             </section>
             <section class="panel-card" aria-labelledby="capability-skills-heading">
               <h2 id="capability-skills-heading">Skills</h2>
-              <p class="capability-note">Discovered from <code>.agents/skills</code> in the repository the agent works in.</p>
+              <p class="capability-note">Discovered from <code>.agents/skills</code> in the workspace or Global context.</p>
               <ul id="capability-skills" class="revision-list"></ul>
             </section>
             <section class="panel-card" aria-labelledby="capability-agents-heading">
