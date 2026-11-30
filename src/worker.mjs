@@ -28,7 +28,7 @@ import { ADMISSION_HEADER, APPROVAL_HEADER, OWNER_HEADER, createAdmission } from
 import { isBrowserOwner, isPrincipal } from './principal.mjs';
 import { createDashboard, dashboardApprovalDigest, dashboardConfirmation } from './dashboard.mjs';
 import { COMPONENT, healthz } from './protocol.mjs';
-import { openTurnStore } from './turn-store.mjs';
+import { openTurnStore, promptImages } from './turn-store.mjs';
 import { openInboxStore } from './inbox-store.mjs';
 import { createInboxDrainer } from './inbox-drain.mjs';
 import { openTaskStore } from './task-store.mjs';
@@ -77,6 +77,10 @@ const CONTINUATION_ID = /^inbox-answer-[0-9a-f]{64}$/;
 const MAX_PRIVATE_BODY_BYTES = 32 * 1024;
 const MAX_TASK_BODY_BYTES = 64 * 1024;
 const MAX_BODY_BYTES = 38 * 1024; // Includes JSON-escaped text and room instructions.
+// A pasted image rides in the same body as the text it was pasted into: at most the turn store's per-turn bytes, encoded
+// as base64 plus the JSON around it. That envelope is the only reason a turn admission may exceed `MAX_BODY_BYTES`.
+const MAX_TURN_IMAGE_BYTES = 12_000_000;
+const MAX_TURN_BODY_BYTES = MAX_BODY_BYTES + MAX_TURN_IMAGE_BYTES;
 const MAX_INSTRUCTION_UNITS = 4000;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const WORKER_RULES = 'You are Manolo, a private assistant. Use only the offered tools. Do not retry a relay operation reported as interrupted or of unknown outcome without user confirmation.';
@@ -397,7 +401,7 @@ export function turnService(harness, model, thinkingLevel, instructions, redact,
     },
     // The observer receives only Pi's committed identity and notice receipt, including on a replay. The optional claim
     // runs only for a fresh admission, inside the same Pi mutation that decides whether the turn exists.
-    async put(id, { sessionId, text, runtimes = [], workSessions = false, room }, { observed = {}, claim } = {}) {
+    async put(id, { sessionId, text, runtimes = [], workSessions = false, room, images = [] }, { observed = {}, claim } = {}) {
       const isRoom = room !== undefined;
       const existing = await harness.snapshot(Turns, id, context);
       if (existing) {
@@ -481,7 +485,12 @@ export function turnService(harness, model, thinkingLevel, instructions, redact,
         if (nextBlueprint) session.conversationBlueprint = nextBlueprint;
         else delete session.conversationBlueprint;
         // Both mapping and submission land together, before a 2xx. Concurrent IDs never share a generation run.
-        const submissionId = await conversation.admit(tx, { type: 'input', content: text, requestId: id, whenBusy: 'followUp' });
+        // The text stays the turn's identity - it is what the admission token signed and what a replay compares - so the
+        // pasted images are added beside it as content parts rather than folded into it.
+        const content = images.length > 0
+          ? [{ type: 'text', text }, ...images.map(image => ({ type: 'image', mimeType: image.mimeType, data: image.data }))]
+          : text;
+        const submissionId = await conversation.admit(tx, { type: 'input', content, requestId: id, whenBusy: 'followUp' });
         // Pi Durable 1.5.2 stores this on the conversation's pi.agent doc; prepare reads the current value,
         // and a prepared request is pinned to its transcript cutoff. A genuinely new admission may thus update
         // older queued work, retries, or later tool rounds, but restart and idempotent PUTs alone do not.
@@ -549,23 +558,25 @@ export function turnService(harness, model, thinkingLevel, instructions, redact,
   };
 }
 
-async function readTurn(req) {
-  if (Number(req.headers['content-length']) > MAX_BODY_BYTES) throw new RequestError(413, 'body too large');
+async function readTurn(req, maxBytes = MAX_BODY_BYTES) {
+  if (Number(req.headers['content-length']) > maxBytes) throw new RequestError(413, 'body too large');
   let bytes = 0;
   const chunks = [];
   // Leave the socket available for the 413; the handler closes it rather than reusing an unread request.
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     bytes += chunk.length;
-    if (bytes > MAX_BODY_BYTES) throw new RequestError(413, 'body too large');
+    if (bytes > maxBytes) throw new RequestError(413, 'body too large');
     chunks.push(chunk);
   }
   let body;
   try {
     body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
   } catch {
+    // A body over the turn limit is refused as too large whether or not it parses, exactly as before the image envelope.
+    if (bytes > MAX_BODY_BYTES) throw new RequestError(413, 'body too large');
     throw new RequestError(400, 'invalid JSON');
   }
-  if (!body || Array.isArray(body) || typeof body !== 'object' || Object.keys(body).some(key => !['sessionId', 'text', 'runtimes', 'workSessions', 'room', 'clientId', 'continuation'].includes(key)) ||
+  if (!body || Array.isArray(body) || typeof body !== 'object' || Object.keys(body).some(key => !['sessionId', 'text', 'runtimes', 'workSessions', 'room', 'clientId', 'continuation', 'images'].includes(key)) ||
       !Object.hasOwn(body, 'sessionId') || typeof body.sessionId !== 'string' || !ID.test(body.sessionId) ||
       !Object.hasOwn(body, 'text') || typeof body.text !== 'string' || body.text.length > 4000 || !body.text.trim() ||
       body.text.toWellFormed() !== body.text ||
@@ -574,6 +585,10 @@ async function readTurn(req) {
       (Object.hasOwn(body, 'clientId') && (typeof body.clientId !== 'string' || !ID.test(body.clientId))) ||
       (Object.hasOwn(body, 'continuation') && typeof body.continuation !== 'boolean') ||
       (Object.hasOwn(body, 'workSessions') && typeof body.workSessions !== 'boolean') ||
+      // The images the owner pasted. Their bounds are the turn store's, checked here as well before anything is admitted.
+      (Object.hasOwn(body, 'images') && (!Array.isArray(body.images) ||
+        body.images.some(image => !image || typeof image !== 'object' || Array.isArray(image) ||
+          typeof image.mimeType !== 'string' || typeof image.data !== 'string'))) ||
       (Object.hasOwn(body, 'runtimes') && (!Array.isArray(body.runtimes) || body.runtimes.length > 8 ||
         body.runtimes.some(runtime => typeof runtime !== 'string' || !RUNTIME_NAME.test(runtime))))) {
     throw new RequestError(400, 'invalid turn');
@@ -581,13 +596,27 @@ async function readTurn(req) {
   if (Object.hasOwn(body, 'room')) {
     const room = body.room;
     if (!room || typeof room !== 'object' || !Object.hasOwn(room, 'instructions') || Object.keys(room).length !== 1 ||
+        // A shared room is text only: an attachment admitted here would be an image the room never agreed to carry.
+        Object.hasOwn(body, 'images') ||
         (Object.hasOwn(body, 'runtimes') || body.workSessions === true) || !body.text.trim()) throw new RequestError(400, 'invalid room admission');
     try { room.instructions = normalizeRoomInstructions(room.instructions); }
     catch { throw new RequestError(400, 'invalid room instructions'); }
-  } else if (bytes > MAX_PRIVATE_BODY_BYTES) {
+  } else if (bytes > MAX_PRIVATE_BODY_BYTES + (Object.hasOwn(body, 'images') ? MAX_TURN_IMAGE_BYTES : 0)) {
     throw new RequestError(413, 'body too large');
   }
   return body;
+}
+
+// The same bounds the turn store enforces, restated as this process's own refusal: nothing reaches Pi's admission or the
+// store from a relay it did not check itself. The store checks again, because it is the writer.
+function turnImages(value) {
+  if (value === undefined) return [];
+  try {
+    return promptImages(value);
+  } catch (error) {
+    throw new RequestError(Number.isInteger(error?.statusCode) ? error.statusCode : 400,
+      error?.statusCode === 413 ? 'turn images are too large' : 'invalid turn image');
+  }
 }
 
 const MCP_PATH = /^\/v1\/mcp(?:\/([a-z-]+))?$/;
@@ -1202,7 +1231,9 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       }
       if (req.method === 'PUT') {
         const owner = ownerOf(req);
-        const body = await readTurn(req);
+        // The images a pasted turn carries are bounded here, once, before anything downstream sees them.
+        const body = await readTurn(req, MAX_TURN_BODY_BYTES);
+        const images = turnImages(body.images);
         // Two turn IDs travel, and they are different keys on purpose. `:id` is the relay-scoped key: it is what the
         // admission token binds, what Pi admits the turn under, and what keeps two owners' identical client IDs apart.
         // `clientId` is the turn the owner was shown, and it is what the store - and so every client-facing read - is
@@ -1231,7 +1262,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         // records it.
         const turnKey = store.key({ owner, agent: agentId, id: clientId });
         const observed = {};
-        const result = await turns.put(match[1], body, {
+        const result = await turns.put(match[1], images.length > 0 ? { ...body, images } : body, {
           observed,
           claim: () => ({
             turn: turnKey,
@@ -1254,6 +1285,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
             owner, agent: agentId, clientId, piTurn: match[1], text: body.text, continuation: body.continuation === true,
             admission: req.headers[ADMISSION_HEADER],
             notices: claimed.filter(seq => receipt.seqs.includes(seq)), recoverNotices: true,
+            ...(images.length > 0 && { images }),
           });
         } catch (error) {
           if (error?.statusCode === 409) throw new RequestError(409, 'turn ID already used');

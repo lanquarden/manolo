@@ -38,12 +38,40 @@ const MAX_ADMISSION = 4096;
 // caller cannot hand this store a list the worker route would never have accepted.
 const MAX_NOTICES = 8;
 const TOOL_IMAGE_TYPE = /^image\/(png|jpeg|gif|webp)$/;
+// The images the owner pasted into the composer share `turn_images` with the tool images, under indices past the tool
+// range (a turn stores at most `MAX_TURN_IMAGES` of those, so 0-99). A tool result can then never address, overwrite or
+// clear an attachment the owner sent, and the two kinds stay distinguishable by index alone: `turns.images` names the
+// prompt's own indices so a reload renders exactly those.
+const PROMPT_IMAGE_BASE = 900;
+const MAX_PROMPT_IMAGES = 4;
+const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
 const NAME = /^[A-Za-z0-9_-]{1,128}$/;
 const TURN_KEY = /^[0-9a-f]{64}$/;
 // The relay owns Inbox continuation IDs; a browser cannot preempt one. Kept from the relay's own admission rule.
 const CONTINUATION = /^inbox-answer-[0-9a-f]{64}$/;
 
 const bad = (statusCode, message) => Object.assign(new Error(message), { statusCode });
+
+// The bounds a pasted image is held to, restated from the tool-image path because both kinds land in `turn_images`:
+// four of the types the image route serves, base64 within the per-image characters and the per-turn bytes a transcript
+// may carry. The worker checks these before it admits anything and this module checks them again, because it is the
+// writer: a caller that never went through the worker cannot reach the table with a blob nobody bounded.
+// Each entry comes back as `{ mimeType, data, blob }`, the blob being the exact bytes that will be stored.
+export function promptImages(value) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > MAX_PROMPT_IMAGES) throw bad(400, 'Invalid turn images');
+  let budget = MAX_TURN_IMAGE;
+  return value.map(image => {
+    const mimeType = typeof image?.mimeType === 'string' && TOOL_IMAGE_TYPE.test(image.mimeType) ? image.mimeType : undefined;
+    const data = typeof image?.data === 'string' && BASE64.test(image.data) ? image.data : undefined;
+    if (!mimeType || !data || data.length > MAX_TOOL_IMAGE) throw bad(400, 'Invalid turn image');
+    const blob = Buffer.from(data, 'base64');
+    if (blob.length === 0) throw bad(400, 'Invalid turn image');
+    if (blob.length > budget) throw bad(413, 'Turn images are too large');
+    budget -= blob.length;
+    return { mimeType, data, blob };
+  });
+}
 const conflict = () => bad(409, 'Turn ID was already used');
 const derive = (...parts) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 const turnKey = (owner, agent, clientId) => derive('web', owner, agent, clientId);
@@ -107,8 +135,19 @@ const historyRow = row => ({
   id: row.client_id, text: row.input, createdAt: row.created_at,
   status: turnStatus(row).status,
   ...(PENDING.includes(row.state) && { activity: activity(row) }),
-  ...(row.state === 'done' && { reply: row.output }), ...toolList(row),
+  ...(row.state === 'done' && { reply: row.output }), ...promptList(row), ...toolList(row),
 });
+// The prompt's images are blobs in `turn_images`; the row keeps references only (`{mimeType, index}`), so the history the
+// browser loads stays small and no base64 of an attachment is ever part of it.
+function promptList(row) {
+  if (typeof row.images !== 'string' || row.images === '') return {};
+  try {
+    const images = JSON.parse(row.images);
+    return Array.isArray(images) && images.length > 0 ? { images } : {};
+  } catch {
+    return {};
+  }
+}
 
 export function openTurnStore(path) {
   const db = new DatabaseSync(path);
@@ -133,7 +172,8 @@ export function openTurnStore(path) {
       tools TEXT,
       next_at INTEGER NOT NULL DEFAULT 0,
       attempts INTEGER NOT NULL DEFAULT 0,
-      pi_turn TEXT NOT NULL DEFAULT ''
+      pi_turn TEXT NOT NULL DEFAULT '',
+      images TEXT
     );
     CREATE INDEX IF NOT EXISTS turns_scope ON turns(owner, agent, created_at);
     CREATE INDEX IF NOT EXISTS turns_session ON turns(session_id);
@@ -151,10 +191,14 @@ export function openTurnStore(path) {
   // Pi admits a turn under the ID the relay scoped it to, which is not the ID the owner was shown. Both are on the row, so
   // a client-facing read can find the row by the visible ID and still name the turn Pi knows. A row written before the two
   // IDs were recorded together was admitted under the visible ID itself.
-  if (!new Set(db.prepare('PRAGMA table_info(turns)').all().map(column => column.name)).has('pi_turn')) {
+  const columns = new Set(db.prepare('PRAGMA table_info(turns)').all().map(column => column.name));
+  if (!columns.has('pi_turn')) {
     db.exec("ALTER TABLE turns ADD COLUMN pi_turn TEXT NOT NULL DEFAULT ''");
     db.exec("UPDATE turns SET pi_turn = id WHERE pi_turn = ''");
   }
+  // Which indices of `turn_images` are the prompt's. A row written before pasted images existed has none, and answers a
+  // history without them rather than guessing.
+  if (!columns.has('images')) db.exec('ALTER TABLE turns ADD COLUMN images TEXT');
   const write = run => {
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -171,9 +215,12 @@ export function openTurnStore(path) {
   const byKey = db.prepare('SELECT * FROM turns WHERE id=?');
   const byScope = db.prepare('SELECT * FROM turns WHERE owner=? AND agent=? ORDER BY rowid DESC LIMIT ?');
   const update = db.prepare('UPDATE turns SET state=?, output=?, tools=?, next_at=?, attempts=? WHERE id=?');
-  const clearImages = db.prepare('DELETE FROM turn_images WHERE turn_seq=?');
+  // Only the tool range is replaced by a transcript: the prompt's attachments live above `PROMPT_IMAGE_BASE` and no
+  // transcript a turn produces may clear the images its owner sent.
+  const clearImages = db.prepare('DELETE FROM turn_images WHERE turn_seq=? AND idx < ?');
   const addImage = db.prepare('INSERT OR REPLACE INTO turn_images(turn_seq,idx,mime,data) VALUES(?,?,?,?)');
   const readImage = db.prepare('SELECT mime, data FROM turn_images WHERE turn_seq=? AND idx=?');
+  const setPromptImages = db.prepare('UPDATE turns SET images=? WHERE id=?');
   // The relay's admission token for a turn lives in its own table, not on the turn row. A projection, a history entry and
   // the raw row the worker assembles notices from are all shapes that could one day carry an extra column to a client; a
   // separate table with one statement reading it cannot. It is inserted once, on admission, and never replaced.
@@ -223,7 +270,7 @@ export function openTurnStore(path) {
   return {
     db,
     admit({ owner: ownerName, agent, clientId: id, piTurn, text, now, includeActivity = false, continuation = false, admission,
-      notices = [], recoverNotices = false } = {}) {
+      notices = [], recoverNotices = false, images } = {}) {
       owner(ownerName);
       agentName(agent);
       clientId(id);
@@ -249,12 +296,34 @@ export function openTurnStore(path) {
       // attaches nothing, which is what keeps every other admission path identical to before.
       if (!Array.isArray(notices) || notices.length > MAX_NOTICES ||
           notices.some(seq => !Number.isSafeInteger(seq) || seq < 0)) throw bad(400, 'Invalid notices');
+      // The images the owner pasted travel with the text they were pasted into, and are bounded here before anything is
+      // written. The indices they occupy are the store's to choose: they are the settlement that keeps a tool result from
+      // ever landing on one.
+      const attachments = promptImages(images);
+      const references = attachments.map((image, index) => ({ mimeType: image.mimeType, index: PROMPT_IMAGE_BASE + index }));
       const key = turnKey(ownerName, agent, id);
       return write(() => {
         const created = insert.run(key, id, ownerName, agent, sessionKeyOf(ownerName, agent), text, stamp(now), turnId).changes === 1;
         const row = byKey.get(key);
         // The client generated this ID; identical text is the same admission, different text is an ambiguous replay.
         if (row.input !== text) throw conflict();
+        // A replay is the same turn only if it carries the same attachments: the text alone cannot tell them apart, and
+        // keeping the first set silently would render an image this submission did not send. The blobs are compared by
+        // the reference list a reload would read, not by re-hashing megabytes.
+        if (created) {
+          if (attachments.length > 0) {
+            attachments.forEach((image, index) => {
+              addImage.run(key, PROMPT_IMAGE_BASE + index, image.mimeType, image.blob);
+            });
+            setPromptImages.run(JSON.stringify(references), key);
+          }
+        } else {
+          const stored = promptList(row).images ?? [];
+          if (stored.length !== references.length ||
+              stored.some((image, index) => image.mimeType !== references[index].mimeType || image.index !== references[index].index)) {
+            throw conflict();
+          }
+        }
         // Ordinary replays cannot add notices. Recovery may restore a receipt co-committed by the row's own Pi
         // submission, including when a replay created the turn row first.
         if (created || (recoverNotices && (row.pi_turn || row.client_id) === turnId)) {
@@ -335,7 +404,7 @@ export function openTurnStore(path) {
       const stored = extracted.stored === null || extracted.stored === undefined ? null : JSON.stringify(extracted.stored);
       if (stored !== null && Buffer.byteLength(stored) > MAX_TRANSCRIPT_BYTES) throw bad(413, 'Tool transcript is too large');
       return write(() => {
-        if (extracted.reset) clearImages.run(key);
+        if (extracted.reset) clearImages.run(key, PROMPT_IMAGE_BASE);
         for (const image of extracted.images) addImage.run(...image);
         if (update.run(state, text, stored, next, attempts, key).changes !== 1) throw bad(404, 'Unknown turn');
         if (!PENDING.includes(state)) live.delete(key);
