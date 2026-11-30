@@ -35,9 +35,21 @@ async function until(check, label) {
   assert.fail(`Timed out waiting for ${label}`);
 }
 
+// Every worker a data directory fed, so its teardown can end them before anything is deleted. A worker whose Task
+// scheduler is still running writes into `task-worktrees/` while a recursive delete walks it, and that race surfaces as
+// `ENOTEMPTY: directory not empty, rmdir '.../task-worktrees'` in a test that had already passed.
+const workerStops = new Map();
+
 async function dataDir(t) {
   const dir = await mkdtemp(join(tmpdir(), 'manolo-worker-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  const stops = [];
+  workerStops.set(dir, stops);
+  t.after(async () => {
+    await Promise.all(stops.map(stop => stop()));
+    // maxRetries covers a filesystem that is still releasing directory handles: the delete must not turn a race into a
+    // hook failure now that no writer of ours is left.
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
   return dir;
 }
 
@@ -49,16 +61,29 @@ function launch(t, dir, options = {}) {
       PORT: '0', ...workerEnv(), ...options,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
+    // Its own process group, so teardown ends the git processes a Task spawned as well: a `git` that outlives a killed
+    // worker keeps writing into the temporary `task-worktrees/` and leaves a directory that cannot be deleted.
+    detached: true,
   });
   let stdout = '';
   let stderr = '';
   child.stdout.setEncoding('utf8').on('data', data => { stdout += data; });
   child.stderr.setEncoding('utf8').on('data', data => { stderr += data; });
+  const exited = once(child, 'exit');
   const closed = once(child, 'close');
+  // Await the exit, not the closed pipes: a helper the worker left behind could otherwise hold them open forever.
   const stop = async (signal = 'SIGTERM') => {
-    child.kill(signal);
-    return closed;
+    try {
+      process.kill(-child.pid, signal);
+    } catch {
+      if (child.exitCode === null && child.signalCode === null) child.kill(signal);
+    }
+    const result = await exited;
+    child.stdout.destroy();
+    child.stderr.destroy();
+    return result;
   };
+  workerStops.get(dir)?.push(() => stop('SIGKILL'));
   t.after(() => stop('SIGKILL'));
   return {
     stop, closed, logs: () => stdout + stderr,
