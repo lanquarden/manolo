@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path';
 import { PROTOCOL_VERSION } from '../src/protocol.mjs';
 import { approvedWorkspace, workspaceBundle, workspacePublicKey } from '../src/workspace-release.mjs';
 import { COMMIT, IMAGE, openReleases, stageRelease } from './worker-releases.mjs';
+import { WORKSPACE_ARTIFACT_LIMIT, openWorkspaceSelection, workspaceBackendOnDisk } from '../src/workspace-artifact.mjs';
 
 // A single, bounded JSON line on a socket accessible only inside this dev worker's filesystem.
 function readLine(socket, max, timeout) {
@@ -92,6 +93,7 @@ export async function supervise(store, { drainMs = 45_000, bootMs = 8_000 } = {}
   }
 
   let child;
+  let backend;
   let port;
   let active = IMAGE;
   let previous = IMAGE;
@@ -117,9 +119,12 @@ export async function supervise(store, { drainMs = 45_000, bootMs = 8_000 } = {}
     if (stopping) throw new Error('Launcher is stopping.');
     if (!store.available(revision)) throw new Error('Staged revision is missing.');
     checkWorkspace(revision);
-    const worker = fork(join(store.checkout(revision), 'src/worker.mjs'), [], {
+    const checkout = store.checkout(revision);
+    const nextBackend = uiKey ? workspaceBackendOnDisk(checkout, store.app) : '';
+    const worker = fork(join(checkout, 'src/worker.mjs'), [], {
       cwd: store.app, execArgv: [], env: {
         ...process.env, MANOLO_WORKER_SUPERVISED: '1', MANOLO_WORKSPACE_APPROVAL_DIR: uiKey ? store.releases : '',
+        MANOLO_WORKSPACE_PREVIEW_BACKEND: nextBackend,
       },
     });
     child = worker;
@@ -143,6 +148,7 @@ export async function supervise(store, { drainMs = 45_000, bootMs = 8_000 } = {}
       }
       port = ready.port;
       active = revision;
+      backend = nextBackend;
     } catch (error) {
       await stop();
       throw error;
@@ -155,8 +161,17 @@ export async function supervise(store, { drainMs = 45_000, bootMs = 8_000 } = {}
   }
 
   const status = () => ({ active, previous, imageRevision: store.base, pid: child?.pid, port, busy });
-  async function control({ action, revision, uiApproval }) {
+  async function control({ action, revision, uiApproval, artifact }) {
     if (action === 'status') return status();
+    if (['ui-status', 'ui-activate', 'ui-rollback'].includes(action)) {
+      if (!uiKey) throw new Error('Workspace signing is not configured for this worker.');
+      if (busy || stopping) throw new Error('Worker startup or update is in progress.');
+      const selection = openWorkspaceSelection(store.releases, backend, uiKey);
+      if (action === 'ui-status') return { backend, ...selection.status() };
+      if (action === 'ui-rollback') return { backend, ...selection.rollback() };
+      if (typeof revision !== 'string' || !COMMIT.test(revision)) throw new Error('UI activation needs a full commit SHA.');
+      return { backend, ...selection.activate(artifact, revision) };
+    }
     if (!['activate', 'rollback'].includes(action)) throw new Error('Invalid update command.');
     if (busy || stopping) throw new Error('Worker startup or update is in progress.');
     const next = action === 'rollback' ? (revision === IMAGE ? IMAGE : previous) : revision;
@@ -214,7 +229,7 @@ export async function supervise(store, { drainMs = 45_000, bootMs = 8_000 } = {}
   const server = createServer(async socket => {
     socket.on('error', () => socket.destroy());
     let answer;
-    try { answer = await control(JSON.parse(await readLine(socket, 1024, 2_000))); }
+    try { answer = await control(JSON.parse(await readLine(socket, WORKSPACE_ARTIFACT_LIMIT + 256, 2_000))); }
     catch (error) { answer = { error: error.message }; }
     socket.end(`${JSON.stringify(answer)}\n`);
   });
@@ -248,8 +263,30 @@ export async function supervise(store, { drainMs = 45_000, bootMs = 8_000 } = {}
 }
 
 async function main([action, revision, ...rest]) {
-  const usage = 'Usage: manolo-update status | stage <commit> | activate <commit> [--ui-approval-stdin] | rollback [image]';
+  const usage = 'Usage: manolo-update status | stage <commit> | activate <commit> [--ui-approval-stdin] | rollback [image]\n' +
+    '       manolo-update ui status | ui activate <commit> (artifact on stdin) | ui rollback';
   if (action === '--help' || action === '-h') { console.log(usage); return; }
+  if (action === 'ui') {
+    const [sha] = rest;
+    if (revision === 'activate' ? rest.length !== 1 || !COMMIT.test(sha) : !['status', 'rollback'].includes(revision) || rest.length) {
+      throw new Error(usage);
+    }
+    let artifact;
+    if (revision === 'activate') {
+      let input = '';
+      let size = 0;
+      process.stdin.setEncoding('utf8');
+      for await (const chunk of process.stdin) {
+        size += Buffer.byteLength(chunk);
+        if (size > WORKSPACE_ARTIFACT_LIMIT) throw new Error('Workspace artifact is too large.');
+        input += chunk;
+      }
+      artifact = JSON.parse(input);
+    }
+    const socket = resolve(process.env.MANOLO_DATA_DIR || '/data', '.manolo-update/control.sock');
+    console.log(JSON.stringify(await request(socket, { action: `ui-${revision}`, revision: sha, artifact }), null, 2));
+    return;
+  }
   const readApproval = action === 'activate' && rest.length === 1 && rest[0] === '--ui-approval-stdin';
   if ((rest.length && !readApproval) || !['status', 'stage', 'activate', 'rollback', 'supervise'].includes(action) ||
       (['status', 'supervise'].includes(action) && revision !== undefined) ||

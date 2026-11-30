@@ -47,9 +47,11 @@ npm run demo
 
 Use a normal image rollout: update the workers before the relay, then reload the browser. Drafts and publications start empty on each agent; legacy rows on the relay PVC are not read or migrated. During the brief version mismatch, pause dashboard edits: the old relay still shows its legacy store. Verify a draft, publish, and rollback through the owner UI after both images are current. The relay still uses its existing PVC and rollout strategy for messaging; do not replace the PVC.
 
-### Update a development worker in place
+### Preview and update the workspace UI
 
-See [In-place worker and workspace updates](docs/worker-updates.md) to enable the launcher, stage a reviewed commit, and activate or roll back worker code and approved workspace assets without recreating the pod.
+See [Workspace UI updates](docs/workspace-updates.md) for local-only PR previews, applying a signed build from `main` to Pepijn, and promoting the exact tested artifact after tagging.
+
+For a **worker code** change, see [In-place development worker updates](docs/worker-updates.md) for the launcher, staging, activation, and rollback.
 
 ### MCP configuration
 
