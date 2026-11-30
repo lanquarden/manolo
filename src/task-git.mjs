@@ -34,6 +34,25 @@ const inside = (path, root) => path === root || path.startsWith(root.endsWith('/
 // Identity is therefore compared on the full ref; the shortened form is only kept as human recovery metadata.
 const branchRef = branch => `refs/heads/${branch}`;
 const shortRef = ref => (ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : ref.replace(/^refs\//, ''));
+// A Task legitimately leaves its recorded branch behind for the length of an operation, and must be able to come back to
+// it: a Task told to rebase another Task's branch checks that branch out, and a rebase, merge or cherry-pick detaches HEAD
+// while it runs (including across turns, when it stops on a conflict). Both are still this worktree, proven from the
+// worktree's own Git directory. A foreign directory, any other branch, or a detached HEAD with no operation in flight
+// stays refused.
+const TASK_BRANCH_REF = /^refs\/heads\/task\/[0-9a-f]{32}$/;
+const IN_FLIGHT = ['rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD'];
+
+async function headIsProvenWorktree(path, { branch }) {
+  let ref;
+  try { ref = (await git(['symbolic-ref', '--quiet', 'HEAD'], path)).trim(); } catch { ref = undefined; }
+  if (ref !== undefined) return ref === branchRef(branch) || TASK_BRANCH_REF.test(ref);
+  // Only this worktree's own Git directory can prove an operation is running; the shared store's markers cannot.
+  for (const name of IN_FLIGHT) {
+    const marker = resolve(path, (await git(['rev-parse', '--git-path', name], path)).trim());
+    if (existsSync(marker)) return true;
+  }
+  return false;
+}
 
 /**
  * Per-Task Git state. Repositories are operator-managed: a Blueprint pins a repository configuration snapshot, never a
@@ -118,16 +137,16 @@ export function openTaskGit({ dataDir }) {
     }
     let top;
     let common;
-    let ref;
+    let head;
     try {
       top = (await git(['rev-parse', '--show-toplevel'], meta.path)).trim();
       common = (await git(['rev-parse', '--git-common-dir'], meta.path)).trim();
-      ref = (await git(['symbolic-ref', '--quiet', 'HEAD'], meta.path)).trim();
+      head = await headIsProvenWorktree(meta.path, meta);
     } catch {
       throw failure('worktree_missing', 'The Task path exists but is not the recorded Git worktree.');
     }
     const commonPath = isAbsolute(common) ? resolve(common) : resolve(meta.path, common);
-    if (resolve(top) !== resolve(meta.path) || commonPath !== mirror || ref !== branchRef(meta.branch)) {
+    if (resolve(top) !== resolve(meta.path) || commonPath !== mirror || !head) {
       throw failure('worktree_missing', 'The Task worktree is not the worktree the recorded shared mirror owns.');
     }
     // Compare against the toplevel Git itself reports (already canonicalized) so a symlinked ancestor cannot make a
@@ -397,16 +416,16 @@ export function openTaskGit({ dataDir }) {
     if (!existsSync(path)) throw failure('worktree_missing', 'The Task worktree is missing. Its work cannot be recovered automatically.');
     let top;
     let common;
-    let ref;
+    let head;
     try {
       top = (await git(['rev-parse', '--show-toplevel'], path)).trim();
       common = (await git(['rev-parse', '--git-common-dir'], path)).trim();
-      ref = (await git(['symbolic-ref', '--quiet', 'HEAD'], path)).trim();
+      head = await headIsProvenWorktree(path, meta);
     } catch {
       throw failure('worktree_missing', 'The Task path exists but is not the recorded Git worktree.');
     }
     const commonPath = isAbsolute(common) ? resolve(common) : resolve(path, common);
-    if (resolve(top) !== path || resolve(commonPath) !== resolve(meta.mirror) || ref !== branchRef(meta.branch) ||
+    if (resolve(top) !== path || resolve(commonPath) !== resolve(meta.mirror) || !head ||
         meta.remoteHash !== hash(meta.remote)) {
       throw failure('worktree_missing', 'The Task worktree identity does not match the recorded worktree.');
     }
