@@ -4,7 +4,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { openTaskGit } from '../src/task-git.mjs';
@@ -200,6 +200,95 @@ test('a replaced or missing worktree is reported and never accepted as the recor
   await rm(join(scratch.path, 'only-copy.txt'));
   assert.deepEqual(await taskGit.cleanup(scratchId, { terminal: true }), { removed: true });
   await assert.rejects(taskGit.prepareScratch(scratchId), error => error.code === 'worktree_missing');
+});
+
+const author = ['-c', 'user.email=test@example.invalid', '-c', 'user.name=Test'];
+const worktreeGitDir = path => git(path, 'rev-parse', '--absolute-git-dir');
+
+test('a Task verifies while a rebase is in flight instead of being blocked on its detached HEAD', async t => {
+  const repo = await repository(t);
+  const taskGit = openTaskGit({ dataDir: repo.dataDir });
+  const taskId = id();
+  const prepared = await taskGit.prepare(taskId, { name: 'sample', remote: repo.remote, base: 'main', handoff: repo.remote });
+  await writeFile(join(prepared.path, 'README.md'), 'task side\n');
+  await git(prepared.path, 'add', 'README.md');
+  await git(prepared.path, ...author, 'commit', '-m', 'task side');
+  // An upstream commit on the same line, published and fetched by URL so the Task store keeps no remote.
+  const source = join(repo.root, 'source');
+  await writeFile(join(source, 'README.md'), 'upstream side\n');
+  await git(source, 'add', 'README.md');
+  await git(source, ...author, 'commit', '-m', 'upstream side');
+  await git(source, 'push', repo.remote, 'HEAD:refs/heads/main');
+  await git(prepared.path, 'fetch', repo.remote, 'refs/heads/main');
+  // The rebase stops on the conflict: HEAD detached, the operation marker in this worktree's own Git directory.
+  await assert.rejects(run('git', ['rebase', 'FETCH_HEAD'], { cwd: prepared.path }));
+  await assert.rejects(git(prepared.path, 'symbolic-ref', '--quiet', 'HEAD'));
+  assert.equal(existsSync(join(await worktreeGitDir(prepared.path), 'rebase-merge')), true);
+
+  // The guard used to refuse this shape on every turn, leaving the Task blocked with its conflict unresolved.
+  assert.equal((await taskGit.assertWorkspace(taskId)).branch, `task/${taskId}`);
+  assert.equal((await taskGit.prepare(taskId, { name: 'sample', remote: repo.remote, base: 'main', handoff: repo.remote })).path, prepared.path);
+
+  // Aborting returns the recorded branch, which is still the recorded workspace.
+  await git(prepared.path, 'rebase', '--abort');
+  assert.equal(await git(prepared.path, 'symbolic-ref', 'HEAD'), `refs/heads/task/${taskId}`);
+  assert.equal((await taskGit.assertWorkspace(taskId)).branch, `task/${taskId}`);
+});
+
+test('a Task verifies on another Task branch it was handed and still refuses any other branch', async t => {
+  const repo = await repository(t);
+  const taskGit = openTaskGit({ dataDir: repo.dataDir });
+  const taskId = id();
+  const otherId = id();
+  const prepared = await taskGit.prepare(taskId, { name: 'sample', remote: repo.remote, base: 'main', handoff: repo.remote });
+  // Rebasing another Task's PR branch means HEAD names that branch; everything else still proves this worktree.
+  await git(prepared.path, 'checkout', '-B', `task/${otherId}`, repo.baseSha);
+  assert.equal(await git(prepared.path, 'symbolic-ref', 'HEAD'), `refs/heads/task/${otherId}`);
+  assert.equal((await taskGit.assertWorkspace(taskId)).branch, `task/${taskId}`);
+
+  // Any other branch is not this workspace: a plain branch, and a review branch that is not this Task's record.
+  for (const branch of ['elsewhere', `review/${otherId}`]) {
+    await git(prepared.path, 'checkout', '-B', branch, repo.baseSha);
+    await assert.rejects(taskGit.assertWorkspace(taskId), error => error.code === 'worktree_missing', branch);
+    await assert.rejects(taskGit.prepare(taskId, { name: 'sample', remote: repo.remote, base: 'main', handoff: repo.remote }),
+      error => error.code === 'worktree_missing');
+  }
+});
+
+test('a detached HEAD with no operation in flight is still refused', async t => {
+  const repo = await repository(t);
+  const taskGit = openTaskGit({ dataDir: repo.dataDir });
+  const taskId = id();
+  const prepared = await taskGit.prepare(taskId, { name: 'sample', remote: repo.remote, base: 'main', handoff: repo.remote });
+  await git(prepared.path, 'checkout', '--detach');
+  assert.equal(await git(prepared.path, 'rev-parse', 'HEAD'), repo.baseSha);
+  await assert.rejects(taskGit.assertWorkspace(taskId), error => error.code === 'worktree_missing');
+  await assert.rejects(taskGit.prepare(taskId, { name: 'sample', remote: repo.remote, base: 'main', handoff: repo.remote }),
+    error => error.code === 'worktree_missing');
+
+  // A marker in the shared store is not this worktree's own Git directory, so it proves nothing.
+  await mkdir(join(prepared.mirror, 'rebase-merge'), { recursive: true });
+  await assert.rejects(taskGit.assertWorkspace(taskId), error => error.code === 'worktree_missing');
+});
+
+test('a foreign directory is refused even with a Task branch and an in-flight rebase marker', async t => {
+  const repo = await repository(t);
+  const taskGit = openTaskGit({ dataDir: repo.dataDir });
+  const taskId = id();
+  const prepared = await taskGit.prepare(taskId, { name: 'sample', remote: repo.remote, base: 'main', handoff: repo.remote });
+  // A different repository at the recorded path, on a branch named exactly like the record, detached mid-rebase.
+  await rm(prepared.path, { recursive: true, force: true });
+  await mkdir(prepared.path, { recursive: true });
+  await git(prepared.path, 'init', '-b', `task/${taskId}`);
+  await writeFile(join(prepared.path, 'README.md'), 'foreign\n');
+  await git(prepared.path, 'add', 'README.md');
+  await git(prepared.path, ...author, 'commit', '-m', 'foreign work');
+  assert.notEqual(resolve(await worktreeGitDir(prepared.path)), resolve(prepared.mirror));
+  await mkdir(join(await worktreeGitDir(prepared.path), 'rebase-merge'), { recursive: true });
+  await git(prepared.path, 'checkout', '--detach');
+  await assert.rejects(taskGit.assertWorkspace(taskId), error => error.code === 'worktree_missing');
+  await assert.rejects(taskGit.prepare(taskId, { name: 'sample', remote: repo.remote, base: 'main', handoff: repo.remote }),
+    error => error.code === 'worktree_missing');
 });
 
 test('two Tasks in one repository get independent Git common dirs, stashes, checkouts, and config', async t => {
