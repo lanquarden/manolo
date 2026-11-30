@@ -66,18 +66,31 @@ async function openBrowser(t) {
   };
 }
 
+// A failing wait has to say what it saw: the next red run should make it obvious whether the page was still loading,
+// had navigated elsewhere, or was simply showing another view. `document.body.innerText` is collapsed and sliced so the
+// message stays one readable line.
+async function pageState(run, lastError) {
+  try {
+    const seen = await run(`JSON.stringify({ readyState: document.readyState, url: location.href,
+      text: (document.body?.innerText ?? '').replace(/\\s+/g, ' ').slice(0, 200) })`);
+    return `page: ${seen}${lastError ? `\n  last error: ${lastError.message.split('\n')[0]}` : ''}`;
+  } catch (error) {
+    return `page: unavailable (${error.message.split('\n')[0]})`;
+  }
+}
+
 async function waitFor(run, expression) {
-  let last;
+  let lastError;
   for (let attempt = 0; attempt < 200; attempt++) {
     try {
       if (await run(expression)) return;
     } catch (error) {
       // A reload replaces the document; an evaluation can land before the new one exists. Retry it.
-      last = error;
+      lastError = error;
     }
     await sleep(50);
   }
-  assert.fail(`Browser did not reach: ${expression}${last ? ` (last error: ${last.message})` : ''}`);
+  assert.fail(`Browser did not reach: ${expression}\n  ${await pageState(run, lastError)}`);
 }
 
 const MARKDOWN = [
