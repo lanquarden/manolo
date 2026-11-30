@@ -21,7 +21,9 @@ jobs:
   test:
     name: Tests
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    # A green run takes about two minutes. The per-test timeout in the Test step is what fails a hang by name, so this is
+    # only the backstop for a process that the runner cannot report at all; 40 minutes let one silent hang consume a job.
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -37,7 +39,11 @@ jobs:
         run: |
           set -o pipefail
           command -v "$CHROMIUM_BIN" > /dev/null || { echo "::error::CHROMIUM_BIN does not resolve ($CHROMIUM_BIN)"; exit 1; }
-          node --test --test-reporter=tap | tee "$RUNNER_TEMP/tests.tap"
+          # `--test-timeout` fails a hung test (or after hook) after two minutes and names it, instead of leaving the job
+          # to its own timeout; a test that sets its own `timeout` keeps that one. `--test-force-exit` ends a file whose
+          # last test already reported but whose event loop is still held open, which is how a run once went silent after
+          # `ok 388` with no failure to show.
+          node --test --test-timeout=120000 --test-force-exit --test-reporter=tap | tee "$RUNNER_TEMP/tests.tap"
           # The workspace tests skip themselves when they cannot start a browser, which is how a run looks green while
           # nothing was rendered. The toolchain installs Chrome, so a skip is a failure here.
           if grep -qE '# SKIP.*chromium unavailable' "$RUNNER_TEMP/tests.tap"; then
