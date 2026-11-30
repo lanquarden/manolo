@@ -123,14 +123,18 @@ const MARKDOWN = [
   '```',
 ].join('\n');
 
-test('model markdown, Mermaid, the theme picker and the capabilities review render in the workspace', { skip: missingChromium && 'chromium unavailable (set CHROMIUM_BIN)', timeout: 60_000 }, async t => {
-  const assets = new Map(await Promise.all([
+async function workspaceAssets() {
+  return new Map(await Promise.all([
     ['/', 'index.html', 'text/html'], ['/app.js', 'app.js', 'text/javascript'],
     ['/style.css', 'style.css', 'text/css'], ['/theme.js', 'theme.js', 'text/javascript'],
     ['/markdown.mjs', 'markdown.mjs', 'text/javascript'],
     // app.js imports the pending-turn record it keeps across a reload.
     ['/pending-turn.mjs', 'pending-turn.mjs', 'text/javascript'],
   ].map(async ([path, file, type]) => [path, { type, body: await readFile(new URL(`../src/web/${file}`, import.meta.url)) }])));
+}
+
+test('model markdown, Mermaid, the theme picker and the capabilities review render in the workspace', { skip: missingChromium && 'chromium unavailable (set CHROMIUM_BIN)', timeout: 60_000 }, async t => {
+  const assets = await workspaceAssets();
   const vendor = new Map([
     ['/vendor/markdown-it.min.js', await readFile(new URL('../node_modules/markdown-it/dist/markdown-it.min.js', import.meta.url))],
     ['/vendor/pele.js', await readFile(new URL('../node_modules/pele/dist/pele.js', import.meta.url))],
@@ -286,4 +290,143 @@ test('model markdown, Mermaid, the theme picker and the capabilities review rend
   assert.equal(await run(`document.body.textContent.includes('These filters narrow History only')`), true);
   assert.equal(await run(`document.getElementById('capability-skills').textContent.includes('.agents/skills/statechart/SKILL.md')`), true);
   assert.equal(await run(`document.getElementById('capability-agents-files').textContent.includes('AGENTS.md')`), true);
+});
+
+test('owner Global context drafts save, restore, and survive failed writes in Capabilities', { skip: missingChromium && 'chromium unavailable (set CHROMIUM_BIN)', timeout: 60_000 }, async t => {
+  const assets = await workspaceAssets();
+  const files = { 'AGENTS.md': '<strong data-format-probe>literal owner text</strong>', '.agents/skills/foo/SKILL.md': '# Imported skill' };
+  const revisions = new Map();
+  let state = { revision: null, previous: null, files: {} };
+  let available = false;
+  let writeError = 0;
+  let reads = 0;
+  const writes = [];
+  const server = createServer(async (req, res) => {
+    const { url, method } = req;
+    const json = (body, status = 200) => {
+      res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      res.end(JSON.stringify(body));
+    };
+    if (assets.has(url)) {
+      const { type, body } = assets.get(url);
+      res.writeHead(200, { 'content-type': type });
+      return res.end(body);
+    }
+    if (url === '/api/session') return json({ user: 'owner', agent: 'secondary', browser: false });
+    if (url === '/api/turns') return json({ turns: [] });
+    if (url === '/api/dashboard') return json({ current: null, draft: null, history: [] });
+    if (url === '/api/capabilities') return json({
+      skills: [{ name: 'local', source: 'workspace' }, { name: 'foo', source: 'global' }],
+      agentsFiles: [{ path: 'AGENTS.md', bytes: 64, source: 'global' }],
+    });
+    if (url === '/api/global-context' && method === 'GET') {
+      reads += 1;
+      return available ? json(state) : json({}, 404);
+    }
+    if ((url === '/api/global-context' && method === 'PUT') || (url === '/api/global-context/rollback' && method === 'POST')) {
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      const body = JSON.parse(raw);
+      writes.push({ method, body, request: req.headers['x-manolo-request'] });
+      if (writeError) return json({}, writeError);
+      if (body.revision !== state.revision) return json({}, 409);
+      const revision = method === 'PUT' ? `r${revisions.size + 1}` : body.target;
+      if (method === 'PUT') revisions.set(revision, body.files);
+      state = { revision, previous: state.revision, files: revisions.get(revision) };
+      return json(state);
+    }
+    return json({}, 404);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+
+  const openTab = await openBrowser(t);
+  const { run } = await openTab(`http://127.0.0.1:${server.address().port}/`);
+  await waitFor(run, `document.getElementById('session-user')?.textContent === 'owner'`);
+  await run(`globalThis.gc = name => document.getElementById('global-context-' + name);`);
+  async function input(name, value) {
+    await run(`gc('${name}').value = ${JSON.stringify(value)}; gc('${name}').dispatchEvent(new Event('input'))`);
+  }
+  const openCapabilities = () => run(`document.getElementById('capabilities-tab').click()`);
+  const refresh = () => run(`document.getElementById('refresh-capabilities').click()`);
+  const status = (text) => waitFor(run, `gc('status').textContent.includes(${JSON.stringify(text)}) && !gc('controls').disabled`);
+  const click = (name) => run(`gc('${name}').click()`);
+  const paths = () => run(`[...gc('files').options].map(option => option.value)`);
+
+  assert.equal(reads, 0, 'Chat does not fetch the owner bundle');
+  await openCapabilities();
+  await status('unavailable on this worker');
+  assert.equal(await run(`gc('controls').hidden`), true);
+  await waitFor(run, `document.querySelector('#capability-agents-files .badge') && !document.getElementById('refresh-capabilities').disabled`);
+  assert.deepEqual(await run(`[...document.querySelectorAll('#capability-skills li')].map(item => [...item.querySelectorAll('.badge')].map(badge => badge.textContent))`), [['SKILL.md'], ['SKILL.md', 'Global context']]);
+  assert.equal(await run(`document.querySelector('#capability-agents-files li').textContent.includes('Global context')`), true);
+
+  available = true;
+  await refresh();
+  await waitFor(run, `!gc('controls').hidden && !gc('controls').disabled`);
+  assert.equal(await run(`gc('text').disabled && gc('undo').disabled`), true);
+  await input('path', 'AGENTS.md');
+  await run(`gc('add').requestSubmit()`);
+  await input('text', files['AGENTS.md']);
+  await run(`gc('controls').querySelector('summary').click()`);
+  await input('json', '{');
+  await click('import');
+  await status('Paste a JSON object');
+  assert.equal(await run(`gc('json').value`), '{');
+  const skill = '.agents/skills/foo/SKILL.md';
+  await input('json', JSON.stringify({ files: { [skill]: files[skill] } }));
+  await click('import');
+  assert.deepEqual(await paths(), [skill, 'AGENTS.md']);
+  assert.equal(await run(`gc('text').value`), files['AGENTS.md']);
+  assert.equal(await run(`document.querySelector('[data-format-probe]') === null`), true);
+  await run(`document.getElementById('chat-tab').click()`);
+  assert.equal(await run(`document.getElementById('capabilities-panel').hidden && !document.getElementById('chat-panel').innerHTML.includes('literal owner text')`), true);
+  await openCapabilities();
+  assert.equal(reads, 2, 'Changing tabs does not reload a dirty draft');
+  await click('save');
+  await status('Global context saved');
+  assert.deepEqual(writes[0], { method: 'PUT', body: { revision: null, files }, request: '1' });
+
+  await input('text', 'Second revision');
+  await run(`gc('files').value = ${JSON.stringify(skill)}; gc('files').dispatchEvent(new Event('change'))`);
+  assert.equal(await run(`gc('text').value`), files[skill]);
+  await click('remove');
+  assert.equal(await run(`gc('text').value`), 'Second revision');
+  assert.equal(await run(`gc('undo').disabled`), true, 'Restoring cannot overwrite an unsaved draft');
+  writeError = 500;
+  await click('save');
+  await status('Request failed (500)');
+  assert.equal(await run(`gc('text').value`), 'Second revision');
+  assert.deepEqual(await paths(), ['AGENTS.md']);
+  assert.equal(await run(`!gc('dirty').hidden`), true);
+  writeError = 0;
+  await click('save');
+  await status('Global context saved');
+  assert.deepEqual(writes[2].body, { revision: 'r1', files: { 'AGENTS.md': 'Second revision' } });
+  await click('undo');
+  await status('Previous revision restored');
+  assert.deepEqual(writes[3], { method: 'POST', body: { revision: 'r2', target: 'r1' }, request: '1' });
+  assert.deepEqual(await paths(), [skill, 'AGENTS.md']);
+  assert.equal(await run(`gc('text').value`), files['AGENTS.md']);
+
+  state = { revision: 'remote', previous: 'r1', files: { 'AGENTS.md': 'Changed in another tab' } };
+  await input('text', 'Unpublished owner text');
+  await click('save');
+  await status('The saved revision changed');
+  assert.equal(writes[4].body.revision, 'r1');
+  await waitFor(run, `!document.getElementById('refresh-capabilities').disabled`);
+  await refresh();
+  assert.equal(await run(`gc('text').value`), 'Unpublished owner text');
+  assert.equal(reads, 2, 'Inventory refresh never rebases a dirty draft');
+  await run(`window.confirm = () => true`);
+  available = false;
+  await click('reload');
+  await status('unavailable on this worker');
+  assert.equal(await run(`gc('text').value`), 'Unpublished owner text');
+  available = true;
+  await click('reload');
+  await status('Saved files reloaded');
+  assert.equal(await run(`gc('text').value`), 'Changed in another tab');
+  assert.equal(await run(`gc('dirty').hidden && gc('save').disabled`), true);
 });

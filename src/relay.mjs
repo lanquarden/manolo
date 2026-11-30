@@ -19,6 +19,7 @@ import { createTelegramXmppTransport } from './telegram-xmpp.mjs';
 import { createTypingActivity } from './typing-activity.mjs';
 import { createWebSessions } from './web-session.mjs';
 import { createRelayWorkspace } from './relay-workspace.mjs';
+import { GLOBAL_CONTEXT_WIRE_LIMIT, validateGlobalFiles } from './global-context.mjs';
 import { WORKSPACE_PATH, WORKSPACE_WIRE_LIMIT } from './workspace-release.mjs';
 import { BLUEPRINT_ID, TASK_CATALOG_LIMIT, TASK_PROFILE_LIMIT } from './work-blueprints.mjs';
 
@@ -903,6 +904,15 @@ async function dashboardApi(owner, path, options) {
   catch { throw fail(503); }
 }
 
+async function globalContextApi(owner, path, method, body) {
+  const result = await workerApi(owner.agent, path, { owner: owner.name, method, body, maxBytes: GLOBAL_CONTEXT_WIRE_LIMIT, timeout: 8000 });
+  const revision = value => value === null || (typeof value === 'string' && /^[0-9a-f]{64}$/.test(value));
+  try {
+    if (!revision(result?.revision) || !revision(result?.previous)) throw fail(503);
+    return { revision: result.revision, previous: result.previous, files: validateGlobalFiles(result.files) };
+  } catch { throw fail(503); }
+}
+
 // The panel renders what it gets, so the relay projects a worker's inventory onto the fields it reads: a version skew or
 // a malformed row becomes 503 instead of a null a template would dereference.
 const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
@@ -956,6 +966,7 @@ function capabilityInventory(value) {
       return {
         id: item.id.slice(0, 64),
         ...(item.role === 'task' || item.role === 'conversation' ? { role: item.role } : {}),
+        ...(item.globalContext === true && { globalContext: true }),
         ...(text(item, 'description', 200) !== undefined && { description: text(item, 'description', 200) }),
         ...(profile && { profile }),
         ...(tools === null && { tools: null }),
@@ -973,12 +984,14 @@ function capabilityInventory(value) {
     agentsFiles: rows('agentsFiles', item => typeof item?.path === 'string' && {
       path: item.path.slice(0, 1024),
       bytes: Number.isSafeInteger(item.bytes) && item.bytes >= 0 ? item.bytes : 0,
+      ...(item.source === 'global' && { source: 'global' }),
     }, 16),
     skills: rows('skills', item => typeof item?.name === 'string' && {
       name: item.name.slice(0, 64),
       ...(text(item, 'description', 200) !== undefined && { description: text(item, 'description', 200) }),
       ...(text(item, 'path', 1024) !== undefined && { path: text(item, 'path', 1024) }),
       ...(text(item, 'source', 32) !== undefined && { source: text(item, 'source', 32) }),
+      ...(item?.manual === true && { manual: true }),
     }, 16),
   };
 }
@@ -1029,6 +1042,15 @@ async function web(req, res, path, search = '') {
     if (req.method !== 'GET') throw fail(404);
     const inventory = await workerApi(owner.agent, '/v1/capabilities', { maxBytes: 64 * 1024 });
     return respond(res, 200, capabilityInventory(inventory));
+  }
+  if (path === '/api/global-context' || path === '/api/global-context/rollback') {
+    const undo = path.endsWith('/rollback');
+    const workerPath = undo ? '/v1/global-context/rollback' : '/v1/global-context';
+    if (!undo && req.method === 'GET') return respond(res, 200, await globalContextApi(owner, workerPath, 'GET'));
+    if (req.method !== (undo ? 'POST' : 'PUT')) throw fail(404);
+    if (req.headers['x-manolo-request'] !== '1') throw fail(403);
+    const body = await readJson(req, GLOBAL_CONTEXT_WIRE_LIMIT);
+    return respond(res, 200, await globalContextApi(owner, workerPath, req.method, body));
   }
   if (path === '/api/mcp' || path.startsWith('/api/mcp/')) {
     if (req.method === 'GET' && path === '/api/mcp') {

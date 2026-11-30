@@ -22,6 +22,7 @@ const MAX_WALK_UP = 16;
 // A skill section is appended to a real prompt; keep it small enough that it never crowds out the turn.
 export const MAX_SKILL_SECTION_CHARS = 2500;
 const SKILL_INTRO = 'Repository skills found in the pod workspace. When a task matches one, read its SKILL.md and follow it.';
+const GLOBAL_SKILL_INTRO = 'Skills available in this pod. When a task matches one, read its SKILL.md and follow it within the worker and Blueprint rules.';
 const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 // Same filter as blueprint text: control and bidi characters are never prompt or display material.
 const unsafeText = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]|\p{Bidi_Control}/u;
@@ -131,7 +132,7 @@ function frontmatter(text) {
       }
       value = body.join(' ');
     } else value = unquote(value);
-    if (key === 'name' || key === 'description') fields[key] = value;
+    if (key === 'name' || key === 'description' || key === 'disable-model-invocation') fields[key] = value;
   }
   return fields;
 }
@@ -164,10 +165,10 @@ function parseSkill(text) {
   const description = oneLine(fields.description);
   if (!name || name.length > 64 || !SKILL_NAME.test(name)) return undefined;
   if (!description || description.length > MAX_SKILL_DESCRIPTION) return undefined;
-  return { name, description };
+  return { name, description, ...(fields['disable-model-invocation'] === 'true' && { manual: true }) };
 }
 
-// One cache entry per workspace. The stamp holds the mtime of every directory and SKILL.md the scan looked at, so a
+// One cache entry per workspace and global revision. The stamp holds the mtime of every directory and SKILL.md the scan looked at, so a
 // turn revalidates with a handful of stats instead of walking the tree, and an edit or an added skill invalidates it.
 const skillCache = new Map();
 
@@ -178,7 +179,7 @@ async function cacheFresh(stamp) {
   return true;
 }
 
-async function scanSkills(workspace) {
+async function scanSkills(workspace, globalRoot) {
   const roots = await scanRoots(workspace);
   const skills = [];
   const seen = new Set();
@@ -204,8 +205,9 @@ async function scanSkills(workspace) {
       try { parsed = parseSkill(await readRegularFileNoFollow(skillFile, MAX_SKILL_FILE_BYTES, rootReal)); } catch { parsed = undefined; }
       if (parsed && !seen.has(parsed.name)) {
         seen.add(parsed.name);
-        const path = relative(workspace, skillFile);
-        if (path && !isAbsolute(path)) skills.push({ ...parsed, path, source: role });
+        const global = role === 'global';
+        const path = relative(global ? globalRoot : workspace, skillFile);
+        if (path && !isAbsolute(path)) skills.push({ ...parsed, path, source: role, ...(global && { promptPath: skillFile }) });
       }
       return;
     }
@@ -227,18 +229,23 @@ async function scanSkills(workspace) {
     const role = root === workspace ? 'workspace' : root === repository ? 'repository' : 'ancestor';
     await readDirectory(join(root, '.agents', 'skills'), role, 0, rootReal);
   }
+  if (globalRoot) {
+    const rootReal = await realpathOrNull(globalRoot);
+    if (rootReal !== null) await readDirectory(join(globalRoot, '.agents', 'skills'), 'global', 0, rootReal);
+  }
   return { skills, stamp };
 }
 
-export async function discoverSkills(workspaceDir) {
+export async function discoverSkills(workspaceDir, { globalRoot } = {}) {
   const workspace = resolve(workspaceDir);
-  const cached = skillCache.get(workspace);
+  const key = JSON.stringify([workspace, globalRoot]);
+  const cached = skillCache.get(key);
   if (cached && await cacheFresh(cached.stamp)) return cached.skills;
   let scan;
-  try { scan = await scanSkills(workspace); } catch { return []; }
-  // Bound the cache: a process serves one workspace, but tests and embedded use may probe several.
+  try { scan = await scanSkills(workspace, globalRoot); } catch { return []; }
+  // Bound the cache across workspaces and published revisions.
   if (skillCache.size >= 8) skillCache.delete(skillCache.keys().next().value);
-  skillCache.set(workspace, scan);
+  skillCache.set(key, scan);
   return scan.skills;
 }
 
@@ -307,6 +314,7 @@ function blueprintRows(blueprints, profiles, safe) {
       id,
       role: blueprint?.role === 'conversation' ? 'conversation' : 'task',
       description: clip(safe(blueprint?.description), MAX_SUMMARY),
+      ...(blueprint.globalContext === true && { globalContext: true }),
       ...(profileId && { profile: { id: profileId, ...(model && { model }), ...(thinkingLevel && { thinkingLevel: clip(thinkingLevel, 16) }) } }),
       // `null` is the legacy "worker default tool set" value, not an empty list.
       tools: Array.isArray(blueprint?.tools) ? blueprint.tools.slice(0, MAX_BLUEPRINT_TOOLS).map(tool => clip(tool, 64)) : null,
@@ -395,9 +403,9 @@ function fitBudget(result) {
   return current;
 }
 
-export async function readCapabilities({ workspaceDir, registry, cfg, blueprints, profiles, workSessionRules, redact = text => text }) {
+export async function readCapabilities({ workspaceDir, globalRoot, globalAgents, registry, cfg, blueprints, profiles, workSessionRules, redact = text => text }) {
   const workspace = resolve(workspaceDir);
-  const skills = await discoverSkills(workspace);
+  const skills = await discoverSkills(workspace, { globalRoot });
   const safe = text => redact(String(text ?? ''));
   const result = {
     // Instructions are operator text, but a blueprint or an environment reference can still carry a token.
@@ -411,11 +419,12 @@ export async function readCapabilities({ workspaceDir, registry, cfg, blueprints
         model: clip(`${profile.model.provider}/${profile.model.modelId}`, 128),
         ...(profile.thinkingLevel && { thinkingLevel: profile.thinkingLevel }) }];
     }),
-    agentsFiles: await findAgentsFiles(workspace),
+    agentsFiles: [...await findAgentsFiles(workspace), ...(globalAgents ? [{ path: 'AGENTS.md', bytes: Buffer.byteLength(globalAgents), source: 'global' }] : [])].slice(0, MAX_AGENT_FILES),
     // The panel shows a routing summary; the full description stays in the prompt section, where it belongs. Skill text
     // comes from a repository file, so it is redacted like any other untrusted prose before the owner sees it.
     skills: skills.map(skill => ({
       name: skill.name, description: clip(safe(skill.description), MAX_SUMMARY), path: skill.path, source: skill.source,
+      ...(skill.manual && { manual: true }),
     })),
   };
   return fitBudget(result);
@@ -423,21 +432,24 @@ export async function readCapabilities({ workspaceDir, registry, cfg, blueprints
 
 // Prompt text for the admitted turn, or '' when the repository has no skills so the prompt stays byte-identical.
 // Every skill is listed: descriptions shrink evenly instead of later skills silently disappearing from the section.
-export function skillSection(skills) {
+export function skillSection(skills, { invokedSkill } = {}) {
   if (!Array.isArray(skills) || skills.length === 0) return '';
-  const listed = skills.slice(0, MAX_SKILLS);
-  const overhead = listed.reduce((sum, skill) => sum + 4 + skill.name.length + 2 + skill.path.length + 3, 0);
-  const share = Math.max(24, Math.floor((MAX_SKILL_SECTION_CHARS - SKILL_INTRO.length - overhead) / listed.length));
-  let text = SKILL_INTRO;
+  const explicit = invokedSkill === undefined ? [] : skills.filter(skill => skill.manual && skill.name === invokedSkill);
+  const listed = [...explicit, ...skills.filter(skill => !skill.manual)].slice(0, MAX_SKILLS);
+  if (listed.length === 0) return '';
+  const intro = listed.some(skill => skill.source === 'global') ? GLOBAL_SKILL_INTRO : SKILL_INTRO;
+  const overhead = listed.reduce((sum, skill) => sum + 4 + skill.name.length + 2 + (skill.promptPath ?? skill.path).length + 3, 0);
+  const share = Math.max(24, Math.floor((MAX_SKILL_SECTION_CHARS - intro.length - overhead) / listed.length));
+  let text = intro;
   for (const skill of listed) {
     const description = skill.description.length > share
       ? `${skill.description.slice(0, share - 1).trimEnd()}…`
       : skill.description;
-    const line = `\n- ${skill.name}: ${description} (${skill.path})`;
+    const line = `\n- ${skill.name}: ${description} (${skill.promptPath ?? skill.path})`;
     if (text.length + line.length > MAX_SKILL_SECTION_CHARS) break;
     text += line;
   }
-  if (text === SKILL_INTRO) return '';
+  if (text === intro) return '';
   return text.length > MAX_SKILL_SECTION_CHARS
     ? `${text.slice(0, MAX_SKILL_SECTION_CHARS - 1).trimEnd()}…`
     : text;

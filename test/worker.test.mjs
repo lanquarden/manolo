@@ -1038,6 +1038,74 @@ test('repository skills reach a private prompt but never a room', { timeout: 20_
   assert.doesNotMatch(roomInstructions, /release-notes|SKILL\.md|Repository skills/);
 });
 
+test('owner global context reloads on the next private turn and never reaches a room', { timeout: 20_000 }, async t => {
+  const dir = await dataDir(t);
+  const local = join(dir, 'workspace', '.agents', 'skills', 'shared');
+  await mkdir(local, { recursive: true });
+  await writeFile(join(local, 'SKILL.md'), '---\nname: shared\ndescription: Repository wins.\n---\n');
+  const child = launch(t, dir, { ...inspectSetup, MANOLO_FIXTURE_DELAY_MS: '1200' });
+  const url = await child.start();
+  const path = '/v1/global-context';
+  const headers = { ...auth, ...ownerHeaders(owner), 'content-type': 'application/json' };
+  const save = (revision, files) => request(url, path, { method: 'PUT', headers, body: JSON.stringify({ revision, files }) });
+  assert.equal((await request(url, path)).code, 401);
+  assert.equal((await request(url, path, { headers: auth })).code, 401);
+  assert.equal((await request(url, path, { headers: { ...auth, ...ownerHeaders('stranger') } })).code, 403);
+  assert.deepEqual((await request(url, path, { headers })).body, { revision: null, previous: null, files: {} });
+
+  const skill = (name, description, flags = '') => `---\nname: ${name}\ndescription: ${description}\n${flags}---\nBody of ${description}\n`;
+  const shared = '.agents/skills/shared/SKILL.md';
+  const verify = '.agents/skills/verify/SKILL.md';
+  const manual = '.agents/skills/manual/SKILL.md';
+  const files = {
+    'AGENTS.md': 'Guidance from version one.',
+    [shared]: skill('shared', 'Global loses.'),
+    [verify]: skill('verify', 'Verify version one.'),
+    [manual]: skill('manual', 'Only on explicit request.', 'disable-model-invocation: true\n'),
+  };
+  const first = await save(null, files);
+  assert.equal(first.code, 200);
+  assert.match(first.body.revision, /^[a-f0-9]{64}$/);
+  const prompt = async (id, room, text = 'fixture:instructions') => {
+    expectPending(await put(url, id, room ? 'room-global' : 'private-global', text, room && { room: { instructions: 'Room only.' } }));
+    return (await settled(url, id)).text;
+  };
+  const p1 = await prompt('global-one');
+  assert.match(p1, /Guidance from version one/);
+  assert.match(p1, /Repository wins/);
+  assert.doesNotMatch(p1, /Global loses|Only on explicit request|Body of/);
+  assert.ok(p1.includes(join(dir, 'global', 'revisions', first.body.revision, verify)));
+  assert.match(await prompt('global-manual', false, '/skill:manual\nfixture:instructions'), /Only on explicit request/);
+  assert.doesNotMatch(await prompt('global-room-manual', true, '/skill:manual\nfixture:instructions'), /Only on explicit request/);
+
+  expectPending(await put(url, 'global-busy', 'private-global', 'fixture:instructions'));
+  await waitForRequest(dir);
+  const second = await save(first.body.revision, { ...files, 'AGENTS.md': 'Guidance from version two.', [verify]: skill('verify', 'Verify version two.') });
+  assert.equal(second.code, 200);
+  assert.equal(second.body.previous, first.body.revision);
+  assert.equal((await save(first.body.revision, {})).code, 409);
+  assert.equal((await put(url, 'global-follow-up', 'private-global', 'fixture:instructions')).code, 409);
+  assert.equal((await settled(url, 'global-busy')).text, p1);
+  assert.match(await readFile(join(dir, 'global', 'revisions', first.body.revision, verify), 'utf8'), /Verify version one/);
+  const p2 = await prompt('global-two');
+  assert.match(p2, /Guidance from version two/);
+  assert.ok(p2.includes(join(dir, 'global', 'revisions', second.body.revision, verify)));
+  assert.doesNotMatch(p2, /version one/);
+  assert.equal((await settled(url, 'global-one')).text, p1);
+  assert.doesNotMatch(await prompt('global-room', true), /Guidance from version|Verify version|Repository wins/);
+  const inventory = (await request(url, '/v1/capabilities', { headers: auth })).body;
+  assert.deepEqual(inventory.skills.filter(row => row.source === 'global').map(({ path, manual }) => [path, manual]), [[manual, true], [verify, undefined]]);
+  assert.doesNotMatch(JSON.stringify(inventory), /global\/revisions|Guidance from version/);
+
+  const undo = await request(url, `${path}/rollback`, { method: 'POST', headers, body: JSON.stringify({ revision: second.body.revision, target: first.body.revision }) });
+  assert.equal(undo.code, 200);
+  assert.equal(undo.body.revision, first.body.revision);
+  assert.match(await prompt('global-undo'), /Guidance from version one/);
+  await child.stop();
+  const reopened = await launch(t, dir, inspectSetup).start();
+  assert.deepEqual((await request(reopened, path, { headers })).body.files, files);
+});
+
 test('a workspace without skills keeps the admitted prompt byte-identical', { timeout: 15_000 }, async t => {
   const dir = await dataDir(t);
   const url = await launch(t, dir, inspectSetup).start();
