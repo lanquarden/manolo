@@ -1,19 +1,19 @@
 # Next workspace (spike)
 
 A one-screen chat workspace rendered by **Next.js 16.4.6 App Router + TypeScript** and shipped as a **static export**.
-The relay serves `web/out` at `/next-workspace/`; there is no Next.js production server, no Node process for this page and
-no client-side routing.
+The relay serves the demo export at `/next-workspace/`; there is no Next.js production server, no Node process for this page
+and no client-side routing.
 
 This package has its own pin file. The repository root's `package.json` and `package-lock.json` are untouched, and every
 dependency here is pinned exactly in `web/package-lock.json` (Node 24, per `engines`).
 
 ## Build and check
 
-From the repository root:
+Two builds come out of this directory. Without an environment variable it is the demo export the loopback relay serves:
 
 ```sh
 npm --prefix web ci
-NEXT_TELEMETRY_DISABLED=1 npm --prefix web run build   # writes web/out
+NEXT_TELEMETRY_DISABLED=1 npm --prefix web run build   # writes web/out, served at /next-workspace/
 npm --prefix web run check                              # eslint . && tsc --noEmit
 ```
 
@@ -21,6 +21,40 @@ Or from `web/`: `npm ci`, `npm run build`, `npm run check`.
 
 The build is deterministic: `generateBuildId` is a constant, so two builds of the same source produce byte-identical
 `out/` trees (verified by hashing both). `next build` fails on a type error; it is not configured to ignore one.
+
+## Packaged build (signed artifacts)
+
+`NEXT_WORKSPACE_REVISION` switches the export to the one a signed workspace artifact carries. It must be the full commit
+SHA of the checkout being built:
+
+```sh
+NEXT_WORKSPACE_REVISION=$(git rev-parse HEAD) CI=1 NEXT_TELEMETRY_DISABLED=1 npm --prefix web run build
+node tools/workspace-artifact.mjs build "$(git rev-parse HEAD)" --next web/out
+```
+
+What changes, and why:
+
+- No `basePath`. A packaged page is not a route on this origin, so a `/next-workspace/` path on it would resolve against
+  whichever UI happens to be deployed. The not-found screen therefore links relatively, not to a literal path.
+- `assetPrefix` is `/workspace-next/<revision>`, so every chunk, stylesheet and flight-payload URL carries the commit it
+  was built from. Nothing is rewritten after the build; `next build` emits those paths itself.
+- The build ID is the revision, so a page reports the commit it came from instead of a constant both builds could share.
+
+`scripts/check-static-export.mjs` reads the same variable and checks the matching contract: every local reference under
+`/workspace-next/<revision>/`, no bare `/_next/` path, no `/next-workspace/` path anywhere in `index.html` (the inline
+flight payload included), and no other revision. It also refuses inline CSS and remote assets in both modes, as before.
+A packaged build is deterministic too: two builds of one revision produce byte-identical `out/` trees.
+
+Two notes for anyone editing this package:
+
+- Tailwind v4 discovers utility classes by scanning source files for candidate words, comments included. `app/globals.css`
+  names the three directories it scans (`app`, `components`, `lib`) and turns automatic detection off, because the default
+ - every file under `web/` - let a sentence in `next.config.ts` or this README add a utility class to the exported CSS.
+- The export also writes RSC payloads (`index.txt`, `__next._full.txt`) and a `404.html`. A signed artifact carries only
+  `index.html` plus the typed `.js`/`.css` files under `_next/static/`, so a client-side navigation or a prefetch would
+  request a `.txt` the artifact does not serve. This screen has one page and no client router, and the packaged page was
+  loaded in Chromium with no request outside `/workspace-next/<revision>/` - but adding the client router, a link, or
+  `router.refresh()` means packaging those payloads first.
 
 ## What the screen does
 
@@ -99,5 +133,8 @@ Each vendored file carries this attribution in a header comment, and the licence
 
 ## Not in scope
 
-- Serving: the relay owns the `/next-workspace/` route, its MIME types and its CSP. This package only produces `out/`.
-- Promotion: this spike does not replace `/`, is not part of the signed workspace bundle, and is not enabled by default.
+- Serving: the relay owns the `/next-workspace/` page route, its MIME types and its CSP, and it owns the
+  `/workspace-next/<revision>/` asset route for a signed bundle. This package only produces `out/`.
+- Promoting: this package does not replace `/` and is not enabled by default. A packaged build reaches Pepijn only as the
+  `workspace-next-<sha>` artifact, through `tools/preview-ui --next`; see
+  [workspace UI updates](../docs/workspace-updates.md).

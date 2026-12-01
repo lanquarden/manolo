@@ -11,6 +11,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { RELAY_ENV } from '../fixtures/admission.mjs';
+import { workspaceChromium } from '../fixtures/workspace-chromium.mjs';
 import { createNextWorkspace } from '../src/relay-next-workspace.mjs';
 
 // The experimental Next surface is a locally built export (`next build` with `output: 'export'` and
@@ -360,46 +361,7 @@ test('the built Next export signs in and completes a fixture chat turn through t
   }
   assert.ok(base, demoLog);
 
-  const profile = await mkdtemp(join(tmpdir(), 'manolo-next-profile-'));
-  const browser = spawn(chromium, [
-    '--headless', '--no-sandbox', '--disable-dev-shm-usage', '--no-first-run',
-    '--disable-background-networking', '--disable-component-update', '--no-proxy-server',
-    '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
-    `--user-data-dir=${profile}`, '--remote-debugging-pipe',
-  ], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
-  const closed = once(browser, 'close');
-  t.after(async () => {
-    browser.kill();
-    await closed;
-    await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  });
-
-  let nextId = 0;
-  let buffer = '';
-  const awaiting = new Map();
-  const security = [];
-  browser.stdio[4].setEncoding('utf8').on('data', (chunk) => {
-    buffer += chunk;
-    let end;
-    while ((end = buffer.indexOf('\0')) !== -1) {
-      const { id, result, error, method, params } = JSON.parse(buffer.slice(0, end));
-      buffer = buffer.slice(end + 1);
-      if (method === 'Log.entryAdded' && params?.entry?.source === 'security') security.push(params.entry.text);
-      awaiting.get(id)?.(error ? new Error(error.message) : null, result);
-      awaiting.delete(id);
-    }
-  });
-  browser.once('close', () => {
-    for (const reply of awaiting.values()) reply(new Error('Chromium closed during CDP command'));
-  });
-  const send = (method, params, sessionId) => new Promise((resolve, reject) => {
-    const id = ++nextId;
-    awaiting.set(id, (error, result) => error ? reject(error) : resolve(result));
-    browser.stdio[3].write(`${JSON.stringify({ id, method, params, sessionId })}\0`);
-  });
-
-  const { targetId } = await send('Target.createTarget', { url: 'about:blank' });
-  const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true });
+  const { command: send, run, security } = await workspaceChromium(t);
   // Use the relay's actual demo login. Install its cookie in the fresh Chromium profile, so the page's own API
   // requests authenticate exactly as they do after browser sign-in, without attaching a test-only request header.
   const login = await fetch(`${base}/login`, {
@@ -408,17 +370,10 @@ test('the built Next export signs in and completes a fixture chat turn through t
   assert.equal(login.status, 303);
   const cookie = login.headers.get('set-cookie')?.match(/^([^=]+)=([^;]+)/);
   assert.ok(cookie);
-  await send('Log.enable', {}, sessionId);
-  await send('Network.enable', {}, sessionId);
   assert.equal((await send('Network.setCookie', {
     url: base, name: cookie[1], value: cookie[2], httpOnly: true, sameSite: 'Strict',
-  }, sessionId)).success, true);
-  const run = async (expression) => {
-    const { result, exceptionDetails } = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, sessionId);
-    assert.ok(!exceptionDetails, result?.description ?? 'page exception');
-    return result.value;
-  };
-  await send('Page.navigate', { url: `${base}/next-workspace/` }, sessionId);
+  })).success, true);
+  await send('Page.navigate', { url: `${base}/next-workspace/` });
 
   const pageState = () => run(`JSON.stringify({
     marker: document.querySelector('[data-testid="next-workspace-ready"]') !== null,
@@ -441,7 +396,7 @@ test('the built Next export signs in and completes a fixture chat turn through t
     `no basePath asset scripts on the page: ${JSON.stringify(seen.scripts)}`);
   const prompt = 'Next workspace browser smoke test';
   await run(`document.querySelector('textarea').focus()`);
-  await send('Input.insertText', { text: prompt }, sessionId);
+  await send('Input.insertText', { text: prompt });
   assert.equal(await run(`document.querySelector('button[type="submit"]').disabled`), false);
   await run(`document.querySelector('button[type="submit"]').click()`);
   let reply;
@@ -453,9 +408,9 @@ test('the built Next export signs in and completes a fixture chat turn through t
   assert.ok(reply?.includes('Fixture: ' + prompt), `fixture reply missing: ${reply}\n${demoLog}`);
 
   // On a phone-sized viewport the composer must scroll inside the textarea, not push Send out of view.
-  await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 600, deviceScaleFactor: 1, mobile: false }, sessionId);
+  await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 600, deviceScaleFactor: 1, mobile: false });
   await run(`document.querySelector('textarea').focus()`);
-  await send('Input.insertText', { text: Array.from({ length: 60 }, (_, i) => `Line ${i}`).join('\n') }, sessionId);
+  await send('Input.insertText', { text: Array.from({ length: 60 }, (_, i) => `Line ${i}`).join('\n') });
   const draftLayout = await run(`(() => {
     const textarea = document.querySelector('textarea');
     const send = document.querySelector('button[type="submit"]');
@@ -480,7 +435,7 @@ test('the built Next export signs in and completes a fixture chat turn through t
   })()`);
   await run(`document.querySelector('textarea').select()`);
   const recoveryPrompt = 'Next workspace interrupted status check';
-  await send('Input.insertText', { text: recoveryPrompt }, sessionId);
+  await send('Input.insertText', { text: recoveryPrompt });
   // React should not handle Enter as submit while an IME is still composing the draft.
   await run(`document.querySelector('textarea').dispatchEvent(new KeyboardEvent('keydown',
     { key: 'Enter', bubbles: true, cancelable: true, isComposing: true }))`);

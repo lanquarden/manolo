@@ -14,10 +14,16 @@
  *    `'sha256-...'` hashes of this page's inline bootstrap scripts. No `'unsafe-inline'`, no `'unsafe-eval'`.
  *  - It refuses to start unless the relay is in explicit demo/test mode on a loopback web listener, so a production
  *    owner origin can never serve an unsigned local build.
+ *
+ * The same file also owns the presentation half of a signed packaged build (`next-v2`): `createNextWorkspacePage`
+ * takes a bundle the caller has already verified and turns its versioned file names into the request paths a browser
+ * asks for. It does not load a signature and must never be handed an unverified bundle; live traffic calls
+ * `verifyNextWorkspace` first (src/relay-workspace.mjs), and the local preview tool checks the artifact's content id.
  */
 import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, sep } from 'node:path';
+import { NEXT_WORKSPACE_LIMITS, nextWorkspaceType } from './workspace-release.mjs';
 
 export const NEXT_ROOT = '/next-workspace';
 export const NEXT_PREFIX = '/next-workspace/';
@@ -25,6 +31,21 @@ export const NEXT_PREFIX = '/next-workspace/';
 export const NEXT_ASSET_PREFIX = '/next-workspace/_next/static/';
 const ASSET_DIR = '_next/static/';
 const INDEX = 'index.html';
+
+// --- Signed packaged build (next-v2) naming ----------------------------------------------------------------
+//
+// A packaged build has no route of its own: the page is fixed at `/next-workspace/`, and every static file is addressed
+// by the commit it was built from. `next-v2` names files relative to the export (`index.html`, `_next/static/...`), so
+// the mapping below is the only place a revision becomes a URL and it is never applied to the file bytes.
+export const NEXT_WORKSPACE_PAGE = NEXT_PREFIX;
+export const NEXT_WORKSPACE_ROOT = NEXT_ROOT;
+export const NEXT_WORKSPACE_ASSETS = '/workspace-next/';
+export const nextWorkspacePrefix = revision => `/workspace-next/${revision}`;
+export const nextWorkspacePath = (revision, name) => `${nextWorkspacePrefix(revision)}/${name}`;
+export function isNextWorkspacePath(path) {
+  return path === NEXT_ROOT || path.startsWith(NEXT_PREFIX) ||
+    path === NEXT_WORKSPACE_ASSETS.slice(0, -1) || path.startsWith(NEXT_WORKSPACE_ASSETS);
+}
 
 // Bounds on a trusted local build. They are not a defence against a hostile build (a build is code execution either
 // way) but they are what keeps one malformed or runaway export from becoming an unbounded in-memory manifest.
@@ -64,13 +85,17 @@ const BASE_CSP = Object.freeze({
   'form-action': "'none'",
 });
 
-const SCRIPT = /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi;
+const SCRIPT = /<script(?=[\s>])((?:"[^"]*"|'[^']*'|[^'">])*)>([\s\S]*?)<\/script\s*>/gi;
+const OPEN_TAG = /<[a-z][a-z0-9:-]*(?=[\s/>])((?:"[^"]*"|'[^']*'|[^'">])*)>/gi;
+const ATTRIBUTE = /([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
 const EXECUTABLE_TYPE = /^(?:|module|text\/javascript|application\/javascript|text\/ecmascript|application\/ecmascript)$/i;
-const JS_MIME = new Set(['text/javascript', 'application/javascript', 'text/ecmascript', 'application/ecmascript', 'module']);
 // An inline handler or a `javascript:` URL cannot be hashed, and both would be dead under this CSP anyway. Refusing the
 // build is better than serving a page whose controls are silently inert or whose author expected `unsafe-inline`.
 const INLINE_HANDLER = /<[^>]*\son[a-z]+\s*=/i;
 const JAVASCRIPT_URL = /(?:href|src|action)\s*=\s*["']\s*javascript:/i;
+
+const ABSOLUTE = /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i;
+const utf8 = new TextDecoder('utf-8', { fatal: true });
 
 class NextWorkspaceError extends Error {
   constructor(message) {
@@ -117,15 +142,31 @@ function walk(dir, rel, files) {
   }
 }
 
-// Only the exact hashes of executable inline scripts. `type="application/json"`-style data blocks are not scripts the
-// CSP governs, so they are left alone instead of being hashed into an entry that would never match.
+// Read exact names from the generated tags. Like the HTML tokenizer, keep the first value for duplicate attributes.
+function tagAttributes(source) {
+  const attributes = new Map();
+  for (const [, name, double, single, bare] of source.matchAll(ATTRIBUTE)) {
+    const key = name.toLowerCase();
+    if (!attributes.has(key)) attributes.set(key, double ?? single ?? bare ?? '');
+  }
+  return attributes;
+}
+
+function* references(html) {
+  for (const [, source] of html.matchAll(OPEN_TAG)) {
+    for (const [name, value] of tagAttributes(source)) {
+      if (name === 'src' || name === 'href') yield [name, value];
+    }
+  }
+}
+
+// Only the exact hashes of executable inline scripts. Data blocks do not need a CSP hash.
 function inlineScriptHashes(html) {
   const hashes = [];
-  for (const [, attributes, body] of html.matchAll(SCRIPT)) {
-    if (/\bsrc\s*=/i.test(attributes)) continue;
-    const type = /\btype\s*=\s*["']?([^"'\s>]*)/i.exec(attributes)?.[1] ?? '';
-    if (!EXECUTABLE_TYPE.test(type) && !JS_MIME.has(type.toLowerCase())) continue;
-    if (/\bsrc\b/i.test(attributes) || /\bnonce\s*=/i.test(attributes)) {
+  for (const [, source, body] of html.matchAll(SCRIPT)) {
+    const attributes = tagAttributes(source);
+    if (attributes.has('src') || !EXECUTABLE_TYPE.test((attributes.get('type') ?? '').trim())) continue;
+    if (attributes.has('nonce')) {
       throw new NextWorkspaceError('The Next export uses nonce scripts, which this handler cannot pin by hash.');
     }
     // The HTML tokenizer normalizes CRLF and bare CR to LF before CSP hashes script text.
@@ -134,12 +175,35 @@ function inlineScriptHashes(html) {
   return [...new Set(hashes)];
 }
 
+// The page is the only thing a hash can widen: every other directive is the legacy shell's own.
+function pageCsp(hashes) {
+  return [
+    `default-src ${BASE_CSP['default-src']}`,
+    `script-src ${["'self'", ...hashes.map(hash => `'sha256-${hash}'`)].join(' ')}`,
+    `style-src ${BASE_CSP['style-src']}`,
+    `img-src ${BASE_CSP['img-src']}`,
+    `connect-src ${BASE_CSP['connect-src']}`,
+    `frame-src ${BASE_CSP['frame-src']}`,
+    `frame-ancestors ${BASE_CSP['frame-ancestors']}`,
+    `base-uri ${BASE_CSP['base-uri']}`,
+    `form-action ${BASE_CSP['form-action']}`,
+  ].join('; ');
+}
+
+function decodePage(body) {
+  try {
+    return utf8.decode(body);
+  } catch {
+    throw new NextWorkspaceError('The Next page is not valid UTF-8.');
+  }
+}
+
 // Every reference the page makes to its own asset root has to be one the manifest will serve. This is what catches the
 // two realistic build mistakes - `basePath` not set, and an asset dropped from the export - at startup instead of as a
 // blank page in a browser.
 function assertReferences(html, known) {
   const referenced = [];
-  for (const [, attribute, value] of html.matchAll(/\b(src|href)\s*=\s*["']([^"']*)["']/gi)) {
+  for (const [attribute, value] of references(html)) {
     if (!value.startsWith('/')) continue;
     if (value.startsWith('/_next/')) {
       throw new NextWorkspaceError(`The Next export references ${value}, so basePath is not /next-workspace.`);
@@ -173,6 +237,107 @@ function notFound(res) {
     'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer',
   });
   res.end('Not found');
+}
+
+function methodNotAllowed(res) {
+  res.writeHead(405, {
+    allow: 'GET, HEAD', 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer',
+  });
+  res.end('Method not allowed');
+}
+
+// A signed packaged page addresses everything by revision, so a local reference outside that namespace is either the
+// demo build's basePath - which would resolve against whatever UI is deployed - or a file this bundle does not carry.
+// Both are build mistakes that would render a blank page, and both are refused before the page is cached.
+function assertNextReferences(html, revision, names) {
+  const prefix = nextWorkspacePrefix(revision);
+  const referenced = [];
+  for (const [attribute, value] of references(html)) {
+    if (value === '' || value.startsWith('#') || ABSOLUTE.test(value)) continue;
+    if (!value.startsWith('/')) {
+      throw new NextWorkspaceError(`The packaged Next page names ${attribute}="${value}" relatively; assets must carry ${prefix}/.`);
+    }
+    const path = value.split(/[?#]/, 1)[0];
+    if (!path.startsWith(`${prefix}/`)) {
+      if (path.startsWith('/_next/')) {
+        throw new NextWorkspaceError(`The packaged Next page carries a bare ${path}; its assets must come from ${prefix}/.`);
+      }
+      if (path === NEXT_ROOT || path.startsWith(NEXT_PREFIX)) {
+        throw new NextWorkspaceError(`The packaged Next page carries the demo namespace ${path}; a signed page must not use ${NEXT_PREFIX}.`);
+      }
+      throw new NextWorkspaceError(`The packaged Next page names ${attribute}="${value}", which is outside ${prefix}/.`);
+    }
+    const name = path.slice(prefix.length + 1);
+    if (!names.has(name)) {
+      throw new NextWorkspaceError(`${attribute} in the packaged page names ${value}, which this bundle does not contain.`);
+    }
+    referenced.push(name);
+  }
+  // One page, no client router: without a chunk script it would render an empty shell.
+  if (!referenced.some(name => name.endsWith('.js'))) {
+    throw new NextWorkspaceError(`The packaged Next page loads no ${prefix}/_next/static/*.js script: it would render nothing.`);
+  }
+}
+
+/**
+ * Turn a verified `next-v2` bundle into what a browser requests.
+ *
+ * `files` is the bundle's own map - `index.html` and `_next/static/...`, each a Buffer - and the result addresses the
+ * page at `/next-workspace/` and every file at `/workspace-next/<revision>/<name>`. The callers are responsible for the
+ * signature: this function checks shape, types, bounds and the page's own references, but it cannot tell a signed
+ * bundle from an unsigned one.
+ *
+ * Returns `{ csp, page, assets }`, where `page` is the HTML body and `assets` maps a full request path to
+ * `{ body, type }` (never including the page).
+ */
+export function createNextWorkspacePage({ revision, files } = {}) {
+  if (typeof revision !== 'string' || !/^[0-9a-f]{40}$/.test(revision)) {
+    throw new NextWorkspaceError('The packaged Next page needs a full 40-character commit SHA.');
+  }
+  const entries = files instanceof Map ? [...files.entries()]
+    : files && typeof files === 'object' && !Array.isArray(files) ? Object.entries(files) : undefined;
+  if (!entries || entries.length === 0) {
+    throw new NextWorkspaceError('The packaged Next bundle has no files.');
+  }
+  if (entries.length > NEXT_WORKSPACE_LIMITS.files) {
+    throw new NextWorkspaceError(`The packaged Next bundle has more than ${NEXT_WORKSPACE_LIMITS.files} files.`);
+  }
+  const prefix = nextWorkspacePrefix(revision);
+  const names = new Set();
+  const assets = new Map();
+  let page;
+  let total = 0;
+  for (const [name, value] of entries) {
+    if (typeof name !== 'string') throw new NextWorkspaceError('The packaged Next bundle names a file without a path.');
+    if (names.has(name)) throw new NextWorkspaceError(`The packaged Next bundle names ${JSON.stringify(name)} twice.`);
+    names.add(name);
+    const type = nextWorkspaceType(name);
+    if (!type) throw new NextWorkspaceError(`The packaged Next bundle file ${JSON.stringify(name)} is not a typed page or asset.`);
+    const body = Buffer.isBuffer(value) ? value : value instanceof Uint8Array ? Buffer.from(value) : undefined;
+    if (!body) throw new NextWorkspaceError(`The packaged Next file ${name} is not a Buffer.`);
+    if (body.length > NEXT_WORKSPACE_LIMITS.fileBytes) {
+      throw new NextWorkspaceError(`The packaged Next file ${name} is larger than ${NEXT_WORKSPACE_LIMITS.fileBytes} bytes.`);
+    }
+    total += body.length;
+    if (total > NEXT_WORKSPACE_LIMITS.totalBytes) {
+      throw new NextWorkspaceError(`The packaged Next bundle is larger than ${NEXT_WORKSPACE_LIMITS.totalBytes} bytes.`);
+    }
+    if (name === INDEX) {
+      page = body;
+      continue;
+    }
+    // A signed bundle never gets a second page: one route, one document, and no catch-all rewrite to fall back to.
+    if (type === MIME.html) throw new NextWorkspaceError(`The packaged Next bundle carries a second page: ${name}.`);
+    assets.set(nextWorkspacePath(revision, name), { body, type });
+  }
+  if (page === undefined) throw new NextWorkspaceError(`The packaged Next bundle has no ${INDEX}.`);
+  const text = decodePage(page);
+  if (INLINE_HANDLER.test(text) || JAVASCRIPT_URL.test(text)) {
+    throw new NextWorkspaceError('The packaged Next page uses an inline handler or a javascript: URL, which a hash and this CSP cannot allow.');
+  }
+  assertNextReferences(text, revision, names);
+  return { csp: pageCsp(inlineScriptHashes(text)), page, assets };
 }
 
 export function createNextWorkspace({ dir, demo, loopback } = {}) {
@@ -228,7 +393,7 @@ export function createNextWorkspace({ dir, demo, loopback } = {}) {
 
   const html = readFileSync(join(root, INDEX));
   if (html.length > MAX_FILE_BYTES) throw new NextWorkspaceError(`index.html is larger than ${MAX_FILE_BYTES} bytes.`);
-  const text = html.toString('utf8');
+  const text = decodePage(html);
   if (INLINE_HANDLER.test(text) || JAVASCRIPT_URL.test(text)) {
     throw new NextWorkspaceError('index.html uses an inline handler or a javascript: URL, which a hash and this CSP cannot allow.');
   }
@@ -237,17 +402,7 @@ export function createNextWorkspace({ dir, demo, loopback } = {}) {
   // The page is the only HTML: there is no directory listing, no 404.html, and no catch-all rewrite to fall back to.
   assets.set(NEXT_PREFIX, { type: MIME.html, body: html });
 
-  const csp = [
-    `default-src ${BASE_CSP['default-src']}`,
-    `script-src ${["'self'", ...inline.map(hash => `'sha256-${hash}'`)].join(' ')}`,
-    `style-src ${BASE_CSP['style-src']}`,
-    `img-src ${BASE_CSP['img-src']}`,
-    `connect-src ${BASE_CSP['connect-src']}`,
-    `frame-src ${BASE_CSP['frame-src']}`,
-    `frame-ancestors ${BASE_CSP['frame-ancestors']}`,
-    `base-uri ${BASE_CSP['base-uri']}`,
-    `form-action ${BASE_CSP['form-action']}`,
-  ].join('; ');
+  const csp = pageCsp(inline);
 
   const send = (res, method, { type, body }) => {
     res.writeHead(200, {
@@ -276,10 +431,7 @@ export function createNextWorkspace({ dir, demo, loopback } = {}) {
       const file = key === undefined ? undefined : assets.get(key);
       // An unresolved file is the whole answer: no index fallback, no extension guessing, no walk up the tree.
       if (!file) return notFound(res);
-      if (!methodAllowed(req.method)) {
-        res.writeHead(405, { allow: 'GET, HEAD', 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
-        return res.end('Method not allowed');
-      }
+      if (!methodAllowed(req.method)) return methodNotAllowed(res);
       return send(res, req.method, file);
     },
   };

@@ -278,7 +278,9 @@ async function main([action, revision, ...rest]) {
       process.stdin.setEncoding('utf8');
       for await (const chunk of process.stdin) {
         size += Buffer.byteLength(chunk);
-        if (size > WORKSPACE_ARTIFACT_LIMIT) throw new Error('Workspace artifact is too large.');
+        // One byte of slack for the trailing newline a generated artifact carries; the artifact itself is bounded here
+        // by the larger of the two format limits, and again against its own format's limit by the supervisor.
+        if (size > WORKSPACE_ARTIFACT_LIMIT + 1) throw new Error('Workspace artifact is too large.');
         input += chunk;
       }
       artifact = JSON.parse(input);

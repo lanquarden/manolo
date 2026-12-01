@@ -1,5 +1,15 @@
-@import "tailwindcss";
+@import "tailwindcss" source(none);
 @import "tw-animate-css";
+
+/*
+ * Only the code that renders classes is scanned. Tailwind v4 otherwise discovers candidates in every file under this
+ * directory - `next.config.ts`, `web/README.md`, this file's own comments - so a sentence containing a word that is also
+ * a utility name adds that class to the export. Naming the three source directories keeps the CSS a function of the
+ * components, which is what makes a packaged build comparable commit to commit.
+ */
+@source "../app";
+@source "../components";
+@source "../lib";
 
 /*
  * Tailwind CSS v4 plus the shadcn/ui "new-york" token set. Everything the page uses is a class: the export emits no

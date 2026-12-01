@@ -28,7 +28,7 @@ import { createWebSessions } from './web-session.mjs';
 import { createNextWorkspace } from './relay-next-workspace.mjs';
 import { createRelayWorkspace } from './relay-workspace.mjs';
 import { GLOBAL_CONTEXT_WIRE_LIMIT, validateGlobalFiles } from './global-context.mjs';
-import { WORKSPACE_PATH, WORKSPACE_WIRE_LIMIT } from './workspace-release.mjs';
+import { WORKSPACE_NEXT_WIRE_LIMIT, WORKSPACE_PATH } from './workspace-release.mjs';
 import { BLUEPRINT_ID, TASK_CATALOG_LIMIT, TASK_PROFILE_LIMIT } from './work-blueprints.mjs';
 
 const webHost = process.env.HOST ?? '127.0.0.1';
@@ -203,8 +203,10 @@ const runtimes = runtimeAgent ? createRuntimeIngress({
   mint: claims => admission.mintApproval(claims),
   ownerAllowed: name => config.owners.get(name)?.agent === runtimeAgent,
 }) : null;
+// One endpoint carries both selection shapes. The wire budget is the larger (Next) one because the worker decides which
+// shape it returns; each shape still applies its own, stricter bounds after parsing.
 const workspace = createRelayWorkspace(process.env.MANOLO_WORKSPACE_PUBLIC_KEY, owner =>
-  workerApi(owner.agent, WORKSPACE_PATH, { owner: owner.name, maxBytes: WORKSPACE_WIRE_LIMIT, timeout: 5000 }));
+  workerApi(owner.agent, WORKSPACE_PATH, { owner: owner.name, maxBytes: WORKSPACE_NEXT_WIRE_LIMIT, timeout: 5000 }));
 // Markdown and Mermaid rendering run in the browser with the same pinned packages the worker uses. Serving them from the
 // image keeps the page's CSP at `script-src 'self'`: no CDN, no inline script.
 const VENDOR = new Map([
@@ -1105,6 +1107,9 @@ async function web(req, res, path, search = '') {
       return page(502, 'The agent could not complete the sign-in. Try again from the workspace.');
     }
   }
+  // The signed Next surface owns its reserved namespaces for every method: it answers its own 405/404 there, so a write
+  // to `/next-workspace/` or `/workspace-next/...` is refused by that surface instead of falling through to another.
+  if (workspace.nextPath(path)) return workspace.serve(res, path, owner, req.method);
   if (req.method === 'GET' && !path.startsWith('/api/') && await workspace.serve(res, path, owner)) return;
   if (runtimes && owner.agent === runtimeAgent && /^\/api\/runtimes(?:\/|$)/.test(path)) {
     if (req.method !== 'GET' && req.headers['x-manolo-request'] !== '1') throw fail(403);

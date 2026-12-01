@@ -4,7 +4,7 @@ Use this path to try a workspace UI change in Pepijn without replacing the worke
 
 ## Review a PR offline
 
-On a pull request, the workspace preview job waits for **Tests** to pass, then uploads a short-lived, **unsigned** artifact named `workspace-preview-<Actions SHA>` containing `workspace.json`. Use the SHA of the tested Actions run (which can be a synthetic merge commit), not the PR head SHA.
+On a pull request, the workspace preview job waits for **Tests** to pass, then uploads a short-lived, **unsigned** artifact named `workspace-preview-<Actions SHA>` containing `workspace.json`. For the Next.js preview, download `workspace-next-preview-<Actions SHA>` instead. Use the SHA of the tested Actions run (which can be a synthetic merge commit), not the PR head SHA.
 
 From a **trusted checkout** with dependencies installed, download by Actions run ID and start the read-only fixture server:
 
@@ -18,8 +18,8 @@ Open the printed loopback URL in a disposable browser profile with no real crede
 
 ## Try the Next.js workspace spike locally
 
-The spike is an alternate screen for the loopback demo. It does not replace
-`/` or change the signed update format above. From the repository root:
+To build and run the alternate Next.js screen with local fixture workers, use
+the loopback demo. From the repository root:
 
 ```sh
 mise install
@@ -39,9 +39,8 @@ server is running. To exercise the built export in Chromium:
 MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" mise exec -- node --test test/next-workspace.test.mjs
 ```
 
-This path is not a Pepijn preview. Before switching the default UI, the
-production artifact format must support signed Next.js builds and the operator
-must verify no-restart activation and rollback on Pepijn.
+This path serves an unsigned local build and is not a Pepijn preview. Use
+[the signed Next.js preview](#preview-nextjs-on-pepijn) on the shared origin.
 
 ## Bootstrap once
 
@@ -74,6 +73,25 @@ After a merge to `main`, the **Workspace artifact (signed)** job signs and uploa
    UI rollback swaps the active and previous UI, or returns to the running worker revision's bundled UI when there is no previous preview. It is not a worker-code rollback.
 
 **Compatibility is conservative:** the artifact must match the running worker's non-UI backend and dependencies exactly. A valid signature or a green CI run does not override this check. For a change that needs a different backend, dependency set, API, or schema, use the normal image rollout first. After the compatible baseline is running, retry the same merged SHA.
+
+## Preview Next.js on Pepijn
+
+The **Workspace artifact (signed)** job also publishes
+`workspace-next-<full merged sha>`. The first preview needs a compatible
+relay and worker rollout with Next artifact support; it does not work on an
+older image. Leave `/` on the legacy workspace. From the operator workstation:
+
+```sh
+bash tools/preview-ui --next <full-merged-sha>
+```
+
+Open `/next-workspace/` on the same origin and send a small chat turn. To prove
+this was a hot switch, compare pod UIDs and restart counts before activation,
+after activation, and after `manolo-update ui rollback`. Verify that a turn
+started on the legacy workspace before the switch still finishes; rollback
+restores the previous selection and leaves the worker running. If the previous
+selection was legacy, new visits to `/next-workspace/` no longer open the Next
+preview. A reload is required to see the selected UI.
 
 ## Promote after testing
 
