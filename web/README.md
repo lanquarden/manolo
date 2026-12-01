@@ -1,8 +1,8 @@
-# Next workspace (spike)
+# Next workspace
 
-A one-screen chat workspace rendered by **Next.js 16.4.6 App Router + TypeScript** and shipped as a **static export**.
-The relay serves the demo export at `/next-workspace/`; there is no Next.js production server, no Node process for this page
-and no client-side routing.
+The Manolo workspace rendered with **Next.js App Router and TypeScript** and shipped as a **static export**. The relay
+serves the preview at `/next-workspace/` beside the legacy workspace at `/`. Tabs are local React state; there is no
+Next.js production server or client router.
 
 This package has its own pin file. The repository root's `package.json` and `package-lock.json` are untouched, and every
 dependency here is pinned exactly in `web/package-lock.json` (Node 24, per `engines`).
@@ -48,36 +48,27 @@ A packaged build is deterministic too: two builds of one revision produce byte-i
 Two notes for anyone editing this package:
 
 - Tailwind v4 discovers utility classes by scanning source files for candidate words, comments included. `app/globals.css`
-  names the three directories it scans (`app`, `components`, `lib`) and turns automatic detection off, because the default
+  names the directories it scans (`app`, `components`, `features`, `lib`) and turns automatic detection off, because the default
  - every file under `web/` - let a sentence in `next.config.ts` or this README add a utility class to the exported CSS.
 - The export also writes RSC payloads (`index.txt`, `__next._full.txt`) and a `404.html`. A signed artifact carries only
   `index.html` plus the typed `.js`/`.css` files under `_next/static/`, so a client-side navigation or a prefetch would
-  request a `.txt` the artifact does not serve. This screen has one page and no client router, and the packaged page was
-  loaded in Chromium with no request outside `/workspace-next/<revision>/` - but adding the client router, a link, or
-  `router.refresh()` means packaging those payloads first.
+  request a `.txt` the artifact does not serve. Workspace tabs never use the client router. The relay still owns
+  `/api/*`, `/logout`, `/desktop/` and the same-origin Markdown vendor script.
 
-## What the screen does
+## Workspace parity
 
-- `GET /api/session` (same-origin, credentials included) on mount. Until it succeeds the screen shows a loading line;
-  the `data-testid="next-workspace-ready"` marker is rendered **only after** the response parses, together with the
-  signed-in user and agent names.
-- One composer. Submitting `POST /api/turns` with `{ id, text }` and the relay's `X-Manolo-Request: 1` header, then
-  polling `GET /api/turns/{id}` until `status` is no longer `pending`, renders `text` (or the worker's failure line).
-- The submit has two outcomes, and the screen does not blur them. If the `POST` itself throws (transport error, timeout,
-  non-2xx), the turn is **submission-uncertain**: the bubble says Manolo did not confirm the message and that it may or
-  may not have been received, and the page does not resend it. If the `POST` answered, the turn is **acknowledged**: a
-  later failed or slow status read leaves the bubble saying the message was accepted and only its reply is missing.
-  Either way the generated turn ID is kept, and once the screen is not already reading that turn a `Check status`
-  button re-reads `GET /api/turns/{id}` once per press; no path re-`POST`s a turn. This spike has no history view and
-  restores nothing on reload, so the screen never claims a reload will recover a reply.
-- The textarea grows with its content only up to a composer-specific `max-h-40`, then scrolls internally
-  (`overflow-y-auto`), so a long message cannot push `Send` off a phone-sized screen. The cap lives in the composer's own
-  classes, not in the vendored `ui/textarea`, which keeps the registry's `field-sizing-content` unchanged.
-- Enter sends and Shift+Enter inserts a newline. Enter during an IME composition is left to the IME (the handler checks
-  `isComposing`, and `keyCode === 229` for Safari's composition-ending keydown), so a half-typed candidate is never
-  submitted.
-- No history, sessions, tasks, MCP, dashboard or update UI. No AI SDK transport: the two routes are called with `fetch`,
-  exactly as the existing workspace calls them.
+| Area | Next preview |
+| --- | --- |
+| Shell | Sidebar tabs, signed-in account, sign-out, and the legacy Dark and Solarized theme preferences. |
+| Chat | History and refresh, Ctrl/⌘+Enter, pasted images, live output and tool details, Markdown, model profile and usage, and durable Task notices that open their Task. Status checks read the original turn without submitting it again. |
+| Sessions | Active and ended sessions with execution transcripts. |
+| Tasks and Inbox | Active Tasks, searchable History, progress and cancellation, notes, questions and reports. Inbox items can open their Task. |
+| Dashboard | Draft editing, explicit publish/restore confirmation, revision history, MCP configuration, and the paired-runtimes panel when the worker offers one. |
+| Capabilities | Tool, model, Blueprint and skill inventory; Global context editing. |
+| Browser | The same owner-scoped desktop when enabled for the agent. |
+
+Known differences: Mermaid fences show their source; Task execution shows a short transcript instead of the full tool and
+image disclosure. Chat does not yet link related sessions. The Next preview does not replace the legacy workspace at `/`.
 
 ## Content-Security-Policy
 

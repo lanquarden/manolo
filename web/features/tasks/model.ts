@@ -1,0 +1,290 @@
+// Domain types and validators for the Tasks projections the relay already serves.
+//
+// Every field here comes from `GET /api/tasks`, `GET /api/tasks/{id}` and the two response routes; nothing is invented.
+// The relay validates and bounds its own payload (`src/relay.mjs`), so these parsers are the second line: a row that does
+// not survive them is dropped rather than rendered, and a payload that is not the documented shape at all is an error the
+// panel can show. That is the same posture the legacy workspace takes (`taskSummary` throws on an unexpected row), except
+// that one bad row does not take the rest of the list down with it.
+
+export const TASK_ID = /^[0-9a-f]{32}$/;
+
+export const TASK_STATUSES = ["queued", "running", "waiting", "done", "failed", "cancelled"] as const;
+export type TaskStatus = (typeof TASK_STATUSES)[number];
+
+export const TASK_STATUS_LABEL: Record<TaskStatus, string> = {
+  queued: "Queued",
+  running: "Running",
+  waiting: "Waiting for input",
+  done: "Done",
+  failed: "Failed",
+  cancelled: "Cancelled",
+};
+
+export const TASK_TERMINAL: ReadonlySet<TaskStatus> = new Set(["done", "failed", "cancelled"]);
+
+export type TaskBlueprint = { id: string; revision?: string };
+export type TaskProfile = { id: string; model: string; thinkingLevel?: string };
+
+// The row-level inbox summary a list carries, and the full item a detail carries.
+export type TaskInboxSummary = { id: string; kind: string; prompt: string; status: string };
+
+export type TaskSummary = {
+  id: string;
+  title: string;
+  status: TaskStatus;
+  scheduled: boolean;
+  notBefore?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  blueprint?: TaskBlueprint;
+  profile?: TaskProfile;
+  originTurnId?: string;
+  outcome?: string;
+  failure?: string;
+  // The newest progress note, as a list row carries it. A detail replaces this field with the full note array.
+  progress?: string;
+  blocked?: string;
+  inboxItem?: TaskInboxSummary;
+  abortPending?: boolean;
+  stopConfirmedAt?: string;
+};
+
+export type TaskItemStatus = "open" | "answered" | "declined" | "cancelled" | "fenced";
+export type TaskItemKind = "question" | "report";
+
+export type TaskItem = {
+  id: string;
+  taskId?: string;
+  kind: TaskItemKind;
+  prompt: string;
+  status: TaskItemStatus;
+  response?: string;
+  respondedAt?: string;
+  createdAt?: string;
+};
+
+export type ProgressNote = { note: string; at: string };
+
+export type TaskDetail = Omit<TaskSummary, "progress"> & {
+  input: string;
+  items: TaskItem[];
+  activeItem?: TaskItem;
+  progress: ProgressNote[];
+};
+
+export type TranscriptEntry = { role: "user" | "assistant"; text: string };
+
+export type TaskList = {
+  active: TaskSummary[];
+  history: TaskSummary[];
+  cursor?: string;
+  blueprints: string[];
+};
+
+// The receipt `POST /api/tasks/{id}/inbox/{item}/respond` returns: the ledger's own record of what the response did.
+export type TaskRespondReceipt = {
+  itemId: string;
+  taskId: string;
+  status: "answered" | "declined";
+  taskStatus?: string;
+};
+
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const nonEmptyText = (value: unknown): string | undefined =>
+  typeof value === "string" && value.length > 0 ? value : undefined;
+
+const historicalText = (value: unknown): string | undefined =>
+  typeof value === "string" ? value : undefined;
+
+export function parseTask(raw: unknown): TaskSummary | undefined {
+  if (!isObject(raw)) return undefined;
+  const id = typeof raw.id === "string" && TASK_ID.test(raw.id) ? raw.id : undefined;
+  const status =
+    typeof raw.status === "string" && (TASK_STATUSES as readonly string[]).includes(raw.status)
+      ? (raw.status as TaskStatus)
+      : undefined;
+  if (!id || !status) return undefined;
+  const blueprint =
+    isObject(raw.blueprint) && typeof raw.blueprint.id === "string"
+      ? { id: raw.blueprint.id, revision: nonEmptyText(raw.blueprint.revision) }
+      : undefined;
+  const profile =
+    isObject(raw.profile) && typeof raw.profile.id === "string" && typeof raw.profile.model === "string"
+      ? {
+          id: raw.profile.id,
+          model: raw.profile.model,
+          thinkingLevel: nonEmptyText(raw.profile.thinkingLevel),
+        }
+      : undefined;
+  const inboxItem =
+    isObject(raw.inboxItem) && typeof raw.inboxItem.id === "string" && TASK_ID.test(raw.inboxItem.id)
+      ? {
+          id: raw.inboxItem.id,
+          kind: typeof raw.inboxItem.kind === "string" ? raw.inboxItem.kind : "",
+          prompt: typeof raw.inboxItem.prompt === "string" ? raw.inboxItem.prompt : "",
+          status: typeof raw.inboxItem.status === "string" ? raw.inboxItem.status : "",
+        }
+      : undefined;
+  return {
+    id,
+    title: nonEmptyText(raw.title)?.trim() ? (raw.title as string) : "Untitled task",
+    status,
+    scheduled: raw.scheduled === true,
+    notBefore: historicalText(raw.notBefore),
+    createdAt: historicalText(raw.createdAt),
+    updatedAt: historicalText(raw.updatedAt),
+    blueprint,
+    profile,
+    originTurnId: historicalText(raw.originTurnId),
+    outcome: historicalText(raw.outcome),
+    failure: historicalText(raw.failure),
+    progress: historicalText(raw.progress),
+    blocked: nonEmptyText(raw.blocked),
+    inboxItem,
+    abortPending: raw.abortPending === true,
+    stopConfirmedAt: historicalText(raw.stopConfirmedAt),
+  };
+}
+
+export function parseTaskItem(raw: unknown): TaskItem | undefined {
+  if (!isObject(raw)) return undefined;
+  const id = typeof raw.id === "string" && TASK_ID.test(raw.id) ? raw.id : undefined;
+  const kind =
+    raw.kind === "question" || raw.kind === "report" ? raw.kind : undefined;
+  const status =
+    raw.status === "open" ||
+    raw.status === "answered" ||
+    raw.status === "declined" ||
+    raw.status === "cancelled" ||
+    raw.status === "fenced"
+      ? raw.status
+      : undefined;
+  if (!id || !kind || !status || typeof raw.prompt !== "string") return undefined;
+  return {
+    id,
+    taskId:
+      typeof raw.taskId === "string" && TASK_ID.test(raw.taskId) ? raw.taskId : undefined,
+    kind,
+    prompt: raw.prompt,
+    status,
+    response: historicalText(raw.response),
+    respondedAt: historicalText(raw.respondedAt),
+    createdAt: historicalText(raw.createdAt),
+  };
+}
+
+export function parseTaskList(payload: unknown): TaskList {
+  if (!isObject(payload) || !Array.isArray(payload.active) || !Array.isArray(payload.history)) {
+    throw new Error("Unexpected task list");
+  }
+  const blueprints = Array.isArray(payload.blueprints)
+    ? payload.blueprints.filter((name): name is string => typeof name === "string")
+    : [];
+  return {
+    active: payload.active.map(parseTask).filter((task): task is TaskSummary => task !== undefined),
+    history: payload.history
+      .map(parseTask)
+      .filter((task): task is TaskSummary => task !== undefined),
+    cursor:
+      typeof payload.historyCursor === "string" && /^[0-9]{1,16}$/.test(payload.historyCursor)
+        ? payload.historyCursor
+        : undefined,
+    blueprints,
+  };
+}
+
+export function parseTaskDetail(payload: unknown): { task: TaskDetail; transcript: TranscriptEntry[] } {
+  if (!isObject(payload)) throw new Error("Unexpected task detail");
+  const base = parseTask(payload.task);
+  if (!base) throw new Error("Unexpected task detail");
+  const items = Array.isArray((payload.task as Record<string, unknown>).items)
+    ? ((payload.task as Record<string, unknown>).items as unknown[])
+        .map(parseTaskItem)
+        .filter((item): item is TaskItem => item !== undefined)
+    : [];
+  const activeItem = parseTaskItem((payload.task as Record<string, unknown>).activeItem);
+  const progress = Array.isArray((payload.task as Record<string, unknown>).progress)
+    ? ((payload.task as Record<string, unknown>).progress as unknown[]).flatMap((note) =>
+        isObject(note) && typeof note.note === "string" && typeof note.at === "string"
+          ? [{ note: note.note, at: note.at }]
+          : []
+      )
+    : [];
+  const transcript = Array.isArray(payload.transcript)
+    ? payload.transcript.flatMap((entry): TranscriptEntry[] =>
+        isObject(entry) &&
+        (entry.role === "user" || entry.role === "assistant") &&
+        typeof entry.text === "string"
+          ? [{ role: entry.role, text: entry.text }]
+          : []
+      )
+    : [];
+  // The list's newest-note string is replaced by the full note array; `taskMetaLines` reads either shape safely.
+  return {
+    task: {
+      ...base,
+      input: typeof (payload.task as Record<string, unknown>).input === "string"
+        ? ((payload.task as Record<string, unknown>).input as string)
+        : "",
+      items,
+      activeItem,
+      progress,
+    },
+    transcript,
+  };
+}
+
+// The legacy groups: a scheduled Task is a queued row whose not-before is still ahead, not a second state.
+export type TaskGroup = "scheduled" | "queued" | "running" | "waiting";
+
+export function taskGroup(task: TaskSummary): TaskGroup | undefined {
+  if (task.status === "queued") return task.scheduled ? "scheduled" : "queued";
+  if (task.status === "running" || task.status === "waiting") return task.status;
+  return undefined;
+}
+
+export function blueprintLabel(task: { blueprint?: TaskBlueprint }): string {
+  return task.blueprint?.id ?? "No blueprint";
+}
+
+export function profileLabel(profile: TaskProfile): string {
+  return `${profile.model}${profile.thinkingLevel ? ` · ${profile.thinkingLevel}` : ""}`;
+}
+
+export function formatTime(value: string | undefined): string {
+  if (!value) return "";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "" : date.toLocaleString();
+}
+
+// The meta lines a Task row and its detail share. `Latest:` is only for a list row: a detail's `progress` is the full note
+// array and gets its own list, which is why this reads the field as a string and nothing else.
+export type TaskMetaTask = Omit<TaskSummary, "progress"> & {
+  progress?: string | ProgressNote[];
+};
+
+export function taskMetaLines(task: TaskMetaTask): string[] {
+  const lines = [`Status: ${TASK_STATUS_LABEL[task.status] ?? "Unknown"}`];
+  lines.push(`Blueprint: ${blueprintLabel(task)}`);
+  if (task.profile) lines.push(`Profile: ${task.profile.id} · ${profileLabel(task.profile)}`);
+  if (task.scheduled && task.notBefore) lines.push(`Scheduled for ${formatTime(task.notBefore)}`);
+  if (task.blocked) lines.push(`Blocked: ${task.blocked}`);
+  if (typeof task.progress === "string" && task.progress) lines.push(`Latest: ${task.progress}`);
+  if (task.status === "waiting" && task.inboxItem?.status === "open") {
+    lines.push(task.inboxItem.kind === "question" ? "Waiting for your answer" : "Waiting for your review");
+  }
+  if (task.status === "cancelled") {
+    lines.push(
+      task.abortPending
+        ? "Worker stop not confirmed yet"
+        : task.stopConfirmedAt
+          ? `Worker stopped ${formatTime(task.stopConfirmedAt)}`
+          : "Cancelled before dispatch"
+    );
+  }
+  if (task.outcome) lines.push(`Outcome: ${task.outcome}`);
+  if (task.failure) lines.push(`Failed: ${task.failure}`);
+  return lines;
+}
