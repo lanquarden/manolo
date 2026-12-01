@@ -1,15 +1,32 @@
 import { createHash, randomUUID, sign, verify } from 'node:crypto';
-import { closeSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { WORKSPACE_FILES, WORKSPACE_WIRE_LIMIT, verifyWorkspace } from './workspace-release.mjs';
+import {
+  WORKSPACE_FILES, WORKSPACE_NEXT_FORMAT, WORKSPACE_NEXT_WIRE_LIMIT, WORKSPACE_WIRE_LIMIT,
+  verifyNextWorkspace, verifyWorkspace,
+} from './workspace-release.mjs';
 
-export const WORKSPACE_ARTIFACT_LIMIT = WORKSPACE_WIRE_LIMIT + 2048;
+// Two artifact sizes now share one control channel. A legacy artifact keeps its original 512 KiB wire bundle and its
+// own artifact cap, a Next artifact gets the format's 5 MiB. The selection file and the updater socket are sized by the
+// larger of the two, and every artifact is still checked against the limit that belongs to its own format.
+export const WORKSPACE_LEGACY_ARTIFACT_LIMIT = WORKSPACE_WIRE_LIMIT + 2048;
+export const WORKSPACE_NEXT_ARTIFACT_LIMIT = WORKSPACE_NEXT_WIRE_LIMIT + 8192;
+export const WORKSPACE_ARTIFACT_LIMIT = Math.max(WORKSPACE_LEGACY_ARTIFACT_LIMIT, WORKSPACE_NEXT_ARTIFACT_LIMIT);
 export const WORKSPACE_REVISION = /^[0-9a-f]{40}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
 const SIGNATURE = /^[A-Za-z0-9_-]{86}$/;
 const dependencies = ['package.json', 'package-lock.json'];
 const assetPaths = new Set(Object.keys(WORKSPACE_FILES).map(name => `src/web/${name}`));
-const message = ({ revision, backend, bundleId }) => Buffer.from(`manolo-workspace-artifact-v1\n${revision}\n${backend}\n${bundleId}\n`);
+// The format string is inside the signed message, so a v2 manifest cannot be replayed as a formatless v1 manifest over
+// the same revision, backend and bundle id. A manifest without `format` keeps the exact v1 preimage it always had.
+const message = ({ format, revision, backend, bundleId }) => Buffer.from(format === undefined
+  ? `manolo-workspace-artifact-v1\n${revision}\n${backend}\n${bundleId}\n`
+  : `manolo-workspace-artifact-v2\n${format}\n${revision}\n${backend}\n${bundleId}\n`);
+const valid = (value, pattern) => typeof value === 'string' && pattern.test(value);
+const exact = (value, keys) => Boolean(value) && typeof value === 'object' && !Array.isArray(value) &&
+  Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+const isNext = artifact => Boolean(artifact) && typeof artifact === 'object' && !Array.isArray(artifact) &&
+  artifact.format === WORKSPACE_NEXT_FORMAT;
 
 // A deliberately strict compatibility contract: only the six existing UI files may differ.
 // A green test against another revision's API is not evidence that the old API works.
@@ -28,14 +45,28 @@ export function workspaceBackendOnDisk(root, dependencyRoot = root) {
 }
 
 export function signWorkspaceManifest(manifest, key) {
-  if (key.asymmetricKeyType !== 'ed25519') throw new Error('Workspace signing requires an Ed25519 key.');
-  return sign(null, message(manifest), key).toString('base64url');
+  if (key?.asymmetricKeyType !== 'ed25519') throw new Error('Workspace signing requires an Ed25519 key.');
+  const format = manifest?.format;
+  if (format !== undefined && format !== WORKSPACE_NEXT_FORMAT) {
+    throw new Error(`Unsupported workspace artifact format: ${JSON.stringify(format)}`);
+  }
+  if (!valid(manifest?.revision, WORKSPACE_REVISION) || !valid(manifest.backend, SHA256) ||
+      !valid(manifest.bundleId, SHA256)) {
+    throw new Error('Invalid workspace artifact manifest.');
+  }
+  return sign(null, message({ format, revision: manifest.revision, backend: manifest.backend, bundleId: manifest.bundleId }), key)
+    .toString('base64url');
 }
 
-function checkArtifact(artifact, backend, key, revision) {
-  const { manifest, assets, approval, signature } = artifact ?? {};
-  const valid = (value, pattern) => typeof value === 'string' && pattern.test(value);
-  if (!valid(manifest?.revision, WORKSPACE_REVISION) || !valid(manifest.backend, SHA256) ||
+// The legacy shape is validated exactly as it always was, so an unsigned or malformed legacy artifact keeps reporting
+// the same failure. A `format` key on the artifact dispatches to v2; a `format` key on the manifest would make the
+// preimage ambiguous, so it is refused here.
+function checkLegacyArtifact(artifact, backend, key, revision) {
+  const { manifest, assets, approval, signature } = artifact;
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest) || Object.hasOwn(manifest, 'format')) {
+    throw new Error('Invalid workspace artifact shape.');
+  }
+  if (!valid(manifest.revision, WORKSPACE_REVISION) || !valid(manifest.backend, SHA256) ||
       !valid(manifest.bundleId, SHA256) || !valid(signature, SIGNATURE) ||
       !verify(null, message(manifest), key, Buffer.from(signature, 'base64url'))) {
     throw new Error('Workspace artifact manifest is not signed by the configured key.');
@@ -48,6 +79,46 @@ function checkArtifact(artifact, backend, key, revision) {
   return { manifest: { revision: manifest.revision, backend, bundleId }, assets, approval, signature };
 }
 
+// A v2 artifact is the wire bundle plus its manifest and manifest signature, and every one of those fields has to agree
+// with the others: the same revision in the wire and the manifest, the same format in both, and a bundle id that is
+// exactly the id of the bytes that were signed.
+function checkNextArtifact(artifact, backend, key, revision) {
+  if (!exact(artifact, ['format', 'revision', 'assets', 'approval', 'manifest', 'signature']) ||
+      !exact(artifact.manifest, ['format', 'revision', 'backend', 'bundleId'])) {
+    throw new Error('Invalid Next workspace artifact shape.');
+  }
+  const { format, assets, approval, manifest, signature } = artifact;
+  if (manifest.format !== format) throw new Error('Invalid Next workspace artifact manifest.');
+  if (!valid(manifest.revision, WORKSPACE_REVISION) || !valid(manifest.backend, SHA256) ||
+      !valid(manifest.bundleId, SHA256) || !valid(signature, SIGNATURE) ||
+      !verify(null, message(manifest), key, Buffer.from(signature, 'base64url'))) {
+    throw new Error('Workspace artifact manifest is not signed by the configured key.');
+  }
+  if (manifest.revision !== artifact.revision) throw new Error('Workspace artifact is for a different commit.');
+  if (revision !== undefined && manifest.revision !== revision) throw new Error('Workspace artifact is for a different commit.');
+  if (manifest.backend !== backend) throw new Error('Workspace artifact does not match the running backend. Use a normal rollout for backend changes.');
+  // Both checks, always: the id has to be the one the manifest names and the detached approval has to verify.
+  verifyNextWorkspace({ format, revision: artifact.revision, assets, approval }, key, manifest.bundleId);
+  return {
+    format, revision: artifact.revision, assets, approval,
+    manifest: { format, revision: manifest.revision, backend, bundleId: manifest.bundleId }, signature,
+  };
+}
+
+function checkArtifact(artifact, backend, key, revision) {
+  if (!artifact || typeof artifact !== 'object' || Array.isArray(artifact)) throw new Error('Invalid workspace artifact.');
+  if (!Object.hasOwn(artifact, 'format')) return checkLegacyArtifact(artifact, backend, key, revision);
+  if (artifact.format !== WORKSPACE_NEXT_FORMAT) {
+    throw new Error(`Unsupported workspace artifact format: ${JSON.stringify(artifact.format)}`);
+  }
+  return checkNextArtifact(artifact, backend, key, revision);
+}
+
+const artifactLimit = artifact => (isNext(artifact) ? WORKSPACE_NEXT_ARTIFACT_LIMIT : WORKSPACE_LEGACY_ARTIFACT_LIMIT);
+// What makes an activation a no-op is the exact artifact, not merely the commit: a formatless bundle and a Next bundle
+// for the same revision are different bytes, a different bundle id and a different rollback target.
+const identity = artifact => `${artifact.format ?? 'legacy'}\n${artifact.manifest.revision}\n${artifact.manifest.bundleId}`;
+
 function readSelection(path) {
   let fd;
   try { fd = openSync(path, 'r'); }
@@ -57,15 +128,16 @@ function readSelection(path) {
   }
   try {
     const limit = 2 * WORKSPACE_ARTIFACT_LIMIT + 64;
-    const bytes = Buffer.allocUnsafe(limit + 1);
-    let size = 0;
-    while (size <= limit) {
-      const n = readSync(fd, bytes, size, bytes.length - size, null);
-      if (!n) break;
-      size += n;
-    }
+    const { size } = fstatSync(fd);
     if (size > limit) throw new Error('Workspace selection is too large.');
-    const selected = JSON.parse(bytes.toString('utf8', 0, size));
+    const bytes = Buffer.allocUnsafe(size);
+    let read = 0;
+    while (read < size) {
+      const n = readSync(fd, bytes, read, size - read, null);
+      if (!n) break;
+      read += n;
+    }
+    const selected = JSON.parse(bytes.toString('utf8', 0, read));
     if (!selected || !Object.hasOwn(selected, 'active') || !Object.hasOwn(selected, 'previous')) throw new Error('Invalid workspace selection.');
     return selected;
   } finally { closeSync(fd); }
@@ -96,15 +168,25 @@ export function openWorkspaceSelection(dir, backend, key) {
     serve() {
       try {
         const active = checked(readSelection(path).active);
-        if (active) return { assets: active.assets, approval: active.approval };
+        if (!active) return;
+        // A v2 artifact forwards the wire bundle it was built from - format, revision, bytes and approval - so the
+        // relay verifies exactly what the operator signed. A legacy artifact keeps its original two-field body.
+        if (active.format === WORKSPACE_NEXT_FORMAT) {
+          return { format: active.format, revision: active.revision, assets: active.assets, approval: active.approval };
+        }
+        return { assets: active.assets, approval: active.approval };
       } catch { /* Continue serving the revision's bundled workspace. */ }
     },
     activate(artifact, revision) {
-      if (Buffer.byteLength(JSON.stringify(artifact ?? null)) > WORKSPACE_ARTIFACT_LIMIT) throw new Error('Workspace artifact is too large.');
+      if (!artifact || typeof artifact !== 'object' || Array.isArray(artifact)) throw new Error('Invalid workspace artifact.');
+      if (Object.hasOwn(artifact, 'format') && artifact.format !== WORKSPACE_NEXT_FORMAT) {
+        throw new Error(`Unsupported workspace artifact format: ${JSON.stringify(artifact.format)}`);
+      }
+      if (Buffer.byteLength(JSON.stringify(artifact)) > artifactLimit(artifact)) throw new Error('Workspace artifact is too large.');
       const next = checkArtifact(artifact, backend, key, revision);
       let active = null;
       try { ({ active } = read()); } catch { /* A verified replacement can repair an invalid selection. */ }
-      if (active?.manifest.revision !== revision) write(next, active);
+      if (!active || identity(active) !== identity(next)) write(next, active);
       return status();
     },
     rollback() {

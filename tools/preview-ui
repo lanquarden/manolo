@@ -1,11 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+next=false
+if [[ ${1:-} == --next ]]; then next=true; shift; fi
 if [[ $# != 1 || ! ${1:-} =~ ^[0-9a-f]{40}$ ]]; then
-  printf 'Usage: bash tools/preview-ui <full main sha>\n' >&2
+  printf 'Usage: bash tools/preview-ui [--next] <full main sha>\n' >&2
   exit 2
 fi
 sha=$1
+job='Workspace artifact (signed)'
+artifact=workspace-$sha
+if [[ $next == true ]]; then
+  job='Next workspace artifact (signed)'
+  artifact=workspace-next-$sha
+fi
 repo=lanquarden/manolo
 api=repos/$repo
 export GH_PROMPT_DISABLED=1
@@ -32,20 +40,18 @@ runs=$(github "$api/actions/workflows/ci.yaml/runs?branch=main&head_sha=$sha&per
 
 run_id=
 while IFS= read -r candidate; do
-  # Image runs independently; the workflow's overall conclusion is irrelevant.
+  # Other jobs run independently; the workflow's overall conclusion is irrelevant.
   matched=$(github "$api/actions/runs/$candidate/jobs?filter=latest&per_page=100" --paginate --slurp |
-    jq -r --arg sha "$sha" --arg run "$candidate" '
+    jq -r --arg sha "$sha" --arg run "$candidate" --arg job "$job" '
       any(.[].jobs[]; (.run_id | tostring) == $run and .head_sha == $sha and
-        .name == "Workspace artifact (signed)" and .status == "completed" and .conclusion == "success")
+        .name == $job and .status == "completed" and .conclusion == "success")
     ') || fail "could not inspect jobs for run $candidate"
   if [[ $matched == true ]]; then
     run_id=$candidate
     break
   fi
 done <<<"$runs"
-[[ -n $run_id ]] || fail "no successful Workspace artifact (signed) job on main for $sha"
-
-artifact=workspace-$sha
+[[ -n $run_id ]] || fail "no successful $job job on main for $sha"
 temp=$(mktemp -d "${TMPDIR:-/tmp}/manolo-preview-ui.XXXXXXXX")
 trap 'rm -rf -- "$temp"' EXIT
 trap 'exit 130' INT
@@ -58,10 +64,12 @@ json=$temp/workspace.json
 
 # Reject malformed/unsigned envelopes before exec; the worker verifies both
 # signatures, the contents and compatibility with the running backend.
-jq -es --arg sha "$sha" '
+jq -es --arg sha "$sha" --argjson next "$next" '
   def hex: type == "string" and test("^[0-9a-f]{64}$");
   def signed: type == "string" and test("^[A-Za-z0-9_-]{86}$");
   length == 1 and (.[0] | .manifest.revision == $sha and
+    (if $next then .format == "next-v2" and .manifest.format == "next-v2" and .revision == $sha
+     else (has("format") or (.manifest | has("format"))) | not end) and
     (.manifest.backend | hex) and (.manifest.bundleId | hex) and
     (.assets | type == "object" and length > 0) and (.approval | signed) and (.signature | signed))
 ' "$json" >/dev/null || fail "invalid or mismatched workspace.json in $artifact from run $run_id"
