@@ -283,6 +283,7 @@ Worker environment:
 | `MANOLO_PROVIDER`, `MANOLO_MODEL`, `MANOLO_THINKING_LEVEL` | Default model and reasoning when no profile applies. |
 | `MANOLO_MODEL_PROXY_URL`, `MANOLO_MODEL_PROXY_KEY` | Proxy runtime; the proxy's `GET /v1/models` list is the authorized catalog, and profiles are resolved from it. |
 | `MANOLO_MODEL_PROXY_LIMITS` | Optional JSON map, for example `{"vendor/model":{"contextWindow":32000,"maxTokens":4000}}`. Both are positive integers, with `maxTokens` below `contextWindow`. In Helm, set `agents.<id>.modelProxyLimits` to the equivalent mapping. |
+| `MANOLO_MODEL_PROXY_TEXT_ONLY` | Optional comma-separated list of exact served IDs that cannot accept an image, for example `vendor/text-only`. Every other route is declared image-capable, so a Telegram photo, a pasted picture and an image a tool read reach the model as an image; Pi replaces one with a placeholder on a route named here. In Helm, set `agents.<id>.modelProxyTextOnly` to the same list. |
 | `MANOLO_TASK_TICK_MS` | Scheduler interval. Claims, lease renewal, reclaim, abort debts and owed admissions are driven from this tick, not from a transport. `0` runs recovery once and starts no tick. |
 
 The Task surfaces remain gated by `MANOLO_WORK_SESSION_AGENT`. An unconfigured worker keeps its old default model, no

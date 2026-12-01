@@ -49,6 +49,30 @@ test('the chart wires exact model-proxy token budgets to only the configured wor
   assert.doesNotMatch(defaults.stdout, /MANOLO_MODEL_PROXY_LIMITS/);
 });
 
+test('the chart names exactly the proxied routes that cannot take an image', {
+  skip: missingHelm && 'helm unavailable', timeout: 60_000,
+}, async t => {
+  // A worker is offered images by default, so the opt-out is the only thing the chart has to carry: the list reaches the
+  // worker as the same comma-separated form the environment parser trims.
+  const textOnly = ['vendor/text-only', 'vendor/other'];
+  const primary = {
+    ...base.agents.primary, fixture: false, provider: 'model-proxy', model: 'vendor/vision',
+    modelProxyUrl: 'http://proxy:8317/v1', modelProxyTextOnly: textOnly,
+  };
+  const chart = await render(t, { ...base, agents: { ...base.agents, primary } });
+  assert.equal(chart.status, 0, chart.stderr);
+  const declared = [...chart.stdout.matchAll(/name: MANOLO_MODEL_PROXY_TEXT_ONLY, value: (".*")\}/g)];
+  assert.equal(declared.length, 1);
+  assert.equal(JSON.parse(declared[0][1]), textOnly.join(','));
+  const defaults = await render(t, base);
+  assert.equal(defaults.status, 0, defaults.stderr);
+  assert.doesNotMatch(defaults.stdout, /MANOLO_MODEL_PROXY_TEXT_ONLY/);
+  // A string where a list belongs is a render failure, not a worker that silently ignores the setting.
+  const malformed = await render(t, { ...base, agents: { ...base.agents, primary: { ...primary, modelProxyTextOnly: 'vendor/text-only' } } });
+  assert.notEqual(malformed.status, 0);
+  assert.match(malformed.stderr, /modelProxyTextOnly must be a list/);
+});
+
 test('the chart mounts an optional operator Blueprint bundle, wires the finish mode, and keeps safe defaults', {
   skip: missingHelm && 'helm unavailable', timeout: 60_000,
 }, async t => {

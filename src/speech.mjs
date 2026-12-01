@@ -11,7 +11,7 @@ export const boundedSpeechText = text => text.slice(0, MAX_SPEECH_TEXT).replace(
 export async function readBounded(response, max, signal) {
   if (!response.body || Number(response.headers.get('content-length')) > max) {
     void response.body?.cancel().catch(() => {});
-    throw speechError('Invalid or oversized audio response', true);
+    throw speechError('Invalid or oversized media response', true);
   }
   const reader = response.body.getReader();
   const chunks = [];
@@ -23,18 +23,18 @@ export async function readBounded(response, max, signal) {
       signal?.throwIfAborted();
       if (done) break;
       size += value.byteLength;
-      if (size > max) throw speechError('Oversized audio response', true);
+      if (size > max) throw speechError('Oversized media response', true);
       chunks.push(value);
     }
     complete = true;
   } catch (error) {
     if (error?.permanent === true) throw error;
-    throw speechError('Could not read audio response');
+    throw speechError('Could not read media response');
   } finally {
     if (!complete) void reader.cancel().catch(() => {});
     reader.releaseLock();
   }
-  if (!size) throw speechError('Empty audio response', true);
+  if (!size) throw speechError('Empty media response', true);
   return Buffer.concat(chunks, size);
 }
 
