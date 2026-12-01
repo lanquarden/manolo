@@ -2,6 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { addAbortListener } from 'node:events';
 import { client, xml } from '@xmpp/client';
 import { boundedSpeechText, MAX_SPEECH_TEXT, speechError, validTranscript, validVoiceFileId } from './speech.mjs';
+import {
+  createImageCache, decodeChunk, encodeChunk, IMAGE_CHUNK_BYTES, imageError,
+  sniffImage, validImageChunk, validImageFileId, validImageMime, validImageTotal,
+} from './telegram-image.mjs';
 
 const NS = 'urn:manolo:telegram-bridge:0';
 const STANZA = 'urn:ietf:params:xml:ns:xmpp-stanzas';
@@ -49,10 +53,18 @@ function validateBatch(batch, offset) {
     next = updateId + 1;
     if (envelope === null) continue;
     const { transport, userId, chatId, text, voiceFileId, messageId } = envelope;
-    const count = Object.keys(envelope).length;
-    const isText = count === 4 && typeof text === 'string' && text.length > 0 && text.length <= 4000;
-    const isVoice = count === 5 && validVoiceFileId(voiceFileId) && validMessage(messageId);
-    if (transport !== 'telegram' || !validChat(userId) || chatId !== userId || !(isText || isVoice)) {
+    const isText = Object.keys(envelope).length === 4 && typeof text === 'string' && text.length > 0 && text.length <= 4000;
+    const isVoice = Object.keys(envelope).length === 5 && validVoiceFileId(voiceFileId) && validMessage(messageId);
+    // An image is the one envelope that says nothing about its own bytes: a file id, the sender's claimed type and the
+    // caption (or the source line an uncaptioned photo gets). `imageSize` is Telegram's own report and is only a hint - the
+    // bytes are bounded again when they arrive, on both sides of the bridge.
+    const imageKeys = ['transport', 'userId', 'chatId', 'messageId', 'text', 'imageFileId', 'imageMime'];
+    const isImage = Object.keys(envelope).every(field => imageKeys.includes(field) || field === 'imageSize') &&
+      imageKeys.every(field => Object.hasOwn(envelope, field)) &&
+      validImageFileId(envelope.imageFileId) && validImageMime(envelope.imageMime) &&
+      typeof text === 'string' && text.length > 0 && text.length <= 4000 && validMessage(messageId) &&
+      (envelope.imageSize === undefined || (Number.isSafeInteger(envelope.imageSize) && envelope.imageSize > 0));
+    if (transport !== 'telegram' || !validChat(userId) || chatId !== userId || !(isText || isVoice || isImage)) {
       throw new Error('Invalid Telegram XMPP envelope');
     }
   }
@@ -117,6 +129,36 @@ export function createTelegramXmppTransport(env, lifecycle, clientFactory = clie
       if (!validTranscript(text)) throw new Error('Invalid Telegram transcript');
       return text;
     },
+    // The image's bytes cross the bridge in bounded chunks, because they cannot be summarised the way a transcript can and
+    // the bridge is the only side that holds the bot token. The bridge names the total and the content type on every reply,
+    // so a chunk stream that changes size or type mid-flight is refused rather than reassembled into something new.
+    async fetchImage({ fileId }, signal) {
+      if (!validImageFileId(fileId)) throw imageError('Invalid Telegram image file ID', true);
+      const parts = [];
+      let offset = 0;
+      let mime;
+      let total;
+      for (;;) {
+        const payload = await call('image', 'get', { file: fileId, offset: String(offset) }, undefined, signal);
+        const chunk = payload.getText();
+        const declared = payload.attrs;
+        if (!validImageChunk(chunk)) throw new Error('Invalid Telegram image chunk');
+        if (!validImageMime(declared.mime) || (mime !== undefined && declared.mime !== mime)) {
+          throw imageError('Unexpected Telegram image type', true);
+        }
+        if (!validImageTotal(Number(declared.total))) throw imageError('Oversized Telegram image', true);
+        mime = declared.mime;
+        total = Number(declared.total);
+        const bytes = decodeChunk(chunk);
+        if (bytes.length === 0 || offset + bytes.length > total) throw new Error('Invalid Telegram image chunk');
+        parts.push(bytes);
+        offset += bytes.length;
+        if (offset === total) break;
+      }
+      const image = Buffer.concat(parts, total);
+      if (sniffImage(image) !== mime) throw imageError('Unexpected Telegram image content', true);
+      return { mimeType: mime, data: image.toString('base64') };
+    },
     async sendVoice({ chatId, messageId, text }, signal) {
       if (!validChat(chatId) || !validMessage(messageId) || typeof text !== 'string' || !text.trim()) {
         throw speechError('Invalid Telegram voice reply', true);
@@ -130,6 +172,9 @@ export function serveTelegramOverXmpp(env, telegram, lifecycle, clientFactory = 
   const bot = botId(env);
   const err = () => xml('error', { type: 'auth' }, xml('forbidden', { xmlns: STANZA }));
   let polling = false;
+  // One download per file, answered chunk by chunk from memory: the relay asks for as many chunks as the body divides into,
+  // and Telegram should be asked once. The cache is inside the connection handler so a reconnect drops it.
+  const imageFor = createImageCache(fileId => telegram.downloadImage(fileId, lifecycle));
   return connect(env, lifecycle, (xmpp, peer) => {
     function handler(name, operation) {
       return async ({ stanza, element }) => {
@@ -163,6 +208,26 @@ export function serveTelegramOverXmpp(env, telegram, lifecycle, clientFactory = 
           typeof text !== 'string' || !text.length || text.length > 16000) throw new Error('Invalid delivery');
       await telegram.send({ chatId, text, messageId }, lifecycle);
     }));
+    // The image's bytes are the one thing that must cross this wire: a transcript summarises audio, but nothing on this
+    // side can summarise a picture into text a model could read. So the relay reads it in chunks, each bounded by
+    // `IMAGE_CHUNK_BYTES` and answered from one cached download. The reply names the sniffed content type and the exact total
+    // on every chunk, so the relay can refuse a stream that would reassemble into something else.
+    xmpp.iqCallee.get(NS, 'image', async ({ stanza, element }) => {
+      if (stanza.attrs.from !== peer || element.attrs.bot !== bot) return err();
+      const reply = (result, attrs, text) => xml('image', { xmlns: NS, result, ...attrs }, text);
+      const fileId = element.attrs.file;
+      const offset = Number(element.attrs.offset);
+      try {
+        if (!validImageFileId(fileId) || !validOffset(offset) || String(offset) !== element.attrs.offset ||
+            element.children.length) throw imageError('Invalid image request', true);
+        const image = await imageFor(fileId);
+        const chunk = image.bytes.subarray(offset, offset + IMAGE_CHUNK_BYTES);
+        if (chunk.length === 0) throw imageError('Invalid image offset', true);
+        return reply('ok', { mime: image.mimeType, total: String(image.bytes.length) }, encodeChunk(chunk));
+      } catch (error) {
+        return reply(error?.permanent === true ? 'permanent' : 'retry');
+      }
+    });
     xmpp.iqCallee.set(NS, 'typing', handler('typing', async element => {
       const chatId = element.attrs.chat;
       if (!validChat(chatId) || element.children.length) throw speechError('Invalid typing request', true);
