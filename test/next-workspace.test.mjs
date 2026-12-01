@@ -459,11 +459,23 @@ test('the built Next export signs in and completes a fixture chat turn through t
 
   // Exercise the real relay's local Markdown engine and check the rendered DOM, not merely the reply text.
   await run(`document.querySelector('#chat-panel textarea').focus()`);
-  await send('Input.insertText', { text: 'Render this:\n\n## Markdown heading\n\n- First\n- Second\n\n`code`' });
+  await send('Input.insertText', {
+    text: 'Render this:\n\n## Markdown heading\n\n- First\n- Second\n\nInline `code`.\n\n```js\nconst value = 42;\n```\n\n```mermaid\nflowchart LR\n  A[Start] --> B[End]\n```',
+  });
   await run(`document.querySelector('#chat-panel button[type="submit"]').click()`);
   await waitFor(`[...document.querySelectorAll('#chat-panel [role="log"] h2')].some(heading => heading.textContent === 'Markdown heading')`,
     'settled chat reply did not render Markdown');
   assert.ok(await run(`Boolean(document.querySelector('#chat-panel [role="log"] ul li'))`));
+  await waitFor(`Boolean(document.querySelector('#chat-panel [role="log"] svg[role="img"]'))`,
+    'the bundled Pele renderer did not draw the Mermaid fence');
+  assert.deepEqual(await run(`(() => {
+    const log = document.querySelector('#chat-panel [role="log"]');
+    const inline = log.querySelector('p > code');
+    const block = log.querySelector('pre > code.language-js');
+    const font = element => getComputedStyle(element).fontSize;
+    return { base: font(document.documentElement), inline: font(inline) === font(inline.parentElement),
+      block: font(block) === font(block.closest('pre').parentElement) };
+  })()`), { base: '15px', inline: true, block: true });
 
   // On a phone-sized viewport the composer must scroll inside the textarea, not push Send out of view.
   await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 600, deviceScaleFactor: 1, mobile: false });
@@ -539,14 +551,40 @@ test('the Next Sessions explorer and optional desktop use the real relay routes'
   const active = { id: 'sess-active', parentTurnId: 'turn-active', status: 'running', target: 'pod', title: 'Active work' };
   const ended = { id: 'sess-finished', parentTurnId: 'turn-finished', status: 'done', target: 'pod', title: 'Finished work' };
   const notice = { taskId: 'a'.repeat(32), kind: 'progress', text: 'Task progress from the worker', createdAt: '2026-01-01T12:00:00Z' };
+  let sessionReads = 0;
   const { base } = await startRelay(t, {
     dir: builtDir,
     relayEnv: { MANOLO_BROWSER_URLS: JSON.stringify({ primary: `http://127.0.0.1:${desktop.address().port}` }), MANOLO_WORK_SESSION_AGENT: 'primary' },
     workerRoute(req, res) {
-      const path = new URL(req.url, 'http://127.0.0.1').pathname;
-      const payload = req.headers['x-manolo-owner'] !== 'owner' ? null : path === '/v1/sessions' ? { sessions: [active, ended] }
-        : path === '/v1/sessions/sess-finished' ? { session: { ...ended, transcript: [{ role: 'assistant', text: '## Completed report' }] } }
-          : path === '/v1/tasks/events' ? { events: [notice] } : null;
+      const url = new URL(req.url, 'http://127.0.0.1');
+      const path = url.pathname;
+      const task = { id: notice.taskId, title: 'Fixture Task', status: 'done', createdAt: notice.createdAt };
+      let payload = null;
+      if (req.headers['x-manolo-owner'] === 'owner') {
+        switch (path) {
+          case '/v1/conversations':
+            payload = { turns: [{ id: ended.parentTurnId, text: 'Summarize the report', createdAt: notice.createdAt, status: 'done', reply: 'Report finished' }] };
+            break;
+          case '/v1/sessions': sessionReads += 1; payload = { sessions: [active, ended] }; break;
+          case `/v1/sessions/${ended.id}`:
+            payload = { session: { ...ended, transcript: [{ role: 'assistant', text: '## Completed report' }] } };
+            break;
+          case '/v1/tasks/events': payload = { events: [notice] }; break;
+          case '/v1/tasks': payload = { active: [], history: [task] }; break;
+          case `/v1/tasks/${task.id}`:
+            if (url.searchParams.get('image') === '1.0') {
+              res.writeHead(200, { 'content-type': 'image/png' });
+              res.end(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64'));
+              return;
+            }
+            payload = url.searchParams.get('details') === '1' ? { entries: [{
+              role: 'assistant', text: 'Completed execution', tools: [{
+                name: 'read', status: 'ok', output: 'Fixture file contents', images: [{ entryId: 1, index: 0, mimeType: 'image/png' }],
+              }],
+            }] } : { task, transcript: [{ role: 'assistant', text: 'Task summary' }] };
+            break;
+        }
+      }
       res.writeHead(payload ? 200 : 404, { 'content-type': 'application/json' });
       res.end(JSON.stringify(payload ?? { error: 'not_found' }));
     },
@@ -567,6 +605,15 @@ test('the Next Sessions explorer and optional desktop use the real relay routes'
   assert.ok(await run(`document.querySelector('#chat-panel [role="log"]').innerText.includes(${JSON.stringify(notice.text)})`));
   await run(`${viewTask}.click()`);
   assert.equal(await run(`document.querySelector('#tasks-tab').getAttribute('aria-selected')`), 'true');
+  const executionDetails = `[...document.querySelectorAll('#tasks-panel button, #tasks-panel summary')].find(el => /^(execution )?details$/i.test(el.textContent.trim()))`;
+  await wait(`Boolean(${executionDetails})`, 'Task execution details never became available');
+  await run(`${executionDetails}.click()`);
+  await wait(`document.querySelector('#tasks-panel').innerText.includes('Completed execution')`, 'expanded execution transcript did not load');
+  const tool = `[...document.querySelectorAll('#tasks-panel summary')].find(el => /\\bread\\b/.test(el.textContent))`;
+  await wait(`Boolean(${tool})`, 'expanded execution did not list its tool call');
+  await run(`if (!${tool}.parentElement.open) ${tool}.click()`);
+  await wait(`document.querySelector('#tasks-panel').innerText.includes('Fixture file contents')`, 'tool output did not render');
+  await wait(`document.querySelector('#tasks-panel img')?.naturalWidth === 1`, 'authenticated Task image did not load');
   await run(`document.querySelector('#sessions-tab').click()`);
   await wait(`Boolean(document.querySelector('[data-session-id="sess-active"]'))`, 'active session is missing');
   assert.equal(await run(`Boolean(document.querySelector('[data-session-id="sess-finished"]'))`), false);
@@ -579,5 +626,20 @@ test('the Next Sessions explorer and optional desktop use the real relay routes'
   await wait(`Boolean(document.querySelector('#browser-panel iframe')?.contentDocument?.querySelector('#desktop-test'))`, 'desktop did not load through the relay');
   await run(`document.querySelector('#chat-tab').click()`);
   assert.equal(await run(`Boolean(document.querySelector('#browser-panel iframe'))`), false, 'leaving the panel releases the desktop iframe');
+  const relatedSession = `[...document.querySelectorAll('#chat-panel button, #chat-panel a')].find(el => el.textContent.includes('Finished work'))`;
+  await wait(`Boolean(${relatedSession})`, 'Chat did not show the session related to the recorded turn');
+  await run(`${relatedSession}.click()`);
+  assert.equal(await run(`document.querySelector('#sessions-tab').getAttribute('aria-selected')`), 'true');
+  await wait(`document.querySelector('#sessions-panel #session-title')?.textContent === 'Finished work'`,
+    'the Chat link did not open the related session');
+
+  const readsBeforeReload = sessionReads;
+  await run(`localStorage.setItem('manolo.pending-turn.v1.owner.primary', JSON.stringify({ id: 'unconfirmed-turn', text: 'Recover me' }))`);
+  await command('Page.reload');
+  await wait(`document.querySelector('#chat-panel textarea')?.value === 'Recover me'`, 'the unconfirmed draft was not restored');
+  for (let attempt = 0; sessionReads === readsBeforeReload && attempt < 160; attempt++) await sleep(50);
+  assert.equal(sessionReads, readsBeforeReload + 1, 'a one-off Sessions refresh should still follow history');
+  await sleep(2500); // Longer than the normal two-second pending-turn poll.
+  assert.equal(sessionReads, readsBeforeReload + 1, 'an unconfirmed submission must not start a Sessions poll');
   assert.deepEqual(security, []);
 });

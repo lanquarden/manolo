@@ -1,16 +1,11 @@
 "use client";
 
-// The Task detail: title, the meta lines a row shares, the actionable inbox item with its response form, progress notes,
-// the short execution transcript, and the cancel button. The legacy workspace renders all of these from
-// `GET /api/tasks/{id}` and it is the same payload here.
-//
-// What is deliberately not here, rather than stubbed: the legacy "Details" disclosure, which fetches `?details=1` for
-// per-tool entries, execution images and the model/usage line. That surface needs tool rendering and an image route this
-// slice does not own, so the short transcript is shown instead of a second transcript that claims to be the detailed one.
+// The Task detail keeps the short execution transcript from `GET /api/tasks/{id}` visible when Details is opened.
 
 import { useId } from "react";
 import type { RefObject } from "react";
 import { Button } from "@/components/ui/button";
+import { TaskExecutionDetails } from "@/features/tasks/task-execution-details";
 import { TaskItemForm } from "@/features/tasks/task-item-form";
 import { TaskMeta } from "@/features/tasks/task-meta";
 import {
@@ -135,6 +130,7 @@ export function TaskDetailView({
             ))
           )}
         </ol>
+        {task ? <TaskExecutionDetails key={task.id} taskId={task.id} /> : null}
       </section>
       {task && (task.outcome || task.failure) ? (
         <p className="whitespace-pre-wrap break-words text-sm">{task.outcome ?? task.failure}</p>

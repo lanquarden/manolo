@@ -46,7 +46,7 @@
 
 :root {
   color-scheme: dark;
-  font: 14px/1.55 Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  font: 15px/1.55 Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   --radius: 0.625rem;
   --background: #17171b;
   --foreground: #eeeef3;
@@ -69,6 +69,15 @@
   --accent: var(--brand-wash);
   --accent-foreground: var(--foreground);
   --input: var(--border);
+  /* Pele's inline palette is stripped; the diagram inherits these from the active workspace theme. */
+  --pele-bg: var(--background);
+  --pele-fg: var(--foreground);
+  --pele-muted: var(--muted-foreground);
+  --pele-line: var(--muted-foreground);
+  --pele-surface: var(--card);
+  --pele-surface-alt: var(--raised);
+  --pele-border: var(--border);
+  --pele-accent: var(--ring);
 }
 
 :root[data-theme="solarized-light"] {
