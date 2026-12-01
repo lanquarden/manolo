@@ -200,14 +200,13 @@ test('a symlinked or oversized build artifact is refused', async t => {
   assert.throws(() => createNextWorkspace({ dir: crowded, demo: true, loopback: true }), /more than 512 assets/);
 });
 
-// A stub agent is enough for these routes: the relay answers /api/session itself, and the legacy shell's own HTML comes
-// from the relay image. Nothing here exercises a worker.
-async function startRelay(t, { dir }) {
+// The relay answers /api/session itself. The test can supply worker routes when it exercises a browser panel.
+async function startRelay(t, { dir, workerRoute, relayEnv }) {
   const dataDir = await mkdtemp(join(tmpdir(), 'manolo-next-relay-'));
-  const agent = createServer((req, res) => {
+  const agent = createServer(workerRoute ?? ((req, res) => {
     res.writeHead(404, { 'content-type': 'application/json' });
     res.end('{"error":"not_found"}');
-  }).listen(0, '127.0.0.1');
+  })).listen(0, '127.0.0.1');
   await once(agent, 'listening');
   t.after(() => { agent.closeAllConnections(); agent.close(); });
   const config = join(dataDir, 'relay.json');
@@ -220,7 +219,7 @@ async function startRelay(t, { dir }) {
     env: {
       PATH: process.env.PATH, ...RELAY_ENV, MANOLO_RELAY_CONFIG: config, MANOLO_DATA_DIR: dataDir,
       MANOLO_DEMO: '1', MANOLO_COOKIE_SECURE: '0', MANOLO_NEXT_WORKSPACE_DIR: dir,
-      PRIMARY_TOKEN: 't'.repeat(32), OWNER_PASSWORD: PASSWORD, PORT: '0', MANOLO_INTERNAL_PORT: '0',
+      PRIMARY_TOKEN: 't'.repeat(32), OWNER_PASSWORD: PASSWORD, PORT: '0', MANOLO_INTERNAL_PORT: '0', ...relayEnv,
     },
   });
   t.after(async () => {
@@ -394,6 +393,57 @@ test('the built Next export signs in and completes a fixture chat turn through t
   // Next's basePath assets were fetched from this relay, and the page's inline bootstrap ran under the hash-only policy.
   assert.ok(seen.scripts.some(src => src.startsWith(`${base}/next-workspace/_next/static/`)),
     `no basePath asset scripts on the page: ${JSON.stringify(seen.scripts)}`);
+  // Compare the rendered navigation with the actual legacy shell, rather than maintaining a second tab inventory.
+  const legacyView = await fetch(`${base}/`, { headers: { Cookie: `${cookie[1]}=${cookie[2]}` } });
+  assert.equal(legacyView.status, 200);
+  const legacyHtml = await legacyView.text();
+  const legacyTabs = [...legacyHtml.matchAll(/<button id="([a-z]+)-tab"[^>]*role="tab"[^>]*>/g)]
+    .map(match => match[1]).filter(key => key !== 'browser');
+  assert.deepEqual(await run(`[...document.querySelectorAll('[role="tab"]')].map(tab => tab.id.replace(/-tab$/, ''))`), legacyTabs);
+  assert.equal(await run(`getComputedStyle(document.querySelector('.workspace-shell')).gridTemplateColumns.split(' ').length`), 2);
+  assert.equal(await run(`document.querySelector('#browser-tab') === null`), true, 'the fixture has no agent browser');
+  assert.deepEqual(await run(`[...document.querySelector('#workspace-theme').options].map(option => option.value)`),
+    ['dark', 'solarized-light', 'solarized-dark']);
+  await run(`(() => { const select = document.querySelector('#workspace-theme'); select.value = 'solarized-dark'; select.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+  assert.equal(await run(`document.documentElement.dataset.theme`), 'solarized-dark');
+  assert.equal(await run(`localStorage.getItem('manolo.theme')`), 'solarized-dark');
+  for (const key of legacyTabs.slice(1)) {
+    await run(`document.querySelector('#${key}-tab').click()`);
+    assert.equal(await run(`document.querySelector('#${key}-tab').getAttribute('aria-selected')`), 'true');
+    assert.ok(await run(`document.querySelector('#${key}-panel:not([hidden]) [data-view="${key}"]')?.childElementCount`), `${key} renders its panel`);
+  }
+  const waitFor = async (expression, label) => {
+    for (let attempt = 0; attempt < 160; attempt++) {
+      if (await run(expression)) return;
+      await sleep(50);
+    }
+    assert.fail(`${label}\n${demoLog}`);
+  };
+  await run(`document.querySelector('#dashboard-tab').click()`);
+  await waitFor(`Boolean(document.querySelector('[data-testid="dashboard-draft-editor"]'))`, 'dashboard editor did not load');
+  const dashboardTitle = 'Next workspace test dashboard';
+  await run(`(() => {
+    const editor = document.querySelector('[data-testid="dashboard-draft-editor"]');
+    editor.closest('details').open = true;
+    editor.select();
+  })()`);
+  await send('Input.insertText', { text: JSON.stringify({ title: dashboardTitle, widgets: [] }) });
+  await run(`document.querySelector('[data-testid="dashboard-save-draft"]').click()`);
+  await waitFor(`document.querySelector('[data-testid="dashboard-draft"]')?.innerText.includes(${JSON.stringify(dashboardTitle)})`, 'draft did not save');
+  await run(`document.querySelector('[data-testid="dashboard-publish"]').click()`);
+  assert.ok(await run(`Boolean(document.querySelector('[data-testid="dashboard-confirm"]'))`));
+  assert.equal(await run(`fetch('/api/dashboard').then(response => response.json()).then(value => value.current === null)`), true,
+    'requesting confirmation does not publish the dashboard');
+  await run(`document.querySelector('[data-testid="dashboard-confirm-write"]').click()`);
+  await waitFor(`document.querySelector('[data-testid="dashboard-published"]')?.innerText.includes(${JSON.stringify(dashboardTitle)})`, 'confirmed dashboard was not published');
+  await run(`document.querySelector('[data-testid="dashboard-draft-editor"]').select()`);
+  await send('Input.insertText', { text: 'Unsaved dashboard changes' });
+  await run(`document.querySelector('#capabilities-tab').click()`);
+  await waitFor(`Boolean(document.querySelector('[data-testid="capability-tools"]'))`, 'capabilities inventory did not load');
+  await run(`document.querySelector('#dashboard-tab').click()`);
+  assert.equal(await run(`document.querySelector('[data-testid="dashboard-draft-editor"]').value`), 'Unsaved dashboard changes');
+  await run(`document.querySelector('#chat-tab').click()`);
+  assert.equal(await run(`document.querySelector('#chat-panel').hidden`), false);
   const prompt = 'Next workspace browser smoke test';
   await run(`document.querySelector('textarea').focus()`);
   await send('Input.insertText', { text: prompt });
@@ -406,6 +456,14 @@ test('the built Next export signs in and completes a fixture chat turn through t
     await sleep(50);
   }
   assert.ok(reply?.includes('Fixture: ' + prompt), `fixture reply missing: ${reply}\n${demoLog}`);
+
+  // Exercise the real relay's local Markdown engine and check the rendered DOM, not merely the reply text.
+  await run(`document.querySelector('#chat-panel textarea').focus()`);
+  await send('Input.insertText', { text: 'Render this:\n\n## Markdown heading\n\n- First\n- Second\n\n`code`' });
+  await run(`document.querySelector('#chat-panel button[type="submit"]').click()`);
+  await waitFor(`[...document.querySelectorAll('#chat-panel [role="log"] h2')].some(heading => heading.textContent === 'Markdown heading')`,
+    'settled chat reply did not render Markdown');
+  assert.ok(await run(`Boolean(document.querySelector('#chat-panel [role="log"] ul li'))`));
 
   // On a phone-sized viewport the composer must scroll inside the textarea, not push Send out of view.
   await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 600, deviceScaleFactor: 1, mobile: false });
@@ -437,11 +495,16 @@ test('the built Next export signs in and completes a fixture chat turn through t
   const recoveryPrompt = 'Next workspace interrupted status check';
   await send('Input.insertText', { text: recoveryPrompt });
   // React should not handle Enter as submit while an IME is still composing the draft.
+  for (const modifiers of ['isComposing: true, ctrlKey: true', '']) {
+    await run(`document.querySelector('textarea').dispatchEvent(new KeyboardEvent('keydown',
+      { key: 'Enter', bubbles: true, cancelable: true, ${modifiers} }))`);
+    assert.equal(await run('window.turnRequests.posts'), 0, 'IME or unmodified Enter must not submit');
+  }
   await run(`document.querySelector('textarea').dispatchEvent(new KeyboardEvent('keydown',
-    { key: 'Enter', bubbles: true, cancelable: true, isComposing: true }))`);
-  assert.equal(await run('window.turnRequests.posts'), 0, 'IME Enter must not submit');
-  await run(`document.querySelector('button[type="submit"]').click()`);
-  const statusRetry = `[...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Check status')`;
+    { key: 'Enter', bubbles: true, cancelable: true, ctrlKey: true }))`);
+  const statusRetry = `[...document.querySelectorAll('#chat-panel button')].find(button => button.textContent.trim() === 'Check status')`;
+  assert.equal(await run(`document.querySelector('#chat-panel textarea').disabled`), false, 'the next draft remains editable while a reply is pending');
+  assert.equal(await run(`document.querySelector('#chat-panel button[type="submit"]').disabled`), true, 'send still waits for the pending reply');
   for (let attempt = 0; attempt < 400 && !(await run(`Boolean(${statusRetry})`)); attempt++) await sleep(50);
   assert.ok(await run(`Boolean(${statusRetry})`), 'interrupted acknowledgement polling should offer a status check');
   assert.doesNotMatch(await run(`document.body.innerText`), /message did not send/i);
@@ -456,5 +519,65 @@ test('the built Next export signs in and completes a fixture chat turn through t
   assert.equal(requests.posts, 1, 'checking status must not submit another turn');
   assert.ok(requests.reads.length >= 2);
   assert.equal(new Set(requests.reads).size, 1, 'checking status must retain the original turn ID');
+  await send('Page.reload');
+  await waitFor(`document.querySelector('[role="log"]')?.innerText.includes(${JSON.stringify('Fixture: ' + recoveryPrompt)})`,
+    'settled chat history did not load across a browser reload');
+  assert.equal(await run(`document.documentElement.dataset.theme`), 'solarized-dark', 'the legacy theme key survives reload');
   assert.deepEqual(security, [], 'the page was served with a CSP that blocked part of it');
+});
+
+test('the Next Sessions explorer and optional desktop use the real relay routes', {
+  timeout: 40_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  const desktop = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<!doctype html><p id="desktop-test">Fixture remote desktop</p>');
+  }).listen(0, '127.0.0.1');
+  await once(desktop, 'listening');
+  t.after(() => { desktop.closeAllConnections(); desktop.close(); });
+  const active = { id: 'sess-active', parentTurnId: 'turn-active', status: 'running', target: 'pod', title: 'Active work' };
+  const ended = { id: 'sess-finished', parentTurnId: 'turn-finished', status: 'done', target: 'pod', title: 'Finished work' };
+  const notice = { taskId: 'a'.repeat(32), kind: 'progress', text: 'Task progress from the worker', createdAt: '2026-01-01T12:00:00Z' };
+  const { base } = await startRelay(t, {
+    dir: builtDir,
+    relayEnv: { MANOLO_BROWSER_URLS: JSON.stringify({ primary: `http://127.0.0.1:${desktop.address().port}` }), MANOLO_WORK_SESSION_AGENT: 'primary' },
+    workerRoute(req, res) {
+      const path = new URL(req.url, 'http://127.0.0.1').pathname;
+      const payload = req.headers['x-manolo-owner'] !== 'owner' ? null : path === '/v1/sessions' ? { sessions: [active, ended] }
+        : path === '/v1/sessions/sess-finished' ? { session: { ...ended, transcript: [{ role: 'assistant', text: '## Completed report' }] } }
+          : path === '/v1/tasks/events' ? { events: [notice] } : null;
+      res.writeHead(payload ? 200 : 404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(payload ?? { error: 'not_found' }));
+    },
+  });
+  const { command, run, security } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  await command('Page.navigate', { url: `${base}/next-workspace/` });
+  const wait = async (js, label) => {
+    for (let attempt = 0; attempt < 160; attempt++) {
+      if (await run(js)) return;
+      await sleep(50);
+    }
+    assert.fail(label);
+  };
+  await wait(`Boolean(document.querySelector('#browser-tab'))`, 'agent desktop capability never loaded');
+  const viewTask = `[...document.querySelectorAll('#chat-panel button')].find(button => button.textContent.trim() === 'View task')`;
+  await wait(`Boolean(${viewTask})`, 'worker Task notice never reached the Chat timeline');
+  assert.ok(await run(`document.querySelector('#chat-panel [role="log"]').innerText.includes(${JSON.stringify(notice.text)})`));
+  await run(`${viewTask}.click()`);
+  assert.equal(await run(`document.querySelector('#tasks-tab').getAttribute('aria-selected')`), 'true');
+  await run(`document.querySelector('#sessions-tab').click()`);
+  await wait(`Boolean(document.querySelector('[data-session-id="sess-active"]'))`, 'active session is missing');
+  assert.equal(await run(`Boolean(document.querySelector('[data-session-id="sess-finished"]'))`), false);
+  await run(`document.querySelector('#sessions-panel input[type="checkbox"]').click()`);
+  await wait(`Boolean(document.querySelector('[data-session-id="sess-finished"]'))`, 'ended session did not appear');
+  await run(`document.querySelector('[data-session-id="sess-finished"]').click()`);
+  await wait(`document.querySelector('[aria-label="Session transcript"] h2')?.textContent === 'Completed report'`,
+    'ended session transcript did not render its Markdown');
+  await run(`document.querySelector('#browser-tab').click()`);
+  await wait(`Boolean(document.querySelector('#browser-panel iframe')?.contentDocument?.querySelector('#desktop-test'))`, 'desktop did not load through the relay');
+  await run(`document.querySelector('#chat-tab').click()`);
+  assert.equal(await run(`Boolean(document.querySelector('#browser-panel iframe'))`), false, 'leaving the panel releases the desktop iframe');
+  assert.deepEqual(security, []);
 });

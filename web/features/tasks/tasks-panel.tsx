@@ -1,0 +1,528 @@
+"use client";
+
+// Tasks: the durable queue, grouped by state and blueprint, with a separately filtered and paged History and a detail view
+// that can answer the Task's inbox item or cancel the Task.
+//
+// The shape is the legacy workspace's (`src/web/app.js`, the Tasks section), over the same routes and with the same
+// receipts. Two properties are load-bearing and are why Active and History are read together but stored apart:
+//   - terminal traffic can never crowd active work out of the view, because the ledger filters and pages History itself;
+//   - a background poll must never replace the History pages the owner already loaded. A poll merges the fresh first page
+//     in front of the loaded rows and keeps the cursor at the end of them, so "Load more" still appends what it should.
+//
+// No modal confirms a cancellation and none is invented here: the button is the confirmation, and the status line says what
+// the ledger did (including a worker stop that is still owed). A notice or a link into a Task is the shell's concern; this
+// panel owns its list and detail only.
+
+import { RefreshCwIcon } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Button } from "@/components/ui/button";
+import { TaskDetailView } from "@/features/tasks/task-detail";
+import { TaskMeta } from "@/features/tasks/task-meta";
+import {
+  blueprintLabel,
+  parseTaskDetail,
+  parseTaskList,
+  taskGroup,
+  TASK_ID,
+  TASK_TERMINAL,
+  type TaskDetail,
+  type TaskGroup,
+  type TaskList,
+  type TaskSummary,
+  type TranscriptEntry,
+} from "@/features/tasks/model";
+import { workspaceRequest } from "@/lib/workspace-api";
+import { failure, requestStatus } from "@/features/tasks/failure";
+
+const TASKS_PATH = "/api/tasks";
+const POLL_INTERVAL_MS = 4000;
+const TEXT_FILTER_DEBOUNCE_MS = 250;
+
+// The ledger's own History filters, in its order. "Finished" is every terminal Task.
+const HISTORY_STATUSES = [
+  { value: "history", label: "Finished" },
+  { value: "done", label: "Done" },
+  { value: "failed", label: "Failed" },
+  { value: "cancelled", label: "Cancelled" },
+] as const;
+type HistoryStatus = (typeof HISTORY_STATUSES)[number]["value"];
+
+const ACTIVE_GROUPS: readonly TaskGroup[] = ["scheduled", "queued", "running", "waiting"];
+
+const GROUP_LABEL: Record<TaskGroup, string> = {
+  scheduled: "Scheduled",
+  queued: "Queued",
+  running: "Running",
+  waiting: "Waiting for input",
+};
+
+const SELECT_CLASS =
+  "h-8 rounded-md border border-input bg-transparent px-2 text-sm text-foreground outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30";
+const INPUT_CLASS =
+  "h-8 w-44 rounded-md border border-input bg-transparent px-2 text-sm text-foreground outline-none placeholder:text-muted-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30";
+const ROW_LINK_CLASS =
+  "w-fit rounded-sm text-left text-sm font-medium underline-offset-4 outline-none hover:underline focus-visible:ring-[3px] focus-visible:ring-ring/50";
+
+function TaskRow({ task, onOpen }: { task: TaskSummary; onOpen: (id: string) => void }) {
+  return (
+    <li className="flex flex-col gap-1">
+      <button className={ROW_LINK_CLASS} onClick={() => onOpen(task.id)} type="button">
+        {task.title}
+      </button>
+      <TaskMeta task={task} />
+    </li>
+  );
+}
+
+// How one read is applied. `paging` is a background poll extending pages the owner already loaded.
+type ListMode = { append: boolean; paging: boolean };
+type ListOutcome = { list: TaskList } | { error: unknown };
+
+export function TasksPanel({ initialTaskId, visible = true }: { initialTaskId?: string; visible?: boolean } = {}) {
+  const [active, setActive] = useState<TaskSummary[] | undefined>(undefined);
+  const [history, setHistory] = useState<TaskSummary[] | undefined>(undefined);
+  const [historyCursor, setHistoryCursor] = useState<string | undefined>(undefined);
+  const [blueprints, setBlueprints] = useState<string[]>([]);
+  const [listError, setListError] = useState("");
+  const [statusFilter, setStatusFilter] = useState<HistoryStatus>("history");
+  const [blueprintFilter, setBlueprintFilter] = useState("");
+  const [textFilter, setTextFilter] = useState("");
+  const [appliedText, setAppliedText] = useState("");
+  const [loadingMore, setLoadingMore] = useState(false);
+
+  const [selectedId, setSelectedId] = useState<string | undefined>(initialTaskId);
+  const [detail, setDetail] = useState<TaskDetail | undefined>(undefined);
+  const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
+  const [detailStatus, setDetailStatus] = useState("");
+  const [canceling, setCanceling] = useState(false);
+
+  // Request ordering: the newest read wins, so a slow page cannot overwrite a newer filter or a background poll.
+  const listSeq = useRef(0);
+  const detailSeq = useRef(0);
+  // Whether History holds appended pages, which a background poll must extend rather than replace.
+  const paged = useRef(false);
+  // The cursor the next page is asked from. It is a ref so appending does not change `loadTasks`' identity and re-trigger
+  // the filter effect, which would replace the pages the owner just loaded.
+  const cursorRef = useRef<string | undefined>(undefined);
+  const selectedIdRef = useRef<string | undefined>(undefined);
+  const headingRef = useRef<HTMLHeadingElement | null>(null);
+  const refreshRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    selectedIdRef.current = selectedId;
+  }, [selectedId]);
+
+  // Applies one detail read. Like `applyList` it never calls `workspaceRequest` itself, so an effect can hand it to a
+  // promise continuation. A status the owner needs to see (a cancellation receipt, a response receipt) is never cleared
+  // here: this only replaces a previous read failure when the read succeeds.
+  const applyDetail = useCallback(
+    (id: string, outcome: { payload: unknown } | { error: unknown }) => {
+      if (selectedIdRef.current !== id) return;
+      if ("error" in outcome) {
+        setDetailStatus(
+          requestStatus(outcome.error) === 404
+            ? "This task is no longer available."
+            : `${failure(outcome.error)} Use “Refresh” to try again.`
+        );
+        return;
+      }
+      try {
+        const parsed = parseTaskDetail(outcome.payload);
+        setDetail(parsed.task);
+        setTranscript(parsed.transcript);
+      } catch (error) {
+        setDetailStatus(`${failure(error)} Use “Refresh” to try again.`);
+      }
+    },
+    []
+  );
+
+  const loadDetail = useCallback(
+    async (id: string) => {
+      const seq = ++detailSeq.current;
+      try {
+        const payload = await workspaceRequest<unknown>(`${TASKS_PATH}/${encodeURIComponent(id)}`);
+        if (detailSeq.current !== seq) return;
+        applyDetail(id, { payload });
+      } catch (error) {
+        if (detailSeq.current !== seq) return;
+        applyDetail(id, { error });
+      }
+    },
+    [applyDetail]
+  );
+
+  // Opening a Task reads it once. The effect starts the request and applies the answer in its continuation, and the abort
+  // makes Back (or a newer selection) final. A read failure from a previous Task is cleared when one is opened.
+  useEffect(() => {
+    if (!selectedId) return;
+    const controller = new AbortController();
+    const seq = ++detailSeq.current;
+    workspaceRequest<unknown>(`${TASKS_PATH}/${encodeURIComponent(selectedId)}`, {
+      signal: controller.signal,
+    })
+      .then((payload) => {
+        if (detailSeq.current !== seq) return;
+        applyDetail(selectedId, { payload });
+      })
+      .catch((error: unknown) => {
+        if (detailSeq.current !== seq || controller.signal.aborted) return;
+        applyDetail(selectedId, { error });
+      });
+    return () => controller.abort();
+  }, [applyDetail, selectedId]);
+
+  // Applies one read - never calls `workspaceRequest` itself, so it is safe to hand to a promise continuation.
+  const applyList = useCallback(
+    (outcome: ListOutcome, mode: ListMode) => {
+      if ("error" in outcome) {
+        const status = requestStatus(outcome.error);
+        const unavailable = status === 404 || status === 405 || status === 501;
+        const denied = status === 401 || status === 403;
+        const message = unavailable
+          ? "Tasks are not available on this relay."
+          : denied
+            ? "Sign in as an owner and try again."
+            : `${failure(outcome.error)} Use “Refresh” to try again.`;
+        setListError(message);
+        if (unavailable || denied) {
+          setActive(undefined);
+          setHistory(undefined);
+          paged.current = false;
+          cursorRef.current = undefined;
+          setHistoryCursor(undefined);
+          // The detail has nothing left to read either. The pane stays open with the reason, as the legacy workspace does.
+          if (selectedIdRef.current) {
+            setDetail(undefined);
+            setTranscript([]);
+            setDetailStatus(message);
+          }
+        }
+        return;
+      }
+      const list = outcome.list;
+      setActive(list.active);
+      setHistory((current) => {
+        if (mode.paging && current) {
+          const fresh = new Set(list.history.map((task) => task.id));
+          return [...list.history, ...current.filter((task) => !fresh.has(task.id))];
+        }
+        return mode.append ? [...(current ?? []), ...list.history] : list.history;
+      });
+      if (!mode.paging) {
+        // A merged poll keeps the cursor at the end of the loaded pages; its tail did not change.
+        cursorRef.current = list.cursor;
+        setHistoryCursor(list.cursor);
+        paged.current = mode.append;
+      }
+      setBlueprints(list.blueprints);
+      // A blueprint that no longer exists would otherwise filter the ledger to nothing with no visible reason.
+      setBlueprintFilter((current) =>
+        current && !list.blueprints.includes(current) ? "" : current
+      );
+      setListError("");
+      const selected = selectedIdRef.current;
+      if (selected) void loadDetail(selected);
+    },
+    [loadDetail]
+  );
+
+  const queryFor = useCallback(
+    (cursor?: string) => {
+      const params = new URLSearchParams({ status: statusFilter });
+      if (blueprintFilter) params.set("blueprint", blueprintFilter);
+      if (appliedText) params.set("text", appliedText);
+      if (cursor) params.set("cursor", cursor);
+      return params.toString();
+    },
+    [appliedText, blueprintFilter, statusFilter]
+  );
+
+  // A read started by a click or a poll. It sets no state before its first `await`, and the effect below starts its own
+  // read the same way, so neither renders again synchronously.
+  const loadTasks = useCallback(
+    async ({ append = false, background = false }: { append?: boolean; background?: boolean } = {}) => {
+      const seq = ++listSeq.current;
+      const mode: ListMode = { append, paging: !append && background && paged.current };
+      const cursor = append ? cursorRef.current : undefined;
+      try {
+        const payload = await workspaceRequest<unknown>(`${TASKS_PATH}?${queryFor(cursor)}`);
+        if (listSeq.current !== seq) return;
+        applyList({ list: parseTaskList(payload) }, mode);
+      } catch (error) {
+        if (listSeq.current !== seq) return;
+        applyList({ error }, mode);
+      }
+    },
+    [applyList, queryFor]
+  );
+
+  // One read on mount and one per filter change. Appends and background polls call `loadTasks` directly instead.
+  useEffect(() => {
+    const controller = new AbortController();
+    const seq = ++listSeq.current;
+    workspaceRequest<unknown>(`${TASKS_PATH}?${queryFor()}`, { signal: controller.signal })
+      .then((payload) => {
+        if (listSeq.current !== seq) return;
+        applyList({ list: parseTaskList(payload) }, { append: false, paging: false });
+      })
+      .catch((error: unknown) => {
+        if (listSeq.current !== seq || controller.signal.aborted) return;
+        applyList({ error }, { append: false, paging: false });
+      });
+    return () => controller.abort();
+  }, [applyList, queryFor]);
+
+  // Server-side text filtering, debounced so typing does not issue a request per keystroke.
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setAppliedText(textFilter.trim());
+    }, TEXT_FILTER_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [textFilter]);
+
+  const hasActiveWork = (visible ? active ?? [] : []).some((task) => !TASK_TERMINAL.has(task.status));
+  useEffect(() => {
+    if (!hasActiveWork) return;
+    const timer = setTimeout(() => {
+      void loadTasks({ background: true });
+    }, POLL_INTERVAL_MS);
+    return () => clearTimeout(timer);
+  }, [hasActiveWork, loadTasks]);
+
+  const openTask = useCallback((id: string) => {
+    if (!TASK_ID.test(id)) return;
+    selectedIdRef.current = id;
+    setSelectedId(id);
+    setDetail(undefined);
+    setTranscript([]);
+    setDetailStatus("");
+  }, []);
+
+  useEffect(() => {
+    if (selectedId) headingRef.current?.focus();
+  }, [selectedId]);
+
+  const backToList = useCallback(() => {
+    selectedIdRef.current = undefined;
+    setSelectedId(undefined);
+    setDetail(undefined);
+    setTranscript([]);
+    setDetailStatus("");
+    refreshRef.current?.focus();
+  }, []);
+
+  const cancelTask = useCallback(async () => {
+    const id = selectedId;
+    if (!id || canceling) return;
+    setCanceling(true);
+    setDetailStatus("Cancelling…");
+    try {
+      const tombstone = await workspaceRequest<{ abortPending?: boolean }>(
+        `${TASKS_PATH}/${encodeURIComponent(id)}/cancel`,
+        { method: "POST", body: {} }
+      );
+      const owed = tombstone?.abortPending === true;
+      setDetailStatus(
+        owed
+          ? "Task cancelled. The worker stop is not confirmed yet; it is retried and shown in the Task."
+          : "Task cancelled."
+      );
+      // The tombstone is the answer; show it before the two reads land so the button cannot be pressed again.
+      setDetail((current) =>
+        current && current.id === id
+          ? { ...current, status: "cancelled", abortPending: owed || current.abortPending }
+          : current
+      );
+      void loadTasks();
+      void loadDetail(id);
+    } catch (error) {
+      setDetailStatus(`${failure(error)} Use “Refresh” to check the current state.`);
+    } finally {
+      setCanceling(false);
+    }
+  }, [canceling, loadDetail, loadTasks, selectedId]);
+
+  const groups = useMemo(() => {
+    const byGroup = new Map<TaskGroup, Map<string, TaskSummary[]>>(
+      ACTIVE_GROUPS.map((group) => [group, new Map<string, TaskSummary[]>()])
+    );
+    for (const task of active ?? []) {
+      const group = taskGroup(task);
+      if (!group) continue;
+      const byBlueprint = byGroup.get(group);
+      if (!byBlueprint) continue;
+      const label = blueprintLabel(task);
+      const rows = byBlueprint.get(label);
+      if (rows) rows.push(task);
+      else byBlueprint.set(label, [task]);
+    }
+    return byGroup;
+  }, [active]);
+
+  const groupSections = ACTIVE_GROUPS.flatMap((group) => {
+    const byBlueprint = groups.get(group);
+    if (!byBlueprint || byBlueprint.size === 0) return [];
+    const entries = [...byBlueprint].sort(([left], [right]) => left.localeCompare(right));
+    const count = entries.reduce((total, [, rows]) => total + rows.length, 0);
+    return [{ group, entries, count }];
+  });
+
+  const statusText = listError || (active === undefined ? "Loading tasks…" : "");
+
+  return (
+    <section className="flex min-h-0 flex-1 flex-col gap-3">
+      <header className="flex items-center justify-between gap-3">
+        <h1 className="text-base font-semibold tracking-tight">Tasks</h1>
+        <Button
+          aria-label="Refresh tasks"
+          onClick={() => {
+            void loadTasks();
+          }}
+          ref={refreshRef}
+          size="sm"
+          type="button"
+          variant="outline"
+        >
+          <RefreshCwIcon />
+          <span>Refresh</span>
+        </Button>
+      </header>
+      {selectedId ? (
+        <TaskDetailView
+          canceling={canceling}
+          headingRef={headingRef}
+          onBack={backToList}
+          onCancel={() => {
+            void cancelTask();
+          }}
+          onNotice={setDetailStatus}
+          onSettled={() => {
+            void loadTasks();
+            void loadDetail(selectedId);
+          }}
+          status={detailStatus}
+          task={detail}
+          transcript={transcript}
+        />
+      ) : (
+        <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto">
+          <p className="text-sm text-muted-foreground">
+            Work Manolo queued or is running, grouped by blueprint. A Task keeps its identity while it
+            waits for your input.
+          </p>
+          <p className="min-h-4 text-xs text-muted-foreground" role="status">
+            {statusText}
+          </p>
+          <div aria-label="Active tasks" className="flex flex-col gap-4" role="group">
+            {active !== undefined && groupSections.length === 0 ? (
+              <p className="text-xs text-muted-foreground">No active tasks.</p>
+            ) : (
+              groupSections.map(({ group, entries, count }) => (
+                <section className="flex flex-col gap-2" key={group}>
+                  <h2 className="flex items-center gap-2 text-sm font-semibold">
+                    <span>{GROUP_LABEL[group]}</span>
+                    <span className="rounded-full bg-secondary px-2 py-0.5 text-xs font-medium text-secondary-foreground">
+                      {count}
+                    </span>
+                  </h2>
+                  {entries.map(([blueprint, rows]) => (
+                    <div className="flex flex-col gap-1" key={`${group}-${blueprint}`}>
+                      <h3 className="text-xs font-medium text-muted-foreground">{blueprint}</h3>
+                      <ul className="flex flex-col gap-2">
+                        {rows.map((task) => (
+                          <TaskRow key={task.id} onOpen={openTask} task={task} />
+                        ))}
+                      </ul>
+                    </div>
+                  ))}
+                </section>
+              ))
+            )}
+          </div>
+          <section className="flex flex-col gap-2">
+            <h2 className="text-sm font-semibold">History</h2>
+            <div className="flex flex-wrap items-end gap-3">
+              <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+                Status
+                <select
+                  className={SELECT_CLASS}
+                  onChange={(event) => {
+                    setStatusFilter(event.target.value as HistoryStatus);
+                  }}
+                  value={statusFilter}
+                >
+                  {HISTORY_STATUSES.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+                Blueprint
+                <select
+                  className={SELECT_CLASS}
+                  onChange={(event) => {
+                    setBlueprintFilter(event.target.value);
+                  }}
+                  value={blueprintFilter}
+                >
+                  <option value="">All</option>
+                  {blueprints.map((name) => (
+                    <option key={name} value={name}>
+                      {name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+                Text
+                <input
+                  className={INPUT_CLASS}
+                  maxLength={120}
+                  onChange={(event) => {
+                    setTextFilter(event.target.value);
+                  }}
+                  placeholder="Title or task text"
+                  type="search"
+                  value={textFilter}
+                />
+              </label>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              These filters narrow History only. A new Task&apos;s Blueprints and model profiles are
+              listed in Capabilities.
+            </p>
+            {history !== undefined && history.length === 0 ? (
+              <p className="text-xs text-muted-foreground">No tasks match these filters.</p>
+            ) : null}
+            <ul className="flex flex-col gap-2">
+              {(history ?? []).map((task) => (
+                <TaskRow key={task.id} onOpen={openTask} task={task} />
+              ))}
+            </ul>
+            {historyCursor ? (
+              <div>
+                <Button
+                  disabled={loadingMore}
+                  onClick={() => {
+                    setLoadingMore(true);
+                    void loadTasks({ append: true }).finally(() => {
+                      setLoadingMore(false);
+                    });
+                  }}
+                  size="sm"
+                  type="button"
+                  variant="outline"
+                >
+                  {loadingMore ? "Loading…" : "Load more"}
+                </Button>
+              </div>
+            ) : null}
+          </section>
+        </div>
+      )}
+    </section>
+  );
+}

@@ -1,0 +1,175 @@
+"use client";
+
+import {
+  AppWindow, Boxes, Inbox, LayoutGrid, ListTodo, MessageSquare, Rows3, UserRound,
+} from "lucide-react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import type { KeyboardEvent } from "react";
+import { Chat } from "@/components/chat";
+import { WorkspaceBrandMark } from "@/components/workspace-brand-mark";
+import { BrowserPanel } from "@/features/browser/browser-panel";
+import { CapabilitiesPanel } from "@/features/capabilities/capabilities-panel";
+import { DashboardPanel } from "@/features/dashboard/dashboard-panel";
+import { InboxPanel } from "@/features/inbox/inbox-panel";
+import { SessionsPanel } from "@/features/sessions/sessions-panel";
+import { TasksPanel } from "@/features/tasks/tasks-panel";
+import { openRelaySignIn, workspaceRequest, WorkspaceRequestError, type WorkspaceSession } from "@/lib/workspace-api";
+
+const views = [
+  { key: "chat", label: "Chat", icon: MessageSquare },
+  { key: "sessions", label: "Sessions", icon: Rows3 },
+  { key: "tasks", label: "Tasks", icon: ListTodo },
+  { key: "dashboard", label: "Dashboard", icon: LayoutGrid },
+  { key: "browser", label: "Browser", icon: AppWindow },
+  { key: "inbox", label: "Inbox", icon: Inbox },
+  { key: "capabilities", label: "Capabilities", icon: Boxes },
+] as const;
+type View = (typeof views)[number]["key"];
+
+const themes = { dark: "Dark", "solarized-light": "Solarized Light", "solarized-dark": "Solarized Dark" } as const;
+type Theme = keyof typeof themes;
+const themeKey = "manolo.theme";
+const themeEvent = "manolo:theme";
+let volatileTheme: Theme | undefined;
+const isTheme = (value: string | null): value is Theme => value !== null && Object.hasOwn(themes, value);
+const defaultTheme = (): Theme => "dark";
+function themePreference(): Theme {
+  try {
+    const stored = localStorage.getItem(themeKey);
+    if (isTheme(stored)) return stored;
+  } catch { /* Preference stays available in memory when storage is disabled. */ }
+  return volatileTheme ?? defaultTheme();
+}
+function watchTheme(update: () => void) {
+  window.addEventListener("storage", update);
+  window.addEventListener(themeEvent, update);
+  return () => {
+    window.removeEventListener("storage", update);
+    window.removeEventListener(themeEvent, update);
+  };
+}
+function setTheme(value: string) {
+  if (!isTheme(value)) return;
+  volatileTheme = value;
+  try { localStorage.setItem(themeKey, value); } catch { /* Still apply this tab's selection. */ }
+  document.documentElement.dataset.theme = value;
+  window.dispatchEvent(new Event(themeEvent));
+}
+
+export function WorkspaceShell() {
+  const [view, setView] = useState<View>("chat");
+  const [linkedTask, setLinkedTask] = useState<string>();
+  // A panel keeps its draft, filter and open detail until the owner leaves the workspace, so every visited panel stays
+  // mounted and hidden, exactly as the legacy DOM did.
+  const [retained, setRetained] = useState<Partial<Record<View, boolean>>>({});
+  const [chatRefresh, setChatRefresh] = useState(0);
+  const [session, setSession] = useState<WorkspaceSession | null>(null);
+  const [sessionStatus, setSessionStatus] = useState("");
+  const [signingOut, setSigningOut] = useState(false);
+  const tabs = useRef<Partial<Record<View, HTMLButtonElement | null>>>({});
+  const theme = useSyncExternalStore(watchTheme, themePreference, defaultTheme);
+  const available = views.filter(item => item.key !== "browser" || session?.browser);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    workspaceRequest<WorkspaceSession>("/api/session", { signal: controller.signal }).then(value => {
+      if (typeof value.user !== "string" || !value.user || typeof value.agent !== "string" || !value.agent) throw new Error("Unexpected session response.");
+      if (!controller.signal.aborted) setSession(value);
+    }).catch(error => {
+      if (controller.signal.aborted) return;
+      setSessionStatus(error instanceof Error ? error.message : "Could not check the session.");
+    });
+    return () => controller.abort();
+  }, []);
+
+  async function signOut() {
+    setSigningOut(true);
+    setSessionStatus("Signing out…");
+    try {
+      const result = await workspaceRequest<{ ok: boolean }>("/logout", { method: "POST", body: {} });
+      if (result.ok !== true) throw new Error("Unexpected sign-out response.");
+      openRelaySignIn();
+    } catch (error) {
+      if (error instanceof WorkspaceRequestError && error.status === 401) return; // The request helper is navigating.
+      setSigningOut(false);
+      setSessionStatus("Could not sign out. Try again.");
+    }
+  }
+
+  function selectTab(next: View) {
+    // The desktop is a live stream: leaving its tab releases it, as the legacy page did, so it is never retained.
+    if (next !== "browser") setRetained(current => (current[next] ? current : { ...current, [next]: true }));
+    setView(next);
+  }
+
+  function openChat() {
+    setChatRefresh(value => value + 1);
+    selectTab("chat");
+    tabs.current.chat?.focus();
+  }
+
+  function openTask(id: string) {
+    setLinkedTask(id);
+    setView("tasks");
+    tabs.current.tasks?.focus();
+  }
+
+  function navigateTabs(event: KeyboardEvent<HTMLButtonElement>, current: View) {
+    const index = available.findIndex(item => item.key === current);
+    const step = event.key === "ArrowDown" || event.key === "ArrowRight" ? 1
+      : event.key === "ArrowUp" || event.key === "ArrowLeft" ? -1 : 0;
+    const next = event.key === "Home" ? available[0]
+      : event.key === "End" ? available[available.length - 1]
+        : step ? available[(index + step + available.length) % available.length] : undefined;
+    if (!next) return;
+    event.preventDefault();
+    selectTab(next.key);
+    tabs.current[next.key]?.focus();
+  }
+
+  return <div className="workspace-shell">
+    <aside className="workspace-rail" aria-label="Workspace">
+      <div className="workspace-brand"><WorkspaceBrandMark /><div><strong>Manolo</strong><span>Household workspace</span></div></div>
+      <div className="workspace-rail-label" aria-hidden="true">Workspace</div>
+      <div className="workspace-tabs" role="tablist" aria-label="Workspace views">
+        {available.map(({ key, label, icon: Icon }) => <button key={key} type="button" role="tab"
+          id={`${key}-tab`} aria-controls={`${key}-panel`} aria-selected={view === key} tabIndex={view === key ? 0 : -1}
+          ref={element => { tabs.current[key] = element; }} onClick={() => selectTab(key)}
+          onKeyDown={event => navigateTabs(event, key)}>
+          <Icon aria-hidden="true" className="size-[1.15rem] shrink-0" /><span>{label}</span>
+        </button>)}
+      </div>
+      <div className="workspace-theme"><label htmlFor="workspace-theme">Theme</label>
+        <select id="workspace-theme" value={theme} onChange={event => setTheme(event.target.value)}>
+          {Object.entries(themes).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+        </select>
+      </div>
+      <div className="workspace-account">
+        <div className="workspace-identity"><UserRound aria-hidden="true" className="size-4 shrink-0 text-primary" />
+          <div className="min-w-0"><span>Signed in as</span><strong>{session?.user ?? (sessionStatus ? "Unknown" : "Checking…")}</strong></div>
+        </div>
+        <button type="button" disabled={!session || signingOut} onClick={() => void signOut()}>Sign out</button>
+        {sessionStatus && <p role="status" className="workspace-session-status">{sessionStatus}</p>}
+      </div>
+    </aside>
+    <main className="workspace-main" aria-label="Manolo workspace">
+      {available.map(({ key, label }) => <section key={key} id={`${key}-panel`} role="tabpanel"
+        aria-labelledby={`${key}-tab`} tabIndex={view === key ? 0 : -1} hidden={view !== key}
+        className={key === "tasks" || key === "inbox" ? "workspace-panel workspace-panel-own-header" : "workspace-panel"}>
+        {key === "chat" ? <Chat refreshToken={chatRefresh} onOpenTask={openTask} /> : view === key || retained[key] ? <>
+          {key !== "tasks" && key !== "inbox" && <header className="workspace-toolbar"><h1>{label}</h1></header>}
+          <div className="workspace-view" data-view={key}>
+            {key === "sessions" ? <SessionsPanel />
+              : key === "tasks" ? <TasksPanel key={linkedTask ?? "list"} visible={view === "tasks"} initialTaskId={linkedTask} />
+                : key === "dashboard" ? <DashboardPanel active={view === "dashboard"} /> : key === "browser" ? <BrowserPanel />
+                  : key === "inbox" ? <InboxPanel onOpenTask={openTask} onOpenChat={openChat} /> : <CapabilitiesPanel />}
+          </div>
+        </> : null}
+      </section>)}
+    </main>
+  </div>;
+}

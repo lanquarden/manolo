@@ -1,7 +1,8 @@
 "use client";
 
-import { SendIcon } from "lucide-react";
-import type { FormEvent, KeyboardEvent } from "react";
+import { RefreshCwIcon, ArrowUpIcon, XIcon } from "lucide-react";
+import { WorkspaceBrandMark } from "@/components/workspace-brand-mark";
+import type { ClipboardEvent, FormEvent, KeyboardEvent } from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Conversation,
@@ -9,147 +10,289 @@ import {
   ConversationEmptyState,
   ConversationScrollButton,
 } from "@/components/ai-elements/conversation";
-import {
-  Message,
-  MessageContent,
-  MessageResponse,
-} from "@/components/ai-elements/message";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import {
+  failure,
+  isRejection,
+  newTurnId,
+  POLL_INTERVAL_MS,
+  POLL_WINDOW_MS,
+  request,
+  SESSION_PATH,
+  SETTINGS_PATH,
+  sleep,
+  statusOf,
+  TURNS_PATH,
+  type ChatSettings,
+  type HistoryTurn,
+  type Session,
+  type TurnReply,
+} from "@/features/chat/api";
+import {
+  attachmentRefusal,
+  type PromptImage,
+  imageTypeLabel,
+  MAX_PROMPT_IMAGE_CHARS,
+  readImage,
+} from "@/features/chat/attachments";
+import { isSendShortcut } from "@/features/chat/keyboard";
+import { ModelControls } from "@/features/chat/model-controls";
+import {
+  acceptNotices,
+  NO_NOTICES,
+  readTaskNotices,
+  TASK_EVENTS_PATH,
+  timelineRows,
+} from "@/features/chat/notices";
+import { clearPendingTurn, readPendingTurn, writePendingTurn } from "@/features/chat/pending";
+import { TaskNoticeRow } from "@/features/chat/task-notice";
+import {
+  addTurn,
+  applyPatch,
+  applyReply,
+  mergeHistory,
+  pendingTurn,
+  removeTurn,
+  replyPatch,
+  type Turn,
+} from "@/features/chat/turn";
+import { TurnView } from "@/features/chat/turn-view";
 
-// The relay's own routes. They are root-relative on purpose: `basePath` moves the page, never the API.
-const SESSION_PATH = "/api/session";
-const TURNS_PATH = "/api/turns";
-const POLL_INTERVAL_MS = 800;
-const POLL_WINDOW_MS = 5 * 60_000;
-const REQUEST_TIMEOUT_MS = 10_000;
+// What this screen says when it cannot vouch for a turn. Neither sentence claims a send failed: this screen never repeats
+// the one request that submits, so an unconfirmed POST stays uncertain until a read answers for its ID.
+const UNCONFIRMED =
+  "Manolo did not confirm this message, so it may or may not have been received. This screen does not resend it.";
+const UNREADABLE = "Manolo accepted this message, but this screen could not read its reply.";
+const NOT_FOUND_IN_HISTORY = "The last submission was not found in history. Review before retrying.";
+const HISTORY_LOADING = "Loading chat history…";
 
-type Session = {
-  user: string;
-  agent: string;
-  via?: string;
-  browser?: boolean;
-};
+const PENDING_HINT = "A reply is pending. Use “Check status” before sending another message.";
 
-type TurnReply = {
-  status?: "pending" | "done" | "failed";
-  text?: string;
-  activity?: "queued" | "running";
-};
+type Scope = { owner: string; agent: string };
 
-type TranscriptEntry = {
-  id: string;
-  from: "user" | "assistant";
-  text: string;
-  pending?: boolean;
-  // An assistant entry whose turn is not settled yet. `turnId` is the ID the browser generated and the relay kept, so a
-  // read-only status check can resume reading it without submitting anything again. `acknowledged` records whether the
-  // POST itself answered: an unacknowledged turn may or may not have been admitted, an acknowledged one was.
-  open?: { turnId: string; acknowledged: boolean };
-};
-
-// The relay accepts `[A-Za-z0-9_-]{1,128}` as a turn ID. `randomUUID` needs a secure context, and the demo origin is
-// loopback, so the fallback only covers an ordinary http origin that predates the UUID API.
-function newTurnId(): string {
-  const random =
-    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-      ? crypto.randomUUID()
-      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-  return `next-${random}`;
-}
-
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-// What an assistant bubble says for a turn: the settled reply, the worker's failure line, or the pending wording.
-function replyText(result: TurnReply): string {
-  if (result.status === "done") return result.text ?? "";
-  if (result.status === "failed") return result.text ?? "This turn could not be completed.";
-  return result.activity === "running" ? "Manolo is working…" : "Queued…";
-}
-
-async function request<T>(
-  path: string,
-  options: { method?: string; body?: unknown } = {}
-): Promise<T> {
-  const response = await fetch(path, {
-    method: options.method ?? "GET",
-    mode: "same-origin",
-    redirect: "error",
-    cache: "no-store",
-    credentials: "same-origin",
-    headers: options.body === undefined
-      ? { Accept: "application/json" }
-      : {
-          Accept: "application/json",
-          "Content-Type": "application/json",
-          // The relay refuses a state-changing browser request without this marker.
-          "X-Manolo-Request": "1",
-        },
-    body: options.body === undefined ? undefined : JSON.stringify(options.body),
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  });
-  if (!response.ok) {
-    throw Object.assign(new Error(`Request failed (${response.status}).`), {
-      status: response.status,
-    });
-  }
-  return (await response.json()) as T;
-}
-
-function failure(error: unknown): string {
-  const status = (error as { status?: number } | null)?.status;
-  if (status === 401) return "Sign in as an owner and reload this page.";
-  if (status === 503) return "Manolo is unreachable right now. Try again in a moment.";
-  if ((error as { name?: string } | null)?.name === "TimeoutError") return "The request timed out.";
-  if (typeof status === "number") return `Request failed (${status}).`;
-  return "Could not complete the request.";
-}
-
-export function Chat() {
+export function Chat({
+  refreshToken = 0,
+  onOpenTask,
+}: {
+  refreshToken?: number;
+  // How a Task notice opens the Task it is about. The shell owns the Tasks panel, so the shell supplies this; a notice
+  // with no handler still shows what happened and when, without a control that could not act.
+  onOpenTask?: (taskId: string) => void;
+} = {}) {
   const [session, setSession] = useState<Session | null>(null);
   const [sessionError, setSessionError] = useState<string | null>(null);
-  const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
+  const [turns, setTurns] = useState<Turn[]>([]);
+  const [notices, setNotices] = useState(NO_NOTICES);
   const [draft, setDraft] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [status, setStatus] = useState("Loading your session…");
-  const sessionAbort = useRef<AbortController | null>(null);
+  const [attachments, setAttachments] = useState<PromptImage[]>([]);
+  const [status, setStatus] = useState("");
+  const [busy, setBusyState] = useState(false);
+  const [settings, setSettings] = useState<ChatSettings | null>(null);
+  const [profileChoice, setProfileChoice] = useState("");
+  const [settingsFeedback, setSettingsFeedback] = useState("");
+  const [savingProfile, setSavingProfile] = useState(false);
+
+  // A ref per asynchronous guard. A user action that is already running must not be started again by a stale render's
+  // handler, and the submit path reads the same flag the buttons are disabled by.
+  const busyRef = useRef(false);
+  const historyRef = useRef(false);
+  const savingRef = useRef(false);
+  const settingsRef = useRef<ChatSettings | null>(null);
+  const heldRef = useRef<PromptImage[]>([]);
+  const noticeTicket = useRef(0);
+
+  const setBusy = useCallback((value: boolean) => {
+    busyRef.current = value;
+    setBusyState(value);
+  }, []);
+
+  const setHeld = useCallback((next: PromptImage[]) => {
+    heldRef.current = next;
+    setAttachments(next);
+  }, []);
+
+  const loadSettings = useCallback(async (feedback = "", signal?: AbortSignal) => {
+    try {
+      const value = await request<ChatSettings>(SETTINGS_PATH, { signal });
+      settingsRef.current = value;
+      setSettings(value);
+      setProfileChoice(value.profile ?? "");
+      setSettingsFeedback(feedback);
+    } catch {
+      if (signal?.aborted) return;
+      // The bar stays hidden until it has loaded once, so a first failure is only a missing control; a later one is
+      // reported where the owner can see it.
+      if (settingsRef.current) setSettingsFeedback(feedback || "Model settings and usage could not be refreshed.");
+    }
+  }, []);
+
+  const chooseProfile = useCallback(
+    async (profile: string | null) => {
+      if (savingRef.current || busyRef.current) return;
+      savingRef.current = true;
+      setSavingProfile(true);
+      setProfileChoice(profile ?? "");
+      try {
+        await request<{ profile: string | null }>(SETTINGS_PATH, { method: "PUT", body: { profile } });
+        await loadSettings("Saved for the next turn.");
+      } catch (error) {
+        // The relay refused the profile, so the select goes back to what the conversation actually has.
+        setProfileChoice(settingsRef.current?.profile ?? "");
+        await loadSettings(
+          statusOf(error) === 409 ? "That model profile is no longer available." : failure(error)
+        );
+      } finally {
+        savingRef.current = false;
+        setSavingProfile(false);
+      }
+    },
+    [loadSettings]
+  );
+
+  // The durable Task notices this conversation shows, read exactly where the legacy workspace reads them: at startup and
+  // on every history refresh. Each read takes the next ticket and only a newer ticket may replace what is shown, so a
+  // slower, older answer can never overwrite a newer one. A read that fails vouches for nothing, which is what the legacy
+  // view shows - it does not keep stale notices, and it never invents one.
+  const refreshNotices = useCallback(async (signal?: AbortSignal) => {
+    noticeTicket.current += 1;
+    const ticket = noticeTicket.current;
+    const rows = await readTaskNotices(() => request<unknown>(TASK_EVENTS_PATH, { signal }));
+    if (signal?.aborted) return;
+    setNotices((current) => acceptNotices(current, { ticket, notices: rows }));
+  }, []);
+
+  // The history this browser can see, merged into whatever the transcript already holds. A reload is where the pending
+  // record matters: its ID is the admission key, so a turn the relay may hold is offered back for a read-only check
+  // instead of being forgotten. Nothing here re-POSTs anything.
+  const loadHistory = useCallback(
+    async (scope: Scope | undefined, options: { quiet?: boolean; signal?: AbortSignal } = {}) => {
+      if (historyRef.current) return false;
+      historyRef.current = true;
+      const quiet = options.quiet === true;
+      if (!quiet) {
+        setBusy(true);
+        setStatus(HISTORY_LOADING);
+      }
+      try {
+        const history = await request<{ turns: HistoryTurn[] }>(TURNS_PATH, { signal: options.signal });
+        if (options.signal?.aborted) return false;
+        const rows = Array.isArray(history.turns) ? history.turns : [];
+        const owed = scope ? readPendingTurn(scope.owner, scope.agent) : undefined;
+        // A record whose turn is in history has done its job: the turn is confirmed, and history carries it now.
+        if (owed && scope && rows.some((row) => row.id === owed.id)) {
+          clearPendingTurn(scope.owner, scope.agent, owed.id);
+        }
+        const missing = owed && !rows.some((row) => row.id === owed.id) ? owed : undefined;
+        setTurns((current) => {
+          const merged = mergeHistory(current, rows);
+          if (!missing || merged.some((turn) => turn.id === missing.id)) return merged;
+          return addTurn(merged, { id: missing.id, text: missing.text, status: "pending", note: UNCONFIRMED });
+        });
+        if (missing) {
+          setDraft((current) => current || missing.text);
+          setStatus(`${NOT_FOUND_IN_HISTORY} ${PENDING_HINT}`);
+        } else {
+          // A quiet load must not clear a message another action wrote while it was reading.
+          setStatus((current) => (quiet && current !== "" && current !== HISTORY_LOADING ? current : ""));
+        }
+        // The profile, context and conversation total move with the turns, so a history refresh reads them too - except on
+        // the first load, which already asked for them alongside this request.
+        if (!quiet) void loadSettings();
+        // Notices are read beside history, as the legacy `refreshHistory` reads them: the two arrive together, so a turn
+        // and the Task event that fell between turns are never shown one without the other.
+        void refreshNotices();
+        return true;
+      } catch (error) {
+        if (options.signal?.aborted) return false;
+        setStatus(`${failure(error)} Use “Refresh history” to try again.`);
+        return false;
+      } finally {
+        historyRef.current = false;
+        if (!quiet) setBusy(false);
+      }
+    },
+    [loadSettings, refreshNotices, setBusy]
+  );
 
   useEffect(() => {
     const controller = new AbortController();
-    sessionAbort.current = controller;
-    (async () => {
+    void (async () => {
+      let value: Session;
       try {
-        const response = await fetch(SESSION_PATH, {
-          mode: "same-origin",
-          redirect: "error",
-          cache: "no-store",
-          credentials: "same-origin",
-          headers: { Accept: "application/json" },
-          signal: controller.signal,
-        });
-        if (!response.ok) {
-          throw Object.assign(new Error(`Request failed (${response.status}).`), {
-            status: response.status,
-          });
-        }
-        const value = (await response.json()) as Session;
-        if (controller.signal.aborted) return;
-        setSession(value);
-        setStatus("Ready.");
+        value = await request<Session>(SESSION_PATH, { signal: controller.signal });
+        if (typeof value.user !== "string" || !value.user.trim()) throw new Error("Unexpected session response");
       } catch (error) {
         if (controller.signal.aborted) return;
         setSessionError(failure(error));
         setStatus("Not signed in.");
+        return;
       }
+      if (controller.signal.aborted) return;
+      setSession(value);
+      setStatus("Ready.");
+      void loadSettings("", controller.signal);
+      // Startup reads the notices on their own path as well, as the legacy view does, so a history that could not be read
+      // still leaves the notices this conversation has recorded.
+      void refreshNotices(controller.signal);
+      await loadHistory({ owner: value.user, agent: value.agent }, { quiet: true, signal: controller.signal });
     })();
     return () => controller.abort();
-  }, []);
+  }, [loadHistory, loadSettings, refreshNotices]);
 
-  const updateEntry = useCallback((id: string, patch: Partial<TranscriptEntry>) => {
-    setTranscript((entries) =>
-      entries.map((entry) => (entry.id === id ? { ...entry, ...patch } : entry))
-    );
-  }, []);
+  useEffect(() => {
+    if (!refreshToken || !session) return;
+    void Promise.resolve().then(() => loadHistory({ owner: session.user, agent: session.agent }, { quiet: true }));
+  }, [loadHistory, refreshToken, session]);
+
+  const pending = pendingTurn(turns);
+  const idleStatus = pending ? PENDING_HINT : "Ready.";
+  const shownStatus = status || idleStatus;
+  // Turns and notices are one chronology: a notice belongs where it fell between the turns, not above the composer.
+  const timeline = timelineRows(turns, notices.notices);
+
+  const attach = useCallback(
+    async (files: File[]) => {
+      const refusals: string[] = [];
+      const next = [...heldRef.current];
+      for (const file of files) {
+        const refusal = attachmentRefusal(file, next);
+        if (refusal) {
+          refusals.push(refusal);
+          continue;
+        }
+        try {
+          const data = await readImage(file);
+          if (data.length > MAX_PROMPT_IMAGE_CHARS) {
+            refusals.push("That image is too large. Attach an image under about 3 MB.");
+            continue;
+          }
+          next.push({ mimeType: file.type, data, name: file.name, bytes: file.size });
+        } catch {
+          refusals.push("That image could not be read. Try pasting it again.");
+        }
+      }
+      setHeld(next);
+      // The refusal is spoken through the same role=status line every other composer message uses.
+      if (refusals.length > 0) setStatus(refusals.join(" "));
+    },
+    [setHeld]
+  );
+
+  const paste = useCallback(
+    (event: ClipboardEvent<HTMLTextAreaElement>) => {
+      // Every pasted file is considered, so a type this composer does not take is refused out loud rather than ignored.
+      const files = [...(event.clipboardData?.items ?? [])]
+        .filter((item) => item.kind === "file")
+        .map((item) => item.getAsFile())
+        .filter((file): file is File => file !== null);
+      if (files.length === 0) return;
+      // The pasted image is this composer's, not the textarea's: pasted text still inserts as before.
+      event.preventDefault();
+      void attach(files);
+    },
+    [attach]
+  );
 
   // The relay submits a turn to the worker once, keyed by the browser's own ID. Nothing here re-POSTs: a failed submit is
   // reported as uncertain, and every later attempt is a GET of the ID the relay already has.
@@ -157,49 +300,66 @@ export function Chat() {
     async (event: FormEvent<HTMLFormElement>) => {
       event.preventDefault();
       const text = draft.trim();
-      if (!session || busy || text.length === 0) return;
+      if (!session || busyRef.current || savingRef.current || pending || text.length === 0) return;
 
       const turnId = newTurnId();
-      const promptId = `${turnId}-prompt`;
-      const replyId = `${turnId}-reply`;
+      const held = heldRef.current;
+      const images = held
+        .filter((image) => typeof image.data === "string")
+        .map(({ mimeType, data }) => ({ mimeType, data }));
       setDraft("");
+      setHeld([]);
       setBusy(true);
       setStatus("Waiting for Manolo…");
-      setTranscript((entries) => [
-        ...entries,
-        { id: promptId, from: "user", text },
-        { id: replyId, from: "assistant", text: "Waiting for Manolo…", pending: true },
-      ]);
+      setTurns((current) =>
+        addTurn(current, {
+          id: turnId,
+          text,
+          status: "pending",
+          activity: "queued",
+          ...(held.length > 0 && { images: held }),
+        })
+      );
+      // Written before the request, because the window this closes is the request being lost: a reload between here and
+      // the reply has to find the ID that was sent.
+      writePendingTurn(session.user, session.agent, { id: turnId, text });
 
       try {
         let result: TurnReply;
         try {
-          result = await request<TurnReply>(TURNS_PATH, { method: "POST", body: { id: turnId, text } });
-        } catch (error) {
-          // The POST is the only step that can submit, and this screen never repeats it. A transport failure, a timeout or
-          // a 5xx here says nothing about whether the worker admitted the turn, so the reply must not claim it failed.
-          updateEntry(replyId, {
-            text:
-              "Manolo did not confirm this message, so it may or may not have been received. " +
-              "This screen does not resend it.",
-            pending: false,
-            open: { turnId, acknowledged: false },
+          result = await request<TurnReply>(TURNS_PATH, {
+            method: "POST",
+            body: { id: turnId, text, ...(images.length > 0 && { images }) },
           });
+        } catch (error) {
+          if (isRejection(error)) {
+            // The relay refused this turn outright: it does not exist, so the record goes and the owner's text comes back.
+            clearPendingTurn(session.user, session.agent, turnId);
+            setTurns((current) => removeTurn(current, turnId));
+            setDraft((current) => current || text);
+            setStatus(failure(error));
+            return;
+          }
+          // A transport failure, a timeout or a 5xx says nothing about whether the worker admitted the turn, so the reply
+          // must not claim it failed and this screen must not submit it again.
+          setTurns((current) => applyPatch(current, turnId, { note: UNCONFIRMED }));
           setStatus(`Could not confirm the send. ${failure(error)}`);
           return;
         }
 
-        // From here the relay has answered for this turn, so the turn exists under `turnId` and only the reply is missing.
+        // The relay has answered for this turn, so it exists under this ID and only the reply can still be missing.
+        clearPendingTurn(session.user, session.agent, turnId);
+        setTurns((current) => {
+          const turn = current.find((each) => each.id === turnId);
+          return turn
+            ? applyPatch(current, turnId, replyPatch(turn, result))
+            : applyReply(current, turnId, result);
+        });
         if (result.status !== "pending") {
-          updateEntry(replyId, { text: replyText(result), pending: false, open: undefined });
-          setStatus("Ready.");
+          setStatus("");
+          void loadSettings();
           return;
         }
-        updateEntry(replyId, {
-          text: replyText(result),
-          pending: true,
-          open: { turnId, acknowledged: true },
-        });
 
         const deadline = Date.now() + POLL_WINDOW_MS;
         while (Date.now() < deadline) {
@@ -209,148 +369,160 @@ export function Chat() {
           } catch (error) {
             // The turn is acknowledged; only this read failed. Keep the ID and the last known state, and let the owner
             // resume with a status check instead of reading this as an unsent message.
-            updateEntry(replyId, {
-              text: "Manolo accepted this message, but this screen could not read its reply.",
-              pending: true,
-              open: { turnId, acknowledged: true },
-            });
+            setTurns((current) => applyPatch(current, turnId, { note: UNREADABLE }));
             setStatus(`Could not read the reply. ${failure(error)}`);
             return;
           }
-          if (result.status === "pending") {
-            updateEntry(replyId, {
-              text: replyText(result),
-              pending: true,
-              open: { turnId, acknowledged: true },
-            });
-            continue;
+          setTurns((current) => applyReply(current, turnId, result));
+          if (result.status !== "pending") {
+            setStatus("");
+            void loadSettings();
+            return;
           }
-          updateEntry(replyId, { text: replyText(result), pending: false, open: undefined });
-          setStatus("Ready.");
-          return;
         }
 
-        // The poll window closed while the turn was still pending. This spike has no history view and does not restore
-        // anything on reload, so the only thing offered is another read of the same turn.
-        updateEntry(replyId, {
-          text: "Manolo is still working on this message.",
-          pending: true,
-          open: { turnId, acknowledged: true },
-        });
         setStatus("Manolo is still working. Check status to look again.");
       } finally {
         setBusy(false);
       }
     },
-    [busy, draft, session, updateEntry]
+    [draft, loadSettings, pending, session, setBusy, setHeld]
   );
 
   // A GET-only resume for a turn that already exists: one read per press, never a second POST. A pending answer keeps the
-  // button so the owner can look again; a settled one or a fresh failure leaves the transcript as the record.
+  // button so the owner can look again; a settled one leaves the transcript as the record.
   const checkStatus = useCallback(
-    async (replyId: string, turnId: string, acknowledged: boolean) => {
-      if (busy) return;
+    async (turnId: string) => {
+      if (busyRef.current) return;
       setBusy(true);
       setStatus("Checking the turn…");
       try {
         const result = await request<TurnReply>(`${TURNS_PATH}/${encodeURIComponent(turnId)}`);
-        if (result.status === "pending") {
-          updateEntry(replyId, {
-            text: replyText(result),
-            pending: true,
-            open: { turnId, acknowledged: true },
-          });
-          // A read that answers `pending` also settles the earlier uncertainty: the relay does hold this turn.
-          setStatus(
-            acknowledged
-              ? "Manolo is still working. Check status to look again."
-              : "Manolo did receive this message and is still working. Check status to look again."
-          );
-        } else {
-          updateEntry(replyId, { text: replyText(result), pending: false, open: undefined });
-          setStatus("Ready.");
-        }
+        // Any answer confirms the relay holds this turn, so an earlier uncertainty note is retired.
+        setTurns((current) => applyReply(current, turnId, result, true));
+        setStatus(result.status === "pending" ? "Manolo is still working. Check status to look again." : "");
+        if (result.status !== "pending") void loadSettings();
       } catch (error) {
-        // A 404 here is the relay saying it holds no such turn, which is information rather than a transport failure.
-        const status = (error as { status?: number } | null)?.status;
+        // A 404 here is the relay saying it holds no such turn: that is information, and it must not leave a dead pending
+        // row holding the composer shut forever.
+        if (statusOf(error) === 404) {
+          setTurns((current) =>
+            applyPatch(current, turnId, {
+              status: "failed",
+              activity: undefined,
+              live: undefined,
+              note: "Manolo has no record of that turn.",
+            })
+          );
+        }
         setStatus(
-          status === 404
-            ? "Manolo has no record of that turn."
-            : `Could not check the turn. ${failure(error)}`
+          statusOf(error) === 404 ? "Manolo has no record of that turn." : `Could not check the turn. ${failure(error)}`
         );
       } finally {
         setBusy(false);
       }
     },
-    [busy, updateEntry]
+    [loadSettings, setBusy]
   );
 
-  const handleKeyDown = useCallback(
-    (event: KeyboardEvent<HTMLTextAreaElement>) => {
-      // Enter sends, Shift+Enter keeps the newline.
-      if (event.key !== "Enter" || event.shiftKey) return;
-      // Enter inside an IME composition commits the candidate, not the message. `isComposing` is the standard signal; Safari
-      // ends a composition with a keydown that reports keyCode 229 and `isComposing` already false, so both are checked.
-      if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
-      event.preventDefault();
-      event.currentTarget.form?.requestSubmit();
-    },
-    []
-  );
+  const handleKeyDown = useCallback((event: KeyboardEvent<HTMLTextAreaElement>) => {
+    const native = event.nativeEvent;
+    // Ctrl/Command+Enter sends, as the legacy composer does; a plain Enter is the owner's own newline. An Enter that
+    // commits an IME candidate is never a send, including Safari's keyCode 229 form of it.
+    if (
+      !isSendShortcut({
+        key: event.key,
+        ctrlKey: event.ctrlKey,
+        metaKey: event.metaKey,
+        shiftKey: event.shiftKey,
+        isComposing: native.isComposing,
+        keyCode: native.keyCode,
+      })
+    ) {
+      return;
+    }
+    event.preventDefault();
+    event.currentTarget.form?.requestSubmit();
+  }, []);
+
+  const sendDisabled =
+    !session || busy || savingProfile || draft.trim().length === 0 || pending !== undefined;
 
   return (
-    <section className="flex min-h-0 flex-1 flex-col gap-3">
-      {session ? (
-        <p data-testid="next-workspace-ready" className="text-sm text-muted-foreground">
-          Signed in as{" "}
-          <span className="font-medium text-foreground">{session.user}</span>
-          {" · agent "}
-          <span className="font-medium text-foreground">{session.agent}</span>
-        </p>
-      ) : (
-        <p className="text-sm text-muted-foreground">{sessionError ?? "Checking your session…"}</p>
-      )}
-
-      <Conversation className="rounded-lg border bg-card">
-        <ConversationContent>
-          {transcript.length === 0 ? (
-            <ConversationEmptyState
-              title="No messages yet"
-              description={
-                session
-                  ? "Send a message to start a turn with this agent."
-                  : "Sign in to start a conversation."
-              }
-            />
+    <>
+      <header className="workspace-toolbar">
+        <h1>Chat with Manolo</h1><span className="workspace-badge">Browser</span>
+        <Button className="ml-auto text-muted-foreground" aria-label="Refresh history"
+          disabled={!session || busy}
+          onClick={() => {
+            if (session) void loadHistory({ owner: session.user, agent: session.agent });
+          }}
+          size="sm"
+          type="button"
+          variant="ghost"
+        >
+          <RefreshCwIcon />
+          <span className="hidden sm:inline">Refresh history</span>
+        </Button>
+      </header>
+      <div className="workspace-chat">
+        {session && <p data-testid="next-workspace-ready" className="sr-only">Signed in as {session.user} · agent {session.agent}</p>}
+        {sessionError && <p className="text-sm text-destructive" role="alert">{sessionError}</p>}
+        <Conversation aria-label="Chat messages" className="min-h-0">
+        <ConversationContent className={timeline.length ? "" : "min-h-full justify-center"}>
+          {timeline.length === 0 ? (
+            <ConversationEmptyState className="p-2">
+              <WorkspaceBrandMark hero />
+              <h2 className="text-[clamp(1.4rem,4vw,1.9rem)] font-semibold tracking-tight">What’s on your mind?</h2>
+              <p className="max-w-[29ch] text-muted-foreground">
+                {!session ? "Sign in to start a conversation." : status === HISTORY_LOADING ? "Loading chat history…"
+                  : "Ask a question, work through an idea, or leave something here to pick up later."}
+              </p>
+            </ConversationEmptyState>
           ) : (
-            transcript.map((entry) => {
-              const turn = entry.open;
-              return (
-                <Message from={entry.from} key={entry.id}>
-                  <MessageContent>
-                    <MessageResponse>{entry.text}</MessageResponse>
-                    {/* Only offered when nothing else is reading the turn: while a submit or poll is in flight this
-                        screen is already watching it, and a button that cannot act is worse than no button. */}
-                    {turn && !busy ? (
-                      <Button
-                        onClick={() => checkStatus(entry.id, turn.turnId, turn.acknowledged)}
-                        size="sm"
-                        type="button"
-                        variant="outline"
-                      >
-                        Check status
-                      </Button>
-                    ) : null}
-                  </MessageContent>
-                </Message>
-              );
-            })
+            timeline.map((row) =>
+              row.kind === "turn" ? (
+                <TurnView busy={busy} key={row.key} onCheck={checkStatus} turn={row.turn} />
+              ) : (
+                <TaskNoticeRow key={row.key} notice={row.notice} onOpenTask={onOpenTask} />
+              )
+            )
           )}
         </ConversationContent>
         <ConversationScrollButton />
       </Conversation>
 
-      <form className="flex flex-col gap-2" onSubmit={submit}>
+      <ModelControls
+        choice={profileChoice}
+        disabled={busy || savingProfile}
+        feedback={settingsFeedback}
+        onChange={(profile) => void chooseProfile(profile)}
+        settings={settings}
+      />
+
+      <form className="flex flex-col gap-0 rounded-xl border bg-card p-1.5 focus-within:border-ring" onSubmit={submit}>
+        {attachments.length > 0 ? (
+          <ul aria-label="Images attached to this message" className="flex flex-wrap gap-2">
+            {attachments.map((image, position) => (
+              <li
+                className="flex items-center gap-2 rounded border bg-card px-2 py-1 text-xs"
+                key={`${image.name ?? image.mimeType}-${position}`}
+              >
+                <span className="text-muted-foreground">{imageTypeLabel(image.mimeType)}</span>
+                <span className="max-w-40 truncate">{image.name ?? `${imageTypeLabel(image.mimeType)} image`}</span>
+                <Button
+                  aria-label={`Remove ${image.name ?? "attached image"} ${position + 1}`}
+                  onClick={() => setHeld(heldRef.current.filter((_, index) => index !== position))}
+                  size="icon-xs"
+                  type="button"
+                  variant="ghost"
+                >
+                  <XIcon />
+                </Button>
+              </li>
+            ))}
+          </ul>
+        ) : null}
         {/*
          * The vendored textarea carries `field-sizing-content`, which grows it to its content with no ceiling: a long
          * message used to push the Send button off a phone-sized screen. The cap and the scroll are composer-only classes,
@@ -358,24 +530,29 @@ export function Chat() {
          */}
         <Textarea
           aria-label="Message Manolo"
-          className="max-h-40 min-h-20 resize-none overflow-y-auto"
-          disabled={!session || busy}
+          className="max-h-40 min-h-15 resize-none overflow-y-auto border-0 bg-transparent shadow-none focus-visible:ring-0 dark:bg-transparent"
+          disabled={!session}
+          maxLength={4000}
           onChange={(event) => setDraft(event.target.value)}
           onKeyDown={handleKeyDown}
+          onPaste={paste}
           placeholder={session ? "Message Manolo…" : "Sign in to message Manolo."}
           rows={2}
           value={draft}
         />
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex items-center justify-between gap-3 px-1.5">
           <p className="text-xs text-muted-foreground" role="status">
-            {status}
+            {shownStatus}
           </p>
-          <Button disabled={!session || busy || draft.trim().length === 0} size="sm" type="submit">
-            <SendIcon />
-            Send
-          </Button>
+          <div className="flex items-center gap-2">
+            <span className="hidden text-xs text-muted-foreground sm:inline">Ctrl / ⌘ + Enter</span>
+            <Button disabled={sendDisabled} size="sm" type="submit">
+              Send <ArrowUpIcon />
+            </Button>
+          </div>
         </div>
       </form>
-    </section>
+      </div>
+    </>
   );
 }
