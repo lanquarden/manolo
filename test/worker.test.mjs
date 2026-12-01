@@ -713,7 +713,8 @@ test('a running turn exposes live tool output before the result lands', { timeou
     MANOLO_RELAY_URL: `http://127.0.0.1:${relay.address().port}`, MANOLO_FIXTURE_TOOLS: '1',
   }).start();
   const toolInput = (name, args) => `fixture-tool:${JSON.stringify({ name, args })}`;
-  await put(url, 'live-tool', 'tools', toolInput('bash', { command: 'printf live-tool-marker; sleep 2' }));
+  const command = `printf 'early line\\n%4600s\\nlive-tool-marker %s\\n' '' '${token}'; sleep 2`;
+  await put(url, 'live-tool', 'tools', toolInput('bash', { command }));
   const slot = await until(async () => {
     const { body } = await get(url, 'live-tool');
     if (body.status !== 'pending') return false;
@@ -722,6 +723,13 @@ test('a running turn exposes live tool output before the result lands', { timeou
   }, 'live tool output on a running turn');
   assert.equal(slot.name, 'bash');
   assert.equal(slot.status, 'running');
+  assert.ok(slot.startedAt > Date.now() - 10_000 && slot.startedAt <= Date.now());
+  assert.match(slot.args, /printf/);
+  assert.match(slot.output, /live-tool-marker \[redacted\]\n$/);
+  assert.doesNotMatch(slot.output, /early line/);
+  assert.doesNotMatch(JSON.stringify(slot), new RegExp(token));
+  assert.ok(slot.droppedLines > 0 && slot.droppedBytes > 0);
+  assert.ok(slot.output.length <= 4000);
   const done = await settled(url, 'live-tool');
   assert.equal(done.text, 'Fixture tool succeeded');
   assert.equal(done.tools[0].status, 'ok');

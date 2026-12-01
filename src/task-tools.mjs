@@ -7,6 +7,7 @@ import {
 import { getSupportedThinkingLevels } from '@earendil-works/pi-ai';
 import { GITHUB_OPERATING_POLICY, githubRepository, validatePullRequestEvidence } from './github-policy.mjs';
 import { submissionIdentity } from './task-store.mjs';
+import { toolActivity } from './live-tool-activity.mjs';
 import { conversationTranscript, validToolImage } from './tool-transcript.mjs';
 import { conversationUsage, modelLabel } from './model-usage.mjs';
 import { BLUEPRINT_ID, blueprintSnapshot, sealBlueprintSnapshot, verifyBlueprintSnapshot, verifyProfileSnapshot } from './work-blueprints.mjs';
@@ -1455,13 +1456,17 @@ export function installTasks(registry, {
     return { outcome: 'discharged', reason: 'aborted' };
   }
 
-  async function transcript(taskId) {
+  async function transcript(taskId, { showLive = false } = {}) {
     const execution = await harness.snapshot(TaskExecution, taskId, context);
     if (!execution) return undefined;
+    const live = showLive && execution.conversationId
+      ? await harness.commit(async tx => toolActivity(tx, await tx.doc(LiveDoc, execution.conversationId), redact), context)
+      : undefined;
     const result = execution.result === undefined ? undefined : boundedPlain(redact(execution.result), MAX_TRANSCRIPT);
     return {
       taskId,
       state: execution.state ?? 'running',
+      ...(live && { live }),
       transcript: [
         ...(typeof execution.input === 'string' ? [{ role: 'user', text: boundedPlain(redact(execution.input), MAX_TRANSCRIPT) }] : []),
         ...(result ? [{ role: 'assistant', text: result }] : []),

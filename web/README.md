@@ -68,9 +68,11 @@ Two notes for anyone editing this package:
 | Browser | The same owner-scoped desktop when enabled for the agent. |
 
 Chat and Sessions render Markdown with code at the surrounding text size. Mermaid diagrams use the relay’s local Pele
-renderer and retain their fenced source as a fallback. Chat links related work sessions to their transcripts. Open **Details**
-in a Task’s **Execution** section for retained tool output, images, and model usage. The Next preview does not replace the
-legacy workspace at `/`.
+renderer and retain their fenced source as a fallback. Chat links related work sessions to their transcripts. In Chat and a
+running Task’s **Execution** section, the live tool row shows elapsed time and the last two available output lines. Expand
+it to see the current tool round, then open a tool to inspect its retained details. Finished tool lists start collapsed,
+including in a Task’s **Details** transcript, which also shows tool images and model usage. The Next preview does not
+replace the legacy workspace at `/`.
 
 ## Content-Security-Policy
 

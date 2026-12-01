@@ -632,6 +632,115 @@ test('the built Next export signs in and completes a fixture chat turn through t
   assert.deepEqual(security, [], 'the page was served with a CSP that blocked part of it');
 });
 
+test('Next Chat rolls live tools up and reveals their full output on demand', {
+  timeout: 40_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  const queued = { name: 'read', status: 'pending' };
+  const bash = { name: 'bash', status: 'running' };
+  const live = (tools, turns = 1) => ({ status: 'pending', activity: 'running', live: { tools, turns } });
+  const output = 'older line\n' + 'wide '.repeat(200) + '\n<img src=x>\n';
+  let result = { status: 'pending', activity: 'queued' };
+  let turnId;
+  const { base } = await startRelay(t, {
+    dir: builtDir,
+    workerRoute(req, res) {
+      let payload;
+      if (req.headers['x-manolo-owner'] === 'owner') {
+        if (req.url === '/v1/conversations') {
+          payload = { turns: result.status === 'done' ? [{
+            id: turnId, text: 'Watch some tools', createdAt: '2026-01-01T12:00:00Z',
+            status: 'done', reply: result.text, tools: result.tools,
+          }] : [] };
+        } else if (req.url.startsWith('/v1/turns/')) {
+          if (req.method === 'PUT') {
+            let body = '';
+            req.setEncoding('utf8');
+            req.on('data', chunk => { body += chunk; });
+            req.on('end', () => {
+              turnId = JSON.parse(body).clientId;
+              res.writeHead(200, { 'content-type': 'application/json' });
+              res.end(JSON.stringify(result));
+            });
+            return;
+          }
+          if (req.url === `/v1/turns/${turnId}`) payload = result;
+        }
+      }
+      res.writeHead(payload ? 200 : 404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(payload ?? { error: 'not_found' }));
+    },
+  });
+  const { command, run, security } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  await command('Emulation.setDeviceMetricsOverride', { width: 360, height: 600, deviceScaleFactor: 1, mobile: true });
+  await command('Page.navigate', { url: `${base}/next-workspace/` });
+  const wait = async (js, label) => {
+    for (let attempt = 0; attempt < 160; attempt++) {
+      if (await run(js)) return;
+      await sleep(50);
+    }
+    assert.fail(label);
+  };
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'workspace did not load');
+  await run(`document.querySelector('#chat-panel textarea').focus()`);
+  await command('Input.insertText', { text: 'Watch some tools' });
+  await run(`document.querySelector('#chat-panel button[type="submit"]').click()`);
+  await wait(`document.querySelector('#chat-panel [role="log"]').innerText.includes('Queued.')`, 'queued fallback is missing');
+
+  const group = `document.querySelector('#chat-panel details.tool-activity')`;
+  const summary = `${group}?.querySelector(':scope > summary')`;
+  const cards = `${group}.querySelectorAll('details.tool-card')`;
+  const toolOutput = `${cards}[0].querySelector('[aria-label="Tool output"]')`;
+  result = live([bash, queued]);
+  await wait(`${summary}?.innerText.includes('Waiting for output')`, 'running tool did not replace the queued fallback');
+  assert.equal(await run(`${group}.open`), false);
+  assert.match(await run(`${summary}.innerText`), /bash\s*· running · ~\d+s\s*· 1 queued/);
+  await wait(`/~[1-9]\\d*s/.test(${summary}.innerText)`, 'elapsed time did not tick without new output');
+
+  result = live([{ ...bash, output }, { ...queued, status: 'running', output: 'reading' }]);
+  await wait(`${summary}?.innerText.includes('<img src=x>')`, 'rolling tail did not update');
+  const tail = `${summary}.querySelector('.tool-output-tail')`;
+  assert.equal(await run(`${tail}.children.length`), 2);
+  assert.equal(await run(`${tail}.textContent.includes('older line') || Boolean(${tail}.querySelector('img'))`), false);
+  assert.match(await run(`${summary}.innerText`), /\+1 running/);
+  assert.equal(await run(`${group}.getBoundingClientRect().right <= innerWidth`), true, 'long output made the phone layout overflow');
+  await run(`${summary}.click()`);
+  assert.equal(await run(`${tail}.checkVisibility()`), false, 'the summary does not repeat the expanded running preview');
+  assert.equal(await run(`${cards}[0].open || ${cards}[1].open`), false);
+  assert.ok(await run(`${cards}[1].querySelector('summary').innerText.includes('reading')`));
+  await run(`${cards}[0].querySelector('summary').click()`);
+  assert.equal(await run(`${toolOutput}.textContent`), output);
+  result = live([{ ...bash, output: 'new round, same tool' }], 2);
+  await wait(`${cards}[0]?.querySelector('summary').innerText.includes('new round, same tool')`, 'the next round did not replace the live slots');
+  assert.equal(await run(`${cards}[0].open`), false, 'details for an old tool must not open a new same-name slot');
+  result = live([
+    { name: 'bash', status: 'ok', output: 'Retained result', diff: '+ change', durationMs: 1250 },
+    { ...queued, status: 'running', output: 'next tool' },
+  ], 2);
+  await wait(`${summary}?.innerText.includes('read')`, 'the summary did not move to the next active tool');
+  await run(`${cards}[0].querySelector('summary').click()`);
+  assert.equal(await run(`${toolOutput}.innerText`), 'Retained result');
+  assert.equal(await run(`${cards}[0].querySelector('[aria-label="Tool diff"]').innerText`), '+ change');
+
+  result = { status: 'done', text: 'Tools finished.', tools: [
+    { name: 'bash', status: 'ok', output: 'Final bash output', durationMs: 1250 },
+    { name: 'read', status: 'error', output: 'Final error output' },
+  ] };
+  await wait(`${summary}?.innerText.includes('2 tool calls')`, 'the settled tool list did not replace the live round');
+  assert.equal(await run(`${group}.open`), true, 'settling must preserve the group disclosure');
+  assert.match(await run(`${summary}.innerText`), /1 failed/);
+  await command('Page.reload');
+  await wait(`${summary}?.innerText.includes('2 tool calls')`, 'the history tool summary did not load');
+  assert.equal(await run(`${group}.open`), false, 'finished history must start collapsed');
+  assert.equal(await run(`${toolOutput}.checkVisibility()`), false);
+  await run(`${summary}.click()`);
+  await run(`${cards}[0].querySelector('summary').click()`);
+  assert.equal(await run(`${toolOutput}.innerText`), 'Final bash output');
+  assert.match(await run(`${cards}[0].innerText`), /1250 ms/);
+  assert.deepEqual(security, []);
+});
+
 test('the Next Sessions explorer and optional desktop use the real relay routes', {
   timeout: 40_000,
   skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
@@ -646,13 +755,16 @@ test('the Next Sessions explorer and optional desktop use the real relay routes'
   const ended = { id: 'sess-finished', parentTurnId: 'turn-finished', status: 'done', target: 'pod', title: 'Finished work' };
   const notice = { taskId: 'a'.repeat(32), kind: 'progress', text: 'Task progress from the worker', createdAt: '2026-01-01T12:00:00Z' };
   let sessionReads = 0;
+  let taskStatus = 'running';
+  let taskOutput = 'older task line\nnewest task line';
+  const taskToolStartedAt = Date.now() - 12_000;
   const { base } = await startRelay(t, {
     dir: builtDir,
     relayEnv: { MANOLO_BROWSER_URLS: JSON.stringify({ primary: `http://127.0.0.1:${desktop.address().port}` }), MANOLO_WORK_SESSION_AGENT: 'primary' },
     workerRoute(req, res) {
       const url = new URL(req.url, 'http://127.0.0.1');
       const path = url.pathname;
-      const task = { id: notice.taskId, title: 'Fixture Task', status: 'done', createdAt: notice.createdAt };
+      const task = { id: notice.taskId, title: 'Fixture Task', status: taskStatus, createdAt: notice.createdAt };
       let payload = null;
       if (req.headers['x-manolo-owner'] === 'owner') {
         switch (path) {
@@ -664,7 +776,7 @@ test('the Next Sessions explorer and optional desktop use the real relay routes'
             payload = { session: { ...ended, transcript: [{ role: 'assistant', text: '## Completed report' }] } };
             break;
           case '/v1/tasks/events': payload = { events: [notice] }; break;
-          case '/v1/tasks': payload = { active: [], history: [task] }; break;
+          case '/v1/tasks': payload = taskStatus === 'running' ? { active: [task], history: [] } : { active: [], history: [task] }; break;
           case `/v1/tasks/${task.id}`:
             if (url.searchParams.get('image') === '1.0') {
               res.writeHead(200, { 'content-type': 'image/png' });
@@ -672,10 +784,15 @@ test('the Next Sessions explorer and optional desktop use the real relay routes'
               return;
             }
             payload = url.searchParams.get('details') === '1' ? { entries: [{
-              role: 'assistant', text: 'Completed execution', tools: [{
-                name: 'read', status: 'ok', output: 'Fixture file contents', images: [{ entryId: 1, index: 0, mimeType: 'image/png' }],
-              }],
+              entryId: 1, role: 'assistant', text: taskStatus === 'done' ? 'Completed execution' : 'Working on the report', tools: [
+                taskStatus === 'done'
+                  ? { name: 'read', status: 'ok', output: 'Fixture file contents', images: [{ entryId: 1, index: 0, mimeType: 'image/png' }] }
+                  : { name: 'read', status: 'pending', args: '{"path":"report.txt"}' },
+              ],
             }] } : { task, transcript: [{ role: 'assistant', text: 'Task summary' }] };
+            if (taskStatus === 'running' && url.searchParams.get('live') === '1') {
+              payload.live = { turns: 1, tools: [{ name: 'read', status: 'running', output: taskOutput, startedAt: taskToolStartedAt }] };
+            }
             break;
         }
       }
@@ -699,13 +816,34 @@ test('the Next Sessions explorer and optional desktop use the real relay routes'
   assert.ok(await run(`document.querySelector('#chat-panel [role="log"]').innerText.includes(${JSON.stringify(notice.text)})`));
   await run(`${viewTask}.click()`);
   assert.equal(await run(`document.querySelector('#tasks-tab').getAttribute('aria-selected')`), 'true');
-  const executionDetails = `[...document.querySelectorAll('#tasks-panel button, #tasks-panel summary')].find(el => /^(execution )?details$/i.test(el.textContent.trim()))`;
-  await wait(`Boolean(${executionDetails})`, 'Task execution details never became available');
+  const liveGroup = `document.querySelector('#tasks-panel details.tool-activity')`;
+  const liveSummary = `${liveGroup}?.querySelector(':scope > summary')`;
+  await wait(`${liveSummary}?.innerText.includes('newest task line')`, 'running Task tool output did not load');
+  assert.equal(await run(`${liveGroup}.open`), false);
+  await wait(`/running · (?:[1-9]\\d*s|\\d+m)/.test(${liveSummary}.innerText)`, 'Task timer did not use the reported tool start time');
+  taskOutput += '\nsecond task update';
+  await wait(`${liveSummary}?.innerText.includes('second task update')`, 'running Task output did not refresh');
+  assert.equal(await run(`${liveSummary}.innerText.includes('older task line')`), false);
+  await run(`${liveSummary}.click()`);
+  const liveTool = `${liveGroup}.querySelector('.tool-card > summary')`;
+  await run(`${liveTool}.click()`);
+  assert.equal(await run(`${liveGroup}.querySelector('[aria-label="Tool output"]').innerText`), taskOutput);
+  taskOutput += '\nthird task update';
+  await wait(`${liveGroup}?.querySelector('[aria-label="Tool output"]')?.innerText.includes('third task update')`, 'open tool details stopped refreshing');
+  assert.equal(await run(`${liveTool}.parentElement.open`), true);
+
+  const executionDetails = `[...document.querySelectorAll('#tasks-panel button')].find(el => el.textContent.trim() === 'Details')`;
   await run(`${executionDetails}.click()`);
-  await wait(`document.querySelector('#tasks-panel').innerText.includes('Completed execution')`, 'expanded execution transcript did not load');
-  const tool = `[...document.querySelectorAll('#tasks-panel summary')].find(el => /\\bread\\b/.test(el.textContent))`;
-  await wait(`Boolean(${tool})`, 'expanded execution did not list its tool call');
-  await run(`if (!${tool}.parentElement.open) ${tool}.click()`);
+  await wait(`document.querySelector('#tasks-panel').innerText.includes('Working on the report')`, 'expanded live execution transcript did not load');
+  assert.equal(await run(`document.querySelector('[aria-label="Detailed execution transcript"] .tool-card')`), null,
+    'the execution log must not duplicate the live slot as a queued tool');
+  taskStatus = 'done';
+  await wait(`document.querySelector('#tasks-panel').innerText.includes('Completed execution')`, 'execution details did not refresh when the Task settled');
+  const finishedGroup = `document.querySelector('[aria-label="Detailed execution transcript"] details.tool-activity')`;
+  assert.equal(await run(`${finishedGroup}.open`), false);
+  assert.equal(await run(`${finishedGroup}.querySelector(':scope > summary').innerText.trim()`), '1 tool call');
+  await run(`${finishedGroup}.querySelector(':scope > summary').click()`);
+  await run(`${finishedGroup}.querySelector('.tool-card > summary').click()`);
   await wait(`document.querySelector('#tasks-panel').innerText.includes('Fixture file contents')`, 'tool output did not render');
   await wait(`document.querySelector('#tasks-panel img')?.naturalWidth === 1`, 'authenticated Task image did not load');
   await run(`document.querySelector('#sessions-tab').click()`);

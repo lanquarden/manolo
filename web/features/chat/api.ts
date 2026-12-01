@@ -70,6 +70,7 @@ export type Tool = {
   output?: string;
   diff?: string;
   durationMs?: number;
+  startedAt?: number;
   droppedLines?: number;
   droppedBytes?: number;
   diagnostics?: ToolDiagnostic[];
