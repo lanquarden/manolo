@@ -167,6 +167,18 @@
 .workspace-chat { display: flex; flex-direction: column; gap: .45rem; min-height: 0; width: min(100%, 46rem); margin-inline: auto; padding: .4rem clamp(.7rem, 2vw, 1rem) max(.8rem, env(safe-area-inset-bottom)); }
 .workspace-rail :focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
 
+/* Leave forced-colors scrollbars to the browser. The WebKit rules cover engines without the standard properties. */
+@media (forced-colors: none) {
+  :is(.chat-scroll, .markdown, .markdown pre) {
+    --scroll-thumb: color-mix(in srgb, var(--muted-foreground) 48%, transparent);
+    scrollbar-width: thin;
+    scrollbar-color: var(--scroll-thumb) transparent;
+  }
+  :is(.chat-scroll, .markdown, .markdown pre)::-webkit-scrollbar { width: 7px; height: 7px; }
+  :is(.chat-scroll, .markdown, .markdown pre)::-webkit-scrollbar-thumb { background: var(--scroll-thumb); border-radius: 7px; }
+  :is(.chat-scroll, .markdown, .markdown pre)::-webkit-scrollbar-button { display: none; }
+}
+
 @media (max-width: 47rem) {
   .workspace-shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .workspace-rail { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .4rem .6rem; padding: .4rem .55rem; border-inline-end: 0; border-bottom: 1px solid var(--border); overflow: visible; }
