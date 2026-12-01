@@ -493,7 +493,7 @@ export function Chat({
         {session && <p data-testid="next-workspace-ready" className="sr-only">Signed in as {session.user} · agent {session.agent}</p>}
         {sessionError && <p className="text-sm text-destructive" role="alert">{sessionError}</p>}
         <Conversation aria-label="Chat messages" className="min-h-0">
-        <ConversationContent className={timeline.length ? "gap-4 px-0 py-2 sm:gap-5 sm:px-4" : "min-h-full justify-center"}
+        <ConversationContent className={timeline.length ? "gap-4 px-0 py-2 sm:gap-5 sm:px-4" : "justify-center"}
           scrollClassName="chat-scroll">
           {timeline.length === 0 ? (
             <ConversationEmptyState className="p-2">

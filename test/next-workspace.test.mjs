@@ -598,9 +598,36 @@ test('the built Next export signs in and completes a fixture chat turn through t
   assert.equal(requests.posts, 1, 'checking status must not submit another turn');
   assert.ok(requests.reads.length >= 2);
   assert.equal(new Set(requests.reads).size, 1, 'checking status must retain the original turn ID');
+  // Reload on a phone: long history should open on the newest reply and follow the bottom even if the composer grows.
+  await send('Emulation.setDeviceMetricsOverride', { width: 360, height: 600, deviceScaleFactor: 1, mobile: true });
   await send('Page.reload');
-  await waitFor(`document.querySelector('[role="log"]')?.innerText.includes(${JSON.stringify('Fixture: ' + recoveryPrompt)})`,
-    'settled chat history did not load across a browser reload');
+  const scroller = "document.querySelector('.chat-scroll')";
+  const bottomGap = `(${scroller}.firstElementChild.getBoundingClientRect().bottom - ${scroller}.getBoundingClientRect().bottom)`;
+  await waitFor(`document.querySelector('[role="log"]')?.innerText.includes(${JSON.stringify('Fixture: ' + recoveryPrompt)})
+    && Boolean(document.querySelector('#chat-usage'))`, 'settled chat history and controls did not load across a browser reload');
+  assert.ok(await run(`${scroller}.scrollHeight > ${scroller}.clientHeight`), 'the loaded history has to overflow');
+  await waitFor(`${bottomGap} <= 1`, 'reloaded chat did not open on the newest reply');
+  const chatHeight = await run(`${scroller}.clientHeight`);
+  await run(`document.querySelector('#chat-panel textarea').focus()`);
+  await send('Input.insertText', { text: 'More lines in the composer\n'.repeat(30) });
+  await waitFor(`${scroller}.clientHeight < ${chatHeight} - 50`, 'a long draft did not resize the transcript');
+  await waitFor(`${bottomGap} <= 1`, 'resizing the transcript with the composer hid the newest reply');
+
+  const jumpButton = "document.querySelector('[aria-label=\"Jump to latest messages\"]')";
+  assert.equal(await run(`Boolean(${jumpButton})`), false);
+  const wheelPoint = await run(`(() => {
+    const { left, top, width, height } = ${scroller}.getBoundingClientRect();
+    return { x: left + width / 2, y: top + height / 2 };
+  })()`);
+  await send('Input.dispatchMouseEvent', { type: 'mouseWheel', ...wheelPoint, deltaX: 0, deltaY: -10_000 });
+  await waitFor(`${bottomGap} > 40 && Boolean(${jumpButton})`, 'could not scroll up to read older messages');
+  assert.ok(await run(`(() => {
+    const first = ${scroller}.querySelector('[data-turn-id]');
+    return first.innerText.includes(${JSON.stringify(prompt)}) &&
+      Math.abs(first.getBoundingClientRect().top - ${scroller}.getBoundingClientRect().top) < 16;
+  })()`), 'the oldest turn is still first and reachable at the top');
+  await run(`${jumpButton}.click()`);
+  await waitFor(`${bottomGap} <= 1 && !${jumpButton}`, 'jump to latest did not return to the bottom');
   assert.equal(await run(`document.documentElement.dataset.theme`), 'solarized-dark', 'the legacy theme key survives reload');
   assert.deepEqual(security, [], 'the page was served with a CSP that blocked part of it');
 });

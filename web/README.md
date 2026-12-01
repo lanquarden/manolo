@@ -104,9 +104,8 @@ file the build writes.
   `ui/button` and `ui/textarea`. Unchanged apart from the CLI's standard rewrite of the registry's placeholder `cn` import
   to `@/lib/utils`.
 - `components/ai-elements/conversation.tsx` — [AI Elements `conversation`](https://registry.ai-sdk.dev/conversation.json)
-  (Apache-2.0, Copyright Vercel, Inc.). The exported names, props, `role="log"` and Tailwind classes are kept. **Trimmed:**
-  the upstream `use-stick-to-bottom` dependency is replaced by a local `scrollTop` + `ResizeObserver` hook, because
-  `StickToBottom.Content` renders inline layout styles that the CSP refuses.
+  (Apache-2.0, Copyright Vercel, Inc.). **Trimmed:** upstream `use-stick-to-bottom` renders inline styles the CSP refuses.
+  A CSS scroller starts at the latest end while preserving chronological DOM order.
 - `components/ai-elements/message.tsx` — [AI Elements `message`](https://registry.ai-sdk.dev/message.json) (Apache-2.0,
   Copyright Vercel, Inc.). `Message`, `MessageContent` and `MessageResponse` keep the upstream markup and classes.
   **Trimmed:** the AI SDK types and `Streamdown` markdown renderer are removed (Streamdown pulls client-side rendering
