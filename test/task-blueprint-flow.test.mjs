@@ -244,12 +244,28 @@ test('Blueprint snapshots pin profiles and tools; model/reasoning reach the requ
     'git config user.name Test',
     'echo work > work.txt',
     'printf transcript-marker',
+    'sleep 2',
     'git add work.txt',
     'git commit -m task-work',
     `git push ${remote} HEAD:refs/heads/$(git rev-parse --abbrev-ref HEAD)`,
   ].join(' && ');
   await createTask('repo-one', { title: 'Repo task', task: fixtureTool('bash', { command }), blueprint: 'repo' });
+  const started = await until(async () => {
+    const row = (await tasksOf()).find(entry => entry.title === 'Repo task');
+    return row?.status === 'running' && row;
+  }, 'repository task starts');
+  const liveTool = await until(async () => {
+    const response = await request(web, `/api/tasks/${started.id}?live=1`, auth);
+    assert.equal(response.status, 200);
+    const slot = (await response.json()).live?.tools?.find(tool => tool.name === 'bash');
+    return slot?.output?.includes('transcript-marker') && slot;
+  }, 'repository task emits live tool output');
+  assert.equal(liveTool.status, 'running');
+  assert.match(liveTool.args, /printf transcript-marker/);
+  assert.ok(liveTool.startedAt > Date.now() - 10_000 && liveTool.startedAt <= Date.now());
+  assert.equal((await (await request(web, `/api/tasks/${started.id}`, auth)).json()).live, undefined);
   const repoTask = await settled('Repo task');
+  assert.equal((await (await request(web, `/api/tasks/${repoTask.id}?live=1`, auth)).json()).live, undefined);
   assert.equal(repoTask.status, 'done');
   const summary = await (await request(web, `/api/tasks/${repoTask.id}`, auth)).json();
   assert.deepEqual(summary.transcript.map(entry => entry.role), ['user', 'assistant']);
@@ -261,6 +277,7 @@ test('Blueprint snapshots pin profiles and tools; model/reasoning reach the requ
   assert.match(bash.output, /transcript-marker/);
   const other = { authorization: `Bearer ${token}`, 'x-manolo-owner': 'other' };
   assert.equal((await request(workerUrl, `/v1/tasks/${repoTask.id}?details=1`, other)).status, 404);
+  assert.equal((await request(workerUrl, `/v1/tasks/${repoTask.id}?live=1`, other)).status, 404);
   const head = (await exec('git', ['--git-dir', remote, 'rev-parse', `refs/heads/task/${repoTask.id}`])).stdout.trim();
   assert.match(head, /^[0-9a-f]{40,64}$/);
   const files = (await exec('git', ['--git-dir', remote, 'ls-tree', '--name-only', `task/${repoTask.id}`])).stdout;
