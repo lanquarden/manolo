@@ -1,10 +1,12 @@
 // Domain types and validators for the Tasks projections the relay already serves.
 //
-// Every field here comes from `GET /api/tasks`, `GET /api/tasks/{id}` and the two response routes; nothing is invented.
+// Fields come from the Task list, detail, expanded transcript and response routes.
 // The relay validates and bounds its own payload (`src/relay.mjs`), so these parsers are the second line: a row that does
 // not survive them is dropped rather than rendered, and a payload that is not the documented shape at all is an error the
 // panel can show. That is the same posture the legacy workspace takes (`taskSummary` throws on an unexpected row), except
 // that one bad row does not take the rest of the list down with it.
+
+import type { ContextWindow, TokenUsage, ToolDiagnostic, TurnUsageStep } from "@/features/chat/api";
 
 export const TASK_ID = /^[0-9a-f]{32}$/;
 
@@ -234,6 +236,142 @@ export function parseTaskDetail(payload: unknown): { task: TaskDetail; transcrip
     },
     transcript,
   };
+}
+
+type TaskExecutionImage = { mimeType: string; entryId: number; index: number };
+
+export type TaskExecutionTool = {
+  name: string;
+  status: "ok" | "error" | "pending";
+  args?: string;
+  output?: string;
+  diff?: string;
+  durationMs?: number;
+  diagnostics: ToolDiagnostic[];
+  images: TaskExecutionImage[];
+};
+
+type TaskExecutionEntry = {
+  role: TranscriptEntry["role"] | "event";
+  text: string;
+  tools: TaskExecutionTool[];
+  step?: TurnUsageStep;
+};
+
+type TaskExecution = {
+  entries: TaskExecutionEntry[];
+  truncated: boolean;
+  usage?: TokenUsage;
+  context?: ContextWindow;
+  model?: string;
+  thinkingLevel?: string;
+};
+
+const isCount = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+function parseUsage(raw: unknown): TokenUsage | undefined {
+  if (!isObject(raw)) return undefined;
+  const { input, output, cacheRead, cacheWrite } = raw;
+  if (isCount(input) && isCount(output) && isCount(cacheRead) && isCount(cacheWrite)) {
+    return { input, output, cacheRead, cacheWrite };
+  }
+}
+
+function parseStep(raw: unknown): TurnUsageStep | undefined {
+  if (!isObject(raw)) return undefined;
+  const model = nonEmptyText(raw.model);
+  if (!model) return undefined;
+  return {
+    model,
+    usage: parseUsage(raw.usage),
+    status: raw.status === "error" || raw.status === "aborted" ? raw.status : undefined,
+  };
+}
+
+function parseTaskExecutionImage(raw: unknown): TaskExecutionImage[] {
+  if (!isObject(raw)) return [];
+  const { mimeType, entryId, index } = raw;
+  return typeof mimeType === "string" && /^image\/(?:png|jpeg|gif|webp)$/.test(mimeType) &&
+    isCount(entryId) && entryId > 0 && isCount(index) && index <= 999_999
+    ? [{ mimeType, entryId, index }]
+    : [];
+}
+
+// The response supplies references, never the URLs or bytes. The browser sends the owner's cookie to this relay route.
+export function taskExecutionImagePath(taskId: string, image: TaskExecutionImage): string | undefined {
+  if (!TASK_ID.test(taskId) || parseTaskExecutionImage(image).length === 0) return undefined;
+  return `/api/tasks/${taskId}?image=${image.entryId}.${image.index}`;
+}
+
+function parseExecutionTool(raw: unknown): TaskExecutionTool[] {
+  if (!isObject(raw)) return [];
+  const name = nonEmptyText(raw.name);
+  if (!name) return [];
+  const status = raw.status === "ok" || raw.status === "error" ? raw.status : "pending";
+  const diagnostics = Array.isArray(raw.diagnostics) ? raw.diagnostics.flatMap((note): ToolDiagnostic[] => {
+    if (!isObject(note) || typeof note.message !== "string" || !note.message) return [];
+    const severity = note.severity === "error" || note.severity === "warn" ? note.severity : "info";
+    return [{ severity, message: note.message }];
+  }) : [];
+  return [{
+    name, status, diagnostics,
+    args: nonEmptyText(raw.args),
+    output: nonEmptyText(raw.output),
+    diff: nonEmptyText(raw.diff),
+    durationMs: typeof raw.durationMs === "number" && Number.isFinite(raw.durationMs) ? raw.durationMs : undefined,
+    images: Array.isArray(raw.images) ? raw.images.flatMap(parseTaskExecutionImage) : [],
+  }];
+}
+
+// The relay has already bounded strings and list sizes. Preserve its order, including tool-only assistant rows and events.
+export function parseTaskExecution(payload: unknown): TaskExecution {
+  if (!isObject(payload) || !Array.isArray(payload.entries)) throw new Error("Unexpected task transcript");
+  const entries = payload.entries.flatMap((entry): TaskExecutionEntry[] => {
+    if (!isObject(entry) || typeof entry.text !== "string") return [];
+    const { role, text } = entry;
+    if (role === "user" || role === "event") return [{ role, text, tools: [] }];
+    if (role !== "assistant") return [];
+    const tools = Array.isArray(entry.tools) ? entry.tools.flatMap(parseExecutionTool) : [];
+    const step = parseStep(entry.step);
+    return text || tools.length || step ? [{ role, text, tools, step }] : [];
+  });
+  const context = isObject(payload.context) && isCount(payload.context.tokens) ? {
+    tokens: payload.context.tokens,
+    window: isCount(payload.context.window) ? payload.context.window : undefined,
+    compacting: payload.context.compacting === true,
+  } : undefined;
+  return {
+    entries, context,
+    truncated: payload.truncated === true,
+    usage: parseUsage(payload.usage),
+    model: nonEmptyText(payload.model),
+    thinkingLevel: nonEmptyText(payload.thinkingLevel),
+  };
+}
+
+export type TaskExecutionResult =
+  | { status: "ready"; transcript: TaskExecution }
+  | { status: "error"; error: unknown };
+
+export async function readTaskExecution(
+  taskId: string,
+  signal: AbortSignal,
+  request: (path: string, options: { signal: AbortSignal }) => Promise<unknown>,
+  settle: (result: TaskExecutionResult) => void,
+): Promise<void> {
+  if (signal.aborted) return;
+  let result: TaskExecutionResult;
+  try {
+    if (!TASK_ID.test(taskId)) throw new Error("Invalid task ID");
+    const payload = await request(`/api/tasks/${taskId}?details=1`, { signal });
+    if (signal.aborted) return;
+    result = { status: "ready", transcript: parseTaskExecution(payload) };
+  } catch (error) {
+    result = { status: "error", error };
+  }
+  // Fetch may have finished reading when the view closed. Suppress stale success and failure alike.
+  if (!signal.aborted) settle(result);
 }
 
 // The legacy groups: a scheduled Task is a queued row whose not-before is still ahead, not a second state.

@@ -13,6 +13,8 @@ export type Turn = {
   images?: PromptImage[];
   createdAt?: string;
   status: "pending" | "done" | "failed";
+  // A local optimistic or restored row is not evidence that the relay admitted it.
+  relayConfirmed?: true;
   activity?: "queued" | "running";
   reply?: string;
   tools?: Tool[];
@@ -30,6 +32,7 @@ export function fromHistory(row: HistoryTurn): Turn {
     text: row.text,
     createdAt: row.createdAt,
     status: row.status,
+    relayConfirmed: true,
     ...(row.activity !== undefined && { activity: row.activity }),
     ...(typeof row.reply === "string" && { reply: row.reply }),
     ...(row.tools !== undefined && { tools: row.tools }),
@@ -65,6 +68,7 @@ export function replyPatch(turn: Turn, result: TurnReply): TurnPatch {
   }
   return {
     status: "pending",
+    relayConfirmed: true,
     activity: result.activity ?? turn.activity,
     live: result.live ?? turn.live,
   };

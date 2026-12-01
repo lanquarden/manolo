@@ -3,7 +3,7 @@
 import {
   AppWindow, Boxes, Inbox, LayoutGrid, ListTodo, MessageSquare, Rows3, UserRound,
 } from "lucide-react";
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { KeyboardEvent } from "react";
 import { Chat } from "@/components/chat";
 import { WorkspaceBrandMark } from "@/components/workspace-brand-mark";
@@ -11,7 +11,9 @@ import { BrowserPanel } from "@/features/browser/browser-panel";
 import { CapabilitiesPanel } from "@/features/capabilities/capabilities-panel";
 import { DashboardPanel } from "@/features/dashboard/dashboard-panel";
 import { InboxPanel } from "@/features/inbox/inbox-panel";
-import { SessionsPanel } from "@/features/sessions/sessions-panel";
+import { createSessionListReader, indexSessions, INITIAL_SESSION_LIST, type SessionSummary } from "@/features/sessions/session-list";
+import { SessionsPanel, type SessionSelection } from "@/features/sessions/sessions-panel";
+import { requestSessions } from "@/features/sessions/sessions-api";
 import { TasksPanel } from "@/features/tasks/tasks-panel";
 import { openRelaySignIn, workspaceRequest, WorkspaceRequestError, type WorkspaceSession } from "@/lib/workspace-api";
 
@@ -59,6 +61,13 @@ function setTheme(value: string) {
 export function WorkspaceShell() {
   const [view, setView] = useState<View>("chat");
   const [linkedTask, setLinkedTask] = useState<string>();
+  const [selectedSession, setSelectedSession] = useState<SessionSelection | null>(null);
+  const [sessionList, setSessionList] = useState(INITIAL_SESSION_LIST);
+  const sessionListReader = useRef<ReturnType<typeof createSessionListReader> | null>(null);
+  const sessionsByTurn = useMemo(() => indexSessions(sessionList.sessions), [sessionList.sessions]);
+  const refreshSessionsForTurn = useCallback((pollWindowMs: number) => {
+    sessionListReader.current?.refreshForTurn(pollWindowMs);
+  }, []);
   // A panel keeps its draft, filter and open detail until the owner leaves the workspace, so every visited panel stays
   // mounted and hidden, exactly as the legacy DOM did.
   const [retained, setRetained] = useState<Partial<Record<View, boolean>>>({});
@@ -69,6 +78,15 @@ export function WorkspaceShell() {
   const tabs = useRef<Partial<Record<View, HTMLButtonElement | null>>>({});
   const theme = useSyncExternalStore(watchTheme, themePreference, defaultTheme);
   const available = views.filter(item => item.key !== "browser" || session?.browser);
+
+  useEffect(() => {
+    const reader = createSessionListReader({ read: requestSessions, publish: setSessionList });
+    sessionListReader.current = reader;
+    return () => {
+      sessionListReader.current = null;
+      reader.dispose();
+    };
+  }, []);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -104,6 +122,16 @@ export function WorkspaceShell() {
     // The desktop is a live stream: leaving its tab releases it, as the legacy page did, so it is never retained.
     if (next !== "browser") setRetained(current => (current[next] ? current : { ...current, [next]: true }));
     setView(next);
+    if (next === "sessions") void sessionListReader.current?.refresh();
+  }
+
+  function chooseSession(summary: SessionSummary) {
+    setSelectedSession(current => ({ summary, version: (current?.version ?? 0) + 1 }));
+  }
+
+  function openChatSession(summary: SessionSummary) {
+    chooseSession(summary);
+    selectTab("sessions");
   }
 
   function openChat() {
@@ -160,10 +188,12 @@ export function WorkspaceShell() {
       {available.map(({ key, label }) => <section key={key} id={`${key}-panel`} role="tabpanel"
         aria-labelledby={`${key}-tab`} tabIndex={view === key ? 0 : -1} hidden={view !== key}
         className={key === "tasks" || key === "inbox" ? "workspace-panel workspace-panel-own-header" : "workspace-panel"}>
-        {key === "chat" ? <Chat refreshToken={chatRefresh} onOpenTask={openTask} /> : view === key || retained[key] ? <>
+        {key === "chat" ? <Chat refreshToken={chatRefresh} onOpenTask={openTask} sessionsByTurn={sessionsByTurn}
+          onOpenSession={openChatSession} onRefreshSessionsForTurn={refreshSessionsForTurn} /> : view === key || retained[key] ? <>
           {key !== "tasks" && key !== "inbox" && <header className="workspace-toolbar"><h1>{label}</h1></header>}
           <div className="workspace-view" data-view={key}>
-            {key === "sessions" ? <SessionsPanel />
+            {key === "sessions" ? <SessionsPanel list={sessionList} selected={selectedSession} onOpen={chooseSession}
+              onBack={() => setSelectedSession(null)} onRefresh={() => void sessionListReader.current?.refresh({ force: true })} />
               : key === "tasks" ? <TasksPanel key={linkedTask ?? "list"} visible={view === "tasks"} initialTaskId={linkedTask} />
                 : key === "dashboard" ? <DashboardPanel active={view === "dashboard"} /> : key === "browser" ? <BrowserPanel />
                   : key === "inbox" ? <InboxPanel onOpenTask={openTask} onOpenChat={openChat} /> : <CapabilitiesPanel />}
