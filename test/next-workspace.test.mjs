@@ -459,9 +459,17 @@ test('the built Next export signs in and completes a fixture chat turn through t
   await waitFor(`Boolean(document.querySelector('#chat-usage')?.textContent.trim())`, 'chat usage did not refresh after the reply');
   assert.ok(await run(`(() => {
     const composer = document.querySelector('#chat-panel form').getBoundingClientRect();
-    return ['#chat-model', '#chat-usage'].every(selector =>
-      document.querySelector(selector).getBoundingClientRect().top >= composer.bottom);
-  })()`), 'model picker and usage sit below the composer');
+    const picker = document.querySelector('#chat-model').getBoundingClientRect();
+    const usage = document.querySelector('#chat-usage').getBoundingClientRect();
+    return picker.top >= composer.bottom && usage.top >= picker.bottom;
+  })()`), 'the usage line is below the picker, which is below the composer');
+  const usageSummary = `document.querySelector('#chat-panel details.turn-usage > summary')`;
+  assert.equal(await run(`${usageSummary}.textContent`), 'Usage');
+  assert.equal(await run(`${usageSummary}.parentElement.open`), false);
+  await run(`${usageSummary}.click()`);
+  await waitFor(`${usageSummary}.parentElement.textContent.includes('Model steps total:')`,
+    'opening the compact disclosure did not load per-turn usage');
+  await run(`${usageSummary}.click()`);
 
   // Exercise the real relay's local Markdown engine and check the rendered DOM, not merely the reply text.
   await run(`document.querySelector('#chat-panel textarea').focus()`);

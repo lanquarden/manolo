@@ -149,9 +149,10 @@ textarea::placeholder { color: var(--muted); }
 .chat-turn-state { color: var(--muted); }
 .chat-model-controls { display: flex; flex-wrap: wrap; align-items: baseline; gap: .25rem .7rem; margin-block-start: .4rem; }
 .chat-model-controls select { min-height: 0; max-width: 100%; padding: .2rem .4rem; font: inherit; }
-#chat-usage { font-variant-numeric: tabular-nums; }
+#chat-usage { flex-basis: 100%; font-variant-numeric: tabular-nums; }
 .chat-model-controls, .model-usage { color: var(--muted); font-size: .8rem; overflow-wrap: anywhere; }
 .model-usage ol { padding-inline-start: 1.4rem; }
+.chat-answer .model-usage > summary { width: fit-content; margin-inline-start: auto; font-size: .75rem; cursor: pointer; }
 .chat-answer[data-state="failed"] .chat-turn-state { color: var(--warning); }
 .chat-tools { display: grid; gap: .3rem; margin: .15rem 0 .4rem; padding: 0; list-style: none; }
 .chat-tool { border: 1px solid var(--line); border-radius: .55rem; background: var(--surface); }

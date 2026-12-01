@@ -1088,7 +1088,9 @@ function renderTurnUsage(id) {
   const status = textNode('p', '');
   status.setAttribute('role', 'status');
   const steps = document.createElement('ol');
-  details.append(textNode('summary', 'Token usage'), status, steps);
+  const summary = textNode('summary', 'Usage');
+  summary.setAttribute('aria-label', 'Turn token usage');
+  details.append(summary, status, steps);
   let loading = false;
   let loaded = false;
   details.addEventListener('toggle', async () => {

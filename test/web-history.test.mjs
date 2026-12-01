@@ -143,6 +143,7 @@ test('browser history renders, recovers pending turns, and refreshes across tabs
   ];
   const checked = [];
   let selectedProfile = null;
+  let usageRequests = 0;
   const usage = { input: 322, output: 109_000, cacheRead: 20_000_000, cacheWrite: 1_000_000 };
   const mcpSaves = [];
   const posts = [];
@@ -182,7 +183,10 @@ test('browser history renders, recovers pending turns, and refreshes across tabs
       ({ profile: selectedProfile } = await new Response(req).json());
       return json({ profile: selectedProfile });
     }
-    if (url === '/api/turns/saved/usage') return json({ usage, steps: [{ model: 'fixture/fast', usage }] });
+    if (url === '/api/turns/saved/usage') {
+      usageRequests++;
+      return json({ usage, steps: [{ model: 'fixture/fast', usage }] });
+    }
     if (url === '/api/mcp' && method === 'GET') {
       return json({ servers: [{ name: 'fixture', kind: 'stdio', enabled: true, state: 'connected', tools: 3 }], error: null, config: '{"mcpServers":{}}' });
     }
@@ -268,9 +272,17 @@ test('browser history renders, recovers pending turns, and refreshes across tabs
   await waitFor(run, `document.querySelector('#chat-usage')?.textContent === '↑322 ↓109k R20M W1.0M CH95.2% 27.3%/1.0M'`);
   assert.equal(await run(`document.querySelector('#chat-model').getBoundingClientRect().top >=
     document.querySelector('#chat-form').getBoundingClientRect().bottom`), true);
+  assert.equal(await run(`document.querySelector('#chat-usage').getBoundingClientRect().top >=
+    document.querySelector('#chat-model').getBoundingClientRect().bottom`), true);
   assert.match(await run(`document.querySelector('#chat-usage').title`), /Cache read 20,000,000.*Context ≈273,000/);
-  await run(`${saved}.querySelector('.model-usage').open = true`);
-  await waitFor(run, `${saved}.querySelector('.model-usage ol li')?.textContent.includes('fixture/fast')`);
+  const usageDetails = `${saved}.querySelector('.model-usage')`;
+  assert.equal(await run(`${usageDetails}.open`), false);
+  assert.equal(await run(`${usageDetails}.querySelector('summary').textContent`), 'Usage');
+  assert.equal(usageRequests, 0);
+  await run(`${usageDetails}.querySelector('summary').click()`);
+  await waitFor(run, `${usageDetails}.querySelector('ol li')?.textContent.includes('fixture/fast')`);
+  assert.equal(usageRequests, 1);
+  await run(`${usageDetails}.querySelector('summary').click()`);
   assert.equal(await run(sendDisabled), true);
   assert.equal(await run(checkHidden), false);
 

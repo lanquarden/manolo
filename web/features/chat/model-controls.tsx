@@ -40,10 +40,10 @@ export function ModelControls({ settings, choice, feedback, disabled, onChange }
         ))}
         {unavailable && profile !== null ? <option value={profile}>{`${profile} (unavailable)`}</option> : null}
       </select>
-      {line ? <span id="chat-usage" role="group" aria-label={description} title={description} className="tabular-nums">{line}</span> : null}
       <span id="chat-model-status" role="status">
         {feedback || (unavailable ? "Choose an available profile before sending." : "")}
       </span>
+      {line ? <span id="chat-usage" role="group" aria-label={description} title={description} className="basis-full tabular-nums">{line}</span> : null}
     </div>
   );
 }
