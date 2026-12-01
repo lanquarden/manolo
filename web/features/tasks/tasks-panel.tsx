@@ -36,6 +36,7 @@ import { failure, requestStatus } from "@/features/tasks/failure";
 
 const TASKS_PATH = "/api/tasks";
 const POLL_INTERVAL_MS = 4000;
+const RUNNING_DETAIL_POLL_MS = 1000;
 const TEXT_FILTER_DEBOUNCE_MS = 250;
 
 // The ledger's own History filters, in its order. "Finished" is every terminal Task.
@@ -94,6 +95,7 @@ export function TasksPanel({ initialTaskId, visible = true }: { initialTaskId?: 
   const [detail, setDetail] = useState<TaskDetail | undefined>(undefined);
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
   const [detailStatus, setDetailStatus] = useState("");
+  const [detailReadError, setDetailReadError] = useState("");
   const [canceling, setCanceling] = useState(false);
 
   // Request ordering: the newest read wins, so a slow page cannot overwrite a newer filter or a background poll.
@@ -119,7 +121,7 @@ export function TasksPanel({ initialTaskId, visible = true }: { initialTaskId?: 
     (id: string, outcome: { payload: unknown } | { error: unknown }) => {
       if (selectedIdRef.current !== id) return;
       if ("error" in outcome) {
-        setDetailStatus(
+        setDetailReadError(
           requestStatus(outcome.error) === 404
             ? "This task is no longer available."
             : `${failure(outcome.error)} Use “Refresh” to try again.`
@@ -130,47 +132,55 @@ export function TasksPanel({ initialTaskId, visible = true }: { initialTaskId?: 
         const parsed = parseTaskDetail(outcome.payload);
         setDetail(parsed.task);
         setTranscript(parsed.transcript);
+        setDetailReadError("");
       } catch (error) {
-        setDetailStatus(`${failure(error)} Use “Refresh” to try again.`);
+        setDetailReadError(`${failure(error)} Use “Refresh” to try again.`);
       }
     },
     []
   );
 
   const loadDetail = useCallback(
-    async (id: string) => {
+    async (id: string, signal?: AbortSignal) => {
+      if (signal?.aborted) return;
       const seq = ++detailSeq.current;
       try {
-        const payload = await workspaceRequest<unknown>(`${TASKS_PATH}/${encodeURIComponent(id)}`);
-        if (detailSeq.current !== seq) return;
+        const payload = await workspaceRequest<unknown>(`${TASKS_PATH}/${encodeURIComponent(id)}?live=1`, { signal });
+        if (detailSeq.current !== seq || signal?.aborted) return;
         applyDetail(id, { payload });
       } catch (error) {
-        if (detailSeq.current !== seq) return;
+        if (detailSeq.current !== seq || signal?.aborted) return;
         applyDetail(id, { error });
       }
     },
     [applyDetail]
   );
 
-  // Opening a Task reads it once. The effect starts the request and applies the answer in its continuation, and the abort
-  // makes Back (or a newer selection) final. A read failure from a previous Task is cleared when one is opened.
+  // Only watch tool output on the visible, selected Task. Refresh a queued/waiting Task from the list poll until it runs.
   useEffect(() => {
-    if (!selectedId) return;
+    if (!selectedId || !visible) return;
     const controller = new AbortController();
-    const seq = ++detailSeq.current;
-    workspaceRequest<unknown>(`${TASKS_PATH}/${encodeURIComponent(selectedId)}`, {
-      signal: controller.signal,
-    })
-      .then((payload) => {
-        if (detailSeq.current !== seq) return;
-        applyDetail(selectedId, { payload });
-      })
-      .catch((error: unknown) => {
-        if (detailSeq.current !== seq || controller.signal.aborted) return;
-        applyDetail(selectedId, { error });
-      });
+    void Promise.resolve().then(() => loadDetail(selectedId, controller.signal));
     return () => controller.abort();
-  }, [applyDetail, selectedId]);
+  }, [loadDetail, selectedId, visible]);
+
+  const watchTools = visible && selectedId !== undefined && detail?.status === "running";
+  useEffect(() => {
+    if (!watchTools || !selectedId) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    function schedule(id: string) {
+      timer = setTimeout(async () => {
+        await loadDetail(id, controller.signal);
+        if (!controller.signal.aborted) schedule(id);
+      }, RUNNING_DETAIL_POLL_MS);
+    }
+    schedule(selectedId);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [loadDetail, selectedId, watchTools]);
 
   // Applies one read - never calls `workspaceRequest` itself, so it is safe to hand to a promise continuation.
   const applyList = useCallback(
@@ -284,10 +294,19 @@ export function TasksPanel({ initialTaskId, visible = true }: { initialTaskId?: 
   const hasActiveWork = (visible ? active ?? [] : []).some((task) => !TASK_TERMINAL.has(task.status));
   useEffect(() => {
     if (!hasActiveWork) return;
-    const timer = setTimeout(() => {
-      void loadTasks({ background: true });
-    }, POLL_INTERVAL_MS);
-    return () => clearTimeout(timer);
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    function schedule() {
+      timer = setTimeout(async () => {
+        await loadTasks({ background: true });
+        if (!stopped) schedule();
+      }, POLL_INTERVAL_MS);
+    }
+    schedule();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
   }, [hasActiveWork, loadTasks]);
 
   const openTask = useCallback((id: string) => {
@@ -297,6 +316,7 @@ export function TasksPanel({ initialTaskId, visible = true }: { initialTaskId?: 
     setDetail(undefined);
     setTranscript([]);
     setDetailStatus("");
+    setDetailReadError("");
   }, []);
 
   useEffect(() => {
@@ -401,9 +421,10 @@ export function TasksPanel({ initialTaskId, visible = true }: { initialTaskId?: 
             void loadTasks();
             void loadDetail(selectedId);
           }}
-          status={detailStatus}
+          status={detailStatus || detailReadError}
           task={detail}
           transcript={transcript}
+          visible={visible}
         />
       ) : (
         <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto">

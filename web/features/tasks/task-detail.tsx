@@ -4,6 +4,7 @@
 
 import { useId } from "react";
 import type { RefObject } from "react";
+import { ToolActivity } from "@/components/tool-activity";
 import { Button } from "@/components/ui/button";
 import { TaskExecutionDetails } from "@/features/tasks/task-execution-details";
 import { TaskItemForm } from "@/features/tasks/task-item-form";
@@ -19,6 +20,7 @@ export type TaskDetailViewProps = {
   task: TaskDetail | undefined;
   transcript: TranscriptEntry[];
   status: string;
+  visible: boolean;
   canceling: boolean;
   headingRef: RefObject<HTMLHeadingElement | null>;
   onBack: () => void;
@@ -31,6 +33,7 @@ export function TaskDetailView({
   task,
   transcript,
   status,
+  visible,
   canceling,
   headingRef,
   onBack,
@@ -130,7 +133,13 @@ export function TaskDetailView({
             ))
           )}
         </ol>
-        {task ? <TaskExecutionDetails key={task.id} taskId={task.id} /> : null}
+        {task?.live?.tools?.length ? <ToolActivity tools={task.live.tools} liveRound={task.live} /> : null}
+        {task ? (
+          <TaskExecutionDetails
+            key={task.id} taskId={task.id} running={task.status === "running"}
+            liveTools={Boolean(task.live?.tools?.length)} visible={visible}
+          />
+        ) : null}
       </section>
       {task && (task.outcome || task.failure) ? (
         <p className="whitespace-pre-wrap break-words text-sm">{task.outcome ?? task.failure}</p>

@@ -8,18 +8,18 @@
 
 import { useRef, useState } from "react";
 import { Message, MessageContent } from "@/components/ai-elements/message";
+import { ToolActivity } from "@/components/tool-activity";
 import { Button } from "@/components/ui/button";
 import {
   request,
   statusOf,
   TURN_IMAGE_PATH,
   TURNS_PATH,
-  type Tool,
   type ToolImage,
   type TurnUsage,
 } from "@/features/chat/api";
 import type { PromptImage } from "@/features/chat/attachments";
-import { activityLabel, stepText, toolStatusLabel, usageText } from "@/features/chat/format";
+import { activityLabel, stepText, usageText } from "@/features/chat/format";
 import { MarkdownText } from "@/features/chat/markdown-text";
 import type { Turn } from "@/features/chat/turn";
 
@@ -60,31 +60,29 @@ export function TurnView({ turn, busy, onCheck }: TurnViewProps) {
 }
 
 function Answer({ turn }: { turn: Turn }) {
-  if (turn.status === "done") {
-    return (
-      <>
-        {turn.tools && turn.tools.length > 0 ? <ToolList turnId={turn.id} tools={turn.tools} /> : null}
-        {/* A completed answer is Markdown; a prompt and a failure line stay plain text, as in the legacy workspace. */}
-        <MarkdownText source={turn.reply ?? "(No reply text.)"} />
-      </>
-    );
-  }
-  if (turn.status === "failed") {
-    return (
-      <>
-        <p className="text-sm text-destructive">Turn failed.</p>
-        {turn.reply ? <p className="text-sm whitespace-pre-wrap break-words">{turn.reply}</p> : null}
-      </>
-    );
-  }
-  const live = turn.live;
+  const pending = turn.status === "pending";
+  const live = pending ? turn.live : undefined;
+  const tools = pending ? live?.tools : turn.tools;
   return (
     <>
-      <p className="text-sm text-muted-foreground">{activityLabel(turn.activity)}</p>
+      {pending && !tools?.length ? <p className="text-sm text-muted-foreground">{activityLabel(turn.activity)}</p> : null}
       {live?.thinking ? <Thinking text={live.thinking} /> : null}
-      {live?.tools && live.tools.length > 0 ? <ToolList turnId={turn.id} tools={live.tools} /> : null}
+      <ToolActivity
+        tools={tools ?? []}
+        liveRound={live}
+        renderImages={(tool) => tool.images?.map((image, position) => (
+          <ToolImageBlock image={image} key={position} turnId={turn.id} />
+        ))}
+      />
       {live?.text ? <p className="text-sm whitespace-pre-wrap break-words">{live.text}</p> : null}
       {live?.retry ? <p className="text-sm text-muted-foreground">Retrying the model request…</p> : null}
+      {turn.status === "done" ? <MarkdownText source={turn.reply ?? "(No reply text.)"} /> : null}
+      {turn.status === "failed" ? (
+        <>
+          <p className="text-sm text-destructive">Turn failed.</p>
+          {turn.reply ? <p className="text-sm whitespace-pre-wrap break-words">{turn.reply}</p> : null}
+        </>
+      ) : null}
     </>
   );
 }
@@ -130,64 +128,6 @@ function Thinking({ text }: { text: string }) {
       <summary className="cursor-pointer text-muted-foreground">Thinking</summary>
       <p className="mt-1 text-muted-foreground whitespace-pre-wrap break-words">{text}</p>
     </details>
-  );
-}
-
-function ToolList({ turnId, tools }: { turnId: string; tools: Tool[] }) {
-  return (
-    <ul className="flex flex-col gap-1.5">
-      {tools.map((tool, position) => (
-        <li key={`${tool.name}-${position}`}>
-          <ToolCard turnId={turnId} tool={tool} />
-        </li>
-      ))}
-    </ul>
-  );
-}
-
-function ToolCard({ turnId, tool }: { turnId: string; tool: Tool }) {
-  const images = tool.images ?? [];
-  const preview = (tool.args ?? "").replace(/\s+/g, " ").trim();
-  return (
-    <details className="rounded border text-xs" data-status={tool.status} open={images.length > 0}>
-      <summary className="flex cursor-pointer flex-wrap items-center gap-2 px-2 py-1">
-        <span className="font-mono font-medium">{tool.name}</span>
-        <span className="text-muted-foreground">{toolStatusLabel(tool.status)}</span>
-        {preview ? <span className="min-w-0 flex-1 truncate text-muted-foreground">{preview.slice(0, 90)}</span> : null}
-      </summary>
-      <div className="flex flex-col gap-1.5 px-2 pb-2">
-        {images.map((image, position) => (
-          <ToolImageBlock image={image} key={position} turnId={turnId} />
-        ))}
-        {Number.isFinite(tool.durationMs) ? (
-          <p className="text-muted-foreground">{tool.durationMs} ms</p>
-        ) : null}
-        {tool.args ? <CodeBlock label="Tool arguments" text={tool.args} /> : null}
-        {tool.diff ? <CodeBlock label="Tool diff" text={tool.diff} /> : null}
-        {tool.output ? <CodeBlock label="Tool output" text={tool.output} /> : null}
-        {tool.droppedLines ? <p className="text-muted-foreground">{tool.droppedLines} earlier lines dropped.</p> : null}
-        {tool.diagnostics && tool.diagnostics.length > 0 ? (
-          <ul className="flex flex-col gap-0.5">
-            {tool.diagnostics.map((note, position) => (
-              <li className="text-muted-foreground" key={position}>
-                {note.message}
-              </li>
-            ))}
-          </ul>
-        ) : null}
-      </div>
-    </details>
-  );
-}
-
-function CodeBlock({ label, text }: { label: string; text: string }) {
-  return (
-    <pre
-      aria-label={label}
-      className="max-h-56 overflow-auto rounded bg-muted p-2 font-mono text-sm leading-relaxed whitespace-pre-wrap break-words"
-    >
-      {text}
-    </pre>
   );
 }
 

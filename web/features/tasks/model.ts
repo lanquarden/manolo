@@ -6,7 +6,7 @@
 // panel can show. That is the same posture the legacy workspace takes (`taskSummary` throws on an unexpected row), except
 // that one bad row does not take the rest of the list down with it.
 
-import type { ContextWindow, TokenUsage, ToolDiagnostic, TurnUsageStep } from "@/features/chat/api";
+import type { ContextWindow, Live, TokenUsage, Tool, ToolDiagnostic, TurnUsageStep } from "@/features/chat/api";
 
 export const TASK_ID = /^[0-9a-f]{32}$/;
 
@@ -72,6 +72,7 @@ export type TaskDetail = Omit<TaskSummary, "progress"> & {
   items: TaskItem[];
   activeItem?: TaskItem;
   progress: ProgressNote[];
+  live?: Live;
 };
 
 export type TranscriptEntry = { role: "user" | "assistant"; text: string };
@@ -223,6 +224,7 @@ export function parseTaskDetail(payload: unknown): { task: TaskDetail; transcrip
           : []
       )
     : [];
+  const live = base.status === "running" ? parseTaskLive(payload.live) : undefined;
   // The list's newest-note string is replaced by the full note array; `taskMetaLines` reads either shape safely.
   return {
     task: {
@@ -233,6 +235,7 @@ export function parseTaskDetail(payload: unknown): { task: TaskDetail; transcrip
       items,
       activeItem,
       progress,
+      ...(live && { live }),
     },
     transcript,
   };
@@ -252,6 +255,7 @@ export type TaskExecutionTool = {
 };
 
 type TaskExecutionEntry = {
+  entryId?: number;
   role: TranscriptEntry["role"] | "event";
   text: string;
   tools: TaskExecutionTool[];
@@ -269,6 +273,31 @@ type TaskExecution = {
 
 const isCount = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+function parseTaskLive(raw: unknown): Live | undefined {
+  if (!isObject(raw) || !Array.isArray(raw.tools)) return undefined;
+  const tools = raw.tools.flatMap((slot): Tool[] => {
+    if (!isObject(slot) || typeof slot.name !== "string" ||
+        typeof slot.status !== "string" || !["pending", "running", "sleeping", "waiting", "done", "ok", "error"].includes(slot.status)) return [];
+    return [{
+      name: slot.name,
+      status: slot.status,
+      args: typeof slot.args === "string" ? slot.args : undefined,
+      output: typeof slot.output === "string" ? slot.output : undefined,
+      diff: typeof slot.diff === "string" ? slot.diff : undefined,
+      durationMs: isCount(slot.durationMs) ? slot.durationMs : undefined,
+      startedAt: isCount(slot.startedAt) && slot.startedAt > 0 ? slot.startedAt : undefined,
+      droppedLines: isCount(slot.droppedLines) ? slot.droppedLines : undefined,
+      droppedBytes: isCount(slot.droppedBytes) ? slot.droppedBytes : undefined,
+      diagnostics: parseToolDiagnostics(slot.diagnostics),
+    }];
+  });
+  return tools.length > 0 ? {
+    tools,
+    turns: isCount(raw.turns) ? raw.turns : undefined,
+    attempt: isCount(raw.attempt) ? raw.attempt : undefined,
+  } : undefined;
+}
 
 function parseUsage(raw: unknown): TokenUsage | undefined {
   if (!isObject(raw)) return undefined;
@@ -304,16 +333,20 @@ export function taskExecutionImagePath(taskId: string, image: TaskExecutionImage
   return `/api/tasks/${taskId}?image=${image.entryId}.${image.index}`;
 }
 
+function parseToolDiagnostics(raw: unknown): ToolDiagnostic[] {
+  return Array.isArray(raw) ? raw.flatMap((note): ToolDiagnostic[] => {
+    if (!isObject(note) || typeof note.message !== "string" || !note.message) return [];
+    const severity = note.severity === "error" || note.severity === "warn" ? note.severity : "info";
+    return [{ severity, message: note.message }];
+  }) : [];
+}
+
 function parseExecutionTool(raw: unknown): TaskExecutionTool[] {
   if (!isObject(raw)) return [];
   const name = nonEmptyText(raw.name);
   if (!name) return [];
   const status = raw.status === "ok" || raw.status === "error" ? raw.status : "pending";
-  const diagnostics = Array.isArray(raw.diagnostics) ? raw.diagnostics.flatMap((note): ToolDiagnostic[] => {
-    if (!isObject(note) || typeof note.message !== "string" || !note.message) return [];
-    const severity = note.severity === "error" || note.severity === "warn" ? note.severity : "info";
-    return [{ severity, message: note.message }];
-  }) : [];
+  const diagnostics = parseToolDiagnostics(raw.diagnostics);
   return [{
     name, status, diagnostics,
     args: nonEmptyText(raw.args),
@@ -330,11 +363,12 @@ export function parseTaskExecution(payload: unknown): TaskExecution {
   const entries = payload.entries.flatMap((entry): TaskExecutionEntry[] => {
     if (!isObject(entry) || typeof entry.text !== "string") return [];
     const { role, text } = entry;
-    if (role === "user" || role === "event") return [{ role, text, tools: [] }];
+    const identity = isCount(entry.entryId) && entry.entryId > 0 ? { entryId: entry.entryId } : {};
+    if (role === "user" || role === "event") return [{ ...identity, role, text, tools: [] }];
     if (role !== "assistant") return [];
     const tools = Array.isArray(entry.tools) ? entry.tools.flatMap(parseExecutionTool) : [];
     const step = parseStep(entry.step);
-    return text || tools.length || step ? [{ role, text, tools, step }] : [];
+    return text || tools.length || step ? [{ ...identity, role, text, tools, step }] : [];
   });
   const context = isObject(payload.context) && isCount(payload.context.tokens) ? {
     tokens: payload.context.tokens,

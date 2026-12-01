@@ -60,17 +60,6 @@ export function activityLabel(activity?: "queued" | "running"): string {
   return "Reply pending.";
 }
 
-// The legacy workspace's word for a tool's own status, not the raw wire value.
-const TOOL_STATUS: Record<string, string> = {
-  ok: "ok",
-  error: "failed",
-  pending: "queued",
-  running: "running",
-  done: "ok",
-};
-
-export const toolStatusLabel = (status: string): string => TOOL_STATUS[status] ?? status;
-
 export function stepText(step: TurnUsageStep): string {
   const status = step.status === "error" ? " · Failed" : step.status === "aborted" ? " · Aborted" : "";
   return `${step.model}${status} — ${usageText(step.usage)}`;

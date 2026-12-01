@@ -30,7 +30,7 @@ export function toolTranscript(entries, redact, { onCall, imageFor, maxTools = M
         if (block.type !== 'toolCall' || tools.length >= maxTools) continue;
         const tool = { name: clip(redact(block.name), 64), status: 'pending', args: clip(redact(JSON.stringify(block.arguments ?? {})), MAX_TOOL_ARGS) };
         tools.push(tool);
-        onCall?.(entry, tool);
+        onCall?.(entry, tool, block.id);
         byCall.set(block.id, tool);
       }
       continue;
@@ -81,7 +81,7 @@ export function conversationTranscript(page, redact) {
     },
   });
   const rows = entries.flatMap(entry => {
-    if (CompactionEntry.is(entry)) return [{ role: 'event', text: 'Model context compacted.' }];
+    if (CompactionEntry.is(entry)) return [{ entryId: entry.id, role: 'event', text: 'Model context compacted.' }];
     const role = UserEntry.is(entry) ? 'user' : AssistantEntry.is(entry) ? 'assistant' : undefined;
     if (!role) return [];
     const message = entry.model?.[0];
@@ -91,7 +91,7 @@ export function conversationTranscript(page, redact) {
     const text = clip(redact(raw || (message.stopReason === 'error' ? message.errorMessage ?? 'Model request failed.' : '')), 16000);
     const calls = tools.get(entry.id);
     const step = stepUsage(message, redact);
-    return text || calls?.length || step ? [{ role, text, ...(calls?.length && { tools: calls }), ...(step && { step }) }] : [];
+    return text || calls?.length || step ? [{ entryId: entry.id, role, text, ...(calls?.length && { tools: calls }), ...(step && { step }) }] : [];
   });
   // Leave headroom under the relay's wire cap even for strings that expand in UTF-8 or when JSON-escaped.
   let bytes = 0;

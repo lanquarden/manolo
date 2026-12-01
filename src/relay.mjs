@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { LIVE_TOOL_STATUSES, liveOutput } from './live-tool-output.mjs';
 import { ADMISSION_HEADER, APPROVAL_HEADER, OWNER_HEADER, createAdmission } from './authority.mjs';
 import { dashboardApprovalDigest, dashboardConfirmation, dashboardView } from './dashboard.mjs';
 import { DESKTOP_PATH, isDesktopPath, proxyDesktop, readBrowserUrls, upgradeDesktop } from './browser-proxy.mjs';
@@ -435,8 +436,6 @@ function relayPromptImages(value) {
   });
 }
 
-const LIVE_STATUS = new Set(['pending', 'running', 'done']);
-
 // What the browser may show while a turn runs: bounded streamed text, reasoning and running tool output.
 function relayLive(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
@@ -452,16 +451,17 @@ function relayLive(value) {
   if (Array.isArray(value.tools)) {
     const tools = value.tools.slice(0, MAX_TURN_TOOLS).flatMap(slot => {
       if (!slot || typeof slot !== 'object' || typeof slot.name !== 'string') return [];
-      const tool = { name: clipText(slot.name, 64), status: LIVE_STATUS.has(slot.status) ? slot.status : 'pending' };
-      const output = clipText(slot.output, 4000);
-      if (output) tool.output = output;
-      if (Number.isSafeInteger(slot.droppedLines) && slot.droppedLines > 0) tool.droppedLines = slot.droppedLines;
-      if (Number.isSafeInteger(slot.droppedBytes) && slot.droppedBytes > 0) tool.droppedBytes = slot.droppedBytes;
+      const status = LIVE_TOOL_STATUSES.has(slot.status) ? slot.status : 'pending';
+      const tool = { name: clipText(slot.name, 64), status, ...liveOutput(slot) };
+      if (status === 'running' && Number.isSafeInteger(slot.startedAt) && slot.startedAt > 0) tool.startedAt = slot.startedAt;
+      if (typeof slot.args === 'string') tool.args = clipText(slot.args, 2001);
+      if (typeof slot.diff === 'string') tool.diff = clipText(slot.diff, 6001);
+      if (Number.isSafeInteger(slot.durationMs) && slot.durationMs >= 0) tool.durationMs = slot.durationMs;
       const diagnostics = relayDiagnostics(slot.diagnostics);
       if (diagnostics.length) tool.diagnostics = diagnostics;
       return [tool];
     });
-    if (tools.length) live.tools = tools;
+    live.tools = tools;
   }
   return Object.keys(live).length > 0 ? live : undefined;
 }
@@ -631,7 +631,8 @@ function relayTaskDetail(payload) {
   const task = payload && typeof payload === 'object' ? taskRowView(payload.task, true) : undefined;
   if (!task) throw fail(503);
   const transcript = Array.isArray(payload.transcript) ? relayConversation(payload.transcript) : [];
-  return { task, ...(transcript.length > 0 && { transcript }) };
+  const live = task.status === 'running' ? relayLive(payload.live) : undefined;
+  return { task, ...(transcript.length > 0 && { transcript }), ...(live?.tools?.length && { live }) };
 }
 
 function relayTaskTranscript(payload) {
@@ -640,6 +641,7 @@ function relayTaskTranscript(payload) {
     if (!entry || !['user', 'assistant', 'event'].includes(entry.role) || typeof entry.text !== 'string') return [];
     const tools = entry.role === 'assistant' ? relayTools(entry.tools, 'task') : [];
     return [{ role: entry.role, text: entry.text.slice(0, 16001), ...(tools.length && { tools }),
+      ...(Number.isSafeInteger(entry.entryId) && entry.entryId > 0 && { entryId: entry.entryId }),
       ...(entry.role === 'assistant' && entry.step && { step: entry.step }) }];
   });
   const { usage, context, model, thinkingLevel } = payload;
@@ -1172,7 +1174,8 @@ async function web(req, res, path, search = '') {
       return respondImage(res, await workerImage(owner, `${workerPath}?image=${ref}`));
     }
     const details = query.get('details') === '1';
-    const payload = await workerApi(owner.agent, details ? `${workerPath}?details=1` : workerPath, {
+    const view = details ? '?details=1' : query.get('live') === '1' ? '?live=1' : '';
+    const payload = await workerApi(owner.agent, workerPath + view, {
       owner: owner.name, maxBytes: 1_048_576, timeout: 8000,
     });
     return respond(res, 200, details ? relayTaskTranscript(payload) : relayTaskDetail(payload));

@@ -39,6 +39,7 @@ import { connectWorkerUpdate } from './worker-update-control.mjs';
 import { workspaceBundle, workspacePublicKey, WORKSPACE_PATH } from './workspace-release.mjs';
 import { openWorkspaceSelection } from './workspace-artifact.mjs';
 import { selectNotices, stampCarried } from './task-notices.mjs';
+import { toolActivity } from './live-tool-activity.mjs';
 import { clip, toolTranscript } from './tool-transcript.mjs';
 import { conversationUsage, modelLabel, stepUsage, totalUsage } from './model-usage.mjs';
 
@@ -92,11 +93,6 @@ const ROOM_RULES = 'This is a shared Telegram room. Answer in text for the whole
 const PENDING = { status: 'pending' };
 const FAILED = { status: 'failed' };
 const MAX_TURN_ENTRIES = 200;
-const MAX_TOOL_DIAGNOSTICS = 20;
-const MAX_LIVE_TEXT = 16_000;
-const MAX_LIVE_THINKING = 16_000;
-const MAX_LIVE_TOOL_OUTPUT = 4000;
-const MAX_LIVE_TOOLS = 24;
 const digest = value => createHash('sha256').update(value).digest();
 // The relay's turn-key derivation (`key(...)` in `src/relay-config.mjs`), kept identical because both processes must name
 // the same turn: `sha256(JSON.stringify(parts))`. `turn-store.mjs` derives its stored key the same way.
@@ -111,35 +107,18 @@ const Turns = index('manolo.turns');
 class ConfigurationError extends Error {}
 
 
-// What the browser shows while a turn is still running: the streamed answer and reasoning so far, and the current tool
-// round with each call's running output. Read from `pi.live`, which the Harness commits about every 100 ms; nothing here
-// is replayed or invented. Redacted like the final transcript.
-function liveTranscript(live, redact) {
-  if (!live) return undefined;
+// Streamed model output belongs to the turn; the tool projection is shared with running Tasks.
+async function liveTranscript(tx, live, redact) {
   const content = live.generation?.message?.content ?? [];
   const text = content.filter(block => block.type === 'text').map(block => block.text).join('');
   const thinking = content.filter(block => block.type === 'thinking' && !block.redacted)
     .map(block => block.thinking).join('');
-  const tools = (live.tools ?? []).slice(0, MAX_LIVE_TOOLS).map(slot => {
-    const tool = { name: clip(slot.name, 64), status: ['pending', 'running', 'done'].includes(slot.status) ? slot.status : 'pending' };
-    if (typeof slot.output === 'string' && slot.output) tool.output = redact(clip(slot.output, MAX_LIVE_TOOL_OUTPUT));
-    if (Number.isFinite(slot.droppedLines) && slot.droppedLines > 0) tool.droppedLines = Math.floor(slot.droppedLines);
-    if (Number.isFinite(slot.droppedBytes) && slot.droppedBytes > 0) tool.droppedBytes = Math.floor(slot.droppedBytes);
-    const diagnostics = Array.isArray(slot.diagnostics) ? slot.diagnostics.slice(0, MAX_TOOL_DIAGNOSTICS).flatMap(each => {
-      const message = typeof each?.message === 'string' ? redact(clip(each.message, 500)) : '';
-      if (!message) return [];
-      const severity = ['info', 'warn', 'error'].includes(each.severity) ? each.severity : 'info';
-      return [{ severity, code: clip(String(each.code ?? ''), 64), message }];
-    }) : [];
-    if (diagnostics.length) tool.diagnostics = diagnostics;
-    return tool;
-  });
-  const stream = {};
-  if (text) stream.text = redact(clip(text, MAX_LIVE_TEXT));
-  if (thinking) stream.thinking = redact(clip(thinking, MAX_LIVE_THINKING));
-  if (tools.length) stream.tools = tools;
-  if (live.generation?.retry?.error) stream.retry = redact(clip(String(live.generation.retry.error), 500));
-  // Nothing to show yet: a run that has not streamed anything keeps the plain pending shape.
+  const stream = await toolActivity(tx, live, redact) ?? {};
+  // After a tool round, explicitly clear its last running row even before the next model response streams.
+  if (!stream.tools && live.run?.turns > 0) stream.tools = [];
+  if (text) stream.text = clip(redact(text), 16_000);
+  if (thinking) stream.thinking = clip(redact(thinking), 16_000);
+  if (live.generation?.retry?.error) stream.retry = clip(redact(String(live.generation.retry.error)), 500);
   if (Object.keys(stream).length === 0) return undefined;
   if (Number.isSafeInteger(live.run?.turns)) stream.turns = live.run.turns;
   if (Number.isSafeInteger(live.generation?.attempt)) stream.attempt = live.generation.attempt;
@@ -359,12 +338,14 @@ export function turnService(harness, model, thinkingLevel, instructions, redact,
         throw new Error('Turn mapping does not match submission');
       }
       if (result.status === 'done') return { state: 'done', entry: result.entry, answer: result.answer };
-      return { state: result.status === 'unanswered' ? 'failed' : 'pending' };
+      if (result.status === 'unanswered') return { state: 'failed' };
+      const live = await tx.doc(LiveDoc, turn.conversationId);
+      const stream = live.run?.inputs.includes(turn.submissionId) ? await liveTranscript(tx, live, redact) : undefined;
+      return { state: 'pending', stream };
     }, context);
     if (submission.state === 'failed') return FAILED;
     if (submission.state === 'pending') {
-      const stream = liveTranscript(await harness.snapshot(LiveDoc, turn.conversationId, context), redact);
-      return stream === undefined ? PENDING : { status: 'pending', live: stream };
+      return submission.stream === undefined ? PENDING : { status: 'pending', live: submission.stream };
     }
     // Both IDs above describe a settled submission. This lookup only reads its immutable transcript range,
     // so a concurrent admission to the conversation cannot change which answer this turn returns.
@@ -1154,8 +1135,14 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
             });
             return res.end(blob.data);
           }
-          const transcript = await tasks.transcript(taskId).catch(() => undefined);
-          return reply(res, 200, { task: detail, ...(transcript?.transcript && { transcript: transcript.transcript }) });
+          const transcript = await tasks.transcript(taskId, {
+            showLive: query.get('live') === '1' && detail.status === 'running',
+          }).catch(() => undefined);
+          return reply(res, 200, {
+            task: detail,
+            ...(transcript?.transcript && { transcript: transcript.transcript }),
+            ...(transcript?.live && { live: transcript.live }),
+          });
         }
         if (req.method !== 'POST') {
           res.setHeader('allow', 'POST');
