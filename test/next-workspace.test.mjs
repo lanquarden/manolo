@@ -456,11 +456,18 @@ test('the built Next export signs in and completes a fixture chat turn through t
     await sleep(50);
   }
   assert.ok(reply?.includes('Fixture: ' + prompt), `fixture reply missing: ${reply}\n${demoLog}`);
+  await waitFor(`Boolean(document.querySelector('#chat-usage')?.textContent.trim())`, 'chat usage did not refresh after the reply');
+  assert.ok(await run(`(() => {
+    const composer = document.querySelector('#chat-panel form').getBoundingClientRect();
+    return ['#chat-model', '#chat-usage'].every(selector =>
+      document.querySelector(selector).getBoundingClientRect().top >= composer.bottom);
+  })()`), 'model picker and usage sit below the composer');
 
   // Exercise the real relay's local Markdown engine and check the rendered DOM, not merely the reply text.
   await run(`document.querySelector('#chat-panel textarea').focus()`);
   await send('Input.insertText', {
-    text: 'Render this:\n\n## Markdown heading\n\n- First\n- Second\n\nInline `code`.\n\n```js\nconst value = 42;\n```\n\n```mermaid\nflowchart LR\n  A[Start] --> B[End]\n```',
+    text: 'Render this:\n\n## Markdown heading\n\n- First\n- Second\n\nInline `code`.\n\n```js\nconst value = 42; // ' +
+      'wide '.repeat(120) + '\n```\n\n```mermaid\nflowchart LR\n  A[Start] --> B[End]\n```',
   });
   await run(`document.querySelector('#chat-panel button[type="submit"]').click()`);
   await waitFor(`[...document.querySelectorAll('#chat-panel [role="log"] h2')].some(heading => heading.textContent === 'Markdown heading')`,
@@ -476,6 +483,15 @@ test('the built Next export signs in and completes a fixture chat turn through t
     return { base: font(document.documentElement), inline: font(inline) === font(inline.parentElement),
       block: font(block) === font(block.closest('pre').parentElement) };
   })()`), { base: '15px', inline: true, block: true });
+  assert.ok(await run(`(() => {
+    const log = document.querySelector('#chat-panel [role="log"]');
+    const code = log.querySelector('pre > code.language-js').parentElement;
+    code.scrollLeft = 100;
+    return code.scrollLeft > 0 && [log.firstElementChild, code].every(element => {
+      const style = getComputedStyle(element);
+      return style.scrollbarWidth === 'thin' && style.scrollbarColor.endsWith('rgba(0, 0, 0, 0)');
+    });
+  })()`), 'chat and code use thin scrollbars with transparent tracks without clipping long code lines');
 
   // On a phone-sized viewport the composer must scroll inside the textarea, not push Send out of view.
   await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 600, deviceScaleFactor: 1, mobile: false });

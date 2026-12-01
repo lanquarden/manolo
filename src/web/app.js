@@ -604,6 +604,7 @@ const checkButton = byId('check-turn');
 const refreshHistoryButton = byId('refresh-chat');
 const chatModels = byId('chat-model-controls');
 const chatProfile = byId('chat-model');
+const chatUsage = byId('chat-usage');
 const modelStatus = byId('chat-model-status');
 const CHAT_SETTINGS = '/api/chat/settings';
 let profileSaving = false;
@@ -673,6 +674,31 @@ function contextText(context) {
   return `${size}${limit} tokens${context.compacting ? ' · Compacting' : ''}`;
 }
 
+function compactTokens(n) {
+  const scale = n >= 1e9 ? 1e9 : n >= 1e6 ? 1e6 : n >= 1e3 ? 1e3 : 1;
+  if (scale === 1) return String(n);
+  const amount = n / scale;
+  return amount.toFixed(amount < 10 ? 1 : 0) + ({ 1e3: 'k', 1e6: 'M', 1e9: 'B' })[scale];
+}
+
+function chatUsageLine(usage, context) {
+  const parts = [];
+  if ([usage?.input, usage?.output, usage?.cacheRead, usage?.cacheWrite].every(tokenCount)) {
+    const { input, output, cacheRead, cacheWrite } = usage;
+    const prompt = input + cacheRead + cacheWrite;
+    parts.push(`↑${compactTokens(input)}`, `↓${compactTokens(output)}`,
+      `R${compactTokens(cacheRead)}`, `W${compactTokens(cacheWrite)}`);
+    if (prompt > 0) parts.push(`CH${(100 * cacheRead / prompt).toFixed(1)}%`);
+  }
+  if (tokenCount(context?.tokens)) {
+    parts.push(tokenCount(context.window) && context.window > 0
+      ? `${(100 * context.tokens / context.window).toFixed(1)}%/${compactTokens(context.window)}`
+      : `Context ≈${compactTokens(context.tokens)}`);
+    if (context.compacting) parts.push('Compacting');
+  }
+  return parts.join(' ');
+}
+
 const profileLabel = ({ model, thinkingLevel }) => `${model}${thinkingLevel ? ` · ${thinkingLevel}` : ''}`;
 
 async function refreshChatSettings({ feedback = '' } = {}) {
@@ -688,8 +714,11 @@ async function refreshChatSettings({ feedback = '' } = {}) {
     savedProfile = profile;
     chatProfile.replaceChildren(...options);
     chatProfile.value = profile ?? '';
-    byId('chat-context').textContent = contextText(context);
-    byId('chat-usage').textContent = `Conversation total: ${usageText(usage)}`;
+    chatUsage.textContent = chatUsageLine(usage, context);
+    chatUsage.hidden = !chatUsage.textContent;
+    chatUsage.title = [usage && `Conversation total: ${usageText(usage)} · CH = cache hit rate`, contextText(context)]
+      .filter(Boolean).join(' · ');
+    chatUsage.setAttribute('aria-label', chatUsage.title);
     modelStatus.textContent = feedback || (unavailable ? 'Choose an available profile before sending.' : '');
     chatModels.hidden = false;
   } catch {

@@ -106,7 +106,7 @@ const MARKDOWN = [
   '| beast | ready |',
   '',
   '```js',
-  "const ok = true;",
+  `const ok = true; // ${"wide ".repeat(120)}`,
   '```',
   '',
   '```mermaid',
@@ -223,7 +223,16 @@ test('model markdown, Mermaid, the theme picker and the capabilities review rend
   assert.equal(await run(`document.querySelectorAll('#chat-log .markdown ul li').length`), 2);
   assert.equal(await run(`document.querySelector('#chat-log .markdown strong').textContent`), 'healthy');
   assert.equal(await run(`document.querySelectorAll('#chat-log table th').length`), 2);
-  assert.equal(await run(`document.querySelector('#chat-log pre code').textContent.trim()`), 'const ok = true;');
+  assert.match(await run(`document.querySelector('#chat-log pre code').textContent.trim()`), /^const ok = true;/);
+  assert.ok(await run(`['#chat-transcript', '#chat-log pre'].every(selector => {
+    const style = getComputedStyle(document.querySelector(selector));
+    return style.scrollbarWidth === 'thin' && style.scrollbarColor.endsWith('rgba(0, 0, 0, 0)');
+  })`), 'chat and code scrollbars use narrow thumbs and transparent tracks');
+  assert.ok(await run(`(() => {
+    const code = document.querySelector('#chat-log pre');
+    code.scrollLeft = 100;
+    return code.scrollLeft > 0;
+  })()`), 'long Markdown code lines remain horizontally scrollable');
   // Raw HTML in model text must never become markup, a javascript: link never becomes a link, and no remote image is
   // fetched: the reply is text plus safe elements.
   assert.equal(await run(`document.querySelectorAll('#chat-log script').length`), 0);

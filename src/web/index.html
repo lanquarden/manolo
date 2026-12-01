@@ -92,13 +92,6 @@
         <ol id="chat-log" role="log" aria-label="Chat messages"></ol>
       </div>
       <div class="composer-wrap">
-        <div id="chat-model-controls" class="chat-model-controls" hidden>
-          <label for="chat-model">Model profile</label>
-          <select id="chat-model" aria-describedby="chat-model-status" disabled></select>
-          <span id="chat-context"></span>
-          <span id="chat-usage"></span>
-          <span id="chat-model-status" role="status"></span>
-        </div>
         <form id="chat-form" class="composer" autocomplete="off">
           <ul id="chat-attachments" class="chat-attachments" aria-label="Images attached to this message" hidden></ul>
           <label class="visually-hidden" for="chat-text">Message</label>
@@ -110,6 +103,12 @@
             </button>
           </div>
         </form>
+        <div id="chat-model-controls" class="chat-model-controls" hidden>
+          <label class="visually-hidden" for="chat-model">Model profile</label>
+          <select id="chat-model" aria-describedby="chat-model-status" disabled></select>
+          <span id="chat-usage" role="group" hidden></span>
+          <span id="chat-model-status" role="status"></span>
+        </div>
         <div class="composer-status"><p id="chat-status" role="status"></p><button id="check-turn" type="button" hidden>Check reply</button></div>
       </div>
     </section>

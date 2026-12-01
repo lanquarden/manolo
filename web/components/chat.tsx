@@ -493,7 +493,7 @@ export function Chat({
         {session && <p data-testid="next-workspace-ready" className="sr-only">Signed in as {session.user} · agent {session.agent}</p>}
         {sessionError && <p className="text-sm text-destructive" role="alert">{sessionError}</p>}
         <Conversation aria-label="Chat messages" className="min-h-0">
-        <ConversationContent className={timeline.length ? "" : "min-h-full justify-center"}>
+        <ConversationContent className={timeline.length ? "" : "min-h-full justify-center"} scrollClassName="chat-scroll">
           {timeline.length === 0 ? (
             <ConversationEmptyState className="p-2">
               <WorkspaceBrandMark hero />
@@ -518,14 +518,6 @@ export function Chat({
         </ConversationContent>
         <ConversationScrollButton />
       </Conversation>
-
-      <ModelControls
-        choice={profileChoice}
-        disabled={busy || savingProfile}
-        feedback={settingsFeedback}
-        onChange={(profile) => void chooseProfile(profile)}
-        settings={settings}
-      />
 
       <form className="flex flex-col gap-0 rounded-xl border bg-card p-1.5 focus-within:border-ring" onSubmit={submit}>
         {attachments.length > 0 ? (
@@ -579,6 +571,14 @@ export function Chat({
           </div>
         </div>
       </form>
+
+      <ModelControls
+        choice={profileChoice}
+        disabled={busy || savingProfile}
+        feedback={settingsFeedback}
+        onChange={(profile) => void chooseProfile(profile)}
+        settings={settings}
+      />
       </div>
     </>
   );
