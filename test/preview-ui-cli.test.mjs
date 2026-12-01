@@ -14,17 +14,20 @@ const otherSha = 'b'.repeat(40);
 const run = { id: 101, event: 'push', head_branch: 'main', head_sha: sha, path: '.github/workflows/ci.yaml',
   head_repository: { full_name: repo }, status: 'completed', conclusion: 'failure' };
 const job = { run_id: run.id, head_sha: sha, name: 'Workspace artifact (signed)', status: 'completed', conclusion: 'success' };
+const nextJob = { ...job, name: 'Next workspace artifact (signed)' };
 const comparison = { status: 'ahead', base_commit: { sha }, merge_base_commit: { sha } };
 const artifact = { manifest: { revision: sha, backend: 'c'.repeat(64), bundleId: 'd'.repeat(64) },
   assets: { 'index.html': 'QQ==' }, approval: 'e'.repeat(86), signature: 'f'.repeat(86) };
 const bundle = JSON.stringify(artifact) + '\n';
+const nextArtifact = { ...artifact, format: 'next-v2', revision: sha, manifest: { ...artifact.manifest, format: 'next-v2' } };
+const nextBundle = JSON.stringify(nextArtifact) + '\n';
 const compareArgs = ['api', '--hostname', 'github.com', `${api}/compare/${sha}...heads/main`];
 const listArgs = ['api', '--hostname', 'github.com',
   `${api}/actions/workflows/ci.yaml/runs?branch=main&head_sha=${sha}&per_page=100`, '--paginate', '--slurp'];
 const jobArgs = id => ['api', '--hostname', 'github.com',
   `${api}/actions/runs/${id}/jobs?filter=latest&per_page=100`, '--paginate', '--slurp'];
-const downloadArgs = dir => ['run', 'download', String(run.id), '--repo', `github.com/${repo}`,
-  '--name', `workspace-${sha}`, '--dir', dir];
+const downloadArgs = (dir, next = false) => ['run', 'download', String(run.id), '--repo', `github.com/${repo}`,
+  '--name', `workspace-${next ? 'next-' : ''}${sha}`, '--dir', dir];
 const kubectlArgs = ['-n', 'manolo', 'exec', '-i', 'deploy/manolo-pepijn', '-c', 'worker', '--',
   'manolo-update', 'ui', 'activate', sha];
 
@@ -54,7 +57,7 @@ if (api) {
 }
 `;
 
-function invoke({ args = [sha], runs = [run], jobs = [job], compare = comparison, payload = bundle, kubeExit } = {}) {
+function invoke({ args = [sha], runs = [run], jobs = [job, nextJob], compare = comparison, payload = bundle, kubeExit } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'preview-ui-test-'));
   try {
     for (const command of ['gh', 'kubectl']) {
@@ -67,7 +70,7 @@ function invoke({ args = [sha], runs = [run], jobs = [job], compare = comparison
       PREVIEW_FIXTURE: JSON.stringify({ bundle: payload === false ? undefined : payload, kubeExit,
         responses: [{ args: compareArgs, response: compare }, { args: listArgs, response: [{ workflow_runs: runs }] },
           ...runs.map(({ id }) => ({ args: jobArgs(id), response: [{ jobs: jobs.filter(j => j.run_id === id) }] }))],
-        download: downloadArgs('').slice(0, -1) }),
+        download: downloadArgs('', args[0] === '--next').slice(0, -1) }),
     }});
     if (result.error) throw result.error;
     assert.deepEqual(readdirSync(dir).sort(), ['calls', 'gh', 'kubectl'], 'temp directory was not removed');
@@ -128,6 +131,40 @@ for (const [label, options, lastCall, error] of [
     assert.equal(result.calls.at(-1)?.args[0], lastCall);
   });
 }
+
+test('a failed signed Next job cannot block retrieving the successful legacy artifact (or vice versa)', () => {
+  const failed = job => ({ ...job, conclusion: 'failure' });
+  const legacy = invoke({ jobs: [job, failed(nextJob)] });
+  assert.equal(legacy.status, 0, legacy.stderr);
+  assert.equal(legacy.calls.at(-1).stdin, bundle);
+  const next = invoke({ args: ['--next', sha], payload: nextBundle, jobs: [failed(job), nextJob] });
+  assert.equal(next.status, 0, next.stderr);
+  assert.equal(next.calls.at(-1).stdin, nextBundle);
+  const wrongJob = invoke({ args: ['--next', sha], payload: nextBundle, jobs: [job, failed(nextJob)] });
+  assert.notEqual(wrongJob.status, 0);
+  assert.match(wrongJob.stderr, /no successful Next workspace artifact/);
+  assert.ok(wrongJob.calls.every(call => call.command === 'gh'));
+});
+
+test('preview-ui --next downloads the Next artifact for the same verified SHA', () => {
+  const result = invoke({ args: ['--next', sha], payload: nextBundle });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.calls[3].args, downloadArgs(result.calls[3].args.at(-1), true));
+  assert.deepEqual(result.calls.at(-1), { command: 'kubectl', args: kubectlArgs, stdin: nextBundle });
+});
+
+test('preview-ui rejects a different workspace format or Next wire revision before kubectl', () => {
+  for (const [args, payload] of [
+    [[sha], nextBundle],
+    [['--next', sha], bundle],
+    [['--next', sha], JSON.stringify({ ...nextArtifact, revision: otherSha })],
+  ]) {
+    const result = invoke({ args, payload });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /invalid or mismatched/);
+    assert.ok(result.calls.every(call => call.command === 'gh'));
+  }
+});
 
 test('preview-ui propagates activation failure and cleans up without another cluster command', () => {
   const result = invoke({ kubeExit: 23 });

@@ -9,6 +9,7 @@ import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
 import { ownerHeaders, RELAY_ENV, turnHeaders, workerEnv } from '../fixtures/admission.mjs';
+import { workspaceChromium } from '../fixtures/workspace-chromium.mjs';
 import { request } from '../tools/manolo-update.mjs';
 import { openReleases, stageRelease } from '../tools/worker-releases.mjs';
 
@@ -252,6 +253,61 @@ test('a signed UI-only release switches and rolls back on the same relay and wor
   assert.equal(await stylePath(), oldPath);
   assert.equal((await control('status')).pid, initial.pid);
   assert.equal(await answer(port, 'before-ui-switch'), 'Fixture: keep working');
+
+  const nextDir = process.env.MANOLO_SIGNED_NEXT_WORKSPACE_DIR;
+  const nextRevision = process.env.MANOLO_SIGNED_NEXT_WORKSPACE_REVISION;
+  await t.test('a signed Next production export activates and rolls back without restarting either process', {
+    skip: !nextDir && !nextRevision && 'set MANOLO_SIGNED_NEXT_WORKSPACE_DIR and MANOLO_SIGNED_NEXT_WORKSPACE_REVISION',
+  }, async nextTest => {
+    assert.ok(nextDir, 'point MANOLO_SIGNED_NEXT_WORKSPACE_DIR at the built export');
+    assert.match(nextRevision ?? '', /^[0-9a-f]{40}$/);
+    const { approveNextWorkspace, nextWorkspaceBundle } = await import('../src/workspace-release.mjs');
+    const { signWorkspaceManifest, workspaceBackendOnDisk } = await import('../src/workspace-artifact.mjs');
+    const { readNextExport } = await import('../tools/workspace-artifact.mjs');
+    const { id, ...bundle } = nextWorkspaceBundle(nextRevision, Object.fromEntries(readNextExport(nextDir, nextRevision)));
+    const manifest = { format: bundle.format, revision: nextRevision, backend: workspaceBackendOnDisk(app), bundleId: id };
+    const artifact = { ...bundle, manifest, approval: approveNextWorkspace(id, privateKey),
+      signature: signWorkspaceManifest(manifest, privateKey) };
+    const cli = (verb, ...args) => JSON.parse(execFileSync(process.execPath,
+      [join(app, 'tools/manolo-update.mjs'), 'ui', verb, ...args], {
+        env: { ...process.env, MANOLO_DATA_DIR: root }, encoding: 'utf8',
+        ...(verb === 'activate' && { input: JSON.stringify(artifact) }),
+      }));
+
+    assert.equal((await get('/next-workspace/')).status, 404);
+    const longTurn = 'during-next-hotswitch';
+    assert.equal((await turn(port, longTurn, 'keep this turn running')).code, 202);
+    assert.equal(cli('activate', nextRevision).active.bundleId, id);
+    assert.equal((await control('status')).pid, initial.pid);
+    assert.equal((await turn(port, longTurn)).body.status, 'pending');
+    const page = await get('/next-workspace/');
+    assert.equal(page.status, 200, logs);
+    assert.match(page.headers.get('content-security-policy'), /'sha256-/);
+    assert.doesNotMatch(page.headers.get('content-security-policy'), /unsafe-inline|unsafe-eval/);
+    const body = await page.text();
+    const asset = [...body.matchAll(/src="([^"]+\.js)"/g)]
+      .map(match => match[1]).find(path => path.startsWith(`/workspace-next/${nextRevision}/_next/static/`));
+    assert.ok(asset, 'the built HTML uses this release’s versioned asset path');
+    assert.equal((await get(asset)).status, 200);
+    assert.equal((await get(asset, false)).status, 401);
+    assert.equal(await stylePath(), oldPath, 'Next must not replace the default legacy page');
+
+    const { command, run, security } = await workspaceChromium(nextTest);
+    await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+    await command('Page.navigate', { url: `${url}/next-workspace/` });
+    const ready = await until(() => run(`document.querySelector('[data-testid="next-workspace-ready"]')?.innerText`),
+      'the signed production export to hydrate and read the authenticated session');
+    assert.match(ready, /Signed in as owner.*agent dev/);
+    assert.deepEqual(security, [], 'the signed page must hydrate under the relay CSP');
+
+    assert.equal(cli('rollback').active, 'bundled');
+    assert.equal((await get('/next-workspace/')).status, 404);
+    assert.equal((await get(asset)).status, 200, 'an already-open page can finish loading its release');
+    assert.equal(await stylePath(), oldPath);
+    assert.equal(relay.exitCode, null, 'the original relay process is still serving requests');
+    assert.equal((await control('status')).pid, initial.pid);
+    assert.equal(await answer(port, longTurn), 'Fixture: keep this turn running');
+  });
 
   assert.throws(() => stageRelease(store, relayChange, repo), /normal deployment.*relay-web\/login.html/);
   stageRelease(store, ui, repo);

@@ -82,9 +82,14 @@ try {
     MANOLO_ADMISSION_PRIVATE_KEY: admission.privateKey, MANOLO_ADMISSION_KID: 'demo',
     PRIMARY_TOKEN: primary, CANARY_TOKEN: canary, OWNER_PASSWORD: owner, TESTER_PASSWORD: tester,
     PORT: '0', MANOLO_INTERNAL_PORT: '0',
+    // The Next experiment is opt-in and reads a local build, so the demo forwards that one variable and nothing else of
+    // this process's environment: run `npm run demo` with MANOLO_NEXT_WORKSPACE_DIR=web/out to visit /next-workspace/. It
+    // stays off when the variable is unset, and the relay itself refuses it outside this demo posture.
+    ...(process.env.MANOLO_NEXT_WORKSPACE_DIR && { MANOLO_NEXT_WORKSPACE_DIR: process.env.MANOLO_NEXT_WORKSPACE_DIR }),
   });
   const port = await ready(relay, /web listening on .*:(\d+)/);
-  console.log(`Manolo offline demo: http://${host}:${port}\nowner / ${owner}\ntester / ${tester}\nTemporary logins and state are removed at exit. Ctrl+C to stop.`);
+  const next = process.env.MANOLO_NEXT_WORKSPACE_DIR ? '\nExperimental Next workspace: /next-workspace/ (unsigned local build, demo only)' : '';
+  console.log(`Manolo offline demo: http://${host}:${port}\nowner / ${owner}\ntester / ${tester}${next}\nTemporary logins and state are removed at exit. Ctrl+C to stop.`);
 } catch (error) {
   if (!stopping) { console.error(error.message); process.exitCode = 1; }
   await stop();
