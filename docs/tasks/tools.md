@@ -14,8 +14,24 @@ turn's placed input; no tool accepts an owner, scope, or delivery destination.
 | `create_task` | **Shipped** | Queue one task with a title, task text, optional Blueprint and named model profile, optional `reviewOf` a finished Task's exact handed-off commit, optional `requiresPullRequest`, and optional `notBefore` ISO time. The resolved Blueprint text, tools, profile, and repository are pinned as a content-addressed snapshot. Returns the Task ID and current status without waiting. A future time makes it Scheduled until due. |
 | `list_tasks` / `get_task` | **Shipped** | List or read this conversation's Tasks, including blueprint, latest progress, the open or answered Inbox item, and the terminal outcome. Filter by state, blueprint, or text. |
 | `cancel_task` | **Shipped** | Cancel a non-terminal Task, close its pending Inbox item, and fence late execution updates. The ledger cancellation and the retried worker stop are reported separately. Does not undo external effects. |
+| `subscription_usage` | **Shipped, opt-in** | Read-only quota snapshots from Prometheus for the worker default and configured Task model profiles. Reports remaining percentages, regular refresh times and Codex banked reset count/earliest expiry when available. No arguments; no reset, purchase, or Task mutation. |
 | `list_blueprints` | **Proposed** | Discovery stays on `inspect_manolo`, which lists task Blueprints and their short descriptions plus resolvable profiles. |
 | `create_trigger` / `list_triggers` / `disable_trigger` | **Proposed** | No trigger engine ships in this slice. |
+
+### Subscription-aware scheduling
+
+On a `model-proxy` worker, set `MANOLO_SUBSCRIPTION_PROMETHEUS_URL` to the root URL of internal Prometheus and
+`MANOLO_SUBSCRIPTION_MODEL_MAP` to a JSON object mapping exact proxy model IDs to `codex`, `opencode-go`, `zai`, or `agy`.
+For example: `{"gpt-6.2-sol":"codex","opencode-go/deepseek-v4.1-flash":"opencode-go"}`. Omit both variables to leave the tool off.
+The worker sends a fixed instant query for Manolo's `cliproxy_quota_*` series. No proxy management key, arbitrary PromQL,
+raw Prometheus labels, or account identities enter the tool. Multiple accounts and Antigravity model groups are not summed.
+
+Use the snapshot to choose a suitable subscription profile for flexible new work, or use `create_task.notBefore` for a
+known regular refresh. Keep explicit choices and existing Task pins. Unknown, stale, or unmapped quota is not exhaustion
+and does not authorize paid fallback. Antigravity may return cached provider data even when the proxy fetch is recent.
+Before an expiring banked reset, recheck between batches and ask the owner to redeem it if useful for requested work.
+Banked resets are not regular refreshes, and the tool neither redeems them nor sends unattended expiry notifications.
+Quota is advisory: the Task scheduler does not automatically pause, reroute, or launch work based on these readings.
 
 ## Task: execute and communicate about its own work
 

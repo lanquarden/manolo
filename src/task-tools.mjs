@@ -85,7 +85,7 @@ const idempotency = (...parts) => createHash('sha256').update(JSON.stringify(par
 // a pinned revision for the child's workspace and exact tool names (throwing if the revision cannot be read).
 export function installTasks(registry, {
   store, scopeOfTurn, scopeOfOwner, cfg, model, thinkingLevel, models, profiles = new Map(), Turns, redact,
-  blueprints = new Map(), taskGit, activeGlobalContext, readGlobalContext, now = () => Date.now(),
+  blueprints = new Map(), taskGit, activeGlobalContext, readGlobalContext, subscriptionUsage, now = () => Date.now(),
 }) {
   let harness;
   // A watcher belongs to one admitted submission, not to an execution identity. A continued execution that admits a newer
@@ -528,9 +528,15 @@ export function installTasks(registry, {
     },
   });
 
+  const subscriptionTool = subscriptionUsage && defineTool({
+    name: 'subscription_usage', callers: ['model'], replay: 'safe',
+    description: 'Read recent proxy subscription quota windows, regular refresh times and Codex banked reset count/earliest expiry, mapped to configured Task profiles. No arguments. Check before choosing profiles for batches of flexible work; recheck between batches. Prefer an appropriate subscription with allowance, or schedule non-urgent work with create_task.notBefore at a known refresh. Unknown or stale is not exhausted. Preserve explicit user choices and pinned Tasks; never silently use paid API. A banked reset is not an automatic refresh: tell the owner before it expires if useful for requested work, ask them to redeem it, and verify fresh quota before another batch. Never create work just to consume allowance.',
+    parameters: schema({}),
+    async execute() { return toolResult(await subscriptionUsage()); },
+  });
   const orchestrator = defineExtension({
     name: 'manolo-task-orchestrator',
-    tools: [createTask, listTasks, getTask, cancelTask],
+    tools: [createTask, listTasks, getTask, cancelTask, ...(subscriptionTool ? [subscriptionTool] : [])],
   });
   const worker = defineExtension({
     name: 'manolo-task-worker',
