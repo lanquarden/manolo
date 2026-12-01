@@ -14,6 +14,7 @@ const otherSha = 'b'.repeat(40);
 const run = { id: 101, event: 'push', head_branch: 'main', head_sha: sha, path: '.github/workflows/ci.yaml',
   head_repository: { full_name: repo }, status: 'completed', conclusion: 'failure' };
 const job = { run_id: run.id, head_sha: sha, name: 'Workspace artifact (signed)', status: 'completed', conclusion: 'success' };
+const nextJob = { ...job, name: 'Next workspace artifact (signed)' };
 const comparison = { status: 'ahead', base_commit: { sha }, merge_base_commit: { sha } };
 const artifact = { manifest: { revision: sha, backend: 'c'.repeat(64), bundleId: 'd'.repeat(64) },
   assets: { 'index.html': 'QQ==' }, approval: 'e'.repeat(86), signature: 'f'.repeat(86) };
@@ -56,7 +57,7 @@ if (api) {
 }
 `;
 
-function invoke({ args = [sha], runs = [run], jobs = [job], compare = comparison, payload = bundle, kubeExit } = {}) {
+function invoke({ args = [sha], runs = [run], jobs = [job, nextJob], compare = comparison, payload = bundle, kubeExit } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'preview-ui-test-'));
   try {
     for (const command of ['gh', 'kubectl']) {
@@ -130,6 +131,20 @@ for (const [label, options, lastCall, error] of [
     assert.equal(result.calls.at(-1)?.args[0], lastCall);
   });
 }
+
+test('a failed signed Next job cannot block retrieving the successful legacy artifact (or vice versa)', () => {
+  const failed = job => ({ ...job, conclusion: 'failure' });
+  const legacy = invoke({ jobs: [job, failed(nextJob)] });
+  assert.equal(legacy.status, 0, legacy.stderr);
+  assert.equal(legacy.calls.at(-1).stdin, bundle);
+  const next = invoke({ args: ['--next', sha], payload: nextBundle, jobs: [failed(job), nextJob] });
+  assert.equal(next.status, 0, next.stderr);
+  assert.equal(next.calls.at(-1).stdin, nextBundle);
+  const wrongJob = invoke({ args: ['--next', sha], payload: nextBundle, jobs: [job, failed(nextJob)] });
+  assert.notEqual(wrongJob.status, 0);
+  assert.match(wrongJob.stderr, /no successful Next workspace artifact/);
+  assert.ok(wrongJob.calls.every(call => call.command === 'gh'));
+});
 
 test('preview-ui --next downloads the Next artifact for the same verified SHA', () => {
   const result = invoke({ args: ['--next', sha], payload: nextBundle });

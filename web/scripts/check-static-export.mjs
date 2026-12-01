@@ -49,10 +49,8 @@ const TAG = /<(script|link)\b([^>]*)>/gi;
 const attribute = (name, attributes) =>
   new RegExp(`\\b${name}\\s*=\\s*["']([^"']*)["']`, "i").exec(attributes)?.[1];
 
-// An empty, in-page, scheme-qualified (`https:`, `data:`, `mailto:`) or protocol-relative value is not a local file the
-// export can get wrong. Everything else is a path this origin has to answer.
-const isLocal = (value) =>
-  value.length > 0 && !value.startsWith("#") && !/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(value);
+// Script and link assets must be served by the relay. Reject external and non-HTTP schemes outright as well.
+const nonLocal = /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i;
 
 const isPrefixed = (value) => value === prefix || value.startsWith(`${prefix}/`);
 
@@ -73,7 +71,8 @@ for (const path of files) {
 
   for (const [, tag, attributes] of html.matchAll(TAG)) {
     const source = attribute(tag.toLowerCase() === "script" ? "src" : "href", attributes);
-    if (source === undefined || !isLocal(source)) continue;
+    if (source === undefined) continue;
+    if (nonLocal.test(source.trim())) throw new Error(`${name}: <${tag}> refers to a remote or non-local asset: ${source}`);
     if (!isPrefixed(source)) {
       const why = packaged
         ? source.startsWith(`${basePath}/`) || source === basePath

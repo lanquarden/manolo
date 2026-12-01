@@ -76,8 +76,9 @@ After a merge to `main`, the **Workspace artifact (signed)** job signs and uploa
 
 ## Preview Next.js on Pepijn
 
-The **Workspace artifact (signed)** job also publishes
-`workspace-next-<full merged sha>`. The first preview needs a compatible
+The separate **Next workspace artifact (signed)** job publishes
+`workspace-next-<full merged sha>` without blocking the legacy signing job.
+The first preview needs a compatible
 relay and worker rollout with Next artifact support; it does not work on an
 older image. Leave `/` on the legacy workspace. From the operator workstation:
 

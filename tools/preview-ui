@@ -8,6 +8,12 @@ if [[ $# != 1 || ! ${1:-} =~ ^[0-9a-f]{40}$ ]]; then
   exit 2
 fi
 sha=$1
+job='Workspace artifact (signed)'
+artifact=workspace-$sha
+if [[ $next == true ]]; then
+  job='Next workspace artifact (signed)'
+  artifact=workspace-next-$sha
+fi
 repo=lanquarden/manolo
 api=repos/$repo
 export GH_PROMPT_DISABLED=1
@@ -34,21 +40,18 @@ runs=$(github "$api/actions/workflows/ci.yaml/runs?branch=main&head_sha=$sha&per
 
 run_id=
 while IFS= read -r candidate; do
-  # Image runs independently; the workflow's overall conclusion is irrelevant.
+  # Other jobs run independently; the workflow's overall conclusion is irrelevant.
   matched=$(github "$api/actions/runs/$candidate/jobs?filter=latest&per_page=100" --paginate --slurp |
-    jq -r --arg sha "$sha" --arg run "$candidate" '
+    jq -r --arg sha "$sha" --arg run "$candidate" --arg job "$job" '
       any(.[].jobs[]; (.run_id | tostring) == $run and .head_sha == $sha and
-        .name == "Workspace artifact (signed)" and .status == "completed" and .conclusion == "success")
+        .name == $job and .status == "completed" and .conclusion == "success")
     ') || fail "could not inspect jobs for run $candidate"
   if [[ $matched == true ]]; then
     run_id=$candidate
     break
   fi
 done <<<"$runs"
-[[ -n $run_id ]] || fail "no successful Workspace artifact (signed) job on main for $sha"
-
-artifact=workspace-$sha
-if [[ $next == true ]]; then artifact=workspace-next-$sha; fi
+[[ -n $run_id ]] || fail "no successful $job job on main for $sha"
 temp=$(mktemp -d "${TMPDIR:-/tmp}/manolo-preview-ui.XXXXXXXX")
 trap 'rm -rf -- "$temp"' EXIT
 trap 'exit 130' INT
