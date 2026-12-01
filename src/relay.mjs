@@ -25,6 +25,7 @@ import { admittedRoom, roomBotUsername } from './telegram-room.mjs';
 import { createTelegramXmppTransport } from './telegram-xmpp.mjs';
 import { createTypingActivity } from './typing-activity.mjs';
 import { createWebSessions } from './web-session.mjs';
+import { createNextWorkspace } from './relay-next-workspace.mjs';
 import { createRelayWorkspace } from './relay-workspace.mjs';
 import { GLOBAL_CONTEXT_WIRE_LIMIT, validateGlobalFiles } from './global-context.mjs';
 import { WORKSPACE_PATH, WORKSPACE_WIRE_LIMIT } from './workspace-release.mjs';
@@ -41,6 +42,15 @@ const isLoopback = host => host === '127.0.0.1' || host === '::1' || host === 'l
 const loopbackOnly = [webHost, internalHost, deviceHost].every(isLoopback);
 if (demo && !loopbackOnly && !demoNetwork) throw new Error('MANOLO_DEMO requires loopback listeners or MANOLO_DEMO_ALLOW_NETWORK=1');
 if (demo && !loopbackOnly) console.warn('WARNING: weak demo passwords on a non-loopback listener; use only for an isolated smoke test');
+// Experimental: a locally built Next static export served at /next-workspace/ instead of only through the signed workspace
+// release. It is opt-in by directory, refuses to exist outside the demo posture, and is unrelated to the signed shell at
+// `/`, which is unchanged. The constructor reads and validates the export once, so a bad build fails startup, not a page.
+const nextWorkspace = process.env.MANOLO_NEXT_WORKSPACE_DIR !== undefined && process.env.MANOLO_NEXT_WORKSPACE_DIR !== ''
+  ? createNextWorkspace({ dir: process.env.MANOLO_NEXT_WORKSPACE_DIR, demo, loopback: isLoopback(webHost) })
+  : undefined;
+if (nextWorkspace) {
+  console.log(`next-workspace serving ${nextWorkspace.assetCount} assets from ${nextWorkspace.root} (unsigned local build, demo only)`);
+}
 // The owner grammar is shared (`src/principal.mjs`) and it is not the bare identifier grammar: a paired device is admitted
 // as `device:<subject>` and a messaging turn as `telegram:<userId>`/`discord:<userId>`, so anything that reaches a worker
 // as an owner has to be a bounded principal. Nothing here derives an owner from a request body; this only refuses a
@@ -1012,6 +1022,9 @@ async function web(req, res, path, search = '') {
     }
     return respond(res, 401, { error: 'Sign in as an owner' }, { 'www-authenticate': 'Basic realm="Manolo", charset="UTF-8"' });
   }
+  // The Next experiment answers only `/next-workspace…`, only after the owner check above, and answers every path in that
+  // prefix itself - including a 404 - so nothing unresolved can fall through to another surface.
+  if (nextWorkspace?.handles(path)) return nextWorkspace.serve(req, res, path, search);
   if (req.method === 'GET' && path === '/api/session') {
     return respond(res, 200, { user: owner.name, agent: owner.agent, via: owner.via, browser: browserUrls.has(owner.agent) });
   }

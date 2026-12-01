@@ -16,6 +16,33 @@ node tools/local-workspace-preview.mjs "$preview/workspace.json"
 
 Open the printed loopback URL in a disposable browser profile with no real credentials. The preview serves only the bundle, pinned vendor assets, and empty fixtures; it does not proxy to any relay or worker. Use CI's browser tests for interactions that need a backend. The unsigned bundle is untrusted browser code and is not installable on Pepijn.
 
+## Try the Next.js workspace spike locally
+
+The spike is an alternate screen for the loopback demo. It does not replace
+`/` or change the signed update format above. From the repository root:
+
+```sh
+mise install
+mise exec -- npm ci
+mise exec -- npm --prefix web ci
+mise exec -- npm --prefix web run lint
+NEXT_TELEMETRY_DISABLED=1 mise exec -- npm --prefix web run typecheck
+NEXT_TELEMETRY_DISABLED=1 mise exec -- npm --prefix web run build
+MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" mise exec -- npm run demo
+```
+
+Sign in at the printed URL with `owner` / `owner`, then open `/next-workspace/`
+on that same origin. The relay serves the production static export; no Next.js
+server is running. To exercise the built export in Chromium:
+
+```sh
+MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" mise exec -- node --test test/next-workspace.test.mjs
+```
+
+This path is not a Pepijn preview. Before switching the default UI, the
+production artifact format must support signed Next.js builds and the operator
+must verify no-restart activation and rollback on Pepijn.
+
 ## Bootstrap once
 
 Enable `inPlaceUpdates` on Pepijn in Helm and roll the relay and worker with the **same verified image digest** containing workspace update support. Set Helm `workspacePublicKey` to the trusted Ed25519 public key (the JWK `x` value) matching the main workspace job's `MANOLO_WORKSPACE_SIGNING_KEY` secret. Check that both workloads are ready on that digest with the intended key and that the baked workspace loads. Only the public key belongs in the workloads; keep the signing key out of the cluster and agent workspace.

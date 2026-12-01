@@ -54,6 +54,21 @@ jobs:
             exit 1
           fi
 
+      - name: Install Next.js workspace dependencies
+        run: npm --prefix web ci
+      - name: Lint the Next.js workspace
+        run: npm --prefix web run lint
+      - name: Type-check the Next.js workspace
+        env:
+          NEXT_TELEMETRY_DISABLED: '1'
+        run: npm --prefix web run typecheck
+      - name: Test the Next.js static export through the relay
+        env:
+          NEXT_TELEMETRY_DISABLED: '1'
+        run: |
+          npm --prefix web run build
+          MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test --test-timeout=120000 test/next-workspace.test.mjs
+
   image:
     name: Image
     if: github.event_name != 'pull_request'

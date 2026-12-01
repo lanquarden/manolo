@@ -1,0 +1,12 @@
+# The Next build output. `web/out` is the static export the relay serves and must never be committed.
+/.next/
+/out/
+/next-env.d.ts
+*.tsbuildinfo
+
+# A nested install; the root lockfile does not cover this package.
+/node_modules/
+
+# Local build and test noise.
+.DS_Store
+*.log
