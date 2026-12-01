@@ -8,7 +8,8 @@
  * Trimmed for Manolo's CSP. Upstream is built on `use-stick-to-bottom`, whose Content element renders inline style
  * properties (`height`, `width`, `scrollbar-gutter`); `style-src 'self'` refuses those, so the scroll container is a plain
  * element whose classes carry the same layout. The exported component names, props, `role="log"` and Tailwind classes are
- * kept, and the auto-scroll behaviour is reimplemented with `scrollTop` plus `ResizeObserver` instead of the library.
+ * kept. Reversing the scroll container's single child makes the latest end the natural scroll origin, without reversing
+ * the messages' DOM or reading order.
  */
 
 import { ArrowDownIcon } from "lucide-react";
@@ -17,7 +18,6 @@ import {
   createContext,
   useCallback,
   useContext,
-  useEffect,
   useRef,
   useState,
 } from "react";
@@ -28,7 +28,6 @@ type ConversationContextValue = {
   isAtBottom: boolean;
   scrollToBottom: () => void;
   scrollRef: RefObject<HTMLDivElement | null>;
-  stickToBottomRef: RefObject<boolean>;
   handleScroll: () => void;
 };
 
@@ -48,27 +47,20 @@ export type ConversationProps = ComponentProps<"div">;
 
 export const Conversation = ({ className, children, ...props }: ConversationProps) => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const stickToBottomRef = useRef(true);
   const [isAtBottom, setIsAtBottom] = useState(true);
 
   const scrollToBottom = useCallback(() => {
-    const element = scrollRef.current;
-    if (element) element.scrollTop = element.scrollHeight;
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
   }, []);
 
   const handleScroll = useCallback(() => {
     const element = scrollRef.current;
-    if (!element) return;
-    // Fewer than 8px from the end still counts as the bottom, so a rounding difference does not unlatch the transcript.
-    const atBottom = element.scrollHeight - element.scrollTop - element.clientHeight <= 8;
-    stickToBottomRef.current = atBottom;
-    setIsAtBottom(atBottom);
+    // A column-reverse scroller starts at 0 and uses negative offsets for older content.
+    if (element) setIsAtBottom(element.scrollTop >= -8);
   }, []);
 
   return (
-    <ConversationContext.Provider
-      value={{ isAtBottom, scrollToBottom, scrollRef, stickToBottomRef, handleScroll }}
-    >
+    <ConversationContext.Provider value={{ isAtBottom, scrollToBottom, scrollRef, handleScroll }}>
       <div
         className={cn("relative flex-1 overflow-y-hidden", className)}
         role="log"
@@ -90,33 +82,18 @@ export const ConversationContent = ({
   scrollClassName,
   ...props
 }: ConversationContentProps) => {
-  const { handleScroll, scrollRef, stickToBottomRef } = useConversation();
-  const contentRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    const scrollElement = scrollRef.current;
-    const contentElement = contentRef.current;
-    if (!scrollElement || !contentElement) return;
-    const stick = () => {
-      if (stickToBottomRef.current) scrollElement.scrollTop = scrollElement.scrollHeight;
-    };
-    stick();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(stick);
-    observer.observe(contentElement);
-    return () => observer.disconnect();
-  }, [scrollRef, stickToBottomRef]);
+  const { handleScroll, scrollRef } = useConversation();
 
   return (
     <div
       className={cn(
-        "h-full w-full overflow-y-auto [scrollbar-gutter:stable_both-edges]",
+        "flex h-full w-full flex-col-reverse overflow-y-auto [scrollbar-gutter:stable_both-edges]",
         scrollClassName
       )}
       onScroll={handleScroll}
       ref={scrollRef}
     >
-      <div className={cn("flex flex-col gap-8 p-4", className)} {...props}>
+      <div className={cn("flex min-h-full shrink-0 flex-col gap-8 p-4", className)} {...props}>
         {children}
       </div>
     </div>
@@ -177,6 +154,7 @@ export const ConversationScrollButton = ({
           "absolute bottom-4 left-[50%] translate-x-[-50%] rounded-full",
           className
         )}
+        aria-label="Jump to latest messages"
         onClick={handleScrollToBottom}
         size="icon"
         type="button"

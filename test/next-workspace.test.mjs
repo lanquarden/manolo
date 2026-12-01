@@ -502,7 +502,17 @@ test('the built Next export signs in and completes a fixture chat turn through t
   })()`), 'chat and code use thin scrollbars with transparent tracks without clipping long code lines');
 
   // On a phone-sized viewport the composer must scroll inside the textarea, not push Send out of view.
-  await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 600, deviceScaleFactor: 1, mobile: false });
+  await send('Emulation.setDeviceMetricsOverride', { width: 360, height: 600, deviceScaleFactor: 1, mobile: true });
+  const mobileLayout = await run(`(() => {
+    const { left, right } = document.querySelector('.workspace-chat').getBoundingClientRect();
+    const code = document.querySelector('#chat-panel pre > code.language-js').parentElement;
+    return {
+      viewportWidth: innerWidth, pageWidth: document.documentElement.scrollWidth,
+      chatFits: left >= 0 && right <= 361,
+      codeScrolls: code.scrollWidth > code.clientWidth,
+    };
+  })()`);
+  assert.deepEqual(mobileLayout, { viewportWidth: 360, pageWidth: 360, chatFits: true, codeScrolls: true });
   await run(`document.querySelector('textarea').focus()`);
   await send('Input.insertText', { text: Array.from({ length: 60 }, (_, i) => `Line ${i}`).join('\n') });
   const draftLayout = await run(`(() => {
@@ -512,6 +522,39 @@ test('the built Next export signs in and completes a fixture chat turn through t
       sendVisible: send.getBoundingClientRect().bottom <= innerHeight + 1 };
   })()`);
   assert.deepEqual(draftLayout, { scrolls: true, sendVisible: true });
+
+  const drawer = "document.querySelector('#workspace-menu')";
+  const menuButton = "document.querySelector('[aria-controls=\"workspace-menu\"]')";
+  await waitFor(`Boolean(${drawer}.querySelector('#chat-tab'))`, 'mobile tabs did not move into the drawer');
+  assert.equal(await run(`${drawer}.open`), false);
+  assert.equal(await run(`document.querySelector('#chat-tab').getClientRects().length`), 0);
+  assert.equal(await run(`${menuButton}.checkVisibility()`), true);
+  await run(`${menuButton}.click()`);
+  assert.equal(await run(`${drawer}.matches(':modal') && document.activeElement.id === 'chat-tab'`), true);
+  assert.equal(await run(`${menuButton}.getAttribute('aria-expanded')`), 'true');
+  await run(`document.querySelector('#chat-panel textarea').focus()`);
+  assert.equal(await run(`document.activeElement.id`), 'chat-tab', 'the open drawer makes the background inert');
+  await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+  await waitFor(`${menuButton}.getAttribute('aria-expanded') === 'false'`, 'Escape did not close the drawer');
+  assert.equal(await run(`document.activeElement === ${menuButton}`), true);
+
+  await run(`${menuButton}.click()`);
+  await send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, x: 350, y: 80 });
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, x: 350, y: 80 });
+  await waitFor(`!${drawer}.open`, 'tapping the backdrop did not dismiss the drawer');
+
+  for (const key of ['sessions', 'chat']) {
+    await run(`${menuButton}.click(); document.querySelector('#${key}-tab').click()`);
+    assert.equal(await run(`!${drawer}.open && !document.querySelector('#${key}-panel').hidden`), true);
+  }
+  assert.equal(await run(`document.querySelector('#chat-panel textarea').value.split('\\n').length`), 60,
+    'switching mobile views preserves the chat draft');
+
+  await run(`${menuButton}.click()`);
+  await send('Emulation.setDeviceMetricsOverride', { width: 900, height: 600, deviceScaleFactor: 1, mobile: false });
+  await waitFor(`!${drawer}.open && document.querySelector('#chat-tab').checkVisibility()`, 'the desktop rail did not return');
+  assert.equal(await run(`${menuButton}.checkVisibility()`), false);
 
   // Drop only the first status read. The real relay should receive one submission, and retry should read its same ID.
   await run(`(() => {
@@ -555,9 +598,36 @@ test('the built Next export signs in and completes a fixture chat turn through t
   assert.equal(requests.posts, 1, 'checking status must not submit another turn');
   assert.ok(requests.reads.length >= 2);
   assert.equal(new Set(requests.reads).size, 1, 'checking status must retain the original turn ID');
+  // Reload on a phone: long history should open on the newest reply and follow the bottom even if the composer grows.
+  await send('Emulation.setDeviceMetricsOverride', { width: 360, height: 600, deviceScaleFactor: 1, mobile: true });
   await send('Page.reload');
-  await waitFor(`document.querySelector('[role="log"]')?.innerText.includes(${JSON.stringify('Fixture: ' + recoveryPrompt)})`,
-    'settled chat history did not load across a browser reload');
+  const scroller = "document.querySelector('.chat-scroll')";
+  const bottomGap = `(${scroller}.firstElementChild.getBoundingClientRect().bottom - ${scroller}.getBoundingClientRect().bottom)`;
+  await waitFor(`document.querySelector('[role="log"]')?.innerText.includes(${JSON.stringify('Fixture: ' + recoveryPrompt)})
+    && Boolean(document.querySelector('#chat-usage'))`, 'settled chat history and controls did not load across a browser reload');
+  assert.ok(await run(`${scroller}.scrollHeight > ${scroller}.clientHeight`), 'the loaded history has to overflow');
+  await waitFor(`${bottomGap} <= 1`, 'reloaded chat did not open on the newest reply');
+  const chatHeight = await run(`${scroller}.clientHeight`);
+  await run(`document.querySelector('#chat-panel textarea').focus()`);
+  await send('Input.insertText', { text: 'More lines in the composer\n'.repeat(30) });
+  await waitFor(`${scroller}.clientHeight < ${chatHeight} - 50`, 'a long draft did not resize the transcript');
+  await waitFor(`${bottomGap} <= 1`, 'resizing the transcript with the composer hid the newest reply');
+
+  const jumpButton = "document.querySelector('[aria-label=\"Jump to latest messages\"]')";
+  assert.equal(await run(`Boolean(${jumpButton})`), false);
+  const wheelPoint = await run(`(() => {
+    const { left, top, width, height } = ${scroller}.getBoundingClientRect();
+    return { x: left + width / 2, y: top + height / 2 };
+  })()`);
+  await send('Input.dispatchMouseEvent', { type: 'mouseWheel', ...wheelPoint, deltaX: 0, deltaY: -10_000 });
+  await waitFor(`${bottomGap} > 40 && Boolean(${jumpButton})`, 'could not scroll up to read older messages');
+  assert.ok(await run(`(() => {
+    const first = ${scroller}.querySelector('[data-turn-id]');
+    return first.innerText.includes(${JSON.stringify(prompt)}) &&
+      Math.abs(first.getBoundingClientRect().top - ${scroller}.getBoundingClientRect().top) < 16;
+  })()`), 'the oldest turn is still first and reachable at the top');
+  await run(`${jumpButton}.click()`);
+  await waitFor(`${bottomGap} <= 1 && !${jumpButton}`, 'jump to latest did not return to the bottom');
   assert.equal(await run(`document.documentElement.dataset.theme`), 'solarized-dark', 'the legacy theme key survives reload');
   assert.deepEqual(security, [], 'the page was served with a CSP that blocked part of it');
 });
