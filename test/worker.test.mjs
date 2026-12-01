@@ -813,6 +813,53 @@ test('an invalid or credential bash environment name fails startup', { timeout: 
   assert.match(worker.logs(), /MANOLO_BASH_TIMEOUT_SECONDS/);
 });
 
+test('subscription_usage is offered only to orchestrating turns and reads quota through the real tool', { timeout: 15_000 }, async t => {
+  const dir = await dataDir(t);
+  let queries = 0;
+  const mock = createServer(async (req, res) => {
+    const request = new URL(req.url, 'http://local.invalid');
+    const json = data => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(data)); };
+    if (request.pathname === '/v1/models') return json({ data: [{ id: 'gpt-test', context_length: 64_000, max_completion_tokens: 8000 }] });
+    if (request.pathname === '/api/v1/query') {
+      queries++;
+      assert.equal(req.headers.authorization, undefined);
+      assert.match(request.searchParams.get('query'), /namespace="manolo"/);
+      const sample = (name, value, labels = {}) => ({ metric: { __name__: `cliproxy_quota_${name}`, namespace: 'manolo',
+        plugin_id: 'cpa-prometheus', provider: 'codex', auth_index: '0011223344556677', ...labels }, value: [1, value] });
+      return json({ status: 'success', data: { resultType: 'vector', result: [
+        sample('last_success_timestamp_seconds', String(Date.now() / 1000)),
+        sample('remaining_ratio', '0.55', { window: 'five_hour' }), sample('reset_credits', '1'),
+      ] } });
+    }
+    const body = await new Response(req).json();
+    const allowed = body.tools?.some(tool => tool.function?.name === 'subscription_usage');
+    const output = body.messages.findLast(message => message.role === 'tool');
+    const delta = output ? { content: output.content } : allowed
+      ? { tool_calls: [{ index: 0, id: 'quota-call', type: 'function', function: { name: 'subscription_usage', arguments: '{}' } }] }
+      : { content: 'No quota tool' };
+    const chunk = (delta, finish_reason) => `data: ${JSON.stringify({ id: 'chunk', choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(chunk({ role: 'assistant', ...delta }, null) + chunk({}, allowed && !output ? 'tool_calls' : 'stop') + 'data: [DONE]\n\n');
+  }).listen(0, '127.0.0.1');
+  await once(mock, 'listening');
+  t.after(() => mock.close());
+  const origin = `http://127.0.0.1:${mock.address().port}`;
+  const url = await launch(t, dir, {
+    MANOLO_MODE: 'live', MANOLO_PROVIDER: 'model-proxy', MANOLO_MODEL: 'gpt-test',
+    MANOLO_MODEL_PROXY_URL: `${origin}/v1`, MANOLO_MODEL_PROXY_KEY: 'synthetic-proxy-key',
+    MANOLO_SUBSCRIPTION_PROMETHEUS_URL: origin, MANOLO_SUBSCRIPTION_MODEL_MAP: '{"gpt-test":"codex"}',
+  }).start();
+  expectPending(await put(url, 'quota-hidden', 'plain-chat', 'Check the quota.'));
+  assert.equal((await settled(url, 'quota-hidden')).text, 'No quota tool');
+  assert.equal(queries, 0);
+  expectPending(await put(url, 'quota-offered', 'orchestrating-chat', 'Check the quota.', workEnabled));
+  const result = await settled(url, 'quota-offered');
+  const account = JSON.parse(result.text).subscriptions[0].accounts[0];
+  assert.equal(account.windows[0].remainingPercent, 55);
+  assert.equal(account.bankedResets.count, 1);
+  assert.equal(queries, 1);
+});
+
 test('a chat profile survives worker restart without changing an active run', { timeout: 15_000 }, async t => {
   const dir = await dataDir(t);
   const bundles = join(dir, 'bundles');
