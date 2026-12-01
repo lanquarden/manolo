@@ -602,6 +602,13 @@ const chatPanel = byId('chat-panel');
 const sendButton = byId('send-chat');
 const checkButton = byId('check-turn');
 const refreshHistoryButton = byId('refresh-chat');
+const chatModels = byId('chat-model-controls');
+const chatProfile = byId('chat-model');
+const modelStatus = byId('chat-model-status');
+const CHAT_SETTINGS = '/api/chat/settings';
+let profileSaving = false;
+let settingsRequest = 0;
+let savedProfile = null;
 const HISTORY_LIMIT = 30;
 let turns = new Map();
 let unconfirmedTurn;
@@ -637,7 +644,8 @@ function setChatBusy(busy) {
   const pending = pendingTurn();
   // Serialize history loads, submits and checks; a snapshot can't overwrite a newer reply.
   refreshHistoryButton.disabled = busy;
-  sendButton.disabled = busy || !historyLoaded || Boolean(pending);
+  sendButton.disabled = busy || profileSaving || !historyLoaded || Boolean(pending);
+  chatProfile.disabled = busy || profileSaving || Boolean(pending) || chatProfile.options.length < 2;
   checkButton.disabled = busy;
   checkButton.hidden = !pending;
 }
@@ -646,6 +654,72 @@ function idleChatStatus() {
   if (pendingTurn()) return 'A reply is pending. Use “Check reply” before sending another message.';
   return '';
 }
+
+const tokenCount = value => Number.isSafeInteger(value) && value >= 0;
+const formatTokens = new Intl.NumberFormat().format;
+
+function usageText(usage) {
+  const counts = [usage?.input, usage?.output, usage?.cacheRead, usage?.cacheWrite];
+  return counts.every(tokenCount)
+    ? counts.map((n, i) => `${['Uncached in', 'Out', 'Cache read', 'Cache write'][i]} ${formatTokens(n)}`).join(' · ')
+    : 'No token usage reported';
+}
+
+function contextText(context) {
+  if (!tokenCount(context?.tokens)) return '';
+  const size = `Context ≈${formatTokens(context.tokens)}`;
+  const limit = tokenCount(context.window) && context.window > 0
+    ? ` / ${formatTokens(context.window)} (${Math.round(100 * context.tokens / context.window)}%)` : '';
+  return `${size}${limit} tokens${context.compacting ? ' · Compacting' : ''}`;
+}
+
+const profileLabel = ({ model, thinkingLevel }) => `${model}${thinkingLevel ? ` · ${thinkingLevel}` : ''}`;
+
+async function refreshChatSettings({ feedback = '' } = {}) {
+  const request = ++settingsRequest;
+  try {
+    const state = await api(CHAT_SETTINGS);
+    if (request !== settingsRequest) return;
+    const { default: defaultModel, profiles, profile, usage, context } = state;
+    const options = [new Option(`Default · ${profileLabel(defaultModel)}`, ''),
+      ...profiles.map(item => new Option(`${item.id} · ${profileLabel(item)}`, item.id))];
+    const unavailable = profile !== null && !profiles.some(item => item.id === profile);
+    if (unavailable) options.push(new Option(`${profile} (unavailable)`, profile));
+    savedProfile = profile;
+    chatProfile.replaceChildren(...options);
+    chatProfile.value = profile ?? '';
+    byId('chat-context').textContent = contextText(context);
+    byId('chat-usage').textContent = `Conversation total: ${usageText(usage)}`;
+    modelStatus.textContent = feedback || (unavailable ? 'Choose an available profile before sending.' : '');
+    chatModels.hidden = false;
+  } catch {
+    if (request === settingsRequest && !chatModels.hidden) {
+      modelStatus.textContent = feedback || 'Model settings and usage could not be refreshed.';
+    }
+  } finally {
+    setChatBusy(chatBusy);
+  }
+}
+
+chatProfile.addEventListener('change', async () => {
+  const profile = chatProfile.value || null;
+  profileSaving = true;
+  ++settingsRequest;
+  setChatBusy(chatBusy);
+  let feedback;
+  try {
+    await api(CHAT_SETTINGS, 'PUT', { profile });
+    savedProfile = profile;
+    feedback = 'Saved for the next turn.';
+  } catch (error) {
+    chatProfile.value = savedProfile ?? '';
+    feedback = error.status === 409 ? 'That model profile is no longer available.' : failure(error);
+  } finally {
+    await refreshChatSettings({ feedback });
+    profileSaving = false;
+    setChatBusy(chatBusy);
+  }
+});
 
 function scrollChatToEnd() {
   if (!chatPanel.hidden) transcript.scrollTop = transcript.scrollHeight;
@@ -974,6 +1048,36 @@ function pendingActivityLabel(activity) {
   return 'Reply pending.';
 }
 
+function stepText(step) {
+  const status = step.status === 'error' ? ' · Failed' : step.status === 'aborted' ? ' · Aborted' : '';
+  return `${step.model}${status} — ${usageText(step.usage)}`;
+}
+
+function renderTurnUsage(id) {
+  const details = document.createElement('details');
+  details.className = 'model-usage';
+  const status = textNode('p', '');
+  status.setAttribute('role', 'status');
+  const steps = document.createElement('ol');
+  details.append(textNode('summary', 'Token usage'), status, steps);
+  let loading = false;
+  let loaded = false;
+  details.addEventListener('toggle', async () => {
+    if (!details.open || loading || loaded) return;
+    loading = true;
+    status.textContent = 'Loading token usage…';
+    try {
+      const { steps: rows, usage, truncated } = await api(`/api/turns/${encodeURIComponent(id)}/usage`);
+      status.textContent = `${truncated ? 'Shown steps only' : 'Model steps total'}: ${usageText(usage)}`;
+      steps.replaceChildren(...rows.map(step => textNode('li', stepText(step))));
+      loaded = true;
+    } catch (error) {
+      status.textContent = error.status === 404 ? 'Token usage is unavailable for this turn.' : 'Could not load token usage. Reopen to retry.';
+    } finally { loading = false; }
+  });
+  return details;
+}
+
 function renderChatAnswer({ id, status, activity, reply, tools, live }) {
   const answer = document.createElement('div');
   answer.className = 'chat-answer';
@@ -994,6 +1098,7 @@ function renderChatAnswer({ id, status, activity, reply, tools, live }) {
       if (live.retry) answer.append(textNode('div', 'Retrying the model request…', 'chat-turn-state'));
     }
   }
+  if (status === 'done' || status === 'failed') answer.append(renderTurnUsage(id));
   return answer;
 }
 
@@ -1131,6 +1236,7 @@ async function refreshHistory() {
     turns = saved;
     historyLoaded = true;
     renderHistory();
+    if (!profileSaving) void refreshChatSettings();
     if (pendingTurn()) sessionsPollUntil = performance.now() + POLL_WINDOW_MS;
     void refreshSessions({ afterCurrent: true });
     void refreshTaskNotices();
@@ -1184,6 +1290,7 @@ async function runTurn(turn, submit) {
     recordTurnStatus(id, result);
     // Stream while the turn runs: poll the relay faster than history refreshes, but never more than the window.
     const deadline = performance.now() + POLL_WINDOW_MS;
+    let nextSettingsRefresh = performance.now() + 5000;
     sessionsPollUntil = deadline;
     void refreshSessions({ afterCurrent: true });
     while (result.status === 'pending') {
@@ -1195,7 +1302,12 @@ async function runTurn(turn, submit) {
       result = await api(path, 'GET', undefined, Math.max(1_000, Math.min(REQUEST_TIMEOUT_MS, left)));
       recordTurnStatus(id, result);
       if (result.status !== 'pending') void refreshSessions({ afterCurrent: true });
+      else if (!chatModels.hidden && performance.now() >= nextSettingsRefresh) {
+        nextSettingsRefresh = performance.now() + 5000;
+        void refreshChatSettings();
+      }
     }
+    if (result.status !== 'pending') void refreshChatSettings();
     chatStatus.textContent = idleChatStatus();
   } catch (error) {
     const rejected = error.status >= 400 && error.status < 500 && ![408, 429].includes(error.status);
@@ -1318,7 +1430,7 @@ chatInput.addEventListener('keydown', (event) => {
 chatForm.addEventListener('submit', (event) => {
   event.preventDefault();
   const text = chatInput.value.trim();
-  if (chatBusy || !historyLoaded || pendingTurn() || !text) return;
+  if (chatBusy || profileSaving || !historyLoaded || pendingTurn() || !text) return;
   // A retry of a submission whose answer was lost is the same turn: the ID this browser already persisted is what the
   // worker admitted under, so reusing it is what makes the retry idempotent instead of a second turn. Text that has changed
   // since is a different submission and gets a different ID.
@@ -1508,6 +1620,12 @@ function renderBlueprints(blueprints) {
 function renderCapabilities(state) {
   byId('capability-instructions').textContent = state.agent?.instructions || '(none)';
   renderBlueprints(state.blueprints ?? []);
+  capabilityList('capability-profiles', state.profiles ?? [], 'No named model profiles configured.', profile => {
+    const item = document.createElement('li');
+    item.append(textNode('strong', profile.id), textNode('span', profileLabel(profile), 'badge'));
+    if (profile.description) item.append(textNode('p', profile.description, 'capability-detail'));
+    return item;
+  });
   capabilityList('capability-skills', state.skills ?? [], 'No skills found.', skill => {
     const item = document.createElement('li');
     item.append(textNode('span', skill.name, 'capability-name'), textNode('span', 'SKILL.md', 'badge'));
@@ -1832,6 +1950,7 @@ const taskTranscriptList = byId('task-transcript');
 const taskTranscriptToggle = byId('task-transcript-toggle');
 const taskTranscriptDetails = byId('task-transcript-details');
 const taskTranscriptStatus = byId('task-transcript-status');
+const taskTranscriptUsage = byId('task-transcript-usage');
 const taskTranscriptEntries = byId('task-transcript-entries');
 let taskTranscriptRequest;
 const taskOutcome = byId('task-outcome');
@@ -1871,6 +1990,7 @@ function taskSummary(raw) {
     createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : undefined,
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : undefined,
     blueprint,
+    profile: typeof raw.profile?.id === 'string' && typeof raw.profile?.model === 'string' ? raw.profile : undefined,
     originTurnId: typeof raw.originTurnId === 'string' ? raw.originTurnId : undefined,
     outcome: typeof raw.outcome === 'string' ? raw.outcome : undefined,
     failure: typeof raw.failure === 'string' ? raw.failure : undefined,
@@ -1900,6 +2020,7 @@ function taskMeta(task) {
   const meta = [textNode('span', `Status: ${TASK_STATUS_LABEL.get(task.status) ?? 'Unknown'}`)];
   const add = text => meta.push(textNode('span', text, 'plain-text'));
   add(`Blueprint: ${blueprintLabel(task)}`);
+  if (task.profile) add(`Profile: ${task.profile.id} · ${profileLabel(task.profile)}`);
   if (task.scheduled && task.notBefore) meta.push(textNode('span', `Scheduled for ${new Date(task.notBefore).toLocaleString()}`));
   if (task.blocked) add(`Blocked: ${task.blocked}`);
   if (task.progress) add(`Latest: ${task.progress}`);
@@ -2064,6 +2185,7 @@ function closeTaskTranscript() {
   taskTranscriptDetails.hidden = true;
   taskTranscriptEntries.replaceChildren();
   taskTranscriptStatus.textContent = '';
+  taskTranscriptUsage.hidden = true;
 }
 
 taskTranscriptToggle.addEventListener('click', async () => {
@@ -2076,7 +2198,7 @@ taskTranscriptToggle.addEventListener('click', async () => {
   taskTranscriptStatus.textContent = 'Loading detailed transcript…';
   const url = `${TASKS_PATH}/${encodeURIComponent(id)}`;
   try {
-    const { entries, truncated } = await api(`${url}?details=1`);
+    const { entries, truncated, usage, context, model, thinkingLevel } = await api(`${url}?details=1`);
     if (taskTranscriptRequest !== request) return;
     if (!Array.isArray(entries)) throw new Error('Unexpected Task transcript');
     taskTranscriptEntries.replaceChildren(...entries.map(entry => {
@@ -2084,8 +2206,12 @@ taskTranscriptToggle.addEventListener('click', async () => {
       if (entry.role !== 'event') row.append(textNode('strong', entry.role === 'assistant' ? 'Manolo' : 'Task'));
       if (entry.tools?.length) row.append(renderTools(entry.tools, image => `${url}?image=${image.entryId}.${image.index}`));
       if (entry.text) row.append(textNode('div', entry.text, 'plain-text'));
+      if (entry.step) row.append(textNode('p', stepText(entry.step), 'model-usage'));
       return row;
     }));
+    taskTranscriptUsage.hidden = !context;
+    taskTranscriptUsage.textContent = [model && profileLabel({ model, thinkingLevel }), contextText(context),
+      `Execution total: ${usageText(usage)}`].filter(Boolean).join(' · ');
     taskTranscriptStatus.textContent = truncated ? 'This transcript is limited to recent execution history.'
       : entries.length === 0 ? 'No detailed transcript yet.' : '';
   } catch (error) {

@@ -8,6 +8,7 @@ import { getSupportedThinkingLevels } from '@earendil-works/pi-ai';
 import { GITHUB_OPERATING_POLICY, githubRepository, validatePullRequestEvidence } from './github-policy.mjs';
 import { submissionIdentity } from './task-store.mjs';
 import { conversationTranscript, validToolImage } from './tool-transcript.mjs';
+import { conversationUsage, modelLabel } from './model-usage.mjs';
 import { BLUEPRINT_ID, blueprintSnapshot, sealBlueprintSnapshot, verifyBlueprintSnapshot, verifyProfileSnapshot } from './work-blueprints.mjs';
 
 // Durable Tasks inside the pod. The ledger is this process's own database (design §4/S2): this module owns *what* an
@@ -1467,8 +1468,12 @@ export function installTasks(registry, {
     const conversation = execution?.conversationId && await harness.conversation(execution.conversationId, context);
     if (!conversation) return { entries: [], truncated: false };
     // One conversation belongs to one execution, including its corrective and continuation submissions.
-    const page = await conversation.entries({ order: 'descending' }, 200, undefined, context);
-    return conversationTranscript(page, redact);
+    const [page, agent] = await Promise.all([
+      conversation.entries({ order: 'descending' }, 200, undefined, context), conversation.agent(context),
+    ]);
+    const metrics = await conversationUsage(harness, conversation, models, agent.model, context);
+    return { ...conversationTranscript(page, redact), ...metrics,
+      ...(agent.model && { model: redact(modelLabel(agent.model)), thinkingLevel: agent.thinkingLevel }) };
   }
 
   async function transcriptImage(taskId, entryId, index) {
