@@ -1,11 +1,12 @@
 "use client";
 
 import {
-  AppWindow, Boxes, Inbox, LayoutGrid, ListTodo, MessageSquare, Rows3, UserRound,
+  AppWindow, Boxes, Inbox, LayoutGrid, ListTodo, Menu, MessageSquare, Rows3, UserRound, X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { KeyboardEvent } from "react";
 import { Chat } from "@/components/chat";
+import { Button } from "@/components/ui/button";
 import { WorkspaceBrandMark } from "@/components/workspace-brand-mark";
 import { BrowserPanel } from "@/features/browser/browser-panel";
 import { CapabilitiesPanel } from "@/features/capabilities/capabilities-panel";
@@ -27,6 +28,16 @@ const views = [
   { key: "capabilities", label: "Capabilities", icon: Boxes },
 ] as const;
 type View = (typeof views)[number]["key"];
+
+// Match the CSS breakpoint so the rail can move into the drawer when a phone rotates.
+const mobileWidth = "(max-width: 47rem)";
+const isMobileWidth = () => window.matchMedia(mobileWidth).matches;
+const desktopSnapshot = () => false;
+function watchMobileWidth(update: () => void) {
+  const media = window.matchMedia(mobileWidth);
+  media.addEventListener("change", update);
+  return () => media.removeEventListener("change", update);
+}
 
 const themes = { dark: "Dark", "solarized-light": "Solarized Light", "solarized-dark": "Solarized Dark" } as const;
 type Theme = keyof typeof themes;
@@ -76,6 +87,10 @@ export function WorkspaceShell() {
   const [sessionStatus, setSessionStatus] = useState("");
   const [signingOut, setSigningOut] = useState(false);
   const tabs = useRef<Partial<Record<View, HTMLButtonElement | null>>>({});
+  const menu = useRef<HTMLDialogElement>(null);
+  const menuButton = useRef<HTMLButtonElement>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const mobile = useSyncExternalStore(watchMobileWidth, isMobileWidth, desktopSnapshot);
   const theme = useSyncExternalStore(watchTheme, themePreference, defaultTheme);
   const available = views.filter(item => item.key !== "browser" || session?.browser);
 
@@ -91,6 +106,10 @@ export function WorkspaceShell() {
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
+
+  useEffect(() => {
+    if (!mobile) menu.current?.close();
+  }, [mobile]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -137,13 +156,13 @@ export function WorkspaceShell() {
   function openChat() {
     setChatRefresh(value => value + 1);
     selectTab("chat");
-    tabs.current.chat?.focus();
+    (mobile ? menuButton.current : tabs.current.chat)?.focus();
   }
 
   function openTask(id: string) {
     setLinkedTask(id);
     setView("tasks");
-    tabs.current.tasks?.focus();
+    (mobile ? menuButton.current : tabs.current.tasks)?.focus();
   }
 
   function navigateTabs(event: KeyboardEvent<HTMLButtonElement>, current: View) {
@@ -159,14 +178,20 @@ export function WorkspaceShell() {
     tabs.current[next.key]?.focus();
   }
 
-  return <div className="workspace-shell">
+  const rail = (
     <aside className="workspace-rail" aria-label="Workspace">
-      <div className="workspace-brand"><WorkspaceBrandMark /><div><strong>Manolo</strong><span>Household workspace</span></div></div>
+      <div className="workspace-brand"><WorkspaceBrandMark /><div><strong>Manolo</strong><span>Household workspace</span></div>
+        {mobile && <Button className="ml-auto size-11" variant="ghost" size="icon-lg" type="button"
+          aria-label="Close workspace menu" onClick={() => menu.current?.close()}><X aria-hidden="true" /></Button>}
+      </div>
       <div className="workspace-rail-label" aria-hidden="true">Workspace</div>
       <div className="workspace-tabs" role="tablist" aria-label="Workspace views">
         {available.map(({ key, label, icon: Icon }) => <button key={key} type="button" role="tab"
           id={`${key}-tab`} aria-controls={`${key}-panel`} aria-selected={view === key} tabIndex={view === key ? 0 : -1}
-          ref={element => { tabs.current[key] = element; }} onClick={() => selectTab(key)}
+          ref={element => { tabs.current[key] = element; }} onClick={() => {
+            selectTab(key);
+            menu.current?.close();
+          }}
           onKeyDown={event => navigateTabs(event, key)}>
           <Icon aria-hidden="true" className="size-[1.15rem] shrink-0" /><span>{label}</span>
         </button>)}
@@ -184,6 +209,30 @@ export function WorkspaceShell() {
         {sessionStatus && <p role="status" className="workspace-session-status">{sessionStatus}</p>}
       </div>
     </aside>
+  );
+
+  return <div className="workspace-shell">
+    <header className="workspace-mobile-header">
+      <Button ref={menuButton} className="size-11" variant="ghost" size="icon-lg" type="button"
+        aria-label="Open workspace menu" aria-haspopup="dialog" aria-controls="workspace-menu" aria-expanded={mobile && menuOpen}
+        onClick={event => {
+          const drawer = menu.current;
+          if (!drawer || !mobile) return;
+          // Touch browsers don't always focus clicked buttons. Give the dialog a focus target to restore on close.
+          event.currentTarget.focus();
+          drawer.showModal();
+          tabs.current[view]?.focus();
+          setMenuOpen(true);
+        }}><Menu aria-hidden="true" className="size-5" /></Button>
+      <strong>Manolo</strong>
+    </header>
+    {/* A native Sheet-style dialog handles Escape, background inertness and focus under the relay's strict CSP. */}
+    <dialog ref={menu} id="workspace-menu" className="workspace-menu" aria-label="Workspace menu"
+      onClose={event => setMenuOpen(event.currentTarget.open)}
+      onClick={event => { if (event.target === event.currentTarget) event.currentTarget.close(); }}>
+      {mobile && rail}
+    </dialog>
+    {!mobile && rail}
     <main className="workspace-main" aria-label="Manolo workspace">
       {available.map(({ key, label }) => <section key={key} id={`${key}-panel`} role="tabpanel"
         aria-labelledby={`${key}-tab`} tabIndex={view === key ? 0 : -1} hidden={view !== key}

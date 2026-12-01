@@ -493,7 +493,8 @@ export function Chat({
         {session && <p data-testid="next-workspace-ready" className="sr-only">Signed in as {session.user} · agent {session.agent}</p>}
         {sessionError && <p className="text-sm text-destructive" role="alert">{sessionError}</p>}
         <Conversation aria-label="Chat messages" className="min-h-0">
-        <ConversationContent className={timeline.length ? "" : "min-h-full justify-center"} scrollClassName="chat-scroll">
+        <ConversationContent className={timeline.length ? "gap-4 px-0 py-2 sm:gap-5 sm:px-4" : "justify-center"}
+          scrollClassName="chat-scroll">
           {timeline.length === 0 ? (
             <ConversationEmptyState className="p-2">
               <WorkspaceBrandMark hero />
@@ -549,7 +550,7 @@ export function Chat({
          */}
         <Textarea
           aria-label="Message Manolo"
-          className="max-h-40 min-h-15 resize-none overflow-y-auto border-0 bg-transparent shadow-none focus-visible:ring-0 dark:bg-transparent"
+          className="max-h-40 min-h-11 resize-none overflow-y-auto border-0 bg-transparent text-[16px] shadow-none focus-visible:ring-0 sm:min-h-15 dark:bg-transparent"
           disabled={!session}
           maxLength={4000}
           onChange={(event) => setDraft(event.target.value)}
