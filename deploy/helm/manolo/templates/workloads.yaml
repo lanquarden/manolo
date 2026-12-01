@@ -471,6 +471,10 @@ spec:
             {{- if not (kindIs "map" .) }}{{ fail "agents.<id>.modelProxyLimits must be a mapping" }}{{ end }}
             - {name: MANOLO_MODEL_PROXY_LIMITS, value: {{ mustToJson . | quote }}}
             {{- end }}
+            {{- with $w.modelProxyTextOnly }}
+            {{- if not (kindIs "slice" .) }}{{ fail "agents.<id>.modelProxyTextOnly must be a list of exact model IDs" }}{{ end }}
+            - {name: MANOLO_MODEL_PROXY_TEXT_ONLY, value: {{ join "," . | quote }}}
+            {{- end }}
             {{- end }}
             {{- with $w.rebindFrom }}
             - {name: MANOLO_REBIND_FROM, value: {{ . | quote }}}

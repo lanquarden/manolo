@@ -122,3 +122,28 @@ test('both Pi transports request no more than the effective model, caller, and r
     assert.equal(completions.length, requests, 'a locally over-budget context never reaches the proxy');
   }
 });
+
+test('proxied models are offered images unless an operator names the route as text-only', async t => {
+  const { env } = await loopbackProxy(t, {
+    openai: { data: [{ id: 'vendor/main', context_length: 32_000, max_completion_tokens: 4_000 },
+      { id: 'vendor/vision', context_length: 32_000, max_completion_tokens: 4_000 },
+      { id: 'vendor/text-only', context_length: 32_000, max_completion_tokens: 4_000 }] },
+  });
+  const vision = ['text', 'image'];
+  const { models } = await createWorkerModels(live, env);
+  assert.deepEqual(models.getModel('model-proxy', 'vendor/vision')?.input, vision);
+  assert.deepEqual(models.getModel('model-proxy', 'vendor/text-only')?.input, vision);
+  const declared = await createWorkerModels(live, { ...env, MANOLO_MODEL_PROXY_TEXT_ONLY: 'vendor/text-only' });
+  assert.deepEqual(declared.models.getModel('model-proxy', 'vendor/text-only')?.input, ['text']);
+  assert.deepEqual(declared.models.getModel('model-proxy', 'vendor/vision')?.input, vision);
+  // The default model is the one a plain turn uses, so it is named the same way as any other route.
+  const onlyDefault = await createWorkerModels(live, { ...env, MANOLO_MODEL: 'vendor/text-only', MANOLO_MODEL_PROXY_TEXT_ONLY: 'vendor/text-only' });
+  assert.deepEqual(onlyDefault.models.getModel('model-proxy', 'vendor/text-only')?.input, ['text']);
+  // Surrounding spaces and an empty entry are tolerated, exactly as the other comma-separated environment lists are; an ID
+  // that could never name a served route is a startup failure rather than a silent no-op.
+  for (const bad of ['bad id', 'ünïcode', '=route']) {
+    await assert.rejects(createWorkerModels(live, { ...env, MANOLO_MODEL_PROXY_TEXT_ONLY: bad }), {
+      code: 'MANOLO_MODEL_PROXY_LIMITS', message: /MANOLO_MODEL_PROXY_TEXT_ONLY/,
+    });
+  }
+});

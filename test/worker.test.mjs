@@ -1449,3 +1449,54 @@ test('inspect_manolo reports the Task catalog and profiles separately from deleg
   // A configured bundle Task is a catalog entry with its own pinned policy, never an ungoverned delegate_work recipe.
   assert.equal(output.blueprints, undefined);
 });
+
+// A pixel the provider would take inline. Nothing decodes it here; what matters is that the bytes arrive as an image part
+// instead of the placeholder Pi substitutes when the model does not declare `image` in `input`.
+const pixelPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8AAAwAB/AH+k3kAAAAASUVORK5CYII=';
+
+test('a proxied model is offered the prompt image itself, so a Telegram photo is not a placeholder', { timeout: 20_000 }, async t => {
+  const requests = [];
+  const dir = await dataDir(t);
+  const proxy = createServer(async (req, res) => {
+    if (req.method === 'GET' && req.url === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ data: [
+        { id: 'vendor/vision', context_length: 64_000, max_completion_tokens: 4_000 },
+        { id: 'vendor/text-only', context_length: 64_000, max_completion_tokens: 4_000 },
+      ] }));
+    }
+    if (req.method === 'GET') { res.writeHead(404).end(); return; }
+    let data = '';
+    for await (const chunk of req) data += chunk;
+    requests.push(JSON.parse(data));
+    const chunk = (delta, finish_reason) => `data: ${JSON.stringify({ id: 'chunk', choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(chunk({ role: 'assistant', content: 'Proxy reply' }, null) + chunk({}, 'stop') + 'data: [DONE]\n\n');
+  });
+  proxy.listen(0, '127.0.0.1');
+  await once(proxy, 'listening');
+  t.after(() => proxy.close());
+  const settings = (model, options = {}) => ({
+    MANOLO_MODE: 'live', MANOLO_PROVIDER: 'model-proxy', MANOLO_MODEL: model,
+    MANOLO_MODEL_PROXY_URL: `http://127.0.0.1:${proxy.address().port}/v1`, MANOLO_MODEL_PROXY_KEY: 'synthetic-proxy-key',
+    ...options,
+  });
+  const imageParts = body => body.messages.flatMap(message => Array.isArray(message.content) ? message.content : [])
+    .filter(part => part.type === 'image_url' || (part.type === 'text' && part.text.includes('image omitted')));
+
+  const vision = launch(t, dir, settings('vendor/vision'));
+  const url = await vision.start();
+  expectPending(await put(url, 'picture', 'chat', 'What is in this picture?', { images: [{ mimeType: 'image/png', data: pixelPng }] }));
+  assert.equal((await settled(url, 'picture')).text, 'Proxy reply');
+  assert.deepEqual(imageParts(requests.at(-1)), [{ type: 'image_url', image_url: { url: `data:image/png;base64,${pixelPng}` } }]);
+  await vision.stop();
+
+  // The operator's escape hatch: a route that cannot take an image is named, and Pi then says so in the prompt instead of
+  // the turn failing at the provider.
+  // A volume binds to one agent and model, so the second half gets its own directory rather than a rebind.
+  const textOnlyDir = await dataDir(t);
+  const textOnly = await launch(t, textOnlyDir, settings('vendor/text-only', { MANOLO_MODEL_PROXY_TEXT_ONLY: 'vendor/text-only' })).start();
+  expectPending(await put(textOnly, 'picture-text-only', 'chat', 'What is in this picture?', { images: [{ mimeType: 'image/png', data: pixelPng }] }));
+  assert.equal((await settled(textOnly, 'picture-text-only')).text, 'Proxy reply');
+  assert.deepEqual(imageParts(requests.at(-1)), [{ type: 'text', text: '(image omitted: model does not support images)' }]);
+});

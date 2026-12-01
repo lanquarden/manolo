@@ -1,4 +1,5 @@
 import { MAX_VOICE_BYTES, MAX_VOICE_SECONDS, readBounded, speechError, validVoiceFileId } from './speech.mjs';
+import { largestPhoto, MAX_IMAGE_BYTES, NO_CAPTION, imageError, sniffImage, validImageFileId, validImageMime } from './telegram-image.mjs';
 import { roomBotUsername } from './telegram-room.mjs';
 
 const POLL_SECONDS = 25;
@@ -8,6 +9,8 @@ const TYPING_DEADLINE_MS = 2000;
 const MAX_INPUT_UNITS = 4000;
 const MAX_SEND_UNITS = 4096;
 const TRUNCATED = '\n\n[truncated]';
+// A file path from `getFile` is server-supplied, but it cannot change host or escape the bot's /file route.
+const MEDIA_PATH = /^(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?$/u;
 const FORWARD_FIELDS = [
   'forward_origin', 'forward_date', 'forward_from', 'forward_from_chat',
   'forward_from_message_id', 'forward_signature', 'forward_sender_name',
@@ -89,7 +92,33 @@ function toEnvelope(message, roomsEnabled, username) {
       (voice.file_size === undefined || (positiveSafeInteger(voice.file_size) && voice.file_size <= MAX_VOICE_BYTES))) {
     return { ...dm, voiceFileId: voice.file_id, messageId };
   }
+  // An image is admitted exactly where a voice note is: the owner's own private chat, replying to the message that carried
+  // it. The bytes are not in the update - only a file id - so this envelope says what to fetch and what the sender wrote,
+  // never what the image is. `imageMime` is the sender's claim for a document and Telegram's own re-encoding for a photo;
+  // the bytes decide in the end, on both sides of the bridge.
+  const image = imageAttachment(message);
+  if (chat.id === from.id && positiveSafeInteger(messageId) && image) {
+    const caption = typeof message.caption === 'string' && message.caption.length <= MAX_INPUT_UNITS ? message.caption : undefined;
+    return {
+      ...dm, messageId, text: caption?.trim() ? caption : NO_CAPTION,
+      imageFileId: image.fileId, imageMime: image.mimeType,
+      ...(positiveSafeInteger(image.size) && { imageSize: image.size }),
+    };
+  }
   return null;
+}
+
+// The one attachment shape Telegram offers that a model can read: the biggest rung of a `photo` ladder, or a `document`
+// whose claimed type is one of the four. A video, a sticker, a voice message and anything else stay unsupported, and an
+// album arrives as one message per picture - which is what a Telegram client sends anyway.
+function imageAttachment(message) {
+  const photo = largestPhoto(message.photo);
+  if (photo) return { fileId: photo.fileId, mimeType: 'image/jpeg', size: photo.size };
+  const document = message.document;
+  if (document && validImageFileId(document.file_id) && validImageMime(document.mime_type) && document.animated !== true) {
+    return { fileId: document.file_id, mimeType: document.mime_type, size: document.file_size };
+  }
+  return undefined;
 }
 
 function boundedText(text) {
@@ -168,9 +197,8 @@ export function createTelegramTransport({ token, baseUrl = 'https://api.telegram
   async function downloadVoice(fileId, callerSignal) {
     if (!validVoiceFileId(fileId)) throw speechError('Invalid Telegram voice file ID', true);
     const file = await request('getFile', { file_id: fileId }, callerSignal, 5000);
-    // The path is server-supplied, but it cannot change host or escape the bot's /file route.
     const path = file?.file_path;
-    if (typeof path !== 'string' || path.length > 512 || !/^(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?$/u.test(path) ||
+    if (typeof path !== 'string' || path.length > 512 || !MEDIA_PATH.test(path) ||
         (file.file_size !== undefined && (!positiveSafeInteger(file.file_size) || file.file_size > MAX_VOICE_BYTES))) {
       throw speechError('Invalid or oversized Telegram voice file', true);
     }
@@ -189,6 +217,38 @@ export function createTelegramTransport({ token, baseUrl = 'https://api.telegram
       throw remoteError(response.status);
     }
     return readBounded(response, MAX_VOICE_BYTES, signal);
+  }
+
+  // The same two steps for an image, with the image's own bound and a content check at the end: a document's declared type
+  // is the uploader's claim, so what the bytes are is what the model is told. A larger allowance than voice's 8s because a
+  // picture is fetched from Telegram's CDN once, then carried to the relay in chunks.
+  async function downloadImage(fileId, callerSignal) {
+    if (!validImageFileId(fileId)) throw imageError('Invalid Telegram image file ID', true);
+    const file = await request('getFile', { file_id: fileId }, callerSignal, 5000);
+    const path = file?.file_path;
+    if (typeof path !== 'string' || path.length > 512 || !MEDIA_PATH.test(path) ||
+        (file.file_size !== undefined && (!positiveSafeInteger(file.file_size) || file.file_size > MAX_IMAGE_BYTES))) {
+      throw imageError('Invalid or oversized Telegram image file', true);
+    }
+    const deadline = AbortSignal.timeout(20_000);
+    const signal = callerSignal ? AbortSignal.any([callerSignal, deadline]) : deadline;
+    let response;
+    try {
+      signal.throwIfAborted();
+      response = await fetchImpl(`${base}/file/bot${token}/${path}`, { redirect: 'error', signal });
+      signal.throwIfAborted();
+    } catch { throw new TelegramTransportError('Telegram image download failed'); }
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
+      if ([403, 404].includes(response.status)) throw new TelegramTransportError('Telegram image file unavailable');
+      throw remoteError(response.status);
+    }
+    let bytes;
+    try { bytes = await readBounded(response, MAX_IMAGE_BYTES, signal); }
+    catch (error) { throw error?.permanent === true ? imageError('Oversized or empty Telegram image', true) : error; }
+    const mimeType = sniffImage(bytes);
+    if (!mimeType) throw imageError('Unexpected Telegram image content', true);
+    return { mimeType, bytes };
   }
 
   return {
@@ -225,6 +285,17 @@ export function createTelegramTransport({ token, baseUrl = 'https://api.telegram
       if (!speech) throw speechError('Telegram speech is not configured', true);
       return speech.transcribe(await downloadVoice(fileId, signal), signal);
     },
+
+    // A prompt image, in the shape the worker's turn body and the XMPP bridge both carry: a bounded base64 body and the
+    // content type its own bytes named. Whether it fits a turn is not decided here - the worker's store owns that - but the
+    // bridge's own byte bound is, because a file over it is never worth downloading.
+    async fetchImage({ fileId }, signal) {
+      const image = await downloadImage(fileId, signal);
+      return { mimeType: image.mimeType, data: image.bytes.toString('base64') };
+    },
+
+    // The bridge answers the relay's chunk requests from one download, so it needs the bytes rather than an encoded body.
+    downloadImage,
 
     async sendVoice({ chatId, messageId, text }, signal) {
       if (!speech) throw speechError('Telegram speech is not configured', true);

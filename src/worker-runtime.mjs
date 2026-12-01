@@ -74,6 +74,19 @@ function proxyLimitsError(message) {
   return Object.assign(new Error(message), { code: 'MANOLO_MODEL_PROXY_LIMITS' });
 }
 
+// Whether a proxied model is offered images. Pi's OpenAI-compatible transport replaces an image block with a placeholder
+// when the model does not declare `image` in `input`, so a wrong answer here is silent: the model is told a picture was
+// omitted instead of being shown it. The proxy is one OpenAI-compatible endpoint whose routes this deployment serves to
+// vision-capable models, so images are declared by default and an operator names the exact routes that cannot take one.
+function configuredProxyTextOnly(raw) {
+  if (raw === undefined || raw === '') return new Set();
+  const invalid = () => proxyLimitsError('MANOLO_MODEL_PROXY_TEXT_ONLY must be a comma-separated list of exact proxy model IDs.');
+  if (typeof raw !== 'string') throw invalid();
+  const ids = raw.split(',').map(id => id.trim()).filter(Boolean);
+  if (ids.some(id => !PROXY_MODEL_ID.test(id))) throw invalid();
+  return new Set(ids);
+}
+
 function configuredProxyLimits(raw) {
   if (raw === undefined || raw === '') return new Map();
   const invalid = () => proxyLimitsError('MANOLO_MODEL_PROXY_LIMITS must map exact proxy model IDs to integer contextWindow and maxTokens limits (0 < maxTokens < contextWindow).');
@@ -280,6 +293,7 @@ async function createProxyModels(modelId, env) {
       !['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash ||
       url.pathname !== '/v1') throw new Error('Invalid model proxy configuration');
   const configured = configuredProxyLimits(env.MANOLO_MODEL_PROXY_LIMITS);
+  const textOnly = configuredProxyTextOnly(env.MANOLO_MODEL_PROXY_TEXT_ONLY);
   const listed = await proxyCatalog(url, apiKey, modelId);
   const provider = 'model-proxy';
   const thinkingLevel = env.MANOLO_THINKING_LEVEL;
@@ -294,7 +308,7 @@ async function createProxyModels(modelId, env) {
     }
     catalogModels.push({
       id, name: id, provider, baseUrl: url.href, api: 'openai-completions',
-      input: ['text'], reasoning: true, contextWindow, maxTokens,
+      input: textOnly.has(id) ? ['text'] : ['text', 'image'], reasoning: true, contextWindow, maxTokens,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       compat: {
         supportsStore: false, supportsDeveloperRole: false, supportsReasoningEffort: true,

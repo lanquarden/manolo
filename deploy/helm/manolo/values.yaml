@@ -64,6 +64,10 @@ agents:
     # For model-proxy only: per-ID token budgets when discovery omits them, or lower operator caps.
     # Example: {"my/model": {contextWindow: 32000, maxTokens: 4000}}. Does not grant access to a route.
     modelProxyLimits: {}
+    # For model-proxy only: exact served IDs that cannot accept an image, e.g. [vendor/text-only]. Every other route is
+    # offered images (a Telegram photo, a pasted picture, an image a tool read); Pi swaps an image for a placeholder on a
+    # route named here, so list a model instead of letting a provider 400 fail the whole turn.
+    modelProxyTextOnly: []
     instructions: "" # Non-secret behavior instructions; changing this restarts only this worker.
     inPlaceUpdates: false # Dedicated development worker only; see docs/worker-updates.md.
     codingTools: true # Set false to keep the pod shell and file tools unavailable to this agent.
@@ -120,6 +124,7 @@ agents:
     provider: ""
     model: ""
     modelProxyLimits: {}
+    modelProxyTextOnly: [] # See primary above: exact model IDs that cannot accept an image.
     instructions: ""
     codingTools: true
     bashEnv: []

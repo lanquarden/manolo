@@ -1473,12 +1473,19 @@ async function runMessage(transport, adapter, job) {
       else await adapter.send(delivery, stop.signal);
       return advance('sent');
     }
+    // A queued picture is fetched here and nowhere else: the job holds a file id, so an attachment survives a restart without
+    // the queue ever storing an image. A submission is replayed under the same turn id on retry, and the worker's admission
+    // compares the attachment references it already holds - so fetching the same file again is a no-op, not a second turn.
+    const images = job.image_file_id && job.state === 'submit'
+      ? [await adapter.fetchImage({ fileId: job.image_file_id }, stop.signal)] : undefined;
     // A messaging turn names the same two IDs a web turn does (design §4 "Two turn ids"). The durable job's id is the turn
     // the transport thread shows, so it is the client-visible ID; the relay-scoped key the worker admits it under is
     // derived from this principal, this agent and that ID, exactly as a browser submission's is. That derivation is what
     // keeps two principals' identical IDs apart in one worker's turn table, and a read still names the visible ID alone.
     const submission = job.state === 'submit' ? {
-      sessionId, text: job.input, ...(isRoom && { room: { instructions: room.instructions } }),
+      sessionId, text: job.input,
+      ...(images !== undefined && { images }),
+      ...(isRoom && { room: { instructions: room.instructions } }),
     } : undefined;
     const turn = await worker(agent, submission ? key('web', owner, agent, id) : id, submission, owner, id);
     if (turn.status === 'pending') return advance('wait', null, Date.now() + 1000);
@@ -1489,6 +1496,11 @@ async function runMessage(transport, adapter, job) {
     if (stop.signal.aborted) return;
     if (isFinal(err)) {
       if (job.voice_file_id) return store.voiceFallback(job, 'I could not transcribe this voice note. Please try sending text.');
+      // A picture that cannot be read at all - expired on Telegram's side, too large for a turn, or not one of the four types
+      // this deployment can show a model - is final for this job, and saying so is the only answer that is not silence.
+      if (job.state === 'submit' && job.image_file_id) {
+        return advance('send', 'I could not read that image. Please send it again, or describe it in text.');
+      }
       if (job.state === 'send' && job.voice_reply) return store.voiceFallback(job, job.output);
       if (job.state !== 'send') return advance('send', 'This turn could not be completed.');
       console.error(`${transport} rejected a delivery`);
