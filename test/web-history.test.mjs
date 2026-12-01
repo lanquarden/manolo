@@ -143,7 +143,8 @@ test('browser history renders, recovers pending turns, and refreshes across tabs
   ];
   const checked = [];
   let selectedProfile = null;
-  const usage = { input: 20, output: 5, cacheRead: 30, cacheWrite: 10 };
+  let usageRequests = 0;
+  const usage = { input: 322, output: 109_000, cacheRead: 20_000_000, cacheWrite: 1_000_000 };
   const mcpSaves = [];
   const posts = [];
   const authorizations = [];
@@ -175,14 +176,17 @@ test('browser history renders, recovers pending turns, and refreshes across tabs
     if (url === '/api/chat/settings' && method === 'GET') return json({
       profile: selectedProfile, default: { model: 'fixture/default' },
       profiles: [{ id: 'fast', model: 'fixture/fast', thinkingLevel: 'low' }],
-      usage, context: { tokens: 200, window: 1000 },
+      usage, context: { tokens: 273_000, window: 1_000_000 },
     });
     if (url === '/api/chat/settings' && method === 'PUT') {
       assert.equal(req.headers['x-manolo-request'], '1');
       ({ profile: selectedProfile } = await new Response(req).json());
       return json({ profile: selectedProfile });
     }
-    if (url === '/api/turns/saved/usage') return json({ usage, steps: [{ model: 'fixture/fast', usage }] });
+    if (url === '/api/turns/saved/usage') {
+      usageRequests++;
+      return json({ usage, steps: [{ model: 'fixture/fast', usage }] });
+    }
     if (url === '/api/mcp' && method === 'GET') {
       return json({ servers: [{ name: 'fixture', kind: 'stdio', enabled: true, state: 'connected', tools: 3 }], error: null, config: '{"mcpServers":{}}' });
     }
@@ -265,10 +269,20 @@ test('browser history renders, recovers pending turns, and refreshes across tabs
   assert.equal(await run(`document.querySelector('.chat-tool[data-status="running"] .tool-status').textContent`), 'running');
   assert.ok(await run(`document.querySelector('.chat-tool[data-status="running"] .tool-output').textContent.includes('live output line')`));
   assert.ok(await run(`${logText}.includes(${JSON.stringify(literal)}) && ${logText}.includes('Turn failed.')`));
-  await waitFor(run, `document.querySelector('#chat-context').textContent.includes('(20%)')`);
-  assert.match(await run(`document.querySelector('#chat-usage').textContent`), /Conversation total.*Cache read 30.*Cache write 10/);
-  await run(`${saved}.querySelector('.model-usage').open = true`);
-  await waitFor(run, `${saved}.querySelector('.model-usage ol li')?.textContent.includes('fixture/fast')`);
+  await waitFor(run, `document.querySelector('#chat-usage')?.textContent === '↑322 ↓109k R20M W1.0M CH95.2% 27.3%/1.0M'`);
+  assert.equal(await run(`document.querySelector('#chat-model').getBoundingClientRect().top >=
+    document.querySelector('#chat-form').getBoundingClientRect().bottom`), true);
+  assert.equal(await run(`document.querySelector('#chat-usage').getBoundingClientRect().top >=
+    document.querySelector('#chat-model').getBoundingClientRect().bottom`), true);
+  assert.match(await run(`document.querySelector('#chat-usage').title`), /Cache read 20,000,000.*Context ≈273,000/);
+  const usageDetails = `${saved}.querySelector('.model-usage')`;
+  assert.equal(await run(`${usageDetails}.open`), false);
+  assert.equal(await run(`${usageDetails}.querySelector('summary').textContent`), 'Usage');
+  assert.equal(usageRequests, 0);
+  await run(`${usageDetails}.querySelector('summary').click()`);
+  await waitFor(run, `${usageDetails}.querySelector('ol li')?.textContent.includes('fixture/fast')`);
+  assert.equal(usageRequests, 1);
+  await run(`${usageDetails}.querySelector('summary').click()`);
   assert.equal(await run(sendDisabled), true);
   assert.equal(await run(checkHidden), false);
 

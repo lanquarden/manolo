@@ -1,5 +1,4 @@
-// The wording the Chat view puts around a turn's numbers. Kept apart from the component so the same sentence is used by
-// the conversation total, a pending step and a settled one, exactly as the legacy workspace words them.
+// Token and context labels for Chat's compact footer and the expanded usage details.
 
 import type { ContextWindow, ModelDescriptor, TokenUsage, TurnUsageStep } from "@/features/chat/api";
 
@@ -24,6 +23,31 @@ export function contextText(context?: ContextWindow): string {
       ? ` / ${formatTokens(context.window)} (${Math.round((100 * context.tokens) / context.window)}%)`
       : "";
   return `${size}${limit} tokens${context.compacting ? " · Compacting" : ""}`;
+}
+
+function compactTokens(n: number) {
+  const scale = n >= 1e9 ? 1e9 : n >= 1e6 ? 1e6 : n >= 1e3 ? 1e3 : 1;
+  if (scale === 1) return String(n);
+  const amount = n / scale;
+  return amount.toFixed(amount < 10 ? 1 : 0) + ({ 1e3: "k", 1e6: "M", 1e9: "B" })[scale];
+}
+
+export function chatUsageLine(usage?: TokenUsage, context?: ContextWindow): string {
+  const parts = [];
+  if (usage && [usage.input, usage.output, usage.cacheRead, usage.cacheWrite].every(tokenCount)) {
+    const { input, output, cacheRead, cacheWrite } = usage;
+    const prompt = input + cacheRead + cacheWrite;
+    parts.push(`↑${compactTokens(input)}`, `↓${compactTokens(output)}`,
+      `R${compactTokens(cacheRead)}`, `W${compactTokens(cacheWrite)}`);
+    if (prompt > 0) parts.push(`CH${(100 * cacheRead / prompt).toFixed(1)}%`);
+  }
+  if (tokenCount(context?.tokens)) {
+    parts.push(tokenCount(context.window) && context.window > 0
+      ? `${(100 * context.tokens / context.window).toFixed(1)}%/${compactTokens(context.window)}`
+      : `Context ≈${compactTokens(context.tokens)}`);
+    if (context.compacting) parts.push("Compacting");
+  }
+  return parts.join(" ");
 }
 
 export const profileLabel = ({ model, thinkingLevel }: ModelDescriptor) =>

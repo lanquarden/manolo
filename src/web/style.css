@@ -147,10 +147,12 @@ textarea::placeholder { color: var(--muted); }
 .chat-answer::before { content: "M"; position: absolute; inset: 0 auto auto 0; display: grid; place-items: center; inline-size: 1.6rem; block-size: 1.6rem; border-radius: .44rem; color: var(--violet); background: var(--violet-wash); font-size: .76rem; font-weight: 700; }
 .chat-answer strong { min-height: 1.6rem; align-content: center; color: var(--ink); }
 .chat-turn-state { color: var(--muted); }
-.chat-model-controls { display: flex; flex-wrap: wrap; align-items: baseline; gap: .25rem .7rem; max-width: var(--measure); margin: 0 auto .45rem; }
-.chat-model-controls select { max-width: 100%; }
+.chat-model-controls { display: flex; flex-wrap: wrap; align-items: baseline; gap: .25rem .7rem; margin-block-start: .4rem; }
+.chat-model-controls select { min-height: 0; max-width: 100%; padding: .2rem .4rem; font: inherit; }
+#chat-usage { flex-basis: 100%; font-variant-numeric: tabular-nums; }
 .chat-model-controls, .model-usage { color: var(--muted); font-size: .8rem; overflow-wrap: anywhere; }
 .model-usage ol { padding-inline-start: 1.4rem; }
+.chat-answer .model-usage > summary { width: fit-content; margin-inline-start: auto; font-size: .75rem; cursor: pointer; }
 .chat-answer[data-state="failed"] .chat-turn-state { color: var(--warning); }
 .chat-tools { display: grid; gap: .3rem; margin: .15rem 0 .4rem; padding: 0; list-style: none; }
 .chat-tool { border: 1px solid var(--line); border-radius: .55rem; background: var(--surface); }
@@ -416,6 +418,18 @@ body.login-page {
 .markdown code { padding: .1rem .3rem; border: 1px solid var(--line); border-radius: .3rem; background: var(--code-bg); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .85em; }
 .markdown pre { margin: 0; padding: .65rem .7rem; overflow: auto; border: 1px solid var(--line); border-radius: .5rem; background: var(--code-bg); }
 .markdown pre code { padding: 0; border: 0; background: transparent; font-size: .82rem; }
+
+/* Leave forced-colors scrollbars to the browser. The WebKit rules cover engines without the standard properties. */
+@media (forced-colors: none) {
+  :is(.transcript, .markdown pre) {
+    --scroll-thumb: color-mix(in srgb, var(--muted) 48%, transparent);
+    scrollbar-width: thin;
+    scrollbar-color: var(--scroll-thumb) transparent;
+  }
+  :is(.transcript, .markdown pre)::-webkit-scrollbar { width: 7px; height: 7px; }
+  :is(.transcript, .markdown pre)::-webkit-scrollbar-thumb { background: var(--scroll-thumb); border-radius: 7px; }
+  :is(.transcript, .markdown pre)::-webkit-scrollbar-button { display: none; }
+}
 .markdown table { border-collapse: collapse; display: block; overflow-x: auto; font-size: .92em; }
 .markdown th, .markdown td { padding: .3rem .55rem; border: 1px solid var(--line); text-align: start; }
 .markdown th { background: var(--raised); }

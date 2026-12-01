@@ -233,12 +233,14 @@ function UsageDetails({ turnId }: { turnId: string }) {
   const steps = state.usage?.steps ?? [];
   return (
     <details
-      className="text-xs"
+      className="turn-usage text-xs"
       onToggle={(event) => {
         if (event.currentTarget.open) void load();
       }}
     >
-      <summary className="cursor-pointer text-muted-foreground">Token usage</summary>
+      <summary aria-label="Turn token usage" className="ms-auto w-fit cursor-pointer text-[0.75rem] text-muted-foreground">
+        Usage
+      </summary>
       <div className="mt-1 flex flex-col gap-1">
         {state.status === "loading" ? <p className="text-muted-foreground">Loading token usage…</p> : null}
         {state.status === "missing" ? (
