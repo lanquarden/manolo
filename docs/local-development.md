@@ -1,0 +1,42 @@
+# Local demo and tests
+
+## Run the offline demo
+
+From the repository root:
+
+```sh
+mise install
+mise exec -- npm ci
+mise exec -- npm run demo
+```
+
+Open the printed URL and sign in as `owner` / `owner` (primary) or
+`tester` / `tester` (canary). Sign out to switch accounts, or use separate
+browser profiles to keep both open. Send a chat message to see the fixture
+worker answer. Press Ctrl+C to stop the demo and remove its temporary state.
+
+If npm reports an unsupported Node version, a system install may be taking
+precedence. Prefix the `mise exec` commands with `MISE_ACTIVATE_AGGRESSIVE=1`
+to put mise's toolchain first on `PATH`.
+
+The demo starts a real relay and two Pi Durable workers with a deterministic
+fixture model. It listens only on loopback and makes no model-provider or
+Telegram requests. It uses `MANOLO_DEMO=1` for short passwords and disables
+the `Secure` cookie attribute for plain HTTP on loopback. Use the
+[deployment guide](deployment.md) for a shared instance.
+
+## Run tests
+
+```sh
+mise exec -- npm test
+```
+
+[`mise.toml`](../mise.toml) pins Node 24 and the Chrome headless shell used
+by the workspace tests. `mise exec` puts both on the path and sets
+`CHROMIUM_BIN`; without Chrome the workspace tests may skip.
+Integration tests use a local fake Telegram API and restart real processes
+against their SQLite stores.
+
+The [CI workflow](../.github/workflows/ci.yaml) runs **Tests** on PRs before
+building the unsigned workspace preview. Backend image builds run separately;
+ordinary pushes to `main` skip the build when image inputs haven't changed.

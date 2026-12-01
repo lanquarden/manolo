@@ -1,0 +1,44 @@
+# Architecture and source map
+
+The **relay** authenticates owners, routes each transport to its configured
+agent, serves the workspace shell, and keeps durable messaging queues. It signs
+turn admission; workers get only the public verification keys. A worker also
+checks its configured set of principals.
+
+Each **worker** owns its Pi Durable conversations, web turn history, dashboard,
+Task ledger, and workspace on its own volume. A restart on the same volume
+reopens conversations and resumes unfinished runs. Worker submissions are
+deduplicated by turn ID; interrupted side-effecting tools are not replayed.
+See the [messaging guide](messaging.md) for outbound delivery limits.
+
+## Inter-agent inbox
+
+`send_inbox` delivers text along explicitly enabled directed edges in
+`relayConfig.inbox`. The relay derives the sender from the worker credential.
+The recipient's owner can read the note; receipt doesn't start a worker turn,
+open tools, or send an automatic reply. The chart's sample edge is
+`primary → canary`. This is separate from a [Task's Inbox item](tasks/README.md#use-tasks).
+
+## Where to extend it
+
+| Area | Source |
+| --- | --- |
+| Routing, durable delivery, reply correlation | [relay.mjs](../src/relay.mjs), [relay-store.mjs](../src/relay-store.mjs) |
+| Telegram and Discord transport adapters | [telegram.mjs](../src/telegram.mjs), [discord.mjs](../src/discord.mjs) |
+| Durable conversations and dashboard revisions | [worker.mjs](../src/worker.mjs), [dashboard.mjs](../src/dashboard.mjs) |
+| Shared Chromium | [browser-proxy.mjs](../src/browser-proxy.mjs), [browser-tools.mjs](../src/browser-tools.mjs) |
+| MCP file, registry, and OAuth | [mcp-config.mjs](../src/mcp-config.mjs), [mcp.mjs](../src/mcp.mjs), [mcp-oauth.mjs](../src/mcp-oauth.mjs) |
+| pi-env workspace targets | [remote-env.mjs](../src/remote-env.mjs) |
+| Task scheduler, ledger, and tools | [Task orchestration](tasks/README.md#what-ships) |
+
+Transport adapters must preserve the authenticated sender, conversation ID,
+and reply route. A bridge that collapses all senders into one account can't
+support per-person routes. Telegram and Discord do not need a bridge.
+
+## Design notes
+
+These describe decisions, migrations, and deferred work, not configuration steps.
+
+- [Relay and worker split](relay-split.md) — authority, state ownership, and rollout slices.
+- [Task ledger migration](s2-task-ledger.md) and [test classification](s2-test-classification.md).
+- [Task glossary](../GLOSSARY.md) and [checked lifecycle models](tasks/README.md#checked-models).

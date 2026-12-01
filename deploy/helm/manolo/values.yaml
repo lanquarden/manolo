@@ -49,7 +49,7 @@ relayConfig:
     owner: {agent: primary, passwordEnv: MANOLO_OWNER_PASSWORD}
     tester: {agent: canary, passwordEnv: MANOLO_TESTER_PASSWORD}
   routes: []
-  rooms: [] # Opt-in direct Telegram text rooms; see README for the binding shape.
+  rooms: [] # Opt-in direct Telegram text rooms; see docs/messaging.md for the binding shape.
   inbox:
     - {from: primary, to: canary}
 
