@@ -70,6 +70,19 @@ the worker defaults, while already admitted turns and retries keep the settings 
 A conversation Blueprint is never a delegation target. Only legacy text Blueprints are offered to `delegate_work`; a
 configured Task bundle cannot run as an ungoverned work-session child.
 
+In browser Chat, **Model profile** can override the default model and reasoning for that owner's conversation without
+losing its history. The picker offers reachable named profiles; **Default** follows the conversation Blueprint or worker
+setting. The preference is saved on the worker and applies to newly admitted turns, not a running turn or replay.
+Switching it does not change the Blueprint's instructions or tools, messaging conversations, or Task profiles. If a
+saved profile becomes unavailable, choose another or return to **Default** instead of silently running another model.
+
+Chat shows the estimated active context against the selected model's context window and the conversation's recorded
+token totals. Expand **Token usage** under a settled turn for its recorded model steps. **Tasks → Execution → Details**
+shows the same metrics for the Task's own execution. Uncached input, output, cache reads and cache writes are separate
+counters. Conversation and Task totals come from Pi's durable ledger, including recorded compaction and tool usage;
+they do not aggregate child conversations. The active context estimate excludes compacted-away history and queued input,
+and is not an exact prediction of provider tokenization. Providers that don't report usage may leave counts unavailable.
+
 ## Pinning and revision
 
 A Task pins a **snapshot** at creation: role, description, rendered instruction text, exact tool names, the resolved

@@ -813,6 +813,47 @@ test('an invalid or credential bash environment name fails startup', { timeout: 
   assert.match(worker.logs(), /MANOLO_BASH_TIMEOUT_SECONDS/);
 });
 
+test('a chat profile survives worker restart without changing an active run', { timeout: 15_000 }, async t => {
+  const dir = await dataDir(t);
+  const bundles = join(dir, 'bundles');
+  await mkdir(bundles);
+  const manifest = join(bundles, 'manifest.json');
+  const blueprints = { chat: { description: 'Chat', role: 'conversation', files: ['CHAT.md'] } };
+  await writeFile(join(bundles, 'CHAT.md'), 'Conversation instructions.');
+  await writeFile(manifest, JSON.stringify({ version: 1, blueprints, profiles: {
+    fast: { description: 'Fast', model: 'fixture-fast', thinkingLevel: 'low' },
+  } }));
+  const env = { MANOLO_BLUEPRINTS_DIR: bundles };
+  const worker = launch(t, dir, { ...env, MANOLO_FIXTURE_DELAY_MS: '1200' });
+  let url = await worker.start();
+  const session = createHash('sha256').update(JSON.stringify(['web-session', owner, agentId])).digest('hex');
+  const headers = { ...auth, ...ownerHeaders(owner) };
+  const settings = () => request(url, '/v1/chat/settings', { headers });
+  const select = profile => request(url, '/v1/chat/settings', { method: 'PUT',
+    headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ profile }) });
+  const probe = 'fixture:model';
+  expectPending(await put(url, 'before-switch', session, probe));
+  await waitForRequest(dir);
+  assert.equal((await select('fast')).code, 200);
+  assert.equal((await put(url, 'after-switch', session, probe)).code, 409);
+  assert.equal(JSON.parse((await settled(url, 'before-switch')).text).model, 'fixture');
+  const before = await settings();
+  await worker.stop();
+  url = await launch(t, dir, env).start();
+  const after = await settings();
+  assert.equal(after.body.profile, 'fast');
+  assert.deepEqual(after.body.usage, before.body.usage);
+  expectPending(await put(url, 'after-switch', session, probe));
+  assert.deepEqual(JSON.parse((await settled(url, 'after-switch')).text), { model: 'fixture-fast', reasoning: 'low' });
+
+  await writeFile(manifest, JSON.stringify({ version: 1, blueprints }));
+  assert.equal((await settings()).body.profile, 'fast', 'an unavailable selection is not silently cleared');
+  assert.equal((await put(url, 'after-removal', session, probe)).code, 409);
+  assert.equal((await select(null)).code, 200);
+  expectPending(await put(url, 'after-removal', session, probe));
+  assert.equal(JSON.parse((await settled(url, 'after-removal')).text).model, 'fixture');
+});
+
 test('an idle fixture worker can rebind to a proxy without losing history', { timeout: 15_000 }, async t => {
   const dir = await dataDir(t);
   const fixture = launch(t, dir);
@@ -930,7 +971,12 @@ test('a Task compacts with a narrow proxy window and keeps its pre-compaction to
     else if (rounds === 3) output = call('finish', { summary: 'Verified.' });
     else output = event({ role: 'assistant', content: 'Verified.' }, null) + event({}, 'stop');
     res.writeHead(200, { 'content-type': 'text/event-stream' });
-    res.end(output + 'data: [DONE]\n\n');
+    const usage = compacting && requests.filter(row => row.compacting).length === 1
+      ? `data: ${JSON.stringify({ id: 'chunk', choices: [], usage: {
+        prompt_tokens: 120, completion_tokens: 30, total_tokens: 150,
+        prompt_tokens_details: { cached_tokens: 50, cache_write_tokens: 20 },
+      } })}\n\n` : '';
+    res.end(output + usage + 'data: [DONE]\n\n');
   }).listen(0, '127.0.0.1');
   await once(proxy, 'listening');
   t.after(() => proxy.close());
@@ -956,6 +1002,10 @@ test('a Task compacts with a narrow proxy window and keeps its pre-compaction to
   assert.ok(summaries.some(row => row.maxTokens === 3200));
   const detail = await request(url, `/v1/tasks/${taskId}?details=1`, { headers });
   assert.equal(detail.code, 200);
+  assert.equal(detail.body.context.window, 16_000);
+  assert.ok(detail.body.context.tokens > 0);
+  assert.deepEqual(detail.body.usage, { input: 50, output: 30, cacheRead: 50, cacheWrite: 20 },
+    'execution totals include reported compaction usage even though there is no corresponding assistant entry');
   const entries = detail.body.entries;
   const compacted = entries.findIndex(row => row.role === 'event');
   const firstBash = entries.findIndex(row => row.tools?.some(tool => tool.name === 'bash' && tool.output?.startsWith('round-1 ')));

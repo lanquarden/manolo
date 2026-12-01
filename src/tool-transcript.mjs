@@ -1,4 +1,5 @@
 import { AssistantEntry, CompactionEntry, ToolResultEntry, UserEntry } from '@earendil-works/pi-durable';
+import { stepUsage } from './model-usage.mjs';
 import {
   MAX_TURN_TOOLS, MAX_TOOL_DIAGNOSTICS, MAX_TOOL_IMAGES, MAX_TOOL_IMAGE_BASE64, MAX_TURN_IMAGE_BASE64, TOOL_IMAGE_TYPE,
 } from './view-limits.mjs';
@@ -89,7 +90,8 @@ export function conversationTranscript(page, redact) {
       : message.content.filter(block => block.type === 'text').map(block => block.text).join(role === 'user' ? '\n' : '');
     const text = clip(redact(raw || (message.stopReason === 'error' ? message.errorMessage ?? 'Model request failed.' : '')), 16000);
     const calls = tools.get(entry.id);
-    return text || calls?.length ? [{ role, text, ...(calls?.length && { tools: calls }) }] : [];
+    const step = stepUsage(message, redact);
+    return text || calls?.length || step ? [{ role, text, ...(calls?.length && { tools: calls }), ...(step && { step }) }] : [];
   });
   // Leave headroom under the relay's wire cap even for strings that expand in UTF-8 or when JSON-escaped.
   let bytes = 0;

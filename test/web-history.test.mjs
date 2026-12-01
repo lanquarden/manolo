@@ -142,6 +142,8 @@ test('browser history renders, recovers pending turns, and refreshes across tabs
     } },
   ];
   const checked = [];
+  let selectedProfile = null;
+  const usage = { input: 20, output: 5, cacheRead: 30, cacheWrite: 10 };
   const mcpSaves = [];
   const posts = [];
   const authorizations = [];
@@ -170,6 +172,17 @@ test('browser history renders, recovers pending turns, and refreshes across tabs
     if (url === '/api/dashboard') return json({ history: [] });
     if (url === '/api/inbox') return json({ messages: [] });
     if (url === '/api/session') return json({ user: ownerName, agent: 'browser', via: 'cookie', browser: true });
+    if (url === '/api/chat/settings' && method === 'GET') return json({
+      profile: selectedProfile, default: { model: 'fixture/default' },
+      profiles: [{ id: 'fast', model: 'fixture/fast', thinkingLevel: 'low' }],
+      usage, context: { tokens: 200, window: 1000 },
+    });
+    if (url === '/api/chat/settings' && method === 'PUT') {
+      assert.equal(req.headers['x-manolo-request'], '1');
+      ({ profile: selectedProfile } = await new Response(req).json());
+      return json({ profile: selectedProfile });
+    }
+    if (url === '/api/turns/saved/usage') return json({ usage, steps: [{ model: 'fixture/fast', usage }] });
     if (url === '/api/mcp' && method === 'GET') {
       return json({ servers: [{ name: 'fixture', kind: 'stdio', enabled: true, state: 'connected', tools: 3 }], error: null, config: '{"mcpServers":{}}' });
     }
@@ -252,6 +265,10 @@ test('browser history renders, recovers pending turns, and refreshes across tabs
   assert.equal(await run(`document.querySelector('.chat-tool[data-status="running"] .tool-status').textContent`), 'running');
   assert.ok(await run(`document.querySelector('.chat-tool[data-status="running"] .tool-output').textContent.includes('live output line')`));
   assert.ok(await run(`${logText}.includes(${JSON.stringify(literal)}) && ${logText}.includes('Turn failed.')`));
+  await waitFor(run, `document.querySelector('#chat-context').textContent.includes('(20%)')`);
+  assert.match(await run(`document.querySelector('#chat-usage').textContent`), /Conversation total.*Cache read 30.*Cache write 10/);
+  await run(`${saved}.querySelector('.model-usage').open = true`);
+  await waitFor(run, `${saved}.querySelector('.model-usage ol li')?.textContent.includes('fixture/fast')`);
   assert.equal(await run(sendDisabled), true);
   assert.equal(await run(checkHidden), false);
 
@@ -316,6 +333,13 @@ test('browser history renders, recovers pending turns, and refreshes across tabs
   assert.ok(await run(`${logText}.includes('Check failed')`));
   assert.equal(await run(`document.querySelector('#chat-text').value`), 'New draft');
 
+  await waitFor(run, `!document.querySelector('#chat-model').disabled`);
+  await run(`document.querySelector('#chat-model').value = 'fast';
+    document.querySelector('#chat-model').dispatchEvent(new Event('change'))`);
+  await waitFor(run, `!document.querySelector('#chat-model').disabled &&
+    document.querySelector('#chat-model-status').textContent.includes('Saved')`);
+  assert.equal(selectedProfile, 'fast');
+
   const { run: second } = await openTab(url);
   await waitFor(second, `${logCount} === 4 && !${sendDisabled}`);
   await second(`${fill('Sent from another tab')}; document.getElementById('chat-text').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }))`);
@@ -332,6 +356,7 @@ test('browser history renders, recovers pending turns, and refreshes across tabs
   const timeOrigin = await run('performance.timeOrigin');
   await firstTab.reload();
   await waitFor(run, `performance.timeOrigin !== ${timeOrigin} && ${logCount} === 5`);
+  await waitFor(run, `document.querySelector('#chat-model').value === 'fast'`);
   assert.equal(await run(`document.querySelector('#chat-text').value`), '');
   assert.deepEqual(await run(`[localStorage.length, sessionStorage.length]`), [0, 0]);
 
