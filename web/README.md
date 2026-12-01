@@ -67,8 +67,10 @@ Two notes for anyone editing this package:
 | Capabilities | Tool, model, Blueprint and skill inventory; Global context editing. |
 | Browser | The same owner-scoped desktop when enabled for the agent. |
 
-Known differences: Mermaid fences show their source; Task execution shows a short transcript instead of the full tool and
-image disclosure. Chat does not yet link related sessions. The Next preview does not replace the legacy workspace at `/`.
+Chat and Sessions render Markdown with code at the surrounding text size. Mermaid diagrams use the relay’s local Pele
+renderer and retain their fenced source as a fallback. Chat links related work sessions to their transcripts. Open **Details**
+in a Task’s **Execution** section for retained tool output, images, and model usage. The Next preview does not replace the
+legacy workspace at `/`.
 
 ## Content-Security-Policy
 

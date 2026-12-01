@@ -46,6 +46,7 @@ import {
   timelineRows,
 } from "@/features/chat/notices";
 import { clearPendingTurn, readPendingTurn, writePendingTurn } from "@/features/chat/pending";
+import { ChatSessionLinks } from "@/features/chat/session-links";
 import { TaskNoticeRow } from "@/features/chat/task-notice";
 import {
   addTurn,
@@ -58,6 +59,7 @@ import {
   type Turn,
 } from "@/features/chat/turn";
 import { TurnView } from "@/features/chat/turn-view";
+import type { SessionSummary } from "@/features/sessions/session-list";
 
 // What this screen says when it cannot vouch for a turn. Neither sentence claims a send failed: this screen never repeats
 // the one request that submits, so an unconfirmed POST stays uncertain until a read answers for its ID.
@@ -74,8 +76,14 @@ type Scope = { owner: string; agent: string };
 export function Chat({
   refreshToken = 0,
   onOpenTask,
+  sessionsByTurn,
+  onOpenSession,
+  onRefreshSessionsForTurn,
 }: {
   refreshToken?: number;
+  sessionsByTurn?: ReadonlyMap<string, readonly SessionSummary[]>;
+  onOpenSession?: (summary: SessionSummary) => void;
+  onRefreshSessionsForTurn?: (pollWindowMs: number) => void;
   // How a Task notice opens the Task it is about. The shell owns the Tasks panel, so the shell supplies this; a notice
   // with no handler still shows what happened and when, without a control that could not act.
   onOpenTask?: (taskId: string) => void;
@@ -84,6 +92,8 @@ export function Chat({
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [turns, setTurns] = useState<Turn[]>([]);
   const [notices, setNotices] = useState(NO_NOTICES);
+  const [sessionRefresh, setSessionRefresh] = useState(0);
+  const appliedSessionRefresh = useRef(0);
   const [draft, setDraft] = useState("");
   const [attachments, setAttachments] = useState<PromptImage[]>([]);
   const [status, setStatus] = useState("");
@@ -202,6 +212,7 @@ export function Chat({
         // Notices are read beside history, as the legacy `refreshHistory` reads them: the two arrive together, so a turn
         // and the Task event that fell between turns are never shown one without the other.
         void refreshNotices();
+        setSessionRefresh(value => value + 1);
         return true;
       } catch (error) {
         if (options.signal?.aborted) return false;
@@ -246,6 +257,15 @@ export function Chat({
   }, [loadHistory, refreshToken, session]);
 
   const pending = pendingTurn(turns);
+  const hasConfirmedPending = turns.some(turn => turn.status === "pending" && turn.relayConfirmed);
+  // Only relay-confirmed work opens the Sessions polling window. Restored local drafts still get a one-off read.
+  // Live turn polls do not reset the independent Sessions clock or extend the window.
+  useEffect(() => {
+    if (sessionRefresh === appliedSessionRefresh.current) return;
+    appliedSessionRefresh.current = sessionRefresh;
+    onRefreshSessionsForTurn?.(hasConfirmedPending ? POLL_WINDOW_MS : 0);
+  }, [hasConfirmedPending, onRefreshSessionsForTurn, sessionRefresh]);
+
   const idleStatus = pending ? PENDING_HINT : "Ready.";
   const shownStatus = status || idleStatus;
   // Turns and notices are one chronology: a notice belongs where it fell between the turns, not above the composer.
@@ -355,6 +375,7 @@ export function Chat({
             ? applyPatch(current, turnId, replyPatch(turn, result))
             : applyReply(current, turnId, result);
         });
+        setSessionRefresh(value => value + 1);
         if (result.status !== "pending") {
           setStatus("");
           void loadSettings();
@@ -375,6 +396,7 @@ export function Chat({
           }
           setTurns((current) => applyReply(current, turnId, result));
           if (result.status !== "pending") {
+            setSessionRefresh(value => value + 1);
             setStatus("");
             void loadSettings();
             return;
@@ -400,6 +422,7 @@ export function Chat({
         const result = await request<TurnReply>(`${TURNS_PATH}/${encodeURIComponent(turnId)}`);
         // Any answer confirms the relay holds this turn, so an earlier uncertainty note is retired.
         setTurns((current) => applyReply(current, turnId, result, true));
+        setSessionRefresh(value => value + 1);
         setStatus(result.status === "pending" ? "Manolo is still working. Check status to look again." : "");
         if (result.status !== "pending") void loadSettings();
       } catch (error) {
@@ -414,6 +437,7 @@ export function Chat({
               note: "Manolo has no record of that turn.",
             })
           );
+          setSessionRefresh(value => value + 1);
         }
         setStatus(
           statusOf(error) === 404 ? "Manolo has no record of that turn." : `Could not check the turn. ${failure(error)}`
@@ -482,7 +506,10 @@ export function Chat({
           ) : (
             timeline.map((row) =>
               row.kind === "turn" ? (
-                <TurnView busy={busy} key={row.key} onCheck={checkStatus} turn={row.turn} />
+                <div key={row.key} data-turn-id={row.turn.id} className="flex min-w-0 flex-col gap-2">
+                  <TurnView busy={busy} onCheck={checkStatus} turn={row.turn} />
+                  <ChatSessionLinks related={sessionsByTurn?.get(row.turn.id)} onOpen={onOpenSession} />
+                </div>
               ) : (
                 <TaskNoticeRow key={row.key} notice={row.notice} onOpenTask={onOpenTask} />
               )

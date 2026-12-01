@@ -184,7 +184,7 @@ function CodeBlock({ label, text }: { label: string; text: string }) {
   return (
     <pre
       aria-label={label}
-      className="max-h-56 overflow-auto rounded bg-muted p-2 font-mono text-[11px] leading-4 whitespace-pre-wrap break-words"
+      className="max-h-56 overflow-auto rounded bg-muted p-2 font-mono text-sm leading-relaxed whitespace-pre-wrap break-words"
     >
       {text}
     </pre>
