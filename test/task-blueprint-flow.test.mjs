@@ -11,7 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
-import { RELAY_ENV, workerEnv } from '../fixtures/admission.mjs';
+import { ownerHeaders, RELAY_ENV, workerEnv } from '../fixtures/admission.mjs';
 
 const cwd = new URL('../', import.meta.url);
 const exec = promisify(execFile);
@@ -162,6 +162,45 @@ test('Blueprint snapshots pin profiles and tools; model/reasoning reach the requ
     return row?.status === status && row;
   }, `${title} ${status}`);
 
+  const settings = async () => {
+    const r = await request(web, '/api/chat/settings', auth);
+    assert.equal(r.status, 200, await r.clone().text());
+    return r.json();
+  };
+  const select = (profile, headers = mutation) => request(web, '/api/chat/settings', auth, 'PUT', { profile }, headers);
+  const chat = async (id, text) => {
+    const response = await request(web, '/api/turns', auth, 'POST', { id, text }, mutation);
+    assert.equal(response.status, 200, await response.clone().text());
+    return until(async () => {
+      const state = await (await request(web, `/api/turns/${id}`, auth)).json();
+      return state.status === 'done' && state;
+    }, id);
+  };
+  const initial = await settings();
+  assert.equal(initial.profile, null);
+  assert.deepEqual(initial.profiles.map(({ id }) => id).sort(), ['deep', 'fast']);
+  assert.equal(initial.context.tokens, 0);
+  assert.equal((await select('fast', {})).status, 403);
+  assert.equal((await select('not-configured')).status, 409);
+  assert.equal((await select('fast')).status, 200);
+  assert.equal((await settings()).profile, 'fast');
+  assert.deepEqual(JSON.parse((await chat('switch-probe', 'fixture:model')).text), { model: 'fixture-fast', reasoning: 'low' });
+  const tester = { authorization: `Bearer ${token}`, ...ownerHeaders('tester') };
+  assert.equal((await request(workerUrl, '/v1/turns/switch-probe/usage', tester)).status, 404);
+  const otherSettings = await (await request(workerUrl, '/v1/chat/settings', tester)).json();
+  assert.equal(otherSettings.profile, null);
+  assert.equal(otherSettings.usage, undefined);
+  const firstUsage = await (await request(web, '/api/turns/switch-probe/usage', auth)).json();
+  assert.equal(firstUsage.steps[0].model, 'manolo-fixture/fixture-fast');
+  assert.ok(firstUsage.usage.input > 0 && firstUsage.usage.output > 0);
+  assert.deepEqual((await settings()).usage, firstUsage.usage);
+  assert.equal((await select(null)).status, 200);
+  assert.deepEqual(JSON.parse((await chat('switch-probe', 'fixture:model')).text), { model: 'fixture-fast', reasoning: 'low' }, 'a retry retains its original model');
+  assert.deepEqual(JSON.parse((await chat('history-probe', 'fixture:history')).text), ['fixture:model'], 'switching keeps the same model context');
+  assert.ok((await settings()).context.tokens > 0);
+  // The Task still pins the model from its own Blueprint, not this Chat preference.
+  assert.equal((await select('fast')).status, 200);
+
   // The profile is applied to the actual model request, not just recorded as metadata.
   await createTask('profile-one', { title: 'Profile probe', task: 'fixture:finish', blueprint: 'general' });
   const profiled = await settled('Profile probe');
@@ -184,6 +223,10 @@ test('Blueprint snapshots pin profiles and tools; model/reasoning reach the requ
     return response.json();
   };
   const correctedDetails = await readDetails(corrected.id);
+  assert.equal(correctedDetails.model, 'manolo-fixture/fixture-deep');
+  assert.ok(correctedDetails.context.tokens > 0 && correctedDetails.context.window > 0);
+  assert.ok(correctedDetails.usage.output > 0);
+  assert.ok(correctedDetails.entries.filter(entry => entry.step?.usage).length >= 2);
   assert.equal(correctedDetails.truncated, false);
   assert.equal(correctedDetails.entries.filter(entry => entry.role === 'user').length, 2,
     'the transcript covers both admitted submissions in the same conversation');

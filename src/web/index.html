@@ -92,6 +92,13 @@
         <ol id="chat-log" role="log" aria-label="Chat messages"></ol>
       </div>
       <div class="composer-wrap">
+        <div id="chat-model-controls" class="chat-model-controls" hidden>
+          <label for="chat-model">Model profile</label>
+          <select id="chat-model" aria-describedby="chat-model-status" disabled></select>
+          <span id="chat-context"></span>
+          <span id="chat-usage"></span>
+          <span id="chat-model-status" role="status"></span>
+        </div>
         <form id="chat-form" class="composer" autocomplete="off">
           <ul id="chat-attachments" class="chat-attachments" aria-label="Images attached to this message" hidden></ul>
           <label class="visually-hidden" for="chat-text">Message</label>
@@ -188,6 +195,7 @@
             <button id="task-transcript-toggle" type="button" aria-expanded="false" aria-controls="task-transcript-details">Details</button>
             <div id="task-transcript-details" hidden>
               <p id="task-transcript-status" class="status" role="status"></p>
+              <p id="task-transcript-usage" class="model-usage" hidden></p>
               <ol id="task-transcript-entries" class="task-transcript"></ol>
             </div>
             <p id="task-outcome" class="plain-text"></p>
@@ -374,6 +382,11 @@
             <div id="capability-blueprints" class="blueprint-list"></div>
           </section>
           <div class="capabilities-grid">
+            <section class="panel-card" aria-labelledby="capability-profiles-heading">
+              <h2 id="capability-profiles-heading">Model profiles</h2>
+              <p class="capability-note">Ask Manolo to use a named profile when creating a Task. Existing Tasks keep their pinned selection.</p>
+              <ul id="capability-profiles" class="revision-list"></ul>
+            </section>
             <section class="panel-card capability-wide" aria-labelledby="capability-instructions-heading">
               <h2 id="capability-instructions-heading">Instructions</h2>
               <p class="capability-note">The main agent is itself a blueprint: this is the text every turn starts from.</p>

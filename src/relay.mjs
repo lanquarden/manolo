@@ -627,9 +627,11 @@ function relayTaskTranscript(payload) {
   const entries = payload.entries.slice(0, 100).flatMap(entry => {
     if (!entry || !['user', 'assistant', 'event'].includes(entry.role) || typeof entry.text !== 'string') return [];
     const tools = entry.role === 'assistant' ? relayTools(entry.tools, 'task') : [];
-    return [{ role: entry.role, text: entry.text.slice(0, 16001), ...(tools.length && { tools }) }];
+    return [{ role: entry.role, text: entry.text.slice(0, 16001), ...(tools.length && { tools }),
+      ...(entry.role === 'assistant' && entry.step && { step: entry.step }) }];
   });
-  return { entries, truncated: payload.truncated === true };
+  const { usage, context, model, thinkingLevel } = payload;
+  return { entries, truncated: payload.truncated === true, usage, context, model, thinkingLevel };
 }
 
 // The Sessions projection for the owner's own agent. The worker holds the work-session store and resolves each session's
@@ -1159,6 +1161,22 @@ async function web(req, res, path, search = '') {
   }
   const session = /^\/api\/sessions(?:\/([A-Za-z0-9_-]{1,128}))?$/.exec(path);
   if (req.method === 'GET' && session) return respond(res, 200, await workerSessions(owner, session[1]));
+  if (path === '/api/chat/settings' && ['GET', 'PUT'].includes(req.method)) {
+    let body;
+    if (req.method === 'PUT') {
+      if (req.headers['x-manolo-request'] !== '1') throw fail(403);
+      body = await readJson(req, 1024);
+      if (!ownFields(body, 'profile') || (body.profile !== null &&
+          (typeof body.profile !== 'string' || !BLUEPRINT_ID.test(body.profile)))) throw fail(400);
+    }
+    return respond(res, 200, await workerApi(owner.agent, '/v1/chat/settings', {
+      method: req.method, body, owner: owner.name, maxBytes: 16_384, timeout: 8000,
+    }));
+  }
+  const turnUsage = /^\/api\/turns\/([A-Za-z0-9_-]{1,128})\/usage$/.exec(path);
+  if (req.method === 'GET' && turnUsage) return respond(res, 200, await workerApi(owner.agent, `/v1/turns/${turnUsage[1]}/usage`, {
+    owner: owner.name, maxBytes: 98_304, timeout: 8000,
+  }));
   // Turn state belongs to the agent's pod. Every read below forwards the owner this relay established and returns the
   // worker's answer: a browser sees the ID it generated, never the relay-scoped key underneath it.
   if (req.method === 'GET' && path === '/api/turns') {
