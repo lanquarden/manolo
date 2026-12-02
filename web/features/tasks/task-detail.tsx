@@ -4,6 +4,7 @@
 
 import { useId } from "react";
 import type { RefObject } from "react";
+import { StatusCue } from "@/components/status-cue";
 import { ToolActivity } from "@/components/tool-activity";
 import { Button } from "@/components/ui/button";
 import { TaskExecutionDetails } from "@/features/tasks/task-execution-details";
@@ -54,11 +55,12 @@ export function TaskDetailView({
         </Button>
       </div>
       <h2
-        className="text-base font-semibold tracking-tight outline-none"
+        className="flex min-w-0 items-center gap-2 text-base font-semibold tracking-tight outline-none"
         ref={headingRef}
         tabIndex={-1}
       >
-        {task?.title ?? "Task"}
+        {task ? <StatusCue status={task.status} /> : null}
+        <span className="min-w-0 break-words">{task?.title ?? "Task"}</span>
       </h2>
       <p className="min-h-4 text-xs text-muted-foreground" role="status">
         {/* A status the owner is waiting on (a receipt, a refusal) wins; otherwise an absent Task is a read in flight. */}
