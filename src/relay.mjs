@@ -22,6 +22,10 @@ import {
   MAX_TASK_LIST, MAX_TASK_ITEMS, MAX_TASK_PROGRESS,
 } from './view-limits.mjs';
 import { createTelegramTransport } from './telegram.mjs';
+import {
+  DOCUMENT_FAILURE_TEXT, DOCUMENT_NO_TOOLS_TEXT, DOCUMENT_REMOTE_WORKSPACE_TEXT, documentName, documentRelativePath,
+  documentTurnText, sniffDocumentExtension,
+} from './telegram-document.mjs';
 import { admittedRoom, roomBotUsername } from './telegram-room.mjs';
 import { createTelegramXmppTransport } from './telegram-xmpp.mjs';
 import { createTypingActivity } from './typing-activity.mjs';
@@ -749,7 +753,9 @@ async function worker(agent, id, input, owner, clientId = id) {
         }),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.any([stop.signal, AbortSignal.timeout(8000)]),
+      // A document submission carries its bytes as base64 in this body, so it gets a longer deadline than a text turn; a
+      // retry is paced by the queue, not by this timeout.
+      signal: AbortSignal.any([stop.signal, AbortSignal.timeout(input?.documents ? 30_000 : 8000)]),
     });
   } catch { throw fail(503); }
   // A refusal is not a success: the worker's 4xx is final for this turn and the caller reports the turn as failed.
@@ -1455,7 +1461,8 @@ async function runMessage(transport, adapter, job) {
     : isOwnerId(owner) && (isRoom
       ? room?.agent === agent && admittedRoom(room, userId, job.room_mentioned === 1) &&
         sessionId === key('telegram-room', botScope, chatId, agent) &&
-        !job.voice_file_id && !job.voice_reply && Number.isSafeInteger(job.reply_message_id) && job.reply_message_id > 0
+        !job.voice_file_id && !job.voice_reply && !job.image_file_id && !job.document_file_id &&
+        Number.isSafeInteger(job.reply_message_id) && job.reply_message_id > 0
       : config.routes.get(routeKey({ transport, userId, chatId })) === agent);
   if (!allowed) {
     typing?.end(chatId);
@@ -1481,13 +1488,26 @@ async function runMessage(transport, adapter, job) {
     // compares the attachment references it already holds - so fetching the same file again is a no-op, not a second turn.
     const images = job.image_file_id && job.state === 'submit'
       ? [await adapter.fetchImage({ fileId: job.image_file_id }, stop.signal)] : undefined;
+    // A document is fetched the same way, but its bytes do not ride the turn as content: they are written into the receiving
+    // agent's workspace before the turn is admitted, and the turn text names the exact workspace-relative path. The name is
+    // generated from the update id and the bytes' own signature, so a retry is the same file rather than a second copy.
+    let text = job.input;
+    let documents;
+    if (job.document_file_id && job.state === 'submit') {
+      const bytes = await adapter.fetchDocument({ fileId: job.document_file_id }, stop.signal);
+      const name = documentName(job.update_id, sniffDocumentExtension(bytes));
+      const relativePath = documentRelativePath(name);
+      text = documentTurnText(job.input, relativePath);
+      documents = [{ name, data: bytes.toString('base64') }];
+    }
     // A messaging turn names the same two IDs a web turn does (design §4 "Two turn ids"). The durable job's id is the turn
     // the transport thread shows, so it is the client-visible ID; the relay-scoped key the worker admits it under is
     // derived from this principal, this agent and that ID, exactly as a browser submission's is. That derivation is what
     // keeps two principals' identical IDs apart in one worker's turn table, and a read still names the visible ID alone.
     const submission = job.state === 'submit' ? {
-      sessionId, text: job.input,
+      sessionId, text,
       ...(images !== undefined && { images }),
+      ...(documents !== undefined && { documents }),
       ...(isRoom && { room: { instructions: room.instructions } }),
     } : undefined;
     const turn = await worker(agent, submission ? key('web', owner, agent, id) : id, submission, owner, id);
@@ -1499,6 +1519,13 @@ async function runMessage(transport, adapter, job) {
     if (stop.signal.aborted) return;
     if (isFinal(err)) {
       if (job.voice_file_id) return store.voiceFallback(job, 'I could not transcribe this voice note. Please try sending text.');
+      // A file that cannot be written or read at all is final for this job. The answer says which boundary refused it - no
+      // workspace tools, a non-pod workspace, or the transfer itself - and never names a path the agent cannot read.
+      if (job.state === 'submit' && job.document_file_id) {
+        const fallback = err.statusCode === 403 ? DOCUMENT_NO_TOOLS_TEXT
+          : err.statusCode === 422 ? DOCUMENT_REMOTE_WORKSPACE_TEXT : DOCUMENT_FAILURE_TEXT;
+        return advance('send', fallback);
+      }
       // A picture that cannot be read at all - expired on Telegram's side, too large for a turn, or not one of the four types
       // this deployment can show a model - is final for this job, and saying so is the only answer that is not silence.
       if (job.state === 'submit' && job.image_file_id) {

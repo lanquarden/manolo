@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { validTranscript, validVoiceFileId } from './speech.mjs';
 import { validImageFileId, validImageMime } from './telegram-image.mjs';
+import { validDocumentFileId } from './telegram-document.mjs';
 import { key, routeKey, SNOWFLAKE } from './relay-config.mjs';
 import { withImmediateTransaction } from './sqlite.mjs';
 import { admittedRoom, ROOM_BACKLOG_LIMIT } from './telegram-room.mjs';
@@ -61,6 +62,10 @@ export function openRelayStore(path) {
     if (!columns.has('image_file_id')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN image_file_id TEXT');
     if (!columns.has('image_mime')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN image_mime TEXT');
     if (!columns.has('image_size')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN image_size INTEGER');
+    // A document job is queued the same way an image is - file id and Telegram's size hint, never the bytes and never the
+    // sender's file name or claimed type. The worker writes the bytes into its own workspace when the turn is admitted.
+    if (!columns.has('document_file_id')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN document_file_id TEXT');
+    if (!columns.has('document_size')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN document_size INTEGER');
     const discordColumns = new Set(db.prepare('PRAGMA table_info(discord_jobs)').all().map(row => row.name));
     if (!discordColumns.has('notify_digest')) db.exec('ALTER TABLE discord_jobs ADD COLUMN notify_digest TEXT');
     db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS telegram_notify ON telegram_jobs(turn_id) WHERE notify_digest IS NOT NULL`);
@@ -84,8 +89,8 @@ export function openRelayStore(path) {
   });
   const cursor = () => db.prepare('SELECT cursor FROM telegram_state WHERE id=1').get().cursor;
   const add = db.prepare(`INSERT INTO telegram_jobs
-    (update_id,turn_id,session_id,user_id,chat_id,agent,input,voice_file_id,reply_message_id,voice_reply,room_mentioned,image_file_id,image_mime,image_size,state)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'submit')`);
+    (update_id,turn_id,session_id,user_id,chat_id,agent,input,voice_file_id,reply_message_id,voice_reply,room_mentioned,image_file_id,image_mime,image_size,document_file_id,document_size,state)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'submit')`);
   const roomBacklog = db.prepare(`SELECT count(*) AS n FROM telegram_jobs WHERE session_id=? AND state IN ${active}`);
   const selection = (table, extra, sequence, states) => db.prepare(`SELECT j.* FROM ${table} j WHERE j.state IN ${states} AND j.next_at<=? ${extra}
     AND NOT EXISTS(SELECT 1 FROM ${table} p WHERE p.session_id=j.session_id AND p.${sequence}<j.${sequence} AND p.state IN ${states})
@@ -127,6 +132,7 @@ export function openRelayStore(path) {
             // A shared room is text only, for the same reason the worker's own room admission refuses an attachment: nobody
             // in the room agreed to carry a picture, and its instructions are not a place to show one.
             if (!admittedRoom(room, userId, mentioned) || voiceFileId !== undefined || envelope.imageFileId !== undefined ||
+                envelope.documentFileId !== undefined ||
                 !Number.isSafeInteger(messageId) || messageId <= 0) continue;
             const input = room.wake === 'mentions' ? mentionedText : text;
             if (typeof input !== 'string' || !input.trim() || input.length > 4000) continue;
@@ -134,15 +140,15 @@ export function openRelayStore(path) {
             // Drop overflow silently, still advancing the Telegram cursor.
             if (roomBacklog.get(session).n >= ROOM_BACKLOG_LIMIT) continue;
             add.run(updateId, key(session, updateId), session, userId, chatId, room.agent,
-              input, null, messageId, 0, Number(mentioned), null, null, null);
+              input, null, messageId, 0, Number(mentioned), null, null, null, null, null);
             continue;
           }
           const agent = routes.get(routeKey(envelope));
           if (agent) {
             const session = key('telegram', botScope, userId, chatId, agent);
-            const { imageFileId, imageMime, imageSize } = envelope;
+            const { imageFileId, imageMime, imageSize, documentFileId, documentSize } = envelope;
             if (validVoiceFileId(voiceFileId) && envelope.userId === envelope.chatId && Number.isSafeInteger(messageId) && messageId > 0) {
-              add.run(updateId, key(session, updateId), session, userId, chatId, agent, '', voiceFileId, messageId, 1, null, null, null, null);
+              add.run(updateId, key(session, updateId), session, userId, chatId, agent, '', voiceFileId, messageId, 1, null, null, null, null, null, null);
             } else if (validImageFileId(imageFileId) && validImageMime(imageMime) && envelope.userId === envelope.chatId &&
                 typeof text === 'string' && text.trim() && text.length <= 4000 &&
                 Number.isSafeInteger(messageId) && messageId > 0 &&
@@ -150,9 +156,17 @@ export function openRelayStore(path) {
               // The image is queued by reference. Its bytes are fetched when the turn is submitted, so the queue holds no
               // picture and a restart costs one download rather than a lost attachment.
               add.run(updateId, key(session, updateId), session, userId, chatId, agent, text, null, messageId, 0, null,
-                imageFileId, imageMime, imageSize ?? null);
+                imageFileId, imageMime, imageSize ?? null, null, null);
+            } else if (validDocumentFileId(documentFileId) && envelope.userId === envelope.chatId &&
+                typeof text === 'string' && text.length <= 4000 && text.toWellFormed() === text &&
+                Number.isSafeInteger(messageId) && messageId > 0 &&
+                (documentSize === undefined || (Number.isSafeInteger(documentSize) && documentSize > 0))) {
+              // A document is queued the same way: a file id survives a restart, and the caption is stored as the sender
+              // wrote it. The path the turn names does not exist yet, so it is not invented here.
+              add.run(updateId, key(session, updateId), session, userId, chatId, agent, text, null, messageId, 0, null,
+                null, null, null, documentFileId, documentSize ?? null);
             } else if (typeof text === 'string' && text.length > 0 && text.length <= 4000) {
-              add.run(updateId, key(session, updateId), session, userId, chatId, agent, text, null, null, 0, null, null, null, null);
+              add.run(updateId, key(session, updateId), session, userId, chatId, agent, text, null, null, 0, null, null, null, null, null, null);
             }
           }
         }
@@ -195,7 +209,7 @@ export function openRelayStore(path) {
       // A finished job keeps its file ids for nothing: the attachment is spent, and the column is the only place a stale
       // reference to somebody's picture could outlive the turn.
       const cleanup = terminal
-        ? ", input=''" + (transport === 'telegram' ? ', voice_file_id=NULL, reply_message_id=NULL, voice_reply=0, image_file_id=NULL, image_mime=NULL, image_size=NULL' : '')
+        ? ", input=''" + (transport === 'telegram' ? ', voice_file_id=NULL, reply_message_id=NULL, voice_reply=0, image_file_id=NULL, image_mime=NULL, image_size=NULL, document_file_id=NULL, document_size=NULL' : '')
         : '';
       db.prepare(`UPDATE ${table} SET state=?, output=?, next_at=?, attempts=?${cleanup} WHERE ${column}=?`)
         .run(state, terminal ? null : output, next, attempts, id);

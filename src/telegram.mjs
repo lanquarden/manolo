@@ -1,5 +1,8 @@
 import { MAX_VOICE_BYTES, MAX_VOICE_SECONDS, readBounded, speechError, validVoiceFileId } from './speech.mjs';
 import { largestPhoto, MAX_IMAGE_BYTES, NO_CAPTION, imageError, sniffImage, validImageFileId, validImageMime } from './telegram-image.mjs';
+import {
+  documentError, MAX_DOCUMENT_BYTES, validDocumentFileId,
+} from './telegram-document.mjs';
 import { roomBotUsername } from './telegram-room.mjs';
 
 const POLL_SECONDS = 25;
@@ -80,6 +83,8 @@ function toEnvelope(message, roomsEnabled, username) {
     // Only human-authored standalone text. Anonymous senders, bot-via messages and forum topics are unsupported.
     if (from.is_bot !== false || message.sender_chat || message.via_bot || chat.is_forum ||
         message.is_topic_message || Object.hasOwn(message, 'message_thread_id') || voice ||
+        message.document || message.video || message.audio || message.animation ||
+        message.video_note || message.sticker ||
         !positiveSafeInteger(messageId) || typeof text !== 'string' || !text.trim() || text.length > MAX_INPUT_UNITS) return null;
     const mentionedText = withoutBotMentions(text, message.entities, username);
     return { transport: 'telegram', kind: 'room', userId: String(from.id), chatId: String(chat.id), messageId, text, mentionedText };
@@ -105,6 +110,19 @@ function toEnvelope(message, roomsEnabled, username) {
       ...(positiveSafeInteger(image.size) && { imageSize: image.size }),
     };
   }
+  // Anything else that carries a file - a document, a video, an audio clip, an animation, a video note or a sticker - is
+  // saved to the receiving agent's workspace instead of being shown to the model. The caption is carried as the turn's
+  // text, or as an empty string when the sender wrote none: the relay composes the reference line after it has written the
+  // bytes, so this envelope names what to fetch and never claims what the file is. The sender's file name and claimed MIME
+  // type are deliberately not read here.
+  const document = documentAttachment(message);
+  if (chat.id === from.id && positiveSafeInteger(messageId) && document) {
+    const caption = typeof message.caption === 'string' && message.caption.length <= MAX_INPUT_UNITS ? message.caption : '';
+    return {
+      ...dm, messageId, text: caption, documentFileId: document.fileId,
+      ...(positiveSafeInteger(document.size) && { documentSize: document.size }),
+    };
+  }
   return null;
 }
 
@@ -117,6 +135,20 @@ function imageAttachment(message) {
   const document = message.document;
   if (document && validImageFileId(document.file_id) && validImageMime(document.mime_type) && document.animated !== true) {
     return { fileId: document.file_id, mimeType: document.mime_type, size: document.file_size };
+  }
+  return undefined;
+}
+
+// The fallback for file-bearing media with no dedicated handler. A `document` whose claimed type is an image is already an
+// image above; everything selected here is stored as bytes. Precedence only decides which media object names the file, and
+// every field the sender controls is used for nothing but the file id and Telegram's own size hint.
+const MEDIA_FALLBACKS = ['document', 'video', 'audio', 'animation', 'video_note', 'sticker'];
+function documentAttachment(message) {
+  for (const field of MEDIA_FALLBACKS) {
+    const media = message[field];
+    if (media && validDocumentFileId(media.file_id)) {
+      return { fileId: media.file_id, size: media.file_size };
+    }
   }
   return undefined;
 }
@@ -251,6 +283,34 @@ export function createTelegramTransport({ token, baseUrl = 'https://api.telegram
     return { mimeType, bytes };
   }
 
+  // A document or fallback media file, with the same two steps and its own (larger) bound. Only the bytes are checked: a
+  // document's claimed type and name are not used, and the extension the worker writes comes from the bytes themselves.
+  async function downloadDocument(fileId, callerSignal) {
+    if (!validDocumentFileId(fileId)) throw documentError('Invalid Telegram attachment file ID', true);
+    const file = await request('getFile', { file_id: fileId }, callerSignal, 5000);
+    const path = file?.file_path;
+    if (typeof path !== 'string' || path.length > 512 || !MEDIA_PATH.test(path) ||
+        (file.file_size !== undefined && (!positiveSafeInteger(file.file_size) || file.file_size > MAX_DOCUMENT_BYTES))) {
+      throw documentError('Invalid or oversized Telegram attachment', true);
+    }
+    // A document can be much larger than a photo, so it gets a longer deadline; the byte bound still ends the read early.
+    const deadline = AbortSignal.timeout(60_000);
+    const signal = callerSignal ? AbortSignal.any([callerSignal, deadline]) : deadline;
+    let response;
+    try {
+      signal.throwIfAborted();
+      response = await fetchImpl(`${base}/file/bot${token}/${path}`, { redirect: 'error', signal });
+      signal.throwIfAborted();
+    } catch { throw new TelegramTransportError('Telegram attachment download failed'); }
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
+      if ([403, 404].includes(response.status)) throw new TelegramTransportError('Telegram attachment file unavailable');
+      throw remoteError(response.status);
+    }
+    try { return await readBounded(response, MAX_DOCUMENT_BYTES, signal); }
+    catch (error) { throw error?.permanent === true ? documentError('Oversized or empty Telegram attachment', true) : error; }
+  }
+
   return {
     async poll(offset = 0, signal) {
       if (!Number.isSafeInteger(offset) || offset < 0) throw new TypeError('Invalid Telegram offset');
@@ -296,6 +356,14 @@ export function createTelegramTransport({ token, baseUrl = 'https://api.telegram
 
     // The bridge answers the relay's chunk requests from one download, so it needs the bytes rather than an encoded body.
     downloadImage,
+
+    // A document or fallback media file as raw bytes. The relay names the workspace file from the update id and this body's
+    // signature, then hands the bytes to the worker; nothing is stored on this side.
+    async fetchDocument({ fileId }, signal) {
+      return downloadDocument(fileId, signal);
+    },
+
+    downloadDocument,
 
     async sendVoice({ chatId, messageId, text }, signal) {
       if (!speech) throw speechError('Telegram speech is not configured', true);

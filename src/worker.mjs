@@ -25,6 +25,10 @@ import { openTaskGit } from './task-git.mjs';
 import { discoverSkills, readCapabilities, skillSection } from './capabilities.mjs';
 import { GLOBAL_CONTEXT_WIRE_LIMIT, openGlobalContext } from './global-context.mjs';
 import { normalizeRoomInstructions } from './telegram-room.mjs';
+import {
+  createDocumentStore, MAX_DOCUMENT_BASE64, MAX_DOCUMENT_BYTES, parseDocumentName, sniffDocumentExtension,
+  validDocumentData,
+} from './telegram-document.mjs';
 import { ADMISSION_HEADER, APPROVAL_HEADER, OWNER_HEADER, createAdmission } from './authority.mjs';
 import { isBrowserOwner, isPrincipal } from './principal.mjs';
 import { createDashboard, dashboardApprovalDigest, dashboardConfirmation } from './dashboard.mjs';
@@ -85,7 +89,10 @@ const MAX_BODY_BYTES = 38 * 1024; // Includes JSON-escaped text and room instruc
 // A pasted image rides in the same body as the text it was pasted into: at most the turn store's per-turn bytes, encoded
 // as base64 plus the JSON around it. That envelope is the only reason a turn admission may exceed `MAX_BODY_BYTES`.
 const MAX_TURN_IMAGE_BYTES = 12_000_000;
-const MAX_TURN_BODY_BYTES = MAX_BODY_BYTES + MAX_TURN_IMAGE_BYTES;
+// A Telegram document rides the same way, but its bytes are written to the workspace rather than kept in the turn store, so
+// its allowance is the document bound's own base64 plus the JSON around it.
+const MAX_TURN_DOCUMENT_BYTES = MAX_DOCUMENT_BASE64 + 64 * 1024;
+const MAX_TURN_BODY_BYTES = MAX_BODY_BYTES + Math.max(MAX_TURN_IMAGE_BYTES, MAX_TURN_DOCUMENT_BYTES);
 const MAX_INSTRUCTION_UNITS = 4000;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const WORKER_RULES = 'You are Manolo, a private assistant. Use only the offered tools. Do not retry a relay operation reported as interrupted or of unknown outcome without user confirmation.';
@@ -330,7 +337,7 @@ function redactSecrets(secrets) {
   return text => text.replace(pattern, '[redacted]');
 }
 
-export function turnService(harness, model, thinkingLevel, instructions, redact, runtimeExec, workExtension, taskExtension, readSkillSection, conversationSelection, models, subscriptionGuidance) {
+export function turnService(harness, model, thinkingLevel, instructions, redact, runtimeExec, workExtension, taskExtension, readSkillSection, conversationSelection, models, subscriptionGuidance, attachments) {
   async function status(id, turn) {
     const submission = await harness.commit(async tx => {
       const result = await tx.submission(turn.submissionId);
@@ -434,7 +441,7 @@ export function turnService(harness, model, thinkingLevel, instructions, redact,
     },
     // The observer receives only Pi's committed identity and notice receipt, including on a replay. The optional claim
     // runs only for a fresh admission, inside the same Pi mutation that decides whether the turn exists.
-    async put(id, { sessionId, text, runtimes = [], workSessions = false, room, images = [] }, { observed = {}, claim } = {}) {
+    async put(id, { sessionId, text, runtimes = [], workSessions = false, room, images = [], documents = [] }, { observed = {}, claim } = {}) {
       const isRoom = room !== undefined;
       const existing = await harness.snapshot(Turns, id, context);
       if (existing) {
@@ -482,6 +489,19 @@ export function turnService(harness, model, thinkingLevel, instructions, redact,
       // below rechecks the turn and session policy before using it.
       const conversation = await harness.conversation(conversationId, context);
       if (!conversation) throw new Error('Session mapping does not match conversation');
+      // The bytes are written before the turn is admitted, so the text's path is true by the time the model can read it. A
+      // workspace with no file tools, or one whose tools run on a paired machine, does not get a saved attachment: the relay
+      // is told which boundary refused it rather than handing the model a path it cannot reach.
+      let saved;
+      if (documents.length > 0) {
+        if (!attachments) throw new RequestError(403, 'attachments need workspace tools');
+        const chosen = await harness.snapshot(WorkspaceTarget, conversationId, context).catch(() => undefined);
+        if (typeof chosen?.name === 'string' && attachments.remoteTarget(chosen.name)) {
+          throw new RequestError(422, 'attachments need the pod workspace');
+        }
+        try { saved = await attachments.save(documents); }
+        catch (error) { throw new RequestError(error instanceof TypeError ? 400 : 500, 'attachment could not be saved'); }
+      }
       const turn = await harness.commit(async tx => {
         const record = await tx.doc(Turns, id, null);
         if (record.submissionId !== undefined) {
@@ -592,7 +612,12 @@ export function turnService(harness, model, thinkingLevel, instructions, redact,
         });
         Object.assign(record, { conversationId, submissionId, sessionId, text, isRoom, workSessions, noticeReceipt });
         return { conversationId, submissionId, noticeReceipt };
-      }, context);
+      }, context).catch(async error => {
+        // A failed admission leaves no turn to point at the file, so a file this call created is removed again. A file
+        // that already existed from an earlier attempt is kept: it is that attempt's replay, not a fresh orphan.
+        if (saved) await attachments.discard(saved);
+        throw error;
+      });
       observed.submissionId = turn.submissionId;
       observed.noticeReceipt = turn.noticeReceipt;
       return status(id, turn);
@@ -613,7 +638,7 @@ async function readTurn(req, maxBytes = MAX_BODY_BYTES) {
     if (bytes > MAX_BODY_BYTES) throw new RequestError(413, 'body too large');
     throw new RequestError(400, 'invalid JSON');
   }
-  if (!body || Array.isArray(body) || typeof body !== 'object' || Object.keys(body).some(key => !['sessionId', 'text', 'runtimes', 'workSessions', 'room', 'clientId', 'continuation', 'images'].includes(key)) ||
+  if (!body || Array.isArray(body) || typeof body !== 'object' || Object.keys(body).some(key => !['sessionId', 'text', 'runtimes', 'workSessions', 'room', 'clientId', 'continuation', 'images', 'documents'].includes(key)) ||
       !Object.hasOwn(body, 'sessionId') || typeof body.sessionId !== 'string' || !ID.test(body.sessionId) ||
       !Object.hasOwn(body, 'text') || typeof body.text !== 'string' || body.text.length > 4000 || !body.text.trim() ||
       body.text.toWellFormed() !== body.text ||
@@ -626,6 +651,12 @@ async function readTurn(req, maxBytes = MAX_BODY_BYTES) {
       (Object.hasOwn(body, 'images') && (!Array.isArray(body.images) ||
         body.images.some(image => !image || typeof image !== 'object' || Array.isArray(image) ||
           typeof image.mimeType !== 'string' || typeof image.data !== 'string'))) ||
+      // A Telegram document or fallback media file. The relay learned it from a message, never from a browser, so there is no
+      // legitimate turn carrying both this and a pasted image; the pairing is refused rather than given an unclear precedence.
+      (Object.hasOwn(body, 'documents') && (!Array.isArray(body.documents) || body.documents.length > 1 ||
+        body.documents.some(document => !document || typeof document !== 'object' || Array.isArray(document) ||
+          typeof document.name !== 'string' || typeof document.data !== 'string') ||
+        Object.hasOwn(body, 'images'))) ||
       (Object.hasOwn(body, 'runtimes') && (!Array.isArray(body.runtimes) || body.runtimes.length > 8 ||
         body.runtimes.some(runtime => typeof runtime !== 'string' || !RUNTIME_NAME.test(runtime))))) {
     throw new RequestError(400, 'invalid turn');
@@ -633,12 +664,13 @@ async function readTurn(req, maxBytes = MAX_BODY_BYTES) {
   if (Object.hasOwn(body, 'room')) {
     const room = body.room;
     if (!room || typeof room !== 'object' || !Object.hasOwn(room, 'instructions') || Object.keys(room).length !== 1 ||
-        // A shared room is text only: an attachment admitted here would be an image the room never agreed to carry.
-        Object.hasOwn(body, 'images') ||
+        // A shared room is text only: an attachment admitted here would be an image or file the room never agreed to carry.
+        Object.hasOwn(body, 'images') || Object.hasOwn(body, 'documents') ||
         (Object.hasOwn(body, 'runtimes') || body.workSessions === true) || !body.text.trim()) throw new RequestError(400, 'invalid room admission');
     try { room.instructions = normalizeRoomInstructions(room.instructions); }
     catch { throw new RequestError(400, 'invalid room instructions'); }
-  } else if (bytes > MAX_PRIVATE_BODY_BYTES + (Object.hasOwn(body, 'images') ? MAX_TURN_IMAGE_BYTES : 0)) {
+  } else if (bytes > MAX_PRIVATE_BODY_BYTES + (Object.hasOwn(body, 'images') ? MAX_TURN_IMAGE_BYTES : 0) +
+      (Object.hasOwn(body, 'documents') ? MAX_TURN_DOCUMENT_BYTES : 0)) {
     throw new RequestError(413, 'body too large');
   }
   return body;
@@ -654,6 +686,28 @@ function turnImages(value) {
     throw new RequestError(Number.isInteger(error?.statusCode) ? error.statusCode : 400,
       error?.statusCode === 413 ? 'turn images are too large' : 'invalid turn image');
   }
+}
+
+// A document's name is not a path from the caller: it is the generated basename the relay derived from the update id and the
+// bytes, and it is re-derived here from the bytes before anything is written. The body's base64 is decoded once, bounded by
+// both the encoded and the raw size, and a name whose extension does not match the signature is refused.
+function turnDocuments(value) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length === 0 || value.length > 1) throw new RequestError(400, 'invalid attachment');
+  return value.map(document => {
+    if (!document || typeof document !== 'object' || Array.isArray(document) ||
+        Object.keys(document).length !== 2 || typeof document.name !== 'string' ||
+        !validDocumentData(document.data)) {
+      throw new RequestError(400, 'invalid attachment');
+    }
+    const parsed = parseDocumentName(document.name);
+    if (!parsed) throw new RequestError(400, 'invalid attachment');
+    const bytes = Buffer.from(document.data, 'base64');
+    if (bytes.length === 0 || bytes.length > MAX_DOCUMENT_BYTES || sniffDocumentExtension(bytes) !== parsed.extension) {
+      throw new RequestError(bytes.length > MAX_DOCUMENT_BYTES ? 413 : 400, 'invalid attachment');
+    }
+    return { name: document.name, bytes };
+  });
 }
 
 const MCP_PATH = /^\/v1\/mcp(?:\/([a-z-]+))?$/;
@@ -1293,6 +1347,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         // The images a pasted turn carries are bounded here, once, before anything downstream sees them.
         const body = await readTurn(req, MAX_TURN_BODY_BYTES);
         const images = turnImages(body.images);
+        const documents = turnDocuments(body.documents);
         // Two turn IDs travel, and they are different keys on purpose. `:id` is the relay-scoped key: it is what the
         // admission token binds, what Pi admits the turn under, and what keeps two owners' identical client IDs apart.
         // `clientId` is the turn the owner was shown, and it is what the store - and so every client-facing read - is
@@ -1321,7 +1376,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         // records it.
         const turnKey = store.key({ owner, agent: agentId, id: clientId });
         const observed = {};
-        const result = await turns.put(match[1], images.length > 0 ? { ...body, images } : body, {
+        const result = await turns.put(match[1], documents.length > 0 ? { ...body, documents } : images.length > 0 ? { ...body, images } : body, {
           observed,
           claim: () => ({
             turn: turnKey,
@@ -1640,7 +1695,11 @@ async function main() {
   const server = httpWorker(
     turnService(harness, model, thinkingLevel, cfg.instructions, redact, runtimeExec, workSessions.extension, tasks.orchestrator,
       readSkillSection, conversationSelection, models,
-      subscriptionUsage && '\n\nBefore choosing Task profiles for a batch of requested work, check subscription_usage for headroom and reset deadlines.'),
+      subscriptionUsage && '\n\nBefore choosing Task profiles for a batch of requested work, check subscription_usage for headroom and reset deadlines.',
+      // Documents are only useful to an agent whose own file tools can read the workspace. With coding tools off, the
+      // attachment is refused before anything is written, and the relay tells the sender why instead of naming a path
+      // nobody can open.
+      cfg.codingTools ? createDocumentStore({ workspaceDir: cfg.workspaceDir, remoteTargets }) : undefined),
     workSessions, tasks, cfg.token, mcp,
     () => {
       const revision = globalContext.activeRevision();
