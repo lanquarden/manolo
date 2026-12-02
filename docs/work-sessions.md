@@ -12,8 +12,10 @@ tracking, or a durable pause for owner input.
    Outside Helm set `MANOLO_WORK_SESSION_AGENT` on the relay. The flag is off
    by default and covers only authenticated web turns for the named agents.
 2. Sign in to the canary, ask it to delegate a small task, and open the work
-   link from chat. Alternatively, use **Sessions** and include ended sessions
-   to inspect a completed transcript. Access follows the originating
+   link from chat. In the Next workspace that link opens the transcript inside
+   **Conversations**, where work sessions are shown but never listed. The legacy
+   shell's **Sessions** explorer still shows recent work and can include ended
+   sessions to inspect a completed transcript. Access follows the originating
    conversation, not just the agent; the explorer shows recent work.
 
 The chat agent can use `delegate_work`, `get_work_result`, and

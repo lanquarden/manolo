@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { RELAY_ENV } from '../fixtures/admission.mjs';
 import { workspaceChromium } from '../fixtures/workspace-chromium.mjs';
 import { createNextWorkspace } from '../src/relay-next-workspace.mjs';
+import { openRelayStore } from '../src/relay-store.mjs';
 
 // The experimental Next surface is a locally built export (`next build` with `output: 'export'` and
 // `basePath: '/next-workspace'`) served from the relay's own disk behind the existing owner auth. These tests split in
@@ -201,7 +202,7 @@ test('a symlinked or oversized build artifact is refused', async t => {
 });
 
 // The relay answers /api/session itself. The test can supply worker routes when it exercises a browser panel.
-async function startRelay(t, { dir, workerRoute, relayEnv }) {
+async function startRelay(t, { dir, workerRoute, relayEnv, seed }) {
   const dataDir = await mkdtemp(join(tmpdir(), 'manolo-next-relay-'));
   const agent = createServer(workerRoute ?? ((req, res) => {
     res.writeHead(404, { 'content-type': 'application/json' });
@@ -214,6 +215,8 @@ async function startRelay(t, { dir, workerRoute, relayEnv }) {
     agents: { primary: { url: `http://127.0.0.1:${agent.address().port}`, tokenEnv: 'PRIMARY_TOKEN' } },
     owners: { owner: { agent: 'primary', passwordEnv: 'OWNER_PASSWORD' } }, routes: [], inbox: [],
   }));
+  // The test may seed the relay's own queue and inbox before it starts, exactly as a relay that had already run would hold.
+  if (seed) await seed(dataDir);
   const child = spawn(process.execPath, [relayPath], {
     cwd: fileURLToPath(new URL('../', import.meta.url)), stdio: ['ignore', 'pipe', 'pipe'],
     env: {
@@ -237,6 +240,27 @@ async function startRelay(t, { dir, workerRoute, relayEnv }) {
     await sleep(25);
   }
   assert.fail(`Relay did not listen: ${logs}`);
+}
+
+// Routing rows a relay would already hold: a Telegram DM with two admitted turns, one shared-room turn, and one peer
+// note. Their bodies were scrubbed when the jobs became terminal, which is the point - the transcript in the browser test
+// comes from the worker's turn store, joined to these rows by the turn key and the sender principal.
+async function seedConversations(dataDir) {
+  const store = openRelayStore(join(dataDir, 'relay.sqlite'));
+  store.bindBot('123456');
+  store.ingest([
+    { updateId: 1, envelope: { transport: 'telegram', kind: 'private', userId: '101', chatId: '101', text: 'An older question' } },
+    { updateId: 2, envelope: { transport: 'telegram', kind: 'private', userId: '101', chatId: '101', text: 'Latest DM question' } },
+    { updateId: 3, envelope: { transport: 'telegram', kind: 'room', userId: '202', chatId: '-1001', messageId: 703,
+      text: 'Room question', mentionedText: 'Room question' } },
+  ], new Map([['["telegram","101","101"]', 'primary']]), '123456',
+  new Map([['-1001', { agent: 'primary', wake: 'all', members: new Set(['101', '202']) }]]));
+  for (const [updateId, turnId, at] of [[1, 'dm-old', '2026-01-01T00:00:00.000Z'], [2, 'dm-new', '2026-01-02T00:00:00.000Z'], [3, 'room-1', '2026-01-03T00:00:00.000Z']]) {
+    store.db.prepare('UPDATE telegram_jobs SET turn_id=?, created_at=? WHERE update_id=?').run(turnId, at, updateId);
+    store.advance('telegram', { update_id: updateId }, 'sent');
+  }
+  store.inbox('secondary', 'primary', 'Peer note from the other agent', 'seed-note');
+  store.db.close();
 }
 
 const authorization = `Basic ${Buffer.from(`owner:${PASSWORD}`).toString('base64')}`;
@@ -417,7 +441,9 @@ test('the built Next export signs in and completes a fixture chat turn through t
   const legacyHtml = await legacyView.text();
   const legacyTabs = [...legacyHtml.matchAll(/<button id="([a-z]+)-tab"[^>]*role="tab"[^>]*>/g)]
     .map(match => match[1]).filter(key => key !== 'browser');
-  assert.deepEqual(await run(`[...document.querySelectorAll('[role="tab"]')].map(tab => tab.id.replace(/-tab$/, ''))`), legacyTabs);
+  // Next replaced the legacy Sessions list with Conversations; every other tab keeps the legacy name, order and panel.
+  const nextTabs = legacyTabs.map(key => key === 'sessions' ? 'conversations' : key);
+  assert.deepEqual(await run(`[...document.querySelectorAll('[role="tab"]')].map(tab => tab.id.replace(/-tab$/, ''))`), nextTabs);
   assert.equal(await run(`getComputedStyle(document.querySelector('.workspace-shell')).gridTemplateColumns.split(' ').length`), 2);
   assert.equal(await run(`document.querySelector('#browser-tab') === null`), true, 'the fixture has no agent browser');
   assert.deepEqual(await run(`[...document.querySelector('#workspace-theme').options].map(option => option.value)`),
@@ -425,7 +451,7 @@ test('the built Next export signs in and completes a fixture chat turn through t
   await run(`(() => { const select = document.querySelector('#workspace-theme'); select.value = 'solarized-dark'; select.dispatchEvent(new Event('change', { bubbles: true })); })()`);
   assert.equal(await run(`document.documentElement.dataset.theme`), 'solarized-dark');
   assert.equal(await run(`localStorage.getItem('manolo.theme')`), 'solarized-dark');
-  for (const key of legacyTabs.slice(1)) {
+  for (const key of nextTabs.slice(1)) {
     await run(`document.querySelector('#${key}-tab').click()`);
     assert.equal(await run(`document.querySelector('#${key}-tab').getAttribute('aria-selected')`), 'true');
     assert.ok(await run(`document.querySelector('#${key}-panel:not([hidden]) [data-view="${key}"]')?.childElementCount`), `${key} renders its panel`);
@@ -562,7 +588,7 @@ test('the built Next export signs in and completes a fixture chat turn through t
   await send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, x: 350, y: 80 });
   await waitFor(`!${drawer}.open`, 'tapping the backdrop did not dismiss the drawer');
 
-  for (const key of ['sessions', 'chat']) {
+  for (const key of ['conversations', 'chat']) {
     await run(`${menuButton}.click(); document.querySelector('#${key}-tab').click()`);
     assert.equal(await run(`!${drawer}.open && !document.querySelector('#${key}-panel').hidden`), true);
   }
@@ -759,7 +785,7 @@ test('Next Chat rolls live tools up and reveals their full output on demand', {
   assert.deepEqual(security, []);
 });
 
-test('the Next Sessions explorer and optional desktop use the real relay routes', {
+test('the Next Conversations browser and optional desktop use the real relay routes', {
   timeout: 40_000,
   skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
 }, async t => {
@@ -771,6 +797,16 @@ test('the Next Sessions explorer and optional desktop use the real relay routes'
   t.after(() => { desktop.closeAllConnections(); desktop.close(); });
   const active = { id: 'sess-active', parentTurnId: 'turn-active', status: 'running', target: 'pod', title: 'Active work' };
   const ended = { id: 'sess-finished', parentTurnId: 'turn-finished', status: 'done', target: 'pod', title: 'Finished work' };
+  // What the worker still holds for the routing rows the relay will be seeded with. The relay's own rows have no bodies:
+  // every terminal job was scrubbed, which is why a transcript can only come from here.
+  const entries = {
+    'telegram:101': {
+      'dm-old': { text: 'An older question', status: 'done', reply: 'Older answer' },
+      'dm-new': { text: 'Latest DM question', status: 'done', reply: 'Latest answer' },
+    },
+    'telegram:202': { 'room-1': { text: 'Room question', status: 'done', reply: 'Room answer' } },
+  };
+  const entryOwners = [];
   const notice = { taskId: 'a'.repeat(32), kind: 'progress', text: 'Task progress from the worker', createdAt: '2026-01-01T12:00:00Z' };
   let sessionReads = 0;
   let taskStatus = 'running';
@@ -779,11 +815,22 @@ test('the Next Sessions explorer and optional desktop use the real relay routes'
   const { base } = await startRelay(t, {
     dir: builtDir,
     relayEnv: { MANOLO_BROWSER_URLS: JSON.stringify({ primary: `http://127.0.0.1:${desktop.address().port}` }), MANOLO_WORK_SESSION_AGENT: 'primary' },
-    workerRoute(req, res) {
+    seed: seedConversations,
+    async workerRoute(req, res) {
       const url = new URL(req.url, 'http://127.0.0.1');
       const path = url.pathname;
       const task = { id: notice.taskId, title: 'Fixture Task', status: taskStatus, createdAt: notice.createdAt };
       let payload = null;
+      if (path === '/v1/turn-entries') {
+        let raw = '';
+        for await (const chunk of req) raw += chunk;
+        const owner = req.headers['x-manolo-owner'];
+        entryOwners.push(owner);
+        const found = (JSON.parse(raw).ids ?? []).flatMap(id => entries[owner]?.[id] ? [{ id, ...entries[owner][id] }] : []);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ entries: found }));
+        return;
+      }
       if (req.headers['x-manolo-owner'] === 'owner') {
         switch (path) {
           case '/v1/conversations':
@@ -864,14 +911,38 @@ test('the Next Sessions explorer and optional desktop use the real relay routes'
   await run(`${finishedGroup}.querySelector('.tool-card > summary').click()`);
   await wait(`document.querySelector('#tasks-panel').innerText.includes('Fixture file contents')`, 'tool output did not render');
   await wait(`document.querySelector('#tasks-panel img')?.naturalWidth === 1`, 'authenticated Task image did not load');
-  await run(`document.querySelector('#sessions-tab').click()`);
-  await wait(`Boolean(document.querySelector('[data-session-id="sess-active"]'))`, 'active session is missing');
-  assert.equal(await run(`Boolean(document.querySelector('[data-session-id="sess-finished"]'))`), false);
-  await run(`document.querySelector('#sessions-panel input[type="checkbox"]').click()`);
-  await wait(`Boolean(document.querySelector('[data-session-id="sess-finished"]'))`, 'ended session did not appear');
-  await run(`document.querySelector('[data-session-id="sess-finished"]').click()`);
-  await wait(`document.querySelector('[aria-label="Session transcript"] h2')?.textContent === 'Completed report'`,
-    'ended session transcript did not render its Markdown');
+  // Conversations replaces the Sessions list. It is one list of this agent's retained conversations: a Telegram DM, a
+  // shared room and peer notes, newest first. The main Web Chat turn is not one of them - it stays in Chat.
+  assert.equal(await run(`Boolean(document.querySelector('#sessions-tab'))`), false, 'Sessions is no longer a top-level view');
+  await run(`document.querySelector('#conversations-tab').click()`);
+  await wait(`document.querySelectorAll('#conversations-panel [data-conversation-id]').length === 3`,
+    'the conversation list did not load');
+  const listText = `document.querySelector('#conversations-panel').innerText`;
+  assert.ok(await run(`${listText}.includes('User 101')`), 'the Telegram DM is missing');
+  assert.ok(await run(`${listText}.includes('Room -1001')`), 'the shared room is missing');
+  assert.ok(await run(`${listText}.includes('Agent notes')`), 'the peer notes are missing');
+  assert.equal(await run(`${listText}.includes('Summarize the report')`), false, 'the Web Chat thread must not appear here');
+  const ordered = `[...document.querySelectorAll('#conversations-panel [data-conversation-id]')].map(el => el.textContent)`;
+  assert.match(await run(`${ordered}.join('|')`), /Agent notes.*Room -1001.*User 101/, 'the list is newest first');
+  const dmRow = `[...document.querySelectorAll('#conversations-panel [data-conversation-id]')].find(el => el.textContent.includes('User 101'))`;
+  await run(`${dmRow}.click()`);
+  await wait(`document.querySelector('[aria-label="Conversation transcript"]')?.innerText.includes('Latest DM question')`,
+    'the DM transcript did not load');
+  const transcriptText = `document.querySelector('[aria-label="Conversation transcript"]').innerText`;
+  assert.ok(await run(`${transcriptText}.includes('Latest answer')`), 'the recorded reply is missing');
+  assert.ok(await run(`${transcriptText}.includes('Older answer')`), 'the older turn of the same conversation is missing');
+  assert.equal(await run(`document.querySelector('[data-conversation-title]').innerText.includes('User 101')`), true);
+  // Text came from the transport principal the routing row recorded; the browser owner was never asserted to the worker.
+  assert.deepEqual([...new Set(entryOwners)].sort(), ['telegram:101']);
+  assert.equal(await run(`document.querySelector('#conversations-panel textarea, #conversations-panel [contenteditable]')`), null,
+    'Conversations is read-only: there is no composer');
+  await run(`[...document.querySelectorAll('#conversations-panel button')].find(el => el.textContent.trim() === 'Back to conversations').click()`);
+  await wait(`Boolean(document.querySelector('#conversations-panel [data-conversation-id]'))`, 'Back did not return to the list');
+  const roomRow = `[...document.querySelectorAll('#conversations-panel [data-conversation-id]')].find(el => el.textContent.includes('Room -1001'))`;
+  await run(`${roomRow}.click()`);
+  await wait(`document.querySelector('[aria-label="Conversation transcript"]')?.innerText.includes('Member 202')`,
+    'the shared room transcript did not name the member who spoke');
+  await run(`[...document.querySelectorAll('#conversations-panel button')].find(el => el.textContent.trim() === 'Back to conversations').click()`);
   await run(`document.querySelector('#browser-tab').click()`);
   await wait(`Boolean(document.querySelector('#browser-panel iframe')?.contentDocument?.querySelector('#desktop-test'))`, 'desktop did not load through the relay');
   await run(`document.querySelector('#chat-tab').click()`);
@@ -879,18 +950,24 @@ test('the Next Sessions explorer and optional desktop use the real relay routes'
   const relatedSession = `[...document.querySelectorAll('#chat-panel button, #chat-panel a')].find(el => el.textContent.includes('Finished work'))`;
   await wait(`Boolean(${relatedSession})`, 'Chat did not show the session related to the recorded turn');
   await run(`${relatedSession}.click()`);
-  assert.equal(await run(`document.querySelector('#sessions-tab').getAttribute('aria-selected')`), 'true');
-  await wait(`document.querySelector('#sessions-panel #session-title')?.textContent === 'Finished work'`,
-    'the Chat link did not open the related session');
+  assert.equal(await run(`document.querySelector('#conversations-tab').getAttribute('aria-selected')`), 'true');
+  await wait(`document.querySelector('[data-work-session-id="sess-finished"]')?.innerText === 'Finished work'`,
+    'the Chat link did not open the related work session');
+  await wait(`document.querySelector('[aria-label="Work session transcript"] h2')?.textContent === 'Completed report'`,
+    'the work session transcript did not render its Markdown');
+  await run(`[...document.querySelectorAll('#conversations-panel button')].find(el => el.textContent.trim() === 'Back to conversations').click()`);
+  await wait(`Boolean(document.querySelector('#conversations-panel [data-conversation-id]'))`, 'Back did not return to the list');
+  assert.equal(await run(`document.querySelector('#conversations-panel').innerText.includes('Finished work')`), false,
+    'a work session is not promoted into the conversation list');
 
   const readsBeforeReload = sessionReads;
   await run(`localStorage.setItem('manolo.pending-turn.v1.owner.primary', JSON.stringify({ id: 'unconfirmed-turn', text: 'Recover me' }))`);
   await command('Page.reload');
   await wait(`document.querySelector('#chat-panel textarea')?.value === 'Recover me'`, 'the unconfirmed draft was not restored');
   for (let attempt = 0; sessionReads === readsBeforeReload && attempt < 160; attempt++) await sleep(50);
-  assert.equal(sessionReads, readsBeforeReload + 1, 'a one-off Sessions refresh should still follow history');
+  assert.equal(sessionReads, readsBeforeReload + 1, 'a one-off session refresh should still follow history');
   await sleep(2500); // Longer than the normal two-second pending-turn poll.
-  assert.equal(sessionReads, readsBeforeReload + 1, 'an unconfirmed submission must not start a Sessions poll');
+  assert.equal(sessionReads, readsBeforeReload + 1, 'an unconfirmed submission must not start a session poll');
   assert.deepEqual(security, []);
 });
 
