@@ -7,6 +7,29 @@ lifecycle; they are not a checked distributed implementation.
 
 See [Task tools](tools.md) for the Orchestrator and worker tool contract as implemented.
 
+## Use Tasks
+
+Tasks are opt-in for authenticated web chat. Set `workSessionAgent` as
+described in [Work sessions](../work-sessions.md#enable-and-try-a-work-session),
+then ask the agent to create a Task with a title and instructions. You can
+also specify a Blueprint or a not-before time. A Task runs in its own child
+conversation and is recorded in the worker's SQLite ledger.
+
+- **Tasks** shows active work grouped by state and Blueprint. **History**
+  contains terminal Tasks with status, Blueprint, and text filters.
+- Open a Task to see progress, a blocked reason if any, the Inbox item, and
+  the outcome. Choose **Execution → Details** for retained messages and tool
+  calls, including across resumes and model-context compaction.
+- In **Inbox**, answer a question or review a report to resume the same Task.
+  The Task releases its execution slot while waiting. The response does not
+  add a new chat turn; the originating chat gets durable Task notices.
+- Cancelling closes the pending item and prevents further updates from that
+  execution. The worker stop is confirmed separately and doesn't undo
+  actions already taken outside Manolo.
+
+See [Blueprints and workspaces](blueprints.md) to pin instructions, tools,
+a model profile, or a repository.
+
 ## Lifecycle
 
 - Web chat and messaging talk to an Orchestrator. It creates and looks up Tasks in a durable ledger rather than inferring

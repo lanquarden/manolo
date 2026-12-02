@@ -1,0 +1,53 @@
+# Delegate from web chat
+
+Work sessions run in the same agent's pod but in separate Pi Durable
+conversations. Use a work session to delegate from chat and follow its
+transcript. Use a [Task](tasks/README.md#use-tasks) for scheduled work, progress
+tracking, or a durable pause for owner input.
+
+## Enable and try a work session
+
+1. Update the relay and worker images, then set the Helm value
+   `workSessionAgent` to a comma-separated list such as `"primary,canary"`.
+   Outside Helm set `MANOLO_WORK_SESSION_AGENT` on the relay. The flag is off
+   by default and covers only authenticated web turns for the named agents.
+2. Sign in to the canary, ask it to delegate a small task, and open the work
+   link from chat. Alternatively, use **Sessions** and include ended sessions
+   to inspect a completed transcript. Access follows the originating
+   conversation, not just the agent; the explorer shows recent work.
+
+The chat agent can use `delegate_work`, `get_work_result`, and
+`inspect_manolo` (read-only app metadata, not source or environment access).
+`delegate_work` waits up to 90 seconds; check a pending result with
+`get_work_result`. A child can use the worker's installed tools, including
+the default file and shell tools if `codingTools` is enabled. It cannot
+delegate again or inherit the parent's paired-device authority.
+
+## Add a text blueprint
+
+Set `agents.<id>.workBlueprints` in Helm or set `MANOLO_WORK_BLUEPRINTS` to
+the equivalent JSON object on the worker:
+
+```yaml
+agents:
+  canary:
+    workBlueprints:
+      review:
+        description: Review short project notes
+        instructions: Lead with the conclusion and flag missing evidence.
+```
+
+`inspect_manolo` lists the available entries and `delegate_work` can select
+one by ID. A session remembers the selected revision across restarts. These
+blueprints change instructions only; they grant no tools or credentials.
+Keep the text free of secrets. For pinning tools, model profiles, and repositories,
+see [Task Blueprint bundles](tasks/blueprints.md).
+
+## Ask the owner a question
+
+In an enabled chat turn, `request_human_input` posts a question in **Inbox**
+and lets the turn finish. An answer queues a follow-up in the original chat;
+an identical retry does not queue another. Declining closes the question
+without a follow-up. Neither action approves execution or pauses a child
+session. A [Task question or report](tasks/README.md#use-tasks) instead resumes
+the Task's child conversation without inserting a chat turn.
