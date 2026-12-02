@@ -1,4 +1,17 @@
-FROM node:24.16.0-bookworm-slim@sha256:2c87ef9bd3c6a3bd4b472b4bec2ce9d16354b0c574f736c476489d09f560a203
+FROM node:24.16.0-bookworm-slim@sha256:2c87ef9bd3c6a3bd4b472b4bec2ce9d16354b0c574f736c476489d09f560a203 AS base
+
+FROM base AS web-build
+WORKDIR /build
+COPY web/package.json web/package-lock.json ./web/
+RUN npm --prefix web ci --no-audit --no-fund
+COPY web/ ./web/
+COPY src/workspace-artifact.mjs src/workspace-release.mjs ./src/
+COPY tools/build-bundled-next.mjs tools/workspace-artifact.mjs ./tools/
+ENV CI=1 NEXT_TELEMETRY_DISABLED=1
+ARG MANOLO_BUILD_REVISION=""
+RUN node tools/build-bundled-next.mjs build web /build/bundled-next.json "$MANOLO_BUILD_REVISION"
+
+FROM base AS runtime
 WORKDIR /app
 
 # Operator tooling for `kubectl exec` debugging and for a worker's own bash tool.
@@ -42,6 +55,9 @@ COPY --chmod=644 package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
 COPY src/ ./src/
 COPY --chmod=755 tools/ ./tools/
+# Trusted by the image, not a local unsigned override. Keep it outside the worker backend fingerprint under src/.
+COPY --from=web-build --chmod=644 /build/bundled-next.json ./workspace/bundled-next.json
+COPY --chmod=644 web/LICENSE-AI-ELEMENTS web/LICENSE-SHADCN-UI ./workspace/
 # Optional for ordinary image deployments; required for the opt-in development launcher.
 ARG MANOLO_BUILD_REVISION=""
 RUN printf '%s\n' "$MANOLO_BUILD_REVISION" > /app/tools/build-revision \
