@@ -24,6 +24,39 @@ test('owned repositories and local handoff remotes are allowed; third-party GitH
   assert.match(GITHUB_OPERATING_POLICY, /not a sandbox/);
 });
 
+// The merge permission is instruction text, so this test checks the wording a child receives: one scoped grant, its
+// gates, and the unchanged default. It cannot prove a model reads the live pull request before merging.
+test('the merge exception is one scoped grant for a Task\'s own green first-party pull request', () => {
+  const [base, exception, ...rest] = GITHUB_OPERATING_POLICY.split('\n\n');
+  assert.deepEqual(rest, []);
+  // The default rule is untouched: merging still needs the owner's explicit ask, and only this exception supplies one.
+  assert.match(base, /Never push to main, merge, or deploy unless the owner explicitly asks/);
+  assert.doesNotMatch(base, /merge exception/i);
+  assert.ok(exception.startsWith('Merge exception (owner standing instruction): a standalone implementation Task whose repository is lanquarden/manolo may squash-merge its own pull request into lanquarden/manolo:main'),
+    'the grant is scoped to the first-party repository and the Task\'s own pull request');
+  for (const gate of [
+    /from its handed-off task\/<task id> branch/,
+    /live head must still be exactly the handed-off commit/,
+    /non-draft and mergeable with no conflict/,
+    /required Tests plus every check that applies to the change must be green/,
+    /missing, pending or failing check is not green/,
+    /job skipped because an expected event does not run it is fine/,
+    /If main moved since handoff, integrate it and re-verify before merging/,
+    /--squash --match-head-commit <commit>/,
+    /never with an admin override/,
+    /never delete the Task branch/,
+    /do not retry an interrupted write/,
+  ]) {
+    assert.match(exception, gate);
+  }
+  // Holds and permissions the child is under win over the grant, so it can never merge through a stop request.
+  assert.match(exception, /per-Task stop-at-PR, a pending separate review, requested changes, a draft, a conflict, another active hold,\s+or a permission that disallows merging takes precedence/);
+  // The grant is bounded by what it excludes, not left to be read as a general merge right.
+  assert.match(exception, /covers no other repository, deployment, direct push to main, release promotion or review Task/);
+  assert.match(exception, /never authorises merging someone else's work/);
+  assert.equal(GITHUB_OPERATING_POLICY.match(/may squash-merge/g).length, 1);
+});
+
 test('pull-request evidence is structural, canonical, and bound to one commit and destination', () => {
   const commit = 'a'.repeat(40);
   const other = 'b'.repeat(40);

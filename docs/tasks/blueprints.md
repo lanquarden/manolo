@@ -251,7 +251,9 @@ same exact commit and base — without moving the checkout. The Orchestrator and
 
 When an assignment explicitly requires a pull request, `finish` fails closed without a structured GitHub pull-request
 URL bound to the accepted commit. This is evidence validation, not a live GitHub API check; no pull request is
-published automatically.
+published automatically, and `finish` never merges or confirms a merge. Whether the child may merge its own pull
+request is the trusted [GitHub policy's](github-policy.md#merging-a-tasks-own-pull-request) one narrow exception for a
+first-party implementation Task; the service itself still holds no merge action.
 
 The worktree is a working arrangement, not a security boundary. The shell is not a sandbox: it can run installed
 binaries and read credentials the pod exposes. No external worktree setup hook runs.
@@ -273,7 +275,9 @@ asks; this slice has no automated PR creation or live GitHub verification.
 These are measured limits of this slice, not silent downgrades:
 
 - No automated pull-request creation, merge, or deployment. `finish` records the exact handed-off commit, branch, and
-  remote, but a PR is still an owner action.
+  remote, but a PR is still an owner action. Merging is instruction-level only: the trusted
+  [GitHub policy](github-policy.md#merging-a-tasks-own-pull-request) permits a first-party implementation Task to
+  squash-merge its own green, head-pinned pull request; no app code watches CI, merges, or verifies the merge.
 - Pull-request evidence is structural (URL plus commit), not a live GitHub API verification. The Task fails closed
   when the required evidence is missing.
 - A review binding needs a finished source Task with recorded handoff evidence. A read-only source with no commit has
