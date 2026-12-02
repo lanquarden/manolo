@@ -1,11 +1,18 @@
 // Trusted GitHub operating policy. The app has shell access, not a GitHub credential broker, so this module cannot
 // enforce what `git` or `gh` does from a shell. It encodes the policy the model is told, and validates the structured
 // remote destinations this service itself uses (a Task handoff). A shell command remains the shell's responsibility.
+//
+// The one merge permission below is instruction text as well: nothing here (or elsewhere in this service) merges a pull
+// request, watches CI, or holds a GitHub credential, so the gates are what the child is told to check against the live
+// state it reads, not a state machine this process runs.
 
 export const OWNED_GITHUB_ACCOUNTS = new Set(['lanquarden', 'manolo-mistalibio']);
 
 export const GITHUB_OPERATING_POLICY =
-  'GitHub policy: lanquarden (personal) and manolo-mistalibio (agent) are owned accounts. You may fork a third-party repository and push scoped task branches to a configured owned fork, regardless of the upstream owner. Issues and pull requests to those two owners are allowed by default; a third-party destination requires an explicit request and an owned fork as the source is not permission. Never push to main, merge, or deploy unless the owner explicitly asks. This pod has shell-level GitHub access, so this policy is instruction and structured-remote validation, not a sandbox.';
+  'GitHub policy: lanquarden (personal) and manolo-mistalibio (agent) are owned accounts. You may fork a third-party repository and push scoped task branches to a configured owned fork, regardless of the upstream owner. Issues and pull requests to those two owners are allowed by default; a third-party destination requires an explicit request and an owned fork as the source is not permission. Never push to main, merge, or deploy unless the owner explicitly asks. This pod has shell-level GitHub access, so this policy is instruction and structured-remote validation, not a sandbox.' +
+  // The owner's standing instruction asks for exactly one merge exception, and this is where it is recorded: every Task
+  // child receives it, and its gates are checked against the live pull request the child reads, never assumed green.
+  '\n\nMerge exception (owner standing instruction): a standalone implementation Task whose repository is lanquarden/manolo may squash-merge its own pull request into lanquarden/manolo:main once every gate here holds. The pull request must be that Task\'s own, from its handed-off task/<task id> branch; its live head must still be exactly the handed-off commit; it must be non-draft and mergeable with no conflict; and required Tests plus every check that applies to the change must be green - a missing, pending or failing check is not green, while a job skipped because an expected event does not run it is fine. If main moved since handoff, integrate it and re-verify before merging. Merge only with the head pinned to that commit (gh pr merge --squash --match-head-commit <commit>), never with an admin override, and never delete the Task branch: the read-only finish check must still find it at exactly that commit. If a gate fails, the merge is refused, or the outcome is uncertain, report it and leave the branch; do not retry an interrupted write. An explicit per-Task stop-at-PR, a pending separate review, requested changes, a draft, a conflict, another active hold, or a permission that disallows merging takes precedence. This exception covers no other repository, deployment, direct push to main, release promotion or review Task, and it never authorises merging someone else\'s work or pulling other changes into main.';
 
 const GITHUB = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/;
 const LOCAL = /^(?:\/|file:\/\/)/;

@@ -50,6 +50,25 @@ test('a Blueprint cannot move the deliverable routing the common rules state', (
   }
 });
 
+test('the merge exception reaches every Task child and stays scoped to the first-party repository', () => {
+  // The permission is trusted guidance, so it travels the same path as the rest of the policy: inside the composed
+  // instructions of a generic and a repository Task alike, before any Blueprint text can qualify it.
+  const composed = [
+    taskInstructions({ blueprint: blueprintOf('general', 'Generic Blueprint text.'), workspaceText: 'workspace' }),
+    taskInstructions({ blueprint: blueprintOf('manolo-repo', 'Repository Blueprint text.'), workspaceText: 'workspace' }),
+  ];
+  for (const text of composed) {
+    assert.ok(text.startsWith(`${TASK_CHILD_RULES}${TASK_CHILD_POLICY}`));
+    assert.ok(text.indexOf(TASK_CHILD_RULES) < text.indexOf('Merge exception (owner standing instruction)'),
+      'the merge exception is part of the trusted policy, not Blueprint text');
+    assert.match(text, /a standalone implementation Task whose repository is lanquarden\/manolo may squash-merge its own pull request into lanquarden\/manolo:main/);
+  }
+  // Present, but not a general licence: it names its own exclusions and keeps review, deployment and other repositories out.
+  assert.match(TASK_CHILD_POLICY, /covers no other repository, deployment, direct push to main, release promotion or review Task/);
+  assert.match(TASK_CHILD_POLICY, /never authorises merging someone else's work/);
+  assert.doesNotMatch(TASK_CHILD_POLICY, /merge (?:any|third-party|another) /i);
+});
+
 test('the redactor sees Blueprint and pod guidance and never the common rules', () => {
   const seen = [];
   const text = taskInstructions({

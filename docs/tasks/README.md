@@ -175,6 +175,9 @@ Not implemented in this slice, and not implied by the UI:
 - Migrating legacy work sessions into Tasks.
 - Automated pull-request creation, merge, or deployment. A requested pull request needs structured URL/commit evidence;
   this slice does not publish or live-verify the GitHub write. Review Tasks bind the exact handed-off commit and base.
+  Merging is instruction-level only: the trusted
+  [GitHub policy](tasks/github-policy.md#merging-a-tasks-own-pull-request) lets a first-party implementation Task
+  squash-merge its own green, head-pinned pull request; no app code watches CI, merges, or verifies the merge.
 - Security isolation between Tasks. A worktree and a scratch directory are working arrangements; `bash` is not a
   sandbox and can use the pod's binaries and credentials.
 
