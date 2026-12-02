@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import {
   WORKSPACE_NEXT_FORMAT, verifyNextWorkspace, verifyWorkspace, workspaceBundle, workspaceHtml,
   workspacePublicKey, WORKSPACE_FILES,
@@ -20,7 +21,22 @@ const MAX_NEXT_OWNERS = 8;
 
 const UNAVAILABLE = 'Manolo workspace is unavailable. Refresh in a moment.';
 
-export function createRelayWorkspace(publicKey, load) {
+// Trust only the bundle delivered with the relay image. There is deliberately no runtime path setting for this
+// unsigned baseline. Source checkouts without that image file still support the legacy and loopback preview paths.
+export function loadBundledNextWorkspace() {
+  let encoded;
+  try {
+    encoded = readFileSync(new URL('../workspace/bundled-next.json', import.meta.url), 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return undefined;
+    throw error;
+  }
+  const { id, ...wire } = JSON.parse(encoded);
+  const release = verifyNextWorkspace(wire, undefined, id);
+  return { ...createNextWorkspacePage(release), id: release.id, revision: release.revision };
+}
+
+export function createRelayWorkspace(publicKey, load, bundledNext) {
   const key = workspacePublicKey(publicKey);
   const baked = workspaceBundle();
   const local = verifyWorkspace(baked, baked.id).files;
@@ -117,15 +133,18 @@ export function createRelayWorkspace(publicKey, load) {
   };
 
   async function serveNextPage(res, owner, method) {
+    const baseline = () => bundledNext ? sendHtml(res, method, bundledNext) : notFound(res);
+    if (!key) return baseline();
     let wire;
     try {
       wire = await load(owner);
     } catch {
-      return unavailable(res);
+      // The image page is independent of the worker; it can still load while the worker starts or is unavailable.
+      return bundledNext ? baseline() : unavailable(res);
     }
-    // A legacy selection has no Next page. This is the ordinary off state, not an outage: 404, and never a stale build
-    // left over from an earlier selection.
-    if (wire?.format !== WORKSPACE_NEXT_FORMAT) return notFound(res);
+    // Bundled and legacy selections cannot replace a production Next baseline. Without an image bundle, a legacy
+    // selection still means the signed Next preview is off.
+    if (wire?.format !== WORKSPACE_NEXT_FORMAT) return baseline();
     let release;
     let page;
     try {
@@ -136,6 +155,11 @@ export function createRelayWorkspace(publicKey, load) {
       // A selection that names Next but cannot produce one validated build is an outage. Falling back to the legacy
       // shell would show a different UI than the owner selected and hide a bad artifact or a tampered worker answer.
       console.error(`Next workspace release refused: ${error.message}`);
+      return unavailable(res);
+    }
+    if (release.revision === bundledNext?.revision) {
+      if (release.id === bundledNext.id) return baseline();
+      console.error(`Next workspace revision ${release.revision} collides with the image bundle; refusing`);
       return unavailable(res);
     }
     const state = ownerState(owner);
@@ -160,12 +184,17 @@ export function createRelayWorkspace(publicKey, load) {
       res.writeHead(308, { location: NEXT_WORKSPACE_PAGE, 'cache-control': 'no-store' });
       return res.end();
     }
-    if (path === NEXT_WORKSPACE_PAGE) {
+    if (path === '/' || path === NEXT_WORKSPACE_PAGE) {
       if (method !== 'GET' && method !== 'HEAD') return methodNotAllowed(res);
       return serveNextPage(res, owner, method);
     }
+    const bundledAsset = bundledNext?.assets.get(path);
+    if (bundledAsset) {
+      if (method !== 'GET' && method !== 'HEAD') return methodNotAllowed(res);
+      return sendAsset(res, method, bundledAsset);
+    }
     const match = NEXT_ASSET.exec(path);
-    // An asset is answered only from this owner's verified cache. There is no load, no walk and no fallback here: a
+    // An override asset is answered only from this owner's verified cache. There is no load, no walk and no fallback: a
     // page that was never verified through this owner cannot make its chunks reachable.
     const id = ownerKey(owner);
     const state = owners.get(id);
@@ -187,20 +216,22 @@ export function createRelayWorkspace(publicKey, load) {
     send(res, 'index.html', workspaceHtml(bundle.files['index.html'], bundle.id));
   }
 
+  // An image bundle owns `/` directly. Keep the old preview URL as an alias for links and staged gateway rollouts.
+  const nextPath = path => (bundledNext !== undefined && path === '/') ||
+    ((key !== undefined || bundledNext !== undefined) && isNextWorkspacePath(path));
+
   return {
     loginAsset(res, path) { send(res, path.slice(1), local[path.slice(1)]); },
-    // Whether this relay has a signed Next surface at all. Without a workspace key there is nothing to verify, so the
-    // namespaces stay unknown and the relay's existing routing (and the explicit demo spike) is untouched.
-    nextPath(path) { return key !== undefined && isNextWorkspacePath(path); },
+    nextPath,
     async serve(res, path, owner, method = res.req?.method ?? 'GET') {
+      if (nextPath(path)) {
+        await serveNext(res, path, owner, method);
+        return true;
+      }
       if (!key) {
         const name = path === '/' ? 'index.html' : path.slice(1);
         if (!Object.hasOwn(local, name) || (name === 'index.html' && path !== '/')) return false;
         send(res, name, local[name]);
-        return true;
-      }
-      if (isNextWorkspacePath(path)) {
-        await serveNext(res, path, owner, method);
         return true;
       }
       if (method !== 'GET') return false;

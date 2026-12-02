@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, generateKeyPairSync } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,6 +15,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { RELAY_ENV } from '../fixtures/admission.mjs';
+import { workspaceChromium } from '../fixtures/workspace-chromium.mjs';
 import { createNextWorkspacePage, nextWorkspacePrefix } from '../src/relay-next-workspace.mjs';
 import { createRelayWorkspace } from '../src/relay-workspace.mjs';
 import {
@@ -372,14 +373,28 @@ const relayPath = fileURLToPath(new URL('../src/relay.mjs', import.meta.url));
 const PASSWORD = 'p'.repeat(32);
 const TOKEN = 't'.repeat(32);
 
-async function startRelay(t, state) {
+async function startRelay(t, state, bundled) {
   const dataDir = await mkdtemp(join(tmpdir(), 'manolo-signed-next-relay-'));
+  let entry = relayPath;
+  if (bundled) {
+    // Mirror the image layout: the immutable bundle sits outside the worker backend fingerprint.
+    const root = fileURLToPath(new URL('../', import.meta.url));
+    await cp(join(root, 'src'), join(dataDir, 'src'), { recursive: true });
+    await symlink(join(root, 'node_modules'), join(dataDir, 'node_modules'), 'dir');
+    await mkdir(join(dataDir, 'workspace'));
+    await writeFile(join(dataDir, 'workspace/bundled-next.json'), JSON.stringify(bundled));
+    entry = join(dataDir, 'src/relay.mjs');
+  }
   const agent = createServer((req, res) => {
     if (req.url === '/healthz') {
       res.writeHead(200, { 'content-type': 'application/json' });
       return res.end(JSON.stringify({ status: 'ok', component: 'worker', protocol: 2 }));
     }
     if (req.url === '/v1/workspace') {
+      if (state.unavailable) {
+        res.writeHead(503);
+        return res.end();
+      }
       if (req.headers.authorization !== `Bearer ${TOKEN}`) {
         res.writeHead(401, { 'content-type': 'application/json' });
         return res.end('{"error":"unauthorized"}');
@@ -397,7 +412,7 @@ async function startRelay(t, state) {
     agents: { primary: { url: `http://127.0.0.1:${agent.address().port}`, tokenEnv: 'PRIMARY_TOKEN' } },
     owners: { owner: { agent: 'primary', passwordEnv: 'OWNER_PASSWORD' } }, routes: [], inbox: [],
   }));
-  const child = spawn(process.execPath, [relayPath], {
+  const child = spawn(process.execPath, [entry], {
     cwd: fileURLToPath(new URL('../', import.meta.url)), stdio: ['ignore', 'pipe', 'pipe'],
     env: {
       PATH: process.env.PATH, ...RELAY_ENV, MANOLO_RELAY_CONFIG: config, MANOLO_DATA_DIR: dataDir,
@@ -406,8 +421,11 @@ async function startRelay(t, state) {
     },
   });
   t.after(async () => {
-    child.kill('SIGKILL');
-    await once(child, 'close');
+    if (child.exitCode === null && child.signalCode === null) {
+      const closed = once(child, 'close');
+      child.kill('SIGKILL');
+      await closed;
+    }
     await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
   let logs = '';
@@ -468,4 +486,74 @@ test('the real relay gates the signed Next page behind owner auth and leaves / o
   assert.equal((await get('/next-workspace/')).status, 404);
   assert.equal((await get(asset)).status, 200, 'an already-open page can finish loading its release');
   assert.equal((await get('/api/session')).status, 200);
+});
+
+test('the image Next workspace owns / directly, with signed hot overrides and rollback', { timeout: 30_000 }, async t => {
+  const bundledRevision = revision('b');
+  const image = bundle(bundledRevision, { js: 'self.fromImage=1;' });
+  const signed = bundle();
+  const { approval, ...imageWire } = image.wire;
+  const state = { wire: { assets: baked.assets } };
+  const { base } = await startRelay(t, state, { ...imageWire, id: image.id });
+  const authorization = `Basic ${Buffer.from(`owner:${PASSWORD}`).toString('base64')}`;
+  const get = (path, method = 'GET', authenticated = true) => fetch(new URL(path, base), {
+    method, redirect: 'manual', headers: authenticated ? { authorization } : { accept: 'text/html' },
+  });
+  const chunk = rev => assetPath(rev, '_next/static/chunks/app.js');
+  const root = async expected => {
+    const reply = await get('/');
+    assert.equal(reply.status, 200);
+    assert.equal(reply.headers.get('location'), null);
+    assert.match(reply.headers.get('content-security-policy'), /'sha256-/);
+    assert.equal(await reply.text(), pageHtml(expected));
+  };
+
+  const anonymous = await get('/', 'GET', false);
+  assert.equal(anonymous.status, 303);
+  assert.equal(anonymous.headers.get('location'), '/login');
+  assert.notEqual((await get(chunk(bundledRevision), 'GET', false)).status, 200);
+  await root(bundledRevision);
+  const head = await get('/', 'HEAD');
+  assert.equal(head.status, 200);
+  assert.equal(await head.text(), '');
+  assert.equal(await (await get(chunk(bundledRevision))).text(), 'self.fromImage=1;');
+  // Keep old links and the existing Gateway redirect safe while the image rolls out.
+  assert.equal(await (await get('/next-workspace/')).text(), pageHtml(bundledRevision));
+  assert.equal((await get('/api/session')).status, 200);
+
+  state.wire = signed.wire;
+  await root(REV);
+  assert.equal(await (await get(chunk(REV))).text(), 'self.fixture=1;');
+  state.wire = { ...signed.wire, approval };
+  assert.equal((await get('/')).status, 503, 'a mismatched signature cannot select an override');
+  state.wire = bundle(bundledRevision).wire;
+  assert.equal((await get('/')).status, 503, 'a signed override cannot replace bytes at the image revision URL');
+  assert.equal(await (await get(chunk(bundledRevision))).text(), 'self.fromImage=1;');
+
+  state.wire = { assets: baked.assets };
+  await root(bundledRevision);
+  assert.equal((await get(chunk(REV))).status, 200, 'a tab can finish loading the previous signed build');
+  state.unavailable = true;
+  await root(bundledRevision);
+});
+
+const bundledExport = process.env.MANOLO_TEST_BUNDLED_NEXT;
+test('Chromium hydrates the bundled Next export on / with no active preview', {
+  timeout: 30_000,
+  skip: !bundledExport && 'set MANOLO_TEST_BUNDLED_NEXT to the packaged image bundle',
+}, async t => {
+  const bundled = JSON.parse(await readFile(bundledExport, 'utf8'));
+  const { base } = await startRelay(t, { wire: { assets: baked.assets } }, bundled);
+  const authorization = `Basic ${Buffer.from(`owner:${PASSWORD}`).toString('base64')}`;
+  const { command, run, security } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  await command('Page.navigate', { url: `${base}/` });
+  let ready;
+  for (let attempt = 0; attempt < 120 && !ready; attempt++) {
+    ready = await run(`document.querySelector('[data-testid="next-workspace-ready"]')?.innerText`);
+    if (!ready) await sleep(100);
+  }
+  assert.match(ready ?? '', /Signed in as owner.*agent primary/);
+  assert.equal(await run('location.pathname'), '/');
+  assert.deepEqual(security, [], 'the built workspace must hydrate under the relay CSP');
 });
