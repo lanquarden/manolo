@@ -77,6 +77,14 @@ test('a comma-separated work-session list enables each listed agent and nothing 
   assert.equal((await request(web, '/api/sessions', tester)).status, 503, 'a listed agent whose worker is unreachable reports a failure, not 404');
   assert.equal((await request(web, '/api/sessions', {})).status, 401);
 
+  // The sidebar counts come from the same pod, so they are the pod's four numbers - and an unreachable worker is a 503, never a
+  // body of zeros that would tell the owner nothing is waiting.
+  const counts = await request(web, '/api/workspace/counts', owner);
+  assert.equal(counts.status, 200);
+  assert.deepEqual(await counts.json(), { tasks: { running: 0, paused: 0 }, inbox: { questions: 0, reports: 0 } });
+  assert.equal((await request(web, '/api/workspace/counts', {})).status, 401);
+  assert.equal((await request(web, '/api/workspace/counts', tester)).status, 503);
+
   // A turn from a listed agent is admitted with the work-session profile.
   const id = 'owner-turn';
   const text = `fixture-tool:${JSON.stringify({ name: 'inspect_manolo', args: {} })}`;

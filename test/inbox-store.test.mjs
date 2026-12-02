@@ -50,8 +50,12 @@ test('a question is scoped by its owner, and its ID is the key the relay used to
   assert.throws(() => inbox.respond({ owner: 'other', agent: 'primary', id: opened1.id, answer: 'Mine' }), { statusCode: 404 });
   assert.throws(() => inbox.respond({ owner: 'owner', agent: 'primary', id: 'f'.repeat(64), answer: 'Mine' }), { statusCode: 404 });
   assert.throws(() => inbox.respond({ owner: 'owner', agent: 'primary', id: 'not-an-id', answer: 'Mine' }), { statusCode: 404 });
-  // The owner's own list carries the receipt, in the shape the workspace has always been served.
-  assert.deepEqual(inbox.list({ owner: 'owner', agent: 'primary' }), [{
+  // The owner's own list carries the receipt, in the shape the workspace has always been served - plus the time the question
+  // was asked, which the Inbox needs in order to sort it against a Task's own items.
+  const listed = inbox.list({ owner: 'owner', agent: 'primary' });
+  assert.equal(listed.length, 1);
+  assert.equal(Number.isFinite(Date.parse(listed[0].createdAt)), true, JSON.stringify(listed[0]));
+  assert.deepEqual(listed.map(({ createdAt, ...row }) => row), [{
     id: opened1.id, parentTurnId: 'turn-1', prompt: 'Which date?', status: 'answered',
     continuationTurnId: continuationIdOf(opened1.id),
   }]);
