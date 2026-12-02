@@ -3,6 +3,11 @@ export const MAX_VOICE_SECONDS = 60;
 export const MAX_SPEECH_TEXT = 1000;
 const SPEECH_TIMEOUT_MS = 24_000;
 
+// The annotation the relay writes in front of a transcript it admitted as a turn. It is part of the text the model
+// received, so a reader that wants to show what the sender actually said has to recognise this exact line - the
+// Conversations browser strips it rather than guessing which prefix belongs to Manolo.
+export const VOICE_TURN_SOURCE = '[Telegram voice note — automatically transcribed; respond to the transcript, not as if the user sent typed text.]\n\n';
+
 export const validVoiceFileId = id => typeof id === 'string' && /^[A-Za-z0-9_-]{1,256}$/u.test(id);
 export const validTranscript = text => typeof text === 'string' && text.length <= 4000 && !!text.trim();
 export const speechError = (message, permanent = false) => Object.assign(new Error(message), { permanent });

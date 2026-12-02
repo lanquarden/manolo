@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { validTranscript, validVoiceFileId } from './speech.mjs';
+import { validTranscript, validVoiceFileId, VOICE_TURN_SOURCE } from './speech.mjs';
 import { validImageFileId, validImageMime } from './telegram-image.mjs';
 import { validDocumentFileId } from './telegram-document.mjs';
 import { key, routeKey, SNOWFLAKE } from './relay-config.mjs';
@@ -24,7 +24,8 @@ export function openRelayStore(path) {
       update_id INTEGER PRIMARY KEY, turn_id TEXT NOT NULL, session_id TEXT NOT NULL,
       user_id TEXT NOT NULL, chat_id TEXT NOT NULL, agent TEXT NOT NULL, input TEXT NOT NULL,
       state TEXT NOT NULL CHECK(state IN ('submit', 'wait', 'send', 'sent', 'dead')),
-      output TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0
+      output TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT
     );
     CREATE INDEX IF NOT EXISTS telegram_due ON telegram_jobs(state, next_at);
     CREATE INDEX IF NOT EXISTS telegram_session ON telegram_jobs(session_id, update_id);
@@ -35,7 +36,7 @@ export function openRelayStore(path) {
       user_id TEXT NOT NULL, chat_id TEXT NOT NULL, agent TEXT NOT NULL, input TEXT NOT NULL,
       state TEXT NOT NULL CHECK(state IN ('submit','wait','send','sent','dead')),
       output TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0,
-      UNIQUE(bot,event_id)
+      created_at TEXT, UNIQUE(bot,event_id)
     );
     CREATE INDEX IF NOT EXISTS discord_due ON discord_jobs(bot,state,next_at);
     CREATE INDEX IF NOT EXISTS discord_session ON discord_jobs(session_id,seq);
@@ -66,8 +67,19 @@ export function openRelayStore(path) {
     // sender's file name or claimed type. The worker writes the bytes into its own workspace when the turn is admitted.
     if (!columns.has('document_file_id')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN document_file_id TEXT');
     if (!columns.has('document_size')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN document_size INTEGER');
+    // When the relay queued the message. This is routing metadata, not a copy of the body: the Conversations browser needs
+    // one clock the relay itself knows to order conversations across transports, and a job's body is scrubbed when it
+    // becomes terminal. Rows written before this column existed stay NULL and are reported as an unknown time rather than
+    // guessed from a Telegram update id or a queue position.
+    if (!columns.has('created_at')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN created_at TEXT');
     const discordColumns = new Set(db.prepare('PRAGMA table_info(discord_jobs)').all().map(row => row.name));
     if (!discordColumns.has('notify_digest')) db.exec('ALTER TABLE discord_jobs ADD COLUMN notify_digest TEXT');
+    if (!discordColumns.has('created_at')) db.exec('ALTER TABLE discord_jobs ADD COLUMN created_at TEXT');
+    // The Conversations browser reads one agent's rows in queue time order. These indexes are created after the column is
+    // known to exist, so opening a store written before this column was added is a migration and not an error.
+    db.exec(`CREATE INDEX IF NOT EXISTS telegram_agent ON telegram_jobs(agent, created_at);
+      CREATE INDEX IF NOT EXISTS discord_agent ON discord_jobs(agent, created_at);
+      CREATE INDEX IF NOT EXISTS relay_inbox_sender ON relay_inbox(sender, created_at);`);
     db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS telegram_notify ON telegram_jobs(turn_id) WHERE notify_digest IS NOT NULL`);
     db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS discord_notify ON discord_jobs(turn_id) WHERE notify_digest IS NOT NULL`);
     // The state the relay is no longer allowed to hold, and a stale copy is what a fallback would serve: turns, their tool
@@ -88,9 +100,10 @@ export function openRelayStore(path) {
     }
   });
   const cursor = () => db.prepare('SELECT cursor FROM telegram_state WHERE id=1').get().cursor;
+  const queuedAt = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
   const add = db.prepare(`INSERT INTO telegram_jobs
-    (update_id,turn_id,session_id,user_id,chat_id,agent,input,voice_file_id,reply_message_id,voice_reply,room_mentioned,image_file_id,image_mime,image_size,document_file_id,document_size,state)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'submit')`);
+    (update_id,turn_id,session_id,user_id,chat_id,agent,input,voice_file_id,reply_message_id,voice_reply,room_mentioned,image_file_id,image_mime,image_size,document_file_id,document_size,state,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'submit',${queuedAt})`);
   const roomBacklog = db.prepare(`SELECT count(*) AS n FROM telegram_jobs WHERE session_id=? AND state IN ${active}`);
   const selection = (table, extra, sequence, states) => db.prepare(`SELECT j.* FROM ${table} j WHERE j.state IN ${states} AND j.next_at<=? ${extra}
     AND NOT EXISTS(SELECT 1 FROM ${table} p WHERE p.session_id=j.session_id AND p.${sequence}<j.${sequence} AND p.state IN ${states})
@@ -100,11 +113,11 @@ export function openRelayStore(path) {
     UNION ALL SELECT notify_digest AS digest FROM discord_jobs WHERE turn_id=?`);
   const nextNotifyUpdateId = db.prepare('SELECT COALESCE(MIN(update_id), 0) - 1 AS id FROM telegram_jobs');
   const addNotifyTelegram = db.prepare(`INSERT INTO telegram_jobs
-    (update_id,turn_id,session_id,user_id,chat_id,agent,input,state,output,next_at,attempts,notify_digest)
-    VALUES (?,?,?,?,?,?,'','send',?,0,0,?)`);
+    (update_id,turn_id,session_id,user_id,chat_id,agent,input,state,output,next_at,attempts,notify_digest,created_at)
+    VALUES (?,?,?,?,?,?,'','send',?,0,0,?,${queuedAt})`);
   const addNotifyDiscord = db.prepare(`INSERT INTO discord_jobs
-    (event_id,bot,turn_id,session_id,user_id,chat_id,agent,input,state,output,next_at,attempts,notify_digest)
-    VALUES (?,?,?,?,?,?,?,'','send',?,0,0,?)`);
+    (event_id,bot,turn_id,session_id,user_id,chat_id,agent,input,state,output,next_at,attempts,notify_digest,created_at)
+    VALUES (?,?,?,?,?,?,?,'','send',?,0,0,?,${queuedAt})`);
   const webSession = (owner, agent) => key('web-session', owner, agent);
 
   return {
@@ -181,7 +194,7 @@ export function openRelayStore(path) {
       if (!agent) return false;
       const session = key(transport, bot, userId, chatId, agent);
       return db.prepare(`INSERT INTO discord_jobs
-        (event_id,bot,turn_id,session_id,user_id,chat_id,agent,input,state) VALUES (?,?,?,?,?,?,?,?,'submit')
+        (event_id,bot,turn_id,session_id,user_id,chat_id,agent,input,state,created_at) VALUES (?,?,?,?,?,?,?,?,'submit',${queuedAt})
         ON CONFLICT(bot,event_id) DO NOTHING`).run(eventId, bot, key(session, eventId), session, userId, chatId, agent, text).changes === 1;
     },
     due(now) {
@@ -193,10 +206,9 @@ export function openRelayStore(path) {
     transcribed(job, text) {
       if (!validTranscript(text)) throw new TypeError('Invalid stored transcript');
       // Persist the exact worker input before submission so a retry uses the same payload.
-      const source = '[Telegram voice note — automatically transcribed; respond to the transcript, not as if the user sent typed text.]\n\n';
-      const transcript = text.slice(0, 4000 - source.length).replace(/[\uD800-\uDBFF]$/u, '');
+      const transcript = text.slice(0, 4000 - VOICE_TURN_SOURCE.length).replace(/[\uD800-\uDBFF]$/u, '');
       db.prepare(`UPDATE telegram_jobs SET input=?, voice_file_id=NULL, next_at=0, attempts=0 WHERE update_id=? AND voice_file_id IS NOT NULL`)
-        .run(source + transcript, job.update_id);
+        .run(VOICE_TURN_SOURCE + transcript, job.update_id);
     },
     voiceFallback(job, text) {
       db.prepare(`UPDATE telegram_jobs SET state='send', voice_file_id=NULL, voice_reply=0, output=?, next_at=0, attempts=0 WHERE update_id=?`)
@@ -229,6 +241,52 @@ export function openRelayStore(path) {
     messages(agent) {
       return db.prepare(`SELECT id, sender AS "from", body AS text, created_at AS createdAt
         FROM relay_inbox WHERE recipient=? ORDER BY created_at DESC, rowid DESC LIMIT 50`).all(agent);
+    },
+    // The routing rows behind the Conversations browser, newest first per source. A notification is an outbound job with no
+    // conversation turn behind it (`notify_digest` is set, there is no author and nothing was admitted), so it is not part
+    // of this projection. The rows are bounded per source; the caller reports the bound instead of pretending the list is
+    // complete. Nothing here is a message body: what was said is only ever read from the worker's turn store.
+    conversationRows(agent, limit) {
+      const columns = 'turn_id AS turnId, user_id AS userId, chat_id AS chatId, created_at AS at, state';
+      return {
+        telegram: db.prepare(`SELECT 'telegram' AS transport, ${columns}, (room_mentioned IS NOT NULL) AS room
+          FROM telegram_jobs WHERE agent=? AND notify_digest IS NULL
+          ORDER BY created_at DESC, update_id DESC LIMIT ?`).all(agent, limit),
+        discord: db.prepare(`SELECT 'discord' AS transport, ${columns}, 0 AS room
+          FROM discord_jobs WHERE agent=? AND notify_digest IS NULL
+          ORDER BY created_at DESC, seq DESC LIMIT ?`).all(agent, limit),
+        notes: db.prepare(`SELECT sender AS "from", recipient AS "to", body AS text, created_at AS at
+          FROM relay_inbox WHERE sender=? OR recipient=? ORDER BY created_at DESC, rowid DESC LIMIT ?`)
+          .all(agent, agent, limit),
+      };
+    },
+    // The rows of one transport conversation, newest first. The peer and the thread are matched exactly as they were
+    // recorded; a room is every message that woke this agent in that room, whoever in it spoke.
+    conversationThread(agent, { transport, kind, userId, chatId } = {}, limit) {
+      const columns = 'turn_id AS turnId, user_id AS userId, chat_id AS chatId, created_at AS at, state';
+      if (transport === 'telegram' && kind === 'telegram-room') {
+        return db.prepare(`SELECT 'telegram' AS transport, ${columns}, 1 AS room FROM telegram_jobs
+          WHERE agent=? AND notify_digest IS NULL AND room_mentioned IS NOT NULL AND chat_id=?
+          ORDER BY created_at DESC, update_id DESC LIMIT ?`).all(agent, chatId, limit);
+      }
+      if (transport === 'telegram' && kind === 'telegram-direct') {
+        return db.prepare(`SELECT 'telegram' AS transport, ${columns}, 0 AS room FROM telegram_jobs
+          WHERE agent=? AND notify_digest IS NULL AND room_mentioned IS NULL AND user_id=? AND chat_id=?
+          ORDER BY created_at DESC, update_id DESC LIMIT ?`).all(agent, userId, chatId, limit);
+      }
+      if (transport === 'discord' && kind === 'discord-direct') {
+        return db.prepare(`SELECT 'discord' AS transport, ${columns}, 0 AS room FROM discord_jobs
+          WHERE agent=? AND notify_digest IS NULL AND user_id=? AND chat_id=?
+          ORDER BY created_at DESC, seq DESC LIMIT ?`).all(agent, userId, chatId, limit);
+      }
+      return [];
+    },
+    // The peer notes this agent exchanged with one other agent, newest first, in both directions. `relay_inbox` is the
+    // relay's stored note log, so these are notes and not a delivered transcript.
+    peerThread(agent, peer, limit) {
+      return db.prepare(`SELECT sender AS "from", recipient AS "to", body AS text, created_at AS at
+        FROM relay_inbox WHERE (sender=? AND recipient=?) OR (sender=? AND recipient=?)
+        ORDER BY created_at DESC, rowid DESC LIMIT ?`).all(agent, peer, peer, agent, limit);
     },
     // An agent-initiated notification, enqueued into the transport queue the messaging loop already drains. Nothing is
     // invented here: a notification is an outbound job (`state='send'` with its text as `output`) in the table that
