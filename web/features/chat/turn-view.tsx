@@ -10,18 +10,12 @@ import { useRef, useState } from "react";
 import { Message, MessageContent } from "@/components/ai-elements/message";
 import { ToolActivity } from "@/components/tool-activity";
 import { Button } from "@/components/ui/button";
-import {
-  request,
-  statusOf,
-  TURN_IMAGE_PATH,
-  TURNS_PATH,
-  type ToolImage,
-  type TurnUsage,
-} from "@/features/chat/api";
+import { request, TURN_IMAGE_PATH, TURNS_PATH, type ToolImage, type TurnUsage } from "@/features/chat/api";
 import type { PromptImage } from "@/features/chat/attachments";
 import { activityLabel, stepText, usageText } from "@/features/chat/format";
 import { MarkdownText } from "@/features/chat/markdown-text";
 import type { Turn } from "@/features/chat/turn";
+import { requestStatus } from "@/lib/workspace-api";
 
 export type TurnViewProps = {
   turn: Turn;
@@ -164,7 +158,7 @@ function UsageDetails({ turnId }: { turnId: string }) {
       const usage = await request<TurnUsage>(`${TURNS_PATH}/${encodeURIComponent(turnId)}/usage`);
       setState({ status: "loaded", usage });
     } catch (error) {
-      setState({ status: statusOf(error) === 404 ? "missing" : "error" });
+      setState({ status: requestStatus(error) === 404 ? "missing" : "error" });
     } finally {
       loading.current = false;
     }
