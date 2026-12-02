@@ -431,6 +431,32 @@ export function formatTime(value: string | undefined): string {
   return Number.isNaN(date.getTime()) ? "" : date.toLocaleString();
 }
 
+// The metadata a compact History row shows after its status word: which Blueprint, and the date it last changed. The state
+// is on the row's own cue, so it is not repeated here; absent fields are skipped rather than rendered as placeholders. The
+// date is the ledger's own ISO timestamp, so this does not depend on the browser's locale.
+export function taskSummaryMeta(task: TaskSummary): string {
+  const changed = task.updatedAt ?? task.createdAt;
+  return [blueprintLabel(task), changed ? changed.slice(0, 10) : ""]
+    .filter((part) => part.length > 0)
+    .join(" · ");
+}
+
+// Whether two list reads describe the same Task row. A background poll rebuilds every row object, so a row may skip
+// rendering - and so keep its open disclosure and its focus - only when nothing it displays has changed.
+export function sameTaskRow(left: TaskSummary, right: TaskSummary): boolean {
+  return left.id === right.id && left.title === right.title && left.status === right.status &&
+    left.scheduled === right.scheduled && left.notBefore === right.notBefore &&
+    left.createdAt === right.createdAt && left.updatedAt === right.updatedAt &&
+    left.blueprint?.id === right.blueprint?.id && left.blueprint?.revision === right.blueprint?.revision &&
+    left.profile?.id === right.profile?.id && left.profile?.model === right.profile?.model &&
+    left.profile?.thinkingLevel === right.profile?.thinkingLevel &&
+    left.outcome === right.outcome && left.failure === right.failure && left.progress === right.progress &&
+    left.blocked === right.blocked && left.abortPending === right.abortPending &&
+    left.stopConfirmedAt === right.stopConfirmedAt &&
+    left.inboxItem?.id === right.inboxItem?.id && left.inboxItem?.kind === right.inboxItem?.kind &&
+    left.inboxItem?.prompt === right.inboxItem?.prompt && left.inboxItem?.status === right.inboxItem?.status;
+}
+
 // The meta lines a Task row and its detail share. `Latest:` is only for a list row: a detail's `progress` is the full note
 // array and gets its own list, which is why this reads the field as a string and nothing else.
 export type TaskMetaTask = Omit<TaskSummary, "progress"> & {

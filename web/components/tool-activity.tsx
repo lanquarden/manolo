@@ -2,6 +2,8 @@
 
 import { ChevronRight, CornerDownRight } from "lucide-react";
 import { useEffect, useState } from "react";
+import { StatusCue, StatusMark } from "@/components/status-cue";
+import { roundCue } from "@/lib/status";
 
 type ToolActivityItem = {
   name: string;
@@ -41,12 +43,16 @@ export function ToolActivity<T extends ToolActivityItem>({
   const waiting = liveRound ? tools.filter((tool) => tool.status === "sleeping" || tool.status === "waiting").length : 0;
   // Live slots only have an identity within the current round; settled tools are a different list.
   const round = liveRound ? `${liveRound.turns ?? 0}:${liveRound.attempt ?? 0}` : "settled";
+  // One cue for the whole round, from the same mapping the cards use: a running call first, then a failure, and only an
+  // all-succeeded round reads as a success.
+  const cue = roundCue(tools.map((tool) => tool.status));
   const keyFor = (tool: T, position: number) => `${round}:${position}:${tool.name}`;
   return (
     <details className="tool-activity group/activity min-w-0 rounded border text-xs">
       <summary className="cursor-pointer list-none rounded px-2 py-1.5 focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
         <span className="flex min-w-0 items-center gap-1.5">
           <ChevronRight aria-hidden="true" className="size-3 shrink-0 text-muted-foreground group-open/activity:rotate-90" />
+          <StatusMark label={`Tool round: ${cue.label}`} tone={cue.tone} />
           {current ? (
             <>
               <span className="truncate font-mono font-medium">{current.name}</span>
@@ -88,6 +94,7 @@ function ToolCard<T extends ToolActivityItem>({
       <summary className="cursor-pointer list-none rounded px-2 py-1 focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
         <span className="flex min-w-0 items-center gap-1.5">
           <ChevronRight aria-hidden="true" className="size-3 shrink-0 text-muted-foreground group-open/card:rotate-90" />
+          <StatusCue status={tool.status} />
           <span className="truncate font-mono font-medium">{tool.name}</span>
           <span className={isFailed(tool.status) ? "shrink-0 text-destructive" : "shrink-0 text-muted-foreground"}>
             {statusLabel(tool.status)}{running ? <> · <Elapsed startedAt={tool.startedAt} /></> : null}

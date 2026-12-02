@@ -875,3 +875,273 @@ test('the Next Sessions explorer and optional desktop use the real relay routes'
   assert.equal(sessionReads, readsBeforeReload + 1, 'an unconfirmed submission must not start a Sessions poll');
   assert.deepEqual(security, []);
 });
+
+// The worker fixture the two Tasks History checks share: a running Task with live tool rows, one History row per terminal
+// state (one title that looks like markup, one long enough to truncate), a paged History, and a transcript that records
+// every explicit `details=1` read so "a collapsed row reads nothing" is a real assertion.
+function tasksFixture() {
+  const state = {
+    history: [
+      { id: '1'.repeat(32), title: 'Old report', status: 'done', scheduled: false, blueprint: { id: 'review' },
+        createdAt: '2026-01-01T08:00:00.000Z', updatedAt: '2026-01-02T09:00:00.000Z', outcome: 'Sent the summary.' },
+      { id: '2'.repeat(32), title: 'Lease <b>draft</b>', status: 'failed', scheduled: false,
+        createdAt: '2026-01-02T08:00:00.000Z', failure: 'The model request failed.' },
+      { id: '3'.repeat(32), title: 'Moving date', status: 'cancelled', scheduled: false, abortPending: true,
+        blueprint: { id: 'moving' }, createdAt: '2026-01-03T08:00:00.000Z' },
+      { id: '4'.repeat(32), status: 'done', scheduled: false, blueprint: { id: 'review' },
+        title: 'Quarterly revenue reconciliation for the household accounts, the two rentals and the shared utilities',
+        createdAt: '2026-01-04T08:00:00.000Z', updatedAt: '2026-01-05T08:00:00.000Z' },
+    ],
+    active: [{ id: '5'.repeat(32), title: 'Summarize the lease', status: 'running', scheduled: false,
+      blueprint: { id: 'review' }, createdAt: '2026-01-06T08:00:00.000Z', progress: 'Read three of five pages' }],
+    live: { turns: 2, tools: [
+      { name: 'bash', status: 'running', output: 'listing files', startedAt: Date.now() - 3000 },
+      { name: 'read', status: 'pending' },
+      { name: 'grep', status: 'sleeping' },
+    ] },
+    events: [{ taskId: '3'.repeat(32), kind: 'outcome', text: 'Task “Moving date” was cancelled.', createdAt: '2026-01-03T09:00:00.000Z' }],
+    transcript: [
+      { name: 'bash', status: 'ok', output: 'Tuesday', durationMs: 12 },
+      { name: 'read', status: 'error', output: 'No such file' },
+    ],
+  };
+  const reads = { lists: [], details: [], live: [] };
+  const pageSize = 2;
+  function handler(req, res) {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const path = url.pathname;
+    let payload;
+    if (req.headers['x-manolo-owner'] === 'owner') {
+      if (path === '/v1/conversations') payload = { turns: [] };
+      else if (path === '/v1/sessions') payload = { sessions: [] };
+      else if (path === '/v1/tasks/events') payload = { events: state.events };
+      else if (path === '/v1/tasks') {
+        const query = Object.fromEntries(url.searchParams);
+        reads.lists.push(query);
+        const status = query.status ?? 'history';
+        const matching = state.history.filter(row => status === 'history' || row.status === status);
+        const offset = Number(query.cursor ?? 0);
+        const page = matching.slice(offset, offset + pageSize);
+        const next = offset + page.length;
+        payload = {
+          active: state.active,
+          history: page,
+          ...(next < matching.length && { historyCursor: String(next) }),
+          blueprints: [...new Set(state.history.flatMap(row => row.blueprint?.id ?? []))].sort(),
+        };
+      } else if (/^\/v1\/tasks\/[0-9a-f]{32}$/.test(path)) {
+        const id = path.slice('/v1/tasks/'.length);
+        const task = [...state.active, ...state.history].find(row => row.id === id);
+        if (task && url.searchParams.get('details') === '1') {
+          reads.details.push(id);
+          payload = { entries: [{ entryId: 1, role: 'assistant', text: 'Checked the dates.', tools: state.transcript }] };
+        } else if (task) {
+          if (url.searchParams.get('live') === '1') reads.live.push(id);
+          payload = {
+            task: { ...task, input: 'Do the work.', items: [], progress: [] },
+            transcript: [{ role: 'user', text: 'Do the work.' }],
+            ...(task.status === 'running' && url.searchParams.get('live') === '1' && { live: state.live }),
+          };
+        }
+      }
+    }
+    res.writeHead(payload ? 200 : 404, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(payload ?? { error: 'not_found' }));
+  }
+  return { state, reads, handler };
+}
+
+const historyRows = `document.querySelectorAll('#tasks-panel [aria-label="Task history"] details.task-row')`;
+const cueIn = selector => `${selector}.querySelector(':scope > summary [role="img"]')`;
+const rgb = `(node => { const [r, g, b] = getComputedStyle(node).color.match(/\\d+/g).map(Number); return { r, g, b }; })`;
+
+test('Next Tasks History is one compact line per Task behind a native disclosure that keeps filters, paging, focus and navigation', {
+  timeout: 90_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  const fixture = tasksFixture();
+  const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
+  const { command, run, security } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  await command('Emulation.setDeviceMetricsOverride', { width: 1200, height: 900, deviceScaleFactor: 1, mobile: false });
+  await command('Page.navigate', { url: `${base}/next-workspace/` });
+  const wait = async (js, label) => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      if (await run(js)) return;
+      await sleep(50);
+    }
+    assert.fail(label);
+  };
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'workspace did not load');
+  await run(`document.querySelector('#tasks-tab').click()`);
+  await wait(`${historyRows}.length === 2`, 'the first History page did not load');
+
+  // 1. One line per Task, collapsed, with the recorded state on a cue and the title first.
+  assert.deepEqual(await run(`[...${historyRows}].map(row => row.open)`), [false, false]);
+  assert.deepEqual(await run(`[...${historyRows}].map(row => ${cueIn('row')}.getAttribute('aria-label'))`), ['Done', 'Failed']);
+  assert.deepEqual(await run(`[...${historyRows}].map(row => ${cueIn('row')}.dataset.status)`), ['success', 'failure']);
+  assert.ok(await run(`[...${historyRows}].every(row => row.querySelector(':scope > summary').clientHeight <= 32)`),
+    'a History summary must stay a single line');
+  assert.match(await run(`${historyRows}[0].querySelector(':scope > summary').innerText`), /Old report[\s\S]*Done[\s\S]*review · 2026-01-02/);
+  // A worker-authored title is a text node: the row renders the characters, never the markup.
+  assert.equal(await run(`${historyRows}[1].querySelector(':scope > summary span.truncate').textContent`), 'Lease <b>draft</b>');
+  assert.equal(await run(`Boolean(${historyRows}[1].querySelector(':scope > summary b'))`), false);
+  // Nothing is fetched for a row that has not been opened: only the list read so far.
+  assert.deepEqual(fixture.reads.details, []);
+
+  // 2. The summary is the disclosure's own control: Enter opens it, Space closes it, and the details are the ledger's meta.
+  const firstSummary = `${historyRows}[0].querySelector(':scope > summary')`;
+  await run(`${firstSummary}.focus()`);
+  assert.equal(await run(`document.activeElement === ${firstSummary}`), true);
+  const key = async (type, name, code, virtualKeyCode) => command('Input.dispatchKeyEvent', {
+    type, key: name, code, windowsVirtualKeyCode: virtualKeyCode, nativeVirtualKeyCode: virtualKeyCode,
+    ...(type === 'keyDown' && { text: name.length === 1 ? name : '\r' }),
+  });
+  await key('keyDown', 'Enter', 'Enter', 13);
+  await key('keyUp', 'Enter', 'Enter', 13);
+  await wait(`${historyRows}[0].open`, 'Enter on the summary did not open the row');
+  const firstBody = await run(`${historyRows}[0].innerText`);
+  for (const line of ['Status: Done', 'Blueprint: review', 'Outcome: Sent the summary.', 'View task']) {
+    assert.ok(firstBody.includes(line), `the open row is missing ${line}: ${firstBody}`);
+  }
+  await key('keyDown', ' ', 'Space', 32);
+  await key('keyUp', ' ', 'Space', 32);
+  await wait(`!${historyRows}[0].open`, 'Space on the summary did not close the row');
+  // Reaching the details read nothing: the transcript still needs its own explicit request.
+  assert.deepEqual(fixture.reads.details, []);
+
+  // 3. The relay still filters and pages History; the disclosure does not turn the list into a client-side view.
+  const statusSelect = `document.querySelectorAll('#tasks-panel select')[0]`;
+  await run(`${statusSelect}.value = 'failed'; ${statusSelect}.dispatchEvent(new Event('change', { bubbles: true }))`);
+  await wait(`${historyRows}.length === 1`, 'the failed filter did not narrow History');
+  assert.equal(fixture.reads.lists.at(-1).status, 'failed');
+  assert.equal(await run(`${historyRows}[0].innerText.includes('The model request failed.')`), false, 'a collapsed row does not show the failure text');
+  assert.equal(await run(`${cueIn(`${historyRows}[0]`)}.dataset.status`), 'failure');
+  await run(`${statusSelect}.value = 'history'; ${statusSelect}.dispatchEvent(new Event('change', { bubbles: true }))`);
+  await wait(`${historyRows}.length === 2`, 'clearing the filter did not restore the first page');
+  const loadMore = `[...document.querySelectorAll('#tasks-panel button')].find(button => button.textContent.trim() === 'Load more')`;
+  await run(`${loadMore}.click()`);
+  await wait(`${historyRows}.length === 4`, 'Load more did not append the next History page');
+  assert.equal(fixture.reads.lists.at(-1).cursor, '2');
+  assert.equal(await run(`${loadMore} === undefined`), true, 'the last page keeps no Load more button');
+  assert.deepEqual(await run(`[...${historyRows}].map(row => ${cueIn('row')}.dataset.status)`),
+    ['success', 'failure', 'cancelled', 'success']);
+
+  // 4. A narrow viewport keeps the row to one line and a long title truncates instead of widening the panel.
+  await command('Emulation.setDeviceMetricsOverride', { width: 360, height: 720, deviceScaleFactor: 1, mobile: true });
+  const longTitle = `${historyRows}[3].querySelector(':scope > summary span.truncate')`;
+  assert.ok(await run(`document.documentElement.scrollWidth <= innerWidth`), 'a long title made the phone layout overflow');
+  assert.equal(await run(`getComputedStyle(${longTitle}).textOverflow`), 'ellipsis');
+  assert.ok(await run(`${longTitle}.scrollWidth > ${longTitle}.clientWidth`), 'the long title was not truncated');
+  assert.equal(await run(`${historyRows}[3].querySelector(':scope > summary').innerText.includes('review')`), false,
+    'the Blueprint yields to the title on a phone');
+  assert.ok(await run(`${historyRows}[3].querySelector(':scope > summary').innerText.includes('Done')`),
+    'the state word stays on a phone');
+  await command('Emulation.setDeviceMetricsOverride', { width: 1200, height: 900, deviceScaleFactor: 1, mobile: false });
+
+  // 5. A background poll refreshes the row that changed and leaves an open, focused row exactly where it was.
+  await run(`${historyRows}[2].querySelector(':scope > summary').click()`);
+  await run(`${historyRows}[2].querySelector(':scope > summary').focus()`);
+  await run(`window.focusedRow = ${historyRows}[2]; true`);
+  assert.equal(await run(`window.focusedRow.open`), true);
+  const readsBeforePoll = fixture.reads.lists.length;
+  fixture.state.history[0].title = 'Old report, renamed';
+  await wait(`document.querySelector('#tasks-panel [aria-label="Task history"]').innerText.includes('Old report, renamed')`,
+    'the background poll did not pick up the changed row');
+  assert.ok(fixture.reads.lists.length > readsBeforePoll, 'the refresh has to be a real list read');
+  assert.equal(await run(`${historyRows}[2] === window.focusedRow`), true, 'the focused row was rebuilt by the poll');
+  assert.equal(await run(`window.focusedRow.open`), true, 'the poll closed the row the owner opened');
+  assert.equal(await run(`document.activeElement === window.focusedRow.querySelector(':scope > summary')`), true,
+    'the poll moved focus away from the row');
+  assert.deepEqual(fixture.reads.details, []);
+
+  // 6. A collapsed row still leads into its Task, and Back returns to the same list.
+  await run(`[...${historyRows}[2].querySelectorAll('button')].find(button => button.textContent.trim() === 'View task').click()`);
+  await wait(`document.querySelector('#tasks-panel h2')?.textContent === 'Moving date'`, 'View task did not open the Task');
+  assert.equal(await run(`document.querySelector('#tasks-panel h2 [role="img"]').getAttribute('aria-label')`), 'Cancelled');
+  await run(`[...document.querySelectorAll('#tasks-panel button')].find(button => button.textContent.trim() === 'Back to tasks').click()`);
+  await wait(`Boolean(document.querySelector('#tasks-panel [aria-label="Task history"]'))`, 'Back did not return to the list');
+
+  // 7. The existing deep link still works: a recorded notice opens its Task even when its row is collapsed off the page.
+  await run(`document.querySelector('#chat-tab').click()`);
+  const noticeButton = `[...document.querySelectorAll('#chat-panel button')].find(button => button.textContent.trim() === 'View task')`;
+  await wait(`Boolean(${noticeButton})`, 'the worker Task notice never reached Chat');
+  await run(`${noticeButton}.click()`);
+  assert.equal(await run(`document.querySelector('#tasks-tab').getAttribute('aria-selected')`), 'true');
+  await wait(`document.querySelector('#tasks-panel h2')?.textContent === 'Moving date'`, 'the notice did not open its Task');
+  assert.deepEqual(security, []);
+});
+
+test('Task rows and tool summaries share one status cue with accessible labels and no motion when reduced', {
+  timeout: 60_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  const fixture = tasksFixture();
+  const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
+  const { command, run, security } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  await command('Page.navigate', { url: `${base}/next-workspace/` });
+  const wait = async (js, label) => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      if (await run(js)) return;
+      await sleep(50);
+    }
+    assert.fail(label);
+  };
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'workspace did not load');
+  await run(`document.querySelector('#tasks-tab').click()`);
+  await wait(`${historyRows}.length === 2`, 'History did not load');
+
+  // 1. Task rows: a green check for a recorded success and a red cross for a failure, each with its own label.
+  const doneCue = `${historyRows}[0].querySelector(':scope > summary [role="img"]')`;
+  const failedCue = `${historyRows}[1].querySelector(':scope > summary [role="img"]')`;
+  const doneColour = await run(`${rgb}(${doneCue}.querySelector('svg'))`);
+  assert.ok(doneColour.g > doneColour.r && doneColour.g > doneColour.b, `success is not green: ${JSON.stringify(doneColour)}`);
+  const failedColour = await run(`${rgb}(${failedCue}.querySelector('svg'))`);
+  assert.ok(failedColour.r > failedColour.g && failedColour.r > failedColour.b, `failure is not red: ${JSON.stringify(failedColour)}`);
+  assert.equal(await run(`${doneCue}.getAttribute('aria-label')`), 'Done');
+  assert.equal(await run(`${failedCue}.getAttribute('aria-label')`), 'Failed');
+
+  // 2. The running Task's live round: a pulsing orange hollow circle while a call is in flight, and queued/waiting kept apart.
+  await run(`[...document.querySelectorAll('#tasks-panel button')].find(button => button.textContent.trim() === 'Summarize the lease').click()`);
+  const liveGroup = `document.querySelector('#tasks-panel details.tool-activity')`;
+  await wait(`Boolean(${liveGroup})`, 'the running Task never showed its live tool round');
+  const headingCue = `document.querySelector('#tasks-panel h2 [role="img"]')`;
+  assert.equal(await run(`${headingCue}.getAttribute('aria-label')`), 'Running');
+  assert.equal(await run(`${liveGroup}.querySelector(':scope > summary [role="img"]').dataset.status`), 'running');
+  const liveCards = `${liveGroup}.querySelectorAll('details.tool-card')`;
+  assert.deepEqual(await run(`[...${liveCards}].map(card => card.querySelector('summary [role="img"]').dataset.status)`),
+    ['running', 'queued', 'waiting']);
+  assert.deepEqual(await run(`[...${liveCards}].map(card => card.querySelector('summary [role="img"]').getAttribute('aria-label'))`),
+    ['Running', 'Queued', 'Paused']);
+  assert.ok(await run(`Boolean(${liveGroup}.querySelector('details.tool-card summary [role="img"] svg'))`),
+    'the running tool card has no mark');
+  const runningColour = await run(`${rgb}(${liveGroup}.querySelector('details.tool-card summary [role="img"] svg'))`);
+  assert.ok(runningColour.r > runningColour.g && runningColour.g > runningColour.b,
+    `running is not an orange ring: ${JSON.stringify(runningColour)}`);
+  // A hollow circle, not a filled dot: the ring shape is what separates running from a status word alone.
+  assert.equal(await run(`${liveGroup}.querySelector('details.tool-card summary [role="img"] svg').getAttribute('fill')`), 'none');
+  assert.equal(await run(`Boolean(${liveGroup}.querySelector('details.tool-card summary [role="img"] svg circle'))`), true);
+
+  // 3. The running mark pulses, and stops pulsing when the reader asked for reduced motion.
+  const animationName = `${liveGroup}.querySelector('details.tool-card summary [role="img"] svg') && getComputedStyle(${liveGroup}.querySelector('details.tool-card summary [role="img"] svg')).animationName`;
+  assert.notEqual(await run(animationName), 'none', 'the running mark does not pulse');
+  await command('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+  assert.equal(await run(animationName), 'none', 'the running mark still pulses under prefers-reduced-motion');
+  assert.equal(await run(`Boolean(${liveGroup}.querySelector('details.tool-card summary [role="img"]'))`), true,
+    'reduced motion must keep the mark, only stop the animation');
+  await command('Emulation.setEmulatedMedia', { features: [] });
+
+  // 4. The settled transcript uses the same cue: a succeeded and a failed card behind one round mark.
+  await run(`[...document.querySelectorAll('#tasks-panel button')].find(button => button.textContent.trim() === 'Details').click()`);
+  const transcript = `document.querySelector('[aria-label="Detailed execution transcript"] details.tool-activity')`;
+  await wait(`Boolean(${transcript})`, 'expanding Details did not load the detailed transcript');
+  assert.deepEqual(fixture.reads.details, ['5'.repeat(32)]);
+  assert.deepEqual(await run(`[...${transcript}.querySelectorAll('details.tool-card summary [role="img"]')].map(cue => cue.dataset.status)`),
+    ['success', 'failure']);
+  assert.deepEqual(await run(`[...${transcript}.querySelectorAll('details.tool-card summary [role="img"]')].map(cue => cue.getAttribute('aria-label'))`),
+    ['Succeeded', 'Failed']);
+  assert.equal(await run(`${transcript}.querySelector(':scope > summary [role="img"]').dataset.status`), 'failure');
+  assert.equal(await run(`${transcript}.querySelector(':scope > summary [role="img"]').getAttribute('aria-label')`), 'Tool round: Failed');
+  assert.deepEqual(security, []);
+});
