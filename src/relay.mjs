@@ -507,6 +507,10 @@ function relayQuestions(payload) {
           (typeof row.continuationTurnId !== 'string' || !INBOX_CONTINUATION.test(row.continuationTurnId)))) return [];
     return [{
       id: row.id, parentTurnId: row.parentTurnId, prompt: row.prompt.slice(0, MAX_INBOX_PROMPT), status: row.status,
+      // Additive: the pod records when the question was asked. The Inbox mixes Chat questions with a Task's items and sorts
+      // the two by real time, so it passes this through when the pod has it. A pod that predates the column sends none, and
+      // the browser then says nothing rather than inventing a date for the row.
+      ...(clipText(row.createdAt, 40) !== undefined && { createdAt: row.createdAt.slice(0, 40) }),
       ...(row.continuationTurnId !== undefined && { continuationTurnId: row.continuationTurnId }),
     }];
   });
@@ -606,6 +610,19 @@ function relayTaskItems(payload) {
       kind: item.kind, prompt: item.prompt.slice(0, MAX_TASK_PROMPT), createdAt: item.createdAt.slice(0, 40),
     }]
     : []));
+}
+// The sidebar's counts. They are the pod's own aggregates over the owner's scope, so this is only a shape check: an
+// answer with a missing or impossible number is a 503 and never a zero. A zero is a fact the workspace is allowed to show;
+// a made-up one would say "nothing is waiting for you" during an outage, which is the one thing the counts must not say.
+const validCount = value => Number.isSafeInteger(value) && value >= 0;
+function relayWorkspaceCounts(payload) {
+  const tasks = payload && typeof payload === 'object' ? payload.tasks : undefined;
+  const inbox = payload && typeof payload === 'object' ? payload.inbox : undefined;
+  if (!tasks || typeof tasks !== 'object' || !inbox || typeof inbox !== 'object') throw fail(503);
+  const { running, paused } = tasks;
+  const { questions, reports } = inbox;
+  if (![running, paused, questions, reports].every(validCount)) throw fail(503);
+  return { tasks: { running, paused }, inbox: { questions, reports } };
 }
 function relayTaskEvents(payload) {
   if (!payload || typeof payload !== 'object' || !Array.isArray(payload.events)) throw fail(503);
@@ -1127,6 +1144,15 @@ async function web(req, res, path, search = '') {
   }
   if (req.method === 'GET' && path === '/api/dashboard') {
     return respond(res, 200, await dashboardApi(owner, '/v1/dashboard'));
+  }
+  // The workspace sidebar's counts: one owner-scoped read of the two aggregates the pod holds. A relay whose agent has no
+  // work sessions has no such state at all, so this is a 404 there - the same "this relay does not have that feature" the
+  // Tasks routes answer - and an unreachable pod is a 503. Neither is ever a body of zeros.
+  if (req.method === 'GET' && path === '/api/workspace/counts') {
+    if (!workSessionsEnabled(owner.agent)) throw fail(404);
+    return respond(res, 200, relayWorkspaceCounts(await workerApi(owner.agent, '/v1/workspace/counts', {
+      owner: owner.name, maxBytes: 4096, timeout: 8000,
+    })));
   }
   if (req.method === 'GET' && path === '/api/inbox') {
     const work = workSessionsEnabled(owner.agent);

@@ -1,11 +1,19 @@
 "use client";
 
-// Inbox: notes from other agents, questions this owner's Chat turn asked, and the questions/reports a Task opened.
+// Inbox: the questions this owner's Chat turns asked, the questions and reports a Task opened, and notes from other agents.
 //
-// The three lists come from one read, `GET /api/inbox`, exactly as the legacy workspace reads them. Two of them are
-// optional in that payload (`questions`, `taskItems` are absent when the agent has no work sessions), and the sections are
-// hidden rather than shown empty when so: "nothing to answer" and "this relay does not have that feature" must not look
-// the same.
+// The three lists come from one read, `GET /api/inbox`, exactly as the legacy workspace reads them. Two of them are optional
+// in that payload (`questions`, `taskItems` are absent when the agent has no work sessions), and the sections are hidden
+// rather than shown empty when so: "nothing to answer" and "this relay does not have that feature" must not look the same.
+//
+// What this workspace adds is the shape of the two lists of work:
+//   - **Questions** and **Reports** are separate lists of cards, newest first. A card is a native `<details>` disclosure, so
+//     it is keyboard- and screen-reader-operable without script; the oldest open card in each list starts expanded, because
+//     that is the one the owner can act on. Every card carries the real time it was asked or opened when the pod recorded
+//     one - a row from a pod that predates the timestamp is shown without a date rather than with an invented one.
+//   - the owner's own choices survive a re-read: drafts are held here, keyed by card, and so is an explicit open/closed
+//     choice. Answering the oldest card closes it and opens the next oldest by itself; no focus is moved, and no other
+//     draft is touched. Nothing is animated.
 //
 // The response routes are the ledger's and the inbox store's, and their receipts are the record:
 //   - a Chat question answers with `{ id, status, continuationTurnId? }`; a continuation is a Chat turn this panel does not
@@ -13,14 +21,34 @@
 //   - a Task item answers with `{ itemId, taskId, status, taskStatus }` through the same form the Tasks detail uses.
 // An uncertain failure (transport, timeout, 5xx, 404/408/409) disables the question controls until the Inbox is re-read,
 // because the answer may already have been recorded and its continuation admitted. A 400 is about the body and can be
-// corrected without a re-read. Nothing here replays a POST on its own.
+// corrected without a re-read. Nothing here replays a POST on its own, and a recorded response closes its card exactly
+// once: the row leaves the list and the form stays disabled.
 
-import { RefreshCwIcon } from "lucide-react";
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { FileText, MessageCircleQuestion, RefreshCwIcon } from "lucide-react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
-import { formatTime, TASK_ID, type TaskItem } from "@/features/tasks/model";
+import {
+  applyQuestionReceipt,
+  buildInboxCards,
+  cardExpanded,
+  isOpen,
+  nextExpansion,
+  oldestOpenKey,
+  openCardKeys,
+  openCountLabel,
+  parseInbox,
+  removeTaskItem,
+  retainByKey,
+  type AgentNote,
+  type InboxCard,
+  type InboxData,
+  type Question,
+  type QuestionReceipt,
+  type TaskInboxItem,
+} from "@/features/inbox/model";
+import { formatTime, type TaskItemStatus } from "@/features/tasks/model";
 import { TaskItemForm } from "@/features/tasks/task-item-form";
 import { workspaceRequest } from "@/lib/workspace-api";
 import { failure, requestStatus } from "@/features/tasks/failure";
@@ -29,132 +57,23 @@ const INBOX_PATH = "/api/inbox";
 // The worker's input ceiling for a continuation, in UTF-16 units (`MAX_INBOX_ANSWER` in the worker).
 const WORKER_INPUT_LIMIT = 4000;
 
-type AgentNote = { from: string; text: string; createdAt?: string };
-
-type QuestionStatus = "open" | "answered" | "declined";
-
-type Question = {
-  id: string;
-  parentTurnId: string;
-  prompt: string;
-  status: QuestionStatus;
-  continuationTurnId?: string;
-};
-
-type QuestionReceipt = {
-  id: string;
-  status: QuestionStatus;
-  continuationTurnId?: string;
-};
-
-type TaskInboxItem = TaskItem & { taskId: string; taskTitle: string };
-
 export type InboxPanelProps = {
-  // The shell owns tabs and detail: when it can open a Task, a Task item's title becomes a button. Without it the title is
-  // plain text and the row still answers the item in place, so the panel is never a dead end.
+  // The shell owns tabs and detail: when it can open a Task, a Task card's title becomes a button. Without it the title is
+  // plain text, so the panel is never a dead end.
   onOpenTask?: (taskId: string) => void;
   onOpenChat?: () => void;
+  // A response or a re-read changed what is open, so the shell's sidebar counts re-read the pod's aggregate.
+  onCountsChanged?: () => void;
 };
 
-const QUESTION_STATE: Record<QuestionStatus, string> = {
+// The state a card reports once it is no longer open. A Task item the ledger closed leaves the list instead, so only a Chat
+// question ever shows one of these from the server's own status.
+const CARD_STATE: Record<TaskItemStatus, string> = {
   open: "Awaiting a response",
   answered: "Answered",
   declined: "Declined",
-};
-
-const SELECT_SAFE_ID = (value: unknown): value is string =>
-  typeof value === "string" && value.length > 0 && value !== "." && value !== "..";
-
-const isObject = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
-function parseNotes(raw: unknown): AgentNote[] {
-  if (!Array.isArray(raw)) throw new Error("Unexpected inbox");
-  return raw.flatMap((note): AgentNote[] =>
-    isObject(note) && typeof note.from === "string" && typeof note.text === "string"
-      ? [
-          {
-            from: note.from,
-            text: note.text,
-            createdAt: typeof note.createdAt === "string" ? note.createdAt : undefined,
-          },
-        ]
-      : []
-  );
-}
-
-function parseQuestions(raw: unknown): Question[] {
-  if (!Array.isArray(raw)) throw new Error("Unexpected inbox");
-  return raw.flatMap((row): Question[] => {
-    if (!isObject(row)) return [];
-    const status =
-      row.status === "open" || row.status === "answered" || row.status === "declined"
-        ? row.status
-        : undefined;
-    if (
-      !SELECT_SAFE_ID(row.id) ||
-      !SELECT_SAFE_ID(row.parentTurnId) ||
-      typeof row.prompt !== "string" ||
-      !status ||
-      (row.continuationTurnId !== undefined && !SELECT_SAFE_ID(row.continuationTurnId))
-    ) {
-      return [];
-    }
-    return [
-      {
-        id: row.id,
-        parentTurnId: row.parentTurnId,
-        prompt: row.prompt,
-        status,
-        continuationTurnId: SELECT_SAFE_ID(row.continuationTurnId)
-          ? row.continuationTurnId
-          : undefined,
-      },
-    ];
-  });
-}
-
-function parseTaskItems(raw: unknown): TaskInboxItem[] {
-  if (!Array.isArray(raw)) throw new Error("Unexpected inbox");
-  return raw.flatMap((row): TaskInboxItem[] => {
-    if (!isObject(row)) return [];
-    if (
-      typeof row.id !== "string" ||
-      !TASK_ID.test(row.id) ||
-      typeof row.taskId !== "string" ||
-      !TASK_ID.test(row.taskId) ||
-      (row.kind !== "question" && row.kind !== "report") ||
-      typeof row.prompt !== "string" ||
-      row.prompt.length === 0
-    ) {
-      return [];
-    }
-    return [
-      {
-        id: row.id,
-        taskId: row.taskId,
-        kind: row.kind,
-        prompt: row.prompt,
-        taskTitle: typeof row.taskTitle === "string" ? row.taskTitle : "Task",
-        status: "open",
-      },
-    ];
-  });
-}
-
-function parseInbox(payload: unknown): InboxData {
-  if (!isObject(payload)) throw new Error("Unexpected inbox");
-  return {
-    notes: parseNotes(payload.messages),
-    questions: payload.questions === undefined ? undefined : parseQuestions(payload.questions),
-    taskItems: payload.taskItems === undefined ? undefined : parseTaskItems(payload.taskItems),
-  };
-}
-
-type InboxData = {
-  notes: AgentNote[];
-  questions?: Question[];
-  taskItems?: TaskInboxItem[];
+  cancelled: "Cancelled",
+  fenced: "Set aside",
 };
 
 // The continuation framing the worker counts against its input ceiling, so the browser and the worker agree on the budget.
@@ -168,16 +87,19 @@ function answerBudget(question: Question): number {
 
 function QuestionForm({
   question,
+  draft,
+  onDraft,
   disabled,
   onNotice,
   onRespond,
 }: {
   question: Question;
+  draft: string;
+  onDraft: (text: string) => void;
   disabled: boolean;
   onNotice: (message: string) => void;
   onRespond: (body: { answer: string } | { decline: true }) => void;
 }) {
-  const [answer, setAnswer] = useState("");
   const inputId = useId();
   const budget = answerBudget(question);
   // The surrounding JSON quotes need two units of the worker's count.
@@ -186,7 +108,7 @@ function QuestionForm({
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (disabled) return;
-    const text = answer.trim();
+    const text = draft.trim();
     if (!text) {
       onNotice("Enter an answer before sending.");
       return;
@@ -209,10 +131,10 @@ function QuestionForm({
           disabled={disabled}
           id={inputId}
           maxLength={maxLength}
-          onChange={(event) => setAnswer(event.target.value)}
+          onChange={(event) => onDraft(event.target.value)}
           required
           rows={2}
-          value={answer}
+          value={draft}
         />
       </div>
       <div className="flex flex-wrap items-center gap-2">
@@ -235,7 +157,140 @@ function QuestionForm({
   );
 }
 
-export function InboxPanel({ onOpenTask, onOpenChat }: InboxPanelProps) {
+const CARD_CLASS = "rounded-lg border border-border bg-card text-card-foreground";
+// The summary keeps its own marker (`display: list-item`), so the disclosure is still visibly a disclosure; the row layout
+// lives in a span inside it, because a flex summary loses the marker in Chrome and Safari.
+const CARD_SUMMARY_CLASS =
+  "cursor-pointer px-3 py-2 text-sm outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50";
+const CARD_SUMMARY_ROW_CLASS = "flex flex-wrap items-baseline gap-x-2 gap-y-1";
+const CARD_SOURCE_CLASS = "flex shrink-0 items-center gap-1 text-xs font-medium text-muted-foreground";
+const LINK_CLASS =
+  "w-fit rounded-sm font-medium underline-offset-4 outline-none hover:underline focus-visible:ring-[3px] focus-visible:ring-ring/50";
+
+function CardTime({ card }: { card: InboxCard }) {
+  // A time element only for a timestamp the server really sent, and only when the browser can read it: an old pod sends
+  // none, and a guessed date would be a lie about when the question was asked.
+  const text = formatTime(card.createdAt);
+  if (!card.createdAt || !text) return null;
+  return (
+    <time className="shrink-0 text-xs text-muted-foreground" dateTime={card.createdAt}>
+      {text}
+    </time>
+  );
+}
+
+function InboxCardItem({
+  card,
+  question,
+  expanded,
+  disabled,
+  draft,
+  notice,
+  onDraft,
+  onToggle,
+  onNotice,
+  onAnswer,
+  onResponded,
+  onFailed,
+  onOpenTask,
+  onOpenChat,
+}: {
+  card: InboxCard;
+  // The Chat question's own row, when this card is one: the answer budget is computed from its real prompt and turn.
+  question?: Question;
+  expanded: boolean;
+  disabled: boolean;
+  draft: string;
+  notice: string;
+  onDraft: (text: string) => void;
+  onToggle: (open: boolean) => void;
+  onNotice: (message: string) => void;
+  // Sends a Chat answer through the question store's own receipt route.
+  onAnswer: (body: { answer: string } | { decline: true }) => void;
+  // A Task item's response is recorded by its own route inside the form; the panel only reacts to the receipt.
+  onResponded: (declined: boolean) => void;
+  onFailed: () => void;
+  onOpenTask?: (taskId: string) => void;
+  onOpenChat?: () => void;
+}) {
+  const source = card.source === "chat"
+    ? { label: "Chat question", Icon: MessageCircleQuestion }
+    : card.kind === "question"
+      ? { label: "Task question", Icon: MessageCircleQuestion }
+      : { label: "Task report", Icon: FileText };
+  const { Icon } = source;
+  const open = isOpen(card);
+  const taskId = card.taskId;
+  // The full prompt is in the body; the summary shows a preview so a collapsed list is still scannable.
+  return (
+    <li data-card={card.key} data-kind={card.kind} data-source={card.source}>
+      <details className={CARD_CLASS} open={expanded} onToggle={(event) => onToggle(event.currentTarget.open)}>
+        <summary className={CARD_SUMMARY_CLASS}>
+          <span className={CARD_SUMMARY_ROW_CLASS}>
+            <span className={CARD_SOURCE_CLASS}>
+              <Icon aria-hidden="true" className="size-3.5 shrink-0" />
+              {source.label}
+            </span>
+            <span className="min-w-0 flex-1 truncate">{card.prompt}</span>
+            <CardTime card={card} />
+          </span>
+        </summary>
+        <div className="flex flex-col gap-2 border-t border-border px-3 py-2">
+          <p className="whitespace-pre-wrap break-words text-sm">{card.prompt}</p>
+          <p className="text-xs text-muted-foreground">
+            {card.source === "task" ? (
+              <>
+                {onOpenTask && taskId ? (
+                  <button className={LINK_CLASS} onClick={() => onOpenTask(taskId)} type="button">
+                    {card.taskTitle ?? "Task"}
+                  </button>
+                ) : (
+                  <span className="font-medium">{card.taskTitle ?? "Task"}</span>
+                )}
+                {` · ${card.kind === "question" ? "question" : "report"}`}
+              </>
+            ) : (
+              "Asked in Chat"
+            )}
+          </p>
+          {open ? null : <p className="text-xs text-muted-foreground">{CARD_STATE[card.status]}</p>}
+          {open && question ? (
+            <QuestionForm
+              disabled={disabled}
+              draft={draft}
+              onDraft={onDraft}
+              onNotice={onNotice}
+              onRespond={onAnswer}
+              question={question}
+            />
+          ) : null}
+          {open && card.source === "task" ? (
+            <TaskItemForm
+              disabled={disabled}
+              item={{ id: card.id, kind: card.kind, prompt: card.prompt }}
+              onFailed={onFailed}
+              onNotice={onNotice}
+              onResponded={onResponded}
+              onValueChange={onDraft}
+              taskId={card.taskId ?? ""}
+              value={draft}
+            />
+          ) : null}
+          {!open && card.continuationTurnId && onOpenChat ? (
+            <Button onClick={onOpenChat} size="sm" type="button" variant="outline">
+              Refresh and view in Chat
+            </Button>
+          ) : null}
+          <p className="min-h-4 text-xs text-muted-foreground" role="status">
+            {notice}
+          </p>
+        </div>
+      </details>
+    </li>
+  );
+}
+
+export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged }: InboxPanelProps) {
   const [notes, setNotes] = useState<AgentNote[]>([]);
   const [questions, setQuestions] = useState<Question[] | undefined>(undefined);
   const [taskItems, setTaskItems] = useState<TaskInboxItem[] | undefined>(undefined);
@@ -244,12 +299,24 @@ export function InboxPanel({ onOpenTask, onOpenChat }: InboxPanelProps) {
   const [pending, setPending] = useState(false);
   const [verify, setVerify] = useState(false);
   const [itemNotices, setItemNotices] = useState<Record<string, string>>({});
+  // Keyed by card, so a re-read keeps both: the text the owner typed and the disclosures they opened or closed themselves.
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
 
   const sequence = useRef(0);
   // State is for rendering; the guard a handler reads is the ref, because two clicks can arrive before a re-render.
   const verifyRef = useRef(false);
   const questionsHeadingId = useId();
-  const tasksHeadingId = useId();
+  const reportsHeadingId = useId();
+  const notesHeadingId = useId();
+
+  const cards = useMemo(() => buildInboxCards({ questions, taskItems }), [questions, taskItems]);
+  const defaultQuestion = useMemo(() => oldestOpenKey(cards.questions), [cards]);
+  const defaultReport = useMemo(() => oldestOpenKey(cards.reports), [cards]);
+  const questionsById = useMemo(
+    () => new Map((questions ?? []).map((question) => [question.id, question])),
+    [questions]
+  );
 
   // Applies one read. `silent` keeps a quiet re-read from overwriting the sentence that explains why it happened.
   const applyInbox = useCallback((inbox: InboxData, silent: boolean) => {
@@ -263,6 +330,13 @@ export function InboxPanel({ onOpenTask, onOpenChat }: InboxPanelProps) {
       const visible = new Set(inbox.taskItems.map((item) => item.id));
       return Object.fromEntries(Object.entries(current).filter(([id]) => visible.has(id)));
     });
+    // A disclosure is kept for every card still on screen, so "I opened that answered question" survives a re-read; a draft
+    // is kept only for a card that is still open, because an answered item's text has been recorded.
+    const listed = buildInboxCards(inbox);
+    const listedKeys = [...listed.questions, ...listed.reports].map((card) => card.key);
+    const openKeys = [...openCardKeys(listed.questions), ...openCardKeys(listed.reports)];
+    setDrafts((current) => retainByKey(current, openKeys));
+    setExpanded((current) => retainByKey(current, listedKeys));
     if (verifyRef.current) {
       verifyRef.current = false;
       setVerify(false);
@@ -271,7 +345,8 @@ export function InboxPanel({ onOpenTask, onOpenChat }: InboxPanelProps) {
       setStatus("");
     }
     setLoading(false);
-  }, []);
+    onCountsChanged?.();
+  }, [onCountsChanged]);
 
   const applyInboxError = useCallback((error: unknown) => {
     setStatus(`${failure(error)} Use “Refresh inbox” to try again.`);
@@ -323,14 +398,9 @@ export function InboxPanel({ onOpenTask, onOpenChat }: InboxPanelProps) {
         if (!receipt || receipt.id !== question.id || receipt.status !== (decline ? "declined" : "answered")) {
           throw new Error("Unexpected question receipt");
         }
-        setQuestions((current) =>
-          current?.map((row) =>
-            row.id === question.id
-              ? { ...row, status: receipt.status, continuationTurnId: receipt.continuationTurnId }
-              : row
-          )
-        );
+        setQuestions((current) => applyQuestionReceipt(current, receipt));
         setStatus(decline ? "Question declined." : "Answer sent.");
+        onCountsChanged?.();
       } catch (error) {
         const code = requestStatus(error);
         // A lost response or a conflict may mean the question is already resolved; so may a timeout or a 5xx. Only a
@@ -348,10 +418,57 @@ export function InboxPanel({ onOpenTask, onOpenChat }: InboxPanelProps) {
         setPending(false);
       }
     },
-    [loading, pending]
+    [loading, pending, onCountsChanged]
   );
 
+  const setDraft = useCallback((key: string, text: string) => {
+    setDrafts((current) => ({ ...current, [key]: text }));
+  }, []);
+
+  const toggleCard = useCallback((key: string, open: boolean, defaultOpenKey: string | undefined) => {
+    // `undefined` means the change was the list's own default moving on, so the owner's choices are left untouched.
+    setExpanded((current) => nextExpansion(key, open, defaultOpenKey, current) ?? current);
+  }, []);
+
   const controlsDisabled = loading || pending || verify;
+
+  const renderCard = (card: InboxCard, defaultOpenKey: string | undefined) => (
+    <InboxCardItem
+      card={card}
+      disabled={controlsDisabled}
+      draft={drafts[card.key] ?? ""}
+      expanded={cardExpanded(card.key, defaultOpenKey, expanded)}
+      key={card.key}
+      notice={itemNotices[card.id] ?? ""}
+      onAnswer={(body) => {
+        const question = questionsById.get(card.id);
+        if (question) void respondQuestion(question, body);
+      }}
+      onDraft={(text) => setDraft(card.key, text)}
+      onFailed={() => {
+        // The ledger may already hold this response: re-read so a resolved item is not offered again.
+        void load({ silent: true });
+      }}
+      onNotice={(message) => {
+        setItemNotices((current) => ({ ...current, [card.id]: message }));
+      }}
+      onOpenChat={onOpenChat}
+      onOpenTask={onOpenTask}
+      onResponded={(declined) => {
+        // A Task's item leaves the list when its receipt lands, because that list is open items only. The next read
+        // confirms it and nothing re-sends the response; the wording is the receipt's own.
+        setTaskItems((current) => removeTaskItem(current, card.id));
+        setStatus(
+          declined
+            ? "Declined. The Task is queued to continue."
+            : "Answer sent. The Task is queued to resume."
+        );
+        onCountsChanged?.();
+      }}
+      onToggle={(open) => toggleCard(card.key, open, defaultOpenKey)}
+      question={card.source === "chat" ? questionsById.get(card.id) : undefined}
+    />
+  );
 
   return (
     <section className="flex min-h-0 flex-1 flex-col gap-3">
@@ -375,104 +492,52 @@ export function InboxPanel({ onOpenTask, onOpenChat }: InboxPanelProps) {
         <p className="min-h-4 text-xs text-muted-foreground" role="status">
           {status}
         </p>
-        {questions !== undefined ? (
+        {questions !== undefined || taskItems !== undefined ? (
           <section className="flex flex-col gap-2" aria-labelledby={questionsHeadingId}>
-            <h2 className="text-sm font-semibold" id={questionsHeadingId}>
-              Questions
+            <h2 className="flex items-center gap-2 text-sm font-semibold" id={questionsHeadingId}>
+              <span>Questions</span>
+              <span className="rounded-full bg-secondary px-2 py-0.5 text-xs font-medium text-secondary-foreground">
+                {openCountLabel(cards.questions)}
+              </span>
             </h2>
             <p className="text-xs text-muted-foreground">
-              Answers are sent as text. They don’t change permissions.
+              Answers are sent as text. They don’t change permissions. The oldest open question is expanded, and a card
+              keeps what you type until you send it.
             </p>
-            {questions.length === 0 ? (
-              <p className="text-xs text-muted-foreground">No questions yet.</p>
+            {cards.questions.length === 0 ? (
+              <p className="text-xs text-muted-foreground">Nothing is waiting for an answer.</p>
             ) : (
-              <ul className="flex flex-col gap-3">
-                {questions.map((question) => (
-                  <li className="flex flex-col gap-1" key={question.id}>
-                    <p className="whitespace-pre-wrap break-words text-sm">{question.prompt}</p>
-                    <p className="text-xs text-muted-foreground">{QUESTION_STATE[question.status]}</p>
-                    {question.status === "open" ? (
-                      <QuestionForm
-                        disabled={controlsDisabled}
-                        onNotice={setStatus}
-                        onRespond={(body) => {
-                          void respondQuestion(question, body);
-                        }}
-                        question={question}
-                      />
-                    ) : question.continuationTurnId && onOpenChat ? (
-                      <Button type="button" size="sm" variant="outline" onClick={onOpenChat}>Refresh and view in Chat</Button>
-                    ) : null}
-                  </li>
-                ))}
+              <ul className="flex flex-col gap-2" data-list="questions">
+                {cards.questions.map((card) => renderCard(card, defaultQuestion))}
               </ul>
             )}
           </section>
         ) : null}
         {taskItems !== undefined ? (
-          <section className="flex flex-col gap-2" aria-labelledby={tasksHeadingId}>
-            <h2 className="text-sm font-semibold" id={tasksHeadingId}>
-              Task items
+          <section className="flex flex-col gap-2" aria-labelledby={reportsHeadingId}>
+            <h2 className="flex items-center gap-2 text-sm font-semibold" id={reportsHeadingId}>
+              <span>Reports</span>
+              <span className="rounded-full bg-secondary px-2 py-0.5 text-xs font-medium text-secondary-foreground">
+                {openCountLabel(cards.reports)}
+              </span>
             </h2>
             <p className="text-xs text-muted-foreground">
-              A Task is paused until you answer a question or review a report.
+              A Task is paused until you review its report or answer its question. A review note is optional: sending none
+              declines the report.
             </p>
-            {taskItems.length === 0 ? (
-              <p className="text-xs text-muted-foreground">No Task items.</p>
+            {cards.reports.length === 0 ? (
+              <p className="text-xs text-muted-foreground">No reports to review.</p>
             ) : (
-              <ul className="flex flex-col gap-3">
-                {taskItems.map((item) => (
-                  <li className="flex flex-col gap-1" key={item.id}>
-                    <p className="text-xs text-muted-foreground">
-                      {onOpenTask ? (
-                        <button
-                          className="rounded-sm font-medium underline-offset-4 outline-none hover:underline focus-visible:ring-[3px] focus-visible:ring-ring/50"
-                          onClick={() => onOpenTask(item.taskId)}
-                          type="button"
-                        >
-                          {item.taskTitle}
-                        </button>
-                      ) : (
-                        <span className="font-medium">{item.taskTitle}</span>
-                      )}
-                      {` · ${item.kind === "question" ? "question" : "report"}`}
-                    </p>
-                    <p className="whitespace-pre-wrap break-words text-sm">{item.prompt}</p>
-                    <TaskItemForm
-                      disabled={loading}
-                      item={item}
-                      key={item.id}
-                      onFailed={() => {
-                        // The ledger may already hold this response: re-read so a resolved item is not offered again.
-                        void load({ silent: true });
-                      }}
-                      onNotice={(message) => {
-                        setItemNotices((current) => ({ ...current, [item.id]: message }));
-                      }}
-                      onResponded={(declined) => {
-                        // The receipt is the ledger's record: the item is no longer open, so it leaves this list. The next
-                        // read confirms it; nothing is claimed about the Task beyond the receipt's own wording.
-                        setTaskItems((current) =>
-                          current?.filter((row) => row.id !== item.id)
-                        );
-                        setStatus(
-                          declined
-                            ? "Declined. The Task is queued to continue."
-                            : "Answer sent. The Task is queued to resume."
-                        );
-                      }}
-                      taskId={item.taskId}
-                    />
-                    <p className="min-h-4 text-xs text-muted-foreground" role="status">
-                      {itemNotices[item.id] ?? ""}
-                    </p>
-                  </li>
-                ))}
+              <ul className="flex flex-col gap-2" data-list="reports">
+                {cards.reports.map((card) => renderCard(card, defaultReport))}
               </ul>
             )}
           </section>
         ) : null}
-        <section className="flex flex-col gap-2" aria-label="Agent notes">
+        <section className="flex flex-col gap-2" aria-labelledby={notesHeadingId}>
+          <h2 className="sr-only" id={notesHeadingId}>
+            Agent notes
+          </h2>
           <p className="text-xs text-muted-foreground">
             Notes from other agents. Reading a note won’t start a conversation or run a tool.
           </p>

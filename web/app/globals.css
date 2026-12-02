@@ -179,6 +179,14 @@
 .workspace-tabs button { display: flex; align-items: center; gap: .6rem; padding: .45rem .65rem; min-height: 2.5rem; border: 1px solid transparent; border-radius: .5rem; color: var(--muted-foreground); white-space: nowrap; }
 .workspace-tabs button:hover, .workspace-tabs button[aria-selected="true"] { color: var(--foreground); border-color: var(--border); background: var(--raised); }
 .workspace-tabs button[aria-selected="true"] svg { color: var(--primary); }
+/* Two compact chips per tab, pushed to the end of the row: the state's glyph and its count. They wrap rather than truncate on
+   a narrow rail or a phone drawer, and they take the rail's own colours so every theme reads the same way. */
+.workspace-tab-badges { display: flex; flex-wrap: wrap; gap: .25rem; margin-inline-start: auto; }
+.workspace-tab-badge { display: inline-flex; align-items: center; gap: .15rem; padding: .05rem .3rem; border: 1px solid var(--border); border-radius: 99rem; color: var(--muted-foreground); background: var(--card); font-size: .7rem; font-variant-numeric: tabular-nums; line-height: 1.4; }
+.workspace-tab-badge[data-zero="true"] { opacity: .62; }
+.workspace-tab-badge[data-badge="running"], .workspace-tab-badge[data-badge="questions"] { color: var(--primary); border-color: color-mix(in srgb, var(--primary) 42%, var(--border)); }
+.workspace-tab-badge[data-zero="true"][data-badge="running"], .workspace-tab-badge[data-zero="true"][data-badge="questions"] { color: var(--muted-foreground); border-color: var(--border); }
+.workspace-tabs button[aria-selected="true"] .workspace-tab-badge svg { color: inherit; }
 .workspace-theme { display: flex; justify-content: space-between; align-items: center; gap: .45rem; color: var(--muted-foreground); font-size: .82rem; padding-inline: .45rem; }
 .workspace-theme select, .workspace-account button { border: 1px solid var(--border); border-radius: .45rem; color: var(--foreground); background: var(--card); padding: .3rem .5rem; }
 .workspace-account button { font-size: .82rem; }

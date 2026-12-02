@@ -292,6 +292,15 @@ export function openTaskStore(db) {
   const addEvent = db.prepare('INSERT INTO task_events(task_id,scope,kind,text,created_at) VALUES(?,?,?,?,?)');
   const openItem = db.prepare(`SELECT * FROM task_inbox_items WHERE task_id=? AND status='open'`);
   const item = db.prepare('SELECT * FROM task_inbox_items WHERE id=?');
+  // The sidebar's two Task counts are aggregates over the whole scope, never a length of a bounded page. `running` is work
+  // the ledger holds as genuinely active; a running Task with a `blocked_reason` is waiting on something outside the owner
+  // (a restored workspace, a profile, a file), so it is paused and is deliberately *not* counted as running too.
+  const countTasks = db.prepare(`SELECT
+    COALESCE(SUM(CASE WHEN status='running' AND blocked_reason IS NULL THEN 1 ELSE 0 END), 0) AS running,
+    COALESCE(SUM(CASE WHEN status='waiting' OR (status='running' AND blocked_reason IS NOT NULL) THEN 1 ELSE 0 END), 0) AS paused
+    FROM task_ledger WHERE scope=?`);
+  const countOpenItems = db.prepare(`SELECT i.kind AS kind, count(*) AS count FROM task_inbox_items i
+    JOIN task_ledger t ON t.id=i.task_id WHERE t.scope=? AND i.status='open' GROUP BY i.kind`);
   const hasTable = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
   const rowPiTurn = "NULLIF(t.pi_turn, ''), t.client_id";
   // A migrated claim names the store's key, not necessarily Pi's ID. Use the same turn row as authority repair,
@@ -528,6 +537,24 @@ export function openTaskStore(db) {
           id: item.id, taskId: item.task_id, taskTitle: item.title, kind: item.kind, prompt: item.prompt,
           createdAt: item.created_at,
         }));
+    },
+
+    // The sidebar's Task counts, as one aggregate over this scope: `running` is actively running work, `paused` is work
+    // waiting for the owner plus the running work the ledger recorded a block for. A Task is in exactly one of the two
+    // (the SQL predicates are disjoint), and queued/scheduled work is in neither: it is not paused on a person.
+    counts(scope) {
+      const counts = countTasks.get(scope);
+      return { running: Number(counts?.running ?? 0), paused: Number(counts?.paused ?? 0) };
+    },
+
+    // The open Inbox items of this scope by kind - questions and reports - as the Inbox sidebar counts them. History
+    // (answered, declined, cancelled, fenced) and the agent notes the relay still holds are not part of it.
+    openItemCounts(scope) {
+      const counts = { questions: 0, reports: 0 };
+      for (const row of countOpenItems.all(scope)) {
+        if (row.kind === 'question' || row.kind === 'report') counts[`${row.kind}s`] = Number(row.count ?? 0);
+      }
+      return counts;
     },
 
     // The one place a Task becomes eligible for execution. The claim and the execution identity land together, and so does

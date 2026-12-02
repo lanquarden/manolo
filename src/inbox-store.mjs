@@ -99,7 +99,7 @@ export function openInboxStore(db) {
   const insertQuestion = db.prepare(`INSERT INTO inbox_questions
     (id,agent,owner,parent_turn,parent_client_id,prompt_json,created_at) VALUES(?,?,?,?,?,?,?)`);
   const openCount = db.prepare(`SELECT count(*) AS count FROM inbox_questions WHERE owner=? AND agent=? AND status='open'`);
-  const listScope = db.prepare(`SELECT id, parent_client_id, prompt_json, status, continuation FROM inbox_questions
+  const listScope = db.prepare(`SELECT id, parent_client_id, prompt_json, status, continuation, created_at FROM inbox_questions
     WHERE owner=? AND agent=? ORDER BY status='open' DESC, seq DESC LIMIT ?`);
   const owned = db.prepare(`SELECT * FROM inbox_questions WHERE owner=? AND agent=? AND id=?`);
   const closeQuestion = db.prepare(`UPDATE inbox_questions SET status=?, answer_json=?, continuation=?, answered_at=?
@@ -158,8 +158,22 @@ export function openInboxStore(db) {
       name(agent);
       return listScope.all(owner, agent, Math.min(Math.max(limit, 1), MAX_QUESTION_HISTORY)).map(row => ({
         id: row.id, parentTurnId: row.parent_client_id, prompt: JSON.parse(row.prompt_json), status: row.status,
+        // Additive, and recorded for every question since this table existed: the Inbox mixes these with a Task's items and
+        // sorts the two by when they were asked, so it needs a real timestamp rather than an inferred one. A row written
+        // by a build that predates the column still reads; it just has no date to offer.
+        ...(row.created_at && { createdAt: row.created_at }),
         ...(row.continuation && { continuationTurnId: row.continuation }),
       }));
+    },
+    /**
+     * How many of this owner's questions are still open. The Inbox sidebar counts open items only, and an aggregate keeps
+     * that a fact about the scope rather than the length of a bounded page. A foreign owner or agent is an empty count,
+     * never another scope's number: every read here is keyed by both.
+     */
+    openCount({ owner, agent } = {}) {
+      ownerName(owner);
+      name(agent);
+      return Number(openCount.get(owner, agent)?.count ?? 0);
     },
     /**
      * Answer or decline. The receipt and the continuation intent commit in one transaction, which is the whole point of

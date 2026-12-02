@@ -58,7 +58,7 @@ Two notes for anyone editing this package:
 | Shell | Sidebar tabs, signed-in account, sign-out, and the legacy Dark and Solarized theme preferences. |
 | Chat | History and refresh, Ctrl/⌘+Enter, pasted images, live output and tool details, Markdown, model profile and usage, and durable Task notices that open their Task. Status checks read the original turn without submitting it again. |
 | Sessions | Active and ended sessions with execution transcripts. |
-| Tasks and Inbox | Active Tasks, a compact and searchable History, progress and cancellation, notes, questions and reports. Inbox items can open their Task. |
+| Tasks and Inbox | Active Tasks, a compact and searchable History, progress and cancellation, notes, questions and reports. Inbox items can open their Task. The rail carries running/paused and open question/report counts, and the Inbox lists questions and reports as cards, newest first, oldest open one expanded. |
 | Dashboard | Draft editing, explicit publish/restore confirmation, revision history, MCP configuration, and the paired-runtimes panel when the worker offers one. |
 | Capabilities | Tool, model, Blueprint and skill inventory; Global context editing. |
 | Browser | The same owner-scoped desktop when enabled for the agent. |
@@ -81,6 +81,35 @@ tool, a pulsing orange hollow ring while something runs, and three distinct grey
 missing or unrecognized status renders the unknown mark, never a success. Each mark carries its label as an image for
 screen readers instead of leaving the state to colour alone, and the pulse lives inside `prefers-reduced-motion:
 no-preference`, so a reader who asked for reduced motion keeps the ring and loses only the animation.
+
+### Sidebar counts and the Inbox cards
+
+The rail's Tasks tab shows how many Tasks are running and how many are paused, and the Inbox tab shows how many questions
+and reports are open. Three rules shape that:
+
+- **Aggregates, not pages.** The badges read one route, `GET /api/workspace/counts`, which the pod answers from its own
+  ledger and question store (`src/task-store.mjs` `counts`/`openItemCounts`, `src/inbox-store.mjs` `openCount`). Both lists
+  the workspace also renders are bounded, so a length of one of them would quietly present a page as a total.
+- **Running and paused are disjoint.** `running` is actively running work; `paused` is a Task waiting for the owner plus a
+  running Task the ledger recorded a block for. Queued and scheduled work is neither, and a blocked Task is not counted
+  twice.
+- **Unknown is not zero.** A relay without work sessions answers 404, an unreachable pod 503, and an answer that does not
+  parse is dropped by `features/workspace/counts.ts`. In all three cases the rail draws no chip, keeps the counts it last
+  read, and makes no claim. A real zero keeps its chip.
+
+One reader in the shell serves every badge, once per tick, and only while the tab is visible; a hidden tab holds no timer,
+and becoming visible (or focused) reads once and re-arms. Panels ask for that read after a receipt rather than editing a
+number locally.
+
+The Inbox renders **Questions** (this owner's Chat questions and the questions a Task asked) and **Reports** (a Task's open
+reports) as two card lists, newest first, each card a native `<details>` disclosure:
+
+- the oldest open card of each list starts expanded, which is the one the owner can act on; answering it closes it and the
+  next oldest opens by itself, with no focus moved and no other draft touched;
+- a draft and an explicit open/closed choice are held by the panel, keyed by card, so a re-read keeps both; a draft of an
+  answered card is retired with it;
+- ordering uses the timestamp the pod records (a Chat question now projects `createdAt` too, `src/inbox-store.mjs`). A row
+  from a pod that predates it sorts after the dated rows and shows no date at all – the panel never invents one.
 
 ## Content-Security-Policy
 

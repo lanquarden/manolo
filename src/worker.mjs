@@ -67,6 +67,9 @@ const IDEMPOTENCY_KEY = /^[A-Za-z0-9_-]{1,128}$/;
 const MAX_INBOX_ANSWER = 4000;
 
 const CONVERSATIONS_PATH = '/v1/conversations';
+// The sidebar's counts: one owner-scoped aggregate over the two stores this pod owns, so the workspace never derives a
+// total from a list page it also shows (both of those are bounded).
+const COUNTS_PATH = '/v1/workspace/counts';
 const SESSIONS_PATH = '/v1/sessions';
 const SESSION_PATH = /^\/v1\/sessions\/([A-Za-z0-9_-]{1,128})$/;
 const WORK_PATH = /^\/v1\/work-sessions\/([A-Za-z0-9_-]{1,128})(?:\/([0-9a-f]{64}))?$/;
@@ -949,6 +952,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       const inboxPath = path === INBOX_PATH;
       const inboxAsk = path === INBOX_ASK_PATH;
       const inboxRespond = INBOX_RESPOND_PATH.exec(path);
+      const countsPath = path === COUNTS_PATH;
       // Both moved with the runtime surface (design §4). They stay worker-authenticated: an execution is the agent's own
       // privileged call, and the owner routes carry the owner the relay asserts.
       const executePath = runtimeSurface && path === '/v1/runtime/execute';
@@ -956,7 +960,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         /^\/api\/runtimes\/[0-9a-f-]{36}\/revoke$/.test(path) || /^\/api\/runtimes\/pending\/[0-9a-f-]{36}\/deny$/.test(path));
       if (!match && !live && !turnUsage && !chatSettings && !image && !scope && !conversationsPath && !sessionsPath && !sessionPath && !work && !anyTaskPath &&
           !mcpMatch && !capabilitiesPath && !workspacePath && !dashboardPath && !globalPath && !executePath && !ownerRuntimes &&
-          !inboxPath && !inboxAsk && !inboxRespond) {
+          !inboxPath && !inboxAsk && !inboxRespond && !countsPath) {
         throw new RequestError(404, 'not found');
       }
       const bearer = /^Bearer ([!-~]+)$/i.exec(req.headers.authorization ?? '');
@@ -1039,6 +1043,25 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
           if (Number.isInteger(error.statusCode)) throw new RequestError(error.statusCode, 'dashboard request rejected');
           throw error;
         }
+      }
+      if (countsPath) {
+        if (req.method !== 'GET') {
+          res.setHeader('allow', 'GET');
+          throw new RequestError(405, 'method not allowed');
+        }
+        // Two aggregates over the state this pod already owns, both scoped by the owner the relay asserted: the Task
+        // counts come from the ledger and the Inbox counts from the ledger's open items plus this owner's open questions.
+        // Nothing here counts a bounded fence, so a count is a total for the scope rather than the length of a page.
+        const owner = ownerOf(req);
+        const scope = store.sessionKey({ owner, agent: agentId });
+        const items = ledger.openItemCounts(scope);
+        return reply(res, 200, {
+          tasks: ledger.counts(scope),
+          inbox: {
+            questions: items.questions + inbox.openCount({ owner, agent: agentId }),
+            reports: items.reports,
+          },
+        });
       }
       if (inboxPath || inboxRespond || inboxAsk) {
         const owner = ownerOf(req);
