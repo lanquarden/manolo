@@ -3,7 +3,7 @@
 import { RefreshCwIcon, ArrowUpIcon, XIcon } from "lucide-react";
 import { WorkspaceBrandMark } from "@/components/workspace-brand-mark";
 import type { ClipboardEvent, FormEvent, KeyboardEvent } from "react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   Conversation,
   ConversationContent,
@@ -13,8 +13,6 @@ import {
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import {
-  failure,
-  isRejection,
   newTurnId,
   POLL_INTERVAL_MS,
   POLL_WINDOW_MS,
@@ -22,7 +20,6 @@ import {
   SESSION_PATH,
   SETTINGS_PATH,
   sleep,
-  statusOf,
   TURNS_PATH,
   type ChatSettings,
   type HistoryTurn,
@@ -60,6 +57,15 @@ import {
 } from "@/features/chat/turn";
 import { TurnView } from "@/features/chat/turn-view";
 import type { SessionSummary } from "@/features/sessions/session-list";
+import {
+  failureMessage,
+  isSignInExpired,
+  requestStatus,
+  requestVerdict,
+  SIGN_IN_EXPIRED,
+  signInExpired,
+  subscribeSignInExpired,
+} from "@/lib/workspace-api";
 
 // What this screen says when it cannot vouch for a turn. Neither sentence claims a send failed: this screen never repeats
 // the one request that submits, so an unconfirmed POST stays uncertain until a read answers for its ID.
@@ -70,8 +76,15 @@ const NOT_FOUND_IN_HISTORY = "The last submission was not found in history. Revi
 const HISTORY_LOADING = "Loading chat history…";
 
 const PENDING_HINT = "A reply is pending. Use “Check status” before sending another message.";
+// A turn the sign-in interrupted is kept, not resent: the record is the admission key, so a later read can still answer
+// for it, and this screen has no way to know whether the relay received it.
+const EXPIRED_UNCONFIRMED =
+  "The sign-in expired before Manolo confirmed this message. It is kept for a status check and never sent again by this screen.";
 
 type Scope = { owner: string; agent: string };
+
+// The static export has no server render to hydrate: no page has seen a sign-in challenge before it runs.
+const notExpired = () => false;
 
 export function Chat({
   refreshToken = 0,
@@ -150,7 +163,7 @@ export function Chat({
         // The relay refused the profile, so the select goes back to what the conversation actually has.
         setProfileChoice(settingsRef.current?.profile ?? "");
         await loadSettings(
-          statusOf(error) === 409 ? "That model profile is no longer available." : failure(error)
+          requestStatus(error) === 409 ? "That model profile is no longer available." : failureMessage(error)
         );
       } finally {
         savingRef.current = false;
@@ -216,7 +229,8 @@ export function Chat({
         return true;
       } catch (error) {
         if (options.signal?.aborted) return false;
-        setStatus(`${failure(error)} Use “Refresh history” to try again.`);
+        // An ended sign-in cannot be retried from here; the shell's prompt owns that next step.
+        setStatus(isSignInExpired(error) ? SIGN_IN_EXPIRED : `${failureMessage(error)} Use “Refresh history” to try again.`);
         return false;
       } finally {
         historyRef.current = false;
@@ -235,8 +249,8 @@ export function Chat({
         if (typeof value.user !== "string" || !value.user.trim()) throw new Error("Unexpected session response");
       } catch (error) {
         if (controller.signal.aborted) return;
-        setSessionError(failure(error));
-        setStatus("Not signed in.");
+        setSessionError(failureMessage(error));
+        setStatus(isSignInExpired(error) ? SIGN_IN_EXPIRED : "Not signed in.");
         return;
       }
       if (controller.signal.aborted) return;
@@ -266,7 +280,10 @@ export function Chat({
     onRefreshSessionsForTurn?.(hasConfirmedPending ? POLL_WINDOW_MS : 0);
   }, [hasConfirmedPending, onRefreshSessionsForTurn, sessionRefresh]);
 
-  const idleStatus = pending ? PENDING_HINT : "Ready.";
+  // The shell and this panel read the same one-way transition: once the sign-in is known to be over the composer stops
+  // offering to send, and this panel says the same sentence the shell's prompt does instead of its own guess.
+  const expired = useSyncExternalStore(subscribeSignInExpired, signInExpired, notExpired);
+  const idleStatus = expired ? SIGN_IN_EXPIRED : pending ? PENDING_HINT : "Ready.";
   const shownStatus = status || idleStatus;
   // Turns and notices are one chronology: a notice belongs where it fell between the turns, not above the composer.
   const timeline = timelineRows(turns, notices.notices);
@@ -352,18 +369,28 @@ export function Chat({
             body: { id: turnId, text, ...(images.length > 0 && { images }) },
           });
         } catch (error) {
-          if (isRejection(error)) {
+          // The relay answered about this turn itself, so there is a verdict: either it refused the turn, or the session
+          // ended before it did. A refusal means the turn does not exist; an ended sign-in is not that answer - the
+          // request may have been stopped by the gateway in front of the relay - so the record stays and nothing is sent
+          // again on its own.
+          const verdict = requestVerdict(error);
+          if (verdict === "refused") {
             // The relay refused this turn outright: it does not exist, so the record goes and the owner's text comes back.
             clearPendingTurn(session.user, session.agent, turnId);
             setTurns((current) => removeTurn(current, turnId));
             setDraft((current) => current || text);
-            setStatus(failure(error));
+            setStatus(failureMessage(error));
+            return;
+          }
+          if (verdict === "expired") {
+            setTurns((current) => applyPatch(current, turnId, { note: EXPIRED_UNCONFIRMED }));
+            setStatus(SIGN_IN_EXPIRED);
             return;
           }
           // A transport failure, a timeout or a 5xx says nothing about whether the worker admitted the turn, so the reply
           // must not claim it failed and this screen must not submit it again.
           setTurns((current) => applyPatch(current, turnId, { note: UNCONFIRMED }));
-          setStatus(`Could not confirm the send. ${failure(error)}`);
+          setStatus(`Could not confirm the send. ${failureMessage(error)}`);
           return;
         }
 
@@ -391,7 +418,7 @@ export function Chat({
             // The turn is acknowledged; only this read failed. Keep the ID and the last known state, and let the owner
             // resume with a status check instead of reading this as an unsent message.
             setTurns((current) => applyPatch(current, turnId, { note: UNREADABLE }));
-            setStatus(`Could not read the reply. ${failure(error)}`);
+            setStatus(isSignInExpired(error) ? SIGN_IN_EXPIRED : `Could not read the reply. ${failureMessage(error)}`);
             return;
           }
           setTurns((current) => applyReply(current, turnId, result));
@@ -428,7 +455,7 @@ export function Chat({
       } catch (error) {
         // A 404 here is the relay saying it holds no such turn: that is information, and it must not leave a dead pending
         // row holding the composer shut forever.
-        if (statusOf(error) === 404) {
+        if (requestStatus(error) === 404) {
           setTurns((current) =>
             applyPatch(current, turnId, {
               status: "failed",
@@ -440,7 +467,9 @@ export function Chat({
           setSessionRefresh(value => value + 1);
         }
         setStatus(
-          statusOf(error) === 404 ? "Manolo has no record of that turn." : `Could not check the turn. ${failure(error)}`
+          requestStatus(error) === 404 ? "Manolo has no record of that turn."
+            : isSignInExpired(error) ? SIGN_IN_EXPIRED
+              : `Could not check the turn. ${failureMessage(error)}`
         );
       } finally {
         setBusy(false);
@@ -469,8 +498,10 @@ export function Chat({
     event.currentTarget.form?.requestSubmit();
   }, []);
 
+  // An expired sign-in disables the one control that would send; the textarea keeps the owner's unsent text so it can be
+  // copied before the reload that signing in needs.
   const sendDisabled =
-    !session || busy || savingProfile || draft.trim().length === 0 || pending !== undefined;
+    !session || expired || busy || savingProfile || draft.trim().length === 0 || pending !== undefined;
 
   return (
     <>
