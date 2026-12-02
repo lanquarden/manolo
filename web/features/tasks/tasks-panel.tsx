@@ -13,8 +13,9 @@
 // the ledger did (including a worker stop that is still owed). A notice or a link into a Task is the shell's concern; this
 // panel owns its list and detail only.
 
-import { RefreshCwIcon } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ChevronRight, RefreshCwIcon } from "lucide-react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { StatusCue } from "@/components/status-cue";
 import { Button } from "@/components/ui/button";
 import { TaskDetailView } from "@/features/tasks/task-detail";
 import { TaskMeta } from "@/features/tasks/task-meta";
@@ -22,8 +23,11 @@ import {
   blueprintLabel,
   parseTaskDetail,
   parseTaskList,
+  sameTaskRow,
   taskGroup,
+  taskSummaryMeta,
   TASK_ID,
+  TASK_STATUS_LABEL,
   TASK_TERMINAL,
   type TaskDetail,
   type TaskGroup,
@@ -63,17 +67,65 @@ const INPUT_CLASS =
   "h-8 w-44 rounded-md border border-input bg-transparent px-2 text-sm text-foreground outline-none placeholder:text-muted-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30";
 const ROW_LINK_CLASS =
   "w-fit rounded-sm text-left text-sm font-medium underline-offset-4 outline-none hover:underline focus-visible:ring-[3px] focus-visible:ring-ring/50";
+// The summary line of a compact row: one line, so a long title truncates instead of wrapping the list.
+const ROW_SUMMARY_CLASS =
+  "flex min-w-0 cursor-pointer list-none items-center gap-1.5 rounded px-1.5 py-1 text-sm outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden";
 
-function TaskRow({ task, onOpen }: { task: TaskSummary; onOpen: (id: string) => void }) {
-  return (
-    <li className="flex flex-col gap-1">
-      <button className={ROW_LINK_CLASS} onClick={() => onOpen(task.id)} type="button">
-        {task.title}
-      </button>
-      <TaskMeta task={task} />
-    </li>
-  );
-}
+// An active Task keeps the shape it had - a title button that opens it, then the ledger's meta lines - and gains the status
+// mark every other row shows.
+const TaskRow = memo(
+  function TaskRow({ task, onOpen }: { task: TaskSummary; onOpen: (id: string) => void }) {
+    return (
+      <li className="flex min-w-0 flex-col gap-1">
+        <span className="flex min-w-0 items-center gap-1.5">
+          <StatusCue status={task.status} />
+          <button className={ROW_LINK_CLASS} onClick={() => onOpen(task.id)} type="button">
+            {task.title}
+          </button>
+        </span>
+        <TaskMeta task={task} />
+      </li>
+    );
+  },
+  (previous, next) => previous.onOpen === next.onOpen && sameTaskRow(previous.task, next.task)
+);
+
+// One History Task: a single summary line by default, with the ledger's meta lines and the way into the Task behind the
+// native disclosure. `<details>` is the keyboard-accessible control the browser already implements, so there is no second
+// toggle to keep in sync. Opening it reads nothing: the detailed transcript still needs its own click in the detail view.
+const HistoryRow = memo(
+  function HistoryRow({ task, onOpen }: { task: TaskSummary; onOpen: (id: string) => void }) {
+    const meta = taskSummaryMeta(task);
+    return (
+      <li className="min-w-0">
+        <details className="task-row group/row min-w-0 rounded border" data-task-id={task.id}>
+          <summary className={ROW_SUMMARY_CLASS}>
+            <ChevronRight
+              aria-hidden="true"
+              className="size-3 shrink-0 text-muted-foreground group-open/row:rotate-90"
+            />
+            <StatusCue status={task.status} />
+            <span className="min-w-0 flex-1 truncate font-medium">{task.title}</span>
+            {/* The state word survives a phone; the Blueprint and the date yield to the title there. */}
+            <span className="shrink-0 text-xs text-muted-foreground">{TASK_STATUS_LABEL[task.status] ?? "Unknown"}</span>
+            {meta ? (
+              <span className="hidden shrink-0 text-xs text-muted-foreground sm:inline">{`· ${meta}`}</span>
+            ) : null}
+          </summary>
+          <div className="flex min-w-0 flex-col gap-1.5 px-2 pb-2">
+            <TaskMeta task={task} />
+            <div>
+              <Button onClick={() => onOpen(task.id)} size="xs" type="button" variant="outline">
+                View task
+              </Button>
+            </div>
+          </div>
+        </details>
+      </li>
+    );
+  },
+  (previous, next) => previous.onOpen === next.onOpen && sameTaskRow(previous.task, next.task)
+);
 
 // How one read is applied. `paging` is a background poll extending pages the owner already loaded.
 type ListMode = { append: boolean; paging: boolean };
@@ -518,9 +570,9 @@ export function TasksPanel({ initialTaskId, visible = true }: { initialTaskId?: 
             {history !== undefined && history.length === 0 ? (
               <p className="text-xs text-muted-foreground">No tasks match these filters.</p>
             ) : null}
-            <ul className="flex flex-col gap-2">
+            <ul aria-label="Task history" className="flex flex-col gap-1">
               {(history ?? []).map((task) => (
-                <TaskRow key={task.id} onOpen={openTask} task={task} />
+                <HistoryRow key={task.id} onOpen={openTask} task={task} />
               ))}
             </ul>
             {historyCursor ? (

@@ -38,6 +38,10 @@
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
+  /* The three colours the shared status mark needs; the rest of its tones use the theme's muted foreground. */
+  --color-status-success: var(--status-success);
+  --color-status-failure: var(--status-failure);
+  --color-status-running: var(--status-running);
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
@@ -60,6 +64,9 @@
   --brand-wash: #2d263d;
   --ring: #b59af7;
   --destructive: #f1a2ae;
+  --status-success: #57ce8b;
+  --status-failure: #f2777a;
+  --status-running: #f0a33b;
   --card-foreground: var(--foreground);
   --popover: var(--card);
   --popover-foreground: var(--foreground);
@@ -94,6 +101,9 @@
   --brand-wash: #e4e2f1;
   --ring: #1576b4;
   --destructive: #a3302d;
+  --status-success: #4c7a06;
+  --status-failure: #a3302d;
+  --status-running: #a45500;
 }
 
 :root[data-theme="solarized-dark"] {
@@ -109,6 +119,9 @@
   --brand-wash: #123f4c;
   --ring: #43a8e7;
   --destructive: #ffb1a9;
+  --status-success: #859900;
+  --status-failure: #ff8577;
+  --status-running: #d68f1f;
 }
 
 @layer base {
