@@ -196,7 +196,26 @@
 .workspace-identity span, .workspace-identity strong { display: block; overflow-wrap: anywhere; }
 .workspace-identity strong { font-size: .88rem; }
 .workspace-session-status { color: var(--muted-foreground); overflow-wrap: anywhere; font-size: .78rem; }
-.workspace-main { min-width: 0; min-height: 0; }
+.workspace-main { position: relative; min-width: 0; min-height: 0; }
+/* The prompt for an ended sign-in: a bar over the workspace rather than a panel's own error line, because the cause is the
+   session and not one read. It is the only element offering the sign-in entry, and it stays until the page is loaded
+   again with a live session. */
+.workspace-expired {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 30;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .4rem .9rem;
+  padding: .6rem clamp(.8rem, 2.6vw, 1.65rem);
+  border-bottom: 1px solid var(--destructive);
+  background: var(--card);
+  box-shadow: 0 .5rem 1.2rem rgb(0 0 0 / 28%);
+}
+.workspace-expired p { flex: 1 1 18rem; margin: 0; font-size: .86rem; }
+.workspace-expired strong { color: var(--destructive); font-weight: 650; }
+.workspace-expired button { flex: none; }
 /* Wide replies must scroll inside their code blocks, not size the implicit panel column. */
 .workspace-panel { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); height: 100%; }
 .workspace-panel-own-header { grid-template-rows: minmax(0, 1fr); }

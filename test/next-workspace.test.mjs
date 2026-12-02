@@ -271,6 +271,24 @@ test('the real relay serves the experiment only after owner auth and only under 
   assert.equal(login.status, 303);
   assert.equal(login.headers.get('location'), '/login');
 
+  // The relay's half of the sign-in boundary, which is what the workspace's clients rely on: an expired session is a 401
+  // with a JSON body on every API path, and never a redirect. A `Location` here would be something `/api/*` could follow
+  // into; the only redirect the Next clients can meet on these paths is an authenticating gateway's in front of the relay,
+  // which `web/lib/workspace-api.ts` answers as an ended sign-in (and `web/lib/workspace-api.test.mjs` models).
+  for (const [apiPath, method, accept] of [
+    ['/api/session', 'GET', 'application/json'],
+    ['/api/tasks?status=active', 'GET', 'application/json'],
+    ['/api/turns', 'POST', 'application/json'],
+    // A browser that announces a document navigation still gets the JSON refusal on an API path.
+    ['/api/turns', 'GET', 'text/html'],
+  ]) {
+    const refused = await on(apiPath, { method, auth: null, accept });
+    assert.equal(refused.status, 401, `${method} ${apiPath}`);
+    assert.equal(refused.headers.get('location'), null, `${method} ${apiPath} is never a redirect`);
+    assert.equal(refused.headers.get('content-type'), 'application/json', `${method} ${apiPath}`);
+    assert.deepEqual(await refused.json(), { error: 'Sign in as an owner' }, `${method} ${apiPath}`);
+  }
+
   // The page: 200 HTML with the legacy directives plus this page's exact hash, and no inline or eval relaxation.
   const html = await on('/next-workspace/');
   assert.equal(html.status, 200);

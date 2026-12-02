@@ -35,7 +35,7 @@ import {
   type TaskSummary,
   type TranscriptEntry,
 } from "@/features/tasks/model";
-import { workspaceRequest } from "@/lib/workspace-api";
+import { isSignInExpired, workspaceRequest } from "@/lib/workspace-api";
 import { failure, requestStatus } from "@/features/tasks/failure";
 
 const TASKS_PATH = "/api/tasks";
@@ -176,7 +176,9 @@ export function TasksPanel({ initialTaskId, visible = true }: { initialTaskId?: 
         setDetailReadError(
           requestStatus(outcome.error) === 404
             ? "This task is no longer available."
-            : `${failure(outcome.error)} Use “Refresh” to try again.`
+            : isSignInExpired(outcome.error)
+              ? failure(outcome.error)
+              : `${failure(outcome.error)} Use “Refresh” to try again.`
         );
         return;
       }
@@ -240,11 +242,13 @@ export function TasksPanel({ initialTaskId, visible = true }: { initialTaskId?: 
       if ("error" in outcome) {
         const status = requestStatus(outcome.error);
         const unavailable = status === 404 || status === 405 || status === 501;
-        const denied = status === 401 || status === 403;
+        // An ended sign-in leaves nothing to list: the stale rows must go, because a ledger that looks live while the
+        // session is over is the shape of the bug this prompt exists to end.
+        const denied = status === 401 || status === 403 || isSignInExpired(outcome.error);
         const message = unavailable
           ? "Tasks are not available on this relay."
           : denied
-            ? "Sign in as an owner and try again."
+            ? failure(outcome.error)
             : `${failure(outcome.error)} Use “Refresh” to try again.`;
         setListError(message);
         if (unavailable || denied) {

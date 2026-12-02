@@ -20,7 +20,15 @@ import { TasksPanel } from "@/features/tasks/tasks-panel";
 import { createCountsReader, INITIAL_COUNTS, type CountsSnapshot } from "@/features/workspace/counts";
 import { requestWorkspaceCounts } from "@/features/workspace/counts-api";
 import { sidebarBadges } from "@/features/workspace/sidebar-badges";
-import { openRelaySignIn, workspaceRequest, WorkspaceRequestError, type WorkspaceSession } from "@/lib/workspace-api";
+import {
+  isSignInExpired,
+  renewSignIn,
+  signInExpired,
+  subscribeSignInExpired,
+  workspaceRequest,
+  WorkspaceRequestError,
+  type WorkspaceSession,
+} from "@/lib/workspace-api";
 
 const views = [
   { key: "chat", label: "Chat", icon: MessageSquare },
@@ -41,6 +49,8 @@ const badgeIcons = { running: Play, paused: Pause, questions: MessageCircleQuest
 const mobileWidth = "(max-width: 47rem)";
 const isMobileWidth = () => window.matchMedia(mobileWidth).matches;
 const desktopSnapshot = () => false;
+// The static export has no server render to hydrate: no page has seen a sign-in challenge before it runs.
+const notExpired = () => false;
 function watchMobileWidth(update: () => void) {
   const media = window.matchMedia(mobileWidth);
   media.addEventListener("change", update);
@@ -91,6 +101,7 @@ export function WorkspaceShell() {
   // mounted and hidden, exactly as the legacy DOM did.
   const [retained, setRetained] = useState<Partial<Record<View, boolean>>>({});
   const [chatRefresh, setChatRefresh] = useState(0);
+  const expired = useSyncExternalStore(subscribeSignInExpired, signInExpired, notExpired);
   const [session, setSession] = useState<WorkspaceSession | null>(null);
   const [sessionStatus, setSessionStatus] = useState("");
   const [signingOut, setSigningOut] = useState(false);
@@ -171,9 +182,15 @@ export function WorkspaceShell() {
     try {
       const result = await workspaceRequest<{ ok: boolean }>("/logout", { method: "POST", body: {} });
       if (result.ok !== true) throw new Error("Unexpected sign-out response.");
-      openRelaySignIn();
+      renewSignIn();
     } catch (error) {
-      if (error instanceof WorkspaceRequestError && error.status === 401) return; // The request helper is navigating.
+      // The session was already over, either in the relay's own words (401) or at the gateway. Signing in again is the only
+      // useful next step, and it is the same entry the prompt uses.
+      if ((error instanceof WorkspaceRequestError && error.status === 401) || isSignInExpired(error)) {
+        setSigningOut(false);
+        renewSignIn();
+        return;
+      }
       setSigningOut(false);
       setSessionStatus("Could not sign out. Try again.");
     }
@@ -262,9 +279,11 @@ export function WorkspaceShell() {
       </div>
       <div className="workspace-account">
         <div className="workspace-identity"><UserRound aria-hidden="true" className="size-4 shrink-0 text-primary" />
-          <div className="min-w-0"><span>Signed in as</span><strong>{session?.user ?? (sessionStatus ? "Unknown" : "Checking…")}</strong></div>
+          {/* A name is not a session: once the sign-in is known to be over the rail says so instead of implying it holds. */}
+          <div className="min-w-0"><span>{expired ? "Sign-in expired" : "Signed in as"}</span>
+            <strong>{session?.user ?? (sessionStatus ? "Unknown" : "Checking…")}</strong></div>
         </div>
-        <button type="button" disabled={!session || signingOut} onClick={() => void signOut()}>Sign out</button>
+        <button type="button" disabled={!session || signingOut || expired} onClick={() => void signOut()}>Sign out</button>
         {sessionStatus && <p role="status" className="workspace-session-status">{sessionStatus}</p>}
       </div>
     </aside>
@@ -293,6 +312,13 @@ export function WorkspaceShell() {
     </dialog>
     {!mobile && rail}
     <main className="workspace-main" aria-label="Manolo workspace">
+      {/* The one prompt an ended sign-in gets. It sits above the panels rather than inside one, because the cause is the
+          workspace's session and not any panel's read; the only control is this origin's own sign-in entry. */}
+      {expired && <div className="workspace-expired" role="alert">
+        <p><strong>Your Manolo sign-in expired.</strong> Nothing on this page is being sent or refreshed until you sign in
+          again; a message Manolo could not confirm is kept for a status check, never resent.</p>
+        <Button type="button" onClick={() => renewSignIn()}>Sign in again</Button>
+      </div>}
       {available.map(({ key, label }) => <section key={key} id={`${key}-panel`} role="tabpanel"
         aria-labelledby={`${key}-tab`} tabIndex={view === key ? 0 : -1} hidden={view !== key}
         className={key === "tasks" || key === "inbox" ? "workspace-panel workspace-panel-own-header" : "workspace-panel"}>
