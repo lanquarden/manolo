@@ -148,6 +148,23 @@ skill wins.
 Repository files such as `AGENTS.md` are part of the Blueprint text when the manifest names them. Repository and pod
 guidance cannot change tools, model, profile, repository binding, or the finish rules.
 
+The Task worker rules are one text (`TASK_CHILD_RULES` in [`src/task-tools.mjs`](../../src/task-tools.mjs)) shared by
+every Blueprint, so they also state where a deliverable goes. When the deliverable is read-only findings for the owner -
+a design, review, investigation or recommendation - the Task submits it through `post_inbox` with kind `report` by
+default; a progress note, a final message or the finish summary is not the deliverable. If the owner already approved
+the substance, a report the owner asked to record says so instead of reopening the decision. For any Task, a material
+ambiguity in scope, target, acceptance criteria, risk or approval is one focused `question` asked before guessing,
+after checking what the existing evidence settles; related open questions travel in that item's single prompt text,
+and small reversible details do not justify a pause. Implementation work keeps its ordinary commit/PR and `finish` path
+unless the owner asks for an Inbox report or review, and an explicit owner instruction may change the routing, for
+example to report in chat only.
+
+Both kinds park the execution: `post_inbox` records the item, marks the Task waiting and releases its slot, then holds
+no process. The owner's answer closes the item, queues the same Task and resumes the same child conversation with the
+response; the Task then uses that actual response and calls `finish` when the work is done. `post_inbox` itself never
+completes a Task. This is instruction text, not enforcement: the tool schema and receipts are unchanged, routing is
+not derived from which tools ran, and no run is forced into a report or a question by a heuristic.
+
 ## Finish gate
 
 A Task succeeds only after the child calls `finish`. The tool validates the workspace read-only and returns an
