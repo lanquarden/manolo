@@ -136,10 +136,14 @@ test('the worker owns the question, isolates it by owner, and answers it exactly
   assert.equal((await ask(base, 'owner', parent, 'Which date?', 'question-2')).status, 409);
 
   // The list is owner-scoped: one owner's open item is another owner's empty Inbox, and a foreign answer is the same 404
-  // as a missing one.
-  assert.deepEqual(await json(await call(base, '/v1/inbox', { owner: 'owner' })), [200, {
-    questions: [{ id: opened.id, parentTurnId: 'origin', prompt: 'Which date?', status: 'open' }],
-  }]);
+  // as a missing one. Every row also carries the time it was asked, which is what the Inbox sorts its mixed question list by.
+  const [openStatus, openInbox] = await json(await call(base, '/v1/inbox', { owner: 'owner' }));
+  assert.equal(openStatus, 200);
+  assert.equal(openInbox.questions.length, 1);
+  assert.equal(Number.isFinite(Date.parse(openInbox.questions[0].createdAt)), true, JSON.stringify(openInbox.questions[0]));
+  assert.deepEqual(openInbox.questions.map(({ createdAt, ...row }) => row), [
+    { id: opened.id, parentTurnId: 'origin', prompt: 'Which date?', status: 'open' },
+  ]);
   assert.deepEqual(await json(await call(base, '/v1/inbox', { owner: 'tester' })), [200, { questions: [] }]);
   assert.equal((await call(base, '/v1/inbox')).status, 401);
   assert.equal((await call(base, '/v1/inbox', { owner: 'nobody' })).status, 403);
@@ -162,7 +166,7 @@ test('the worker owns the question, isolates it by owner, and answers it exactly
   assert.equal((await call(base, path, { method: 'POST', owner: 'owner', body: { answer: 'Wednesday' } })).status, 409);
   assert.equal((await call(base, path, { method: 'POST', owner: 'owner', body: { decline: true } })).status, 409);
   // The receipt is what the list reports, so the workspace cannot show an item as open once it is answered.
-  assert.deepEqual((await (await call(base, '/v1/inbox', { owner: 'owner' })).json()).questions, [
+  assert.deepEqual((await (await call(base, '/v1/inbox', { owner: 'owner' })).json()).questions.map(({ createdAt, ...row }) => row), [
     { id: opened.id, parentTurnId: 'origin', prompt: 'Which date?', status: 'answered', continuationTurnId: receipt.continuationTurnId },
   ]);
 
@@ -324,7 +328,8 @@ test('the relay proxies the owner Inbox and keeps no question of its own', { tim
     assert.equal(response.status, 200);
     return (await response.json()).questions?.find(item => item.parentTurnId === source.id);
   }, 'the relay serves the worker question');
-  assert.deepEqual(Object.keys(question).sort(), ['id', 'parentTurnId', 'prompt', 'status']);
+  assert.deepEqual(Object.keys(question).sort(), ['createdAt', 'id', 'parentTurnId', 'prompt', 'status']);
+  assert.equal(Number.isFinite(Date.parse(question.createdAt)), true, 'the question carries the time it was asked');
   assert.equal(question.prompt, prompt);
   // The relay's own Inbox shape is unchanged: the transport messages it still holds, the questions the worker owns, and the
   // Task items its ledger owns until S2.

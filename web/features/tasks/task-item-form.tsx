@@ -31,6 +31,10 @@ export type TaskItemFormProps = {
   taskId: string;
   item: TaskItemTarget;
   disabled?: boolean;
+  // The panel owns the draft so that a re-read, a collapse or a receipt elsewhere in the Inbox cannot lose it. Without these
+  // two the form keeps its own text, which is what the Task detail uses.
+  value?: string;
+  onValueChange?: (text: string) => void;
   onNotice: (message: string) => void;
   // The response is recorded; the caller re-reads the Task. A decline is reported too, because the Task is queued to
   // continue either way and the row that showed the item is about to disappear.
@@ -43,15 +47,23 @@ export function TaskItemForm({
   taskId,
   item,
   disabled = false,
+  value,
+  onValueChange,
   onNotice,
   onResponded,
   onFailed,
 }: TaskItemFormProps) {
-  const [note, setNote] = useState("");
+  const [ownNote, setOwnNote] = useState("");
   const [busy, setBusy] = useState(false);
   const inputId = useId();
   const isQuestion = item.kind === "question";
   const inactive = disabled || busy;
+  const controlled = value !== undefined;
+  const note = controlled ? value : ownNote;
+  const setNote = (next: string) => {
+    if (!controlled) setOwnNote(next);
+    onValueChange?.(next);
+  };
 
   const respond = async (decline: boolean) => {
     setBusy(true);

@@ -1,7 +1,8 @@
 "use client";
 
 import {
-  AppWindow, Boxes, Inbox, LayoutGrid, ListTodo, Menu, MessageSquare, Rows3, UserRound, X,
+  AppWindow, Boxes, FileText, Inbox, LayoutGrid, ListTodo, Menu, MessageCircleQuestion, MessageSquare, Pause, Play,
+  Rows3, UserRound, X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { KeyboardEvent } from "react";
@@ -16,6 +17,9 @@ import { createSessionListReader, indexSessions, INITIAL_SESSION_LIST, type Sess
 import { SessionsPanel, type SessionSelection } from "@/features/sessions/sessions-panel";
 import { requestSessions } from "@/features/sessions/sessions-api";
 import { TasksPanel } from "@/features/tasks/tasks-panel";
+import { createCountsReader, INITIAL_COUNTS, type CountsSnapshot } from "@/features/workspace/counts";
+import { requestWorkspaceCounts } from "@/features/workspace/counts-api";
+import { sidebarBadges } from "@/features/workspace/sidebar-badges";
 import { openRelaySignIn, workspaceRequest, WorkspaceRequestError, type WorkspaceSession } from "@/lib/workspace-api";
 
 const views = [
@@ -28,6 +32,10 @@ const views = [
   { key: "capabilities", label: "Capabilities", icon: Boxes },
 ] as const;
 type View = (typeof views)[number]["key"];
+
+// The two badge glyphs each list uses: a Task that is running, one that is paused on a person or a block, an open question
+// and an open report. The same four keys the badge model returns.
+const badgeIcons = { running: Play, paused: Pause, questions: MessageCircleQuestion, reports: FileText } as const;
 
 // Match the CSS breakpoint so the rail can move into the drawer when a phone rotates.
 const mobileWidth = "(max-width: 47rem)";
@@ -86,6 +94,10 @@ export function WorkspaceShell() {
   const [session, setSession] = useState<WorkspaceSession | null>(null);
   const [sessionStatus, setSessionStatus] = useState("");
   const [signingOut, setSigningOut] = useState(false);
+  // The sidebar's counts live here rather than in a panel: the rail is visible before any panel has been opened, so one
+  // reader in the shell answers for every badge. It is the only loop that reads them.
+  const [counts, setCounts] = useState<CountsSnapshot>(INITIAL_COUNTS);
+  const countsReader = useRef<ReturnType<typeof createCountsReader> | null>(null);
   const tabs = useRef<Partial<Record<View, HTMLButtonElement | null>>>({});
   const menu = useRef<HTMLDialogElement>(null);
   const menuButton = useRef<HTMLButtonElement>(null);
@@ -101,6 +113,36 @@ export function WorkspaceShell() {
       sessionListReader.current = null;
       reader.dispose();
     };
+  }, []);
+
+  useEffect(() => {
+    const reader = createCountsReader({
+      read: requestWorkspaceCounts,
+      publish: setCounts,
+      isVisible: () => document.visibilityState === "visible",
+    });
+    countsReader.current = reader;
+    // A hidden tab keeps no loop; showing it again reads once and re-arms. Focus is the same signal for a window that was
+    // visible but in the background, which is why both are wired here rather than a second poller.
+    const onVisibility = () => (document.visibilityState === "visible" ? reader.show() : reader.hide());
+    const onFocus = () => {
+      if (document.visibilityState === "visible") void reader.refresh();
+    };
+    onVisibility();
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("focus", onFocus);
+      countsReader.current = null;
+      reader.dispose();
+    };
+  }, []);
+
+  // A panel that changes a count (an answered question, a reviewed report) asks for one read instead of describing the
+  // number itself: the pod's aggregate stays the only authority.
+  const refreshCounts = useCallback(() => {
+    void countsReader.current?.refresh();
   }, []);
 
   useEffect(() => {
@@ -186,15 +228,32 @@ export function WorkspaceShell() {
       </div>
       <div className="workspace-rail-label" aria-hidden="true">Workspace</div>
       <div className="workspace-tabs" role="tablist" aria-label="Workspace views">
-        {available.map(({ key, label, icon: Icon }) => <button key={key} type="button" role="tab"
-          id={`${key}-tab`} aria-controls={`${key}-panel`} aria-selected={view === key} tabIndex={view === key ? 0 : -1}
-          ref={element => { tabs.current[key] = element; }} onClick={() => {
-            selectTab(key);
-            menu.current?.close();
-          }}
-          onKeyDown={event => navigateTabs(event, key)}>
-          <Icon aria-hidden="true" className="size-[1.15rem] shrink-0" /><span>{label}</span>
-        </button>)}
+        {available.map(({ key, label, icon: Icon }) => {
+          // The badges are decorative and the description is what a screen reader hears: the tab's own name then spells out
+          // the counts and the state each one counts, and claims nothing at all while the counts are unknown.
+          const { badges, description } = key === "tasks" || key === "inbox"
+            ? sidebarBadges(key, counts.counts)
+            : { badges: [], description: "" };
+          return <button key={key} type="button" role="tab"
+            id={`${key}-tab`} aria-controls={`${key}-panel`} aria-selected={view === key} tabIndex={view === key ? 0 : -1}
+            ref={element => { tabs.current[key] = element; }} onClick={() => {
+              selectTab(key);
+              menu.current?.close();
+            }}
+            onKeyDown={event => navigateTabs(event, key)}>
+            <Icon aria-hidden="true" className="size-[1.15rem] shrink-0" /><span>{label}</span>
+            {badges.length > 0 && <span className="workspace-tab-badges" aria-hidden="true">
+              {badges.map(badge => {
+                const BadgeIcon = badgeIcons[badge.key];
+                return <span className="workspace-tab-badge" data-badge={badge.key}
+                  data-zero={badge.count === 0 ? "true" : undefined} key={badge.key}>
+                  <BadgeIcon aria-hidden="true" className="size-3 shrink-0" /><span>{badge.count}</span>
+                </span>;
+              })}
+            </span>}
+            {description && <span className="sr-only">, {description}</span>}
+          </button>;
+        })}
       </div>
       <div className="workspace-theme"><label htmlFor="workspace-theme">Theme</label>
         <select id="workspace-theme" value={theme} onChange={event => setTheme(event.target.value)}>
@@ -245,7 +304,7 @@ export function WorkspaceShell() {
               onBack={() => setSelectedSession(null)} onRefresh={() => void sessionListReader.current?.refresh({ force: true })} />
               : key === "tasks" ? <TasksPanel key={linkedTask ?? "list"} visible={view === "tasks"} initialTaskId={linkedTask} />
                 : key === "dashboard" ? <DashboardPanel active={view === "dashboard"} /> : key === "browser" ? <BrowserPanel />
-                  : key === "inbox" ? <InboxPanel onOpenTask={openTask} onOpenChat={openChat} /> : <CapabilitiesPanel />}
+                  : key === "inbox" ? <InboxPanel onOpenTask={openTask} onOpenChat={openChat} onCountsChanged={refreshCounts} /> : <CapabilitiesPanel />}
           </div>
         </> : null}
       </section>)}

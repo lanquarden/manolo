@@ -395,6 +395,10 @@ test('real relay and Pi worker processes: message recovery, private routing, web
   assert.equal(messages[0].from, 'primary');
   assert.equal(messages[0].text, event.text);
   assert.deepEqual(await (await request(web, '/api/inbox', owner)).json(), { messages: [] });
+  // Work sessions are off for this relay, so there is no Task ledger and no question store to count. The sidebar's counts are
+  // then a 404 - the feature is absent, which the rail shows by having no badge at all - and never a body of zeros.
+  assert.equal((await request(web, '/api/workspace/counts', owner)).status, 404);
+  assert.equal((await request(web, '/api/workspace/counts', {})).status, 401);
 
   const spec = { title: 'Test Dashboard', widgets: [{ kind: 'note', text: 'Notes only' }] };
   async function runTool(id, name, args) {
