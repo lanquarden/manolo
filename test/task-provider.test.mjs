@@ -225,6 +225,10 @@ test('create_task pins opt-in global guidance and dispatch uses that revision an
   assert.notEqual(workspace.path, repo, 'skill lookup used the Task checkout, not the source repository');
   assert.deepEqual(agent.modelTools, tools);
   assert.match(agent.instructions, /executing one durable Task[\s\S]*Task Blueprint marker[\s\S]*Pinned pod guidance\. Skill from the Task checkout/);
+  // The admitted child carries the common routing text as well as its Blueprint: the composition this Task really
+  // received is what the model request sees.
+  assert.match(agent.instructions, /post_inbox kind "report" by default/);
+  assert.match(agent.instructions, /post_inbox kind "question" and wait instead of guessing/);
   assert.doesNotMatch(agent.instructions, /Latest global context/);
   assert.equal((await terminal(store, assignment.id)).status, 'done');
 
