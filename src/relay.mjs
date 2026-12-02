@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { LIVE_TOOL_STATUSES, liveOutput } from './live-tool-output.mjs';
 import { ADMISSION_HEADER, APPROVAL_HEADER, OWNER_HEADER, createAdmission } from './authority.mjs';
+import { createConversationBrowser } from './conversations.mjs';
 import { dashboardApprovalDigest, dashboardConfirmation, dashboardView } from './dashboard.mjs';
 import { DESKTOP_PATH, isDesktopPath, proxyDesktop, readBrowserUrls, upgradeDesktop } from './browser-proxy.mjs';
 import { edgeKey, ID, key, loadRelayConfig, routeKey, SNOWFLAKE } from './relay-config.mjs';
@@ -158,6 +159,10 @@ const store = openRelayStore(join(dataDir, 'relay.sqlite'));
 // The relay-scoped turn key: `:id` on the worker's turn route, the turn the admission token binds, and the key of the
 // worker's own row. It is derived here and never rendered to the browser, which keeps the ID it generated instead.
 const webTurnKey = (owner, id) => key('web', owner.name, owner.agent, id);
+// The Conversations browser (src/conversations.mjs). Its routing state is this relay's own queue tables and its text is the
+// worker's turn store; every call is scoped to the authenticated owner's agent, which is derived per request and never
+// taken from one. Constructed once because the store lives as long as the process.
+const conversations = createConversationBrowser({ store, readTurns: readTurnEntries });
 // MCP OAuth: the authorization server redirects the owner's browser to <publicUrl>/mcp/oauth/callback, and the state
 // names the owner's worker. Entries expire, so an abandoned sign-in cannot be replayed against a later one.
 const mcpSignIns = new Map();
@@ -911,6 +916,35 @@ async function dashboardApi(owner, path, options) {
   catch { throw fail(503); }
 }
 
+// The only read of what a conversation said. A transport job keeps routing and a turn key but its body was scrubbed when
+// the job became terminal, so the worker's turn store is the one retained copy. The batch is bounded, the scope is the
+// transport principal the relay's own row recorded - never a client's - and the projection is exactly the text and the
+// recorded reply: no tool arguments, tool output, image references, documents or workspace paths travel through here.
+// A worker that predates the batch read (404), or one that does not serve this transport principal (403), retains nothing
+// this relay can show: that is reported per message as "not retained", never as an empty conversation or an outage.
+async function readTurnEntries(agent, principal, ids) {
+  let payload;
+  try {
+    payload = await workerApi(agent, '/v1/turn-entries', {
+      method: 'POST', owner: principal, body: { ids }, maxBytes: 2 * 1024 * 1024, timeout: 8000,
+    });
+  } catch (error) {
+    // An older worker (404) or one that does not serve this transport principal (403) has nothing retained to show.
+    // Anything else - an outage, or this relay's own credential being refused - is a 503 and never a 401 that would send
+    // the owner to the sign-in page over a session that is perfectly valid.
+    if (error?.statusCode === 404 || error?.statusCode === 403) return new Map();
+    throw fail(503);
+  }
+  if (!payload || !Array.isArray(payload.entries)) throw fail(503);
+  const entries = new Map();
+  for (const entry of payload.entries) {
+    if (!entry || typeof entry.id !== 'string' || !ID.test(entry.id) || typeof entry.text !== 'string' ||
+        !['pending', 'done', 'failed'].includes(entry.status)) throw fail(503);
+    entries.set(entry.id, { text: entry.text, status: entry.status, ...(typeof entry.reply === 'string' && { reply: entry.reply }) });
+  }
+  return entries;
+}
+
 async function globalContextApi(owner, path, method, body) {
   const result = await workerApi(owner.agent, path, { owner: owner.name, method, body, maxBytes: GLOBAL_CONTEXT_WIRE_LIMIT, timeout: 8000 });
   const revision = value => value === null || (typeof value === 'string' && /^[0-9a-f]{64}$/.test(value));
@@ -1037,6 +1071,22 @@ async function web(req, res, path, search = '') {
   if (nextWorkspace?.handles(path)) return nextWorkspace.serve(req, res, path, search);
   if (req.method === 'GET' && path === '/api/session') {
     return respond(res, 200, { user: owner.name, agent: owner.agent, via: owner.via, browser: browserUrls.has(owner.agent) });
+  }
+  // The Conversations browser: a read-only view of the retained conversations of the signed-in owner's own agent. The
+  // agent, the owner and every principal come from the authenticated session and from the relay's own routing rows; the
+  // query names a cursor and a page size and nothing else, and a detail ID is resolved against this agent's own
+  // conversations only. There is no write, no send and no attachment route here.
+  if (req.method === 'GET' && path === '/api/conversations') {
+    const query = new URLSearchParams(search);
+    return respond(res, 200, await conversations.list(owner.agent, {
+      cursor: query.get('cursor') ?? undefined, limit: query.get('limit') ?? undefined,
+    }));
+  }
+  const conversation = /^\/api\/conversations\/([0-9a-f]{32})$/.exec(path);
+  if (req.method === 'GET' && conversation) {
+    const detail = await conversations.detail(owner.agent, conversation[1]);
+    if (!detail) throw fail(404);
+    return respond(res, 200, detail);
   }
   // The agent's desktop, proxied only for the signed-in owner's own agent; the path never names an agent.
   if (isDesktopPath(path)) {

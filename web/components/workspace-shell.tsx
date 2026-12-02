@@ -1,7 +1,7 @@
 "use client";
 
 import {
-  AppWindow, Boxes, Inbox, LayoutGrid, ListTodo, Menu, MessageSquare, Rows3, UserRound, X,
+  AppWindow, Boxes, Inbox, LayoutGrid, ListTodo, Menu, MessageSquare, MessagesSquare, UserRound, X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { KeyboardEvent } from "react";
@@ -12,15 +12,16 @@ import { BrowserPanel } from "@/features/browser/browser-panel";
 import { CapabilitiesPanel } from "@/features/capabilities/capabilities-panel";
 import { DashboardPanel } from "@/features/dashboard/dashboard-panel";
 import { InboxPanel } from "@/features/inbox/inbox-panel";
+import { ConversationsPanel, type ConversationSelection } from "@/features/conversations/conversations-panel";
+import type { ConversationSummary } from "@/features/conversations/model";
 import { createSessionListReader, indexSessions, INITIAL_SESSION_LIST, type SessionSummary } from "@/features/sessions/session-list";
-import { SessionsPanel, type SessionSelection } from "@/features/sessions/sessions-panel";
 import { requestSessions } from "@/features/sessions/sessions-api";
 import { TasksPanel } from "@/features/tasks/tasks-panel";
 import { openRelaySignIn, workspaceRequest, WorkspaceRequestError, type WorkspaceSession } from "@/lib/workspace-api";
 
 const views = [
   { key: "chat", label: "Chat", icon: MessageSquare },
-  { key: "sessions", label: "Sessions", icon: Rows3 },
+  { key: "conversations", label: "Conversations", icon: MessagesSquare },
   { key: "tasks", label: "Tasks", icon: ListTodo },
   { key: "dashboard", label: "Dashboard", icon: LayoutGrid },
   { key: "browser", label: "Browser", icon: AppWindow },
@@ -72,7 +73,7 @@ function setTheme(value: string) {
 export function WorkspaceShell() {
   const [view, setView] = useState<View>("chat");
   const [linkedTask, setLinkedTask] = useState<string>();
-  const [selectedSession, setSelectedSession] = useState<SessionSelection | null>(null);
+  const [selectedConversation, setSelectedConversation] = useState<ConversationSelection | null>(null);
   const [sessionList, setSessionList] = useState(INITIAL_SESSION_LIST);
   const sessionListReader = useRef<ReturnType<typeof createSessionListReader> | null>(null);
   const sessionsByTurn = useMemo(() => indexSessions(sessionList.sessions), [sessionList.sessions]);
@@ -141,16 +142,19 @@ export function WorkspaceShell() {
     // The desktop is a live stream: leaving its tab releases it, as the legacy page did, so it is never retained.
     if (next !== "browser") setRetained(current => (current[next] ? current : { ...current, [next]: true }));
     setView(next);
-    if (next === "sessions") void sessionListReader.current?.refresh();
+    // The list feeds Chat's work-session links, which are the only place a delegated session is still reached from.
+    if (next === "conversations") void sessionListReader.current?.refresh();
   }
 
-  function chooseSession(summary: SessionSummary) {
-    setSelectedSession(current => ({ summary, version: (current?.version ?? 0) + 1 }));
+  function chooseConversation(summary: ConversationSummary) {
+    setSelectedConversation(current => ({ kind: "conversation", id: summary.id, label: summary.label, version: (current?.version ?? 0) + 1 }));
   }
 
+  // A Chat turn's related work session still opens its transcript. It is a detail view inside Conversations: work sessions
+  // are not listed there, and the Sessions list they used to live in is gone.
   function openChatSession(summary: SessionSummary) {
-    chooseSession(summary);
-    selectTab("sessions");
+    setSelectedConversation(current => ({ kind: "work-session", summary, version: (current?.version ?? 0) + 1 }));
+    selectTab("conversations");
   }
 
   function openChat() {
@@ -241,8 +245,8 @@ export function WorkspaceShell() {
           onOpenSession={openChatSession} onRefreshSessionsForTurn={refreshSessionsForTurn} /> : view === key || retained[key] ? <>
           {key !== "tasks" && key !== "inbox" && <header className="workspace-toolbar"><h1>{label}</h1></header>}
           <div className="workspace-view" data-view={key}>
-            {key === "sessions" ? <SessionsPanel list={sessionList} selected={selectedSession} onOpen={chooseSession}
-              onBack={() => setSelectedSession(null)} onRefresh={() => void sessionListReader.current?.refresh({ force: true })} />
+            {key === "conversations" ? <ConversationsPanel active={view === "conversations"} selected={selectedConversation}
+              onOpen={chooseConversation} onBack={() => setSelectedConversation(null)} />
               : key === "tasks" ? <TasksPanel key={linkedTask ?? "list"} visible={view === "tasks"} initialTaskId={linkedTask} />
                 : key === "dashboard" ? <DashboardPanel active={view === "dashboard"} /> : key === "browser" ? <BrowserPanel />
                   : key === "inbox" ? <InboxPanel onOpenTask={openTask} onOpenChat={openChat} /> : <CapabilitiesPanel />}

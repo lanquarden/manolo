@@ -67,6 +67,11 @@ const IDEMPOTENCY_KEY = /^[A-Za-z0-9_-]{1,128}$/;
 const MAX_INBOX_ANSWER = 4000;
 
 const CONVERSATIONS_PATH = '/v1/conversations';
+// The relay's Conversations browser reads message bodies from the turn store it cannot reach, one batch of client-visible
+// IDs at a time, under the transport principal its own routing row names. It is a read of this owner's rows and nothing
+// else: the scope is the asserted owner and this agent, and an ID this owner does not have answers nothing.
+const TURN_ENTRIES_PATH = '/v1/turn-entries';
+const MAX_TURN_ENTRY_BATCH = 100;
 const SESSIONS_PATH = '/v1/sessions';
 const SESSION_PATH = /^\/v1\/sessions\/([A-Za-z0-9_-]{1,128})$/;
 const WORK_PATH = /^\/v1\/work-sessions\/([A-Za-z0-9_-]{1,128})(?:\/([0-9a-f]{64}))?$/;
@@ -934,6 +939,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       const image = TURN_IMAGE_PATH.exec(req.url);
       const scope = TURN_SCOPE_PATH.exec(req.url);
       const conversationsPath = req.url === CONVERSATIONS_PATH;
+      const turnEntriesPath = req.url === TURN_ENTRIES_PATH;
       const sessionsPath = req.url === SESSIONS_PATH;
       const sessionPath = SESSION_PATH.exec(req.url);
       const work = WORK_PATH.exec(req.url);
@@ -954,7 +960,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       const executePath = runtimeSurface && path === '/v1/runtime/execute';
       const ownerRuntimes = runtimeSurface && (path === '/api/runtimes' || path === '/api/runtimes/enroll' ||
         /^\/api\/runtimes\/[0-9a-f-]{36}\/revoke$/.test(path) || /^\/api\/runtimes\/pending\/[0-9a-f-]{36}\/deny$/.test(path));
-      if (!match && !live && !turnUsage && !chatSettings && !image && !scope && !conversationsPath && !sessionsPath && !sessionPath && !work && !anyTaskPath &&
+      if (!match && !live && !turnUsage && !chatSettings && !image && !scope && !conversationsPath && !turnEntriesPath && !sessionsPath && !sessionPath && !work && !anyTaskPath &&
           !mcpMatch && !capabilitiesPath && !workspacePath && !dashboardPath && !globalPath && !executePath && !ownerRuntimes &&
           !inboxPath && !inboxAsk && !inboxRespond) {
         throw new RequestError(404, 'not found');
@@ -1259,6 +1265,31 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         const resolved = store.scopeOf({ turnId: scope[1] });
         if (!resolved || resolved.agent !== agentId || !owners.has(resolved.owner)) throw new RequestError(404, 'turn not found');
         return reply(res, 200, { owner: resolved.owner, id: resolved.id });
+      }
+      if (turnEntriesPath) {
+        // A bounded batch of exactly what a conversation transcript needs: the text this owner's turn carried and the
+        // reply recorded for it. Nothing else on the row is projected - no tool arguments, no tool output, no image
+        // reference - because a transcript of a conversation is not a transcript of the model's work.
+        if (req.method !== 'POST') {
+          res.setHeader('allow', 'POST');
+          throw new RequestError(405, 'method not allowed');
+        }
+        const owner = ownerOf(req);
+        const body = await readJsonBody(req, 64 * 1024);
+        if (!ownFields(body, 'ids') || !Array.isArray(body.ids) || body.ids.length === 0 || body.ids.length > MAX_TURN_ENTRY_BATCH) {
+          throw new RequestError(400, 'invalid turn entries request');
+        }
+        const ids = [...new Set(body.ids)];
+        if (ids.some(id => typeof id !== 'string' || !ID.test(id))) throw new RequestError(400, 'invalid turn entries request');
+        const entries = ids.flatMap(id => {
+          const entry = store.entry({ owner, agent: agentId, id });
+          if (!entry) return [];
+          return [{
+            id: entry.id, status: entry.status, text: entry.text, createdAt: entry.createdAt,
+            ...(typeof entry.reply === 'string' && { reply: entry.reply }),
+          }];
+        });
+        return reply(res, 200, { entries });
       }
       if (live || image || conversationsPath || sessionsPath || sessionPath) {
         if (req.method !== 'GET') {
