@@ -28,10 +28,40 @@ the relay.
   tool status and output, and model retry notices. Live snapshots are bounded,
   redacted, and not stored. Completed turns keep bounded tool details (including
   edit patches and images) in expandable cards.
-- Reload to see the latest 30 web turns. Messaging transcripts stay separate.
+- Reload to see the latest 30 web turns. Telegram, Discord and peer-agent
+  conversations are in **Conversations**, not here.
   Finished replies render Markdown and [Mermaid diagrams](https://github.com/obsidianmd/pele).
   Raw HTML isn't interpreted, and remote images appear as text and links.
   Change the palette from the sidebar: dark, Solarized Light, or Solarized Dark.
+
+## Conversations
+
+**Conversations** lists every retained conversation the signed-in owner's own
+agent took part in, newest first: a Telegram or Discord direct message, a
+shared Telegram room the agent is configured for, and the peer notes it
+exchanged with other agents in either direction. Selecting one shows a
+read-only transcript. There is no composer here; Chat is where a turn is
+written.
+
+- The scope is the agent the relay assigned to the signed-in owner. No request
+  names an agent, an owner or a peer, and an owner of that agent reads all of
+  the agent's channels - the account is one per agent in this configuration,
+  so this is one explicit per-agent read grant rather than a per-sender
+  allowlist to keep in step with routing config.
+- A message is shown only when it can be proven: the relay's routing row for a
+  transport conversation keeps the peer, the thread and the turn key, and the
+  text comes from the agent's own turn store under that exact principal and
+  turn. A row whose text is no longer retained says so; nothing is
+  reconstructed from a guess. Older rows recorded before the relay kept a
+  queue time show "time not recorded".
+- Peer notes are the relay's stored note log, labelled as notes. Delivery is
+  not confirmed and the full agent-to-agent protocol is not shipped.
+- Attachments, tool output, internal prompts and workspace paths are not part
+  of a conversation transcript. A voice note appears as its transcript, and a
+  document as its caption with an "Attachment (not shown)" marker.
+- The main Web Chat thread stays in Chat and Task execution transcripts stay
+  in Tasks. Delegated work sessions are reachable from the Chat turn that
+  started them and are not listed here.
 
 For longer work, see [Work sessions](work-sessions.md) and [Tasks](tasks/README.md#use-tasks).
 Telegram and Discord receive reply text, not the live view or tool transcript.

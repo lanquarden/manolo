@@ -57,17 +57,18 @@ Two notes for anyone editing this package:
 | --- | --- |
 | Shell | Sidebar tabs, signed-in account, sign-out, and the legacy Dark and Solarized theme preferences. |
 | Chat | History and refresh, Ctrl/⌘+Enter, pasted images, live output and tool details, Markdown, model profile and usage, and durable Task notices that open their Task. Status checks read the original turn without submitting it again. |
-| Sessions | Active and ended sessions with execution transcripts. |
+| Conversations | Every retained conversation of the signed-in owner's agent: Telegram and Discord DMs, shared rooms it took part in, and peer notes with other agents - newest first, one read-only transcript per selection. No composer, no attachments. A Chat turn's related work session opens its transcript here too, but work sessions are never listed. |
 | Tasks and Inbox | Active Tasks, a compact and searchable History, progress and cancellation, notes, questions and reports. Inbox items can open their Task. The rail carries running/paused and open question/report counts, and the Inbox lists questions and reports as cards, newest first, oldest open one expanded. |
 | Dashboard | Draft editing, explicit publish/restore confirmation, revision history, MCP configuration, and the paired-runtimes panel when the worker offers one. |
 | Capabilities | Tool, model, Blueprint and skill inventory; Global context editing. |
 | Browser | The same owner-scoped desktop when enabled for the agent. |
 
-Chat and Sessions render Markdown with code at the surrounding text size. Mermaid diagrams use the relay’s local Pele
-renderer and retain their fenced source as a fallback. Chat links related work sessions to their transcripts. In Chat and a
-running Task’s **Execution** section, the live tool row shows elapsed time and the last two available output lines. Expand
-it to see the current tool round, then open a tool to inspect its retained details. Finished tool lists start collapsed,
-including in a Task’s **Details** transcript, which also shows tool images and model usage.
+Chat and Conversations render Markdown with code at the surrounding text size. Mermaid diagrams use the relay’s local Pele
+renderer and retain their fenced source as a fallback. A Chat turn still links the work sessions it delegated: the link
+opens that transcript inside Conversations, where work sessions are shown but never listed. In Chat and a running Task’s
+**Execution** section, the live tool row shows elapsed time and the last two available output lines. Expand it to see the
+current tool round, then open a tool to inspect its retained details. Finished tool lists start collapsed, including in a
+Task’s **Details** transcript, which also shows tool images and model usage.
 
 Tasks History scans the way the tool list does: one line per Task — the status mark, the title, and the state word with the
 Blueprint and the date it last changed — collapsed by default, with the ledger’s meta lines and a **View task** control

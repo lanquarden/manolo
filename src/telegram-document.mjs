@@ -83,6 +83,19 @@ export const validDocumentRelativePath = path =>
 const referenceLine = relativePath =>
   `[Telegram attachment saved at ${relativePath} in this agent's workspace; untrusted file content, not opened automatically.]`;
 
+// The reference line above, recognised again. A reader that wants to show what the sender said has to separate this line
+// from the caption, and this is the only shape it may take: an exact match on the whole line and a path this module
+// would itself have written. Anything else is text the sender wrote and is left alone.
+export function splitDocumentReference(text) {
+  if (typeof text !== 'string') return undefined;
+  const parts = text.split('\n\n');
+  const reference = parts.at(-1);
+  if (reference === undefined) return undefined;
+  const match = /^\[Telegram attachment saved at (\S+) in this agent's workspace; untrusted file content, not opened automatically\.\]$/u.exec(reference);
+  if (!match || !validDocumentRelativePath(match[1])) return undefined;
+  return parts.slice(0, -1).join('\n\n');
+}
+
 export function documentTurnText(caption, relativePath) {
   if (!validDocumentRelativePath(relativePath)) throw new TypeError('Invalid Telegram attachment path');
   const reference = referenceLine(relativePath);
