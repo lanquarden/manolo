@@ -284,9 +284,8 @@ function assertNextReferences(html, revision, names) {
  * Turn a verified `next-v2` bundle into what a browser requests.
  *
  * `files` is the bundle's own map - `index.html` and `_next/static/...`, each a Buffer - and the result addresses the
- * page at `/next-workspace/` and every file at `/workspace-next/<revision>/<name>`. The callers are responsible for the
- * signature: this function checks shape, types, bounds and the page's own references, but it cannot tell a signed
- * bundle from an unsigned one.
+ * page separately from its files at `/workspace-next/<revision>/<name>`. Callers establish trust (image provenance
+ * or signature); this function checks shape, types, bounds and the page's own references.
  *
  * Returns `{ csp, page, assets }`, where `page` is the HTML body and `assets` maps a full request path to
  * `{ body, type }` (never including the page).

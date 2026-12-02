@@ -1,25 +1,26 @@
 # Workspace UI updates
 
-Use this path to try a workspace UI change in Pepijn without replacing the worker process or rolling pods. For changes to worker code, see [in-place worker updates](worker-updates.md), including the legacy signed-stdin approval used when activating worker code and its UI together.
+The production image includes the Next.js workspace. After sign-in, the relay serves it directly at `/`; the gateway does not need a redirect or rewrite. A new image starts with its bundled Next workspace unless a compatible signed Next override is selected. No artifact activation is needed to serve the bundled UI.
+
+Use a signed Next artifact to try a compatible UI change in Pepijn without replacing the worker process or rolling pods. The legacy renderer and protocol remain for backwards compatibility, including source checkouts without a bundled Next export. Legacy UI selections do not override the production image's bundled Next workspace. For changes to worker code or the legacy signed-stdin approval flow, see [in-place worker updates](worker-updates.md).
 
 ## Review a PR offline
 
-On a pull request, the workspace preview job waits for **Tests** to pass, then uploads a short-lived, **unsigned** artifact named `workspace-preview-<Actions SHA>` containing `workspace.json`. For the Next.js preview, download `workspace-next-preview-<Actions SHA>` instead. Use the SHA of the tested Actions run (which can be a synthetic merge commit), not the PR head SHA.
+On a pull request, **Workspace preview (unsigned)** waits for **Tests** to pass, then uploads short-lived, unsigned artifacts. Use `workspace-next-preview-<Actions SHA>` for Next or `workspace-preview-<Actions SHA>` for the legacy UI. Both contain `workspace.json`. Use the SHA of the tested Actions run (which can be a synthetic merge commit), not the PR head SHA.
 
 From a **trusted checkout** with dependencies installed, download by Actions run ID and start the read-only fixture server:
 
 ```sh
 preview=$(mktemp -d)
-gh run download "$run_id" -R lanquarden/manolo -n "workspace-preview-$actions_sha" -D "$preview"
+gh run download "$run_id" -R lanquarden/manolo -n "workspace-next-preview-$actions_sha" -D "$preview"
 node tools/local-workspace-preview.mjs "$preview/workspace.json"
 ```
 
 Open the printed loopback URL in a disposable browser profile with no real credentials. The preview serves only the bundle, pinned vendor assets, and empty fixtures; it does not proxy to any relay or worker. Use CI's browser tests for interactions that need a backend. The unsigned bundle is untrusted browser code and is not installable on Pepijn.
 
-## Try the Next.js workspace spike locally
+## Try the Next.js workspace locally
 
-To build and run the alternate Next.js screen with local fixture workers, use
-the loopback demo. From the repository root:
+The loopback demo from a source checkout can still serve Next at `/next-workspace/` alongside the legacy UI. From the repository root:
 
 ```sh
 mise install
@@ -32,7 +33,7 @@ MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" mise exec -- npm run demo
 ```
 
 Sign in at the printed URL with `owner` / `owner`, then open `/next-workspace/`
-on that same origin. The relay serves the production static export; no Next.js
+on that same origin. The relay serves the demo static export; no Next.js
 server is running. To exercise the built export in Chromium:
 
 ```sh
@@ -40,63 +41,45 @@ MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" mise exec -- node --test test/next-work
 ```
 
 This path serves an unsigned local build and is not a Pepijn preview. Use
-[the signed Next.js preview](#preview-nextjs-on-pepijn) on the shared origin.
+[a signed Next artifact](#apply-a-merged-ui-to-pepijn) on the shared origin.
 
 ## Bootstrap once
 
-Enable `inPlaceUpdates` on Pepijn in Helm and roll the relay and worker with the **same verified image digest** containing workspace update support. Set Helm `workspacePublicKey` to the trusted Ed25519 public key (the JWK `x` value) matching the main workspace job's `MANOLO_WORKSPACE_SIGNING_KEY` secret. Check that both workloads are ready on that digest with the intended key and that the baked workspace loads. Only the public key belongs in the workloads; keep the signing key out of the cluster and agent workspace.
+To enable signed hot updates, set `inPlaceUpdates` on Pepijn in Helm and set `workspacePublicKey` to the trusted Ed25519 public key (the JWK `x` value) matching the `MANOLO_WORKSPACE_SIGNING_KEY` CI secret. Roll the relay and worker on the **same verified image digest** with Next workspace support. Once both are ready on that digest, sign in and verify the bundled workspace at `/` without activating an artifact. Only the public key belongs in the workloads; keep the private signing key out of the cluster and agent workspace.
 
 ## Apply a merged UI to Pepijn
 
-After a merge to `main`, the **Workspace artifact (signed)** job signs and uploads `workspace-<full merged sha>`, also containing `workspace.json`. Tests run on the PR, not again on `main`. Signing runs even when CI [skips the image build](worker-updates.md#bootstrap-once) for a UI-only change. Require the **Tests** check before merging to `main`, and use PRs for all changes. A signed artifact is a candidate, not an instruction to apply it.
+After a merge to `main`, **Next workspace artifact (signed)** signs and uploads `workspace-next-<full merged sha>` containing `workspace.json`. This job runs independently of **Image** and the legacy signing job. Require **Tests** on the PR before merging; those tests do not run again on `main`. A signed artifact is a candidate, not an instruction to apply it.
 
 1. Use the **full merged SHA on upstream `main`**, not a PR head, an Actions PR merge SHA, a tag, or a moving ref. From a Manolo checkout on the **operator workstation** with GitHub artifact access and Kubernetes access to `manolo`, run:
 
    ```sh
-   bash tools/preview-ui <full-merged-sha>
+   bash tools/preview-ui --next <full-merged-sha>
    ```
 
-   The tool finds the successful workspace job for that exact SHA and applies its signed artifact to Pepijn. Keep Kubernetes credentials on the workstation; this is not an agent or CI task.
+   The tool finds the successful Next workspace job for that exact SHA and applies its signed artifact to Pepijn. Keep Kubernetes credentials on the workstation; this is an operator task, not an agent or CI task.
 2. Check the selection in Pepijn:
 
    ```sh
    kubectl -n manolo exec deploy/manolo-pepijn -c worker -- manolo-update ui status
    ```
 
-   An active turn is left untouched. Reload the browser manually to load the selection; let any active turn finish before reloading if you want to keep watching it. Smoke-test the change on Pepijn before considering promotion.
-3. If the UI needs to be reverted, run the following and reload again:
+   Reload `/` to load the selection and send a smoke-test turn. Hot activation leaves active turns running; let a turn finish before reloading if you want to keep watching it. To verify a hot switch, compare pod UIDs and restart counts before activation, after activation, and after rollback.
+3. If the UI needs to be reverted, run:
 
    ```sh
    kubectl -n manolo exec deploy/manolo-pepijn -c worker -- manolo-update ui rollback
    ```
 
-   UI rollback swaps the active and previous UI, or returns to the running worker revision's bundled UI when there is no previous preview. It is not a worker-code rollback.
+   Rollback restores the previous compatible Next selection, or the image-bundled Next workspace if there is none. Reload `/` to see it. This does not roll back worker code.
 
-**Compatibility is conservative:** the artifact must match the running worker's non-UI backend and dependencies exactly. A valid signature or a green CI run does not override this check. For a change that needs a different backend, dependency set, API, or schema, use the normal image rollout first. After the compatible baseline is running, retry the same merged SHA.
-
-## Preview Next.js on Pepijn
-
-The separate **Next workspace artifact (signed)** job publishes
-`workspace-next-<full merged sha>` without blocking the legacy signing job.
-The first preview needs a compatible
-relay and worker rollout with Next artifact support; it does not work on an
-older image. Leave `/` on the legacy workspace. From the operator workstation:
-
-```sh
-bash tools/preview-ui --next <full-merged-sha>
-```
-
-Open `/next-workspace/` on the same origin and send a small chat turn. To prove
-this was a hot switch, compare pod UIDs and restart counts before activation,
-after activation, and after `manolo-update ui rollback`. Verify that a turn
-started on the legacy workspace before the switch still finishes; rollback
-restores the previous selection and leaves the worker running. If the previous
-selection was legacy, new visits to `/next-workspace/` no longer open the Next
-preview. A reload is required to see the selected UI.
+**Compatibility:** Override selections are scoped to the running worker's backend fingerprint. A valid signature or a green CI run does not make a bundle compatible with a different backend. Use a normal image rollout for changes that need new backend code, dependencies, API, or schema. Incompatible selections do not carry across that rollout; verify the new image's bundled Next workspace before applying any optional hot override.
 
 ## Promote after testing
 
-For a release, push a `v*` tag at the tested commit and wait for CI to publish the full image and report its digest. Keep the tested SHA and signed artifact before the Actions download expires. On the workstation, compare `jq -r '.manifest.revision' workspace.json` to the release tag's commit. Compare `jq -r '.manifest.bundleId' workspace.json` to Pepijn's `ui status`. Upload the **same file** to the intended GitHub Release (`gh release upload "$tag" workspace.json -R lanquarden/manolo`); do not rebuild or re-sign it. Merging does not create a release, and neither a merge nor a release automatically updates a worker.
+The operator pushes a `v*` tag at the tested commit, waits for **Image** to publish the full image with bundled Next, and verifies its digest before rollout. The tag and GitHub Release do not deploy the image or activate a UI artifact.
+
+If publishing a tested hot override as a release attachment, save the signed Next `workspace.json` before the Actions download expires. Before promotion, compare `jq -r '.manifest.revision' workspace.json` to the release tag's commit and `jq -r '.manifest.bundleId' workspace.json` to the tested selection recorded from Pepijn's `manolo-update ui status`. Upload the **same file** from the operator workstation (`gh release upload "$tag" workspace.json -R lanquarden/manolo`), without rebuilding or re-signing it. The bundled UI needs no release attachment.
 
 ## Give the agent the handoff skill
 

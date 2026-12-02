@@ -81,6 +81,10 @@ jobs:
       # `index.html` and the typed chunks, refuses another revision's namespace and enforces the wire budget.
       - name: Pack the packaged export into a next-v2 artifact
         run: node tools/workspace-artifact.mjs build "$GITHUB_SHA" --next web/out > "$RUNNER_TEMP/workspace-next.json"
+      - name: Test the image-bundled Next workspace at the root
+        run: |
+          node tools/build-bundled-next.mjs pack web/out "$RUNNER_TEMP/bundled-next.json" "$GITHUB_SHA"
+          MANOLO_TEST_BUNDLED_NEXT="$RUNNER_TEMP/bundled-next.json" node --test --test-timeout=120000 test/signed-next-relay.test.mjs
       # Activation, not just packing: the artifacts the tests build and sign below are served by a relay that is not
       # restarted, and rollback is exercised on the same processes. No signing key exists on a pull request.
       - name: Test the signed Next.js workspace through the relay
@@ -111,9 +115,12 @@ jobs:
           # Release tags and manual builds always ship a complete image, including the baked workspace.
           if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]] &&
              git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
-            # Match Dockerfile/.dockerignore, excluding only the six hot-loadable workspace assets.
+            # Match Dockerfile/.dockerignore, except for UI sources that have a signed hot-update path.
+            # Web dependencies and build config still trigger an image build; ordinary Next UI changes do not.
             if git diff --quiet "$BEFORE" "$GITHUB_SHA" -- \
               Dockerfile .dockerignore package.json package-lock.json src/ ':(glob)tools/*.mjs' \
+              web/package.json web/package-lock.json web/next.config.ts web/postcss.config.mjs web/tsconfig.json \
+              web/scripts/check-static-export.mjs web/LICENSE-AI-ELEMENTS web/LICENSE-SHADCN-UI \
               ':(exclude)src/web/index.html' ':(exclude)src/web/style.css' ':(exclude)src/web/theme.js' \
               ':(exclude)src/web/app.js' ':(exclude)src/web/markdown.mjs' ':(exclude)src/web/pending-turn.mjs'; then
               echo 'No image inputs changed; skipping the image build.'
@@ -132,6 +139,18 @@ jobs:
         run: |
           baked=$(docker run --rm --entrypoint cat "$IMAGE:sha-$GITHUB_SHA" /app/tools/build-revision)
           test "$baked" = "$GITHUB_SHA" || { echo "::error::build-revision is '$baked', not '$GITHUB_SHA'"; exit 1; }
+      - name: Check the baked Next workspace
+        if: steps.image-inputs.outputs.build == 'true'
+        run: |
+          docker run --rm --entrypoint node "$IMAGE:sha-$GITHUB_SHA" --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { readFileSync } from "node:fs";
+            import { loadBundledNextWorkspace } from "./src/relay-workspace.mjs";
+            const bundle = loadBundledNextWorkspace();
+            assert.ok(bundle, "the relay must find its baseline without a local override");
+            assert.notEqual(bundle.revision, readFileSync("/app/tools/build-revision", "utf8").trim());
+            assert.ok(bundle.page.includes(`/workspace-next/${bundle.revision}/_next/static/`));
+          '
       - name: Sign in to the registry
         if: steps.image-inputs.outputs.build == 'true'
         run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin

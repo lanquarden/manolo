@@ -5,3 +5,22 @@
 !src/**
 !tools/
 !tools/*.mjs
+# Only source and locked build inputs; never bring a host export, node_modules, or .env into the image build.
+!web/
+!web/package.json
+!web/package-lock.json
+!web/next.config.ts
+!web/postcss.config.mjs
+!web/tsconfig.json
+!web/LICENSE-AI-ELEMENTS
+!web/LICENSE-SHADCN-UI
+!web/app/
+!web/app/**
+!web/components/
+!web/components/**
+!web/features/
+!web/features/**
+!web/lib/
+!web/lib/**
+!web/scripts/
+!web/scripts/check-static-export.mjs

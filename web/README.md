@@ -1,8 +1,6 @@
 # Next workspace
 
-The Manolo workspace rendered with **Next.js App Router and TypeScript** and shipped as a **static export**. The relay
-serves the preview at `/next-workspace/` beside the legacy workspace at `/`. Tabs are local React state; there is no
-Next.js production server or client router.
+The Manolo workspace uses **Next.js App Router and TypeScript** and ships as a **static export**. The production relay serves Next directly at `/`. The loopback source demo can serve it at `/next-workspace/` alongside the legacy UI. Tabs are local React state; there is no Next.js production server or client router.
 
 This package has its own pin file. The repository root's `package.json` and `package-lock.json` are untouched, and every
 dependency here is pinned exactly in `web/package-lock.json` (Node 24, per `engines`).
@@ -22,10 +20,9 @@ Or from `web/`: `npm ci`, `npm run build`, `npm run check`.
 The build is deterministic: `generateBuildId` is a constant, so two builds of the same source produce byte-identical
 `out/` trees (verified by hashing both). `next build` fails on a type error; it is not configured to ignore one.
 
-## Packaged build (signed artifacts)
+## Packaged build
 
-`NEXT_WORKSPACE_REVISION` switches the export to the one a signed workspace artifact carries. It must be the full commit
-SHA of the checkout being built:
+`NEXT_WORKSPACE_REVISION` switches the export to the versioned format used by signed workspace artifacts. It must be the full commit SHA of the checkout being built:
 
 ```sh
 NEXT_WORKSPACE_REVISION=$(git rev-parse HEAD) CI=1 NEXT_TELEMETRY_DISABLED=1 npm --prefix web run build
@@ -34,10 +31,9 @@ node tools/workspace-artifact.mjs build "$(git rev-parse HEAD)" --next web/out
 
 What changes, and why:
 
-- No `basePath`. A packaged page is not a route on this origin, so a `/next-workspace/` path on it would resolve against
-  whichever UI happens to be deployed. The not-found screen therefore links relatively, not to a literal path.
-- `assetPrefix` is `/workspace-next/<revision>`, so every chunk, stylesheet and flight-payload URL carries the commit it
-  was built from. Nothing is rewritten after the build; `next build` emits those paths itself.
+- No `basePath`. The packaged page does not depend on the demo's `/next-workspace/` mount. The not-found screen links relatively, not to a literal path.
+- `assetPrefix` is `/workspace-next/<revision>`, so the asset URLs, including chunk references in the inline flight payload,
+  carry the commit they were built from. `next build` emits those paths directly.
 - The build ID is the revision, so a page reports the commit it came from instead of a constant both builds could share.
 
 `scripts/check-static-export.mjs` reads the same variable and checks the matching contract: every local reference under
@@ -57,7 +53,7 @@ Two notes for anyone editing this package:
 
 ## Workspace parity
 
-| Area | Next preview |
+| Area | Next workspace |
 | --- | --- |
 | Shell | Sidebar tabs, signed-in account, sign-out, and the legacy Dark and Solarized theme preferences. |
 | Chat | History and refresh, Ctrl/⌘+Enter, pasted images, live output and tool details, Markdown, model profile and usage, and durable Task notices that open their Task. Status checks read the original turn without submitting it again. |
@@ -71,8 +67,7 @@ Chat and Sessions render Markdown with code at the surrounding text size. Mermai
 renderer and retain their fenced source as a fallback. Chat links related work sessions to their transcripts. In Chat and a
 running Task’s **Execution** section, the live tool row shows elapsed time and the last two available output lines. Expand
 it to see the current tool round, then open a tool to inspect its retained details. Finished tool lists start collapsed,
-including in a Task’s **Details** transcript, which also shows tool images and model usage. The Next preview does not
-replace the legacy workspace at `/`.
+including in a Task’s **Details** transcript, which also shows tool images and model usage.
 
 Tasks History scans the way the tool list does: one line per Task — the status mark, the title, and the state word with the
 Blueprint and the date it last changed — collapsed by default, with the ledger’s meta lines and a **View task** control
@@ -102,16 +97,14 @@ package is responsible for the other two directives:
    permits (verified: no `securitypolicyviolation` on the page, and the relay's browser test sees no security entry), and
    `app/globals.css` repeats the rule so the element stays out of flow if a browser drops the attribute.
 2. **No remote assets.** The check also fails on any `http(s)` `src`/`href`. For the two tags that load something the
-   relay has to serve (`<script src>` and every `<link href>`), it fails on any local reference that is not under
-   `/next-workspace`, and on a `_next/static` reference the export does not contain, so a missing `basePath` or a dropped
-   chunk fails the build rather than rendering a blank page. `index.html` must additionally load at least one
-   `/next-workspace/_next/static/*.js` script: counting prefixed references alone would pass a build whose scripts were
-   all removed. The only requests a load makes are same-origin: the exported JS/CSS and `/api/session` (verified over the
+   relay has to serve (`<script src>` and every `<link href>`), it fails on any local reference outside the build's asset
+   namespace (`/next-workspace` for the demo or `/workspace-next/<revision>/` for a packaged build), and on a `_next/static`
+   reference the export does not contain. `index.html` must load at least one `_next/static/*.js` script in that namespace:
+   counting prefixed references alone would pass a build whose scripts were all removed. The only requests a load makes are same-origin: the exported JS/CSS and `/api/session` (verified over the
    Chrome DevTools Protocol). Production chunks contain no `eval(` or `new Function(`.
 
 `app/not-found.tsx` exists because Next's built-in 404 template is inline-styled; the custom page uses the same Tailwind
-tokens, so `out/404.html` also passes the CSP check. The relay only serves `index.html`, but the check covers every HTML
-file the build writes.
+tokens, so `out/404.html` also passes the demo CSP check. The check covers all demo HTML and the packaged `index.html`.
 
 ## Vendored components
 
@@ -138,10 +131,6 @@ Each vendored file carries this attribution in a header comment, and the licence
   `components/ui/textarea.tsx`; the MIT notice is reproduced in full because the MIT terms require it alongside the
   copies of those components.
 
-## Not in scope
+## Serving and updates
 
-- Serving: the relay owns the `/next-workspace/` page route, its MIME types and its CSP, and it owns the
-  `/workspace-next/<revision>/` asset route for a signed bundle. This package only produces `out/`.
-- Promoting: this package does not replace `/` and is not enabled by default. A packaged build reaches Pepijn only as the
-  `workspace-next-<sha>` artifact, through `tools/preview-ui --next`; see
-  [workspace UI updates](../docs/workspace-updates.md).
+This package produces `out/`. The relay owns the page routes, MIME types, CSP, and `/workspace-next/<revision>/` routes for packaged assets. See [workspace UI updates](../docs/workspace-updates.md) for the production image baseline, signed hot previews, rollback, and release promotion.
