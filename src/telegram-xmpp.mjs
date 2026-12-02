@@ -3,9 +3,13 @@ import { addAbortListener } from 'node:events';
 import { client, xml } from '@xmpp/client';
 import { boundedSpeechText, MAX_SPEECH_TEXT, speechError, validTranscript, validVoiceFileId } from './speech.mjs';
 import {
-  createImageCache, decodeChunk, encodeChunk, IMAGE_CHUNK_BYTES, imageError,
+  createMediaCache, decodeChunk, encodeChunk, IMAGE_CHUNK_BYTES, imageError,
   sniffImage, validImageChunk, validImageFileId, validImageMime, validImageTotal,
 } from './telegram-image.mjs';
+import {
+  DOCUMENT_CHUNK_BYTES, DOCUMENT_TRANSFER_TIMEOUT_MS, documentError, validDocumentChunk, validDocumentFileId,
+  validDocumentTotal,
+} from './telegram-document.mjs';
 
 const NS = 'urn:manolo:telegram-bridge:0';
 const STANZA = 'urn:ietf:params:xml:ns:xmpp-stanzas';
@@ -64,7 +68,18 @@ function validateBatch(batch, offset) {
       validImageFileId(envelope.imageFileId) && validImageMime(envelope.imageMime) &&
       typeof text === 'string' && text.length > 0 && text.length <= 4000 && validMessage(messageId) &&
       (envelope.imageSize === undefined || (Number.isSafeInteger(envelope.imageSize) && envelope.imageSize > 0));
-    if (transport !== 'telegram' || !validChat(userId) || chatId !== userId || !(isText || isVoice || isImage)) {
+    // A document or fallback media file: only a file id and Telegram's size hint cross the bridge before the bytes do. An
+    // empty caption is legal - the relay adds the reference line after the worker has written the file - and no sender
+    // supplied file name or MIME type is part of this envelope at all.
+    const documentKeys = ['transport', 'userId', 'chatId', 'messageId', 'text', 'documentFileId'];
+    const isDocument = Object.keys(envelope).every(field => documentKeys.includes(field) || field === 'documentSize') &&
+      documentKeys.every(field => Object.hasOwn(envelope, field)) &&
+      validDocumentFileId(envelope.documentFileId) && validMessage(messageId) &&
+      typeof text === 'string' && text.length <= 4000 && text.toWellFormed() === text &&
+      (envelope.documentSize === undefined ||
+        (Number.isSafeInteger(envelope.documentSize) && envelope.documentSize > 0));
+    if (transport !== 'telegram' || !validChat(userId) || chatId !== userId ||
+        !(isText || isVoice || isImage || isDocument)) {
       throw new Error('Invalid Telegram XMPP envelope');
     }
   }
@@ -159,6 +174,36 @@ export function createTelegramXmppTransport(env, lifecycle, clientFactory = clie
       if (sniffImage(image) !== mime) throw imageError('Unexpected Telegram image content', true);
       return { mimeType: mime, data: image.toString('base64') };
     },
+    // A document or fallback media file crosses in bounded chunks like an image, but it has no content type to re-check:
+    // what the bytes are is the worker's naming decision, and this side only insists the reassembled length is the one every
+    // chunk declared and that it stayed inside the bound. One overall deadline keeps a slow trickle from holding a job.
+    async fetchDocument({ fileId }, signal) {
+      if (!validDocumentFileId(fileId)) throw documentError('Invalid Telegram attachment file ID', true);
+      const deadline = AbortSignal.timeout(DOCUMENT_TRANSFER_TIMEOUT_MS);
+      const bounded = signal ? AbortSignal.any([signal, deadline]) : deadline;
+      const parts = [];
+      let offset = 0;
+      let total;
+      for (;;) {
+        const payload = await call('document', 'get', { file: fileId, offset: String(offset) }, undefined, bounded);
+        const chunk = payload.getText();
+        if (!validDocumentChunk(chunk)) throw new Error('Invalid Telegram attachment chunk');
+        const declared = Number(payload.attrs.total);
+        if (!validDocumentTotal(declared)) throw documentError('Oversized Telegram attachment', true);
+        if (total !== undefined && declared !== total) throw new Error('Telegram attachment changed mid-transfer');
+        total = declared;
+        const bytes = Buffer.from(chunk, 'base64');
+        if (bytes.length === 0 || offset + bytes.length > total) throw new Error('Invalid Telegram attachment chunk');
+        parts.push(bytes);
+        offset += bytes.length;
+        if (offset === total) break;
+      }
+      const document = Buffer.concat(parts, total);
+      if (document.length !== total || !validDocumentTotal(document.length)) {
+        throw documentError('Oversized Telegram attachment', true);
+      }
+      return document;
+    },
     async sendVoice({ chatId, messageId, text }, signal) {
       if (!validChat(chatId) || !validMessage(messageId) || typeof text !== 'string' || !text.trim()) {
         throw speechError('Invalid Telegram voice reply', true);
@@ -174,7 +219,10 @@ export function serveTelegramOverXmpp(env, telegram, lifecycle, clientFactory = 
   let polling = false;
   // One download per file, answered chunk by chunk from memory: the relay asks for as many chunks as the body divides into,
   // and Telegram should be asked once. The cache is inside the connection handler so a reconnect drops it.
-  const imageFor = createImageCache(fileId => telegram.downloadImage(fileId, lifecycle));
+  const imageFor = createMediaCache(fileId => telegram.downloadImage(fileId, lifecycle));
+  // One download per document, answered chunk by chunk: the relay asks for as many chunks as the body divides into and
+  // Telegram should be asked once. Its own cache means an image transfer cannot evict a document mid-flight.
+  const documentFor = createMediaCache(fileId => telegram.downloadDocument(fileId, lifecycle));
   return connect(env, lifecycle, (xmpp, peer) => {
     function handler(name, operation) {
       return async ({ stanza, element }) => {
@@ -224,6 +272,24 @@ export function serveTelegramOverXmpp(env, telegram, lifecycle, clientFactory = 
         const chunk = image.bytes.subarray(offset, offset + IMAGE_CHUNK_BYTES);
         if (chunk.length === 0) throw imageError('Invalid image offset', true);
         return reply('ok', { mime: image.mimeType, total: String(image.bytes.length) }, encodeChunk(chunk));
+      } catch (error) {
+        return reply(error?.permanent === true ? 'permanent' : 'retry');
+      }
+    });
+    // A document is bytes the relay will write into an agent workspace, so it crosses the same way: one cached download,
+    // bounded chunks, and the exact total on every reply. No type is declared - the worker names the file from the bytes.
+    xmpp.iqCallee.get(NS, 'document', async ({ stanza, element }) => {
+      if (stanza.attrs.from !== peer || element.attrs.bot !== bot) return err();
+      const reply = (result, attrs, text) => xml('document', { xmlns: NS, result, ...attrs }, text);
+      const fileId = element.attrs.file;
+      const offset = Number(element.attrs.offset);
+      try {
+        if (!validDocumentFileId(fileId) || !validOffset(offset) || String(offset) !== element.attrs.offset ||
+            element.children.length) throw documentError('Invalid attachment request', true);
+        const document = await documentFor(fileId);
+        const chunk = document.subarray(offset, offset + DOCUMENT_CHUNK_BYTES);
+        if (chunk.length === 0) throw documentError('Invalid attachment offset', true);
+        return reply('ok', { total: String(document.length) }, encodeChunk(chunk));
       } catch (error) {
         return reply(error?.permanent === true ? 'permanent' : 'retry');
       }

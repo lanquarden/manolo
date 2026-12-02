@@ -61,7 +61,7 @@ test('a photo becomes an image envelope: the largest rung, the caption as its te
   ]);
 });
 
-test('an image document is admitted by its claimed type; a video, a sticker and an animated file are not', async () => {
+test('an image document is admitted as an image; other documents and file-bearing media fall back to a saved attachment', async () => {
   const doc = (changes = {}) => photo({ message_id: 21, photo: undefined,
     document: { file_id: fileId, mime_type: 'image/png', file_size: 2048 }, ...changes });
   const { transport } = harness([
@@ -73,10 +73,15 @@ test('an image document is admitted by its claimed type; a video, a sticker and 
     { update_id: 6, message: doc({ message_id: 23, document: { file_id: fileId, mime_type: 'image/jpeg' } }) },
   ]);
   const updates = await transport.poll(0);
+  // A video, an animated image and a sticker have no dedicated handler, so they take the document fallback: a file id and
+  // Telegram's size hint, never a sender-supplied name or a claimed type the rest of the system would trust.
   assert.deepEqual(updates.map(entry => entry.envelope), [
     { transport: 'telegram', userId: '101', chatId: '101', messageId: 21, text: NO_CAPTION,
       imageFileId: fileId, imageMime: 'image/png', imageSize: 2048 },
-    null, null, null, null,
+    { transport: 'telegram', userId: '101', chatId: '101', messageId: 21, text: '', documentFileId: fileId },
+    { transport: 'telegram', userId: '101', chatId: '101', messageId: 21, text: '', documentFileId: fileId },
+    null,
+    { transport: 'telegram', userId: '101', chatId: '101', messageId: 22, text: '', documentFileId: fileId },
     { transport: 'telegram', userId: '101', chatId: '101', messageId: 23, text: NO_CAPTION,
       imageFileId: fileId, imageMime: 'image/jpeg' },
   ]);

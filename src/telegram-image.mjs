@@ -54,21 +54,24 @@ export function sniffImage(bytes) {
   return undefined;
 }
 
-// The bridge downloads a file once and answers every chunk of it from memory, so a chunked fetch is one Telegram download
-// and not a hundred. Entries expire, and a failed download is dropped immediately so a retry asks Telegram again instead of
-// replaying the failure.
-export function createImageCache(fetchImage, { ttl = IMAGE_CACHE_MS, limit = 2, now = Date.now } = {}) {
+// A fetch answered chunk by chunk from one download. Entries expire, and a failed download is dropped immediately so a
+// retry asks the source again instead of replaying the failure. The name says media because both the image wire and the
+// document wire use it: each keeps its own cache, so one attachment type cannot evict the other.
+export function createMediaCache(fetchMedia, { ttl = IMAGE_CACHE_MS, limit = 2, now = Date.now } = {}) {
   const entries = new Map();
   return fileId => {
     const at = now();
     for (const [id, entry] of entries) if (at - entry.at > ttl) entries.delete(id);
     const cached = entries.get(fileId);
-    if (cached) return cached.image;
-    const image = fetchImage(fileId);
-    const entry = { at, image };
+    if (cached) return cached.media;
+    const media = fetchMedia(fileId);
+    const entry = { at, media };
     entries.set(fileId, entry);
     if (entries.size > limit) entries.delete(entries.keys().next().value);
-    image.catch(() => { if (entries.get(fileId) === entry) entries.delete(fileId); });
-    return image;
+    media.catch(() => { if (entries.get(fileId) === entry) entries.delete(fileId); });
+    return media;
   };
 }
+
+// Kept for the image wire's existing name; the implementation is shared with documents.
+export const createImageCache = createMediaCache;
