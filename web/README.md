@@ -87,6 +87,36 @@ missing or unrecognized status renders the unknown mark, never a success. Each m
 screen readers instead of leaving the state to colour alone, and the pulse lives inside `prefers-reduced-motion:
 no-preference`, so a reader who asked for reduced motion keeps the ring and loses only the animation.
 
+## Sign-in expiry
+
+Every panel's request goes through one transport, `lib/workspace-api.ts`, written for the deployment Manolo is usually
+behind: `webProxyAuthHeader` with an authenticating gateway (the Helm value's own example is Envoy Gateway with Google
+OIDC). When that gateway's session ends it answers an ordinary request with a redirect to the identity provider instead of
+forwarding it, and for a `fetch` that is not a `401` — it is a response the client has to be able to read. The transport
+sends `redirect: "manual"`, so the challenge arrives as the Fetch standard's opaque redirect: a `Response` with no status,
+headers or URL. It is reported as an ended sign-in and never followed, read or replayed, which is what a `redirect:
+"error"` request cannot do — it turns the same redirect into the `TypeError` a dead connection produces, and that is how
+the workspace used to keep an authenticated-looking shell while every read and submit failed.
+
+- **One transition per page.** The first challenge, or the relay's own `401`, latches the tab. From then on no request
+  leaves the browser, so a poll cannot flood the gateway with challenges and a slower success cannot flip the shell back to
+  “signed in” while everything else is dead. Loading the page again starts a new tab state.
+- **The prompt belongs to the shell.** A bar over the workspace says the sign-in expired, the rail stops claiming “Signed in
+  as”, and the composer's Send is disabled. Its one control reloads this page — the hard refresh that already worked, and
+  the only entry that re-runs a gateway's own sign-in. Nothing in the client reads a destination out of a response.
+- **One cause, one wording.** `401`/`403` stay the relay's own refusal, `503` stays an unreachable worker, and a `TypeError`
+  or a timeout stays the request's own failure; only a challenge (or the relay's `401`) is an ended sign-in. `failureMessage`
+  and `requestVerdict` in `lib/workspace-api.ts` are what every panel words its failure with.
+- **Nothing is replayed.** A Chat submit interrupted by an expiry keeps its turn ID and the owner's text in the pending
+  record, says so on the turn, and never sends again on its own: **Check status** reads that ID, and the reload that follows
+  signing in puts the text back in the composer with “The last submission was not found in history. Review before retrying.”
+  A `401` from the relay is different — the relay answered about that turn, so it does not exist and the text comes straight
+  back.
+
+`web/lib/workspace-api.test.mjs` covers this against a modelled gateway (`fixtures/workspace-gateway.mjs`); the relay's half
+— `401` JSON and never a redirect on an API path — is asserted against the real relay in `test/next-workspace.test.mjs`. The
+legacy shell at `/` (`src/web/app.js`) still sends `redirect: "error"` and still reacts only to a `401`; it is unchanged.
+
 ## Content-Security-Policy
 
 The relay sends `default-src 'none'; script-src 'self'; style-src 'self'; ...` for HTML. Next emits the Turbopack chunk

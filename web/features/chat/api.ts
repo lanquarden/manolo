@@ -1,7 +1,12 @@
-// Everything the Chat view shares with the relay: the routes it may call, the shapes it may read, one request helper and
-// the wording for a failure. The routes are root-relative on purpose: `basePath` moves the page, never the API.
+// Everything the Chat view shares with the relay: the routes it may call, the shapes it may read, and the request helper
+// for them. The routes are root-relative on purpose: `basePath` moves the page, never the API.
+//
+// The request itself is the workspace's one transport (`@/lib/workspace-api`), not a copy of it: the sign-in boundary is
+// the same for every panel, and the two copies this replaced drifted into the same bug - a `redirect: "error"` request
+// that could not tell an expired sign-in from a dead network, so an upstream sign-in challenge looked like an outage and
+// the workspace kept an authenticated-looking shell.
 
-import { openRelaySignIn } from "@/lib/workspace-api";
+import { workspaceFetch, WorkspaceRequestError } from "@/lib/workspace-api";
 
 export const SESSION_PATH = "/api/session";
 export const TURNS_PATH = "/api/turns";
@@ -127,62 +132,16 @@ export type TurnUsage = {
   truncated?: boolean;
 };
 
-export class RequestFailure extends Error {
-  readonly status: number;
-
-  constructor(status: number) {
-    super(`Request failed (${status}).`);
-    this.name = "RequestFailure";
-    this.status = status;
-  }
-}
-
+// One read or write of a Chat route. The refusal of a request is the workspace's `WorkspaceRequestError`, so the turn view
+// and the transcript read one status through `requestStatus`; an ended sign-in arrives as `SignInExpiredError`, which has
+// no status because no Manolo route answered.
 export async function request<T>(
   path: string,
   options: { method?: string; body?: unknown; signal?: AbortSignal } = {}
 ): Promise<T> {
-  const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-  const response = await fetch(path, {
-    method: options.method ?? "GET",
-    mode: "same-origin",
-    redirect: "error",
-    cache: "no-store",
-    credentials: "same-origin",
-    headers:
-      options.body === undefined
-        ? { Accept: "application/json" }
-        : {
-            Accept: "application/json",
-            "Content-Type": "application/json",
-            // The relay refuses a state-changing browser request without this marker.
-            "X-Manolo-Request": "1",
-          },
-    body: options.body === undefined ? undefined : JSON.stringify(options.body),
-    signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
-  });
-  if (response.status === 401) openRelaySignIn();
-  if (!response.ok) throw new RequestFailure(response.status);
+  const response = await workspaceFetch(path, { ...options, timeoutMs: REQUEST_TIMEOUT_MS });
+  if (!response.ok) throw new WorkspaceRequestError(response.status);
   return (await response.json()) as T;
-}
-
-export function statusOf(error: unknown): number | undefined {
-  return error instanceof RequestFailure ? error.status : undefined;
-}
-
-export function failure(error: unknown): string {
-  const status = statusOf(error);
-  if (status === 401) return "Sign in as an owner and reload this page.";
-  if (status === 503) return "Manolo is unreachable right now. Try again in a moment.";
-  if ((error as { name?: string } | null)?.name === "TimeoutError") return "The request timed out.";
-  if (typeof status === "number") return `Request failed (${status}).`;
-  return "Could not complete the request.";
-}
-
-// The relay answered about the request itself, so this turn was refused and does not exist. A transport failure, a
-// timeout or a 5xx says nothing about admission and is deliberately not one of these.
-export function isRejection(error: unknown): boolean {
-  const status = statusOf(error);
-  return status !== undefined && status >= 400 && status < 500 && status !== 408 && status !== 429;
 }
 
 // The relay accepts `[A-Za-z0-9_-]{1,128}` as a turn ID. `randomUUID` needs a secure context, and the demo origin is

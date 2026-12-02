@@ -22,7 +22,7 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { formatTime, TASK_ID, type TaskItem } from "@/features/tasks/model";
 import { TaskItemForm } from "@/features/tasks/task-item-form";
-import { workspaceRequest } from "@/lib/workspace-api";
+import { isSignInExpired, SIGN_IN_EXPIRED, workspaceRequest } from "@/lib/workspace-api";
 import { failure, requestStatus } from "@/features/tasks/failure";
 
 const INBOX_PATH = "/api/inbox";
@@ -274,7 +274,8 @@ export function InboxPanel({ onOpenTask, onOpenChat }: InboxPanelProps) {
   }, []);
 
   const applyInboxError = useCallback((error: unknown) => {
-    setStatus(`${failure(error)} Use “Refresh inbox” to try again.`);
+    // An ended sign-in is not something a refresh can fix, so it is named once instead of being wrapped in a retry hint.
+    setStatus(isSignInExpired(error) ? SIGN_IN_EXPIRED : `${failure(error)} Use “Refresh inbox” to try again.`);
     setLoading(false);
   }, []);
 
@@ -334,15 +335,19 @@ export function InboxPanel({ onOpenTask, onOpenChat }: InboxPanelProps) {
       } catch (error) {
         const code = requestStatus(error);
         // A lost response or a conflict may mean the question is already resolved; so may a timeout or a 5xx. Only a
-        // refusal of this body (400) is safe to retry without re-reading.
+        // refusal of this body (400) is safe to retry without re-reading. An ended sign-in is the same uncertainty: the
+        // answer may have been recorded before the session went, so the controls stay shut until the Inbox is re-read.
+        const expired = isSignInExpired(error);
         const uncertain =
-          code === undefined || code >= 500 || code === 404 || code === 408 || code === 409;
+          expired || code === undefined || code >= 500 || code === 404 || code === 408 || code === 409;
         verifyRef.current = uncertain;
         setVerify(uncertain);
         setStatus(
-          uncertain
-            ? `${failure(error)} Use “Refresh inbox” to check the question before retrying.`
-            : `${failure(error)} Review your response and try again.`
+          expired
+            ? SIGN_IN_EXPIRED
+            : uncertain
+              ? `${failure(error)} Use “Refresh inbox” to check the question before retrying.`
+              : `${failure(error)} Review your response and try again.`
         );
       } finally {
         setPending(false);
