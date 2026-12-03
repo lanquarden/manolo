@@ -2,8 +2,9 @@
 
 **Status:** ships as an optional, expandable preview on a Task's Inbox report or question in the Next workspace
 (`web/`). It is static text-and-layout data, never markup and never script. The merge of the change that introduced it
-was held for an independent security review of this new active-content boundary; this page is the contract that review
-should check against.
+was held for an independent security review of this new active-content boundary and for the owner's joint test with the
+Chat comparison ([below](#joint-test-with-the-chat-comparison-pr-44)); this page is the contract that review should
+check against.
 
 ## What it is
 
@@ -132,6 +133,70 @@ it recognises.
 | The whole path through a real worker and a real relay: card reference, payload read, another owner's 404, respond, resume, preview still readable | `test/task-blueprint-flow.test.mjs` |
 | The rendered page: nothing read until opened, Enter/Space on the disclosure, arrow keys between frames, inert DOM (no element or attribute that loads, navigates, styles or runs), zero requests outside the origin, CSP intact, and the fallback for a failed read | `test/next-workspace.test.mjs` |
 | The browser parser refuses what the pod refuses, and both sides agree on the caps | `web/features/inbox/preview-model.test.mjs`, `test/inbox-preview.test.mjs` |
+| The joint Chat-comparison example is admissible, is data only, shows a transition in both designs, and travels the ledger's park/read path | `test/inbox-preview-comparison.test.mjs` |
+| That same example, drawn in the real Inbox UI: the status region and the answer text are separate elements in every frame, the status changes in place while the text stays, and nothing loads, navigates or leaves the origin | `test/next-workspace.test.mjs` |
+
+## Joint test with the Chat comparison (PR #44)
+
+[Pull request #44](https://github.com/lanquarden/manolo/pull/44) is a standalone design-review fixture for the Chat turn's
+activity/status region (`fixtures/chat-turn-stages/`, head `73c44fd`). The two surfaces answer the same question — how a
+status sentence and a tool card share a screen — so one small example shows both: a four-frame preview, written from that
+fixture's stage facts, that renders in the Inbox preview exactly as any other report's mockup does.
+
+`fixtures/inbox-preview/chat-turn-comparison.json` holds it. The file is **data**: a `preview` in the contract above, and
+a `stageSource` note naming the pull request, the head commit and the stage ids it is a sketch of, so a reviewer can
+check the translation. Nothing under `fixtures/chat-turn-stages/` is imported, served or embedded by this branch.
+
+### Frames
+
+| Frame | Design | What it shows |
+| --- | --- | --- |
+| `Chat today · no tool yet` | as it is | the status region reads `Running.`, the answer text is its own block |
+| `Chat today · one tool running` | as it is | a tool call is on screen and the status sentence is gone; the answer text is identical to the frame before |
+| `Proposed · one tool running` | #44's proposal | one status region reads `Using tools · 1 running`, with the same answer text beside it |
+| `Proposed · the round finished` | #44's proposal | the same region reads `Tool round finished · waiting for the model`, with the round's results as a list |
+
+That is the transition in both designs, with the tool status and the ordinary text in separate blocks of every frame —
+which is the one thing the preview must be able to say and the reason the example exists.
+
+### The boundary between the prototype and the preview
+
+- #44's `compare.html` is its own interactive review page and is **not** loaded into this preview. It could not be: a
+  preview has no document, script, stylesheet, image, form or URL in it, and there is no file or URL read anywhere on
+  the path. Only the stage *facts* were written down by hand as blocks.
+- The prose in the frames is the Chat fixture's own synthetic text, not a transcript, and no user data is in it.
+- The renderer reads neither fixture directory. What a Task sends is bounded data by the contract, and what the browser
+  draws comes from the owner-scoped preview route, never from a path or URL in the frame.
+- Nothing on this path checks #44's visual claims; those are its own. This example sketches its vocabulary, it is not a
+  pixel copy, and it changes no Chat code.
+
+### Translating another stage (if one is added)
+
+Read the stage's `note` and `expect` in `fixtures/chat-turn-stages/stages.mjs`, then write blocks: a `panel` titled
+`Status` for the activity/phase sentence, `text` for ordinary answer prose, a `panel` titled `<tool> · <state>` for a call,
+and a `list` for a settled round's results. Keep the answer text in its own block in both designs or the comparison stops
+proving anything, and stay inside the caps. Do not paste `prototype.html` into a preview — it is markup, and a preview
+that carries a field the contract does not define is refused whole.
+
+### Reproduce it
+
+From a checkout with dependencies installed (see [workspace updates](../workspace-updates.md)):
+
+```sh
+NEXT_TELEMETRY_DISABLED=1 mise exec -- npm --prefix web run check
+NEXT_TELEMETRY_DISABLED=1 mise exec -- npm --prefix web run build
+mise exec -- node --test test/inbox-preview-comparison.test.mjs
+MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" mise exec -- node --test \
+  --test-name-pattern="joint Chat-comparison" test/next-workspace.test.mjs
+```
+
+The last command starts the real relay with a fixture worker, serves the real built export, and drives Chromium: it
+opens the Inbox card, opens the preview, chooses all four frames through the radio group, and asserts the DOM and the
+browser's own request log. Add `MANOLO_PREVIEW_SHOT=/tmp/joint.png` to also write `/tmp/joint-today.png` and
+`/tmp/joint-proposed.png`, one screenshot per design, from the same run.
+
+After this ships, the same example can be reviewed in the real Inbox: post it as a report (the file's `preview` value is
+the `preview` argument to `post_inbox`) and open it on the deployment. The JSON file itself is never served by the relay.
 
 ## Posting a real comparison as a report (for a later Task)
 

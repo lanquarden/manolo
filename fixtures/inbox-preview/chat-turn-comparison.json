@@ -1,0 +1,51 @@
+{
+  "about": "The joint review example for the Inbox mockup preview: the Chat turn-stage comparison of pull request #44, written as four preview frames. It is data for the preview contract only - no HTML, script, stylesheet, image, URL or live transcript - and the renderer never reads this file at runtime.",
+  "stageSource": {
+    "pullRequest": 44,
+    "branch": "task/fa31385c6dde2f77adab2e4b31f86310",
+    "head": "73c44fdca4b939928c62a8e6759bd04163b67401",
+    "fixture": "fixtures/chat-turn-stages/stages.mjs",
+    "run": "success",
+    "stages": ["running-thinking", "tool-running", "between-rounds"],
+    "note": "The stage ids name the frames of that run this example is a sketch of. Only their facts were used: activity sentence, one running tool call, the sentence coming back between rounds. Nothing under fixtures/chat-turn-stages/ is imported, served or embedded here."
+  },
+  "preview": {
+    "title": "Chat turn status · before and after",
+    "caption": "The same moment of one turn in both designs: today's single activity sentence, and the proposed stable status region. In every frame the tool status and the ordinary text are separate blocks.",
+    "frames": [
+      {
+        "label": "Chat today · no tool yet",
+        "blocks": [
+          { "kind": "panel", "title": "Status", "text": "Running." },
+          { "kind": "text", "text": "The model is reading the build notes before it runs the tests." }
+        ]
+      },
+      {
+        "label": "Chat today · one tool running",
+        "blocks": [
+          { "kind": "panel", "title": "Status", "text": "No status sentence in this state." },
+          { "kind": "text", "text": "The model is reading the build notes before it runs the tests." },
+          { "kind": "panel", "title": "shell · running", "text": "npm test -- --test-name-pattern=chat" },
+          { "kind": "text", "text": "The answer text above did not change; only the sentence went away, and it comes back between rounds." }
+        ]
+      },
+      {
+        "label": "Proposed · one tool running",
+        "blocks": [
+          { "kind": "panel", "title": "Status", "text": "Using tools · 1 running" },
+          { "kind": "text", "text": "The model is reading the build notes before it runs the tests." },
+          { "kind": "panel", "title": "shell · running", "text": "npm test -- --test-name-pattern=chat" }
+        ]
+      },
+      {
+        "label": "Proposed · the round finished",
+        "blocks": [
+          { "kind": "panel", "title": "Status", "text": "Tool round finished · waiting for the model" },
+          { "kind": "text", "text": "The notes are read, so the model can write the three bullets now." },
+          { "kind": "list", "items": ["shell · ok · 5.2s", "read · ok · 0.1s"] },
+          { "kind": "text", "text": "The status region kept its place, so the answer text below it did not move." }
+        ]
+      }
+    ]
+  }
+}

@@ -3,7 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer, request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1447,4 +1447,166 @@ test('an Inbox mockup preview opens on demand, draws inert text, and never loads
   assert.deepEqual(fixture.reads.responds, [{ itemId: fixture.state.ids.mockup, body: { answer: 'The after frame is better.' } }]);
   assert.equal(fixture.reads.previews.length, 2, 'responding must not read another preview');
   assert.deepEqual(security, []);
+});
+
+// The joint review example with pull request #44: the Chat turn stages, translated into four preview frames. The worker
+// fixture below serves `fixtures/inbox-preview/chat-turn-comparison.json` as the one open report, so what this test draws
+// is exactly the file a reviewer reads - and nothing from `fixtures/chat-turn-stages/` is loaded, served or embedded:
+// #44's interactive page stays its own standalone prototype and only its stage facts were written down as blocks.
+function chatComparisonFixture(preview) {
+  const taskId = 'c'.repeat(32);
+  const itemId = 'e'.repeat(32);
+  const title = preview.title;
+  const reads = { previews: [] };
+  function handler(req, res) {
+    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    const send = (payload, code = 200) => {
+      res.writeHead(code, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    };
+    if (req.headers['x-manolo-owner'] !== 'owner') return send({ error: 'not_found' }, 404);
+    if (path === '/v1/conversations') return send({ turns: [] });
+    if (path === '/v1/tasks/events') return send({ events: [] });
+    if (path === '/v1/inbox') return send({ questions: [] });
+    if (path === '/v1/tasks/inbox') {
+      return send({ items: [{ id: itemId, taskId, taskTitle: 'Chat comparison', kind: 'report',
+        prompt: 'Compare the four frames, then answer.',
+        preview: { version: 1, frames: preview.frames.length, ...(title !== undefined && { title }) },
+        createdAt: '2026-01-04T09:00:00.000Z' }] });
+    }
+    if (path === '/v1/workspace/counts') return send({ tasks: { running: 0, paused: 1 }, inbox: { questions: 0, reports: 1 } });
+    const read = /^\/v1\/tasks\/[0-9a-f]{32}\/inbox\/([0-9a-f]{32})\/preview$/.exec(path);
+    if (read) {
+      reads.previews.push(read[1]);
+      return req.method === 'GET' ? send({ preview }) : send({ error: 'method_not_allowed' }, 405);
+    }
+    return send({ error: 'not_found' }, 404);
+  }
+  return { taskId, itemId, reads, handler };
+}
+
+test('the joint Chat-comparison preview draws both designs in the real Inbox UI, with the answer text in its own block', {
+  timeout: 90_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  const file = JSON.parse(await readFile(new URL('../fixtures/inbox-preview/chat-turn-comparison.json', import.meta.url), 'utf8'));
+  const fixture = chatComparisonFixture(file.preview);
+  const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
+  const { command, run, security, requests } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  await command('Page.navigate', { url: `${base}/next-workspace/` });
+  const wait = async (js, label) => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      if (await run(js)) return;
+      await sleep(50);
+    }
+    assert.fail(label);
+  };
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'workspace did not load');
+  await run(`document.querySelector('#inbox-tab').click()`);
+  await wait(`document.querySelectorAll('#inbox-panel [data-list="reports"] > li').length === 1`, 'the report card did not load');
+
+  // The card is the item: its prompt, the reference to the four frames, and no payload until the preview is opened.
+  // A card's key is its own item id (`task:<itemId>`), not the Task's: the same Task may have several cards over time.
+  const card = `document.querySelector('#inbox-panel [data-card="task:${fixture.itemId}"]')`;
+  assert.ok(await run(`(${card}.innerText || '').includes('Compare the four frames, then answer.')`),
+    'the prompt is still the item');
+  const preview = `${card}.querySelector('details[data-preview-frames]')`;
+  assert.equal(await run(`${preview}?.dataset.previewFrames`), '4');
+  assert.match(await run(`${preview}.querySelector(':scope > summary').innerText`), /Preview[\s\S]*4 frames[\s\S]*Chat turn status/);
+  assert.deepEqual(fixture.reads.previews, [], 'an unopened preview must not be read');
+  // The oldest open card opens itself, so the click only happens when this one is closed.
+  await run(`(() => { const disclosure = ${card}.querySelector(':scope > details');
+    if (!disclosure.open) disclosure.querySelector(':scope > summary').click(); })()`);
+  await wait(`${card}.querySelector(':scope > details').open`, 'the report card did not open');
+  await run(`${preview}.querySelector(':scope > summary').click()`);
+  await wait(`Boolean(${preview}.querySelector('figure'))`, 'the preview did not open');
+  assert.deepEqual(fixture.reads.previews, [fixture.itemId], 'opening the preview reads it once, from this origin');
+
+  // The example's own title and caption: a reader who never opens the picture still has the words, and the figure says in
+  // text what it is.
+  const figure = `${preview}.querySelector('figure')`;
+  assert.match(await run(`${figure}.querySelector('figcaption').innerText`),
+    /Chat turn status · before and after[\s\S]*static layout[\s\S]*nothing interactive[\s\S]*same moment of one turn in both designs/);
+
+  // The frame's blocks are drawn by the workspace: the status region is the frame's first element, and the ordinary text is
+  // the second - a paragraph of its own whose characters are the answer text and nothing else. Both designs of the example
+  // make the same claim, so the same DOM shape is asserted on every frame.
+  const group = `${figure}.querySelector('[role="group"]')`;
+  const frame = async () => ({
+    label: await run(`${group}.getAttribute('aria-label')`),
+    status: await run(`(${group}.children[0]?.innerText || '')`),
+    statusTag: await run(`${group}.children[0]?.tagName`),
+    prose: await run(`(${group}.children[1]?.innerText || '')`),
+    proseTag: await run(`${group}.children[1]?.tagName`),
+    children: await run(`${group}.children.length`),
+  });
+  const radios = `[...${preview}.querySelectorAll('fieldset input[type="radio"]')]`;
+  assert.equal(await run(`${radios}.length`), 4);
+  const choose = async (index, label) => {
+    await run(`${radios}[${index}].click()`);
+    await wait(`${group}.getAttribute('aria-label') === '${label}'`, `frame “${label}” did not render`);
+    return frame();
+  };
+
+  // --- Design as it is: the activity sentence is present with no tool, absent with one, and the answer text is untouched.
+  const todayQuiet = await choose(0, 'Frame 1: Chat today · no tool yet');
+  assert.equal(todayQuiet.statusTag, 'DIV', 'the status region is a panel, not the answer paragraph');
+  assert.match(todayQuiet.status, /Status[\s\S]*Running\./);
+  assert.equal(todayQuiet.proseTag, 'P');
+  assert.equal(todayQuiet.prose, 'The model is reading the build notes before it runs the tests.');
+  assert.equal(todayQuiet.prose.includes('Running.'), false, 'the answer text must not carry the status sentence');
+  const todayTool = await choose(1, 'Frame 2: Chat today · one tool running');
+  assert.match(todayTool.status, /Status[\s\S]*No status sentence in this state\./);
+  assert.equal(todayTool.status.includes('Running.'), false);
+  // The transition: the status changed, the answer text did not, and it is still its own element in the same place.
+  assert.equal(todayTool.prose, todayQuiet.prose, 'the ordinary text is identical on both sides of the transition');
+  assert.equal(todayTool.proseTag, 'P');
+
+  // --- The proposal: the region stays the first element and changes phase in place, with the round's tool results beside it.
+  const proposedTool = await choose(2, 'Frame 3: Proposed · one tool running');
+  assert.match(proposedTool.status, /Status[\s\S]*Using tools · 1 running/);
+  assert.equal(proposedTool.proseTag, 'P');
+  assert.ok(await run(`(${group}.innerText || '').includes('npm test -- --test-name-pattern=chat')`),
+    'the running tool is drawn as its own panel');
+  const proposedDone = await choose(3, 'Frame 4: Proposed · the round finished');
+  assert.match(proposedDone.status, /Status[\s\S]*Tool round finished · waiting for the model/);
+  assert.equal(proposedTool.statusTag, proposedDone.statusTag, 'the region keeps its place and kind across the transition');
+  assert.notEqual(proposedDone.status, proposedTool.status, 'the region changed phase in place');
+  assert.ok(await run(`(${group}.innerText || '').includes('shell · ok · 5.2s')`), 'the settled round is drawn as a list');
+  assert.equal(await run(`${group}.querySelectorAll('ul li').length`), 2);
+  assert.equal(proposedDone.proseTag, 'P');
+  t.diagnostic(`drew 4 frames of the joint comparison: ${[todayQuiet, todayTool, proposedTool, proposedDone].map(drawn => drawn.label).join(' / ')}`);
+
+  // Nothing in the picture can load, navigate, submit, style or run: the renderer's own elements only, the example's text as
+  // characters. The one interactive element the figure has is the workspace's own frame chooser - a native radio group this
+  // file draws, never something the preview asked for - so it is named here rather than excluded silently.
+  assert.equal(await run(`Boolean(${group}.querySelector('iframe, script, link, img, svg, object, embed, a, form, input, button'))`), false,
+    'the frame draws no element that can load, navigate, submit or execute');
+  assert.deepEqual(await run(`[...${figure}.querySelectorAll('input, button')].map(element => element.type || element.tagName)`),
+    ['radio', 'radio', 'radio', 'radio'], 'the only controls in the picture are the frame chooser the workspace draws');
+  assert.deepEqual(await run(`[...${figure}.querySelectorAll('*')].flatMap(element =>
+    [...element.attributes].map(attribute => attribute.name)).filter(name => /^(href|src|srcset|action|formaction|style|sandbox|srcdoc|target|on)/.test(name))`), [],
+  'the preview carries no attribute that could load, navigate, style or run something');
+  assert.deepEqual(requests.filter(entry => !entry.url.startsWith(base)), [], 'the preview must not load anything outside this origin');
+  assert.equal(requests.filter(entry => entry.url.includes('/preview')).length, 1, 'the preview is read once');
+  assert.deepEqual(security, []);
+
+  // A reviewer can keep the picture: the same run writes one screenshot per design when asked, and writes nothing when not.
+  // The frames are chosen again through the same radio group the test used, so the images are of the real control path.
+  if (process.env.MANOLO_PREVIEW_SHOT) {
+    await command('Emulation.setDeviceMetricsOverride', { width: 900, height: 1200, deviceScaleFactor: 1, mobile: false });
+    const capture = async (name, index, label) => {
+      await choose(index, label);
+      await run(`${group}.scrollIntoView({ block: 'start' })`);
+      const shot = await command('Page.captureScreenshot', { format: 'png' });
+      const file = process.env.MANOLO_PREVIEW_SHOT.replace(/\.png$/i, `-${name}.png`);
+      await writeFile(file, Buffer.from(shot.data, 'base64'));
+      t.diagnostic(`screenshot ${file}`);
+    };
+    await capture('today', 1, 'Frame 2: Chat today · one tool running');
+    await capture('proposed', 3, 'Frame 4: Proposed · the round finished');
+  }
+  // The prompt is still the item the owner answers: the preview changed neither the form nor its route.
+  assert.equal(await run(`Boolean(${card}.querySelector('textarea'))`), true);
 });

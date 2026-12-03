@@ -27,8 +27,8 @@ conversation and is recorded in the worker's SQLite ledger.
   layout of labelled frames that the Next workspace draws beside the prompt
   once you open it. It is data, not HTML — no links, images, scripts or remote
   loads — and the prompt is still the item you answer. See
-  [Inbox mockup previews](inbox-previews.md) for the contract, the caps and how
-  a later Task posts a comparison as a real report.
+  [Inbox mockup previews](inbox-previews.md) for the contract, the caps, the joint review example with the
+  Chat comparison, and how a later Task posts a comparison as a real report.
 - Cancelling closes the pending item and prevents further updates from that
   execution. The worker stop is confirmed separately and doesn't undo
   actions already taken outside Manolo.
