@@ -39,6 +39,8 @@ import { openInboxStore } from './inbox-store.mjs';
 import { createInboxDrainer } from './inbox-drain.mjs';
 import { openTaskStore } from './task-store.mjs';
 import { createTaskLoop } from './task-loop.mjs';
+import { createOwnerWorkspace, parseTaskListQuery } from './owner-workspace.mjs';
+import { ownerWorkspaceRoute } from './owner-workspace-contract.mjs';
 import { connectWorkerUpdate } from './worker-update-control.mjs';
 import { workspaceBundle, workspacePublicKey, WORKSPACE_PATH } from './workspace-release.mjs';
 import { openWorkspaceSelection } from './workspace-artifact.mjs';
@@ -69,7 +71,8 @@ const MAX_INBOX_ANSWER = 4000;
 
 const CONVERSATIONS_PATH = '/v1/conversations';
 // The sidebar's counts: one owner-scoped aggregate over the two stores this pod owns, so the workspace never derives a
-// total from a list page it also shows (both of those are bounded).
+// total from a list page it also shows (both of those are bounded). The delegated owner API answers the same aggregate
+// under `/v1/owner-workspace/counts`; `/v1/workspace/counts` stays as the route the relay already forwards.
 const COUNTS_PATH = '/v1/workspace/counts';
 // The relay's Conversations browser reads message bodies from the turn store it cannot reach, one batch of client-visible
 // IDs at a time, under the transport principal its own routing row names. It is a read of this owner's rows and nothing
@@ -86,8 +89,8 @@ const TASK_COLLECTION = '/v1/tasks';
 const TASK_EVENTS_PATH = '/v1/tasks/events';
 const TASK_INBOX_PATH = '/v1/tasks/inbox';
 const TASK_OWNER_PATH = /^\/v1\/tasks\/([0-9a-f]{32})(?:\/(cancel|inbox\/([0-9a-f]{32})\/(respond|preview)))?$/;
-const TASK_STATUS_FILTER = new Set(['history', 'done', 'failed', 'cancelled']);
-const TASK_CURSOR = /^[0-9]{1,16}$/;
+// The History filter vocabulary lives with the delegated owner API's parser (`src/owner-workspace.mjs`) now that both
+// routes accept the same query, so nothing here restates it.
 const MAX_TASK_INPUT = 4000;
 // The relay owns Inbox continuation IDs: it mints one for the answer that continues a blocked turn. A browser cannot name
 // one, and the worker refuses the ID unless the admission says it is that mint.
@@ -758,6 +761,24 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
     res.end(json);
   }
 
+  // The delegated owner-workspace API (`src/owner-workspace.mjs`). The worker keeps the part that is its own - bearer
+  // authentication and the browser-owner check - and makes one call for the rest: route, method, parsed query, asserted
+  // owner. The session key is the store's own derivation, so the scope here is the scope every other owner route uses.
+  const ownerWorkspaceApi = createOwnerWorkspace({
+    ledger, inbox, agentId, sessionKey: ({ owner, agent }) => store.sessionKey({ owner, agent }),
+  });
+  // The delegated API refuses a bad filter the way the stores do (`statusCode` + message). That is the caller's answer, not
+  // this process's fault, so it becomes the worker's own error body without restating the API's rules here - and the legacy
+  // Task route reuses the same parsing, so both routes accept and refuse the same query.
+  function delegatedAnswer(run) {
+    try {
+      return run();
+    } catch (error) {
+      if (Number.isInteger(error?.statusCode)) throw new RequestError(error.statusCode, error.message);
+      throw error;
+    }
+  }
+
   // The relay asserts the owner on every turn request and strips anything a client sends, so this header is only a
   // claim until it matches both the configured owner set and the owner inside the signed token. Never trusted alone.
   function ownerOf(req) {
@@ -960,6 +981,9 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       const inboxAsk = path === INBOX_ASK_PATH;
       const inboxRespond = INBOX_RESPOND_PATH.exec(path);
       const countsPath = path === COUNTS_PATH;
+      // The delegated owner API is reserved as a prefix: it is matched before the static workspace handlers a relay could
+      // put in front of it, and only its two routes are answered.
+      const ownerWorkspace = ownerWorkspaceRoute(path);
       // Both moved with the runtime surface (design §4). They stay worker-authenticated: an execution is the agent's own
       // privileged call, and the owner routes carry the owner the relay asserts.
       const executePath = runtimeSurface && path === '/v1/runtime/execute';
@@ -967,7 +991,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         /^\/api\/runtimes\/[0-9a-f-]{36}\/revoke$/.test(path) || /^\/api\/runtimes\/pending\/[0-9a-f-]{36}\/deny$/.test(path));
       if (!match && !live && !turnUsage && !chatSettings && !image && !scope && !conversationsPath && !turnEntriesPath && !sessionsPath && !sessionPath && !work && !anyTaskPath &&
           !mcpMatch && !capabilitiesPath && !workspacePath && !dashboardPath && !globalPath && !executePath && !ownerRuntimes &&
-          !inboxPath && !inboxAsk && !inboxRespond && !countsPath) {
+          !inboxPath && !inboxAsk && !inboxRespond && !countsPath && !ownerWorkspace) {
         throw new RequestError(404, 'not found');
       }
       const bearer = /^Bearer ([!-~]+)$/i.exec(req.headers.authorization ?? '');
@@ -1051,24 +1075,29 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
           throw error;
         }
       }
+      if (ownerWorkspace) {
+        // The delegated owner API: the worker's own state, read through one route a consumer forwards rather than
+        // re-projects. Authentication is the ordinary worker bearer token; the owner is asserted by the relay, never chosen
+        // by the client; and only a browser owner has a workspace to read - a messaging or device principal has none.
+        const owner = ownerOf(req);
+        if (!isBrowserOwner(owner)) throw new RequestError(403, 'forbidden');
+        const query = new URLSearchParams(new URL(req.url, 'http://local.invalid').search);
+        const answer = delegatedAnswer(() => ownerWorkspaceApi.read({ route: ownerWorkspace, method: req.method, query, owner }));
+        for (const [name, value] of Object.entries(answer.headers ?? {})) res.setHeader(name, value);
+        return reply(res, answer.status, answer.body);
+      }
       if (countsPath) {
         if (req.method !== 'GET') {
           res.setHeader('allow', 'GET');
           throw new RequestError(405, 'method not allowed');
         }
-        // Two aggregates over the state this pod already owns, both scoped by the owner the relay asserted: the Task
-        // counts come from the ledger and the Inbox counts from the ledger's open items plus this owner's open questions.
-        // Nothing here counts a bounded fence, so a count is a total for the scope rather than the length of a page.
+        // The same aggregate the delegated owner API answers, read here through it, so `/v1/workspace/counts` and
+        // `/v1/owner-workspace/counts` cannot disagree while both are served. Two aggregates over the state this pod already
+        // owns, both scoped by the owner the relay asserted: the Task counts come from the ledger and the Inbox counts from
+        // the ledger's open items plus this owner's open questions. Nothing here counts a bounded fence, so a count is a
+        // total for the scope rather than the length of a page.
         const owner = ownerOf(req);
-        const scope = store.sessionKey({ owner, agent: agentId });
-        const items = ledger.openItemCounts(scope);
-        return reply(res, 200, {
-          tasks: ledger.counts(scope),
-          inbox: {
-            questions: items.questions + inbox.openCount({ owner, agent: agentId }),
-            reports: items.reports,
-          },
-        });
+        return reply(res, 200, delegatedAnswer(() => ownerWorkspaceApi.read({ route: 'counts', method: 'GET', owner })).body);
       }
       if (inboxPath || inboxRespond || inboxAsk) {
         const owner = ownerOf(req);
@@ -1183,14 +1212,9 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
             throw new RequestError(405, 'method not allowed');
           }
           // Active work and History are separate reads: terminal traffic can never crowd active Tasks out of the view, and
-          // History is filtered and paged by the ledger rather than by the browser.
-          const status = query.get('status') ?? 'history';
-          if (!TASK_STATUS_FILTER.has(status)) throw new RequestError(400, 'invalid status');
-          const blueprint = query.get('blueprint') ?? undefined;
-          if (blueprint !== undefined && !BLUEPRINT_ID.test(blueprint)) throw new RequestError(400, 'invalid blueprint');
-          const text = query.get('text')?.slice(0, 120) || undefined;
-          const cursor = query.get('cursor') ?? undefined;
-          if (cursor !== undefined && !TASK_CURSOR.test(cursor)) throw new RequestError(400, 'invalid cursor');
+          // History is filtered and paged by the ledger rather than by the browser. The filters are parsed by the delegated
+          // owner API's own parser, so the legacy route and `/v1/owner-workspace/tasks` accept the same query.
+          const { status, blueprint, text, cursor } = delegatedAnswer(() => parseTaskListQuery(query));
           const history = ledger.history(scope, { status, blueprint, text, cursor });
           return reply(res, 200, {
             active: ledger.active(scope),
