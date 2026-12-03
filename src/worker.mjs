@@ -46,6 +46,7 @@ import { selectNotices, stampCarried } from './task-notices.mjs';
 import { toolActivity } from './live-tool-activity.mjs';
 import { clip, toolTranscript } from './tool-transcript.mjs';
 import { conversationUsage, modelLabel, stepUsage, totalUsage } from './model-usage.mjs';
+import { GENERATION_RETRY_POLICY } from './model-retry.mjs';
 
 const ID = /^[A-Za-z0-9_-]{1,128}$/;
 const MAX_OWNERS = 64;
@@ -1721,7 +1722,10 @@ async function main() {
       followUpMode: 'one-at-a-time', afterFailedRun: 'continue',
       ...(runtime.compactionModelOverrides && { compaction: { modelOverrides: runtime.compactionModelOverrides } }),
       stream: { timeoutMs: 60_000, cacheRetention: 'none' },
-      ...(cfg.mode === 'fixture' ? { retry: { baseDelayMs: 20 } } : {}),
+      // A generation that failed transiently earns up to three more attempts of the same submission, by Pi's own durable
+      // retry (see model-retry.mjs): 2s, 4s, 8s, and settled rather than restarted, so a restart during the backoff
+      // continues the attempt count instead of beginning again. The fixture shortens only the wait, never the budget.
+      retry: cfg.mode === 'fixture' ? { ...GENERATION_RETRY_POLICY, baseDelayMs: 20, maxAgentDelayMs: 80 } : GENERATION_RETRY_POLICY,
     }),
     onReport(report) {
       // Provider/tool failures can contain sensitive data. Do not log or return the underlying diagnostics.

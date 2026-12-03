@@ -141,6 +141,45 @@ lease, and then tick. A tick asks Pi about every lease it can no longer vouch fo
 not evidence of death, so only Pi's own abort answer - `already_placed`, `aborted` or `settled` - may authorise a renewal,
 a restart submission or an outcome. A record that is genuinely gone ends the Task with that reason.
 
+### Transient model failures
+
+A model generation can fail in a way a second attempt would answer. Pi Durable already owns that retry: a failed generation
+commits a `retry` checkpoint (the attempt and a deadline), `pi.live.generation` projects it, and the retry re-prepares the
+*same* run - the same submission of the same conversation of the same Task execution. Nothing re-dispatches the Task, no
+input is replayed, and no tool call of the failed attempt is dispatched: a streamed tool call in an interrupted answer is
+committed as an aborted entry, never run, so a side effect that already happened stays exactly once.
+
+Which failures are worth that attempt is decided once, at the model boundary (`src/model-retry.mjs`), before Pi classifies
+the generation's terminal message:
+
+| Failure | Class | Attempts |
+| --- | --- | --- |
+| Dropped or interrupted stream (including this deployment's `upstream stream closed before any chunk carried finish_reason`), timeout, temporary upstream failure, `5xx` | `transient` | retried |
+| Ordinary `429` throttle, or a `Retry-After` inside the backoff | `transient` | retried |
+| Confirmed exhausted quota or billing (`insufficient_quota`, `quota exceeded`, monthly usage limit, out of budget, Go/free-tier usage limit) | `quota_exhausted` | not retried |
+| Credentials, permissions, unknown model or route, context limit, content filter (`401`, `invalid api key`, `model_not_found`, `context window`) | `permanent` | not retried |
+| Anything unrecognized | `unknown` | not retried, and no quota claim is made |
+
+pi-ai already recognizes most transient provider text. What it cannot know is a gateway's own wording, so the boundary
+annotates a message it refuses with the phrase pi-ai's list does read (`stream ended before a terminal response event`)
+and leaves the provider's sentence after it. It never annotates a recognized message, so the attempt budget stays Pi's own
+and is not multiplied by a second classifier or an inner retry loop.
+
+The budget is three retries after the first attempt, doubling from 2s and capped at 60s (2s, 4s, 8s), with no jitter; it is
+written out in `GENERATION_RETRY_POLICY` rather than left to a dependency default. Fixture mode shortens only the waits.
+The normal waits are not operator-configurable: a longer or shorter ladder is a change to that one constant.
+
+While a generation is retrying, `pi.live.generation.retry` and `attempt` are what Pi holds. The Task live route
+(`GET /api/tasks/:id?live=1`) projects them as `live.retry = { attempt, at, error, kind }` next to the tool round, with the
+message redacted and bounded and the class named, so an exhausted quota is never shown as a transient retry. A cancelled
+Task stops the backoff with the run (the abort settles the sleeping generation), and a worker restart continues the retry
+from the checkpoint instead of starting the Task again. The Task detail panel does not render `live.retry` yet: it shows the
+attempt in the tool round and the failure reason once the Task settles.
+
+Not implemented, and not implied by the above: cross-model fallback (another model or profile after the budget is spent),
+wake-on-reset for an exhausted quota, live auth or limits changes, and operator profile ordering. Each needs its own
+decision about where an attempt is charged and what the owner is told.
+
 ### Rollout and reversal
 
 - The ledger lives in the pod's own `harness.sqlite`, as tables of its own (`task_ledger`, `task_inbox_items`,

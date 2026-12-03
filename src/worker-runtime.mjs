@@ -1,12 +1,13 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { contentText, createAssistantMessageEventStream, createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, getCurrentSystemMessage, getSupportedThinkingLevels } from '@earendil-works/pi-ai';
+import { contentText, createAssistantMessageEventStream, createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall, getCurrentSystemMessage, getSupportedThinkingLevels } from '@earendil-works/pi-ai';
 import { clampMaxTokensToContext } from '@earendil-works/pi-ai/api/simple-options';
 import { estimateContextTokens } from '@earendil-works/pi-ai/utils/estimate';
 import { DEFAULT_COMPACTION_POLICY, defineDoc, defineExtension, defineTool, LiveDoc, ProviderDoc, wrapTool } from '@earendil-works/pi-durable';
 import { createBashTool, createEditTool, createReadTool, createWriteTool } from '@earendil-works/pi-durable/tools';
 import { WORK_TOOL_NAMES } from './work-sessions.mjs';
+import { withRetryableInterruptions } from './model-retry.mjs';
 
 // The model list is bounded by bytes, not by entry count: dropping its tail could deny a pinned model the proxy still serves.
 const MAX_PROXY_CATALOG_BYTES = 512 * 1024;
@@ -121,10 +122,20 @@ export async function createWorkerModels(cfg, env, profileModelIds = []) {
     const modelIds = [...new Set(['fixture', ...profileModelIds])];
     const faux = fauxProvider({ provider: 'manolo-fixture', models: modelIds.map(id => ({ id, name: id, reasoning: true, input: ['text'] })) });
     const inspectSetup = env.MANOLO_FIXTURE_INSPECT_SETUP === '1';
+    // How many model requests each conversation has made, keyed by the provider session Pi persists for it. A failed
+    // attempt is not part of the conversation's context (error and aborted entries are excluded from it), so the messages
+    // alone cannot say which generation this is, and a directive that fails "the second attempt" needs a count that a
+    // replayed request sees the same way.
+    const attempts = new Map();
     // A Task child asks for an explicit finish. The fixture follows the same protocol so the durable finish gate is
     // exercised instead of being bypassed by a bare final turn.
     const answer = async ({ messages }, options, state, model) => {
       if (cfg.fixtureDelay) await sleep(cfg.fixtureDelay, undefined, { signal: options?.signal });
+      const session = options?.sessionId ?? 'fixture';
+      const attempt = (attempts.get(session) ?? 0) + 1;
+      attempts.set(session, attempt);
+      // Fixture mode only, and a demo can run for a long time: keep the count bounded by dropping the oldest conversation.
+      if (attempts.size > 256) attempts.delete(attempts.keys().next().value);
       const inputs = messages.filter(message => message.role === 'user').map(message => contentText(message.content));
       const text = inputs.at(-1) ?? '';
       const directive = name => text.split('\n').some(line => line.trim() === name);
@@ -154,6 +165,19 @@ export async function createWorkerModels(cfg, env, profileModelIds = []) {
         const system = getCurrentSystemMessage(messages);
         // The admitted prompt text itself, for tests that assert repository skills reach a private turn and not a room.
         return fauxAssistantMessage((system?.sections?.instructions ?? '').slice(0, 4000));
+      }
+      // `fixture:error:<attempts|all>|<provider message>[|<tool call JSON>]` fails the named model generations of this
+      // conversation with the provider text a test names, so a transient stream interruption and the retry it should earn
+      // - or a failure it must not repeat - is reproduced exactly instead of by causing a real provider fault. `attempts`
+      // is one index or a comma-separated list, and attempt 1 is the conversation's first request. The optional tool call
+      // streams in the failed generation as a partial, so a test can prove such a call is never dispatched.
+      const failure = /^fixture:error:(\d+(?:,\d+)*|all)\|([^|]+)(?:\|(.+))?$/.exec(
+        text.split('\n').map(line => line.trim()).find(line => line.startsWith('fixture:error:')) ?? '');
+      if (failure && (failure[1] === 'all' || failure[1].split(',').includes(String(attempt)))) {
+        let partial;
+        try { partial = failure[3] && fauxToolCall(JSON.parse(failure[3]).name, JSON.parse(failure[3]).args); } catch { partial = undefined; }
+        return fauxAssistantMessage([fauxText('Interrupted before the answer was finished.'), ...(partial ? [partial] : [])],
+          { stopReason: 'error', errorMessage: failure[2].trim() });
       }
       if (text === 'fixture:history') return fauxAssistantMessage(JSON.stringify(inputs.slice(0, -1)));
       // A corrective turn after a bare final: finish on the first corrective, so the one-corrective path can be tested.
@@ -226,7 +250,7 @@ export async function createWorkerModels(cfg, env, profileModelIds = []) {
         return faux.provider[method](...args);
       };
     }
-    models.setProvider(provider);
+    models.setProvider(withRetryableInterruptions(provider));
     // The fixture honors the configured default reasoning level, so a test can tell the worker default apart from a
     // Blueprint's profile. An unsupported level fails startup like a real provider would.
     const thinkingLevel = env.MANOLO_THINKING_LEVEL || undefined;
@@ -246,7 +270,7 @@ export async function createWorkerModels(cfg, env, profileModelIds = []) {
     authContext: { env: async name => name === keyName ? apiKey : undefined, fileExists: async () => false },
   });
   const provider = (await import(`@earendil-works/pi-ai/providers/${providerId}`))[factory]();
-  models.setProvider({ ...provider, auth: { apiKey: provider.auth.apiKey } });
+  models.setProvider(withRetryableInterruptions({ ...provider, auth: { apiKey: provider.auth.apiKey } }));
   const catalogModel = models.getModel(providerId, modelId);
   if (!catalogModel || (await models.checkAuth(providerId))?.type !== 'api_key') {
     throw new Error('Unsupported model or missing key');
@@ -335,13 +359,16 @@ async function createProxyModels(modelId, env) {
       : transport.stream(model, transcript, { ...options, maxTokens: clampMaxTokensToContext(model, transcript, maxTokens) });
   };
   const models = createModels();
-  models.setProvider({
+  // A provider entering the catalog is where its stream is classified for Pi's retry decision (see model-retry.mjs): the
+  // proxy's own upstream wording for a dropped stream is not one pi-ai recognizes, so an interruption a second attempt
+  // would have answered failed the whole Task instead.
+  models.setProvider(withRetryableInterruptions({
     id: provider, name: 'Model proxy', baseUrl: url.href,
     auth: { apiKey: { name: 'Model proxy key', resolve: async () => ({ auth: { apiKey }, source: credentialEnv }) } },
     getModels: () => catalogModels,
     stream: (model, transcript, options) => stream(false, model, transcript, options),
     streamSimple: (model, transcript, options) => stream(true, model, transcript, options),
-  });
+  }));
   if ((await models.checkAuth(provider))?.type !== 'api_key') throw new Error('Model proxy key unavailable');
   return { models, model: { provider, modelId }, thinkingLevel, apiKey, credentialEnv,
     compactionModelOverrides: proxyCompactionOverrides(catalogModels) };
