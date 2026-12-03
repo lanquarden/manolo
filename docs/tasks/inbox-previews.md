@@ -316,6 +316,7 @@ nothing else:
 | The relay serves a preview picture only from the owner's own agent and only validated raster bytes, answers every mismatch as `404`, and turns a document, a huge header or an oversized body into a `503` | `test/inbox-preview-relay.test.mjs` |
 | The rendered picture: nothing fetched before the preview is opened; only the open stage's pair is requested; a labelled pair with alt text; side by side on a desktop viewport and stacked on a narrow one; a stage change fetches the next pair only; the Mermaid diagram draws with no link, image or embedded document and keeps its source; a refused picture and a refused source are worded; a legacy item has no preview control | `test/next-workspace.test.mjs` |
 | The joint Chat-comparison example is admissible, is data only, shows a transition in both designs, and travels the ledger's park/read path | `test/inbox-preview-comparison.test.mjs` |
+| The full sixteen-stage comparison end to end: a fresh browser-equipped Task with the Blueprint's `preview_image` entitlement captures all thirty-two panes through the real worker, posts one report, and the relay serves its payload and every picture scoped by owner, Task and item; the thirty-two captures fit the byte, pixel and count budgets and all sixteen stages still resolve after attach; the built workspace draws the labelled shared selector with the pair side by side at desktop width and stacked at narrow width | `test/inbox-comparison.test.mjs` |
 | That same example, drawn in the real Inbox UI: the status region and the answer text are separate elements in every frame, the status changes in place while the text stays, and nothing loads, navigates or leaves the origin | `test/next-workspace.test.mjs` |
 
 ## Joint test with the Chat comparison (PR #44)
@@ -404,13 +405,42 @@ After this ships, a comparison Task posts its result as a real report like this:
    the table above refuses the whole preview.
 6. **Stay inside the caps.** Sixteen stages at most, twelve blocks a frame, one pair a stage, short strings, under 16 KiB. A refused
    preview names the rule it broke; fix it and post again — the failed call opened no item.
-6. **Do not read the preview route yourself.** A Task child has no business fetching its own owner's item URL, and the
+7. **Do not read the preview route yourself.** A Task child has no business fetching its own owner's item URL, and the
    route is owner-scoped: from inside a Task it would be a 404 or a permission error. The preview is written once, with
    the item.
 
 A mockup Task that also wants review fixtures should generate them as files in its own workspace (a static HTML or image
 pair the owner can open directly) and attach only a small `preview` to the report. That Task does not edit this surface,
 and its fixtures are never served by the relay.
+
+### The sixteen-stage Chat comparison, end to end
+
+The first real use of the pair contract is the comparison asked for in #50: one report, the same synthetic Chat turn at
+every one of #44's sixteen captured stages, with the current panel beside the proposed one-region design. It is a
+fixture (`fixtures/inbox-comparison/`) plus a test (`test/inbox-comparison.test.mjs`), and it is the worked example for
+any comparison Task:
+
+1. **Capture and render the stages.** `node fixtures/chat-turn-stages/run.mjs --out /tmp/chat-turn-stages --no-build`
+   drives the real built workspace in Chromium through #44's scripted turn; `node fixtures/inbox-comparison/render.mjs`
+   writes one inert pane page per stage and side (Current = the captured real panel, Proposed = the same event in the
+   one-region prototype) and `stages.json` naming the baseline revision it was captured against.
+2. **Serve the panes to the pod's own browser.** `node fixtures/inbox-comparison/serve.mjs --dir …` binds loopback only.
+   A Task cannot upload a picture, so this is how the pages it captures exist at all.
+3. **Capture both sides with `preview_image`.** The Task opens each pane with `browser_open` and captures it, which is
+   thirty-two captures for sixteen pairs. The Blueprint must list both tools, the pod must have its browser sidecar
+   (`MANOLO_BROWSER_CDP`), and a pod without one does not offer `preview_image` at all.
+4. **Post one report.** Sixteen frames, each with its own label, its note, and a `before`/`after` pair; the one stage no
+   relay projection can emit is labelled `illustrative` in its frame label and in the prompt, and the prompt names the
+   baseline revision the Current side was captured against.
+5. **Expect it to fit.** Measured on this build: 32 captures of a 1280×900 pane as JPEG are about 880 KiB in total
+   (limits: 512 KiB a picture, 6 MiB and 32 assets a Task), and the assembled sixteen-frame payload is about 10.7 KiB
+   of its 16 KiB wire budget. All thirty-two ids stay readable after the item is attached; opening the preview reads
+   only the stage on screen.
+
+`node --test test/inbox-comparison.test.mjs` (with `MANOLO_NEXT_WORKSPACE_DIR` set to a built `web/out`) runs that
+whole path once: the real worker, its Chromium sidecar, the Blueprint's tool entitlement, every capture, the relay's
+owner-scoped preview and picture routes, and the built workspace drawing the card at desktop and narrow width. Set
+`MANOLO_COMPARISON_SHOT=/tmp/comparison.png` to keep the two screenshots the test itself saw.
 
 ## Where this runs, and what a rollout would need
 
@@ -420,11 +450,27 @@ pod's own owner routes, forwarded by the relay for the owner whose agent hosts t
 new process, credential or writable surface is added. One owner's picture is never resolved through another owner's agent,
 because the route names the owner and the agent the relay already established.
 
-A deployment therefore needs nothing beyond the build that ships it, with one caveat worth stating: a pod older than this
-build has no picture route, so a relay that forwards one gets its 404 and the workspace words the picture as unavailable;
-and a workspace build older than this one refuses a summary with more than four frames, so it draws no preview rather than a
-partial one. Both are the ordinary failure of a mixed rollout, not a new mode, and neither serves anything the newer build
-would not.
+A deployment therefore needs nothing beyond the build that ships it. Two operator details are worth stating because a
+comparison needs them:
+
+- **The pod needs its browser.** `preview_image` is offered only when the worker has a browser sidecar
+  (`MANOLO_BROWSER_CDP`), exactly as `browser_screenshot` is: a pod with no browser offers no capture, and the Blueprint
+  that lists `preview_image` then fails closed at dispatch (`Selected tool preview_image is not installed on this
+  worker`) instead of running without it. The sidecar is the same one the desktop view already uses; the capture takes
+  the page the shared tab is showing at the sidecar's own window size.
+- **The Blueprint has to list the tool.** A Task Blueprint names its exact tools; `browser_open` and `preview_image`
+  belong in that list for a comparison Task, beside `report_progress`, `post_inbox` and `finish`. The worker's
+  capability inventory (`GET /api/capabilities`) shows whether the pod offers the capture at all, which is how an
+  operator checks the entitlement before writing the Blueprint.
+
+Nothing else changes: no new process, port, credential, volume or CSP directive. A picture is stored in the pod's own
+ledger, capped and expired there (24 hours unattached, 30 days attached, and gone with its Task), and the relay only
+forwards bytes it re-validates itself.
+
+Two older-build caveats stand: a pod older than this build has no picture route, so a relay that forwards one gets its 404
+and the workspace words the picture as unavailable; and a workspace build older than this one refuses a summary with more
+than four frames, so it draws no preview rather than a partial one. Both are the ordinary failure of a mixed rollout, not a
+new mode, and neither serves anything the newer build would not.
 
 ## Out of scope for this version
 
