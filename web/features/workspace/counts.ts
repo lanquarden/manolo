@@ -1,16 +1,14 @@
 // The sidebar's counts: how many Tasks are running or paused, and how many Inbox items are open.
 //
 // Three properties decide this module's shape:
-//   - a count is an aggregate the pod already holds (`GET /api/workspace/counts`), never the length of a list the workspace
-//     also renders: both `/api/tasks` active rows and the Inbox lists are bounded, so counting them would quietly present a
-//     page as a total;
+//   - a count is an aggregate the pod already holds (`GET /api/agent-workspace/v1/counts`, or the retained
+//     `/api/workspace/counts` on a relay that predates it), never the length of a list the workspace also renders: both
+//     `/api/tasks` active rows and the Inbox lists are bounded, so counting them would quietly present a page as a total;
 //   - "unknown" and "zero" are different states. A feature this relay does not have (404), a relay whose pod is unreachable
 //     (503), or an answer that does not parse leaves the counts unknown, and the sidebar then shows no badge at all rather
 //     than a zero that says "nothing is waiting for you";
 //   - one read serves every badge, so the sidebar costs one request per tick whatever is open, and a hidden tab keeps no
 //     loop at all.
-
-export const COUNTS_PATH = "/api/workspace/counts";
 
 export type WorkspaceCounts = {
   tasks: { running: number; paused: number };

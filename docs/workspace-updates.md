@@ -2,7 +2,7 @@
 
 The production image includes the Next.js workspace. After sign-in, the relay serves it directly at `/`; the gateway does not need a redirect or rewrite. A new image starts with its bundled Next workspace unless a compatible signed Next override is selected. No artifact activation is needed to serve the bundled UI.
 
-Use a signed Next artifact to try a compatible UI change in Pepijn without replacing the worker process or rolling pods. The legacy renderer and protocol remain for backwards compatibility, including source checkouts without a bundled Next export. Legacy UI selections do not override the production image's bundled Next workspace. For changes to worker code or the legacy signed-stdin approval flow, see [in-place worker updates](worker-updates.md).
+Use a signed Next artifact to try a compatible UI change in Pepijn without replacing the worker process or rolling pods. The legacy renderer and protocol remain for backwards compatibility, including source checkouts without a bundled Next export. Legacy UI selections do not override the production image's bundled Next workspace. Compatibility is the worker's backend fingerprint, so an implementation-only change in one delegated read module does not invalidate a UI while a changed route contract, store or dependency still does; see [what the fingerprint covers](#what-the-backend-fingerprint-covers). For changes to worker code or the legacy signed-stdin approval flow, see [in-place worker updates](worker-updates.md).
 
 ## Review a PR offline
 
@@ -108,6 +108,34 @@ This rejects a legacy, malformed, or other-revision bundle. It is a shape and
 revision check, not the signature check: the worker's supervisor verifies the
 signatures, the bundle bytes, and backend compatibility when it activates.
 
+### What the backend fingerprint covers
+
+`manifest.backend` is a SHA-256 over the worker's non-UI code and its
+dependencies: the relay and worker entrypoints, the wire protocol, every store
+and migration under `src/`, `src/owner-workspace-contract.mjs`, and
+`package.json` plus `package-lock.json`. One path is deliberately outside it:
+`src/owner-workspace.mjs`, the implementation of the delegated owner-workspace
+read module. Its routes, field shapes and version live in the contract file, so:
+
+- an implementation-only change in `src/owner-workspace.mjs` keeps the
+  fingerprint, so an already signed artifact stays compatible and selected;
+- a change to a route, a field, a cap, a default, a meaning or
+  `OWNER_WORKSPACE_VERSION` belongs in `src/owner-workspace-contract.mjs`
+  and moves the fingerprint, so a UI cannot silently depend on a shape the
+  worker does not serve. That holds for an additive change inside one version
+  too: the artifact, the worker and the UI are always named by one exact value,
+  never by a compatible-looking pair.
+
+That is also the UI author's obligation, and it is the one obligation this
+split creates. Do not use a new route or field until the contract that declares
+it is in the worker whose fingerprint the artifact names; until then, handle the
+field's absence, or keep the field inside the version the consumer pins. A new
+route, method or query parameter is never UI-only: the relay's fixed route table
+names it, so the change needs a normal rollout rather than a worker-and-UI
+pairing. The wire formats, the approval domains and the manifest signature are
+unchanged: a legacy v1 and a Next v2 artifact both still name the one status
+backend the worker reports.
+
 ### Compare the backend
 
 Read the running worker's status. From a workstation with Kubernetes access:
@@ -142,9 +170,23 @@ If the hashes differ, stop and report:
   If CI [skipped the image build](worker-updates.md#bootstrap-once) for this
   commit, say that no digest was published.
 
-Stopping means: no activation, no route or worker-image change, and no legacy
-or unsigned bundle as a workaround. A backend change needs a normal rollout
-first; retry the same merged SHA against the new baseline.
+Stopping means: no activation, no route change, and no legacy or unsigned
+bundle as a workaround. A mismatch is a statement about the pair, not a fault
+in the artifact, and the fingerprint no longer moves for implementation-only
+changes in `src/owner-workspace.mjs`:
+
+- **The worker is behind.** The target commit needs a worker that reports the
+  artifact's fingerprint. That is a normal rollout on the verified digest, or,
+  on a development worker whose staging policy permits the commit, an [in-place
+  worker update](worker-updates.md).
+- **The worker is ahead.** Usually the contract was bumped after the artifact
+  was signed. Use an artifact at a revision whose contract the worker reports;
+  do not point an older UI at the new routes.
+
+Whichever it is, supply the matching worker first, then re-run this read-only
+preflight against the new baseline: the worker's `backend` is read from the
+process now running, so a comparison taken before the move is not evidence. A
+matching fingerprint is still not authority to activate.
 
 A checked example: a worker on `128118f` reported backend `9a1058d9…`, while the
 signed Next artifact for `5255642` required backend `e05c15d0…`. The correct

@@ -974,7 +974,7 @@ test('the Next Conversations browser and optional desktop use the real relay rou
 // The worker fixture the two Tasks History checks share: a running Task with live tool rows, one History row per terminal
 // state (one title that looks like markup, one long enough to truncate), a paged History, and a transcript that records
 // every explicit `details=1` read so "a collapsed row reads nothing" is a real assertion.
-function tasksFixture() {
+function tasksFixture({ delegated = false } = {}) {
   const state = {
     history: [
       { id: '1'.repeat(32), title: 'Old report', status: 'done', scheduled: false, blueprint: { id: 'review' },
@@ -1000,7 +1000,7 @@ function tasksFixture() {
       { name: 'read', status: 'error', output: 'No such file' },
     ],
   };
-  const reads = { lists: [], details: [], live: [] };
+  const reads = { lists: [], listPaths: [], details: [], live: [] };
   const pageSize = 2;
   function handler(req, res) {
     const url = new URL(req.url, 'http://127.0.0.1');
@@ -1010,9 +1010,12 @@ function tasksFixture() {
       if (path === '/v1/conversations') payload = { turns: [] };
       else if (path === '/v1/sessions') payload = { sessions: [] };
       else if (path === '/v1/tasks/events') payload = { events: state.events };
-      else if (path === '/v1/tasks') {
+      else if (delegated && path === '/v1/owner-workspace/counts') {
+        payload = { tasks: { running: 1, paused: 0 }, inbox: { questions: 0, reports: 0 } };
+      } else if (path === '/v1/tasks' || (delegated && path === '/v1/owner-workspace/tasks')) {
         const query = Object.fromEntries(url.searchParams);
         reads.lists.push(query);
+        reads.listPaths.push(path);
         const status = query.status ?? 'history';
         const matching = state.history.filter(row => status === 'history' || row.status === status);
         const offset = Number(query.cursor ?? 0);
@@ -1054,7 +1057,7 @@ test('Next Tasks History is one compact line per Task behind a native disclosure
   timeout: 90_000,
   skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
 }, async t => {
-  const fixture = tasksFixture();
+  const fixture = tasksFixture({ delegated: true });
   const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
   const { command, run, security } = await workspaceChromium(t);
   await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
@@ -1070,6 +1073,9 @@ test('Next Tasks History is one compact line per Task behind a native disclosure
   await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'workspace did not load');
   await run(`document.querySelector('#tasks-tab').click()`);
   await wait(`${historyRows}.length === 2`, 'the first History page did not load');
+  await wait(`document.querySelector('#tasks-tab [data-badge="running"]')?.textContent.trim() === '1'`,
+    'the sidebar did not render the counts only available on the delegated API');
+  assert.deepEqual([...new Set(fixture.reads.listPaths)], ['/v1/owner-workspace/tasks']);
 
   // 1. One line per Task, collapsed, with the recorded state on a cue and the title first.
   assert.deepEqual(await run(`[...${historyRows}].map(row => row.open)`), [false, false]);
@@ -1185,7 +1191,8 @@ test('Task rows and tool summaries share one status cue with accessible labels a
   };
   await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'workspace did not load');
   await run(`document.querySelector('#tasks-tab').click()`);
-  await wait(`${historyRows}.length === 2`, 'History did not load');
+  await wait(`${historyRows}.length === 2`, 'History did not fall back on the legacy worker');
+  assert.deepEqual([...new Set(fixture.reads.listPaths)], ['/v1/tasks']);
 
   // 1. Task rows: a green check for a recorded success and a red cross for a failure, each with its own label.
   const doneCue = `${historyRows}[0].querySelector(':scope > summary [role="img"]')`;

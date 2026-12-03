@@ -50,11 +50,15 @@ function opaqueRedirect() {
 }
 
 // The relay's answers for the routes the two app clients call, in the shapes they parse. A test can pass its own `answer`
-// to make one route refuse, fail or answer differently.
+// to make one route refuse, fail or answer differently. Both the Next workspace's own agent-workspace reads and the retained
+// routes answer the same shapes, so a test can choose which surface answers.
 export const relayAnswers = (path, init = {}) => {
   const method = init.method ?? "GET";
   if (path === "/api/session") return { body: { user: "owner", agent: "primary", via: "proxy", browser: false } };
+  if (path === "/api/agent-workspace/v1/counts") return { body: { tasks: { running: 0, paused: 0 }, inbox: { questions: 0, reports: 0 } } };
+  if (path.startsWith("/api/agent-workspace/v1/tasks?")) return { body: { active: [], history: [], blueprints: [] } };
   if (path.startsWith("/api/tasks?")) return { body: { active: [], history: [], blueprints: [] } };
+  if (path === "/api/workspace/counts") return { body: { tasks: { running: 0, paused: 0 }, inbox: { questions: 0, reports: 0 } } };
   if (path === "/api/turns" && method === "POST") return { body: { status: "pending", activity: "queued" } };
   if (path.startsWith("/api/turns/")) return { body: { status: "done", text: "Done." } };
   return { status: 404, body: { error: "Not found" } };
@@ -107,6 +111,9 @@ export function installWorkspaceEdge({ answer = relayAnswers } = {}) {
   };
 
   globalThis.fetch = async (path, init = {}) => {
+    // A browser does not send a request whose signal is already aborted; it rejects with the abort reason. This is what a
+    // panel's unmounted read or a hidden tab's cancelled poll looks like, and no route fallback may be built from it.
+    if (init.signal?.aborted) throw new DOMException("This operation was aborted", "AbortError");
     calls.push({ path, init });
     if (edge.expired) {
       // The gateway answers, so the relay is never reached; the browser's redirect mode then decides what the client sees.

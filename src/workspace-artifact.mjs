@@ -17,6 +17,15 @@ const SHA256 = /^[0-9a-f]{64}$/;
 const SIGNATURE = /^[A-Za-z0-9_-]{86}$/;
 const dependencies = ['package.json', 'package-lock.json'];
 const assetPaths = new Set(Object.keys(WORKSPACE_FILES).map(name => `src/web/${name}`));
+
+// Exactly one delegated read module is exempt from the backend fingerprint: its *implementation* may change without
+// invalidating a signed UI. Its versioned route contract is a separate file that stays in the hash, so a change to a
+// route, a field or a meaning still moves the fingerprint - and every other file under `src/` keeps its old coverage:
+// relay and worker entrypoints, protocol and wire modules, stores and their migrations, new modules, and the two
+// dependency manifests. There is no directory or wildcard exemption, and the exemption is not configurable.
+export const WORKSPACE_BACKEND_DELEGATED = 'src/owner-workspace.mjs';
+export const WORKSPACE_BACKEND_CONTRACT = 'src/owner-workspace-contract.mjs';
+const backendExempt = new Set([WORKSPACE_BACKEND_DELEGATED]);
 // The format string is inside the signed message, so a v2 manifest cannot be replayed as a formatless v1 manifest over
 // the same revision, backend and bundle id. A manifest without `format` keeps the exact v1 preimage it always had.
 const message = ({ format, revision, backend, bundleId }) => Buffer.from(format === undefined
@@ -28,11 +37,16 @@ const exact = (value, keys) => Boolean(value) && typeof value === 'object' && !A
 const isNext = artifact => Boolean(artifact) && typeof artifact === 'object' && !Array.isArray(artifact) &&
   artifact.format === WORKSPACE_NEXT_FORMAT;
 
-// A deliberately strict compatibility contract: only the six existing UI files may differ.
-// A green test against another revision's API is not evidence that the old API works.
+// A deliberately strict compatibility contract: only the six existing UI files and the one delegated read module's
+// implementation may differ. A green test against another revision's API is not evidence that the old API works.
 export function workspaceBackend(paths, read) {
+  // The implementation is only exempt together with the contract that pins its routes and field shapes. A tree that
+  // carries the implementation without the contract is not a compatibility contract at all, so it gets no fingerprint.
+  if (paths.includes(WORKSPACE_BACKEND_DELEGATED) && !paths.includes(WORKSPACE_BACKEND_CONTRACT)) {
+    throw new Error(`${WORKSPACE_BACKEND_DELEGATED} needs its versioned route contract in ${WORKSPACE_BACKEND_CONTRACT}.`);
+  }
   const hash = createHash('sha256');
-  for (const path of [...dependencies, ...paths.filter(path => path.startsWith('src/') && !assetPaths.has(path))].sort()) {
+  for (const path of [...dependencies, ...paths.filter(path => path.startsWith('src/') && !assetPaths.has(path) && !backendExempt.has(path))].sort()) {
     hash.update(JSON.stringify([path, createHash('sha256').update(read(path)).digest('hex')]) + '\n');
   }
   return hash.digest('hex');

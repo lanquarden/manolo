@@ -1071,6 +1071,81 @@ function capabilityInventory(value) {
   };
 }
 
+// A bounded, read-only delegation to the worker's own workspace API. The relay used to reshape every one of these reads in
+// this process, which meant a view owned by the pod could not change without a relay release. This prefix removes that
+// coupling: the relay owns exactly two things here - who the browser is, and the one transformation
+// `/api/agent-workspace/v1/<segments>` -> `/v1/owner-workspace/<segments>` - and the worker owns the routes, the filters and
+// the documents under it. There is deliberately no route or parameter vocabulary in this file: a canonical suffix this build
+// has never heard of is the worker's to answer or refuse, and a new worker route needs no relay release at all.
+const AGENT_WORKSPACE_PREFIX = '/api/agent-workspace';
+const AGENT_WORKSPACE_VERSION = 'v1';
+const AGENT_WORKSPACE_WORKER_PREFIX = '/v1/owner-workspace';
+// Canonical, ASCII, nonempty: nothing to percent-decode, no dot segment, no case folding and no empty segment, so a browser
+// cannot spell a worker path this process did not derive from its own fixed prefix. Depth and length are fixed and short.
+const AGENT_WORKSPACE_SEGMENT = /^[a-z0-9][a-z0-9-]{0,31}$/;
+const AGENT_WORKSPACE_MAX_SEGMENTS = 4;
+// The wire caps: a query longer than any read needs, and the same 1 MiB the relay's own Task list already allowed. Every
+// delegated read shares both, because how many routes exist is the worker's business and not a number in this table.
+const AGENT_WORKSPACE_MAX_QUERY = 2048;
+const AGENT_WORKSPACE_MAX_BYTES = 1_048_576;
+const reservedAgentWorkspace = path => path === AGENT_WORKSPACE_PREFIX || path.startsWith(`${AGENT_WORKSPACE_PREFIX}/`);
+
+// The query is re-serialized by URLSearchParams, so what the worker receives is this process's canonical encoding of the same
+// parameters - same keys, same order, same repeats, same values - and never the browser's bytes. Nothing here knows a
+// parameter name, which is what lets a worker add a filter without a relay edit.
+function agentWorkspaceQuery(search) {
+  if (search.length < 2) return '';
+  const canonical = new URLSearchParams(search).toString();
+  if (canonical === '') return '';
+  // Decoding can expand a raw query beyond the bound, so the canonical form is bounded too.
+  if (canonical.length > AGENT_WORKSPACE_MAX_QUERY) throw fail(414);
+  return `?${canonical}`;
+}
+
+// The reserved prefix is answered entirely here: the version, the segments or the method decide what the browser gets, and an
+// unrecognised one is this surface's own refusal rather than another route's guess. Only a canonical version-1 read reaches
+// the worker's owner-workspace namespace, and it reaches it with the relay's own credential and owner assertion.
+async function agentWorkspace(req, res, path, search, owner) {
+  const rest = path.slice(AGENT_WORKSPACE_PREFIX.length);
+  const segments = rest.startsWith('/') ? rest.slice(1).split('/') : [];
+  // A version is required and it is the only one this build serves: the bare prefix, a bare `/v1` and any other version are
+  // all 404 here, and none of them reaches a worker.
+  if (segments.length < 2 || segments[0] !== AGENT_WORKSPACE_VERSION) throw fail(404);
+  const suffix = segments.slice(1);
+  if (suffix.length > AGENT_WORKSPACE_MAX_SEGMENTS ||
+      !suffix.every(segment => AGENT_WORKSPACE_SEGMENT.test(segment))) throw fail(404);
+  // An over-long raw query is refused with 414 before it is parsed; the canonical form is bounded too, because decoding can
+  // expand it. Nothing about a parameter is interpreted here.
+  if (search.length > AGENT_WORKSPACE_MAX_QUERY) throw fail(414);
+  // The shape is settled before the method, so a malformed name is a 404 whatever the request asks: the namespace has no
+  // write of any kind, and every canonical name is a read this process will not perform for anything but GET.
+  if (req.method !== 'GET') return respond(res, 405, { error: 'Method not allowed' }, { allow: 'GET' });
+  // The same policy the legacy reads apply: an agent that hosts no work sessions has none of this state, and that is a 404
+  // rather than a delegated read. The worker re-checks the owner against its own set; the assertion is the relay's.
+  if (!workSessionsEnabled(owner.agent)) throw fail(404);
+  const query = agentWorkspaceQuery(search);
+  let payload;
+  try {
+    // The credential is the agent token this process holds and the assertion is the owner this relay established; neither is
+    // the browser's, and no header of the browser's request is carried across.
+    payload = await workerApi(owner.agent, `${AGENT_WORKSPACE_WORKER_PREFIX}/${suffix.join('/')}${query}`, {
+      owner: owner.name, maxBytes: AGENT_WORKSPACE_MAX_BYTES, timeout: 8000,
+    });
+  } catch (error) {
+    // What the worker says about this relay's credential is not something to forward as a browser's answer: a worker that
+    // refuses the agent token or the owner assertion is an outage here (503), never a 401/403 that would send an owner who is
+    // signed in to the sign-in page. A query the worker refuses is the caller's (400, exactly as the legacy read answered it),
+    // and a route the worker does not have - including one this build has never heard of - is that worker's 404. Everything
+    // else is a 503, keeping the protocol-skew body when that is what refused it.
+    const status = error?.statusCode;
+    throw status === 404 ? fail(404) : status === 400 ? fail(400) : fail(503, status === 503 ? error.body : undefined);
+  }
+  // The worker's answer is a single JSON object and nothing else. A list, a string, a null or a number is a contract this
+  // relay does not have with that worker, so it is a 503 rather than a body the workspace would be the first to interpret.
+  if (!isObject(payload)) throw fail(503);
+  return respond(res, 200, payload);
+}
+
 async function web(req, res, path, search = '') {
   if (path === '/login') {
     if (req.method === 'GET') return sendLogin(res, 200);
@@ -1103,6 +1178,9 @@ async function web(req, res, path, search = '') {
   // The Next experiment answers only `/next-workspace…`, only after the owner check above, and answers every path in that
   // prefix itself - including a 404 - so nothing unresolved can fall through to another surface.
   if (nextWorkspace?.handles(path)) return nextWorkspace.serve(req, res, path, search);
+  // The delegated owner-workspace surface, reserved under `/api/agent-workspace`: it is claimed before any other API route so
+  // nothing below can answer a path in it, and the browser comes through the owner check above like every other API read.
+  if (reservedAgentWorkspace(path)) return agentWorkspace(req, res, path, search, owner);
   if (req.method === 'GET' && path === '/api/session') {
     return respond(res, 200, { user: owner.name, agent: owner.agent, via: owner.via, browser: browserUrls.has(owner.agent) });
   }
