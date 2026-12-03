@@ -551,15 +551,20 @@ function relayQuestion(payload) {
 // reads - the same fields, bounded and type-checked, so a version skew or a bug in a worker cannot hand a template a value
 // it would dereference and cannot stream an unbounded body onto the page. A malformed answer is a 503, never a partial row.
 const isTaskId = value => typeof value === 'string' && /^[0-9a-f]{32}$/.test(value);
-// The summary of an item's mockup preview: a version, a frame count and an optional title. It is what a list or a detail
-// carries instead of the payload, and it is checked here like every other forwarded value - a version this relay does not
-// draw, a frame count outside the cap or a title that is not text means "no preview", never a partial one.
+// The summary of an item's mockup preview: a version, a frame count, how many stages carry a labelled pair, and an optional
+// title. It is what a list or a detail carries instead of the payload, and it is checked here like every other forwarded
+// value - a version this relay does not draw, a frame count outside the cap, a pair count that cannot belong to the frame
+// count or a title that is not text means "no preview", never a partial one. No asset id is part of it.
 const previewSummaryView = value => {
   if (!isObject(value) || value.version !== PREVIEW_VERSION) return undefined;
-  const { frames, title } = value;
+  const { frames, images, title } = value;
   if (!Number.isSafeInteger(frames) || frames < 1 || frames > MAX_PREVIEW_FRAMES) return undefined;
+  if (images !== undefined && (!Number.isSafeInteger(images) || images < 0 || images > frames)) return undefined;
   if (title !== undefined && !isText(title)) return undefined;
-  return { version: PREVIEW_VERSION, frames, ...(title !== undefined && { title: title.slice(0, MAX_PREVIEW_TITLE) }) };
+  return {
+    version: PREVIEW_VERSION, frames, ...(images !== undefined && { images }),
+    ...(title !== undefined && { title: title.slice(0, MAX_PREVIEW_TITLE) }),
+  };
 };
 const isTaskItem = item => isObject(item) && isTaskId(item.id) && ['question', 'report'].includes(item.kind) &&
   typeof item.prompt === 'string';

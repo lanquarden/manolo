@@ -620,7 +620,7 @@ export function openTaskStore(db) {
       if (!row) return undefined;
       const preview = storedInboxPreview(row.item_preview);
       if (!preview || !previewImageRefs(preview).includes(assetId)) return undefined;
-      return { mime: row.mime, width: Number(row.width), height: Number(row.height), data: row.data };
+      return { mime: row.mime, width: Number(row.width), height: Number(row.height), data: Buffer.from(row.data) };
     },
 
     // Whether this Task captured that picture. The attach gate's own question, answered without reading bytes: a Task child
