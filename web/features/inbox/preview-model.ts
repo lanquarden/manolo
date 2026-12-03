@@ -11,8 +11,8 @@
 // its own pin file and no import path into `src/`; a test asserts the two lists agree.
 
 export const PREVIEW_VERSION = 1;
-export const MAX_PREVIEW_BYTES = 12 * 1024;
-export const MAX_PREVIEW_FRAMES = 4;
+export const MAX_PREVIEW_BYTES = 16 * 1024;
+export const MAX_PREVIEW_FRAMES = 16;
 export const MAX_PREVIEW_FRAME_BLOCKS = 12;
 export const MAX_PREVIEW_BLOCKS = 24;
 export const MAX_PREVIEW_TITLE = 120;
@@ -21,6 +21,18 @@ export const MAX_PREVIEW_LABEL = 40;
 export const MAX_PREVIEW_TEXT = 400;
 export const MAX_PREVIEW_ITEM = 200;
 export const MAX_PREVIEW_ITEMS = 6;
+export const MAX_PREVIEW_ALT = 200;
+export const MAX_PREVIEW_FRAME_IMAGES = 2;
+export const MAX_PREVIEW_IMAGES = 32;
+export const MAX_PREVIEW_MERMAID_SOURCE = 1500;
+export const MAX_PREVIEW_DIAGRAMS = 2;
+export const PREVIEW_IMAGE_ROLES = ["before", "after"] as const;
+
+export type PreviewImageRole = (typeof PREVIEW_IMAGE_ROLES)[number];
+
+// One side of a stage's labelled pair. `asset` is a 32-hex id the pod minted from a capture of the Task's own browser; this
+// side never builds one, and `previewAssetPath` is the only thing that turns it into a request.
+export type PreviewImage = { asset: string; label?: string; alt: string };
 
 export type PreviewBlock =
   | { kind: "heading"; text: string }
@@ -28,14 +40,18 @@ export type PreviewBlock =
   | { kind: "panel"; title?: string; text: string }
   | { kind: "list"; items: string[] }
   | { kind: "button"; label: string }
-  | { kind: "divider" };
+  | { kind: "divider" }
+  // A Mermaid diagram, carried as bounded source text. The renderer draws it with the workspace's own sanitizer, and the
+  // source itself is the text alternative when that fails.
+  | { kind: "mermaid"; title?: string; source: string };
 
-export type PreviewFrame = { label: string; blocks: PreviewBlock[] };
+export type PreviewFrame = { label: string; blocks: PreviewBlock[]; images?: Record<PreviewImageRole, PreviewImage> };
 
 export type Preview = { title?: string; caption?: string; frames: PreviewFrame[] };
 
-// What a list or a detail row carries instead of the payload: enough to offer "Preview · 2 frames".
-export type PreviewSummary = { version: number; frames: number; title?: string };
+// What a list or a detail row carries instead of the payload: enough to offer "Preview · 2 frames". `images` is the number
+// of stages that carry a labelled pair - a count, never an asset id.
+export type PreviewSummary = { version: number; frames: number; images?: number; title?: string };
 
 const BLOCK_FIELDS: Record<string, string[]> = {
   heading: ["kind", "text"],
@@ -44,7 +60,9 @@ const BLOCK_FIELDS: Record<string, string[]> = {
   list: ["kind", "items"],
   button: ["kind", "label"],
   divider: ["kind"],
+  mermaid: ["kind", "title", "source"],
 };
+const ASSET_ID = /^[0-9a-f]{32}$/;
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -94,9 +112,41 @@ function parseBlock(raw: unknown, where: string): PreviewBlock {
     }
     case "button":
       return { kind: "button", label: text(raw.label, MAX_PREVIEW_LABEL, `${where}.label`) };
+    case "mermaid":
+      return {
+        kind: "mermaid",
+        ...(raw.title !== undefined && { title: text(raw.title, MAX_PREVIEW_TITLE, `${where}.title`) }),
+        source: text(raw.source, MAX_PREVIEW_MERMAID_SOURCE, `${where}.source`),
+      };
     default:
       return { kind: "divider" };
   }
+}
+
+function parseImage(raw: unknown, where: string): PreviewImage {
+  if (!isObject(raw)) throw new Error(`Unexpected preview: ${where} is not an object`);
+  onlyFields(raw, ["asset", "label", "alt"], where);
+  if (typeof raw.asset !== "string" || !ASSET_ID.test(raw.asset)) {
+    throw new Error(`Unexpected preview: ${where}.asset is not an image id`);
+  }
+  return {
+    asset: raw.asset,
+    ...(raw.label !== undefined && { label: text(raw.label, MAX_PREVIEW_LABEL, `${where}.label`) }),
+    alt: text(raw.alt, MAX_PREVIEW_ALT, `${where}.alt`),
+  };
+}
+
+// A pair is both sides or none, exactly as the pod decides: a half pair would draw a comparison with a side the reader
+// cannot tell is missing.
+function parseImages(raw: unknown, where: string): Record<PreviewImageRole, PreviewImage> {
+  if (!isObject(raw)) throw new Error(`Unexpected preview: ${where} is not an object`);
+  onlyFields(raw, PREVIEW_IMAGE_ROLES, where);
+  const images = {} as Record<PreviewImageRole, PreviewImage>;
+  for (const role of PREVIEW_IMAGE_ROLES) {
+    if (!Object.hasOwn(raw, role)) throw new Error(`Unexpected preview: ${where} is not a complete pair`);
+    images[role] = parseImage(raw[role], `${where}.${role}`);
+  }
+  return images;
 }
 
 // A preview payload, or a thrown error the panel words as "this preview could not be shown". Unknown fields, unknown block
@@ -110,15 +160,23 @@ export function parsePreview(raw: unknown): Preview {  if (!isObject(raw)) throw
   const frames = raw.frames.map((frame, index): PreviewFrame => {
     const where = `frame ${index + 1}`;
     if (!isObject(frame)) throw new Error(`Unexpected preview: ${where} is not an object`);
-    onlyFields(frame, ["label", "blocks"], where);
+    onlyFields(frame, ["label", "blocks", "images"], where);
     const label = frame.label === undefined ? `Frame ${index + 1}` : text(frame.label, MAX_PREVIEW_LABEL, `${where}.label`);
     if (!Array.isArray(frame.blocks) || frame.blocks.length > MAX_PREVIEW_FRAME_BLOCKS) {
       throw new Error(`Unexpected preview: ${where}.blocks is out of bounds`);
     }
-    return { label, blocks: frame.blocks.map((block, at) => parseBlock(block, `${where} block ${at + 1}`)) };
+    return {
+      label,
+      blocks: frame.blocks.map((block, at) => parseBlock(block, `${where} block ${at + 1}`)),
+      ...(frame.images !== undefined && { images: parseImages(frame.images, `${where}.images`) }),
+    };
   });
   const blocks = frames.reduce((total, frame) => total + frame.blocks.length, 0);
   if (blocks === 0 || blocks > MAX_PREVIEW_BLOCKS) throw new Error("Unexpected preview: blocks is out of bounds");
+  const diagrams = frames.reduce((total, frame) => total + frame.blocks.filter(block => block.kind === "mermaid").length, 0);
+  if (diagrams > MAX_PREVIEW_DIAGRAMS) throw new Error("Unexpected preview: diagrams is out of bounds");
+  const images = frames.reduce((total, frame) => total + (frame.images ? PREVIEW_IMAGE_ROLES.length : 0), 0);
+  if (images > MAX_PREVIEW_IMAGES) throw new Error("Unexpected preview: images is out of bounds");
   const preview: Preview = {
     ...(raw.title !== undefined && { title: text(raw.title, MAX_PREVIEW_TITLE, "preview.title") }),
     ...(raw.caption !== undefined && { caption: text(raw.caption, MAX_PREVIEW_CAPTION, "preview.caption") }),
@@ -137,12 +195,15 @@ export function parsePreview(raw: unknown): Preview {  if (!isObject(raw)) throw
 // know how to draw must not be drawn by this one.
 export function parsePreviewSummary(raw: unknown): PreviewSummary | undefined {
   if (!isObject(raw) || raw.version !== PREVIEW_VERSION) return undefined;
-  const { frames, title } = raw;
+  const { frames, images, title } = raw;
   if (typeof frames !== "number" || !Number.isSafeInteger(frames) || frames < 1 || frames > MAX_PREVIEW_FRAMES) return undefined;
+  if (images !== undefined && (typeof images !== "number" || !Number.isSafeInteger(images) || images < 0 || images > frames)) {
+    return undefined;
+  }
   if (title !== undefined && (typeof title !== "string" || clean(title).trim().length === 0 || title.length > MAX_PREVIEW_TITLE)) {
     return undefined;
   }
-  return { version: PREVIEW_VERSION, frames, ...(title !== undefined && { title: clean(title) }) };
+  return { version: PREVIEW_VERSION, frames, ...(images !== undefined && { images }), ...(title !== undefined && { title: clean(title) }) };
 }
 
 // The owner-scoped read. Both halves are ids the server sent, and the route resolves the pair against the owner's own
@@ -150,6 +211,23 @@ export function parsePreviewSummary(raw: unknown): PreviewSummary | undefined {
 export function previewPath(taskId: string, itemId: string): string | undefined {
   if (!/^[0-9a-f]{32}$/.test(taskId) || !/^[0-9a-f]{32}$/.test(itemId)) return undefined;
   return `/api/tasks/${taskId}/inbox/${itemId}/preview`;
+}
+
+// One picture of one stage: the same pair of ids the card was rendered for, and an id the payload named. A stage's images
+// are requested when that stage is drawn and at no other time, so an unopened preview and an unseen stage cost nothing.
+export function previewAssetPath(taskId: string, itemId: string, assetId: string): string | undefined {
+  if (!/^[0-9a-f]{32}$/.test(taskId) || !/^[0-9a-f]{32}$/.test(itemId) || !ASSET_ID.test(assetId)) return undefined;
+  return `/api/tasks/${taskId}/inbox/${itemId}/preview/${assetId}`;
+}
+
+// Which trusted control chooses a stage: a radio group while its labels stay readable, a labelled select beyond that. Both
+// are drawn by the workspace; a preview cannot add, replace or drive one.
+export function stageSelector(frames: number): "radio" | "select" {
+  return frames > 6 ? "select" : "radio";
+}
+
+export function imageRoleLabel(role: PreviewImageRole, image: PreviewImage): string {
+  return image.label ?? (role === "before" ? "Before" : "After");
 }
 
 export function frameCountLabel(frames: number): string {

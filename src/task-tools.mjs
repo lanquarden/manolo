@@ -6,7 +6,7 @@ import {
 } from '@earendil-works/pi-durable';
 import { getSupportedThinkingLevels } from '@earendil-works/pi-ai';
 import { GITHUB_OPERATING_POLICY, githubRepository, validatePullRequestEvidence } from './github-policy.mjs';
-import { normaliseInboxPreview, redactInboxPreview } from './inbox-preview.mjs';
+import { normaliseInboxPreview, previewImageRefs, redactInboxPreview } from './inbox-preview.mjs';
 import { submissionIdentity } from './task-store.mjs';
 import { generationRetry, toolActivity } from './live-tool-activity.mjs';
 import { conversationTranscript, validToolImage } from './tool-transcript.mjs';
@@ -120,7 +120,8 @@ const idempotency = (...parts) => createHash('sha256').update(JSON.stringify(par
 // a pinned revision for the child's workspace and exact tool names (throwing if the revision cannot be read).
 export function installTasks(registry, {
   store, scopeOfTurn, scopeOfOwner, cfg, model, thinkingLevel, models, profiles = new Map(), Turns, redact,
-  blueprints = new Map(), taskGit, activeGlobalContext, readGlobalContext, subscriptionUsage, now = () => Date.now(),
+  blueprints = new Map(), taskGit, activeGlobalContext, readGlobalContext, subscriptionUsage, captureScreenshot,
+  now = () => Date.now(),
 }) {
   let harness;
   // A watcher belongs to one admitted submission, not to an execution identity. A continued execution that admits a newer
@@ -394,16 +395,49 @@ export function installTasks(registry, {
   });
 
   // The shape of a mockup preview, spelled out where the model reads it. It is prose plus a loose object schema on purpose:
-  // the authority is `normaliseInboxPreview`, whose refusals name the exact rule, and a provider-side schema must never be
-  // the thing that decides what this workspace renders.
+  // the authority is `normaliseInboxPreview`, whose refusals name the exact rule, and a provider-side schema must never
+  // be the thing that decides what this workspace renders.
   const PREVIEW_GUIDE = 'Optionally attach preview to show a small static mockup of the layout beside the prompt: ' +
-    '{title?, caption?, frames: [{label?, blocks: [...]}]}, at most 4 frames and 24 blocks in total, under 12 KiB. ' +
-    'Block kinds are heading{text}, text{text}, panel{title?, text}, list{items: [text]}, button{label} and divider{}. ' +
-    'button draws a static control-shaped label - it is not a working button. A preview is data, not HTML: there are no ' +
-    'links, images, URLs, styles, scripts, file paths or forms anywhere in it, an unknown field is refused, and every ' +
-    'string is length-capped (title 120, caption 500, text 400, label 40, list item 200, up to 6 list items). Use frames ' +
-    'for a before/after or stage comparison and title and caption to say what it shows; the prompt text remains the whole ' +
-    'item. A preview that breaks a rule is refused instead of being trimmed, so keep it small.';
+    '{title?, caption?, frames: [{label?, blocks: [...], images?}]}, at most 16 frames and 24 blocks in total, under 16 KiB. ' +
+    'Block kinds are heading{text}, text{text}, panel{title?, text}, list{items: [text]}, button{label}, divider{} and ' +
+    'mermaid{title?, source}. button draws a static control-shaped label - it is not a working button; mermaid draws a ' +
+    'bounded diagram from its source text with the workspace\'s own sanitizer (no SVG or HTML is accepted), at most 2 per ' +
+    'preview. images is a labelled before/after pair for one stage: {before: {asset, alt, label?}, after: {asset, alt, label?}}, ' +
+    'where each asset is an id returned by the preview_image tool (a screenshot of the shared browser; never a path or a URL), ' +
+    'and alt is the text a reader who cannot see the picture needs. A preview is data, not HTML: there are no links, styles, ' +
+    'scripts, file paths or forms anywhere in it, an unknown field is refused, and every string is length-capped (title 120, ' +
+    'caption 500, text 400, label 40, alt 200, list item 200, up to 6 list items, mermaid source 1500). Use frames for a ' +
+    'before/after or stage comparison and title and caption to say what it shows; the prompt text remains the whole item. A ' +
+    'preview that breaks a rule is refused instead of being trimmed, so keep it small.';
+
+  // A screenshot for the preview, and nothing else. The bytes never go to the model: the capture is validated, stored beside
+  // the ledger and named by a scoped id, so the tool result carries a reference a report can use and no picture at all - no
+  // image content in the prompt, the tool history, the transcript or a log. `captureScreenshot` is the pod's own trusted
+  // browser, injected by the process that owns it; a pod without one does not offer the tool.
+  const previewImage = captureScreenshot && defineTool({
+    name: 'preview_image', callers: ['model'], replay: 'unsafe',
+    description: 'Capture what the shared agent browser is showing as a preview image for post_inbox. Returns an asset id, ' +
+      'not the picture: use it as images.before.asset or images.after.asset of one preview frame, with alt text. The ' +
+      'screenshot is bounded and stored beside this Task; nothing about it appears in this result or in the transcript.',
+    parameters: schema({}),
+    async execute(_args, api, ctx) {
+      const run = await api.commit(tx => readRun(api, tx), ctx);
+      if (run.yielded !== undefined) return toolResult({ error: 'This execution already yielded; no capture was taken.' }, true);
+      let capture;
+      try {
+        capture = await captureScreenshot({ signal: ctx?.abortSignal });
+      } catch (error) {
+        return toolResult({ error: `The browser capture failed; no preview image was stored. ${boundedPlain(String(error?.message ?? ''), MAX_NOTE)}`.trim() }, true);
+      }
+      try {
+        const asset = store.putPreviewAsset({ taskId: run.taskId, bytes: capture.bytes, mime: capture.mime, now: now() });
+        // Only what a report needs to reference it: an id and its own dimensions. No bytes, no data URL, no thumbnail.
+        return toolResult({ asset: asset.assetId, width: asset.width, height: asset.height });
+      } catch (error) {
+        return toolResult({ error: error?.message ?? 'The preview image could not be stored.' }, true);
+      }
+    },
+  });
 
   // The one fixed refusal the harness records for a call rejected before `execute()` ran. It names the rule and nothing the
   // caller wrote: the harness's own "Validation failed … Received arguments:" text quotes the whole call, preview included,
@@ -467,6 +501,15 @@ export function installTasks(registry, {
       const run = await api.commit(tx => readRun(api, tx), ctx);
       if (run.yielded !== undefined && run.yielded !== api.taskId) {
         return toolResult({ error: 'This execution already yielded; no Inbox item was opened.' }, true);
+      }
+      // A picture in a payload is a reference to something this Task captured itself. The check is here as well as in the
+      // ledger, because the message a Task child reads should name the fix; the ledger's own gate is what makes it true.
+      if (attached) {
+        for (const assetId of previewImageRefs(attached)) {
+          if (!store.previewAssetOwner(run.taskId, assetId)) {
+            return toolResult({ error: 'A preview image in this preview was not captured for this Task. Use preview_image and its asset id.' }, true);
+          }
+        }
       }
       let parked;
       try {
@@ -639,7 +682,7 @@ export function installTasks(registry, {
   });
   const worker = defineExtension({
     name: 'manolo-task-worker',
-    tools: [reportProgress, postInbox, finishTask],
+    tools: [reportProgress, postInbox, finishTask, ...(previewImage ? [previewImage] : [])],
     hooks: [guard],
   });
   registry.install(orchestrator);

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  MAX_PREVIEW_BLOCKS,
   MAX_PREVIEW_BYTES,
   MAX_PREVIEW_FRAMES,
   MAX_PREVIEW_FRAME_BLOCKS,
@@ -82,8 +83,8 @@ test("a payload that breaks the contract is refused rather than drawn", () => {
     // budget is the pod's binding limit, and this parser refuses exactly the same values. The characters are two bytes each,
     // so the count is UTF-8 bytes and not JavaScript string length.
     ["a payload over the wire budget", {
-      frames: Array.from({ length: MAX_PREVIEW_FRAMES }, () => ({
-        blocks: Array.from({ length: MAX_PREVIEW_FRAME_BLOCKS / 2 }, () => ({ kind: "text", text: "é".repeat(MAX_PREVIEW_TEXT) })),
+      frames: Array.from({ length: MAX_PREVIEW_BLOCKS / MAX_PREVIEW_FRAME_BLOCKS }, () => ({
+        blocks: Array.from({ length: MAX_PREVIEW_FRAME_BLOCKS }, () => ({ kind: "text", text: "é".repeat(MAX_PREVIEW_TEXT) })),
       })),
     }],
   ];
@@ -93,7 +94,7 @@ test("a payload that breaks the contract is refused rather than drawn", () => {
 
   // The budget is measured on the parsed value, in UTF-8 bytes of the same JSON the pod measures. A payload that is inside
   // it is drawn; a payload one block over it is not.
-  assert.equal(MAX_PREVIEW_BYTES, 12 * 1024);
+  assert.equal(MAX_PREVIEW_BYTES, 16 * 1024);
   const blocks = (count, text) => Array.from({ length: count }, () => ({ kind: "text", text }));
   const fits = { frames: [{ label: "One", blocks: blocks(MAX_PREVIEW_FRAME_BLOCKS, "x".repeat(MAX_PREVIEW_TEXT)) }] };
   assert.ok(new TextEncoder().encode(JSON.stringify(parsePreview(fits))).length <= MAX_PREVIEW_BYTES);
