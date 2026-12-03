@@ -23,6 +23,7 @@ export async function workspaceChromium(t) {
 
   const waiting = new Map();
   const security = [];
+  const requests = [];
   let nextId = 0;
   let buffer = '';
   let stopped;
@@ -41,6 +42,11 @@ export async function workspaceChromium(t) {
       const { id, result, error, method, params } = JSON.parse(buffer.slice(0, end));
       buffer = buffer.slice(end + 1);
       if (method === 'Log.entryAdded' && params?.entry?.source === 'security') security.push(params.entry.text);
+      // Every request the page made, as the browser saw it. A test that claims "nothing left this origin" needs the
+      // browser's own list, not a promise the page's code keeps.
+      if (method === 'Network.requestWillBeSent' && typeof params?.request?.url === 'string') {
+        requests.push({ url: params.request.url, type: params.type ?? params.initiator?.type });
+      }
       waiting.get(id)?.(error ? new Error(error.message) : null, result);
       waiting.delete(id);
     }
@@ -70,5 +76,5 @@ export async function workspaceChromium(t) {
     assert.ok(!exceptionDetails, result?.description ?? 'page exception');
     return result.value;
   };
-  return { command, run, security };
+  return { command, run, security, requests };
 }

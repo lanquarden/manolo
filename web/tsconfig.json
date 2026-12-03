@@ -15,6 +15,10 @@
     "moduleResolution": "bundler",
     "resolveJsonModule": true,
     "isolatedModules": true,
+    // Explicit `.ts` import specifiers let a module that `node --test` loads directly (`features/**/model.ts` under Node's
+    // type stripping) share one runtime helper with the browser bundle instead of resolving only through the bundler. It is
+    // safe because nothing here emits: `next build` compiles the same specifiers and `noEmit` stays on.
+    "allowImportingTsExtensions": true,
     "jsx": "react-jsx",
     "incremental": true,
     "plugins": [

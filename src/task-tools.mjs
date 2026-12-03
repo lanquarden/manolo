@@ -6,6 +6,7 @@ import {
 } from '@earendil-works/pi-durable';
 import { getSupportedThinkingLevels } from '@earendil-works/pi-ai';
 import { GITHUB_OPERATING_POLICY, githubRepository, validatePullRequestEvidence } from './github-policy.mjs';
+import { normaliseInboxPreview } from './inbox-preview.mjs';
 import { submissionIdentity } from './task-store.mjs';
 import { generationRetry, toolActivity } from './live-tool-activity.mjs';
 import { conversationTranscript, validToolImage } from './tool-transcript.mjs';
@@ -392,13 +393,34 @@ export function installTasks(registry, {
     },
   });
 
+  // The shape of a mockup preview, spelled out where the model reads it. It is prose plus a loose object schema on purpose:
+  // the authority is `normaliseInboxPreview`, whose refusals name the exact rule, and a provider-side schema must never be
+  // the thing that decides what this workspace renders.
+  const PREVIEW_GUIDE = 'Optionally attach preview to show a small static mockup of the layout beside the prompt: ' +
+    '{title?, caption?, frames: [{label?, blocks: [...]}]}, at most 4 frames and 24 blocks in total, under 12 KiB. ' +
+    'Block kinds are heading{text}, text{text}, panel{title?, text}, list{items: [text]}, button{label} and divider{}. ' +
+    'button draws a static control-shaped label - it is not a working button. A preview is data, not HTML: there are no ' +
+    'links, images, URLs, styles, scripts, file paths or forms anywhere in it, an unknown field is refused, and every ' +
+    'string is length-capped (title 120, caption 500, text 400, label 40, list item 200, up to 6 list items). Use frames ' +
+    'for a before/after or stage comparison and title and caption to say what it shows; the prompt text remains the whole ' +
+    'item. A preview that breaks a rule is refused instead of being trimmed, so keep it small.';
+
   const postInbox = defineTool({
     name: 'post_inbox', callers: ['model'], replay: 'safe',
-    description: 'Open one typed Inbox item and park this Task until the owner responds. kind "question" asks for an answer; kind "report" asks for a review. Returns the response when it arrives. This is a yield boundary: end side-effectful work and let the call wait.',
-    parameters: schema({ kind: { enum: ['question', 'report'] }, prompt: textField(MAX_PROMPT) }),
-    async execute({ kind, prompt }, api, ctx) {
+    description: `Open one typed Inbox item and park this Task until the owner responds. kind "question" asks for an answer; kind "report" asks for a review. Returns the response when it arrives. This is a yield boundary: end side-effectful work and let the call wait. ${PREVIEW_GUIDE}`,
+    parameters: schema({
+      kind: { enum: ['question', 'report'] },
+      prompt: textField(MAX_PROMPT),
+      preview: { type: 'object', description: PREVIEW_GUIDE },
+    }, ['kind', 'prompt']),
+    async execute({ kind, prompt, preview }, api, ctx) {
       prompt = boundedPlain(redact(prompt), MAX_PROMPT).trim();
       if (!prompt) throw new Error('A non-empty prompt is required.');
+      // Validate before anything is written, so a refused preview names its rule and opens no item at all.
+      let attached;
+      if (preview !== undefined) {
+        try { attached = normaliseInboxPreview(preview); } catch (error) { return toolResult({ error: error.message }, true); }
+      }
       const run = await api.commit(tx => readRun(api, tx), ctx);
       if (run.yielded !== undefined && run.yielded !== api.taskId) {
         return toolResult({ error: 'This execution already yielded; no Inbox item was opened.' }, true);
@@ -408,7 +430,7 @@ export function installTasks(registry, {
         // A park suspends the Task, so it names its admission for the same reason a finish does.
         const execution = await harness.snapshot(TaskExecution, run.taskId, context).catch(() => undefined);
         parked = store.park({
-          taskId: run.taskId, executionId: run.executionId, kind, prompt,
+          taskId: run.taskId, executionId: run.executionId, kind, prompt, preview: attached,
           submissionId: execution?.submissionId,
           key: idempotency('inbox', run.taskId, api.taskId), now: now(),
         });

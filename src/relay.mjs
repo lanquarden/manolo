@@ -22,6 +22,7 @@ import {
   MAX_TASK_TITLE, MAX_TASK_INPUT, MAX_TASK_PROMPT, MAX_TASK_NOTE, MAX_TASK_SUMMARY,
   MAX_TASK_LIST, MAX_TASK_ITEMS, MAX_TASK_PROGRESS,
 } from './view-limits.mjs';
+import { MAX_PREVIEW_BYTES, MAX_PREVIEW_FRAMES, MAX_PREVIEW_TITLE, PREVIEW_VERSION, normaliseInboxPreview } from './inbox-preview.mjs';
 import { createTelegramTransport } from './telegram.mjs';
 import {
   DOCUMENT_FAILURE_TEXT, DOCUMENT_NO_TOOLS_TEXT, DOCUMENT_REMOTE_WORKSPACE_TEXT, documentName, documentRelativePath,
@@ -549,18 +550,30 @@ function relayQuestion(payload) {
 // reads - the same fields, bounded and type-checked, so a version skew or a bug in a worker cannot hand a template a value
 // it would dereference and cannot stream an unbounded body onto the page. A malformed answer is a 503, never a partial row.
 const isTaskId = value => typeof value === 'string' && /^[0-9a-f]{32}$/.test(value);
+// The summary of an item's mockup preview: a version, a frame count and an optional title. It is what a list or a detail
+// carries instead of the payload, and it is checked here like every other forwarded value - a version this relay does not
+// draw, a frame count outside the cap or a title that is not text means "no preview", never a partial one.
+const previewSummaryView = value => {
+  if (!isObject(value) || value.version !== PREVIEW_VERSION) return undefined;
+  const { frames, title } = value;
+  if (!Number.isSafeInteger(frames) || frames < 1 || frames > MAX_PREVIEW_FRAMES) return undefined;
+  if (title !== undefined && !isText(title)) return undefined;
+  return { version: PREVIEW_VERSION, frames, ...(title !== undefined && { title: title.slice(0, MAX_PREVIEW_TITLE) }) };
+};
 const isTaskItem = item => isObject(item) && isTaskId(item.id) && ['question', 'report'].includes(item.kind) &&
   typeof item.prompt === 'string';
 const taskItemView = item => {
   if (!isTaskItem(item) || !['open', 'answered', 'declined', 'cancelled', 'fenced'].includes(item.status)) return;
   // `taskId` is part of the Inbox list's shape, not of a Task's own item rows, so it is passed through when the worker sends
   // it and never required here. The Inbox projection validates it separately.
+  const preview = previewSummaryView(item.preview);
   return {
     id: item.id, ...(isTaskId(item.taskId) && { taskId: item.taskId }),
     kind: item.kind, prompt: item.prompt.slice(0, MAX_TASK_PROMPT), status: item.status,
     ...(typeof item.response === 'string' && { response: item.response.slice(0, MAX_TASK_INPUT) }),
     ...(clipText(item.respondedAt, 40) !== undefined && { respondedAt: item.respondedAt.slice(0, 40) }),
     ...(clipText(item.deliveredAt, 40) !== undefined && { deliveredAt: item.deliveredAt.slice(0, 40) }),
+    ...(preview && { preview }),
     ...(clipText(item.createdAt, 40) !== undefined && { createdAt: item.createdAt.slice(0, 40) }),
   };
 };
@@ -609,12 +622,15 @@ function taskRowView(row, detail = false) {
 // reads. The pod sends the list already filtered by `open`; this only validates and bounds what it forwards.
 function relayTaskItems(payload) {
   if (!payload || typeof payload !== 'object' || !Array.isArray(payload.items)) throw fail(503);
-  return payload.items.slice(0, MAX_TASK_ITEMS).flatMap(item => (isTaskItem(item) && isTaskId(item.taskId) && typeof item.createdAt === 'string'
-    ? [{
+  return payload.items.slice(0, MAX_TASK_ITEMS).flatMap(item => {
+    if (!isTaskItem(item) || !isTaskId(item.taskId) || typeof item.createdAt !== 'string') return [];
+    const preview = previewSummaryView(item.preview);
+    return [{
       id: item.id, taskId: item.taskId, taskTitle: clipText(item.taskTitle, MAX_TASK_TITLE) ?? '',
       kind: item.kind, prompt: item.prompt.slice(0, MAX_TASK_PROMPT), createdAt: item.createdAt.slice(0, 40),
-    }]
-    : []));
+      ...(preview && { preview }),
+    }];
+  });
 }
 // The sidebar's counts. They are the pod's own aggregates over the owner's scope, so this is only a shape check: an
 // answer with a missing or impossible number is a 503 and never a zero. A zero is a fact the workspace is allowed to show;
@@ -1261,6 +1277,19 @@ async function web(req, res, path, search = '') {
       owner: owner.name, maxBytes: 1_048_576, timeout: 8000,
     });
     return respond(res, 200, details ? relayTaskTranscript(payload) : relayTaskDetail(payload));
+  }
+  // One item's mockup preview, opened from the reference a card carries (`{ version, frames, title? }`) and never from a
+  // path or URL the browser invented. It is a read of its own so routine Inbox and Task reads stay small, and the relay
+  // validates the pod's answer itself before the browser sees it: the workspace's parser is the second check, not the first.
+  const taskPreview = /^\/api\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/preview$/.exec(path);
+  if (req.method === 'GET' && taskPreview) {
+    if (!workSessionsEnabled(owner.agent)) throw fail(404);
+    const payload = await workerApi(owner.agent, `/v1/tasks/${taskPreview[1]}/inbox/${taskPreview[2]}/preview`, {
+      owner: owner.name, maxBytes: MAX_PREVIEW_BYTES * 2, timeout: 8000,
+    });
+    let preview;
+    try { preview = normaliseInboxPreview(payload?.preview); } catch { throw fail(503); }
+    return respond(res, 200, { preview });
   }
   const session = /^\/api\/sessions(?:\/([A-Za-z0-9_-]{1,128}))?$/.exec(path);
   if (req.method === 'GET' && session) return respond(res, 200, await workerSessions(owner, session[1]));

@@ -3,7 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer, request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1239,4 +1239,374 @@ test('Task rows and tool summaries share one status cue with accessible labels a
   assert.equal(await run(`${transcript}.querySelector(':scope > summary [role="img"]').dataset.status`), 'failure');
   assert.equal(await run(`${transcript}.querySelector(':scope > summary [role="img"]').getAttribute('aria-label')`), 'Tool round: Failed');
   assert.deepEqual(security, []);
+});
+
+// The worker fixture the Inbox mockup check drives: an open report with a two-frame mockup, one report with no preview at
+// all (the shape every item had before this feature), and one whose preview read fails. Every preview read is recorded, so
+// "nothing is read until it is opened" is an assertion and not a promise.
+function inboxPreviewFixture() {
+  const TASK = 'a'.repeat(32);
+  const ids = { mockup: '1'.repeat(32), plain: '2'.repeat(32), broken: '3'.repeat(32) };
+  const state = {
+    ids,
+    items: [
+      { id: ids.mockup, taskId: TASK, taskTitle: 'Billing mockup', kind: 'report',
+        prompt: 'Compare the two frames before I continue.', createdAt: '2026-01-02T09:00:00.000Z',
+        preview: { version: 1, frames: 2, title: 'Billing panel' } },
+      { id: ids.plain, taskId: TASK, taskTitle: 'Plain report', kind: 'report',
+        prompt: 'No picture here, just the text.', createdAt: '2026-01-01T09:00:00.000Z' },
+      { id: ids.broken, taskId: TASK, taskTitle: 'Broken preview', kind: 'report',
+        prompt: 'The mockup cannot be read.', createdAt: '2026-01-03T09:00:00.000Z',
+        preview: { version: 1, frames: 1, title: 'Unavailable' } },
+    ],
+    // A block whose text looks like markup is ordinary text: it proves the renderer draws characters, not HTML, in a real
+    // browser rather than only in the renderer's source.
+    preview: {
+      title: 'Billing panel',
+      caption: 'One invoice, then two.',
+      frames: [
+        { label: 'Before', blocks: [
+          { kind: 'heading', text: 'Billing' },
+          { kind: 'text', text: '<b>bold</b> & <img src=x onerror="alert(1)">' },
+          { kind: 'button', label: 'Save' },
+        ] },
+        { label: 'After', blocks: [
+          { kind: 'panel', title: 'Saved', text: 'Two invoices are listed.' },
+          { kind: 'list', items: ['March', 'April'] },
+          { kind: 'divider' },
+        ] },
+      ],
+    },
+  };
+  const reads = { previews: [], responds: [] };
+  function handler(req, res) {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const path = url.pathname;
+    const send = (payload, code = 200) => {
+      res.writeHead(code, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    };
+    if (req.headers['x-manolo-owner'] !== 'owner') return send({ error: 'not_found' }, 404);
+    if (path === '/v1/conversations') return send({ turns: [] });
+    if (path === '/v1/tasks/events') return send({ events: [] });
+    if (path === '/v1/inbox') return send({ questions: [] });
+    if (path === '/v1/tasks/inbox') return send({ items: state.items.filter(item => !reads.responds.some(seen => seen.itemId === item.id)) });
+    if (path === '/v1/workspace/counts') {
+      return send({ tasks: { running: 0, paused: 1 }, inbox: { questions: 0, reports: state.items.length - reads.responds.length } });
+    }
+    const preview = /^\/v1\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/preview$/.exec(path);
+    if (preview) {
+      reads.previews.push(preview[2]);
+      if (req.method !== 'GET') return send({ error: 'method_not_allowed' }, 405);
+      // The pod's own 404 for an item with no preview, and one read that fails, so the panel's fallback is exercised.
+      if (preview[2] === ids.broken) return send({ error: 'unavailable' }, 503);
+      if (preview[2] !== ids.mockup) return send({ error: 'not_found' }, 404);
+      return send({ preview: state.preview });
+    }
+    const respond = /^\/v1\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/respond$/.exec(path);
+    if (respond && req.method === 'POST') {
+      const chunks = [];
+      req.on('data', chunk => chunks.push(chunk));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        reads.responds.push({ itemId: respond[2], body });
+        send({ itemId: respond[2], taskId: respond[1], status: body.decline === true ? 'declined' : 'answered', taskStatus: 'queued' });
+      });
+      return undefined;
+    }
+    return send({ error: 'not_found' }, 404);
+  }
+  return { state, reads, handler };
+}
+
+test('an Inbox mockup preview opens on demand, draws inert text, and never loads, navigates or submits anything', {
+  timeout: 90_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  const fixture = inboxPreviewFixture();
+  const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
+  const { command, run, security, requests } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  await command('Page.navigate', { url: `${base}/next-workspace/` });
+  const wait = async (js, label) => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      if (await run(js)) return;
+      await sleep(50);
+    }
+    assert.fail(label);
+  };
+  const key = async (type, name, code, virtualKeyCode) => command('Input.dispatchKeyEvent', {
+    type, key: name, code, windowsVirtualKeyCode: virtualKeyCode, nativeVirtualKeyCode: virtualKeyCode,
+    ...(type === 'keyDown' && { text: name.length === 1 ? name : '\r' }),
+  });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'workspace did not load');
+  await run(`document.querySelector('#inbox-tab').click()`);
+  await wait(`document.querySelectorAll('#inbox-panel [data-list="reports"] > li').length === 3`, 'the Inbox report cards did not load');
+
+  const card = id => `document.querySelector('#inbox-panel [data-card="task:${id}"]')`;
+  const mockup = card(fixture.state.ids.mockup);
+  const plain = card(fixture.state.ids.plain);
+  const broken = card(fixture.state.ids.broken);
+  // The card is a <li> whose own disclosure is the card; the summary is that disclosure's control.
+  const disclosure = selector => `${selector}.querySelector(':scope > details')`;
+
+  // 1. A card with a mockup carries the reference; a card without one has no preview control at all, and the item's text is
+  // the whole item - which is what every item written before this feature looks like.
+  assert.equal(await run(`Boolean(${plain}.querySelector('details[data-preview-frames]'))`), false,
+    'an item without a preview must not offer one');
+  assert.ok(await run(`(${plain}.innerText || '').includes('No picture here, just the text.')`), 'the plain item keeps its prompt');
+  assert.equal(await run(`${mockup}.querySelector('details[data-preview-frames]')?.dataset.previewFrames`), '2');
+  assert.ok(await run(`(${mockup}.innerText || '').includes('Compare the two frames before I continue.')`),
+    'the prompt is still the item, preview or not');
+  // Opening the card reads nothing: the preview is a read of its own, and only the disclosure that owns it may make it.
+  await run(`${disclosure(mockup)}.querySelector(':scope > summary').click()`);
+  await wait(`${disclosure(mockup)}.open`, 'the report card did not open');
+  assert.deepEqual(fixture.reads.previews, [], 'an unopened preview must not be read');
+
+  // 2. The preview's own summary is the disclosure's control: Enter opens it, the payload is read exactly once, and Space
+  // closes it again without a second read.
+  const preview = `${mockup}.querySelector('details[data-preview-frames]')`;
+  const previewSummary = `${preview}.querySelector(':scope > summary')`;
+  assert.match(await run(`${previewSummary}.innerText`), /Preview[\s\S]*2 frames[\s\S]*Billing panel/);
+  await run(`${previewSummary}.focus()`);
+  assert.equal(await run(`document.activeElement === ${previewSummary}`), true);
+  await key('keyDown', 'Enter', 'Enter', 13);
+  await key('keyUp', 'Enter', 'Enter', 13);
+  await wait(`${preview}.open && Boolean(${preview}.querySelector('figure'))`, 'Enter on the preview summary did not open it');
+  assert.deepEqual(fixture.reads.previews, [fixture.state.ids.mockup], 'opening the preview reads it once');
+  await key('keyDown', ' ', 'Space', 32);
+  await key('keyUp', ' ', 'Space', 32);
+  await wait(`!${preview}.open`, 'Space on the preview summary did not close it');
+  assert.equal(fixture.reads.previews.length, 1, 'closing and reopening must not re-read a preview it already has');
+  await run(`${previewSummary}.click()`);
+  await wait(`${preview}.open`, 'the preview did not reopen');
+
+  // 3. What is drawn is the data: a caption that says what it is, the frame's blocks, and the block text verbatim - the
+  // markup-looking string is characters in a text node, not an element.
+  const figure = `${preview}.querySelector('figure')`;
+  assert.match(await run(`${figure}.querySelector('figcaption').innerText`),
+    /Billing panel[\s\S]*static layout[\s\S]*2 frames[\s\S]*nothing interactive[\s\S]*One invoice, then two\./);
+  const firstFrame = `${figure}.querySelector('[role="group"]')`;
+  assert.equal(await run(`${firstFrame}.getAttribute('aria-label')`), 'Frame 1: Before');
+  assert.ok(await run(`${firstFrame}.innerText.includes('<b>bold</b> & <img src=x onerror="alert(1)">')`),
+    'block text must be rendered verbatim');
+  assert.equal(await run(`Boolean(${firstFrame}.querySelector('b, img, iframe, script, object, embed, svg, a, form, input, button'))`), false,
+    'the preview draws no element that can load, navigate. submit or execute');
+  // The block set has no link, image, style or handler in it, so no such attribute can appear in the rendered preview either.
+  assert.deepEqual(await run(`[...${figure}.querySelectorAll('*')].flatMap(element =>
+    [...element.attributes].map(attribute => attribute.name)).filter(name => /^(href|src|srcset|action|formaction|style|sandbox|srcdoc|target|on)/.test(name))`), [],
+  'the preview carries no attribute that could load, navigate, style or run something');
+  // A mockup's control-shaped label is a span: there is no button element to press.
+  assert.ok(await run(`[...${firstFrame}.querySelectorAll('span')].some(span => span.textContent === 'Save')`));
+
+  // 4. The frames are chosen by trusted radio controls: the first is selected, and an arrow key moves to the second, which
+  // redraws the layout in place - still the same inert text.
+  const radios = `[...${preview}.querySelectorAll('fieldset input[type="radio"]')]`;
+  assert.equal(await run(`${radios}.length`), 2);
+  assert.equal(await run(`(${radios}.map(radio => radio.checked).join())`), 'true,false');
+  await run(`${radios}[0].focus()`);
+  await key('keyDown', 'ArrowRight', 'ArrowRight', 39);
+  await key('keyUp', 'ArrowRight', 'ArrowRight', 39);
+  await wait(`(${radios}.map(radio => radio.checked).join()) === 'false,true'`, 'the arrow key did not select the second frame');
+  const secondFrame = `${preview}.querySelector('[role="group"]')`;
+  assert.equal(await run(`${secondFrame}.getAttribute('aria-label')`), 'Frame 2: After');
+  assert.ok(await run(`${secondFrame}.innerText.includes('Two invoices are listed.')`), 'the second frame did not redraw');
+  assert.ok(await run(`${secondFrame}.innerText.includes('March')`), 'the second frame list did not redraw');
+
+  // 5. Nothing external was requested: every request the browser made was to this relay, and the preview was exactly one of
+  // them. The page's own CSP (`default-src 'none'`) is still intact - a violation would be a security log entry.
+  const external = requests.filter(entry => !entry.url.startsWith(base));
+  assert.deepEqual(external, [], 'the preview must not load anything outside this origin');
+  assert.equal(requests.filter(entry => entry.url.includes('/preview')).length, 1, 'the preview is read once, from this origin');
+  assert.deepEqual(security, []);
+
+  // 6. A preview that cannot be read says so, keeps the item's text, and leaves the response form usable: the response is
+  // the item, the picture is optional.
+  await run(`${disclosure(broken)}.querySelector(':scope > summary').click()`);
+  await wait(`${disclosure(broken)}.open`, 'the failing report card did not open');
+  const brokenPreview = `${broken}.querySelector('details[data-preview-frames]')`;
+  await run(`${brokenPreview}.querySelector(':scope > summary').click()`);
+  await wait(`${brokenPreview}.innerText.includes('unreachable') || ${brokenPreview}.innerText.includes('failed')`,
+    'a failed preview read said nothing');
+  assert.ok(await run(`${brokenPreview}.innerText.includes('The item’s text above is the whole item.')`),
+    'the failure must point back at the item text');
+  assert.equal(await run(`Boolean(${broken}.querySelector('textarea'))`), true, 'a failed preview must not disable the response form');
+  assert.deepEqual(fixture.reads.previews, [fixture.state.ids.mockup, fixture.state.ids.broken]);
+
+  // 7. The response semantics are the ones that were there before: the same form, the same route, the same receipt, and the
+  // card leaves the open list. Opening a preview did not change what a response is.
+  await run(`(() => {
+    const form = ${mockup}.querySelector('textarea');
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+    setter.call(form, 'The after frame is better.');
+    form.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await run(`[...${mockup}.querySelectorAll('button')].find(button => button.textContent.trim() === 'Send review').click()`);
+  await wait(`document.querySelector('#inbox-panel [data-card="task:${fixture.state.ids.mockup}"]') === null`,
+    'the answered report card did not leave the list');
+  assert.deepEqual(fixture.reads.responds, [{ itemId: fixture.state.ids.mockup, body: { answer: 'The after frame is better.' } }]);
+  assert.equal(fixture.reads.previews.length, 2, 'responding must not read another preview');
+  assert.deepEqual(security, []);
+});
+
+// The joint review example with pull request #44: the Chat turn stages, translated into four preview frames. The worker
+// fixture below serves `fixtures/inbox-preview/chat-turn-comparison.json` as the one open report, so what this test draws
+// is exactly the file a reviewer reads - and nothing from `fixtures/chat-turn-stages/` is loaded, served or embedded:
+// #44's interactive page stays its own standalone prototype and only its stage facts were written down as blocks.
+function chatComparisonFixture(preview) {
+  const taskId = 'c'.repeat(32);
+  const itemId = 'e'.repeat(32);
+  const title = preview.title;
+  const reads = { previews: [] };
+  function handler(req, res) {
+    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    const send = (payload, code = 200) => {
+      res.writeHead(code, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    };
+    if (req.headers['x-manolo-owner'] !== 'owner') return send({ error: 'not_found' }, 404);
+    if (path === '/v1/conversations') return send({ turns: [] });
+    if (path === '/v1/tasks/events') return send({ events: [] });
+    if (path === '/v1/inbox') return send({ questions: [] });
+    if (path === '/v1/tasks/inbox') {
+      return send({ items: [{ id: itemId, taskId, taskTitle: 'Chat comparison', kind: 'report',
+        prompt: 'Compare the four frames, then answer.',
+        preview: { version: 1, frames: preview.frames.length, ...(title !== undefined && { title }) },
+        createdAt: '2026-01-04T09:00:00.000Z' }] });
+    }
+    if (path === '/v1/workspace/counts') return send({ tasks: { running: 0, paused: 1 }, inbox: { questions: 0, reports: 1 } });
+    const read = /^\/v1\/tasks\/[0-9a-f]{32}\/inbox\/([0-9a-f]{32})\/preview$/.exec(path);
+    if (read) {
+      reads.previews.push(read[1]);
+      return req.method === 'GET' ? send({ preview }) : send({ error: 'method_not_allowed' }, 405);
+    }
+    return send({ error: 'not_found' }, 404);
+  }
+  return { taskId, itemId, reads, handler };
+}
+
+test('the joint Chat-comparison preview draws both designs in the real Inbox UI, with the answer text in its own block', {
+  timeout: 90_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  const file = JSON.parse(await readFile(new URL('../fixtures/inbox-preview/chat-turn-comparison.json', import.meta.url), 'utf8'));
+  const fixture = chatComparisonFixture(file.preview);
+  const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
+  const { command, run, security, requests } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  await command('Page.navigate', { url: `${base}/next-workspace/` });
+  const wait = async (js, label) => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      if (await run(js)) return;
+      await sleep(50);
+    }
+    assert.fail(label);
+  };
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'workspace did not load');
+  await run(`document.querySelector('#inbox-tab').click()`);
+  await wait(`document.querySelectorAll('#inbox-panel [data-list="reports"] > li').length === 1`, 'the report card did not load');
+
+  // The card is the item: its prompt, the reference to the four frames, and no payload until the preview is opened.
+  // A card's key is its own item id (`task:<itemId>`), not the Task's: the same Task may have several cards over time.
+  const card = `document.querySelector('#inbox-panel [data-card="task:${fixture.itemId}"]')`;
+  assert.ok(await run(`(${card}.innerText || '').includes('Compare the four frames, then answer.')`),
+    'the prompt is still the item');
+  const preview = `${card}.querySelector('details[data-preview-frames]')`;
+  assert.equal(await run(`${preview}?.dataset.previewFrames`), '4');
+  assert.match(await run(`${preview}.querySelector(':scope > summary').innerText`), /Preview[\s\S]*4 frames[\s\S]*Chat turn status/);
+  assert.deepEqual(fixture.reads.previews, [], 'an unopened preview must not be read');
+  // The oldest open card opens itself, so the click only happens when this one is closed.
+  await run(`(() => { const disclosure = ${card}.querySelector(':scope > details');
+    if (!disclosure.open) disclosure.querySelector(':scope > summary').click(); })()`);
+  await wait(`${card}.querySelector(':scope > details').open`, 'the report card did not open');
+  await run(`${preview}.querySelector(':scope > summary').click()`);
+  await wait(`Boolean(${preview}.querySelector('figure'))`, 'the preview did not open');
+  assert.deepEqual(fixture.reads.previews, [fixture.itemId], 'opening the preview reads it once, from this origin');
+
+  // The example's own title and caption: a reader who never opens the picture still has the words, and the figure says in
+  // text what it is.
+  const figure = `${preview}.querySelector('figure')`;
+  assert.match(await run(`${figure}.querySelector('figcaption').innerText`),
+    /Chat turn status · before and after[\s\S]*static layout[\s\S]*nothing interactive[\s\S]*same moment of one turn in both designs/);
+
+  // The frame's blocks are drawn by the workspace: the status region is the frame's first element, and the ordinary text is
+  // the second - a paragraph of its own whose characters are the answer text and nothing else. Both designs of the example
+  // make the same claim, so the same DOM shape is asserted on every frame.
+  const group = `${figure}.querySelector('[role="group"]')`;
+  const frame = async () => ({
+    label: await run(`${group}.getAttribute('aria-label')`),
+    status: await run(`(${group}.children[0]?.innerText || '')`),
+    statusTag: await run(`${group}.children[0]?.tagName`),
+    prose: await run(`(${group}.children[1]?.innerText || '')`),
+    proseTag: await run(`${group}.children[1]?.tagName`),
+    children: await run(`${group}.children.length`),
+  });
+  const radios = `[...${preview}.querySelectorAll('fieldset input[type="radio"]')]`;
+  assert.equal(await run(`${radios}.length`), 4);
+  const choose = async (index, label) => {
+    await run(`${radios}[${index}].click()`);
+    await wait(`${group}.getAttribute('aria-label') === '${label}'`, `frame “${label}” did not render`);
+    return frame();
+  };
+
+  // --- Design as it is: the activity sentence is present with no tool, absent with one, and the answer text is untouched.
+  const todayQuiet = await choose(0, 'Frame 1: Chat today · no tool yet');
+  assert.equal(todayQuiet.statusTag, 'DIV', 'the status region is a panel, not the answer paragraph');
+  assert.match(todayQuiet.status, /Status[\s\S]*Running\./);
+  assert.equal(todayQuiet.proseTag, 'P');
+  assert.equal(todayQuiet.prose, 'The model is reading the build notes before it runs the tests.');
+  assert.equal(todayQuiet.prose.includes('Running.'), false, 'the answer text must not carry the status sentence');
+  const todayTool = await choose(1, 'Frame 2: Chat today · one tool running');
+  assert.match(todayTool.status, /Status[\s\S]*No status sentence in this state\./);
+  assert.equal(todayTool.status.includes('Running.'), false);
+  // The transition: the status changed, the answer text did not, and it is still its own element in the same place.
+  assert.equal(todayTool.prose, todayQuiet.prose, 'the ordinary text is identical on both sides of the transition');
+  assert.equal(todayTool.proseTag, 'P');
+
+  // --- The proposal: the region stays the first element and changes phase in place, with the round's tool results beside it.
+  const proposedTool = await choose(2, 'Frame 3: Proposed · one tool running');
+  assert.match(proposedTool.status, /Status[\s\S]*Using tools · 1 running/);
+  assert.equal(proposedTool.proseTag, 'P');
+  assert.ok(await run(`(${group}.innerText || '').includes('npm test -- --test-name-pattern=chat')`),
+    'the running tool is drawn as its own panel');
+  const proposedDone = await choose(3, 'Frame 4: Proposed · the round finished');
+  assert.match(proposedDone.status, /Status[\s\S]*Tool round finished · waiting for the model/);
+  assert.equal(proposedTool.statusTag, proposedDone.statusTag, 'the region keeps its place and kind across the transition');
+  assert.notEqual(proposedDone.status, proposedTool.status, 'the region changed phase in place');
+  assert.ok(await run(`(${group}.innerText || '').includes('shell · ok · 5.2s')`), 'the settled round is drawn as a list');
+  assert.equal(await run(`${group}.querySelectorAll('ul li').length`), 2);
+  assert.equal(proposedDone.proseTag, 'P');
+  t.diagnostic(`drew 4 frames of the joint comparison: ${[todayQuiet, todayTool, proposedTool, proposedDone].map(drawn => drawn.label).join(' / ')}`);
+
+  // Nothing in the picture can load, navigate, submit, style or run: the renderer's own elements only, the example's text as
+  // characters. The one interactive element the figure has is the workspace's own frame chooser - a native radio group this
+  // file draws, never something the preview asked for - so it is named here rather than excluded silently.
+  assert.equal(await run(`Boolean(${group}.querySelector('iframe, script, link, img, svg, object, embed, a, form, input, button'))`), false,
+    'the frame draws no element that can load, navigate, submit or execute');
+  assert.deepEqual(await run(`[...${figure}.querySelectorAll('input, button')].map(element => element.type || element.tagName)`),
+    ['radio', 'radio', 'radio', 'radio'], 'the only controls in the picture are the frame chooser the workspace draws');
+  assert.deepEqual(await run(`[...${figure}.querySelectorAll('*')].flatMap(element =>
+    [...element.attributes].map(attribute => attribute.name)).filter(name => /^(href|src|srcset|action|formaction|style|sandbox|srcdoc|target|on)/.test(name))`), [],
+  'the preview carries no attribute that could load, navigate, style or run something');
+  assert.deepEqual(requests.filter(entry => !entry.url.startsWith(base)), [], 'the preview must not load anything outside this origin');
+  assert.equal(requests.filter(entry => entry.url.includes('/preview')).length, 1, 'the preview is read once');
+  assert.deepEqual(security, []);
+
+  // A reviewer can keep the picture: the same run writes one screenshot per design when asked, and writes nothing when not.
+  // The frames are chosen again through the same radio group the test used, so the images are of the real control path.
+  if (process.env.MANOLO_PREVIEW_SHOT) {
+    await command('Emulation.setDeviceMetricsOverride', { width: 900, height: 1200, deviceScaleFactor: 1, mobile: false });
+    const capture = async (name, index, label) => {
+      await choose(index, label);
+      await run(`${group}.scrollIntoView({ block: 'start' })`);
+      const shot = await command('Page.captureScreenshot', { format: 'png' });
+      const file = process.env.MANOLO_PREVIEW_SHOT.replace(/\.png$/i, `-${name}.png`);
+      await writeFile(file, Buffer.from(shot.data, 'base64'));
+      t.diagnostic(`screenshot ${file}`);
+    };
+    await capture('today', 1, 'Frame 2: Chat today · one tool running');
+    await capture('proposed', 3, 'Frame 4: Proposed · the round finished');
+  }
+  // The prompt is still the item the owner answers: the preview changed neither the form nor its route.
+  assert.equal(await run(`Boolean(${card}.querySelector('textarea'))`), true);
 });

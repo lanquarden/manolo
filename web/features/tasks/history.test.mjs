@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { parseTask, sameTaskRow, taskSummaryMeta } from "./model.ts";
+import { parseTask, parseTaskItem, sameTaskRow, taskSummaryMeta } from "./model.ts";
 
 const TASK = "a".repeat(32);
 const row = (overrides = {}) => {
@@ -59,4 +59,19 @@ test("only a row whose displayed fields are unchanged may skip rendering", () =>
     assert.equal(sameTaskRow(left, { ...left, ...change }), false, `${field} must rerender its row`);
   }
   assert.equal(sameTaskRow(left, row({ title: "Another task" })), false, "a different Task is a different row");
+});
+
+// A Task detail's item carries the same reference the Inbox card does; the payload is a separate read, and an item written
+// before previews existed (or a reference this build does not recognise) has none.
+test('a Task item names its mockup reference and never carries the frames', () => {
+  const item = parseTaskItem({
+    id: TASK, kind: 'report', prompt: 'Compare.', status: 'open',
+    preview: { version: 1, frames: 2, title: 'Billing panel' },
+  });
+  assert.deepEqual(item.preview, { version: 1, frames: 2, title: 'Billing panel' });
+  assert.equal('frames' in item, false);
+  assert.equal(parseTaskItem({ id: TASK, kind: 'report', prompt: 'Plain.', status: 'open' }).preview, undefined);
+  assert.equal(parseTaskItem({
+    id: TASK, kind: 'report', prompt: 'Later.', status: 'open', preview: { version: 2, frames: 1 },
+  }).preview, undefined);
 });
