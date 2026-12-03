@@ -93,7 +93,7 @@ function legend() {
   );
 }
 
-export async function writeComparison({ capture, outDir, cssFile, runNames }) {
+export async function writeComparison({ capture, outDir, cssFile, runNames, provenance }) {
   const framesDir = join(outDir, "frames");
   await mkdir(framesDir, { recursive: true });
 
@@ -186,6 +186,13 @@ export async function writeComparison({ capture, outDir, cssFile, runNames }) {
     .map((entry) => `<li><strong>${rich(entry.stage)}</strong> — ${rich(entry.why)}</li>`)
     .join("");
 
+  // Where the left pane came from, in the reader's own view of the page: a build of a named commit, captured now.
+  const captured = provenance
+    ? `<p class="cts-sub cts-provenance">Baseline captured for this page: <code>web/out</code> built from commit
+      <code>${escape(provenance.commit)}</code> and driven in ${escape(provenance.browser)} on
+      ${escape(provenance.capturedAt)}. It is a fresh capture of that screen, not a stored screenshot.</p>`
+    : "";
+
   const html = `<!doctype html>
 <html lang="en" data-cts-mode="all">
 <head>
@@ -200,6 +207,7 @@ export async function writeComparison({ capture, outDir, cssFile, runNames }) {
   .cts-wrap { max-width: 92rem; margin: 0 auto; padding: 1.5rem clamp(.8rem, 2vw, 2rem) 4rem; }
   .cts-title { font-size: 1.35rem; font-weight: 650; margin: 0 0 .35rem; }
   .cts-sub { margin: 0; color: var(--muted-foreground); }
+  .cts-provenance { margin-top: .5rem; font-size: .82rem; }
   .cts-card { border: 1px solid var(--border); border-radius: .75rem; padding: 1rem; margin: 1.25rem 0; background: var(--card); }
   .cts-card h2 { font-size: .95rem; font-weight: 600; margin: 0 0 .4rem; }
   .cts-card p, .cts-card li { color: var(--muted-foreground); }
@@ -242,6 +250,7 @@ export async function writeComparison({ capture, outDir, cssFile, runNames }) {
   <p class="cts-sub">${total} captured stages across ${runs.length} runs. The left pane of each pair is the real Chat panel's markup for
     that event, captured from Chromium; the right pane is the prototype for the same event. Both are driven by the event shown
     in the stage's <code>event</code> field in <code>frames.json</code>.</p>
+  ${captured}
 
   <section class="cts-card">
     <h2>What this fixture is proving</h2>

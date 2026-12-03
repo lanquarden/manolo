@@ -10,7 +10,7 @@
 // Output defaults to a fresh directory under the OS temp dir: the capture never writes into the checkout. `--out` is for
 // putting the same artifacts where a reviewer can open them.
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import { once } from "node:events";
@@ -42,6 +42,19 @@ async function buildExport() {
   const child = spawn("npm", ["--prefix", "web", "run", "build"], { cwd: root, stdio: ["ignore", "ignore", "inherit"] });
   const [code] = await once(child, "close");
   if (code !== 0) throw new Error(`web build failed with exit code ${code}`);
+}
+
+// What the page states about its own left pane: which build was captured, when, and with which browser, so a reader can
+// never mistake the baseline for a stored screenshot of some older checkout.
+function provenance(capturedAt) {
+  const rev = spawnSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" });
+  const version = spawnSync(CHROMIUM, ["--version"], { encoding: "utf8" });
+  const commit = rev.status === 0 ? rev.stdout.trim() : "unknown";
+  return {
+    commit: commit === "unknown" ? commit : commit.slice(0, 12),
+    capturedAt,
+    browser: version.status === 0 ? version.stdout.trim().replace(/^Google Chrome for Testing /, "Chrome for Testing ") : CHROMIUM,
+  };
 }
 
 // The stylesheet the export ships, so the captured markup is rendered by the same CSS the page used.
@@ -90,7 +103,13 @@ async function main() {
   const stylesheet = await findStylesheet();
   const css = join(outDir, "app.css");
   await copyFile(stylesheet, css);
-  const pages = await writeComparison({ capture: result, outDir, cssFile: "app.css", runNames });
+  const pages = await writeComparison({
+    capture: result,
+    outDir,
+    cssFile: "app.css",
+    runNames,
+    provenance: provenance(result.capturedAt ?? new Date().toISOString()),
+  });
   const frames = JSON.parse(await readFile(join(outDir, "frames.json"), "utf8"));
   const verification = await verifyComparison({ outDir, frames });
 

@@ -196,6 +196,29 @@ verify.json           the browser checks and their measured values
 summary.txt           the printed summary
 ```
 
+## One offline file a reviewer can download
+
+A capture directory is not something a reviewer can open from a chat message, so the fixture packages it:
+
+```sh
+node fixtures/chat-turn-stages/package.mjs --from /tmp/chat-turn-stages --out /tmp/chat-turn-stages-review.zip
+```
+
+The ZIP holds one top-level `chat-turn-stages/` folder; unzipping it anywhere and opening `chat-turn-stages/compare.html`
+is the whole procedure — no npm, no server, no network (the page links only `app.css` beside it and its one script is
+inline). It also carries `OPEN-ME.txt` (what the two panes are, which commit the baseline was captured from, which stage
+is illustrative), every stage screenshot, the frame JSON, and a `manifest.json` of sizes and SHA-256 hashes.
+
+The command does not trust its own write: it reads the archive back with `zip.mjs`, compares every entry's bytes with
+the file it came from, extracts the archive into a throwaway directory, and opens the extracted `compare.html` from
+`file://` in Chromium. It fails unless all 16 stages are there, the export's stylesheet loaded from the folder itself,
+the step controls work, the phone layout stacks, and the page made no network request.
+
+CI publishes the same package for a pull request that carries this fixture: the `Chat turn-stage review artifact` job in
+[`.github/workflows/ci.yaml`](../../.github/workflows/ci.yaml) runs the capture in the installed Chrome and uploads
+`chat-turn-stages-review-<sha>` (the ZIP, its `.sha256`, and the run's `summary.txt` and `verify.json`). That is an
+artifact of the pull request — not a deployment, a release, or a page on any origin.
+
 ### For a later inert Inbox preview
 
 `frames/<run>--<id>.json` is the hand-off: `prototype.html` is a ready-to-embed fragment, `captured.baseline` holds the

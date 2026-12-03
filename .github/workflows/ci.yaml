@@ -216,6 +216,72 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # A design review needs the finished before/after page, and a pull request cannot hand over a directory: this job
+  # captures it and publishes it as one downloadable ZIP. It builds the same `web/out` every other job builds, runs the
+  # fixture in the installed Chrome, and packages the result with its own offline check. It creates nothing in
+  # production: an Actions artifact of the pull request, no deployment, no release, no page on the owner's origin.
+  chat-turn-stages:
+    name: Chat turn-stage review artifact
+    needs: test
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # A pull request that does not carry the fixture has nothing to publish; every other step is skipped, not failed.
+      - name: Check for the fixture
+        id: fixture
+        run: |
+          if [ -f fixtures/chat-turn-stages/package.mjs ]; then
+            echo 'run=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'run=false' >> "$GITHUB_OUTPUT"
+            echo 'No fixture in this pull request; nothing to publish.'
+          fi
+      - name: Install the toolchain
+        if: steps.fixture.outputs.run == 'true'
+        uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+        with:
+          cache: true
+      - name: Install
+        if: steps.fixture.outputs.run == 'true'
+        run: npm ci
+      - name: Install the Next.js workspace dependencies
+        if: steps.fixture.outputs.run == 'true'
+        run: npm --prefix web ci
+      # The comparison is captured from a real build of this commit in a real Chromium: the baseline pane is the page's
+      # own screen, recorded only after the live DOM matched each scripted frame.
+      - name: Capture the before/after comparison
+        if: steps.fixture.outputs.run == 'true'
+        env:
+          NEXT_TELEMETRY_DISABLED: '1'
+        run: |
+          command -v "$CHROMIUM_BIN" > /dev/null || { echo "::error::CHROMIUM_BIN does not resolve ($CHROMIUM_BIN)"; exit 1; }
+          node fixtures/chat-turn-stages/run.mjs --build --out "$RUNNER_TEMP/chat-turn-stages"
+      # One offline file: this reads the archive back, extracts it and opens compare.html from `file://`, so a broken
+      # package fails here instead of in the owner's browser.
+      - name: Package the comparison and verify it offline
+        if: steps.fixture.outputs.run == 'true'
+        run: |
+          node fixtures/chat-turn-stages/package.mjs \
+            --from "$RUNNER_TEMP/chat-turn-stages" \
+            --out "$RUNNER_TEMP/chat-turn-stages-review.zip"
+      - name: Upload the review package
+        if: steps.fixture.outputs.run == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chat-turn-stages-review-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/chat-turn-stages-review.zip
+            ${{ runner.temp }}/chat-turn-stages-review.zip.sha256
+            ${{ runner.temp }}/chat-turn-stages/summary.txt
+            ${{ runner.temp }}/chat-turn-stages/verify.json
+          if-no-files-found: error
+          retention-days: 30
+
   workspace:
     name: Workspace artifact (signed)
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
