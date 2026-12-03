@@ -103,7 +103,7 @@ function openMe(info, illustrative, files) {
     "  compare-desktop.png      the page at 1280 px; compare-narrow.png at 390 px",
     "  manifest.json            every file with its size and SHA-256",
     "",
-    `Files in this package: ${files.length}.`,
+    `Files in this package: ${files.length + 2} — the ${files.length} files listed above, this note, and manifest.json.`,
     "",
   ].join("\n");
 }
