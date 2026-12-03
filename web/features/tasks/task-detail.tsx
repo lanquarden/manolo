@@ -8,6 +8,7 @@ import { StatusCue } from "@/components/status-cue";
 import { ToolActivity } from "@/components/tool-activity";
 import { Button } from "@/components/ui/button";
 import { TaskExecutionDetails } from "@/features/tasks/task-execution-details";
+import { MockupPreview } from "@/features/inbox/mockup-preview";
 import { TaskItemForm } from "@/features/tasks/task-item-form";
 import { TaskMeta } from "@/features/tasks/task-meta";
 import {
@@ -75,6 +76,12 @@ export function TaskDetailView({
           <p className="whitespace-pre-wrap break-words text-sm">
             {`${active.kind === "question" ? "Question" : "Report"} · ${active.status}: ${active.prompt}`}
           </p>
+          {/* The same preview the Inbox card draws, from the same reference: one component, one read, one renderer. The key is
+              the pair the payload belongs to, so a new item in this Task mounts a fresh disclosure and a fresh read instead of
+              reusing the answered one's state. */}
+          {active.preview ? (
+            <MockupPreview itemId={active.id} key={`${task.id}:${active.id}`} summary={active.preview} taskId={task.id} />
+          ) : null}
           {active.status === "open" ? (
             <TaskItemForm
               disabled={canceling || TASK_TERMINAL.has(task.status)}

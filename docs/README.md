@@ -15,6 +15,7 @@
 - [Messaging](messaging.md) — Telegram DMs, attachments, and rooms, plus Discord DMs.
 - [Worker tools and integrations](worker-tools.md) — shell and file access, Chromium, MCP, and SSH workspace targets.
 - [Global context](global-context.md) — manage an agent's `AGENTS.md` and skills.
+- [Inbox mockup previews](tasks/inbox-previews.md) — the static, non-executable preview a Task can attach to a report.
 - [Task Blueprints and workspaces](tasks/blueprints.md) — pin instructions, tools, models, and repositories.
 - [GitHub policy](tasks/github-policy.md) — allowed destinations and Task branch handoff.
 

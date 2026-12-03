@@ -14,6 +14,7 @@
 // **Reports** stays what it was: the open reports a Task is waiting on. Agent notes are not reports, and neither is history.
 
 import type { TaskItemKind, TaskItemStatus } from "@/features/tasks/model";
+import { parsePreviewSummary, type PreviewSummary } from "./preview-model.ts";
 
 // The same rule the relay and `@/features/tasks/model` apply to a Task ID. Restated here so this module has no runtime import
 // outside itself: `node --test` runs it directly with the type stripping the image's Node provides, and a path alias is not
@@ -49,6 +50,8 @@ export type TaskInboxItem = {
   // The Task Inbox only ever lists open items, so the status is the list's own fact rather than a field to re-check.
   status: TaskItemStatus;
   createdAt?: string;
+  // The reference to the item's mockup preview, when the Task attached one. The payload is read only when it is opened.
+  preview?: PreviewSummary;
 };
 
 export type InboxData = {
@@ -139,6 +142,9 @@ export function parseTaskItems(raw: unknown): TaskInboxItem[] {
         taskTitle: typeof row.taskTitle === "string" ? row.taskTitle : "Task",
         status: "open",
         createdAt: recordedAt(row.createdAt),
+        // A row without a preview, or with one this build does not recognise, simply has none: its prompt is still the
+        // whole item, which is what every item written before previews existed looks like.
+        preview: parsePreviewSummary(row.preview),
       },
     ];
   });
@@ -168,6 +174,7 @@ export type InboxCard = {
   taskId?: string;
   taskTitle?: string;
   continuationTurnId?: string;
+  preview?: PreviewSummary;
 };
 
 export type InboxCards = { questions: InboxCard[]; reports: InboxCard[] };
@@ -217,6 +224,7 @@ export function buildInboxCards(inbox: { questions?: Question[]; taskItems?: Tas
       createdAt: item.createdAt,
       taskId: item.taskId,
       taskTitle: item.taskTitle,
+      preview: item.preview,
     };
     (item.kind === "report" ? reports : questions).push(card);
   }

@@ -6,6 +6,7 @@ import {
 } from '@earendil-works/pi-durable';
 import { getSupportedThinkingLevels } from '@earendil-works/pi-ai';
 import { GITHUB_OPERATING_POLICY, githubRepository, validatePullRequestEvidence } from './github-policy.mjs';
+import { normaliseInboxPreview, redactInboxPreview } from './inbox-preview.mjs';
 import { submissionIdentity } from './task-store.mjs';
 import { generationRetry, toolActivity } from './live-tool-activity.mjs';
 import { conversationTranscript, validToolImage } from './tool-transcript.mjs';
@@ -392,13 +393,77 @@ export function installTasks(registry, {
     },
   });
 
+  // The shape of a mockup preview, spelled out where the model reads it. It is prose plus a loose object schema on purpose:
+  // the authority is `normaliseInboxPreview`, whose refusals name the exact rule, and a provider-side schema must never be
+  // the thing that decides what this workspace renders.
+  const PREVIEW_GUIDE = 'Optionally attach preview to show a small static mockup of the layout beside the prompt: ' +
+    '{title?, caption?, frames: [{label?, blocks: [...]}]}, at most 4 frames and 24 blocks in total, under 12 KiB. ' +
+    'Block kinds are heading{text}, text{text}, panel{title?, text}, list{items: [text]}, button{label} and divider{}. ' +
+    'button draws a static control-shaped label - it is not a working button. A preview is data, not HTML: there are no ' +
+    'links, images, URLs, styles, scripts, file paths or forms anywhere in it, an unknown field is refused, and every ' +
+    'string is length-capped (title 120, caption 500, text 400, label 40, list item 200, up to 6 list items). Use frames ' +
+    'for a before/after or stage comparison and title and caption to say what it shows; the prompt text remains the whole ' +
+    'item. A preview that breaks a rule is refused instead of being trimmed, so keep it small.';
+
+  // The one fixed refusal the harness records for a call rejected before `execute()` ran. It names the rule and nothing the
+  // caller wrote: the harness's own "Validation failed … Received arguments:" text quotes the whole call, preview included,
+  // and that text is persisted as the tool result's content *and* its `invalid_arguments` diagnostic, so it would reach the
+  // settled transcript and the live tool row of an owner's routine read.
+  const INBOX_ARGUMENTS = ['kind', 'prompt', 'preview'];
+  const INBOX_KINDS = ['question', 'report'];
+  const refusedArguments = message => Object.assign(new Error(message), { statusCode: 400 });
+
+  // `prepareArguments` is the harness's supported pre-validation hook: it runs before the schema is checked, and a throw
+  // there is recorded as `invalid_arguments` with only the thrown message (`ToolRegistration.prepareArguments`, Pi Durable).
+  // This repeats the checks the schema declares - it does not replace or weaken them, and the schema below still refuses
+  // anything this returns that does not fit - so the failure that used to quote the call is refused here instead. The
+  // preview's own rules are named exactly as `normaliseInboxPreview` names them, which never repeats a value or a
+  // child-chosen key; everything else is one fixed sentence. It is pure and returns its argument untouched.
+  function prepareInboxArguments(args) {
+    if (typeof args !== 'object' || args === null || Array.isArray(args)) {
+      throw refusedArguments(`post_inbox arguments must be an object with ${INBOX_ARGUMENTS.join(', ')}.`);
+    }
+    for (const key of Object.keys(args)) {
+      if (!INBOX_ARGUMENTS.includes(key)) {
+        throw refusedArguments(`post_inbox has an unknown argument; allowed arguments are ${INBOX_ARGUMENTS.join(', ')}.`);
+      }
+    }
+    if (typeof args.kind !== 'string' || !INBOX_KINDS.includes(args.kind)) {
+      throw refusedArguments(`kind must be one of ${INBOX_KINDS.join(', ')}.`);
+    }
+    if (typeof args.prompt !== 'string') throw refusedArguments('prompt must be text.');
+    if (args.prompt.length === 0) throw refusedArguments('prompt must not be empty.');
+    if (args.prompt.length > MAX_PROMPT) throw refusedArguments(`prompt must be ${MAX_PROMPT} characters or fewer.`);
+    if (args.preview !== undefined) {
+      try { normaliseInboxPreview(args.preview); } catch (error) { throw refusedArguments(error.message); }
+    }
+    return args;
+  }
+
   const postInbox = defineTool({
     name: 'post_inbox', callers: ['model'], replay: 'safe',
-    description: 'Open one typed Inbox item and park this Task until the owner responds. kind "question" asks for an answer; kind "report" asks for a review. Returns the response when it arrives. This is a yield boundary: end side-effectful work and let the call wait.',
-    parameters: schema({ kind: { enum: ['question', 'report'] }, prompt: textField(MAX_PROMPT) }),
-    async execute({ kind, prompt }, api, ctx) {
+    description: `Open one typed Inbox item and park this Task until the owner responds. kind "question" asks for an answer; kind "report" asks for a review. Returns the response when it arrives. This is a yield boundary: end side-effectful work and let the call wait. ${PREVIEW_GUIDE}`,
+    parameters: schema({
+      kind: { enum: ['question', 'report'] },
+      prompt: textField(MAX_PROMPT),
+      preview: { type: 'object', description: PREVIEW_GUIDE },
+    }, ['kind', 'prompt']),
+    prepareArguments: prepareInboxArguments,
+    async execute({ kind, prompt, preview }, api, ctx) {
       prompt = boundedPlain(redact(prompt), MAX_PROMPT).trim();
       if (!prompt) throw new Error('A non-empty prompt is required.');
+      // Validate before anything is written, so a refused preview names its rule and opens no item at all.
+      let attached;
+      if (preview !== undefined) {
+        try {
+          attached = normaliseInboxPreview(preview);
+          // Every string in the preview is owner-visible text, so the worker's secret redaction applies to it before the
+          // ledger stores it, exactly as it applies to the prompt. The redacted value is put through the same gate again, so
+          // the byte budget and the shape are checked on what is actually written - a preview that only fits before
+          // redaction is refused, never stored half-checked. Nothing of the payload is echoed back here.
+          attached = redactInboxPreview(attached, redact);
+        } catch (error) { return toolResult({ error: error.message }, true); }
+      }
       const run = await api.commit(tx => readRun(api, tx), ctx);
       if (run.yielded !== undefined && run.yielded !== api.taskId) {
         return toolResult({ error: 'This execution already yielded; no Inbox item was opened.' }, true);
@@ -408,7 +473,7 @@ export function installTasks(registry, {
         // A park suspends the Task, so it names its admission for the same reason a finish does.
         const execution = await harness.snapshot(TaskExecution, run.taskId, context).catch(() => undefined);
         parked = store.park({
-          taskId: run.taskId, executionId: run.executionId, kind, prompt,
+          taskId: run.taskId, executionId: run.executionId, kind, prompt, preview: attached,
           submissionId: execution?.submissionId,
           key: idempotency('inbox', run.taskId, api.taskId), now: now(),
         });
