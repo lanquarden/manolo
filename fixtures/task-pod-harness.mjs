@@ -45,6 +45,9 @@ function docs() {
 
 export async function createTaskPod(t, {
   now = POD_T0, scope = 'scope', finishRequired = false, workspaceLost = false, ledger = 'file',
+  // The worker's own secret redaction, which every projection in the pod takes as an argument. It is identity here unless a
+  // test needs a pod that really redacts something, and it is passed through unchanged so a test cannot drift from it.
+  redact = text => text,
 } = {}) {
   const dir = ledger === 'file' ? await mkdtemp(join(tmpdir(), 'manolo-task-pod-')) : undefined;
   const path = dir ? join(dir, 'tasks.sqlite') : ':memory:';
@@ -176,7 +179,7 @@ export async function createTaskPod(t, {
   function open() {
     store = openTaskStore(ledger === 'file' ? new DatabaseSync(path) : new DatabaseSync(':memory:'));
     tasks = installTasks(createRegistry(), {
-      store, cfg: { agentId: 'agent' }, redact: text => text, now: () => clock.now, Turns,
+      store, cfg: { agentId: 'agent' }, redact, now: () => clock.now, Turns,
       scopeOfTurn: () => ({ owner: 'owner', scope }),
       scopeOfOwner: owner => ({ owner, scope }),
       taskGit: {

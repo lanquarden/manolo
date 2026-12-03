@@ -6,7 +6,7 @@ import {
 } from '@earendil-works/pi-durable';
 import { getSupportedThinkingLevels } from '@earendil-works/pi-ai';
 import { GITHUB_OPERATING_POLICY, githubRepository, validatePullRequestEvidence } from './github-policy.mjs';
-import { normaliseInboxPreview } from './inbox-preview.mjs';
+import { normaliseInboxPreview, redactInboxPreview } from './inbox-preview.mjs';
 import { submissionIdentity } from './task-store.mjs';
 import { generationRetry, toolActivity } from './live-tool-activity.mjs';
 import { conversationTranscript, validToolImage } from './tool-transcript.mjs';
@@ -419,7 +419,14 @@ export function installTasks(registry, {
       // Validate before anything is written, so a refused preview names its rule and opens no item at all.
       let attached;
       if (preview !== undefined) {
-        try { attached = normaliseInboxPreview(preview); } catch (error) { return toolResult({ error: error.message }, true); }
+        try {
+          attached = normaliseInboxPreview(preview);
+          // Every string in the preview is owner-visible text, so the worker's secret redaction applies to it before the
+          // ledger stores it, exactly as it applies to the prompt. The redacted value is put through the same gate again, so
+          // the byte budget and the shape are checked on what is actually written - a preview that only fits before
+          // redaction is refused, never stored half-checked. Nothing of the payload is echoed back here.
+          attached = redactInboxPreview(attached, redact);
+        } catch (error) { return toolResult({ error: error.message }, true); }
       }
       const run = await api.commit(tx => readRun(api, tx), ctx);
       if (run.yielded !== undefined && run.yielded !== api.taskId) {

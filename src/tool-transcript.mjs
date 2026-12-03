@@ -8,6 +8,27 @@ const MAX_TOOL_ARGS = 2000;
 const MAX_TOOL_OUTPUT = 6000;
 const MAX_TOOL_DIFF = 6000;
 
+// Some tool arguments are payloads rather than prose. The Inbox mockup preview is the one that exists today: a Task child
+// sends it once, the ledger stores it, and it is read back only through the owner- and Task-scoped preview route. Every
+// other projection of that call - the live tool activity of a running Task, a settled turn's tool list, a Task's execution
+// history - is a routine read an owner opens without asking for the picture, so it must not carry the picture's text. The
+// payload is projected out *before* serialization, by argument name, so not even a truncated or JSON-escaped copy can
+// smuggle a frame label or a caption into one of those reads; the call stays visible, with a note saying where it lives.
+export const PAYLOAD_ARGUMENTS = Object.freeze(['preview']);
+export const OMITTED_PAYLOAD_ARGUMENT = '[stored with the Inbox item; open it there]';
+const payloadArguments = new Set(PAYLOAD_ARGUMENTS);
+const isObject = value => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+// The argument text one projection carries. A payload-bearing key is replaced by one fixed note, not emptied and not
+// summarised: a summary would still be text the child chose, and the item already carries the reference a reader needs.
+function argumentText(arguments_, redact) {
+  const raw = arguments_ ?? {};
+  const projected = isObject(raw)
+    ? Object.fromEntries(Object.entries(raw).map(([key, value]) => [key, payloadArguments.has(key) ? OMITTED_PAYLOAD_ARGUMENT : value]))
+    : raw;
+  return clip(redact(JSON.stringify(projected)), MAX_TOOL_ARGS);
+}
+
 export function validToolImage(block) {
   return block?.type === 'image' && TOOL_IMAGE_TYPE.test(block.mimeType) && typeof block.data === 'string' &&
     block.data.length <= MAX_TOOL_IMAGE_BASE64 && /^[A-Za-z0-9+/]+={0,2}$/.test(block.data);
@@ -28,7 +49,7 @@ export function toolTranscript(entries, redact, { onCall, imageFor, maxTools = M
     if (AssistantEntry.is(entry)) {
       for (const block of message?.content ?? []) {
         if (block.type !== 'toolCall' || tools.length >= maxTools) continue;
-        const tool = { name: clip(redact(block.name), 64), status: 'pending', args: clip(redact(JSON.stringify(block.arguments ?? {})), MAX_TOOL_ARGS) };
+        const tool = { name: clip(redact(block.name), 64), status: 'pending', args: argumentText(block.arguments, redact) };
         tools.push(tool);
         onCall?.(entry, tool, block.id);
         byCall.set(block.id, tool);

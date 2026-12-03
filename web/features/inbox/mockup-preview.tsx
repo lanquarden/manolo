@@ -19,7 +19,7 @@
 // radio group for the frames (arrow keys move between them), and a `<figcaption>` that says what the picture is in words -
 // the text alternative is the caption plus the blocks' own text, never an image description of something invisible.
 
-import { useCallback, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { failure } from "@/features/tasks/failure";
 import {
   frameCountLabel,
@@ -131,53 +131,104 @@ type LoadState =
   | { status: "failed"; message: string }
   | { status: "ready"; preview: Preview };
 
+const IDLE: LoadState = { status: "idle" };
+
 // An expandable preview for one Task Inbox item. `summary` is the card's own reference; without one there is nothing to
 // open, and the item's plain prompt is the whole item - which is also what an older pod's row, and every item written
 // before this feature, looks like.
+//
+// A payload belongs to the pair of ids it was read for, never to the position in the tree this component happens to hold.
+// The same Task opens a new item when the owner answers the old one, and a Task can be left for another and returned to;
+// a component instance that kept its state would draw the previous item's picture under the new item's reference, and a
+// slow answer for the old item could land after the switch. So the state records the identity it belongs to (`taskId` and
+// `itemId`) and is ignored the moment that identity differs, a read for another item is aborted and its answer dropped
+// even if it arrives, and every call site also keys the component by the same pair - defence in depth, in that order.
 export function MockupPreview({ taskId, itemId, summary }: { taskId: string; itemId: string; summary: PreviewSummary }) {
-  const [state, setState] = useState<LoadState>({ status: "idle" });
+  const identity = `${taskId}:${itemId}`;
+  const [loaded, setLoaded] = useState<{ for: string; state: LoadState }>({ for: identity, state: IDLE });
+  // What is drawn is the state of *this* item; anything else is the same as nothing read yet, so a switch never flashes the
+  // previous picture and never offers an old one as if it were this item's.
+  const state = loaded.for === identity ? loaded.state : IDLE;
   // State is for rendering; the guards a handler reads are refs, so two quick opens cannot start two reads and the native
   // listener never reads a stale closure. A failure is not retried on its own: the next open re-reads it, because a preview
-  // is a replay-safe read and retrying it says nothing about a response the owner may already have given.
-  const reading = useRef(false);
-  const status = useRef<LoadState["status"]>("idle");
+  // is a replay-safe read and retrying it says nothing about a response the owner may already have given. The ref records
+  // the item its status belongs to, so a status left from a previous item can never be mistaken for this one's.
+  const shown = useRef<{ for: string; status: LoadState["status"] }>({ for: identity, status: "idle" });
+  const statusOf = useCallback(
+    () => (shown.current.for === identity ? shown.current.status : "idle"),
+    [identity]
+  );
+  // The read in flight, and the item it was started for. One at a time, and never one whose item is no longer shown.
+  const read = useRef<{ for: string; controller: AbortController } | null>(null);
+  const node = useRef<HTMLDetailsElement | null>(null);
 
   const load = useCallback(async () => {
+    // One read per item at a time, and no second read of a payload already on screen: closing and reopening is a view of the
+    // same item, not a reason to ask again.
+    if (read.current?.for === identity || statusOf() === "ready") return;
     const path = previewPath(taskId, itemId);
-    if (!path || reading.current) return;
-    reading.current = true;
-    status.current = "loading";
-    setState({ status: "loading" });
+    if (!path) return;
+    // Another item's read is obsolete the moment this one starts; stopping it is what makes even a delayed answer moot.
+    read.current?.controller.abort();
+    const controller = new AbortController();
+    read.current = { for: identity, controller };
+    shown.current = { for: identity, status: "loading" };
+    setLoaded({ for: identity, state: { status: "loading" } });
     try {
-      const payload = await workspaceRequest<{ preview?: unknown }>(path);
-      status.current = "ready";
-      setState({ status: "ready", preview: parsePreview((payload as { preview?: unknown }).preview) });
+      const payload = await workspaceRequest<{ preview?: unknown }>(path, { signal: controller.signal });
+      // `read.current` is this read only while this item is still the one on screen: a read for a previous item that
+      // resolved late is dropped here instead of being drawn under the item that replaced it.
+      if (read.current?.controller !== controller) return;
+      read.current = null;
+      const preview = parsePreview((payload as { preview?: unknown }).preview);
+      shown.current = { for: identity, status: "ready" };
+      setLoaded({ for: identity, state: { status: "ready", preview } });
     } catch (error) {
-      status.current = "failed";
-      setState({
-        status: "failed",
-        message: isSignInExpired(error) ? SIGN_IN_EXPIRED : `${failure(error)} The item’s text above is the whole item.`,
+      if (read.current?.controller !== controller) return;
+      read.current = null;
+      shown.current = { for: identity, status: "failed" };
+      setLoaded({
+        for: identity,
+        state: {
+          status: "failed",
+          message: isSignInExpired(error) ? SIGN_IN_EXPIRED : `${failure(error)} The item’s text above is the whole item.`,
+        },
       });
-    } finally {
-      reading.current = false;
     }
-  }, [taskId, itemId]);
+  }, [identity, taskId, itemId, statusOf]);
+
+  // Leaving an item - a switch of item or Task, or unmounting - cancels its read, so an abandoned payload is not even
+  // downloaded. The guard in `load` is what makes the answer irrelevant; this is what makes it stop.
+  useEffect(() => () => {
+    const current = read.current;
+    if (!current) return;
+    current.controller.abort();
+    read.current = null;
+  }, [identity]);
+
+  // A disclosure that is already open when the identity changes (a call site that reuses this element instead of keying it)
+  // is still the owner asking for *this* item's preview, so the open state is re-checked rather than left blank. Nothing is
+  // read while the disclosure is closed, and a failed read is only retried by opening it again.
+  useEffect(() => {
+    if (node.current?.open && statusOf() === "idle") void load();
+  }, [identity, state.status, load, statusOf]);
 
   // The disclosure's own event, attached to the element as soon as it is committed: `<details>` is the control, so opening
   // it is what asks for the preview, by mouse, Enter or Space alike, with no extra button and no synthetic click path to
   // keep in step. A callback ref rather than an effect, because the listener has to exist before the owner can open the
   // disclosure - an effect would leave a window in which the first open does nothing.
   const detach = useRef<(() => void) | null>(null);
-  const attach = useCallback((node: HTMLDetailsElement | null) => {
+  const attach = useCallback((element: HTMLDetailsElement | null) => {
     detach.current?.();
     detach.current = null;
-    if (!node) return;
+    node.current = element;
+    if (!element) return;
     const onToggle = () => {
-      if (node.open && (status.current === "idle" || status.current === "failed")) void load();
+      if (element.open && (statusOf() === "idle" || statusOf() === "failed")) void load();
     };
-    node.addEventListener("toggle", onToggle);
-    detach.current = () => node.removeEventListener("toggle", onToggle);
-  }, [load]);
+    element.addEventListener("toggle", onToggle);
+    detach.current = () => element.removeEventListener("toggle", onToggle);
+  }, [load, statusOf]);
 
   return (
     <details

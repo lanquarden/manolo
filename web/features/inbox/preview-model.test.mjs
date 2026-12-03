@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  MAX_PREVIEW_BYTES,
   MAX_PREVIEW_FRAMES,
+  MAX_PREVIEW_FRAME_BLOCKS,
   MAX_PREVIEW_TEXT,
   PREVIEW_VERSION,
   frameCountLabel,
@@ -76,10 +78,31 @@ test("a payload that breaks the contract is refused rather than drawn", () => {
     ["an over-long string", { frames: [{ blocks: [{ kind: "text", text: "x".repeat(MAX_PREVIEW_TEXT + 1) }] }] }],
     ["an empty list", { frames: [{ blocks: [{ kind: "list", items: [] }] }] }],
     ["a non-text list entry", { frames: [{ blocks: [{ kind: "list", items: ["one", 2] }] }] }],
+    // Every per-string and per-block cap can hold and the payload can still be too large to be one mockup: the 12 KiB UTF-8
+    // budget is the pod's binding limit, and this parser refuses exactly the same values. The characters are two bytes each,
+    // so the count is UTF-8 bytes and not JavaScript string length.
+    ["a payload over the wire budget", {
+      frames: Array.from({ length: MAX_PREVIEW_FRAMES }, () => ({
+        blocks: Array.from({ length: MAX_PREVIEW_FRAME_BLOCKS / 2 }, () => ({ kind: "text", text: "é".repeat(MAX_PREVIEW_TEXT) })),
+      })),
+    }],
   ];
   for (const [label, value] of refusals) {
     assert.throws(() => parsePreview(value), /Unexpected preview/, label);
   }
+
+  // The budget is measured on the parsed value, in UTF-8 bytes of the same JSON the pod measures. A payload that is inside
+  // it is drawn; a payload one block over it is not.
+  assert.equal(MAX_PREVIEW_BYTES, 12 * 1024);
+  const blocks = (count, text) => Array.from({ length: count }, () => ({ kind: "text", text }));
+  const fits = { frames: [{ label: "One", blocks: blocks(MAX_PREVIEW_FRAME_BLOCKS, "x".repeat(MAX_PREVIEW_TEXT)) }] };
+  assert.ok(new TextEncoder().encode(JSON.stringify(parsePreview(fits))).length <= MAX_PREVIEW_BYTES);
+  // Two frames of two-byte characters: every per-string and per-frame cap holds, and the 24-block cap holds, but the UTF-8
+  // size is over the budget.
+  const tooBig = { frames: [{ label: "One", blocks: blocks(MAX_PREVIEW_FRAME_BLOCKS, "é".repeat(MAX_PREVIEW_TEXT)) },
+    { label: "Two", blocks: blocks(MAX_PREVIEW_FRAME_BLOCKS, "é".repeat(MAX_PREVIEW_TEXT)) }] };
+  assert.ok(new TextEncoder().encode(JSON.stringify(tooBig)).length > MAX_PREVIEW_BYTES);
+  assert.throws(() => parsePreview(tooBig), /Unexpected preview: out of bounds/);
 });
 
 test("the preview route is built from the two ids the server sent, and nothing else", () => {

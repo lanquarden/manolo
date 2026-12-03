@@ -1610,3 +1610,165 @@ test('the joint Chat-comparison preview draws both designs in the real Inbox UI,
   // The prompt is still the item the owner answers: the preview changed neither the form nor its route.
   assert.equal(await run(`Boolean(${card}.querySelector('textarea'))`), true);
 });
+
+// One Task that opens a second, then a third, Inbox item in place of the one the owner just answered - which is exactly what
+// the Task detail's single `<MockupPreview>` position sees. Each item's payload carries a unique marker, and the second
+// item's read is deliberately slow, so the test can hold a read in flight across the switch.
+function consecutiveTaskItemsFixture() {
+  const TASK = 'f'.repeat(32);
+  const items = ['FIRST-ITEM-MARKER', 'SECOND-ITEM-MARKER', 'THIRD-ITEM-MARKER'].map((marker, index) => ({
+    id: String(index + 2).repeat(32), kind: 'report', prompt: `Review picture ${index + 1}.`, status: 'open',
+    // The reference a routine read carries: a version, a frame count and a title - never the payload.
+    preview: { version: 1, frames: 2, title: `Picture ${index + 1}` },
+    marker, delay: index === 1 ? 900 : 0,
+  }));
+  const payload = item => ({
+    caption: `Caption ${item.marker}`,
+    frames: [
+      { label: 'One', blocks: [{ kind: 'text', text: `Body ${item.marker}` }] },
+      { label: 'Two', blocks: [{ kind: 'text', text: 'Second frame.' }] },
+    ],
+  });
+  const state = { index: 0, items };
+  const reads = { previews: [], responds: [] };
+  const view = item => ({
+    id: item.id, kind: item.kind, prompt: item.prompt, status: item.status, preview: item.preview,
+    createdAt: '2026-01-05T09:00:00.000Z',
+  });
+  function handler(req, res) {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const path = url.pathname;
+    const send = (body, code = 200) => {
+      res.writeHead(code, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(body));
+    };
+    if (req.headers['x-manolo-owner'] !== 'owner') return send({ error: 'not_found' }, 404);
+    if (path === '/v1/conversations') return send({ turns: [] });
+    if (path === '/v1/tasks/events') return send({ events: [] });
+    if (path === '/v1/inbox') return send({ questions: [] });
+    if (path === '/v1/tasks/inbox') return send({ items: [] });
+    if (path === '/v1/workspace/counts') return send({ tasks: { running: 0, paused: 1 }, inbox: { questions: 0, reports: 0 } });
+    if (path === '/v1/tasks') {
+      return send({
+        active: [{ id: TASK, title: 'Consecutive items', status: 'waiting', scheduled: false,
+          createdAt: '2026-01-05T09:00:00.000Z' }],
+        history: [], blueprints: [],
+      });
+    }
+    if (path === `/v1/tasks/${TASK}`) {
+      const active = state.items[state.index];
+      return send({
+        task: { id: TASK, title: 'Consecutive items', status: 'waiting', scheduled: false,
+          createdAt: '2026-01-05T09:00:00.000Z', input: 'Do the work.',
+          items: [view(active)], activeItem: view(active), progress: [] },
+        transcript: [{ role: 'user', text: 'Do the work.' }],
+      });
+    }
+    const preview = new RegExp(`^/v1/tasks/${TASK}/inbox/([0-9a-f]{32})/preview$`).exec(path);
+    if (preview) {
+      const item = state.items.find(entry => entry.id === preview[1]);
+      reads.previews.push({ item: preview[1], at: Date.now() });
+      if (!item) return send({ error: 'not_found' }, 404);
+      const answer = () => {
+        try { send({ preview: payload(item) }); } catch { /* the browser may already have aborted the read */ }
+      };
+      return item.delay ? void setTimeout(answer, item.delay) : answer();
+    }
+    const respond = new RegExp(`^/v1/tasks/${TASK}/inbox/([0-9a-f]{32})/respond$`).exec(path);
+    if (respond && req.method === 'POST') {
+      const chunks = [];
+      req.on('data', chunk => chunks.push(chunk));
+      req.on('end', () => {
+        reads.responds.push({ item: respond[1], body: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
+        if (respond[1] === state.items[state.index]?.id && state.index < state.items.length - 1) state.index += 1;
+        send({ itemId: respond[1], taskId: TASK, status: 'answered', taskStatus: 'waiting' });
+      });
+      return undefined;
+    }
+    return send({ error: 'not_found' }, 404);
+  }
+  return { TASK, state, reads, handler };
+}
+
+test('a Task’s next Inbox item never shows the answered item’s preview, cached or delayed', {
+  timeout: 120_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  const fixture = consecutiveTaskItemsFixture();
+  const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
+  const { command, run, security, requests } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  await command('Page.navigate', { url: `${base}/next-workspace/` });
+  const wait = async (js, label) => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      if (await run(js)) return;
+      await sleep(50);
+    }
+    assert.fail(label);
+  };
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'workspace did not load');
+  await run(`document.querySelector('#tasks-tab').click()`);
+  await wait(`Boolean(document.querySelector('#tasks-panel [aria-label="Active tasks"] button'))`, 'the Tasks list did not load');
+  await run(`document.querySelector('#tasks-panel [aria-label="Active tasks"] button').click()`);
+  await wait(`Boolean(document.querySelector('#tasks-panel details[data-preview-frames]'))`, 'the Task detail did not load');
+
+  const panel = `document.querySelector('#tasks-panel')`;
+  const preview = `${panel}.querySelector('details[data-preview-frames]')`;
+  const summary = `${preview}.querySelector(':scope > summary')`;
+  const figure = `${preview}.querySelector('figure')`;
+  const panelText = () => run(`${panel}.innerText || ''`);
+  const sendReview = `[...${panel}.querySelectorAll('button')].find(button => button.textContent.trim() === 'Send review').click()`;
+  const [first, second, third] = fixture.state.items;
+
+  // 1. The first item's preview is opened and drawn - the state a reused component would carry into the next item.
+  await run(`${summary}.click()`);
+  await wait(`Boolean(${figure})`, 'the first item’s preview did not open');
+  assert.ok((await panelText()).includes(first.marker), 'the first item’s payload is drawn');
+  assert.deepEqual(fixture.reads.previews.map(read => read.item), [first.id]);
+
+  // 2. The owner answers. The Task opens its second item in the same position, so this is the cached case: nothing of the
+  // first item's payload may survive the switch, and the second item's preview starts unread rather than showing old data.
+  await run(sendReview);
+  await wait(`Boolean(${panel}.querySelector('details[data-preview-frames]')) && (${panel}.innerText || '').includes('Review picture 2.')`,
+    'the Task did not open its second item');
+  assert.deepEqual(fixture.reads.responds.map(read => read.item), [first.id]);
+  const afterSwitch = await panelText();
+  assert.equal(afterSwitch.includes(first.marker), false, 'the answered item’s payload must not survive the switch');
+  assert.equal(await run(`Boolean(${preview}.querySelector('figure'))`), false, 'the second item starts with no figure at all');
+  assert.equal(await run(`Boolean(${panel}.querySelector('details[data-preview-state="ready"]'))`), false,
+    'nothing is prepared or fetched ahead for the second item');
+  assert.equal(fixture.reads.previews.length, 1, 'switching items reads no preview by itself');
+
+  // 3. The second item's preview is opened: its read is held in flight by the fixture, and the owner answers before it lands.
+  await run(`${summary}.click()`);
+  await wait(`${preview}.dataset.previewState === 'loading'`, 'the second item’s preview did not start reading');
+  for (let attempt = 0; attempt < 100 && fixture.reads.previews.length < 2; attempt++) await sleep(25);
+  assert.deepEqual(fixture.reads.previews.map(read => read.item), [first.id, second.id],
+    'opening the second item reads its own pair');
+  await run(sendReview);
+  await wait(`((${panel}.innerText || '').includes('Review picture 3.'))`, 'the Task did not open its third item');
+
+  // The delayed answer for the item that was answered while its read was in flight: waited past its own delay, and it is
+  // still nowhere on screen - the read was dropped (and aborted) with the item it belonged to.
+  await sleep(1_400);
+  const afterDelayed = await panelText();
+  assert.equal(afterDelayed.includes(second.marker), false, 'a delayed answer for the answered item must be dropped');
+  assert.equal(afterDelayed.includes(first.marker), false);
+  assert.equal(await run(`Boolean(${figure})`), false, 'the third item shows no figure until it is opened');
+  assert.equal(fixture.reads.previews.length, 2, 'the switch started no read for the third item');
+
+  // 4. The third item's own preview, read on demand from its own pair and drawn as text - and still none of the earlier two.
+  await run(`${summary}.click()`);
+  await wait(`Boolean(${figure})`, 'the third item’s preview did not open');
+  const thirdText = await panelText();
+  assert.ok(thirdText.includes(third.marker));
+  assert.equal(thirdText.includes(first.marker) || thirdText.includes(second.marker), false);
+  assert.deepEqual(fixture.reads.previews.map(read => read.item), [first.id, second.id, third.id]);
+  assert.equal(await run(`(${figure}.querySelector('figcaption').innerText || '').includes(${JSON.stringify(third.marker)})`), true);
+  assert.equal(await run(`(${figure}.querySelector('[role="group"]').innerText || '').includes(${JSON.stringify(`Body ${third.marker}`)})`), true);
+
+  // The same guarantees as the Inbox card: the picture loads nothing and the page's CSP was never violated.
+  assert.deepEqual(requests.filter(entry => !entry.url.startsWith(base)), [], 'the preview must not load anything outside this origin');
+  assert.equal(requests.filter(entry => entry.url.includes('/preview')).length, 3, 'one preview read per item opened, and no more');
+  assert.deepEqual(security, []);
+});

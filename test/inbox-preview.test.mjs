@@ -7,6 +7,8 @@ import {
   MAX_PREVIEW_BYTES, MAX_PREVIEW_CAPTION, MAX_PREVIEW_FRAME_BLOCKS, MAX_PREVIEW_FRAMES, MAX_PREVIEW_TEXT,
   PREVIEW_VERSION, inboxPreviewSummary, normaliseInboxPreview, storedInboxPreview,
 } from '../src/inbox-preview.mjs';
+import { OMITTED_PAYLOAD_ARGUMENT, PAYLOAD_ARGUMENTS, toolTranscript } from '../src/tool-transcript.mjs';
+import { toolActivity } from '../src/live-tool-activity.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
 
 // The Inbox mockup preview, proved without a browser: what the contract admits, what the ledger stores and projects, who
@@ -83,13 +85,13 @@ test('a preview that breaks the contract is refused, never trimmed, and the refu
     ['no frames at all', { frames: [] }, /frames must be a non-empty array/],
     [`more than ${MAX_PREVIEW_FRAMES} frames`, { frames: Array.from({ length: MAX_PREVIEW_FRAMES + 1 }, () => ({ blocks: [{ kind: 'text', text: 'x' }] })) }, /frames or fewer/],
     ['no blocks anywhere', { frames: [{ blocks: [] }] }, /at least one block/],
-    ['an unknown top-level field', { frames: [{ blocks: [{ kind: 'text', text: 'x' }] }], html: '<b>x</b>' }, /unknown field “html”/],
-    ['an unknown frame field', { frames: [{ blocks: [{ kind: 'text', text: 'x' }], style: 'x' }, ] }, /unknown field “style”/],
+    ['an unknown top-level field', { frames: [{ blocks: [{ kind: 'text', text: 'x' }] }], html: '<b>x</b>' }, /unknown field; allowed fields are title, caption, frames/],
+    ['an unknown frame field', { frames: [{ blocks: [{ kind: 'text', text: 'x' }], style: 'x' }, ] }, /unknown field; allowed fields are label, blocks/],
     ['an unknown block kind', { frames: [{ blocks: [{ kind: 'html', text: '<img src=x>' }] }] }, /kind must be one of/],
     // The fields that would be a URL, a document or a script are not in the set at all, and saying so is the refusal.
-    ['a link block', { frames: [{ blocks: [{ kind: 'text', text: 'x', href: 'https://example.invalid' }] }] }, /unknown field “href”/],
-    ['an image field', { frames: [{ blocks: [{ kind: 'panel', text: 'x', src: '/etc/passwd' }] }] }, /unknown field “src”/],
-    ['a style field', { frames: [{ blocks: [{ kind: 'button', label: 'Go', style: 'color:red' }] }] }, /unknown field “style”/],
+    ['a link block', { frames: [{ blocks: [{ kind: 'text', text: 'x', href: 'https://example.invalid' }] }] }, /unknown field; allowed fields are kind, text/],
+    ['an image field', { frames: [{ blocks: [{ kind: 'panel', text: 'x', src: '/etc/passwd' }] }] }, /unknown field; allowed fields are kind, title, text/],
+    ['a style field', { frames: [{ blocks: [{ kind: 'button', label: 'Go', style: 'color:red' }] }] }, /unknown field; allowed fields are kind, label/],
     ['a missing required field', { frames: [{ blocks: [{ kind: 'heading' }] }] }, /needs a “text”/],
     ['text that is not text', { frames: [{ blocks: [{ kind: 'text', text: 5 }] }] }, /must be text/],
     ['empty text', { frames: [{ blocks: [{ kind: 'text', text: '   ' }] }] }, /must not be empty/],
@@ -123,6 +125,16 @@ test('a preview that breaks the contract is refused, never trimmed, and the refu
   assert.equal(storedInboxPreview('{"frames":[]}'), undefined);
   assert.deepEqual(storedInboxPreview(JSON.stringify({ frames: [{ blocks: [{ kind: 'text', text: 'x' }] }] })),
     { frames: [{ label: 'Frame 1', blocks: [{ kind: 'text', text: 'x' }] }] });
+
+  // The stored bytes are bounded before the value is parsed, so a row that could not have come from this gate is never
+  // parsed at all - including a valid preview padded past the wire budget with whitespace JSON allows. The bound is the
+  // stored value's own UTF-8 size, not the size of what a parse would have produced.
+  const minimal = JSON.stringify({ frames: [{ blocks: [{ kind: 'text', text: 'x' }] }] });
+  const padded = ' '.repeat(MAX_PREVIEW_BYTES) + minimal;
+  assert.ok(Buffer.byteLength(padded, 'utf8') > MAX_PREVIEW_BYTES);
+  assert.equal(storedInboxPreview(padded), undefined, 'an over-budget stored value is refused before JSON.parse');
+  assert.deepEqual(storedInboxPreview(' '.repeat(MAX_PREVIEW_BYTES - minimal.length) + minimal),
+    { frames: [{ label: 'Frame 1', blocks: [{ kind: 'text', text: 'x' }] }] }, 'a value inside the budget still reads');
 });
 
 test('the ledger stores a preview, projects only its reference, and reads the payload per scope and Task', () => {
@@ -306,6 +318,170 @@ test('a Task child parks with a preview, the owner answers, and the same executi
   assert.match(refused.output[0].text, /unknown field/);
   assert.equal(pod.items(plainTask).length, 1, 'a refused preview opens no item');
   assert.equal(pod.store.get(pod.scope, plainTask).status, 'waiting', 'the refused call changed nothing');
+
+  // The refusal never repeats the caller's own field name: an unknown key is text the child chose, and this message travels
+  // back through the tool result into the transcript an owner reads. Naming the allowlist is the whole refusal.
+  const marker = 'K7PAYLOADMARKER';
+  const echo = await postInbox.execute({
+    kind: 'report', prompt: 'Compare.', preview: { frames: [{ blocks: [{ kind: 'text', text: 'x' }], [marker]: 'x' }] },
+  }, plainApi, {});
+  assert.equal(echo.isError, true);
+  assert.match(echo.output[0].text, /unknown field; allowed fields are label, blocks/);
+  assert.equal(echo.output[0].text.includes(marker), false, 'a refusal must not echo the caller’s key back');
+});
+
+// The one payload-bearing argument the Inbox adds. Its text is stored once and read back only through the preview route, so
+// no routine projection may carry it: not the tool result, not the Task detail, not the Inbox list, not the execution
+// history, not the live tool activity of a running Task, and not a notice. The markers below are unique and benign, so an
+// assertion that they are absent is a statement about the projection and not about any particular renderer.
+test('the preview payload stays out of every routine projection and is read only through the scoped read', async t => {
+  const pod = await createTaskPod(t, { ledger: 'memory' });
+  const taskId = pod.createTask({ title: 'Marker report' });
+  const claimed = pod.claim();
+  await pod.dispatch(claimed);
+  const conversationId = pod.document(taskId).conversationId;
+  const api = {
+    taskId, conversationId, now: () => pod.clock.now, commit: pod.harness.commit, readSignal: async () => undefined,
+  };
+  const postInbox = pod.tasks.worker.tools.find(tool => tool.name === 'post_inbox');
+
+  const MARK = 'K7FRAMECAPTIONMARKER';
+  const preview = {
+    title: 'Billing overview',
+    caption: `Caption ${MARK}`,
+    frames: [{
+      label: `Before ${MARK}`,
+      blocks: [
+        { kind: 'text', text: `Text ${MARK}` },
+        { kind: 'list', items: [`Item ${MARK}`, 'March'] },
+        { kind: 'button', label: `Act ${MARK}` },
+      ],
+    }],
+  };
+  const parked = await postInbox.execute({ kind: 'report', prompt: 'Review the mockup.', preview }, api, {});
+  assert.equal(parked.kind, 'sleep', JSON.stringify(parked));
+  const itemId = parked.checkpoint.itemId;
+
+  // The execution history the owner can open: the Pi entries of this Task's conversation, including the post_inbox call.
+  // The projection is what is asserted, so the entries hold the arguments exactly as Pi wrote them.
+  const call = {
+    kind: 'pi.assistant', id: 2,
+    model: [{ role: 'assistant', content: [{ type: 'toolCall', id: 'call-1', name: 'post_inbox', arguments: { kind: 'report', prompt: 'Review the mockup.', preview } }] }],
+  };
+  const result = {
+    kind: 'pi.tool-result', id: 3,
+    model: [{ role: 'toolResult', toolCallId: 'call-1', isError: false, content: [{ type: 'text', text: `{"itemId":"${itemId}","status":"sleep"}` }] }],
+  };
+  const conversation = pod.pi.conversations.get(conversationId);
+  conversation.entries = async () => ({ items: [result, call] });
+  conversation.agent = async () => ({});
+  conversation.context = async () => ({ messages: [] });
+
+  const routine = {
+    'the tool result': JSON.stringify(parked),
+    'the Task detail': JSON.stringify(pod.store.get(pod.scope, taskId)),
+    'the Inbox list': JSON.stringify(pod.store.openItems(pod.scope)),
+    'the Task events': JSON.stringify(pod.events(taskId)),
+    'the running Task’s live stream': JSON.stringify(await pod.tasks.transcript(taskId, { showLive: true })),
+    'the execution history': JSON.stringify(await pod.tasks.detailedTranscript(taskId)),
+  };
+  for (const [where, text] of Object.entries(routine)) {
+    assert.equal(text.includes(MARK), false, `${where} must not carry the preview payload`);
+  }
+
+  // What a routine read does carry: the item, its prompt, and the reference with the redacted-metadata title.
+  const detail = pod.store.get(pod.scope, taskId);
+  assert.equal(detail.activeItem.prompt, 'Review the mockup.');
+  assert.deepEqual(detail.activeItem.preview, { version: PREVIEW_VERSION, frames: 1, title: 'Billing overview' });
+  // The execution history still shows the call, with its payload replaced by one fixed note.
+  const historyCall = (await pod.tasks.detailedTranscript(taskId)).entries.find(entry => entry.role === "assistant");
+  assert.equal(historyCall.tools[0].name, 'post_inbox');
+  assert.ok(historyCall.tools[0].args.includes('Review the mockup.'), 'the call’s own prompt stays visible');
+  assert.ok(historyCall.tools[0].args.includes(OMITTED_PAYLOAD_ARGUMENT), 'the payload is replaced by the note');
+
+  // The payload is available exactly once, from the read that is scoped to this owner and this Task's item.
+  assert.equal(pod.store.inboxPreview(pod.scope, taskId, itemId).caption, `Caption ${MARK}`);
+  assert.equal(pod.store.inboxPreview('other-scope', taskId, itemId), undefined);
+
+  // And the argument name the projection knows is the argument the tool really declares, so the two cannot drift apart.
+  const parameters = postInbox.parameters;
+  for (const key of PAYLOAD_ARGUMENTS) {
+    assert.ok(Object.hasOwn(parameters.properties ?? {}, key), `post_inbox must declare “${key}” for the projection to know it`);
+  }
+});
+
+// The live tool activity takes a different route into the browser (the running Task's `live` field), and it must project the
+// same way: the committed call's arguments, which are where the payload lives, lose it too.
+test('live tool activity projects a committed call without its payload argument', async () => {
+  const MARK = 'K7LIVEMARKER';
+  const assistant = {
+    kind: 'pi.assistant', id: 1,
+    model: [{ role: 'assistant', content: [{ type: 'toolCall', id: 'call-1', name: 'post_inbox', arguments: {
+      kind: 'report', prompt: 'Review the mockup.', preview: { frames: [{ blocks: [{ kind: 'text', text: MARK }] }] },
+    } }] }],
+  };
+  const result = {
+    kind: 'pi.tool-result', id: 2,
+    model: [{ role: 'toolResult', toolCallId: 'call-1', isError: false, content: [{ type: 'text', text: '{"status":"sleep"}' }] }],
+  };
+  const tx = {
+    task: async () => ({ input: { kind: 'model', assistant: 1 }, startedAt: 1_000 }),
+    entry: async (definition, id) => (definition.kind === 'pi.assistant' ? assistant : result),
+  };
+  for (const status of ['running', 'done']) {
+    const activity = await toolActivity(tx, { tools: [{ status, name: 'post_inbox', callId: 'call-1', entry: 2, taskId: 'task-1' }] }, text => text);
+    const [tool] = activity.tools;
+    assert.equal(tool.name, 'post_inbox');
+    assert.equal(tool.args.includes(MARK), false, `a ${status} tool row must not carry the payload`);
+    assert.ok(tool.args.includes(OMITTED_PAYLOAD_ARGUMENT));
+    assert.ok(tool.args.includes('Review the mockup.'));
+  }
+
+  // A tool call without that argument is projected exactly as before: this is not a blanket change to arguments.
+  const [plain] = toolTranscript([{
+    kind: 'pi.assistant', id: 1,
+    model: [{ role: 'assistant', content: [{ type: 'toolCall', id: 'call-2', name: 'read', arguments: { path: '/tmp/notes.md' } }] }],
+  }], text => text);
+  assert.equal(plain.args, '{"path":"/tmp/notes.md"}');
+});
+
+// Redaction runs before storage, exactly as it does for a prompt, and the redacted value is put through the gate again: a
+// preview that only fits before redaction is refused instead of being stored with a bogus summary or an over-long field.
+test('preview text is redacted before storage and the redacted value is validated again', async t => {
+  const SECRET = 'tok-abc';
+  const pod = await createTaskPod(t, { ledger: 'memory', redact: text => text.replaceAll(SECRET, '[redacted]') });
+  const taskId = pod.createTask({ title: 'Redacted report' });
+  const claimed = pod.claim();
+  await pod.dispatch(claimed);
+  const api = { taskId, conversationId: pod.document(taskId).conversationId, now: () => pod.clock.now, commit: pod.harness.commit, readSignal: async () => undefined };
+  const postInbox = pod.tasks.worker.tools.find(tool => tool.name === 'post_inbox');
+
+  const parked = await postInbox.execute({
+    kind: 'report', prompt: `The token is ${SECRET}.`,
+    preview: { title: `Token ${SECRET}`, frames: [{ blocks: [{ kind: 'text', text: `Value ${SECRET}` }] }] },
+  }, api, {});
+  assert.equal(parked.kind, 'sleep', JSON.stringify(parked));
+  const itemId = parked.checkpoint.itemId;
+  const stored = pod.store.inboxPreview(pod.scope, taskId, itemId);
+  assert.deepEqual(stored, {
+    title: 'Token [redacted]',
+    frames: [{ label: 'Frame 1', blocks: [{ kind: 'text', text: 'Value [redacted]' }] }],
+  });
+  // The routine metadata carries the redacted title, so a list read cannot leak the secret through the reference either.
+  assert.deepEqual(pod.store.openItems(pod.scope)[0].preview,
+    { version: PREVIEW_VERSION, frames: 1, title: 'Token [redacted]' });
+  assert.equal(pod.items(taskId)[0].preview.includes(SECRET), false, 'the stored row holds the redacted text');
+
+  // Redaction can lengthen a string, and the gate runs again on the result: a caption that fits before redaction but not
+  // after it refuses the whole preview by its rule, and opens no item.
+  const fitted = 'b'.repeat(500 - SECRET.length) + SECRET;
+  assert.equal(fitted.length, 500);
+  const refused = await postInbox.execute({
+    kind: 'report', prompt: 'Compare.', preview: { caption: fitted, frames: [{ blocks: [{ kind: 'text', text: 'x' }] }] },
+  }, api, {});
+  assert.equal(refused.isError, true);
+  assert.match(refused.output[0].text, /caption must be 500 characters or fewer/);
+  assert.equal(pod.items(taskId).length, 1, 'the refused preview opened no second item');
 });
 
 // The renderer is the safety boundary, so the one thing it must never grow is an HTML sink. This is a guard against a
@@ -326,7 +502,7 @@ test('the preview renderer has no HTML sink', async () => {
 test('the pod and the workspace agree on the preview contract', async () => {
   const browser = await import('../web/features/inbox/preview-model.ts');
   assert.equal(browser.PREVIEW_VERSION, PREVIEW_VERSION);
-  for (const name of ['MAX_PREVIEW_FRAMES', 'MAX_PREVIEW_FRAME_BLOCKS', 'MAX_PREVIEW_BLOCKS', 'MAX_PREVIEW_TITLE',
+  for (const name of ['MAX_PREVIEW_BYTES', 'MAX_PREVIEW_FRAMES', 'MAX_PREVIEW_FRAME_BLOCKS', 'MAX_PREVIEW_BLOCKS', 'MAX_PREVIEW_TITLE',
     'MAX_PREVIEW_CAPTION', 'MAX_PREVIEW_LABEL', 'MAX_PREVIEW_TEXT', 'MAX_PREVIEW_ITEM', 'MAX_PREVIEW_ITEMS']) {
     const pod = (await import('../src/inbox-preview.mjs'))[name];
     assert.equal(browser[name], pod, `${name} must be the same on both sides`);
@@ -341,6 +517,11 @@ test('the pod and the workspace agree on the preview contract', async () => {
     { frames: [{ blocks: [{ kind: 'text', text: 'x'.repeat(MAX_PREVIEW_TEXT + 1) }] }] },
     { frames: [] },
     { frames: [{ blocks: [] }] },
+    // Inside every per-string, per-frame and per-block cap, over the 12 KiB UTF-8 budget: the browser must refuse what the
+    // pod refuses, or the workspace would draw a payload the pod would never have stored.
+    { frames: Array.from({ length: MAX_PREVIEW_FRAMES / 2 }, () => ({
+      blocks: Array.from({ length: MAX_PREVIEW_FRAME_BLOCKS }, () => ({ kind: 'text', text: 'é'.repeat(MAX_PREVIEW_TEXT) })),
+    })) },
   ];
   for (const value of refused) {
     assert.throws(() => normaliseInboxPreview(value), undefined, JSON.stringify(value));

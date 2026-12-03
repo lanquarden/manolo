@@ -59,11 +59,13 @@ const text = (value, max, where) => {
 };
 
 // Unknown fields are refused, not dropped: the allowlist above is the contract, and a silent drop would let a caller
-// believe a link or a style they sent is being honoured.
+// believe a link or a style they sent is being honoured. The refusal names the *allowlist* and never the offending key: a
+// key is caller-chosen text, and this message travels back through the tool result into the transcript an owner reads, so
+// echoing it would be one more way for a payload to reach a routine projection.
 function onlyFields(value, allowed, where) {
   for (const key of Object.keys(value)) {
     if (!allowed.includes(key)) {
-      throw bad(`${where} has an unknown field “${key}”; allowed fields are ${allowed.join(', ')}.`);
+      throw bad(`${where} has an unknown field; allowed fields are ${allowed.join(', ')}.`);
     }
   }
 }
@@ -147,11 +149,27 @@ export function inboxPreviewSummary(preview) {
   return { version: PREVIEW_VERSION, frames: preview.frames.length, ...(preview.title && { title: preview.title }) };
 }
 
+// Every string in a preview is owner-visible text, so the worker's secret redaction is applied to it before the value is
+// stored - exactly as it is applied to a prompt. Redaction changes the text, so the redacted value goes through the same
+// gate again: a preview whose redacted form no longer fits the block set or the UTF-8 budget is refused rather than stored
+// half-checked, and the title a routine read carries as its metadata is the redacted one.
+export function redactInboxPreview(preview, redact) {
+  const map = value => {
+    if (typeof value === 'string') return redact(value);
+    if (Array.isArray(value)) return value.map(map);
+    if (isObject(value)) return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, map(entry)]));
+    return value;
+  };
+  return normaliseInboxPreview(map(preview));
+}
+
 // A stored row is only a preview if it still passes the gate. A value written by an older build, a truncated write or a
 // hand-edited database row is not an error to report on every read: it is simply no preview, and the item's plain prompt
-// is the whole item again.
+// is the whole item again. The stored bytes are bounded before `JSON.parse`, so a corrupted or hostile row cannot make a
+// routine read parse an arbitrarily large string: anything longer than the wire budget cannot be a value this gate wrote.
 export function storedInboxPreview(value) {
   if (typeof value !== 'string' || value.length === 0) return undefined;
+  if (Buffer.byteLength(value, 'utf8') > MAX_PREVIEW_BYTES) return undefined;
   let parsed;
   try { parsed = JSON.parse(value); } catch { return undefined; }
   try { return normaliseInboxPreview(parsed); } catch { return undefined; }

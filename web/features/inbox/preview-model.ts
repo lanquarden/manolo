@@ -11,6 +11,7 @@
 // its own pin file and no import path into `src/`; a test asserts the two lists agree.
 
 export const PREVIEW_VERSION = 1;
+export const MAX_PREVIEW_BYTES = 12 * 1024;
 export const MAX_PREVIEW_FRAMES = 4;
 export const MAX_PREVIEW_FRAME_BLOCKS = 12;
 export const MAX_PREVIEW_BLOCKS = 24;
@@ -101,8 +102,7 @@ function parseBlock(raw: unknown, where: string): PreviewBlock {
 // A preview payload, or a thrown error the panel words as "this preview could not be shown". Unknown fields, unknown block
 // kinds and over-long strings are refused rather than dropped: a silent drop is how a caller comes to believe a link or a
 // style they sent would have been honoured.
-export function parsePreview(raw: unknown): Preview {
-  if (!isObject(raw)) throw new Error("Unexpected preview: not an object");
+export function parsePreview(raw: unknown): Preview {  if (!isObject(raw)) throw new Error("Unexpected preview: not an object");
   onlyFields(raw, ["title", "caption", "frames"], "preview");
   if (!Array.isArray(raw.frames) || raw.frames.length === 0 || raw.frames.length > MAX_PREVIEW_FRAMES) {
     throw new Error("Unexpected preview: frames is out of bounds");
@@ -119,11 +119,18 @@ export function parsePreview(raw: unknown): Preview {
   });
   const blocks = frames.reduce((total, frame) => total + frame.blocks.length, 0);
   if (blocks === 0 || blocks > MAX_PREVIEW_BLOCKS) throw new Error("Unexpected preview: blocks is out of bounds");
-  return {
+  const preview: Preview = {
     ...(raw.title !== undefined && { title: text(raw.title, MAX_PREVIEW_TITLE, "preview.title") }),
     ...(raw.caption !== undefined && { caption: text(raw.caption, MAX_PREVIEW_CAPTION, "preview.caption") }),
     frames,
   };
+  // The wire budget the pod checks, checked again here on the parsed value: the per-string caps alone still allow a payload
+  // several times this size, and the browser must refuse exactly what the pod refuses. The count is UTF-8 bytes of the same
+  // JSON the pod measures, so a frame of two-byte characters cannot slip through the browser's half of the contract.
+  if (new TextEncoder().encode(JSON.stringify(preview)).length > MAX_PREVIEW_BYTES) {
+    throw new Error("Unexpected preview: out of bounds");
+  }
+  return preview;
 }
 
 // The reference a card carries. An unknown version is "no preview" rather than a guess: a later format this build does not

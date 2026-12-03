@@ -258,7 +258,7 @@ function InboxCardItem({
           {/* A Task item's mockup, when it has one: the same component the Task detail uses, and it reads its payload only
               when the owner opens it. Chat questions have none, and an item without one shows just its prompt. */}
           {card.source === "task" && card.taskId && card.preview ? (
-            <MockupPreview itemId={card.id} summary={card.preview} taskId={card.taskId} />
+            <MockupPreview itemId={card.id} key={`${card.taskId}:${card.id}`} summary={card.preview} taskId={card.taskId} />
           ) : null}
           {open && question ? (
             <QuestionForm
