@@ -39,7 +39,6 @@ export const MAX_PREVIEW_ITEM = 200;
 export const MAX_PREVIEW_ITEMS = 6;
 // A labelled before/after pair per stage: two references per frame (one asset each), and never more references than a
 // report's own asset budget. A stale id in the payload is refused at attach and reads as "no image" afterwards.
-export const MAX_PREVIEW_FRAME_IMAGES = 2;
 export const MAX_PREVIEW_IMAGES = 32;
 export const MAX_PREVIEW_ALT = 200;
 export const PREVIEW_IMAGE_ROLES = Object.freeze(['before', 'after']);

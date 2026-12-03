@@ -269,7 +269,7 @@ nothing else:
 ## Interaction and fallback
 
 - The preview is a native `<details>` inside the Inbox card (and inside the Task detail's **Inbox item** section), with a
-  summary that says how many frames it holds. Enter and Space open and close it because the browser implements them.
+  summary that says how many frames it holds and, when it has pictures, how many stages carry a before/after pair. Enter and Space open and close it because the browser implements them.
 - The payload is read **once**, when it is opened, and not when the Inbox is listed. A failed read is worded as such, says
   the item's text above is the whole item, and is re-read on the next open — a preview read is replay-safe, so retrying it
   says nothing about a response the owner may already have given.

@@ -139,7 +139,3 @@ export function normalisePreviewAsset({ bytes, mime }) {
   }
   return { mime: sniffed, width: size.width, height: size.height, bytes };
 }
-
-// What a routine read may say about a picture, if anything at all: never the bytes, never the id. The id is the reference a
-// payload carries, and a payload is read only through its own scoped route.
-export const previewAssetTypeOf = value => (PREVIEW_ASSET_MIMES.includes(value) ? value : undefined);
