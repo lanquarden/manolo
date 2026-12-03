@@ -22,7 +22,6 @@ export const MAX_PREVIEW_TEXT = 400;
 export const MAX_PREVIEW_ITEM = 200;
 export const MAX_PREVIEW_ITEMS = 6;
 export const MAX_PREVIEW_ALT = 200;
-export const MAX_PREVIEW_FRAME_IMAGES = 2;
 export const MAX_PREVIEW_IMAGES = 32;
 export const MAX_PREVIEW_MERMAID_SOURCE = 1500;
 export const MAX_PREVIEW_DIAGRAMS = 2;

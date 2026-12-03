@@ -425,7 +425,7 @@ export function installTasks(registry, {
       if (run.yielded !== undefined) return toolResult({ error: 'This execution already yielded; no capture was taken.' }, true);
       let capture;
       try {
-        capture = await captureScreenshot({ signal: ctx?.abortSignal });
+        capture = await captureScreenshot();
       } catch (error) {
         return toolResult({ error: `The browser capture failed; no preview image was stored. ${boundedPlain(String(error?.message ?? ''), MAX_NOTE)}`.trim() }, true);
       }

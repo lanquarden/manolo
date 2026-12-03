@@ -1753,7 +1753,14 @@ test('a report’s before/after pairs and its Mermaid diagram render one stage a
   await run(`${preview}.querySelector(':scope > summary').click()`);
   await wait(`Boolean(${preview}.querySelector('figure'))`, 'the preview did not open');
   assert.deepEqual(fixture.reads.previews, [fixture.ITEM], 'opening the preview reads it once');
-  await wait(`${preview}.querySelectorAll('img').length === 2`, 'the first stage’s pair did not load');
+  // Loaded, not merely present: the pair is fetched by the browser when the stage is drawn, so the test waits for both
+  // decodes and then checks what the origin was asked for.
+  await wait(`(() => {
+    const images = [...${preview}.querySelectorAll('img')];
+    return images.length === 2 && images.every(image => image.complete && image.naturalWidth > 0);
+  })()`, 'the first stage’s pair did not load');
+  assert.deepEqual(await run(`[...${preview}.querySelectorAll('img')].map(image => [image.naturalWidth, image.naturalHeight])`),
+    [[4, 3], [4, 3]], 'the bytes the pod served are the pictures on screen');
   assert.deepEqual([...fixture.reads.assets].sort(), [fixture.stages[0].before, fixture.stages[0].after].sort(),
     'only the open stage’s pictures are fetched');
 
@@ -1805,8 +1812,10 @@ test('a report’s before/after pairs and its Mermaid diagram render one stage a
   assert.ok(await run(`Boolean(${select})`), 'eight stages are chosen with the labelled select');
   await run(`(() => { const element = ${select}; element.value = '1'; element.dispatchEvent(new Event('change', { bubbles: true })); })()`);
   await wait(`${stage}.getAttribute('aria-label') === 'Frame 2: Stage 2: step 2'`, 'the second stage did not render');
-  await wait(`([...${pair}].length === 2 && [...${pair}].every(element => element.querySelector('img')?.complete))`,
-    'the second stage’s pair did not load');
+  await wait(`([...${pair}].length === 2 && [...${pair}].every(element => {
+    const image = element.querySelector('img');
+    return image?.complete && image.naturalWidth > 0;
+  }))`, 'the second stage’s pair did not load');
   assert.deepEqual([...fixture.reads.assets].sort(), [
     fixture.stages[0].before, fixture.stages[0].after, fixture.stages[1].before, fixture.stages[1].after,
   ].sort(), 'each stage fetches its own pair, and only when it is drawn');
