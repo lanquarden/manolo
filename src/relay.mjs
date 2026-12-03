@@ -23,6 +23,7 @@ import {
   MAX_TASK_LIST, MAX_TASK_ITEMS, MAX_TASK_PROGRESS,
 } from './view-limits.mjs';
 import { MAX_PREVIEW_BYTES, MAX_PREVIEW_FRAMES, MAX_PREVIEW_TITLE, PREVIEW_VERSION, normaliseInboxPreview } from './inbox-preview.mjs';
+import { MAX_PREVIEW_ASSET_BYTES, PREVIEW_ASSET_MIMES, normalisePreviewAsset } from './preview-image.mjs';
 import { createTelegramTransport } from './telegram.mjs';
 import {
   DOCUMENT_FAILURE_TEXT, DOCUMENT_NO_TOOLS_TEXT, DOCUMENT_REMOTE_WORKSPACE_TEXT, documentName, documentRelativePath,
@@ -724,7 +725,7 @@ async function workerSessions(owner, id) {
 
 // Tool images are blobs. The relay streams the worker's answer and never re-encodes it, and the owner assertion is the
 // only thing addressing the image - so an owner's foreign turn and a missing one are the same 404.
-async function workerImage(owner, path) {
+async function workerImage(owner, path, { limit = MAX_TURN_BLOB_BYTES, types = TOOL_IMAGE_TYPE } = {}) {
   const { url, token } = config.agents.get(owner.agent);
   await speaks(owner.agent);
   const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(8000)]);
@@ -739,14 +740,28 @@ async function workerImage(owner, path) {
     throw fail(result.status === 404 ? 404 : 503);
   }
   const type = result.headers.get('content-type') ?? '';
-  if (!TOOL_IMAGE_TYPE.test(type)) {
+  if (!types.test(type)) {
     await result.body?.cancel();
     throw fail(503);
   }
   let data;
   try { data = Buffer.from(await result.arrayBuffer()); } catch { throw fail(503); }
-  if (data.length === 0 || data.length > MAX_TURN_BLOB_BYTES) throw fail(503);
+  if (data.length === 0 || data.length > limit) throw fail(503);
   return { type, data };
+}
+
+// One picture of an Inbox preview. The relay does not take the pod's word for it: the bytes are sniffed, their header
+// dimensions are parsed and both caps are applied here, so a pod that answered an SVG, an HTML document, a GIF, a 900 KiB
+// body or a header claiming 30000x30000 is a 503 the browser never sees. What is served is the type this
+// validation read from the bytes, never the one the response claimed.
+async function workerPreviewAsset(owner, path) {
+  const { type, data } = await workerImage(owner, path, {
+    limit: MAX_PREVIEW_ASSET_BYTES,
+    types: new RegExp(`^(?:${PREVIEW_ASSET_MIMES.join('|')})$`),
+  });
+  let asset;
+  try { asset = normalisePreviewAsset({ bytes: data, mime: type }); } catch { throw fail(503); }
+  return { type: asset.mime, data: asset.bytes };
 }
 
 function respondImage(res, { type, data }) {
@@ -1359,6 +1374,14 @@ async function web(req, res, path, search = '') {
   // One item's mockup preview, opened from the reference a card carries (`{ version, frames, title? }`) and never from a
   // path or URL the browser invented. It is a read of its own so routine Inbox and Task reads stay small, and the relay
   // validates the pod's answer itself before the browser sees it: the workspace's parser is the second check, not the first.
+  // One picture of that preview: a scoped asset id the payload names, resolved for this owner on this owner's agent. The
+  // relay's answer is bytes it has validated itself, with the ledger's MIME policy repeated here rather than trusted.
+  const taskPreviewAsset = /^\/api\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/preview\/([0-9a-f]{32})$/.exec(path);
+  if (req.method === 'GET' && taskPreviewAsset) {
+    if (!workSessionsEnabled(owner.agent)) throw fail(404);
+    return respondImage(res, await workerPreviewAsset(owner,
+      `/v1/tasks/${taskPreviewAsset[1]}/inbox/${taskPreviewAsset[2]}/preview/${taskPreviewAsset[3]}`));
+  }
   const taskPreview = /^\/api\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/preview$/.exec(path);
   if (req.method === 'GET' && taskPreview) {
     if (!workSessionsEnabled(owner.agent)) throw fail(404);

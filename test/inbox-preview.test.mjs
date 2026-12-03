@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { createTaskPod } from '../fixtures/task-pod-harness.mjs';
 import {
-  MAX_PREVIEW_BYTES, MAX_PREVIEW_CAPTION, MAX_PREVIEW_FRAME_BLOCKS, MAX_PREVIEW_FRAMES, MAX_PREVIEW_TEXT,
+  MAX_PREVIEW_BLOCKS, MAX_PREVIEW_BYTES, MAX_PREVIEW_CAPTION, MAX_PREVIEW_FRAME_BLOCKS, MAX_PREVIEW_FRAMES, MAX_PREVIEW_TEXT,
   PREVIEW_VERSION, inboxPreviewSummary, normaliseInboxPreview, storedInboxPreview,
 } from '../src/inbox-preview.mjs';
 import { OMITTED_PAYLOAD_ARGUMENT, PAYLOAD_ARGUMENTS, REFUSED_PAYLOAD_DETAIL, conversationTranscript, toolTranscript } from '../src/tool-transcript.mjs';
@@ -110,8 +110,8 @@ test('a preview that breaks the contract is refused, never trimmed, and the refu
   // 400 two-byte characters fit the block rules and are refused for their bytes, so one item cannot carry a document
   // through the Inbox.
   const heavy = {
-    frames: Array.from({ length: MAX_PREVIEW_FRAMES }, () => ({
-      blocks: Array.from({ length: MAX_PREVIEW_FRAME_BLOCKS / 2 }, () => ({ kind: 'text', text: 'é'.repeat(MAX_PREVIEW_TEXT) })),
+    frames: Array.from({ length: MAX_PREVIEW_BLOCKS / MAX_PREVIEW_FRAME_BLOCKS }, () => ({
+      blocks: Array.from({ length: MAX_PREVIEW_FRAME_BLOCKS }, () => ({ kind: 'text', text: 'é'.repeat(MAX_PREVIEW_TEXT) })),
     })),
   };
   assert.throws(() => normaliseInboxPreview(heavy), /bytes; the limit is/);

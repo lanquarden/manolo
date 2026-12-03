@@ -20,14 +20,20 @@
 // the text alternative is the caption plus the blocks' own text, never an image description of something invisible.
 
 import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { enhanceMermaid } from "@/features/chat/mermaid";
 import { failure } from "@/features/tasks/failure";
 import {
   frameCountLabel,
+  imageRoleLabel,
   parsePreview,
+  previewAssetPath,
   previewPath,
+  stageSelector,
   type Preview,
   type PreviewBlock,
   type PreviewFrame,
+  type PreviewImage,
+  type PreviewImageRole,
   type PreviewSummary,
 } from "@/features/inbox/preview-model";
 import { isSignInExpired, SIGN_IN_EXPIRED, workspaceRequest } from "@/lib/workspace-api";
@@ -67,17 +73,73 @@ function Block({ block }: { block: PreviewBlock }) {
           {block.label}
         </span>
       );
+    case "mermaid":
+      // A diagram, as its own source text in a fence the workspace's Chat renderer already knows how to upgrade. Nothing is
+      // drawn here: `enhanceMermaid` renders it with the bounded, links-and-images-disabled sanitizer and keeps the source
+      // as the visible text alternative. If the renderer is unavailable, fails or refuses the source, this fence simply
+      // stays on screen - the reader still has the whole picture in words, and the Task's text is never replaced by nothing.
+      return (
+        <div aria-label={block.title ?? "Diagram"} className="flex flex-col gap-1" role="group">
+          {block.title ? <p className={BLOCK_LABEL_CLASS}>{block.title}</p> : null}
+          <pre className="overflow-x-auto rounded-md border border-border bg-muted/40 px-2 py-1.5 text-xs">
+            <code className="language-mermaid">{block.source}</code>
+          </pre>
+        </div>
+      );
     default:
       return <hr className="border-border" />;
   }
 }
 
-function Frame({ frame, index }: { frame: PreviewFrame; index: number }) {
+// One side of a stage's labelled pair. The picture is requested by the browser when this element is committed - which is
+// when its stage is the one drawn - from the owner-scoped route, and it is the only kind of request an opened preview can
+// make. A read that fails (another owner's id, an item that is gone, a picture the pod refused) leaves the stage's text
+// intact and says so in words; nothing here invents a shape or swaps in a remote image.
+function StageImage({ taskId, itemId, role, image }: { taskId: string; itemId: string; role: PreviewImageRole; image: PreviewImage }) {
+  const [failed, setFailed] = useState(false);
+  const src = previewAssetPath(taskId, itemId, image.asset);
+  const label = imageRoleLabel(role, image);
+  return (
+    <figure className="flex min-w-0 flex-col gap-1" data-preview-image={role}>
+      <figcaption className={BLOCK_LABEL_CLASS}>{label}</figcaption>
+      {src && !failed ? (
+        /* eslint-disable-next-line @next/next/no-img-element -- one owner-scoped, no-store capture from this origin; the
+           Next image optimizer needs a server the static export and the relay do not provide. */
+        <img
+          alt={image.alt}
+          className="w-full rounded-md border border-border bg-muted/40"
+          decoding="async"
+          loading="lazy"
+          onError={() => setFailed(true)}
+          src={src}
+        />
+      ) : (
+        <p className="rounded-md border border-border bg-muted/40 px-2 py-1.5 text-xs text-muted-foreground">
+          This picture could not be loaded. The stage’s text above is the whole stage.
+        </p>
+      )}
+    </figure>
+  );
+}
+
+// A stage's before/after pair: side by side when there is room for two readable columns, stacked when there is not. The
+// layout is the workspace's own and depends on the viewport only; nothing in the payload can choose it.
+function StageImages({ taskId, itemId, images }: { taskId: string; itemId: string; images: Record<PreviewImageRole, PreviewImage> }) {
+  return (
+    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+      <StageImage image={images.before} itemId={itemId} role="before" taskId={taskId} />
+      <StageImage image={images.after} itemId={itemId} role="after" taskId={taskId} />
+    </div>
+  );
+}
+
+function Frame({ frame, index, taskId, itemId }: { frame: PreviewFrame; index: number; taskId: string; itemId: string }) {
   return (
     // The frame is one group with its label as the accessible name; the blocks inside are plain text, so a reader hears the
     // layout in the order it is drawn.
     <div aria-label={`Frame ${index + 1}: ${frame.label}`} className={`flex flex-col gap-2 ${PANEL_CLASS}`} role="group">
-      {frame.blocks.length === 0 ? (
+      {frame.images ? <StageImages images={frame.images} itemId={itemId} taskId={taskId} /> : null}
+      {frame.blocks.length === 0 && !frame.images ? (
         <p className="text-xs text-muted-foreground">This frame is empty.</p>
       ) : (
         frame.blocks.map((block, at) => <Block block={block} key={`${at}-${block.kind}`} />)
@@ -86,41 +148,79 @@ function Frame({ frame, index }: { frame: PreviewFrame; index: number }) {
   );
 }
 
-function PreviewFigure({ preview }: { preview: Preview }) {
+function PreviewFigure({ preview, taskId, itemId }: { preview: Preview; taskId: string; itemId: string }) {
   const captionId = useId();
   const groupId = useId();
   const [selected, setSelected] = useState(0);
   const index = preview.frames[selected] === undefined ? 0 : selected;
   const frame = preview.frames[index];
   const frames = preview.frames.length;
+  const figure = useRef<HTMLElement | null>(null);
+  const hasDiagram = frame.blocks.some(block => block.kind === "mermaid");
+  // The diagram is upgraded after the stage is in the page, by the same bounded renderer and sanitizer Chat uses, and only
+  // for the stage on screen. A missing renderer, a refusal or a failure leaves the source text exactly as it is; the
+  // controller stops an upgrade whose stage was switched away.
+  useEffect(() => {
+    const node = figure.current;
+    if (!node || !hasDiagram) return undefined;
+    const controller = new AbortController();
+    void enhanceMermaid(node, controller.signal);
+    return () => controller.abort();
+  }, [hasDiagram, index]);
   return (
-    <figure aria-labelledby={captionId} className="flex flex-col gap-2">
+    // A picture can be loaded by this component and nothing else: every block is text, and the only request an opened
+    // preview makes is the stage's own pictures from this origin. The reference is the pair of ids the card was rendered
+    // for, so a payload cannot name another item's picture.
+    <figure aria-labelledby={captionId} className="flex flex-col gap-2" ref={figure}>
       <figcaption className="flex flex-col gap-0.5" id={captionId}>
         <span className="text-xs font-semibold">{preview.title ?? "Static preview"}</span>
         <span className="text-xs text-muted-foreground">
-          A static layout the Task drew: text only, with {frameCountLabel(frames)} and nothing interactive to press, follow
-          or load.{preview.caption ? ` ${preview.caption}` : ""}
+          A static layout the Task drew: text{frame.images ? " and screenshots" : ""}, with {frameCountLabel(frames)} and
+          nothing interactive to press, follow or load.{preview.caption ? ` ${preview.caption}` : ""}
         </span>
       </figcaption>
       {frames > 1 ? (
-        <fieldset aria-describedby={captionId} className="flex flex-wrap items-center gap-x-3 gap-y-1">
-          <legend className="mb-1 text-xs font-medium text-muted-foreground">Frame</legend>
-          {preview.frames.map((each, at) => (
-            <label className="flex items-center gap-1.5 text-xs" key={`${at}-${each.label}`}>
-              <input
-                checked={at === index}
-                className="size-3.5 accent-current"
-                name={groupId}
-                onChange={() => setSelected(at)}
-                type="radio"
-                value={at}
-              />
-              {each.label}
+        stageSelector(frames) === "radio" ? (
+          <fieldset aria-describedby={captionId} className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <legend className="mb-1 text-xs font-medium text-muted-foreground">Frame</legend>
+            {preview.frames.map((each, at) => (
+              <label className="flex items-center gap-1.5 text-xs" key={`${at}-${each.label}`}>
+                <input
+                  checked={at === index}
+                  className="size-3.5 accent-current"
+                  name={groupId}
+                  onChange={() => setSelected(at)}
+                  type="radio"
+                  value={at}
+                />
+                {each.label}
+              </label>
+            ))}
+          </fieldset>
+        ) : (
+          // Sixteen stages do not fit a radio row: the same trusted control, drawn as a labelled native select. Arrow keys
+          // move between its options, exactly as they move between radios.
+          <p className="flex flex-col gap-1">
+            <label className="text-xs font-medium text-muted-foreground" htmlFor={`${groupId}-stage`}>
+              Stage
             </label>
-          ))}
-        </fieldset>
+            <select
+              aria-describedby={captionId}
+              className="w-fit rounded-md border border-border bg-card px-2 py-1 text-xs"
+              id={`${groupId}-stage`}
+              onChange={event => setSelected(Number(event.target.value))}
+              value={index}
+            >
+              {preview.frames.map((each, at) => (
+                <option key={`${at}-${each.label}`} value={at}>
+                  {at + 1}. {each.label}
+                </option>
+              ))}
+            </select>
+          </p>
+        )
       ) : null}
-      <Frame frame={frame} index={index} />
+      <Frame frame={frame} index={index} itemId={itemId} taskId={taskId} />
     </figure>
   );
 }
@@ -257,7 +357,7 @@ export function MockupPreview({ taskId, itemId, summary }: { taskId: string; ite
             {state.message}
           </p>
         ) : null}
-        {state.status === "ready" ? <PreviewFigure preview={state.preview} /> : null}
+        {state.status === "ready" ? <PreviewFigure itemId={itemId} preview={state.preview} taskId={taskId} /> : null}
       </div>
     </details>
   );
