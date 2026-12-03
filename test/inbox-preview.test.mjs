@@ -7,7 +7,7 @@ import {
   MAX_PREVIEW_BYTES, MAX_PREVIEW_CAPTION, MAX_PREVIEW_FRAME_BLOCKS, MAX_PREVIEW_FRAMES, MAX_PREVIEW_TEXT,
   PREVIEW_VERSION, inboxPreviewSummary, normaliseInboxPreview, storedInboxPreview,
 } from '../src/inbox-preview.mjs';
-import { OMITTED_PAYLOAD_ARGUMENT, PAYLOAD_ARGUMENTS, toolTranscript } from '../src/tool-transcript.mjs';
+import { OMITTED_PAYLOAD_ARGUMENT, PAYLOAD_ARGUMENTS, REFUSED_PAYLOAD_DETAIL, conversationTranscript, toolTranscript } from '../src/tool-transcript.mjs';
 import { toolActivity } from '../src/live-tool-activity.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
 
@@ -482,6 +482,94 @@ test('preview text is redacted before storage and the redacted value is validate
   assert.equal(refused.isError, true);
   assert.match(refused.output[0].text, /caption must be 500 characters or fewer/);
   assert.equal(pod.items(taskId).length, 1, 'the refused preview opened no second item');
+});
+
+// A rejection is the other half of the same promise: the preview may not reach an owner's routine read through the *error*
+// path either. The harness refuses a call whose arguments do not fit the tool's schema before `execute()` runs, and its
+// `invalid_arguments` message quotes the whole call - "Received arguments:" followed by the arguments, preview included -
+// and that text is persisted as the tool result's content and as its structured diagnostic. Both are projected here, so both
+// are where a rejected call used to carry its payload; a stored record written before this was closed still holds it, which
+// is why the decision is made on every read rather than only where the error is produced.
+test('a refused post_inbox call projects neither its result nor its diagnostics, live and settled', async () => {
+  const MARK = 'K7REFUSEDMARKER';
+  const args = { kind: 'question', prompt: 'Is this the right screen?', preview: `A ${MARK} caption that is not an object` };
+  const quoted = `Validation failed for tool "post_inbox":\n  - preview: must be object\n\nReceived arguments:\n${JSON.stringify(args, null, 2)}`;
+  const call = {
+    kind: 'pi.assistant', id: 1,
+    model: [{ role: 'assistant', content: [{ type: 'toolCall', id: 'call-refused', name: 'post_inbox', arguments: args }] }],
+  };
+  const result = {
+    kind: 'pi.tool-result', id: 2,
+    model: [{ role: 'toolResult', toolCallId: 'call-refused', toolName: 'post_inbox', isError: true, content: [
+      { type: 'text', text: `<harness>\n[error] ${quoted}\n</harness>` },
+    ] }],
+    // The structured diagnostics the settled transcript reads, shaped exactly as the harness writes them.
+    data: { diagnostics: [{ severity: 'error', code: 'invalid_arguments', message: quoted }] },
+  };
+
+  const settled = toolTranscript([call, result], text => text);
+  assert.equal(settled.length, 1);
+  assert.equal(settled[0].status, 'error', 'the refused call stays visible, with its error state');
+  assert.ok(settled[0].args.includes('Is this the right screen?'), 'the call keeps its own prompt');
+  assert.equal(settled[0].output, REFUSED_PAYLOAD_DETAIL);
+  assert.equal(settled[0].diagnostics, undefined, 'a refusal’s diagnostics are not repeated');
+  assert.equal(JSON.stringify(settled).includes(MARK), false);
+
+  // The same call through the execution history the owner opens: the projection is the code under test, so this is the
+  // route an old stored record takes as well.
+  const page = { items: [result, call], next: undefined };
+  assert.equal(JSON.stringify(conversationTranscript(page, text => text)).includes(MARK), false);
+
+  // The live row, before a result entry exists: the running slot's own output and diagnostics are the other place the
+  // harness's quoted text lands, and they are projected the same way.
+  {
+    const assistant = {
+      kind: 'pi.assistant', id: 1,
+      model: [{ role: 'assistant', content: [{ type: 'toolCall', id: 'call-refused', name: 'post_inbox', arguments: args }] }],
+    };
+    const tx = {
+      task: async () => ({ input: { kind: 'model', assistant: 1 }, startedAt: 1_000 }),
+      entry: async definition => (definition.kind === 'pi.assistant' ? assistant : undefined),
+    };
+    const activity = await toolActivity(tx, { tools: [{
+      status: 'error', name: 'post_inbox', callId: 'call-refused', taskId: 'task-1',
+      output: `\nReceived arguments:\n${JSON.stringify(args)}`, diagnostics: [{ severity: 'error', code: 'invalid_arguments', message: quoted }],
+    }] }, text => text);
+    const [tool] = activity.tools;
+    assert.equal(tool.name, 'post_inbox');
+    assert.equal(tool.status, 'error');
+    assert.equal(tool.output, REFUSED_PAYLOAD_DETAIL);
+    assert.equal(tool.diagnostics, undefined);
+    assert.equal(JSON.stringify(activity).includes(MARK), false);
+
+    // Nothing changes for another tool, or for a payload tool whose call carried no payload: a refusal there is the
+    // diagnostic an owner needs, so it is projected as before.
+    const plain = toolTranscript([
+      { kind: 'pi.assistant', id: 1, model: [{ role: 'assistant', content: [{ type: 'toolCall', id: 'call-read', name: 'read', arguments: { path: 'notes.md' } }] }] },
+      { kind: 'pi.tool-result', id: 2, model: [{ role: 'toolResult', toolCallId: 'call-read', isError: true, content: [{ type: 'text', text: 'notes.md: no such file' }] }], data: { diagnostics: [{ severity: 'error', code: 'tool_error', message: 'notes.md: no such file' }] } },
+    ], text => text);
+    assert.equal(plain[0].output, 'notes.md: no such file');
+    assert.deepEqual(plain[0].diagnostics, [{ severity: 'error', code: 'tool_error', message: 'notes.md: no such file' }]);
+    const busy = toolTranscript([
+      { kind: 'pi.assistant', id: 1, model: [{ role: 'assistant', content: [{ type: 'toolCall', id: 'call-busy', name: 'post_inbox', arguments: { kind: 'report', prompt: 'One more?' } }] }] },
+      { kind: 'pi.tool-result', id: 2, model: [{ role: 'toolResult', toolCallId: 'call-busy', isError: true, content: [{ type: 'text', text: '{"error":"This Task already has an open Inbox item or is no longer running."}' }] }], data: { diagnostics: [] } },
+    ], text => text);
+    assert.match(busy[0].output, /already has an open Inbox item/);
+    // A payload tool whose arguments could not be read at all is the call a rejection quotes in full, so it fails closed
+    // even though no payload key can be found in it.
+    const unreadable = toolTranscript([
+      { kind: 'pi.assistant', id: 1, model: [{ role: 'assistant', content: [{ type: 'toolCall', id: 'call-broken', name: 'post_inbox', argumentsError: `Unexpected token ${MARK}` }] }] },
+      { kind: 'pi.tool-result', id: 2, model: [{ role: 'toolResult', toolCallId: 'call-broken', isError: true, content: [{ type: 'text', text: `<harness>\n[error] Invalid arguments for tool "post_inbox": Unexpected token ${MARK}\n</harness>` }] }], data: { diagnostics: [{ severity: 'error', code: 'invalid_arguments', message: `Invalid arguments for tool "post_inbox": Unexpected token ${MARK}` }] } },
+    ], text => text);
+    assert.equal(unreadable[0].output, REFUSED_PAYLOAD_DETAIL);
+    assert.equal(JSON.stringify(unreadable).includes(MARK), false);
+    const other = await toolActivity({
+      task: async () => ({ input: { kind: 'model', assistant: 1 }, startedAt: 1_000 }),
+      entry: async definition => (definition.kind === 'pi.assistant' ? { kind: 'pi.assistant', id: 1, model: [{ role: 'assistant', content: [{ type: 'toolCall', id: 'call-read', name: 'read', arguments: { path: 'notes.md' } }] }] } : undefined),
+    }, { tools: [{ status: 'error', name: 'read', callId: 'call-read', taskId: 'task-1', output: 'notes.md: no such file', diagnostics: [{ severity: 'error', code: 'tool_error', message: 'notes.md: no such file' }] }] }, text => text);
+    assert.equal(other.tools[0].output, 'notes.md: no such file');
+    assert.deepEqual(other.tools[0].diagnostics, [{ severity: 'error', code: 'tool_error', message: 'notes.md: no such file' }]);
+  }
 });
 
 // The renderer is the safety boundary, so the one thing it must never grow is an HTML sink. This is a guard against a

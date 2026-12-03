@@ -405,6 +405,41 @@ export function installTasks(registry, {
     'for a before/after or stage comparison and title and caption to say what it shows; the prompt text remains the whole ' +
     'item. A preview that breaks a rule is refused instead of being trimmed, so keep it small.';
 
+  // The one fixed refusal the harness records for a call rejected before `execute()` ran. It names the rule and nothing the
+  // caller wrote: the harness's own "Validation failed … Received arguments:" text quotes the whole call, preview included,
+  // and that text is persisted as the tool result's content *and* its `invalid_arguments` diagnostic, so it would reach the
+  // settled transcript and the live tool row of an owner's routine read.
+  const INBOX_ARGUMENTS = ['kind', 'prompt', 'preview'];
+  const INBOX_KINDS = ['question', 'report'];
+  const refusedArguments = message => Object.assign(new Error(message), { statusCode: 400 });
+
+  // `prepareArguments` is the harness's supported pre-validation hook: it runs before the schema is checked, and a throw
+  // there is recorded as `invalid_arguments` with only the thrown message (`ToolRegistration.prepareArguments`, Pi Durable).
+  // This repeats the checks the schema declares - it does not replace or weaken them, and the schema below still refuses
+  // anything this returns that does not fit - so the failure that used to quote the call is refused here instead. The
+  // preview's own rules are named exactly as `normaliseInboxPreview` names them, which never repeats a value or a
+  // child-chosen key; everything else is one fixed sentence. It is pure and returns its argument untouched.
+  function prepareInboxArguments(args) {
+    if (typeof args !== 'object' || args === null || Array.isArray(args)) {
+      throw refusedArguments(`post_inbox arguments must be an object with ${INBOX_ARGUMENTS.join(', ')}.`);
+    }
+    for (const key of Object.keys(args)) {
+      if (!INBOX_ARGUMENTS.includes(key)) {
+        throw refusedArguments(`post_inbox has an unknown argument; allowed arguments are ${INBOX_ARGUMENTS.join(', ')}.`);
+      }
+    }
+    if (typeof args.kind !== 'string' || !INBOX_KINDS.includes(args.kind)) {
+      throw refusedArguments(`kind must be one of ${INBOX_KINDS.join(', ')}.`);
+    }
+    if (typeof args.prompt !== 'string') throw refusedArguments('prompt must be text.');
+    if (args.prompt.length === 0) throw refusedArguments('prompt must not be empty.');
+    if (args.prompt.length > MAX_PROMPT) throw refusedArguments(`prompt must be ${MAX_PROMPT} characters or fewer.`);
+    if (args.preview !== undefined) {
+      try { normaliseInboxPreview(args.preview); } catch (error) { throw refusedArguments(error.message); }
+    }
+    return args;
+  }
+
   const postInbox = defineTool({
     name: 'post_inbox', callers: ['model'], replay: 'safe',
     description: `Open one typed Inbox item and park this Task until the owner responds. kind "question" asks for an answer; kind "report" asks for a review. Returns the response when it arrives. This is a yield boundary: end side-effectful work and let the call wait. ${PREVIEW_GUIDE}`,
@@ -413,6 +448,7 @@ export function installTasks(registry, {
       prompt: textField(MAX_PROMPT),
       preview: { type: 'object', description: PREVIEW_GUIDE },
     }, ['kind', 'prompt']),
+    prepareArguments: prepareInboxArguments,
     async execute({ kind, prompt, preview }, api, ctx) {
       prompt = boundedPlain(redact(prompt), MAX_PROMPT).trim();
       if (!prompt) throw new Error('A non-empty prompt is required.');

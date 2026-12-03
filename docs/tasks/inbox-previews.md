@@ -4,7 +4,9 @@
 (`web/`). It is static text-and-layout data, never markup and never script. The merge of the change that introduced it
 was held for an independent security review of this new active-content boundary and for the owner's joint test with the
 Chat comparison ([below](#joint-test-with-the-chat-comparison-pr-44)); this page is the contract that review should
-check against.
+check against. That review's second round found one remaining disclosure — a rejected `post_inbox` call quoting its own
+arguments in the tool result the harness records — and [a refused call](#a-refused-call-and-why-trimming-the-argument-is-not-enough)
+is the fix and the reasoning; the stale-item isolation it had already passed is unchanged.
 
 ## What it is
 
@@ -85,7 +87,8 @@ Inbox item, so the Task can post a smaller one. Silently dropping a block or cli
 it had shown the owner something it had not. Control characters and Bidi overrides are removed from every string, the same
 policy the ledger applies to every other owner-visible string. The refusal names the *allowlist* and never the offending
 key: a key is text the child chose, and this message travels back through the tool result into the transcript an owner
-reads.
+reads. The refusal is decided by the tool *before* the harness validates the call and quotes it, so the message above is
+the whole of what is recorded — see [a refused call](#a-refused-call-and-why-trimming-the-argument-is-not-enough).
 
 The shape is deliberately closed: an unknown field — `html`, `style`, `href`, `src`, `sandbox`, anything — refuses the
 preview instead of being ignored, so a later "just add a link" cannot arrive through a validator that only inspects what
@@ -119,6 +122,48 @@ refused by its rule rather than stored half-checked, and the title a routine rea
   payload-bearing argument (`preview`) with one fixed note *before* serialization — not emptied, not summarised, because a
   summary would still be text the child chose. The call stays visible with its own prompt; the picture lives only in the
   item, behind the preview route. A refusal or an error carries no part of the payload, and no key the child invented.
+
+### A refused call, and why trimming the argument is not enough
+
+A rejection is the other half of that promise, and it is where the payload used to escape. `post_inbox`'s preview is
+validated by the tool (`normaliseInboxPreview`), whose refusals name the rule and never the value — but that gate runs
+inside `execute()`, and the harness validates a call's arguments against the tool's schema *before* `execute()` runs. Its
+`invalid_arguments` failure is not a one-line refusal: it quotes the call — `Validation failed for tool "post_inbox": …`
+followed by `Received arguments:` and the whole argument object, preview included — and the harness persists that text as
+the tool result's content **and** as its structured `diagnostics`. Both are projected, so a rejected call could carry its
+payload into the settled transcript and into the live tool row of the Task detail, in a routine read the owner did not ask
+the preview for. A call the provider could not parse is in the same place: its `argumentsError` text is quoted the same
+way.
+
+So the fix has three parts, and the third is the one that holds when the first two are bypassed:
+
+1. **The tool refuses the call before the harness quotes it.** `post_inbox` declares `prepareArguments` — the harness's
+   supported pre-validation hook, which runs before the schema check and whose throw is recorded as `invalid_arguments`
+   with only the thrown message. It repeats the same checks the schema declares (an object, only the three known
+   arguments, a known `kind`, a text `prompt` inside its cap, and the preview's own gate) and refuses with one fixed
+   sentence that names the rule. Nothing of the call is recorded, sent to the model, or projected. The schema is
+   unchanged, so the model still reads the shape, and `execute()` keeps its own gate.
+2. **An owner-facing projection fails closed for a payload call that failed.** In both `toolTranscript` and the live
+   `toolActivity`, a failed call whose arguments carry `preview` — and, because a call the provider could not parse has no
+   arguments to inspect, a failed call of a payload tool whose arguments are unreadable — projects its row and its error
+   state, and replaces the result text and diagnostics with one fixed note. The live row has no readable arguments at all
+   while the call runs, so it fails closed for the payload tool by name. A payload tool that failed without a payload
+   ("this Task already has an open Inbox item") keeps its own message, and so does every other tool: the rule removes the
+   payload's path, not the useful diagnostic. A rule's text is still in the Task's own tool result, where the model reads
+   it and can correct the call; it is not repeated in a routine read.
+3. **It is decided on every read, not only where the error is produced,** so a tool result recorded before this was closed
+   — a stored row that already holds the quoted arguments — is projected the same generic row. The row is stored history;
+   the projection is what an owner's view is built from.
+
+That last point is the distinction worth stating plainly: **the call's raw arguments are Pi's own durable record.** The
+assistant entry holds the tool call exactly as the model made it, and the provider is handed it again on context. Nothing
+here rewrites, truncates or redacts that record — it is the model's context and the audit of what was asked, and a
+projection that rewrote it would be lying about both. What this change guarantees is narrower and is all it claims: no
+routine owner-facing view, error or live row carries the payload or a rejection that quotes it. The payload itself is read
+only through the owner-scoped, item-scoped preview route.
+
+The relay's own copy of the tool projection (`src/relay.mjs` `relayTools`/`relayLive`) only bounds what the pod already
+sent, so it needs no rule of its own: it can narrow a payload, never reintroduce one.
 
 ## One item at a time: the preview belongs to the pair it was read for
 
@@ -160,6 +205,9 @@ nothing else:
 | Preview text is redacted before storage and the redacted value is validated again (including a caption that only fits before redaction) | `test/inbox-preview.test.mjs` |
 | Unique benign frame/caption markers never occur in a routine projection — tool result, Task detail, Inbox list, events, live stream, execution history — and are returned only by the scoped read | `test/inbox-preview.test.mjs` |
 | The transcript and live-tool projections replace the payload argument with one note, and leave every other argument untouched | `test/inbox-preview.test.mjs` |
+| A refused payload call projects its row and its error state with one fixed note, in the settled transcript and in the live row, and a stored record that still holds the harness's quoted arguments is projected the same way — while another tool's error keeps its output and diagnostics | `test/inbox-preview.test.mjs` |
+| A real Pi harness rejects a `post_inbox` call whose preview breaks the contract **before `execute()`**, records only the fixed rule sentence (nothing of the arguments in the tool result, its diagnostics or any later request), opens no item, and finishes the Task | `test/inbox-preview-rejection.test.mjs` |
+| Through that same real harness, a valid preview still parks, opens exactly one item, is projected as a reference, and the owner's answer wakes the same submission | `test/inbox-preview-rejection.test.mjs` |
 | A stored value over the wire budget is refused before `JSON.parse` | `test/inbox-preview.test.mjs` |
 | Two owners on two agents through a synthetic pod: the pair is resolved through the requesting owner's agent, every mismatch is the same 404, and an invalid pod answer is a 503 | `test/inbox-preview-relay.test.mjs` |
 | A park without a preview, an invalid preview, and an older ledger's item all behave exactly as before | `test/inbox-preview.test.mjs` |
