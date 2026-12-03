@@ -1227,6 +1227,9 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
           });
         }
         const [, taskId, action, itemId, itemAction, assetId] = taskOwner;
+        // Only a preview has a picture: `…/respond/{id}` is not a route to anything, and answering it with the respond
+        // handler would be a second meaning for one path.
+        if (assetId !== undefined && itemAction !== 'preview') throw new RequestError(404, 'not found');
         if (action === undefined) {
           if (req.method !== 'GET') {
             res.setHeader('allow', 'GET');
