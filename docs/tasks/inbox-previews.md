@@ -83,11 +83,18 @@ Caps, enforced at admission and again on every read:
 A preview that breaks a rule is **refused, never trimmed**: `post_inbox` returns a tool error naming the rule and opens no
 Inbox item, so the Task can post a smaller one. Silently dropping a block or clipping a string would let a child believe
 it had shown the owner something it had not. Control characters and Bidi overrides are removed from every string, the same
-policy the ledger applies to every other owner-visible string.
+policy the ledger applies to every other owner-visible string. The refusal names the *allowlist* and never the offending
+key: a key is text the child chose, and this message travels back through the tool result into the transcript an owner
+reads.
 
 The shape is deliberately closed: an unknown field — `html`, `style`, `href`, `src`, `sandbox`, anything — refuses the
 preview instead of being ignored, so a later "just add a link" cannot arrive through a validator that only inspects what
 it recognises.
+
+Secret redaction applies to a preview before it is stored, exactly as it does to a prompt: every string is passed through
+the worker's own redaction, and the **redacted value is put through the same gate again**, so the block set, the string
+caps and the 12 KiB UTF-8 budget are checked on what is actually written. A preview that only fits before redaction is
+refused by its rule rather than stored half-checked, and the title a routine read carries as metadata is the redacted one.
 
 ## Storage, projection and the read route
 
@@ -104,7 +111,29 @@ it recognises.
 - The route answers the *item's* preview, open or answered, so a Task detail still shows the mockup the owner reviewed.
 - Admission, read and forwarding all call the same validator (`src/inbox-preview.mjs`); the relay re-validates the pod's
   answer before forwarding it, and the browser parses it again (`web/features/inbox/preview-model.ts`) before drawing it.
-  A stored row that no longer passes reads as "no preview" rather than as an error on every read.
+  A stored row that no longer passes reads as "no preview" rather than as an error on every read, and a stored value longer
+  than the 12 KiB wire budget is refused **before `JSON.parse`**, so a corrupted or hand-edited row is never parsed.
+- **The payload never reaches a tool projection either.** The preview is one argument of one tool call, and a tool call is
+  shown in three routine places: the live tool activity of a running Task, a settled turn's tool list, and the Task's
+  execution history. All three go through `toolTranscript` (`src/tool-transcript.mjs`), which replaces every
+  payload-bearing argument (`preview`) with one fixed note *before* serialization — not emptied, not summarised, because a
+  summary would still be text the child chose. The call stays visible with its own prompt; the picture lives only in the
+  item, behind the preview route. A refusal or an error carries no part of the payload, and no key the child invented.
+
+## One item at a time: the preview belongs to the pair it was read for
+
+A Task opens a **new** Inbox item when the owner answers the previous one, in the same place in the Task detail, so the
+same component position can see item A and then item B. A preview payload belongs to the pair `(taskId, itemId)` and to
+nothing else:
+
+- `MockupPreview` records the identity its state belongs to and shows nothing (`idle`) the moment that identity differs, so a
+  switch never flashes the previous picture and never presents it as the new item's;
+- a read for an item that is no longer shown is **aborted** and its answer dropped even if it arrives, so a delayed reply
+  cannot land under the item that replaced it;
+- every call site (`web/features/tasks/task-detail.tsx`, `web/features/inbox/inbox-panel.tsx`) also keys the component by the
+  same pair, so the ordinary path mounts a fresh, closed disclosure with no state to inherit.
+- Opening a disclosure that is already open when the identity changes is still the owner asking for *this* item's preview;
+  nothing is read while it is closed, and a failed read is only retried by opening it again.
 
 ## Interaction and fallback
 
@@ -126,13 +155,19 @@ it recognises.
 
 | Claim | Test |
 | --- | --- |
-| The block set, the caps and every refusal, including a payload over the byte budget | `test/inbox-preview.test.mjs` |
+| The block set, the caps and every refusal, including a payload over the byte budget, and that a refusal does not echo the child's own key | `test/inbox-preview.test.mjs` |
 | The ledger stores a preview, projects only its reference, and scopes the payload read by owner, Task and item | `test/inbox-preview.test.mjs` |
+| Preview text is redacted before storage and the redacted value is validated again (including a caption that only fits before redaction) | `test/inbox-preview.test.mjs` |
+| Unique benign frame/caption markers never occur in a routine projection — tool result, Task detail, Inbox list, events, live stream, execution history — and are returned only by the scoped read | `test/inbox-preview.test.mjs` |
+| The transcript and live-tool projections replace the payload argument with one note, and leave every other argument untouched | `test/inbox-preview.test.mjs` |
+| A stored value over the wire budget is refused before `JSON.parse` | `test/inbox-preview.test.mjs` |
+| Two owners on two agents through a synthetic pod: the pair is resolved through the requesting owner's agent, every mismatch is the same 404, and an invalid pod answer is a 503 | `test/inbox-preview-relay.test.mjs` |
 | A park without a preview, an invalid preview, and an older ledger's item all behave exactly as before | `test/inbox-preview.test.mjs` |
 | A Task child parks with a preview, the owner answers, the same execution resumes, and the replay reads the recorded answer | `test/inbox-preview.test.mjs` |
 | The whole path through a real worker and a real relay: card reference, payload read, another owner's 404, respond, resume, preview still readable | `test/task-blueprint-flow.test.mjs` |
 | The rendered page: nothing read until opened, Enter/Space on the disclosure, arrow keys between frames, inert DOM (no element or attribute that loads, navigates, styles or runs), zero requests outside the origin, CSP intact, and the fallback for a failed read | `test/next-workspace.test.mjs` |
-| The browser parser refuses what the pod refuses, and both sides agree on the caps | `web/features/inbox/preview-model.test.mjs`, `test/inbox-preview.test.mjs` |
+| Three consecutive items in one Task's detail: the answered item's payload is never reused (cached), and a read held open across the switch is dropped when it lands late (delayed) | `test/next-workspace.test.mjs` |
+| The browser parser refuses what the pod refuses, including the 12 KiB UTF-8 budget, and both sides agree on the caps | `web/features/inbox/preview-model.test.mjs`, `test/inbox-preview.test.mjs` |
 | The joint Chat-comparison example is admissible, is data only, shows a transition in both designs, and travels the ledger's park/read path | `test/inbox-preview-comparison.test.mjs` |
 | That same example, drawn in the real Inbox UI: the status region and the answer text are separate elements in every frame, the status changes in place while the text stays, and nothing loads, navigates or leaves the origin | `test/next-workspace.test.mjs` |
 
@@ -231,3 +266,6 @@ and its fixtures are never served by the relay.
   text.
 - Rendering a child-supplied HTML file or a tool-supplied path: there is no file read, no URL fetch and no document in the
   contract, and there will not be one without a separate security review.
+- The **respond** endpoint's own Task-ID binding (`POST /api/tasks/{taskId}/inbox/{itemId}/respond`, forwarded to the pod's
+  route) is reviewed separately and is unchanged here: this change is about what a preview may disclose and which item a
+  drawn payload belongs to. Noting it, not widening this surface.
