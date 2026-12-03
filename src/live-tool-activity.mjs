@@ -1,7 +1,24 @@
 import { AssistantEntry, ToolResultEntry } from '@earendil-works/pi-durable';
+import { classifyGenerationFailure } from './model-retry.mjs';
 import { toolTranscript } from './tool-transcript.mjs';
 import { LIVE_TOOL_STATUSES, liveOutput } from './live-tool-output.mjs';
 import { MAX_TOOL_DIAGNOSTICS, MAX_TURN_TOOLS } from './view-limits.mjs';
+
+// The generation retry Pi persisted for this conversation (`pi.live.generation.retry`), projected so a Task or a turn can
+// say why the model request is being repeated instead of looking stuck. The text is the provider's own, redacted and
+// bounded here; `at` is the deadline Pi will try again at, and `kind` is what that failure was classified as, so an
+// exhausted quota or a permanent failure is never presented as a transient retry.
+export function generationRetry(live, redact) {
+  const retry = live?.generation?.retry;
+  if (!retry) return undefined;
+  const text = typeof retry.error === 'string' ? retry.error : '';
+  const error = text.trim() ? redact(text).slice(0, 500) : undefined;
+  return {
+    ...(Number.isSafeInteger(live.generation.attempt) && { attempt: live.generation.attempt }),
+    ...(Number.isSafeInteger(retry.at) && retry.at > 0 && { at: retry.at }),
+    ...(error && { error, kind: classifyGenerationFailure(text).kind }),
+  };
+}
 
 // Project only the current tool round. Read timing from the same transaction as the live slots so the start belongs to
 // the call that produced the output; do not use the enclosing turn's start time as a substitute.
