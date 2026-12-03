@@ -19,10 +19,10 @@ import { StatusCue } from "@/components/status-cue";
 import { Button } from "@/components/ui/button";
 import { TaskDetailView } from "@/features/tasks/task-detail";
 import { TaskMeta } from "@/features/tasks/task-meta";
+import { requestTaskList } from "@/features/tasks/task-list";
 import {
   blueprintLabel,
   parseTaskDetail,
-  parseTaskList,
   sameTaskRow,
   taskGroup,
   taskSummaryMeta,
@@ -39,6 +39,8 @@ import { isSignInExpired, workspaceRequest } from "@/lib/workspace-api";
 import { failure, requestStatus } from "@/features/tasks/failure";
 
 const TASKS_PATH = "/api/tasks";
+// The list itself prefers the Next workspace's own Tasks route (`features/tasks/task-list.ts`); a Task's detail, its
+// mutations and the notice stream stay on the retained routes they already use.
 const POLL_INTERVAL_MS = 4000;
 const RUNNING_DETAIL_POLL_MS = 1000;
 const TEXT_FILTER_DEBOUNCE_MS = 250;
@@ -312,9 +314,9 @@ export function TasksPanel({ initialTaskId, visible = true }: { initialTaskId?: 
       const mode: ListMode = { append, paging: !append && background && paged.current };
       const cursor = append ? cursorRef.current : undefined;
       try {
-        const payload = await workspaceRequest<unknown>(`${TASKS_PATH}?${queryFor(cursor)}`);
+        const list = await requestTaskList(queryFor(cursor));
         if (listSeq.current !== seq) return;
-        applyList({ list: parseTaskList(payload) }, mode);
+        applyList({ list }, mode);
       } catch (error) {
         if (listSeq.current !== seq) return;
         applyList({ error }, mode);
@@ -327,10 +329,10 @@ export function TasksPanel({ initialTaskId, visible = true }: { initialTaskId?: 
   useEffect(() => {
     const controller = new AbortController();
     const seq = ++listSeq.current;
-    workspaceRequest<unknown>(`${TASKS_PATH}?${queryFor()}`, { signal: controller.signal })
-      .then((payload) => {
+    requestTaskList(queryFor(), { signal: controller.signal })
+      .then((list) => {
         if (listSeq.current !== seq) return;
-        applyList({ list: parseTaskList(payload) }, { append: false, paging: false });
+        applyList({ list }, { append: false, paging: false });
       })
       .catch((error: unknown) => {
         if (listSeq.current !== seq || controller.signal.aborted) return;
