@@ -45,11 +45,13 @@ async function buildExport() {
 }
 
 // What the page states about its own left pane: which build was captured, when, and with which browser, so a reader can
-// never mistake the baseline for a stored screenshot of some older checkout.
+// never mistake the baseline for a stored screenshot of some older checkout. `--commit <sha>` overrides the checkout's
+// HEAD for a CI run, whose HEAD is the pull request's merge ref rather than the commit a reviewer can look at.
 function provenance(capturedAt) {
   const rev = spawnSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" });
   const version = spawnSync(CHROMIUM, ["--version"], { encoding: "utf8" });
-  const commit = rev.status === 0 ? rev.stdout.trim() : "unknown";
+  const override = argument("commit");
+  const commit = typeof override === "string" && override !== "" ? override : rev.status === 0 ? rev.stdout.trim() : "unknown";
   return {
     commit: commit === "unknown" ? commit : commit.slice(0, 12),
     capturedAt,
