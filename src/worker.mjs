@@ -84,7 +84,7 @@ const WORK_PATH = /^\/v1\/work-sessions\/([A-Za-z0-9_-]{1,128})(?:\/([0-9a-f]{64
 const TASK_COLLECTION = '/v1/tasks';
 const TASK_EVENTS_PATH = '/v1/tasks/events';
 const TASK_INBOX_PATH = '/v1/tasks/inbox';
-const TASK_OWNER_PATH = /^\/v1\/tasks\/([0-9a-f]{32})(?:\/(cancel|inbox\/([0-9a-f]{32})\/respond))?$/;
+const TASK_OWNER_PATH = /^\/v1\/tasks\/([0-9a-f]{32})(?:\/(cancel|inbox\/([0-9a-f]{32})\/(respond|preview)))?$/;
 const TASK_STATUS_FILTER = new Set(['history', 'done', 'failed', 'cancelled']);
 const TASK_CURSOR = /^[0-9]{1,16}$/;
 const MAX_TASK_INPUT = 4000;
@@ -1198,7 +1198,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
             blueprints: ledger.blueprints(scope),
           });
         }
-        const [, taskId, action, itemId] = taskOwner;
+        const [, taskId, action, itemId, itemAction] = taskOwner;
         if (action === undefined) {
           if (req.method !== 'GET') {
             res.setHeader('allow', 'GET');
@@ -1226,6 +1226,18 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
             ...(transcript?.transcript && { transcript: transcript.transcript }),
             ...(transcript?.live && { live: transcript.live }),
           });
+        }
+        // The mockup preview of one item, read-only and owner-scoped: the pair (task, item) must belong to this owner's
+        // scope, and a missing, stale or unreadable preview is the same 404 as an item that never had one. It is a read of
+        // its own so the Inbox list and the sidebar counts never carry preview bytes.
+        if (itemAction === 'preview') {
+          if (req.method !== 'GET') {
+            res.setHeader('allow', 'GET');
+            throw new RequestError(405, 'method not allowed');
+          }
+          const preview = ledger.inboxPreview(scope, taskId, itemId);
+          if (!preview) throw new RequestError(404, 'preview not found');
+          return reply(res, 200, { preview });
         }
         if (req.method !== 'POST') {
           res.setHeader('allow', 'POST');
