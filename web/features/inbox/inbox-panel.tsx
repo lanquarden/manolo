@@ -50,6 +50,7 @@ import {
 } from "@/features/inbox/model";
 import { formatTime, type TaskItemStatus } from "@/features/tasks/model";
 import { TaskItemForm } from "@/features/tasks/task-item-form";
+import { MockupPreview } from "@/features/inbox/mockup-preview";
 import { isSignInExpired, SIGN_IN_EXPIRED, workspaceRequest } from "@/lib/workspace-api";
 import { failure, requestStatus } from "@/features/tasks/failure";
 
@@ -254,6 +255,11 @@ function InboxCardItem({
             )}
           </p>
           {open ? null : <p className="text-xs text-muted-foreground">{CARD_STATE[card.status]}</p>}
+          {/* A Task item's mockup, when it has one: the same component the Task detail uses, and it reads its payload only
+              when the owner opens it. Chat questions have none, and an item without one shows just its prompt. */}
+          {card.source === "task" && card.taskId && card.preview ? (
+            <MockupPreview itemId={card.id} key={`${card.taskId}:${card.id}`} summary={card.preview} taskId={card.taskId} />
+          ) : null}
           {open && question ? (
             <QuestionForm
               disabled={disabled}

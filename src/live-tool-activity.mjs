@@ -1,6 +1,6 @@
 import { AssistantEntry, ToolResultEntry } from '@earendil-works/pi-durable';
 import { classifyGenerationFailure } from './model-retry.mjs';
-import { toolTranscript } from './tool-transcript.mjs';
+import { PAYLOAD_TOOLS, REFUSED_PAYLOAD_DETAIL, toolTranscript } from './tool-transcript.mjs';
 import { LIVE_TOOL_STATUSES, liveOutput } from './live-tool-output.mjs';
 import { MAX_TOOL_DIAGNOSTICS, MAX_TURN_TOOLS } from './view-limits.mjs';
 
@@ -19,6 +19,8 @@ export function generationRetry(live, redact) {
     ...(error && { error, kind: classifyGenerationFailure(text).kind }),
   };
 }
+
+const payloadTools = new Set(PAYLOAD_TOOLS);
 
 // Project only the current tool round. Read timing from the same transaction as the live slots so the start belongs to
 // the call that produced the output; do not use the enclosing turn's start time as a substitute.
@@ -43,11 +45,17 @@ export async function toolActivity(tx, live, redact) {
       return { ...committed, ...liveOutput(committed) };
     }
     const status = LIVE_TOOL_STATUSES.has(slot.status) ? slot.status : 'pending';
-    const tool = { name: redact(slot.name).slice(0, 64), status, ...liveOutput(slot, redact) };
+    // A payload-carrying tool that failed is projected without its result or diagnostics, exactly as `toolTranscript`
+    // projects its committed row: a running slot's diagnostics are where the harness's quoted `invalid_arguments` text
+    // lands before the result entry exists. The row keeps its name and its error state.
+    const refused = status === 'error' && payloadTools.has(slot.name);
+    const tool = refused
+      ? { name: redact(slot.name).slice(0, 64), status, output: REFUSED_PAYLOAD_DETAIL }
+      : { name: redact(slot.name).slice(0, 64), status, ...liveOutput(slot, redact) };
     const start = records[position]?.startedAt;
     if (status === 'running' && Number.isSafeInteger(start) && start > 0) tool.startedAt = start;
     if (committed?.args) tool.args = committed.args;
-    const diagnostics = Array.isArray(slot.diagnostics) ? slot.diagnostics.slice(0, MAX_TOOL_DIAGNOSTICS).flatMap(each => {
+    const diagnostics = refused ? [] : Array.isArray(slot.diagnostics) ? slot.diagnostics.slice(0, MAX_TOOL_DIAGNOSTICS).flatMap(each => {
       const message = typeof each?.message === 'string' ? redact(each.message).slice(0, 500) : '';
       if (!message) return [];
       const severity = ['info', 'warn', 'error'].includes(each.severity) ? each.severity : 'info';

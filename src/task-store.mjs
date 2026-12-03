@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { githubRepository, validatePullRequestEvidence } from './github-policy.mjs';
+import { inboxPreviewSummary, normaliseInboxPreview, storedInboxPreview } from './inbox-preview.mjs';
 import { withImmediateTransaction } from './sqlite.mjs';
 import {
   TASK_STATUSES, MAX_TASK_TITLE as MAX_TITLE, MAX_TASK_INPUT as MAX_INPUT, MAX_TASK_PROMPT as MAX_PROMPT,
@@ -80,13 +81,19 @@ export function taskView(row, now = Date.now()) {
   };
 }
 
-const itemView = item => ({
-  id: item.id, kind: item.kind, prompt: item.prompt, status: item.status,
-  ...(item.response !== null && { response: item.response }),
-  ...(item.responded_at && { respondedAt: item.responded_at }),
-  ...(item.delivered_at && { deliveredAt: item.delivered_at }),
-  createdAt: item.created_at,
-});
+// An item's row view carries the *summary* of its mockup preview, never the frames themselves: a Task detail lists every
+// item, so a routine read must not carry preview bytes. The payload comes from `inboxPreview` on an explicit open.
+const itemView = item => {
+  const preview = inboxPreviewSummary(storedInboxPreview(item.preview));
+  return {
+    id: item.id, kind: item.kind, prompt: item.prompt, status: item.status,
+    ...(item.response !== null && { response: item.response }),
+    ...(item.responded_at && { respondedAt: item.responded_at }),
+    ...(item.delivered_at && { deliveredAt: item.delivered_at }),
+    ...(preview && { preview }),
+    createdAt: item.created_at,
+  };
+};
 
 function detailView(row, items, progress, now) {
   const views = items.map(itemView);
@@ -171,7 +178,8 @@ export function openTaskStore(db) {
       response TEXT,
       responded_at TEXT,
       delivered_at TEXT,
-      created_at TEXT NOT NULL
+      created_at TEXT NOT NULL,
+      preview TEXT
     );
     CREATE UNIQUE INDEX IF NOT EXISTS task_inbox_open ON task_inbox_items(task_id) WHERE status = 'open';
     CREATE INDEX IF NOT EXISTS task_inbox_task ON task_inbox_items(task_id, created_at);
@@ -219,6 +227,9 @@ export function openTaskStore(db) {
   const taskColumns = new Set(db.prepare('PRAGMA table_info(task_ledger)').all().map(column => column.name));
   const eventColumns = new Set(db.prepare('PRAGMA table_info(task_events)').all().map(column => column.name));
   const claimColumns = new Set(db.prepare('PRAGMA table_info(task_notice_claims)').all().map(column => column.name));
+  // The Inbox item's optional mockup preview is additive too: an item written before it has no column value and reads as
+  // an item without a preview, which is exactly what the workspace shows for it.
+  const itemColumns = new Set(db.prepare('PRAGMA table_info(task_inbox_items)').all().map(column => column.name));
   const transaction = run => withImmediateTransaction(db, run);
   transaction(() => {
     for (const [name, definition] of [
@@ -264,6 +275,7 @@ export function openTaskStore(db) {
     // Keep the marker across a death during migration; all new claims write their own classification explicitly.
     if (!claimColumns.has('before_admission')) db.exec('ALTER TABLE task_notice_claims ADD COLUMN before_admission INTEGER NOT NULL DEFAULT -1');
     if (!claimColumns.has('pi_turn')) db.exec('ALTER TABLE task_notice_claims ADD COLUMN pi_turn TEXT');
+    if (!itemColumns.has('preview')) db.exec('ALTER TABLE task_inbox_items ADD COLUMN preview TEXT');
     // A ledger written by an earlier candidate can hold a resume that was already delivered: the response reached the
     // child, the slot was cleared, but `execution_kind` stayed 'resume' with no item left to deliver. The loop would read
     // that as an empty resume and fail the Task. The recorded delivery on this Task's own item is the durable evidence, so
@@ -292,6 +304,9 @@ export function openTaskStore(db) {
   const addEvent = db.prepare('INSERT INTO task_events(task_id,scope,kind,text,created_at) VALUES(?,?,?,?,?)');
   const openItem = db.prepare(`SELECT * FROM task_inbox_items WHERE task_id=? AND status='open'`);
   const item = db.prepare('SELECT * FROM task_inbox_items WHERE id=?');
+  // The one payload read of the mockup preview: the owner's scope, the Task and the item must name the same row.
+  const ownedPreview = db.prepare(`SELECT i.preview FROM task_inbox_items i JOIN task_ledger t ON t.id=i.task_id
+    WHERE t.scope=? AND i.task_id=? AND i.id=?`);
   // The sidebar's two Task counts are aggregates over the whole scope, never a length of a bounded page. `running` is work
   // the ledger holds as genuinely active; a running Task with a `blocked_reason` is waiting on something outside the owner
   // (a restored workspace, a profile, a file), so it is paused and is deliberately *not* counted as running too.
@@ -529,14 +544,29 @@ export function openTaskStore(db) {
       return detailView(task, itemList.all(id, MAX_ITEMS), progressList.all(id, MAX_PROGRESS), now);
     },
 
-    // Open Inbox items of one conversation, for the web Inbox. Only the owner's own scope is visible.
+    // Open Inbox items of one conversation, for the web Inbox. Only the owner's own scope is visible. The mockup preview
+    // travels as its summary only: opening one is a read of its own (`inboxPreview`), so this list and the sidebar counts
+    // never carry preview bytes.
     openItems(scope) {
-      return db.prepare(`SELECT i.id, i.task_id, i.kind, i.prompt, i.created_at, t.title FROM task_inbox_items i
+      return db.prepare(`SELECT i.id, i.task_id, i.kind, i.prompt, i.created_at, i.preview, t.title FROM task_inbox_items i
         JOIN task_ledger t ON t.id=i.task_id WHERE t.scope=? AND i.status='open' ORDER BY i.rowid DESC LIMIT ?`)
-        .all(scope, MAX_ITEMS).map(item => ({
-          id: item.id, taskId: item.task_id, taskTitle: item.title, kind: item.kind, prompt: item.prompt,
-          createdAt: item.created_at,
-        }));
+        .all(scope, MAX_ITEMS).map(item => {
+          const preview = inboxPreviewSummary(storedInboxPreview(item.preview));
+          return {
+            id: item.id, taskId: item.task_id, taskTitle: item.title, kind: item.kind, prompt: item.prompt,
+            ...(preview && { preview }),
+            createdAt: item.created_at,
+          };
+        });
+    },
+
+    // The full mockup preview of one item, and only for the owner whose scope owns the Task: the reference is the pair
+    // (task, item), never a path or a URL the caller chose. An item with no preview, a preview that no longer passes the
+    // gate, or an item of somebody else's Task all answer the same `undefined`, so a caller cannot probe for one.
+    inboxPreview(scope, taskId, itemId) {
+      if (typeof taskId !== 'string' || typeof itemId !== 'string') return undefined;
+      const owned = ownedPreview.get(scope, taskId, itemId);
+      return owned ? storedInboxPreview(owned.preview) : undefined;
     },
 
     // The sidebar's Task counts, as one aggregate over this scope: `running` is actively running work, `paused` is work
@@ -715,7 +745,10 @@ export function openTaskStore(db) {
       });
     },
 
-    park({ taskId, executionId, kind, prompt, key, submissionId, now = Date.now() }) {
+    // `preview` is the optional mockup the workspace draws beside the prompt. It is validated here as well as by the tool,
+    // because the ledger is the last place that decides what may become a row: an invalid preview refuses the park rather
+    // than being stored half-checked, and the plain prompt is never lost to it.
+    park({ taskId, executionId, kind, prompt, preview, key, submissionId, now = Date.now() }) {
       return transaction(() => {
         const previous = receipt(key, taskId, 'inbox');
         if (previous) return previous;
@@ -725,9 +758,10 @@ export function openTaskStore(db) {
         submissionFence(task, submissionId);
         if (task.finish_accepted_at) throw bad(409, 'Finish was accepted; this execution cannot open another Inbox item');
         if (openItem.get(taskId)) throw bad(409, 'This task already has an open Inbox item');
+        const stored = preview === undefined ? null : JSON.stringify(normaliseInboxPreview(preview));
         const id = newId();
-        db.prepare('INSERT INTO task_inbox_items(id,task_id,kind,prompt,status,created_at) VALUES(?,?,?,?, \'open\', ?)')
-          .run(id, taskId, kind, plain(prompt, MAX_PROMPT), iso(now));
+        db.prepare('INSERT INTO task_inbox_items(id,task_id,kind,prompt,status,created_at,preview) VALUES(?,?,?,?, \'open\', ?,?)')
+          .run(id, taskId, kind, plain(prompt, MAX_PROMPT), iso(now), stored);
         // A parked Task is waiting for a person, and a person may take a day: the lease is released rather than allowed to
         // expire on work nobody is running (design §4 T2).
         db.prepare(`UPDATE task_ledger SET status='waiting', execution_kind='resume', resume_item_id=?, context=?, claim_at=NULL,

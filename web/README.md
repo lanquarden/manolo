@@ -112,6 +112,15 @@ reports) as two card lists, newest first, each card a native `<details>` disclos
 - ordering uses the timestamp the pod records (a Chat question now projects `createdAt` too, `src/inbox-store.mjs`). A row
   from a pod that predates it sorts after the dated rows and shows no date at all – the panel never invents one.
 
+A Task item may also carry a **mockup preview**: a labelled set of static frames the child attached to its report or
+question. The card carries only a reference (`{ version, frames, title? }`); opening the preview's own `<details>` reads
+the payload from `GET /api/tasks/{taskId}/inbox/{itemId}/preview`, once, and draws it with `features/inbox/mockup-preview.tsx`.
+That component renders a closed set of text blocks with its own elements — no HTML string, no `dangerouslySetInnerHTML`, no
+iframe and no element that can load, navigate, style or submit — so a Task's text is characters, never markup. Frames are
+chosen by a native radio group, the caption is the text alternative, and a failed read says so and leaves the item's prompt
+and response form untouched. Nothing outside this origin is requested, and the export still carries no inline CSS. The
+contract, the caps and the tests are in [Inbox mockup previews](../docs/tasks/inbox-previews.md).
+
 ## Sign-in expiry
 
 Every panel's request goes through one transport, `lib/workspace-api.ts`, written for the deployment Manolo is usually

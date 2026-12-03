@@ -8,6 +8,49 @@ const MAX_TOOL_ARGS = 2000;
 const MAX_TOOL_OUTPUT = 6000;
 const MAX_TOOL_DIFF = 6000;
 
+// Some tool arguments are payloads rather than prose. The Inbox mockup preview is the one that exists today: a Task child
+// sends it once, the ledger stores it, and it is read back only through the owner- and Task-scoped preview route. Every
+// other projection of that call - the live tool activity of a running Task, a settled turn's tool list, a Task's execution
+// history - is a routine read an owner opens without asking for the picture, so it must not carry the picture's text. The
+// payload is projected out *before* serialization, by argument name, so not even a truncated or JSON-escaped copy can
+// smuggle a frame label or a caption into one of those reads; the call stays visible, with a note saying where it lives.
+export const PAYLOAD_ARGUMENTS = Object.freeze(['preview']);
+export const OMITTED_PAYLOAD_ARGUMENT = '[stored with the Inbox item; open it there]';
+// The tools that accept a payload argument. A call of one of them counts as payload-bearing even when its arguments cannot
+// be read at all - a provider that could not parse them leaves no object for PAYLOAD_ARGUMENTS to find - because that is
+// exactly the call whose rejection the harness quotes in full.
+export const PAYLOAD_TOOLS = Object.freeze(['post_inbox']);
+// What a refused payload call projects instead of its own text and diagnostics. Fixed, bounded, and derived from nothing the
+// caller wrote: a rejection is exactly where the raw call is most likely to be repeated, and an owner's routine read must
+// not be the place it is repeated.
+export const REFUSED_PAYLOAD_DETAIL = '[refused; its result and diagnostics are not repeated here]';
+const payloadArguments = new Set(PAYLOAD_ARGUMENTS);
+const payloadTools = new Set(PAYLOAD_TOOLS);
+const isObject = value => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+// Whether a call can carry a payload. By argument, so another tool that happens to take a `preview` is covered and every
+// tool that does not is untouched. By tool, for the call whose arguments cannot be read at all - a provider that could not
+// parse them leaves no object for a payload key to be found in, and that is exactly the call whose rejection the harness
+// quotes in full - so a payload tool fails closed there. A payload tool with readable arguments and no payload is not a
+// payload call: its refusal is the diagnostic an owner needs, and there is nothing in it to disclose.
+export function carriesPayload(name, arguments_, argumentsError) {
+  if (isObject(arguments_)) {
+    if (Object.keys(arguments_).some(key => payloadArguments.has(key))) return true;
+    return false;
+  }
+  return argumentsError !== undefined || payloadTools.has(name);
+}
+
+// The argument text one projection carries. A payload-bearing key is replaced by one fixed note, not emptied and not
+// summarised: a summary would still be text the child chose, and the item already carries the reference a reader needs.
+function argumentText(arguments_, redact) {
+  const raw = arguments_ ?? {};
+  const projected = isObject(raw)
+    ? Object.fromEntries(Object.entries(raw).map(([key, value]) => [key, payloadArguments.has(key) ? OMITTED_PAYLOAD_ARGUMENT : value]))
+    : raw;
+  return clip(redact(JSON.stringify(projected)), MAX_TOOL_ARGS);
+}
+
 export function validToolImage(block) {
   return block?.type === 'image' && TOOL_IMAGE_TYPE.test(block.mimeType) && typeof block.data === 'string' &&
     block.data.length <= MAX_TOOL_IMAGE_BASE64 && /^[A-Za-z0-9+/]+={0,2}$/.test(block.data);
@@ -22,16 +65,18 @@ export function clip(text, limit) {
 export function toolTranscript(entries, redact, { onCall, imageFor, maxTools = MAX_TURN_TOOLS } = {}) {
   const tools = [];
   const byCall = new Map();
+  const payloadCalls = new Set();
   let imageBudget = MAX_TURN_IMAGE_BASE64;
   for (const entry of entries) {
     const message = entry.model?.[0];
     if (AssistantEntry.is(entry)) {
       for (const block of message?.content ?? []) {
         if (block.type !== 'toolCall' || tools.length >= maxTools) continue;
-        const tool = { name: clip(redact(block.name), 64), status: 'pending', args: clip(redact(JSON.stringify(block.arguments ?? {})), MAX_TOOL_ARGS) };
+        const tool = { name: clip(redact(block.name), 64), status: 'pending', args: argumentText(block.arguments, redact) };
         tools.push(tool);
         onCall?.(entry, tool, block.id);
         byCall.set(block.id, tool);
+        if (carriesPayload(block.name, block.arguments, block.argumentsError)) payloadCalls.add(block.id);
       }
       continue;
     }
@@ -39,9 +84,18 @@ export function toolTranscript(entries, redact, { onCall, imageFor, maxTools = M
     const tool = byCall.get(message.toolCallId);
     if (!tool) continue;
     tool.status = message.isError ? 'error' : 'ok';
+    // The timing of a call is not something the caller wrote, so a refused row keeps it.
+    if (Number.isFinite(message.durationMs)) tool.durationMs = Math.round(message.durationMs);
+    // A refused payload call keeps its row and its error state, and carries nothing else. The harness persists an
+    // `invalid_arguments` diagnostic that quotes the whole call, and a record written before that was closed still holds
+    // it, so this is decided here, on every read, for both: neither the result text nor its diagnostics, diff or images are
+    // projected. The rule the call broke is still in the Task's own tool result, where the model reads it.
+    if (message.isError && payloadCalls.has(message.toolCallId)) {
+      tool.output = REFUSED_PAYLOAD_DETAIL;
+      continue;
+    }
     const text = message.content.filter(block => block.type === 'text').map(block => block.text).join('\n');
     if (text) tool.output = clip(redact(text), MAX_TOOL_OUTPUT);
-    if (Number.isFinite(message.durationMs)) tool.durationMs = Math.round(message.durationMs);
     const details = message.details;
     const diff = typeof details?.patch === 'string' ? details.patch : typeof details?.diff === 'string' ? details.diff : undefined;
     if (diff) tool.diff = clip(redact(diff), MAX_TOOL_DIFF);

@@ -7,6 +7,9 @@
 // that one bad row does not take the rest of the list down with it.
 
 import type { ContextWindow, Live, TokenUsage, Tool, ToolDiagnostic, TurnUsageStep } from "@/features/chat/api";
+// A value import with its extension, because this module is loaded directly by `node --test` as well as bundled: the two
+// parsers below have to agree with the card the Inbox builds, so there is one implementation of the preview reference.
+import { parsePreviewSummary, type PreviewSummary } from "../inbox/preview-model.ts";
 
 export const TASK_ID = /^[0-9a-f]{32}$/;
 
@@ -63,6 +66,8 @@ export type TaskItem = {
   response?: string;
   respondedAt?: string;
   createdAt?: string;
+  // The reference to this item's mockup preview, when the Task attached one. The preview itself is a read of its own.
+  preview?: PreviewSummary;
 };
 
 export type ProgressNote = { note: string; at: string };
@@ -175,6 +180,8 @@ export function parseTaskItem(raw: unknown): TaskItem | undefined {
     response: historicalText(raw.response),
     respondedAt: historicalText(raw.respondedAt),
     createdAt: historicalText(raw.createdAt),
+    // A summary this build does not recognise is no preview: the item's prompt is still the whole item.
+    preview: parsePreviewSummary(raw.preview),
   };
 }
 

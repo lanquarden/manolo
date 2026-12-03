@@ -12,6 +12,17 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { ownerHeaders, RELAY_ENV, workerEnv } from '../fixtures/admission.mjs';
+import { OMITTED_PAYLOAD_ARGUMENT } from '../src/tool-transcript.mjs';
+
+// Every string anywhere in a projection that holds a marker, with the path it sits at: a failure names the field.
+function markerPaths(value, marker, path = 'response') {
+  if (typeof value === 'string') return value.includes(marker) ? [path] : [];
+  if (Array.isArray(value)) return value.flatMap((entry, index) => markerPaths(entry, marker, `${path}[${index}]`));
+  if (value && typeof value === 'object') {
+    return Object.entries(value).flatMap(([key, entry]) => markerPaths(entry, marker, `${path}.${key}`));
+  }
+  return [];
+}
 
 const cwd = new URL('../', import.meta.url);
 const exec = promisify(execFile);
@@ -340,6 +351,9 @@ test('Blueprint snapshots pin profiles and tools; model/reasoning reach the requ
   }, 'repository Task waits in Inbox');
   const inbox = await (await request(web, '/api/inbox', auth)).json();
   const item = inbox.taskItems.find(entry => entry.taskId === waiting.id);
+  // An item that never had a mockup is a plain item: no reference on the card, and the payload route is a 404.
+  assert.equal('preview' in item, false);
+  assert.equal((await request(web, `/api/tasks/${waiting.id}/inbox/${item.id}/preview`, auth)).status, 404);
   await rm(join(workerData, 'task-worktrees', waiting.id), { recursive: true, force: true });
   const responded = await request(web, `/api/tasks/${waiting.id}/inbox/${item.id}/respond`, auth, 'POST', { answer: 'yes' }, mutation);
   assert.equal(responded.status, 200, await responded.clone().text());
@@ -349,6 +363,83 @@ test('Blueprint snapshots pin profiles and tools; model/reasoning reach the requ
   }, 'lost worktree blocks recoverably');
   assert.equal(blocked.status, 'running');
   assert.match(blocked.blocked, /worktree|workspace/i);
+
+  // A Task can attach a small static mockup to its report. The Inbox card carries the reference only, a routine read carries
+  // no blocks, the payload is its own owner-scoped read, and the Task resumes with the owner's answer exactly as a plain
+  // report does. This is the whole path through the real worker and the real relay, not a projection of it. One block holds a
+  // unique benign marker, so "no part of the payload in a routine read" is a fact about this response and not about a shape.
+  const MARK = 'K7RELAYPAYLOADMARKER';
+  await createTask('preview-report', {
+    title: 'Mockup report',
+    task: fixtureTool('post_inbox', {
+      kind: 'report', prompt: 'Compare the two frames.',
+      preview: { title: 'Billing panel', caption: 'One invoice, then two.', frames: [
+        { label: 'Before', blocks: [{ kind: 'heading', text: 'Billing' }, { kind: 'text', text: 'One invoice.' }, { kind: 'button', label: 'Save' }] },
+        { label: 'After', blocks: [{ kind: 'panel', title: 'Saved', text: 'Two invoices.' }, { kind: 'list', items: ['March', 'April'] },
+          { kind: 'text', text: MARK }] },
+      ] },
+    }),
+    blueprint: 'general',
+  });
+  const awaitingReview = await until(async () => {
+    const row = (await tasksOf()).find(entry => entry.title === 'Mockup report');
+    return row?.status === 'waiting' && row;
+  }, 'report with a preview waits in Inbox');
+  const previewInbox = await (await request(web, '/api/inbox', auth)).json();
+  const previewItem = previewInbox.taskItems.find(entry => entry.taskId === awaitingReview.id);
+  assert.equal(previewItem.prompt, 'Compare the two frames.');
+  assert.deepEqual(previewItem.preview, { version: 1, frames: 2, title: 'Billing panel' });
+  assert.equal(JSON.stringify(previewItem).includes('blocks'), false, 'a routine Inbox read carries no preview payload');
+  assert.deepEqual(markerPaths(previewInbox, MARK), [], 'an Inbox read carries no string of the payload');
+
+  const previewRead = await request(web, `/api/tasks/${awaitingReview.id}/inbox/${previewItem.id}/preview`, auth);
+  assert.equal(previewRead.status, 200, await previewRead.clone().text());
+  const preview = (await previewRead.json()).preview;
+  assert.deepEqual(preview.frames.map(frame => frame.label), ['Before', 'After']);
+  assert.equal(preview.caption, 'One invoice, then two.');
+  assert.deepEqual(preview.frames[1].blocks[1].items, ['March', 'April']);
+  assert.equal(preview.frames[1].blocks[2].text, MARK, 'the scoped read is where the payload lives');
+
+  // The Task detail names the same reference, and nothing more. A Task's own `input` is its recorded input - here the fixture
+  // text that asks for the report, which names the same strings - so what is checked is every projection of the *preview*:
+  // the item rows, the active item and the progress notes.
+  const previewDetail = await (await request(web, `/api/tasks/${awaitingReview.id}`, auth)).json();
+  assert.deepEqual(previewDetail.task.activeItem.preview, previewItem.preview);
+  assert.equal(JSON.stringify(previewDetail.task.items).includes('"blocks"'), false);
+  for (const field of ['items', 'activeItem', 'progress']) {
+    assert.deepEqual(markerPaths(previewDetail.task[field], MARK), [], `the Task detail's ${field} carries no string of the payload`);
+  }
+
+  // The execution history is a routine read of the same call. It names the call and the call's own prompt, and the argument
+  // the payload lives in is replaced by one fixed note - the relay forwards what the pod projected, and nothing re-adds it.
+  const details = await (await request(web, `/api/tasks/${awaitingReview.id}?details=1`, auth)).json();
+  const calls = details.entries.flatMap(entry => entry.tools ?? []).filter(tool => tool.name === 'post_inbox');
+  assert.ok(calls.length >= 1, 'the execution history still shows the call');
+  assert.deepEqual(markerPaths(details.entries.flatMap(entry => entry.tools ?? []), MARK), [],
+    'no tool row of the execution history carries a string of the payload');
+  assert.ok(calls.some(tool => tool.args.includes('Compare the two frames.')));
+  assert.ok(calls.some(tool => tool.args.includes(OMITTED_PAYLOAD_ARGUMENT)));
+
+  // Only the owner's own pair (task, item) resolves: another owner's assertion is a 404 on the worker's own route, and a
+  // mismatched or invented pair is a 404 through the relay.
+  assert.equal((await request(workerUrl, `/v1/tasks/${awaitingReview.id}/inbox/${previewItem.id}/preview`,
+    { authorization: `Bearer ${token}`, ...ownerHeaders('tester') })).status, 404);
+  assert.equal((await request(web, `/api/tasks/${awaitingReview.id}/inbox/${'0'.repeat(32)}/preview`, auth)).status, 404);
+  assert.equal((await request(web, `/api/tasks/${'0'.repeat(32)}/inbox/${previewItem.id}/preview`, auth)).status, 404);
+  // The route is a read, and says so.
+  assert.equal((await request(workerUrl, `/v1/tasks/${awaitingReview.id}/inbox/${previewItem.id}/preview`,
+    { authorization: `Bearer ${token}`, ...ownerHeaders('owner'), ...mutation }, 'POST', {})).status, 405);
+
+  // The owner's answer resumes the same Task, and the preview stays readable on the answered item, which is what a Task
+  // detail shows after the review is over.
+  const reviewAnswered = await request(web, `/api/tasks/${awaitingReview.id}/inbox/${previewItem.id}/respond`, auth, 'POST',
+    { answer: 'The after frame is better.' }, mutation);
+  assert.equal(reviewAnswered.status, 200, await reviewAnswered.clone().text());
+  const reviewed = await settled('Mockup report');
+  assert.equal(reviewed.outcome, 'Fixture tool succeeded');
+  const reopened = await request(web, `/api/tasks/${awaitingReview.id}/inbox/${previewItem.id}/preview`, auth);
+  assert.equal(reopened.status, 200);
+  assert.equal((await reopened.json()).preview.frames.length, 2);
 
   // An active repository workspace that disappears mid-run blocks recoverably: the execution is not failed and its one
   // corrective turn is not spent. Restoring the exact recorded path continues the same Task and execution.
