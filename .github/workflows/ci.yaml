@@ -268,7 +268,11 @@ jobs:
         run: |
           node fixtures/chat-turn-stages/package.mjs \
             --from "$RUNNER_TEMP/chat-turn-stages" \
-            --out "$RUNNER_TEMP/chat-turn-stages-review.zip"
+            --out "$RUNNER_TEMP/chat-turn-stages-review.zip" \
+            --commit "$PR_HEAD"
+        env:
+          # The checkout sits on the pull request's merge ref; the package should name the commit a reviewer can see.
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
       - name: Upload the review package
         if: steps.fixture.outputs.run == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

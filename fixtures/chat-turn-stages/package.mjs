@@ -5,6 +5,9 @@
 //
 //   node fixtures/chat-turn-stages/package.mjs --from /tmp/chat-turn-stages --out /tmp/chat-turn-stages-review.zip
 //
+// `--commit <sha>` names the commit the package should say it captured (CI passes the pull request's head commit,
+// because a CI checkout's own HEAD is the merge ref). It defaults to this checkout's HEAD.
+//
 // The archive holds one top-level folder, so unzipping it anywhere and opening `chat-turn-stages/compare.html` is the
 // whole procedure. Nothing here reads a credential, and nothing leaves the machine: the only page loads are `file://`.
 
@@ -46,10 +49,12 @@ function walk(dir, prefix = "") {
   return found;
 }
 
-function provenance(browser) {
+// What the package states about its own baseline. "Captured from this commit" has to mean the commit the reviewer can
+// look at, so a CI checkout passes the branch commit in with `--commit` rather than reporting the merge ref it sits on.
+function provenance(browser, commitOverride) {
   const rev = spawnSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" });
-  const commit = rev.status === 0 ? rev.stdout.trim() : "unknown";
-  const subject = spawnSync("git", ["log", "-1", "--pretty=%s"], { cwd: root, encoding: "utf8" });
+  const commit = typeof commitOverride === "string" && commitOverride !== "" ? commitOverride : rev.status === 0 ? rev.stdout.trim() : "unknown";
+  const subject = spawnSync("git", ["show", "-s", "--pretty=%s", commit], { cwd: root, encoding: "utf8" });
   const version = spawnSync(browser, ["--version"], { encoding: "utf8" });
   return {
     commit,
@@ -77,7 +82,7 @@ function openMe(info, illustrative, files) {
     "",
     "Baseline captured for this package:",
     `  commit  ${info.commit}`,
-    `  subject ${info.subject}`,
+    `  subject ${info.subject || "(the commit is not in this checkout)"}`,
     `  export  built from that commit (npm --prefix web run build), captured ${info.packagedAt}`,
     `  browser ${info.browser}`,
     "",
@@ -202,7 +207,7 @@ async function main() {
   assert.equal(frames.stages.length, STAGES, `frames.json lists ${frames.stages.length} stages, not ${STAGES}`);
   const illustrative = frames.illustrative ?? [];
 
-  const info = provenance(CHROMIUM);
+  const info = provenance(CHROMIUM, argument("commit"));
   const files = fileTree(from);
   files.push({ name: `${FOLDER}/OPEN-ME.txt`, data: Buffer.from(openMe(info, illustrative, files), "utf8"), mtime: new Date() });
   const manifest = {
