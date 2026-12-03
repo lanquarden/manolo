@@ -1,0 +1,118 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { createAssistantMessageEventStream, fauxAssistantMessage, isRetryableAssistantError } from '@earendil-works/pi-ai';
+import { classifyGenerationFailure, GENERATION_RETRY_POLICY, retryableInterruptionMessage, withRetryableInterruptions } from '../src/model-retry.mjs';
+
+// The classification one failed generation gets, and the one thing this worker adds to it: the gateway wording pi-ai's
+// own list cannot know is annotated, so Pi's existing durable retry decides the attempt - and nothing else does. Every
+// case here is about the decision, not about Pi, which is exercised through a real harness in task-model-retry.test.mjs.
+
+const OBSERVED = 'upstream stream closed before any chunk carried finish_reason';
+const RETRYABLE = `stream ended before a terminal response event: ${OBSERVED}`;
+
+test('a failure is classified once, by what it says and before what Pi thinks', () => {
+  // Dropped streams, timeouts and temporary upstream failures are the transient kind. pi-ai recognizes most of them; the
+  // proxy's own sentence for a dropped upstream stream matches none of its patterns, which is the whole reason this module
+  // exists.
+  assert.equal(isRetryableAssistantError({ stopReason: 'error', errorMessage: OBSERVED }), false, 'the gap this fills');
+  for (const text of [OBSERVED, 'upstream stream closed before the first chunk', 'Stream ended without finish_reason',
+    'other side closed', 'read ECONNRESET', 'upstream_stream_read_error', 'The service is temporarily unavailable']) {
+    const classified = classifyGenerationFailure(text);
+    assert.equal(classified.kind, 'transient', text);
+    assert.equal(classified.retryable, true, text);
+  }
+  // An ordinary 429 is load, not an exhausted allowance: a short Retry-After within Pi's own backoff is not evidence of
+  // exhaustion, so it is retried.
+  assert.deepEqual(classifyGenerationFailure('429 Too Many Requests: slow down'), { kind: 'transient', retryable: true, recognizedBy: 'pi-ai' });
+  // A confirmed exhausted quota is not attempted at all, whatever else the text says.
+  for (const text of ['429: {"error":{"code":"insufficient_quota"}}', 'Monthly usage limit reached', 'out of budget',
+    'GoUsageLimitError: free tier exhausted', 'quota exceeded for this billing period']) {
+    assert.equal(classifyGenerationFailure(text).kind, 'quota_exhausted', text);
+  }
+  // Neither is a failure repeating cannot change.
+  for (const text of ['401 Unauthorized: invalid api key', 'permission denied for this model', 'model_not_found',
+    'context window exceeded', '400: content_filter']) {
+    assert.equal(classifyGenerationFailure(text).kind, 'permanent', text);
+  }
+  // Unrecognized text makes no claim and repeats nothing.
+  assert.deepEqual(classifyGenerationFailure('the provider said something nobody has seen before'), { kind: 'unknown', retryable: false });
+  assert.deepEqual(classifyGenerationFailure(''), { kind: 'unknown', retryable: false });
+  assert.deepEqual(classifyGenerationFailure(undefined), { kind: 'unknown', retryable: false });
+});
+
+test('the retry policy is written down, so a dependency default cannot change it quietly', () => {
+  assert.deepEqual({ ...GENERATION_RETRY_POLICY }, { enabled: true, maxRetries: 3, baseDelayMs: 2_000, maxAgentDelayMs: 60_000 });
+});
+
+test('only the gateway sentence pi-ai cannot know is annotated, and doing it twice changes nothing', () => {
+  const message = text => ({ ...fauxAssistantMessage('partial', { stopReason: 'error', errorMessage: text }) });
+  const interrupted = message(OBSERVED);
+  assert.equal(retryableInterruptionMessage(interrupted).errorMessage, RETRYABLE);
+  assert.equal(retryableInterruptionMessage(interrupted).errorMessage, RETRYABLE, 'idempotent');
+  assert.equal(isRetryableAssistantError(interrupted), true);
+  // Everything already recognized, refused, or unknown is left exactly as the provider sent it.
+  for (const text of ['Stream ended without finish_reason', 'insufficient_quota', 'invalid api key', 'nobody has seen this']) {
+    assert.equal(retryableInterruptionMessage(message(text)).errorMessage, text);
+  }
+  // A successful answer and a message with no text are not failures to annotate.
+  const done = fauxAssistantMessage('answer');
+  assert.deepEqual(retryableInterruptionMessage(done), done);
+  assert.deepEqual(retryableInterruptionMessage(undefined), undefined);
+});
+
+// A source stream a case can end however it likes.
+function sourceOf(events) {
+  const stream = createAssistantMessageEventStream();
+  const error = events.find(event => event.type === 'error');
+  const done = events.find(event => event.type === 'done');
+  for (const event of events) stream.push(event);
+  stream.end(error?.error ?? done?.message);
+  return stream;
+}
+const terminal = async stream => {
+  const events = [];
+  for await (const event of stream) events.push(event);
+  return { events, result: await stream.result() };
+};
+
+test('every terminal provider message of a wrapped provider passes the same classification', async () => {
+  const error = fauxAssistantMessage('partial', { stopReason: 'error', errorMessage: OBSERVED });
+  const interrupted = { ...fauxAssistantMessage('x'), provider: 'manolo-fixture', model: 'fixture' };
+  const provider = {
+    id: 'fixture', getModels: () => [interrupted], fetchDeferred: async () => interrupted,
+    stream: () => sourceOf([{ type: 'error', reason: 'error', error }]),
+    streamSimple: () => sourceOf([{ type: 'done', reason: 'stop', message: interrupted }]),
+  };
+  const wrapped = withRetryableInterruptions(provider);
+  // The provider keeps everything that is not a generation stream, and its catalog is not copied.
+  assert.equal(wrapped.id, 'fixture');
+  assert.equal(wrapped.getModels, provider.getModels);
+  assert.equal(wrapped.fetchDeferred, provider.fetchDeferred, 'a deferred poll is not a new attempt');
+
+  const failed = await terminal(wrapped.stream(interrupted, { messages: [] }));
+  assert.equal(failed.events[0].error.errorMessage, RETRYABLE);
+  assert.equal(failed.result.errorMessage, RETRYABLE, 'the result Pi classifies is the annotated message');
+  assert.equal(isRetryableAssistantError(failed.result), true);
+
+  const answered = await terminal(wrapped.streamSimple(interrupted, { messages: [] }));
+  assert.equal(answered.result, interrupted, 'an answer is passed through untouched');
+});
+
+test('a provider stream that throws still ends, so the submission is never held open', async () => {
+  // A stream whose iteration throws is not a shape pi-ai's transports produce, but a wrapper that hung on it would hold a
+  // Task's submission open forever - worse than reporting that the attempt failed.
+  const broken = createAssistantMessageEventStream();
+  broken[Symbol.asyncIterator] = async function* iterate() { throw new TypeError('unexpected end of stream'); };
+  const wrapped = withRetryableInterruptions({ id: 'p', streamSimple: () => broken });
+  const model = { api: 'faux', provider: 'p', id: 'm', cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+  const { result } = await terminal(wrapped.streamSimple(model, { messages: [] }));
+  assert.equal(result.stopReason, 'error');
+  assert.match(result.errorMessage, /unexpected end of stream/);
+  assert.equal(result.model, 'm');
+});
+
+test('a provider with no generation stream is left without one', () => {
+  const wrapped = withRetryableInterruptions({ id: 'p', getModels: () => [] });
+  assert.equal(wrapped.stream, undefined);
+  assert.equal(wrapped.streamSimple, undefined);
+});

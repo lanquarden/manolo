@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
-import { isContextOverflow } from '@earendil-works/pi-ai';
+import { isContextOverflow, isRetryableAssistantError } from '@earendil-works/pi-ai';
 import { createWorkerModels, resolveProfiles } from '../src/worker-runtime.mjs';
 
-async function loopbackProxy(t, { openai, gemini, model = 'vendor/main' } = {}) {
+async function loopbackProxy(t, { openai, gemini, model = 'vendor/main', replies } = {}) {
   const discovery = [];
   const completions = [];
   const server = createServer(async (req, res) => {
@@ -24,7 +24,9 @@ async function loopbackProxy(t, { openai, gemini, model = 'vendor/main' } = {}) 
     completions.push(request);
     const event = (delta, finish_reason) => `data: ${JSON.stringify({ id: 'chunk', choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
     res.writeHead(200, { 'content-type': 'text/event-stream' });
-    res.end(event({ role: 'assistant', content: 'ok' }, null) + event({}, 'stop') + 'data: [DONE]\n\n');
+    // A case that proves how a provider failure is classified decides the whole response body; everything else gets one
+    // ordinary answer.
+    res.end(replies?.[completions.length - 1] ?? event({ role: 'assistant', content: 'ok' }, null) + event({}, 'stop') + 'data: [DONE]\n\n');
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -146,4 +148,38 @@ test('proxied models are offered images unless an operator names the route as te
       code: 'MANOLO_MODEL_PROXY_LIMITS', message: /MANOLO_MODEL_PROXY_TEXT_ONLY/,
     });
   }
+});
+
+test('the proxy’s own words for a dropped upstream stream become a retryable generation failure', async t => {
+  // The exact failure that ended a durable Task: the proxy relayed its upstream's wording for a stream that closed before
+  // any chunk carried `finish_reason`. pi-ai's classifier does not know that sentence, so without the model boundary's
+  // classification the generation fails on the first attempt; Pi's own durable retry then only sees a failure it accepts.
+  const interrupted = 'data: ' + JSON.stringify({
+    id: 'chunk', choices: [{ index: 0, delta: { role: 'assistant', content: 'partial answer' }, finish_reason: null }],
+  }) + '\n\n' + 'data: ' + JSON.stringify({
+    error: { message: 'upstream stream closed before any chunk carried finish_reason' },
+  }) + '\n\n';
+  const exhausted = 'data: ' + JSON.stringify({
+    error: { message: '429: {"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}' },
+  }) + '\n\n';
+  const { env } = await loopbackProxy(t, {
+    openai: { data: [{ id: 'vendor/main', context_length: 32_000, max_completion_tokens: 4_000 }] },
+    replies: [interrupted, exhausted],
+  });
+  const { models } = await createWorkerModels(live, env);
+  const requested = models.getModel('model-proxy', 'vendor/main');
+  const context = text => ({ messages: [{ role: 'user', content: [{ type: 'text', text }], timestamp: 1 }] });
+
+  const retried = await models.completeSimple(requested, context('first'));
+  assert.equal(retried.stopReason, 'error');
+  // The provider's own sentence survives, under the phrase Pi's retry decision understands.
+  assert.equal(retried.errorMessage, 'stream ended before a terminal response event: upstream stream closed before any chunk carried finish_reason');
+  assert.equal(isRetryableAssistantError(retried), true, 'Pi Durable retries this generation');
+
+  // A confirmed exhausted quota is not, whatever it is wrapped in: no attempt is spent waiting for an allowance that resets
+  // on its own schedule.
+  const quota = await models.completeSimple(requested, context('second'));
+  assert.equal(quota.stopReason, 'error');
+  assert.match(quota.errorMessage, /insufficient_quota/);
+  assert.equal(isRetryableAssistantError(quota), false);
 });

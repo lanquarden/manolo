@@ -7,7 +7,7 @@ import {
 import { getSupportedThinkingLevels } from '@earendil-works/pi-ai';
 import { GITHUB_OPERATING_POLICY, githubRepository, validatePullRequestEvidence } from './github-policy.mjs';
 import { submissionIdentity } from './task-store.mjs';
-import { toolActivity } from './live-tool-activity.mjs';
+import { generationRetry, toolActivity } from './live-tool-activity.mjs';
 import { conversationTranscript, validToolImage } from './tool-transcript.mjs';
 import { conversationUsage, modelLabel } from './model-usage.mjs';
 import { BLUEPRINT_ID, blueprintSnapshot, sealBlueprintSnapshot, verifyBlueprintSnapshot, verifyProfileSnapshot } from './work-blueprints.mjs';
@@ -1486,8 +1486,17 @@ export function installTasks(registry, {
   async function transcript(taskId, { showLive = false } = {}) {
     const execution = await harness.snapshot(TaskExecution, taskId, context);
     if (!execution) return undefined;
+    // A generation Pi is retrying is neither a tool round nor an outcome, and a Task that shows only 'running' while it
+    // backs off is exactly what a reader cannot tell from a hung one. So the retry Pi persisted is projected here too,
+    // with the reason classified the same way the retry decision was, and the deadline it will try again at.
     const live = showLive && execution.conversationId
-      ? await harness.commit(async tx => toolActivity(tx, await tx.doc(LiveDoc, execution.conversationId), redact), context)
+      ? await harness.commit(async tx => {
+        const state = await tx.doc(LiveDoc, execution.conversationId);
+        const activity = await toolActivity(tx, state, redact);
+        const retry = generationRetry(state, redact);
+        if (activity) return retry ? { ...activity, retry } : activity;
+        return retry ? { tools: [], retry } : undefined;
+      }, context)
       : undefined;
     const result = execution.result === undefined ? undefined : boundedPlain(redact(execution.result), MAX_TRANSCRIPT);
     return {
