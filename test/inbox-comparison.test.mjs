@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -391,4 +391,46 @@ test('the full sixteen-stage Chat comparison is captured by a browser-equipped T
   assert.deepEqual(drawn.map((image) => `${image.width}x${image.height}`),
     [`${assets[30].width}x${assets[30].height}`, `${assets[31].width}x${assets[31].height}`]);
   for (const image of drawn) assert.match(image.src, new RegExp(`^/api/tasks/${task.id}/inbox/${item.id}/preview/[0-9a-f]{32}$`));
+});
+
+// Discovery and entitlement, without a browser or a built workspace, so this half runs in the ordinary `npm test` gate.
+// `preview_image` is installed only by a pod that has a browser sidecar; the worker's own capability inventory is where
+// an operator (and a Blueprint author) can see that before writing a Blueprint that lists it.
+test('preview_image is discoverable only on a pod with a browser, and a Blueprint names it', { timeout: 60_000 }, async (t) => {
+  const preset = await mkdtemp(join(tmpdir(), 'manolo-entitlement-'));
+  t.after(() => rm(preset, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const blueprints = join(preset, 'blueprints');
+  await writeBlueprint(blueprints);
+  // A stand-in relay: the worker's own tools are only offered in relay mode, so its environment names one. Nothing here
+  // calls it.
+  const relay = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('[]');
+  });
+  await new Promise((ready) => relay.listen(0, '127.0.0.1', ready));
+  t.after(() => { relay.closeAllConnections(); return new Promise((done) => relay.close(done)); });
+  const relayUrl = `http://127.0.0.1:${relay.address().port}`;
+
+  const tools = async (dir, env) => {
+    const worker = await launchWorker(t, dir, { MANOLO_RELAY_URL: relayUrl, MANOLO_FIXTURE_TOOLS: '1', ...workerEnv(), ...env })();
+    const response = await fetch(`${worker.url}/v1/capabilities`, {
+      headers: { authorization: `Bearer ${TOKEN}`, 'x-manolo-owner': 'owner' },
+    });
+    assert.equal(response.status, 200, await response.clone().text());
+    return (await json(response)).tools;
+  };
+  // With a sidecar: the capture tool is offered, on the Task worker extension, beside the browser tools it captures from.
+  const withBrowser = await tools(join(preset, 'with'), { MANOLO_BROWSER_CDP: 'http://127.0.0.1:9', MANOLO_BLUEPRINTS_DIR: blueprints });
+  const preview = withBrowser.find((tool) => tool.name === 'preview_image');
+  assert.ok(preview, `a browser-equipped pod offers preview_image (it offers ${withBrowser.length} tools)`);
+  assert.equal(preview.source, 'manolo-task-worker');
+  assert.match(preview.description, /asset id/);
+  // Without one: no browser tools and no capture tool at all - a Blueprint listing it fails closed rather than running
+  // without the picture it was asked for.
+  const withoutBrowser = await tools(join(preset, 'without'), { MANOLO_BLUEPRINTS_DIR: blueprints });
+  assert.equal(withoutBrowser.some((tool) => tool.name === 'preview_image'), false);
+  assert.equal(withoutBrowser.some((tool) => tool.name.startsWith('browser_')), false);
+  // The Blueprint the comparison Task runs under names the tool exactly, which is what makes it resolvable.
+  const manifest = JSON.parse(await readFile(join(blueprints, 'manifest.json'), 'utf8'));
+  assert.ok(manifest.blueprints.comparison.tools.includes('preview_image'));
 });

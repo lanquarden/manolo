@@ -460,8 +460,10 @@ comparison needs them:
   the page the shared tab is showing at the sidecar's own window size.
 - **The Blueprint has to list the tool.** A Task Blueprint names its exact tools; `browser_open` and `preview_image`
   belong in that list for a comparison Task, beside `report_progress`, `post_inbox` and `finish`. The worker's
-  capability inventory (`GET /api/capabilities`) shows whether the pod offers the capture at all, which is how an
-  operator checks the entitlement before writing the Blueprint.
+  capability inventory (`GET /api/capabilities`) is the discovery surface: it lists `preview_image` (source
+  `manolo-task-worker`) exactly when the pod has a browser, and lists neither it nor the `browser_*` tools when it does
+  not, which is how an operator checks the entitlement before writing the Blueprint.
+  `test/inbox-comparison.test.mjs` asserts both halves against two real workers.
 
 Nothing else changes: no new process, port, credential, volume or CSP directive. A picture is stored in the pod's own
 ledger, capped and expired there (24 hours unattached, 30 days attached, and gone with its Task), and the relay only
