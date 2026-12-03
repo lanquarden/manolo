@@ -11,6 +11,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { RELAY_ENV } from '../fixtures/admission.mjs';
+import { pngBytes } from '../fixtures/preview-assets.mjs';
 import { workspaceChromium } from '../fixtures/workspace-chromium.mjs';
 import { createNextWorkspace } from '../src/relay-next-workspace.mjs';
 import { openRelayStore } from '../src/relay-store.mjs';
@@ -1616,6 +1617,220 @@ test('the joint Chat-comparison preview draws both designs in the real Inbox UI,
   }
   // The prompt is still the item the owner answers: the preview changed neither the form nor its route.
   assert.equal(await run(`Boolean(${card}.querySelector('textarea'))`), true);
+});
+
+
+// A report whose stages each carry a labelled before/after pair, in the shape the contract defines: eight stages (so the
+// trusted stage control is the labelled select the sixteen-stage design uses), one Mermaid diagram on the first stage and a
+// source the renderer must refuse on the last, and one picture the pod will not serve so the failure path is drawn too. The
+// bytes are benign synthetic PNGs of a flat colour; each stage's pair is a different colour, so a request for the wrong
+// stage is visible rather than inferred. Nothing here is production data.
+function imageStageFixture() {
+  const TASK = 'a2'.repeat(16);
+  const ITEM = 'b3'.repeat(16);
+  const LEGACY_ITEM = 'c4'.repeat(16);
+  const stageId = (stage, side) => `${String(stage).padStart(2, '0')}${side}${'0'.repeat(29)}`;
+  const stages = Array.from({ length: 8 }, (_, index) => ({
+    label: `Stage ${index + 1}: step ${index + 1}`,
+    before: stageId(index + 1, 1),
+    after: stageId(index + 1, 2),
+    failed: index === 7 ? '9'.repeat(32) : undefined,
+  }));
+  // Distinct, valid PNGs: 4x3, one flat colour per side and stage.
+  const bytes = new Map();
+  for (const [index, stage] of stages.entries()) {
+    bytes.set(stage.before, pngBytes(4, 3, [20 + index * 25, 120, 40]));
+    bytes.set(stage.after, pngBytes(4, 3, [20 + index * 25, 40, 200]));
+  }
+  const preview = {
+    title: 'Checkout · before and after',
+    caption: 'The same two steps at every stage; only the panel changes.',
+    frames: stages.map((stage, index) => ({
+      label: stage.label,
+      blocks: [
+        ...(index === 0 ? [{ kind: 'text', text: 'Each stage is one pair of screenshots.' }] : []),
+        ...(index === 0 ? [{ kind: 'mermaid', title: 'Flow', source: 'flowchart LR\n  A[Start] --> B[End]' }] : []),
+        ...(index === 7 ? [{ kind: 'mermaid', source: 'this is not a diagram at all' }] : []),
+      ],
+      images: {
+        before: { asset: stage.failed ?? stage.before, alt: `Checkout panel, stage ${index + 1}, before the change` },
+        after: { asset: stage.after, alt: `Checkout panel, stage ${index + 1}, after the change` },
+      },
+    })),
+  };
+  const reads = { previews: [], assets: [] };
+  function handler(req, res) {
+    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    const send = (payload, code = 200) => {
+      res.writeHead(code, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    };
+    if (req.headers['x-manolo-owner'] !== 'owner') return send({ error: 'not_found' }, 404);
+    if (path === '/v1/conversations') return send({ turns: [] });
+    if (path === '/v1/tasks/events') return send({ events: [] });
+    if (path === '/v1/inbox') return send({ questions: [] });
+    if (path === '/v1/tasks/inbox') {
+      return send({ items: [
+        { id: ITEM, taskId: TASK, taskTitle: 'Checkout pairs', kind: 'report', prompt: 'Compare the eight stages, then answer.',
+          preview: { version: 1, frames: stages.length, images: stages.length, title: preview.title },
+          createdAt: '2026-01-04T09:00:00.000Z' },
+        // An item written before this feature: its reference carries no pictures, and its text is the whole item.
+        { id: LEGACY_ITEM, taskId: TASK, taskTitle: 'Checkout pairs', kind: 'report', prompt: 'LEGACY-PROMPT-MARKER',
+          createdAt: '2026-01-03T09:00:00.000Z' },
+      ] });
+    }
+    if (path === '/v1/workspace/counts') return send({ tasks: { running: 0, paused: 1 }, inbox: { questions: 0, reports: 2 } });
+    const read = /^\/v1\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/preview$/.exec(path);
+    if (read) {
+      reads.previews.push(read[2]);
+      if (read[1] !== TASK || read[2] !== ITEM) return send({ error: 'not_found' }, 404);
+      return req.method === 'GET' ? send({ preview }) : send({ error: 'method_not_allowed' }, 405);
+    }
+    const asset = /^\/v1\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/preview\/([0-9a-f]{32})$/.exec(path);
+    if (asset) {
+      reads.assets.push(asset[3]);
+      // The pod answers only its own pair and only the pictures its payload names; the unresolvable one is a 404, exactly as
+      // the ledger answers another owner, another Task, another item or an id it never attached.
+      if (asset[1] !== TASK || asset[2] !== ITEM || !bytes.has(asset[3])) return send({ error: 'not_found' }, 404);
+      const data = bytes.get(asset[3]);
+      res.writeHead(200, { 'content-type': 'image/png', 'content-length': data.length, 'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff' });
+      return res.end(data);
+    }
+    return send({ error: 'not_found' }, 404);
+  }
+  return { TASK, ITEM, LEGACY_ITEM, stages, preview, reads, handler };
+}
+
+
+test('a report’s before/after pairs and its Mermaid diagram render one stage at a time in the real Inbox UI', {
+  timeout: 120_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  const fixture = imageStageFixture();
+  const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
+  const { command, run, security, requests } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  await command('Emulation.setDeviceMetricsOverride', { width: 900, height: 1400, deviceScaleFactor: 1, mobile: false });
+  await command('Page.navigate', { url: `${base}/next-workspace/` });
+  const wait = async (js, label) => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      if (await run(js)) return;
+      await sleep(50);
+    }
+    assert.fail(label);
+  };
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'workspace did not load');
+  await run(`document.querySelector('#inbox-tab').click()`);
+  await wait(`document.querySelectorAll('#inbox-panel [data-list="reports"] > li').length === 2`, 'the report cards did not load');
+
+  const card = `document.querySelector('#inbox-panel [data-card="task:${fixture.ITEM}"]')`;
+  const legacy = `document.querySelector('#inbox-panel [data-card="task:${fixture.LEGACY_ITEM}"]')`;
+  // The legacy item is the whole item: no reference, no disclosure, and its own text untouched.
+  assert.ok(await run(`(${legacy}.innerText || '').includes('LEGACY-PROMPT-MARKER')`), 'the older item still reads');
+  assert.equal(await run(`Boolean(${legacy}.querySelector('details[data-preview-frames]'))`), false,
+    'an item written before previews has no preview control');
+
+  // Before anything is opened: the card is the prompt plus a reference, with the pair count and no picture.
+  const preview = `${card}.querySelector('details[data-preview-frames]')`;
+  assert.ok(await run(`(${card}.innerText || '').includes('Compare the eight stages, then answer.')`));
+  assert.equal(await run(`${preview}?.dataset.previewFrames`), '8');
+  assert.equal(await run(`${preview}?.dataset.previewImages`), '8');
+  // `textContent`, not `innerText`: the card's own disclosure is closed here, and the reference is a fact of the DOM rather
+  // than of the layout the owner has not asked for yet.
+  assert.match(await run(`${preview}.querySelector(':scope > summary').textContent`),
+    /Preview[\s\S]*8 frames[\s\S]*8 before\/after pairs/);
+  assert.equal(await run(`Boolean(${preview}.querySelector('img'))`), false, 'an unopened preview holds no picture');
+  assert.deepEqual(fixture.reads.previews, [], 'an unopened preview is not read');
+  assert.deepEqual(fixture.reads.assets, [], 'and no picture is fetched');
+  // The reference and the card carry no alt text and no asset id.
+  assert.equal(await run(`(${card}.innerText || '').includes('Checkout panel, stage')`), false);
+
+  // Open the card and then the preview: one payload read, and one stage's pair.
+  await run(`(() => { const disclosure = ${card}.querySelector(':scope > details');
+    if (!disclosure.open) disclosure.querySelector(':scope > summary').click(); })()`);
+  await wait(`${card}.querySelector(':scope > details').open`, 'the report card did not open');
+  await run(`${preview}.querySelector(':scope > summary').click()`);
+  await wait(`Boolean(${preview}.querySelector('figure'))`, 'the preview did not open');
+  assert.deepEqual(fixture.reads.previews, [fixture.ITEM], 'opening the preview reads it once');
+  await wait(`${preview}.querySelectorAll('img').length === 2`, 'the first stage’s pair did not load');
+  assert.deepEqual([...fixture.reads.assets].sort(), [fixture.stages[0].before, fixture.stages[0].after].sort(),
+    'only the open stage’s pictures are fetched');
+
+  const figure = `${preview}.querySelector('figure')`;
+  const stage = `${figure}.querySelector('[role="group"]')`;
+  const pair = `${stage}.querySelectorAll('figure[data-preview-image]')`;
+  const drawn = async () => ({
+    label: await run(`${stage}.getAttribute('aria-label')`),
+    roles: await run(`[...${pair}].map(element => element.dataset.previewImage)`),
+    captions: await run(`[...${pair}].map(element => element.querySelector('figcaption').textContent)`),
+    alts: await run(`[...${pair}].map(element => element.querySelector('img')?.alt ?? null)`),
+    srcs: await run(`[...${pair}].map(element => element.querySelector('img')?.getAttribute('src') ?? null)`),
+  });
+  const first = await drawn();
+  assert.equal(first.label, 'Frame 1: Stage 1: step 1');
+  assert.deepEqual(first.roles, ['before', 'after']);
+  // A labelled pair with alt text a reader who cannot see the picture can use, and a request path built only from the pair
+  // the card was rendered for and the id the payload named.
+  assert.deepEqual(first.captions, ['Before', 'After']);
+  assert.deepEqual(first.alts, ['Checkout panel, stage 1, before the change', 'Checkout panel, stage 1, after the change']);
+  assert.deepEqual(first.srcs, [
+    `/api/tasks/${fixture.TASK}/inbox/${fixture.ITEM}/preview/${fixture.stages[0].before}`,
+    `/api/tasks/${fixture.TASK}/inbox/${fixture.ITEM}/preview/${fixture.stages[0].after}`,
+  ]);
+
+  // Side by side on a desktop-width viewport, stacked when the column is narrow: the workspace's layout, decided by the
+  // viewport, and nothing the payload can influence.
+  const layout = async () => run(`(() => {
+    const [left, right] = [...${pair}].map(element => element.getBoundingClientRect());
+    return { sideBySide: Math.abs(left.top - right.top) < 4 && left.right <= right.left + 1, stacked: right.top >= left.bottom - 1 };
+  })()`);
+  assert.deepEqual(await layout(), { sideBySide: true, stacked: false });
+  await command('Emulation.setDeviceMetricsOverride', { width: 420, height: 1200, deviceScaleFactor: 1, mobile: false });
+  await wait(`innerWidth === 420`, 'the narrow viewport did not apply');
+  assert.deepEqual(await layout(), { sideBySide: false, stacked: true }, 'a narrow column stacks the pair');
+
+  // The Mermaid diagram of the first stage: drawn by the bundled, bounded renderer with no links or images, its source kept
+  // as the text alternative beside it.
+  await wait(`Boolean(${stage}.querySelector('svg[role="img"]'))`, 'the Mermaid diagram did not render');
+  assert.equal(await run(`Boolean(${stage}.querySelector('svg[role="img"] a, svg[role="img"] image, svg[role="img"] foreignObject'))`), false,
+    'the diagram carries no link, image or embedded document');
+  assert.match(await run(`${stage}.innerText`), /Mermaid source/);
+  assert.equal(await run(`Boolean(${stage}.querySelector('details pre code'))`), true,
+    'the source stays on screen as the text alternative');
+
+  // One stage change: the next stage's pair is fetched, the previous one is not fetched again, and the diagram of the new
+  // stage is not invented.
+  const select = `${figure}.querySelector('select')`;
+  assert.ok(await run(`Boolean(${select})`), 'eight stages are chosen with the labelled select');
+  await run(`(() => { const element = ${select}; element.value = '1'; element.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+  await wait(`${stage}.getAttribute('aria-label') === 'Frame 2: Stage 2: step 2'`, 'the second stage did not render');
+  await wait(`([...${pair}].length === 2 && [...${pair}].every(element => element.querySelector('img')?.complete))`,
+    'the second stage’s pair did not load');
+  assert.deepEqual([...fixture.reads.assets].sort(), [
+    fixture.stages[0].before, fixture.stages[0].after, fixture.stages[1].before, fixture.stages[1].after,
+  ].sort(), 'each stage fetches its own pair, and only when it is drawn');
+  assert.equal(await run(`Boolean(${stage}.querySelector('svg[role="img"]'))`), false, 'a stage without a diagram draws none');
+
+  // The last stage carries a diagram the renderer refuses, and a picture the pod will not serve: both are worded, neither
+  // is invented, and the stage's text stays whole.
+  await run(`(() => { const element = ${select}; element.value = '7'; element.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+  await wait(`${stage}.getAttribute('aria-label') === 'Frame 8: Stage 8: step 8'`, 'the last stage did not render');
+  await wait(`Boolean(${pair}[0].querySelector('p'))`, 'the refused picture is worded');
+  assert.match(await run(`${pair}[0].innerText`), /could not be loaded/);
+  assert.equal(await run(`Boolean(${pair}[0].querySelector('img'))`), false, 'a refused picture draws no image element');
+  assert.equal(await run(`Boolean(${pair}[1].querySelector('img'))`), true, 'the other side of the pair still draws');
+  assert.equal(await run(`Boolean(${stage}.querySelector('svg[role="img"]'))`), false,
+    'a source the renderer refuses is not replaced by a drawing');
+  assert.match(await run(`${stage}.innerText`), /this is not a diagram at all/, 'and the source stays visible as text');
+
+  // Everything the picture is, is data: no element or attribute that loads, navigates, styles or runs anything beyond the
+  // two pictures and the diagram the workspace itself produced.
+  assert.deepEqual(await run(`[...${figure}.querySelectorAll('*')].flatMap(element =>
+    [...element.attributes].map(attribute => attribute.name)).filter(name => /^(href|srcset|action|style|sandbox|srcdoc|target|on)/.test(name))`), []);
+  assert.deepEqual(await run(`[...${figure}.querySelectorAll('a, iframe, form, object, embed, link')].map(element => element.tagName)`), []);
+  assert.deepEqual(requests.filter(entry => !entry.url.startsWith(base)), [], 'the preview loads nothing outside this origin');
+  assert.deepEqual(security, []);
 });
 
 // One Task that opens a second, then a third, Inbox item in place of the one the owner just answered - which is exactly what

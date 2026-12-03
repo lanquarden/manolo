@@ -334,6 +334,7 @@ export function MockupPreview({ taskId, itemId, summary }: { taskId: string; ite
     <details
       className="rounded-md border border-border bg-muted/30"
       data-preview-frames={summary.frames}
+      data-preview-images={summary.images ?? 0}
       data-preview-state={state.status}
       ref={attach}
     >
@@ -342,6 +343,7 @@ export function MockupPreview({ taskId, itemId, summary }: { taskId: string; ite
           <span className="font-medium">Preview</span>
           <span className="text-muted-foreground">
             {frameCountLabel(summary.frames)}
+            {summary.images ? ` · ${summary.images === 1 ? "1 before/after pair" : `${summary.images} before/after pairs`}` : ""}
             {summary.title ? ` · ${summary.title}` : ""}
           </span>
         </span>
