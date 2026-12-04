@@ -371,18 +371,45 @@ prove them:
   fence in the host is left exactly as the component built it, so the reader still has the whole diagram as text; the same
   is true for a picture that could not be loaded, whose stage text is untouched.
 
+## When the preview's work ends: a closed stage, a closed card, a refused payload
+
+Three lifecycle races, all found by reading the built Inbox rather than the source, and each one pinned by a test that
+holds the decode or the payload and then closes what the answer belonged to. They are races, so the regressions drive the
+real built export in a browser with a stated gate:
+
+- **A decode outlives its abort, so the bitmap it produces has to be closed by the answer, not by the teardown.** An
+  aborted fetch does not cancel a `createImageBitmap` already running. `StageImage` closes its bitmap through one
+  `release()` that drops it as it closes it: the teardown closes what exists, the decoded-late path closes what the
+  teardown could not see, and each bitmap is closed exactly once. A decode that arrives after its stage has gone is closed
+  and nothing else: it is not drawn, and it never becomes state on a stage that is unmounted.
+- **A card keeps its children in the document, so closing it has to stop the preview inside it.** An Inbox card is a
+  `<details>`, and a closed one keeps an open preview drawn and fetching. The card hands its own `expanded` state to
+  `MockupPreview` as `active`: the stage, its pictures and its diagram are mounted only while the disclosure is open
+  *inside an open card*, and only an open card starts or retries a payload read. Everything the close should not cost is
+  kept — the payload, the stage the reader chose, the preview's own open state and the owner's response draft — so
+  reopening the card reveals the same preview again (its pair is read again, because a stage on screen reads its own
+  pictures), at the same stage, with the draft where it was. The card close is not a re-read: the payload in hand is drawn
+  again. A closed card makes no request at all — the test watches the browser's own request list, not the page's promise.
+- **A payload the browser refuses is a failure, not a read that never ends.** The read used to clear its in-flight record
+  *before* parsing, so a payload `parsePreview` refused threw past the guard that recognises the read it came from: no
+  failure was recorded, the disclosure stayed on "Loading preview…" for ever, and reopening did not retry it because a
+  loading preview is not one that is re-read. The record is now cleared only once the payload has parsed; a refusal is
+  worded by the panel (`PREVIEW_UNREADABLE`) without echoing the payload or the parser's own message, the item's text and
+  the response form stay, and reopening is the retry — a failed preview is read again.
+
 ## Interaction and fallback
 
 - The preview is a native `<details>` inside the Inbox card (and inside the Task detail's **Inbox item** section), with a
   summary that says how many frames it holds and, when it has pictures, how many stages carry a before/after pair. Enter and Space open and close it because the browser implements them.
 - The payload is read **once**, when it is opened, and not when the Inbox is listed. A failed read is worded as such, says
   the item's text above is the whole item, and is re-read on the next open — a preview read is replay-safe, so retrying it
-  says nothing about a response the owner may already have given.
+  says nothing about a response the owner may already have given. A payload this build cannot parse is a failure of the
+  same kind, worded in the panel's own bounded words rather than the parser's, and it is retried the same way.
 - Stages are chosen by a trusted workspace control: a native radio group while its labels stay readable (up to six
   stages, arrow keys move between them), and a labelled native `<select>` beyond that, which is how the sixteen-stage
   design is reached. A preview cannot add, replace or drive one.
-- Only the stage on screen is drawn, so only its pair of pictures is read. Closing the preview reads nothing, and
-  switching stages reads the new stage's pair and nothing else. A picture is read when its stage is drawn: the read answers
+- Only the stage on screen is drawn, so only its pair of pictures is read. Closing the preview — or the card around it —
+  reads nothing, draws nothing and imports nothing, and switching stages reads the new stage's pair and nothing else. A picture is read when its stage is drawn: the read answers
   `no-store`, so a stage the reader returns to is a stage drawn again and its pair is read again — the strip of bytes lives
   in that canvas, and nothing of it is reused for another stage or another item. A picture that *failed* is read again the
   same way, because a failure is the stage's own and not remembered for another.
@@ -428,6 +455,9 @@ prove them:
 | The relay serves a preview picture only from the owner's own agent and only validated raster bytes, answers every mismatch as `404`, and turns a document, a huge header or an oversized body into a `503`; a body that never ends is cut off at the cap (the upstream stream is cancelled) instead of being buffered | `test/inbox-preview-relay.test.mjs` |
 | The rendered picture: nothing fetched before the preview is opened; only the open stage's pair is requested; a labelled pair with alt text; side by side on a desktop viewport and stacked on a narrow one; a stage change fetches the next pair only; the Mermaid diagram draws with no link, image or embedded document and keeps its source; a refused picture and a refused source are worded; a legacy item has no preview control | `test/next-workspace.test.mjs` |
 | One stage at a time: an unreadable picture is worded, the next stage's healthy pair is drawn, and the first stage's pair is drawn again on the way back; two adjacent stages with different diagrams each draw exactly one diagram, and the previous one is gone; each stage asks only for its own pair | `test/next-workspace.test.mjs` |
+| A picture whose decode finishes after its stage closed is closed exactly once and drawn nowhere, and reopening draws the pair it fetches then (the decodes are gated by the test, so the late answer is the test's to place) | `test/next-workspace.test.mjs` |
+| Closing the Inbox card stops an open preview inside it: no stage, no picture, no renderer and no request while the card is shut, the preview's open state, stage and payload kept, and reopening reveals the same preview again with the response draft intact | `test/next-workspace.test.mjs` |
+| A preview payload this build refuses is a stated failure with bounded wording that echoes neither the payload nor the parser, leaves the item's text and the response form, and is drawn on the retry that reopening makes | `test/next-workspace.test.mjs` |
 | The joint Chat-comparison example is admissible, is data only, shows a transition in both designs, and travels the ledger's park/read path | `test/inbox-preview-comparison.test.mjs` |
 | The full sixteen-stage comparison end to end: a fresh fixture pod with the Blueprint's `preview_image` entitlement captures all thirty-two panes through the real worker, posts one report, and the relay serves its payload and every picture scoped by owner, Task and item; the thirty-two captures fit the byte, pixel and count budgets and all sixteen stages still resolve after attach; the built workspace draws the labelled shared selector with the pair side by side at desktop width and stacked at narrow width | `test/inbox-comparison.test.mjs` |
 | The capture entitlement is two gates: a fixture pod with a sidecar offers `preview_image` on the Task worker extension, a fixture pod without one offers neither it nor the `browser_*` tools, and a **live** pod with the same sidecar offers its browser tools and no capture tool at all | `test/inbox-comparison.test.mjs` |

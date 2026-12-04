@@ -256,9 +256,18 @@ function InboxCardItem({
           </p>
           {open ? null : <p className="text-xs text-muted-foreground">{CARD_STATE[card.status]}</p>}
           {/* A Task item's mockup, when it has one: the same component the Task detail uses, and it reads its payload only
-              when the owner opens it. Chat questions have none, and an item without one shows just its prompt. */}
+              when the owner opens it. Chat questions have none, and an item without one shows just its prompt. `active` is
+              this card's own disclosure: a closed card keeps its children in the document, so the card's close is what tells
+              an open preview to stop drawing its stage and fetching its pictures. The preview keeps its payload and its
+              stage, so reopening the card reveals the same preview again. */}
           {card.source === "task" && card.taskId && card.preview ? (
-            <MockupPreview itemId={card.id} key={`${card.taskId}:${card.id}`} summary={card.preview} taskId={card.taskId} />
+            <MockupPreview
+              active={expanded}
+              itemId={card.id}
+              key={`${card.taskId}:${card.id}`}
+              summary={card.preview}
+              taskId={card.taskId}
+            />
           ) : null}
           {open && question ? (
             <QuestionForm

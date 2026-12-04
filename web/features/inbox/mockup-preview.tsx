@@ -55,6 +55,9 @@ const BLOCK_LABEL_CLASS = "text-xs font-medium text-muted-foreground";
 // What a stage says when one of its pictures cannot be read or decoded. The stage's text is always drawn, so the sentence
 // points at it rather than leaving a hole where a picture would have been.
 const PICTURE_FAILED = "This picture could not be loaded. The stage’s text above is the whole stage.";
+// The payload read is the item's own, but an answer this build cannot parse is not drawn and not left loading: the stage is
+// replaced by this sentence, the item's text above stays, and reopening asks the pod again.
+const PREVIEW_UNREADABLE = "This preview could not be read. The item’s text above is the whole item.";
 // The drawing and its source disclosure are the renderer's nodes, so their styles are descendant utilities on the host
 // this component owns - the same rules Chat's Markdown wrapper applies, and the ones the source fence gets when the
 // renderer is unavailable, refuses the source or never arrives.
@@ -186,7 +189,17 @@ function StageImage({ taskId, itemId, role, image }: { taskId: string; itemId: s
     if (!src) return undefined;
     const controller = new AbortController();
     let live = true;
+    // The one decoded bitmap this stage can hold, and the only place it is closed. An abort does not cancel a
+    // `createImageBitmap` already decoding, so the teardown can run before there is anything to close and the decode can
+    // still resolve afterwards: closing from the teardown alone would leak exactly that bitmap. Every path that ends with
+    // a bitmap - drawn, refused, or arriving after the stage has gone - calls `release`, and it drops the bitmap as it
+    // closes it, so each one is closed exactly once and a late decode is still closed on the way out.
     let bitmap: ImageBitmap | undefined;
+    const release = () => {
+      if (!bitmap) return;
+      bitmap.close();
+      bitmap = undefined;
+    };
     void (async () => {
       try {
         const payload = await workspaceRequest<{ asset?: unknown }>(src, { signal: controller.signal });
@@ -194,7 +207,12 @@ function StageImage({ taskId, itemId, role, image }: { taskId: string; itemId: s
         const asset = parsePreviewAsset(payload.asset);
         const bytes = decodePreviewAsset(asset);
         bitmap = await createImageBitmap(new Blob([bytes], { type: asset.mime }));
-        if (!live) return;
+        // The stage this decode belongs to may have been torn down while it decoded: the bitmap is closed, never drawn, and
+        // its answer never becomes state on a component that is gone.
+        if (!live) {
+          release();
+          return;
+        }
         // The dimensions the pod read from the header are a claim until the decoder agrees: a picture whose pixels are not
         // the size the envelope declared is not drawn.
         if (bitmap.width !== asset.width || bitmap.height !== asset.height) throw new Error("Unexpected preview image: size");
@@ -204,13 +222,13 @@ function StageImage({ taskId, itemId, role, image }: { taskId: string; itemId: s
         target.width = bitmap.width;
         target.height = bitmap.height;
         context.drawImage(bitmap, 0, 0);
-        bitmap.close();
-        bitmap = undefined;
+        release();
         setState({ for: image.asset, status: "ready" });
       } catch (error) {
+        // Whatever failed - the read, the envelope, the decode, the size check or the drawing surface - the bytes that did
+        // decode are closed exactly once, and only a stage that is still on screen hears about the failure.
+        release();
         if (!live) return;
-        bitmap?.close();
-        bitmap = undefined;
         setState({
           for: image.asset,
           status: "failed",
@@ -221,8 +239,7 @@ function StageImage({ taskId, itemId, role, image }: { taskId: string; itemId: s
     return () => {
       live = false;
       controller.abort();
-      bitmap?.close();
-      bitmap = undefined;
+      release();
     };
   }, [image.asset, src]);
 
@@ -375,7 +392,18 @@ const IDLE: LoadState = { status: "idle" };
 // slow answer for the old item could land after the switch. So the state records the identity it belongs to (`taskId` and
 // `itemId`) and is ignored the moment that identity differs, a read for another item is aborted and its answer dropped
 // even if it arrives, and every call site also keys the component by the same pair - defence in depth, in that order.
-export function MockupPreview({ taskId, itemId, summary }: { taskId: string; itemId: string; summary: PreviewSummary }) {
+//
+// `active` is the enclosing card's own disclosure: an Inbox card keeps this whole subtree in the document when it is
+// closed, so an open preview inside it would otherwise keep its stage drawn - the pictures fetched and decoded, the diagram
+// mounted - behind a card nobody has on screen. The preview's own open state and its payload are kept, so reopening the
+// card reveals the same preview again, at the stage the reader chose, without reading the payload a second time; what the
+// card's close stops is the drawing and the picture and renderer work behind it.
+export function MockupPreview({ taskId, itemId, summary, active = true }: {
+  taskId: string;
+  itemId: string;
+  summary: PreviewSummary;
+  active?: boolean;
+}) {
   const identity = `${taskId}:${itemId}`;
   const [loaded, setLoaded] = useState<{ for: string; state: LoadState }>({ for: identity, state: IDLE });
   // What is drawn is the state of *this* item; anything else is the same as nothing read yet, so a switch never flashes the
@@ -396,8 +424,12 @@ export function MockupPreview({ taskId, itemId, summary }: { taskId: string; ite
   // Whether the disclosure is open *now*. A `<details>` keeps its closed children in the document, so drawing a payload that
   // arrives while it is closed would mount the stage's picture and its diagram - and request the renderer - for a preview
   // nobody has on screen. The payload is kept (it is the item's own read, already made) but the figure is drawn only while
-  // the owner has the disclosure open; reopening draws the same payload without reading it again.
+  // the owner has the disclosure open *and* the card around it is open; reopening draws the same payload without reading it
+  // again.
   const [open, setOpen] = useState(false);
+  // The stage, its pictures and its diagram are on screen only when the disclosure is open inside an open card. The payload
+  // and the chosen stage outlive a card close, so reveal-again is a redraw and not a second read.
+  const drawing = active && open;
   // The stage the reader chose, kept beside the payload and for the same identity: it survives closing and reopening, and a
   // different item starts at its first stage.
   const [chosen, setChosen] = useState<{ for: string; stage: number }>({ for: identity, stage: 0 });
@@ -420,8 +452,20 @@ export function MockupPreview({ taskId, itemId, summary }: { taskId: string; ite
       // `read.current` is this read only while this item is still the one on screen: a read for a previous item that
       // resolved late is dropped here instead of being drawn under the item that replaced it.
       if (read.current?.controller !== controller) return;
+      // The read is cleared only once its answer has *parsed*. Clearing it first put a parse failure beyond the catch's
+      // reach - the guard below could no longer recognise the read it came from - so a payload this build refuses left the
+      // disclosure on "Loading preview…" for ever, with no failure to word and no way to ask again. A payload that does not
+      // parse is a failure with its own wording, and it is retried by reopening, exactly like a read that failed.
+      let preview: Preview;
+      try {
+        preview = parsePreview((payload as { preview?: unknown }).preview);
+      } catch {
+        read.current = null;
+        shown.current = { for: identity, status: "failed" };
+        setLoaded({ for: identity, state: { status: "failed", message: PREVIEW_UNREADABLE } });
+        return;
+      }
       read.current = null;
-      const preview = parsePreview((payload as { preview?: unknown }).preview);
       shown.current = { for: identity, status: "ready" };
       setLoaded({ for: identity, state: { status: "ready", preview } });
     } catch (error) {
@@ -451,8 +495,8 @@ export function MockupPreview({ taskId, itemId, summary }: { taskId: string; ite
   // is still the owner asking for *this* item's preview, so the open state is re-checked rather than left blank. Nothing is
   // read while the disclosure is closed, and a failed read is only retried by opening it again.
   useEffect(() => {
-    if (node.current?.open && statusOf() === "idle") void load();
-  }, [identity, state.status, load, statusOf]);
+    if (active && node.current?.open && statusOf() === "idle") void load();
+  }, [identity, state.status, active, load, statusOf]);
 
   // The disclosure's own event, attached to the element as soon as it is committed: `<details>` is the control, so opening
   // it is what asks for the preview, by mouse, Enter or Space alike, with no extra button and no synthetic click path to
@@ -469,14 +513,16 @@ export function MockupPreview({ taskId, itemId, summary }: { taskId: string; ite
     const sync = () => setOpen(element.open);
     const onToggle = () => {
       sync();
-      if (element.open && (statusOf() === "idle" || statusOf() === "failed")) void load();
+      // A card that is closed cannot be toggled by the owner, and a toggle replayed as it closes is not a reason to start a
+      // read nobody would see: only an open card asks for its preview's payload.
+      if (active && element.open && (statusOf() === "idle" || statusOf() === "failed")) void load();
     };
     element.addEventListener("toggle", onToggle);
     // A disclosure that is already open when this element is committed (a call site reusing the element) is open before any
     // toggle this listener would see.
     sync();
     detach.current = () => element.removeEventListener("toggle", onToggle);
-  }, [load, statusOf]);
+  }, [active, load, statusOf]);
 
   return (
     <details
@@ -507,9 +553,9 @@ export function MockupPreview({ taskId, itemId, summary }: { taskId: string; ite
             {state.message}
           </p>
         ) : null}
-        {/* A payload that arrived while the disclosure was shut waits here rather than being drawn: the stage, its pictures
-            and its diagram are mounted only while the owner has the preview open. */}
-        {state.status === "ready" && open ? (
+        {/* A payload that arrived while the disclosure or its card was shut waits here rather than being drawn: the stage,
+            its pictures and its diagram are mounted only while the owner has the preview open inside an open card. */}
+        {state.status === "ready" && drawing ? (
           <PreviewFigure
             itemId={itemId}
             onSelect={next => setChosen({ for: identity, stage: next })}

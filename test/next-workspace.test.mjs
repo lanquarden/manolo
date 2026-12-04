@@ -2399,3 +2399,306 @@ test('a Task’s next Inbox item never shows the answered item’s preview, cach
   assert.equal(requests.filter(entry => entry.url.includes('/preview')).length, 3, 'one preview read per item opened, and no more');
   assert.deepEqual(security, []);
 });
+
+// The lifecycle findings these three tests are the regression for are races, so the page is given a decode gate: the real
+// `createImageBitmap`, held until the test releases it, with each decoded bitmap's `close` counted. An abort cancels the
+// fetch but not a decode already running, so a picture can arrive after its stage has gone - and the test is what decides
+// when it arrives. Everything is benign: the bytes are the repository's own flat-colour 4x3 PNGs.
+const DECODE_GATE = `(() => {
+  const gate = { hold: true, waiting: [], entries: [] };
+  const decode = window.createImageBitmap.bind(window);
+  window.createImageBitmap = async (source, ...rest) => {
+    if (gate.hold) await new Promise(resolve => gate.waiting.push(resolve));
+    const bitmap = await decode(source, ...rest);
+    const entry = { width: bitmap.width, height: bitmap.height, closes: 0 };
+    const close = bitmap.close.bind(bitmap);
+    Object.defineProperty(bitmap, 'close', { configurable: true, value: () => { entry.closes += 1; close(); } });
+    gate.entries.push(entry);
+    return bitmap;
+  };
+  window.__decodeGate = gate;
+  return true;
+})()`;
+const RELEASE_DECODES = `(() => {
+  const gate = window.__decodeGate;
+  gate.hold = false;
+  const waiting = gate.waiting.splice(0);
+  waiting.forEach(resolve => resolve());
+  return waiting.length;
+})()`;
+
+// One open report whose preview payload the pod answers twice: first a payload this build has to refuse - an unknown field,
+// carrying a marker the panel must never echo - and then a valid one-frame mockup. The subject is the failure the panel
+// words and the retry reopening makes, not the malformed answer: benign data, no content of anyone's.
+function unreadablePreviewFixture() {
+  const TASK = 'd7'.repeat(16);
+  const ITEM = 'e8'.repeat(16);
+  const reads = { previews: [] };
+  const valid = { title: 'Billing panel', frames: [{ label: 'Only', blocks: [{ kind: 'text', text: 'The retried payload is drawn.' }] }] };
+  const refused = { version: 1, frames: 2, title: 'Billing panel', 'unknown-field': 'payload-marker' };
+  function handler(req, res) {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const path = url.pathname;
+    const send = (payload, code = 200) => {
+      res.writeHead(code, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    };
+    if (req.headers['x-manolo-owner'] !== 'owner') return send({ error: 'not_found' }, 404);
+    if (path === '/v1/conversations') return send({ turns: [] });
+    if (path === '/v1/tasks/events') return send({ events: [] });
+    if (path === '/v1/inbox') return send({ questions: [] });
+    if (path === '/v1/tasks/inbox') {
+      return send({ items: [
+        { id: ITEM, taskId: TASK, taskTitle: 'Unreadable preview', kind: 'report', prompt: 'The picture is optional; the text is the item.',
+          preview: { version: 1, frames: 1, title: 'Billing panel' }, createdAt: '2026-01-06T09:00:00.000Z' },
+      ] });
+    }
+    if (path === '/v1/workspace/counts') return send({ tasks: { running: 0, paused: 1 }, inbox: { questions: 0, reports: 1 } });
+    if (path === `/v1/owner-workspace/inbox/${TASK}/preview`) {
+      reads.previews.push(url.searchParams.get('item'));
+      return req.method === 'GET' ? send({ preview: reads.previews.length === 1 ? refused : valid }) : send({ error: 'method_not_allowed' }, 405);
+    }
+    return send({ error: 'not_found' }, 404);
+  }
+  return { TASK, ITEM, valid, reads, handler };
+}
+
+// The finding this test is the regression for: an abort is not a cancel. The fetch is aborted when the stage closes, but a
+// `createImageBitmap` already decoding still resolves - it used to resolve into a bitmap nothing closed, because the
+// cleanup had run before the bitmap existed. Here the decode is held past the stage's close, so the late answer is a fact
+// the test controls: it must be closed exactly once, and it must never be drawn or become state on a stage that is gone.
+test('a picture that finishes decoding after its stage closed is closed exactly once and never drawn', {
+  timeout: 120_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  const fixture = heldPreviewFixture();
+  t.after(() => { fixture.holds.length = 0; });
+  const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
+  const { command, run, security } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  await command('Page.navigate', { url: `${base}/next-workspace/` });
+  const wait = async (js, label) => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      if (await run(js)) return;
+      await sleep(50);
+    }
+    assert.fail(label);
+  };
+  const until = async (check, label) => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      if (check()) return;
+      await sleep(25);
+    }
+    assert.fail(label);
+  };
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'workspace did not load');
+  await run(`document.querySelector('#inbox-tab').click()`);
+  await wait(`document.querySelectorAll('#inbox-panel [data-list="reports"] > li').length === 1`, 'the report card did not load');
+
+  const card = `document.querySelector('#inbox-panel [data-card="task:${fixture.ITEM}"]')`;
+  const preview = `${card}.querySelector('details[data-preview-frames]')`;
+  const previewSummary = `${preview}.querySelector(':scope > summary')`;
+  // The gate exists before the stage does, so the pair the stage asks for is decoded only when this test says so.
+  assert.equal(await run(DECODE_GATE), true);
+
+  // 1. Open the card and the preview, release the payload, and wait until both of the stage's pictures are decoding.
+  await run(`(() => { const disclosure = ${card}.querySelector(':scope > details');
+    if (!disclosure.open) disclosure.querySelector(':scope > summary').click(); })()`);
+  await wait(`${card}.querySelector(':scope > details').open`, 'the report card did not open');
+  await run(`${previewSummary}.click()`);
+  await wait(`${preview}.open && ${preview}.dataset.previewState === 'loading'`, 'opening the preview did not start its read');
+  await until(() => fixture.reads.previews.length === 1 && fixture.holds.length === 1, 'the pod never saw the preview read');
+  fixture.release();
+  await wait(`${preview}.dataset.previewState === 'ready' && Boolean(${preview}.querySelector('figure'))`, 'the payload did not draw');
+  await wait(`window.__decodeGate.waiting.length === 2`, 'the stage did not start decoding its pair');
+  assert.deepEqual(await run(`[...${preview}.querySelectorAll('canvas[data-preview-picture]')].map(canvas => canvas.hidden)`),
+    [true, true], 'no picture may be drawn before its decode is released');
+
+  // 2. Close the stage while both decodes are still in flight, and only then let them finish: the bitmaps arrive with no
+  //    stage to draw into, which is exactly the answer the cleanup could not have closed.
+  await run(`${previewSummary}.click()`);
+  await wait(`!${preview}.open && !${preview}.querySelector('figure')`, 'the stage did not close');
+  await run(RELEASE_DECODES);
+  await wait(`window.__decodeGate.entries.length === 2`, 'the late decodes never finished');
+  await wait(`window.__decodeGate.entries.every(entry => entry.closes === 1)`, 'a late bitmap was not closed exactly once');
+  await sleep(250);
+  assert.deepEqual(await run(`window.__decodeGate.entries.map(entry => [entry.width, entry.height, entry.closes])`),
+    [[4, 3, 1], [4, 3, 1]], 'both late bitmaps are the fixture’s 4x3 pictures, each closed exactly once');
+  assert.equal(await run(`Boolean(${preview}.querySelector('figure, canvas, svg'))`), false,
+    'a closed stage draws nothing, late answer or not');
+  assert.equal(await run(`${preview}.dataset.previewState`), 'ready', 'the payload the stage already had stays in hand');
+
+  // 3. Reopening draws the payload in hand, and the pair it fetches now decodes at once: the gate holds nothing back.
+  await run(`${previewSummary}.click()`);
+  await wait(`${preview}.open && Boolean(${preview}.querySelector('figure'))`, 'reopening did not draw the payload it already had');
+  await wait(`(() => {
+    const pictures = [...${preview}.querySelectorAll('canvas[data-preview-picture]')];
+    return pictures.length === 2 && pictures.every(picture => !picture.hidden && picture.width === 4 && picture.height === 3);
+  })()`, 'the reopened stage’s pair did not draw');
+  assert.deepEqual(fixture.reads.previews, [fixture.ITEM], 'reopening draws the payload in hand rather than reading it again');
+  assert.deepEqual(await run(`window.__decodeGate.entries.map(entry => entry.closes)`), [1, 1, 1, 1],
+    'the pictures that were drawn are closed once each, and the late ones not again');
+  assert.deepEqual(security, []);
+});
+
+// The finding this test is the regression for: an Inbox card is a `<details>`, so closing it keeps everything inside it in
+// the document - including an open preview, which went on drawing its stage and fetching its pictures for a card nobody had
+// on screen. The card's close now deactivates the preview's work while keeping what it already has: the payload, the stage
+// the reader chose, and the preview's own open state, so reopening the card reveals the same preview again - with the
+// response draft where the owner left it, and no request made while the card was shut.
+test('closing the Inbox card stops an open preview’s drawing and fetching, and reopening reveals it again', {
+  timeout: 120_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  const fixture = heldPreviewFixture();
+  t.after(() => { fixture.holds.length = 0; });
+  const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
+  const { command, run, security, requests } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  await command('Page.navigate', { url: `${base}/next-workspace/` });
+  const wait = async (js, label) => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      if (await run(js)) return;
+      await sleep(50);
+    }
+    assert.fail(label);
+  };
+  const until = async (check, label) => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      if (check()) return;
+      await sleep(25);
+    }
+    assert.fail(label);
+  };
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'workspace did not load');
+  await run(`document.querySelector('#inbox-tab').click()`);
+  await wait(`document.querySelectorAll('#inbox-panel [data-list="reports"] > li').length === 1`, 'the report card did not load');
+
+  const card = `document.querySelector('#inbox-panel [data-card="task:${fixture.ITEM}"]')`;
+  const disclosure = `${card}.querySelector(':scope > details')`;
+  const preview = `${card}.querySelector('details[data-preview-frames]')`;
+  const previewSummary = `${preview}.querySelector(':scope > summary')`;
+  const previewRequests = () => requests.filter(entry => entry.url.includes('/preview'));
+  const rendererRequests = () => requests.filter(entry => entry.url.endsWith('/vendor/pele.js'));
+  assert.equal(await run(DECODE_GATE), true);
+
+  // 1. The card is open, its preview is open, the payload is drawn and the stage's pair is decoding - the state a card close
+  //    has to stop. The owner has also started a response, which the close must not touch.
+  await run(`(() => { const element = ${disclosure};
+    if (!element.open) element.querySelector(':scope > summary').click(); })()`);
+  await wait(`${disclosure}.open`, 'the report card did not open');
+  await run(`${previewSummary}.click()`);
+  await wait(`${preview}.open && ${preview}.dataset.previewState === 'loading'`, 'opening the preview did not start its read');
+  await until(() => fixture.reads.previews.length === 1 && fixture.holds.length === 1, 'the pod never saw the preview read');
+  fixture.release();
+  await wait(`${preview}.dataset.previewState === 'ready' && Boolean(${preview}.querySelector('figure'))`, 'the payload did not draw');
+  await wait(`window.__decodeGate.waiting.length === 2`, 'the stage did not start decoding its pair');
+  await run(`(() => {
+    const textarea = ${card}.querySelector('textarea');
+    const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+    set.call(textarea, 'A draft that must survive a reveal');
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`);
+  await wait(`(${card}.querySelector('textarea')?.value || '') === 'A draft that must survive a reveal'`, 'the draft did not stick');
+
+  // 2. Close the card while the pair is still decoding. The stage has to go, the late bitmaps have to be closed exactly once,
+  //    and the preview's own state has to stay where the reader left it.
+  await run(`${disclosure}.querySelector(':scope > summary').click()`);
+  await wait(`!${disclosure}.open`, 'the card did not close');
+  await wait(`Boolean(${preview}) && !${preview}.querySelector('figure')`, 'a closed card must stop drawing the open preview inside it');
+  await run(RELEASE_DECODES);
+  await wait(`window.__decodeGate.entries.length === 2`, 'the late decodes never finished');
+  await wait(`window.__decodeGate.entries.every(entry => entry.closes === 1)`, 'a late bitmap was not closed exactly once');
+  assert.equal(await run(`Boolean(${preview}.querySelector('figure, canvas, svg'))`), false,
+    'a hidden card draws no stage of the preview inside it');
+  assert.equal(await run(`${preview}.open`), true, 'the preview keeps its own open state for the next reveal of the card');
+  assert.equal(await run(`${preview}.dataset.previewState`), 'ready', 'the payload is kept, not thrown away and not re-read');
+
+  // 3. Nothing is requested while the card is shut: the browser's own request list is the witness, and the processes behind
+  //    it (the pod's reads, the renderer import) had every chance to fire.
+  await sleep(300);
+  const quiet = { all: requests.length, preview: previewRequests().length, renderer: rendererRequests().length };
+  assert.deepEqual(quiet, { all: quiet.all, preview: 3, renderer: 1 },
+    'while the card was open the preview read its payload and its pair (three reads), and imported the renderer once');
+  await sleep(700);
+  assert.equal(requests.length, quiet.all, 'a closed card must make no request at all');
+  assert.equal(previewRequests().length, quiet.preview, 'nor may the hidden preview fetch a picture');
+  assert.equal(rendererRequests().length, quiet.renderer, 'nor import the renderer again');
+  assert.equal(await run(`Boolean(${preview}.querySelector('figure, canvas, svg'))`), false, 'and still draws nothing');
+
+  // 4. Reopening the card reveals the same preview again: the payload in hand, the stage the reader had, the draft intact,
+  //    and the pair fetched fresh because a stage that is on screen again reads its own pictures.
+  await run(`${disclosure}.querySelector(':scope > summary').click()`);
+  await wait(`${disclosure}.open && Boolean(${preview}.querySelector('figure'))`, 'reopening the card did not reveal the preview again');
+  await wait(`(() => {
+    const pictures = [...${preview}.querySelectorAll('canvas[data-preview-picture]')];
+    return pictures.length === 2 && pictures.every(picture => !picture.hidden && picture.width === 4 && picture.height === 3);
+  })()`, 'the revealed stage’s pair did not draw');
+  assert.equal(await run(`${preview}.querySelector('figure > [role="group"]').getAttribute('aria-label')`), 'Frame 1: Before',
+    'the revealed preview draws the stage the reader had');
+  assert.equal(await run(`(${card}.querySelector('textarea')?.value || '')`), 'A draft that must survive a reveal',
+    'closing the card must not cost the owner the response draft');
+  assert.deepEqual(fixture.reads.previews, [fixture.ITEM], 'revealing again draws the payload in hand rather than reading it again');
+  assert.deepEqual(requests.filter(entry => !entry.url.startsWith(base)), [], 'the preview loads nothing outside this origin');
+  assert.deepEqual(security, []);
+});
+
+// The finding this test is the regression for: the payload read cleared `read.current` before parsing, so a payload this
+// build refuses threw past the guard that recognises the read it came from - the failure was never recorded, the disclosure
+// sat on "Loading preview…" for ever, and reopening did not retry because a loading preview is not one it re-reads. Now a
+// refused payload is a failure with its own bounded wording, the item's text and the response form stay, and reopening asks
+// the pod again - which is the retry that used to be lost.
+test('a preview payload this build refuses says so in bounded words and is retried by reopening it', {
+  timeout: 120_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  const fixture = unreadablePreviewFixture();
+  const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
+  const { command, run, security, requests } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  await command('Page.navigate', { url: `${base}/next-workspace/` });
+  const wait = async (js, label) => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      if (await run(js)) return;
+      await sleep(50);
+    }
+    assert.fail(label);
+  };
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'workspace did not load');
+  await run(`document.querySelector('#inbox-tab').click()`);
+  await wait(`document.querySelectorAll('#inbox-panel [data-list="reports"] > li').length === 1`, 'the report card did not load');
+
+  const card = `document.querySelector('#inbox-panel [data-card="task:${fixture.ITEM}"]')`;
+  const preview = `${card}.querySelector('details[data-preview-frames]')`;
+  const previewSummary = `${preview}.querySelector(':scope > summary')`;
+  await run(`(() => { const disclosure = ${card}.querySelector(':scope > details');
+    if (!disclosure.open) disclosure.querySelector(':scope > summary').click(); })()`);
+  await wait(`${card}.querySelector(':scope > details').open`, 'the report card did not open');
+
+  // 1. The pod answers with a payload the parser refuses. The disclosure says so - in its own words, not the error's - and it
+  //    is a failure, not a preview stuck loading for ever.
+  await run(`${previewSummary}.click()`);
+  await wait(`${preview}.dataset.previewState === 'failed'`, 'a refused payload did not become a stated failure');
+  const failed = await run(`${preview}.innerText || ''`);
+  assert.ok(failed.includes('This preview could not be read. The item’s text above is the whole item.'),
+    'the failure is worded as what happened, and the item’s text is still the item');
+  assert.equal(failed.includes('payload-marker'), false, 'the wording never echoes the payload');
+  assert.equal(failed.includes('Unexpected preview'), false, 'nor the parser’s own message');
+  assert.equal(await run(`Boolean(${preview}.querySelector('figure, canvas, svg'))`), false, 'a refused payload draws nothing');
+  assert.equal(await run(`Boolean(${card}.querySelector('textarea'))`), true, 'a refused preview must not disable the response form');
+  assert.deepEqual(fixture.reads.previews, [fixture.ITEM], 'opening the preview reads its payload once');
+
+  // 2. Closing and reopening asks again: the failure is the one state a closed disclosure retries, and the pod's second answer
+  //    is a valid payload, so the retry is drawn. Under the old read lifecycle this stayed at "Loading preview…" for ever.
+  await run(`${previewSummary}.click()`);
+  await wait(`!${preview}.open`, 'the preview did not close');
+  await run(`${previewSummary}.click()`);
+  await wait(`${preview}.dataset.previewState === 'ready' && Boolean(${preview}.querySelector('figure'))`,
+    'reopening a refused preview did not ask again and draw the valid answer');
+  assert.deepEqual(fixture.reads.previews, [fixture.ITEM, fixture.ITEM], 'reopening a failed preview retries its one read');
+  assert.ok(await run(`(${preview}.querySelector('figure').innerText || '').includes('The retried payload is drawn.')`),
+    'the retried payload is drawn');
+  assert.deepEqual(requests.filter(entry => !entry.url.startsWith(base)), [], 'the preview loads nothing outside this origin');
+  assert.deepEqual(security, []);
+});
