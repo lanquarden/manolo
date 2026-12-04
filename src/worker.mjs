@@ -19,6 +19,7 @@ import { McpConfigError } from './mcp-config.mjs';
 import { RUNTIME_NAME, createWorkerDevice } from './worker-device.mjs';
 import { installWorkSessions, WORK_PARENT_RULES } from './work-sessions.mjs';
 import { installTasks, TASK_PARENT_RULES, TaskWorkspace } from './task-tools.mjs';
+import { installToolGuard } from './tool-guard.mjs';
 import { createSubscriptionUsage } from './subscription-usage.mjs';
 import { BLUEPRINT_ID, loadWorkBlueprints } from './work-blueprints.mjs';
 import { openTaskGit } from './task-git.mjs';
@@ -1650,6 +1651,9 @@ async function main() {
   // ungoverned work-session child with no tools, repository, finish, or profile policy.
   const legacyWorkBlueprints = new Map([...taskBlueprints].filter(([, blueprint]) => blueprint.legacy === true));
   const registry = createRegistry();
+  // A machine-only run may not dispatch tools. Installed before `Harness.open()` and left in the worker's default selection,
+  // it guards every conversation this worker runs without writing any conversation's agent document.
+  const toolGuard = installToolGuard(registry);
   // The shell never receives a credential, whatever the operator lists.
   for (const name of [credentialEnv, 'MANOLO_AGENT_TOKEN']) {
     if (name !== undefined && cfg.bashEnv.includes(name)) {
@@ -1865,6 +1869,7 @@ async function main() {
   }
   workSessions.attach(harness);
   tasks.attach(harness);
+  toolGuard.attach(harness);
   const readSkillSection = async (selection, input) => {
     const revision = globalContext.activeRevision();
     const invokedSkill = /^\s*\/skill:([a-z0-9-]{1,64})(?=\s|$)/.exec(input)?.[1];

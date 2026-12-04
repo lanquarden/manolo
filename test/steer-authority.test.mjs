@@ -10,7 +10,7 @@ import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from '
 import { Harness, LiveDoc, createRegistry, defineDocFamily, defineExtension, defineTool } from '@earendil-works/pi-durable';
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
 import { key } from '../src/relay-config.mjs';
-import { placedUserInput } from '../src/run-inputs.mjs';
+import { machineUpdateOnlyRun, placedUserInput } from '../src/run-inputs.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
 import { TASK_UPDATE_KIND } from '../src/task-update.mjs';
 import { installTasks } from '../src/task-tools.mjs';
@@ -377,4 +377,18 @@ test('the run input resolver ignores only a placed canonical internal update', a
   // A lookalike whose entry does not carry the canonical event id is a second real input, not an ignored update.
   assert.equal(await placedUserInput(tx, conversationId, [owner.id, wrongEvent.id]), undefined);
   assert.equal(await placedUserInput(tx, conversationId, [owner.id, foreignEntry.id]), undefined);
+
+  // The dispatch guard reads the same verifier: a run is machine-only exactly when every input is the placed canonical
+  // update. Anything else - a real input, an unplaced or differently-scoped record, an event mismatch, or no input at all -
+  // is not machine-only, so the guard leaves that run's existing tool behaviour untouched.
+  assert.equal(await machineUpdateOnlyRun(tx, conversationId, [update.id]), true);
+  assert.equal(await machineUpdateOnlyRun(tx, conversationId, [owner.id, update.id]), false);
+  assert.equal(await machineUpdateOnlyRun(tx, conversationId, []), false);
+  assert.equal(await machineUpdateOnlyRun(tx, conversationId, undefined), false);
+  assert.equal(await machineUpdateOnlyRun(tx, conversationId, [queued.id]), false);
+  assert.equal(await machineUpdateOnlyRun(tx, conversationId, [404]), false);
+  assert.equal(await machineUpdateOnlyRun(tx, conversationId, [mismatched.id]), false);
+  assert.equal(await machineUpdateOnlyRun(tx, conversationId, [unanchored.id]), false);
+  assert.equal(await machineUpdateOnlyRun(tx, conversationId, [wrongEvent.id]), false);
+  assert.equal(await machineUpdateOnlyRun(tx, conversationId, [foreignEntry.id]), false);
 });
