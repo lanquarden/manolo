@@ -431,7 +431,10 @@ export function turnService(harness, model, thinkingLevel, instructions, redact,
       const budget = mark?.cut === true && effective
         ? contextPrune.budget(models.getModel(effective.provider, effective.modelId))
         : undefined;
-      const metrics = conversation ? await conversationUsage(harness, conversation, models, effective, context, budget) : {};
+      const metrics = conversation
+        ? await conversationUsage(harness, conversation, models, effective, context, budget,
+          budget?.eligible && contextPrune ? await contextPrune.completedRuns(conversation.id, context) : undefined)
+        : {};
       const window = !conversation && selected && models.getModel(selected.model.provider, selected.model.modelId)?.contextWindow;
       // The committed active context already applies every durable cut, so `tokens` is what the model is sent; `request`
       // is the projection of the next request under the same marks. An overflow the maximal cut could not clear is
@@ -1867,7 +1870,10 @@ async function main() {
     }
   }
   const harness = await Harness.open(storage, {
-    models, registry, identity: { attribution: { name: 'Manolo' } },
+    // The Harness sees the pod's own `Models` through the cut's adapter: everything forwards unchanged, and a request
+    // this policy refused to send (an overflow even the maximal cut could not clear) is answered with Pi's own explicit
+    // overflow instead of reaching a provider that would clamp, truncate, or accept it.
+    models: contextPrune.wrapModels(models), registry, identity: { attribution: { name: 'Manolo' } },
     // A conversation that chose a workspace target runs its file and shell tools there; everything else stays in the pod.
     env: async (target, context) => {
       const taskWorkspace = await target.read.snapshot(TaskWorkspace, target.conversationId, context).catch(() => undefined);
@@ -1907,8 +1913,9 @@ async function main() {
   tasks.attach(harness);
   toolGuard.attach(harness);
   // The context cut commits its `head` marker through the session, so it is attached once the Harness exists - still
-  // before the listener admits a turn, and therefore before any run can reach a request.
-  contextPrune.attach(harness);
+  // before the listener admits a turn, and therefore before any run can reach a request. It reads the conversation's
+  // settled submissions from the same storage to prove which entries start a completed run.
+  contextPrune.attach(harness, storage);
   const readSkillSection = async (selection, input) => {
     const revision = globalContext.activeRevision();
     const invokedSkill = /^\s*\/skill:([a-z0-9-]{1,64})(?=\s|$)/.exec(input)?.[1];

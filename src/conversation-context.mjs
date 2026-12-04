@@ -106,38 +106,73 @@ export function conversationContextBudget(model, config) {
   });
 }
 
-const FINAL_ANSWER = message => message?.role === 'assistant' && message.stopReason !== 'toolUse';
+/**
+ * The first entry of every completed run of a conversation, ascending, from its settled (`done`) input submissions.
+ *
+ * Every input a run owns settles with that run's answer, so the lowest entry among the submissions that share an answer
+ * is where the run started. Only `input` submissions place an entry; a `continue` starts a run without one, and a
+ * continuation an `onYield` decision appends is not a submission at all - both are exactly the cases a boundary must
+ * never invent. A submission that has not settled yet contributes nothing, which can only make a plan smaller than the
+ * finished history allows, never wrong.
+ */
+export function settledRunStarts(submissions) {
+  const runs = new Map();
+  for (const record of submissions) {
+    if (record?.type !== 'input' || record.status !== 'done') continue;
+    const entry = Number(record.entry);
+    const answer = Number(record.answer);
+    if (!Number.isSafeInteger(entry) || !Number.isSafeInteger(answer)) continue;
+    const first = runs.get(answer);
+    if (first === undefined || entry < first) runs.set(answer, entry);
+  }
+  return [...runs.values()].sort((left, right) => left - right);
+}
 
 /**
- * The entry indexes a cut may start at: the first entry of a *complete run* of the committed context, and nothing else.
+ * The entry indexes a cut may start at, oldest first.
  *
- * A run starts at a user input, so a steered or queued input placed inside a run (after a tool round, or after another
- * input of the same run) is never a boundary. The proof that the previous run ended is the entry before it: an answer
- * that is not a tool call. Without that proof - the start of the transcript, a reset handoff, an answer that failed, a
- * previous boundary - no cut is proposed rather than one guessed at.
+ * A boundary is the first entry of a *completed* run, proven from the pod's own settled inputs rather than guessed from
+ * the shape of the transcript: every input of one run settles with the same answer (`endRun` settles the run's inputs
+ * together), so the lowest entry among the submissions that share an answer is that run's first entry. That proof is
+ * exact where an answer's `stopReason` is not: a continuation an `onYield` decision appends is not a submission at all,
+ * so it can never become a boundary and its run is kept whole; a run that ended in an error or an abort settles
+ * `unanswered`, so it is never one either (the next completed run's own start is the boundary that leaves it behind);
+ * and a run whose first entry is a machine entry of another kind needs no special case.
  *
- * `runFirst` is the entry of the run in flight (`pi.live.run.first`), which is never cut into. `undefined` means no run
- * is in flight, so every complete run is a candidate; a caller that has a run but cannot prove its first entry must not
- * call this at all.
+ * `runFirst` is the entry of the run in flight (`pi.live.run.first`), which is never cut into. It is a candidate in its
+ * own right - everything before it is complete by construction, so a cut there is the largest honest one, whatever kind
+ * of entry the run started with. `undefined` means no run is in flight; a caller that has a run but cannot prove its
+ * first entry must not call this at all.
  */
-function runBoundaries(view, runFirst) {
-  const boundaries = [];
-  let previous;
-  let runs = 0;
-  for (let index = 0; index < view.entries.length; index += 1) {
-    const entry = view.entries[index];
-    const contribution = view.contributions[index] ?? [];
-    if (entry.kind === 'pi.user' && contribution.length > 0 && previous !== undefined && FINAL_ANSWER(previous)
-        && (runFirst === undefined || entry.id <= runFirst)) {
-      // A cut here drops this run's complete predecessors, so the count is the boundary's own ordinal.
-      boundaries.push({ index, id: entry.id, runs: runs + 1 });
-      runs += 1;
-    }
-    // An entry that carried model messages is what the next boundary is measured against, whether or not an edit or an
-    // excluded stop reason leaves it contributing today.
-    if ((entry.model?.length ?? 0) > 0) previous = entry.model.at(-1);
+function runBoundaries(view, runFirst, runStarts) {
+  const at = new Map(view.entries.map((entry, index) => [entry.id, index]));
+  // The active context already starts at the head marker's own start, so a cut there would only rewrite the marker.
+  const active = view.head?.head;
+  const startable = id => {
+    const index = at.get(id);
+    return index !== undefined && runStartable(view.entries[index]) && (active === undefined || id > active);
+  };
+  const starts = [];
+  for (const id of runStarts) {
+    if (startable(id) && (runFirst === undefined || id <= runFirst)) starts.push(at.get(id));
   }
-  return boundaries;
+  if (runFirst !== undefined && startable(runFirst)) starts.push(at.get(runFirst));
+  // Index 0 is the head marker itself: a cut there would commit a second marker for the context it already has.
+  return [...new Set(starts)].filter(index => index > 0).sort((left, right) => left - right).map((index, ordinal) => ({
+    // A cut here drops the run starts before it, so the count is this boundary's own ordinal among the candidates.
+    index,
+    id: view.entries[index].id,
+    runs: ordinal + 1,
+  }));
+}
+
+/**
+ * Whether a run can start at this entry: a run starts at an input or a write, never at an entry Pi wrote for the request
+ * itself. The guard is what makes `runFirst` a boundary on its own - it keeps a first entry that only names a prompt
+ * patch, an answer, or a tool result from being read as one.
+ */
+function runStartable(entry) {
+  return entry.kind !== 'pi.system' && entry.kind !== 'pi.assistant' && entry.kind !== 'pi.tool-result';
 }
 
 /**
@@ -154,7 +189,18 @@ function project(view, index, carrier) {
 }
 
 /**
+ * The size of the request `view` describes: Pi's own per-message estimate of the messages it will carry. Measured before
+ * anything is scanned for a cut, so a request under the high-water mark decides nothing.
+ */
+export function contextRequestTokens(view, estimate = estimateMessageTokens) {
+  return (view.messages ?? []).reduce((sum, message) => sum + estimate(message), 0);
+}
+
+/**
  * Decide one cut for the committed context `view` (`conversation.context()`: `entries`, `contributions`, `messages`).
+ *
+ * `runStarts` are the first entries of completed runs, proven from settled submissions (`settledRunStarts()`); `runFirst`
+ * is the run in flight. Without either there is no proven boundary, so the request is only ever measured, never cut.
  *
  * - `fit`: the request is below the high-water mark, so it is sent as Pi rendered it (no cut, no rewriting between cuts).
  * - `cut`: the oldest complete runs were evicted until the request is at or below the low-water mark. The retained
@@ -173,9 +219,9 @@ function project(view, index, carrier) {
  * measure is a function of the messages alone, never of the newest usage report: that report describes the request that
  * produced it, which after a cut is a smaller one.
  */
-export function planContextCut({ view, budget, runFirst, estimate = estimateMessageTokens }) {
+export function planContextCut({ view, budget, runFirst, runStarts = [], estimate = estimateMessageTokens }) {
   const messages = view.messages ?? [];
-  const before = messages.reduce((sum, message) => sum + estimate(message), 0);
+  const before = contextRequestTokens(view, estimate);
   const fit = (kind = 'fit') => Object.freeze({ kind, before, after: before, runs: 0 });
   if (!budget?.eligible || before < budget.high) return fit();
 
@@ -183,7 +229,7 @@ export function planContextCut({ view, budget, runFirst, estimate = estimateMess
   // cut drops are carried by the marker, so only the rest of the dropped prefix leaves the request.
   const costs = (view.contributions ?? []).map((contribution) => contribution.reduce(
     (sum, message) => (message.role === 'system' ? sum : sum + estimate(message)), 0));
-  const boundaries = runBoundaries(view, runFirst);
+  const boundaries = runBoundaries(view, runFirst, runStarts);
   let dropped = 0;
   let position = 0;
   let choice;

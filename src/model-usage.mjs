@@ -30,7 +30,7 @@ export function stepUsage(message, redact) {
     ...(['error', 'aborted'].includes(message.stopReason) && { status: message.stopReason }) };
 }
 
-export async function conversationUsage(harness, conversation, models, model, context, budget) {
+export async function conversationUsage(harness, conversation, models, model, context, budget, runStarts) {
   const [ledger, view, live] = await Promise.all([
     harness.snapshot(UsageDoc, conversation.id, context),
     conversation.context(context),
@@ -48,11 +48,12 @@ export async function conversationUsage(harness, conversation, models, model, co
   let request;
   if (budget?.eligible) {
     // With no run in flight nothing is protected and the next request may cut every complete run; with one, only what
-    // precedes it may go. A live run whose first entry cannot be proven protects everything, so the report never claims
-    // a cut the request boundary would not make.
+    // precedes it may go. `runStarts` is the same proof the request boundary uses (the conversation's settled
+    // submissions, grouped by answer), so the report never claims a cut the boundary would not make - and a live run
+    // whose first entry cannot be proven protects everything.
     const runFirst = live?.run === undefined ? undefined : live.run.first;
     if (live?.run === undefined || runFirst !== undefined) {
-      request = planContextCut({ view, budget, runFirst });
+      request = planContextCut({ view, budget, runFirst, runStarts: runStarts ?? [] });
     }
   }
   return {

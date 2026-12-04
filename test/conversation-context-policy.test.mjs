@@ -23,9 +23,13 @@ const size = list => list.reduce((sum, message) => sum + estimateMessageTokens(m
 // One committed context shaped as Pi derives it: complete runs (an input entry, Pi's prompt entry for the first run,
 // then the answer), `entries`/`contributions` as `conversation.context()` returns them, and the messages with the
 // leading system prompt. Extra entries can be spliced in to model a steered input or a tool round.
+//
+// `runs` is the proof the planner takes as given: the first entry of every completed run, as settled submissions name
+// them. A spliced entry - a steer, a tool round, a failure - is deliberately not one.
 function history(labels, { chars = 350, prompt = system('fixed'), splices = {} } = {}) {
   const entries = [];
   const contributions = [];
+  const runs = [];
   const add = (kind, messages, extra = {}) => {
     const id = entries.length + 1;
     entries.push({ id, kind, ...(messages.length > 0 && { model: messages }), ...extra });
@@ -33,13 +37,14 @@ function history(labels, { chars = 350, prompt = system('fixed'), splices = {} }
   };
   labels.forEach((label, index) => {
     if (splices[`before-${label}`]) for (const [kind, messages, extra] of splices[`before-${label}`]) add(kind, messages, extra);
+    runs.push(entries.length + 1);
     add('pi.user', [turn(label, chars)]);
     if (index === 0) add('pi.system', [prompt]);
     add('pi.assistant', [answer()]);
     if (splices[`after-${label}`]) for (const [kind, messages, extra] of splices[`after-${label}`]) add(kind, messages, extra);
   });
   const messages = [prompt, ...contributions.filter(contribution => contribution[0]?.role !== 'system').flat()];
-  return { entries, contributions, messages };
+  return { entries, contributions, messages, runs };
 }
 
 // The labels a projected message list still carries, in order.
@@ -126,7 +131,7 @@ test('the operator can move the marks or switch the cut off, and a bad value ref
 test('a budget below the high mark sends the request as Pi rendered it', () => {
   const budget = { eligible: true, window: 500_000, reserve: 16_384, usable: 100_000, high: 50_000, low: 10_000 };
   const view = history(['T1', 'T2']);
-  const plan = planContextCut({ view, budget });
+  const plan = planContextCut({ view, budget, runStarts: view.runs });
   assert.equal(plan.kind, 'fit');
   assert.equal(plan.head, undefined, 'no cut is planned, so nothing is committed');
   assert.equal(plan.runs, 0);
@@ -140,7 +145,7 @@ test('over the high mark the oldest complete runs go until the request is at or 
   const prompt = size([view.contributions[1][0]]);
   // Five runs, a high mark of three of them and a low mark of two: evicting three reaches the low mark, so two stay.
   const budget = { eligible: true, usable: 10_000, high: prompt + 3 * perRun, low: prompt + 2 * perRun };
-  const plan = planContextCut({ view, budget });
+  const plan = planContextCut({ view, budget, runStarts: view.runs });
   assert.equal(plan.kind, 'cut');
   assert.equal(plan.runs, 3, 'three complete runs went');
   assert.equal(plan.head, view.entries[7].id, 'the head is the first entry of the first retained run');
@@ -155,19 +160,19 @@ test('over the high mark the oldest complete runs go until the request is at or 
 test('the current run is never cut into, and its own first entry is the furthest a cut may reach', () => {
   const view = history(['T1', 'T2', 'T3', 'T4']);
   // The run in flight starts at T4: only the runs before it may go, and T4 is itself a legal boundary.
-  const plan = planContextCut({ view, budget: { eligible: true, usable: 10_000, high: 1, low: 1 }, runFirst: view.entries[7].id });
+  const plan = planContextCut({ view, budget: { eligible: true, usable: 10_000, high: 1, low: 1 }, runFirst: view.entries[7].id, runStarts: view.runs });
   assert.equal(plan.kind, 'evicted');
   assert.equal(plan.head, view.entries[7].id);
   assert.equal(plan.runs, 3);
   assert.deepEqual(labels(plan.messages), ['T4']);
   // A boundary after the run's own first entry is never chosen, whatever else is eligible.
-  assert.equal(planContextCut({ view, budget: { eligible: true, usable: 1, high: 1, low: 1 }, runFirst: view.entries[1].id }).head, undefined);
+  assert.equal(planContextCut({ view, budget: { eligible: true, usable: 1, high: 1, low: 1 }, runFirst: view.entries[1].id, runStarts: view.runs }).head, undefined);
 });
 
 test('a request over the mark with nothing removable is sent whole, never counted as an overflow', () => {
   const view = history(['T1'], { chars: 4000, prompt: system('x'.repeat(4000)) });
   // The first run is the whole context: there is no completed run before it to cut at.
-  const plan = planContextCut({ view, budget: { eligible: true, usable: 10_000, high: 1, low: 1 } });
+  const plan = planContextCut({ view, budget: { eligible: true, usable: 10_000, high: 1, low: 1 }, runStarts: view.runs });
   assert.equal(plan.kind, 'fit');
   assert.equal(plan.head, undefined);
   assert.equal(plan.after, plan.before);
@@ -177,7 +182,7 @@ test('a request over the mark with nothing removable is sent whole, never counte
 test('protected content above the low mark is evicted as far as allowed, then sent whole', () => {
   const view = history(['T1', 'T2', 'T3']);
   // The low mark is below one whole run, so every eligible run goes and the request still fits.
-  const plan = planContextCut({ view, budget: { eligible: true, usable: 200, high: 1, low: 1 } });
+  const plan = planContextCut({ view, budget: { eligible: true, usable: 200, high: 1, low: 1 }, runStarts: view.runs });
   assert.equal(plan.kind, 'evicted');
   assert.equal(plan.runs, 2);
   assert.deepEqual(labels(plan.messages), ['T3']);
@@ -188,7 +193,7 @@ test('a hard overflow keeps the smallest honest request and never drops protecte
   const view = history(['T1', 'T2', 'T3'], { chars: 400 });
   // Even the last run alone does not fit: the run wins, and the cut is still the smallest legal one.
   const budget = { eligible: true, usable: 1, high: 2, low: 1 };
-  const plan = planContextCut({ view, budget });
+  const plan = planContextCut({ view, budget, runStarts: view.runs });
   assert.equal(plan.kind, 'overflow');
   assert.equal(plan.runs, 2);
   assert.deepEqual(labels(plan.messages), ['T3'], 'only the protected run is left');
@@ -204,10 +209,11 @@ test('a cut never starts inside a run: a steered input, a tool round, or a queue
       'before-T2': [['pi.assistant', [call('call-1')]], ['pi.tool-result', [result('call-1')]], ['pi.user', [turn('STEER')]]],
     },
   });
-  const plan = planContextCut({ view, budget: { eligible: true, usable: 10_000, high: 1, low: 1 } });
-  // Only T3's own start can be a boundary, so the whole of T2 - its steer, call, and result - is either all in or out.
-  const heads = view.entries.filter(entry => entry.kind === 'pi.user').map(entry => entry.id);
-  assert.ok(heads.includes(plan.head));
+  const plan = planContextCut({ view, budget: { eligible: true, usable: 10_000, high: 1, low: 1 }, runStarts: view.runs });
+  // Only a proven run start can be a boundary, so the whole of T2 - its steer, call, and result - is all in or all out,
+  // and the steer's own entry is never one.
+  assert.ok(view.runs.includes(plan.head));
+  assert.ok(!view.entries.some(entry => entry.id === plan.head && entry.kind !== 'pi.user' && view.runs.includes(entry.id) === false));
   assert.deepEqual(labels(plan.messages), ['T3']);
   const kept = plan.messages;
   const calls = new Set(kept.flatMap(message => message.role === 'assistant' && message.content
@@ -216,21 +222,27 @@ test('a cut never starts inside a run: a steered input, a tool round, or a queue
 });
 
 test('a run that did not end in an answer is never a cut boundary', () => {
-  // A failed answer contributes no messages (Pi excludes an error stop reason), but it still ended its run, so the next
-  // input is a boundary; an input placed before any answer is not.
+  // A failed run settles its input `unanswered`, so it proves no boundary of its own - its answer's shape is irrelevant
+  // (Pi excludes an error stop reason from the request either way). The next *completed* run is the boundary that leaves
+  // it behind, and an input placed before any answer is never one.
   const view = history(['T1', 'T2']);
   view.entries[2] = { ...view.entries[2], model: [{ ...answer(), stopReason: 'error' }] };
   view.contributions[2] = [];
-  const plan = planContextCut({ view, budget: { eligible: true, usable: 10_000, high: 1, low: 1 } });
-  assert.equal(plan.head, view.entries[3].id, 'T2 starts a new run after the failed answer');
-  assert.deepEqual(labels(plan.messages), ['T2']);
+  const failed = planContextCut({ view, budget: { eligible: true, usable: 10_000, high: 1, low: 1 },
+    runStarts: view.runs.filter(id => id !== view.entries[0].id) });
+  assert.equal(failed.head, view.entries[3].id, 'T2 starts a new run after the failed answer');
+  assert.deepEqual(labels(failed.messages), ['T2']);
+  // With T2's run not proven either, there is no boundary at all: nothing is guessed from the error stop reason.
+  const unproven = planContextCut({ view, budget: { eligible: true, usable: 10_000, high: 1, low: 1 }, runStarts: [] });
+  assert.equal(unproven.kind, 'fit');
+  assert.equal(unproven.head, undefined);
 });
 
 test('deciding among every historical run costs one estimate per message, not one pass per run', () => {
   const view = history(Array.from({ length: 60 }, (_, index) => `T${index + 1}`));
   let calls = 0;
   const estimate = message => { calls += 1; return estimateMessageTokens(message); };
-  const plan = planContextCut({ view, budget: { eligible: true, usable: 200, high: 10, low: 5 }, estimate });
+  const plan = planContextCut({ view, budget: { eligible: true, usable: 200, high: 10, low: 5 }, estimate, runStarts: view.runs });
   assert.equal(plan.kind, 'evicted');
   // One pass over messages plus one pass over the entries' non-system messages: linear, and never the whole remaining
   // list per candidate.
@@ -239,7 +251,7 @@ test('deciding among every historical run costs one estimate per message, not on
 
 test('an ineligible model is never planned for', () => {
   const view = history(['T1', 'T2']);
-  const plan = planContextCut({ view, budget: { eligible: false, window: 200_000 } });
+  const plan = planContextCut({ view, budget: { eligible: false, window: 200_000 }, runStarts: view.runs });
   assert.equal(plan.kind, 'fit');
   assert.equal(plan.head, undefined);
 });

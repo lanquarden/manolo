@@ -37,8 +37,13 @@ so an evicted run cannot come back and the same cut cannot be applied twice.
 
 The marker is a real `pi.system` entry, so Pi's own prompt planner keeps taking its minimal-patch path: the carried
 sections and tool declarations replay to exactly what was in force, and a later Blueprint or tool change is the one patch
-Pi would write anyway. The first `prepare` after a cut writes Pi's complete baseline once (that baseline omits the
-marker's carried messages), and every request after it is stable.
+Pi would write anyway.
+
+The cut therefore rewrites no prompt. Pi only patches minimally when its range holds a `pi.system` entry *after* the head
+marker, and the marker is itself the head, so the cut commits one zero-contribution `pi.system` entry (`model: []`)
+directly after it. Without it the next `prepare` would write Pi's complete baseline over the marker's carried messages and
+that request would carry different system messages from the one at the cut; with it, the request at the cut and the
+request after it are byte for byte the same, and only a deliberate Blueprint or tool change writes a patch.
 
 ### What always survives
 
@@ -46,8 +51,12 @@ marker's carried messages), and every request after it is stable.
   section, and every tool declaration in force. They ride on the marker, in their original order, so a dropped tool
   declaration never changes the request's tool list.
 - The whole current run: its first entry (`pi.live.run.first`), every tool call and tool result, and every steered or
-  queued input admitted while it runs. A cut only starts at the first entry of a *completed* run - one preceded by an
-  answer that is not a tool call - so it never lands inside a round or between a call and its result.
+  queued input admitted while it runs. A cut only starts at the first entry of a *completed* run, proven from the pod's
+  own settled submissions - every input of one run settles with that run's answer, so the lowest entry among the
+  submissions sharing an answer is where the run started. It never lands inside a round or between a call and its
+  result, a continuation an `onYield` decision appends (no submission, so never a boundary) stays with its run, a run
+  that failed or was aborted (settled `unanswered`) is left behind by the next completed run's start rather than guessed
+  at, and a run that started with a machine entry of another kind is a boundary like any other.
 - A shared room's instructions. Rooms are Conversations and follow the same policy: the cut can only forget, never
   inject, which is strictly weaker than letting a summarizer rewrite shared history.
 
@@ -60,21 +69,34 @@ marker's carried messages), and every request after it is stable.
 - Any model outside 500k-1M. Switching a Conversation down to a smaller model unmarks it in the same commit, and Pi's
   ordinary compaction policy applies again. The cut already committed stays applied - it is part of the conversation's
   own history - and no new pruning happens for the smaller model.
+- The scope transition itself. A summarizing compaction the smaller model started may still be running when the owner
+  switches up: it passed `beforeCompact` while the conversation was unmarked, so declining cannot stop it. Enabling the
+  cut therefore waits for it - the admission reads `pi.live.compactions` in its own commit, and Pi creates a compaction in
+  a commit of the same conversation, which the session serialises with it, so the fence is exact - and the conversation
+  keeps Pi's own behaviour for that one turn. The cut is enabled by the next admission once nothing is compacting, and
+  Pi's compaction is never switched off globally.
 
 ## Hard overflow
 
-If even the maximal cut cannot bring the request under the usable input, nothing protected is dropped to make it fit. The
-maximal cut is committed, the smallest honest request is sent, and the provider refuses it; Pi classifies that as context
-overflow, and an overflow is never retried (with compaction switched off for an owned Conversation, no compaction task can
-make the next request fit either). The owner sees a failed turn, every entry stays in history, and the fact that the
-request did not fit is recorded on the conversation's mark (`context.overflow` in the settings route) instead of being
+If even the maximal cut cannot bring the request under the usable input, nothing protected is dropped to make it fit and
+the request is **never sent**. The maximal cut is committed, and the attempt is handed the smallest honest request marked
+for this installation; the `Models` adapter the Harness runs on (`contextPruning.wrapModels()`, passed only to
+`Harness.open`) recognises the mark and answers that one request with Pi's own context-overflow assistant error instead of
+forwarding it, whichever request entry point (`streamSimple`, `stream`, `completeSimple`) the attempt reaches it by. A
+provider that would clamp the input, truncate it, or accept it silently therefore never sees it. Pi classifies the error
+as an overflow (its message starts `Context window exceeded`), and an overflow is never retried: with compaction
+switched off for an owned Conversation, no compaction task can make the next request fit either.
+
+The owner sees a failed turn, every entry stays in history, and the fact that the request did not fit is recorded on the
+conversation's mark (`context.overflow` in the settings route) and in the failed turn's own error text, instead of being
 left for a failed turn to explain.
 
 Pi Durable 1.6.1 gives a hook no way to fail its task before the provider is called: `beforeRequest` may only replace the
 messages of the attempt, and an ordinary throw is reported against the extension and the request is sent as Pi rendered
-it (`hooks.each` in `harness/scheduler.js`, `GenerationHooks.beforeRequest` in `harness/types.d.ts`). So the explicit
-failure is Pi's own overflow classification, and the tests pin both halves of it: exactly one request for the run and a
-failed turn.
+it (`hooks.each` in `harness/scheduler.js`, `GenerationHooks.beforeRequest` in `harness/types.d.ts`). The mark is what
+turns a replacement into a refusal without a fork: the generation task spreads the array it was given
+(`streamResponse()`), so the array's identity is lost and every message's identity is kept, and the adapter only ever
+answers a message this installation marked.
 
 ## Configuration
 
@@ -96,7 +118,8 @@ The `settings` route reports, for the model the conversation actually pinned:
 - `context.request` - the projected size of the next request under the same marks;
 - `context.high` / `context.low` - the marks in tokens;
 - `context.cut` - the kind of cut the next request would make, when it would make one;
-- `context.overflow` - `true` when the last request even the maximal cut could not fit.
+- `context.overflow` - `true` when the last request even the maximal cut could not fit;
+- `context.compacting` - `true` while a summarizing compaction is running, which is why the cut is not enabled yet.
 
 ## Where it lives
 
@@ -104,8 +127,8 @@ The `settings` route reports, for the model the conversation actually pinned:
   boundaries a cut may start at, and the decision for one request.
 - [`src/conversation-context-extension.mjs`](../src/conversation-context-extension.mjs) — the `pi.generation`
   `beforeRequest` hook that commits the cut and sends the context it derives, the `pi.compaction` `beforeCompact` hook
-  that declines a summary for an owned conversation, and the admission seam that marks the conversation and switches
-  Pi's compaction off for it.
+  that declines a summary for an owned conversation, the host `Models` adapter that refuses a request even the maximal
+  cut could not fit, and the admission seam that marks the conversation and switches Pi's compaction off for it.
 - [`src/model-usage.mjs`](../src/model-usage.mjs) — the active context and the projected next request.
 - [`src/worker.mjs`](../src/worker.mjs) — the turn admission calls that seam in the admission's own commit, and the
   `settings` route reports the marks, the projection, and the overflow record.
