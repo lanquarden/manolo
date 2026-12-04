@@ -4,14 +4,17 @@ The tool contract for the [Task lifecycle](README.md), as implemented in this ch
 and are covered by tests; tools marked **proposed** are design only. All tools call the same task service as the web UI;
 chat and worker transcripts are not a second source of truth.
 
-## Orchestrator: plan and observe work
+## Delegate: plan and observe work
 
-Offered only on a flagged web turn of an agent listed in `MANOLO_WORK_SESSION_AGENT`. Authority and owner come from that
-turn's placed input; no tool accepts an owner, scope, or delivery destination.
+Offered on a flagged web turn of an agent listed in `MANOLO_WORK_SESSION_AGENT`, and inside an Orchestrator Task, a Task
+Blueprint with `orchestrator: true` ([Blueprints](blueprints.md#orchestrator-task)). Authority and owner come from that
+turn's placed input; inside a Task they come from the child's own record. No tool accepts an owner, scope, or delivery
+destination.
 
 | Tool | Status | Contract |
 | --- | --- | --- |
-| `create_task` | **Shipped** | Queue one task with a title, task text, optional Blueprint and named model profile, optional `reviewOf` a finished Task's exact handed-off commit, optional `requiresPullRequest`, and optional `notBefore` ISO time. The resolved Blueprint text, tools, profile, and repository are pinned as a content-addressed snapshot. Returns the Task ID and current status without waiting. A future time makes it Scheduled until due. |
+| `create_task` | **Shipped** | Queue one task with a title, task text, optional Blueprint and named model profile, optional `reviewOf` a finished Task's exact handed-off commit, optional `requiresPullRequest`, and optional `notBefore` ISO time. The resolved Blueprint text, tools, profile, and repository are pinned as a content-addressed snapshot. Returns the Task ID and current status without waiting. A future time makes it Scheduled until due. Called from a web turn the new Task is a root of that Conversation; called from an Orchestrator Task it is that Task's child, with the parent relation taken from the record rather than the call. |
+| `wait_for_children` | **Shipped** | Orchestrator Task only, and the round's sole tool call. Yields the execution until a child reaches a terminal state or an outcome is already owed, holds no process, and ends the run without another model request; the outcome arrives in the next run of the same Task and session. A round that shares it with another call is refused. |
 | `list_tasks` / `get_task` | **Shipped** | List or read this conversation's Tasks, including blueprint, latest progress, the open or answered Inbox item, and the terminal outcome. Filter by state, blueprint, or text. |
 | `cancel_task` | **Shipped** | Cancel a non-terminal Task, close its pending Inbox item, and fence late execution updates. The ledger cancellation and the retried worker stop are reported separately. Does not undo external effects. |
 | `subscription_usage` | **Shipped, opt-in** | Read-only quota snapshots from Prometheus for the worker default and configured Task model profiles. Reports remaining percentages, regular refresh times and Codex banked reset count/earliest expiry when available. No arguments; no reset, purchase, or Task mutation. |
@@ -36,7 +39,8 @@ Quota is advisory: the Task scheduler does not automatically pause, reroute, or 
 ## Task: execute and communicate about its own work
 
 Offered only inside the Task's child execution. The Task ID and active execution claim come from the child conversation's
-own record; the model cannot name either.
+own record; the model cannot name either. An Orchestrator Task additionally selects `create_task` and its
+`wait_for_children` companion; every other Task sees neither.
 
 | Tool | Status | Contract |
 | --- | --- | --- |
@@ -49,9 +53,10 @@ own record; the model cannot name either.
 
 An accepted `finish` plus the end of the final turn settles the current execution; a progress note, Inbox review, or bare final turn does not.
 The notification path is separate from tool calls: the service records an event for an Inbox request or a Task outcome,
-the chat shows it as a durable notice, and the next orchestrator turn receives undelivered notices once as data. The
-Orchestrator does not have to poll `get_task` to learn that input is needed. An Inbox response goes to the Task, not
-through model interpretation of a chat reply.
+the chat shows it as a durable notice, and the next orchestrator turn receives undelivered notices once as data. A root
+Task's outcome takes the same route under the ledger's own event id; an Orchestrator Task's child outcomes resume that
+Task instead. The Orchestrator does not have to poll `get_task` to learn that input is needed. An Inbox response goes to
+the Task, not through model interpretation of a chat reply.
 
 ## Blocked and recovered
 
@@ -76,5 +81,5 @@ persistent worktree on `task/<task id>`; every other Task gets its own scratch d
   together; transport delivery is at-least-once.
 - A stale execution cannot post progress, open an Inbox item, or settle the Task after yielding or cancellation. An exact
   retry of an already committed operation may read its receipt without changing state.
-- Default authority split: Tasks **propose** follow-ups; the Orchestrator **creates** them within the user's scope.
-  Recurring schedules and event triggers stay with the Orchestrator.
+- Default authority split: Tasks **propose** follow-ups; the Conversation, or an Orchestrator Task inside it, **creates**
+  them within the user's scope. Recurring schedules and event triggers stay with the Conversation.

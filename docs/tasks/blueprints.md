@@ -2,8 +2,8 @@
 
 A **Blueprint** is an operator-owned recipe for a kind of Task: explicit Markdown text, exact tools, a named model
 profile, and optionally a bound repository. A **profile** is a named provider/model/reasoning selection. This page is
-the authority for the bundle format, the finish gate, and repository worktrees. Task lifecycle and tools live in the
-[Task orchestration README](README.md) and [Task tools](tools.md).
+the authority for the bundle format, the Orchestrator Task grant, the finish gate, and repository worktrees. Task
+lifecycle and tools live in the [Task orchestration README](README.md) and [Task tools](tools.md).
 
 ## Bundle layout
 
@@ -51,7 +51,94 @@ pod global guidance. Omit it or set it to `false` to keep the Task isolated from
 control conversation context.
 
 The legacy `MANOLO_WORK_BLUEPRINTS` text map still loads and keeps the old behavior: no explicit tool set, profile,
-or pod global guidance. Duplicate ids between the two formats are refused.
+or pod global guidance. Duplicate ids between the two formats are refused. A legacy Blueprint is never an Orchestrator
+Blueprint.
+
+## Orchestrator Task
+
+An **Orchestrator Task** is an ordinary Task with a grant: its Blueprint sets `"orchestrator": true`, so it may start
+related Tasks and read their outcomes while the Conversation stays the human-facing place and the scheduler owns every
+technical wakeup. The flag is opt-in and narrow: only on `role: "task"`, only with an explicit `tools` list, and never on
+a legacy Blueprint. Nothing here installs or deploys anything: a manifest that omits the flag produces exactly the worker
+behaviour of this checkout. A general and a project-specific orchestrator are just two more Blueprints:
+
+```json
+{
+  "version": 1,
+  "profiles": {
+    "standard": { "description": "Default", "provider": "model-proxy", "model": "manolo-default", "thinkingLevel": "medium" }
+  },
+  "repositories": {
+    "manolo": { "remote": "https://github.com/lanquarden/manolo.git", "base": "main",
+                "handoff": "git@github.com:manolo-mistalibio/manolo.git" }
+  },
+  "blueprints": {
+    "general": {
+      "description": "Generic pod Task", "role": "task", "profile": "standard",
+      "files": ["IDENTITY.md", "AGENTS.md"],
+      "tools": ["read", "write", "edit", "bash", "report_progress", "post_inbox", "finish"]
+    },
+    "general-orchestrator": {
+      "description": "Owns a multi-step assignment and delegates the parts",
+      "role": "task", "orchestrator": true, "profile": "standard",
+      "files": ["ORCHESTRATOR.md", "AGENTS.md"],
+      "tools": ["create_task", "wait_for_children", "report_progress", "post_inbox", "finish"]
+    },
+    "manolo-release-orchestrator": {
+      "description": "Coordinates a Manolo change across implementation and review Tasks",
+      "role": "task", "orchestrator": true, "profile": "standard", "repository": "manolo",
+      "files": ["RELEASE-ORCHESTRATOR.md"],
+      "tools": ["create_task", "wait_for_children", "report_progress", "post_inbox", "finish"]
+    }
+  }
+}
+```
+
+`files` is the whole instruction text, and every entry is named explicitly: the orchestrator reads the Markdown the
+manifest lists and nothing else from the bundle. `create_task` is the only orchestrator tool a Task can select, its
+`wait_for_children` companion is installed only where Pi's parent-event transport is ready, and the Task tools
+`report_progress`, `post_inbox`, and `finish` stay mandatory and explicit. A Task that names an orchestrator tool
+without the flag fails closed instead of inheriting it.
+
+**Provenance is single and recorded.** A child names exactly one parent, and the ledger takes that relation from the
+parent's own session and admitted execution, never from an argument the model supplies; a Task conversation that
+creates work without its execution identity is refused. Orchestration does not nest: a child may not be an Orchestrator
+Task, so the chain is one orchestrator deep. A Task created with no parent session is a **root** Task whose provenance
+is the originating Conversation, and the legacy `delegate_work` path keeps its own parent-turn provenance unchanged.
+
+**The wait is the yield.** `wait_for_children` parks the orchestrator on the same durable signal an Inbox park uses,
+holds no process, and must be the round's sole tool call; a round that shares it with another call is refused rather
+than raced into a park. Completion is watcher work: once Pi reports that exact execution settled, the row either parks
+as `waiting` under one frozen event sequence or wakes immediately when a child outcome is already owed, and a lost
+acknowledgement re-drives the same wake instead of consuming the next event.
+
+**A child outcome resumes the same Task and session.** The wake keeps the orchestrator's execution identity and its
+`task-<task id>-<execution id>-wake-<seq>` request id, so a restart continues the same child conversation with the same
+pinned Blueprint and history rather than admitting a new one. One outcome is acknowledged once, against the parent's
+frozen sequence and the admitted submission.
+
+**A person's turn outranks a child event.** An orchestrator with an open Inbox item is never woken over it: the resume
+slot names the item an answer resolves, an open item is the same fact before the row is rewritten, and the child event
+stays owed until that turn ends.
+
+**A root outcome reaches the Conversation without new wire.** A root Task's terminal outcome becomes a pod-local Pi
+Durable steer into the originating conversation, under the ledger-derived `manolo.task-update:outcome:<seq>` event id,
+through the same admission and destination checks a user turn takes. There is no new relay RPC and no relay-side state;
+the existing Chat notice route for Inbox items and Task outcomes remains the visible record.
+
+### Limits of this slice
+
+These are measured limits, not silent downgrades:
+
+- No explicit tool for an orchestrator to update the Conversation mid-workflow. `report_progress` is visible in Task
+details; an owner update still waits for the next human turn.
+- No watchdog. A parked orchestrator has no 30-minute timeout: a child outcome that never arrives leaves the wait owed and
+visible in the task list instead of being timed out.
+- A buffered child outcome is not delivered in the same run that an Inbox answer resumes the orchestrator. The answer's
+  own wake resolves first; the outstanding outcome waits for a later one.
+- No reparenting (#54): the parent relation is fixed at creation.
+- No 50/10 pruning of owed child outcomes.
+- The model's synthetic reply to a steer is not rendered as a normal Chat turn.
 
 ## Conversation Blueprint
 
