@@ -155,11 +155,21 @@ refused by its rule rather than stored half-checked, and the title a routine rea
 A preview never carries image bytes and never names a file. The only way a picture reaches an Inbox item is through the
 Task's own **trusted capture**, and the only thing the report carries afterwards is a reference.
 
-- **Capture.** `preview_image` takes a screenshot from the pod's own browser sidecar — the same Chromium the owner watches
-  in the desktop view — validates it, stores it beside the ledger and returns `{ asset, width, height }`. The tool result,
-  the model's context, the transcript and every log carry the id and the dimensions and **no picture at all**: no image
-  block, no base64, no data URL, no thumbnail. A pod without a browser sidecar does not offer the tool, and a Task that
-  needs a picture this pod cannot take asks the owner for one instead of looking for an upload route.
+- **Capture.** `preview_image` takes a screenshot from the pod's browser sidecar, validates it, stores it beside the
+  ledger and returns `{ asset, width, height }`. The tool result, the model's context, the transcript and every log carry
+  the id and the dimensions and **no picture at all**: no image block, no base64, no data URL, no thumbnail.
+- **Capture is fixture-only.** Two gates decide whether the tool exists, and both must hold: the worker has a browser
+  sidecar (`MANOLO_BROWSER_CDP`), and the worker runs as a **fixture** pod (`MANOLO_MODE=fixture`). That is the only mode
+  whose browser is a disposable process a test owns — the comparison fixture below is exactly such a pod — and it is why
+  the capture path can still be proved end to end without touching anything real. A **live** pod offers no `preview_image`
+  under any configuration, even with its sidecar up, because a live sidecar is the agent's own signed-in browser, shared
+  with the desktop view, and a display-contract feature does not get to screenshot it. The gate is enforced in two places
+  (`src/worker.mjs` decides what to inject, `src/task-tools.mjs` refuses to install the tool without it), and a Blueprint
+  that lists the tool on a live pod fails closed at dispatch (`Selected tool preview_image is not installed on this
+  worker`) instead of running without the picture it was asked for. What that leaves available today is spelled out under
+  [What is available today](#what-is-available-today-and-what-is-not): on a deployed pod there is currently **no**
+  supported way for a Task to put a real picture in a report, and closing that needs its own decision about which browser
+  may be captured — not a relaxation of this one.
 - **Validation, before expensive work** (`src/preview-image.mjs`). Length is checked first, the type is sniffed from the
   bytes (PNG, JPEG and WebP only — an SVG or an HTML document is refused by the sniff, whatever it is called), and the
   dimensions are parsed from the format's own header (PNG `IHDR`, a JPEG start-of-frame segment, a WebP bitstream header).
@@ -177,13 +187,26 @@ Task's own **trusted capture**, and the only thing the report carries afterwards
   names**. Another owner, another Task, another item, an id that exists elsewhere in the ledger, an id that was never
   attached and an id that is not an id are all the same `404`. The answer is bytes with the type the ledger read from them,
   `cache-control: no-store`, `x-content-type-options: nosniff` and `cross-origin-resource-policy: same-origin`.
-- **Re-validation at the relay.** The relay does not take the pod's word for it: it caps the body, requires one of the three
-  raster types, and runs the same gate on the bytes (sniff, header dimensions, side and pixel caps) before serving them. A
-  pod that answers an SVG, a huge header or an oversized body is a `503`, and the browser never sees the bytes.
-- **Retention and cleanup.** A capture nothing attached within a day is dropped; an attached one is kept for 30 days, the
-  review window; a Task row that is gone takes its pictures with it. The pass runs on every capture and once at pod start,
-  so a crash between the two cannot let the volume grow. Dropping a picture never touches the item: its payload still reads,
-  and the browser words the missing picture and keeps the stage's text.
+- **Re-validation at the relay, with the cap applied while reading.** The relay does not take the pod's word for it: it
+  requires one of the three raster types and runs the same gate on the bytes (sniff, header dimensions, side and pixel
+  caps) before serving them. The body is read **with** its cap, not after it: an announced `content-length` over the limit
+  is refused before the first byte, and a streamed body is counted chunk by chunk and cancelled the moment it passes — so
+  a pod (or a network on the way to one) that answers a picture and then keeps writing costs the relay 512 KiB and a closed
+  socket, never a buffered gigabyte. A pod that answers an SVG, a huge header, an oversized body or a body that never ends
+  is a `503`, and the browser never sees the bytes.
+- **Retention and cleanup, as logical deletion before physical erasure.** A capture nothing attached within a day is
+  dropped; an attached one is kept for 30 days, the review window; a Task row that is gone takes its pictures with it. The
+  two halves are deliberately separate, because they answer different questions:
+  - *Serving* is decided by the read itself. The picture route only resolves a row that is still inside its window, so an
+    expired capture is not served even if nothing has swept it — a pod that has been idle for a month cannot answer a
+    picture its documented lifetime has ended, and the browser gets the same `404` it gets for a foreign id (the stage's
+    text stays; the picture is worded as unavailable).
+  - *Erasure* is a bounded sweep of the rows themselves: it runs on every capture, once at pod start, and at most once an
+    hour from a picture read. There is no timer of its own and no per-request cost, and an idle pod still shrinks the first
+    time someone looks at a picture. A crash between a capture and a sweep cannot leave the volume growing.
+
+  Dropping a picture never touches the item: its payload still reads, and the browser words the missing picture and keeps
+  the stage's text.
 - **What an owner's routine reads carry.** The Inbox list and a Task detail carry the summary `{ version, frames, images?,
   title? }` — counts, never an asset id, an alt text or a byte. The payload keeps the ids and is read only through the
   preview route; the pictures are read only through the picture route.
@@ -192,9 +215,32 @@ Task's own **trusted capture**, and the only thing the report carries afterwards
 
 Every one of those would turn "show me a screenshot" into a way to make the owner's browser fetch something the Task chose:
 a path that leaves the workspace, a URL that leaves the origin, a file that is not a picture, a body with no cap. The
-capture is the narrow alternative that already exists in this pod — it produces bytes from a browser the owner shares with
-the agent, it is bounded by the same three caps for every Task, and it needs no new credential or writable surface. When a
-Task has no such browser, the honest answer is to ask the owner, not to widen this contract.
+capture is the narrow alternative that already exists in this pod — it produces bytes from a browser the pod already
+holds, it is bounded by the same three caps for every Task, and it needs no new credential or writable surface. A Task
+that has no such capture available asks the owner for a picture, and does not widen this contract — least of all by
+capturing a browser the owner is signed in to.
+
+## What is available today (and what is not)
+
+Stated plainly, because the boundary is narrow on purpose and a Task author needs to know where it ends:
+
+- **Available now, on any pod:** the whole display contract. A preview with text blocks, Mermaid and a labelled
+  before/after pair renders in the Inbox; the payload is validated, stored, scoped and read exactly as described above;
+  pictures are served, validated and expired per the rules above. A **fixture** pod (`MANOLO_MODE=fixture`) with a
+  disposable browser can capture pictures with `preview_image`, which is how `test/inbox-comparison.test.mjs` proves the
+  capture path end to end, and it is the only source of a picture a report can name.
+- **Not available: a live pod cannot capture.** A deployed worker does not install `preview_image`, so a Task there has no
+  way to produce a picture, and a Blueprint that lists the tool is refused at dispatch. The alternative — screenshotting
+  the agent's own shared, signed-in browser from any default-tools Task — is exactly what this version deliberately does
+  not do.
+- **What that means in practice.** A live Task can post a report with text and diagrams today. It cannot post a real
+  screenshot, and the honest answer for it is to ask the owner for the picture (or to say in the report what it could not
+  show). Making real pictures possible from a live pod is **separate work** that needs its own decision: which browser may
+  be captured, whether it must be a throwaway profile rather than the owner's, what the owner is told before a capture, and
+  how that boundary is enforced. None of that is decided here, and nothing in this build widens it by accident.
+- **Nothing else about displaying pictures changes when that is decided.** The stored-asset, scoping, retention and
+  rendering halves are already complete and tested; only the one gate that decides whether a capture tool exists would
+  move.
 
 ## Mermaid: bounded source, drawn by the workspace
 
@@ -266,6 +312,29 @@ nothing else:
 - Opening a disclosure that is already open when the identity changes is still the owner asking for *this* item's preview;
   nothing is read while it is closed, and a failed read is only retried by opening it again.
 
+## One stage at a time: what belongs to the stage is redrawn with it
+
+A preview's stages are drawn in one place in the page, so two things that outlive a stage had to be made to belong to it.
+Both were found by looking at the built Inbox, and `test/next-workspace.test.mjs` now drives the real stage control to
+prove them:
+
+- **A failed picture is not a fact about a position in the tree.** `StageImage` records *which asset id* failed, and the
+  component is keyed by the stage and that id. A stage whose picture the pod refused (another owner's id, an item that is
+  gone, a capture retention dropped) words it; the next stage draws its own pair, and so does the same stage when it comes
+  back. A late failure cannot hide a picture either: the handler names the asset it happened for, so an error that lands
+  after the reader has moved on leaves the picture now on screen alone.
+- **A diagram is drawn in a subtree React does not reconcile.** `enhanceMermaid` *replaces* the source fence with a
+  sanitized SVG and a source disclosure, so a fence React also owned would be a tree React's record no longer matched: the
+  next stage would keep the previous drawing, and removing the old subtree would mean removing a node that is no longer
+  there. `Mermaid` therefore renders an **empty** host element and owns only that element; the fence, the drawing and the
+  disclosure are the renderer's. The component is keyed by the stage and the source, its cleanup aborts an upgrade whose
+  stage has gone and clears what the renderer inserted, and the renderer itself checks the abort before touching a fence.
+  Two adjacent stages with different diagrams therefore show one drawing each — never the first stage's SVG under the
+  second stage's label.
+- **The source stays the text alternative in every case.** If the renderer is missing, refuses the source or fails, the
+  fence in the host is left exactly as the component built it, so the reader still has the whole diagram as text; the same
+  is true for a picture that could not be loaded, whose stage text is untouched.
+
 ## Interaction and fallback
 
 - The preview is a native `<details>` inside the Inbox card (and inside the Task detail's **Inbox item** section), with a
@@ -276,9 +345,10 @@ nothing else:
 - Stages are chosen by a trusted workspace control: a native radio group while its labels stay readable (up to six
   stages, arrow keys move between them), and a labelled native `<select>` beyond that, which is how the sixteen-stage
   design is reached. A preview cannot add, replace or drive one.
-- Only the stage on screen is drawn, so only its pair of pictures is fetched. Closing the preview fetches nothing;
-  switching stages fetches the new stage's pair and nothing else; revisiting a stage fetches its pair again, because the
-  route answers `no-store`.
+- Only the stage on screen is drawn, so only its pair of pictures is fetched. Closing the preview fetches nothing, and
+  switching stages fetches the new stage's pair and nothing else. A picture the browser has already decoded is not asked
+  for again when its stage comes back (the route answers `no-store`, so nothing of it outlives this document); a picture
+  that *failed* is asked for again, because a failed load leaves the browser nothing to keep.
 - The pair is side by side when the column is wide enough for two readable pictures and stacked when it is not — the
   workspace's own responsive layout, decided by the viewport and by nothing in the payload.
 - A picture that cannot be loaded (another owner's id, an item that is gone, a picture retention dropped) is worded in
@@ -311,12 +381,14 @@ nothing else:
 | The rendered page: nothing read until opened, Enter/Space on the disclosure, arrow keys between frames, inert DOM (no element or attribute that loads, navigates, styles or runs), zero requests outside the origin, CSP intact, and the fallback for a failed read | `test/next-workspace.test.mjs` |
 | Three consecutive items in one Task's detail: the answered item's payload is never reused (cached), and a read held open across the switch is dropped when it lands late (delayed) | `test/next-workspace.test.mjs` |
 | The browser parser refuses what the pod refuses, including the 16 KiB UTF-8 budget, and both sides agree on the caps | `web/features/inbox/preview-model.test.mjs`, `test/inbox-preview.test.mjs` |
-| Only inert raster formats are accepted; type and dimensions are read from the bytes; the byte, side and pixel caps are refused before any work; another Task's asset is refused at attach and opens no item; the asset read is scoped by owner, Task, item and the item's own payload; retention drops what nothing attached, what aged out and what belongs to a Task that is gone; the per-Task budget stays finite | `test/preview-image.test.mjs` |
+| Only inert raster formats are accepted; type and dimensions are read from the bytes; the byte, side and pixel caps are refused before any work; another Task's asset is refused at attach and opens no item; the asset read is scoped by owner, Task, item and the item's own payload; retention drops what nothing attached, what aged out and what belongs to a Task that is gone; a picture past its window is refused by the read itself (logical deletion) before the bounded sweep erases the row, and a read sweeps at most once an hour; the per-Task budget stays finite | `test/preview-image.test.mjs` |
 | A real harness: `preview_image` hands the model an asset id and its dimensions and no image content anywhere in its context; a report with a pair parks, reads its pictures per scope, and resumes; a payload naming another Task's capture is refused and opens no item; a failed capture and a refused format store nothing | `test/inbox-preview-images.test.mjs` |
-| The relay serves a preview picture only from the owner's own agent and only validated raster bytes, answers every mismatch as `404`, and turns a document, a huge header or an oversized body into a `503` | `test/inbox-preview-relay.test.mjs` |
+| The relay serves a preview picture only from the owner's own agent and only validated raster bytes, answers every mismatch as `404`, and turns a document, a huge header or an oversized body into a `503`; a body that never ends is cut off at the cap (the upstream stream is cancelled) instead of being buffered | `test/inbox-preview-relay.test.mjs` |
 | The rendered picture: nothing fetched before the preview is opened; only the open stage's pair is requested; a labelled pair with alt text; side by side on a desktop viewport and stacked on a narrow one; a stage change fetches the next pair only; the Mermaid diagram draws with no link, image or embedded document and keeps its source; a refused picture and a refused source are worded; a legacy item has no preview control | `test/next-workspace.test.mjs` |
+| One stage at a time: an unreadable picture is worded, the next stage's healthy pair is drawn, and the first stage's pair is drawn again on the way back; two adjacent stages with different diagrams each draw exactly one diagram, and the previous one is gone; each stage asks only for its own pair | `test/next-workspace.test.mjs` |
 | The joint Chat-comparison example is admissible, is data only, shows a transition in both designs, and travels the ledger's park/read path | `test/inbox-preview-comparison.test.mjs` |
-| The full sixteen-stage comparison end to end: a fresh browser-equipped Task with the Blueprint's `preview_image` entitlement captures all thirty-two panes through the real worker, posts one report, and the relay serves its payload and every picture scoped by owner, Task and item; the thirty-two captures fit the byte, pixel and count budgets and all sixteen stages still resolve after attach; the built workspace draws the labelled shared selector with the pair side by side at desktop width and stacked at narrow width | `test/inbox-comparison.test.mjs` |
+| The full sixteen-stage comparison end to end: a fresh fixture pod with the Blueprint's `preview_image` entitlement captures all thirty-two panes through the real worker, posts one report, and the relay serves its payload and every picture scoped by owner, Task and item; the thirty-two captures fit the byte, pixel and count budgets and all sixteen stages still resolve after attach; the built workspace draws the labelled shared selector with the pair side by side at desktop width and stacked at narrow width | `test/inbox-comparison.test.mjs` |
+| The capture entitlement is two gates: a fixture pod with a sidecar offers `preview_image` on the Task worker extension, a fixture pod without one offers neither it nor the `browser_*` tools, and a **live** pod with the same sidecar offers its browser tools and no capture tool at all | `test/inbox-comparison.test.mjs` |
 | That same example, drawn in the real Inbox UI: the status region and the answer text are separate elements in every frame, the status changes in place while the text stays, and nothing loads, navigates or leaves the origin | `test/next-workspace.test.mjs` |
 
 ## Joint test with the Chat comparison (PR #44)
@@ -396,10 +468,12 @@ After this ships, a comparison Task posts its result as a real report like this:
    and never replaces it: name the decision, and say what differs between the frames.
 3. **Use `title` and `caption`.** The title names the screen or flow; the caption is the sentence a reader needs if they
    only read the words (`"One invoice listed, then two; the save control is unchanged."`).
-4. **For a screenshot, capture it first.** `preview_image` takes one picture of the pod's own browser and returns an
-   asset id; it is the only way a picture gets into a report, and the result is a reference rather than the picture. Name it
-   in the stage's `images` pair with alt text that says what a reader should see. A report whose stages need more pictures
-   than one pair each belongs in several reports.
+4. **For a screenshot, a fixture pod captures it first.** `preview_image` takes one picture of the pod's *fixture*
+   browser and returns an asset id; it is the only way a picture gets into a report, and the result is a reference rather
+   than the picture. Name it in the stage's `images` pair with alt text that says what a reader should see. A report whose
+   stages need more pictures than one pair each belongs in several reports. **On a live pod the tool does not exist** — see
+   [What is available today](#what-is-available-today-and-what-is-not) — so a live Task posts its frames as text and
+   diagrams and says in the prompt what it could not show.
 5. **Call `post_inbox` with `kind: "report"`** and the `preview` beside the prompt, then end the turn. The call parks the
    Task; the report is what lets the owner decide. Do not paste HTML or SVG: a preview is data, and a field that is not in
    the table above refuses the whole preview.
@@ -427,8 +501,10 @@ any comparison Task:
 2. **Serve the panes to the pod's own browser.** `node fixtures/inbox-comparison/serve.mjs --dir …` binds loopback only.
    A Task cannot upload a picture, so this is how the pages it captures exist at all.
 3. **Capture both sides with `preview_image`.** The Task opens each pane with `browser_open` and captures it, which is
-   thirty-two captures for sixteen pairs. The Blueprint must list both tools, the pod must have its browser sidecar
-   (`MANOLO_BROWSER_CDP`), and a pod without one does not offer `preview_image` at all.
+   thirty-two captures for sixteen pairs. The Blueprint must list both tools and the pod must have its browser sidecar
+   (`MANOLO_BROWSER_CDP`); because the capture tool exists **only on a fixture pod** (`MANOLO_MODE=fixture`), this step
+   runs in the test and in a demo, never on a deployment — a live pod fails the Blueprint closed instead of capturing the
+   agent's own browser.
 4. **Post one report.** Sixteen frames, each with its own label, its note, and a `before`/`after` pair; the one stage no
    relay projection can emit is labelled `illustrative` in its frame label and in the prompt, and the prompt names the
    baseline revision the Current side was captured against.
@@ -453,21 +529,21 @@ because the route names the owner and the agent the relay already established.
 A deployment therefore needs nothing beyond the build that ships it. Two operator details are worth stating because a
 comparison needs them:
 
-- **The pod needs its browser.** `preview_image` is offered only when the worker has a browser sidecar
-  (`MANOLO_BROWSER_CDP`), exactly as `browser_screenshot` is: a pod with no browser offers no capture, and the Blueprint
-  that lists `preview_image` then fails closed at dispatch (`Selected tool preview_image is not installed on this
-  worker`) instead of running without it. The sidecar is the same one the desktop view already uses; the capture takes
-  the page the shared tab is showing at the sidecar's own window size.
+- **The pod needs a disposable browser, and the fixture posture.** `preview_image` is offered only when the worker has a
+  browser sidecar (`MANOLO_BROWSER_CDP`) **and** runs as a fixture pod (`MANOLO_MODE=fixture`). A live pod has the
+  `browser_*` tools it always had and no capture tool: its sidecar is the agent's shared, signed-in browser, and a display
+  feature does not screenshot it. A Blueprint that lists `preview_image` on a live pod fails closed at dispatch (`Selected
+  tool preview_image is not installed on this worker`) instead of running without it.
 - **The Blueprint has to list the tool.** A Task Blueprint names its exact tools; `browser_open` and `preview_image`
   belong in that list for a comparison Task, beside `report_progress`, `post_inbox` and `finish`. The worker's
   capability inventory (`GET /api/capabilities`) is the discovery surface: it lists `preview_image` (source
-  `manolo-task-worker`) exactly when the pod has a browser, and lists neither it nor the `browser_*` tools when it does
-  not, which is how an operator checks the entitlement before writing the Blueprint.
-  `test/inbox-comparison.test.mjs` asserts both halves against two real workers.
+  `manolo-task-worker`) exactly when both gates hold, and lists neither it nor the `browser_*` tools when there is no
+  browser, which is how an operator checks the entitlement before writing the Blueprint.
+  `test/inbox-comparison.test.mjs` asserts all three cases against three real workers.
 
 Nothing else changes: no new process, port, credential, volume or CSP directive. A picture is stored in the pod's own
-ledger, capped and expired there (24 hours unattached, 30 days attached, and gone with its Task), and the relay only
-forwards bytes it re-validates itself.
+ledger, capped and expired there (24 hours unattached, 30 days attached and never served past that window, and gone with
+its Task), and the relay reads the body with its cap applied and re-validates every byte itself.
 
 Two older-build caveats stand: a pod older than this build has no picture route, so a relay that forwards one gets its 404
 and the workspace words the picture as unavailable; and a workspace build older than this one refuses a summary with more

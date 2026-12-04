@@ -1842,6 +1842,192 @@ test('a report’s before/after pairs and its Mermaid diagram render one stage a
   assert.deepEqual(security, []);
 });
 
+
+// Two display bugs an independent review found by looking at the built Inbox, drawn by the smallest report that shows
+// either: a stage whose picture the pod will not serve followed by a healthy stage (and back), and two adjacent stages
+// whose Mermaid diagrams differ. Both are about *state and DOM that outlive the stage they belong to* - a failed picture
+// that hid the next stage's healthy one, and a diagram that stayed on screen after the stage changed - so the test drives
+// the real stage control back and forth and asserts what is on screen each time, not merely that something is.
+//
+// Everything is benign synthetic data: flat-colour 4x3 PNGs from the fixture, and two short flowcharts. The missing picture
+// is an id this pod does not hold, which is exactly what a picture past its retention returns.
+function stageSwitchFixture() {
+  const TASK = 'a3'.repeat(16);
+  const ITEM = 'b4'.repeat(16);
+  const asset = (stage, side) => `${String(stage).padStart(2, '0')}${side}${'0'.repeat(29)}`;
+  const MISSING = '9'.repeat(32);
+  const stages = [
+    { label: 'Stage 1: alpha', diagram: 'flowchart LR\n  A[Alpha start] --> B[Alpha end]' },
+    { label: 'Stage 2: beta', diagram: 'flowchart LR\n  X[Beta start] --> Y[Beta end]' },
+    { label: 'Stage 3: unreadable' },
+  ];
+  const bytes = new Map();
+  for (const [index, stage] of stages.entries()) {
+    stage.before = asset(index + 1, 1);
+    stage.after = asset(index + 1, 2);
+    bytes.set(stage.before, pngBytes(4, 3, [30 + index * 40, 110, 60]));
+    bytes.set(stage.after, pngBytes(4, 3, [30 + index * 40, 60, 190]));
+  }
+  const preview = {
+    title: 'Checkout stages',
+    frames: stages.map((stage, index) => ({
+      label: stage.label,
+      blocks: [
+        { kind: 'text', text: `Stage ${index + 1} of the checkout flow.` },
+        ...(stage.diagram ? [{ kind: 'mermaid', title: 'Flow', source: stage.diagram }] : []),
+      ],
+      images: {
+        // The last stage's "before" is a picture the pod will not serve - the same 404 another owner's id, an item that is
+        // gone or a capture retention dropped gives.
+        before: { asset: index === 2 ? MISSING : stage.before, alt: `Checkout panel, stage ${index + 1}, before the change` },
+        after: { asset: stage.after, alt: `Checkout panel, stage ${index + 1}, after the change` },
+      },
+    })),
+  };
+  const reads = { previews: [], assets: [] };
+  function handler(req, res) {
+    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    const send = (payload, code = 200) => {
+      res.writeHead(code, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    };
+    if (req.headers['x-manolo-owner'] !== 'owner') return send({ error: 'not_found' }, 404);
+    if (path === '/v1/conversations') return send({ turns: [] });
+    if (path === '/v1/tasks/events') return send({ events: [] });
+    if (path === '/v1/inbox') return send({ questions: [] });
+    if (path === '/v1/tasks/inbox') {
+      return send({ items: [
+        { id: ITEM, taskId: TASK, taskTitle: 'Checkout stages', kind: 'report', prompt: 'Review the three stages.',
+          preview: { version: 1, frames: stages.length, images: stages.length, title: preview.title },
+          createdAt: '2026-01-04T09:00:00.000Z' },
+      ] });
+    }
+    if (path === '/v1/workspace/counts') return send({ tasks: { running: 0, paused: 1 }, inbox: { questions: 0, reports: 1 } });
+    const read = /^\/v1\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/preview$/.exec(path);
+    if (read) {
+      reads.previews.push(read[2]);
+      if (read[1] !== TASK || read[2] !== ITEM) return send({ error: 'not_found' }, 404);
+      return send({ preview });
+    }
+    const picture = /^\/v1\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/preview\/([0-9a-f]{32})$/.exec(path);
+    if (picture) {
+      reads.assets.push(picture[3]);
+      if (picture[1] !== TASK || picture[2] !== ITEM || !bytes.has(picture[3])) return send({ error: 'not_found' }, 404);
+      const data = bytes.get(picture[3]);
+      res.writeHead(200, { 'content-type': 'image/png', 'content-length': data.length, 'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff' });
+      return res.end(data);
+    }
+    return send({ error: 'not_found' }, 404);
+  }
+  return { TASK, ITEM, MISSING, stages, preview, reads, handler };
+}
+
+
+test('a stage change redraws what belongs to the stage: a healthy pair after an unreadable one, and the next diagram', {
+  timeout: 120_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  const fixture = stageSwitchFixture();
+  const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
+  const { command, run, security, requests } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  await command('Emulation.setDeviceMetricsOverride', { width: 900, height: 1400, deviceScaleFactor: 1, mobile: false });
+  await command('Page.navigate', { url: `${base}/next-workspace/` });
+  const wait = async (js, label) => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      if (await run(js)) return;
+      await sleep(50);
+    }
+    assert.fail(label);
+  };
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'workspace did not load');
+  await run(`document.querySelector('#inbox-tab').click()`);
+  await wait(`document.querySelectorAll('#inbox-panel [data-list="reports"] > li').length === 1`, 'the report card did not load');
+
+  const card = `document.querySelector('#inbox-panel [data-card="task:${fixture.ITEM}"]')`;
+  await run(`(() => { const disclosure = ${card}.querySelector(':scope > details');
+    if (!disclosure.open) disclosure.querySelector(':scope > summary').click(); })()`);
+  await wait(`${card}.querySelector(':scope > details').open`, 'the report card did not open');
+  const preview = `${card}.querySelector('details[data-preview-frames]')`;
+  await run(`${preview}.querySelector(':scope > summary').click()`);
+  await wait(`Boolean(${preview}.querySelector('figure'))`, 'the preview did not open');
+
+  const figure = `${preview}.querySelector('figure')`;
+  const stage = `${figure}.querySelector('[role="group"]')`;
+  const pair = `${stage}.querySelectorAll('figure[data-preview-image]')`;
+  // Three stages are chosen with the trusted radio group, and the stage on screen is the first one.
+  const radios = `[...${figure}.querySelectorAll('fieldset input[type="radio"]')]`;
+  assert.equal(await run(`${radios}.length`), 3);
+  assert.equal(await run(`${stage}.getAttribute('aria-label')`), 'Frame 1: Stage 1: alpha');
+
+  const loaded = `([...${pair}].length === 2 && [...${pair}].every((element) => {
+    const image = element.querySelector('img');
+    return image && image.complete && image.naturalWidth > 0;
+  }))`;
+  const diagrams = `([...${stage}.querySelectorAll('svg[role="img"]')].map((svg) => svg.textContent))`;
+  const choose = async (at, label) => {
+    await run(`${radios}[${at}].click()`);
+    await wait(`${stage}.getAttribute('aria-label') === 'Frame ${at + 1}: ${label}'`, `stage ${at + 1} did not render`);
+  };
+
+  // 1. The first stage: its pair is drawn and its diagram is the first source, once.
+  await wait(loaded, 'the first stage’s pair did not load');
+  await wait(`${diagrams}.length === 1`, 'the first diagram did not render');
+  assert.match(await run(`${diagrams}[0]`), /Alpha start/);
+  assert.equal(await run(`${pair}[0].querySelector('img').naturalWidth`), 4, 'the bytes served are the picture drawn');
+
+  // 2. The adjacent stage, with a *different* diagram. The renderer replaces its fence with a drawing, so this is the case
+  //    where a subtree React also reconciled would keep the previous stage's SVG: exactly one diagram, and it is this
+  //    stage's.
+  await choose(1, 'Stage 2: beta');
+  await wait(loaded, 'the second stage’s pair did not load');
+  await wait(`${diagrams}.length === 1 && /Beta start/.test(${diagrams}[0])`, 'the second stage’s diagram did not replace the first');
+  assert.equal(await run(`/Alpha start/.test(${stage}.innerText)`), false, 'the previous stage’s diagram is gone');
+  assert.equal(await run(`${stage}.querySelectorAll('.md-diagram').length`), 1, 'and only one drawing is in the page');
+  // The source of the diagram on screen is this stage's own: the text alternative follows the drawing.
+  assert.match(await run(`${stage}.querySelector('details pre code').textContent`), /Beta start/);
+
+  // 3. The stage whose "before" the pod will not serve: worded in place, the other side still drawn.
+  await choose(2, 'Stage 3: unreadable');
+  await wait(`Boolean(${pair}[0].querySelector('p'))`, 'the unreadable picture is not worded');
+  assert.match(await run(`${pair}[0].innerText`), /could not be loaded/);
+  assert.equal(await run(`Boolean(${pair}[0].querySelector('img'))`), false);
+  await wait(`Boolean(${pair}[1].querySelector('img')?.complete && ${pair}[1].querySelector('img')?.naturalWidth > 0)`,
+    'the other side of the unreadable stage did not load');
+  assert.equal(await run(`${diagrams}.length`), 0, 'a stage with no diagram draws none');
+
+  // 4. Back to the first stage: the healthy pair is drawn again. The failure belonged to the picture that failed, so it
+  //    cannot follow the reader to a stage whose picture is fine - which is the bug this test exists for.
+  await choose(0, 'Stage 1: alpha');
+  await wait(loaded, 'the first stage’s pair did not come back after a failed stage');
+  assert.equal(await run(`${pair}[0].innerText.includes('could not be loaded')`), false, 'no failure wording on a healthy stage');
+  assert.equal(await run(`${pair}[0].querySelector('img').naturalWidth`), 4);
+  await wait(`${diagrams}.length === 1 && /Alpha start/.test(${diagrams}[0])`, 'the first stage’s diagram did not come back');
+
+  // 5. And back to the unreadable stage: its failure is still its own, which is what says the reset is per picture rather
+  //    than a failure being forgotten altogether.
+  await choose(2, 'Stage 3: unreadable');
+  await wait(`Boolean(${pair}[0].querySelector('p')) && /could not be loaded/.test(${pair}[0].innerText)`,
+    'the unreadable picture is worded again');
+  assert.equal(await run(`Boolean(${pair}[0].querySelector('img'))`), false, 'a refused picture draws no image element');
+
+  // Each stage asked only for its own pair, and only when it was drawn: the lazy stage read the contract promises, and no
+  // stage's picture is fetched while another stage is on screen. Measured here rather than assumed: a picture the browser
+  // has already decoded is not asked for a second time when its stage comes back (the route answers `no-store`, so nothing
+  // of it survives this document), while the refused id is asked again, because a failed load leaves the browser nothing to
+  // keep and the stage's failure is its own.
+  const stage1 = [fixture.stages[0].before, fixture.stages[0].after];
+  const stage2 = [fixture.stages[1].before, fixture.stages[1].after];
+  const counts = fixture.reads.assets.reduce((all, id) => ({ ...all, [id]: (all[id] ?? 0) + 1 }), {});
+  assert.deepEqual(counts, {
+    ...Object.fromEntries([...stage1, ...stage2, fixture.stages[2].after].map(id => [id, 1])),
+    [fixture.MISSING]: 2,
+  }, 'each stage fetches its own pair when it is drawn, and nothing else');
+  assert.deepEqual(security, []);
+  assert.deepEqual(requests.filter(entry => !entry.url.startsWith(base)), [], 'the preview loads nothing outside this origin');
+});
+
 // One Task that opens a second, then a third, Inbox item in place of the one the owner just answered - which is exactly what
 // the Task detail's single `<MockupPreview>` position sees. Each item's payload carries a unique marker, and the second
 // item's read is deliberately slow, so the test can hold a read in flight across the switch.

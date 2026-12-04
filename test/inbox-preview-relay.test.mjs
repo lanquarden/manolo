@@ -47,8 +47,10 @@ const preview = text => ({ caption: text, frames: [{ label: 'One', blocks: [{ ki
 // A pod: it holds one owner's one pair, records every request it is given, and answers exactly what the caller below says a
 // pod would answer - the ids and the owner are checked against what this pod really holds, exactly as the ledger's own join
 // does, so a relay that resolved an owner's ids against the wrong agent would be refused here rather than served.
-function pod({ owner, taskId, itemId, caption, broken = false, asset }) {
+function pod({ owner, taskId, itemId, caption, broken = false, asset, endless }) {
   const seen = [];
+  // What an endless body actually delivered, so a test can show the relay stopped reading instead of waiting it out.
+  const streamed = { chunks: 0, bytes: 0, closed: false };
   const server = createServer((req, res) => {
     const path = new URL(req.url, 'http://127.0.0.1').pathname;
     const send = (payload, code = 200) => {
@@ -64,6 +66,22 @@ function pod({ owner, taskId, itemId, caption, broken = false, asset }) {
       if (req.method !== 'GET') return send({ error: 'method_not_allowed' }, 405);
       if (!asset || req.headers['x-manolo-owner'] !== owner) return send({ error: 'not_found' }, 404);
       if (picture[1] !== taskId || picture[2] !== itemId || picture[3] !== asset.id) return send({ error: 'not_found' }, 404);
+      // A body with no length and no end: if the relay buffered before capping, this would never answer.
+      if (endless) {
+        res.writeHead(200, { 'content-type': asset.type, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
+        const chunk = Buffer.alloc(endless.chunk, 7);
+        let live = true;
+        res.on('close', () => { live = false; streamed.closed = true; });
+        const pump = () => {
+          if (!live || streamed.bytes >= endless.cap) return;
+          try { res.write(chunk); } catch { live = false; return; }
+          streamed.chunks += 1;
+          streamed.bytes += chunk.length;
+          setTimeout(pump, 2).unref();
+        };
+        pump();
+        return undefined;
+      }
       res.writeHead(200, {
         'content-type': asset.type, 'content-length': asset.bytes.length, 'cache-control': 'no-store',
         'x-content-type-options': 'nosniff',
@@ -82,7 +100,7 @@ function pod({ owner, taskId, itemId, caption, broken = false, asset }) {
     return send({ preview: preview(caption) });
   });
   // The relay probes a pod it has not spoken to (`/healthz`) before its first forward, so a read is what names a preview path.
-  return { server, seen, reads: () => seen.filter(entry => entry.path.endsWith('/preview')), owner, caption };
+  return { server, seen, streamed, reads: () => seen.filter(entry => entry.path.endsWith('/preview')), owner, caption };
 }
 
 async function startPod(t, options) {
@@ -271,4 +289,33 @@ test('a pod that answers something other than a bounded raster is a 503, never b
     assert.equal(body.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])), false,
       `${label}: no picture bytes reach the browser`);
   }
+});
+
+// The cap has to be enforced *while* the body is read, not after it: a pod (or a network between the relay and a pod) that
+// answers a picture and then keeps writing must be cut off at the limit. The pod here announces no length and never ends
+// its body, so a relay that buffered first (`arrayBuffer`, then a length check) would hang until its own timeout and hold
+// the whole stream in memory meanwhile. What the test measures is that the relay refuses at the cap and closes the stream.
+test('a picture body that never ends is cut off at the cap instead of being buffered', { timeout: 60_000 }, async t => {
+  const ASSET = 'e4'.repeat(16);
+  // 64 KiB a chunk every 2 ms: about 32 MiB/s, far more than the 512 KiB cap allows to pass.
+  const endless = { chunk: 64 * 1024, cap: 16 * 1024 * 1024 };
+  const primary = await startPod(t, {
+    owner: 'owner', taskId: TASK, itemId: ITEM, caption: 'PRIMARY-MARKER',
+    asset: { id: ASSET, type: 'image/png', bytes: pngBytes(4, 3) }, endless,
+  });
+  const secondary = await startPod(t, { owner: 'other', taskId: OTHER_TASK, itemId: OTHER_ITEM, caption: 'SECONDARY-MARKER' });
+  const { base } = await startRelay(t, { primary, secondary });
+  const started = Date.now();
+  const answer = await fetch(new URL(`/api/tasks/${TASK}/inbox/${ITEM}/preview/${ASSET}`, base), {
+    headers: OWNER, redirect: 'manual', signal: AbortSignal.timeout(10_000),
+  });
+  const elapsed = Date.now() - started;
+  assert.equal(answer.status, 503);
+  assert.match(answer.headers.get('content-type') ?? '', /application\/json/, 'the refusal is the relay’s own answer');
+  assert.equal(primary.seen.some(entry => entry.path.endsWith(ASSET)), true, 'the pod was asked');
+  // The stream was torn down rather than drained: the pod stopped being able to write, and the relay answered meanwhile.
+  for (let attempt = 0; attempt < 200 && !primary.streamed.closed; attempt++) await sleep(10);
+  assert.equal(primary.streamed.closed, true, 'the relay cancelled the upstream body');
+  assert.ok(primary.streamed.bytes < endless.cap, `the relay stopped reading after ${primary.streamed.bytes} bytes`);
+  assert.ok(elapsed < 8000, `the refusal did not wait for the body (${elapsed} ms)`);
 });

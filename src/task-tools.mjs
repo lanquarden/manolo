@@ -413,10 +413,12 @@ export function installTasks(registry, {
   // A screenshot for the preview, and nothing else. The bytes never go to the model: the capture is validated, stored beside
   // the ledger and named by a scoped id, so the tool result carries a reference a report can use and no picture at all - no
   // image content in the prompt, the tool history, the transcript or a log. `captureScreenshot` is the pod's own trusted
-  // browser, injected by the process that owns it; a pod without one does not offer the tool.
-  const previewImage = captureScreenshot && defineTool({
+  // browser, injected by the process that owns it, and the second half of the gate is here as well as in the worker that
+  // injects it: a capture is a *fixture* capability - a disposable browser a test owns - so a live pod never installs this
+  // tool even if a caller passes a capture in. Both halves fail closed; neither is a default.
+  const previewImage = captureScreenshot && cfg?.mode === 'fixture' && defineTool({
     name: 'preview_image', callers: ['model'], replay: 'unsafe',
-    description: 'Capture what the shared agent browser is showing as a preview image for post_inbox. Returns an asset id, ' +
+    description: 'Capture what this pod\u2019s own disposable browser is showing as a preview image for post_inbox. Returns an asset id, ' +
       'not the picture: use it as images.before.asset or images.after.asset of one preview frame, with alt text. The ' +
       'screenshot is bounded and stored beside this Task; nothing about it appears in this result or in the transcript.',
     parameters: schema({}),

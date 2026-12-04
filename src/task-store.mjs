@@ -2,8 +2,8 @@ import { randomBytes } from 'node:crypto';
 import { githubRepository, validatePullRequestEvidence } from './github-policy.mjs';
 import { inboxPreviewSummary, normaliseInboxPreview, previewImageRefs, storedInboxPreview } from './inbox-preview.mjs';
 import {
-  MAX_PREVIEW_TASK_ASSETS, MAX_PREVIEW_TASK_BYTES, PREVIEW_ASSET_TTL_MS, PREVIEW_ASSET_UNATTACHED_TTL_MS,
-  normalisePreviewAsset, validPreviewAssetId,
+  MAX_PREVIEW_TASK_ASSETS, MAX_PREVIEW_TASK_BYTES, PREVIEW_ASSET_SWEEP_MS, PREVIEW_ASSET_TTL_MS,
+  PREVIEW_ASSET_UNATTACHED_TTL_MS, normalisePreviewAsset, validPreviewAssetId,
 } from './preview-image.mjs';
 import { withImmediateTransaction } from './sqlite.mjs';
 import {
@@ -328,11 +328,13 @@ export function openTaskStore(db) {
   const ownedPreview = db.prepare(`SELECT i.preview FROM task_inbox_items i JOIN task_ledger t ON t.id=i.task_id
     WHERE t.scope=? AND i.task_id=? AND i.id=?`);
   // A picture is resolved through all three: the owner's scope, the Task, and the item whose payload names it. The blob is
-  // only ever selected by this join, so an id from another Task, another item or another owner has no row here.
+  // only ever selected by this join, so an id from another Task, another item or another owner has no row here. The last
+  // predicate is the review window: an asset past its retention is *not served* whether or not the sweep has reached its
+  // row yet, so the documented lifetime holds on a pod that has been idle for weeks.
   const ownedPreviewAsset = db.prepare(`SELECT a.mime, a.width, a.height, a.data, i.preview AS item_preview
     FROM task_preview_assets a JOIN task_inbox_items i ON i.id=? AND i.task_id=a.task_id
     JOIN task_ledger t ON t.id=i.task_id
-    WHERE t.scope=? AND a.task_id=? AND a.id=?`);
+    WHERE t.scope=? AND a.task_id=? AND a.id=? AND a.created_at >= ?`);
   const addPreviewAsset = db.prepare(`INSERT INTO task_preview_assets(id,task_id,mime,width,height,bytes,data,created_at)
     VALUES(?,?,?,?,?,?,?,?)`);
   const attachPreviewAsset = db.prepare('UPDATE task_preview_assets SET attached_item_id=? WHERE id=? AND task_id=?');
@@ -347,6 +349,18 @@ export function openTaskStore(db) {
   const expirePreviewAssets = db.prepare(`DELETE FROM task_preview_assets WHERE
     (attached_item_id IS NULL AND created_at < ?) OR (attached_item_id IS NOT NULL AND created_at < ?)
     OR task_id NOT IN (SELECT id FROM task_ledger)`);
+  // The sweep is the *physical* half of retention, and it is bounded rather than a timer: every capture and every start runs
+  // it, and a read runs it at most once an hour, so a pod that is idle for weeks still shrinks once someone looks at it and
+  // never pays more than one statement per hour for that. Until it reaches a row, the read's own predicate is what makes the
+  // lifetime true - expiry is a logical deletion (the row stops being answerable) before it is an erasure (the bytes leave
+  // the volume).
+  let previewAssetsSweptAt = -Infinity;
+  const sweepPreviewAssets = (now) => {
+    if (now - previewAssetsSweptAt < PREVIEW_ASSET_SWEEP_MS) return 0;
+    previewAssetsSweptAt = now;
+    return transaction(() => expirePreviewAssets.run(
+      iso(now - PREVIEW_ASSET_UNATTACHED_TTL_MS), iso(now - PREVIEW_ASSET_TTL_MS)).changes);
+  };
   // The sidebar's two Task counts are aggregates over the whole scope, never a length of a bounded page. `running` is work
   // the ledger holds as genuinely active; a running Task with a `blocked_reason` is waiting on something outside the owner
   // (a restored workspace, a profile, a file), so it is paused and is deliberately *not* counted as running too.
@@ -610,13 +624,17 @@ export function openTaskStore(db) {
     },
 
     // One picture of one item's preview, as bytes, and only when *this item's* payload names it: the asset exists for the
-    // Task, the Task belongs to the owner's scope, the item belongs to that Task, and the stored payload references the
-    // id. Every other combination - another owner, another Task's asset, another item's asset, an id that was never
-    // attached, a payload that no longer passes the gate - is the same `undefined`, exactly like a preview that never
-    // existed, so a caller cannot probe for the difference.
-    inboxPreviewAsset(scope, taskId, itemId, assetId) {
+    // Task, the Task belongs to the owner's scope, the item belongs to that Task, the stored payload references the id, and
+    // the picture is still inside its retention. Every other combination - another owner, another Task's asset, another
+    // item's asset, an id that was never attached, a payload that no longer passes the gate, a picture past the review
+    // window - is the same `undefined`, exactly like a preview that never existed, so a caller cannot probe for the
+    // difference. Expiry is a *logical* deletion first: the row may still be on disk when it stops being answerable here,
+    // and the sweep below is what removes the bytes.
+    inboxPreviewAsset(scope, taskId, itemId, assetId, { now = Date.now() } = {}) {
       if (typeof taskId !== 'string' || typeof itemId !== 'string' || !validPreviewAssetId(assetId)) return undefined;
-      const row = ownedPreviewAsset.get(itemId, scope, taskId, assetId);
+      // A read is also where an idle pod notices that its volume should shrink: at most once an hour, never per request.
+      sweepPreviewAssets(now);
+      const row = ownedPreviewAsset.get(itemId, scope, taskId, assetId, iso(now - PREVIEW_ASSET_TTL_MS));
       if (!row) return undefined;
       const preview = storedInboxPreview(row.item_preview);
       if (!preview || !previewImageRefs(preview).includes(assetId)) return undefined;
@@ -639,6 +657,7 @@ export function openTaskStore(db) {
       return transaction(() => {
         if (typeof taskId !== 'string' || !row.get(taskId)) throw bad(404, 'task not found');
         expirePreviewAssets.run(iso(now - PREVIEW_ASSET_UNATTACHED_TTL_MS), iso(now - PREVIEW_ASSET_TTL_MS));
+        previewAssetsSweptAt = now;
         const budget = previewAssetBudget.get(taskId);
         let count = Number(budget?.count ?? 0);
         let total = Number(budget?.bytes ?? 0);
@@ -658,9 +677,11 @@ export function openTaskStore(db) {
       });
     },
 
-    // Retention, as one operation: the startup pass and every capture call it. Nothing here reads an item's payload, so a
-    // row that is dropped is dropped by age or by its Task being gone - never because a preview happened to be unreadable.
+    // Retention, as one operation: the startup pass calls it, and a read calls the same statement at most once an hour
+    // (`sweepPreviewAssets`). Nothing here reads an item's payload, so a row that is dropped is dropped by age or by its Task
+    // being gone - never because a preview happened to be unreadable.
     prunePreviewAssets({ now = Date.now() } = {}) {
+      previewAssetsSweptAt = now;
       return transaction(() => expirePreviewAssets.run(
         iso(now - PREVIEW_ASSET_UNATTACHED_TTL_MS), iso(now - PREVIEW_ASSET_TTL_MS)));
     },

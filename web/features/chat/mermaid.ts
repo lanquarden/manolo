@@ -216,6 +216,8 @@ export async function enhanceMermaid(
   if (!render || signal?.aborted) return;
   const document = container.ownerDocument;
   for (const block of blocks) {
+    // A container that was switched away, unmounted or cleared while the renderer was being loaded leaves its fence alone.
+    if (signal?.aborted) return;
     const pre = block.parentElement;
     if (!pre || !container.contains(pre)) continue;
     try {

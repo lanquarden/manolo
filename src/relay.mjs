@@ -730,6 +730,11 @@ async function workerSessions(owner, id) {
 
 // Tool images are blobs. The relay streams the worker's answer and never re-encodes it, and the owner assertion is the
 // only thing addressing the image - so an owner's foreign turn and a missing one are the same 404.
+//
+// A body is read *with* its cap rather than after it (`readBounded`: the chunks are counted as they arrive, an announced
+// length over the cap is refused before the first byte, and the stream is torn down the moment the count passes it). An
+// upstream that answers a gigabyte - or never ends - therefore costs this relay the cap and no more, instead of being
+// buffered whole and refused afterwards. An empty, unreadable or oversized body is a 503.
 async function workerImage(owner, path, { limit = MAX_TURN_BLOB_BYTES, types = TOOL_IMAGE_TYPE } = {}) {
   const { url, token } = config.agents.get(owner.agent);
   await speaks(owner.agent);
@@ -750,7 +755,7 @@ async function workerImage(owner, path, { limit = MAX_TURN_BLOB_BYTES, types = T
     throw fail(503);
   }
   let data;
-  try { data = Buffer.from(await result.arrayBuffer()); } catch { throw fail(503); }
+  try { data = Buffer.from(await readBounded(result, limit)); } catch { throw fail(503); }
   if (data.length === 0 || data.length > limit) throw fail(503);
   return { type, data };
 }

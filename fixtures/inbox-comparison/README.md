@@ -8,7 +8,9 @@ stages, and the Inbox draws each pair beside each other with a shared stage sele
 Nothing here is production code and nothing here is served by the relay or the worker. It is a fixture: it renders
 the panes, serves them on loopback for the fixture browser of a Task pod, and writes the `post_inbox` call the Task
 makes. The pictures reach the ledger the only way a picture can in this product — through `preview_image`, a capture of
-the pod's own browser (`docs/tasks/inbox-previews.md`).
+a **disposable fixture** browser (`docs/tasks/inbox-previews.md`). That tool exists only on a fixture pod
+(`MANOLO_MODE=fixture` with a sidecar): it is how this comparison is proved end to end, and it is deliberately not
+available to a live deployment, whose sidecar is the agent's own signed-in browser.
 
 ## Why panes and not a ZIP
 
@@ -19,6 +21,7 @@ comparison is built the other way round:
 1. the fixture renders the sixteen stages of both designs as inert HTML panes (`render.mjs`);
 2. a loopback server serves those panes to the pod's own browser (`serve.mjs`);
 3. the Task opens each pane with `browser_open` and captures it with `preview_image`, once per side (`script.mjs`);
+   — in a fixture pod, which is the only posture where the capture tool exists;
 4. the Task posts one report whose sixteen frames each carry the labelled pair (`before` = Current, `after` = Proposed).
 
 The owner then sees the comparison inside the Inbox card, one stage at a time, with the pair side by side at desktop

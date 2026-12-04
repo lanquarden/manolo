@@ -1668,8 +1668,10 @@ async function main() {
   try {
     ledger = openTaskStore(new DatabaseSync(join(cfg.dataDir, 'harness.sqlite')));
     // Retention, once per start: a capture nothing attached is dropped after a day, an attached one after the review
-    // window, and every asset of a Task row that is gone. The same pass runs on every capture, so a crash between the two
-    // cannot leave the volume growing. It is a ledger decision, not a Task concept, which is why it happens here.
+    // window, and every asset of a Task row that is gone. The same statement runs on every capture and, at most once an
+    // hour, on a picture read, so a crash between them cannot leave the volume growing and an idle pod still shrinks. A
+    // read also refuses a picture past its window on its own, so the documented lifetime does not wait for a sweep. It is a
+    // ledger decision, not a Task concept, which is why it happens here.
     ledger.prunePreviewAssets({ now: Date.now() });
   } catch (error) {
     throw new ConfigurationError(`MANOLO_DATA_DIR does not hold a usable Task ledger: ${error.message}`);
@@ -1677,9 +1679,14 @@ async function main() {
   const tasks = installTasks(registry, {
     cfg, model, thinkingLevel, models, profiles, Turns, redact, blueprints: taskBlueprints, taskGit, store: ledger,
     subscriptionUsage,
-    // A preview image is a capture of this pod's own browser, never something a model or a caller hands over. A pod
-    // without a sidecar offers no capture tool, exactly as it offers no browser tools at all.
-    captureScreenshot: browserTools?.captureScreenshot,
+    // A preview image is a capture of this pod's own browser, never something a model or a caller hands over. Two gates, and
+    // both must hold: the pod has a browser sidecar, and it is running as a **fixture** pod - the one mode whose browser is
+    // a disposable process a test owns, and the only way these captures are exercised end to end. A live pod's sidecar is
+    // the agent's own signed-in browser, shared with the desktop view, and a display-contract feature does not get to
+    // screenshot it: a live worker therefore offers no `preview_image` at all, and a Blueprint that names one fails closed
+    // at dispatch rather than capturing anything. Widening this is a separate decision with its own boundary, not a
+    // side effect of drawing a report.
+    captureScreenshot: cfg.mode === 'fixture' ? browserTools?.captureScreenshot : undefined,
     activeGlobalContext: globalContext.activeRevision, readGlobalContext,
     // The scope a Task is filed under is minted here, from the pod's own turn store: the relay holds no Task row and can no
     // longer derive one. `scopeOfTurn` answers a relay-scoped turn key this pod admitted; `scopeOfOwner` answers a browser

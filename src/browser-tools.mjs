@@ -443,6 +443,7 @@ export function installBrowserTools(registry, { endpoint = process.env.MANOLO_BR
 
   registry.install(defineExtension({ name: 'manolo-browser', tools: [open, snapshot, click, type, key, screenshot, tabs] }));
   // The capture is returned as well, so the process that owns the browser can hand it to the Task tools that store a
-  // preview image. It is not a tool: no model call reaches it except through `preview_image`, which never returns bytes.
+  // preview image. It is not a tool (no model call reaches it except through `preview_image`, which never returns bytes),
+  // and only a fixture pod's worker injects it: a live pod's sidecar is the agent's own signed-in browser.
   return { open, snapshot, click, type, key, screenshot, tabs, captureScreenshot };
 }

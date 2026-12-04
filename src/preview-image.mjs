@@ -26,10 +26,14 @@ export const MAX_PREVIEW_ASSET_PIXELS = 2_400_000;
 export const MAX_PREVIEW_TASK_ASSETS = 32;
 export const MAX_PREVIEW_TASK_BYTES = 6 * 1024 * 1024;
 // An asset nothing attached within a day is a capture the Task decided not to use; one attached to an item is kept for as
-// long as the item may be reviewed, and a Task row that is gone takes its assets with it. Both are enforced on every write
-// and once at startup, so a crash between the two cannot leave the volume growing.
+// long as the item may be reviewed, and a Task row that is gone takes its assets with it. Expiry is enforced twice over, and
+// the difference matters: a read only answers a picture that is still inside its window (a *logical* deletion - the row stops
+// being servable the moment it ages out, whether or not anything has swept it), and a bounded sweep removes the bytes
+// themselves. The sweep runs on every capture, once at startup, and at most once an hour from a read, so a crash between the
+// two cannot leave the volume growing and an idle pod still shrinks the first time someone looks at a picture.
 export const PREVIEW_ASSET_UNATTACHED_TTL_MS = 24 * 60 * 60 * 1000;
 export const PREVIEW_ASSET_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+export const PREVIEW_ASSET_SWEEP_MS = 60 * 60 * 1000;
 export const PREVIEW_ASSET_ID = /^[0-9a-f]{32}$/;
 
 const bad = message => Object.assign(new Error(message), { statusCode: 400 });

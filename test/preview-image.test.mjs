@@ -5,7 +5,7 @@ import { HTML_DOCUMENT, SVG_DOCUMENT, jpegHeaderBytes, pngBytes, webpHeaderBytes
 import { PREVIEW_VERSION } from '../src/inbox-preview.mjs';
 import {
   MAX_PREVIEW_ASSET_BYTES, MAX_PREVIEW_ASSET_PIXELS, MAX_PREVIEW_ASSET_SIDE, MAX_PREVIEW_TASK_ASSETS,
-  PREVIEW_ASSET_ID, PREVIEW_ASSET_TTL_MS, PREVIEW_ASSET_UNATTACHED_TTL_MS, PREVIEW_ASSET_MIMES,
+  PREVIEW_ASSET_ID, PREVIEW_ASSET_MIMES, PREVIEW_ASSET_SWEEP_MS, PREVIEW_ASSET_TTL_MS, PREVIEW_ASSET_UNATTACHED_TTL_MS,
   normalisePreviewAsset, rasterSize, sniffRaster, validPreviewAssetId,
 } from '../src/preview-image.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
@@ -115,20 +115,20 @@ test('a capture is stored beside the Task that took it, and only that Task may a
     const parked = parkWith(store, one, {
       title: 'Billing', frames: [{ label: 'Before', blocks: [{ kind: 'text', text: 'One.' }], images: pair(asset.assetId) }],
     });
-    const read = store.inboxPreviewAsset('scope', one.taskId, parked.itemId, asset.assetId);
+    const read = store.inboxPreviewAsset('scope', one.taskId, parked.itemId, asset.assetId, { now: T0 + 2 });
     assert.equal(read.mime, 'image/png');
     assert.deepEqual([read.width, read.height], [4, 3]);
     assert.ok(read.data.equals(pngBytes(4, 3)));
     // Another owner's scope, another Task, another item, another asset id and an id this item does not name are the same
     // answer, so a caller cannot probe for the difference.
-    assert.equal(store.inboxPreviewAsset('other-scope', one.taskId, parked.itemId, asset.assetId), undefined);
-    assert.equal(store.inboxPreviewAsset('scope', two.taskId, parked.itemId, asset.assetId), undefined);
-    assert.equal(store.inboxPreviewAsset('scope', one.taskId, 'e'.repeat(32), asset.assetId), undefined);
-    assert.equal(store.inboxPreviewAsset('scope', one.taskId, parked.itemId, 'd'.repeat(32)), undefined);
+    assert.equal(store.inboxPreviewAsset('other-scope', one.taskId, parked.itemId, asset.assetId, { now: T0 + 2 }), undefined);
+    assert.equal(store.inboxPreviewAsset('scope', two.taskId, parked.itemId, asset.assetId, { now: T0 + 2 }), undefined);
+    assert.equal(store.inboxPreviewAsset('scope', one.taskId, 'e'.repeat(32), asset.assetId, { now: T0 + 2 }), undefined);
+    assert.equal(store.inboxPreviewAsset('scope', one.taskId, parked.itemId, 'd'.repeat(32), { now: T0 + 2 }), undefined);
 
     // A second capture of the same Task that the payload does not name is not readable through that item either.
     const spare = store.putPreviewAsset({ taskId: one.taskId, bytes: pngBytes(2, 2), mime: 'image/png', now: T0 + 1 });
-    assert.equal(store.inboxPreviewAsset('scope', one.taskId, parked.itemId, spare.assetId), undefined);
+    assert.equal(store.inboxPreviewAsset('scope', one.taskId, parked.itemId, spare.assetId, { now: T0 + 2 }), undefined);
   } finally {
     store.db.close();
   }
@@ -145,7 +145,7 @@ test('a payload that names another Task’s picture is refused and opens no item
     assert.equal(store.get('scope', one.taskId).items.length, 0, 'a refused park writes no item');
     // The Task that did capture it can attach it, and only its own item can read it.
     const parked = parkWith(store, two, preview);
-    assert.ok(store.inboxPreviewAsset('scope', two.taskId, parked.itemId, theirs.assetId));
+    assert.ok(store.inboxPreviewAsset('scope', two.taskId, parked.itemId, theirs.assetId, { now: T0 + 2 }));
   } finally {
     store.db.close();
   }
@@ -197,11 +197,13 @@ test('retention drops what nothing attached, what aged out, and what belongs to 
     // A day later the capture nothing attached is gone; the attached one is still the item's picture.
     store.prunePreviewAssets({ now: T0 + PREVIEW_ASSET_UNATTACHED_TTL_MS + 1 });
     assert.deepEqual(stored(), [attached.assetId]);
-    assert.ok(store.inboxPreviewAsset('scope', one.taskId, parked.itemId, attached.assetId));
+    assert.ok(store.inboxPreviewAsset('scope', one.taskId, parked.itemId, attached.assetId,
+      { now: T0 + PREVIEW_ASSET_UNATTACHED_TTL_MS + 1 }));
     // The review window ends: the attached picture goes too, and the item's payload still reads (with a 404 for the bytes).
     store.prunePreviewAssets({ now: T0 + PREVIEW_ASSET_TTL_MS + 1 });
     assert.deepEqual(stored(), []);
-    assert.equal(store.inboxPreviewAsset('scope', one.taskId, parked.itemId, attached.assetId), undefined);
+    assert.equal(store.inboxPreviewAsset('scope', one.taskId, parked.itemId, attached.assetId,
+      { now: T0 + PREVIEW_ASSET_TTL_MS + 1 }), undefined);
     assert.ok(store.inboxPreview('scope', one.taskId, parked.itemId), 'the item itself is not touched by retention');
 
     // A Task row that is gone takes its pictures with it, whatever their age.
@@ -210,6 +212,39 @@ test('retention drops what nothing attached, what aged out, and what belongs to 
     store.db.prepare('DELETE FROM task_ledger WHERE id=?').run(two.taskId);
     store.prunePreviewAssets({ now: T0 + 1 });
     assert.equal(store.previewAssetOwner(two.taskId, orphan.assetId), false);
+  } finally {
+    store.db.close();
+  }
+});
+
+test('a picture past its window is not served even before anything sweeps it, and a read sweeps at most once an hour', () => {
+  const store = openTaskStore(new DatabaseSync(':memory:'));
+  try {
+    const one = fixture(store);
+    const attached = store.putPreviewAsset({ taskId: one.taskId, bytes: pngBytes(), mime: 'image/png', now: T0 });
+    const parked = parkWith(store, one, {
+      frames: [{ label: 'Before', blocks: [{ kind: 'text', text: 'One.' }], images: pair(attached.assetId) }],
+    });
+    const rows = () => store.db.prepare('SELECT id FROM task_preview_assets').all().map(row => row.id);
+    // The read that stored the capture also swept, so this pod's next sweeping read is an hour later.
+    assert.deepEqual(rows(), [attached.assetId]);
+
+    // Expiry is a logical deletion first. A read inside the window serves the picture, and an hour before the window ends
+    // nothing has been erased. The read one minute *past* it is within the sweep interval, so the row is still on disk - and
+    // it is not served: the read's own predicate is what makes the documented lifetime true, sweep or no sweep. A pod that
+    // has been idle for a month therefore cannot answer a picture its retention has ended.
+    assert.ok(store.inboxPreviewAsset('scope', one.taskId, parked.itemId, attached.assetId,
+      { now: T0 + PREVIEW_ASSET_TTL_MS - 60_000 }));
+    assert.equal(store.inboxPreviewAsset('scope', one.taskId, parked.itemId, attached.assetId,
+      { now: T0 + PREVIEW_ASSET_TTL_MS + 60_000 }), undefined);
+    assert.deepEqual(rows(), [attached.assetId], 'refused, and not yet erased');
+
+    // An hour on, a read is also the sweep: the bytes leave the volume, without a restart and without a timer of its own.
+    assert.equal(store.inboxPreviewAsset('scope', one.taskId, parked.itemId, attached.assetId,
+      { now: T0 + PREVIEW_ASSET_TTL_MS + 60_000 + PREVIEW_ASSET_SWEEP_MS }), undefined);
+    assert.deepEqual(rows(), []);
+    // The item is untouched by either half: its payload still reads, and the workspace words the missing picture.
+    assert.ok(store.inboxPreview('scope', one.taskId, parked.itemId));
   } finally {
     store.db.close();
   }
@@ -232,7 +267,7 @@ test('a Task’s capture budget is finite, and it is spent on the oldest capture
     });
     const next = store.putPreviewAsset({ taskId: one.taskId, bytes: pngBytes(), mime: 'image/png', now: T0 + 100 });
     assert.equal(store.previewAssetOwner(one.taskId, first.assetId), true, 'the attached capture survives');
-    assert.equal(store.inboxPreviewAsset('scope', one.taskId, parked.itemId, first.assetId).mime, 'image/png');
+    assert.equal(store.inboxPreviewAsset('scope', one.taskId, parked.itemId, first.assetId, { now: T0 + 2 }).mime, 'image/png');
     assert.equal(store.previewAssetOwner(one.taskId, next.assetId), true);
     assert.equal(store.db.prepare('SELECT COUNT(*) AS count FROM task_preview_assets WHERE task_id=?').get(one.taskId).count,
       MAX_PREVIEW_TASK_ASSETS);

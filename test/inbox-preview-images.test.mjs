@@ -57,14 +57,15 @@ async function fixtureRuntime() {
 }
 
 // The pod: real tools, real ledger, one injected capture. `capture` is the pod's own browser standing in for itself; a test
-// can make it fail or hand back something the gate refuses.
-async function openPod(t, { capture } = {}) {
+// can make it fail or hand back something the gate refuses. `taskCfg` overrides the posture the tools are installed under,
+// which is how the "no capture on a live pod" gate is proved without a live model.
+async function openPod(t, { capture, taskCfg } = {}) {
   const runtime = await fixtureRuntime();
   const registry = createRegistry();
   const store = openTaskStore(new DatabaseSync(':memory:'));
   const captures = { taken: 0 };
   const tasks = installTasks(registry, {
-    store, cfg: runtime.cfg, model: runtime.model, models: runtime.models, profiles: new Map(),
+    store, cfg: { ...runtime.cfg, ...taskCfg }, model: runtime.model, models: runtime.models, profiles: new Map(),
     redact: text => text, now: () => Date.now(),
     scopeOfTurn: () => ({ owner: 'owner', scope: 'scope' }), scopeOfOwner: owner => ({ owner, scope: 'scope' }),
     captureScreenshot: capture ?? (async () => {
@@ -278,4 +279,21 @@ test('a preview without pictures is unchanged, and an item written before this f
   assert.deepEqual(waiting.activeItem.preview, { version: PREVIEW_VERSION, frames: 1 });
   assert.equal(waiting.activeItem.preview.images, undefined, 'no pair, no count');
   assert.deepEqual(pod.store.inboxPreview('scope', id, waiting.activeItem.id).frames[0].images, undefined);
+});
+
+// The second half of the capture gate, at the layer that installs the tool: a live pod never gets `preview_image`, even if
+// the process hands it a capture function. A live sidecar is the agent's own signed-in browser, so "no capture" cannot
+// depend on the caller remembering not to inject one - the tool installer decides it.
+test('a live pod installs no capture tool even when a capture is injected', async t => {
+  const pod = await openPod(t, {
+    taskCfg: { mode: 'live' },
+    capture: async () => ({ mime: 'image/png', bytes: pngBytes(4, 3) }),
+  });
+  const names = pod.tasks.worker.tools.map(tool => tool.name);
+  assert.deepEqual(names.filter(name => name === 'preview_image'), [], `a live pod offers no capture (it offers ${names.join(', ')})`);
+  // The rest of the Task surface is untouched: the report can still be posted, it simply cannot name a picture.
+  for (const name of ['report_progress', 'post_inbox', 'finish']) assert.ok(names.includes(name), `${name} is still installed`);
+  // And the fixture posture, which the comparison fixture runs under, is the one that has it.
+  const fixturePod = await openPod(t);
+  assert.ok(fixturePod.tasks.worker.tools.some(tool => tool.name === 'preview_image'), 'a fixture pod installs it');
 });

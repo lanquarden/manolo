@@ -45,6 +45,12 @@ const NARROW = { width: 420, height: 1200 };
 // A captured pane is a 1280x900 screen; JPEG at the pod's own quality is a few tens of kilobytes, so thirty-two of them
 // are expected to sit far inside the Task's 6 MiB budget. The test measures it rather than assuming it.
 const CAPTURE_VIEWPORT = { width: 1280, height: 900 };
+// A `live` worker needs a provider, a model and a key before it will start; entitlement is about which tools exist, so the
+// values only have to be well-formed and nothing here calls them. The mode, not the model, is what the test is about.
+const LIVE_MODEL_ENV = Object.freeze({
+  MANOLO_PROVIDER: 'openai', MANOLO_MODEL: 'gpt-4o-mini', MANOLO_THINKING_LEVEL: 'off',
+  OPENAI_API_KEY: 'sk-fixture-not-used',
+});
 
 // A relay port the worker can be pointed at before the relay exists: a worker's own tools are only offered in relay
 // mode, so its environment has to name one at spawn. The probe listener is closed immediately and the relay binds it next.
@@ -394,9 +400,12 @@ test('the full sixteen-stage Chat comparison is captured by a browser-equipped T
 });
 
 // Discovery and entitlement, without a browser or a built workspace, so this half runs in the ordinary `npm test` gate.
-// `preview_image` is installed only by a pod that has a browser sidecar; the worker's own capability inventory is where
-// an operator (and a Blueprint author) can see that before writing a Blueprint that lists it.
-test('preview_image is discoverable only on a pod with a browser, and a Blueprint names it', { timeout: 60_000 }, async (t) => {
+// Two gates decide whether `preview_image` exists at all, and the worker's own capability inventory is where an operator
+// (and a Blueprint author) can see both before writing a Blueprint that lists it: the pod must have a browser sidecar, and
+// it must be a **fixture** pod - the only mode whose browser is a disposable process a test owns. A live pod's sidecar is
+// the agent's own signed-in browser, shared with the desktop view, so a display feature never captures it: a Blueprint that
+// lists the tool there fails closed rather than taking a picture of the owner's browser.
+test('preview_image is a fixture-only capture: a live pod never offers it, and a Blueprint names it', { timeout: 90_000 }, async (t) => {
   const preset = await mkdtemp(join(tmpdir(), 'manolo-entitlement-'));
   t.after(() => rm(preset, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const blueprints = join(preset, 'blueprints');
@@ -419,17 +428,27 @@ test('preview_image is discoverable only on a pod with a browser, and a Blueprin
     assert.equal(response.status, 200, await response.clone().text());
     return (await json(response)).tools;
   };
-  // With a sidecar: the capture tool is offered, on the Task worker extension, beside the browser tools it captures from.
+  // A fixture pod with a sidecar: the capture tool is offered, on the Task worker extension, beside the browser tools it
+  // captures from.
   const withBrowser = await tools(join(preset, 'with'), { MANOLO_BROWSER_CDP: 'http://127.0.0.1:9', MANOLO_BLUEPRINTS_DIR: blueprints });
   const preview = withBrowser.find((tool) => tool.name === 'preview_image');
-  assert.ok(preview, `a browser-equipped pod offers preview_image (it offers ${withBrowser.length} tools)`);
+  assert.ok(preview, `a browser-equipped fixture pod offers preview_image (it offers ${withBrowser.length} tools)`);
   assert.equal(preview.source, 'manolo-task-worker');
   assert.match(preview.description, /asset id/);
-  // Without one: no browser tools and no capture tool at all - a Blueprint listing it fails closed rather than running
-  // without the picture it was asked for.
+  // Without a sidecar: no browser tools and no capture tool at all - a Blueprint listing it fails closed rather than
+  // running without the picture it was asked for.
   const withoutBrowser = await tools(join(preset, 'without'), { MANOLO_BLUEPRINTS_DIR: blueprints });
   assert.equal(withoutBrowser.some((tool) => tool.name === 'preview_image'), false);
   assert.equal(withoutBrowser.some((tool) => tool.name.startsWith('browser_')), false);
+  // A **live** pod with the very same sidecar: its browser tools are unchanged, and the capture tool does not exist. This is
+  // the fail-closed half that matters for a deployment - the owner's signed-in browser is not a capture surface for a
+  // display-only feature - and it is why the comparison above runs under `MANOLO_MODE=fixture` with a throwaway browser.
+  const live = await tools(join(preset, 'live'), {
+    MANOLO_MODE: 'live', MANOLO_BROWSER_CDP: 'http://127.0.0.1:9', MANOLO_BLUEPRINTS_DIR: blueprints,
+    ...LIVE_MODEL_ENV,
+  });
+  assert.equal(live.some((tool) => tool.name === 'preview_image'), false, 'a live pod offers no capture, browser or not');
+  assert.equal(live.some((tool) => tool.name === 'browser_open'), true, 'and its browser tools are untouched');
   // The Blueprint the comparison Task runs under names the tool exactly, which is what makes it resolvable.
   const manifest = JSON.parse(await readFile(join(blueprints, 'manifest.json'), 'utf8'));
   assert.ok(manifest.blueprints.comparison.tools.includes('preview_image'));
