@@ -1,15 +1,22 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  MAX_PREVIEW_ALT,
+  MAX_PREVIEW_BLOCKS,
   MAX_PREVIEW_BYTES,
+  MAX_PREVIEW_DIAGRAMS,
   MAX_PREVIEW_FRAMES,
   MAX_PREVIEW_FRAME_BLOCKS,
+  MAX_PREVIEW_MERMAID_SOURCE,
   MAX_PREVIEW_TEXT,
   PREVIEW_VERSION,
   frameCountLabel,
+  imageRoleLabel,
   parsePreview,
   parsePreviewSummary,
+  previewAssetPath,
   previewPath,
+  stageSelector,
 } from "./preview-model.ts";
 
 // The browser's gate on a mockup preview. The pod and the relay refuse a bad preview before it gets here, so this is the
@@ -82,8 +89,8 @@ test("a payload that breaks the contract is refused rather than drawn", () => {
     // budget is the pod's binding limit, and this parser refuses exactly the same values. The characters are two bytes each,
     // so the count is UTF-8 bytes and not JavaScript string length.
     ["a payload over the wire budget", {
-      frames: Array.from({ length: MAX_PREVIEW_FRAMES }, () => ({
-        blocks: Array.from({ length: MAX_PREVIEW_FRAME_BLOCKS / 2 }, () => ({ kind: "text", text: "é".repeat(MAX_PREVIEW_TEXT) })),
+      frames: Array.from({ length: MAX_PREVIEW_BLOCKS / MAX_PREVIEW_FRAME_BLOCKS }, () => ({
+        blocks: Array.from({ length: MAX_PREVIEW_FRAME_BLOCKS }, () => ({ kind: "text", text: "é".repeat(MAX_PREVIEW_TEXT) })),
       })),
     }],
   ];
@@ -93,7 +100,7 @@ test("a payload that breaks the contract is refused rather than drawn", () => {
 
   // The budget is measured on the parsed value, in UTF-8 bytes of the same JSON the pod measures. A payload that is inside
   // it is drawn; a payload one block over it is not.
-  assert.equal(MAX_PREVIEW_BYTES, 12 * 1024);
+  assert.equal(MAX_PREVIEW_BYTES, 16 * 1024);
   const blocks = (count, text) => Array.from({ length: count }, () => ({ kind: "text", text }));
   const fits = { frames: [{ label: "One", blocks: blocks(MAX_PREVIEW_FRAME_BLOCKS, "x".repeat(MAX_PREVIEW_TEXT)) }] };
   assert.ok(new TextEncoder().encode(JSON.stringify(parsePreview(fits))).length <= MAX_PREVIEW_BYTES);
@@ -114,4 +121,62 @@ test("the preview route is built from the two ids the server sent, and nothing e
   }
   assert.equal(frameCountLabel(1), "1 frame");
   assert.equal(frameCountLabel(2), "2 frames");
+});
+
+const ASSET = "c".repeat(32);
+const OTHER_ASSET = "d".repeat(32);
+const paired = () => ({
+  title: "Checkout",
+  frames: [
+    { label: "Stage one", blocks: [{ kind: "text", text: "One." }],
+      images: { before: { asset: ASSET, alt: "Panel before" }, after: { asset: OTHER_ASSET, alt: "Panel after", label: "After the save" } } },
+    { label: "Stage two", blocks: [{ kind: "mermaid", title: "Flow", source: "flowchart LR\n  A --> B" }] },
+  ],
+});
+
+test("a stage's labelled pair and a Mermaid block are parsed, and nothing else is", () => {
+  const parsed = parsePreview(paired());
+  assert.deepEqual(parsed.frames[0].images, {
+    before: { asset: ASSET, alt: "Panel before" },
+    after: { asset: OTHER_ASSET, alt: "Panel after", label: "After the save" },
+  });
+  assert.deepEqual(parsed.frames[1].blocks[0], { kind: "mermaid", title: "Flow", source: "flowchart LR\n  A --> B" });
+  // The frame's label defaults like any other, and a frame without images has none rather than an empty pair.
+  assert.equal(parsed.frames[1].images, undefined);
+  assert.deepEqual(parsePreviewSummary({ version: PREVIEW_VERSION, frames: 2, images: 1 }), { version: PREVIEW_VERSION, frames: 2, images: 1 });
+  // A pair count that cannot belong to the frame count, or one that is not a count, is no reference at all.
+  assert.equal(parsePreviewSummary({ version: PREVIEW_VERSION, frames: 1, images: 2 }), undefined);
+  assert.equal(parsePreviewSummary({ version: PREVIEW_VERSION, frames: 1, images: "1" }), undefined);
+
+  // Half a pair, a path in place of an id, a missing alt, an over-long alt, a third diagram and an over-long source are all
+  // refused, because the pod refuses them and the browser must agree.
+  const refusals = [
+    { frames: [{ blocks: [], images: { before: { asset: ASSET, alt: "x" } } }] },
+    { frames: [{ blocks: [], images: { before: { asset: "/etc/passwd", alt: "x" }, after: { asset: ASSET, alt: "y" } } }] },
+    { frames: [{ blocks: [], images: { before: { asset: ASSET }, after: { asset: OTHER_ASSET, alt: "y" } } }] },
+    { frames: [{ blocks: [], images: { before: { asset: ASSET, alt: "x" }, after: { asset: OTHER_ASSET, alt: "y".repeat(MAX_PREVIEW_ALT + 1) } } }] },
+    { frames: Array.from({ length: MAX_PREVIEW_DIAGRAMS + 1 }, (_, index) => ({ blocks: [{ kind: "mermaid", source: `flowchart LR\n  A${index} --> B` }] })) },
+    { frames: [{ blocks: [{ kind: "mermaid", source: "x".repeat(MAX_PREVIEW_MERMAID_SOURCE + 1) }] }] },
+    { frames: [{ blocks: [{ kind: "mermaid", source: "flowchart LR", svg: "<svg/>" }] }] },
+  ];
+  for (const value of refusals) assert.throws(() => parsePreview(value), /Unexpected preview/, JSON.stringify(value));
+});
+
+test("a picture's path is the pair the card was rendered for plus an id the payload named", () => {
+  assert.equal(previewAssetPath(TASK, ITEM, ASSET), `/api/tasks/${TASK}/inbox/${ITEM}/preview/${ASSET}`);
+  for (const [taskId, itemId, assetId] of [
+    ["", ITEM, ASSET], [TASK, "", ASSET], [TASK, ITEM, ""], ["../x", ITEM, ASSET], [TASK, "../x", ASSET],
+    [TASK, ITEM, "../x"], [TASK, ITEM, ASSET.toUpperCase()], [TASK, ITEM, "c".repeat(31)],
+  ]) {
+    assert.equal(previewAssetPath(taskId, itemId, assetId), undefined, `${taskId}/${itemId}/${assetId}`);
+  }
+  // The stage control stays the radio group while its labels are readable and becomes the labelled select beyond that.
+  assert.equal(stageSelector(1), "radio");
+  assert.equal(stageSelector(6), "radio");
+  assert.equal(stageSelector(7), "select");
+  assert.equal(stageSelector(MAX_PREVIEW_FRAMES), "select");
+  // A side's label is the child's when it gave one, and the role's own name otherwise.
+  assert.equal(imageRoleLabel("before", { asset: ASSET, alt: "x" }), "Before");
+  assert.equal(imageRoleLabel("after", { asset: ASSET, alt: "x" }), "After");
+  assert.equal(imageRoleLabel("after", { asset: ASSET, alt: "x", label: "After the save" }), "After the save");
 });

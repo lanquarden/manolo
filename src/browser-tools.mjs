@@ -388,20 +388,29 @@ export function installBrowserTools(registry, { endpoint = process.env.MANOLO_BR
     },
   });
 
+  // The one capture both image paths use: the model's own screenshot (which goes to the model as an image block) and the
+  // Inbox preview capture (`preview_image`, which never hands the bytes to the model). The bytes are produced by this pod's
+  // trusted sidecar, validated here, and returned as a Buffer so a caller can store them without a base64 round trip or a
+  // data URL. Nothing about the page's content is logged.
+  const captureScreenshot = async () => {
+    const { data, text: summary } = await withPage({}, async ({ cdp, sessionId }) => {
+      const shot = await cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: 75 }, sessionId);
+      const details = await evaluate(cdp, sessionId, '({ url: location.href, title: document.title })');
+      return { data: String(shot.data ?? ''), text: `${details.title || '(no title)'} — ${details.url}` };
+    });
+    if (!data || data.length > MAX_SHOT_BASE64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) {
+      throw new Error('The browser returned no usable screenshot');
+    }
+    return { mime: 'image/jpeg', bytes: Buffer.from(data, 'base64'), base64: data, summary };
+  };
+
   const screenshot = defineTool({
     name: 'browser_screenshot', callers: ['model'], replay: 'safe',
     description: 'Capture what the browser is showing as a JPEG image, for pages whose layout matters more than their text.',
     parameters: schema({}),
     async execute() {
-      const { data, text: summary } = await withPage({}, async ({ cdp, sessionId }) => {
-        const shot = await cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: 75 }, sessionId);
-        const details = await evaluate(cdp, sessionId, '({ url: location.href, title: document.title })');
-        return { data: String(shot.data ?? ''), text: `${details.title || '(no title)'} — ${details.url}` };
-      });
-      if (!data || data.length > MAX_SHOT_BASE64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) {
-        throw new Error('The browser returned no usable screenshot');
-      }
-      return { output: [{ type: 'text', text: summary }, { type: 'image', data, mimeType: 'image/jpeg' }] };
+      const { base64, summary } = await captureScreenshot();
+      return { output: [{ type: 'text', text: summary }, { type: 'image', data: base64, mimeType: 'image/jpeg' }] };
     },
   });
 
@@ -433,5 +442,8 @@ export function installBrowserTools(registry, { endpoint = process.env.MANOLO_BR
   });
 
   registry.install(defineExtension({ name: 'manolo-browser', tools: [open, snapshot, click, type, key, screenshot, tabs] }));
-  return { open, snapshot, click, type, key, screenshot, tabs };
+  // The capture is returned as well, so the process that owns the browser can hand it to the Task tools that store a
+  // preview image. It is not a tool (no model call reaches it except through `preview_image`, which never returns bytes),
+  // and only a fixture pod's worker injects it: a live pod's sidecar is the agent's own signed-in browser.
+  return { open, snapshot, click, type, key, screenshot, tabs, captureScreenshot };
 }

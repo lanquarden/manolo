@@ -68,6 +68,17 @@ jobs:
         run: |
           npm --prefix web run build
           MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test --test-timeout=120000 test/next-workspace.test.mjs
+      # The full Inbox comparison (#50): #44's stage fixture, a Task pod with a real Chromium sidecar, one report of
+      # sixteen labelled pairs captured through the normal tools, and the built export drawing it at both widths. The test
+      # renders the stage panes itself, so it needs the export this job just built and the Chrome mise installs.
+      - name: Test the full Inbox comparison through the relay
+        env:
+          NEXT_TELEMETRY_DISABLED: '1'
+          MANOLO_NEXT_WORKSPACE_DIR: ${{ github.workspace }}/web/out
+        run: |
+          command -v "$CHROMIUM_BIN" > /dev/null || { echo "::error::CHROMIUM_BIN does not resolve ($CHROMIUM_BIN)"; exit 1; }
+          node --test --test-timeout=600000 test/inbox-comparison.test.mjs
+
       # A packaged build, not the demo one: the assets are named by this commit. `npm run build` also runs
       # `scripts/check-static-export.mjs`, which fails the build if the page addresses anything outside
       # `/workspace-next/<sha>/` or carries the demo namespace.
