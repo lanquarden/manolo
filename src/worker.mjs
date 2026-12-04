@@ -20,6 +20,8 @@ import { RUNTIME_NAME, createWorkerDevice } from './worker-device.mjs';
 import { installWorkSessions, WORK_PARENT_RULES } from './work-sessions.mjs';
 import { installTasks, TASK_PARENT_RULES, TASK_WAIT_EXTENSION, TaskWorkspace } from './task-tools.mjs';
 import { installToolGuard } from './tool-guard.mjs';
+import { ConversationContext, installConversationContext } from './conversation-context-extension.mjs';
+import { readConversationContextConfig } from './conversation-context.mjs';
 import { createSubscriptionUsage } from './subscription-usage.mjs';
 import { BLUEPRINT_ID, loadWorkBlueprints } from './work-blueprints.mjs';
 import { openTaskGit } from './task-git.mjs';
@@ -253,6 +255,11 @@ function loadConfig(env) {
   const codemode = env.MANOLO_CODEMODE ?? '0';
   if (codemode !== '0' && codemode !== '1') throw new ConfigurationError('MANOLO_CODEMODE must be 0 or 1.');
   const owners = loadOwners(env.MANOLO_OWNERS);
+  // The Conversation context cut's marks. A bad value is a configuration fact, so the worker refuses to start instead of
+  // silently keeping a policy nobody asked for.
+  let contextPrune;
+  try { contextPrune = readConversationContextConfig(env); }
+  catch (error) { throw new ConfigurationError(error.message); }
   const admission = loadAdmission(env.MANOLO_ADMISSION_PUBLIC_KEYS);
   let publicUrl;
   if (env.MANOLO_PUBLIC_URL) {
@@ -282,7 +289,7 @@ function loadConfig(env) {
     agentId, token, dataDir, mode, relay, fixtureDelay, instructions, codingTools: codingTools === '1', host: env.HOST ?? '127.0.0.1', port,
     workspaceDir: join(dataDir, 'workspace'), bashEnv: loadBashEnv(env.MANOLO_BASH_ENV), timeoutSeconds, browserCdp, publicUrl,
     codemode: codemode === '1', remoteTargets, owners, admission, device, runtimeAgent, inboxDrainMs, taskTickMs,
-    runtimeExec: rawExec === 'on',
+    runtimeExec: rawExec === 'on', contextPrune,
   };
 }
 
@@ -358,7 +365,7 @@ function redactSecrets(secrets) {
   return text => text.replace(pattern, '[redacted]');
 }
 
-export function turnService(harness, model, thinkingLevel, instructions, redact, runtimeExec, workExtension, taskExtension, readSkillSection, conversationSelection, models, subscriptionGuidance, attachments) {
+export function turnService(harness, model, thinkingLevel, instructions, redact, runtimeExec, workExtension, taskExtension, readSkillSection, conversationSelection, models, subscriptionGuidance, attachments, contextPrune) {
   async function status(id, turn) {
     const submission = await harness.commit(async tx => {
       const result = await tx.submission(turn.submissionId);
@@ -414,7 +421,15 @@ export function turnService(harness, model, thinkingLevel, instructions, redact,
       const selected = profile === null ? selection ?? { model, thinkingLevel } : profiles.get(profile);
       const describe = ({ model, thinkingLevel }) => ({ model: redact(modelLabel(model)), ...(thinkingLevel && { thinkingLevel }) });
       const conversation = session?.conversationId && await harness.conversation(session.conversationId, context);
-      const metrics = conversation ? await conversationUsage(harness, conversation, models, selected?.model, context) : {};
+      // The cut follows the model the conversation actually pinned, not the one a profile would select next: a turn may
+      // not change the model of a live run, so this is the model of the next request.
+      const pinned = conversation ? (await harness.snapshot(AgentDoc, conversation.id, context))?.model : undefined;
+      const effective = pinned ?? selected?.model;
+      const budget = conversation && effective && contextPrune &&
+        (await harness.snapshot(ConversationContext, conversation.id, context))?.cut === true
+        ? contextPrune.budget(models.getModel(effective.provider, effective.modelId))
+        : undefined;
+      const metrics = conversation ? await conversationUsage(harness, conversation, models, effective, context, budget) : {};
       const window = !conversation && selected && models.getModel(selected.model.provider, selected.model.modelId)?.contextWindow;
       return {
         profile, default: describe(selection ?? { model, thinkingLevel }),
@@ -632,6 +647,11 @@ export function turnService(harness, model, thinkingLevel, instructions, redact,
                   : {}),
         });
         Object.assign(record, { conversationId, submissionId, sessionId, text, isRoom, workSessions, noticeReceipt });
+        // The context-cut policy follows the model this admission pins, and lands in the same commit as the turn: a
+        // conversation on a large window is marked (with Pi's summarizing compaction out of its way) before its first
+        // request, and one that moved to a smaller window is unmarked again. A room is marked like any other
+        // Conversation - the cut can only forget, never inject.
+        if (contextPrune) await contextPrune.admit(tx, conversationId, models.getModel(nextModel.provider, nextModel.modelId));
         return { conversationId, submissionId, noticeReceipt };
       }, context).catch(async error => {
         // A failed admission leaves no turn to point at the file, so a file this call created is removed again. A file
@@ -1654,6 +1674,10 @@ async function main() {
   // A machine-only run may not dispatch tools. Installed before `Harness.open()` and left in the worker's default selection,
   // it guards every conversation this worker runs without writing any conversation's agent document.
   const toolGuard = installToolGuard(registry);
+  // A Conversation on a large-window model evicts its oldest complete turns at the request boundary instead of
+  // summarizing them (GLOSSARY: Context cut). Installed before `Harness.open()` and left in the worker's default
+  // selection; it affects only the conversations the turn admission marks.
+  const contextPrune = installConversationContext(registry, { config: cfg.contextPrune });
   // The shell never receives a credential, whatever the operator lists.
   for (const name of [credentialEnv, 'MANOLO_AGENT_TOKEN']) {
     if (name !== undefined && cfg.bashEnv.includes(name)) {
@@ -1894,7 +1918,9 @@ async function main() {
     // Documents are only useful to an agent whose own file tools can read the workspace. With coding tools off, the
     // attachment is refused before anything is written, and the relay tells the sender why instead of naming a path
     // nobody can open.
-    cfg.codingTools ? createDocumentStore({ workspaceDir: cfg.workspaceDir, remoteTargets }) : undefined);
+    cfg.codingTools ? createDocumentStore({ workspaceDir: cfg.workspaceDir, remoteTargets }) : undefined,
+    // The Conversation context cut: the admission marks the conversations it owns and reports its marks.
+    contextPrune);
   const server = httpWorker(
     turns,
     workSessions, tasks, cfg.token, mcp,

@@ -7,6 +7,10 @@ Language for task orchestration. See [Task orchestration](docs/tasks/README.md) 
 **Conversation**:
 The user-facing exchange with Manolo in web chat or a messaging thread.
 
+**Context cut**:
+The eviction of the oldest complete turns from one model request of a Conversation whose model window is 500k-1M tokens. It happens at the high-water mark of the usable input and stops at the low-water mark. The fixed instructions and tool definitions always survive, the whole current run (its tool calls, results, and steered messages) is never touched, and nothing is summarised or deleted: the transcript, the Inbox preview, and the owner's turn history keep every turn, and only what the model is sent changes for that request. Task executions on the same model are not cut.
+_Avoid_: Compaction or summarization, for this eviction; those name Pi's synthetic-turn behaviour, which this replaces.
+
 **Orchestrator Task**:
 An ordinary Task that owns a multi-step assignment and delegates the related Tasks, then reads their outcomes, instead of the Conversation coordinating them. It remains a Task in every other respect, including how it reports progress and pauses for input.
 _Avoid_: Orchestrator, when naming a Conversation role rather than this Task.

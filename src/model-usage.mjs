@@ -1,5 +1,6 @@
 import { estimateContextTokens } from '@earendil-works/pi-ai/utils/estimate';
 import { LiveDoc, UsageDoc } from '@earendil-works/pi-durable';
+import { CONTEXT_RUN_PAGE, planContextCut, runMessageCount, runStartIndex } from './conversation-context.mjs';
 
 const counters = ['input', 'output', 'cacheRead', 'cacheWrite'];
 const count = value => Number.isSafeInteger(value) && value >= 0;
@@ -29,7 +30,7 @@ export function stepUsage(message, redact) {
     ...(['error', 'aborted'].includes(message.stopReason) && { status: message.stopReason }) };
 }
 
-export async function conversationUsage(harness, conversation, models, model, context) {
+export async function conversationUsage(harness, conversation, models, model, context, budget) {
   const [ledger, view, live] = await Promise.all([
     harness.snapshot(UsageDoc, conversation.id, context),
     conversation.context(context),
@@ -39,9 +40,28 @@ export async function conversationUsage(harness, conversation, models, model, co
   const window = model && models?.getModel(model.provider, model.modelId)?.contextWindow;
   // The committed active context excludes compacted-away history and queued input, not just what's visible in the UI.
   const tokens = estimateContextTokens(view.messages).tokens;
+  // `request` is what the model would actually be sent now: the same decision the request boundary makes, applied to the
+  // committed context and the run in flight. Without a budget (no cut policy for this conversation) it is omitted, and
+  // `tokens` keeps its meaning either way - the committed context, not the request.
+  let request;
+  if (budget?.eligible) {
+    // With no run in flight nothing is protected and the next request may cut the whole history; with one, only what
+    // precedes it may go. An unprovable run start protects everything, so the report never claims a cut it would not make.
+    const protectedFrom = live?.run === undefined
+      ? view.messages.length
+      : runStartIndex(view.messages, await runMessageCount(live.run.first,
+        (query, cursor) => conversation.entries(query, CONTEXT_RUN_PAGE, cursor, context)));
+    request = planContextCut({ messages: view.messages, protectedFrom, budget });
+  }
   return {
     ...(total && Object.values(total).some(Boolean) && { usage: total }),
     context: { tokens, ...(count(window) && window > 0 && { window }),
-      ...(live?.compactions?.length > 0 && { compacting: true }) },
+      ...(live?.compactions?.length > 0 && { compacting: true }),
+      ...(request && {
+        request: request.after,
+        high: budget.high,
+        low: budget.low,
+        ...(request.kind !== 'fit' && { cut: request.kind }),
+      }) },
   };
 }
