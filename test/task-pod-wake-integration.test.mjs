@@ -1,0 +1,298 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { setTimeout as sleep } from 'node:timers/promises';
+import test from 'node:test';
+import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
+import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from '@earendil-works/pi-ai';
+import { Harness, createRegistry, defineDocFamily } from '@earendil-works/pi-durable';
+import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
+import { openTaskStore } from '../src/task-store.mjs';
+import { createTaskLoop } from '../src/task-loop.mjs';
+import { installTasks } from '../src/task-tools.mjs';
+import { sealBlueprintSnapshot } from '../src/work-blueprints.mjs';
+
+// The child-outcome wake inside a real pod: a real Pi Durable harness on a file, the real on-disk Task ledger, the real
+// `installTasks` and the real `createTaskLoop`, with no relay, no relay token, no callback and no RPC anywhere in the path.
+// The ledger is the producer, the consumer and the scheduler at once, so the only injected part is the model.
+//
+// The sequence is the one this deployment runs: an Orchestrator Task delegates a child and yields with the sole
+// `wait_for_children` call of its round, the child's own generation is held at a gate until the parent is parked with its
+// claim lease released, the child finishes explicitly, and only then does the pod restart. The restarted pod promotes the
+// parked parent from its own ledger, admits exactly one fresh wake in the same Task, execution and Pi conversation, the
+// wake's admitted request carries the child's outcome, and the parent ends by finishing. One durable receipt, unchanged
+// identities, a terminal parent, and no network call.
+//
+// On HEAD b307b8f this test is red, and that is the finding: `dispatchWake` hands the ledger's *string* conversation
+// identity to Pi's `configure()` and to the Task run/execution documents, and Pi refuses a conversation document that is
+// not addressed by its numeric id. The wake commit therefore never completes, the row stays `running` with
+// `admission_pending=1` and the frozen `workflow_wake_seq`, and no receipt is written. The assertions below are the
+// invariant; they pass once Pi stays on the numeric identity and only the ledger comparisons use the string form.
+
+const agent = 'agent';
+const scope = 'scope';
+const PARENT_WORK = 'parent-work-marker';
+const CHILD_WORK = 'child-work-marker';
+const CHILD_OUTCOME = 'child-outcome-marker';
+const WAKE_OPENING = 'A child Task this execution was waiting for has reached a terminal state.';
+
+// The pod's own execution document, read-only from the test: it names the submission a Task execution runs under, so the
+// assertions can prove the wake continued the same execution in the same Pi conversation.
+const TaskExecution = defineDocFamily({
+  kind: 'manolo.task-execution', scope: 'session', version: 1, family: true, initial: () => ({}), checkpointWhen: () => true,
+});
+const Turns = defineDocFamily({
+  kind: 'manolo.turns', scope: 'session', version: 1, family: true, initial: () => ({}), checkpointWhen: () => true,
+});
+
+const orchestratorSnapshot = () => sealBlueprintSnapshot({
+  id: 'orchestrator', role: 'task', description: 'Orchestrates Task work',
+  instructions: 'Delegate the work, wait for the child, then finish.',
+  tools: ['create_task', 'wait_for_children', 'finish'], files: [], orchestrator: true,
+});
+
+async function until(check, label, timeout = 15_000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const value = await check();
+    if (value !== undefined && value !== false) return value;
+    await sleep(10);
+  }
+  assert.fail(`Timed out: ${label}`);
+}
+
+const textOf = message => {
+  const content = message?.content;
+  if (typeof content === 'string') return content;
+  return (Array.isArray(content) ? content : []).filter(block => block.type === 'text').map(block => block.text).join('\n');
+};
+
+// The turn Pi is deciding now: everything after the newest user input. The wake is a new user input, so a turn scoped here
+// does not inherit the create_task and wait calls of the run that parked.
+const currentTurn = messages => messages.slice(messages.findLastIndex(message => message.role === 'user'));
+const issuedCalls = messages => currentTurn(messages)
+  .filter(message => message.role === 'assistant')
+  .flatMap(message => (message.content ?? []).filter(block => block.type === 'toolCall')).map(block => block.name);
+const lastUserText = messages => {
+  const index = messages.findLastIndex(message => message.role === 'user');
+  return index === -1 ? '' : textOf(messages[index]);
+};
+
+// The only injected part: a model that makes the calls the real pod expects. The parent delegates, then yields with its one
+// wait call; the child holds its first generation at the gate until the test says so, then finishes explicitly; the wake
+// run finishes. Every branch is read from the context, so a replayed or reordered request cannot be mistaken for another.
+function scriptedModels() {
+  const gate = Promise.withResolvers();
+  const requests = [];
+  const answer = async ({ messages }) => {
+    const text = lastUserText(messages);
+    const issued = issuedCalls(messages);
+    const finished = issued.includes('finish');
+    // The parent's wake: a fresh user input in the same conversation that carries the child's terminal.
+    if (text.includes(WAKE_OPENING)) {
+      if (finished) return fauxAssistantMessage('Parent finished from the child outcome.');
+      return fauxAssistantMessage(fauxToolCall('finish', { summary: 'parent completed from the child outcome' }), { stopReason: 'toolUse' });
+    }
+    if (text.includes(CHILD_WORK)) {
+      // The hold: the child's first generation does not answer until the parent is genuinely parked.
+      if (!finished) await gate.promise;
+      if (finished) return fauxAssistantMessage('Child finished.');
+      return fauxAssistantMessage(fauxToolCall('finish', { summary: CHILD_OUTCOME }), { stopReason: 'toolUse' });
+    }
+    if (issued.includes('create_task') && !issued.includes('wait_for_children')) {
+      return fauxAssistantMessage(fauxToolCall('wait_for_children', {}), { stopReason: 'toolUse' });
+    }
+    if (issued.includes('wait_for_children')) return fauxAssistantMessage('Yielded to the child.');
+    return fauxAssistantMessage(fauxToolCall('create_task', { title: 'Child', task: `do the work ${CHILD_WORK}` }),
+      { stopReason: 'toolUse' });
+  };
+  const faux = fauxProvider({ provider: 'manolo-fixture', models: [{ id: 'fixture', name: 'fixture', reasoning: true, input: ['text'] }] });
+  const provider = { ...faux.provider };
+  for (const method of ['stream', 'streamSimple']) {
+    provider[method] = (...args) => {
+      requests.push(method);
+      faux.appendResponses([answer]);
+      return faux.provider[method](...args);
+    };
+  }
+  const models = createModels();
+  models.setProvider(provider);
+  return { models, model: { provider: provider.id, modelId: 'fixture' }, gate, requests };
+}
+
+// One pod instance: a real harness over the pod's Pi file, a real ledger over the pod's Task file, the real Task module and
+// the real scheduler. `open` is the restart path too: it is the whole process's state, built again on the same two files.
+async function createPod(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'manolo-task-pod-wake-'));
+  const { models, model, gate, requests } = scriptedModels();
+  const errors = [];
+  const pod = { dir, piPath: join(dir, 'pi.sqlite'), ledgerPath: join(dir, 'tasks.sqlite'), models, model, gate, requests, errors };
+  let db;
+  let harness;
+  pod.open = async () => {
+    const registry = createRegistry();
+    db = new DatabaseSync(pod.ledgerPath);
+    pod.store = openTaskStore(db);
+    pod.tasks = installTasks(registry, {
+      store: pod.store, cfg: { agentId: agent }, model, models, Turns, redact: text => text, now: () => Date.now(),
+      scopeOfTurn: () => ({ owner: 'owner', scope }),
+      scopeOfOwner: owner => ({ owner, scope }),
+    });
+    harness = await Harness.open(await openNodeSqliteStorage(pod.piPath), { registry, models }, context);
+    pod.harness = harness;
+    pod.tasks.attach(harness);
+    harness.resume();
+    pod.loop = createTaskLoop({ store: pod.store, tasks: pod.tasks, intervalMs: 0, onError: error => errors.push(error) });
+    return pod;
+  };
+  pod.close = async () => {
+    if (harness) await harness.close(context);
+    harness = undefined;
+    pod.harness = undefined;
+    if (db) db.close();
+    db = undefined;
+  };
+  t.after(async () => {
+    gate.resolve();
+    await pod.close().catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  });
+  return pod.open();
+}
+
+const rowOf = (pod, id) => pod.store.db.prepare('SELECT * FROM task_ledger WHERE id=?').get(id);
+const receiptRows = (pod, seq) => pod.store.db.prepare('SELECT * FROM task_parent_receipts WHERE seq=?').all(seq);
+const childrenOf = (pod, parentSession) => pod.store.children(scope, parentSession);
+const entriesOf = async (pod, conversationId) => {
+  const conversation = await pod.harness.conversation(conversationId, context);
+  return (await conversation.entries({ order: 'ascending' }, 500, undefined, context)).items;
+};
+const userInputs = entries => entries
+  .map(item => (item.model ?? []).filter(message => message.role === 'user').map(textOf).join('\n'))
+  .filter(text => text.length > 0);
+
+test('a real pod restart wakes a parked Orchestrator exactly once on its child outcome, in the same execution and conversation', { timeout: 60_000 }, async t => {
+  const pod = await createPod(t);
+  // The wait extension is installed from the ledger's own transport: no injected transport, no relay.
+  assert.equal(pod.tasks.waitExtension?.name, 'manolo-task-wait');
+  // The explicit no-relay invariant: nothing in this path may reach a network.
+  const fetches = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (...args) => { fetches.push(args); throw new Error('the pod wake must not reach the network'); };
+  t.after(() => { globalThis.fetch = realFetch; });
+
+  // A root Orchestrator Task seeded through the ledger's own internal API: this is the row the worker's runtime creates.
+  const pin = orchestratorSnapshot();
+  const parent = pod.store.create({
+    owner: 'owner', agent, scope, originTurnId: 'turn', title: 'Parent',
+    input: `delegate the work ${PARENT_WORK}`, blueprint: { id: pin.id, revision: pin.revision },
+    blueprintSnapshot: pin, finishRequired: true,
+  });
+  const parentId = parent.id;
+  const claimed = pod.store.claim(Date.now());
+  assert.equal(claimed.id, parentId);
+  assert.equal((await pod.tasks.dispatch(claimed)).outcome, 'admitted');
+  const parentExecution = claimed.execution_id;
+
+  // The parent's own run turns its one wait call, and its watcher parks the row only after Pi reports that run settled.
+  const parked = await until(() => {
+    const row = rowOf(pod, parentId);
+    const wait = pod.store.waits.getChildWait(parentId);
+    return row.status === 'waiting' && wait?.state === 'waiting' && row.execution_id === parentExecution ? row : undefined;
+  }, 'the parent parked on its child wait');
+  assert.equal(parked.workflow_wake_seq, null);
+  assert.equal(parked.claim_expires, null, 'the parked parent released its claim lease');
+  assert.equal(pod.store.dueLease(Date.now()).some(task => task.id === parentId), false,
+    'a parked parent is not a live execution the scheduler can ask Pi about');
+
+  const parentSession = parked.task_session_id;
+  assert.ok(parentSession, 'the parked execution is bound to its own Pi conversation');
+  const childRow = await until(() => childrenOf(pod, parentSession)[0], 'the delegated child row');
+  assert.equal(childRow.status, 'queued');
+  assert.equal(childRow.parentSessionId, parentSession);
+  assert.equal(rowOf(pod, childRow.id).blueprint_snapshot, null, 'create_task launched a bare child');
+
+  // The child is claimed and admitted, but its first model generation is held at the gate: the child really is live while
+  // the parent is parked.
+  const childClaimed = pod.store.claim(Date.now());
+  assert.equal(childClaimed.id, childRow.id);
+  assert.equal((await pod.tasks.dispatch(childClaimed)).outcome, 'admitted');
+  await until(() => rowOf(pod, childRow.id).status === 'running' && rowOf(pod, childRow.id).admitted_submission_id,
+    'the child run admitted');
+  assert.equal(rowOf(pod, parentId).status, 'waiting');
+  assert.equal(rowOf(pod, childRow.id).status, 'running');
+
+  // The child finishes explicitly. Its own terminal writes the one outcome event its parent reads; the parked row is still
+  // untouched, because the pod has no interval and has not been asked to tick.
+  pod.gate.resolve();
+  await until(() => rowOf(pod, childRow.id).status === 'done', 'the child finished');
+  const pending = pod.store.parentEvents.pending({ taskId: parentId, scope, executionId: parentExecution });
+  assert.ok(pending?.seq, 'the child terminal is owed to the parked parent');
+  const wakeSeq = pending.seq;
+  assert.deepEqual([rowOf(pod, parentId).status, rowOf(pod, parentId).workflow_wake_seq], ['waiting', null],
+    'a terminal child alone promotes nothing');
+  assert.deepEqual(receiptRows(pod, wakeSeq), []);
+
+  // The restart: both pod-local SQLite files close, and the whole process's state is rebuilt on them. Nothing in the ledger
+  // may have moved while the pod was down.
+  await pod.close();
+  await pod.open();
+  const survived = rowOf(pod, parentId);
+  assert.deepEqual([survived.status, survived.workflow_wake_seq, survived.task_session_id, survived.execution_id],
+    ['waiting', null, parentSession, parentExecution], 'the parked parent survived the restart intact');
+  assert.deepEqual(pod.store.parentEvents.pending({ taskId: parentId, scope, executionId: parentExecution }), { seq: wakeSeq },
+    'the owed child outcome survived the restart, at the same sequence');
+  assert.deepEqual(receiptRows(pod, wakeSeq), [], 'nothing was acknowledged by a wake that never ran');
+
+  // The restarted process's own recovery order: re-abort, reconcile, reattach, promote, then the tick.
+  await pod.loop.start();
+  await pod.loop.idle();
+  // A frozen wake whose admission stays in flight is a wake that was never admitted, and it is worth naming at once rather
+  // than as a generic timeout later.
+  await until(() => rowOf(pod, parentId).admission_pending === 0, 'the wake admission settled', 10_000).catch(error => {
+    const row = rowOf(pod, parentId);
+    assert.fail(`${error.message}: the frozen wake was never admitted (status ${row.status}, ` +
+      `admission_pending ${row.admission_pending}, workflow_wake_seq ${row.workflow_wake_seq})`);
+  });
+  const done = await until(() => {
+    const row = rowOf(pod, parentId);
+    return row.status === 'done' ? row : undefined;
+  }, 'the woken parent finished');
+  pod.loop.stop();
+
+  // The wake ran in the exact same Task, execution and Pi conversation, on one fresh submission.
+  assert.equal(done.execution_id, parentExecution);
+  assert.equal(done.task_session_id, parentSession);
+  assert.equal(done.workflow_wake_seq, null, 'the acknowledgement cleared the frozen wake');
+  const execution = await pod.harness.snapshot(TaskExecution, parentId, context);
+  assert.equal(execution.executionId, parentExecution);
+  assert.equal(execution.conversationId, Number(parentSession));
+  assert.equal(Number(execution.wakeSeq), wakeSeq);
+  assert.equal(Number(execution.run), 2, 'one parked run and one wake run');
+
+  // The receipt is the admission: one row, bound to that submission, for that parent.
+  const receipts = receiptRows(pod, wakeSeq);
+  assert.equal(receipts.length, 1);
+  assert.equal(receipts[0].parent_task_id, parentId);
+  assert.equal(String(receipts[0].submission_id), String(done.admitted_submission_id));
+  assert.equal(String(execution.submissionId), String(done.admitted_submission_id));
+
+  // The wake's admitted request itself carried the child outcome: exactly one such input exists in the parent conversation,
+  // and the consumed event is no longer owed.
+  const inputs = userInputs(await entriesOf(pod, parentSession));
+  const wakes = inputs.filter(text => text.includes(WAKE_OPENING));
+  assert.equal(wakes.length, 1, 'exactly one wake was admitted into the parent conversation');
+  assert.match(wakes[0], new RegExp(CHILD_OUTCOME));
+  assert.match(wakes[0], new RegExp(childRow.id));
+  assert.match(wakes[0], /Child status: done/);
+  assert.equal(pod.store.parentEvents.pending({ taskId: parentId, scope, executionId: parentExecution }), undefined);
+
+  // The restarted pod minted no second child and no second conversation, and the parent ended by its own explicit finish.
+  assert.equal(childrenOf(pod, parentSession).length, 1);
+  assert.equal(rowOf(pod, childRow.id).status, 'done');
+  assert.equal(rowOf(pod, childRow.id).execution_id, childClaimed.execution_id);
+  assert.deepEqual(pod.errors, []);
+  assert.deepEqual(fetches, [], 'the wake path made no network call');
+});
