@@ -425,16 +425,23 @@ export function turnService(harness, model, thinkingLevel, instructions, redact,
       // not change the model of a live run, so this is the model of the next request.
       const pinned = conversation ? (await harness.snapshot(AgentDoc, conversation.id, context))?.model : undefined;
       const effective = pinned ?? selected?.model;
-      const budget = conversation && effective && contextPrune &&
-        (await harness.snapshot(ConversationContext, conversation.id, context))?.cut === true
+      const mark = conversation && contextPrune
+        ? await harness.snapshot(ConversationContext, conversation.id, context)
+        : undefined;
+      const budget = mark?.cut === true && effective
         ? contextPrune.budget(models.getModel(effective.provider, effective.modelId))
         : undefined;
       const metrics = conversation ? await conversationUsage(harness, conversation, models, effective, context, budget) : {};
       const window = !conversation && selected && models.getModel(selected.model.provider, selected.model.modelId)?.contextWindow;
+      // The committed active context already applies every durable cut, so `tokens` is what the model is sent; `request`
+      // is the projection of the next request under the same marks. An overflow the maximal cut could not clear is
+      // reported next to them instead of being left for a failed turn to explain.
+      const overflow = mark?.overflow !== undefined;
       return {
         profile, default: describe(selection ?? { model, thinkingLevel }),
         profiles: [...profiles.values()].map(item => ({ id: item.id, ...describe(item) })),
         ...metrics,
+        ...(overflow && { context: { ...metrics.context, overflow: true } }),
         ...(!conversation && { context: { tokens: 0, ...(window && { window }) } }),
       };
     },
@@ -1899,6 +1906,9 @@ async function main() {
   workSessions.attach(harness);
   tasks.attach(harness);
   toolGuard.attach(harness);
+  // The context cut commits its `head` marker through the session, so it is attached once the Harness exists - still
+  // before the listener admits a turn, and therefore before any run can reach a request.
+  contextPrune.attach(harness);
   const readSkillSection = async (selection, input) => {
     const revision = globalContext.activeRevision();
     const invokedSkill = /^\s*\/skill:([a-z0-9-]{1,64})(?=\s|$)/.exec(input)?.[1];

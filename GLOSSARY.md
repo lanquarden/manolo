@@ -8,7 +8,7 @@ Language for task orchestration. See [Task orchestration](docs/tasks/README.md) 
 The user-facing exchange with Manolo in web chat or a messaging thread.
 
 **Context cut**:
-The eviction of the oldest complete turns from one model request of a Conversation whose model window is 500k-1M tokens. It happens at the high-water mark of the usable input and stops at the low-water mark. The fixed instructions and tool definitions always survive, the whole current run (its tool calls, results, and steered messages) is never touched, and nothing is summarised or deleted: the transcript, the Inbox preview, and the owner's turn history keep every turn, and only what the model is sent changes for that request. Task executions on the same model are not cut.
+The eviction of the oldest complete runs from the active context of a Conversation whose model window is 500k-1M tokens. It happens at the high-water mark of the usable input and stops at the low-water mark, and it is committed once as a `head` marker, so the next request derives from the retained range instead of deciding again: a restart, a retry, a config change, or a model switch cannot put an evicted run back. The fixed instructions and tool definitions always survive (the marker carries them), the whole current run (its tool calls, results, and steered messages) is never touched, and nothing is summarised or deleted: the transcript, the Inbox preview, and the owner's turn history keep every turn. Task executions on the same model are not cut.
 _Avoid_: Compaction or summarization, for this eviction; those name Pi's synthetic-turn behaviour, which this replaces.
 
 **Orchestrator Task**:

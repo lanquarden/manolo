@@ -1,6 +1,6 @@
 import { estimateContextTokens } from '@earendil-works/pi-ai/utils/estimate';
 import { LiveDoc, UsageDoc } from '@earendil-works/pi-durable';
-import { CONTEXT_RUN_PAGE, planContextCut, runMessageCount, runStartIndex } from './conversation-context.mjs';
+import { planContextCut } from './conversation-context.mjs';
 
 const counters = ['input', 'output', 'cacheRead', 'cacheWrite'];
 const count = value => Number.isSafeInteger(value) && value >= 0;
@@ -38,20 +38,22 @@ export async function conversationUsage(harness, conversation, models, model, co
   ]);
   const total = totalUsage([...Object.values(ledger?.models ?? {}), ...Object.values(ledger?.tools ?? {})]);
   const window = model && models?.getModel(model.provider, model.modelId)?.contextWindow;
-  // The committed active context excludes compacted-away history and queued input, not just what's visible in the UI.
+  // The committed active context: Pi's own derivation, which already honours every durable cut, so a conversation whose
+  // oldest runs were evicted reports the size of what the model is actually sent - not the size of the history behind it
+  // and not the usage of a request that has since been cut.
   const tokens = estimateContextTokens(view.messages).tokens;
-  // `request` is what the model would actually be sent now: the same decision the request boundary makes, applied to the
+  // `request` is what the next request would carry: the same decision the request boundary makes, applied to the
   // committed context and the run in flight. Without a budget (no cut policy for this conversation) it is omitted, and
-  // `tokens` keeps its meaning either way - the committed context, not the request.
+  // `tokens` keeps its meaning either way - the committed active context, not a projection.
   let request;
   if (budget?.eligible) {
-    // With no run in flight nothing is protected and the next request may cut the whole history; with one, only what
-    // precedes it may go. An unprovable run start protects everything, so the report never claims a cut it would not make.
-    const protectedFrom = live?.run === undefined
-      ? view.messages.length
-      : runStartIndex(view.messages, await runMessageCount(live.run.first,
-        (query, cursor) => conversation.entries(query, CONTEXT_RUN_PAGE, cursor, context)));
-    request = planContextCut({ messages: view.messages, protectedFrom, budget });
+    // With no run in flight nothing is protected and the next request may cut every complete run; with one, only what
+    // precedes it may go. A live run whose first entry cannot be proven protects everything, so the report never claims
+    // a cut the request boundary would not make.
+    const runFirst = live?.run === undefined ? undefined : live.run.first;
+    if (live?.run === undefined || runFirst !== undefined) {
+      request = planContextCut({ view, budget, runFirst });
+    }
   }
   return {
     ...(total && Object.values(total).some(Boolean) && { usage: total }),

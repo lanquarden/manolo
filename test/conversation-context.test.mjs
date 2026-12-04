@@ -10,7 +10,7 @@ import { estimateMessageTokens } from '@earendil-works/pi-ai/utils/estimate';
 import { AgentDoc, Harness, configure, createRegistry, defineExtension, defineTool } from '@earendil-works/pi-durable';
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
 import { key } from '../src/relay-config.mjs';
-import { conversationContextBudget, messagesFrom, planContextCut, readConversationContextConfig } from '../src/conversation-context.mjs';
+import { conversationContextBudget, planContextCut, readConversationContextConfig } from '../src/conversation-context.mjs';
 import { ConversationContext, installConversationContext } from '../src/conversation-context-extension.mjs';
 import { Sessions, turnService } from '../src/worker.mjs';
 
@@ -69,27 +69,25 @@ function toolNames(messages) {
   return [...names].sort();
 }
 
-// The request is Pi's own rendered context with only a dropped prefix removed: no rewrite, no reorder, and every system
-// message (the fixed prompt and tool declarations) still there, in place. `rendered` may hold the run's answer, which is
-// appended after the request.
-function assertPrefixCut(rendered, recorded) {
-  assert.ok(recorded.length <= rendered.length, 'a cut only removes messages');
-  const sent = recorded.map(message => JSON.stringify(message));
-  for (const message of rendered) {
-    if (message.role !== 'system') continue;
-    assert.ok(sent.includes(JSON.stringify(message)), 'every system message survives');
-  }
-  const starts = [];
-  for (let index = 0; index < rendered.length; index += 1) if (rendered[index].role === 'user') starts.push(index);
-  starts.push(rendered.length);
-  for (const index of starts) {
-    // The request may be followed by further messages the run appended afterwards (its own answer), so its kept tail is
-    // a prefix of the suffix that starts at the cut.
-    const suffix = messagesFrom(rendered, index).slice(0, recorded.length);
-    if (JSON.stringify(suffix) === JSON.stringify(recorded)) return index;
-  }
-  assert.fail(`the request is not a prefix cut of Pi's context: ${JSON.stringify(recorded.slice(0, 2)).slice(0, 300)}`);
+// The request is exactly Pi's committed active context, minus the answer that request produced: the cut is part of the
+// context Pi derives, not a substitute for one request.
+function assertNativeRequest(view, recorded) {
+  assert.deepEqual(recorded, view.messages.slice(0, -1), 'the provider was sent Pi\'s own active context');
 }
+
+// The turns the owner still has: every consumer input entry, in order, whatever the model was sent.
+async function admittedTurns(pod, conversationId) {
+  return (await entriesOf(pod, conversationId)).filter(entry => entry.kind === 'pi.user')
+    .map(entry => /TURN-\d{3}/.exec(JSON.stringify(entry.model ?? []))?.[0]).filter(Boolean);
+}
+
+// The cuts this policy committed, in order. One entry per cut: an evicted run is never re-decided, so the count only
+// grows when the conversation genuinely crosses the marks again.
+const cutMarkers = async (pod, conversationId) =>
+  (await entriesOf(pod, conversationId)).filter(entry => entry.data?.cut === true);
+
+// The markers a request still carries, which is what the model actually sees of that history sent.
+const sentMarkers = request => markers(request.messages);
 
 // A model that answers, and calls `echo`/`hold` once when the newest turn asks it to.
 function defaultAnswer({ messages }) {
@@ -108,7 +106,7 @@ async function createPod(t, { config = SCALED } = {}) {
   const registry = createRegistry();
   const pod = {
     dir, path, registry, requests: [], answer: defaultAnswer, tool: { output: 'echoed', calls: 0 },
-    aim: 'wide', profiles: new Map(), harness: undefined, turns: undefined,
+    aim: 'wide', blueprint: 'Fixture blueprint instructions.', profiles: new Map(), harness: undefined, turns: undefined,
   };
   pod.hold = { entered: Promise.withResolvers(), released: Promise.withResolvers() };
   registry.install(defineExtension({
@@ -151,6 +149,7 @@ async function createPod(t, { config = SCALED } = {}) {
   pod.model = ref('wide');
   for (const id of Object.keys(MODELS)) pod.profiles.set(id, { model: ref(id) });
   const contextPrune = installConversationContext(registry, { config });
+  pod.contextPrune = contextPrune;
   pod.budget = modelId => conversationContextBudget(pod.models.getModel('manolo-fixture', modelId), config);
   pod.open = async () => {
     pod.harness = await Harness.open(await openNodeSqliteStorage(path), {
@@ -164,10 +163,13 @@ async function createPod(t, { config = SCALED } = {}) {
         retry: { enabled: true, maxRetries: 3, baseDelayMs: 20, maxAgentDelayMs: 80 },
       }),
     }, context);
+    // Attached before `resume()`, as the worker does: the cut commits through the session, so the harness exists first
+    // and no run may reach a request before the attach.
+    pod.contextPrune.attach(pod.harness);
     pod.harness.resume();
     pod.turns = turnService(pod.harness, pod.model, undefined, instructions, text => text, undefined,
       defineExtension({ name: 'manolo-work-sessions' }), defineExtension({ name: 'manolo-task-orchestrator' }), () => '',
-      async () => ({ selection: { model: ref(pod.aim), instructions: 'Fixture blueprint instructions.' }, profiles: pod.profiles }),
+      async () => ({ selection: { model: ref(pod.aim), instructions: pod.blueprint }, profiles: pod.profiles }),
       pod.models, undefined, undefined, contextPrune);
     return pod;
   };
@@ -237,33 +239,45 @@ test('below the mark the request is exactly Pi\'s context; over it the oldest tu
   const kept = crossing.recorded;
   assert.ok(kept.length >= 1 && kept.length < crossing.n, `older turns were evicted (${kept.join(',')})`);
   assert.ok(sizeOf(crossing.request.messages) <= budget.low, 'the cut reached the low-water mark');
-  // The oldest complete turns went, and what is left is the newest contiguous suffix of turns.
+  // The oldest complete runs went, and what is left is the newest contiguous suffix of them.
   assert.deepEqual(kept, Array.from({ length: kept.length }, (_, index) => marker(crossing.n - kept.length + 1 + index)));
-  // Pi's own messages minus a dropped prefix: no rewriting, no reordering, the fixed prompt and tools intact.
-  const cutAt = assertPrefixCut(crossing.view.messages, crossing.request.messages);
-  assert.ok(cutAt > 0, 'the cut kept a tail');
-  assert.equal(crossing.view.messages[cutAt].role, 'user');
+  // The provider was sent exactly the committed active context, and that context is a suffix of the transcript: no
+  // rewriting, no reordering, the fixed prompt and the tool declarations still leading it.
+  assertNativeRequest(crossing.view, crossing.request.messages);
+  assert.deepEqual((await admittedTurns(pod, crossing.conversationId)).length, crossing.n, 'every turn the owner wrote is still admitted');
   const systemText = crossing.request.messages.filter(message => message.role === 'system').map(message => JSON.stringify(message)).join('');
   assert.match(systemText, /Fixture instructions for the conversation/);
   // The tool definitions are the ones Pi rendered before the cut, by name and by declaration.
   assert.deepEqual(toolNames(crossing.request.messages), toolNames(below.request.messages));
   assert.deepEqual(toolNames(crossing.request.messages), ['echo', 'hold']);
-  // The planner agrees with the recorded request: the same marks, the same cut, and the same kept tail.
-  const plan = planContextCut({ messages: crossing.view.messages, protectedFrom: crossing.view.messages.length - 1, budget });
-  assert.ok(['cut', 'evicted'].includes(plan.kind), plan.kind);
-  assert.ok(plan.after <= budget.usable);
+  // The one durable cut this turn caused: a real Pi prompt entry whose `head` is the first entry of the oldest retained
+  // run, and which carries the system messages the evicted runs contributed.
+  const cuts = await cutMarkers(pod, crossing.conversationId);
+  assert.equal(cuts.length, 1, 'one cut, one marker');
+  assert.equal(cuts[0].kind, 'pi.system', 'the marker is a Pi prompt entry, so the prompt planner keeps patching minimally');
+  const headEntry = (await entriesOf(pod, crossing.conversationId)).find(entry => entry.id === cuts[0].head);
+  assert.equal(headEntry?.kind, 'pi.user', 'the head starts a run');
+  assert.equal(/TURN-\d{3}/.exec(JSON.stringify(headEntry.model))[0], kept[0], 'the head is the first retained run');
+  assert.match(JSON.stringify(cuts[0].model), /Fixture instructions for the conversation/, 'the fixed prompt is carried');
+  // The planner agrees with what was committed: the same marks, the same cut, and the same retained tail.
+  const plan = planContextCut({ view: crossing.view, budget });
+  assert.equal(plan.kind, 'fit', 'the committed context is already under the high mark');
+  assert.equal(plan.head, undefined);
   // Reporting follows the same policy and the same model.
   const settings = await pod.turns.settings(session);
   assert.deepEqual({ window: settings.context.window, high: settings.context.high, low: settings.context.low }, { window: 500_000, high: 967, low: 386 });
   assert.ok(settings.context.request <= settings.context.low, 'the reported request is under the low mark');
-  // `tokens` stays Pi's estimate of the committed context; `request` is the estimate of what the next request carries,
-  // and it is what the cut decided on.
-  assert.equal(typeof settings.context.tokens, 'number');
+  // `tokens` is the committed *active* context, which now carries the cut: reporting the pruned history's usage while
+  // the durable context stayed inflated is exactly the inconsistency this must not have.
+  assert.ok(settings.context.tokens <= budget.low + 1, `reported ${settings.context.tokens}`);
   assert.equal(typeof settings.context.request, 'number');
-  // The durable active context still holds every turn: a cut changes the request, never the history the owner can read.
+  // The durable active context is the cut one; every evicted turn is still in the transcript the owner can read, which is
+  // a different store and a different question.
   const committed = (await rendered(pod, crossing.conversationId)).messages;
+  assert.deepEqual(markers(committed), kept, 'the active context is the retained suffix');
+  const transcript = await entriesOf(pod, crossing.conversationId);
   for (let index = 1; index < crossing.n; index += 1) {
-    assert.ok(JSON.stringify(committed).includes(marker(index)), `${marker(index)} is still committed`);
+    assert.ok(JSON.stringify(transcript).includes(marker(index)), `${marker(index)} is still in the transcript`);
   }
   assert.equal(crossing.request.options.cacheRetention, 'none');
   // The newest durable usage describes the request that was actually sent (the cut one), which is what the ledger
@@ -296,28 +310,138 @@ test('a cut is idempotent across a restart and never puts an evicted turn back',
   }
   assert.ok(crossing, 'a turn crossed the high-water mark');
 
-  // A new host on the same file: the cut is not remembered anywhere but the committed history, so the next request
-  // recomputes the same policy - the old turns stay evicted, and nothing that was evicted comes back.
+  const cutsBefore = (await cutMarkers(pod, crossing.conversationId)).map(entry => entry.id);
+  const evicted = [];
+  for (let index = 1; index <= crossing.n; index += 1) if (!crossing.recorded.includes(marker(index))) evicted.push(marker(index));
+  assert.ok(evicted.length > 0, 'the first cut really evicted turns');
+
+  // A new host on the same file. The cut is a committed `head`, so the restarted host derives the same active context and
+  // must not decide the same cut again: an evicted turn stays out, and no second marker is written for it.
   await pod.harness.close(context);
   pod.harness = undefined;
   await pod.open();
   const next = await turn(pod, filler(crossing.n + 1));
   const after = markers(next.request.messages);
   assert.equal(after.at(-1), marker(crossing.n + 1), 'the newest turn is in the request');
-  assert.ok(after.length >= 1 && after.length < crossing.n + 1, 'the restarted host cut too');
-  for (let index = 1; index <= crossing.n; index += 1) {
-    const name = marker(index);
-    if (!after.includes(name) && !crossing.recorded.includes(name)) {
-      // It was evicted before the restart and stays out: no auto-reinsertion, ever.
-      assert.ok(!after.includes(name));
-    }
-  }
-  assert.ok(!after.includes(marker(1)), 'the oldest turn is still out');
+  for (const name of evicted) assert.ok(!after.includes(name), `${name} was evicted before the restart and stays out`);
+  assertNativeRequest(next.view, next.request.messages);
+  const cutsAfter = (await cutMarkers(pod, crossing.conversationId)).map(entry => entry.id);
+  assert.deepEqual(cutsAfter, cutsBefore, 'a restart does not cut again: the committed head already applies');
+  // The request grew from the retained tail (the cut context plus the new turn), never back towards the full history.
+  assert.ok(sizeOf(next.request.messages) > sizeOf(crossing.request.messages), 'the retained context grows, it does not reset');
+  assert.ok(sizeOf(next.request.messages) < sizeOf(crossing.view.messages) + 400, 'nothing evicted came back');
   assert.equal(await summarised(pod, crossing.conversationId), false);
   // The owner's own turn lookup still answers in full for a turn the model was never sent again.
   const old = await pod.turns.get(admitted[0]);
   assert.equal(old.status, 'done');
   assert.match(old.text, /Fixture answer/);
+});
+
+test('after a cut the retained context grows again turn by turn, and needs no second cut', { timeout: 120_000 }, async t => {
+  const pod = await createPod(t);
+  const budget = pod.budget('wide');
+  let conversationId;
+  let crossing;
+  for (let n = 1; n <= 40 && crossing === undefined; n += 1) {
+    const current = await turn(pod, filler(n));
+    conversationId = current.conversationId;
+    if (markers(current.request.messages).length < n) crossing = { n };
+  }
+  assert.ok(crossing, 'a turn crossed the high-water mark');
+  const cuts = (await cutMarkers(pod, conversationId)).length;
+  assert.ok(cuts >= 1);
+  // Two further turns are admitted under the marks: each request carries the retained turn before it, so each is larger
+  // than the last (the context grows again instead of being re-cut), and neither commits a cut.
+  const sizes = [sizeOf(pod.requests.at(-1).messages)];
+  const retained = markers(pod.requests.at(-1).messages);
+  const evicted = Array.from({ length: crossing.n }, (_, index) => marker(index + 1)).filter(name => !retained.includes(name));
+  assert.ok(evicted.length > 0, 'the cut evicted at least one turn');
+  for (let n = crossing.n + 1; n <= crossing.n + 2; n += 1) {
+    const current = await turn(pod, filler(n));
+    sizes.push(sizeOf(current.request.messages));
+    assert.ok(sizes.at(-1) > sizes.at(-2), `turn ${n} carries the turn before it (${sizes.join(',')})`);
+    assert.ok(sizes.at(-1) < budget.high, 'and stays under the high mark');
+    assert.equal((await cutMarkers(pod, conversationId)).length, cuts, 'so nothing is cut again');
+    assertNativeRequest(current.view, current.request.messages);
+    // The evicted turns never reappear, and the fixed prompt still leads the request.
+    for (const name of evicted) assert.ok(!markers(current.request.messages).includes(name), `${name} stays out`);
+    assert.equal(current.request.messages[0].role, 'system');
+  }
+});
+
+test('a retried attempt of the cut request writes no second marker', { timeout: 120_000 }, async t => {
+  const pod = await createPod(t);
+  const budget = pod.budget('wide');
+  // The provider fails the first *cut* request once (the first request that no longer carries every admitted turn), with
+  // an error Pi retries.
+  const answer = pod.answer;
+  let failed = false;
+  let admitted = 0;
+  pod.answer = (input, options, model) => {
+    if (!failed && markers(input.messages).length < admitted) {
+      failed = true;
+      return fauxAssistantMessage('', { stopReason: 'error', errorMessage: '429 Too Many Requests: the model is at capacity' });
+    }
+    return answer(input, options, model);
+  };
+  let conversationId;
+  let retried;
+  for (let n = 1; n <= 40 && retried === undefined; n += 1) {
+    const seen = pod.requests.length;
+    admitted = n;
+    await pod.turns.put(`turn-retry-${n}`, { sessionId: session, text: filler(n) });
+    conversationId = await conversationOf(pod);
+    for (let waited = 0; waited < 500 && pod.requests.length === seen; waited += 1) await sleep(10);
+    await idle(pod, conversationId);
+    const requests = pod.requests.slice(seen);
+    if (requests.length > 1) retried = { requests, n };
+  }
+  assert.ok(retried, 'the crossing attempt was retried');
+  assert.equal(retried.requests.length, 2, 'one retry, no more');
+  const [first, second] = retried.requests;
+  // The attempt that failed was already cut, and the retry sends the same retained runs: one cut, decided once.
+  assert.ok(markers(first.messages).length < retried.n, 'the failing attempt was already cut');
+  assert.deepEqual(markers(second.messages), markers(first.messages), 'the retry sent the same retained runs');
+  assert.deepEqual(toolNames(second.messages), toolNames(first.messages), 'and the same tool declarations');
+  assert.ok(sizeOf(second.messages) <= sizeOf(first.messages), 'the retry is not larger than the attempt it replaces');
+  assert.equal((await cutMarkers(pod, conversationId)).length, 1, 'one marker for the cut, however many attempts it took');
+  assertNativeRequest(await rendered(pod, conversationId), second.messages);
+});
+
+test('a Blueprint change after a cut writes exactly one prompt patch, and the request is stable after it', { timeout: 120_000 }, async t => {
+  const pod = await createPod(t);
+  let conversationId;
+  let crossing;
+  for (let n = 1; n <= 40 && crossing === undefined; n += 1) {
+    const current = await turn(pod, filler(n));
+    conversationId = current.conversationId;
+    if (markers(current.request.messages).length < n) crossing = { n };
+  }
+  assert.ok(crossing, 'a turn crossed the high-water mark');
+  const cuts = (await cutMarkers(pod, conversationId)).length;
+  // Pi writes one complete baseline after the cut, and every request after it takes the minimal-patch path: the marker is
+  // a real `pi.system` entry, so nothing else is rewritten request after request.
+  const settled = await turn(pod, filler(crossing.n + 1));
+  assertNativeRequest(settled.view, settled.request.messages);
+  const systemsAfterCut = (await entriesOf(pod, conversationId)).filter(entry => entry.kind === 'pi.system'
+    && entry.data?.cut !== true).length;
+
+  // The Conversation's Blueprint changes: Pi's own prompt planner must add one patch and nothing else.
+  pod.blueprint = 'other Fixture blueprint instructions.';
+  const before = (await entriesOf(pod, conversationId)).length;
+  const changed = (await turn(pod, filler(crossing.n + 2))).request.messages;
+  assert.match(JSON.stringify(changed), /other Fixture blueprint instructions/);
+  const entries = await entriesOf(pod, conversationId);
+  const patches = entries.slice(before).filter(entry => entry.kind === 'pi.system');
+  assert.equal(patches.length, 1, 'one prompt entry for the change');
+  assert.equal((entries.filter(entry => entry.kind === 'pi.system' && entry.data?.cut !== true).length), systemsAfterCut + 1);
+  assert.equal((await cutMarkers(pod, conversationId)).length, cuts, 'no new cut for a prompt change');
+  // The next turn sends the same prompt state: no baseline is rewritten again.
+  const next = await turn(pod, filler(crossing.n + 3));
+  const after = (await entriesOf(pod, conversationId)).filter(entry => entry.kind === 'pi.system' && entry.data?.cut !== true).length;
+  assert.equal(after, systemsAfterCut + 1, 'no prompt entry for a request that changed nothing');
+  assertNativeRequest(next.view, next.request.messages);
+  assert.deepEqual(toolNames(next.request.messages), toolNames(changed));
 });
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -354,33 +478,49 @@ test('the whole current run survives a cut, including its tool round and a steer
   const calls = new Set(second.filter(message => message.role === 'assistant')
     .flatMap(message => message.content ?? []).filter(block => block.type === 'toolCall').map(block => block.id));
   for (const message of second) if (message.role === 'toolResult') assert.ok(calls.has(message.toolCallId));
-  assertPrefixCut((await rendered(pod, conversationId)).messages, second);
+  // The cut is a run boundary: its head is the run's own first entry, never the steered message placed inside it.
+  const cuts = await cutMarkers(pod, conversationId);
+  assert.ok(cuts.length >= 1);
+  const runStart = (await entriesOf(pod, conversationId)).find(entry => JSON.stringify(entry.model ?? []).includes(marker(90)));
+  for (const cut of cuts) assert.ok(cut.head <= runStart.id, `cut head ${cut.head} is at or before the run start ${runStart.id}`);
+  assert.deepEqual(markers(requests[1].messages), [marker(90)], 'the run is whole, the history before it is not sent');
 });
 
 // ---------------------------------------------------------------------------------------------------------------
 // The marks of the model actually chosen.
 // ---------------------------------------------------------------------------------------------------------------
 
-test('a smaller model is untouched, and a model inside the range brings its own marks', { timeout: 120_000 }, async t => {
+test('a smaller model stops pruning, and the cut already committed stays applied', { timeout: 120_000 }, async t => {
   const pod = await createPod(t);
   let conversationId;
   for (let n = 1; n <= 12; n += 1) conversationId = (await turn(pod, filler(n))).conversationId;
   const wide = pod.budget('wide');
+  // What the wide model evicted, and the one marker that did it.
+  const retained = markers(pod.requests.at(-1).messages);
+  const evicted = Array.from({ length: 12 }, (_, index) => marker(index + 1)).filter(name => !retained.includes(name));
+  assert.ok(evicted.length > 0, 'the wide model already cut');
+  const cutsBefore = (await cutMarkers(pod, conversationId)).map(entry => entry.id);
+  assert.ok(cutsBefore.length >= 1);
 
   // The owner switches to a 200k model: the cut does not apply, so the admission unmarks the conversation and hands
-  // `pi.agent` back to Pi's own default - exactly what a smaller window had before this policy existed.
+  // `pi.agent` back to Pi's own default - exactly what a smaller window had before this policy existed. The `head` it
+  // already committed is part of the conversation's history, so the active context stays cut: an evicted turn does not
+  // come back just because the policy stopped applying.
   await pod.turns.setProfile(session, 'narrow');
   pod.aim = 'narrow';
   const narrow = await turn(pod, filler(13));
-  assert.ok(sizeOf(narrow.request.messages) > wide.low, 'the request is above the old low mark');
-  assert.deepEqual(markers(narrow.request.messages).length, 13, 'nothing was cut for the smaller model');
-  assert.deepEqual(narrow.request.messages, narrow.view.messages.slice(0, -1));
+  for (const name of evicted) assert.ok(!markers(narrow.request.messages).includes(name), `${name} stays evicted`);
+  assert.equal(markers(narrow.request.messages).at(-1), marker(13), 'the new turn is sent');
+  assert.ok(sizeOf(narrow.request.messages) > wide.low, 'the request is above the old low mark: nothing was pruned for it');
+  assert.deepEqual((await cutMarkers(pod, conversationId)).map(entry => entry.id), cutsBefore, 'no cut for the smaller model');
+  assertNativeRequest(narrow.view, narrow.request.messages);
   assert.equal((await pod.harness.snapshot(AgentDoc, conversationId, context)).compaction, undefined);
   assert.equal((await pod.harness.snapshot(ConversationContext, conversationId, context))?.cut, undefined);
   const narrowSettings = await pod.turns.settings(session);
   assert.equal(narrowSettings.context.window, 200_000);
   assert.equal(narrowSettings.context.high, undefined);
   assert.equal(narrowSettings.context.cut, undefined);
+  assert.equal(await summarised(pod, conversationId), false, 'a smaller window is never fitted by summarising');
 
   // A model inside the range again, smaller than the first: its own usable input sets its own marks.
   await pod.turns.setProfile(session, 'wider');
@@ -393,6 +533,10 @@ test('a smaller model is untouched, and a model inside the range brings its own 
     { window: 600_000, high: wider.high, low: wider.low });
   assert.ok(markers(back.request.messages).length < 14, 'the conversation cuts again under its own marks');
   assert.equal((await pod.harness.snapshot(AgentDoc, conversationId, context)).compaction.enabled, false);
+  // The turns the wide model evicted are still out under the wider model and its own marks: a config or model change
+  // never resurrects one, and never re-decides a cut that is already committed.
+  for (const name of evicted) assert.ok(!markers(back.request.messages).includes(name), `${name} is still out after the switch`);
+  assertNativeRequest(back.view, back.request.messages);
 });
 
 test('a conversation the turn service never admitted is never marked or cut', { timeout: 120_000 }, async t => {
@@ -451,6 +595,7 @@ test('an honest overflow fails explicitly, once, with nothing summarised or dele
   };
   // Two results of the largest tool output Pi keeps: protected content above the whole usable input.
   pod.tool.output = 'c'.repeat(50_000);
+  const cutsBefore = (await cutMarkers(pod, conversationId)).length;
   const seen = pod.requests.length;
   await pod.turns.put('turn-overflow', { sessionId: session, text: `${marker(80)} fixture:echo` });
   for (let waited = 0; waited < 3000 && pod.requests.length < seen + 3; waited += 1) await sleep(10);
@@ -469,7 +614,25 @@ test('an honest overflow fails explicitly, once, with nothing summarised or dele
   const entries = await entriesOf(pod, conversationId);
   assert.ok(entries.some(entry => JSON.stringify(entry.model ?? []).includes(marker(1))), 'the evicted turn is still in history');
   assert.equal(entries.some(entry => entry.kind === 'pi.compaction'), false, 'nothing was summarised');
-  assert.equal((await pod.harness.snapshot(ConversationContext, conversationId, context)).cut, true);
+  const mark = await pod.harness.snapshot(ConversationContext, conversationId, context);
+  assert.equal(mark.cut, true);
+  // The overflow is reported, not left for a failed turn to explain: the request that even the maximal cut could not fit
+  // is a durable record beside the mark, with the size and the budget it missed.
+  assert.ok(Number.isInteger(mark.overflow?.at), 'the request it could not clear is named by its head');
+  assert.ok(mark.overflow.estimate > mark.overflow.usable);
+  const settings = await pod.turns.settings(session);
+  assert.equal(settings.context.overflow, true);
+  // Nothing is retried after the refusal: the run is over, and silence is the proof (a retrying host would have asked
+  // again within the fixture's 20ms backoff, which the 300 idle turns below would have seen).
+  for (let waited = 0; waited < 50; waited += 1) await sleep(20);
+  assert.equal(pod.requests.length, seen + 3, 'an overflow is never retried');
+  // The maximal cut was committed once, at the run's own first entry - everything before the run went, the run itself
+  // stayed whole - and the rounds after it decided nothing new.
+  const cuts = await cutMarkers(pod, conversationId);
+  assert.equal(cuts.length, cutsBefore + 1, 'one maximal cut, no second one for the same run');
+  const runEntry = entries.find(entry => JSON.stringify(entry.model ?? []).includes(marker(80)));
+  assert.equal(cuts.at(-1).head, runEntry.id, 'the head is the run itself');
+  assert.deepEqual(markers(refused), [marker(80)], 'and the run is whole');
 });
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -491,7 +654,31 @@ test('the shipped .50/.10 marks apply to a real 500k model', { timeout: 120_000 
   // The fixed prompt alone is above the low mark here, so one whole turn is as small as an honest request gets.
   assert.deepEqual(crossing.recorded, [marker(crossing.n)]);
   assert.deepEqual(crossing.recorded, Array.from({ length: crossing.recorded.length }, (_, index) => marker(crossing.n - crossing.recorded.length + 1 + index)));
+  // Reporting follows the shipped marks and the model actually pinned; `request` is the projection of the next request,
+  // which is already under the low mark, so nothing more is planned.
   const settings = await pod.turns.settings(session);
   assert.deepEqual({ high: settings.context.high, low: settings.context.low }, { high: 500, low: 100 });
-  assert.equal(typeof settings.context.cut, 'string');
+  // The fixed prompt alone is above this low mark, so the smallest honest request stays above it - and below the high
+  // mark, which is why nothing further is planned.
+  assert.ok(settings.context.request <= settings.context.high);
+  assert.ok(settings.context.request <= pod.budget('tight').usable, 'and it still fits the usable input');
+  assert.equal(settings.context.cut, undefined, 'the committed context needs no further cut');
+  const cuts = await cutMarkers(pod, crossing.conversationId);
+  assert.ok(cuts.length >= 1, 'the shipped marks committed a cut');
+  assert.equal(cuts[0].data.head, cuts[0].head);
+  assert.ok(cuts[0].data.runs >= 1, 'the marker records how many complete runs went');
+  assert.ok(cuts[0].data.estimate <= settings.context.high, 'and the request it reached');
+  assert.equal(await summarised(pod, crossing.conversationId), false);
+  // The retained context grows again under the shipped marks - the provider-after of two further turns is larger than
+  // the one before it, and neither commits a cut - instead of being pinned at one size forever.
+  const sizes = [sizeOf(crossing.request.messages)];
+  const committed = cuts.length;
+  for (let n = crossing.n + 1; n <= crossing.n + 2; n += 1) {
+    const current = await turn(pod, filler(n, 210));
+    sizes.push(sizeOf(current.request.messages));
+    if ((await cutMarkers(pod, crossing.conversationId)).length !== committed) break;
+  }
+  assert.ok(sizes.length >= 3, 'two further turns stayed under the high mark');
+  assert.ok(sizes[1] > sizes[0] && sizes[2] > sizes[1], `the request grows again: ${sizes.join(',')}`);
+  assert.equal((await cutMarkers(pod, crossing.conversationId)).length, committed, 'nothing was cut again');
 });
