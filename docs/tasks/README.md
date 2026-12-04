@@ -106,9 +106,12 @@ One durable path, end to end, for flagged web conversations. Everything below is
    a clear reason and the owner's response stays recorded on the item. A delivery that is only ambiguous - a child that
    has not parked yet, a signal whose acknowledgement was lost - is retried under the same execution and item IDs, and the
    execution's own durable receipt answers a replay instead of it being judged missing.
-7. Every Task event (waiting, response, outcome) is a durable notice scoped to the originating conversation. The chat
-   shows them as recorded notices, and the next orchestrator turn receives undelivered ones once. `list_tasks` and
-   `get_task` remain the authoritative read path; the model never polls to learn that input is needed.
+7. Conversation delivery is partitioned by lineage. A Task's Inbox question or report is a durable notice scoped to the
+   originating conversation: the chat shows it, and the next orchestrator turn receives the undelivered ones once. A
+   root Task's terminal outcome is delivered as one native `manolo.task-update` steer into that conversation, with its
+   receipt naming the Pi submission, not as a second notice line. A descendant Task's outcome, blocked notice and
+   response are worker-only housekeeping: they stay visible in the Tasks view and never enter the Conversation.
+   `list_tasks` and `get_task` remain the authoritative read path; the model never polls to learn that input is needed.
 
 ### Atomic boundaries
 
@@ -272,7 +275,7 @@ installed elsewhere):
 | Messaging Orchestrator relays the Task's Inbox item in the originating thread | **Missing.** Message jobs deliver ordinary replies; Task notices reach the web conversation only. | [`src/relay.mjs`](../../src/relay.mjs#L973) |
 | Task scheduler gates claims, applies dependencies, cancels work, admits triggers | **Partial.** Claims, not-before eligibility, one execution at a time, fencing and cancellation ship. Dependencies and triggers do not. | [`claim`](../../src/task-store.mjs#L243), [`runTask`](../../src/relay.mjs#L1065) |
 | Tasks view groups work by blueprint with execution history | **Shipped** as an additive tab: Scheduled/Queued/Running/Waiting for input, blueprint subgroups, and a History page that the ledger filters and pages by status, blueprint and text. Task detail shows the newest open item first, progress, transcript, outcome, and whether the worker stop is confirmed. Sessions stays for legacy work. | [`src/web/app.js`](../../src/web/app.js#L1315), [`src/web/index.html`](../../src/web/index.html) |
-| Task outcome reaches the conversation without model polling | **Shipped** as durable notices in chat plus one-shot exposure in the next orchestrator turn. No proactive model turn is started, so a conversation with no later turn sees the notice only in the UI. | [`notices`](../../src/task-store.mjs#L434), [`pendingNotices`](../../src/relay.mjs#L1056), [`refreshTaskNotices`](../../src/web/app.js#L1632) |
+| Task outcome reaches the conversation without model polling | **Shipped** as one native `manolo.task-update` steer into the originating Conversation, admitted by the pod's own outbox and receipted against the Pi submission; Inbox questions and reports stay one-shot notices in the next orchestrator turn. | [`taskUpdate`](../../src/worker.mjs#L660), [`pumpConversationOutcomes`](../../src/task-loop.mjs#L113), [`pendingNotices`](../../src/task-store.mjs#L1566) |
 
 `npm test` passes on this checkout, including the fixture relay/worker flow, the ledger unit test, and the Chromium
 Tasks view test.
