@@ -6,8 +6,9 @@
 // every step it calls is idempotent, because a crash between any two of them re-runs the same order on the same rows.
 //
 //   before ingress: repair notices
-//   start:  re-abort -> reconcile intents -> reattach -> tick every intervalMs
-//   tick:   renew or reclaim live leases -> discharge or retry abort debts -> drive owed admissions -> claim new work
+//   start:  re-abort -> reconcile intents -> reattach -> promote child waits -> tick every intervalMs
+//   tick:   renew or reclaim live leases -> discharge or retry abort debts -> drive owed admissions -> promote parked child
+//           waits -> claim new work
 //
 // Nothing here decides that an execution died. A lease expiry only decides what to *ask* Pi, and Pi's own answer - an abort
 // that reports `already_placed`, `aborted` or `settled` - is what authorises a renewal, a re-submission or an outcome
@@ -79,6 +80,25 @@ export function createTaskLoop({ store, tasks, now = Date.now, intervalMs = 500,
     });
   }
 
+  // A parked parent whose child has finished. The pass is the ledger's own bounded reconciliation: only child-wait rows whose
+  // parent is already parked are candidates, and each is woken by the FIFO event its *own scoped* lookup reports, so an Inbox
+  // park, a queued resume or another owner's row can never be selected here. It admits nothing itself - the wake is dispatched
+  // by the ordinary intent pass that follows, from the sequence this pass froze.
+  async function promoteWaits() {
+    const childWaits = store.waits;
+    const events = store.parentEvents;
+    if (typeof childWaits?.promoteChildWaits !== 'function' || typeof events?.pending !== 'function') return [];
+    // A scoped lookup is per row and refuses a row that is no longer its receiver's. One row's silence is not this pass's
+    // answer, so a refusal reads as "no event yet" for that row and the lap continues.
+    const pendingEvent = args => { try { return events.pending(args); } catch { return undefined; } };
+    try {
+      return childWaits.promoteChildWaits({ now: now(), limit, pendingEvent });
+    } catch (error) {
+      onError(error);
+      return [];
+    }
+  }
+
   // New work. The claim is one transaction that mints the execution and records the admission it owes, so this pass only
   // has to hand each claimed row to the executor; a failure there leaves the obligation durable for the next pass.
   async function claimNew() {
@@ -99,6 +119,9 @@ export function createTaskLoop({ store, tasks, now = Date.now, intervalMs = 500,
     }
     await reAbort();
     await reconcileIntents();
+    // Before claims: a parked parent with a pending outcome becomes a queued wake, and the claim below picks it up in this same
+    // pass. Nothing is promoted while the `waiting` row still holds a person's Inbox turn.
+    await promoteWaits();
     await claimNew();
   }
 
@@ -107,6 +130,9 @@ export function createTaskLoop({ store, tasks, now = Date.now, intervalMs = 500,
       await reAbort();
       await reconcileIntents();
       await reattach();
+      // A child that finished while this pod was down is now a pending outcome; promoting it here means the restart re-drives
+      // the wake instead of leaving the parent parked until the first tick.
+      await promoteWaits();
       const beat = () => { if (!paused()) void guarded(tick); };
       // `intervalMs` of 0 means "no tick", the same convention the Inbox drainer uses: the recovery passes above still ran,
       // which is what a test needs when it drives the tick itself.
@@ -127,6 +153,7 @@ export function createTaskLoop({ store, tasks, now = Date.now, intervalMs = 500,
     reAbort,
     reconcileIntents,
     reattach,
+    promoteWaits,
     repairNotices,
     stop() {
       stopping = true;

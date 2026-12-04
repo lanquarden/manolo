@@ -142,20 +142,37 @@ export function installTasks(registry, {
   parentEvents, now = () => Date.now(),
 }) {
   let harness;
-  // The parent-event transport, and the opt-in this slice leaves half-open. A pod is handed `parentEvents` only by the slice
-  // that owns the outbox; nothing here constructs one, so a production worker installs no wait tool at all.
+  // The parent-event transport. The pod now dispatches the wake itself (`dispatchWake` below), so the ledger's own read side
+  // is enough to make the wait installable: this process holds the producer, the consumer and the scheduler, and there is no
+  // second process to lose a message to.
   //
-  // Two methods make a transport *ready*, and both are required. `pending({ taskId, scope, executionId })` names the FIFO
-  // head the wait may watch. `acknowledge({ taskId, executionId, submissionId, seq })` is the atomic ledger acknowledgement
-  // that must be committed with the wake's admission - never before it. Until the wake runtime exists, no transport can
-  // satisfy both, so the ready flag keeps this feature dormant: an Orchestrator that parked behind an event nothing could
-  // deliver would be a Task that never runs again. `read` is optional enrichment and is not consulted.
+  // Three methods make a transport *ready*. `pending({ taskId, scope, executionId })` names the FIFO head the wait may
+  // watch. `read({ taskId, scope, executionId, seq })` rebuilds the exact child terminal a wake hands the model, so a retry
+  // formats the same material from the same sequence. `acknowledge({ taskId, executionId, submissionId, seq })` is the
+  // atomic ledger acknowledgement, and it is only ever sound with the wake's admission - the pod's is literally that write
+  // (`recordAdmission` with `workflowWakeSeq`), which consumes the event, records the Pi submission fence and clears the
+  // frozen sequence together. A pod that has no such ledger (`parentEvents: false`, or a caller-supplied transport) installs
+  // no wait tool at all: an Orchestrator parked behind an event nothing can deliver would be a Task that never runs again.
   const childWaits = store?.waits;
-  const parentEventTransport = [parentEvents, store?.parentEvents].find(candidate =>
-    typeof candidate?.pending === 'function' && typeof candidate?.acknowledge === 'function'
-    && typeof childWaits?.armChildWait === 'function' && typeof childWaits?.completeChildWait === 'function'
-    && typeof childWaits?.getChildWait === 'function');
+  const storeEvents = store?.parentEvents;
+  const podTransport = parentEvents === false || !storeEvents || typeof store?.recordAdmission !== 'function'
+    ? undefined
+    : {
+      pending: args => storeEvents.pending(args),
+      read: args => storeEvents.read(args),
+      acknowledge: ({ taskId, executionId, submissionId, seq }) => store.recordAdmission({
+        taskId, executionId, submissionId, workflowWakeSeq: seq, now: now(),
+      }),
+    };
+  const parentEventTransport = parentEvents === false ? undefined
+    : [parentEvents, podTransport].find(candidate =>
+      typeof candidate?.pending === 'function' && typeof candidate?.acknowledge === 'function'
+      && typeof childWaits?.armChildWait === 'function' && typeof childWaits?.completeChildWait === 'function'
+      && typeof childWaits?.getChildWait === 'function');
   const parentEventLookup = parentEventTransport ? args => parentEventTransport.pending(args) : undefined;
+  // The wake's own read. It is not consulted anywhere else: the wait arms on the FIFO head alone, and only the dispatch that
+  // continues a parked parent rebuilds the child's terminal.
+  const parentEventRead = args => (typeof parentEventTransport?.read === 'function' ? parentEventTransport.read(args) : undefined);
   // A watcher belongs to one admitted submission, not to an execution identity. A continued execution that admits a newer
   // submission therefore always gets its own watcher even while the previous one is still tearing down, and the stale
   // watcher is fenced by the submission it was admitted for.
@@ -1229,6 +1246,38 @@ export function installTasks(registry, {
     return `Task: ${title}\n\n${input}${extra ? `\n\n${extra}` : ''}`;
   }
 
+  // The frozen wake, read as the positive integer the ledger stores. Anything else is no wake: a NULL sequence is an ordinary
+  // intent, and a value that is not a sequence names nothing this process may consume.
+  const wakeSequence = value => {
+    const number = typeof value === 'number' ? value
+      : (typeof value === 'string' && /^[0-9]+$/.test(value) ? Number(value) : NaN);
+    return Number.isSafeInteger(number) && number > 0 ? number : undefined;
+  };
+
+  // The material one wake hands the model: the child's own terminal, bounded and redacted, with the exact provenance the
+  // ledger pinned for that child. Everything here is rebuilt from the scoped read of one sequence, so a retried wake
+  // delivers the same outcome instead of a newer one, and nothing about it is read from Pi's record. The assignment itself is
+  // not repeated: the session the wake continues already holds it, and the child's result is what this run needs.
+  const WAKE_OUTCOME = 1800;
+  const WAKE_PROVENANCE = 600;
+  function wakeText(task, event) {
+    const field = (label, value, max = WAKE_OUTCOME) => value === undefined || value === null
+      ? undefined : `${label}: ${boundedPlain(redact(String(value)), max)}`;
+    const provenance = (label, value) => value === undefined || value === null
+      ? undefined : `${label}: ${boundedPlain(redact(JSON.stringify(value)), WAKE_PROVENANCE)}`;
+    return boundedPlain([
+      `Task: ${boundedPlain(redact(task.title), MAX_TITLE)}`,
+      'A child Task this execution was waiting for has reached a terminal state. Continue this Task from its result.',
+      field('Child Task', event.taskId, MAX_TITLE),
+      field('Child title', event.title, MAX_TITLE),
+      field('Child status', event.status, 32),
+      field('Child outcome', event.summary ?? '(no summary recorded)'),
+      provenance('Child review provenance', event.review),
+      provenance('Child handoff provenance', event.handoff),
+      'Use get_task to read the full child Task, create_task to start follow-up work, or finish when this Task is complete and verified.',
+    ].filter(line => line !== undefined).join('\n'), MAX_TASK);
+  }
+
   // The ledger row is the assignment. It is the only copy that exists now - the relay used to hold one and the worker was
   // told by it - so the shape below is what `dispatch` resolves and nothing else.
   function assignmentFrom(task) {
@@ -1578,6 +1627,127 @@ export function installTasks(registry, {
     }, context);
   }
 
+  // The child-outcome wake: a parent that yielded to child work continues in the session it already owns. The ledger's frozen
+  // sequence is the authority for *what* this execution receives - never Pi's old record, which still holds the submission
+  // that parked - so a retry reads the same event under the same stable requestId instead of selecting a newer one.
+  //
+  // Nothing here starts a conversation. The wake is one fresh submission in the exact existing Pi session of this execution
+  // (`whenBusy: 'reject'`, so a busy session refuses instead of queueing), and the admission's own receipt is the
+  // acknowledgement: `recordAdmission` with `workflowWakeSeq` writes the receipt, the Pi submission fence and the cleared
+  // freeze together. A crash between the Pi commit and that write leaves the wake co-committed in the record, which the retry
+  // below acknowledges instead of admitting a second submission or replaying the run that parked.
+  async function dispatchWake(task, executionId, seq) {
+    const taskId = task.id;
+    const requestId = `task-${taskId}-${executionId}-wake-${seq}`;
+    const defer = () => {
+      store.deferIntent({ taskId, executionId, ms: START_BACKOFF_MS, now: now() });
+      return 'retry';
+    };
+    // The one scoped read of this wake. The ledger refuses an event that belongs to another Task, another execution or
+    // another lineage, and that refusal is a decision: the sequence this row froze can never be delivered, so the Task is
+    // stopped with a stated reason rather than waking on somebody else's child. Nothing is acknowledged either way.
+    let event;
+    try {
+      event = parentEventRead({ taskId, scope: task.scope, executionId, seq });
+    } catch (error) {
+      if (error?.statusCode === 404 || error?.statusCode === 409) {
+        store.reclaimLost({
+          taskId, executionId, now: now(),
+          reason: 'The child outcome this execution woke for is no longer available; the Task was stopped.',
+        });
+        return 'failed';
+      }
+      return defer();
+    }
+    if (!event) return defer();
+    const text = wakeText(task, event);
+    // The exact existing session of this execution, read fresh: a wake continues the child it already started, and a pod that
+    // no longer holds that record has nothing to continue - so the Task stops and the event is left owed, never consumed by
+    // a run nobody can deliver.
+    let existing;
+    try {
+      existing = await harness.snapshot(TaskExecution, taskId, context);
+    } catch {
+      return defer();
+    }
+    const conversationId = existing?.executionId === executionId ? sessionIdentity(existing.conversationId) : undefined;
+    const bound = sessionIdentity(store.task(taskId)?.task_session_id);
+    if (conversationId === undefined || conversationId !== bound) {
+      store.reclaimLost({
+        taskId, executionId, now: now(),
+        reason: 'The Task session this execution woke for is no longer available; the Task was stopped.',
+      });
+      return 'failed';
+    }
+    // Opening the handle is not a liveness check: the commit below rechecks the row, and Pi checks the immutable conversation
+    // identity and its busy state at admit.
+    const conversation = await harness.conversation(conversationId, context);
+    if (!conversation) return defer();
+    const authorised = store.beginAdmission({ taskId, executionId, now: now() });
+    if (!authorised.allowed) {
+      if (authorised.reason === 'cancelled') return 'cancelled';
+      if (authorised.reason === 'finished') return 'finished';
+      return 'refused';
+    }
+    const admission = await harness.commit(async tx => {
+      const execution = await tx.doc(TaskExecution, taskId, null);
+      if (execution.state === 'cancelled') return { refused: 'task_cancelled' };
+      if (execution.executionId !== executionId) return { refused: 'another_execution_current' };
+      // The co-committed replay: Pi already holds this wake's submission under this exact freeze, so the acknowledgement is
+      // the only thing the cut left undone. The submission that parked is never replayed and no second one is placed.
+      if (Number(execution.wakeSeq) === seq && submissionIdentity(execution.submissionId) !== undefined) {
+        return { submissionId: sessionIdentity(execution.submissionId), replay: true };
+      }
+      const run = await tx.doc(TaskRun, conversationId, null);
+      // A cancellation may have committed while this mutation was queued, and a newer wake (or a rebinding) may have replaced
+      // the one this dispatch was built from. Both are read here, under Pi's own serialization, and neither may be overwritten.
+      const target = store.admissionTarget({ taskId, executionId });
+      if (!target.allowed) return { refused: target.reason === 'cancelled' ? 'task_cancelled' : 'not_current' };
+      if (sessionIdentity(target.task.workflow_wake_seq) !== String(seq)) return { refused: 'not_current' };
+      if (sessionIdentity(target.task.task_session_id) !== conversationId) return { refused: 'not_current' };
+      const admitted = await conversation.admit(tx, { type: 'input', content: text, requestId, whenBusy: 'reject' });
+      await configure(tx, conversationId, { compaction: null });
+      // The run `wakeSeq` and the new submission are committed with Pi's admission, so the two facts a retry needs - "this
+      // wake was admitted" and "under this submission" - can never disagree.
+      Object.assign(execution, {
+        taskId, executionId, conversationId, submissionId: admitted, state: 'running', wakeSeq: seq,
+        run: (execution.run ?? 1) + 1,
+      });
+      // The run record is reset with it: the yield that parked this session is over, and a stale park marker would refuse the
+      // wake's own turns as if they were still waiting.
+      delete run.yielded;
+      delete run.itemId;
+      Object.assign(run, { taskId, executionId, state: 'running' });
+      return { submissionId: admitted };
+    }, context);
+    if (admission.refused) {
+      if (admission.refused === 'task_cancelled') return 'cancelled';
+      if (admission.refused === 'not_current') return 'refused';
+      store.reclaimLost({ taskId, executionId, reason: DEFINITIVE_START.get('another_execution_current'), now: now() });
+      return 'failed';
+    }
+    // The acknowledgement. A refused write leaves the event owed and the frozen sequence in place, so the next intent
+    // re-drives the same wake and answers it from the co-committed record above - never with a duplicate or a false ack. Only
+    // a lock is retried; a structural refusal means this row no longer freezes a wake the ledger will receive, and retrying it
+    // would admit again under a sequence nothing can consume.
+    let received;
+    try {
+      received = store.recordAdmission({
+        taskId, executionId, submissionId: admission.submissionId, workflowWakeSeq: seq, now: now(),
+      });
+    } catch (error) {
+      if (isLocked(error)) return 'retry';
+      store.reclaimLost({
+        taskId, executionId, now: now(),
+        reason: 'The child outcome this execution woke for could not be acknowledged; the Task was stopped.',
+      });
+      return 'failed';
+    }
+    if (!received) return 'retry';
+    watch(taskId, executionId, admission.submissionId);
+    return admission.replay ? 'attached' : 'admitted';
+  }
+
   // One owed admission (design §4 T1, T3). The ledger has already decided *that* this execution owes one and *which*
   // identity it is; this only decides whether it is a start, a resume, or the continuation of a blocked execution.
   async function dispatch(task) {
@@ -1609,6 +1779,11 @@ export function installTasks(registry, {
       });
       return { outcome: 'failed' };
     }
+    // A child-outcome wake is dispatched from the ledger's own freeze, never inferred from Pi's record - which still holds the
+    // submission that parked this execution. The branch sits before the generic existing-record path precisely so that an old
+    // run's submission can never be reattached in place of the wake the row froze.
+    const wakeSeq = wakeSequence(target.task?.workflow_wake_seq);
+    if (wakeSeq !== undefined) return { outcome: await dispatchWake(target.task, executionId, wakeSeq) };
     if (record?.executionId === executionId) {
       // Pi's record already carries the tombstone, so nothing is admitted; the conversation's stop is the loop's debt to pay.
       if (record.state === 'cancelled') return { outcome: 'cancelled' };

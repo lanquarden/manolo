@@ -45,8 +45,9 @@ function docs() {
 
 export async function createTaskPod(t, {
   now = POD_T0, scope = 'scope', finishRequired = false, workspaceLost = false, ledger = 'file',
-  // The parent-event transport a slice that owns the outbox would inject. Nothing here builds one, so a pod installs no wait
-  // tool unless a test opts in with a transport that can name a pending event and acknowledge an admission.
+  // The parent-event transport a test may inject instead of the pod's own. A pod now builds the real one from its ledger
+  // (`pending`/`read` + `recordAdmission`), so the wait is installed by default; `parentEvents: false` is the explicit opt-out
+  // a test uses for the dormant pod, and an injected transport still wins so a fake outbox can be exercised.
   parentEvents,
   // The worker's own secret redaction, which every projection in the pod takes as an argument. It is identity here unless a
   // test needs a pod that really redacts something, and it is passed through unchanged so a test cannot drift from it.

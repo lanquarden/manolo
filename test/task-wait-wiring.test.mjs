@@ -81,9 +81,12 @@ test('an exact wait turn parks its settled run instead of spending a corrective'
   assert.deepEqual(pod.pi.admissions.filter(admission => CORRECTIVE.test(admission.content)), []);
 });
 
-test('no ready transport installs no wait tool, and a round that shares the slot never arms', async t => {
-  // Dormant: a pinned Orchestrator that names the wait fails closed before it ever runs, exactly like an unknown tool.
-  const dormant = await createTaskPod(t);
+test('a pod with no wake path installs no wait tool, and a round that shares the slot never arms', async t => {
+  // Dormant: a pod whose parent-event transport is switched off (no producer, no acknowledgement) installs no wait at all, so
+  // a pinned Orchestrator that names the wait fails closed before it ever runs, exactly like an unknown tool. A default pod
+  // now owns the whole wake path itself - producer, scoped read, dispatch and acknowledgement - which is why dormancy is the
+  // explicit opt-out rather than the absence of an injected transport.
+  const dormant = await createTaskPod(t, { parentEvents: false });
   const pin = orchestratorSnapshot();
   const dormantId = dormant.createTask({
     title: 'Dormant', input: 'delegate', finishRequired: true,
@@ -144,11 +147,11 @@ test('a wait key names one call: a replay is stable and a later call arms its ow
 });
 
 test('the wait extension is exposed for exclusion and never selectable by an ordinary Task', async t => {
-  // The worker names this extension in its default/chat exclusions; a dormant pod installs nothing to exclude.
+  // The worker names this extension in its default/chat exclusions; a pod with no wake path installs nothing to exclude.
   assert.equal(TASK_WAIT_EXTENSION, 'manolo-task-wait');
   const ready = await createTaskPod(t, { parentEvents: readyTransport() });
   assert.equal(ready.tasks.waitExtension?.name, TASK_WAIT_EXTENSION);
-  const dormant = await createTaskPod(t);
+  const dormant = await createTaskPod(t, { parentEvents: false });
   assert.equal(dormant.tasks.waitExtension, undefined);
 
   // Ready transport or not, an ordinary pinned Task that names the wait is refused before any session exists.
