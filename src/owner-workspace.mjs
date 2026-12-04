@@ -1,5 +1,6 @@
 /**
- * The delegated owner-workspace API: the worker's answer to `/v1/owner-workspace/{counts,tasks}`.
+ * The delegated owner-workspace API: the worker's answer to `/v1/owner-workspace/...` - the sidebar counts, the Task
+ * list, and the Inbox mockup preview's payload and one picture of it.
  *
  * This module is the *producer* half of `src/owner-workspace-contract.mjs`. It owns everything a delegated UI API needs
  * the pod to own - parsing the query, reading this owner's own state, and projecting it into the browser's shape and
@@ -8,7 +9,7 @@
  * The worker keeps a deliberately tiny adapter for it: bearer authentication and the browser-owner check live in
  * `src/worker.mjs` (they are its principal model, not this API's), and everything after that is one call -
  *
- *     ownerWorkspace.read({ route, method, query, owner })  ->  { status, body, headers? }
+ *     ownerWorkspace.read({ route, params, method, query, owner })  ->  { status, body, headers? }
  *
  * or a `{ statusCode }` error the adapter maps to the worker's own error body. That interface is the stable part: the
  * internals below may change in place, the adapter should not have to.
@@ -18,11 +19,19 @@
  *  - The owner is *asserted*, never parsed from the request, and the scope is derived here from the owner and this
  *    worker's agent. A route cannot name another owner's state, and a caller cannot see whether it exists.
  *  - Bounds are applied before the answer is built, so the wire never carries a longer row than the contract declares.
+ *
+ * The preview routes are where both rules have to hold twice over. The ids come from the path the *contract's* pattern
+ * matched, the item comes from the one query parameter the contract declares, and the ledger resolves all three against
+ * this owner's scope, this Task, this item and the item's own payload before any bytes are encoded. A picture is
+ * answered as a base64 envelope because the generic passthrough carries JSON; the envelope is bounded by the declared
+ * caps before it is built, so a `413` cannot arrive one layer up as a body somebody has to truncate.
  */
 import { BLUEPRINT_ID } from './work-blueprints.mjs';
 import {
-  OWNER_WORKSPACE_LIMITS as LIMITS, OWNER_WORKSPACE_METHOD, OWNER_WORKSPACE_TASK_STATUSES,
+  OWNER_WORKSPACE_LIMITS as LIMITS, OWNER_WORKSPACE_METHOD, OWNER_WORKSPACE_PREVIEW_ITEM_PARAM,
+  OWNER_WORKSPACE_TASK_STATUSES,
 } from './owner-workspace-contract.mjs';
+import { PREVIEW_ASSET_MIMES } from './preview-image.mjs';
 import { TASK_STATUSES } from './view-limits.mjs';
 
 const TASK_ID = /^[0-9a-f]{32}$/;
@@ -148,16 +157,56 @@ export function createOwnerWorkspace({ ledger, inbox, agentId, sessionKey }) {
     };
   }
 
+  // The item a preview read is about. It is the contract's one query parameter, and anything that is not exactly one
+  // 32-hex value - missing, malformed, or sent twice with different values - is the same 404 as an item that is not this
+  // owner's: a caller cannot tell a typo from a stranger's id, and no read has to decide which of two ids it meant.
+  function previewItem(query) {
+    const items = query?.getAll(OWNER_WORKSPACE_PREVIEW_ITEM_PARAM) ?? [];
+    if (items.length !== 1 || !isTaskId(items[0])) throw statusError(404, 'preview not found');
+    return items[0];
+  }
+
+  // One item's mockup preview. The ledger is the authority on everything about it - this owner's scope, the Task, the
+  // item, and a stored payload that still passes the contract's own gate (`storedInboxPreview`) - so a missing item, a
+  // foreign one, an item with no preview and a payload written by an older build are the same answer: no preview.
+  function preview(owner, params, query) {
+    const itemId = previewItem(query);
+    const value = ledger.inboxPreview(scopeOf(owner), params.taskId, itemId);
+    if (!value) throw statusError(404, 'preview not found');
+    return { preview: value };
+  }
+
+  // One picture of that preview, as the JSON envelope the generic passthrough can carry: a type, the two dimensions the
+  // ledger read from the header, the byte count and the bytes as base64. `inboxPreviewAsset` is the whole scoping
+  // answer - the asset exists for this Task, this item's own payload names it, and it is still inside its review window -
+  // so every other combination is one 404. The caps are re-applied here rather than trusted: a row that no longer fits
+  // the declared envelope is not served, half-encoded or truncated.
+  function previewAsset(owner, params, query) {
+    const itemId = previewItem(query);
+    const asset = ledger.inboxPreviewAsset(scopeOf(owner), params.taskId, itemId, params.assetId);
+    if (!asset || !PREVIEW_ASSET_MIMES.includes(asset.mime) || !Buffer.isBuffer(asset.data) ||
+        asset.data.length === 0 || asset.data.length > LIMITS.previewAssetBytes ||
+        !Number.isSafeInteger(asset.width) || !Number.isSafeInteger(asset.height)) {
+      throw statusError(404, 'preview image not found');
+    }
+    const data = asset.data.toString('base64');
+    if (data.length > LIMITS.previewAssetEnvelope) throw statusError(404, 'preview image not found');
+    return { asset: { mime: asset.mime, width: asset.width, height: asset.height, bytes: asset.data.length, data } };
+  }
+
   return {
     // The worker's one call into this API. A known route with the contract's method is answered; any other method on a
     // known route is a 405 that says which method is allowed, and an unknown route is a 404 - the adapter decides the
-    // authentication and the owner, this decides the document.
-    read({ route, method, query, owner }) {
+    // authentication and the owner, this decides the document. `params` are the ids the contract's own path pattern
+    // matched; a route whose pattern matched nothing is not a route and never reaches here.
+    read({ route, params = {}, method, query, owner }) {
       if (method !== OWNER_WORKSPACE_METHOD) {
         return { status: 405, headers: { allow: OWNER_WORKSPACE_METHOD }, body: { error: 'method not allowed' } };
       }
       if (route === 'counts') return { status: 200, body: counts(owner) };
       if (route === 'tasks') return { status: 200, body: tasks(owner, query) };
+      if (route === 'inbox-preview') return { status: 200, body: preview(owner, params, query) };
+      if (route === 'inbox-preview-asset') return { status: 200, body: previewAsset(owner, params, query) };
       return { status: 404, body: { error: 'not found' } };
     },
   };

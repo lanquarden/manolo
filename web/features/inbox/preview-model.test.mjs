@@ -113,7 +113,7 @@ test("a payload that breaks the contract is refused rather than drawn", () => {
 });
 
 test("the preview route is built from the two ids the server sent, and nothing else", () => {
-  assert.equal(previewPath(TASK, ITEM), `/api/tasks/${TASK}/inbox/${ITEM}/preview`);
+  assert.equal(previewPath(TASK, ITEM), `/api/agent-workspace/v1/inbox/${TASK}/preview?item=${ITEM}`);
   // Anything that is not an id cannot become a path: a card cannot name another owner's item by putting one in a URL.
   for (const [taskId, itemId] of [["", ITEM], [TASK, ""], ["../billing", ITEM], [TASK, "../billing"],
     [`${TASK}/`, ITEM], [TASK.toUpperCase(), ITEM], ["a".repeat(31), ITEM]]) {
@@ -163,7 +163,7 @@ test("a stage's labelled pair and a Mermaid block are parsed, and nothing else i
 });
 
 test("a picture's path is the pair the card was rendered for plus an id the payload named", () => {
-  assert.equal(previewAssetPath(TASK, ITEM, ASSET), `/api/tasks/${TASK}/inbox/${ITEM}/preview/${ASSET}`);
+  assert.equal(previewAssetPath(TASK, ITEM, ASSET), `/api/agent-workspace/v1/inbox/${TASK}/preview/${ASSET}?item=${ITEM}`);
   for (const [taskId, itemId, assetId] of [
     ["", ITEM, ASSET], [TASK, "", ASSET], [TASK, ITEM, ""], ["../x", ITEM, ASSET], [TASK, "../x", ASSET],
     [TASK, ITEM, "../x"], [TASK, ITEM, ASSET.toUpperCase()], [TASK, ITEM, "c".repeat(31)],

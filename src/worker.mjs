@@ -985,7 +985,8 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       const inboxRespond = INBOX_RESPOND_PATH.exec(path);
       const countsPath = path === COUNTS_PATH;
       // The delegated owner API is reserved as a prefix: it is matched before the static workspace handlers a relay could
-      // put in front of it, and only its two routes are answered.
+      // put in front of it, and only the routes the contract names are answered. The route is the contract's own
+      // descriptor - a name plus the ids its fixed path pattern matched - so this adapter never parses an id.
       const ownerWorkspace = ownerWorkspaceRoute(path);
       // Both moved with the runtime surface (design §4). They stay worker-authenticated: an execution is the agent's own
       // privileged call, and the owner routes carry the owner the relay asserts.
@@ -1082,10 +1083,14 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         // The delegated owner API: the worker's own state, read through one route a consumer forwards rather than
         // re-projects. Authentication is the ordinary worker bearer token; the owner is asserted by the relay, never chosen
         // by the client; and only a browser owner has a workspace to read - a messaging or device principal has none.
+        // The preview routes are the same read plus one raster: the ledger resolves the ids against this owner's scope
+        // before anything is encoded, and the contract's caps bound the envelope on the way out.
         const owner = ownerOf(req);
         if (!isBrowserOwner(owner)) throw new RequestError(403, 'forbidden');
         const query = new URLSearchParams(new URL(req.url, 'http://local.invalid').search);
-        const answer = delegatedAnswer(() => ownerWorkspaceApi.read({ route: ownerWorkspace, method: req.method, query, owner }));
+        const answer = delegatedAnswer(() => ownerWorkspaceApi.read({
+          route: ownerWorkspace.route, params: ownerWorkspace, method: req.method, query, owner,
+        }));
         for (const [name, value] of Object.entries(answer.headers ?? {})) res.setHeader(name, value);
         return reply(res, answer.status, answer.body);
       }

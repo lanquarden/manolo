@@ -1302,13 +1302,16 @@ function inboxPreviewFixture() {
     if (path === '/v1/workspace/counts') {
       return send({ tasks: { running: 0, paused: 1 }, inbox: { questions: 0, reports: state.items.length - reads.responds.length } });
     }
-    const preview = /^\/v1\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/preview$/.exec(path);
+    // The preview's reads arrive under the delegated prefix the relay forwards: the payload is `…/inbox/<task>/preview`
+    // with the item in the query, and a picture is the fourth segment with the same query. Nothing here answers a path the
+    // relay's own route table would have to know.
+    const preview = /^\/v1\/owner-workspace\/inbox\/([0-9a-f]{32})\/preview$/.exec(path);
     if (preview) {
-      reads.previews.push(preview[2]);
+      reads.previews.push(url.searchParams.get('item'));
       if (req.method !== 'GET') return send({ error: 'method_not_allowed' }, 405);
       // The pod's own 404 for an item with no preview, and one read that fails, so the panel's fallback is exercised.
-      if (preview[2] === ids.broken) return send({ error: 'unavailable' }, 503);
-      if (preview[2] !== ids.mockup) return send({ error: 'not_found' }, 404);
+      if (url.searchParams.get('item') === ids.broken) return send({ error: 'unavailable' }, 503);
+      if (url.searchParams.get('item') !== ids.mockup) return send({ error: 'not_found' }, 404);
       return send({ preview: state.preview });
     }
     const respond = /^\/v1\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/respond$/.exec(path);
@@ -1487,7 +1490,8 @@ function heldPreviewFixture() {
   const holds = [];
   const release = () => holds.shift()?.();
   function handler(req, res) {
-    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const path = url.pathname;
     const send = (payload, code = 200) => {
       res.writeHead(code, { 'content-type': 'application/json' });
       res.end(JSON.stringify(payload));
@@ -1504,19 +1508,21 @@ function heldPreviewFixture() {
       ] });
     }
     if (path === '/v1/workspace/counts') return send({ tasks: { running: 0, paused: 1 }, inbox: { questions: 0, reports: 1 } });
-    if (path === `/v1/tasks/${TASK}/inbox/${ITEM}/preview`) {
-      reads.previews.push(ITEM);
+    // The payload read, under the delegated prefix the relay forwards and with the item in the query.
+    if (path === `/v1/owner-workspace/inbox/${TASK}/preview`) {
+      reads.previews.push(url.searchParams.get('item'));
       holds.push(() => send({ preview }));
       return undefined;
     }
-    const asset = /^\/v1\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/preview\/([0-9a-f]{32})$/.exec(path);
+    // One picture: the same prefix, the asset id as the fourth segment, and the item in the query. The answer is the
+    // bounded JSON envelope the worker builds, never an image body.
+    const asset = /^\/v1\/owner-workspace\/inbox\/([0-9a-f]{32})\/preview\/([0-9a-f]{32})$/.exec(path);
     if (asset) {
-      reads.assets.push(asset[3]);
-      if (asset[1] !== TASK || asset[2] !== ITEM || !bytes.has(asset[3])) return send({ error: 'not_found' }, 404);
-      const data = bytes.get(asset[3]);
-      res.writeHead(200, { 'content-type': 'image/png', 'content-length': data.length, 'cache-control': 'no-store',
-        'x-content-type-options': 'nosniff', 'cross-origin-resource-policy': 'same-origin' });
-      return res.end(data);
+      const assetId = asset[2];
+      reads.assets.push(assetId);
+      if (asset[1] !== TASK || url.searchParams.get('item') !== ITEM || !bytes.has(assetId)) return send({ error: 'not_found' }, 404);
+      const data = bytes.get(assetId);
+      return send({ asset: { mime: 'image/png', width: 4, height: 3, bytes: data.length, data: data.toString('base64') } });
     }
     return send({ error: 'not_found' }, 404);
   }
@@ -1549,7 +1555,7 @@ test('a preview answer that lands while its disclosure is closed draws and fetch
   };
   // The browser's own list of what it asked for, so "nothing was fetched" is the browser's fact and not the page's promise.
   const rendererRequests = () => requests.filter(entry => entry.url.endsWith('/vendor/pele.js'));
-  const pictureRequests = () => requests.filter(entry => /\/preview\/[0-9a-f]{32}$/.test(entry.url));
+  const pictureRequests = () => requests.filter(entry => /\/inbox\/[0-9a-f]{32}\/preview\/[0-9a-f]{32}\?item=/.test(entry.url));
   // The pod's own list, which is a different process from the page: a read the page has already started is not a read the
   // pod has answered yet.
   const until = async (check, label) => {
@@ -1592,7 +1598,7 @@ test('a preview answer that lands while its disclosure is closed draws and fetch
   // requests this browser would have made within a frame or two of the answer.
   await sleep(500);
   assert.equal(await run(`Boolean(${preview}.querySelector('figure'))`), false, 'a closed preview must draw no stage');
-  assert.equal(await run(`Boolean(${preview}.querySelector('img'))`), false, 'a closed preview must hold no picture');
+  assert.equal(await run(`Boolean(${preview}.querySelector('canvas'))`), false, 'a closed preview must hold no picture');
   assert.equal(await run(`Boolean(${preview}.querySelector('[data-mermaid-host]'))`), false, 'a closed preview must mount no diagram');
   assert.equal(await run(`Boolean(${preview}.querySelector('svg'))`), false, 'a closed preview must draw no diagram');
   assert.deepEqual(rendererRequests(), [], 'the renderer must not be imported for a closed preview');
@@ -1605,15 +1611,25 @@ test('a preview answer that lands while its disclosure is closed draws and fetch
   assert.deepEqual(fixture.reads.previews, [fixture.ITEM], 'reopening draws the payload in hand rather than reading it again');
   const stage = `${preview}.querySelector('figure > [role="group"]')`;
   assert.equal(await run(`${stage}.getAttribute('aria-label')`), 'Frame 1: Before');
+  // The picture is drawn on a canvas this component owns, from the JSON envelope: the only request is the stage's own read,
+  // and what it produced are the pixels the pod captured (two flat-colour 4x3 PNGs).
   await wait(`(() => {
-    const images = [...${stage}.querySelectorAll('img')];
-    return images.length === 2 && images.every(image => image.complete && image.naturalWidth > 0);
-  })()`, 'the reopened stage’s pair did not load');
-  assert.deepEqual(await run(`[...${stage}.querySelectorAll('img')].map(image => image.getAttribute('src'))`), [
-    `/api/tasks/${fixture.TASK}/inbox/${fixture.ITEM}/preview/${fixture.before}`,
-    `/api/tasks/${fixture.TASK}/inbox/${fixture.ITEM}/preview/${fixture.after}`,
+    const pictures = [...${stage}.querySelectorAll('canvas[data-preview-picture]')];
+    return pictures.length === 2 && pictures.every(picture => !picture.hidden && picture.width === 4 && picture.height === 3 &&
+      [...picture.getContext('2d').getImageData(1, 1, 1, 1).data].some(channel => channel > 0));
+  })()`, 'the reopened stage’s pair did not draw');
+  assert.deepEqual(await run(`[...${stage}.querySelectorAll('canvas[data-preview-picture]')].map(picture => picture.dataset.previewPicture)`),
+    ['before', 'after']);
+  assert.deepEqual(await run(`[...${stage}.querySelectorAll('canvas[data-preview-picture]')].map(picture => picture.getAttribute('role'))`),
+    ['img', 'img']);
+  assert.deepEqual(await run(`[...${stage}.querySelectorAll('canvas[data-preview-picture]')].map(picture => picture.getAttribute('aria-label'))`), [
+    'Checkout panel before the change',
+    'Checkout panel after the change',
   ]);
   assert.deepEqual([...fixture.reads.assets].sort(), [fixture.before, fixture.after].sort(), 'the reopened stage fetches its own pair');
+  assert.deepEqual(pictureRequests().map(entry => new URL(entry.url).pathname),
+    [fixture.before, fixture.after].map(id => `/api/agent-workspace/v1/inbox/${fixture.TASK}/preview/${id}`),
+    'each side of the pair is read once, under the delegated prefix');
   // The ordinary synthetic diagram is drawn, by the workspace's own renderer, with its source beside it as text.
   await wait(`Boolean(${stage}.querySelector('svg[role="img"]'))`, 'the reopened diagram did not render');
   assert.deepEqual(rendererRequests().map(entry => new URL(entry.url).pathname), ['/vendor/pele.js'],
@@ -1651,7 +1667,8 @@ function chatComparisonFixture(preview) {
   const title = preview.title;
   const reads = { previews: [] };
   function handler(req, res) {
-    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const path = url.pathname;
     const send = (payload, code = 200) => {
       res.writeHead(code, { 'content-type': 'application/json' });
       res.end(JSON.stringify(payload));
@@ -1667,9 +1684,9 @@ function chatComparisonFixture(preview) {
         createdAt: '2026-01-04T09:00:00.000Z' }] });
     }
     if (path === '/v1/workspace/counts') return send({ tasks: { running: 0, paused: 1 }, inbox: { questions: 0, reports: 1 } });
-    const read = /^\/v1\/tasks\/[0-9a-f]{32}\/inbox\/([0-9a-f]{32})\/preview$/.exec(path);
+    const read = /^\/v1\/owner-workspace\/inbox\/[0-9a-f]{32}\/preview$/.exec(path);
     if (read) {
-      reads.previews.push(read[1]);
+      reads.previews.push(url.searchParams.get('item'));
       return req.method === 'GET' ? send({ preview }) : send({ error: 'method_not_allowed' }, 405);
     }
     return send({ error: 'not_found' }, 404);
@@ -1844,7 +1861,8 @@ function imageStageFixture() {
   };
   const reads = { previews: [], assets: [] };
   function handler(req, res) {
-    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const path = url.pathname;
     const send = (payload, code = 200) => {
       res.writeHead(code, { 'content-type': 'application/json' });
       res.end(JSON.stringify(payload));
@@ -1864,22 +1882,23 @@ function imageStageFixture() {
       ] });
     }
     if (path === '/v1/workspace/counts') return send({ tasks: { running: 0, paused: 1 }, inbox: { questions: 0, reports: 2 } });
-    const read = /^\/v1\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/preview$/.exec(path);
+    // The payload and a picture of it, under the delegated prefix the relay forwards: the item is the query parameter, the
+    // picture's id is the fourth segment, and a picture is a JSON envelope rather than an image body.
+    const read = /^\/v1\/owner-workspace\/inbox\/([0-9a-f]{32})\/preview$/.exec(path);
     if (read) {
-      reads.previews.push(read[2]);
-      if (read[1] !== TASK || read[2] !== ITEM) return send({ error: 'not_found' }, 404);
+      reads.previews.push(url.searchParams.get('item'));
+      if (read[1] !== TASK || url.searchParams.get('item') !== ITEM) return send({ error: 'not_found' }, 404);
       return req.method === 'GET' ? send({ preview }) : send({ error: 'method_not_allowed' }, 405);
     }
-    const asset = /^\/v1\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/preview\/([0-9a-f]{32})$/.exec(path);
+    const asset = /^\/v1\/owner-workspace\/inbox\/([0-9a-f]{32})\/preview\/([0-9a-f]{32})$/.exec(path);
     if (asset) {
-      reads.assets.push(asset[3]);
+      const assetId = asset[2];
+      reads.assets.push(assetId);
       // The pod answers only its own pair and only the pictures its payload names; the unresolvable one is a 404, exactly as
       // the ledger answers another owner, another Task, another item or an id it never attached.
-      if (asset[1] !== TASK || asset[2] !== ITEM || !bytes.has(asset[3])) return send({ error: 'not_found' }, 404);
-      const data = bytes.get(asset[3]);
-      res.writeHead(200, { 'content-type': 'image/png', 'content-length': data.length, 'cache-control': 'no-store',
-        'x-content-type-options': 'nosniff' });
-      return res.end(data);
+      if (asset[1] !== TASK || url.searchParams.get('item') !== ITEM || !bytes.has(assetId)) return send({ error: 'not_found' }, 404);
+      const data = bytes.get(assetId);
+      return send({ asset: { mime: 'image/png', width: 4, height: 3, bytes: data.length, data: data.toString('base64') } });
     }
     return send({ error: 'not_found' }, 404);
   }
@@ -1924,7 +1943,7 @@ test('a report’s before/after pairs and its Mermaid diagram render one stage a
   // than of the layout the owner has not asked for yet.
   assert.match(await run(`${preview}.querySelector(':scope > summary').textContent`),
     /Preview[\s\S]*8 frames[\s\S]*8 before\/after pairs/);
-  assert.equal(await run(`Boolean(${preview}.querySelector('img'))`), false, 'an unopened preview holds no picture');
+  assert.equal(await run(`Boolean(${preview}.querySelector('canvas'))`), false, 'an unopened preview holds no picture');
   assert.deepEqual(fixture.reads.previews, [], 'an unopened preview is not read');
   assert.deepEqual(fixture.reads.assets, [], 'and no picture is fetched');
   // The reference and the card carry no alt text and no asset id.
@@ -1937,13 +1956,13 @@ test('a report’s before/after pairs and its Mermaid diagram render one stage a
   await run(`${preview}.querySelector(':scope > summary').click()`);
   await wait(`Boolean(${preview}.querySelector('figure'))`, 'the preview did not open');
   assert.deepEqual(fixture.reads.previews, [fixture.ITEM], 'opening the preview reads it once');
-  // Loaded, not merely present: the pair is fetched by the browser when the stage is drawn, so the test waits for both
-  // decodes and then checks what the origin was asked for.
+  // Drawn, not merely requested: each side of the pair is a canvas the component painted from the JSON envelope, so the test
+  // waits for both surfaces and then checks the pixels the pod captured.
   await wait(`(() => {
-    const images = [...${preview}.querySelectorAll('img')];
-    return images.length === 2 && images.every(image => image.complete && image.naturalWidth > 0);
-  })()`, 'the first stage’s pair did not load');
-  assert.deepEqual(await run(`[...${preview}.querySelectorAll('img')].map(image => [image.naturalWidth, image.naturalHeight])`),
+    const pictures = [...${preview}.querySelectorAll('canvas[data-preview-picture]')];
+    return pictures.length === 2 && pictures.every(picture => !picture.hidden && picture.width > 0 && picture.height > 0);
+  })()`, 'the first stage’s pair did not draw');
+  assert.deepEqual(await run(`[...${preview}.querySelectorAll('canvas[data-preview-picture]')].map(picture => [picture.width, picture.height])`),
     [[4, 3], [4, 3]], 'the bytes the pod served are the pictures on screen');
   assert.deepEqual([...fixture.reads.assets].sort(), [fixture.stages[0].before, fixture.stages[0].after].sort(),
     'only the open stage’s pictures are fetched');
@@ -1955,20 +1974,22 @@ test('a report’s before/after pairs and its Mermaid diagram render one stage a
     label: await run(`${stage}.getAttribute('aria-label')`),
     roles: await run(`[...${pair}].map(element => element.dataset.previewImage)`),
     captions: await run(`[...${pair}].map(element => element.querySelector('figcaption').textContent)`),
-    alts: await run(`[...${pair}].map(element => element.querySelector('img')?.alt ?? null)`),
-    srcs: await run(`[...${pair}].map(element => element.querySelector('img')?.getAttribute('src') ?? null)`),
+    alts: await run(`[...${pair}].map(element => element.querySelector('canvas[data-preview-picture]')?.getAttribute('aria-label') ?? null)`),
+    pictures: await run(`[...${pair}].map(element => {
+      const picture = element.querySelector('canvas[data-preview-picture]');
+      return picture && !picture.hidden ? [picture.width, picture.height] : null;
+    })`),
   });
   const first = await drawn();
   assert.equal(first.label, 'Frame 1: Stage 1: step 1');
   assert.deepEqual(first.roles, ['before', 'after']);
-  // A labelled pair with alt text a reader who cannot see the picture can use, and a request path built only from the pair
-  // the card was rendered for and the id the payload named.
+  // A labelled pair with alt text a reader who cannot see the picture can use, and a request built only from the pair the
+  // card was rendered for and the id the payload named.
   assert.deepEqual(first.captions, ['Before', 'After']);
   assert.deepEqual(first.alts, ['Checkout panel, stage 1, before the change', 'Checkout panel, stage 1, after the change']);
-  assert.deepEqual(first.srcs, [
-    `/api/tasks/${fixture.TASK}/inbox/${fixture.ITEM}/preview/${fixture.stages[0].before}`,
-    `/api/tasks/${fixture.TASK}/inbox/${fixture.ITEM}/preview/${fixture.stages[0].after}`,
-  ]);
+  assert.deepEqual(first.pictures, [[4, 3], [4, 3]], 'the first stage drew the two pictures its own pair names');
+  assert.deepEqual(fixture.reads.assets, [fixture.stages[0].before, fixture.stages[0].after],
+    'and it asked for exactly those two, in that order');
 
   // Side by side on a desktop-width viewport, stacked when the column is narrow: the workspace's layout, decided by the
   // viewport, and nothing the payload can influence.
@@ -1997,9 +2018,9 @@ test('a report’s before/after pairs and its Mermaid diagram render one stage a
   await run(`(() => { const element = ${select}; element.value = '1'; element.dispatchEvent(new Event('change', { bubbles: true })); })()`);
   await wait(`${stage}.getAttribute('aria-label') === 'Frame 2: Stage 2: step 2'`, 'the second stage did not render');
   await wait(`([...${pair}].length === 2 && [...${pair}].every(element => {
-    const image = element.querySelector('img');
-    return image?.complete && image.naturalWidth > 0;
-  }))`, 'the second stage’s pair did not load');
+    const picture = element.querySelector('canvas[data-preview-picture]');
+    return picture && !picture.hidden && picture.width > 0;
+  }))`, 'the second stage’s pair did not draw');
   assert.deepEqual([...fixture.reads.assets].sort(), [
     fixture.stages[0].before, fixture.stages[0].after, fixture.stages[1].before, fixture.stages[1].after,
   ].sort(), 'each stage fetches its own pair, and only when it is drawn');
@@ -2011,8 +2032,10 @@ test('a report’s before/after pairs and its Mermaid diagram render one stage a
   await wait(`${stage}.getAttribute('aria-label') === 'Frame 8: Stage 8: step 8'`, 'the last stage did not render');
   await wait(`Boolean(${pair}[0].querySelector('p'))`, 'the refused picture is worded');
   assert.match(await run(`${pair}[0].innerText`), /could not be loaded/);
-  assert.equal(await run(`Boolean(${pair}[0].querySelector('img'))`), false, 'a refused picture draws no image element');
-  assert.equal(await run(`Boolean(${pair}[1].querySelector('img'))`), true, 'the other side of the pair still draws');
+  assert.equal(await run(`Boolean(${pair}[0].querySelector('canvas[data-preview-picture]:not([hidden])'))`), false,
+    'a refused picture draws no picture');
+  assert.equal(await run(`Boolean(${pair}[1].querySelector('canvas[data-preview-picture]:not([hidden])'))`), true,
+    'the other side of the pair still draws');
   assert.equal(await run(`Boolean(${stage}.querySelector('svg[role="img"]'))`), false,
     'a source the renderer refuses is not replaced by a drawing');
   assert.match(await run(`${stage}.innerText`), /this is not a diagram at all/, 'and the source stays visible as text');
@@ -2070,7 +2093,8 @@ function stageSwitchFixture() {
   };
   const reads = { previews: [], assets: [] };
   function handler(req, res) {
-    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const path = url.pathname;
     const send = (payload, code = 200) => {
       res.writeHead(code, { 'content-type': 'application/json' });
       res.end(JSON.stringify(payload));
@@ -2087,20 +2111,19 @@ function stageSwitchFixture() {
       ] });
     }
     if (path === '/v1/workspace/counts') return send({ tasks: { running: 0, paused: 1 }, inbox: { questions: 0, reports: 1 } });
-    const read = /^\/v1\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/preview$/.exec(path);
+    const read = /^\/v1\/owner-workspace\/inbox\/([0-9a-f]{32})\/preview$/.exec(path);
     if (read) {
-      reads.previews.push(read[2]);
-      if (read[1] !== TASK || read[2] !== ITEM) return send({ error: 'not_found' }, 404);
+      reads.previews.push(url.searchParams.get('item'));
+      if (read[1] !== TASK || url.searchParams.get('item') !== ITEM) return send({ error: 'not_found' }, 404);
       return send({ preview });
     }
-    const picture = /^\/v1\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/preview\/([0-9a-f]{32})$/.exec(path);
+    const picture = /^\/v1\/owner-workspace\/inbox\/([0-9a-f]{32})\/preview\/([0-9a-f]{32})$/.exec(path);
     if (picture) {
-      reads.assets.push(picture[3]);
-      if (picture[1] !== TASK || picture[2] !== ITEM || !bytes.has(picture[3])) return send({ error: 'not_found' }, 404);
-      const data = bytes.get(picture[3]);
-      res.writeHead(200, { 'content-type': 'image/png', 'content-length': data.length, 'cache-control': 'no-store',
-        'x-content-type-options': 'nosniff' });
-      return res.end(data);
+      const assetId = picture[2];
+      reads.assets.push(assetId);
+      if (picture[1] !== TASK || url.searchParams.get('item') !== ITEM || !bytes.has(assetId)) return send({ error: 'not_found' }, 404);
+      const data = bytes.get(assetId);
+      return send({ asset: { mime: 'image/png', width: 4, height: 3, bytes: data.length, data: data.toString('base64') } });
     }
     return send({ error: 'not_found' }, 404);
   }
@@ -2146,8 +2169,8 @@ test('a stage change redraws what belongs to the stage: a healthy pair after an 
   assert.equal(await run(`${stage}.getAttribute('aria-label')`), 'Frame 1: Stage 1: alpha');
 
   const loaded = `([...${pair}].length === 2 && [...${pair}].every((element) => {
-    const image = element.querySelector('img');
-    return image && image.complete && image.naturalWidth > 0;
+    const picture = element.querySelector('canvas[data-preview-picture]');
+    return picture && !picture.hidden && picture.width > 0;
   }))`;
   const diagrams = `([...${stage}.querySelectorAll('svg[role="img"]')].map((svg) => svg.textContent))`;
   const choose = async (at, label) => {
@@ -2159,7 +2182,7 @@ test('a stage change redraws what belongs to the stage: a healthy pair after an 
   await wait(loaded, 'the first stage’s pair did not load');
   await wait(`${diagrams}.length === 1`, 'the first diagram did not render');
   assert.match(await run(`${diagrams}[0]`), /Alpha start/);
-  assert.equal(await run(`${pair}[0].querySelector('img').naturalWidth`), 4, 'the bytes served are the picture drawn');
+  assert.equal(await run(`${pair}[0].querySelector('canvas[data-preview-picture]').width`), 4, 'the bytes served are the picture drawn');
 
   // 2. The adjacent stage, with a *different* diagram. The renderer replaces its fence with a drawing, so this is the case
   //    where a subtree React also reconciled would keep the previous stage's SVG: exactly one diagram, and it is this
@@ -2176,9 +2199,9 @@ test('a stage change redraws what belongs to the stage: a healthy pair after an 
   await choose(2, 'Stage 3: unreadable');
   await wait(`Boolean(${pair}[0].querySelector('p'))`, 'the unreadable picture is not worded');
   assert.match(await run(`${pair}[0].innerText`), /could not be loaded/);
-  assert.equal(await run(`Boolean(${pair}[0].querySelector('img'))`), false);
-  await wait(`Boolean(${pair}[1].querySelector('img')?.complete && ${pair}[1].querySelector('img')?.naturalWidth > 0)`,
-    'the other side of the unreadable stage did not load');
+  assert.equal(await run(`Boolean(${pair}[0].querySelector('canvas[data-preview-picture]:not([hidden])'))`), false);
+  await wait(`Boolean(${pair}[1].querySelector('canvas[data-preview-picture]:not([hidden])'))`,
+    'the other side of the unreadable stage did not draw');
   assert.equal(await run(`${diagrams}.length`), 0, 'a stage with no diagram draws none');
 
   // 4. Back to the first stage: the healthy pair is drawn again. The failure belonged to the picture that failed, so it
@@ -2186,7 +2209,7 @@ test('a stage change redraws what belongs to the stage: a healthy pair after an 
   await choose(0, 'Stage 1: alpha');
   await wait(loaded, 'the first stage’s pair did not come back after a failed stage');
   assert.equal(await run(`${pair}[0].innerText.includes('could not be loaded')`), false, 'no failure wording on a healthy stage');
-  assert.equal(await run(`${pair}[0].querySelector('img').naturalWidth`), 4);
+  assert.equal(await run(`${pair}[0].querySelector('canvas[data-preview-picture]').width`), 4);
   await wait(`${diagrams}.length === 1 && /Alpha start/.test(${diagrams}[0])`, 'the first stage’s diagram did not come back');
 
   // 5. And back to the unreadable stage: its failure is still its own, which is what says the reset is per picture rather
@@ -2194,20 +2217,22 @@ test('a stage change redraws what belongs to the stage: a healthy pair after an 
   await choose(2, 'Stage 3: unreadable');
   await wait(`Boolean(${pair}[0].querySelector('p')) && /could not be loaded/.test(${pair}[0].innerText)`,
     'the unreadable picture is worded again');
-  assert.equal(await run(`Boolean(${pair}[0].querySelector('img'))`), false, 'a refused picture draws no image element');
+  assert.equal(await run(`Boolean(${pair}[0].querySelector('canvas[data-preview-picture]:not([hidden])'))`), false,
+    'a refused picture draws no picture');
 
-  // Each stage asked only for its own pair, and only when it was drawn: the lazy stage read the contract promises, and no
-  // stage's picture is fetched while another stage is on screen. Measured here rather than assumed: a picture the browser
-  // has already decoded is not asked for a second time when its stage comes back (the route answers `no-store`, so nothing
-  // of it survives this document), while the refused id is asked again, because a failed load leaves the browser nothing to
-  // keep and the stage's failure is its own.
+  // Each stage asked only for its own pair, and only while it was on screen: the lazy stage read the contract promises, and
+  // no stage's picture is fetched while another stage is drawn. Measured here rather than assumed: a stage the reader
+  // returns to is a stage drawn again, and a picture is read when its stage is drawn - the read is a `no-store` JSON request,
+  // so nothing of it survives the stage, which is why the first stage reads its pair twice and the second, drawn once, reads
+  // its pair once. The refused id is asked for exactly as often: once per draw, never retried on its own.
   const stage1 = [fixture.stages[0].before, fixture.stages[0].after];
   const stage2 = [fixture.stages[1].before, fixture.stages[1].after];
   const counts = fixture.reads.assets.reduce((all, id) => ({ ...all, [id]: (all[id] ?? 0) + 1 }), {});
   assert.deepEqual(counts, {
-    ...Object.fromEntries([...stage1, ...stage2, fixture.stages[2].after].map(id => [id, 1])),
+    ...Object.fromEntries([...stage1, fixture.stages[2].after].map(id => [id, 2])),
+    ...Object.fromEntries(stage2.map(id => [id, 1])),
     [fixture.MISSING]: 2,
-  }, 'each stage fetches its own pair when it is drawn, and nothing else');
+  }, 'each stage reads its own pair when it is drawn, and nothing else');
   assert.deepEqual(security, []);
   assert.deepEqual(requests.filter(entry => !entry.url.startsWith(base)), [], 'the preview loads nothing outside this origin');
 });
@@ -2265,10 +2290,11 @@ function consecutiveTaskItemsFixture() {
         transcript: [{ role: 'user', text: 'Do the work.' }],
       });
     }
-    const preview = new RegExp(`^/v1/tasks/${TASK}/inbox/([0-9a-f]{32})/preview$`).exec(path);
+    const preview = new RegExp(`^/v1/owner-workspace/inbox/${TASK}/preview$`).exec(path);
     if (preview) {
-      const item = state.items.find(entry => entry.id === preview[1]);
-      reads.previews.push({ item: preview[1], at: Date.now() });
+      const itemId = url.searchParams.get('item');
+      const item = state.items.find(entry => entry.id === itemId);
+      reads.previews.push({ item: itemId, at: Date.now() });
       if (!item) return send({ error: 'not_found' }, 404);
       const answer = () => {
         try { send({ preview: payload(item) }); } catch { /* the browser may already have aborted the read */ }

@@ -13,10 +13,17 @@
 // request and no element that can load, navigate or submit.
 //
 // The reference a card carries is only `{ version, frames, title? }`. The payload is read when the owner opens the
-// disclosure, from the owner-scoped route, so an Inbox list or a Task detail never carries preview bytes - and it is drawn
+// disclosure, from the owner-scoped read, so an Inbox list or a Task detail never carries preview bytes - and it is drawn
 // only while the disclosure is open. A `<details>` keeps its closed children in the document, so a payload that arrives
 // after the owner closed it waits as state: no stage, no picture and no diagram renderer is mounted for a preview that is
 // not on screen, and reopening draws the same payload without reading it again.
+//
+// Both optional additions travel the same way: the payload and one picture of it are read under
+// `/api/agent-workspace/v1/…` - the delegated prefix a relay forwards without knowing its routes - as bounded JSON. The
+// picture is a base64 envelope decoded to pixels on a canvas (`preview-image.ts`), because the workspace's own CSP
+// (`img-src 'self'`) forbids a `blob:` or `data:` image and the relay that sets it is not part of a workspace update. The
+// diagram is bounded source text drawn by the workspace's own Mermaid renderer from the pinned `/vendor/pele.js`, exactly
+// as Chat draws one.
 //
 // Disclosure, frame choice and reading order are the browser's own: `<details>`/`<summary>` for the open control, a native
 // radio group for the frames (arrow keys move between them), and a `<figcaption>` that says what the picture is in words -
@@ -25,6 +32,7 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { enhanceMermaid } from "@/features/chat/mermaid";
 import { failure } from "@/features/tasks/failure";
+import { decodePreviewAsset, parsePreviewAsset } from "@/features/inbox/preview-image";
 import {
   frameCountLabel,
   imageRoleLabel,
@@ -44,6 +52,9 @@ import { isSignInExpired, SIGN_IN_EXPIRED, workspaceRequest } from "@/lib/worksp
 const PANEL_CLASS = "rounded-md border border-border bg-card px-2 py-2 text-card-foreground";
 const BLOCK_TEXT_CLASS = "whitespace-pre-wrap break-words text-sm";
 const BLOCK_LABEL_CLASS = "text-xs font-medium text-muted-foreground";
+// What a stage says when one of its pictures cannot be read or decoded. The stage's text is always drawn, so the sentence
+// points at it rather than leaving a hole where a picture would have been.
+const PICTURE_FAILED = "This picture could not be loaded. The stage’s text above is the whole stage.";
 // The drawing and its source disclosure are the renderer's nodes, so their styles are descendant utilities on the host
 // this component owns - the same rules Chat's Markdown wrapper applies, and the ones the source fence gets when the
 // renderer is unavailable, refuses the source or never arrives.
@@ -137,38 +148,103 @@ function Block({ block, stage }: { block: PreviewBlock; stage: number }) {
 }
 
 // One side of a stage's labelled pair. The picture is requested by the browser when this element is committed - which is
-// when its stage is the one drawn - from the owner-scoped route, and it is the only kind of request an opened preview can
+// when its stage is the one drawn - from the owner-scoped read, and it is the only kind of request an opened preview can
 // make. A read that fails (another owner's id, an item that is gone, a picture the pod refused) leaves the stage's text
 // intact and says so in words; nothing here invents a shape or swaps in a remote image.
 //
-// A failure belongs to the picture that failed, not to this position in the tree. The state records *which asset* failed,
-// and every call site keys this component by the stage and the asset, so the healthy stage after a broken one - or the same
-// stage revisited, or a picture whose error arrives after the reader moved on - draws its picture instead of inheriting a
-// failure that was never its own.
+// The picture arrives as the bounded base64 envelope the delegated prefix carries (`preview-image.ts`), and it is drawn on
+// a canvas this component owns. That is not a style choice: the workspace is served under `default-src 'none'; img-src
+// 'self'`, which forbids a `blob:` or `data:` image URL, and the relay that sets that policy is not part of a UI update - so
+// relaxing it is neither possible here nor wanted. Decoding to pixels needs no URL and no CSP exception: `createImageBitmap`
+// over the validated bytes, a `drawImage`, and the browser has drawn the picture this origin already served as JSON. The
+// canvas is the picture element: it carries the alt text as its accessible name, and it can load, navigate and run nothing.
+//
+// A failure belongs to the picture that failed, not to this position in the tree. The state records *which asset* it
+// belongs to, and every call site keys this component by the stage and the asset, so the healthy stage after a broken one -
+// or the same stage revisited, or a picture whose error arrives after the reader moved on - draws its picture instead of
+// inheriting a failure that was never its own.
+type PictureState =
+  | { for: string; status: "loading" }
+  | { for: string; status: "ready" }
+  | { for: string; status: "failed"; message: string };
+
 function StageImage({ taskId, itemId, role, image }: { taskId: string; itemId: string; role: PreviewImageRole; image: PreviewImage }) {
-  const [failedFor, setFailedFor] = useState<string | null>(null);
   const src = previewAssetPath(taskId, itemId, image.asset);
   const label = imageRoleLabel(role, image);
-  const failed = src !== undefined && failedFor === image.asset;
+  // The read, the decode and the drawing are one effect, and its cleanup is what makes them the stage's own: an effect that
+  // is torn down - a new stage, a new pair, a closed disclosure, an unmount - aborts a request in flight and closes a bitmap
+  // it decoded, so nothing is left to draw into an element that is gone.
+  const [state, setState] = useState<PictureState>({ for: image.asset, status: "loading" });
+  // What this picture's state *is*: a read for this asset, or - the moment the ids stop naming a path this build can
+  // build - a failure, without waiting for an effect to say so.
+  const current: PictureState = src === undefined
+    ? { for: image.asset, status: "failed", message: PICTURE_FAILED }
+    : state.for === image.asset ? state : { for: image.asset, status: "loading" };
+  const canvas = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    if (!src) return undefined;
+    const controller = new AbortController();
+    let live = true;
+    let bitmap: ImageBitmap | undefined;
+    void (async () => {
+      try {
+        const payload = await workspaceRequest<{ asset?: unknown }>(src, { signal: controller.signal });
+        if (!live) return;
+        const asset = parsePreviewAsset(payload.asset);
+        const bytes = decodePreviewAsset(asset);
+        bitmap = await createImageBitmap(new Blob([bytes], { type: asset.mime }));
+        if (!live) return;
+        // The dimensions the pod read from the header are a claim until the decoder agrees: a picture whose pixels are not
+        // the size the envelope declared is not drawn.
+        if (bitmap.width !== asset.width || bitmap.height !== asset.height) throw new Error("Unexpected preview image: size");
+        const target = canvas.current;
+        const context = target?.getContext("2d");
+        if (!target || !context) throw new Error("Unexpected preview image: no surface");
+        target.width = bitmap.width;
+        target.height = bitmap.height;
+        context.drawImage(bitmap, 0, 0);
+        bitmap.close();
+        bitmap = undefined;
+        setState({ for: image.asset, status: "ready" });
+      } catch (error) {
+        if (!live) return;
+        bitmap?.close();
+        bitmap = undefined;
+        setState({
+          for: image.asset,
+          status: "failed",
+          message: isSignInExpired(error) ? SIGN_IN_EXPIRED : PICTURE_FAILED,
+        });
+      }
+    })();
+    return () => {
+      live = false;
+      controller.abort();
+      bitmap?.close();
+      bitmap = undefined;
+    };
+  }, [image.asset, src]);
+
   return (
     <figure className="flex min-w-0 flex-col gap-1" data-preview-image={role}>
       <figcaption className={BLOCK_LABEL_CLASS}>{label}</figcaption>
-      {src && !failed ? (
-        /* eslint-disable-next-line @next/next/no-img-element -- one owner-scoped, no-store capture from this origin; the
-           Next image optimizer needs a server the static export and the relay do not provide. */
-        <img
-          alt={image.alt}
-          className="w-full rounded-md border border-border bg-muted/40"
-          decoding="async"
-          loading="lazy"
-          onError={() => setFailedFor(image.asset)}
-          src={src}
-        />
-      ) : (
+      {/* The canvas is always the element that would hold the picture, and it is hidden until one is drawn, so the ref the
+          decode writes into exists before the answer arrives. `role="img"` with the alt text as its accessible name is what
+          the picture is to a reader who cannot see it. */}
+      <canvas
+        aria-label={image.alt}
+        className="w-full rounded-md border border-border bg-muted/40"
+        data-preview-picture={role}
+        hidden={current.status !== "ready"}
+        ref={canvas}
+        role="img"
+      />
+      {current.status === "failed" ? (
         <p className="rounded-md border border-border bg-muted/40 px-2 py-1.5 text-xs text-muted-foreground">
-          This picture could not be loaded. The stage’s text above is the whole stage.
+          {current.message}
         </p>
-      )}
+      ) : null}
     </figure>
   );
 }

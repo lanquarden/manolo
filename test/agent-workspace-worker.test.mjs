@@ -10,9 +10,9 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { OWNER_HEADER } from '../src/authority.mjs';
 import {
-  OWNER_WORKSPACE_COUNTS_PATH, OWNER_WORKSPACE_FINGERPRINT, OWNER_WORKSPACE_METHOD, OWNER_WORKSPACE_PREFIX,
-  OWNER_WORKSPACE_TASK_ROW_FIELDS, OWNER_WORKSPACE_TASKS_PATH, OWNER_WORKSPACE_VERSION, isOwnerWorkspacePath,
-  ownerWorkspaceRoute,
+  OWNER_WORKSPACE_COUNTS_PATH, OWNER_WORKSPACE_FINGERPRINT, OWNER_WORKSPACE_INBOX_PREFIX, OWNER_WORKSPACE_METHOD,
+  OWNER_WORKSPACE_PREFIX, OWNER_WORKSPACE_TASK_ROW_FIELDS, OWNER_WORKSPACE_TASKS_PATH, OWNER_WORKSPACE_VERSION,
+  isOwnerWorkspacePath, ownerWorkspaceRoute,
 } from '../src/owner-workspace-contract.mjs';
 import { parseTaskListQuery, taskListRow } from '../src/owner-workspace.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
@@ -122,10 +122,19 @@ test('the contract declares the versioned route and the exact browser row', () =
   assert.equal(OWNER_WORKSPACE_VERSION, 1);
   assert.equal(OWNER_WORKSPACE_METHOD, 'GET');
   assert.match(OWNER_WORKSPACE_FINGERPRINT, /^[0-9a-f]{64}$/);
-  assert.equal(ownerWorkspaceRoute(OWNER_WORKSPACE_COUNTS_PATH), 'counts');
-  assert.equal(ownerWorkspaceRoute(OWNER_WORKSPACE_TASKS_PATH), 'tasks');
+  assert.deepEqual(ownerWorkspaceRoute(OWNER_WORKSPACE_COUNTS_PATH), { route: 'counts' });
+  assert.deepEqual(ownerWorkspaceRoute(OWNER_WORKSPACE_TASKS_PATH), { route: 'tasks' });
+  // The Inbox preview's two routes are part of the same namespace and the same pattern language: a 32-hex Task id, the
+  // fixed word `preview`, and one optional 32-hex asset id as the fourth segment. The item is the query parameter, so the
+  // depth a relay forwards never has to grow for a picture.
+  assert.deepEqual(ownerWorkspaceRoute(`${OWNER_WORKSPACE_INBOX_PREFIX}/${'a'.repeat(32)}/preview`),
+    { route: 'inbox-preview', taskId: 'a'.repeat(32) });
+  assert.deepEqual(ownerWorkspaceRoute(`${OWNER_WORKSPACE_INBOX_PREFIX}/${'a'.repeat(32)}/preview/${'b'.repeat(32)}`),
+    { route: 'inbox-preview-asset', taskId: 'a'.repeat(32), assetId: 'b'.repeat(32) });
   // Any other path is not one of this namespace's routes, and the reserved prefix is claimed as a whole.
-  for (const path of ['/v1/tasks', `${OWNER_WORKSPACE_PREFIX}`, `${OWNER_WORKSPACE_TASKS_PATH}/x`, '/v1/owner-workspacex']) {
+  for (const path of ['/v1/tasks', `${OWNER_WORKSPACE_PREFIX}`, `${OWNER_WORKSPACE_TASKS_PATH}/x`, '/v1/owner-workspacex',
+    `${OWNER_WORKSPACE_INBOX_PREFIX}/${'a'.repeat(32)}`, `${OWNER_WORKSPACE_INBOX_PREFIX}/${'a'.repeat(32)}/preview/${'b'.repeat(32)}/x`,
+    `${OWNER_WORKSPACE_INBOX_PREFIX}/${'A'.repeat(32)}/preview`, `${OWNER_WORKSPACE_INBOX_PREFIX}/not-a-task/preview`]) {
     assert.equal(ownerWorkspaceRoute(path), undefined, path);
   }
   assert.equal(isOwnerWorkspacePath(OWNER_WORKSPACE_PREFIX), true);
