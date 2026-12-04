@@ -22,6 +22,11 @@
 // delivered by a wake that never ran. The frozen sequence is overwritten only by a genuinely newer wake, so a replay of the
 // same pending event (the same seq) can never produce a second wake for the current wait.
 //
+// A human Inbox park is the one waiting state this boundary must never move. The item on the row, or an open item under it,
+// is a person's turn and not a child event's: `completeChildWait` refuses rather than waking over it, and refuses a row it
+// finds already `waiting` unless that waiting is this wait's own park (`execution_kind='start'`, no resume item). Timestamps
+// are the ledger's ISO strings, never raw epoch numbers, so a row written here reads like every other row in the store.
+//
 // The event API is not part of this slice. `pendingEvent` is an injected lookup - it receives `{ taskId, scope, executionId }`
 // and returns the FIFO head as `{ seq }`, an array of candidates (the lowest positive `seq` wins), or nothing. Tests supply
 // their own; the outbox producer remains the other slice's.
@@ -73,13 +78,20 @@ export function createChildWaits({ db, pendingEvent = () => undefined }) {
 
   const row = db.prepare('SELECT * FROM task_ledger WHERE id=?');
   const wait = db.prepare('SELECT * FROM task_child_waits WHERE task_id=?');
-  const scan = db.prepare(`SELECT w.*, t.scope AS scope FROM task_child_waits w
+  // The promotion scan is a rowid keyset, not the head of the table: the caller continues after the last row the previous
+  // call looked at, so a run of quiet parks in front of an event delays it by at most one lap instead of forever.
+  const scanAfter = db.prepare(`SELECT w.rowid AS rowid, w.*, t.scope AS scope FROM task_child_waits w
     JOIN task_ledger t ON t.id = w.task_id
     WHERE w.state='waiting' AND t.status='waiting' AND t.execution_id = w.execution_id
       AND t.resume_item_id IS NULL AND t.finish_accepted_at IS NULL
+      AND w.rowid > ?
     ORDER BY w.rowid LIMIT ?`);
   const unsavedChildren = db.prepare(`SELECT count(*) AS count FROM task_ledger
     WHERE scope=? AND parent_session_id=? AND status IN ('queued','running','waiting')`);
+  const openInbox = db.prepare(`SELECT 1 AS open FROM task_inbox_items WHERE task_id=? AND status='open'`);
+  // Process-local by design: a restart starts the lap over, and either way the ticks that follow make progress. It is
+  // advanced only after the transaction commits, so a rolled-back lap is not remembered as examined.
+  let promotionCursor = 0;
 
   const view = record => record && ({
     taskId: record.task_id,
@@ -113,15 +125,17 @@ export function createChildWaits({ db, pendingEvent = () => undefined }) {
 
   // The wake itself: status returns to `queued` for a claim that reuses the SAME execution, and the chosen FIFO sequence is
   // frozen on the parent. `execution_kind='start'` and `resume_item_id=NULL` are what keep this out of the Inbox path: the
-  // next run is a fresh run of the same child, not the delivery of an answer.
+  // next run is a fresh run of the same child, not the delivery of an answer. The resume predicate is part of the write: a
+  // row that has since taken an Inbox item is not this wake's to overwrite, even if a caller forgot to refuse it first.
   function wake(task, record, seq, now) {
+    const stamp = new Date(now).toISOString();
     const changed = db.prepare(`UPDATE task_ledger SET status='queued', workflow_wake_seq=?, claim_at=NULL, claim_expires=NULL,
       next_at=0, resume_item_id=NULL, execution_kind='start', updated_at=?
-      WHERE id=? AND status IN ('running','waiting') AND execution_id=?`)
-      .run(seq, now, task.id, record.execution_id);
+      WHERE id=? AND status IN ('running','waiting') AND execution_id=? AND resume_item_id IS NULL`)
+      .run(seq, stamp, task.id, record.execution_id);
     if (changed.changes !== 1) throw bad(409, 'Task is no longer eligible to wake');
     db.prepare(`UPDATE task_child_waits SET state='woken', wake_seq=?, updated_at=? WHERE task_id=?`)
-      .run(seq, now, task.id);
+      .run(seq, stamp, task.id);
   }
 
   return {
@@ -167,7 +181,8 @@ export function createChildWaits({ db, pendingEvent = () => undefined }) {
     },
 
     // The watcher's write, only after Pi reported this exact run settled. With no pending event the Task parks (`waiting`,
-    // lease released, no resume item); with one it queues immediately under the frozen FIFO sequence.
+    // lease released, no resume item); with one it queues immediately under the frozen FIFO sequence. The submission is
+    // named on every call, replays included, and a Task that holds a person's Inbox turn is refused rather than replaced.
     completeChildWait({ taskId, executionId, submissionId, now = Date.now(), pendingEvent: lookup } = {}) {
       const lookupEvent = lookup ?? pendingEvent;
       return withImmediateTransaction(db, () => {
@@ -177,10 +192,24 @@ export function createChildWaits({ db, pendingEvent = () => undefined }) {
         if (!record) throw bad(409, 'No child wait is armed for this Task');
         if (record.execution_id !== executionId) throw bad(409, 'This child wait belongs to another execution');
         const supplied = identity(submissionId);
-        if (supplied !== undefined && supplied !== record.submission_id) {
+        if (supplied === undefined) throw bad(409, 'A child wait completion must name its submission');
+        if (supplied !== record.submission_id) {
           throw bad(409, 'This child wait belongs to another submission');
         }
         if (TERMINAL.has(task.status)) throw bad(409, 'Task is already terminal');
+        // A human park outranks a child event in both directions: the resume slot names the item an answer resolves, and an
+        // open item is the same fact before the row was rewritten. Neither is ever converted into a child wake.
+        if (task.resume_item_id !== null && task.resume_item_id !== undefined) {
+          throw bad(409, 'This Task is waiting on an Inbox item; a child wait cannot wake it');
+        }
+        if (openInbox.get(taskId)) {
+          throw bad(409, 'This Task has an open Inbox item; a child wait cannot wake it');
+        }
+        // A `waiting` row that is not this wait's own park belongs to somebody else - a stale armed row, a resume intent -
+        // and silence about its origin is never permission to overwrite it.
+        if (task.status === 'waiting' && (record.state !== 'waiting' || task.execution_kind !== 'start')) {
+          throw bad(409, 'This Task is not waiting on a child wait');
+        }
         // A replay answers the wake it already produced, never a newer event.
         if (record.state === 'woken' && record.wake_seq !== null) {
           return { state: 'queued', wakeSeq: Number(record.wake_seq), executionId: record.execution_id, taskId };
@@ -198,25 +227,33 @@ export function createChildWaits({ db, pendingEvent = () => undefined }) {
         }
         if (record.state === 'armed') {
           // Same status the Inbox uses, with no resume item: a response route cannot resolve this row, and a claim cannot
-          // pick it until a pending event wakes it.
+          // pick it until a pending event wakes it. The predicates repeat the fences above so the park itself can never
+          // land on a row that took an item in the same transaction window.
+          const stamp = new Date(now).toISOString();
           db.prepare(`UPDATE task_ledger SET status='waiting', execution_kind='start', resume_item_id=NULL, context=NULL,
             claim_at=NULL, claim_expires=NULL, next_at=0, updated_at=? WHERE id=? AND status='running'`)
-            .run(now, taskId);
-          db.prepare(`UPDATE task_child_waits SET state='waiting', updated_at=? WHERE task_id=?`).run(now, taskId);
+            .run(stamp, taskId);
+          db.prepare(`UPDATE task_child_waits SET state='waiting', updated_at=? WHERE task_id=?`).run(stamp, taskId);
         }
         return { state: 'waiting', wakeSeq: null, executionId, taskId };
       });
     },
 
     // A bounded reconciliation, not a poll of the model: only child-wait rows whose parent is already parked are candidates,
-    // and each is woken only by the FIFO event its own lookup reports. Inbox parks, queued resumes and open rows have no wait
-    // row, so they can never be selected here.
+    // and each is woken only by the FIFO event its own lookup reports. The scan is a keyset lap: this call looks at at most
+    // `limit` candidates starting after the previous lap's last rowid, wrapping once, so quiet parks cannot hide a later
+    // event forever. Inbox parks, queued resumes and open rows have no wait row, so they can never be selected here.
     promoteChildWaits({ now = Date.now(), limit = 8, pendingEvent: lookup } = {}) {
       const lookupEvent = lookup ?? pendingEvent;
       const bounded = Math.min(Math.max(limit, 1), MAX_SCAN);
-      return withImmediateTransaction(db, () => {
+      const lap = withImmediateTransaction(db, () => {
+        const head = scanAfter.all(promotionCursor, bounded);
+        // The head runs off the end of the lap, so fill the remaining budget from the top: those rows are strictly below the
+        // cursor and cannot repeat a row this call already looked at.
+        const tail = head.length < bounded ? scanAfter.all(0, bounded - head.length) : [];
+        const candidates = [...head, ...tail];
         const promoted = [];
-        for (const record of scan.all(bounded)) {
+        for (const record of candidates) {
           const task = row.get(record.task_id);
           if (!task || task.status !== 'waiting' || task.execution_id !== record.execution_id) continue;
           const seq = eventSeq(lookupEvent({ taskId: task.id, scope: task.scope, executionId: task.execution_id, now }));
@@ -224,8 +261,11 @@ export function createChildWaits({ db, pendingEvent = () => undefined }) {
           wake(task, record, seq, now);
           promoted.push({ taskId: task.id, executionId: record.execution_id, wakeSeq: seq });
         }
-        return promoted;
+        const last = candidates[candidates.length - 1];
+        return { promoted, cursor: last === undefined ? 0 : Number(last.rowid) };
       });
+      promotionCursor = lap.cursor;
+      return lap.promoted;
     },
 
     getChildWait(taskId) {

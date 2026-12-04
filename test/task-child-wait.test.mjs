@@ -245,3 +245,140 @@ test('promotion is bounded FIFO across parents and each lookup chooses its lowes
   assert.deepEqual(store.waits.promoteChildWaits({ now: T0 + 2 }), [{ taskId: second.taskId, executionId: second.executionId, wakeSeq: 20 }]);
   assert.equal(raw(second.taskId).workflow_wake_seq, 20);
 });
+
+test('the ledger and the wait row keep the ISO timestamp contract on wake and on park', () => {
+  const { store, raw, pending, parent } = fixture();
+  const waitRow = taskId => store.db.prepare('SELECT * FROM task_child_waits WHERE task_id=?').get(taskId);
+  const run = (owner, now, seq) => {
+    if (seq !== undefined) pending(owner.taskId, [seq]);
+    assert.equal(store.waits.armChildWait({ ...owner, key: `wait-${owner.taskId}`, now: T0 }).createdAt,
+      new Date(T0).toISOString());
+    return store.waits.completeChildWait({ ...owner, now });
+  };
+
+  const parked = parent({ withChild: true });
+  assert.equal(run(parked, T0 + 1500).state, 'waiting');
+  assert.deepEqual([raw(parked.taskId).updated_at, waitRow(parked.taskId).updated_at],
+    [new Date(T0 + 1500).toISOString(), new Date(T0 + 1500).toISOString()]);
+
+  const wokenOwner = parent({ withChild: true });
+  assert.equal(run(wokenOwner, T0 + 2500, 91).state, 'queued');
+  const stamp = new Date(T0 + 2500).toISOString();
+  assert.deepEqual([raw(wokenOwner.taskId).updated_at, waitRow(wokenOwner.taskId).updated_at], [stamp, stamp]);
+
+  // Both writes match the ledger's own ISO strings, not a bare epoch number.
+  for (const value of [raw(parked.taskId).updated_at, waitRow(parked.taskId).created_at, waitRow(wokenOwner.taskId).updated_at]) {
+    assert.match(value, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+  }
+});
+
+test('promotion laps past quiet parks so a later event is never starved', () => {
+  const { store, raw, parent } = fixture();
+  const quiet = [parent({ withChild: true }), parent({ withChild: true }), parent({ withChild: true }), parent({ withChild: true })];
+  const late = parent({ withChild: true });
+  for (const owner of [...quiet, late]) {
+    store.waits.armChildWait({ ...owner, key: `wait-${owner.taskId}`, now: T0 });
+    store.waits.completeChildWait({ ...owner, now: T0 });
+  }
+
+  // Only the last parent has an event; the lookup counts what each lap actually examined.
+  const examined = [];
+  const lookup = ({ taskId }) => {
+    examined.push(taskId);
+    return taskId === late.taskId ? { seq: 31 } : undefined;
+  };
+  const lap = (now) => store.waits.promoteChildWaits({ now, limit: 2, pendingEvent: lookup });
+
+  assert.deepEqual(lap(T0 + 1), [], 'the first lap sees only quiet parks');
+  assert.equal(examined.length, 2, 'one call never examines more than its limit');
+  assert.equal(raw(late.taskId).status, 'waiting');
+  assert.deepEqual(lap(T0 + 2), [], 'the second lap continues after the first instead of restarting');
+  assert.equal(examined.length, 4);
+  assert.deepEqual(lap(T0 + 3), [{ taskId: late.taskId, executionId: late.executionId, wakeSeq: 31 }]);
+  assert.equal(raw(late.taskId).status, 'queued');
+  assert.equal(raw(late.taskId).workflow_wake_seq, 31);
+  assert.deepEqual(quiet.map(owner => raw(owner.taskId).status), ['waiting', 'waiting', 'waiting', 'waiting']);
+  assert.deepEqual(store.waits.promoteChildWaits({ now: T0 + 4 }), [], 'a promoted wait is not promoted again');
+});
+
+test('completion must name the exact submission, including a replay', () => {
+  const { store, raw, pending, parent } = fixture();
+  const owner = parent({ withChild: true });
+  pending(owner.taskId, [55]);
+  store.waits.armChildWait({ ...owner, key: 'wait', now: T0 });
+
+  rejects(() => store.waits.completeChildWait({ taskId: owner.taskId, executionId: owner.executionId, now: T0 }),
+    /must name its submission/);
+  rejects(() => store.waits.completeChildWait({ ...owner, submissionId: '', now: T0 }), /must name its submission/);
+  assert.deepEqual([raw(owner.taskId).status, store.waits.getChildWait(owner.taskId).state, raw(owner.taskId).workflow_wake_seq],
+    ['running', 'armed', null]);
+
+  assert.equal(store.waits.completeChildWait({ ...owner, now: T0 }).wakeSeq, 55);
+  rejects(() => store.waits.completeChildWait({ taskId: owner.taskId, executionId: owner.executionId, now: T0 + 1 }),
+    /must name its submission/);
+  assert.equal(raw(owner.taskId).workflow_wake_seq, 55, 'the refusal writes nothing');
+});
+
+test('an open Inbox item stays open and never obtains a child wake', () => {
+  const { store, raw, pending, parent } = fixture();
+  const owner = parent({ withChild: true });
+  store.waits.armChildWait({ ...owner, key: 'wait', now: T0 });
+
+  // The run opened an Inbox item while its child wait was still armed: the person's turn is now on the row.
+  const parked = store.park({
+    taskId: owner.taskId, executionId: owner.executionId, submissionId: owner.submission,
+    kind: 'question', prompt: 'Which one?', key: 'inbox', now: T0,
+  });
+  pending(owner.taskId, [66]);
+
+  rejects(() => store.waits.completeChildWait({ ...owner, now: T0 + 1 }), /Inbox item/);
+  const held = raw(owner.taskId);
+  assert.deepEqual([held.status, held.execution_kind, held.resume_item_id, held.workflow_wake_seq],
+    ['waiting', 'resume', parked.itemId, null], 'the park is exactly as the person left it');
+  assert.equal(store.waits.getChildWait(owner.taskId).state, 'armed', 'the child wait is not rewritten');
+  assert.equal(store.db.prepare('SELECT status FROM task_inbox_items WHERE id=?').get(parked.itemId).status, 'open');
+  assert.deepEqual(store.waits.promoteChildWaits({ now: T0 + 2 }), [], 'an Inbox park is never a promotion candidate');
+
+  // The response remains the only way out, and it resumes the item rather than a child wake.
+  assert.equal(store.respond('scope', parked.itemId, 'the left one', T0 + 3).taskStatus, 'queued');
+  const resumed = raw(owner.taskId);
+  assert.deepEqual([resumed.execution_kind, resumed.resume_item_id, resumed.workflow_wake_seq], ['resume', parked.itemId, null]);
+});
+
+test('a child-wait replay after the Task moved on to an Inbox item is refused, not reported as queued', () => {
+  const { store, raw, pending, parent } = fixture();
+  const owner = parent({ withChild: true });
+  pending(owner.taskId, [70]);
+  store.waits.armChildWait({ ...owner, key: 'wait', now: T0 });
+  assert.equal(store.waits.completeChildWait({ ...owner, now: T0 }).wakeSeq, 70);
+
+  assert.equal(store.claim(T0 + 1).id, owner.taskId);
+  assert.equal(store.recordAdmission({ taskId: owner.taskId, executionId: owner.executionId, submissionId: 'sub-next', now: T0 + 1 }), true);
+  const parked = store.park({
+    taskId: owner.taskId, executionId: owner.executionId, submissionId: 'sub-next',
+    kind: 'report', prompt: 'Review please', key: 'inbox-next', now: T0 + 2,
+  });
+
+  // The old submission's completion is a replay of a wake that has since been superseded by a person's turn.
+  rejects(() => store.waits.completeChildWait({ ...owner, now: T0 + 3 }), /Inbox item/);
+  assert.deepEqual([raw(owner.taskId).status, raw(owner.taskId).resume_item_id], ['waiting', parked.itemId]);
+  assert.equal(raw(owner.taskId).workflow_wake_seq, 70, 'the frozen sequence is untouched');
+  assert.equal(store.db.prepare('SELECT status FROM task_inbox_items WHERE id=?').get(parked.itemId).status, 'open');
+  assert.equal(store.respond('scope', parked.itemId, null, T0 + 4).taskStatus, 'queued');
+});
+
+test('a waiting row this wait never parked is refused rather than converted', () => {
+  const { store, raw, pending, parent } = fixture();
+  const owner = parent({ withChild: true });
+  store.waits.armChildWait({ ...owner, key: 'wait', now: T0 });
+  pending(owner.taskId, [80]);
+
+  // A stale armed row from a prior submission can be left beside a ledger that is already parked some other way. Its own
+  // state says it never made that park, so it has no claim on the row.
+  store.db.prepare("UPDATE task_ledger SET status='waiting', execution_kind='start', resume_item_id=NULL WHERE id=?").run(owner.taskId);
+
+  rejects(() => store.waits.completeChildWait({ ...owner, now: T0 + 1 }), /not waiting on a child wait/);
+  assert.deepEqual([raw(owner.taskId).status, raw(owner.taskId).workflow_wake_seq, store.waits.getChildWait(owner.taskId).state],
+    ['waiting', null, 'armed']);
+  assert.deepEqual(store.waits.promoteChildWaits({ now: T0 + 2 }), [], 'an armed row is not a promotion candidate either');
+});
