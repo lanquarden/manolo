@@ -613,3 +613,130 @@ test('a workspace lost on resume blocks the delivery and then resumes the same e
   await worker.end();
   assert.doesNotMatch(worker.log(), /Task request failed|Unhandled|AssertionError/);
 });
+
+test('an Orchestrator Task launched from a Conversation delegates to a child Task, and every refusal holds', { timeout: 180_000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'manolo-orchestrator-flow-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const bundles = join(root, 'bundles');
+  await mkdir(bundles, { recursive: true });
+  await writeFile(join(bundles, 'IDENTITY.md'), 'You are a Task agent.\n');
+  await writeFile(join(bundles, 'manifest.json'), JSON.stringify({
+    version: 1,
+    blueprints: {
+      general: {
+        description: 'Generic Task', role: 'task', files: ['IDENTITY.md'],
+        tools: ['finish', 'post_inbox', 'report_progress'],
+      },
+      orchestrator: {
+        description: 'Orchestrator Task', role: 'task', orchestrator: true, files: ['IDENTITY.md'],
+        tools: ['create_task', 'finish', 'post_inbox', 'report_progress'],
+      },
+    },
+  }));
+
+  const token = secret();
+  const password = secret();
+  const workerData = join(root, 'worker');
+  const relayData = join(root, 'relay');
+  const configPath = join(root, 'relay.json');
+  // The worker starts first, so it reaches the relay's internal listener through a stable local forwarder whose target is
+  // filled in once the relay is up.
+  let internal = 'http://127.0.0.1:1';
+  const proxy = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    try {
+      const response = await fetch(internal + req.url, {
+        method: req.method,
+        headers: Object.fromEntries(Object.entries(req.headers)
+          .filter(([name]) => ['authorization', 'content-type', 'idempotency-key', 'x-manolo-owner', 'x-manolo-admission'].includes(name))),
+        body: Buffer.concat(chunks),
+      });
+      res.writeHead(response.status, { 'content-type': 'application/json' });
+      res.end(await response.text());
+    } catch {
+      res.writeHead(503).end();
+    }
+  }).listen(0, '127.0.0.1');
+  await once(proxy, 'listening');
+  t.after(() => proxy.close());
+  const worker = start(t, 'worker', {
+    MANOLO_AGENT_ID: 'canary', MANOLO_AGENT_TOKEN: token, MANOLO_DATA_DIR: workerData,
+    MANOLO_MODE: 'fixture', PORT: '0', MANOLO_BLUEPRINTS_DIR: bundles,
+    MANOLO_RELAY_URL: addr(proxy.address().port), MANOLO_FIXTURE_TOOLS: '1',
+  });
+  const workerUrl = addr(await worker.port(/worker listening on (\d+)/));
+  await writeFile(configPath, JSON.stringify({
+    agents: { canary: { url: workerUrl, tokenEnv: 'CANARY_TOKEN' } },
+    owners: { owner: { agent: 'canary', passwordEnv: 'OWNER_PASSWORD' } }, routes: [], inbox: [],
+  }));
+  const relay = start(t, 'relay', {
+    CANARY_TOKEN: token, OWNER_PASSWORD: password, MANOLO_RELAY_CONFIG: configPath,
+    MANOLO_DATA_DIR: relayData, MANOLO_WORK_SESSION_AGENT: 'canary', PORT: '0', MANOLO_INTERNAL_PORT: '0',
+  });
+  const web = addr(await relay.port(/web listening on .*:(\d+)/));
+  internal = addr(await relay.port(/internal listening on .*:(\d+)/));
+  const auth = basic('owner', password);
+  const ledger = () => {
+    const db = new DatabaseSync(join(workerData, 'harness.sqlite'));
+    db.exec('PRAGMA busy_timeout = 5000');
+    try { return db.prepare('SELECT * FROM task_ledger').all(); } finally { db.close(); }
+  };
+  const tasksOf = async () => {
+    const response = await request(web, '/api/tasks', auth);
+    assert.equal(response.status, 200, await response.clone().text());
+    const payload = await response.json();
+    return [...payload.active, ...payload.history];
+  };
+  const launch = async (id, args) => {
+    const response = await request(web, '/api/turns', auth, 'POST', { id, text: fixtureTool('create_task', args) }, mutation);
+    assert.equal(response.status, 200, await response.clone().text());
+  };
+  const named = async title => (await tasksOf()).find(entry => entry.title === title);
+
+  // Root Conversation -> Orchestrator Task -> a normal child Task. The child's own model turn names a Blueprint and finishes.
+  await launch('orchestrated-root', {
+    title: 'Orchestrated', blueprint: 'orchestrator',
+    task: fixtureTool('create_task', { title: 'Child work', task: 'fixture:finish', blueprint: 'general' }),
+  });
+  const child = await until(async () => (await named('Child work'))?.status === 'done' && named('Child work'), 'the delegated child finishes');
+  const parent = await until(async () => named('Orchestrated'), 'the Orchestrator Task exists');
+  assert.equal(child.id !== parent.id, true);
+  const rows = ledger();
+  const parentRow = rows.find(row => row.id === parent.id);
+  const childRow = rows.find(row => row.id === child.id);
+  // The two relations are distinct and exact: the parent came from a Conversation and owns its own Pi session, and the
+  // child names that session, not the Conversation, as its parent.
+  assert.ok(parentRow.parent_session_id, 'a root Task records the Conversation it came from');
+  assert.ok(parentRow.task_session_id, 'the Orchestrator Task bound its own conversation');
+  assert.notEqual(parentRow.parent_session_id, parentRow.task_session_id);
+  assert.equal(childRow.parent_session_id, parentRow.task_session_id);
+  // The child inherits the parent's recorded origin (the relay-scoped turn key) instead of inventing one.
+  assert.equal(childRow.origin_turn_id, parentRow.origin_turn_id);
+  assert.ok(childRow.origin_turn_id);
+  assert.equal(childRow.blueprint_id, 'general');
+
+  // An ordinary Task cannot delegate: its Blueprint never gains the orchestrator extension, so the call is not offered and
+  // no row is written for the title it asked for.
+  await launch('ordinary-root', {
+    title: 'Ordinary delegate', blueprint: 'general',
+    task: fixtureTool('create_task', { title: 'Must not exist', task: 'fixture:finish', blueprint: 'general' }),
+  });
+  await until(async () => ['done', 'failed'].includes((await named('Ordinary delegate'))?.status) && named('Ordinary delegate'), 'the ordinary Task ends');
+  assert.equal(await named('Must not exist'), undefined);
+
+  // An Orchestrator Task may not start another Orchestrator: the ledger refuses, and nothing is queued.
+  await launch('nested-root', {
+    title: 'Nested orchestrator', blueprint: 'orchestrator',
+    task: fixtureTool('create_task', { title: 'Nested child', task: 'fixture:finish', blueprint: 'orchestrator' }),
+  });
+  await until(async () => ['done', 'failed'].includes((await named('Nested orchestrator'))?.status) && named('Nested orchestrator'), 'the nested attempt ends');
+  assert.equal(await named('Nested child'), undefined);
+  // Two roots were pinned as Orchestrators (one per web turn) and the refused attempt added no third.
+  assert.equal(ledger().filter(row => row.blueprint_id === 'orchestrator').length, 2);
+  assert.equal(ledger().some(row => row.title === 'Nested child'), false);
+
+  await relay.end();
+  await worker.end();
+  assert.doesNotMatch(worker.log(), /Unhandled|AssertionError/);
+});

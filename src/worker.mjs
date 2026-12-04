@@ -18,7 +18,8 @@ import { RemoteEnvError, WorkspaceTarget, createRemoteTargets, installWorkspaceT
 import { McpConfigError } from './mcp-config.mjs';
 import { RUNTIME_NAME, createWorkerDevice } from './worker-device.mjs';
 import { installWorkSessions, WORK_PARENT_RULES } from './work-sessions.mjs';
-import { installTasks, TASK_PARENT_RULES, TaskWorkspace } from './task-tools.mjs';
+import { installTasks, TASK_PARENT_RULES, TASK_WAIT_EXTENSION, TaskWorkspace } from './task-tools.mjs';
+import { installToolGuard } from './tool-guard.mjs';
 import { createSubscriptionUsage } from './subscription-usage.mjs';
 import { BLUEPRINT_ID, loadWorkBlueprints } from './work-blueprints.mjs';
 import { openTaskGit } from './task-git.mjs';
@@ -45,6 +46,9 @@ import { connectWorkerUpdate } from './worker-update-control.mjs';
 import { workspaceBundle, workspacePublicKey, WORKSPACE_PATH } from './workspace-release.mjs';
 import { openWorkspaceSelection } from './workspace-artifact.mjs';
 import { selectNotices, stampCarried } from './task-notices.mjs';
+import {
+  taskUpdateContent, taskUpdateDestination, taskUpdateEntry, taskUpdateOutcome, taskUpdateRequestId,
+} from './task-update.mjs';
 import { toolActivity } from './live-tool-activity.mjs';
 import { clip, toolTranscript } from './tool-transcript.mjs';
 import { conversationUsage, modelLabel, stepUsage, totalUsage } from './model-usage.mjs';
@@ -123,7 +127,9 @@ const Identity = defineDoc({ kind: 'manolo.identity', scope: 'session', version:
 function index(kind) {
   return defineDocFamily({ kind, scope: 'session', version: 1, family: true, initial: () => ({}), checkpointWhen: () => true });
 }
-const Sessions = index('manolo.sessions');
+// The owner's own session mapping. Exported as a document token, not a capability: a test names the conversation an
+// admitted turn was filed under, and nothing outside this module can admit through it.
+export const Sessions = index('manolo.sessions');
 const Turns = index('manolo.turns');
 
 class ConfigurationError extends Error {}
@@ -636,6 +642,52 @@ export function turnService(harness, model, thinkingLevel, instructions, redact,
       observed.submissionId = turn.submissionId;
       observed.noticeReceipt = turn.noticeReceipt;
       return status(id, turn);
+    },
+    // Orchestrator-to-Conversation Task updates (design §6). The scheduler and its outbox follow separately; this is the
+    // seam they call, and it is deliberately neither a route nor a model tool: the only callers are this pod's own code.
+    //
+    // What it is not: a user turn. No `Turns` row is written, so an update never gains a turn's runtime authority, never
+    // appears in the owner's turn history, and never carries a relay admission token. What it is: a Pi input admitted with
+    // `whenBusy: 'steer'`, so a running turn reads it after its in-flight tool batch and before its next request, and an
+    // idle conversation starts a run for it. `onAbort: 'keep'` because a machine event is not something its sender can take
+    // back: an aborted turn must not silently drop the outcome the owner is waiting for.
+    //
+    // The destination comes from this pod's own `Sessions` document, never from the caller's data: the owning web session
+    // key is server-derived, the expected Pi conversation id must match it exactly, and a room or a session without Tasks
+    // is refused. The event id is Pi's `requestId`, so a retry after a reopen finds the submission it already admitted and
+    // returns that same identity for the outbox to acknowledge; a retry carrying different fields keeps the first
+    // admission, because the identity, not the payload, is what a replay resolves.
+    async taskUpdate({ sessionId, conversationId, eventId, outcome } = {}) {
+      if (typeof sessionId !== 'string' || !ID.test(sessionId)) throw new RequestError(400, 'invalid task update');
+      if (!Number.isSafeInteger(conversationId) || conversationId < 1) throw new RequestError(400, 'invalid task update');
+      let requestId, update;
+      try {
+        requestId = taskUpdateRequestId(eventId);
+        update = taskUpdateOutcome(outcome, redact);
+      } catch {
+        // The refusal is this method's own, not a detail of the malformed field: an internal caller learns the class.
+        throw new RequestError(400, 'invalid task update');
+      }
+      const content = taskUpdateContent(update);
+      const entry = taskUpdateEntry(requestId, update);
+      // A read-only pre-check, so a refusal never opens a handle on a conversation the caller named. The commit below
+      // re-reads the same document, because Pi serialises that read with every other admission of this session.
+      const known = taskUpdateDestination(await harness.snapshot(Sessions, sessionId, context), conversationId);
+      if (known) throw new RequestError(409, known);
+      // Opening a handle is read-only; it is not authority to admit. An unknown conversation answers nothing.
+      const conversation = await harness.conversation(conversationId, context);
+      if (!conversation) throw new RequestError(409, 'task update destination conversation mismatch');
+      const { submissionId } = await harness.commit(async tx => {
+        const session = await tx.doc(Sessions, sessionId, null);
+        const refused = taskUpdateDestination(session, conversationId);
+        if (refused) throw new RequestError(409, refused);
+        return {
+          submissionId: await conversation.admit(tx, {
+            type: 'input', content, requestId, whenBusy: 'steer', onAbort: 'keep', entry,
+          }),
+        };
+      }, context);
+      return { eventId: requestId, conversationId, submissionId };
     },
   };
 }
@@ -1599,6 +1651,9 @@ async function main() {
   // ungoverned work-session child with no tools, repository, finish, or profile policy.
   const legacyWorkBlueprints = new Map([...taskBlueprints].filter(([, blueprint]) => blueprint.legacy === true));
   const registry = createRegistry();
+  // A machine-only run may not dispatch tools. Installed before `Harness.open()` and left in the worker's default selection,
+  // it guards every conversation this worker runs without writing any conversation's agent document.
+  const toolGuard = installToolGuard(registry);
   // The shell never receives a credential, whatever the operator lists.
   for (const name of [credentialEnv, 'MANOLO_AGENT_TOKEN']) {
     if (name !== undefined && cfg.bashEnv.includes(name)) {
@@ -1730,6 +1785,9 @@ async function main() {
     if (Array.isArray(blueprint.tools)) {
       const available = new Map(registry.snapshot().tools()
         .filter(entry => entry.extension.name !== 'manolo-task-orchestrator')
+        // The Orchestrator's yield is selectable only by an exact pinned Orchestrator (see `toolsFor`), never by a chat
+        // manifest, even on a pod that installed the wait extension because a parent-event transport is ready.
+        .filter(entry => entry.extension.name !== TASK_WAIT_EXTENSION)
         .map(entry => [entry.tool.name, entry.tool]));
       tools = blueprint.tools.map(name => {
         const tool = available.get(name);
@@ -1740,8 +1798,10 @@ async function main() {
     return { profiles: resolved, selection: { revision: blueprint.revision, instructions: blueprint.instructions,
       model: selectedModel, thinkingLevel: selectedThinking, ...(tools !== undefined && { tools }) } };
   }
-  // The task extensions are opt-in per conversation like the work-session extension: the default selection omits them.
-  const orchestrationNames = new Set([workSessions.extension.name, tasks.orchestrator.name, tasks.worker.name]);
+  // The task extensions are opt-in per conversation like the work-session extension: the default selection omits them. The
+  // wait extension is installed only when a parent-event transport is ready, so it is named here only when it exists.
+  const orchestrationNames = new Set([workSessions.extension.name, tasks.orchestrator.name, tasks.worker.name,
+    ...(tasks.waitExtension ? [tasks.waitExtension.name] : [])]);
   const db = await openNodeSqliteDatabase(join(cfg.dataDir, 'harness.sqlite'));
   await db.exec('PRAGMA synchronous = FULL');
   // One volume, one writer: the turn store lives in the worker's own database, beside the harness's stores, so a
@@ -1814,6 +1874,7 @@ async function main() {
   }
   workSessions.attach(harness);
   tasks.attach(harness);
+  toolGuard.attach(harness);
   const readSkillSection = async (selection, input) => {
     const revision = globalContext.activeRevision();
     const invokedSkill = /^\s*\/skill:([a-z0-9-]{1,64})(?=\s|$)/.exec(input)?.[1];
@@ -1824,14 +1885,18 @@ async function main() {
   const runtimeStop = new AbortController();
   const maintenance = process.connected && process.env.MANOLO_WORKER_SUPERVISED === '1'
     ? { enabled: false, paused: true, writes: 0, inbox: 0 } : undefined;
+  // The pod's one turn service, bound here because two callers in this process need it: the HTTP/Inbox surface below, and
+  // the scheduler's Conversation-outcome outbox. Neither gets a second instance, so an update lands through exactly the seam a
+  // route would use - same destination check, same steer admission, same Pi identity - without a relay or a token.
+  const turns = turnService(harness, model, thinkingLevel, cfg.instructions, redact, runtimeExec, workSessions.extension, tasks.orchestrator,
+    readSkillSection, conversationSelection, models,
+    subscriptionUsage && '\n\nBefore choosing Task profiles for a batch of requested work, check subscription_usage for headroom and reset deadlines.',
+    // Documents are only useful to an agent whose own file tools can read the workspace. With coding tools off, the
+    // attachment is refused before anything is written, and the relay tells the sender why instead of naming a path
+    // nobody can open.
+    cfg.codingTools ? createDocumentStore({ workspaceDir: cfg.workspaceDir, remoteTargets }) : undefined);
   const server = httpWorker(
-    turnService(harness, model, thinkingLevel, cfg.instructions, redact, runtimeExec, workSessions.extension, tasks.orchestrator,
-      readSkillSection, conversationSelection, models,
-      subscriptionUsage && '\n\nBefore choosing Task profiles for a batch of requested work, check subscription_usage for headroom and reset deadlines.',
-      // Documents are only useful to an agent whose own file tools can read the workspace. With coding tools off, the
-      // attachment is refused before anything is written, and the relay tells the sender why instead of naming a path
-      // nobody can open.
-      cfg.codingTools ? createDocumentStore({ workspaceDir: cfg.workspaceDir, remoteTargets }) : undefined),
+    turns,
     workSessions, tasks, cfg.token, mcp,
     () => {
       const revision = globalContext.activeRevision();
@@ -1876,6 +1941,13 @@ async function main() {
   // started below, after `harness.resume()`, because Pi's own resume replay is what step 2's tombstone has to fence.
   const taskLoop = createTaskLoop({
     store: ledger, tasks, intervalMs: cfg.taskTickMs,
+    // The Conversation's outbox (design §6): the ledger names a terminal root that is still owed to the Conversation it came
+    // from, and this pod's own turn service admits it there. `eventId` is the ledger's stable id and Pi's `requestId`, so a
+    // retry after a lost acknowledgement resolves the submission that already accepted it; the returned submission is the
+    // receipt the ledger stores. No route, relay or token is involved, and the event lends no user authority: it is not a
+    // turn and cannot reconfigure the conversation.
+    conversationOutcome: ({ sessionId, conversationId, eventId, outcome }) =>
+      turns.taskUpdate({ sessionId, conversationId, eventId, outcome }),
     onError: () => console.error('Manolo task scheduler pass failed.'),
     paused: () => maintenance?.paused,
   });

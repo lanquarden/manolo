@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { BACKGROUND_CONTEXT, withAbortSignal } from '@earendil-works/chord/context';
 import { AssistantEntry, configure, defineDocFamily, defineExtension, defineTool, LiveDoc } from '@earendil-works/pi-durable';
 import app from '../package.json' with { type: 'json' };
+import { placedUserInput } from './run-inputs.mjs';
 import { BLUEPRINT_ID, TASK_CATALOG_LIMIT, TASK_PROFILE_LIMIT } from './work-blueprints.mjs';
 
 const workIndex = kind => defineDocFamily({ kind, scope: 'session', version: 1, family: true, initial: () => ({}), checkpointWhen: () => true });
@@ -82,13 +83,14 @@ export function installWorkSessions(registry, { cfg, model, thinkingLevel, Turns
   }));
   let harness;
 
-  // The authority and owner come from the placed input of this tool's exact run, not its arguments or the most recently
-  // admitted turn. The slot check binds this lookup to the current tool task, including on replay.
+  // The authority and owner come from the owner's placed input of this tool's exact run, not its arguments or the most
+  // recently admitted turn. The slot check binds this lookup to the current tool task, including on replay, and the input
+  // is read by identity (src/run-inputs.mjs) so a Task update sharing the run is ignored instead of hiding the owner.
   async function parentTurn(tx, api) {
     const { run, tools } = await tx.doc(LiveDoc, api.conversationId);
-    if (run?.inputs.length === 1 && tools?.some(slot => slot.taskId === api.taskId)) {
-      const input = await tx.submission(run.inputs[0]);
-      if (input?.type === 'input' && input.status === 'placed' && input.conversationId === api.conversationId && input.requestId) {
+    if (tools?.some(slot => slot.taskId === api.taskId)) {
+      const input = await placedUserInput(tx, api.conversationId, run?.inputs);
+      if (input) {
         const turn = await tx.doc(Turns, input.requestId, null);
         if (turn.workSessions === true && turn.submissionId === input.id && turn.conversationId === api.conversationId) {
           return { id: input.requestId, turn };

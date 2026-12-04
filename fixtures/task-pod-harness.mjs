@@ -45,6 +45,10 @@ function docs() {
 
 export async function createTaskPod(t, {
   now = POD_T0, scope = 'scope', finishRequired = false, workspaceLost = false, ledger = 'file',
+  // The parent-event transport a test may inject instead of the pod's own. A pod now builds the real one from its ledger
+  // (`pending`/`read` + `recordAdmission`), so the wait is installed by default; `parentEvents: false` is the explicit opt-out
+  // a test uses for the dormant pod, and an injected transport still wins so a fake outbox can be exercised.
+  parentEvents,
   // The worker's own secret redaction, which every projection in the pod takes as an argument. It is identity here unless a
   // test needs a pod that really redacts something, and it is passed through unchanged so a test cannot drift from it.
   redact = text => text,
@@ -133,14 +137,27 @@ export async function createTaskPod(t, {
         return get(def, id);
       },
       // The child's final answer, resolved back to the conversation it was answered in: `readResult` compares the entry's
-      // conversation with the submission's own, so the fake has to answer for the conversation the caller asks about.
-      entry: async (_def, entryId) => {
+      // conversation with the submission's own, so the fake has to answer for the conversation the caller asks about. A
+      // one-argument read is the placed input's own entry (`src/run-inputs.mjs`); this fixture never places an internal Task
+      // update in a run, so that entry is the owner's `pi.user` entry and the input is real.
+      entry: async (def, entryId) => {
+        if (entryId === undefined) {
+          const owner = [...pi.submissions.values()].find(candidate => candidate.entry === def);
+          return owner ? { id: def, conversationId: owner.conversationId, kind: 'pi.user' } : undefined;
+        }
         const record = [...pi.submissions.values()].find(candidate => candidate.settled?.answer === entryId);
         return record
           ? { conversationId: record.conversationId, model: [{ role: 'assistant', content: [{ type: 'text', text: 'from the child' }] }] }
           : undefined;
       },
-      submission: async id => pi.submissions.get(id) && { type: 'input', id, status: pi.submissions.get(id).state, conversationId: pi.submissions.get(id).conversationId, requestId: 'request' },
+      submission: async id => {
+        const record = pi.submissions.get(id);
+        if (!record) return undefined;
+        return {
+          type: 'input', id, status: record.state, conversationId: record.conversationId,
+          requestId: record.requestId ?? 'request', entry: record.entry ?? `entry-${id}`,
+        };
+      },
       createConversation: async () => { const id = `conversation-${pi.conversations.size + 1}`; pi.addConversation(id); return { id }; },
     }),
     conversation: async id => pi.conversations.get(id),
@@ -179,7 +196,7 @@ export async function createTaskPod(t, {
   function open() {
     store = openTaskStore(ledger === 'file' ? new DatabaseSync(path) : new DatabaseSync(':memory:'));
     tasks = installTasks(createRegistry(), {
-      store, cfg: { agentId: 'agent' }, redact, now: () => clock.now, Turns,
+      store, cfg: { agentId: 'agent' }, redact, now: () => clock.now, Turns, parentEvents,
       scopeOfTurn: () => ({ owner: 'owner', scope }),
       scopeOfOwner: owner => ({ owner, scope }),
       taskGit: {

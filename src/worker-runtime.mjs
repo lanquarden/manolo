@@ -8,6 +8,7 @@ import { DEFAULT_COMPACTION_POLICY, defineDoc, defineExtension, defineTool, Live
 import { createBashTool, createEditTool, createReadTool, createWriteTool } from '@earendil-works/pi-durable/tools';
 import { WORK_TOOL_NAMES } from './work-sessions.mjs';
 import { withRetryableInterruptions } from './model-retry.mjs';
+import { placedUserInput } from './run-inputs.mjs';
 
 // The model list is bounded by bytes, not by entry count: dropping its tail could deny a pinned model the proxy still serves.
 const MAX_PROXY_CATALOG_BYTES = 512 * 1024;
@@ -564,18 +565,19 @@ export function runtimeScopeOf(access, submission) {
 // re-derives the turn from this worker's store, verifies the stored token against that row, and refuses anything whose
 // turn is no longer running.
 //
-// Which turn, though, is not the conversation's newest admission: it is the submission of this tool call's own run. A
-// conversation can hold a running turn and a queued follow-up at once, and reading "the latest scope" would hand the new
-// turn's authority to the running one's tool call. So the lookup is the same shape the work-session tools use: the run's
-// placed input, and only while it answers exactly one, bound to this tool task's own slot so a replay reads the same
-// submission. Anything else - two inputs, an unplaced input, no slot for this task - resolves nothing and the call is
-// refused.
+// Which turn, though, is not the conversation's newest admission: it is the owner's submission of this tool call's own
+// run. A conversation can hold a running turn and a queued follow-up at once, and reading "the latest scope" would hand
+// the new turn's authority to the running one's tool call. So the lookup is the same shape the work-session and Task tools
+// use: the run's single real placed input, resolved by identity (src/run-inputs.mjs) so a Task update steered into the run
+// is ignored, bound to this tool task's own slot so a replay reads the same submission. Anything else - no slot for this
+// task, two real inputs, an unplaced or unknown input, or an update-only run - resolves nothing and the call is refused.
 async function runtimeScopeFor(api, context) {
   const live = await api.snapshot(LiveDoc, api.conversationId, context);
-  const inputs = live?.run?.inputs;
-  if (!Array.isArray(inputs) || inputs.length !== 1) return undefined;
-  if (!live.tools?.some(slot => slot.taskId === api.taskId)) return undefined;
-  return runtimeScopeOf(await api.snapshot(RuntimeAccess, api.conversationId, context), inputs[0]);
+  if (!live?.tools?.some(slot => slot.taskId === api.taskId)) return undefined;
+  // Submissions and their entries are table records, so they are read through the tool's serialized commit.
+  const input = await api.commit(tx => placedUserInput(tx, api.conversationId, live?.run?.inputs), context);
+  if (!input) return undefined;
+  return runtimeScopeOf(await api.snapshot(RuntimeAccess, api.conversationId, context), input.id);
 }
 
 export function installRuntimeTools(registry, { execute }) {
