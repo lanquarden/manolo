@@ -7,6 +7,7 @@ import {
   MAX_PREVIEW_BLOCKS, MAX_PREVIEW_BYTES, MAX_PREVIEW_CAPTION, MAX_PREVIEW_FRAME_BLOCKS, MAX_PREVIEW_FRAMES, MAX_PREVIEW_TEXT,
   PREVIEW_VERSION, inboxPreviewSummary, normaliseInboxPreview, storedInboxPreview,
 } from '../src/inbox-preview.mjs';
+import { OWNER_WORKSPACE_LIMITS } from '../src/owner-workspace-contract.mjs';
 import { OMITTED_PAYLOAD_ARGUMENT, PAYLOAD_ARGUMENTS, REFUSED_PAYLOAD_DETAIL, conversationTranscript, toolTranscript } from '../src/tool-transcript.mjs';
 import { toolActivity } from '../src/live-tool-activity.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
@@ -596,6 +597,17 @@ test('the pod and the workspace agree on the preview contract', async () => {
     const pod = (await import('../src/inbox-preview.mjs'))[name];
     assert.equal(browser[name], pod, `${name} must be the same on both sides`);
   }
+  // A picture is the same contract in its own file on each side (`src/preview-image.mjs`, `web/…/preview-image.ts`): the
+  // three inert raster types and the four caps the pod refuses on are the ones the browser refuses on, and the base64
+  // budget the browser applies is the one the contract's envelope declares.
+  const picture = await import('../web/features/inbox/preview-image.ts');
+  const podPicture = await import('../src/preview-image.mjs');
+  assert.deepEqual([...picture.PREVIEW_ASSET_MIMES], [...podPicture.PREVIEW_ASSET_MIMES]);
+  for (const name of ['MAX_PREVIEW_ASSET_BYTES', 'MAX_PREVIEW_ASSET_SIDE', 'MAX_PREVIEW_ASSET_PIXELS']) {
+    assert.equal(picture[name], podPicture[name], `${name} must be the same on both sides`);
+  }
+  assert.equal(OWNER_WORKSPACE_LIMITS.previewAssetBytes, podPicture.MAX_PREVIEW_ASSET_BYTES);
+  assert.equal(picture.MAX_PREVIEW_ASSET_BASE64, 4 * Math.ceil(podPicture.MAX_PREVIEW_ASSET_BYTES / 3));
 
   const agreed = mockup();
   assert.deepEqual(browser.parsePreview(agreed), normaliseInboxPreview(agreed));

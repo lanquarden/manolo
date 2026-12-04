@@ -1302,13 +1302,16 @@ function inboxPreviewFixture() {
     if (path === '/v1/workspace/counts') {
       return send({ tasks: { running: 0, paused: 1 }, inbox: { questions: 0, reports: state.items.length - reads.responds.length } });
     }
-    const preview = /^\/v1\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/preview$/.exec(path);
+    // The preview's reads arrive under the delegated prefix the relay forwards: the payload is `…/inbox/<task>/preview`
+    // with the item in the query, and a picture is the fourth segment with the same query. Nothing here answers a path the
+    // relay's own route table would have to know.
+    const preview = /^\/v1\/owner-workspace\/inbox\/([0-9a-f]{32})\/preview$/.exec(path);
     if (preview) {
-      reads.previews.push(preview[2]);
+      reads.previews.push(url.searchParams.get('item'));
       if (req.method !== 'GET') return send({ error: 'method_not_allowed' }, 405);
       // The pod's own 404 for an item with no preview, and one read that fails, so the panel's fallback is exercised.
-      if (preview[2] === ids.broken) return send({ error: 'unavailable' }, 503);
-      if (preview[2] !== ids.mockup) return send({ error: 'not_found' }, 404);
+      if (url.searchParams.get('item') === ids.broken) return send({ error: 'unavailable' }, 503);
+      if (url.searchParams.get('item') !== ids.mockup) return send({ error: 'not_found' }, 404);
       return send({ preview: state.preview });
     }
     const respond = /^\/v1\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/respond$/.exec(path);
@@ -1487,7 +1490,8 @@ function heldPreviewFixture() {
   const holds = [];
   const release = () => holds.shift()?.();
   function handler(req, res) {
-    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const path = url.pathname;
     const send = (payload, code = 200) => {
       res.writeHead(code, { 'content-type': 'application/json' });
       res.end(JSON.stringify(payload));
@@ -1504,19 +1508,21 @@ function heldPreviewFixture() {
       ] });
     }
     if (path === '/v1/workspace/counts') return send({ tasks: { running: 0, paused: 1 }, inbox: { questions: 0, reports: 1 } });
-    if (path === `/v1/tasks/${TASK}/inbox/${ITEM}/preview`) {
-      reads.previews.push(ITEM);
+    // The payload read, under the delegated prefix the relay forwards and with the item in the query.
+    if (path === `/v1/owner-workspace/inbox/${TASK}/preview`) {
+      reads.previews.push(url.searchParams.get('item'));
       holds.push(() => send({ preview }));
       return undefined;
     }
-    const asset = /^\/v1\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/preview\/([0-9a-f]{32})$/.exec(path);
+    // One picture: the same prefix, the asset id as the fourth segment, and the item in the query. The answer is the
+    // bounded JSON envelope the worker builds, never an image body.
+    const asset = /^\/v1\/owner-workspace\/inbox\/([0-9a-f]{32})\/preview\/([0-9a-f]{32})$/.exec(path);
     if (asset) {
-      reads.assets.push(asset[3]);
-      if (asset[1] !== TASK || asset[2] !== ITEM || !bytes.has(asset[3])) return send({ error: 'not_found' }, 404);
-      const data = bytes.get(asset[3]);
-      res.writeHead(200, { 'content-type': 'image/png', 'content-length': data.length, 'cache-control': 'no-store',
-        'x-content-type-options': 'nosniff', 'cross-origin-resource-policy': 'same-origin' });
-      return res.end(data);
+      const assetId = asset[2];
+      reads.assets.push(assetId);
+      if (asset[1] !== TASK || url.searchParams.get('item') !== ITEM || !bytes.has(assetId)) return send({ error: 'not_found' }, 404);
+      const data = bytes.get(assetId);
+      return send({ asset: { mime: 'image/png', width: 4, height: 3, bytes: data.length, data: data.toString('base64') } });
     }
     return send({ error: 'not_found' }, 404);
   }
@@ -1549,7 +1555,7 @@ test('a preview answer that lands while its disclosure is closed draws and fetch
   };
   // The browser's own list of what it asked for, so "nothing was fetched" is the browser's fact and not the page's promise.
   const rendererRequests = () => requests.filter(entry => entry.url.endsWith('/vendor/pele.js'));
-  const pictureRequests = () => requests.filter(entry => /\/preview\/[0-9a-f]{32}$/.test(entry.url));
+  const pictureRequests = () => requests.filter(entry => /\/inbox\/[0-9a-f]{32}\/preview\/[0-9a-f]{32}\?item=/.test(entry.url));
   // The pod's own list, which is a different process from the page: a read the page has already started is not a read the
   // pod has answered yet.
   const until = async (check, label) => {
@@ -1592,7 +1598,7 @@ test('a preview answer that lands while its disclosure is closed draws and fetch
   // requests this browser would have made within a frame or two of the answer.
   await sleep(500);
   assert.equal(await run(`Boolean(${preview}.querySelector('figure'))`), false, 'a closed preview must draw no stage');
-  assert.equal(await run(`Boolean(${preview}.querySelector('img'))`), false, 'a closed preview must hold no picture');
+  assert.equal(await run(`Boolean(${preview}.querySelector('canvas'))`), false, 'a closed preview must hold no picture');
   assert.equal(await run(`Boolean(${preview}.querySelector('[data-mermaid-host]'))`), false, 'a closed preview must mount no diagram');
   assert.equal(await run(`Boolean(${preview}.querySelector('svg'))`), false, 'a closed preview must draw no diagram');
   assert.deepEqual(rendererRequests(), [], 'the renderer must not be imported for a closed preview');
@@ -1605,15 +1611,25 @@ test('a preview answer that lands while its disclosure is closed draws and fetch
   assert.deepEqual(fixture.reads.previews, [fixture.ITEM], 'reopening draws the payload in hand rather than reading it again');
   const stage = `${preview}.querySelector('figure > [role="group"]')`;
   assert.equal(await run(`${stage}.getAttribute('aria-label')`), 'Frame 1: Before');
+  // The picture is drawn on a canvas this component owns, from the JSON envelope: the only request is the stage's own read,
+  // and what it produced are the pixels the pod captured (two flat-colour 4x3 PNGs).
   await wait(`(() => {
-    const images = [...${stage}.querySelectorAll('img')];
-    return images.length === 2 && images.every(image => image.complete && image.naturalWidth > 0);
-  })()`, 'the reopened stage’s pair did not load');
-  assert.deepEqual(await run(`[...${stage}.querySelectorAll('img')].map(image => image.getAttribute('src'))`), [
-    `/api/tasks/${fixture.TASK}/inbox/${fixture.ITEM}/preview/${fixture.before}`,
-    `/api/tasks/${fixture.TASK}/inbox/${fixture.ITEM}/preview/${fixture.after}`,
+    const pictures = [...${stage}.querySelectorAll('canvas[data-preview-picture]')];
+    return pictures.length === 2 && pictures.every(picture => !picture.hidden && picture.width === 4 && picture.height === 3 &&
+      [...picture.getContext('2d').getImageData(1, 1, 1, 1).data].some(channel => channel > 0));
+  })()`, 'the reopened stage’s pair did not draw');
+  assert.deepEqual(await run(`[...${stage}.querySelectorAll('canvas[data-preview-picture]')].map(picture => picture.dataset.previewPicture)`),
+    ['before', 'after']);
+  assert.deepEqual(await run(`[...${stage}.querySelectorAll('canvas[data-preview-picture]')].map(picture => picture.getAttribute('role'))`),
+    ['img', 'img']);
+  assert.deepEqual(await run(`[...${stage}.querySelectorAll('canvas[data-preview-picture]')].map(picture => picture.getAttribute('aria-label'))`), [
+    'Checkout panel before the change',
+    'Checkout panel after the change',
   ]);
   assert.deepEqual([...fixture.reads.assets].sort(), [fixture.before, fixture.after].sort(), 'the reopened stage fetches its own pair');
+  assert.deepEqual(pictureRequests().map(entry => new URL(entry.url).pathname),
+    [fixture.before, fixture.after].map(id => `/api/agent-workspace/v1/inbox/${fixture.TASK}/preview/${id}`),
+    'each side of the pair is read once, under the delegated prefix');
   // The ordinary synthetic diagram is drawn, by the workspace's own renderer, with its source beside it as text.
   await wait(`Boolean(${stage}.querySelector('svg[role="img"]'))`, 'the reopened diagram did not render');
   assert.deepEqual(rendererRequests().map(entry => new URL(entry.url).pathname), ['/vendor/pele.js'],
@@ -1651,7 +1667,8 @@ function chatComparisonFixture(preview) {
   const title = preview.title;
   const reads = { previews: [] };
   function handler(req, res) {
-    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const path = url.pathname;
     const send = (payload, code = 200) => {
       res.writeHead(code, { 'content-type': 'application/json' });
       res.end(JSON.stringify(payload));
@@ -1667,9 +1684,9 @@ function chatComparisonFixture(preview) {
         createdAt: '2026-01-04T09:00:00.000Z' }] });
     }
     if (path === '/v1/workspace/counts') return send({ tasks: { running: 0, paused: 1 }, inbox: { questions: 0, reports: 1 } });
-    const read = /^\/v1\/tasks\/[0-9a-f]{32}\/inbox\/([0-9a-f]{32})\/preview$/.exec(path);
+    const read = /^\/v1\/owner-workspace\/inbox\/[0-9a-f]{32}\/preview$/.exec(path);
     if (read) {
-      reads.previews.push(read[1]);
+      reads.previews.push(url.searchParams.get('item'));
       return req.method === 'GET' ? send({ preview }) : send({ error: 'method_not_allowed' }, 405);
     }
     return send({ error: 'not_found' }, 404);
@@ -1844,7 +1861,8 @@ function imageStageFixture() {
   };
   const reads = { previews: [], assets: [] };
   function handler(req, res) {
-    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const path = url.pathname;
     const send = (payload, code = 200) => {
       res.writeHead(code, { 'content-type': 'application/json' });
       res.end(JSON.stringify(payload));
@@ -1864,22 +1882,23 @@ function imageStageFixture() {
       ] });
     }
     if (path === '/v1/workspace/counts') return send({ tasks: { running: 0, paused: 1 }, inbox: { questions: 0, reports: 2 } });
-    const read = /^\/v1\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/preview$/.exec(path);
+    // The payload and a picture of it, under the delegated prefix the relay forwards: the item is the query parameter, the
+    // picture's id is the fourth segment, and a picture is a JSON envelope rather than an image body.
+    const read = /^\/v1\/owner-workspace\/inbox\/([0-9a-f]{32})\/preview$/.exec(path);
     if (read) {
-      reads.previews.push(read[2]);
-      if (read[1] !== TASK || read[2] !== ITEM) return send({ error: 'not_found' }, 404);
+      reads.previews.push(url.searchParams.get('item'));
+      if (read[1] !== TASK || url.searchParams.get('item') !== ITEM) return send({ error: 'not_found' }, 404);
       return req.method === 'GET' ? send({ preview }) : send({ error: 'method_not_allowed' }, 405);
     }
-    const asset = /^\/v1\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/preview\/([0-9a-f]{32})$/.exec(path);
+    const asset = /^\/v1\/owner-workspace\/inbox\/([0-9a-f]{32})\/preview\/([0-9a-f]{32})$/.exec(path);
     if (asset) {
-      reads.assets.push(asset[3]);
+      const assetId = asset[2];
+      reads.assets.push(assetId);
       // The pod answers only its own pair and only the pictures its payload names; the unresolvable one is a 404, exactly as
       // the ledger answers another owner, another Task, another item or an id it never attached.
-      if (asset[1] !== TASK || asset[2] !== ITEM || !bytes.has(asset[3])) return send({ error: 'not_found' }, 404);
-      const data = bytes.get(asset[3]);
-      res.writeHead(200, { 'content-type': 'image/png', 'content-length': data.length, 'cache-control': 'no-store',
-        'x-content-type-options': 'nosniff' });
-      return res.end(data);
+      if (asset[1] !== TASK || url.searchParams.get('item') !== ITEM || !bytes.has(assetId)) return send({ error: 'not_found' }, 404);
+      const data = bytes.get(assetId);
+      return send({ asset: { mime: 'image/png', width: 4, height: 3, bytes: data.length, data: data.toString('base64') } });
     }
     return send({ error: 'not_found' }, 404);
   }
@@ -1924,7 +1943,7 @@ test('a report’s before/after pairs and its Mermaid diagram render one stage a
   // than of the layout the owner has not asked for yet.
   assert.match(await run(`${preview}.querySelector(':scope > summary').textContent`),
     /Preview[\s\S]*8 frames[\s\S]*8 before\/after pairs/);
-  assert.equal(await run(`Boolean(${preview}.querySelector('img'))`), false, 'an unopened preview holds no picture');
+  assert.equal(await run(`Boolean(${preview}.querySelector('canvas'))`), false, 'an unopened preview holds no picture');
   assert.deepEqual(fixture.reads.previews, [], 'an unopened preview is not read');
   assert.deepEqual(fixture.reads.assets, [], 'and no picture is fetched');
   // The reference and the card carry no alt text and no asset id.
@@ -1937,13 +1956,13 @@ test('a report’s before/after pairs and its Mermaid diagram render one stage a
   await run(`${preview}.querySelector(':scope > summary').click()`);
   await wait(`Boolean(${preview}.querySelector('figure'))`, 'the preview did not open');
   assert.deepEqual(fixture.reads.previews, [fixture.ITEM], 'opening the preview reads it once');
-  // Loaded, not merely present: the pair is fetched by the browser when the stage is drawn, so the test waits for both
-  // decodes and then checks what the origin was asked for.
+  // Drawn, not merely requested: each side of the pair is a canvas the component painted from the JSON envelope, so the test
+  // waits for both surfaces and then checks the pixels the pod captured.
   await wait(`(() => {
-    const images = [...${preview}.querySelectorAll('img')];
-    return images.length === 2 && images.every(image => image.complete && image.naturalWidth > 0);
-  })()`, 'the first stage’s pair did not load');
-  assert.deepEqual(await run(`[...${preview}.querySelectorAll('img')].map(image => [image.naturalWidth, image.naturalHeight])`),
+    const pictures = [...${preview}.querySelectorAll('canvas[data-preview-picture]')];
+    return pictures.length === 2 && pictures.every(picture => !picture.hidden && picture.width > 0 && picture.height > 0);
+  })()`, 'the first stage’s pair did not draw');
+  assert.deepEqual(await run(`[...${preview}.querySelectorAll('canvas[data-preview-picture]')].map(picture => [picture.width, picture.height])`),
     [[4, 3], [4, 3]], 'the bytes the pod served are the pictures on screen');
   assert.deepEqual([...fixture.reads.assets].sort(), [fixture.stages[0].before, fixture.stages[0].after].sort(),
     'only the open stage’s pictures are fetched');
@@ -1955,20 +1974,22 @@ test('a report’s before/after pairs and its Mermaid diagram render one stage a
     label: await run(`${stage}.getAttribute('aria-label')`),
     roles: await run(`[...${pair}].map(element => element.dataset.previewImage)`),
     captions: await run(`[...${pair}].map(element => element.querySelector('figcaption').textContent)`),
-    alts: await run(`[...${pair}].map(element => element.querySelector('img')?.alt ?? null)`),
-    srcs: await run(`[...${pair}].map(element => element.querySelector('img')?.getAttribute('src') ?? null)`),
+    alts: await run(`[...${pair}].map(element => element.querySelector('canvas[data-preview-picture]')?.getAttribute('aria-label') ?? null)`),
+    pictures: await run(`[...${pair}].map(element => {
+      const picture = element.querySelector('canvas[data-preview-picture]');
+      return picture && !picture.hidden ? [picture.width, picture.height] : null;
+    })`),
   });
   const first = await drawn();
   assert.equal(first.label, 'Frame 1: Stage 1: step 1');
   assert.deepEqual(first.roles, ['before', 'after']);
-  // A labelled pair with alt text a reader who cannot see the picture can use, and a request path built only from the pair
-  // the card was rendered for and the id the payload named.
+  // A labelled pair with alt text a reader who cannot see the picture can use, and a request built only from the pair the
+  // card was rendered for and the id the payload named.
   assert.deepEqual(first.captions, ['Before', 'After']);
   assert.deepEqual(first.alts, ['Checkout panel, stage 1, before the change', 'Checkout panel, stage 1, after the change']);
-  assert.deepEqual(first.srcs, [
-    `/api/tasks/${fixture.TASK}/inbox/${fixture.ITEM}/preview/${fixture.stages[0].before}`,
-    `/api/tasks/${fixture.TASK}/inbox/${fixture.ITEM}/preview/${fixture.stages[0].after}`,
-  ]);
+  assert.deepEqual(first.pictures, [[4, 3], [4, 3]], 'the first stage drew the two pictures its own pair names');
+  assert.deepEqual(fixture.reads.assets, [fixture.stages[0].before, fixture.stages[0].after],
+    'and it asked for exactly those two, in that order');
 
   // Side by side on a desktop-width viewport, stacked when the column is narrow: the workspace's layout, decided by the
   // viewport, and nothing the payload can influence.
@@ -1997,9 +2018,9 @@ test('a report’s before/after pairs and its Mermaid diagram render one stage a
   await run(`(() => { const element = ${select}; element.value = '1'; element.dispatchEvent(new Event('change', { bubbles: true })); })()`);
   await wait(`${stage}.getAttribute('aria-label') === 'Frame 2: Stage 2: step 2'`, 'the second stage did not render');
   await wait(`([...${pair}].length === 2 && [...${pair}].every(element => {
-    const image = element.querySelector('img');
-    return image?.complete && image.naturalWidth > 0;
-  }))`, 'the second stage’s pair did not load');
+    const picture = element.querySelector('canvas[data-preview-picture]');
+    return picture && !picture.hidden && picture.width > 0;
+  }))`, 'the second stage’s pair did not draw');
   assert.deepEqual([...fixture.reads.assets].sort(), [
     fixture.stages[0].before, fixture.stages[0].after, fixture.stages[1].before, fixture.stages[1].after,
   ].sort(), 'each stage fetches its own pair, and only when it is drawn');
@@ -2011,8 +2032,10 @@ test('a report’s before/after pairs and its Mermaid diagram render one stage a
   await wait(`${stage}.getAttribute('aria-label') === 'Frame 8: Stage 8: step 8'`, 'the last stage did not render');
   await wait(`Boolean(${pair}[0].querySelector('p'))`, 'the refused picture is worded');
   assert.match(await run(`${pair}[0].innerText`), /could not be loaded/);
-  assert.equal(await run(`Boolean(${pair}[0].querySelector('img'))`), false, 'a refused picture draws no image element');
-  assert.equal(await run(`Boolean(${pair}[1].querySelector('img'))`), true, 'the other side of the pair still draws');
+  assert.equal(await run(`Boolean(${pair}[0].querySelector('canvas[data-preview-picture]:not([hidden])'))`), false,
+    'a refused picture draws no picture');
+  assert.equal(await run(`Boolean(${pair}[1].querySelector('canvas[data-preview-picture]:not([hidden])'))`), true,
+    'the other side of the pair still draws');
   assert.equal(await run(`Boolean(${stage}.querySelector('svg[role="img"]'))`), false,
     'a source the renderer refuses is not replaced by a drawing');
   assert.match(await run(`${stage}.innerText`), /this is not a diagram at all/, 'and the source stays visible as text');
@@ -2070,7 +2093,8 @@ function stageSwitchFixture() {
   };
   const reads = { previews: [], assets: [] };
   function handler(req, res) {
-    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const path = url.pathname;
     const send = (payload, code = 200) => {
       res.writeHead(code, { 'content-type': 'application/json' });
       res.end(JSON.stringify(payload));
@@ -2087,20 +2111,19 @@ function stageSwitchFixture() {
       ] });
     }
     if (path === '/v1/workspace/counts') return send({ tasks: { running: 0, paused: 1 }, inbox: { questions: 0, reports: 1 } });
-    const read = /^\/v1\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/preview$/.exec(path);
+    const read = /^\/v1\/owner-workspace\/inbox\/([0-9a-f]{32})\/preview$/.exec(path);
     if (read) {
-      reads.previews.push(read[2]);
-      if (read[1] !== TASK || read[2] !== ITEM) return send({ error: 'not_found' }, 404);
+      reads.previews.push(url.searchParams.get('item'));
+      if (read[1] !== TASK || url.searchParams.get('item') !== ITEM) return send({ error: 'not_found' }, 404);
       return send({ preview });
     }
-    const picture = /^\/v1\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/preview\/([0-9a-f]{32})$/.exec(path);
+    const picture = /^\/v1\/owner-workspace\/inbox\/([0-9a-f]{32})\/preview\/([0-9a-f]{32})$/.exec(path);
     if (picture) {
-      reads.assets.push(picture[3]);
-      if (picture[1] !== TASK || picture[2] !== ITEM || !bytes.has(picture[3])) return send({ error: 'not_found' }, 404);
-      const data = bytes.get(picture[3]);
-      res.writeHead(200, { 'content-type': 'image/png', 'content-length': data.length, 'cache-control': 'no-store',
-        'x-content-type-options': 'nosniff' });
-      return res.end(data);
+      const assetId = picture[2];
+      reads.assets.push(assetId);
+      if (picture[1] !== TASK || url.searchParams.get('item') !== ITEM || !bytes.has(assetId)) return send({ error: 'not_found' }, 404);
+      const data = bytes.get(assetId);
+      return send({ asset: { mime: 'image/png', width: 4, height: 3, bytes: data.length, data: data.toString('base64') } });
     }
     return send({ error: 'not_found' }, 404);
   }
@@ -2146,8 +2169,8 @@ test('a stage change redraws what belongs to the stage: a healthy pair after an 
   assert.equal(await run(`${stage}.getAttribute('aria-label')`), 'Frame 1: Stage 1: alpha');
 
   const loaded = `([...${pair}].length === 2 && [...${pair}].every((element) => {
-    const image = element.querySelector('img');
-    return image && image.complete && image.naturalWidth > 0;
+    const picture = element.querySelector('canvas[data-preview-picture]');
+    return picture && !picture.hidden && picture.width > 0;
   }))`;
   const diagrams = `([...${stage}.querySelectorAll('svg[role="img"]')].map((svg) => svg.textContent))`;
   const choose = async (at, label) => {
@@ -2159,7 +2182,7 @@ test('a stage change redraws what belongs to the stage: a healthy pair after an 
   await wait(loaded, 'the first stage’s pair did not load');
   await wait(`${diagrams}.length === 1`, 'the first diagram did not render');
   assert.match(await run(`${diagrams}[0]`), /Alpha start/);
-  assert.equal(await run(`${pair}[0].querySelector('img').naturalWidth`), 4, 'the bytes served are the picture drawn');
+  assert.equal(await run(`${pair}[0].querySelector('canvas[data-preview-picture]').width`), 4, 'the bytes served are the picture drawn');
 
   // 2. The adjacent stage, with a *different* diagram. The renderer replaces its fence with a drawing, so this is the case
   //    where a subtree React also reconciled would keep the previous stage's SVG: exactly one diagram, and it is this
@@ -2176,9 +2199,9 @@ test('a stage change redraws what belongs to the stage: a healthy pair after an 
   await choose(2, 'Stage 3: unreadable');
   await wait(`Boolean(${pair}[0].querySelector('p'))`, 'the unreadable picture is not worded');
   assert.match(await run(`${pair}[0].innerText`), /could not be loaded/);
-  assert.equal(await run(`Boolean(${pair}[0].querySelector('img'))`), false);
-  await wait(`Boolean(${pair}[1].querySelector('img')?.complete && ${pair}[1].querySelector('img')?.naturalWidth > 0)`,
-    'the other side of the unreadable stage did not load');
+  assert.equal(await run(`Boolean(${pair}[0].querySelector('canvas[data-preview-picture]:not([hidden])'))`), false);
+  await wait(`Boolean(${pair}[1].querySelector('canvas[data-preview-picture]:not([hidden])'))`,
+    'the other side of the unreadable stage did not draw');
   assert.equal(await run(`${diagrams}.length`), 0, 'a stage with no diagram draws none');
 
   // 4. Back to the first stage: the healthy pair is drawn again. The failure belonged to the picture that failed, so it
@@ -2186,7 +2209,7 @@ test('a stage change redraws what belongs to the stage: a healthy pair after an 
   await choose(0, 'Stage 1: alpha');
   await wait(loaded, 'the first stage’s pair did not come back after a failed stage');
   assert.equal(await run(`${pair}[0].innerText.includes('could not be loaded')`), false, 'no failure wording on a healthy stage');
-  assert.equal(await run(`${pair}[0].querySelector('img').naturalWidth`), 4);
+  assert.equal(await run(`${pair}[0].querySelector('canvas[data-preview-picture]').width`), 4);
   await wait(`${diagrams}.length === 1 && /Alpha start/.test(${diagrams}[0])`, 'the first stage’s diagram did not come back');
 
   // 5. And back to the unreadable stage: its failure is still its own, which is what says the reset is per picture rather
@@ -2194,20 +2217,22 @@ test('a stage change redraws what belongs to the stage: a healthy pair after an 
   await choose(2, 'Stage 3: unreadable');
   await wait(`Boolean(${pair}[0].querySelector('p')) && /could not be loaded/.test(${pair}[0].innerText)`,
     'the unreadable picture is worded again');
-  assert.equal(await run(`Boolean(${pair}[0].querySelector('img'))`), false, 'a refused picture draws no image element');
+  assert.equal(await run(`Boolean(${pair}[0].querySelector('canvas[data-preview-picture]:not([hidden])'))`), false,
+    'a refused picture draws no picture');
 
-  // Each stage asked only for its own pair, and only when it was drawn: the lazy stage read the contract promises, and no
-  // stage's picture is fetched while another stage is on screen. Measured here rather than assumed: a picture the browser
-  // has already decoded is not asked for a second time when its stage comes back (the route answers `no-store`, so nothing
-  // of it survives this document), while the refused id is asked again, because a failed load leaves the browser nothing to
-  // keep and the stage's failure is its own.
+  // Each stage asked only for its own pair, and only while it was on screen: the lazy stage read the contract promises, and
+  // no stage's picture is fetched while another stage is drawn. Measured here rather than assumed: a stage the reader
+  // returns to is a stage drawn again, and a picture is read when its stage is drawn - the read is a `no-store` JSON request,
+  // so nothing of it survives the stage, which is why the first stage reads its pair twice and the second, drawn once, reads
+  // its pair once. The refused id is asked for exactly as often: once per draw, never retried on its own.
   const stage1 = [fixture.stages[0].before, fixture.stages[0].after];
   const stage2 = [fixture.stages[1].before, fixture.stages[1].after];
   const counts = fixture.reads.assets.reduce((all, id) => ({ ...all, [id]: (all[id] ?? 0) + 1 }), {});
   assert.deepEqual(counts, {
-    ...Object.fromEntries([...stage1, ...stage2, fixture.stages[2].after].map(id => [id, 1])),
+    ...Object.fromEntries([...stage1, fixture.stages[2].after].map(id => [id, 2])),
+    ...Object.fromEntries(stage2.map(id => [id, 1])),
     [fixture.MISSING]: 2,
-  }, 'each stage fetches its own pair when it is drawn, and nothing else');
+  }, 'each stage reads its own pair when it is drawn, and nothing else');
   assert.deepEqual(security, []);
   assert.deepEqual(requests.filter(entry => !entry.url.startsWith(base)), [], 'the preview loads nothing outside this origin');
 });
@@ -2265,10 +2290,11 @@ function consecutiveTaskItemsFixture() {
         transcript: [{ role: 'user', text: 'Do the work.' }],
       });
     }
-    const preview = new RegExp(`^/v1/tasks/${TASK}/inbox/([0-9a-f]{32})/preview$`).exec(path);
+    const preview = new RegExp(`^/v1/owner-workspace/inbox/${TASK}/preview$`).exec(path);
     if (preview) {
-      const item = state.items.find(entry => entry.id === preview[1]);
-      reads.previews.push({ item: preview[1], at: Date.now() });
+      const itemId = url.searchParams.get('item');
+      const item = state.items.find(entry => entry.id === itemId);
+      reads.previews.push({ item: itemId, at: Date.now() });
       if (!item) return send({ error: 'not_found' }, 404);
       const answer = () => {
         try { send({ preview: payload(item) }); } catch { /* the browser may already have aborted the read */ }
@@ -2371,5 +2397,308 @@ test('a Task’s next Inbox item never shows the answered item’s preview, cach
   // The same guarantees as the Inbox card: the picture loads nothing and the page's CSP was never violated.
   assert.deepEqual(requests.filter(entry => !entry.url.startsWith(base)), [], 'the preview must not load anything outside this origin');
   assert.equal(requests.filter(entry => entry.url.includes('/preview')).length, 3, 'one preview read per item opened, and no more');
+  assert.deepEqual(security, []);
+});
+
+// The lifecycle findings these three tests are the regression for are races, so the page is given a decode gate: the real
+// `createImageBitmap`, held until the test releases it, with each decoded bitmap's `close` counted. An abort cancels the
+// fetch but not a decode already running, so a picture can arrive after its stage has gone - and the test is what decides
+// when it arrives. Everything is benign: the bytes are the repository's own flat-colour 4x3 PNGs.
+const DECODE_GATE = `(() => {
+  const gate = { hold: true, waiting: [], entries: [] };
+  const decode = window.createImageBitmap.bind(window);
+  window.createImageBitmap = async (source, ...rest) => {
+    if (gate.hold) await new Promise(resolve => gate.waiting.push(resolve));
+    const bitmap = await decode(source, ...rest);
+    const entry = { width: bitmap.width, height: bitmap.height, closes: 0 };
+    const close = bitmap.close.bind(bitmap);
+    Object.defineProperty(bitmap, 'close', { configurable: true, value: () => { entry.closes += 1; close(); } });
+    gate.entries.push(entry);
+    return bitmap;
+  };
+  window.__decodeGate = gate;
+  return true;
+})()`;
+const RELEASE_DECODES = `(() => {
+  const gate = window.__decodeGate;
+  gate.hold = false;
+  const waiting = gate.waiting.splice(0);
+  waiting.forEach(resolve => resolve());
+  return waiting.length;
+})()`;
+
+// One open report whose preview payload the pod answers twice: first a payload this build has to refuse - an unknown field,
+// carrying a marker the panel must never echo - and then a valid one-frame mockup. The subject is the failure the panel
+// words and the retry reopening makes, not the malformed answer: benign data, no content of anyone's.
+function unreadablePreviewFixture() {
+  const TASK = 'd7'.repeat(16);
+  const ITEM = 'e8'.repeat(16);
+  const reads = { previews: [] };
+  const valid = { title: 'Billing panel', frames: [{ label: 'Only', blocks: [{ kind: 'text', text: 'The retried payload is drawn.' }] }] };
+  const refused = { version: 1, frames: 2, title: 'Billing panel', 'unknown-field': 'payload-marker' };
+  function handler(req, res) {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const path = url.pathname;
+    const send = (payload, code = 200) => {
+      res.writeHead(code, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    };
+    if (req.headers['x-manolo-owner'] !== 'owner') return send({ error: 'not_found' }, 404);
+    if (path === '/v1/conversations') return send({ turns: [] });
+    if (path === '/v1/tasks/events') return send({ events: [] });
+    if (path === '/v1/inbox') return send({ questions: [] });
+    if (path === '/v1/tasks/inbox') {
+      return send({ items: [
+        { id: ITEM, taskId: TASK, taskTitle: 'Unreadable preview', kind: 'report', prompt: 'The picture is optional; the text is the item.',
+          preview: { version: 1, frames: 1, title: 'Billing panel' }, createdAt: '2026-01-06T09:00:00.000Z' },
+      ] });
+    }
+    if (path === '/v1/workspace/counts') return send({ tasks: { running: 0, paused: 1 }, inbox: { questions: 0, reports: 1 } });
+    if (path === `/v1/owner-workspace/inbox/${TASK}/preview`) {
+      reads.previews.push(url.searchParams.get('item'));
+      return req.method === 'GET' ? send({ preview: reads.previews.length === 1 ? refused : valid }) : send({ error: 'method_not_allowed' }, 405);
+    }
+    return send({ error: 'not_found' }, 404);
+  }
+  return { TASK, ITEM, valid, reads, handler };
+}
+
+// The finding this test is the regression for: an abort is not a cancel. The fetch is aborted when the stage closes, but a
+// `createImageBitmap` already decoding still resolves - it used to resolve into a bitmap nothing closed, because the
+// cleanup had run before the bitmap existed. Here the decode is held past the stage's close, so the late answer is a fact
+// the test controls: it must be closed exactly once, and it must never be drawn or become state on a stage that is gone.
+test('a picture that finishes decoding after its stage closed is closed exactly once and never drawn', {
+  timeout: 120_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  const fixture = heldPreviewFixture();
+  t.after(() => { fixture.holds.length = 0; });
+  const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
+  const { command, run, security } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  await command('Page.navigate', { url: `${base}/next-workspace/` });
+  const wait = async (js, label) => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      if (await run(js)) return;
+      await sleep(50);
+    }
+    assert.fail(label);
+  };
+  const until = async (check, label) => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      if (check()) return;
+      await sleep(25);
+    }
+    assert.fail(label);
+  };
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'workspace did not load');
+  await run(`document.querySelector('#inbox-tab').click()`);
+  await wait(`document.querySelectorAll('#inbox-panel [data-list="reports"] > li').length === 1`, 'the report card did not load');
+
+  const card = `document.querySelector('#inbox-panel [data-card="task:${fixture.ITEM}"]')`;
+  const preview = `${card}.querySelector('details[data-preview-frames]')`;
+  const previewSummary = `${preview}.querySelector(':scope > summary')`;
+  // The gate exists before the stage does, so the pair the stage asks for is decoded only when this test says so.
+  assert.equal(await run(DECODE_GATE), true);
+
+  // 1. Open the card and the preview, release the payload, and wait until both of the stage's pictures are decoding.
+  await run(`(() => { const disclosure = ${card}.querySelector(':scope > details');
+    if (!disclosure.open) disclosure.querySelector(':scope > summary').click(); })()`);
+  await wait(`${card}.querySelector(':scope > details').open`, 'the report card did not open');
+  await run(`${previewSummary}.click()`);
+  await wait(`${preview}.open && ${preview}.dataset.previewState === 'loading'`, 'opening the preview did not start its read');
+  await until(() => fixture.reads.previews.length === 1 && fixture.holds.length === 1, 'the pod never saw the preview read');
+  fixture.release();
+  await wait(`${preview}.dataset.previewState === 'ready' && Boolean(${preview}.querySelector('figure'))`, 'the payload did not draw');
+  await wait(`window.__decodeGate.waiting.length === 2`, 'the stage did not start decoding its pair');
+  assert.deepEqual(await run(`[...${preview}.querySelectorAll('canvas[data-preview-picture]')].map(canvas => canvas.hidden)`),
+    [true, true], 'no picture may be drawn before its decode is released');
+
+  // 2. Close the stage while both decodes are still in flight, and only then let them finish: the bitmaps arrive with no
+  //    stage to draw into, which is exactly the answer the cleanup could not have closed.
+  await run(`${previewSummary}.click()`);
+  await wait(`!${preview}.open && !${preview}.querySelector('figure')`, 'the stage did not close');
+  await run(RELEASE_DECODES);
+  await wait(`window.__decodeGate.entries.length === 2`, 'the late decodes never finished');
+  await wait(`window.__decodeGate.entries.every(entry => entry.closes === 1)`, 'a late bitmap was not closed exactly once');
+  await sleep(250);
+  assert.deepEqual(await run(`window.__decodeGate.entries.map(entry => [entry.width, entry.height, entry.closes])`),
+    [[4, 3, 1], [4, 3, 1]], 'both late bitmaps are the fixture’s 4x3 pictures, each closed exactly once');
+  assert.equal(await run(`Boolean(${preview}.querySelector('figure, canvas, svg'))`), false,
+    'a closed stage draws nothing, late answer or not');
+  assert.equal(await run(`${preview}.dataset.previewState`), 'ready', 'the payload the stage already had stays in hand');
+
+  // 3. Reopening draws the payload in hand, and the pair it fetches now decodes at once: the gate holds nothing back.
+  await run(`${previewSummary}.click()`);
+  await wait(`${preview}.open && Boolean(${preview}.querySelector('figure'))`, 'reopening did not draw the payload it already had');
+  await wait(`(() => {
+    const pictures = [...${preview}.querySelectorAll('canvas[data-preview-picture]')];
+    return pictures.length === 2 && pictures.every(picture => !picture.hidden && picture.width === 4 && picture.height === 3);
+  })()`, 'the reopened stage’s pair did not draw');
+  assert.deepEqual(fixture.reads.previews, [fixture.ITEM], 'reopening draws the payload in hand rather than reading it again');
+  assert.deepEqual(await run(`window.__decodeGate.entries.map(entry => entry.closes)`), [1, 1, 1, 1],
+    'the pictures that were drawn are closed once each, and the late ones not again');
+  assert.deepEqual(security, []);
+});
+
+// The finding this test is the regression for: an Inbox card is a `<details>`, so closing it keeps everything inside it in
+// the document - including an open preview, which went on drawing its stage and fetching its pictures for a card nobody had
+// on screen. The card's close now deactivates the preview's work while keeping what it already has: the payload, the stage
+// the reader chose, and the preview's own open state, so reopening the card reveals the same preview again - with the
+// response draft where the owner left it, and no request made while the card was shut.
+test('closing the Inbox card stops an open preview’s drawing and fetching, and reopening reveals it again', {
+  timeout: 120_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  const fixture = heldPreviewFixture();
+  t.after(() => { fixture.holds.length = 0; });
+  const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
+  const { command, run, security, requests } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  await command('Page.navigate', { url: `${base}/next-workspace/` });
+  const wait = async (js, label) => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      if (await run(js)) return;
+      await sleep(50);
+    }
+    assert.fail(label);
+  };
+  const until = async (check, label) => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      if (check()) return;
+      await sleep(25);
+    }
+    assert.fail(label);
+  };
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'workspace did not load');
+  await run(`document.querySelector('#inbox-tab').click()`);
+  await wait(`document.querySelectorAll('#inbox-panel [data-list="reports"] > li').length === 1`, 'the report card did not load');
+
+  const card = `document.querySelector('#inbox-panel [data-card="task:${fixture.ITEM}"]')`;
+  const disclosure = `${card}.querySelector(':scope > details')`;
+  const preview = `${card}.querySelector('details[data-preview-frames]')`;
+  const previewSummary = `${preview}.querySelector(':scope > summary')`;
+  const previewRequests = () => requests.filter(entry => entry.url.includes('/preview'));
+  const rendererRequests = () => requests.filter(entry => entry.url.endsWith('/vendor/pele.js'));
+  assert.equal(await run(DECODE_GATE), true);
+
+  // 1. The card is open, its preview is open, the payload is drawn and the stage's pair is decoding - the state a card close
+  //    has to stop. The owner has also started a response, which the close must not touch.
+  await run(`(() => { const element = ${disclosure};
+    if (!element.open) element.querySelector(':scope > summary').click(); })()`);
+  await wait(`${disclosure}.open`, 'the report card did not open');
+  await run(`${previewSummary}.click()`);
+  await wait(`${preview}.open && ${preview}.dataset.previewState === 'loading'`, 'opening the preview did not start its read');
+  await until(() => fixture.reads.previews.length === 1 && fixture.holds.length === 1, 'the pod never saw the preview read');
+  fixture.release();
+  await wait(`${preview}.dataset.previewState === 'ready' && Boolean(${preview}.querySelector('figure'))`, 'the payload did not draw');
+  await wait(`window.__decodeGate.waiting.length === 2`, 'the stage did not start decoding its pair');
+  await run(`(() => {
+    const textarea = ${card}.querySelector('textarea');
+    const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+    set.call(textarea, 'A draft that must survive a reveal');
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`);
+  await wait(`(${card}.querySelector('textarea')?.value || '') === 'A draft that must survive a reveal'`, 'the draft did not stick');
+
+  // 2. Close the card while the pair is still decoding. The stage has to go, the late bitmaps have to be closed exactly once,
+  //    and the preview's own state has to stay where the reader left it.
+  await run(`${disclosure}.querySelector(':scope > summary').click()`);
+  await wait(`!${disclosure}.open`, 'the card did not close');
+  await wait(`Boolean(${preview}) && !${preview}.querySelector('figure')`, 'a closed card must stop drawing the open preview inside it');
+  await run(RELEASE_DECODES);
+  await wait(`window.__decodeGate.entries.length === 2`, 'the late decodes never finished');
+  await wait(`window.__decodeGate.entries.every(entry => entry.closes === 1)`, 'a late bitmap was not closed exactly once');
+  assert.equal(await run(`Boolean(${preview}.querySelector('figure, canvas, svg'))`), false,
+    'a hidden card draws no stage of the preview inside it');
+  assert.equal(await run(`${preview}.open`), true, 'the preview keeps its own open state for the next reveal of the card');
+  assert.equal(await run(`${preview}.dataset.previewState`), 'ready', 'the payload is kept, not thrown away and not re-read');
+
+  // 3. Nothing is requested while the card is shut: the browser's own request list is the witness, and the processes behind
+  //    it (the pod's reads, the renderer import) had every chance to fire.
+  await sleep(300);
+  assert.equal(previewRequests().length, 3, 'while the card was open the preview read its payload and its pair');
+  assert.equal(rendererRequests().length, 1, 'and imported the renderer once');
+  const quiet = { all: requests.length, preview: previewRequests().length, renderer: rendererRequests().length };
+  await sleep(700);
+  assert.equal(requests.length, quiet.all, 'a closed card must make no request at all');
+  assert.equal(previewRequests().length, quiet.preview, 'nor may the hidden preview fetch a picture');
+  assert.equal(rendererRequests().length, quiet.renderer, 'nor import the renderer again');
+  assert.equal(await run(`Boolean(${preview}.querySelector('figure, canvas, svg'))`), false, 'and still draws nothing');
+
+  // 4. Reopening the card reveals the same preview again: the payload in hand, the stage the reader had, the draft intact,
+  //    and the pair fetched fresh because a stage that is on screen again reads its own pictures.
+  await run(`${disclosure}.querySelector(':scope > summary').click()`);
+  await wait(`${disclosure}.open && Boolean(${preview}.querySelector('figure'))`, 'reopening the card did not reveal the preview again');
+  await wait(`(() => {
+    const pictures = [...${preview}.querySelectorAll('canvas[data-preview-picture]')];
+    return pictures.length === 2 && pictures.every(picture => !picture.hidden && picture.width === 4 && picture.height === 3);
+  })()`, 'the revealed stage’s pair did not draw');
+  assert.equal(await run(`${preview}.querySelector('figure > [role="group"]').getAttribute('aria-label')`), 'Frame 1: Before',
+    'the revealed preview draws the stage the reader had');
+  assert.equal(await run(`(${card}.querySelector('textarea')?.value || '')`), 'A draft that must survive a reveal',
+    'closing the card must not cost the owner the response draft');
+  assert.deepEqual(fixture.reads.previews, [fixture.ITEM], 'revealing again draws the payload in hand rather than reading it again');
+  assert.deepEqual(requests.filter(entry => !entry.url.startsWith(base)), [], 'the preview loads nothing outside this origin');
+  assert.deepEqual(security, []);
+});
+
+// The finding this test is the regression for: the payload read cleared `read.current` before parsing, so a payload this
+// build refuses threw past the guard that recognises the read it came from - the failure was never recorded, the disclosure
+// sat on "Loading preview…" for ever, and reopening did not retry because a loading preview is not one it re-reads. Now a
+// refused payload is a failure with its own bounded wording, the item's text and the response form stay, and reopening asks
+// the pod again - which is the retry that used to be lost.
+test('a preview payload this build refuses says so in bounded words and is retried by reopening it', {
+  timeout: 120_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  const fixture = unreadablePreviewFixture();
+  const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
+  const { command, run, security, requests } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  await command('Page.navigate', { url: `${base}/next-workspace/` });
+  const wait = async (js, label) => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      if (await run(js)) return;
+      await sleep(50);
+    }
+    assert.fail(label);
+  };
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'workspace did not load');
+  await run(`document.querySelector('#inbox-tab').click()`);
+  await wait(`document.querySelectorAll('#inbox-panel [data-list="reports"] > li').length === 1`, 'the report card did not load');
+
+  const card = `document.querySelector('#inbox-panel [data-card="task:${fixture.ITEM}"]')`;
+  const preview = `${card}.querySelector('details[data-preview-frames]')`;
+  const previewSummary = `${preview}.querySelector(':scope > summary')`;
+  await run(`(() => { const disclosure = ${card}.querySelector(':scope > details');
+    if (!disclosure.open) disclosure.querySelector(':scope > summary').click(); })()`);
+  await wait(`${card}.querySelector(':scope > details').open`, 'the report card did not open');
+
+  // 1. The pod answers with a payload the parser refuses. The disclosure says so - in its own words, not the error's - and it
+  //    is a failure, not a preview stuck loading for ever.
+  await run(`${previewSummary}.click()`);
+  await wait(`${preview}.dataset.previewState === 'failed'`, 'a refused payload did not become a stated failure');
+  const failed = await run(`${preview}.innerText || ''`);
+  assert.ok(failed.includes('This preview could not be read. The item’s text above is the whole item.'),
+    'the failure is worded as what happened, and the item’s text is still the item');
+  assert.equal(failed.includes('payload-marker'), false, 'the wording never echoes the payload');
+  assert.equal(failed.includes('Unexpected preview'), false, 'nor the parser’s own message');
+  assert.equal(await run(`Boolean(${preview}.querySelector('figure, canvas, svg'))`), false, 'a refused payload draws nothing');
+  assert.equal(await run(`Boolean(${card}.querySelector('textarea'))`), true, 'a refused preview must not disable the response form');
+  assert.deepEqual(fixture.reads.previews, [fixture.ITEM], 'opening the preview reads its payload once');
+
+  // 2. Closing and reopening asks again: the failure is the one state a closed disclosure retries, and the pod's second answer
+  //    is a valid payload, so the retry is drawn. Under the old read lifecycle this stayed at "Loading preview…" for ever.
+  await run(`${previewSummary}.click()`);
+  await wait(`!${preview}.open`, 'the preview did not close');
+  await run(`${previewSummary}.click()`);
+  await wait(`${preview}.dataset.previewState === 'ready' && Boolean(${preview}.querySelector('figure'))`,
+    'reopening a refused preview did not ask again and draw the valid answer');
+  assert.deepEqual(fixture.reads.previews, [fixture.ITEM, fixture.ITEM], 'reopening a failed preview retries its one read');
+  assert.ok(await run(`(${preview}.querySelector('figure').innerText || '').includes('The retried payload is drawn.')`),
+    'the retried payload is drawn');
+  assert.deepEqual(requests.filter(entry => !entry.url.startsWith(base)), [], 'the preview loads nothing outside this origin');
   assert.deepEqual(security, []);
 });
