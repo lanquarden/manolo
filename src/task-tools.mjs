@@ -112,6 +112,9 @@ function toolResult(value, isError = false) {
 }
 
 const idempotency = (...parts) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+// A session id is as opaque as a submission id, and the ledger normalises both to text. Every comparison here uses the same
+// form, so a numeric Pi id names the session the ledger recorded as `12`.
+const sessionIdentity = submissionIdentity;
 
 // `store` is the ledger (this module never opens one itself), `scopeOfTurn` resolves a turn the pod holds to the owner and
 // scope a Task belongs to, and `scopeOfOwner` derives the same scope from an owner a browser route asserted. Both are
@@ -143,11 +146,41 @@ export function installTasks(registry, {
           // the caller names. A turn the pod cannot place belongs to nobody it may write for.
           const scope = scopeOfTurn(input.requestId);
           if (!scope) throw new Error('Tasks are not available for this turn.');
-          return { id: input.requestId, owner: scope.owner, scope: scope.scope };
+          // The Conversation a root Task was created from is the one the tool call runs in, read from the placed turn and
+          // never from the scope string or an argument the model supplied.
+          return { id: input.requestId, owner: scope.owner, scope: scope.scope, conversationId: input.conversationId };
         }
       }
     }
     throw new Error('Tasks are not available for this turn.');
+  }
+
+  // Where one create_task call's authority comes from. A root Conversation launch keeps reading the placed turn. A Task
+  // child reads its own run record and the exact admission the ledger fenced, and takes the parent's owner, scope and origin
+  // from the ledger row - never from the model. The session must be the one the row bound to this execution, so a
+  // conversation that is not this Task's cannot create children in its name.
+  async function parentAuthority(tx, api) {
+    const run = await tx.doc(TaskRun, api.conversationId, null);
+    if (run.taskId === undefined) {
+      const turn = await parentTurn(tx, api);
+      return { kind: 'conversation', ...turn, sessionId: turn.conversationId, originTurnId: turn.id };
+    }
+    const refused = 'Tasks are not available for this execution.';
+    const parent = store.task(run.taskId);
+    if (!parent || parent.status !== 'running' || parent.execution_id !== run.executionId) throw new Error(refused);
+    if (sessionIdentity(parent.task_session_id) !== sessionIdentity(api.conversationId)) throw new Error(refused);
+    if (run.state !== undefined && run.state !== 'running') throw new Error(refused);
+    const execution = await tx.doc(TaskExecution, run.taskId, null);
+    if (execution.executionId !== run.executionId) throw new Error(refused);
+    // The exact submission is the fence a child names, so a stale or retired admission has no authority to delegate.
+    const submissionId = submissionIdentity(execution.submissionId);
+    if (submissionId === undefined || submissionId !== submissionIdentity(parent.admitted_submission_id)) throw new Error(refused);
+    if (execution.state === 'cancelled' || execution.blockIntent !== undefined) throw new Error(refused);
+    return {
+      kind: 'task', taskId: parent.id, executionId: run.executionId, submissionId,
+      sessionId: sessionIdentity(api.conversationId), owner: parent.owner, scope: parent.scope,
+      originTurnId: parent.origin_turn_id,
+    };
   }
 
   async function runDoc(api, tx) {
@@ -202,11 +235,16 @@ export function installTasks(registry, {
 
   // Exact tools, resolved by name. An unknown name fails closed instead of quietly falling back to the default set. A
   // legacy Blueprint (tools: null) keeps the runtime default set.
-  function toolsFor(blueprint) {
+  function toolsFor(blueprint, { pinned = false } = {}) {
     if (!blueprint || blueprint.tools === null || blueprint.tools === undefined) return undefined;
-    // The orchestrator's own tools are never inherited by a Task child, even if a manifest names them.
+    // The orchestrator's own tools are never inherited by a Task child, even if a manifest names them. The one exception is
+    // this slice's delegation: a verified opt-in Orchestrator snapshot may offer create_task, and nothing else of that
+    // extension. An ordinary Task that names create_task therefore reaches the same `unknown_tool` refusal as before, and
+    // a live manifest object that merely says orchestrator is not a pin.
+    const orchestrator = pinned && blueprint.orchestrator === true;
     const available = new Map(registry.snapshot().tools()
-      .filter(entry => entry.extension.name !== 'manolo-task-orchestrator')
+      .filter(entry => entry.extension.name !== 'manolo-task-orchestrator'
+        || (orchestrator && entry.tool.name === 'create_task'))
       .map(entry => [entry.tool.name, entry.tool]));
     return blueprint.tools.map(name => {
       const tool = available.get(name);
@@ -217,7 +255,10 @@ export function installTasks(registry, {
 
   function resolvePinned(task) {
     const blueprint = blueprintFor(task.blueprint?.id, task.blueprint?.revision, task.blueprint?.snapshot);
-    return { blueprint, selected: modelFor(blueprint, task.profile), tools: toolsFor(blueprint) };
+    return {
+      blueprint, selected: modelFor(blueprint, task.profile),
+      tools: toolsFor(blueprint, { pinned: task.blueprint?.snapshot !== undefined }),
+    };
   }
 
   // --- orchestrator tools: create and observe Tasks from the originating conversation --------------------------
@@ -234,8 +275,12 @@ export function installTasks(registry, {
   ].join(' ');
 
   // Creating a review Task binds it to the exact commit the source Task handed off (design §3 "Create-time verification").
-  // The relay used to do this before it wrote a row; it is one check now, in the process that owns the row.
-  function reviewBinding(scope, reviewOf, blueprintSnapshot) {
+  // The relay used to do this before it wrote a row; it is one check now, in the process that owns the row. A Task child may
+  // only review work it started; a root Conversation keeps the owner's whole scope, as it always has.
+  function reviewBinding(scope, reviewOf, blueprintSnapshot, { parentSessionId } = {}) {
+    if (parentSessionId !== undefined && !store.children(scope, parentSessionId).some(child => child.id === reviewOf)) {
+      throw Object.assign(new Error('A review Task must review one of this Task\'s own children.'), { statusCode: 409 });
+    }
     const source = store.get(scope, reviewOf);
     if (!source || source.status !== 'done') throw Object.assign(new Error('A review Task needs a finished source Task.'), { statusCode: 409 });
     if (!source.handoff?.commit || !/^[0-9a-f]{40,64}$/.test(source.handoff.commit) ||
@@ -287,7 +332,7 @@ export function installTasks(registry, {
           ...(known.thinkingLevel && { thinkingLevel: known.thinkingLevel }),
         };
       }
-      const turn = await api.commit(async tx => parentTurn(tx, api), ctx);
+      const turn = await api.commit(async tx => parentAuthority(tx, api), ctx);
       // Only opted-in bundle Blueprints consult the active bundle, and only at creation. Legacy Blueprints keep
       // their old id/revision with no snapshot, so pre-upgrade queued rows continue to resolve.
       let globalContextRevision;
@@ -299,9 +344,10 @@ export function installTasks(registry, {
       // The resolved profile overrides the Blueprint's profile and is always pinned by value. A later config edit
       // cannot change what this Task runs.
       if (snapshot && pinnedProfile) snapshot = sealBlueprintSnapshot({ ...snapshot, profile: pinnedProfile });
-      const review = reviewOf === undefined ? undefined : reviewBinding(turn.scope, reviewOf, snapshot);
+      const review = reviewOf === undefined ? undefined : reviewBinding(turn.scope, reviewOf, snapshot,
+        turn.kind === 'task' ? { parentSessionId: turn.sessionId } : undefined);
       const created = store.create({
-        owner: turn.owner, agent: cfg.agentId, scope: turn.scope, originTurnId: turn.id,
+        owner: turn.owner, agent: cfg.agentId, scope: turn.scope, originTurnId: turn.kind === 'task' ? turn.originTurnId : turn.id,
         title, input: task, notBefore: when,
         blueprint: snapshot
           ? { id: snapshot.id, revision: snapshot.revision }
@@ -314,7 +360,17 @@ export function installTasks(registry, {
         // A bare Task does too: the finish protocol is the only success path this codebase has left (the relay's rollout
         // override for a pre-finish worker died with the wire).
         finishRequired: true,
-        key: idempotency('create_task', cfg.agentId, turn.id, api.taskId),
+        // A root Task records the Conversation it was asked for. A child records its parent Task's own Pi conversation and
+        // the execution fence the ledger verifies; the model supplies neither.
+        parentSessionId: turn.sessionId,
+        ...(turn.kind === 'task' && {
+          parentExecution: { taskId: turn.taskId, executionId: turn.executionId, submissionId: turn.submissionId },
+        }),
+        // The operation key is this execution and this tool call, never the incoming text: a model that repeats itself is a
+        // replay of one create, and a retry of the same call is that same create.
+        key: turn.kind === 'task'
+          ? idempotency('create_task', cfg.agentId, 'task', turn.taskId, turn.executionId, api.taskId)
+          : idempotency('create_task', cfg.agentId, turn.id, api.taskId),
         now: now(),
       });
       return toolResult(created);
@@ -1133,7 +1189,14 @@ export function installTasks(registry, {
     // Open the exact conversation handle outside Pi's commit; this is not an admission decision. The commit
     // rechecks the execution and Pi checks the immutable conversation identity and busy state at admit.
     const existing = await harness.snapshot(TaskExecution, task.id, context);
+    // A session Pi already stores for this execution is reused, and so is one the ledger already bound to it: a retry must
+    // never mint a second child for one execution. The ledger row is read fresh because the caller's copy may be stale.
+    const current = store.task(task.id);
+    if (!current || current.status !== 'running' || current.execution_id !== executionId) {
+      return current?.status === 'cancelled' ? 'cancelled' : 'refused';
+    }
     let conversationId = existing?.executionId === executionId ? existing.conversationId : undefined;
+    conversationId ??= sessionIdentity(current.task_session_id);
     let conversation;
     if (conversationId) {
       conversation = await harness.conversation(conversationId, context);
@@ -1154,11 +1217,14 @@ export function installTasks(registry, {
         }
       }
       const instructions = taskInstructions({ tools, blueprint, workspaceText, guidance, redact });
+      // The child's extension set is the worker's, plus the orchestrator's own registration only when this verified snapshot
+      // explicitly lists create_task. Nothing else of that extension is installed or enabled here.
+      const extensions = tools?.some(tool => tool.name === 'create_task') ? [worker, orchestrator] : [worker];
       conversationId = await harness.commit(async tx => {
         const { id } = await tx.createConversation({ ownership: { kind: 'ownerless' } });
         await configure(tx, id, {
           model: selected.model, ...(selected.thinkingLevel ? { thinkingLevel: selected.thinkingLevel } : {}),
-          instructions, extensions: { add: [worker] },
+          instructions, extensions: { add: extensions },
           // `tools` enables the listed registrations; `modelTools` is what actually offers deferred ones to the model.
           ...(tools !== undefined && { tools, modelTools: tools }),
         });
@@ -1171,6 +1237,10 @@ export function installTasks(registry, {
             ...(workspace.review && { review: workspace.review }),
           }),
         });
+        // The link from this execution to the session it owns lands in the same Pi commit that created the session. A cut
+        // after this commit but before the ledger's binding therefore leaves Pi holding the exact child, and the next
+        // dispatch reuses it instead of starting a second one.
+        Object.assign(await tx.doc(TaskExecution, task.id, null), { taskId: task.id, executionId, conversationId: id });
         return id;
       }, context);
       conversation = await harness.conversation(conversationId, context);
@@ -1178,6 +1248,24 @@ export function installTasks(registry, {
     if (!conversation) {
       store.deferIntent({ taskId: task.id, executionId, ms: START_BACKOFF_MS, now: now() });
       return 'retry';
+    }
+    // The immutable ledger binding, made once this execution has a session. It is idempotent for the same session, so the
+    // retry that reuses the record above completes the binding the cut left undone. A refusal is a decision, not a retry.
+    let bound;
+    try {
+      bound = store.bindTaskSession({ taskId: task.id, executionId, sessionId: conversationId, now: now() });
+    } catch (error) {
+      if (error?.statusCode === 409) {
+        store.reclaimLost({ taskId: task.id, executionId, now: now(), reason: 'The Task is already bound to a different session, so this execution was stopped.' });
+        return 'failed';
+      }
+      store.deferIntent({ taskId: task.id, executionId, ms: START_BACKOFF_MS, now: now() });
+      return 'retry';
+    }
+    if (!bound) {
+      const after = store.task(task.id);
+      if (after?.status === 'cancelled') return 'cancelled';
+      return 'refused';
     }
     const text = executionText({ title: boundedPlain(redact(task.title), MAX_TITLE), input: boundedPlain(redact(task.input), MAX_TASK), context: task.context });
     // The taskId appears only while this Task has restarted: the initial requestId is the one Pi may already hold, and a
