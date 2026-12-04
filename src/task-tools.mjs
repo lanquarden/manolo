@@ -1670,9 +1670,14 @@ export function installTasks(registry, {
     } catch {
       return defer();
     }
-    const conversationId = existing?.executionId === executionId ? sessionIdentity(existing.conversationId) : undefined;
+    // Pi addresses a conversation by its own id, and the ledger records that same session as text. The two forms are not
+    // interchangeable: `conversationId` stays exactly what Pi stored, because Pi is what receives it (the handle, the run
+    // document, `configure` and the execution record), while `conversationKey` is the normalised form used for nothing but
+    // the two comparisons against the ledger's own `task_session_id`.
+    const conversationId = existing?.executionId === executionId ? existing.conversationId : undefined;
+    const conversationKey = sessionIdentity(conversationId);
     const bound = sessionIdentity(store.task(taskId)?.task_session_id);
-    if (conversationId === undefined || conversationId !== bound) {
+    if (conversationKey === undefined || conversationKey !== bound) {
       store.reclaimLost({
         taskId, executionId, now: now(),
         reason: 'The Task session this execution woke for is no longer available; the Task was stopped.',
@@ -1696,7 +1701,7 @@ export function installTasks(registry, {
       // The co-committed replay: Pi already holds this wake's submission under this exact freeze, so the acknowledgement is
       // the only thing the cut left undone. The submission that parked is never replayed and no second one is placed.
       if (Number(execution.wakeSeq) === seq && submissionIdentity(execution.submissionId) !== undefined) {
-        return { submissionId: sessionIdentity(execution.submissionId), replay: true };
+        return { submissionId: execution.submissionId, replay: true };
       }
       const run = await tx.doc(TaskRun, conversationId, null);
       // A cancellation may have committed while this mutation was queued, and a newer wake (or a rebinding) may have replaced
@@ -1704,7 +1709,7 @@ export function installTasks(registry, {
       const target = store.admissionTarget({ taskId, executionId });
       if (!target.allowed) return { refused: target.reason === 'cancelled' ? 'task_cancelled' : 'not_current' };
       if (sessionIdentity(target.task.workflow_wake_seq) !== String(seq)) return { refused: 'not_current' };
-      if (sessionIdentity(target.task.task_session_id) !== conversationId) return { refused: 'not_current' };
+      if (sessionIdentity(target.task.task_session_id) !== conversationKey) return { refused: 'not_current' };
       const admitted = await conversation.admit(tx, { type: 'input', content: text, requestId, whenBusy: 'reject' });
       await configure(tx, conversationId, { compaction: null });
       // The run `wakeSeq` and the new submission are committed with Pi's admission, so the two facts a retry needs - "this
