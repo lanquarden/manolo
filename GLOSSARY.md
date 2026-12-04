@@ -5,10 +5,10 @@ Language for task orchestration. See [Task orchestration](docs/tasks/README.md) 
 ## Language
 
 **Conversation**:
-The user-facing exchange with Manolo in web chat or a messaging thread. It is the human-facing place: a person writes in it, and an Inbox answer is the only other thing that moves it. Technical wakeups belong to the scheduler.
+The user-facing exchange with Manolo in web chat or a messaging thread.
 
 **Orchestrator Task**:
-An ordinary Task whose Blueprint opts in with `orchestrator: true`. It owns a multi-step assignment itself and delegates the related Tasks, then reads their outcomes, instead of the Conversation coordinating them. In every other respect it is a Task: one ledger row, one pinned snapshot, one execution, and `finish` as its only success path.
+An ordinary Task that owns a multi-step assignment and delegates the related Tasks, then reads their outcomes, instead of the Conversation coordinating them. It remains a Task in every other respect, including how it reports progress and pauses for input.
 _Avoid_: Orchestrator, when naming a Conversation role rather than this Task.
 
 **Task**:

@@ -6,15 +6,17 @@ chat and worker transcripts are not a second source of truth.
 
 ## Delegate: plan and observe work
 
-Offered on a flagged web turn of an agent listed in `MANOLO_WORK_SESSION_AGENT`, and inside an Orchestrator Task, a Task
-Blueprint with `orchestrator: true` ([Blueprints](blueprints.md#orchestrator-task)). Authority and owner come from that
-turn's placed input; inside a Task they come from the child's own record. No tool accepts an owner, scope, or delivery
-destination.
+Offered to the Conversation on a flagged web turn of an agent listed in `MANOLO_WORK_SESSION_AGENT`. An Orchestrator
+Task - a Task Blueprint with `orchestrator: true` ([Blueprints](blueprints.md#orchestrator-task)) - may select only
+`create_task` and, when its Blueprint lists it and the parent-event transport is ready, `wait_for_children`; those are
+the only tools in this section a Task can select. `list_tasks`, `get_task`, `cancel_task`, and `subscription_usage`
+remain Conversation tools and are not offered inside a Task. Authority and owner come from the Conversation's placed
+input; inside a Task they come from the Task's own record. No tool accepts an owner, scope, or delivery destination.
 
 | Tool | Status | Contract |
 | --- | --- | --- |
-| `create_task` | **Shipped** | Queue one task with a title, task text, optional Blueprint and named model profile, optional `reviewOf` a finished Task's exact handed-off commit, optional `requiresPullRequest`, and optional `notBefore` ISO time. The resolved Blueprint text, tools, profile, and repository are pinned as a content-addressed snapshot. Returns the Task ID and current status without waiting. A future time makes it Scheduled until due. Called from a web turn the new Task is a root of that Conversation; called from an Orchestrator Task it is that Task's child, with the parent relation taken from the record rather than the call. |
-| `wait_for_children` | **Shipped** | Orchestrator Task only, and the round's sole tool call. Yields the execution until a child reaches a terminal state or an outcome is already owed, holds no process, and ends the run without another model request; the outcome arrives in the next run of the same Task and session. A round that shares it with another call is refused. |
+| `create_task` | **Shipped** | Queue one task with a title, task text, optional Blueprint and named model profile, optional `reviewOf` a finished Task's exact handed-off commit (from an Orchestrator Task, one of its own children), optional `requiresPullRequest`, and optional `notBefore` ISO time. The resolved Blueprint text, tools, profile, and repository are pinned as a content-addressed snapshot. Returns the Task ID and current status without waiting. A future time makes it Scheduled until due. Called from a web turn the new Task is a root of that Conversation; called from an Orchestrator Task it is that Task's child, with the parent relation taken from the record rather than the call. |
+| `wait_for_children` | **Shipped** | Orchestrator Task only, only when its Blueprint lists it, and the round's sole tool call. Ends the current Pi run and returns nothing to read; once Pi reports that run settled, the Task parks as `waiting` and releases its lease, or queues the same execution immediately when a child outcome is already owed. The outcome arrives in the next run of the same Task and session. A round that shares it with another call is refused. |
 | `list_tasks` / `get_task` | **Shipped** | List or read this conversation's Tasks, including blueprint, latest progress, the open or answered Inbox item, and the terminal outcome. Filter by state, blueprint, or text. |
 | `cancel_task` | **Shipped** | Cancel a non-terminal Task, close its pending Inbox item, and fence late execution updates. The ledger cancellation and the retried worker stop are reported separately. Does not undo external effects. |
 | `subscription_usage` | **Shipped, opt-in** | Read-only quota snapshots from Prometheus for the worker default and configured Task model profiles. Reports remaining percentages, regular refresh times and Codex banked reset count/earliest expiry when available. No arguments; no reset, purchase, or Task mutation. |
@@ -39,8 +41,8 @@ Quota is advisory: the Task scheduler does not automatically pause, reroute, or 
 ## Task: execute and communicate about its own work
 
 Offered only inside the Task's child execution. The Task ID and active execution claim come from the child conversation's
-own record; the model cannot name either. An Orchestrator Task additionally selects `create_task` and its
-`wait_for_children` companion; every other Task sees neither.
+own record; the model cannot name either. An Orchestrator Task may additionally select `create_task` and, when its
+Blueprint lists it and the parent-event transport is ready, `wait_for_children`; every other Task sees neither.
 
 | Tool | Status | Contract |
 | --- | --- | --- |
@@ -49,13 +51,13 @@ own record; the model cannot name either. An Orchestrator Task additionally sele
 | `post_inbox` | **Shipped** | Open one typed **question** or **report for review**, park the Task, and release its execution slot. Returns the owner's response when it arrives. This is a yield boundary: the tool parks on a durable signal, a guard refuses every other tool in that execution, and the relay refuses progress, another item, or a settle from the yielded execution. An optional `preview` attaches a small static mockup — up to sixteen labelled stages of text blocks, with an optional labelled before/after pair per stage (scoped asset ids, never bytes or paths) and a bounded Mermaid block drawn by the workspace's own sanitizer. It is validated against a closed set and refused rather than trimmed when it breaks a rule; see [Inbox mockup previews](inbox-previews.md). |
 | `preview_image` | **Fixture only** | Capture the pod's own *disposable* browser as one preview picture. Returns `{ asset, width, height }` and **not** the image: the bytes are validated (PNG/JPEG/WebP sniffed from them, header dimensions, byte/side/pixel caps), stored beside the ledger under the Task, and named by the report's `images` pair. Two gates decide whether it exists at all: the worker has a browser sidecar (`MANOLO_BROWSER_CDP`) **and** runs as a fixture pod (`MANOLO_MODE=fixture`). A live pod never installs it — its sidecar is the agent's signed-in browser, and a display feature does not screenshot it — so a Blueprint that names it on a live pod fails closed rather than degrading. A Task that needs a picture a live pod cannot capture asks the owner. |
 | `get_task_context` | **Proposed** | The child receives its assignment, blueprint, and any response in its input and the tool result. |
-| `propose_follow_up` | **Proposed** | Follow-up proposals do not ship; the Orchestrator creates Tasks itself. |
+| `propose_follow_up` | **Proposed** | Follow-up proposals do not ship; the Conversation, or an Orchestrator Task inside it, creates Tasks directly. |
 
 An accepted `finish` plus the end of the final turn settles the current execution; a progress note, Inbox review, or bare final turn does not.
 The notification path is separate from tool calls: the service records an event for an Inbox request or a Task outcome,
-the chat shows it as a durable notice, and the next orchestrator turn receives undelivered notices once as data. A root
+the chat shows it as a durable notice, and the next Conversation turn receives undelivered notices once as data. A root
 Task's outcome takes the same route under the ledger's own event id; an Orchestrator Task's child outcomes resume that
-Task instead. The Orchestrator does not have to poll `get_task` to learn that input is needed. An Inbox response goes to
+Task instead. The Conversation does not have to poll `get_task` to learn that input is needed. An Inbox response goes to
 the Task, not through model interpretation of a chat reply.
 
 ## Blocked and recovered
@@ -74,8 +76,8 @@ persistent worktree on `task/<task id>`; every other Task gets its own scratch d
 
 ## Authority and replay
 
-- Owner and conversation scope are bound from the authenticated Orchestrator turn; Task ID and execution claim from the
-  worker context. A task tool does not accept an arbitrary owner, Task ID, or delivery destination from the model.
+- Owner and conversation scope are bound from the admitting turn; Task ID and execution claim from the worker context.
+  A task tool does not accept an arbitrary owner, Task ID, or delivery destination from the model.
 - Mutating calls carry replay-stable operation IDs. A retried call returns the existing receipt, not another task, Inbox
   item, or notice. A new intentional call is a separate operation. The Task mutation and its pending notice commit
   together; transport delivery is at-least-once.
