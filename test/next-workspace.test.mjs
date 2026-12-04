@@ -2618,9 +2618,9 @@ test('closing the Inbox card stops an open preview’s drawing and fetching, and
   // 3. Nothing is requested while the card is shut: the browser's own request list is the witness, and the processes behind
   //    it (the pod's reads, the renderer import) had every chance to fire.
   await sleep(300);
+  assert.equal(previewRequests().length, 3, 'while the card was open the preview read its payload and its pair');
+  assert.equal(rendererRequests().length, 1, 'and imported the renderer once');
   const quiet = { all: requests.length, preview: previewRequests().length, renderer: rendererRequests().length };
-  assert.deepEqual(quiet, { all: quiet.all, preview: 3, renderer: 1 },
-    'while the card was open the preview read its payload and its pair (three reads), and imported the renderer once');
   await sleep(700);
   assert.equal(requests.length, quiet.all, 'a closed card must make no request at all');
   assert.equal(previewRequests().length, quiet.preview, 'nor may the hidden preview fetch a picture');
