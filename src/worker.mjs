@@ -18,7 +18,7 @@ import { RemoteEnvError, WorkspaceTarget, createRemoteTargets, installWorkspaceT
 import { McpConfigError } from './mcp-config.mjs';
 import { RUNTIME_NAME, createWorkerDevice } from './worker-device.mjs';
 import { installWorkSessions, WORK_PARENT_RULES } from './work-sessions.mjs';
-import { installTasks, TASK_PARENT_RULES, TaskWorkspace } from './task-tools.mjs';
+import { installTasks, TASK_PARENT_RULES, TASK_WAIT_EXTENSION, TaskWorkspace } from './task-tools.mjs';
 import { installToolGuard } from './tool-guard.mjs';
 import { createSubscriptionUsage } from './subscription-usage.mjs';
 import { BLUEPRINT_ID, loadWorkBlueprints } from './work-blueprints.mjs';
@@ -1785,6 +1785,9 @@ async function main() {
     if (Array.isArray(blueprint.tools)) {
       const available = new Map(registry.snapshot().tools()
         .filter(entry => entry.extension.name !== 'manolo-task-orchestrator')
+        // The Orchestrator's yield is selectable only by an exact pinned Orchestrator (see `toolsFor`), never by a chat
+        // manifest, even on a pod that installed the wait extension because a parent-event transport is ready.
+        .filter(entry => entry.extension.name !== TASK_WAIT_EXTENSION)
         .map(entry => [entry.tool.name, entry.tool]));
       tools = blueprint.tools.map(name => {
         const tool = available.get(name);
@@ -1795,8 +1798,10 @@ async function main() {
     return { profiles: resolved, selection: { revision: blueprint.revision, instructions: blueprint.instructions,
       model: selectedModel, thinkingLevel: selectedThinking, ...(tools !== undefined && { tools }) } };
   }
-  // The task extensions are opt-in per conversation like the work-session extension: the default selection omits them.
-  const orchestrationNames = new Set([workSessions.extension.name, tasks.orchestrator.name, tasks.worker.name]);
+  // The task extensions are opt-in per conversation like the work-session extension: the default selection omits them. The
+  // wait extension is installed only when a parent-event transport is ready, so it is named here only when it exists.
+  const orchestrationNames = new Set([workSessions.extension.name, tasks.orchestrator.name, tasks.worker.name,
+    ...(tasks.waitExtension ? [tasks.waitExtension.name] : [])]);
   const db = await openNodeSqliteDatabase(join(cfg.dataDir, 'harness.sqlite'));
   await db.exec('PRAGMA synchronous = FULL');
   // One volume, one writer: the turn store lives in the worker's own database, beside the harness's stores, so a

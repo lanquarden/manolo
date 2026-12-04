@@ -40,6 +40,14 @@ const unsafe = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]|\p{Bidi_Control}/gu;
 
 export const TASK_ORCHESTRATOR_TOOLS = ['create_task', 'list_tasks', 'get_task', 'cancel_task'];
 export const TASK_WORKER_TOOLS = ['report_progress', 'post_inbox', 'finish'];
+// The Orchestrator's own yield (the child wait). It is deliberately in neither list: it is not a chat tool, it is not one of
+// the orchestrator extension's tools, and it is never part of the default set. It is installed by its own extension, only
+// for a verified pinned Orchestrator, and only while this pod can actually receive the parent event that wakes it again. It
+// is also absent from `TASK_TOOL_NAMES`, so the ledger's own Inbox-yield guard refuses it like any other side effect.
+export const TASK_WAIT_TOOL = 'wait_for_children';
+// The wait's extension. It is separate from the orchestrator extension on purpose, so every selection filter can exclude one
+// without the other, and so a pod with no ready transport installs no wait extension at all.
+export const TASK_WAIT_EXTENSION = 'manolo-task-wait';
 export const TASK_TOOL_NAMES = [...TASK_ORCHESTRATOR_TOOLS, ...TASK_WORKER_TOOLS];
 const CORRECTIVE_TEXT = 'You ended this Task without calling finish. Call the finish tool now with a concise summary of the work and the verification you performed. Do not start new work unless it is needed to make finish valid. A second final message without finish fails this Task.';
 
@@ -113,6 +121,12 @@ function toolResult(value, isError = false) {
 }
 
 const idempotency = (...parts) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+// One wait's idempotency key. It names the Task, the execution, the exact admitted submission *and* Pi's own call id: Pi
+// replaying this tool call finds the recorded wait, while a later wait in the same execution - a new submission, or a later
+// call after a wake - arms its own instead of colliding with the finished one. The hash is 64 hex characters, well inside the
+// ledger's 128-character key limit.
+export const childWaitKey = ({ taskId, executionId, submissionId, callId }) =>
+  idempotency('child-wait', taskId, executionId, submissionId, callId);
 // A session id is as opaque as a submission id, and the ledger normalises both to text. Every comparison here uses the same
 // form, so a numeric Pi id names the session the ledger recorded as `12`.
 const sessionIdentity = submissionIdentity;
@@ -125,9 +139,23 @@ const sessionIdentity = submissionIdentity;
 export function installTasks(registry, {
   store, scopeOfTurn, scopeOfOwner, cfg, model, thinkingLevel, models, profiles = new Map(), Turns, redact,
   blueprints = new Map(), taskGit, activeGlobalContext, readGlobalContext, subscriptionUsage, captureScreenshot,
-  now = () => Date.now(),
+  parentEvents, now = () => Date.now(),
 }) {
   let harness;
+  // The parent-event transport, and the opt-in this slice leaves half-open. A pod is handed `parentEvents` only by the slice
+  // that owns the outbox; nothing here constructs one, so a production worker installs no wait tool at all.
+  //
+  // Two methods make a transport *ready*, and both are required. `pending({ taskId, scope, executionId })` names the FIFO
+  // head the wait may watch. `acknowledge({ taskId, executionId, submissionId, seq })` is the atomic ledger acknowledgement
+  // that must be committed with the wake's admission - never before it. Until the wake runtime exists, no transport can
+  // satisfy both, so the ready flag keeps this feature dormant: an Orchestrator that parked behind an event nothing could
+  // deliver would be a Task that never runs again. `read` is optional enrichment and is not consulted.
+  const childWaits = store?.waits;
+  const parentEventTransport = [parentEvents, store?.parentEvents].find(candidate =>
+    typeof candidate?.pending === 'function' && typeof candidate?.acknowledge === 'function'
+    && typeof childWaits?.armChildWait === 'function' && typeof childWaits?.completeChildWait === 'function'
+    && typeof childWaits?.getChildWait === 'function');
+  const parentEventLookup = parentEventTransport ? args => parentEventTransport.pending(args) : undefined;
   // A watcher belongs to one admitted submission, not to an execution identity. A continued execution that admits a newer
   // submission therefore always gets its own watcher even while the previous one is still tearing down, and the stale
   // watcher is fenced by the submission it was admitted for.
@@ -245,9 +273,14 @@ export function installTasks(registry, {
     // extension. An ordinary Task that names create_task therefore reaches the same `unknown_tool` refusal as before, and
     // a live manifest object that merely says orchestrator is not a pin.
     const orchestrator = pinned && blueprint.orchestrator === true;
+    // The wait is a verified pin's alone, and only while a parent-event transport is ready. Naming it from an ordinary Task,
+    // a legacy Blueprint, or a pod with no transport reaches the same `unknown_tool` refusal as any tool the assignment may
+    // not have, so the runtime never parks a Task behind a wake it cannot receive.
+    const waiting = orchestrator && parentEventLookup !== undefined;
     const available = new Map(registry.snapshot().tools()
       .filter(entry => entry.extension.name !== 'manolo-task-orchestrator'
         || (orchestrator && entry.tool.name === 'create_task'))
+      .filter(entry => entry.extension.name !== TASK_WAIT_EXTENSION || waiting)
       .map(entry => [entry.tool.name, entry.tool]));
     return blueprint.tools.map(name => {
       const tool = available.get(name);
@@ -425,6 +458,59 @@ export function installTasks(registry, {
       // driven here and, if it cannot complete, left as the visible debt the scheduler retries.
       if (result.abortPending) void abortTask({ ...store.task(id) }).catch(() => {});
       return toolResult(result.task);
+    },
+  });
+
+  // --- the Orchestrator's own yield ---------------------------------------------------------------------------
+
+  // The one tool that ends this run on purpose. It is not a chat tool, it is not one of the orchestrator extension's tools,
+  // and it is never part of a default set: it exists only in the wait extension installed when a parent-event transport is
+  // ready, and only a verified pinned Orchestrator (see `toolsFor`) may select it.
+  const waitForChildren = defineTool({
+    name: TASK_WAIT_TOOL, callers: ['model'], replay: 'safe',
+    description: 'Yield this Orchestrator execution until the child Tasks you started report back. Call it only when there is nothing left for you to do until then: it ends this run and the Task becomes waiting. The outcome is delivered to you in the next run of this Task: this call returns nothing to read now, so do not use it while work of your own remains.',
+    parameters: schema({}),
+    async execute(_args, api, ctx) {
+      // The call is this run's own only when the live document names exactly this one slot: `terminate` ends a run when every
+      // result of its round asks for it, so a round shared with another call is never a yield. The authority is then the
+      // delegation's - read from the ledger row and Pi's own admission, never from an argument the model supplies.
+      let authority;
+      try {
+        authority = await api.commit(async tx => {
+          const live = await tx.doc(LiveDoc, api.conversationId);
+          const slots = Array.isArray(live?.tools) ? live.tools : [];
+          if (slots.length !== 1 || slots[0]?.taskId !== api.taskId) {
+            throw new Error('wait_for_children must be the only tool call of this round for this Task.');
+          }
+          return parentAuthority(tx, api);
+        }, ctx);
+        if (authority.kind !== 'task') throw new Error('Only an Orchestrator Task can wait on child work.');
+      } catch (error) {
+        return toolResult({ error: error.message ?? 'This execution cannot wait on child work.' }, true);
+      }
+      let armed;
+      try {
+        // The ledger's own fence, not a second one here: the exact running subscription, a pinned Orchestrator, no accepted
+        // finish, and something to wait for - an unfinished child, or an event already pending for this Task.
+        armed = childWaits.armChildWait({
+          taskId: authority.taskId, executionId: authority.executionId, submissionId: authority.submissionId,
+          key: childWaitKey({ taskId: authority.taskId, executionId: authority.executionId,
+            submissionId: authority.submissionId, callId: api.taskId }), now: now(),
+          pendingEvent: parentEventLookup,
+        });
+      } catch (error) {
+        // A Task with nothing to wait for, or one whose admission moved, is refused by the ledger. The refusal is the tool's
+        // answer: the run keeps its own turn instead of parking behind an event nobody will produce.
+        return toolResult({ error: error.message ?? 'This Task cannot wait on child work.' }, true);
+      }
+      return {
+        ...toolResult({
+          waiting: true, taskId: authority.taskId, ...(armed.unfinishedChildren !== undefined && { children: armed.unfinishedChildren }),
+        }),
+        // The run ends without another model request. The watcher's `completeChildWait` - only after Pi reports this exact
+        // submission settled - is what parks the Task, so the row is never waiting before the run that armed it has ended.
+        control: { terminate: true },
+      };
     },
   });
 
@@ -746,8 +832,12 @@ export function installTasks(registry, {
     tools: [reportProgress, postInbox, finishTask, ...(previewImage ? [previewImage] : [])],
     hooks: [guard],
   });
+  // Its own extension, never one of the defaults and never the chat-only orchestrator extension's. With no ready transport
+  // it is not installed at all, so the name resolves nowhere.
+  const waitExtension = parentEventLookup ? defineExtension({ name: TASK_WAIT_EXTENSION, tools: [waitForChildren] }) : undefined;
   registry.install(orchestrator);
   registry.install(worker);
+  if (waitExtension) registry.install(waitExtension);
 
   // --- execution: admit one child submission, watch it, report the outcome ------------------------------------
 
@@ -785,6 +875,16 @@ export function installTasks(registry, {
     if (!current || current.executionId !== executionId || !sameSubmission(current.submissionId, submissionId)) return false;
     if (!liveState(current.state) || current.blockIntent !== undefined) return false;
     return true;
+  }
+
+  // The wait row that belongs to exactly this submission, if any. It is read from the ledger boundary rather than Pi's
+  // documents: the arm is the record that this run yielded on purpose, and its execution and submission columns are what
+  // make it this watcher's business instead of a newer run's.
+  function childWaitFor(taskId, executionId, submissionId) {
+    const record = childWaits?.getChildWait?.(taskId);
+    if (!record || record.executionId !== executionId) return undefined;
+    if (submissionIdentity(record.submissionId) !== submissionIdentity(submissionId)) return undefined;
+    return record;
   }
 
   // Only the owner of the current, live submission may report a block or a terminal outcome for it. The durable record is
@@ -1050,6 +1150,26 @@ export function installTasks(registry, {
           const confirmation = await settleOutcome(taskId, executionId, 'done', summary || '(No outcome text.)', { submissionId: current });
           if (confirmation.state) await applyTerminal(taskId, executionId, confirmation, current);
           return;
+        }
+        // The Orchestrator's own yield, and only after Pi reports this exact run settled. `childWaitFor` names the arm this
+        // submission made - never a newer run's - so a yielded run parks (or wakes) here instead of being read as a bare
+        // final turn that needs a corrective. An arm already `waiting` or `woken` is settled state: the ledger owns the
+        // transition from here, and replaying it would only answer a wake that already ran.
+        if (settled.status === 'done') {
+          const childWait = childWaitFor(taskId, executionId, current);
+          if (childWait) {
+            if (childWait.state === 'armed') {
+              try {
+                childWaits.completeChildWait({
+                  taskId, executionId, submissionId: current, now: now(), pendingEvent: parentEventLookup,
+                });
+              } catch {
+                // A refusal is the ledger's decision - a person's Inbox turn, a newer admission, a terminal row - and the
+                // Task keeps the state it already has. No corrective and no failure are spent on a run that yielded.
+              }
+            }
+            return;
+          }
         }
         // An active workspace that was lost or switched mid-run is a recoverable block: no corrective turn and no
         // terminal failure are spent on it, and a restored workspace continues this same Task.
@@ -1737,6 +1857,12 @@ export function installTasks(registry, {
   return {
     orchestrator,
     worker,
+    // The Orchestrator's own yield, exposed for the extension slice that composes this module. It is installed only when a
+    // ready parent-event transport selected it, so a caller can never register a parked Task behind a wake that cannot come.
+    wait: waitForChildren,
+    // The extension itself (or nothing when this pod has no ready transport), so the worker can exclude it from every
+    // default and explicit selection instead of spelling its name a second time.
+    waitExtension,
     attach(openHarness) { harness = openHarness; },
     dispatch,
     reattach,

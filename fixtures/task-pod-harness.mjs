@@ -45,6 +45,9 @@ function docs() {
 
 export async function createTaskPod(t, {
   now = POD_T0, scope = 'scope', finishRequired = false, workspaceLost = false, ledger = 'file',
+  // The parent-event transport a slice that owns the outbox would inject. Nothing here builds one, so a pod installs no wait
+  // tool unless a test opts in with a transport that can name a pending event and acknowledge an admission.
+  parentEvents,
   // The worker's own secret redaction, which every projection in the pod takes as an argument. It is identity here unless a
   // test needs a pod that really redacts something, and it is passed through unchanged so a test cannot drift from it.
   redact = text => text,
@@ -192,7 +195,7 @@ export async function createTaskPod(t, {
   function open() {
     store = openTaskStore(ledger === 'file' ? new DatabaseSync(path) : new DatabaseSync(':memory:'));
     tasks = installTasks(createRegistry(), {
-      store, cfg: { agentId: 'agent' }, redact, now: () => clock.now, Turns,
+      store, cfg: { agentId: 'agent' }, redact, now: () => clock.now, Turns, parentEvents,
       scopeOfTurn: () => ({ owner: 'owner', scope }),
       scopeOfOwner: owner => ({ owner, scope }),
       taskGit: {
