@@ -88,7 +88,10 @@ const WORK_PATH = /^\/v1\/work-sessions\/([A-Za-z0-9_-]{1,128})(?:\/([0-9a-f]{64
 const TASK_COLLECTION = '/v1/tasks';
 const TASK_EVENTS_PATH = '/v1/tasks/events';
 const TASK_INBOX_PATH = '/v1/tasks/inbox';
-const TASK_OWNER_PATH = /^\/v1\/tasks\/([0-9a-f]{32})(?:\/(cancel|inbox\/([0-9a-f]{32})\/(respond|preview)))?$/;
+// A Task's owner routes. The preview has two reads of its own: the payload (`…/preview`) and one picture of it
+// (`…/preview/{assetId}`, a 32-hex id the ledger minted), which is bytes rather than JSON and is resolved through the
+// same owner scope, Task and item.
+const TASK_OWNER_PATH = /^\/v1\/tasks\/([0-9a-f]{32})(?:\/(cancel|inbox\/([0-9a-f]{32})\/(respond|preview)(?:\/([0-9a-f]{32}))?))?$/;
 // The History filter vocabulary lives with the delegated owner API's parser (`src/owner-workspace.mjs`) now that both
 // routes accept the same query, so nothing here restates it.
 const MAX_TASK_INPUT = 4000;
@@ -1223,7 +1226,10 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
             blueprints: ledger.blueprints(scope),
           });
         }
-        const [, taskId, action, itemId, itemAction] = taskOwner;
+        const [, taskId, action, itemId, itemAction, assetId] = taskOwner;
+        // Only a preview has a picture: `…/respond/{id}` is not a route to anything, and answering it with the respond
+        // handler would be a second meaning for one path.
+        if (assetId !== undefined && itemAction !== 'preview') throw new RequestError(404, 'not found');
         if (action === undefined) {
           if (req.method !== 'GET') {
             res.setHeader('allow', 'GET');
@@ -1259,6 +1265,19 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
           if (req.method !== 'GET') {
             res.setHeader('allow', 'GET');
             throw new RequestError(405, 'method not allowed');
+          }
+          // One picture of the payload, as bytes. It is the same scoped read: the owner's scope, the Task, the item, and
+          // an id the item's own payload names - so another owner's asset, another Task's asset and an id that was never
+          // attached are all this same 404. `nosniff` plus a type the ledger read from the bytes is the whole MIME policy,
+          // and `no-store` keeps a picture of the owner's screen out of any shared cache.
+          if (assetId !== undefined) {
+            const asset = ledger.inboxPreviewAsset(scope, taskId, itemId, assetId);
+            if (!asset) throw new RequestError(404, 'preview image not found');
+            res.writeHead(200, {
+              'content-type': asset.mime, 'content-length': asset.data.length, 'cache-control': 'no-store',
+              'x-content-type-options': 'nosniff', 'cross-origin-resource-policy': 'same-origin',
+            });
+            return res.end(asset.data);
           }
           const preview = ledger.inboxPreview(scope, taskId, itemId);
           if (!preview) throw new RequestError(404, 'preview not found');
@@ -1597,7 +1616,7 @@ async function main() {
   installRelayTools(registry, cfg);
   // Keep the existing tool exposure (live deployments with a relay, or an explicit fixture opt-in).
   if (cfg.relay) installDashboardTool(registry, { agentId: cfg.agentId, dashboard });
-  installBrowserTools(registry, { endpoint: cfg.browserCdp });
+  const browserTools = installBrowserTools(registry, { endpoint: cfg.browserCdp });
   // The tool inventory is built once, before the listener and the turn store exist, so the `runtime_exec` tool reaches the
   // device module through this holder. It calls that module in this process (design §4), presenting the admission token
   // this worker stored when the relay admitted the turn - never a token of its own and never an HTTP hop to itself.
@@ -1648,12 +1667,26 @@ async function main() {
   let ledger;
   try {
     ledger = openTaskStore(new DatabaseSync(join(cfg.dataDir, 'harness.sqlite')));
+    // Retention, once per start: a capture nothing attached is dropped after a day, an attached one after the review
+    // window, and every asset of a Task row that is gone. The same statement runs on every capture and, at most once an
+    // hour, on a picture read, so a crash between them cannot leave the volume growing and an idle pod still shrinks. A
+    // read also refuses a picture past its window on its own, so the documented lifetime does not wait for a sweep. It is a
+    // ledger decision, not a Task concept, which is why it happens here.
+    ledger.prunePreviewAssets({ now: Date.now() });
   } catch (error) {
     throw new ConfigurationError(`MANOLO_DATA_DIR does not hold a usable Task ledger: ${error.message}`);
   }
   const tasks = installTasks(registry, {
     cfg, model, thinkingLevel, models, profiles, Turns, redact, blueprints: taskBlueprints, taskGit, store: ledger,
     subscriptionUsage,
+    // A preview image is a capture of this pod's own browser, never something a model or a caller hands over. Two gates, and
+    // both must hold: the pod has a browser sidecar, and it is running as a **fixture** pod - the one mode whose browser is
+    // a disposable process a test owns, and the only way these captures are exercised end to end. A live pod's sidecar is
+    // the agent's own signed-in browser, shared with the desktop view, and a display-contract feature does not get to
+    // screenshot it: a live worker therefore offers no `preview_image` at all, and a Blueprint that names one fails closed
+    // at dispatch rather than capturing anything. Widening this is a separate decision with its own boundary, not a
+    // side effect of drawing a report.
+    captureScreenshot: cfg.mode === 'fixture' ? browserTools?.captureScreenshot : undefined,
     activeGlobalContext: globalContext.activeRevision, readGlobalContext,
     // The scope a Task is filed under is minted here, from the pod's own turn store: the relay holds no Task row and can no
     // longer derive one. `scopeOfTurn` answers a relay-scoped turn key this pod admitted; `scopeOfOwner` answers a browser

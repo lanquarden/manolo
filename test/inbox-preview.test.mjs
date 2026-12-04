@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { createTaskPod } from '../fixtures/task-pod-harness.mjs';
 import {
-  MAX_PREVIEW_BYTES, MAX_PREVIEW_CAPTION, MAX_PREVIEW_FRAME_BLOCKS, MAX_PREVIEW_FRAMES, MAX_PREVIEW_TEXT,
+  MAX_PREVIEW_BLOCKS, MAX_PREVIEW_BYTES, MAX_PREVIEW_CAPTION, MAX_PREVIEW_FRAME_BLOCKS, MAX_PREVIEW_FRAMES, MAX_PREVIEW_TEXT,
   PREVIEW_VERSION, inboxPreviewSummary, normaliseInboxPreview, storedInboxPreview,
 } from '../src/inbox-preview.mjs';
 import { OMITTED_PAYLOAD_ARGUMENT, PAYLOAD_ARGUMENTS, REFUSED_PAYLOAD_DETAIL, conversationTranscript, toolTranscript } from '../src/tool-transcript.mjs';
@@ -110,8 +110,8 @@ test('a preview that breaks the contract is refused, never trimmed, and the refu
   // 400 two-byte characters fit the block rules and are refused for their bytes, so one item cannot carry a document
   // through the Inbox.
   const heavy = {
-    frames: Array.from({ length: MAX_PREVIEW_FRAMES }, () => ({
-      blocks: Array.from({ length: MAX_PREVIEW_FRAME_BLOCKS / 2 }, () => ({ kind: 'text', text: 'é'.repeat(MAX_PREVIEW_TEXT) })),
+    frames: Array.from({ length: MAX_PREVIEW_BLOCKS / MAX_PREVIEW_FRAME_BLOCKS }, () => ({
+      blocks: Array.from({ length: MAX_PREVIEW_FRAME_BLOCKS }, () => ({ kind: 'text', text: 'é'.repeat(MAX_PREVIEW_TEXT) })),
     })),
   };
   assert.throws(() => normaliseInboxPreview(heavy), /bytes; the limit is/);
@@ -591,13 +591,46 @@ test('the pod and the workspace agree on the preview contract', async () => {
   const browser = await import('../web/features/inbox/preview-model.ts');
   assert.equal(browser.PREVIEW_VERSION, PREVIEW_VERSION);
   for (const name of ['MAX_PREVIEW_BYTES', 'MAX_PREVIEW_FRAMES', 'MAX_PREVIEW_FRAME_BLOCKS', 'MAX_PREVIEW_BLOCKS', 'MAX_PREVIEW_TITLE',
-    'MAX_PREVIEW_CAPTION', 'MAX_PREVIEW_LABEL', 'MAX_PREVIEW_TEXT', 'MAX_PREVIEW_ITEM', 'MAX_PREVIEW_ITEMS']) {
+    'MAX_PREVIEW_CAPTION', 'MAX_PREVIEW_LABEL', 'MAX_PREVIEW_TEXT', 'MAX_PREVIEW_ITEM', 'MAX_PREVIEW_ITEMS', 'MAX_PREVIEW_ALT',
+    'MAX_PREVIEW_IMAGES', 'MAX_PREVIEW_MERMAID_SOURCE', 'MAX_PREVIEW_DIAGRAMS']) {
     const pod = (await import('../src/inbox-preview.mjs'))[name];
     assert.equal(browser[name], pod, `${name} must be the same on both sides`);
   }
 
   const agreed = mockup();
   assert.deepEqual(browser.parsePreview(agreed), normaliseInboxPreview(agreed));
+
+  // The two halves of the richer contract agree too: sixteen stages, a labelled pair on each of the two pairs' stages, and a
+  // Mermaid block. The same payload wanders every cap (pairs, diagrams, wire budget) on both sides.
+  const richer = normaliseInboxPreview({
+    title: 'Stages',
+    frames: Array.from({ length: MAX_PREVIEW_FRAMES }, (_, index) => ({
+      label: `Stage ${index + 1}`,
+      blocks: index === 0 ? [{ kind: 'mermaid', source: 'flowchart LR\n  A --> B' }] : [],
+      ...(index < 2 && { images: {
+        before: { asset: String(index + 1).padStart(2, '0').repeat(16), alt: `stage ${index + 1} before` },
+        after: { asset: String(index + 3).padStart(2, '0').repeat(16), alt: `stage ${index + 1} after`, label: 'After' },
+      } }),
+    })),
+  });
+  assert.equal(richer.frames.length, MAX_PREVIEW_FRAMES);
+  assert.deepEqual(browser.parsePreview(JSON.parse(JSON.stringify(richer))), richer);
+  assert.deepEqual(inboxPreviewSummary(richer), { version: PREVIEW_VERSION, frames: MAX_PREVIEW_FRAMES, images: 2, title: 'Stages' });
+  assert.deepEqual(browser.parsePreviewSummary(inboxPreviewSummary(richer)), {
+    version: PREVIEW_VERSION, frames: MAX_PREVIEW_FRAMES, images: 2, title: 'Stages',
+  });
+  // A pair that is half a pair, a path where an id belongs, an alt that is missing and a third diagram are refused by both.
+  const foreign = [
+    { frames: [{ blocks: [{ kind: 'text', text: 'x' }], images: { before: { asset: 'a'.repeat(32), alt: 'one' } } }] },
+    { frames: [{ blocks: [{ kind: 'text', text: 'x' }], images: { before: { asset: '/etc/passwd', alt: 'one' }, after: { asset: 'b'.repeat(32), alt: 'two' } } }] },
+    { frames: [{ blocks: [{ kind: 'text', text: 'x' }], images: { before: { asset: 'a'.repeat(32) }, after: { asset: 'b'.repeat(32), alt: 'two' } } }] },
+    { frames: [{ blocks: [{ kind: 'mermaid', source: 'flowchart LR', href: 'https://example.invalid' }] }] },
+    { frames: Array.from({ length: 3 }, (_, index) => ({ blocks: [{ kind: 'mermaid', source: `flowchart LR\n  A${index} --> B` }] })) },
+  ];
+  for (const value of foreign) {
+    assert.throws(() => normaliseInboxPreview(value), JSON.stringify(value));
+    assert.throws(() => browser.parsePreview(value), /Unexpected preview/, JSON.stringify(value));
+  }
 
   const refused = [
     { frames: [{ blocks: [{ kind: 'html', text: '<b>x</b>' }] }] },

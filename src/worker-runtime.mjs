@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { contentText, createAssistantMessageEventStream, createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall, getCurrentSystemMessage, getSupportedThinkingLevels } from '@earendil-works/pi-ai';
 import { clampMaxTokensToContext } from '@earendil-works/pi-ai/api/simple-options';
@@ -203,6 +203,66 @@ export async function createWorkerModels(cfg, env, profileModelIds = []) {
       }
       if (text === 'fixture:fail') {
         return fauxAssistantMessage([], { stopReason: 'error', errorMessage: 'Fixture failure' });
+      }
+      // A scripted sequence of real tool calls, for the fixture cases where one Task execution has to make more than one
+      // call: the Inbox comparison opens and captures thirty-two panes before it posts one report. Fixture mode only, and
+      // deliberately dumb - the script is a JSON file the test wrote (`fixture-tool-script:<path>`), each step names one
+      // real tool and its arguments, and `$<call>.<field>` in an argument is a field of an earlier step's result. Nothing
+      // here decides what a tool does; it only makes the call a model following those results would have made.
+      const scriptPath = text.split('\n').map(line => line.trim())
+        .find(line => line.startsWith('fixture-tool-script:'))?.slice('fixture-tool-script:'.length);
+      if (scriptPath) {
+        let script;
+        try {
+          const raw = readFileSync(scriptPath, 'utf8');
+          script = raw.length <= 64 * 1024 ? JSON.parse(raw) : undefined;
+        } catch { script = undefined; }
+        const steps = script?.steps;
+        if (!Array.isArray(steps) || steps.length === 0 || steps.length > 128 ||
+            steps.some(step => typeof step?.name !== 'string' || typeof step?.args !== 'object' || step.args === null)) {
+          return fauxAssistantMessage('Invalid fixture tool script');
+        }
+        const turnStart = messages.findLastIndex(message => message.role === 'user');
+        const turn = messages.slice(turnStart);
+        const issued = turn.filter(message => message.role === 'assistant')
+          .flatMap(message => (message.content ?? []).filter(block => block.type === 'toolCall'));
+        const resultById = new Map(turn.filter(message => message.role === 'toolResult')
+          .map(message => [message.toolCallId, message]));
+        const results = new Map();
+        let done = 0;
+        for (const [index, call] of issued.entries()) {
+          if (index >= steps.length || steps[index].name !== call.name) {
+            return fauxAssistantMessage('Invalid fixture tool script order');
+          }
+          const result = resultById.get(call.id);
+          if (!result) break;
+          const content = (result.content ?? []).filter(block => block.type === 'text').map(block => block.text).join('\n');
+          if (result.isError) return fauxAssistantMessage(`Fixture tool failed: ${content.slice(0, 200)}`);
+          let value;
+          try { value = JSON.parse(content); } catch { value = content; }
+          results.set(steps[index].call ?? String(index), value);
+          done = index + 1;
+        }
+        // Every step has a result: the script is complete, and the Task is where the script left it (a post_inbox step
+        // parks it, so this is only reached once an owner answers that item).
+        if (done === steps.length) return fauxAssistantMessage('Fixture tool script finished');
+        const next = steps[done];
+        const substitute = value => {
+          if (typeof value === 'string' && value.startsWith('$')) {
+            const [name, field = 'asset'] = value.slice(1).split('.');
+            const found = results.get(name);
+            if (found === undefined || typeof found !== 'object' || found[field] === undefined) {
+              throw new Error(`the script names a result it does not have: ${name}.${field}`);
+            }
+            return found[field];
+          }
+          if (Array.isArray(value)) return value.map(substitute);
+          if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, substitute(entry)]));
+          return value;
+        };
+        let args;
+        try { args = substitute(next.args); } catch { return fauxAssistantMessage('Invalid fixture tool script reference'); }
+        return fauxAssistantMessage(fauxToolCall(next.name, args), { stopReason: 'toolUse' });
       }
       if (text.startsWith('fixture-tool:') || text.includes('\nfixture-tool:')) {
         try {

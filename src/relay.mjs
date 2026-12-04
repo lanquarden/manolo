@@ -23,6 +23,7 @@ import {
   MAX_TASK_LIST, MAX_TASK_ITEMS, MAX_TASK_PROGRESS,
 } from './view-limits.mjs';
 import { MAX_PREVIEW_BYTES, MAX_PREVIEW_FRAMES, MAX_PREVIEW_TITLE, PREVIEW_VERSION, normaliseInboxPreview } from './inbox-preview.mjs';
+import { MAX_PREVIEW_ASSET_BYTES, PREVIEW_ASSET_MIMES, normalisePreviewAsset } from './preview-image.mjs';
 import { createTelegramTransport } from './telegram.mjs';
 import {
   DOCUMENT_FAILURE_TEXT, DOCUMENT_NO_TOOLS_TEXT, DOCUMENT_REMOTE_WORKSPACE_TEXT, documentName, documentRelativePath,
@@ -550,15 +551,20 @@ function relayQuestion(payload) {
 // reads - the same fields, bounded and type-checked, so a version skew or a bug in a worker cannot hand a template a value
 // it would dereference and cannot stream an unbounded body onto the page. A malformed answer is a 503, never a partial row.
 const isTaskId = value => typeof value === 'string' && /^[0-9a-f]{32}$/.test(value);
-// The summary of an item's mockup preview: a version, a frame count and an optional title. It is what a list or a detail
-// carries instead of the payload, and it is checked here like every other forwarded value - a version this relay does not
-// draw, a frame count outside the cap or a title that is not text means "no preview", never a partial one.
+// The summary of an item's mockup preview: a version, a frame count, how many stages carry a labelled pair, and an optional
+// title. It is what a list or a detail carries instead of the payload, and it is checked here like every other forwarded
+// value - a version this relay does not draw, a frame count outside the cap, a pair count that cannot belong to the frame
+// count or a title that is not text means "no preview", never a partial one. No asset id is part of it.
 const previewSummaryView = value => {
   if (!isObject(value) || value.version !== PREVIEW_VERSION) return undefined;
-  const { frames, title } = value;
+  const { frames, images, title } = value;
   if (!Number.isSafeInteger(frames) || frames < 1 || frames > MAX_PREVIEW_FRAMES) return undefined;
+  if (images !== undefined && (!Number.isSafeInteger(images) || images < 0 || images > frames)) return undefined;
   if (title !== undefined && !isText(title)) return undefined;
-  return { version: PREVIEW_VERSION, frames, ...(title !== undefined && { title: title.slice(0, MAX_PREVIEW_TITLE) }) };
+  return {
+    version: PREVIEW_VERSION, frames, ...(images !== undefined && { images }),
+    ...(title !== undefined && { title: title.slice(0, MAX_PREVIEW_TITLE) }),
+  };
 };
 const isTaskItem = item => isObject(item) && isTaskId(item.id) && ['question', 'report'].includes(item.kind) &&
   typeof item.prompt === 'string';
@@ -724,7 +730,12 @@ async function workerSessions(owner, id) {
 
 // Tool images are blobs. The relay streams the worker's answer and never re-encodes it, and the owner assertion is the
 // only thing addressing the image - so an owner's foreign turn and a missing one are the same 404.
-async function workerImage(owner, path) {
+//
+// A body is read *with* its cap rather than after it (`readBounded`: the chunks are counted as they arrive, an announced
+// length over the cap is refused before the first byte, and the stream is torn down the moment the count passes it). An
+// upstream that answers a gigabyte - or never ends - therefore costs this relay the cap and no more, instead of being
+// buffered whole and refused afterwards. An empty, unreadable or oversized body is a 503.
+async function workerImage(owner, path, { limit = MAX_TURN_BLOB_BYTES, types = TOOL_IMAGE_TYPE } = {}) {
   const { url, token } = config.agents.get(owner.agent);
   await speaks(owner.agent);
   const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(8000)]);
@@ -739,20 +750,38 @@ async function workerImage(owner, path) {
     throw fail(result.status === 404 ? 404 : 503);
   }
   const type = result.headers.get('content-type') ?? '';
-  if (!TOOL_IMAGE_TYPE.test(type)) {
+  if (!types.test(type)) {
     await result.body?.cancel();
     throw fail(503);
   }
   let data;
-  try { data = Buffer.from(await result.arrayBuffer()); } catch { throw fail(503); }
-  if (data.length === 0 || data.length > MAX_TURN_BLOB_BYTES) throw fail(503);
+  try { data = Buffer.from(await readBounded(result, limit)); } catch { throw fail(503); }
+  if (data.length === 0 || data.length > limit) throw fail(503);
   return { type, data };
 }
 
-function respondImage(res, { type, data }) {
+// One picture of an Inbox preview. The relay does not take the pod's word for it: the bytes are sniffed, their header
+// dimensions are parsed and both caps are applied here, so a pod that answered an SVG, an HTML document, a GIF, a 900 KiB
+// body or a header claiming 30000x30000 is a 503 the browser never sees. What is served is the type this
+// validation read from the bytes, never the one the response claimed.
+async function workerPreviewAsset(owner, path) {
+  const { type, data } = await workerImage(owner, path, {
+    limit: MAX_PREVIEW_ASSET_BYTES,
+    types: new RegExp(`^(?:${PREVIEW_ASSET_MIMES.join('|')})$`),
+  });
+  let asset;
+  try { asset = normalisePreviewAsset({ bytes: data, mime: type }); } catch { throw fail(503); }
+  return { type: asset.mime, data: asset.bytes };
+}
+
+// A picture is bytes with the type this relay read from them, never cacheable and never sniffed. Each route names the one
+// header its own contract adds (`cross-origin-resource-policy` for an Inbox preview picture); the other picture routes keep
+// exactly the headers they had.
+function respondImage(res, { type, data }, extraHeaders = {}) {
   res.writeHead(200, {
     'content-type': type, 'content-length': data.length, 'cache-control': 'no-store',
     'x-content-type-options': 'nosniff',
+    ...extraHeaders,
   });
   return res.end(data);
 }
@@ -1359,6 +1388,18 @@ async function web(req, res, path, search = '') {
   // One item's mockup preview, opened from the reference a card carries (`{ version, frames, title? }`) and never from a
   // path or URL the browser invented. It is a read of its own so routine Inbox and Task reads stay small, and the relay
   // validates the pod's answer itself before the browser sees it: the workspace's parser is the second check, not the first.
+  // One picture of that preview: a scoped asset id the payload names, resolved for this owner on this owner's agent. The
+  // relay's answer is bytes it has validated itself, with the ledger's MIME policy repeated here rather than trusted.
+  const taskPreviewAsset = /^\/api\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/preview\/([0-9a-f]{32})$/.exec(path);
+  if (req.method === 'GET' && taskPreviewAsset) {
+    if (!workSessionsEnabled(owner.agent)) throw fail(404);
+    // This route's own picture contract, and only this route's: a preview picture is a picture of the owner's own screen, so
+    // the browser is told it is same-origin data - the same header the pod's own answer carries - on top of `no-store` and
+    // `nosniff`. Scoping it here keeps the Task image and turn image routes answering exactly what they answered before.
+    return respondImage(res, await workerPreviewAsset(owner,
+      `/v1/tasks/${taskPreviewAsset[1]}/inbox/${taskPreviewAsset[2]}/preview/${taskPreviewAsset[3]}`),
+    { 'cross-origin-resource-policy': 'same-origin' });
+  }
   const taskPreview = /^\/api\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/preview$/.exec(path);
   if (req.method === 'GET' && taskPreview) {
     if (!workSessionsEnabled(owner.agent)) throw fail(404);
