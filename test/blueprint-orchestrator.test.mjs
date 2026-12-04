@@ -73,6 +73,13 @@ test('orchestrator is a pinned Task capability: true differs, false and omission
   assert.throws(() => verifyBlueprintSnapshot(sealBlueprintSnapshot({ ...pinned, orchestrator: false })),
     /Invalid Blueprint snapshot/);
   const { orchestrator, ...withoutFlag } = pinned;
+  // Presence is what the verifier inspects: an explicitly-present undefined is not the omitted field, even though the
+  // seal hashes it exactly like an absent one.
+  assert.throws(() => verifyBlueprintSnapshot({ ...pinned, orchestrator: undefined }), /Invalid Blueprint snapshot/);
+  assert.throws(() => verifyBlueprintSnapshot({ ...withoutFlag, orchestrator: undefined }), /Invalid Blueprint snapshot/);
+  assert.throws(() => verifyBlueprintSnapshot(sealBlueprintSnapshot({ ...withoutFlag, orchestrator: undefined })),
+    /Invalid Blueprint snapshot/);
+  assert.throws(() => verifyBlueprintSnapshot({ ...pinned, orchestrator: null }), /Invalid Blueprint snapshot/);
   // Stripping the capability under the old revision is a hash mismatch; a resealed no-flag snapshot is simply a
   // non-orchestrator Task, which is the shape older pins already have.
   assert.throws(() => verifyBlueprintSnapshot(withoutFlag), /revision does not match/);
@@ -81,10 +88,30 @@ test('orchestrator is a pinned Task capability: true differs, false and omission
   assert.throws(() => verifyBlueprintSnapshot(sealBlueprintSnapshot({ ...pinned, tools: null })), /Invalid Blueprint snapshot/);
 });
 
+test('orchestrator is refused on a legacy Blueprint pin, including a resealed handcrafted snapshot', async t => {
+  const legacy = loadWorkBlueprints(JSON.stringify({ review: { description: 'Review', instructions: 'Review locally.' } }))
+    .blueprints.get('review');
+  assert.equal(legacy.legacy, true);
+  const exactTools = ['read', 'report_progress', 'post_inbox', 'finish'];
+  // Creating the pin refuses the combination instead of emitting a snapshot that pins both markers.
+  assert.throws(() => blueprintSnapshot({ ...legacy, tools: exactTools, orchestrator: true }),
+    /A legacy Blueprint cannot be an Orchestrator Blueprint/);
+  // A handcrafted snapshot can carry the exact tools array, both markers, and a matching seal; verification refuses it.
+  const resealed = sealBlueprintSnapshot({
+    id: 'review', role: 'task', description: 'Review', instructions: 'Review locally.',
+    tools: exactTools, files: [], legacy: true, orchestrator: true,
+  });
+  assert.throws(() => verifyBlueprintSnapshot(resealed), /A legacy Blueprint cannot be an Orchestrator Blueprint/);
+  // The rejection is the combination alone: the same pin without the legacy marker is a valid Orchestrator snapshot.
+  const { legacy: _legacy, ...withoutLegacy } = resealed;
+  const restored = verifyBlueprintSnapshot(sealBlueprintSnapshot(withoutLegacy));
+  assert.equal(restored.orchestrator, true);
+  assert.equal(Object.hasOwn(restored, 'legacy'), false);
+});
+
 test('orchestrator survives a global-context pin alongside the replacement revision', async t => {
   const { manifest, load, save } = await bundle(t);
   const contextRevision = 'c'.repeat(64);
-  const plain = blueprintSnapshot(load().blueprints.get('general'));
 
   manifest.blueprints.general.orchestrator = true;
   await save(manifest);
@@ -92,7 +119,17 @@ test('orchestrator survives a global-context pin alongside the replacement revis
   assert.throws(() => blueprintSnapshot(orchestrated, { globalContextRevision: contextRevision }),
     /does not opt in to a global context revision/);
 
+  // The control opts in to the same global context without the capability, so both pins below are sealed the same way
+  // and can differ only by orchestration.
   manifest.blueprints.general.globalContext = true;
+  delete manifest.blueprints.general.orchestrator;
+  await save(manifest);
+  const control = blueprintSnapshot(load().blueprints.get('general'), { globalContextRevision: contextRevision });
+  assert.equal(control.globalContextRevision, contextRevision);
+  assert.equal(Object.hasOwn(control, 'orchestrator'), false);
+  assert.deepEqual(verifyBlueprintSnapshot(control), control);
+
+  manifest.blueprints.general.orchestrator = true;
   await save(manifest);
   const both = load().blueprints.get('general');
   assert.equal(both.globalContext, true);
@@ -101,15 +138,20 @@ test('orchestrator survives a global-context pin alongside the replacement revis
   assert.equal(pinned.orchestrator, true);
   assert.equal(pinned.globalContextRevision, contextRevision);
   assert.equal(verifyBlueprintSnapshot(pinned).orchestrator, true);
-  assert.notEqual(pinned.revision, plain.revision);
+  // Equally sealed pins with the same context revision: the revision difference is the capability alone.
+  assert.notEqual(pinned.revision, control.revision);
+  const { orchestrator: _capability, ...withoutCapability } = pinned;
+  assert.deepEqual(sealBlueprintSnapshot(withoutCapability), control);
   assert.throws(() => verifyBlueprintSnapshot({ ...pinned, globalContextRevision: 'd'.repeat(64) }), /revision does not match/);
   // The empty global context still pins orchestration; only the revision is dropped.
   const empty = blueprintSnapshot(both, { globalContextRevision: null });
   assert.equal(Object.hasOwn(empty, 'globalContextRevision'), false);
   assert.equal(verifyBlueprintSnapshot(empty).orchestrator, true);
-  assert.notEqual(empty.revision, plain.revision);
   assert.throws(() => verifyBlueprintSnapshot(sealBlueprintSnapshot({ ...pinned, orchestrator: false })),
     /Invalid Blueprint snapshot/);
+  // A resealed empty pin cannot claim the legacy marker either.
+  assert.throws(() => verifyBlueprintSnapshot(sealBlueprintSnapshot({ ...empty, legacy: true })),
+    /A legacy Blueprint cannot be an Orchestrator Blueprint/);
 });
 
 test('invalid orchestrator manifests fail closed by role and type', async t => {
