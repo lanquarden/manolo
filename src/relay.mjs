@@ -774,10 +774,14 @@ async function workerPreviewAsset(owner, path) {
   return { type: asset.mime, data: asset.bytes };
 }
 
-function respondImage(res, { type, data }) {
+// A picture is bytes with the type this relay read from them, never cacheable and never sniffed. Each route names the one
+// header its own contract adds (`cross-origin-resource-policy` for an Inbox preview picture); the other picture routes keep
+// exactly the headers they had.
+function respondImage(res, { type, data }, extraHeaders = {}) {
   res.writeHead(200, {
     'content-type': type, 'content-length': data.length, 'cache-control': 'no-store',
     'x-content-type-options': 'nosniff',
+    ...extraHeaders,
   });
   return res.end(data);
 }
@@ -1389,8 +1393,12 @@ async function web(req, res, path, search = '') {
   const taskPreviewAsset = /^\/api\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/preview\/([0-9a-f]{32})$/.exec(path);
   if (req.method === 'GET' && taskPreviewAsset) {
     if (!workSessionsEnabled(owner.agent)) throw fail(404);
+    // This route's own picture contract, and only this route's: a preview picture is a picture of the owner's own screen, so
+    // the browser is told it is same-origin data - the same header the pod's own answer carries - on top of `no-store` and
+    // `nosniff`. Scoping it here keeps the Task image and turn image routes answering exactly what they answered before.
     return respondImage(res, await workerPreviewAsset(owner,
-      `/v1/tasks/${taskPreviewAsset[1]}/inbox/${taskPreviewAsset[2]}/preview/${taskPreviewAsset[3]}`));
+      `/v1/tasks/${taskPreviewAsset[1]}/inbox/${taskPreviewAsset[2]}/preview/${taskPreviewAsset[3]}`),
+    { 'cross-origin-resource-policy': 'same-origin' });
   }
   const taskPreview = /^\/api\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/preview$/.exec(path);
   if (req.method === 'GET' && taskPreview) {

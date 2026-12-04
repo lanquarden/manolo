@@ -1457,6 +1457,190 @@ test('an Inbox mockup preview opens on demand, draws inert text, and never loads
   assert.deepEqual(security, []);
 });
 
+// A preview whose payload the test can hold: one open report, two stages, the first with a labelled pair of synthetic PNGs
+// and an ordinary two-node Mermaid flowchart. Opening the preview asks the pod for the payload and the pod answers only when
+// the test releases it, so the test can put the disclosure back how it found it *while the read is in flight* and then see
+// what the workspace does with an answer that arrives with nothing on screen. Everything is benign synthetic data: two
+// flat-colour 4x3 PNGs from the fixture and a short flowchart.
+function heldPreviewFixture() {
+  const TASK = 'b5'.repeat(16);
+  const ITEM = 'c6'.repeat(16);
+  const before = '1a'.repeat(16);
+  const after = '2b'.repeat(16);
+  const bytes = new Map([[before, pngBytes(4, 3, [40, 120, 60])], [after, pngBytes(4, 3, [40, 60, 180])]]);
+  const preview = {
+    title: 'Checkout review',
+    caption: 'One step, then the same step after the change.',
+    frames: [
+      { label: 'Before', blocks: [
+        { kind: 'text', text: 'The first step is one panel.' },
+        { kind: 'mermaid', title: 'Flow', source: 'flowchart LR\n  A[Start] --> B[End]' },
+      ], images: {
+        before: { asset: before, alt: 'Checkout panel before the change' },
+        after: { asset: after, alt: 'Checkout panel after the change' },
+      } },
+      { label: 'After', blocks: [{ kind: 'text', text: 'The second stage is the same panel.' }] },
+    ],
+  };
+  const reads = { previews: [], assets: [] };
+  // A held read: the pod keeps the response open until the test releases it, one release per held read.
+  const holds = [];
+  const release = () => holds.shift()?.();
+  function handler(req, res) {
+    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    const send = (payload, code = 200) => {
+      res.writeHead(code, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    };
+    if (req.headers['x-manolo-owner'] !== 'owner') return send({ error: 'not_found' }, 404);
+    if (path === '/v1/conversations') return send({ turns: [] });
+    if (path === '/v1/tasks/events') return send({ events: [] });
+    if (path === '/v1/inbox') return send({ questions: [] });
+    if (path === '/v1/tasks/inbox') {
+      return send({ items: [
+        { id: ITEM, taskId: TASK, taskTitle: 'Checkout review', kind: 'report', prompt: 'Compare the two stages, then answer.',
+          preview: { version: 1, frames: preview.frames.length, images: 1, title: preview.title },
+          createdAt: '2026-01-05T09:00:00.000Z' },
+      ] });
+    }
+    if (path === '/v1/workspace/counts') return send({ tasks: { running: 0, paused: 1 }, inbox: { questions: 0, reports: 1 } });
+    if (path === `/v1/tasks/${TASK}/inbox/${ITEM}/preview`) {
+      reads.previews.push(ITEM);
+      holds.push(() => send({ preview }));
+      return undefined;
+    }
+    const asset = /^\/v1\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/preview\/([0-9a-f]{32})$/.exec(path);
+    if (asset) {
+      reads.assets.push(asset[3]);
+      if (asset[1] !== TASK || asset[2] !== ITEM || !bytes.has(asset[3])) return send({ error: 'not_found' }, 404);
+      const data = bytes.get(asset[3]);
+      res.writeHead(200, { 'content-type': 'image/png', 'content-length': data.length, 'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff', 'cross-origin-resource-policy': 'same-origin' });
+      return res.end(data);
+    }
+    return send({ error: 'not_found' }, 404);
+  }
+  return { TASK, ITEM, before, after, preview, reads, handler, release, holds };
+}
+
+// The finding this test is the regression for: a `<details>` keeps its closed children in the document, so a payload that
+// landed after the owner closed the disclosure used to draw its stage anyway - mounting the diagram, which imports
+// `/vendor/pele.js`, and the pictures, which the browser fetches - for a preview that was not on screen. The test holds the
+// read's answer, closes the disclosure, releases the answer, and then waits for the payload to be *held as state* (the
+// disclosure says `ready`) while asserting that nothing was drawn or fetched. Reopening draws the picture and the diagram
+// from the payload already in hand, without a second read, and keeps the stage the reader had chosen.
+test('a preview answer that lands while its disclosure is closed draws and fetches nothing until it is reopened', {
+  timeout: 120_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  const fixture = heldPreviewFixture();
+  t.after(() => { fixture.holds.length = 0; });
+  const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
+  const { command, run, security, requests } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  await command('Emulation.setDeviceMetricsOverride', { width: 900, height: 1200, deviceScaleFactor: 1, mobile: false });
+  await command('Page.navigate', { url: `${base}/next-workspace/` });
+  const wait = async (js, label) => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      if (await run(js)) return;
+      await sleep(50);
+    }
+    assert.fail(label);
+  };
+  // The browser's own list of what it asked for, so "nothing was fetched" is the browser's fact and not the page's promise.
+  const rendererRequests = () => requests.filter(entry => entry.url.endsWith('/vendor/pele.js'));
+  const pictureRequests = () => requests.filter(entry => /\/preview\/[0-9a-f]{32}$/.test(entry.url));
+  // The pod's own list, which is a different process from the page: a read the page has already started is not a read the
+  // pod has answered yet.
+  const until = async (check, label) => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      if (check()) return;
+      await sleep(25);
+    }
+    assert.fail(label);
+  };
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'workspace did not load');
+  await run(`document.querySelector('#inbox-tab').click()`);
+  await wait(`document.querySelectorAll('#inbox-panel [data-list="reports"] > li').length === 1`, 'the report card did not load');
+
+  const card = `document.querySelector('#inbox-panel [data-card="task:${fixture.ITEM}"]')`;
+  const preview = `${card}.querySelector('details[data-preview-frames]')`;
+  const previewSummary = `${preview}.querySelector(':scope > summary')`;
+  assert.equal(await run(`${preview}?.dataset.previewFrames`), '2');
+  assert.equal(await run(`${preview}?.dataset.previewImages`), '1');
+
+  // 1. Open the card, then the preview: one payload read, held by the pod, and nothing drawn, fetched or imported yet.
+  await run(`(() => { const disclosure = ${card}.querySelector(':scope > details');
+    if (!disclosure.open) disclosure.querySelector(':scope > summary').click(); })()`);
+  await wait(`${card}.querySelector(':scope > details').open`, 'the report card did not open');
+  await run(`${previewSummary}.click()`);
+  await wait(`${preview}.open && ${preview}.dataset.previewState === 'loading'`, 'opening the preview did not start its read');
+  await until(() => fixture.reads.previews.length === 1 && fixture.holds.length === 1, 'the pod never saw the preview read');
+  assert.deepEqual(fixture.reads.previews, [fixture.ITEM], 'opening the preview reads it once');
+  assert.deepEqual(fixture.reads.assets, [], 'a read in flight fetches no picture');
+  assert.deepEqual(rendererRequests(), [], 'a read in flight loads no renderer');
+
+  // 2. Close it again while that read is still in flight, and only then let the pod answer.
+  await run(`${previewSummary}.click()`);
+  await wait(`!${preview}.open`, 'the preview did not close');
+  await until(() => fixture.holds.length === 1, 'the held read was never registered');
+  fixture.release();
+  // The payload is *in hand* - a closed disclosure does not stop the answer it asked for - and that is exactly the state
+  // the finding was about: the answer lands with nothing on screen.
+  await wait(`${preview}.dataset.previewState === 'ready'`, 'the held preview answer never landed');
+  // Give a mounting effect every chance to run before claiming it did not: the renderer import and the pictures are both
+  // requests this browser would have made within a frame or two of the answer.
+  await sleep(500);
+  assert.equal(await run(`Boolean(${preview}.querySelector('figure'))`), false, 'a closed preview must draw no stage');
+  assert.equal(await run(`Boolean(${preview}.querySelector('img'))`), false, 'a closed preview must hold no picture');
+  assert.equal(await run(`Boolean(${preview}.querySelector('[data-mermaid-host]'))`), false, 'a closed preview must mount no diagram');
+  assert.equal(await run(`Boolean(${preview}.querySelector('svg'))`), false, 'a closed preview must draw no diagram');
+  assert.deepEqual(rendererRequests(), [], 'the renderer must not be imported for a closed preview');
+  assert.deepEqual(pictureRequests(), [], 'nor may a picture of a closed preview be fetched');
+  assert.deepEqual(fixture.reads.assets, [], 'the pod was asked for no picture while the preview was closed');
+
+  // 3. Reopen: the payload already in hand is drawn, with no second read.
+  await run(`${previewSummary}.click()`);
+  await wait(`${preview}.open && Boolean(${preview}.querySelector('figure'))`, 'reopening did not draw the payload it already had');
+  assert.deepEqual(fixture.reads.previews, [fixture.ITEM], 'reopening draws the payload in hand rather than reading it again');
+  const stage = `${preview}.querySelector('figure > [role="group"]')`;
+  assert.equal(await run(`${stage}.getAttribute('aria-label')`), 'Frame 1: Before');
+  await wait(`(() => {
+    const images = [...${stage}.querySelectorAll('img')];
+    return images.length === 2 && images.every(image => image.complete && image.naturalWidth > 0);
+  })()`, 'the reopened stage’s pair did not load');
+  assert.deepEqual(await run(`[...${stage}.querySelectorAll('img')].map(image => image.getAttribute('src'))`), [
+    `/api/tasks/${fixture.TASK}/inbox/${fixture.ITEM}/preview/${fixture.before}`,
+    `/api/tasks/${fixture.TASK}/inbox/${fixture.ITEM}/preview/${fixture.after}`,
+  ]);
+  assert.deepEqual([...fixture.reads.assets].sort(), [fixture.before, fixture.after].sort(), 'the reopened stage fetches its own pair');
+  // The ordinary synthetic diagram is drawn, by the workspace's own renderer, with its source beside it as text.
+  await wait(`Boolean(${stage}.querySelector('svg[role="img"]'))`, 'the reopened diagram did not render');
+  assert.deepEqual(rendererRequests().map(entry => new URL(entry.url).pathname), ['/vendor/pele.js'],
+    'the renderer is imported once, when the stage is on screen');
+  assert.match(await run(`${stage}.innerText`), /Mermaid source/);
+
+  // 4. A chosen stage survives closing and reopening: the second stage is drawn again, and it asks for no picture because it
+  //    has none.
+  const radios = `[...${preview}.querySelectorAll('fieldset input[type="radio"]')]`;
+  await run(`(() => { const radio = ${radios}[1]; radio.click(); })()`);
+  await wait(`(${radios}.map(radio => radio.checked).join()) === 'false,true'`, 'the second stage was not selected');
+  await wait(`${stage}.getAttribute('aria-label') === 'Frame 2: After'`, 'the second stage did not render');
+  assert.ok(await run(`${stage}.innerText.includes('The second stage is the same panel.')`), 'the second stage kept its text');
+  const picturesBefore = fixture.reads.assets.length;
+  await run(`${previewSummary}.click()`);
+  await wait(`!${preview}.open`, 'the preview did not close again');
+  assert.equal(await run(`Boolean(${preview}.querySelector('figure'))`), false, 'a closed preview draws no stage, again');
+  await run(`${previewSummary}.click()`);
+  await wait(`${preview}.open && ${stage}.getAttribute('aria-label') === 'Frame 2: After'`,
+    'reopening lost the stage the reader had chosen');
+  assert.equal(fixture.reads.assets.length, picturesBefore, 'a stage without a picture fetched none');
+
+  // 5. Nothing left this origin and the page's CSP was never violated, as for every other preview.
+  assert.deepEqual(requests.filter(entry => !entry.url.startsWith(base)), [], 'the preview loads nothing outside this origin');
+  assert.deepEqual(security, []);
+});
+
 // The joint review example with pull request #44: the Chat turn stages, translated into four preview frames. The worker
 // fixture below serves `fixtures/inbox-preview/chat-turn-comparison.json` as the one open report, so what this test draws
 // is exactly the file a reviewer reads - and nothing from `fixtures/chat-turn-stages/` is loaded, served or embedded:

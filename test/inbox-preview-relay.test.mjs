@@ -251,6 +251,9 @@ test('the preview picture route serves validated raster bytes and refuses everyt
   assert.equal(answer.headers.get('content-type'), 'image/png');
   assert.equal(answer.headers.get('cache-control'), 'no-store');
   assert.equal(answer.headers.get('x-content-type-options'), 'nosniff');
+  // The route's documented picture contract includes this header, and the pod sends it on its own answer: a preview picture
+  // is a picture of the owner's own screen, so no other origin may embed it.
+  assert.equal(answer.headers.get('cross-origin-resource-policy'), 'same-origin');
   assert.deepEqual(Buffer.from(await answer.arrayBuffer()), bytes);
   assert.deepEqual(primary.seen.filter(entry => entry.path.endsWith(ASSET)).map(entry => [entry.method, entry.path, entry.owner]),
     [['GET', `/v1/tasks/${TASK}/inbox/${ITEM}/preview/${ASSET}`, 'owner']]);

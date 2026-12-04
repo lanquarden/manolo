@@ -13,7 +13,10 @@
 // request and no element that can load, navigate or submit.
 //
 // The reference a card carries is only `{ version, frames, title? }`. The payload is read when the owner opens the
-// disclosure, from the owner-scoped route, so an Inbox list or a Task detail never carries preview bytes.
+// disclosure, from the owner-scoped route, so an Inbox list or a Task detail never carries preview bytes - and it is drawn
+// only while the disclosure is open. A `<details>` keeps its closed children in the document, so a payload that arrives
+// after the owner closed it waits as state: no stage, no picture and no diagram renderer is mounted for a preview that is
+// not on screen, and reopening draws the same payload without reading it again.
 //
 // Disclosure, frame choice and reading order are the browser's own: `<details>`/`<summary>` for the open control, a native
 // radio group for the frames (arrow keys move between them), and a `<figcaption>` that says what the picture is in words -
@@ -204,10 +207,18 @@ function Frame({ frame, index, taskId, itemId }: { frame: PreviewFrame; index: n
   );
 }
 
-function PreviewFigure({ preview, taskId, itemId }: { preview: Preview; taskId: string; itemId: string }) {
+// The stage the reader chose is the caller's, not this figure's: the figure is drawn only while the disclosure is open, so a
+// selection that lived here would be thrown away by closing and reopening the same preview. `onSelect` reports the chosen
+// stage and the caller hands it back.
+function PreviewFigure({ preview, taskId, itemId, selected, onSelect }: {
+  preview: Preview;
+  taskId: string;
+  itemId: string;
+  selected: number;
+  onSelect: (stage: number) => void;
+}) {
   const captionId = useId();
   const groupId = useId();
-  const [selected, setSelected] = useState(0);
   const index = preview.frames[selected] === undefined ? 0 : selected;
   const frame = preview.frames[index];
   const frames = preview.frames.length;
@@ -233,7 +244,7 @@ function PreviewFigure({ preview, taskId, itemId }: { preview: Preview; taskId: 
                   checked={at === index}
                   className="size-3.5 accent-current"
                   name={groupId}
-                  onChange={() => setSelected(at)}
+                  onChange={() => onSelect(at)}
                   type="radio"
                   value={at}
                 />
@@ -252,7 +263,7 @@ function PreviewFigure({ preview, taskId, itemId }: { preview: Preview; taskId: 
               aria-describedby={captionId}
               className="w-fit rounded-md border border-border bg-card px-2 py-1 text-xs"
               id={`${groupId}-stage`}
-              onChange={event => setSelected(Number(event.target.value))}
+              onChange={event => onSelect(Number(event.target.value))}
               value={index}
             >
               {preview.frames.map((each, at) => (
@@ -306,6 +317,15 @@ export function MockupPreview({ taskId, itemId, summary }: { taskId: string; ite
   // The read in flight, and the item it was started for. One at a time, and never one whose item is no longer shown.
   const read = useRef<{ for: string; controller: AbortController } | null>(null);
   const node = useRef<HTMLDetailsElement | null>(null);
+  // Whether the disclosure is open *now*. A `<details>` keeps its closed children in the document, so drawing a payload that
+  // arrives while it is closed would mount the stage's picture and its diagram - and request the renderer - for a preview
+  // nobody has on screen. The payload is kept (it is the item's own read, already made) but the figure is drawn only while
+  // the owner has the disclosure open; reopening draws the same payload without reading it again.
+  const [open, setOpen] = useState(false);
+  // The stage the reader chose, kept beside the payload and for the same identity: it survives closing and reopening, and a
+  // different item starts at its first stage.
+  const [chosen, setChosen] = useState<{ for: string; stage: number }>({ for: identity, stage: 0 });
+  const stage = chosen.for === identity ? chosen.stage : 0;
 
   const load = useCallback(async () => {
     // One read per item at a time, and no second read of a payload already on screen: closing and reopening is a view of the
@@ -368,10 +388,17 @@ export function MockupPreview({ taskId, itemId, summary }: { taskId: string; ite
     detach.current = null;
     node.current = element;
     if (!element) return;
+    // Every open and close, from the element itself, so what is drawn follows the disclosure the owner is looking at and
+    // never the read that happened to finish while it was shut.
+    const sync = () => setOpen(element.open);
     const onToggle = () => {
+      sync();
       if (element.open && (statusOf() === "idle" || statusOf() === "failed")) void load();
     };
     element.addEventListener("toggle", onToggle);
+    // A disclosure that is already open when this element is committed (a call site reusing the element) is open before any
+    // toggle this listener would see.
+    sync();
     detach.current = () => element.removeEventListener("toggle", onToggle);
   }, [load, statusOf]);
 
@@ -404,7 +431,17 @@ export function MockupPreview({ taskId, itemId, summary }: { taskId: string; ite
             {state.message}
           </p>
         ) : null}
-        {state.status === "ready" ? <PreviewFigure itemId={itemId} preview={state.preview} taskId={taskId} /> : null}
+        {/* A payload that arrived while the disclosure was shut waits here rather than being drawn: the stage, its pictures
+            and its diagram are mounted only while the owner has the preview open. */}
+        {state.status === "ready" && open ? (
+          <PreviewFigure
+            itemId={itemId}
+            onSelect={next => setChosen({ for: identity, stage: next })}
+            preview={state.preview}
+            selected={stage}
+            taskId={taskId}
+          />
+        ) : null}
       </div>
     </details>
   );
