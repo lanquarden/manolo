@@ -1885,14 +1885,18 @@ async function main() {
   const runtimeStop = new AbortController();
   const maintenance = process.connected && process.env.MANOLO_WORKER_SUPERVISED === '1'
     ? { enabled: false, paused: true, writes: 0, inbox: 0 } : undefined;
+  // The pod's one turn service, bound here because two callers in this process need it: the HTTP/Inbox surface below, and
+  // the scheduler's Conversation-outcome outbox. Neither gets a second instance, so an update lands through exactly the seam a
+  // route would use - same destination check, same steer admission, same Pi identity - without a relay or a token.
+  const turns = turnService(harness, model, thinkingLevel, cfg.instructions, redact, runtimeExec, workSessions.extension, tasks.orchestrator,
+    readSkillSection, conversationSelection, models,
+    subscriptionUsage && '\n\nBefore choosing Task profiles for a batch of requested work, check subscription_usage for headroom and reset deadlines.',
+    // Documents are only useful to an agent whose own file tools can read the workspace. With coding tools off, the
+    // attachment is refused before anything is written, and the relay tells the sender why instead of naming a path
+    // nobody can open.
+    cfg.codingTools ? createDocumentStore({ workspaceDir: cfg.workspaceDir, remoteTargets }) : undefined);
   const server = httpWorker(
-    turnService(harness, model, thinkingLevel, cfg.instructions, redact, runtimeExec, workSessions.extension, tasks.orchestrator,
-      readSkillSection, conversationSelection, models,
-      subscriptionUsage && '\n\nBefore choosing Task profiles for a batch of requested work, check subscription_usage for headroom and reset deadlines.',
-      // Documents are only useful to an agent whose own file tools can read the workspace. With coding tools off, the
-      // attachment is refused before anything is written, and the relay tells the sender why instead of naming a path
-      // nobody can open.
-      cfg.codingTools ? createDocumentStore({ workspaceDir: cfg.workspaceDir, remoteTargets }) : undefined),
+    turns,
     workSessions, tasks, cfg.token, mcp,
     () => {
       const revision = globalContext.activeRevision();
@@ -1937,6 +1941,13 @@ async function main() {
   // started below, after `harness.resume()`, because Pi's own resume replay is what step 2's tombstone has to fence.
   const taskLoop = createTaskLoop({
     store: ledger, tasks, intervalMs: cfg.taskTickMs,
+    // The Conversation's outbox (design §6): the ledger names a terminal root that is still owed to the Conversation it came
+    // from, and this pod's own turn service admits it there. `eventId` is the ledger's stable id and Pi's `requestId`, so a
+    // retry after a lost acknowledgement resolves the submission that already accepted it; the returned submission is the
+    // receipt the ledger stores. No route, relay or token is involved, and the event lends no user authority: it is not a
+    // turn and cannot reconfigure the conversation.
+    conversationOutcome: ({ sessionId, conversationId, eventId, outcome }) =>
+      turns.taskUpdate({ sessionId, conversationId, eventId, outcome }),
     onError: () => console.error('Manolo task scheduler pass failed.'),
     paused: () => maintenance?.paused,
   });

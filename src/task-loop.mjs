@@ -6,9 +6,9 @@
 // every step it calls is idempotent, because a crash between any two of them re-runs the same order on the same rows.
 //
 //   before ingress: repair notices
-//   start:  re-abort -> reconcile intents -> reattach -> promote child waits -> tick every intervalMs
+//   start:  re-abort -> reconcile intents -> reattach -> promote child waits -> offer root outcomes -> tick every intervalMs
 //   tick:   renew or reclaim live leases -> discharge or retry abort debts -> drive owed admissions -> promote parked child
-//           waits -> claim new work
+//           waits -> claim new work -> offer root outcomes
 //
 // Nothing here decides that an execution died. A lease expiry only decides what to *ask* Pi, and Pi's own answer - an abort
 // that reports `already_placed`, `aborted` or `settled` - is what authorises a renewal, a re-submission or an outcome
@@ -16,7 +16,8 @@
 
 import { repairNotices as repairNoticeProjection } from './task-notices.mjs';
 
-export function createTaskLoop({ store, tasks, now = Date.now, intervalMs = 500, limit = 8, onError = () => {}, paused = () => false }) {
+export function createTaskLoop({ store, tasks, now = Date.now, intervalMs = 500, limit = 8, onError = () => {}, paused = () => false,
+  conversationOutcome }) {
   let timer;
   let stopping = false;
   let ticking = false;
@@ -99,6 +100,50 @@ export function createTaskLoop({ store, tasks, now = Date.now, intervalMs = 500,
     }
   }
 
+  // The Conversation's outbox (design §6): the terminal root outcomes the ledger says are still owed and no receipt answers.
+  // The ledger names the candidates; this pass only asks Pi and writes back what Pi answered, and it is bounded by the same
+  // `limit` as every other pass. The event id is the ledger's own sequence-derived id and Pi's `requestId`, so a retry after
+  // a lost acknowledgement finds the submission Pi already holds and returns that same identity - nothing here polls, and no
+  // second entry is placed. A reply that does not name this exact event, this exact Conversation and a submission is no
+  // receipt at all: the store records a deferral, which is its persisted local backoff, rather than a delivery. Each event's
+  // failure is that event's, so the roots behind it in the batch are still offered.
+  //
+  // A paused worker holds turns, and an update is an input into one, so the pass waits with the tick instead of admitting
+  // into a worker that is being replaced. The candidates stay due for the next pass.
+  async function pumpConversationOutcomes() {
+    if (typeof store.dueConversationOutcomes !== 'function' || typeof conversationOutcome !== 'function') return [];
+    if (paused()) return [];
+    const recorded = [];
+    const settle = (event, submissionId) => {
+      try {
+        recorded.push(store.recordConversationOutcome({
+          seq: event.seq, sessionId: event.sessionId, conversationId: event.conversationId,
+          submissionId, now: now(),
+        }));
+      } catch (error) {
+        onError(error);
+      }
+    };
+    for (const event of store.dueConversationOutcomes(now(), limit)) {
+      if (stopping) return recorded;
+      let submissionId;
+      try {
+        const receipt = await conversationOutcome(event);
+        // The receipt is the admission, never this pass's belief: it has to name the same event and the same Conversation and
+        // carry the submission that accepted it. Anything else is recorded as the deferral the store already models.
+        if (receipt && typeof receipt === 'object' && receipt.eventId === event.eventId
+          && receipt.conversationId === event.conversationId
+          && receipt.submissionId !== undefined && receipt.submissionId !== null && receipt.submissionId !== '') {
+          submissionId = receipt.submissionId;
+        }
+      } catch (error) {
+        onError(error);
+      }
+      settle(event, submissionId);
+    }
+    return recorded;
+  }
+
   // New work. The claim is one transaction that mints the execution and records the admission it owes, so this pass only
   // has to hand each claimed row to the executor; a failure there leaves the obligation durable for the next pass.
   async function claimNew() {
@@ -123,6 +168,8 @@ export function createTaskLoop({ store, tasks, now = Date.now, intervalMs = 500,
     // pass. Nothing is promoted while the `waiting` row still holds a person's Inbox turn.
     await promoteWaits();
     await claimNew();
+    // Last, so a root this pass settled is offered in the same pass rather than waiting a whole interval.
+    await pumpConversationOutcomes();
   }
 
   return {
@@ -133,6 +180,8 @@ export function createTaskLoop({ store, tasks, now = Date.now, intervalMs = 500,
       // A child that finished while this pod was down is now a pending outcome; promoting it here means the restart re-drives
       // the wake instead of leaving the parent parked until the first tick.
       await promoteWaits();
+      // A root that finished while this pod was down is owed to its Conversation now, exactly as its recovery passes left it.
+      await pumpConversationOutcomes();
       const beat = () => { if (!paused()) void guarded(tick); };
       // `intervalMs` of 0 means "no tick", the same convention the Inbox drainer uses: the recovery passes above still ran,
       // which is what a test needs when it drives the tick itself.
@@ -154,6 +203,7 @@ export function createTaskLoop({ store, tasks, now = Date.now, intervalMs = 500,
     reconcileIntents,
     reattach,
     promoteWaits,
+    pumpConversationOutcomes,
     repairNotices,
     stop() {
       stopping = true;
