@@ -170,7 +170,7 @@ function renderInstructions(files) {
 
 function blueprintConfig(root, id, value, profiles, repositories) {
   if (!BLUEPRINT_ID.test(id) || !isObject(value)) throw invalid('A Blueprint needs a valid id and an object value.');
-  const allowed = new Set(['description', 'role', 'files', 'tools', 'profile', 'repository', 'globalContext']);
+  const allowed = new Set(['description', 'role', 'files', 'tools', 'profile', 'repository', 'globalContext', 'orchestrator']);
   if (Object.keys(value).some(field => !allowed.has(field))) throw invalid(`Blueprint ${id} has an unknown field.`);
   const description = cleanText(value.description, MAX_DESCRIPTION, `Blueprint ${id} description`);
   const role = value.role ?? 'task';
@@ -178,6 +178,13 @@ function blueprintConfig(root, id, value, profiles, repositories) {
   if (Object.hasOwn(value, 'globalContext')) {
     if (role !== 'task') throw invalid(`Blueprint ${id} globalContext is only allowed for the task role.`);
     if (typeof value.globalContext !== 'boolean') throw invalid(`Blueprint ${id} globalContext must be a boolean.`);
+  }
+  // A Task Blueprint may declare itself an Orchestrator capability: the pinned snapshot keeps that as a policy the
+  // worker verifies, never as an implicit extra tool. Only the true form is pinned, so omitting it and writing false
+  // are the same manifest as far as the content-addressed revision is concerned.
+  if (Object.hasOwn(value, 'orchestrator')) {
+    if (role !== 'task') throw invalid(`Blueprint ${id} orchestrator is only allowed for the task role.`);
+    if (typeof value.orchestrator !== 'boolean') throw invalid(`Blueprint ${id} orchestrator must be a boolean.`);
   }
   const refs = value.files ?? [];
   if (!Array.isArray(refs) || refs.length > MAX_FILES || refs.some(ref => typeof ref !== 'string')) {
@@ -225,6 +232,7 @@ function blueprintConfig(root, id, value, profiles, repositories) {
     ...(profile && { profile }),
     ...(repo && { repository: { ...repo } }),
     ...(value.globalContext === true && { globalContext: true }),
+    ...(value.orchestrator === true && { orchestrator: true }),
   };
   // Display-only sizes for the owner's capability review. They sit outside `pinned` on purpose: an existing manifest
   // keeps the revision it had before this field existed, so a Task queued earlier still verifies.
@@ -338,6 +346,9 @@ export function blueprintSnapshot(blueprint, { globalContextRevision } = {}) {
   if (!blueprint || blueprint.role !== 'task' || !BLUEPRINT_ID.test(blueprint.id) || !isSha256(blueprint.revision)) {
     throw invalid('Only a task Blueprint can be pinned on a Task.');
   }
+  if (blueprint.orchestrator === true && !Array.isArray(blueprint.tools)) {
+    throw invalid('An Orchestrator Blueprint must pin an exact tools array.');
+  }
   const optsIn = blueprint.globalContext === true;
   if (optsIn && globalContextRevision !== null && !isSha256(globalContextRevision)) {
     throw invalid('This Task Blueprint requires a valid active global context revision (SHA-256 or null).');
@@ -355,6 +366,9 @@ export function blueprintSnapshot(blueprint, { globalContextRevision } = {}) {
     ...(blueprint.repositoryConfig && { repository: { ...blueprint.repositoryConfig } }),
     files: (blueprint.files ?? []).map(file => ({ ...file })),
     ...(blueprint.legacy && { legacy: true }),
+    // Orchestration is a capability pinned beside the exact tool list. A legacy Blueprint has no tool list to verify,
+    // so it can never claim it.
+    ...(blueprint.orchestrator === true && { orchestrator: true }),
     // A null active revision pins the absence of a bundle; dispatch has nothing to look up.
     ...(optsIn && globalContextRevision !== null && { globalContextRevision }),
   };
@@ -367,6 +381,8 @@ export function verifyBlueprintSnapshot(value) {
   if (!isObject(value) || value.role !== 'task' || !BLUEPRINT_ID.test(value.id) ||
       !isSha256(value.revision) ||
       (Object.hasOwn(value, 'globalContextRevision') && !isSha256(value.globalContextRevision)) ||
+      (value.orchestrator !== undefined && value.orchestrator !== true) ||
+      (value.orchestrator === true && !Array.isArray(value.tools)) ||
       typeof value.description !== 'string' || value.description.length > MAX_DESCRIPTION ||
       typeof value.instructions !== 'string' || !value.instructions.trim() || value.instructions.length > MAX_INSTRUCTIONS ||
       (value.tools !== null && (!Array.isArray(value.tools) || value.tools.length > MAX_TOOLS ||
