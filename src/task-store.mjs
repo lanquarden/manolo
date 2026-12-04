@@ -424,6 +424,37 @@ export function openTaskStore(db, { pendingEvent } = {}) {
   const parentReceipt = db.prepare('SELECT * FROM task_parent_receipts WHERE seq=?');
   const addParentReceipt = db.prepare(`INSERT INTO task_parent_receipts(seq,parent_task_id,child_task_id,submission_id,created_at)
     VALUES(?,?,?,?,?)`);
+  // The notice partition (design §6). Two shapes of event are housekeeping rather than a notice the model has to carry:
+  //
+  //   * a **root** Task's terminal outcome. `dueConversationEvent` offers it to its Conversation, and that Pi steer is its
+  //     model delivery path - a second `taskNotices` line would put the same outcome in context twice. The owner-facing read
+  //     keeps it: it stays the notice the Conversation already shows, with its Task id, kind and title.
+  //   * a **descendant's** outcome/blocked/response. That is the child's housekeeping inside a root the owner already reads,
+  //     and it is visible in the Tasks view; it must not flood the Conversation or spend the model's context. A descendant's
+  //     Inbox question/report is not housekeeping - it is the owner's own turn - so it stays a notice, visible and
+  //     promptable, under the same Task id and scope it always had.
+  //
+  // The predicates are spelled once and shared with `dueConversationEvent`, so "eligible for the Conversation" and
+  // "excluded from the model path" cannot drift apart - including the event kind, so a root's *earlier* Inbox or blocked
+  // notice is not swept away by its later terminal status. A Task with no parent session (a legacy row), a parent identifier
+  // no Task row binds, or a parent row in another scope/owner is not a descendant and keeps the legacy notice behaviour. An
+  // accepted or deferred Conversation receipt does not hand the event back to the model: the steer either delivered it or is
+  // still retrying, and neither is a reason to prompt it as a notice.
+  const conversationOutcome = (event, task) => `(${event}.kind='outcome'
+    AND ${task}.parent_session_id IS NOT NULL
+    AND ${task}.status IN ('done','failed','cancelled')
+    AND ${task}.parent_session_id GLOB '[1-9]*' AND ${task}.parent_session_id NOT GLOB '*[^0-9]*'
+    AND length(${task}.parent_session_id) <= 15
+    AND NOT EXISTS (SELECT 1 FROM task_ledger b WHERE b.task_session_id = ${task}.parent_session_id))`;
+  const descendantHousekeeping = (event, task) => `(${event}.kind IN ('outcome','blocked','response')
+    AND ${task}.parent_session_id IS NOT NULL
+    AND EXISTS (SELECT 1 FROM task_ledger p WHERE p.task_session_id = ${task}.parent_session_id
+      AND p.scope = ${task}.scope AND p.owner = ${task}.owner))`;
+  // The model's selection excludes both shapes; the owner's own read excludes only the descendant's housekeeping. Both are
+  // `NOT (...)` over predicates that are false for an event with no ledger row, so a row whose Task vanished reads as it did.
+  const selectableNotice = (event, task) => `NOT (${descendantHousekeeping(event, task)} OR ${conversationOutcome(event, task)})`;
+  const ownerNotice = (event, task) => `NOT ${descendantHousekeeping(event, task)}`;
+
   // The Conversation-outcome reads. A *root* Task is one the owner asked for directly in a Conversation: its
   // `parent_session_id` names that Conversation, so no ledger row binds the identifier as a Task session. A child names its
   // parent Task's own Pi conversation - which the ledger does bind - and a legacy row predating lineage names nothing at
@@ -435,21 +466,13 @@ export function openTaskStore(db, { pendingEvent } = {}) {
       c.outcome, c.failure, c.finish_summary
     FROM task_events e JOIN task_ledger c ON c.id = e.task_id
     LEFT JOIN task_conversation_receipts r ON r.seq = e.seq
-    WHERE e.kind='outcome' AND c.parent_session_id IS NOT NULL
-      AND c.status IN ('done','failed','cancelled')
-      AND c.parent_session_id GLOB '[1-9]*' AND c.parent_session_id NOT GLOB '*[^0-9]*'
-      AND length(c.parent_session_id) <= 15
-      AND NOT EXISTS (SELECT 1 FROM task_ledger t WHERE t.task_session_id = c.parent_session_id)
+    WHERE ${conversationOutcome('e', 'c')}
       AND (r.seq IS NULL OR (r.submission_id IS NULL AND r.next_at <= ?))
     ORDER BY COALESCE(r.next_at, 0), e.seq
     LIMIT ?`);
   const conversationEvent = db.prepare(`SELECT e.seq, c.id AS task_id, c.scope, c.parent_session_id, c.status
     FROM task_events e JOIN task_ledger c ON c.id = e.task_id
-    WHERE e.seq = ? AND e.kind='outcome' AND c.parent_session_id IS NOT NULL
-      AND c.status IN ('done','failed','cancelled')
-      AND c.parent_session_id GLOB '[1-9]*' AND c.parent_session_id NOT GLOB '*[^0-9]*'
-      AND length(c.parent_session_id) <= 15
-      AND NOT EXISTS (SELECT 1 FROM task_ledger t WHERE t.task_session_id = c.parent_session_id)`);
+    WHERE e.seq = ? AND ${conversationOutcome('e', 'c')}`);
   const conversationReceipt = db.prepare('SELECT * FROM task_conversation_receipts WHERE seq=?');
   const addConversationReceipt = db.prepare(`INSERT INTO task_conversation_receipts(seq,scope,conversation_id,task_id,submission_id,attempts,next_at,created_at)
     VALUES(?,?,?,?,?,?,?,?)`);
@@ -1536,15 +1559,26 @@ export function openTaskStore(db, { pendingEvent } = {}) {
     },
 
     // Notices are the durable projection of Task events into the originating conversation. Undelivered ones ride along
-    // with the next orchestrator turn; all recent ones stay visible in the chat as recorded events.
+    // with the next orchestrator turn; all recent ones stay visible in the chat as recorded events. The selection is the
+    // model's, so it applies the partition (a root's terminal outcome travels by the Conversation steer, a descendant's
+    // housekeeping is not the model's business) *before* the `LIMIT`: a filtered row can never consume a slot and starve an
+    // older notice that genuinely belongs in the prompt.
     pendingNotices(scope, limit = MAX_NOTICES) {
-      return db.prepare(`SELECT seq, task_id, kind, text, created_at FROM task_events
-        WHERE scope=? AND delivered_at IS NULL ORDER BY seq LIMIT ?`).all(scope, limit);
+      return db.prepare(`SELECT e.seq, e.task_id, e.kind, e.text, e.created_at FROM task_events e
+        LEFT JOIN task_ledger t ON t.id = e.task_id
+        WHERE e.scope=? AND e.delivered_at IS NULL AND ${selectableNotice('e', 't')}
+        ORDER BY e.seq LIMIT ?`).all(scope, limit);
     },
 
+    // The owner's own read - the Conversation's recorded notices. It keeps a root's terminal outcome (that is the notice
+    // the chat already shows) and a descendant's Inbox question/report (the owner has to answer or review it), and hides
+    // only the descendant's terminal/blocked/response housekeeping. The bound applies after the filter, so the newest
+    // `limit` rows the owner can actually read are the ones returned.
     notices(scope, limit = 20) {
-      return db.prepare(`SELECT seq, task_id, kind, text, created_at, delivered_at FROM task_events
-        WHERE scope=? ORDER BY seq DESC LIMIT ?`).all(scope, limit).reverse().map(event => ({
+      return db.prepare(`SELECT e.seq, e.task_id, e.kind, e.text, e.created_at, e.delivered_at FROM task_events e
+        LEFT JOIN task_ledger t ON t.id = e.task_id
+        WHERE e.scope=? AND ${ownerNotice('e', 't')}
+        ORDER BY e.seq DESC LIMIT ?`).all(scope, limit).reverse().map(event => ({
         taskId: event.task_id, kind: event.kind, text: event.text, createdAt: event.created_at,
       }));
     },
@@ -1563,7 +1597,9 @@ export function openTaskStore(db, { pendingEvent } = {}) {
     // A turn's claim is frozen once it exists: the retry of that turn re-offers the set the first attempt selected (those are
     // the notices the turn Pi holds was prompted with) and never a notice that arrived afterwards, which belongs to the next
     // turn and was never in that prompt. Only a claim made before that admission is ever honoured (`noticeClaimsFor`,
-    // `noticeClaims`), so an older turn's retry can never pick up a claim a later attempt made.
+    // `noticeClaims`), so an older turn's retry can never pick up a claim a later attempt made. That frozen set is returned
+    // as it was recorded - the notice partition below is a rule about *new* selection, so a claim made before it existed is
+    // still the receipt of what that prompt actually carried.
     claimNotices(scope, { turn, piTurn = null, beforeAdmission = false, limit = MAX_NOTICES, now = Date.now() } = {}) {
       if (typeof turn !== 'string' || turn.length === 0 || turn.length > 128) throw bad(400, 'A turn is required to claim notices');
       // Pi already holds this turn: it carried what its own admission attached, so nothing selected now was ever in it.
@@ -1578,9 +1614,11 @@ export function openTaskStore(db, { pendingEvent } = {}) {
           .all(turn, piTurn, scope, Math.min(Math.max(limit, 1), MAX_NOTICES));
         if (claimed.length > 0) return claimed;
         const claim = db.prepare('INSERT OR IGNORE INTO task_notice_claims(seq, turn, created_at, before_admission, pi_turn) VALUES(?,?,?,1,?)');
-        const offered = db.prepare(`SELECT seq, task_id, kind, text, created_at FROM task_events
-          WHERE scope=? AND delivered_at IS NULL AND seq NOT IN (SELECT seq FROM task_notice_claims)
-          ORDER BY seq LIMIT ?`).all(scope, Math.min(Math.max(limit, 1), MAX_NOTICES));
+        const offered = db.prepare(`SELECT e.seq, e.task_id, e.kind, e.text, e.created_at FROM task_events e
+          LEFT JOIN task_ledger t ON t.id = e.task_id
+          WHERE e.scope=? AND e.delivered_at IS NULL AND ${selectableNotice('e', 't')}
+            AND e.seq NOT IN (SELECT seq FROM task_notice_claims)
+          ORDER BY e.seq LIMIT ?`).all(scope, Math.min(Math.max(limit, 1), MAX_NOTICES));
         for (const event of offered) claim.run(event.seq, turn, iso(now), piTurn);
         return offered;
       });
