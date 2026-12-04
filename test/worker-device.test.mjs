@@ -1161,8 +1161,9 @@ test('the in-pod tool reports a gated worker as disabled, never as an unknown ou
   const registry = { install(extension) { installed = extension; } };
   const tool = installRuntimeTools(registry, { execute: async () => ({ status: 'disabled' }) });
   assert.equal(installed.tools[0], tool);
-  // The tool reads the scope of the submission its own run answers, so the double is the two documents a tool call sees:
-  // the conversation's live state (one placed input, this tool task's slot) and the access that admission wrote for it.
+  // The tool reads the scope of the submission its own run answers, so the double is what a tool call sees: the
+  // conversation's live state (one placed input, this tool task's slot), the committed input record and its entry, and the
+  // access that admission wrote for it.
   const api = {
     conversationId: 'conversation-1',
     taskId: 'task-1',
@@ -1175,6 +1176,12 @@ test('the in-pod tool reports a gated worker as disabled, never as an unknown ou
           ? { slots: { 'submission-1': { submission: 'submission-1', turn: 'a'.repeat(64), targets: ['beast-test'] } } }
           : undefined;
     },
+    commit: async run => run({
+      submission: async id => id === 'submission-1'
+        ? { id, conversationId: 'conversation-1', type: 'input', status: 'placed', requestId: 'turn-one', entry: 'entry-1' }
+        : undefined,
+      entry: async id => id === 'entry-1' ? { id, conversationId: 'conversation-1', kind: 'pi.user' } : undefined,
+    }),
   };
   await assert.rejects(
     () => tool.execute({ target: 'beast-test', command: 'hostname' }, api, {}),

@@ -11,6 +11,7 @@ import { submissionIdentity } from './task-store.mjs';
 import { generationRetry, toolActivity } from './live-tool-activity.mjs';
 import { conversationTranscript, validToolImage } from './tool-transcript.mjs';
 import { conversationUsage, modelLabel } from './model-usage.mjs';
+import { placedUserInput } from './run-inputs.mjs';
 import { BLUEPRINT_ID, blueprintSnapshot, sealBlueprintSnapshot, verifyBlueprintSnapshot, verifyProfileSnapshot } from './work-blueprints.mjs';
 
 // Durable Tasks inside the pod. The ledger is this process's own database (design §4/S2): this module owns *what* an
@@ -39,6 +40,14 @@ const unsafe = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]|\p{Bidi_Control}/gu;
 
 export const TASK_ORCHESTRATOR_TOOLS = ['create_task', 'list_tasks', 'get_task', 'cancel_task'];
 export const TASK_WORKER_TOOLS = ['report_progress', 'post_inbox', 'finish'];
+// The Orchestrator's own yield (the child wait). It is deliberately in neither list: it is not a chat tool, it is not one of
+// the orchestrator extension's tools, and it is never part of the default set. It is installed by its own extension, only
+// for a verified pinned Orchestrator, and only while this pod can actually receive the parent event that wakes it again. It
+// is also absent from `TASK_TOOL_NAMES`, so the ledger's own Inbox-yield guard refuses it like any other side effect.
+export const TASK_WAIT_TOOL = 'wait_for_children';
+// The wait's extension. It is separate from the orchestrator extension on purpose, so every selection filter can exclude one
+// without the other, and so a pod with no ready transport installs no wait extension at all.
+export const TASK_WAIT_EXTENSION = 'manolo-task-wait';
 export const TASK_TOOL_NAMES = [...TASK_ORCHESTRATOR_TOOLS, ...TASK_WORKER_TOOLS];
 const CORRECTIVE_TEXT = 'You ended this Task without calling finish. Call the finish tool now with a concise summary of the work and the verification you performed. Do not start new work unless it is needed to make finish valid. A second final message without finish fails this Task.';
 
@@ -112,6 +121,15 @@ function toolResult(value, isError = false) {
 }
 
 const idempotency = (...parts) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+// One wait's idempotency key. It names the Task, the execution, the exact admitted submission *and* Pi's own call id: Pi
+// replaying this tool call finds the recorded wait, while a later wait in the same execution - a new submission, or a later
+// call after a wake - arms its own instead of colliding with the finished one. The hash is 64 hex characters, well inside the
+// ledger's 128-character key limit.
+export const childWaitKey = ({ taskId, executionId, submissionId, callId }) =>
+  idempotency('child-wait', taskId, executionId, submissionId, callId);
+// A session id is as opaque as a submission id, and the ledger normalises both to text. Every comparison here uses the same
+// form, so a numeric Pi id names the session the ledger recorded as `12`.
+const sessionIdentity = submissionIdentity;
 
 // `store` is the ledger (this module never opens one itself), `scopeOfTurn` resolves a turn the pod holds to the owner and
 // scope a Task belongs to, and `scopeOfOwner` derives the same scope from an owner a browser route asserted. Both are
@@ -121,33 +139,96 @@ const idempotency = (...parts) => createHash('sha256').update(JSON.stringify(par
 export function installTasks(registry, {
   store, scopeOfTurn, scopeOfOwner, cfg, model, thinkingLevel, models, profiles = new Map(), Turns, redact,
   blueprints = new Map(), taskGit, activeGlobalContext, readGlobalContext, subscriptionUsage, captureScreenshot,
-  now = () => Date.now(),
+  parentEvents, now = () => Date.now(),
 }) {
   let harness;
+  // The parent-event transport. The pod now dispatches the wake itself (`dispatchWake` below), so the ledger's own read side
+  // is enough to make the wait installable: this process holds the producer, the consumer and the scheduler, and there is no
+  // second process to lose a message to.
+  //
+  // Three methods make a transport *ready*. `pending({ taskId, scope, executionId })` names the FIFO head the wait may
+  // watch. `read({ taskId, scope, executionId, seq })` rebuilds the exact child terminal a wake hands the model, so a retry
+  // formats the same material from the same sequence. `acknowledge({ taskId, executionId, submissionId, seq })` is the
+  // atomic ledger acknowledgement, and it is only ever sound with the wake's admission - the pod's is literally that write
+  // (`recordAdmission` with `workflowWakeSeq`), which consumes the event, records the Pi submission fence and clears the
+  // frozen sequence together. A pod that has no such ledger (`parentEvents: false`, or a caller-supplied transport) installs
+  // no wait tool at all: an Orchestrator parked behind an event nothing can deliver would be a Task that never runs again.
+  const childWaits = store?.waits;
+  const storeEvents = store?.parentEvents;
+  const podTransport = parentEvents === false || !storeEvents || typeof store?.recordAdmission !== 'function'
+    ? undefined
+    : {
+      pending: args => storeEvents.pending(args),
+      read: args => storeEvents.read(args),
+      acknowledge: ({ taskId, executionId, submissionId, seq }) => store.recordAdmission({
+        taskId, executionId, submissionId, workflowWakeSeq: seq, now: now(),
+      }),
+    };
+  const parentEventTransport = parentEvents === false ? undefined
+    : [parentEvents, podTransport].find(candidate =>
+      typeof candidate?.pending === 'function' && typeof candidate?.acknowledge === 'function'
+      && typeof childWaits?.armChildWait === 'function' && typeof childWaits?.completeChildWait === 'function'
+      && typeof childWaits?.getChildWait === 'function');
+  const parentEventLookup = parentEventTransport ? args => parentEventTransport.pending(args) : undefined;
+  // The wake's own read. It is not consulted anywhere else: the wait arms on the FIFO head alone, and only the dispatch that
+  // continues a parked parent rebuilds the child's terminal.
+  const parentEventRead = args => (typeof parentEventTransport?.read === 'function' ? parentEventTransport.read(args) : undefined);
   // A watcher belongs to one admitted submission, not to an execution identity. A continued execution that admits a newer
   // submission therefore always gets its own watcher even while the previous one is still tearing down, and the stale
   // watcher is fenced by the submission it was admitted for.
   const watchers = new Map();
   const watcherKey = (executionId, submissionId) => `${executionId}:${submissionId}`;
 
-  // Authority comes from the placed input of this exact tool run, as in work sessions: the current turn must be a
+  // Authority comes from the owner's placed input of this exact tool run, as in work sessions: the current turn must be a
   // flagged web turn whose submission is still the one in the conversation. A model cannot name another owner or turn.
+  // Task updates steered into the run are read by identity (src/run-inputs.mjs) and ignored, so they neither lend their
+  // authority to this call nor hide the owner's own input beside them.
   async function parentTurn(tx, api) {
     const { run, tools } = await tx.doc(LiveDoc, api.conversationId);
-    if (run?.inputs.length === 1 && tools?.some(slot => slot.taskId === api.taskId)) {
-      const input = await tx.submission(run.inputs[0]);
-      if (input?.type === 'input' && input.status === 'placed' && input.conversationId === api.conversationId && input.requestId) {
+    if (tools?.some(slot => slot.taskId === api.taskId)) {
+      const input = await placedUserInput(tx, api.conversationId, run?.inputs);
+      if (input) {
         const turn = await tx.doc(Turns, input.requestId, null);
         if (turn.workSessions === true && turn.submissionId === input.id && turn.conversationId === api.conversationId) {
           // The scope a Task is filed under is the pod's own derivation of this turn's owner, never anything the model or
           // the caller names. A turn the pod cannot place belongs to nobody it may write for.
           const scope = scopeOfTurn(input.requestId);
           if (!scope) throw new Error('Tasks are not available for this turn.');
-          return { id: input.requestId, owner: scope.owner, scope: scope.scope };
+          // The Conversation a root Task was created from is the one the tool call runs in, read from the placed turn and
+          // never from the scope string or an argument the model supplied.
+          return { id: input.requestId, owner: scope.owner, scope: scope.scope, conversationId: input.conversationId };
         }
       }
     }
     throw new Error('Tasks are not available for this turn.');
+  }
+
+  // Where one create_task call's authority comes from. A root Conversation launch keeps reading the placed turn. A Task
+  // child reads its own run record and the exact admission the ledger fenced, and takes the parent's owner, scope and origin
+  // from the ledger row - never from the model. The session must be the one the row bound to this execution, so a
+  // conversation that is not this Task's cannot create children in its name.
+  async function parentAuthority(tx, api) {
+    const run = await tx.doc(TaskRun, api.conversationId, null);
+    if (run.taskId === undefined) {
+      const turn = await parentTurn(tx, api);
+      return { kind: 'conversation', ...turn, sessionId: turn.conversationId, originTurnId: turn.id };
+    }
+    const refused = 'Tasks are not available for this execution.';
+    const parent = store.task(run.taskId);
+    if (!parent || parent.status !== 'running' || parent.execution_id !== run.executionId) throw new Error(refused);
+    if (sessionIdentity(parent.task_session_id) !== sessionIdentity(api.conversationId)) throw new Error(refused);
+    if (run.state !== undefined && run.state !== 'running') throw new Error(refused);
+    const execution = await tx.doc(TaskExecution, run.taskId, null);
+    if (execution.executionId !== run.executionId) throw new Error(refused);
+    // The exact submission is the fence a child names, so a stale or retired admission has no authority to delegate.
+    const submissionId = submissionIdentity(execution.submissionId);
+    if (submissionId === undefined || submissionId !== submissionIdentity(parent.admitted_submission_id)) throw new Error(refused);
+    if (execution.state === 'cancelled' || execution.blockIntent !== undefined) throw new Error(refused);
+    return {
+      kind: 'task', taskId: parent.id, executionId: run.executionId, submissionId,
+      sessionId: sessionIdentity(api.conversationId), owner: parent.owner, scope: parent.scope,
+      originTurnId: parent.origin_turn_id,
+    };
   }
 
   async function runDoc(api, tx) {
@@ -202,11 +283,21 @@ export function installTasks(registry, {
 
   // Exact tools, resolved by name. An unknown name fails closed instead of quietly falling back to the default set. A
   // legacy Blueprint (tools: null) keeps the runtime default set.
-  function toolsFor(blueprint) {
+  function toolsFor(blueprint, { pinned = false } = {}) {
     if (!blueprint || blueprint.tools === null || blueprint.tools === undefined) return undefined;
-    // The orchestrator's own tools are never inherited by a Task child, even if a manifest names them.
+    // The orchestrator's own tools are never inherited by a Task child, even if a manifest names them. The one exception is
+    // this slice's delegation: a verified opt-in Orchestrator snapshot may offer create_task, and nothing else of that
+    // extension. An ordinary Task that names create_task therefore reaches the same `unknown_tool` refusal as before, and
+    // a live manifest object that merely says orchestrator is not a pin.
+    const orchestrator = pinned && blueprint.orchestrator === true;
+    // The wait is a verified pin's alone, and only while a parent-event transport is ready. Naming it from an ordinary Task,
+    // a legacy Blueprint, or a pod with no transport reaches the same `unknown_tool` refusal as any tool the assignment may
+    // not have, so the runtime never parks a Task behind a wake it cannot receive.
+    const waiting = orchestrator && parentEventLookup !== undefined;
     const available = new Map(registry.snapshot().tools()
-      .filter(entry => entry.extension.name !== 'manolo-task-orchestrator')
+      .filter(entry => entry.extension.name !== 'manolo-task-orchestrator'
+        || (orchestrator && entry.tool.name === 'create_task'))
+      .filter(entry => entry.extension.name !== TASK_WAIT_EXTENSION || waiting)
       .map(entry => [entry.tool.name, entry.tool]));
     return blueprint.tools.map(name => {
       const tool = available.get(name);
@@ -217,7 +308,10 @@ export function installTasks(registry, {
 
   function resolvePinned(task) {
     const blueprint = blueprintFor(task.blueprint?.id, task.blueprint?.revision, task.blueprint?.snapshot);
-    return { blueprint, selected: modelFor(blueprint, task.profile), tools: toolsFor(blueprint) };
+    return {
+      blueprint, selected: modelFor(blueprint, task.profile),
+      tools: toolsFor(blueprint, { pinned: task.blueprint?.snapshot !== undefined }),
+    };
   }
 
   // --- orchestrator tools: create and observe Tasks from the originating conversation --------------------------
@@ -234,8 +328,12 @@ export function installTasks(registry, {
   ].join(' ');
 
   // Creating a review Task binds it to the exact commit the source Task handed off (design §3 "Create-time verification").
-  // The relay used to do this before it wrote a row; it is one check now, in the process that owns the row.
-  function reviewBinding(scope, reviewOf, blueprintSnapshot) {
+  // The relay used to do this before it wrote a row; it is one check now, in the process that owns the row. A Task child may
+  // only review work it started; a root Conversation keeps the owner's whole scope, as it always has.
+  function reviewBinding(scope, reviewOf, blueprintSnapshot, { parentSessionId } = {}) {
+    if (parentSessionId !== undefined && !store.children(scope, parentSessionId).some(child => child.id === reviewOf)) {
+      throw Object.assign(new Error('A review Task must review one of this Task\'s own children.'), { statusCode: 409 });
+    }
     const source = store.get(scope, reviewOf);
     if (!source || source.status !== 'done') throw Object.assign(new Error('A review Task needs a finished source Task.'), { statusCode: 409 });
     if (!source.handoff?.commit || !/^[0-9a-f]{40,64}$/.test(source.handoff.commit) ||
@@ -287,7 +385,7 @@ export function installTasks(registry, {
           ...(known.thinkingLevel && { thinkingLevel: known.thinkingLevel }),
         };
       }
-      const turn = await api.commit(async tx => parentTurn(tx, api), ctx);
+      const turn = await api.commit(async tx => parentAuthority(tx, api), ctx);
       // Only opted-in bundle Blueprints consult the active bundle, and only at creation. Legacy Blueprints keep
       // their old id/revision with no snapshot, so pre-upgrade queued rows continue to resolve.
       let globalContextRevision;
@@ -299,9 +397,10 @@ export function installTasks(registry, {
       // The resolved profile overrides the Blueprint's profile and is always pinned by value. A later config edit
       // cannot change what this Task runs.
       if (snapshot && pinnedProfile) snapshot = sealBlueprintSnapshot({ ...snapshot, profile: pinnedProfile });
-      const review = reviewOf === undefined ? undefined : reviewBinding(turn.scope, reviewOf, snapshot);
+      const review = reviewOf === undefined ? undefined : reviewBinding(turn.scope, reviewOf, snapshot,
+        turn.kind === 'task' ? { parentSessionId: turn.sessionId } : undefined);
       const created = store.create({
-        owner: turn.owner, agent: cfg.agentId, scope: turn.scope, originTurnId: turn.id,
+        owner: turn.owner, agent: cfg.agentId, scope: turn.scope, originTurnId: turn.kind === 'task' ? turn.originTurnId : turn.id,
         title, input: task, notBefore: when,
         blueprint: snapshot
           ? { id: snapshot.id, revision: snapshot.revision }
@@ -314,7 +413,17 @@ export function installTasks(registry, {
         // A bare Task does too: the finish protocol is the only success path this codebase has left (the relay's rollout
         // override for a pre-finish worker died with the wire).
         finishRequired: true,
-        key: idempotency('create_task', cfg.agentId, turn.id, api.taskId),
+        // A root Task records the Conversation it was asked for. A child records its parent Task's own Pi conversation and
+        // the execution fence the ledger verifies; the model supplies neither.
+        parentSessionId: turn.sessionId,
+        ...(turn.kind === 'task' && {
+          parentExecution: { taskId: turn.taskId, executionId: turn.executionId, submissionId: turn.submissionId },
+        }),
+        // The operation key is this execution and this tool call, never the incoming text: a model that repeats itself is a
+        // replay of one create, and a retry of the same call is that same create.
+        key: turn.kind === 'task'
+          ? idempotency('create_task', cfg.agentId, 'task', turn.taskId, turn.executionId, api.taskId)
+          : idempotency('create_task', cfg.agentId, turn.id, api.taskId),
         now: now(),
       });
       return toolResult(created);
@@ -366,6 +475,59 @@ export function installTasks(registry, {
       // driven here and, if it cannot complete, left as the visible debt the scheduler retries.
       if (result.abortPending) void abortTask({ ...store.task(id) }).catch(() => {});
       return toolResult(result.task);
+    },
+  });
+
+  // --- the Orchestrator's own yield ---------------------------------------------------------------------------
+
+  // The one tool that ends this run on purpose. It is not a chat tool, it is not one of the orchestrator extension's tools,
+  // and it is never part of a default set: it exists only in the wait extension installed when a parent-event transport is
+  // ready, and only a verified pinned Orchestrator (see `toolsFor`) may select it.
+  const waitForChildren = defineTool({
+    name: TASK_WAIT_TOOL, callers: ['model'], replay: 'safe',
+    description: 'Yield this Orchestrator execution until the child Tasks you started report back. Call it only when there is nothing left for you to do until then: it ends this run and the Task becomes waiting. The outcome is delivered to you in the next run of this Task: this call returns nothing to read now, so do not use it while work of your own remains.',
+    parameters: schema({}),
+    async execute(_args, api, ctx) {
+      // The call is this run's own only when the live document names exactly this one slot: `terminate` ends a run when every
+      // result of its round asks for it, so a round shared with another call is never a yield. The authority is then the
+      // delegation's - read from the ledger row and Pi's own admission, never from an argument the model supplies.
+      let authority;
+      try {
+        authority = await api.commit(async tx => {
+          const live = await tx.doc(LiveDoc, api.conversationId);
+          const slots = Array.isArray(live?.tools) ? live.tools : [];
+          if (slots.length !== 1 || slots[0]?.taskId !== api.taskId) {
+            throw new Error('wait_for_children must be the only tool call of this round for this Task.');
+          }
+          return parentAuthority(tx, api);
+        }, ctx);
+        if (authority.kind !== 'task') throw new Error('Only an Orchestrator Task can wait on child work.');
+      } catch (error) {
+        return toolResult({ error: error.message ?? 'This execution cannot wait on child work.' }, true);
+      }
+      let armed;
+      try {
+        // The ledger's own fence, not a second one here: the exact running subscription, a pinned Orchestrator, no accepted
+        // finish, and something to wait for - an unfinished child, or an event already pending for this Task.
+        armed = childWaits.armChildWait({
+          taskId: authority.taskId, executionId: authority.executionId, submissionId: authority.submissionId,
+          key: childWaitKey({ taskId: authority.taskId, executionId: authority.executionId,
+            submissionId: authority.submissionId, callId: api.taskId }), now: now(),
+          pendingEvent: parentEventLookup,
+        });
+      } catch (error) {
+        // A Task with nothing to wait for, or one whose admission moved, is refused by the ledger. The refusal is the tool's
+        // answer: the run keeps its own turn instead of parking behind an event nobody will produce.
+        return toolResult({ error: error.message ?? 'This Task cannot wait on child work.' }, true);
+      }
+      return {
+        ...toolResult({
+          waiting: true, taskId: authority.taskId, ...(armed.unfinishedChildren !== undefined && { children: armed.unfinishedChildren }),
+        }),
+        // The run ends without another model request. The watcher's `completeChildWait` - only after Pi reports this exact
+        // submission settled - is what parks the Task, so the row is never waiting before the run that armed it has ended.
+        control: { terminate: true },
+      };
     },
   });
 
@@ -687,8 +849,12 @@ export function installTasks(registry, {
     tools: [reportProgress, postInbox, finishTask, ...(previewImage ? [previewImage] : [])],
     hooks: [guard],
   });
+  // Its own extension, never one of the defaults and never the chat-only orchestrator extension's. With no ready transport
+  // it is not installed at all, so the name resolves nowhere.
+  const waitExtension = parentEventLookup ? defineExtension({ name: TASK_WAIT_EXTENSION, tools: [waitForChildren] }) : undefined;
   registry.install(orchestrator);
   registry.install(worker);
+  if (waitExtension) registry.install(waitExtension);
 
   // --- execution: admit one child submission, watch it, report the outcome ------------------------------------
 
@@ -726,6 +892,16 @@ export function installTasks(registry, {
     if (!current || current.executionId !== executionId || !sameSubmission(current.submissionId, submissionId)) return false;
     if (!liveState(current.state) || current.blockIntent !== undefined) return false;
     return true;
+  }
+
+  // The wait row that belongs to exactly this submission, if any. It is read from the ledger boundary rather than Pi's
+  // documents: the arm is the record that this run yielded on purpose, and its execution and submission columns are what
+  // make it this watcher's business instead of a newer run's.
+  function childWaitFor(taskId, executionId, submissionId) {
+    const record = childWaits?.getChildWait?.(taskId);
+    if (!record || record.executionId !== executionId) return undefined;
+    if (submissionIdentity(record.submissionId) !== submissionIdentity(submissionId)) return undefined;
+    return record;
   }
 
   // Only the owner of the current, live submission may report a block or a terminal outcome for it. The durable record is
@@ -992,6 +1168,26 @@ export function installTasks(registry, {
           if (confirmation.state) await applyTerminal(taskId, executionId, confirmation, current);
           return;
         }
+        // The Orchestrator's own yield, and only after Pi reports this exact run settled. `childWaitFor` names the arm this
+        // submission made - never a newer run's - so a yielded run parks (or wakes) here instead of being read as a bare
+        // final turn that needs a corrective. An arm already `waiting` or `woken` is settled state: the ledger owns the
+        // transition from here, and replaying it would only answer a wake that already ran.
+        if (settled.status === 'done') {
+          const childWait = childWaitFor(taskId, executionId, current);
+          if (childWait) {
+            if (childWait.state === 'armed') {
+              try {
+                childWaits.completeChildWait({
+                  taskId, executionId, submissionId: current, now: now(), pendingEvent: parentEventLookup,
+                });
+              } catch {
+                // A refusal is the ledger's decision - a person's Inbox turn, a newer admission, a terminal row - and the
+                // Task keeps the state it already has. No corrective and no failure are spent on a run that yielded.
+              }
+            }
+            return;
+          }
+        }
         // An active workspace that was lost or switched mid-run is a recoverable block: no corrective turn and no
         // terminal failure are spent on it, and a restored workspace continues this same Task.
         const workspace = await workspaceState(execution);
@@ -1048,6 +1244,38 @@ export function installTasks(registry, {
 
   function executionText({ title, input, context: extra }) {
     return `Task: ${title}\n\n${input}${extra ? `\n\n${extra}` : ''}`;
+  }
+
+  // The frozen wake, read as the positive integer the ledger stores. Anything else is no wake: a NULL sequence is an ordinary
+  // intent, and a value that is not a sequence names nothing this process may consume.
+  const wakeSequence = value => {
+    const number = typeof value === 'number' ? value
+      : (typeof value === 'string' && /^[0-9]+$/.test(value) ? Number(value) : NaN);
+    return Number.isSafeInteger(number) && number > 0 ? number : undefined;
+  };
+
+  // The material one wake hands the model: the child's own terminal, bounded and redacted, with the exact provenance the
+  // ledger pinned for that child. Everything here is rebuilt from the scoped read of one sequence, so a retried wake
+  // delivers the same outcome instead of a newer one, and nothing about it is read from Pi's record. The assignment itself is
+  // not repeated: the session the wake continues already holds it, and the child's result is what this run needs.
+  const WAKE_OUTCOME = 1800;
+  const WAKE_PROVENANCE = 600;
+  function wakeText(task, event) {
+    const field = (label, value, max = WAKE_OUTCOME) => value === undefined || value === null
+      ? undefined : `${label}: ${boundedPlain(redact(String(value)), max)}`;
+    const provenance = (label, value) => value === undefined || value === null
+      ? undefined : `${label}: ${boundedPlain(redact(JSON.stringify(value)), WAKE_PROVENANCE)}`;
+    return boundedPlain([
+      `Task: ${boundedPlain(redact(task.title), MAX_TITLE)}`,
+      'A child Task this execution was waiting for has reached a terminal state. Continue this Task from its result.',
+      field('Child Task', event.taskId, MAX_TITLE),
+      field('Child title', event.title, MAX_TITLE),
+      field('Child status', event.status, 32),
+      field('Child outcome', event.summary ?? '(no summary recorded)'),
+      provenance('Child review provenance', event.review),
+      provenance('Child handoff provenance', event.handoff),
+      'Use get_task to read the full child Task, create_task to start follow-up work, or finish when this Task is complete and verified.',
+    ].filter(line => line !== undefined).join('\n'), MAX_TASK);
   }
 
   // The ledger row is the assignment. It is the only copy that exists now - the relay used to hold one and the worker was
@@ -1133,7 +1361,14 @@ export function installTasks(registry, {
     // Open the exact conversation handle outside Pi's commit; this is not an admission decision. The commit
     // rechecks the execution and Pi checks the immutable conversation identity and busy state at admit.
     const existing = await harness.snapshot(TaskExecution, task.id, context);
+    // A session Pi already stores for this execution is reused, and so is one the ledger already bound to it: a retry must
+    // never mint a second child for one execution. The ledger row is read fresh because the caller's copy may be stale.
+    const current = store.task(task.id);
+    if (!current || current.status !== 'running' || current.execution_id !== executionId) {
+      return current?.status === 'cancelled' ? 'cancelled' : 'refused';
+    }
     let conversationId = existing?.executionId === executionId ? existing.conversationId : undefined;
+    conversationId ??= sessionIdentity(current.task_session_id);
     let conversation;
     if (conversationId) {
       conversation = await harness.conversation(conversationId, context);
@@ -1154,11 +1389,14 @@ export function installTasks(registry, {
         }
       }
       const instructions = taskInstructions({ tools, blueprint, workspaceText, guidance, redact });
+      // The child's extension set is the worker's, plus the orchestrator's own registration only when this verified snapshot
+      // explicitly lists create_task. Nothing else of that extension is installed or enabled here.
+      const extensions = tools?.some(tool => tool.name === 'create_task') ? [worker, orchestrator] : [worker];
       conversationId = await harness.commit(async tx => {
         const { id } = await tx.createConversation({ ownership: { kind: 'ownerless' } });
         await configure(tx, id, {
           model: selected.model, ...(selected.thinkingLevel ? { thinkingLevel: selected.thinkingLevel } : {}),
-          instructions, extensions: { add: [worker] },
+          instructions, extensions: { add: extensions },
           // `tools` enables the listed registrations; `modelTools` is what actually offers deferred ones to the model.
           ...(tools !== undefined && { tools, modelTools: tools }),
         });
@@ -1171,6 +1409,10 @@ export function installTasks(registry, {
             ...(workspace.review && { review: workspace.review }),
           }),
         });
+        // The link from this execution to the session it owns lands in the same Pi commit that created the session. A cut
+        // after this commit but before the ledger's binding therefore leaves Pi holding the exact child, and the next
+        // dispatch reuses it instead of starting a second one.
+        Object.assign(await tx.doc(TaskExecution, task.id, null), { taskId: task.id, executionId, conversationId: id });
         return id;
       }, context);
       conversation = await harness.conversation(conversationId, context);
@@ -1178,6 +1420,24 @@ export function installTasks(registry, {
     if (!conversation) {
       store.deferIntent({ taskId: task.id, executionId, ms: START_BACKOFF_MS, now: now() });
       return 'retry';
+    }
+    // The immutable ledger binding, made once this execution has a session. It is idempotent for the same session, so the
+    // retry that reuses the record above completes the binding the cut left undone. A refusal is a decision, not a retry.
+    let bound;
+    try {
+      bound = store.bindTaskSession({ taskId: task.id, executionId, sessionId: conversationId, now: now() });
+    } catch (error) {
+      if (error?.statusCode === 409) {
+        store.reclaimLost({ taskId: task.id, executionId, now: now(), reason: 'The Task is already bound to a different session, so this execution was stopped.' });
+        return 'failed';
+      }
+      store.deferIntent({ taskId: task.id, executionId, ms: START_BACKOFF_MS, now: now() });
+      return 'retry';
+    }
+    if (!bound) {
+      const after = store.task(task.id);
+      if (after?.status === 'cancelled') return 'cancelled';
+      return 'refused';
     }
     const text = executionText({ title: boundedPlain(redact(task.title), MAX_TITLE), input: boundedPlain(redact(task.input), MAX_TASK), context: task.context });
     // The taskId appears only while this Task has restarted: the initial requestId is the one Pi may already hold, and a
@@ -1367,6 +1627,132 @@ export function installTasks(registry, {
     }, context);
   }
 
+  // The child-outcome wake: a parent that yielded to child work continues in the session it already owns. The ledger's frozen
+  // sequence is the authority for *what* this execution receives - never Pi's old record, which still holds the submission
+  // that parked - so a retry reads the same event under the same stable requestId instead of selecting a newer one.
+  //
+  // Nothing here starts a conversation. The wake is one fresh submission in the exact existing Pi session of this execution
+  // (`whenBusy: 'reject'`, so a busy session refuses instead of queueing), and the admission's own receipt is the
+  // acknowledgement: `recordAdmission` with `workflowWakeSeq` writes the receipt, the Pi submission fence and the cleared
+  // freeze together. A crash between the Pi commit and that write leaves the wake co-committed in the record, which the retry
+  // below acknowledges instead of admitting a second submission or replaying the run that parked.
+  async function dispatchWake(task, executionId, seq) {
+    const taskId = task.id;
+    const requestId = `task-${taskId}-${executionId}-wake-${seq}`;
+    const defer = () => {
+      store.deferIntent({ taskId, executionId, ms: START_BACKOFF_MS, now: now() });
+      return 'retry';
+    };
+    // The one scoped read of this wake. The ledger refuses an event that belongs to another Task, another execution or
+    // another lineage, and that refusal is a decision: the sequence this row froze can never be delivered, so the Task is
+    // stopped with a stated reason rather than waking on somebody else's child. Nothing is acknowledged either way.
+    let event;
+    try {
+      event = parentEventRead({ taskId, scope: task.scope, executionId, seq });
+    } catch (error) {
+      if (error?.statusCode === 404 || error?.statusCode === 409) {
+        store.reclaimLost({
+          taskId, executionId, now: now(),
+          reason: 'The child outcome this execution woke for is no longer available; the Task was stopped.',
+        });
+        return 'failed';
+      }
+      return defer();
+    }
+    if (!event) return defer();
+    const text = wakeText(task, event);
+    // The exact existing session of this execution, read fresh: a wake continues the child it already started, and a pod that
+    // no longer holds that record has nothing to continue - so the Task stops and the event is left owed, never consumed by
+    // a run nobody can deliver.
+    let existing;
+    try {
+      existing = await harness.snapshot(TaskExecution, taskId, context);
+    } catch {
+      return defer();
+    }
+    // Pi addresses a conversation by its own id, and the ledger records that same session as text. The two forms are not
+    // interchangeable: `conversationId` stays exactly what Pi stored, because Pi is what receives it (the handle, the run
+    // document, `configure` and the execution record), while `conversationKey` is the normalised form used for nothing but
+    // the two comparisons against the ledger's own `task_session_id`.
+    const conversationId = existing?.executionId === executionId ? existing.conversationId : undefined;
+    const conversationKey = sessionIdentity(conversationId);
+    const bound = sessionIdentity(store.task(taskId)?.task_session_id);
+    if (conversationKey === undefined || conversationKey !== bound) {
+      store.reclaimLost({
+        taskId, executionId, now: now(),
+        reason: 'The Task session this execution woke for is no longer available; the Task was stopped.',
+      });
+      return 'failed';
+    }
+    // Opening the handle is not a liveness check: the commit below rechecks the row, and Pi checks the immutable conversation
+    // identity and its busy state at admit.
+    const conversation = await harness.conversation(conversationId, context);
+    if (!conversation) return defer();
+    const authorised = store.beginAdmission({ taskId, executionId, now: now() });
+    if (!authorised.allowed) {
+      if (authorised.reason === 'cancelled') return 'cancelled';
+      if (authorised.reason === 'finished') return 'finished';
+      return 'refused';
+    }
+    const admission = await harness.commit(async tx => {
+      const execution = await tx.doc(TaskExecution, taskId, null);
+      if (execution.state === 'cancelled') return { refused: 'task_cancelled' };
+      if (execution.executionId !== executionId) return { refused: 'another_execution_current' };
+      // The co-committed replay: Pi already holds this wake's submission under this exact freeze, so the acknowledgement is
+      // the only thing the cut left undone. The submission that parked is never replayed and no second one is placed.
+      if (Number(execution.wakeSeq) === seq && submissionIdentity(execution.submissionId) !== undefined) {
+        return { submissionId: execution.submissionId, replay: true };
+      }
+      const run = await tx.doc(TaskRun, conversationId, null);
+      // A cancellation may have committed while this mutation was queued, and a newer wake (or a rebinding) may have replaced
+      // the one this dispatch was built from. Both are read here, under Pi's own serialization, and neither may be overwritten.
+      const target = store.admissionTarget({ taskId, executionId });
+      if (!target.allowed) return { refused: target.reason === 'cancelled' ? 'task_cancelled' : 'not_current' };
+      if (sessionIdentity(target.task.workflow_wake_seq) !== String(seq)) return { refused: 'not_current' };
+      if (sessionIdentity(target.task.task_session_id) !== conversationKey) return { refused: 'not_current' };
+      const admitted = await conversation.admit(tx, { type: 'input', content: text, requestId, whenBusy: 'reject' });
+      await configure(tx, conversationId, { compaction: null });
+      // The run `wakeSeq` and the new submission are committed with Pi's admission, so the two facts a retry needs - "this
+      // wake was admitted" and "under this submission" - can never disagree.
+      Object.assign(execution, {
+        taskId, executionId, conversationId, submissionId: admitted, state: 'running', wakeSeq: seq,
+        run: (execution.run ?? 1) + 1,
+      });
+      // The run record is reset with it: the yield that parked this session is over, and a stale park marker would refuse the
+      // wake's own turns as if they were still waiting.
+      delete run.yielded;
+      delete run.itemId;
+      Object.assign(run, { taskId, executionId, state: 'running' });
+      return { submissionId: admitted };
+    }, context);
+    if (admission.refused) {
+      if (admission.refused === 'task_cancelled') return 'cancelled';
+      if (admission.refused === 'not_current') return 'refused';
+      store.reclaimLost({ taskId, executionId, reason: DEFINITIVE_START.get('another_execution_current'), now: now() });
+      return 'failed';
+    }
+    // The acknowledgement. A refused write leaves the event owed and the frozen sequence in place, so the next intent
+    // re-drives the same wake and answers it from the co-committed record above - never with a duplicate or a false ack. Only
+    // a lock is retried; a structural refusal means this row no longer freezes a wake the ledger will receive, and retrying it
+    // would admit again under a sequence nothing can consume.
+    let received;
+    try {
+      received = store.recordAdmission({
+        taskId, executionId, submissionId: admission.submissionId, workflowWakeSeq: seq, now: now(),
+      });
+    } catch (error) {
+      if (isLocked(error)) return 'retry';
+      store.reclaimLost({
+        taskId, executionId, now: now(),
+        reason: 'The child outcome this execution woke for could not be acknowledged; the Task was stopped.',
+      });
+      return 'failed';
+    }
+    if (!received) return 'retry';
+    watch(taskId, executionId, admission.submissionId);
+    return admission.replay ? 'attached' : 'admitted';
+  }
+
   // One owed admission (design §4 T1, T3). The ledger has already decided *that* this execution owes one and *which*
   // identity it is; this only decides whether it is a start, a resume, or the continuation of a blocked execution.
   async function dispatch(task) {
@@ -1398,6 +1784,11 @@ export function installTasks(registry, {
       });
       return { outcome: 'failed' };
     }
+    // A child-outcome wake is dispatched from the ledger's own freeze, never inferred from Pi's record - which still holds the
+    // submission that parked this execution. The branch sits before the generic existing-record path precisely so that an old
+    // run's submission can never be reattached in place of the wake the row froze.
+    const wakeSeq = wakeSequence(target.task?.workflow_wake_seq);
+    if (wakeSeq !== undefined) return { outcome: await dispatchWake(target.task, executionId, wakeSeq) };
     if (record?.executionId === executionId) {
       // Pi's record already carries the tombstone, so nothing is admitted; the conversation's stop is the loop's debt to pay.
       if (record.state === 'cancelled') return { outcome: 'cancelled' };
@@ -1646,6 +2037,12 @@ export function installTasks(registry, {
   return {
     orchestrator,
     worker,
+    // The Orchestrator's own yield, exposed for the extension slice that composes this module. It is installed only when a
+    // ready parent-event transport selected it, so a caller can never register a parked Task behind a wake that cannot come.
+    wait: waitForChildren,
+    // The extension itself (or nothing when this pod has no ready transport), so the worker can exclude it from every
+    // default and explicit selection instead of spelling its name a second time.
+    waitExtension,
     attach(openHarness) { harness = openHarness; },
     dispatch,
     reattach,

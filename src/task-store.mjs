@@ -6,6 +6,7 @@ import {
   PREVIEW_ASSET_UNATTACHED_TTL_MS, normalisePreviewAsset, validPreviewAssetId,
 } from './preview-image.mjs';
 import { withImmediateTransaction } from './sqlite.mjs';
+import { createChildWaits } from './task-wait.mjs';
 import {
   TASK_STATUSES, MAX_TASK_TITLE as MAX_TITLE, MAX_TASK_INPUT as MAX_INPUT, MAX_TASK_PROMPT as MAX_PROMPT,
   MAX_TASK_NOTE as MAX_NOTE, MAX_TASK_SUMMARY as MAX_SUMMARY, MAX_TASK_LIST as MAX_LIST,
@@ -46,6 +47,33 @@ export function submissionIdentity(value) {
   if (value === undefined || value === null || value === '') return undefined;
   return String(value);
 }
+// A session id is as opaque as a submission id: Pi and the work-session store both hand one back, sometimes as a number,
+// so every session identity that crosses this boundary is normalised once and compared as text.
+const sessionIdentity = submissionIdentity;
+// A Pi Conversation id is one of Pi's own row ids, which the durable store hands back as a number. A Conversation's update
+// is addressed by it, so it is read as one value: a positive safe integer, never a string Pi could not have minted (a legacy
+// fixture's `conversation-1`, or the `pi-<taskId>` session a Task binds). A value that is not one is not a Conversation this
+// ledger can address, and nothing is invented for it.
+const piConversationId = value => {
+  const text = String(value ?? '');
+  if (!/^[1-9][0-9]{0,14}$/.test(text)) return undefined;
+  const number = Number(text);
+  return Number.isSafeInteger(number) ? number : undefined;
+};
+// The event id a root Task's outcome lands under in its Conversation, derived from the ledger's own sequence so a retry of
+// the same outcome names the same Pi admission. It is the `manolo.task-update:` namespace `src/task-update.mjs` validates,
+// and the body is the closed `outcome:<seq>` form - never a Task id, title or text a caller chose.
+export const conversationOutcomeEventId = seq => {
+  const number = typeof seq === 'number' ? seq : NaN;
+  if (!Number.isSafeInteger(number) || number <= 0) throw new TypeError('a Conversation outcome event id needs a positive sequence');
+  return `manolo.task-update:outcome:${number}`;
+};
+// A pinned Blueprint snapshot is JSON this ledger wrote. A row that cannot parse it has no pin, and therefore no claim to
+// be an orchestrator: the flag is read, never repaired into existence.
+const pinnedSnapshot = text => {
+  if (!text) return undefined;
+  try { return JSON.parse(text); } catch { return undefined; }
+};
 const iso = ms => new Date(ms).toISOString();
 const plain = (text, max) => {
   const cleaned = String(text).toWellFormed().replace(unsafe, '');
@@ -75,6 +103,9 @@ export function taskView(row, now = Date.now()) {
     ...(row.blocked_reason && { blocked: row.blocked_reason }),
     ...(row.requires_pr === 1 && { requiresPullRequest: true }),
     originTurnId: row.origin_turn_id,
+    // The session this Task was created from: the owner's Conversation for a Task the owner asked for, and the parent
+    // Task's own Pi conversation for a child. It is one immutable column, never inferred from a turn (design §4 T1).
+    ...(row.parent_session_id && { parentSessionId: row.parent_session_id }),
     ...(row.outcome && { outcome: row.outcome }),
     ...(row.failure && { failure: row.failure }),
     ...(row.status === 'running' && { executionId: row.execution_id }),
@@ -113,7 +144,7 @@ function detailView(row, items, progress, now) {
   };
 }
 
-export function openTaskStore(db) {
+export function openTaskStore(db, { pendingEvent } = {}) {
   // Design §11 D6: one busy timeout, set by whoever opens the ledger. `PRAGMA busy_timeout` is per connection, so this
   // has to run on the handle the store is opening with, before the first write - the migration below is itself a write.
   db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
@@ -230,6 +261,36 @@ export function openTaskStore(db) {
       submission_id TEXT
     );
     CREATE INDEX IF NOT EXISTS task_events_scope ON task_events(scope, delivered_at, seq);
+    -- The parent-outcome receipt: one child terminal task_events row received by its parent Task, and the exact Pi wake
+    -- submission that received it. It is keyed by the event sequence, so one event is consumed at most once, and it lives
+    -- beside the notice projection rather than in it: task_events.delivered_at is the owner conversation's notice, and a
+    -- parent receipt never writes it. The producer of the event is unchanged - every terminal path already writes the row.
+    CREATE TABLE IF NOT EXISTS task_parent_receipts (
+      seq INTEGER PRIMARY KEY NOT NULL,
+      parent_task_id TEXT NOT NULL,
+      child_task_id TEXT NOT NULL,
+      submission_id TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS task_parent_receipts_parent ON task_parent_receipts(parent_task_id, seq);
+    -- The Conversation-outcome receipt: one root Task's terminal task_events row, and the exact Pi submission that
+    -- delivered it into the Conversation the Task was asked for. It is keyed by the event sequence, so one event is
+    -- consumed at most once, and it is kept apart from task_events.delivered_at, which is the owner chat's notice: the
+    -- producer of the event is unchanged and this table never stamps it. submission_id is NULL only for a deferral, which
+    -- is not a receipt: it says the receiver could not accept this root yet (its Conversation is unavailable or not flagged
+    -- for Tasks), and next_at is the local backoff that keeps one such root from being offered forever at the head of the
+    -- queue. created_at is when the receipt was accepted, or when a deferral row was first written.
+    CREATE TABLE IF NOT EXISTS task_conversation_receipts (
+      seq INTEGER PRIMARY KEY NOT NULL,
+      scope TEXT NOT NULL,
+      conversation_id TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      submission_id TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      next_at INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS task_conversation_receipts_due ON task_conversation_receipts(next_at, seq);
     CREATE TABLE IF NOT EXISTS task_notice_claims (
       seq INTEGER PRIMARY KEY NOT NULL,
       turn TEXT NOT NULL,
@@ -279,6 +340,10 @@ export function openTaskStore(db) {
       ['attempts', 'INTEGER NOT NULL DEFAULT 0'],
       ['stop_pending', 'INTEGER NOT NULL DEFAULT 0'],
       ['stop_confirmed_at', 'TEXT'],
+      // Lineage is additive and nullable: a legacy row has neither column, reads as a Task of no parent and no session,
+      // and behaves exactly as it did before this slice.
+      ['parent_session_id', 'TEXT'],
+      ['task_session_id', 'TEXT'],
       // Tasks created before the finish protocol are legacy rows: they may settle from a worker that never calls finish.
       ['finish_required', 'INTEGER NOT NULL DEFAULT 0'],
       ['finish_accepted_at', 'TEXT'],
@@ -287,9 +352,17 @@ export function openTaskStore(db) {
       ['blocked_reason', 'TEXT'],
       ['review_snapshot', 'TEXT'],
       ['requires_pr', 'INTEGER NOT NULL DEFAULT 0'],
+      // The FIFO parent event a child wait froze when it woke. Null until a wake selects one; a later wake overwrites it
+      // only when a genuinely newer wait wakes, which is what keeps a retry on the same event identity.
+      ['workflow_wake_seq', 'INTEGER'],
     ]) {
       if (!taskColumns.has(name)) db.exec(`ALTER TABLE task_ledger ADD COLUMN ${name} ${definition}`);
     }
+    // The indexes follow the columns, so a ledger written by an earlier slice gains both in one transaction. A Pi
+    // conversation belongs to at most one Task; the partial unique index is what makes a duplicate binding impossible even
+    // if two claims raced, and NULLs (legacy rows, Tasks not yet bound) are not in it.
+    db.exec('CREATE INDEX IF NOT EXISTS task_ledger_parent_session ON task_ledger(parent_session_id) WHERE parent_session_id IS NOT NULL');
+    db.exec('CREATE UNIQUE INDEX IF NOT EXISTS task_ledger_task_session ON task_ledger(task_session_id) WHERE task_session_id IS NOT NULL');
     if (!eventColumns.has('submission_id')) db.exec('ALTER TABLE task_events ADD COLUMN submission_id TEXT');
     // -1 is migration debt, not a delivery decision. Startup backfills these rows from Pi before accepting new turns.
     // Keep the marker across a death during migration; all new claims write their own classification explicitly.
@@ -315,6 +388,12 @@ export function openTaskStore(db) {
 
   const row = db.prepare('SELECT * FROM task_ledger WHERE id=?');
   const scoped = db.prepare('SELECT * FROM task_ledger WHERE id=? AND scope=?');
+  // The three lineage reads. The relation is a column: a child is found by the session it was created from, and a Task's
+  // own Pi conversation resolves back to the one row bound to it - never by looking at turns.
+  const taskBySession = db.prepare('SELECT * FROM task_ledger WHERE task_session_id=?');
+  const childRows = db.prepare('SELECT * FROM task_ledger WHERE scope=? AND parent_session_id=? ORDER BY created_at, rowid');
+  const unfinishedChildren = db.prepare(`SELECT count(*) AS count FROM task_ledger
+    WHERE scope=? AND parent_session_id=? AND status IN ('queued','running','waiting')`);
   const itemList = db.prepare('SELECT *, rowid AS seqrowid FROM task_inbox_items WHERE task_id=? ORDER BY rowid DESC LIMIT ?');
   const lastProgress = db.prepare('SELECT note FROM task_progress WHERE task_id=? ORDER BY seq DESC LIMIT 1');
   const lastItem = db.prepare('SELECT id, kind, prompt, status FROM task_inbox_items WHERE task_id=? ORDER BY rowid DESC LIMIT 1');
@@ -322,6 +401,84 @@ export function openTaskStore(db) {
   const operation = db.prepare('SELECT task_id, kind, receipt FROM task_operations WHERE key=?');
   const addOperation = db.prepare('INSERT INTO task_operations(key,task_id,kind,receipt,created_at) VALUES(?,?,?,?,?)');
   const addEvent = db.prepare('INSERT INTO task_events(task_id,scope,kind,text,created_at) VALUES(?,?,?,?,?)');
+  // The parent-outcome reads. The lineage is the ledger's own: a child names its parent's Pi conversation as its
+  // `parent_session_id`, so only a terminal child of *this* parent in the same scope/owner/agent can be offered. The receipt
+  // is the consumption marker; `delivered_at` is deliberately not consulted, because that is the owner chat's own notice.
+  const pendingParentEvent = db.prepare(`SELECT e.seq FROM task_events e
+    JOIN task_ledger c ON c.id = e.task_id
+    JOIN task_ledger p ON p.id = ? AND p.scope = ?
+    WHERE e.kind='outcome' AND c.parent_session_id = p.task_session_id
+      AND c.scope = p.scope AND c.owner = p.owner AND c.agent = p.agent
+      AND c.status IN ('done','failed','cancelled')
+      AND NOT EXISTS (SELECT 1 FROM task_parent_receipts r WHERE r.seq = e.seq)
+    ORDER BY e.seq LIMIT 1`);
+  const parentOutcomeChild = db.prepare(`SELECT c.* FROM task_events e
+    JOIN task_ledger c ON c.id = e.task_id
+    JOIN task_ledger p ON p.id = ? AND p.scope = ?
+    WHERE e.seq = ? AND e.kind='outcome' AND c.parent_session_id = p.task_session_id
+      AND c.scope = p.scope AND c.owner = p.owner AND c.agent = p.agent
+      AND c.status IN ('done','failed','cancelled')`);
+  const parentOutcomeEvent = db.prepare(`SELECT e.seq, e.kind, e.task_id AS child_task_id, c.scope AS child_scope,
+    c.owner AS child_owner, c.agent AS child_agent, c.status AS child_status, c.parent_session_id
+    FROM task_events e JOIN task_ledger c ON c.id = e.task_id WHERE e.seq = ?`);
+  const parentReceipt = db.prepare('SELECT * FROM task_parent_receipts WHERE seq=?');
+  const addParentReceipt = db.prepare(`INSERT INTO task_parent_receipts(seq,parent_task_id,child_task_id,submission_id,created_at)
+    VALUES(?,?,?,?,?)`);
+  // The notice partition (design §6). Two shapes of event are housekeeping rather than a notice the model has to carry:
+  //
+  //   * a **root** Task's terminal outcome. `dueConversationEvent` offers it to its Conversation, and that Pi steer is its
+  //     model delivery path - a second `taskNotices` line would put the same outcome in context twice. The owner-facing read
+  //     keeps it: it stays the notice the Conversation already shows, with its Task id, kind and title.
+  //   * a **descendant's** outcome/blocked/response. That is the child's housekeeping inside a root the owner already reads,
+  //     and it is visible in the Tasks view; it must not flood the Conversation or spend the model's context. A descendant's
+  //     Inbox question/report is not housekeeping - it is the owner's own turn - so it stays a notice, visible and
+  //     promptable, under the same Task id and scope it always had.
+  //
+  // The predicates are spelled once and shared with `dueConversationEvent`, so "eligible for the Conversation" and
+  // "excluded from the model path" cannot drift apart - including the event kind, so a root's *earlier* Inbox or blocked
+  // notice is not swept away by its later terminal status. A Task with no parent session (a legacy row), a parent identifier
+  // no Task row binds, or a parent row in another scope/owner is not a descendant and keeps the legacy notice behaviour. An
+  // accepted or deferred Conversation receipt does not hand the event back to the model: the steer either delivered it or is
+  // still retrying, and neither is a reason to prompt it as a notice.
+  const conversationOutcome = (event, task) => `(${event}.kind='outcome'
+    AND ${task}.parent_session_id IS NOT NULL
+    AND ${task}.status IN ('done','failed','cancelled')
+    AND ${task}.parent_session_id GLOB '[1-9]*' AND ${task}.parent_session_id NOT GLOB '*[^0-9]*'
+    AND length(${task}.parent_session_id) <= 15
+    AND NOT EXISTS (SELECT 1 FROM task_ledger b WHERE b.task_session_id = ${task}.parent_session_id))`;
+  const descendantHousekeeping = (event, task) => `(${event}.kind IN ('outcome','blocked','response')
+    AND ${task}.parent_session_id IS NOT NULL
+    AND EXISTS (SELECT 1 FROM task_ledger p WHERE p.task_session_id = ${task}.parent_session_id
+      AND p.scope = ${task}.scope AND p.owner = ${task}.owner))`;
+  // The model's selection excludes both shapes; the owner's own read excludes only the descendant's housekeeping. Both are
+  // `NOT (...)` over predicates that are false for an event with no ledger row, so a row whose Task vanished reads as it did.
+  const selectableNotice = (event, task) => `NOT (${descendantHousekeeping(event, task)} OR ${conversationOutcome(event, task)})`;
+  const ownerNotice = (event, task) => `NOT ${descendantHousekeeping(event, task)}`;
+
+  // The Conversation-outcome reads. A *root* Task is one the owner asked for directly in a Conversation: its
+  // `parent_session_id` names that Conversation, so no ledger row binds the identifier as a Task session. A child names its
+  // parent Task's own Pi conversation - which the ledger does bind - and a legacy row predating lineage names nothing at
+  // all; neither is a Conversation's own delegate. Only a current terminal row is offered, so an outcome event whose Task
+  // is live again is not an update. The identifier must also be a well-formed Pi id: such a row can never qualify, so it is
+  // excluded here rather than being returned as an unusable head. An accepted receipt removes the event; a deferral only
+  // holds it back until `next_at`, and is ordered after every fresh candidate so a blocked root cannot starve the rest.
+  const dueConversationEvent = db.prepare(`SELECT e.seq, c.id AS task_id, c.scope, c.parent_session_id, c.status, c.title,
+      c.outcome, c.failure, c.finish_summary
+    FROM task_events e JOIN task_ledger c ON c.id = e.task_id
+    LEFT JOIN task_conversation_receipts r ON r.seq = e.seq
+    WHERE ${conversationOutcome('e', 'c')}
+      AND (r.seq IS NULL OR (r.submission_id IS NULL AND r.next_at <= ?))
+    ORDER BY COALESCE(r.next_at, 0), e.seq
+    LIMIT ?`);
+  const conversationEvent = db.prepare(`SELECT e.seq, c.id AS task_id, c.scope, c.parent_session_id, c.status
+    FROM task_events e JOIN task_ledger c ON c.id = e.task_id
+    WHERE e.seq = ? AND ${conversationOutcome('e', 'c')}`);
+  const conversationReceipt = db.prepare('SELECT * FROM task_conversation_receipts WHERE seq=?');
+  const addConversationReceipt = db.prepare(`INSERT INTO task_conversation_receipts(seq,scope,conversation_id,task_id,submission_id,attempts,next_at,created_at)
+    VALUES(?,?,?,?,?,?,?,?)`);
+  const deferConversationReceipt = db.prepare(`UPDATE task_conversation_receipts SET attempts=?, next_at=? WHERE seq=? AND submission_id IS NULL`);
+  const acceptConversationReceipt = db.prepare(`UPDATE task_conversation_receipts SET submission_id=?, next_at=0, created_at=?
+    WHERE seq=? AND submission_id IS NULL`);
   const openItem = db.prepare(`SELECT * FROM task_inbox_items WHERE task_id=? AND status='open'`);
   const item = db.prepare('SELECT * FROM task_inbox_items WHERE id=?');
   // The one payload read of the mockup preview: the owner's scope, the Task and the item must name the same row.
@@ -535,24 +692,288 @@ export function openTaskStore(db) {
   const matchesAdmission = (task, expected) =>
     expected === undefined || (task.admission_pending === 0 && task.admitted_submission_id === expected);
 
+  // The tombstone one row earns, which the single cancellation and the lineage cascade share. A Task that never had an
+  // execution owes no abort; one that has an execution leaves the debt and names no lease, because the claim it recorded
+  // is the claim the tombstone ended.
+  function cancelRow(task, now) {
+    const open = openItem.get(task.id);
+    if (open) db.prepare(`UPDATE task_inbox_items SET status='cancelled', responded_at=? WHERE id=?`).run(iso(now), open.id);
+    const owed = task.execution_id === null || task.execution_id === undefined ? 0 : 1;
+    db.prepare(`UPDATE task_ledger SET status='cancelled', execution_kind='start', resume_item_id=NULL, context=NULL,
+      admission_pending=0, claim_at=NULL, claim_expires=NULL, next_at=0, blocked_reason=NULL,
+      abort_pending=?, updated_at=? WHERE id=?`).run(owed, iso(now), task.id);
+    return owed;
+  }
+
+  // Cancelling a parent cancels the work it started, in the same transaction that writes its own tombstone: a child left
+  // queued would run after its parent was stopped. The walk follows the session links the ledger recorded - the parent's
+  // `task_session_id` is what its children name as `parent_session_id` - is bounded to one scope, defends against a cycle
+  // a hand-edited row could describe, and leaves terminal descendants exactly as they are: a child that already finished
+  // does not become cancelled, and its outcome and debt are neither rewritten nor re-opened.
+  function cancelDescendants(task, now) {
+    const cancelled = [];
+    const seen = new Set([task.id]);
+    const queue = [task];
+    while (queue.length > 0) {
+      const current = queue.shift();
+      const session = sessionIdentity(current.task_session_id);
+      if (session === undefined) continue;
+      for (const child of childRows.all(current.scope, session)) {
+        if (seen.has(child.id)) continue;
+        seen.add(child.id);
+        if (TERMINAL.has(child.status)) continue;
+        cancelRow(child, now);
+        addEvent.run(child.id, child.scope, 'outcome',
+          `Task “${child.title}” was cancelled with its parent Task.`, iso(now));
+        cancelled.push(child.id);
+        queue.push(child);
+      }
+    }
+    return cancelled;
+  }
+
+  // The parent-outcome boundary: the child terminal an Orchestrator yields for, read through the ledger's own lineage and
+  // consumed by the admission of the wake that received it. It is read-only from the `parentEvents` surface - there is no
+  // `acknowledge` method here on purpose, because the wait tool discovers a transport by `pending` + `acknowledge` and this
+  // slice does not implement the wake dispatch. The acknowledgement is the `recordAdmission` write below, which commits the
+  // receipt, the Pi submission fence and the cleared frozen wake together.
+  const asEventSeq = value => {
+    const number = typeof value === 'number' ? value
+      : (typeof value === 'string' && /^[0-9]+$/.test(value) ? Number(value) : NaN);
+    return Number.isSafeInteger(number) && number > 0 ? number : undefined;
+  };
+  // The receiver, by the owner's scope. An execution id is optional but, when named, must be the row's current execution - a
+  // stale run cannot read a newer run's events or acknowledge them.
+  function parentReceiver(taskId, scope, executionId) {
+    if (typeof taskId !== 'string' || taskId.length === 0 || typeof scope !== 'string') {
+      throw bad(400, 'A Task and its scope are required');
+    }
+    const task = scoped.get(taskId, scope);
+    if (!task) throw bad(404, 'Task not found');
+    if (executionId !== undefined && executionId !== null && task.execution_id !== executionId) {
+      throw bad(409, 'Execution is no longer current');
+    }
+    return task;
+  }
+
+  // One child terminal event, validated against the parent that claims it. The receipt is the replay record: an event that
+  // already has one is answerable only for the same parent and the same admitted submission, and is never inserted twice.
+  // A first acknowledgement must name the wake the row froze. `delivered_at` is not touched here, so the owner's own chat
+  // notice stays exactly as the notice pipeline left it.
+  function acknowledgeParentOutcome(task, admitted, seqValue, now) {
+    const seq = asEventSeq(seqValue);
+    if (seq === undefined) throw bad(400, 'A parent event sequence is required');
+    if (pinnedSnapshot(task.blueprint_snapshot)?.orchestrator !== true) {
+      throw bad(409, 'Only an orchestrator Task receives child events');
+    }
+    const session = sessionIdentity(task.task_session_id);
+    if (session === undefined) throw bad(409, 'This Task is not bound to a Task session');
+    const event = parentOutcomeEvent.get(seq);
+    if (!event || event.kind !== 'outcome') throw bad(409, 'No child outcome is owed for this event');
+    if (event.child_scope !== task.scope || event.child_owner !== task.owner || event.child_agent !== task.agent
+      || sessionIdentity(event.parent_session_id) !== session || !TERMINAL.has(event.child_status)) {
+      throw bad(409, 'This child event does not belong to this Task');
+    }
+    const previous = parentReceipt.get(seq);
+    if (previous) {
+      // A replay repeats nothing; it is answered only by the receipt it already wrote, for the same submission.
+      if (previous.parent_task_id !== task.id || submissionIdentity(previous.submission_id) !== admitted) {
+        throw bad(409, 'This child event was already received for another submission');
+      }
+      return seq;
+    }
+    // The frozen wake is the durable identity of the first acknowledgement. Anything else is a different wake, and a wake
+    // that has since been replaced by a newer one may not consume this event.
+    if (submissionIdentity(task.workflow_wake_seq) !== String(seq)) {
+      throw bad(409, 'This child event is not the wake this execution froze');
+    }
+    addParentReceipt.run(seq, task.id, event.child_task_id, admitted, iso(now));
+    return seq;
+  }
+
+  const parentEvents = {
+    // The FIFO head of the child outcomes this parent has not received, or nothing when it has none.
+    pending({ taskId, scope, executionId } = {}) {
+      const task = parentReceiver(taskId, scope, executionId);
+      const event = pendingParentEvent.get(task.id, task.scope);
+      return event ? { seq: Number(event.seq) } : undefined;
+    },
+
+    // The immutable terminal of exactly that event, scoped to the receiver. It is readable before and after the
+    // acknowledgement, so a retried wake can rebuild the same material from the same sequence.
+    read({ taskId, scope, executionId, seq } = {}) {
+      const task = parentReceiver(taskId, scope, executionId);
+      const wanted = asEventSeq(seq);
+      if (wanted === undefined) throw bad(400, 'A parent event sequence is required');
+      const child = parentOutcomeChild.get(task.id, task.scope, wanted);
+      if (!child) throw bad(404, 'Parent event not found');
+      return {
+        seq: wanted,
+        taskId: child.id,
+        status: child.status,
+        title: child.title,
+        summary: child.outcome ?? child.failure ?? child.finish_summary ?? null,
+        review: pinnedSnapshot(child.review_snapshot) ?? null,
+        handoff: pinnedSnapshot(child.handoff_evidence) ?? null,
+      };
+    },
+  };
+
+  // The child-wait boundary beside the ledger (the Orchestrator's yield on work it started). It shares this handle and its
+  // writes are immediate transactions on the same file; the event lookup is injected because the parent-event API is a
+  // separate slice.
+  const waits = createChildWaits({ db, pendingEvent });
+
   return {
     db,
+    waits,
+    parentEvents,
 
-    create({ owner, agent, scope, originTurnId, title, input, blueprint, blueprintSnapshot, profile, review, requiresPr = false, finishRequired = true, notBefore = 0, key, now = Date.now() }) {
+    // The terminal root outcomes a Conversation may be told about, oldest first (design §6). This is the read half of a
+    // Conversation's Task updates: it reuses the outcome row every terminal path already writes, and adds nothing to the
+    // producer. The batch is bounded but returned whole, so a root whose Conversation cannot receive it is one entry the
+    // receiver skips rather than a head that hides the roots queued behind it.
+    dueConversationOutcomes(now = Date.now(), limit = 8) {
+      return dueConversationEvent.all(now, Math.min(Math.max(limit, 1), 32)).flatMap(event => {
+        const conversationId = piConversationId(event.parent_session_id);
+        // The statement already refuses an ill-formed id; reading it again is the last check before the value crosses the
+        // boundary, and a row that fails it is skipped rather than returned half-formed.
+        if (conversationId === undefined) return [];
+        const summary = plain(event.outcome ?? event.failure ?? event.finish_summary ?? '', MAX_SUMMARY);
+        return [{
+          seq: Number(event.seq),
+          sessionId: event.scope,
+          conversationId,
+          eventId: conversationOutcomeEventId(Number(event.seq)),
+          outcome: {
+            taskId: event.task_id,
+            status: event.status,
+            title: plain(event.title, MAX_TITLE),
+            ...(summary.length > 0 && { summary }),
+          },
+        }];
+      });
+    },
+
+    // The Conversation's own receipt. It is written only when a receiver names the Pi submission that accepted the update,
+    // so a receipt means the Conversation holds it and nothing weaker; a replay is answered by the receipt it already
+    // wrote, for the same Conversation and the same submission, and a conflicting one is refused. A call that cannot name
+    // a submission is not a receipt at all: it records that this root is still owed, behind a local backoff, which is what
+    // keeps an unavailable or not-task-enabled Conversation from being offered forever at the head of the queue.
+    recordConversationOutcome({ seq, sessionId, conversationId, submissionId, now = Date.now() } = {}) {
       return transaction(() => {
+        const wanted = asEventSeq(seq);
+        if (wanted === undefined) throw bad(400, 'An outcome event sequence is required');
+        const submission = submissionIdentity(submissionId);
+        const conversation = piConversationId(conversationId);
+        const receipt = conversationReceipt.get(wanted);
+        const accepted = receipt && receipt.submission_id !== null && receipt.submission_id !== undefined;
+        // A replay repeats no outward effect and is answered by its own receipt, never by re-reading a row that may since
+        // have moved on. Both facts the receipt recorded are checked, so a retry cannot be attributed to another
+        // Conversation or another submission.
+        if (accepted) {
+          if (receipt.scope !== sessionId || piConversationId(receipt.conversation_id) !== conversation
+            || submissionIdentity(receipt.submission_id) !== submission) {
+            throw bad(409, 'This outcome was already received by another Conversation or submission');
+          }
+          return {
+            seq: wanted, sessionId: receipt.scope, conversationId: Number(receipt.conversation_id),
+            eventId: conversationOutcomeEventId(wanted), accepted: true, replay: true, submissionId: submission,
+          };
+        }
+        // A first receipt, or a deferral, must name a root outcome this ledger actually owes. A legacy row, a descendant,
+        // a row that is live again and an identifier that is not a Pi id are all refused here, before anything is stored.
+        const event = conversationEvent.get(wanted);
+        if (!event) throw bad(409, 'No root Task outcome is owed for this event');
+        if (typeof sessionId !== 'string' || event.scope !== sessionId) {
+          throw bad(409, 'This outcome does not belong to this session');
+        }
+        if (conversation === undefined || conversation !== piConversationId(event.parent_session_id)) {
+          throw bad(409, 'This outcome is not owed to this Conversation');
+        }
+        if (submission === undefined) {
+          const attempts = (receipt?.attempts ?? 0) + 1;
+          const nextAt = now + delay(attempts);
+          if (receipt) deferConversationReceipt.run(attempts, nextAt, wanted);
+          else addConversationReceipt.run(wanted, event.scope, String(conversation), event.task_id, null, attempts, nextAt, iso(now));
+          return {
+            seq: wanted, sessionId: event.scope, conversationId: conversation,
+            eventId: conversationOutcomeEventId(wanted), accepted: false, attempts, nextAt,
+          };
+        }
+        // The acceptance. A deferral row is completed rather than duplicated, so one event keeps one row for its whole life.
+        if (receipt) acceptConversationReceipt.run(submission, iso(now), wanted);
+        else addConversationReceipt.run(wanted, event.scope, String(conversation), event.task_id, submission, 0, 0, iso(now));
+        return {
+          seq: wanted, sessionId: event.scope, conversationId: conversation,
+          eventId: conversationOutcomeEventId(wanted), accepted: true, submissionId: submission,
+        };
+      });
+    },
+
+    // `parentSessionId` is the session this Task was created from - the owner's Conversation, or a parent Task's own Pi
+    // conversation. `parentExecution` is internal: the runtime passes it, the model never does, and the ledger verifies it
+    // against the parent row rather than believing it. Everything a child would inherit is then taken from that row.
+    create({ owner, agent, scope, originTurnId, title, input, blueprint, blueprintSnapshot, profile, review,
+      requiresPr = false, finishRequired = true, notBefore = 0, key, now = Date.now(), parentSessionId, parentExecution }) {
+      return transaction(() => {
+        const parentSession = sessionIdentity(parentSessionId);
+        if (parentSessionId !== undefined && parentSessionId !== null && parentSession === undefined) {
+          throw bad(400, 'A parent session id cannot be empty');
+        }
         if (key) {
           const stored = operation.get(key);
           if (stored) {
             if (stored.kind !== 'create') throw bad(409, 'Operation key already used');
-            return JSON.parse(stored.receipt);
+            const recorded = JSON.parse(stored.receipt);
+            // A replay answers its own receipt, and only for the lineage it recorded: the same key under another parent is
+            // a different Task, not the one this receipt described.
+            if (sessionIdentity(recorded.parentSessionId) !== parentSession) throw bad(409, 'Operation key already used');
+            if (parentExecution !== undefined) {
+              const recordedParent = parentSession === undefined ? undefined : taskBySession.get(parentSession);
+              if (!recordedParent || recordedParent.id !== parentExecution?.taskId) throw bad(409, 'Operation key already used');
+            }
+            return recorded;
           }
+        }
+        if (parentExecution !== undefined) {
+          const parentTaskId = typeof parentExecution === 'object' && parentExecution !== null && typeof parentExecution.taskId === 'string'
+            ? parentExecution.taskId : undefined;
+          if (!parentTaskId) throw bad(400, 'A parent execution requires the parent Task id');
+          if (parentSession === undefined) throw bad(409, 'A child Task requires the session of its parent Task');
+          // The session is the relation; the supplied task id only names the row that relation must already have.
+          const parent = taskBySession.get(parentSession);
+          if (!parent || parent.id !== parentTaskId) throw bad(409, 'The parent Task execution is not current');
+          if (parent.scope !== scope || parent.owner !== owner || parent.agent !== agent) {
+            throw bad(409, 'The parent Task belongs to a different owner or scope');
+          }
+          // The exact fence: the named execution must be the running one, it must still be the submission it admitted, and
+          // a finishing or finished parent may not start new work.
+          let fencedParent;
+          try { fencedParent = fenced(parent.id, parentExecution.executionId); }
+          catch { throw bad(409, 'The parent Task execution is not current'); }
+          try { submissionFence(fencedParent, parentExecution.submissionId); }
+          catch { throw bad(409, 'The parent Task execution is not current'); }
+          if (fencedParent.finish_accepted_at) throw bad(409, 'The parent Task has already finished');
+          // Only a Task whose pinned Blueprint is the orchestrator may start another Task, and an orchestrator is never the
+          // child: delegation cannot deepen into a chain nobody asked for.
+          if (pinnedSnapshot(fencedParent.blueprint_snapshot)?.orchestrator !== true) {
+            throw bad(409, 'Only an orchestrator Task can create a child Task');
+          }
+          if (blueprintSnapshot?.orchestrator === true) throw bad(409, 'A Task cannot create another orchestrator Task');
+          // The child's recorded origin is the parent's, not whatever the caller supplied: the origin is a ledger fact.
+          originTurnId = fencedParent.origin_turn_id;
+        } else if (parentSession !== undefined && taskBySession.get(parentSession)) {
+          // A Task's own conversation is not a Conversation: creating from it without its execution identity is exactly the
+          // spoof this refuses.
+          throw bad(409, 'A session that belongs to a Task can only create a child Task with its execution identity');
         }
         const id = newId();
         const createdAt = iso(now);
-        db.prepare(`INSERT INTO task_ledger(id,scope,owner,agent,origin_turn_id,title,input,blueprint_id,blueprint_revision,
+        db.prepare(`INSERT INTO task_ledger(id,scope,owner,agent,origin_turn_id,title,input,parent_session_id,blueprint_id,blueprint_revision,
           blueprint_snapshot,profile_snapshot,review_snapshot,requires_pr,status,finish_required,not_before,execution_kind,created_at,updated_at)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?, 'queued', ?, ?, 'start', ?, ?)`)
-          .run(id, scope, owner, agent, originTurnId, plain(title, MAX_TITLE), plain(input, MAX_INPUT),
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'queued', ?, ?, 'start', ?, ?)`)
+          .run(id, scope, owner, agent, originTurnId, plain(title, MAX_TITLE), plain(input, MAX_INPUT), parentSession ?? null,
             blueprint?.id ?? null, blueprint?.revision ?? null,
             blueprintSnapshot === undefined ? null : JSON.stringify(blueprintSnapshot),
             profile === undefined ? null : JSON.stringify(profile),
@@ -585,6 +1006,14 @@ export function openTaskStore(db) {
         tasks: rows.map(task => summary(task, now)),
         ...(rows.length === Math.min(Math.max(limit, 1), MAX_LIST) && last !== undefined ? { nextCursor: String(last) } : {}),
       };
+    },
+
+    // The children of one session, in the owner's scope only. The relation is the recorded column, so this answer is the
+    // same before and after any turn, and a session of another scope names nothing here.
+    children(scope, parentSessionId, now = Date.now()) {
+      const parentSession = sessionIdentity(parentSessionId);
+      if (parentSession === undefined) return [];
+      return childRows.all(scope, parentSession).map(task => summary(task, now));
     },
 
     blueprints(scope) {
@@ -728,6 +1157,38 @@ export function openTaskStore(db) {
       });
     },
 
+    // A Task's own Pi conversation, bound to it once. The runtime calls this after the claim and before the admission, so
+    // every child that names this conversation as its parent can be resolved back to this row. The write is idempotent for
+    // the same session under the current execution, and fails closed for everything else: a different execution is not the
+    // writer, a second session is a rebinding (the column is immutable), and a session already bound elsewhere is a
+    // duplicate the partial unique index refuses. A Task created before this slice simply has no session until one is bound.
+    bindTaskSession({ taskId, executionId, sessionId, now = Date.now() }) {
+      const session = sessionIdentity(sessionId);
+      if (session === undefined) throw bad(400, 'A session id is required to bind a Task');
+      return transaction(() => {
+        const task = row.get(taskId);
+        if (!task) throw bad(404, 'Task not found');
+        const bound = sessionIdentity(task.task_session_id);
+        if (bound !== undefined && bound !== session) throw bad(409, 'This Task is already bound to another session');
+        // The binding is a write of one execution, so only the execution the row records may make it (or repeat it).
+        if (task.status !== 'running' || task.execution_id !== executionId) return false;
+        if (bound === session) return true;
+        const other = taskBySession.get(session);
+        if (other && other.id !== taskId) throw bad(409, 'This session is already bound to another Task');
+        let changed;
+        try {
+          changed = db.prepare(`UPDATE task_ledger SET task_session_id=?, updated_at=?
+            WHERE id=? AND task_session_id IS NULL AND execution_id=? AND status='running'`)
+            .run(session, iso(now), taskId, executionId);
+        } catch (error) {
+          // The unique index is the final authority: a race between two claims loses here rather than leaving two rows.
+          if (/UNIQUE constraint failed/i.test(String(error?.message ?? ''))) throw bad(409, 'This session is already bound to another Task');
+          throw error;
+        }
+        return changed.changes === 1;
+      });
+    },
+
     // The admissions this ledger owes: a running row with no recorded submission. That is the durable start/resume intent
     // (design §4 T1, T3) - the column the relay's `dispatch_pending`/`dispatch_epoch` pair existed to simulate across a wire
     // that no longer exists. `next_at` is local backoff, so a transient refusal is retried without replacing the execution.
@@ -757,7 +1218,12 @@ export function openTaskStore(db) {
     // the only value a settlement may name from then on (design §11 D1). `itemId` is the answer a resume delivered: its
     // receipt and the cleared resume slot are the durable proof, and they commit here with the identity. `clearBlock`
     // is passed by a continuation, which is what a visible block was waiting for.
-    recordAdmission({ taskId, executionId, submissionId, itemId, clearBlock = false, expectedSubmissionId, now = Date.now() }) {
+    //
+    // `workflowWakeSeq` is the wake this admission received: one frozen child outcome. The receipt, the Pi submission fence
+    // and the cleared `workflow_wake_seq` are one write, so a crash cannot leave an event received by a wake that was never
+    // admitted, or an admitted wake whose event is still owed. A replay of the same admission is answered by its receipt;
+    // a different submission, a different wake, a stale execution or a cancelled row is refused.
+    recordAdmission({ taskId, executionId, submissionId, itemId, clearBlock = false, expectedSubmissionId, workflowWakeSeq, now = Date.now() }) {
       return transaction(() => {
         const task = row.get(taskId);
         if (!task || task.status !== 'running' || task.execution_id !== executionId || !matchesAdmission(task, expectedSubmissionId)) return false;
@@ -765,9 +1231,16 @@ export function openTaskStore(db) {
         // and turning it into the text "undefined" would fabricate one.
         const admitted = submissionIdentity(submissionId);
         if (admitted === undefined) return false;
+        const receivedWake = workflowWakeSeq === undefined || workflowWakeSeq === null
+          ? undefined : acknowledgeParentOutcome(task, admitted, workflowWakeSeq, now);
         db.prepare(`UPDATE task_ledger SET admitted_submission_id=?, admission_withdrawn=0, admission_pending=0, claim_expires=?,
           next_at=0, blocked_reason=CASE WHEN ? THEN NULL ELSE blocked_reason END, updated_at=? WHERE id=?`)
           .run(admitted, now + CLAIM_LEASE_MS, clearBlock ? 1 : 0, iso(now), taskId);
+        // The wake the receipt belongs to is spent with it. A newer freeze is not this acknowledgement's, so it is left for
+        // its own admission.
+        if (receivedWake !== undefined) {
+          db.prepare('UPDATE task_ledger SET workflow_wake_seq=NULL WHERE id=? AND workflow_wake_seq=?').run(taskId, receivedWake);
+        }
         if (itemId) {
           db.prepare(`UPDATE task_inbox_items SET delivered_at=? WHERE id=? AND task_id=? AND delivered_at IS NULL`)
             .run(iso(now), itemId, taskId);
@@ -941,6 +1414,14 @@ export function openTaskStore(db) {
           return { accepted: true, replay: true, summary: task.finish_summary ?? null,
             ...(task.handoff_evidence && { evidence: JSON.parse(task.handoff_evidence) }) };
         }
+        // A Task is not finished while work it started is still running: the parent's summary would otherwise describe an
+        // outcome its children have not reached. Children are read through the session the parent is bound to, so a legacy
+        // Task (never bound) has none and is unaffected.
+        const parentSession = sessionIdentity(task.task_session_id);
+        const pendingChildren = parentSession === undefined ? 0 : Number(unfinishedChildren.get(task.scope, parentSession)?.count ?? 0);
+        if (pendingChildren > 0) {
+          throw bad(409, `This Task still has ${pendingChildren} unfinished child Task${pendingChildren === 1 ? '' : 's'}`);
+        }
         // A pull request is mandatory evidence for this Task, whatever the rollout mode says about finish enforcement.
         if (task.requires_pr === 1) {
           const commit = evidence?.commit;
@@ -1031,17 +1512,18 @@ export function openTaskStore(db) {
           }
           throw bad(409, 'Task is already terminal');
         }
-        const open = openItem.get(id);
-        if (open) db.prepare(`UPDATE task_inbox_items SET status='cancelled', responded_at=? WHERE id=?`).run(iso(now), open.id);
         // A Task that never had an execution has nothing to abort, so it owes no debt. (The legacy `stop_pending` column is
         // not written again: `abort_pending` is the one fact this cancels, and nothing reads the other.) The claim lease
         // goes with the claim the cancellation ended: nothing may reclaim a row the owner has already stopped.
-        const owed = task.execution_id === null ? 0 : 1;
-        db.prepare(`UPDATE task_ledger SET status='cancelled', execution_kind='start', resume_item_id=NULL, context=NULL,
-          admission_pending=0, claim_at=NULL, claim_expires=NULL, next_at=0, blocked_reason=NULL,
-          abort_pending=?, updated_at=? WHERE id=?`).run(owed, iso(now), id);
+        const owed = cancelRow(task, now);
         addEvent.run(id, task.scope, 'outcome', `Task “${task.title}” was cancelled.`, iso(now));
-        return { task: taskView(row.get(id), now), executionId: task.execution_id ?? null, abortPending: owed === 1 };
+        // The descendants commit with the parent's tombstone, so a child can never be started by a claim that reads a row
+        // its parent has already stopped in the same file.
+        const descendants = cancelDescendants(task, now);
+        return {
+          task: taskView(row.get(id), now), executionId: task.execution_id ?? null, abortPending: owed === 1,
+          ...(descendants.length > 0 && { descendants }),
+        };
       });
     },
 
@@ -1077,15 +1559,26 @@ export function openTaskStore(db) {
     },
 
     // Notices are the durable projection of Task events into the originating conversation. Undelivered ones ride along
-    // with the next orchestrator turn; all recent ones stay visible in the chat as recorded events.
+    // with the next orchestrator turn; all recent ones stay visible in the chat as recorded events. The selection is the
+    // model's, so it applies the partition (a root's terminal outcome travels by the Conversation steer, a descendant's
+    // housekeeping is not the model's business) *before* the `LIMIT`: a filtered row can never consume a slot and starve an
+    // older notice that genuinely belongs in the prompt.
     pendingNotices(scope, limit = MAX_NOTICES) {
-      return db.prepare(`SELECT seq, task_id, kind, text, created_at FROM task_events
-        WHERE scope=? AND delivered_at IS NULL ORDER BY seq LIMIT ?`).all(scope, limit);
+      return db.prepare(`SELECT e.seq, e.task_id, e.kind, e.text, e.created_at FROM task_events e
+        LEFT JOIN task_ledger t ON t.id = e.task_id
+        WHERE e.scope=? AND e.delivered_at IS NULL AND ${selectableNotice('e', 't')}
+        ORDER BY e.seq LIMIT ?`).all(scope, limit);
     },
 
+    // The owner's own read - the Conversation's recorded notices. It keeps a root's terminal outcome (that is the notice
+    // the chat already shows) and a descendant's Inbox question/report (the owner has to answer or review it), and hides
+    // only the descendant's terminal/blocked/response housekeeping. The bound applies after the filter, so the newest
+    // `limit` rows the owner can actually read are the ones returned.
     notices(scope, limit = 20) {
-      return db.prepare(`SELECT seq, task_id, kind, text, created_at, delivered_at FROM task_events
-        WHERE scope=? ORDER BY seq DESC LIMIT ?`).all(scope, limit).reverse().map(event => ({
+      return db.prepare(`SELECT e.seq, e.task_id, e.kind, e.text, e.created_at, e.delivered_at FROM task_events e
+        LEFT JOIN task_ledger t ON t.id = e.task_id
+        WHERE e.scope=? AND ${ownerNotice('e', 't')}
+        ORDER BY e.seq DESC LIMIT ?`).all(scope, limit).reverse().map(event => ({
         taskId: event.task_id, kind: event.kind, text: event.text, createdAt: event.created_at,
       }));
     },
@@ -1104,7 +1597,9 @@ export function openTaskStore(db) {
     // A turn's claim is frozen once it exists: the retry of that turn re-offers the set the first attempt selected (those are
     // the notices the turn Pi holds was prompted with) and never a notice that arrived afterwards, which belongs to the next
     // turn and was never in that prompt. Only a claim made before that admission is ever honoured (`noticeClaimsFor`,
-    // `noticeClaims`), so an older turn's retry can never pick up a claim a later attempt made.
+    // `noticeClaims`), so an older turn's retry can never pick up a claim a later attempt made. That frozen set is returned
+    // as it was recorded - the notice partition below is a rule about *new* selection, so a claim made before it existed is
+    // still the receipt of what that prompt actually carried.
     claimNotices(scope, { turn, piTurn = null, beforeAdmission = false, limit = MAX_NOTICES, now = Date.now() } = {}) {
       if (typeof turn !== 'string' || turn.length === 0 || turn.length > 128) throw bad(400, 'A turn is required to claim notices');
       // Pi already holds this turn: it carried what its own admission attached, so nothing selected now was ever in it.
@@ -1119,9 +1614,11 @@ export function openTaskStore(db) {
           .all(turn, piTurn, scope, Math.min(Math.max(limit, 1), MAX_NOTICES));
         if (claimed.length > 0) return claimed;
         const claim = db.prepare('INSERT OR IGNORE INTO task_notice_claims(seq, turn, created_at, before_admission, pi_turn) VALUES(?,?,?,1,?)');
-        const offered = db.prepare(`SELECT seq, task_id, kind, text, created_at FROM task_events
-          WHERE scope=? AND delivered_at IS NULL AND seq NOT IN (SELECT seq FROM task_notice_claims)
-          ORDER BY seq LIMIT ?`).all(scope, Math.min(Math.max(limit, 1), MAX_NOTICES));
+        const offered = db.prepare(`SELECT e.seq, e.task_id, e.kind, e.text, e.created_at FROM task_events e
+          LEFT JOIN task_ledger t ON t.id = e.task_id
+          WHERE e.scope=? AND e.delivered_at IS NULL AND ${selectableNotice('e', 't')}
+            AND e.seq NOT IN (SELECT seq FROM task_notice_claims)
+          ORDER BY e.seq LIMIT ?`).all(scope, Math.min(Math.max(limit, 1), MAX_NOTICES));
         for (const event of offered) claim.run(event.seq, turn, iso(now), piTurn);
         return offered;
       });
