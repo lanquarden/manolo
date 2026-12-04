@@ -25,10 +25,14 @@ const FIELDS = new Set(['taskId', 'status', 'title', 'summary']);
 // control characters or text that reorders what a reader sees.
 const CONTROL = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]|\p{Bidi_Control}/gu;
 
-// One bounded line of text: redacted first (a secret split by a control character is still a secret), then normalised,
-// stripped, trimmed, and clipped. `toWellFormed` runs last so the stored value is always valid UTF-16.
+// One bounded line of text: redacted, normalised, and redacted again, because each order alone can let a secret through.
+// Normalising first would miss a secret split by a control character; redacting only first misses one the normalisation
+// joins back together (`sec\u0000ret`), so the normaliser runs on both sides of the redactor. The bound applies to the
+// final text, after both passes, so a redaction that expands a field is still clipped. `toWellFormed` runs last so the
+// stored value is always valid UTF-16.
 function plain(value, max, redact) {
-  const text = redact(value).replace(/\r\n?/g, '\n').replace(CONTROL, '').trim();
+  const normalise = text => text.replace(/\r\n?/g, '\n').replace(CONTROL, '');
+  const text = normalise(redact(normalise(redact(value)))).trim();
   const bounded = text.length > max ? `${text.slice(0, max - 1).toWellFormed()}…` : text;
   return bounded.toWellFormed();
 }

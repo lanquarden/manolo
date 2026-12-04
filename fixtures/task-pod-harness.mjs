@@ -133,14 +133,27 @@ export async function createTaskPod(t, {
         return get(def, id);
       },
       // The child's final answer, resolved back to the conversation it was answered in: `readResult` compares the entry's
-      // conversation with the submission's own, so the fake has to answer for the conversation the caller asks about.
-      entry: async (_def, entryId) => {
+      // conversation with the submission's own, so the fake has to answer for the conversation the caller asks about. A
+      // one-argument read is the placed input's own entry (`src/run-inputs.mjs`); this fixture never places an internal Task
+      // update in a run, so that entry is the owner's `pi.user` entry and the input is real.
+      entry: async (def, entryId) => {
+        if (entryId === undefined) {
+          const owner = [...pi.submissions.values()].find(candidate => candidate.entry === def);
+          return owner ? { id: def, conversationId: owner.conversationId, kind: 'pi.user' } : undefined;
+        }
         const record = [...pi.submissions.values()].find(candidate => candidate.settled?.answer === entryId);
         return record
           ? { conversationId: record.conversationId, model: [{ role: 'assistant', content: [{ type: 'text', text: 'from the child' }] }] }
           : undefined;
       },
-      submission: async id => pi.submissions.get(id) && { type: 'input', id, status: pi.submissions.get(id).state, conversationId: pi.submissions.get(id).conversationId, requestId: 'request' },
+      submission: async id => {
+        const record = pi.submissions.get(id);
+        if (!record) return undefined;
+        return {
+          type: 'input', id, status: record.state, conversationId: record.conversationId,
+          requestId: record.requestId ?? 'request', entry: record.entry ?? `entry-${id}`,
+        };
+      },
       createConversation: async () => { const id = `conversation-${pi.conversations.size + 1}`; pi.addConversation(id); return { id }; },
     }),
     conversation: async id => pi.conversations.get(id),

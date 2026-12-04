@@ -124,6 +124,14 @@ test('an update is bounded, redacted Task data with fixed wording', () => {
   const update = taskUpdateOutcome({ taskId, status: 'failed', title: 'Export\u202e secret-value', summary: 'secret-value\nsecond line' }, redact);
   assert.deepEqual(update, { taskId, status: 'failed', title: 'Export [redacted]', summary: '[redacted]\nsecond line' },
     'redaction runs before the field is normalised, and bidi/control characters never survive');
+  // Removing a control character can join a secret back together, so the normalised text is redacted again. Redacting only
+  // before normalisation would emit the literal secret below; redacting only after would leave the bidi-split one above.
+  const joined = taskUpdateOutcome({ taskId, status: 'done', title: 'Export sec\u0000ret-value' }, redact);
+  assert.equal(joined.title, 'Export [redacted]', 'normalisation cannot reassemble a secret past the redactor');
+  // The bound is still the final text's, after both passes: a redaction that expands a field is clipped, not emitted whole.
+  const grow = value => value.replaceAll('boom', 'b'.repeat(1_200));
+  assert.equal(taskUpdateOutcome({ taskId, status: 'done', summary: 'bo\u0000om' }, grow).summary.length, 1_000,
+    'the limit applies to the text after the post-normalisation redaction');
   assert.equal(taskUpdateOutcome({ taskId, status: 'running', summary: 'x'.repeat(5_000) }).summary.length, 1_000);
 
   const content = taskUpdateContent(update);
@@ -184,10 +192,9 @@ test('a busy multi-tool run reads the update after its tool batch and before its
 
   hold.released.resolve();
   // Pi applies the steer at the post-tools boundary, so the update joins the running run's placed inputs. That aggregation
-  // is an authority fact, not a detail: `runtimeScopeFor` (src/worker-runtime.mjs), the work-session tools and the Task
-  // tools' `parentTurn` all resolve a run's authority only while `live.run.inputs.length === 1`, so from this point in the
-  // run those tools refuse. They fail closed; nothing here grants them anything. The follow-up is to read the run's own
-  // user submission by identity rather than by count, which is a change to those fences and out of this seam's scope.
+  // is an authority fact, not a detail: the run now holds two inputs, and a tool resolves the owner's one by identity
+  // (`src/run-inputs.mjs`) rather than by count. The update is recognized by its entry and canonical request id and
+  // ignored; it lends the run no authority of its own (see test/steer-authority.test.mjs for the fences themselves).
   const live = await until(async () => {
     const snapshot = await pod.harness.snapshot(LiveDoc, conversationId, context);
     return snapshot.run?.inputs.length === 2 ? snapshot : undefined;

@@ -11,6 +11,7 @@ import { submissionIdentity } from './task-store.mjs';
 import { generationRetry, toolActivity } from './live-tool-activity.mjs';
 import { conversationTranscript, validToolImage } from './tool-transcript.mjs';
 import { conversationUsage, modelLabel } from './model-usage.mjs';
+import { placedUserInput } from './run-inputs.mjs';
 import { BLUEPRINT_ID, blueprintSnapshot, sealBlueprintSnapshot, verifyBlueprintSnapshot, verifyProfileSnapshot } from './work-blueprints.mjs';
 
 // Durable Tasks inside the pod. The ledger is this process's own database (design §4/S2): this module owns *what* an
@@ -133,13 +134,15 @@ export function installTasks(registry, {
   const watchers = new Map();
   const watcherKey = (executionId, submissionId) => `${executionId}:${submissionId}`;
 
-  // Authority comes from the placed input of this exact tool run, as in work sessions: the current turn must be a
+  // Authority comes from the owner's placed input of this exact tool run, as in work sessions: the current turn must be a
   // flagged web turn whose submission is still the one in the conversation. A model cannot name another owner or turn.
+  // Task updates steered into the run are read by identity (src/run-inputs.mjs) and ignored, so they neither lend their
+  // authority to this call nor hide the owner's own input beside them.
   async function parentTurn(tx, api) {
     const { run, tools } = await tx.doc(LiveDoc, api.conversationId);
-    if (run?.inputs.length === 1 && tools?.some(slot => slot.taskId === api.taskId)) {
-      const input = await tx.submission(run.inputs[0]);
-      if (input?.type === 'input' && input.status === 'placed' && input.conversationId === api.conversationId && input.requestId) {
+    if (tools?.some(slot => slot.taskId === api.taskId)) {
+      const input = await placedUserInput(tx, api.conversationId, run?.inputs);
+      if (input) {
         const turn = await tx.doc(Turns, input.requestId, null);
         if (turn.workSessions === true && turn.submissionId === input.id && turn.conversationId === api.conversationId) {
           // The scope a Task is filed under is the pod's own derivation of this turn's owner, never anything the model or
