@@ -6,6 +6,7 @@ import {
   PREVIEW_ASSET_UNATTACHED_TTL_MS, normalisePreviewAsset, validPreviewAssetId,
 } from './preview-image.mjs';
 import { withImmediateTransaction } from './sqlite.mjs';
+import { createChildWaits } from './task-wait.mjs';
 import {
   TASK_STATUSES, MAX_TASK_TITLE as MAX_TITLE, MAX_TASK_INPUT as MAX_INPUT, MAX_TASK_PROMPT as MAX_PROMPT,
   MAX_TASK_NOTE as MAX_NOTE, MAX_TASK_SUMMARY as MAX_SUMMARY, MAX_TASK_LIST as MAX_LIST,
@@ -125,7 +126,7 @@ function detailView(row, items, progress, now) {
   };
 }
 
-export function openTaskStore(db) {
+export function openTaskStore(db, { pendingEvent } = {}) {
   // Design §11 D6: one busy timeout, set by whoever opens the ledger. `PRAGMA busy_timeout` is per connection, so this
   // has to run on the handle the store is opening with, before the first write - the migration below is itself a write.
   db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
@@ -303,6 +304,9 @@ export function openTaskStore(db) {
       ['blocked_reason', 'TEXT'],
       ['review_snapshot', 'TEXT'],
       ['requires_pr', 'INTEGER NOT NULL DEFAULT 0'],
+      // The FIFO parent event a child wait froze when it woke. Null until a wake selects one; a later wake overwrites it
+      // only when a genuinely newer wait wakes, which is what keeps a retry on the same event identity.
+      ['workflow_wake_seq', 'INTEGER'],
     ]) {
       if (!taskColumns.has(name)) db.exec(`ALTER TABLE task_ledger ADD COLUMN ${name} ${definition}`);
     }
@@ -602,8 +606,14 @@ export function openTaskStore(db) {
     return cancelled;
   }
 
+  // The child-wait boundary beside the ledger (the Orchestrator's yield on work it started). It shares this handle and its
+  // writes are immediate transactions on the same file; the event lookup is injected because the parent-event API is a
+  // separate slice.
+  const waits = createChildWaits({ db, pendingEvent });
+
   return {
     db,
+    waits,
 
     // `parentSessionId` is the session this Task was created from - the owner's Conversation, or a parent Task's own Pi
     // conversation. `parentExecution` is internal: the runtime passes it, the model never does, and the ledger verifies it
