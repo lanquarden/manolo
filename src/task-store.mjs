@@ -243,6 +243,18 @@ export function openTaskStore(db, { pendingEvent } = {}) {
       submission_id TEXT
     );
     CREATE INDEX IF NOT EXISTS task_events_scope ON task_events(scope, delivered_at, seq);
+    -- The parent-outcome receipt: one child terminal task_events row received by its parent Task, and the exact Pi wake
+    -- submission that received it. It is keyed by the event sequence, so one event is consumed at most once, and it lives
+    -- beside the notice projection rather than in it: task_events.delivered_at is the owner conversation's notice, and a
+    -- parent receipt never writes it. The producer of the event is unchanged - every terminal path already writes the row.
+    CREATE TABLE IF NOT EXISTS task_parent_receipts (
+      seq INTEGER PRIMARY KEY NOT NULL,
+      parent_task_id TEXT NOT NULL,
+      child_task_id TEXT NOT NULL,
+      submission_id TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS task_parent_receipts_parent ON task_parent_receipts(parent_task_id, seq);
     CREATE TABLE IF NOT EXISTS task_notice_claims (
       seq INTEGER PRIMARY KEY NOT NULL,
       turn TEXT NOT NULL,
@@ -353,6 +365,29 @@ export function openTaskStore(db, { pendingEvent } = {}) {
   const operation = db.prepare('SELECT task_id, kind, receipt FROM task_operations WHERE key=?');
   const addOperation = db.prepare('INSERT INTO task_operations(key,task_id,kind,receipt,created_at) VALUES(?,?,?,?,?)');
   const addEvent = db.prepare('INSERT INTO task_events(task_id,scope,kind,text,created_at) VALUES(?,?,?,?,?)');
+  // The parent-outcome reads. The lineage is the ledger's own: a child names its parent's Pi conversation as its
+  // `parent_session_id`, so only a terminal child of *this* parent in the same scope/owner/agent can be offered. The receipt
+  // is the consumption marker; `delivered_at` is deliberately not consulted, because that is the owner chat's own notice.
+  const pendingParentEvent = db.prepare(`SELECT e.seq FROM task_events e
+    JOIN task_ledger c ON c.id = e.task_id
+    JOIN task_ledger p ON p.id = ? AND p.scope = ?
+    WHERE e.kind='outcome' AND c.parent_session_id = p.task_session_id
+      AND c.scope = p.scope AND c.owner = p.owner AND c.agent = p.agent
+      AND c.status IN ('done','failed','cancelled')
+      AND NOT EXISTS (SELECT 1 FROM task_parent_receipts r WHERE r.seq = e.seq)
+    ORDER BY e.seq LIMIT 1`);
+  const parentOutcomeChild = db.prepare(`SELECT c.* FROM task_events e
+    JOIN task_ledger c ON c.id = e.task_id
+    JOIN task_ledger p ON p.id = ? AND p.scope = ?
+    WHERE e.seq = ? AND e.kind='outcome' AND c.parent_session_id = p.task_session_id
+      AND c.scope = p.scope AND c.owner = p.owner AND c.agent = p.agent
+      AND c.status IN ('done','failed','cancelled')`);
+  const parentOutcomeEvent = db.prepare(`SELECT e.seq, e.kind, e.task_id AS child_task_id, c.scope AS child_scope,
+    c.owner AS child_owner, c.agent AS child_agent, c.status AS child_status, c.parent_session_id
+    FROM task_events e JOIN task_ledger c ON c.id = e.task_id WHERE e.seq = ?`);
+  const parentReceipt = db.prepare('SELECT * FROM task_parent_receipts WHERE seq=?');
+  const addParentReceipt = db.prepare(`INSERT INTO task_parent_receipts(seq,parent_task_id,child_task_id,submission_id,created_at)
+    VALUES(?,?,?,?,?)`);
   const openItem = db.prepare(`SELECT * FROM task_inbox_items WHERE task_id=? AND status='open'`);
   const item = db.prepare('SELECT * FROM task_inbox_items WHERE id=?');
   // The one payload read of the mockup preview: the owner's scope, the Task and the item must name the same row.
@@ -606,6 +641,93 @@ export function openTaskStore(db, { pendingEvent } = {}) {
     return cancelled;
   }
 
+  // The parent-outcome boundary: the child terminal an Orchestrator yields for, read through the ledger's own lineage and
+  // consumed by the admission of the wake that received it. It is read-only from the `parentEvents` surface - there is no
+  // `acknowledge` method here on purpose, because the wait tool discovers a transport by `pending` + `acknowledge` and this
+  // slice does not implement the wake dispatch. The acknowledgement is the `recordAdmission` write below, which commits the
+  // receipt, the Pi submission fence and the cleared frozen wake together.
+  const asEventSeq = value => {
+    const number = typeof value === 'number' ? value
+      : (typeof value === 'string' && /^[0-9]+$/.test(value) ? Number(value) : NaN);
+    return Number.isSafeInteger(number) && number > 0 ? number : undefined;
+  };
+  // The receiver, by the owner's scope. An execution id is optional but, when named, must be the row's current execution - a
+  // stale run cannot read a newer run's events or acknowledge them.
+  function parentReceiver(taskId, scope, executionId) {
+    if (typeof taskId !== 'string' || taskId.length === 0 || typeof scope !== 'string') {
+      throw bad(400, 'A Task and its scope are required');
+    }
+    const task = scoped.get(taskId, scope);
+    if (!task) throw bad(404, 'Task not found');
+    if (executionId !== undefined && executionId !== null && task.execution_id !== executionId) {
+      throw bad(409, 'Execution is no longer current');
+    }
+    return task;
+  }
+
+  // One child terminal event, validated against the parent that claims it. The receipt is the replay record: an event that
+  // already has one is answerable only for the same parent and the same admitted submission, and is never inserted twice.
+  // A first acknowledgement must name the wake the row froze. `delivered_at` is not touched here, so the owner's own chat
+  // notice stays exactly as the notice pipeline left it.
+  function acknowledgeParentOutcome(task, admitted, seqValue, now) {
+    const seq = asEventSeq(seqValue);
+    if (seq === undefined) throw bad(400, 'A parent event sequence is required');
+    if (pinnedSnapshot(task.blueprint_snapshot)?.orchestrator !== true) {
+      throw bad(409, 'Only an orchestrator Task receives child events');
+    }
+    const session = sessionIdentity(task.task_session_id);
+    if (session === undefined) throw bad(409, 'This Task is not bound to a Task session');
+    const event = parentOutcomeEvent.get(seq);
+    if (!event || event.kind !== 'outcome') throw bad(409, 'No child outcome is owed for this event');
+    if (event.child_scope !== task.scope || event.child_owner !== task.owner || event.child_agent !== task.agent
+      || sessionIdentity(event.parent_session_id) !== session || !TERMINAL.has(event.child_status)) {
+      throw bad(409, 'This child event does not belong to this Task');
+    }
+    const previous = parentReceipt.get(seq);
+    if (previous) {
+      // A replay repeats nothing; it is answered only by the receipt it already wrote, for the same submission.
+      if (previous.parent_task_id !== task.id || submissionIdentity(previous.submission_id) !== admitted) {
+        throw bad(409, 'This child event was already received for another submission');
+      }
+      return seq;
+    }
+    // The frozen wake is the durable identity of the first acknowledgement. Anything else is a different wake, and a wake
+    // that has since been replaced by a newer one may not consume this event.
+    if (submissionIdentity(task.workflow_wake_seq) !== String(seq)) {
+      throw bad(409, 'This child event is not the wake this execution froze');
+    }
+    addParentReceipt.run(seq, task.id, event.child_task_id, admitted, iso(now));
+    return seq;
+  }
+
+  const parentEvents = {
+    // The FIFO head of the child outcomes this parent has not received, or nothing when it has none.
+    pending({ taskId, scope, executionId } = {}) {
+      const task = parentReceiver(taskId, scope, executionId);
+      const event = pendingParentEvent.get(task.id, task.scope);
+      return event ? { seq: Number(event.seq) } : undefined;
+    },
+
+    // The immutable terminal of exactly that event, scoped to the receiver. It is readable before and after the
+    // acknowledgement, so a retried wake can rebuild the same material from the same sequence.
+    read({ taskId, scope, executionId, seq } = {}) {
+      const task = parentReceiver(taskId, scope, executionId);
+      const wanted = asEventSeq(seq);
+      if (wanted === undefined) throw bad(400, 'A parent event sequence is required');
+      const child = parentOutcomeChild.get(task.id, task.scope, wanted);
+      if (!child) throw bad(404, 'Parent event not found');
+      return {
+        seq: wanted,
+        taskId: child.id,
+        status: child.status,
+        title: child.title,
+        summary: child.outcome ?? child.failure ?? child.finish_summary ?? null,
+        review: pinnedSnapshot(child.review_snapshot) ?? null,
+        handoff: pinnedSnapshot(child.handoff_evidence) ?? null,
+      };
+    },
+  };
+
   // The child-wait boundary beside the ledger (the Orchestrator's yield on work it started). It shares this handle and its
   // writes are immediate transactions on the same file; the event lookup is injected because the parent-event API is a
   // separate slice.
@@ -614,6 +736,7 @@ export function openTaskStore(db, { pendingEvent } = {}) {
   return {
     db,
     waits,
+    parentEvents,
 
     // `parentSessionId` is the session this Task was created from - the owner's Conversation, or a parent Task's own Pi
     // conversation. `parentExecution` is internal: the runtime passes it, the model never does, and the ledger verifies it
@@ -922,7 +1045,12 @@ export function openTaskStore(db, { pendingEvent } = {}) {
     // the only value a settlement may name from then on (design §11 D1). `itemId` is the answer a resume delivered: its
     // receipt and the cleared resume slot are the durable proof, and they commit here with the identity. `clearBlock`
     // is passed by a continuation, which is what a visible block was waiting for.
-    recordAdmission({ taskId, executionId, submissionId, itemId, clearBlock = false, expectedSubmissionId, now = Date.now() }) {
+    //
+    // `workflowWakeSeq` is the wake this admission received: one frozen child outcome. The receipt, the Pi submission fence
+    // and the cleared `workflow_wake_seq` are one write, so a crash cannot leave an event received by a wake that was never
+    // admitted, or an admitted wake whose event is still owed. A replay of the same admission is answered by its receipt;
+    // a different submission, a different wake, a stale execution or a cancelled row is refused.
+    recordAdmission({ taskId, executionId, submissionId, itemId, clearBlock = false, expectedSubmissionId, workflowWakeSeq, now = Date.now() }) {
       return transaction(() => {
         const task = row.get(taskId);
         if (!task || task.status !== 'running' || task.execution_id !== executionId || !matchesAdmission(task, expectedSubmissionId)) return false;
@@ -930,9 +1058,16 @@ export function openTaskStore(db, { pendingEvent } = {}) {
         // and turning it into the text "undefined" would fabricate one.
         const admitted = submissionIdentity(submissionId);
         if (admitted === undefined) return false;
+        const receivedWake = workflowWakeSeq === undefined || workflowWakeSeq === null
+          ? undefined : acknowledgeParentOutcome(task, admitted, workflowWakeSeq, now);
         db.prepare(`UPDATE task_ledger SET admitted_submission_id=?, admission_withdrawn=0, admission_pending=0, claim_expires=?,
           next_at=0, blocked_reason=CASE WHEN ? THEN NULL ELSE blocked_reason END, updated_at=? WHERE id=?`)
           .run(admitted, now + CLAIM_LEASE_MS, clearBlock ? 1 : 0, iso(now), taskId);
+        // The wake the receipt belongs to is spent with it. A newer freeze is not this acknowledgement's, so it is left for
+        // its own admission.
+        if (receivedWake !== undefined) {
+          db.prepare('UPDATE task_ledger SET workflow_wake_seq=NULL WHERE id=? AND workflow_wake_seq=?').run(taskId, receivedWake);
+        }
         if (itemId) {
           db.prepare(`UPDATE task_inbox_items SET delivered_at=? WHERE id=? AND task_id=? AND delivered_at IS NULL`)
             .run(iso(now), itemId, taskId);
