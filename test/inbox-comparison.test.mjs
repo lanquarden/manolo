@@ -300,6 +300,18 @@ test('the full sixteen-stage Chat comparison is captured by a browser-equipped T
     const response = await on(`/api/tasks/${task.id}/inbox/${item.id}/preview/${foreign}`).catch(() => undefined);
     assert.ok(!response || response.status === 404, `a foreign id is not served (${foreign})`);
   }
+  // The same payload and the same pictures are served under the delegated prefix the workspace uses now, which is the
+  // read path a relay deployed before this feature already forwards: the payload comes back byte for byte, and one
+  // picture comes back as the bounded JSON envelope the browser decodes.
+  const delegated = await on(`/api/agent-workspace/v1/inbox/${task.id}/preview?item=${item.id}`);
+  assert.equal(delegated.status, 200);
+  const delegatedPayload = await json(delegated);
+  assert.equal(JSON.stringify(delegatedPayload.preview), JSON.stringify(preview));
+  const delegatedAsset = await json(await on(`/api/agent-workspace/v1/inbox/${task.id}/preview/${ids[0]}?item=${item.id}`));
+  assert.deepEqual([delegatedAsset.asset.mime, delegatedAsset.asset.bytes], [assets[0].mime, assets[0].bytes]);
+  assert.deepEqual([delegatedAsset.asset.width, delegatedAsset.asset.height], [assets[0].width, assets[0].height]);
+  const answered = await (await on(`/api/tasks/${task.id}/inbox/${item.id}/preview/${ids[0]}`)).arrayBuffer();
+  assert.deepEqual(Buffer.from(delegatedAsset.asset.data, 'base64'), Buffer.from(answered), 'the envelope carries the same bytes');
 
   // 6. The real built workspace draws it. The owner's browser is this test's own Chromium; the page is the export the
   //    relay serves, and every picture it shows came back through the relay's routes above.
@@ -326,7 +338,7 @@ test('the full sixteen-stage Chat comparison is captured by a browser-equipped T
   assert.equal(await run(`${panel}?.dataset.previewFrames`), '16');
   assert.equal(await run(`${panel}?.dataset.previewImages`), '16');
   assert.match(await run(`${panel}.querySelector(':scope > summary').textContent`), /16 frames[\s\S]*16 before\/after pairs/);
-  assert.equal(await run(`Boolean(${panel}.querySelector('img'))`), false, 'an unopened preview holds no picture');
+  assert.equal(await run(`Boolean(${panel}.querySelector('canvas'))`), false, 'an unopened preview holds no picture');
   await run(`${panel}.querySelector(':scope > summary').click()`);
   await wait(`Boolean(${panel}.querySelector('figure'))`, 'the preview did not open');
 
@@ -340,13 +352,14 @@ test('the full sixteen-stage Chat comparison is captured by a browser-equipped T
   assert.equal(await run(`[...${select}.options].length`), 16);
   assert.equal(await run(`${select}.value`), '0');
   const loaded = `([...${pair}].length === 2 && [...${pair}].every((element) => {
-    const image = element.querySelector('img');
-    return image && image.complete && image.naturalWidth > 0;
+    const picture = element.querySelector('canvas[data-preview-picture]');
+    return picture && !picture.hidden && picture.width > 0 && picture.height > 0;
   }))`;
-  await wait(loaded, 'the first stage’s pair did not load');
+  await wait(loaded, 'the first stage’s pair did not draw');
   assert.deepEqual(await run(`[...${pair}].map((element) => element.dataset.previewImage)`), ['before', 'after']);
   assert.deepEqual(await run(`[...${pair}].map((element) => element.querySelector('figcaption').textContent)`), ['Current', 'Proposed']);
-  assert.ok((await run(`[...${pair}].map((element) => element.querySelector('img').alt)`)).every((alt) => alt.length > 20));
+  assert.ok((await run(`[...${pair}].map((element) => element.querySelector('canvas[data-preview-picture]').getAttribute('aria-label'))`))
+    .every((alt) => alt.length > 20));
   const layout = `(() => {
     const [left, right] = [...${pair}].map((element) => element.getBoundingClientRect());
     return { sideBySide: Math.abs(left.top - right.top) < 4 && left.right <= right.left + 1, stacked: right.top >= left.bottom - 1 };
@@ -358,12 +371,12 @@ test('the full sixteen-stage Chat comparison is captured by a browser-equipped T
     await run(`(() => { const element = ${select}; element.value = '${index}';
       element.dispatchEvent(new Event('change', { bubbles: true })); })()`);
     await wait(`${stage}.getAttribute('aria-label')?.startsWith('Frame ${index + 1}:')`, `stage ${index + 1} did not render`);
-    await wait(loaded, `the pair of stage ${index + 1} did not load`);
+    await wait(loaded, `the pair of stage ${index + 1} did not draw`);
   }
   assert.match(await run(`${select}.options[15].textContent`), /illustrative/i, 'the illustrative stage is labelled');
   await run(`(() => { const element = ${select}; element.value = '15';
     element.dispatchEvent(new Event('change', { bubbles: true })); })()`);
-  await wait(loaded, 'the last stage’s pair did not reload');
+  await wait(loaded, 'the last stage’s pair did not draw again');
   await command('Emulation.setDeviceMetricsOverride', { width: NARROW.width, height: NARROW.height, deviceScaleFactor: 1, mobile: false });
   await wait(`innerWidth === ${NARROW.width}`, 'the narrow viewport did not apply');
   // An owner reviewing this can keep the two screenshots the test itself saw: the same page, at both widths.
@@ -388,15 +401,23 @@ test('the full sixteen-stage Chat comparison is captured by a browser-equipped T
   assert.deepEqual(security, []);
   assert.deepEqual(requests.filter((entry) => !entry.url.startsWith(relay.base)), [], 'the card loads nothing outside this origin');
 
-  // The pictures the browser drew are the bytes the pod stored: same natural size, and the same count of requests through
-  // the item's own picture route.
+  // The pictures the browser drew are the bytes the pod stored: same pixel size, and the same reads through the item's
+  // own delegated picture route. The workspace fetches one bounded JSON envelope per picture and paints it on a canvas
+  // (the relay's CSP is `img-src 'self'`, which refuses a blob: image URL), so the browser's own request list is what says
+  // which route carried which capture.
   const drawn = await run(`[...${pair}].map((element) => {
-    const image = element.querySelector('img');
-    return { src: image.getAttribute('src'), width: image.naturalWidth, height: image.naturalHeight };
+    const picture = element.querySelector('canvas[data-preview-picture]');
+    return { width: picture.width, height: picture.height };
   })`);
-  assert.deepEqual(drawn.map((image) => `${image.width}x${image.height}`),
+  assert.deepEqual(drawn.map((picture) => `${picture.width}x${picture.height}`),
     [`${assets[30].width}x${assets[30].height}`, `${assets[31].width}x${assets[31].height}`]);
-  for (const image of drawn) assert.match(image.src, new RegExp(`^/api/tasks/${task.id}/inbox/${item.id}/preview/[0-9a-f]{32}$`));
+  const drawnPaths = requests
+    .map((entry) => new URL(entry.url).pathname)
+    .filter((path) => path.startsWith(`/api/agent-workspace/v1/inbox/${task.id}/preview/`));
+  assert.ok(drawnPaths.length >= 32, `${drawnPaths.length} picture reads for sixteen stages`);
+  for (const path of drawnPaths) {
+    assert.match(path, new RegExp(`^/api/agent-workspace/v1/inbox/${task.id}/preview/[0-9a-f]{32}$`));
+  }
 });
 
 // Discovery and entitlement, without a browser or a built workspace, so this half runs in the ordinary `npm test` gate.
