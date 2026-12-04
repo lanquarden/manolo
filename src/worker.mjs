@@ -45,6 +45,9 @@ import { connectWorkerUpdate } from './worker-update-control.mjs';
 import { workspaceBundle, workspacePublicKey, WORKSPACE_PATH } from './workspace-release.mjs';
 import { openWorkspaceSelection } from './workspace-artifact.mjs';
 import { selectNotices, stampCarried } from './task-notices.mjs';
+import {
+  taskUpdateContent, taskUpdateDestination, taskUpdateEntry, taskUpdateOutcome, taskUpdateRequestId,
+} from './task-update.mjs';
 import { toolActivity } from './live-tool-activity.mjs';
 import { clip, toolTranscript } from './tool-transcript.mjs';
 import { conversationUsage, modelLabel, stepUsage, totalUsage } from './model-usage.mjs';
@@ -123,7 +126,9 @@ const Identity = defineDoc({ kind: 'manolo.identity', scope: 'session', version:
 function index(kind) {
   return defineDocFamily({ kind, scope: 'session', version: 1, family: true, initial: () => ({}), checkpointWhen: () => true });
 }
-const Sessions = index('manolo.sessions');
+// The owner's own session mapping. Exported as a document token, not a capability: a test names the conversation an
+// admitted turn was filed under, and nothing outside this module can admit through it.
+export const Sessions = index('manolo.sessions');
 const Turns = index('manolo.turns');
 
 class ConfigurationError extends Error {}
@@ -636,6 +641,52 @@ export function turnService(harness, model, thinkingLevel, instructions, redact,
       observed.submissionId = turn.submissionId;
       observed.noticeReceipt = turn.noticeReceipt;
       return status(id, turn);
+    },
+    // Orchestrator-to-Conversation Task updates (design §6). The scheduler and its outbox follow separately; this is the
+    // seam they call, and it is deliberately neither a route nor a model tool: the only callers are this pod's own code.
+    //
+    // What it is not: a user turn. No `Turns` row is written, so an update never gains a turn's runtime authority, never
+    // appears in the owner's turn history, and never carries a relay admission token. What it is: a Pi input admitted with
+    // `whenBusy: 'steer'`, so a running turn reads it after its in-flight tool batch and before its next request, and an
+    // idle conversation starts a run for it. `onAbort: 'keep'` because a machine event is not something its sender can take
+    // back: an aborted turn must not silently drop the outcome the owner is waiting for.
+    //
+    // The destination comes from this pod's own `Sessions` document, never from the caller's data: the owning web session
+    // key is server-derived, the expected Pi conversation id must match it exactly, and a room or a session without Tasks
+    // is refused. The event id is Pi's `requestId`, so a retry after a reopen finds the submission it already admitted and
+    // returns that same identity for the outbox to acknowledge; a retry carrying different fields keeps the first
+    // admission, because the identity, not the payload, is what a replay resolves.
+    async taskUpdate({ sessionId, conversationId, eventId, outcome } = {}) {
+      if (typeof sessionId !== 'string' || !ID.test(sessionId)) throw new RequestError(400, 'invalid task update');
+      if (!Number.isSafeInteger(conversationId) || conversationId < 1) throw new RequestError(400, 'invalid task update');
+      let requestId, update;
+      try {
+        requestId = taskUpdateRequestId(eventId);
+        update = taskUpdateOutcome(outcome, redact);
+      } catch {
+        // The refusal is this method's own, not a detail of the malformed field: an internal caller learns the class.
+        throw new RequestError(400, 'invalid task update');
+      }
+      const content = taskUpdateContent(update);
+      const entry = taskUpdateEntry(requestId, update);
+      // A read-only pre-check, so a refusal never opens a handle on a conversation the caller named. The commit below
+      // re-reads the same document, because Pi serialises that read with every other admission of this session.
+      const known = taskUpdateDestination(await harness.snapshot(Sessions, sessionId, context), conversationId);
+      if (known) throw new RequestError(409, known);
+      // Opening a handle is read-only; it is not authority to admit. An unknown conversation answers nothing.
+      const conversation = await harness.conversation(conversationId, context);
+      if (!conversation) throw new RequestError(409, 'task update destination conversation mismatch');
+      const { submissionId } = await harness.commit(async tx => {
+        const session = await tx.doc(Sessions, sessionId, null);
+        const refused = taskUpdateDestination(session, conversationId);
+        if (refused) throw new RequestError(409, refused);
+        return {
+          submissionId: await conversation.admit(tx, {
+            type: 'input', content, requestId, whenBusy: 'steer', onAbort: 'keep', entry,
+          }),
+        };
+      }, context);
+      return { eventId: requestId, conversationId, submissionId };
     },
   };
 }
