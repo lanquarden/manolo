@@ -131,18 +131,25 @@ refused by its rule rather than stored half-checked, and the title a routine rea
 - `task_inbox_items.preview` holds the normalised JSON of an item that has one, and is `NULL` for every item that does
   not. The column is additive: an existing ledger gains it on the next start and its items keep reading as plain items.
 - **Routine reads never carry the payload.** `GET /api/inbox` (the Inbox cards) and `GET /api/tasks/{id}` (a Task detail,
-  which lists every item) carry only a *reference*: `preview: { version, frames, title? }`. The sidebar counts carry
+  which lists every item) carry only a *reference*: `preview: { version, frames, images?, title? }`. The sidebar counts carry
   nothing at all.
-- Opening a preview is its own read: `GET /api/tasks/{taskId}/inbox/{itemId}/preview`, which the relay forwards to the
-  pod's `GET /v1/tasks/{taskId}/inbox/{itemId}/preview`. The reference is the pair of ids the server sent — never a path,
-  URL or filename the browser or the Task chose. The pair must belong to the owner's own scope and the same Task; every
-  miss (another owner, another Task, a bare or invented id, an item without a preview, a stored value that no longer
-  passes the gate) is the same `404`.
+- Opening a preview is its own read, under the **delegated prefix**: `GET /api/agent-workspace/v1/inbox/{taskId}/preview?item={itemId}`,
+  which a relay forwards to the pod's `GET /v1/owner-workspace/inbox/{taskId}/preview?item={itemId}` without knowing the
+  route. That is deliberate and is what lets a preview work on a relay deployed before this feature existed: the prefix is
+  the one passthrough a relay forwards as a canonical suffix (at most four segments) plus a re-serialized query, and every
+  route, field, cap and meaning under it belongs to the worker (`src/owner-workspace-contract.mjs`). The reference is the
+  pair of ids the server sent — never a path, URL or filename the browser or the Task chose. The pair must belong to the
+  owner's own scope and the same Task; every miss (another owner, another Task, a bare or invented id, an item that is not
+  this Task's, a stored value that no longer passes the gate) is the same `404`, and the answer is `no-store`.
 - The route answers the *item's* preview, open or answered, so a Task detail still shows the mockup the owner reviewed.
-- Admission, read and forwarding all call the same validator (`src/inbox-preview.mjs`); the relay re-validates the pod's
-  answer before forwarding it, and the browser parses it again (`web/features/inbox/preview-model.ts`) before drawing it.
-  A stored row that no longer passes reads as "no preview" rather than as an error on every read, and a stored value longer
-  than the 12 KiB wire budget is refused **before `JSON.parse`**, so a corrupted or hand-edited row is never parsed.
+- Admission and read both call the same validator (`src/inbox-preview.mjs`); the workspace parses the answer again
+  (`web/features/inbox/preview-model.ts`) before drawing it. A stored row that no longer passes reads as "no preview"
+  rather than as an error on every read, and a stored value longer than the wire budget is refused **before `JSON.parse`**,
+  so a corrupted or hand-edited row is never parsed.
+- **Compatibility of the older routes.** The relay's own `GET /api/tasks/{taskId}/inbox/{itemId}/preview` and the worker's
+  `/v1/tasks/{taskId}/inbox/{itemId}/preview` (and its `/{assetId}` picture read) still answer exactly as they did; they are
+  what the workspace used before the delegated routes, and a browser bundle from that revision keeps working. Neither is
+  used by the current bundle, and neither is a route a new deployment has to add.
 - **The payload never reaches a tool projection either.** The preview is one argument of one tool call, and a tool call is
   shown in three routine places: the live tool activity of a running Task, a settled turn's tool list, and the Task's
   execution history. All three go through `toolTranscript` (`src/tool-transcript.mjs`), which replaces every
@@ -182,22 +189,33 @@ Task's own **trusted capture**, and the only thing the report carries afterwards
 - **Attach.** `post_inbox` refuses a payload that names a picture its own Task did not capture (`A preview image is not
   attached to this Task`), and the ledger checks it again at its own write, so the binding does not depend on the tool
   remembering. A refused call opens no item. On the park the referenced assets are marked attached to the item.
-- **Read.** `GET /api/tasks/{taskId}/inbox/{itemId}/preview/{assetId}` (relay) → `GET /v1/tasks/{taskId}/inbox/{itemId}/preview/{assetId}`
-  (pod). All four must name the same thing: the owner's scope, the Task, the item, and an id **this item's own payload
-  names**. Another owner, another Task, another item, an id that exists elsewhere in the ledger, an id that was never
-  attached and an id that is not an id are all the same `404`. The answer is bytes with the type the ledger read from them,
-  `cache-control: no-store`, `x-content-type-options: nosniff` and `cross-origin-resource-policy: same-origin`.
-- **Re-validation at the relay, with the cap applied while reading.** The relay does not take the pod's word for it: it
-  requires one of the three raster types and runs the same gate on the bytes (sniff, header dimensions, side and pixel
-  caps) before serving them. The body is read **with** its cap, not after it: an announced `content-length` over the limit
-  is refused before the first byte, and a streamed body is counted chunk by chunk and cancelled the moment it passes — so
-  a pod (or a network on the way to one) that answers a picture and then keeps writing costs the relay 512 KiB and a closed
-  socket, never a buffered gigabyte. A pod that answers an SVG, a huge header, an oversized body or a body that never ends
-  is a `503`, and the browser never sees the bytes.
+- **Read.** `GET /api/agent-workspace/v1/inbox/{taskId}/preview/{assetId}?item={itemId}` (relay) →
+  `GET /v1/owner-workspace/inbox/{taskId}/preview/{assetId}?item={itemId}` (pod). All four must name the same thing: the
+  owner's scope, the Task, the item, and an id **this item's own payload names**. Another owner, another Task, another item,
+  an id that exists elsewhere in the ledger, an id that was never attached, an id that is not an id and a picture past its
+  retention are all the same `404`.
+- **One picture is one bounded JSON envelope, because the passthrough carries JSON and nothing else.** The answer is
+  `{ asset: { mime, width, height, bytes, data } }`: the type the ledger read from the bytes, the dimensions it parsed, the
+  byte count, and the bytes as base64. The envelope is bounded *before* it is built — one picture is at most 512 KiB, which
+  encodes to 699 052 characters, and the contract declares exactly that plus room for the four fields — so a single picture
+  is a document well inside the relay's generic 1 MiB answer cap. Kept deliberately narrow: the payload and one picture per
+  read are the only two routes that carry anything picture-shaped, routine JSON carries a reference, and there is no new
+  binary route anywhere (a binary route would be a relay route table change, which is exactly what this design avoids).
+- **The browser draws it on a canvas, not as an image URL.** The workspace's CSP is `default-src 'none'; img-src 'self'`,
+  which refuses a `blob:` or `data:` image, and the relay that sets that header is not part of a UI update. So the
+  workspace decodes the envelope itself (`web/features/inbox/preview-image.ts`: base64 length against the exact expansion of
+  the byte cap, the declared byte count against that length, the dimensions against the same side and pixel caps the pod
+  applies, then the type sniffed from the bytes again), and draws the pixels with `createImageBitmap` on a `<canvas>` that
+  carries the alt text as its accessible name. No URL, no credential, no remote fetch and no CSP relaxation: the same bytes
+  this origin already served as JSON become pixels this origin already trusts.
+- **The older picture route keeps its own validation.** `GET /api/tasks/{taskId}/inbox/{itemId}/preview/{assetId}` still
+  serves validated raster bytes with `cache-control: no-store`, `x-content-type-options: nosniff` and
+  `cross-origin-resource-policy: same-origin`, and the relay still re-reads the body with the cap applied rather than after
+  it. That route is unchanged compatibility, not the path the current workspace uses.
 - **Retention and cleanup, as logical deletion before physical erasure.** A capture nothing attached within a day is
   dropped; an attached one is kept for 30 days, the review window; a Task row that is gone takes its pictures with it. The
   two halves are deliberately separate, because they answer different questions:
-  - *Serving* is decided by the read itself. The picture route only resolves a row that is still inside its window, so an
+  - *Serving* is decided by the read itself. The picture read only resolves a row that is still inside its window, so an
     expired capture is not served even if nothing has swept it — a pod that has been idle for a month cannot answer a
     picture its documented lifetime has ended, and the browser gets the same `404` it gets for a foreign id (the stage's
     text stays; the picture is worded as unavailable).
@@ -209,7 +227,25 @@ Task's own **trusted capture**, and the only thing the report carries afterwards
   the stage's text.
 - **What an owner's routine reads carry.** The Inbox list and a Task detail carry the summary `{ version, frames, images?,
   title? }` — counts, never an asset id, an alt text or a byte. The payload keeps the ids and is read only through the
-  preview route; the pictures are read only through the picture route.
+  preview payload read; the pictures are read only through the picture read. A relay deployed before the pair count existed
+  projects the same summary without `images` — an additive field it does not know is dropped, never refused, so a card on
+  such a relay reads "1 frame" and the opened preview still draws its pair.
+
+### Delivering a preview to a deployment
+
+The read path does not need a relay release: both reads are forwarded by the `/api/agent-workspace/v1/…` prefix any relay
+of the last two generations already has, and the worker owns everything under it. The **schema** is a different matter —
+`task_inbox_items.preview` and `task_preview_assets` live in `src/task-store.mjs` — so the pod that captures and stores a
+preview must be a worker with this code. That is a one-time worker update, not a preview feature's per-change cost:
+- a worker whose backend fingerprint matches a signed workspace artifact can take the UI as a hot activation
+  ([workspace UI updates](../workspace-updates.md)); the bundled UI of an image needs no activation at all;
+- an **in-place** worker update (`manolo-update stage/activate`) is not available for this change: staging refuses a
+  revision that changes `src/-store.mjs` or `src/relay*.mjs` relative to the running image's build commit, and the preview
+  schema and the older relay routes do. That is a normal worker rollout, and it is the only infrastructure step a
+  deployment of this feature needs;
+- once the worker has run it, later changes to the delegated routes' *shapes* are a worker restart plus a signed UI, and a
+  relay release is needed only if a future read needs a different method, a wider path grammar or a non-JSON body — none of
+  which this feature does.
 
 ### Why not an upload, a file path or an arbitrary file route
 
@@ -335,20 +371,48 @@ prove them:
   fence in the host is left exactly as the component built it, so the reader still has the whole diagram as text; the same
   is true for a picture that could not be loaded, whose stage text is untouched.
 
+## When the preview's work ends: a closed stage, a closed card, a refused payload
+
+Three lifecycle races, all found by reading the built Inbox rather than the source, and each one pinned by a test that
+holds the decode or the payload and then closes what the answer belonged to. They are races, so the regressions drive the
+real built export in a browser with a stated gate:
+
+- **A decode outlives its abort, so the bitmap it produces has to be closed by the answer, not by the teardown.** An
+  aborted fetch does not cancel a `createImageBitmap` already running. `StageImage` closes its bitmap through one
+  `release()` that drops it as it closes it: the teardown closes what exists, the decoded-late path closes what the
+  teardown could not see, and each bitmap is closed exactly once. A decode that arrives after its stage has gone is closed
+  and nothing else: it is not drawn, and it never becomes state on a stage that is unmounted.
+- **A card keeps its children in the document, so closing it has to stop the preview inside it.** An Inbox card is a
+  `<details>`, and a closed one keeps an open preview drawn and fetching. The card hands its own `expanded` state to
+  `MockupPreview` as `active`: the stage, its pictures and its diagram are mounted only while the disclosure is open
+  *inside an open card*, and only an open card starts or retries a payload read. Everything the close should not cost is
+  kept — the payload, the stage the reader chose, the preview's own open state and the owner's response draft — so
+  reopening the card reveals the same preview again (its pair is read again, because a stage on screen reads its own
+  pictures), at the same stage, with the draft where it was. The card close is not a re-read: the payload in hand is drawn
+  again. A closed card makes no request at all — the test watches the browser's own request list, not the page's promise.
+- **A payload the browser refuses is a failure, not a read that never ends.** The read used to clear its in-flight record
+  *before* parsing, so a payload `parsePreview` refused threw past the guard that recognises the read it came from: no
+  failure was recorded, the disclosure stayed on "Loading preview…" for ever, and reopening did not retry it because a
+  loading preview is not one that is re-read. The record is now cleared only once the payload has parsed; a refusal is
+  worded by the panel (`PREVIEW_UNREADABLE`) without echoing the payload or the parser's own message, the item's text and
+  the response form stay, and reopening is the retry — a failed preview is read again.
+
 ## Interaction and fallback
 
 - The preview is a native `<details>` inside the Inbox card (and inside the Task detail's **Inbox item** section), with a
   summary that says how many frames it holds and, when it has pictures, how many stages carry a before/after pair. Enter and Space open and close it because the browser implements them.
 - The payload is read **once**, when it is opened, and not when the Inbox is listed. A failed read is worded as such, says
   the item's text above is the whole item, and is re-read on the next open — a preview read is replay-safe, so retrying it
-  says nothing about a response the owner may already have given.
+  says nothing about a response the owner may already have given. A payload this build cannot parse is a failure of the
+  same kind, worded in the panel's own bounded words rather than the parser's, and it is retried the same way.
 - Stages are chosen by a trusted workspace control: a native radio group while its labels stay readable (up to six
   stages, arrow keys move between them), and a labelled native `<select>` beyond that, which is how the sixteen-stage
   design is reached. A preview cannot add, replace or drive one.
-- Only the stage on screen is drawn, so only its pair of pictures is fetched. Closing the preview fetches nothing, and
-  switching stages fetches the new stage's pair and nothing else. A picture the browser has already decoded is not asked
-  for again when its stage comes back (the route answers `no-store`, so nothing of it outlives this document); a picture
-  that *failed* is asked for again, because a failed load leaves the browser nothing to keep.
+- Only the stage on screen is drawn, so only its pair of pictures is read. Closing the preview — or the card around it —
+  reads nothing, draws nothing and imports nothing, and switching stages reads the new stage's pair and nothing else. A picture is read when its stage is drawn: the read answers
+  `no-store`, so a stage the reader returns to is a stage drawn again and its pair is read again — the strip of bytes lives
+  in that canvas, and nothing of it is reused for another stage or another item. A picture that *failed* is read again the
+  same way, because a failure is the stage's own and not remembered for another.
 - The pair is side by side when the column is wide enough for two readable pictures and stacked when it is not — the
   workspace's own responsive layout, decided by the viewport and by nothing in the payload.
 - A picture that cannot be loaded (another owner's id, an item that is gone, a picture retention dropped) is worded in
@@ -381,11 +445,19 @@ prove them:
 | The rendered page: nothing read until opened, Enter/Space on the disclosure, arrow keys between frames, inert DOM (no element or attribute that loads, navigates, styles or runs), zero requests outside the origin, CSP intact, and the fallback for a failed read | `test/next-workspace.test.mjs` |
 | Three consecutive items in one Task's detail: the answered item's payload is never reused (cached), and a read held open across the switch is dropped when it lands late (delayed) | `test/next-workspace.test.mjs` |
 | The browser parser refuses what the pod refuses, including the 16 KiB UTF-8 budget, and both sides agree on the caps | `web/features/inbox/preview-model.test.mjs`, `test/inbox-preview.test.mjs` |
+| The picture envelope: the type must be one the pod stores, the base64 length must be the exact expansion of the declared byte count, the dimensions must be inside the side and pixel caps, and the bytes are sniffed again before anything is decoded (a PNG announced as a JPEG, an SVG, an HTML document or a GIF is refused) | `web/features/inbox/preview-image.test.mjs` |
+| The delegated preview reads through the **deployed** relay: the baseline tree extracted from its own commit (no picture route, an older preview contract), a real worker and real ledger, the payload and one picture per read as bounded JSON envelopes, every mismatch the same 404, a write refused with `allow: GET` | `test/inbox-preview-baseline-relay.test.mjs` |
+| The built workspace drawing that preview through the deployed relay: the payload read, both pictures decoded and painted on canvases (the CSP `img-src 'self'` refuses a blob URL), aria-labels from the pair's alt text, the Mermaid diagram from the relay's pinned vendor script, no request outside the origin and no CSP violation | `test/inbox-preview-baseline-relay.test.mjs` |
+| The delegated preview routes at the worker: owner scoping, the item binding, one picture per envelope, a picture that was swept, a picture this item never named, a browser-owner-only read and a GET-only route, with the older `/v1/tasks/…` routes still answering | `test/inbox-preview-delegated.test.mjs` |
+| The workspace spells the same routes the contract declares, and the route pattern accepts only a canonical four-segment suffix | `test/inbox-preview-delegated.test.mjs`, `test/agent-workspace-worker.test.mjs` |
 | Only inert raster formats are accepted; type and dimensions are read from the bytes; the byte, side and pixel caps are refused before any work; another Task's asset is refused at attach and opens no item; the asset read is scoped by owner, Task, item and the item's own payload; retention drops what nothing attached, what aged out and what belongs to a Task that is gone; a picture past its window is refused by the read itself (logical deletion) before the bounded sweep erases the row, and a read sweeps at most once an hour; the per-Task budget stays finite | `test/preview-image.test.mjs` |
 | A real harness: `preview_image` hands the model an asset id and its dimensions and no image content anywhere in its context; a report with a pair parks, reads its pictures per scope, and resumes; a payload naming another Task's capture is refused and opens no item; a failed capture and a refused format store nothing | `test/inbox-preview-images.test.mjs` |
 | The relay serves a preview picture only from the owner's own agent and only validated raster bytes, answers every mismatch as `404`, and turns a document, a huge header or an oversized body into a `503`; a body that never ends is cut off at the cap (the upstream stream is cancelled) instead of being buffered | `test/inbox-preview-relay.test.mjs` |
 | The rendered picture: nothing fetched before the preview is opened; only the open stage's pair is requested; a labelled pair with alt text; side by side on a desktop viewport and stacked on a narrow one; a stage change fetches the next pair only; the Mermaid diagram draws with no link, image or embedded document and keeps its source; a refused picture and a refused source are worded; a legacy item has no preview control | `test/next-workspace.test.mjs` |
 | One stage at a time: an unreadable picture is worded, the next stage's healthy pair is drawn, and the first stage's pair is drawn again on the way back; two adjacent stages with different diagrams each draw exactly one diagram, and the previous one is gone; each stage asks only for its own pair | `test/next-workspace.test.mjs` |
+| A picture whose decode finishes after its stage closed is closed exactly once and drawn nowhere, and reopening draws the pair it fetches then (the decodes are gated by the test, so the late answer is the test's to place) | `test/next-workspace.test.mjs` |
+| Closing the Inbox card stops an open preview inside it: no stage, no picture, no renderer and no request while the card is shut, the preview's open state, stage and payload kept, and reopening reveals the same preview again with the response draft intact | `test/next-workspace.test.mjs` |
+| A preview payload this build refuses is a stated failure with bounded wording that echoes neither the payload nor the parser, leaves the item's text and the response form, and is drawn on the retry that reopening makes | `test/next-workspace.test.mjs` |
 | The joint Chat-comparison example is admissible, is data only, shows a transition in both designs, and travels the ledger's park/read path | `test/inbox-preview-comparison.test.mjs` |
 | The full sixteen-stage comparison end to end: a fresh fixture pod with the Blueprint's `preview_image` entitlement captures all thirty-two panes through the real worker, posts one report, and the relay serves its payload and every picture scoped by owner, Task and item; the thirty-two captures fit the byte, pixel and count budgets and all sixteen stages still resolve after attach; the built workspace draws the labelled shared selector with the pair side by side at desktop width and stacked at narrow width | `test/inbox-comparison.test.mjs` |
 | The capture entitlement is two gates: a fixture pod with a sidecar offers `preview_image` on the Task worker extension, a fixture pod without one offers neither it nor the `browser_*` tools, and a **live** pod with the same sidecar offers its browser tools and no capture tool at all | `test/inbox-comparison.test.mjs` |

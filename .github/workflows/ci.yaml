@@ -32,6 +32,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Full history, for one test: the mixed-version proof extracts the *deployed* baseline relay from its own commit
+          # (`test/inbox-preview-baseline-relay.test.mjs`) and runs it unmodified against this checkout's worker. A shallow
+          # clone has no such commit, and a skip is the one way this proof could go quiet.
+          fetch-depth: 0
       - name: Install the toolchain
         uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
         with:
@@ -68,6 +72,9 @@ jobs:
         run: |
           npm --prefix web run build
           MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test --test-timeout=120000 test/next-workspace.test.mjs
+          # The same built export through the relay the owner's deployment is on, extracted from its own commit: the preview,
+          # its pictures and its diagram are drawn by a relay that has never heard of them.
+          MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test --test-timeout=180000 test/inbox-preview-baseline-relay.test.mjs
       # The full Inbox comparison (#50): #44's stage fixture, a Task pod with a real Chromium sidecar, one report of
       # sixteen labelled pairs captured through the normal tools, and the built export drawing it at both widths. The test
       # renders the stage panes itself, so it needs the export this job just built and the Chrome mise installs.

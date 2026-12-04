@@ -207,16 +207,25 @@ export function parsePreviewSummary(raw: unknown): PreviewSummary | undefined {
 
 // The owner-scoped read. Both halves are ids the server sent, and the route resolves the pair against the owner's own
 // Tasks, so a card cannot name another owner's item by putting one in a path here.
+//
+// It is read under `/api/agent-workspace/v1/…`, the delegated prefix a relay forwards as a canonical suffix plus a
+// re-serialized query. That is not a detail of the URL: it is what lets the preview work on a relay that was deployed
+// before this feature existed, because such a relay forwards this prefix and the worker owns every route under it. The
+// path's shape is the contract's (`src/owner-workspace-contract.mjs`): up to four canonical segments, so the Task id is a
+// segment, the payload is `preview`, and the Inbox item the pair belongs to is the one query parameter.
+export const PREVIEW_API_PREFIX = "/api/agent-workspace/v1";
+
 export function previewPath(taskId: string, itemId: string): string | undefined {
   if (!/^[0-9a-f]{32}$/.test(taskId) || !/^[0-9a-f]{32}$/.test(itemId)) return undefined;
-  return `/api/tasks/${taskId}/inbox/${itemId}/preview`;
+  return `${PREVIEW_API_PREFIX}/inbox/${taskId}/preview?item=${itemId}`;
 }
 
-// One picture of one stage: the same pair of ids the card was rendered for, and an id the payload named. A stage's images
-// are requested when that stage is drawn and at no other time, so an unopened preview and an unseen stage cost nothing.
+// One picture of one stage: the same triple of ids the card was rendered for, and an id the payload named. A stage's
+// images are requested when that stage is drawn and at no other time, so an unopened preview and an unseen stage cost
+// nothing. The answer is the JSON envelope `parsePreviewAsset` reads, never a body of its own.
 export function previewAssetPath(taskId: string, itemId: string, assetId: string): string | undefined {
   if (!/^[0-9a-f]{32}$/.test(taskId) || !/^[0-9a-f]{32}$/.test(itemId) || !ASSET_ID.test(assetId)) return undefined;
-  return `/api/tasks/${taskId}/inbox/${itemId}/preview/${assetId}`;
+  return `${PREVIEW_API_PREFIX}/inbox/${taskId}/preview/${assetId}?item=${itemId}`;
 }
 
 // Which trusted control chooses a stage: a radio group while its labels stay readable, a labelled select beyond that. Both

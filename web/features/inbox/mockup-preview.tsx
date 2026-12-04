@@ -13,10 +13,17 @@
 // request and no element that can load, navigate or submit.
 //
 // The reference a card carries is only `{ version, frames, title? }`. The payload is read when the owner opens the
-// disclosure, from the owner-scoped route, so an Inbox list or a Task detail never carries preview bytes - and it is drawn
+// disclosure, from the owner-scoped read, so an Inbox list or a Task detail never carries preview bytes - and it is drawn
 // only while the disclosure is open. A `<details>` keeps its closed children in the document, so a payload that arrives
 // after the owner closed it waits as state: no stage, no picture and no diagram renderer is mounted for a preview that is
 // not on screen, and reopening draws the same payload without reading it again.
+//
+// Both optional additions travel the same way: the payload and one picture of it are read under
+// `/api/agent-workspace/v1/…` - the delegated prefix a relay forwards without knowing its routes - as bounded JSON. The
+// picture is a base64 envelope decoded to pixels on a canvas (`preview-image.ts`), because the workspace's own CSP
+// (`img-src 'self'`) forbids a `blob:` or `data:` image and the relay that sets it is not part of a workspace update. The
+// diagram is bounded source text drawn by the workspace's own Mermaid renderer from the pinned `/vendor/pele.js`, exactly
+// as Chat draws one.
 //
 // Disclosure, frame choice and reading order are the browser's own: `<details>`/`<summary>` for the open control, a native
 // radio group for the frames (arrow keys move between them), and a `<figcaption>` that says what the picture is in words -
@@ -25,6 +32,7 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { enhanceMermaid } from "@/features/chat/mermaid";
 import { failure } from "@/features/tasks/failure";
+import { decodePreviewAsset, parsePreviewAsset } from "@/features/inbox/preview-image";
 import {
   frameCountLabel,
   imageRoleLabel,
@@ -44,6 +52,12 @@ import { isSignInExpired, SIGN_IN_EXPIRED, workspaceRequest } from "@/lib/worksp
 const PANEL_CLASS = "rounded-md border border-border bg-card px-2 py-2 text-card-foreground";
 const BLOCK_TEXT_CLASS = "whitespace-pre-wrap break-words text-sm";
 const BLOCK_LABEL_CLASS = "text-xs font-medium text-muted-foreground";
+// What a stage says when one of its pictures cannot be read or decoded. The stage's text is always drawn, so the sentence
+// points at it rather than leaving a hole where a picture would have been.
+const PICTURE_FAILED = "This picture could not be loaded. The stage’s text above is the whole stage.";
+// The payload read is the item's own, but an answer this build cannot parse is not drawn and not left loading: the stage is
+// replaced by this sentence, the item's text above stays, and reopening asks the pod again.
+const PREVIEW_UNREADABLE = "This preview could not be read. The item’s text above is the whole item.";
 // The drawing and its source disclosure are the renderer's nodes, so their styles are descendant utilities on the host
 // this component owns - the same rules Chat's Markdown wrapper applies, and the ones the source fence gets when the
 // renderer is unavailable, refuses the source or never arrives.
@@ -137,38 +151,117 @@ function Block({ block, stage }: { block: PreviewBlock; stage: number }) {
 }
 
 // One side of a stage's labelled pair. The picture is requested by the browser when this element is committed - which is
-// when its stage is the one drawn - from the owner-scoped route, and it is the only kind of request an opened preview can
+// when its stage is the one drawn - from the owner-scoped read, and it is the only kind of request an opened preview can
 // make. A read that fails (another owner's id, an item that is gone, a picture the pod refused) leaves the stage's text
 // intact and says so in words; nothing here invents a shape or swaps in a remote image.
 //
-// A failure belongs to the picture that failed, not to this position in the tree. The state records *which asset* failed,
-// and every call site keys this component by the stage and the asset, so the healthy stage after a broken one - or the same
-// stage revisited, or a picture whose error arrives after the reader moved on - draws its picture instead of inheriting a
-// failure that was never its own.
+// The picture arrives as the bounded base64 envelope the delegated prefix carries (`preview-image.ts`), and it is drawn on
+// a canvas this component owns. That is not a style choice: the workspace is served under `default-src 'none'; img-src
+// 'self'`, which forbids a `blob:` or `data:` image URL, and the relay that sets that policy is not part of a UI update - so
+// relaxing it is neither possible here nor wanted. Decoding to pixels needs no URL and no CSP exception: `createImageBitmap`
+// over the validated bytes, a `drawImage`, and the browser has drawn the picture this origin already served as JSON. The
+// canvas is the picture element: it carries the alt text as its accessible name, and it can load, navigate and run nothing.
+//
+// A failure belongs to the picture that failed, not to this position in the tree. The state records *which asset* it
+// belongs to, and every call site keys this component by the stage and the asset, so the healthy stage after a broken one -
+// or the same stage revisited, or a picture whose error arrives after the reader moved on - draws its picture instead of
+// inheriting a failure that was never its own.
+type PictureState =
+  | { for: string; status: "loading" }
+  | { for: string; status: "ready" }
+  | { for: string; status: "failed"; message: string };
+
 function StageImage({ taskId, itemId, role, image }: { taskId: string; itemId: string; role: PreviewImageRole; image: PreviewImage }) {
-  const [failedFor, setFailedFor] = useState<string | null>(null);
   const src = previewAssetPath(taskId, itemId, image.asset);
   const label = imageRoleLabel(role, image);
-  const failed = src !== undefined && failedFor === image.asset;
+  // The read, the decode and the drawing are one effect, and its cleanup is what makes them the stage's own: an effect that
+  // is torn down - a new stage, a new pair, a closed disclosure, an unmount - aborts a request in flight and closes a bitmap
+  // it decoded, so nothing is left to draw into an element that is gone.
+  const [state, setState] = useState<PictureState>({ for: image.asset, status: "loading" });
+  // What this picture's state *is*: a read for this asset, or - the moment the ids stop naming a path this build can
+  // build - a failure, without waiting for an effect to say so.
+  const current: PictureState = src === undefined
+    ? { for: image.asset, status: "failed", message: PICTURE_FAILED }
+    : state.for === image.asset ? state : { for: image.asset, status: "loading" };
+  const canvas = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    if (!src) return undefined;
+    const controller = new AbortController();
+    let live = true;
+    // The one decoded bitmap this stage can hold, and the only place it is closed. An abort does not cancel a
+    // `createImageBitmap` already decoding, so the teardown can run before there is anything to close and the decode can
+    // still resolve afterwards: closing from the teardown alone would leak exactly that bitmap. Every path that ends with
+    // a bitmap - drawn, refused, or arriving after the stage has gone - calls `release`, and it drops the bitmap as it
+    // closes it, so each one is closed exactly once and a late decode is still closed on the way out.
+    let bitmap: ImageBitmap | undefined;
+    const release = () => {
+      if (!bitmap) return;
+      bitmap.close();
+      bitmap = undefined;
+    };
+    void (async () => {
+      try {
+        const payload = await workspaceRequest<{ asset?: unknown }>(src, { signal: controller.signal });
+        if (!live) return;
+        const asset = parsePreviewAsset(payload.asset);
+        const bytes = decodePreviewAsset(asset);
+        bitmap = await createImageBitmap(new Blob([bytes], { type: asset.mime }));
+        // The stage this decode belongs to may have been torn down while it decoded: the bitmap is closed, never drawn, and
+        // its answer never becomes state on a component that is gone.
+        if (!live) {
+          release();
+          return;
+        }
+        // The dimensions the pod read from the header are a claim until the decoder agrees: a picture whose pixels are not
+        // the size the envelope declared is not drawn.
+        if (bitmap.width !== asset.width || bitmap.height !== asset.height) throw new Error("Unexpected preview image: size");
+        const target = canvas.current;
+        const context = target?.getContext("2d");
+        if (!target || !context) throw new Error("Unexpected preview image: no surface");
+        target.width = bitmap.width;
+        target.height = bitmap.height;
+        context.drawImage(bitmap, 0, 0);
+        release();
+        setState({ for: image.asset, status: "ready" });
+      } catch (error) {
+        // Whatever failed - the read, the envelope, the decode, the size check or the drawing surface - the bytes that did
+        // decode are closed exactly once, and only a stage that is still on screen hears about the failure.
+        release();
+        if (!live) return;
+        setState({
+          for: image.asset,
+          status: "failed",
+          message: isSignInExpired(error) ? SIGN_IN_EXPIRED : PICTURE_FAILED,
+        });
+      }
+    })();
+    return () => {
+      live = false;
+      controller.abort();
+      release();
+    };
+  }, [image.asset, src]);
+
   return (
     <figure className="flex min-w-0 flex-col gap-1" data-preview-image={role}>
       <figcaption className={BLOCK_LABEL_CLASS}>{label}</figcaption>
-      {src && !failed ? (
-        /* eslint-disable-next-line @next/next/no-img-element -- one owner-scoped, no-store capture from this origin; the
-           Next image optimizer needs a server the static export and the relay do not provide. */
-        <img
-          alt={image.alt}
-          className="w-full rounded-md border border-border bg-muted/40"
-          decoding="async"
-          loading="lazy"
-          onError={() => setFailedFor(image.asset)}
-          src={src}
-        />
-      ) : (
+      {/* The canvas is always the element that would hold the picture, and it is hidden until one is drawn, so the ref the
+          decode writes into exists before the answer arrives. `role="img"` with the alt text as its accessible name is what
+          the picture is to a reader who cannot see it. */}
+      <canvas
+        aria-label={image.alt}
+        className="w-full rounded-md border border-border bg-muted/40"
+        data-preview-picture={role}
+        hidden={current.status !== "ready"}
+        ref={canvas}
+        role="img"
+      />
+      {current.status === "failed" ? (
         <p className="rounded-md border border-border bg-muted/40 px-2 py-1.5 text-xs text-muted-foreground">
-          This picture could not be loaded. The stage’s text above is the whole stage.
+          {current.message}
         </p>
-      )}
+      ) : null}
     </figure>
   );
 }
@@ -299,7 +392,18 @@ const IDLE: LoadState = { status: "idle" };
 // slow answer for the old item could land after the switch. So the state records the identity it belongs to (`taskId` and
 // `itemId`) and is ignored the moment that identity differs, a read for another item is aborted and its answer dropped
 // even if it arrives, and every call site also keys the component by the same pair - defence in depth, in that order.
-export function MockupPreview({ taskId, itemId, summary }: { taskId: string; itemId: string; summary: PreviewSummary }) {
+//
+// `active` is the enclosing card's own disclosure: an Inbox card keeps this whole subtree in the document when it is
+// closed, so an open preview inside it would otherwise keep its stage drawn - the pictures fetched and decoded, the diagram
+// mounted - behind a card nobody has on screen. The preview's own open state and its payload are kept, so reopening the
+// card reveals the same preview again, at the stage the reader chose, without reading the payload a second time; what the
+// card's close stops is the drawing and the picture and renderer work behind it.
+export function MockupPreview({ taskId, itemId, summary, active = true }: {
+  taskId: string;
+  itemId: string;
+  summary: PreviewSummary;
+  active?: boolean;
+}) {
   const identity = `${taskId}:${itemId}`;
   const [loaded, setLoaded] = useState<{ for: string; state: LoadState }>({ for: identity, state: IDLE });
   // What is drawn is the state of *this* item; anything else is the same as nothing read yet, so a switch never flashes the
@@ -320,8 +424,12 @@ export function MockupPreview({ taskId, itemId, summary }: { taskId: string; ite
   // Whether the disclosure is open *now*. A `<details>` keeps its closed children in the document, so drawing a payload that
   // arrives while it is closed would mount the stage's picture and its diagram - and request the renderer - for a preview
   // nobody has on screen. The payload is kept (it is the item's own read, already made) but the figure is drawn only while
-  // the owner has the disclosure open; reopening draws the same payload without reading it again.
+  // the owner has the disclosure open *and* the card around it is open; reopening draws the same payload without reading it
+  // again.
   const [open, setOpen] = useState(false);
+  // The stage, its pictures and its diagram are on screen only when the disclosure is open inside an open card. The payload
+  // and the chosen stage outlive a card close, so reveal-again is a redraw and not a second read.
+  const drawing = active && open;
   // The stage the reader chose, kept beside the payload and for the same identity: it survives closing and reopening, and a
   // different item starts at its first stage.
   const [chosen, setChosen] = useState<{ for: string; stage: number }>({ for: identity, stage: 0 });
@@ -344,8 +452,20 @@ export function MockupPreview({ taskId, itemId, summary }: { taskId: string; ite
       // `read.current` is this read only while this item is still the one on screen: a read for a previous item that
       // resolved late is dropped here instead of being drawn under the item that replaced it.
       if (read.current?.controller !== controller) return;
+      // The read is cleared only once its answer has *parsed*. Clearing it first put a parse failure beyond the catch's
+      // reach - the guard below could no longer recognise the read it came from - so a payload this build refuses left the
+      // disclosure on "Loading preview…" for ever, with no failure to word and no way to ask again. A payload that does not
+      // parse is a failure with its own wording, and it is retried by reopening, exactly like a read that failed.
+      let preview: Preview;
+      try {
+        preview = parsePreview((payload as { preview?: unknown }).preview);
+      } catch {
+        read.current = null;
+        shown.current = { for: identity, status: "failed" };
+        setLoaded({ for: identity, state: { status: "failed", message: PREVIEW_UNREADABLE } });
+        return;
+      }
       read.current = null;
-      const preview = parsePreview((payload as { preview?: unknown }).preview);
       shown.current = { for: identity, status: "ready" };
       setLoaded({ for: identity, state: { status: "ready", preview } });
     } catch (error) {
@@ -375,8 +495,8 @@ export function MockupPreview({ taskId, itemId, summary }: { taskId: string; ite
   // is still the owner asking for *this* item's preview, so the open state is re-checked rather than left blank. Nothing is
   // read while the disclosure is closed, and a failed read is only retried by opening it again.
   useEffect(() => {
-    if (node.current?.open && statusOf() === "idle") void load();
-  }, [identity, state.status, load, statusOf]);
+    if (active && node.current?.open && statusOf() === "idle") void load();
+  }, [identity, state.status, active, load, statusOf]);
 
   // The disclosure's own event, attached to the element as soon as it is committed: `<details>` is the control, so opening
   // it is what asks for the preview, by mouse, Enter or Space alike, with no extra button and no synthetic click path to
@@ -393,14 +513,16 @@ export function MockupPreview({ taskId, itemId, summary }: { taskId: string; ite
     const sync = () => setOpen(element.open);
     const onToggle = () => {
       sync();
-      if (element.open && (statusOf() === "idle" || statusOf() === "failed")) void load();
+      // A card that is closed cannot be toggled by the owner, and a toggle replayed as it closes is not a reason to start a
+      // read nobody would see: only an open card asks for its preview's payload.
+      if (active && element.open && (statusOf() === "idle" || statusOf() === "failed")) void load();
     };
     element.addEventListener("toggle", onToggle);
     // A disclosure that is already open when this element is committed (a call site reusing the element) is open before any
     // toggle this listener would see.
     sync();
     detach.current = () => element.removeEventListener("toggle", onToggle);
-  }, [load, statusOf]);
+  }, [active, load, statusOf]);
 
   return (
     <details
@@ -431,9 +553,9 @@ export function MockupPreview({ taskId, itemId, summary }: { taskId: string; ite
             {state.message}
           </p>
         ) : null}
-        {/* A payload that arrived while the disclosure was shut waits here rather than being drawn: the stage, its pictures
-            and its diagram are mounted only while the owner has the preview open. */}
-        {state.status === "ready" && open ? (
+        {/* A payload that arrived while the disclosure or its card was shut waits here rather than being drawn: the stage,
+            its pictures and its diagram are mounted only while the owner has the preview open inside an open card. */}
+        {state.status === "ready" && drawing ? (
           <PreviewFigure
             itemId={itemId}
             onSelect={next => setChosen({ for: identity, stage: next })}

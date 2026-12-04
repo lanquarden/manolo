@@ -113,8 +113,12 @@ reports) as two card lists, newest first, each card a native `<details>` disclos
   from a pod that predates it sorts after the dated rows and shows no date at all – the panel never invents one.
 
 A Task item may also carry a **mockup preview**: a labelled set of static frames the child attached to its report or
-question. The card carries only a reference (`{ version, frames, title? }`); opening the preview's own `<details>` reads
-the payload from `GET /api/tasks/{taskId}/inbox/{itemId}/preview`, once, and draws it with `features/inbox/mockup-preview.tsx`.
+question. The card carries only a reference (`{ version, frames, images?, title? }`); opening the preview's own `<details>`
+reads the payload, once, from `GET /api/agent-workspace/v1/inbox/{taskId}/preview?item={itemId}` — the delegated prefix a
+relay forwards without knowing its routes — and draws it with `features/inbox/mockup-preview.tsx`. Each side of a stage's
+before/after pair is one more read under the same prefix (`…/preview/{assetId}?item={itemId}`) that answers a bounded JSON
+envelope, which `features/inbox/preview-image.ts` decodes and paints on a canvas: the workspace CSP is `img-src 'self'`, so a
+`blob:` image URL is refused, and the relay that sets that header is not part of a UI update.
 That component renders a closed set of text blocks with its own elements — no HTML string, no `dangerouslySetInnerHTML`, no
 iframe and no element that can load, navigate, style or submit — so a Task's text is characters, never markup. Frames are
 chosen by a native radio group, the caption is the text alternative, and a failed read says so and leaves the item's prompt

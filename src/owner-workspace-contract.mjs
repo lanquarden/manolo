@@ -1,8 +1,8 @@
 /**
- * The delegated owner-workspace API contract: the two routes the worker owns and the exact browser-facing shapes it
- * answers them with. It is the only thing the worker's producer (`src/owner-workspace.mjs`) and every consumer (the
- * relay's passthrough, the workspace) need to agree on, so it declares routes, method, query vocabulary and wire caps,
- * and nothing else - no state, no data access, no HTTP.
+ * The delegated owner-workspace API contract: the routes the worker owns and the exact browser-facing shapes it answers
+ * them with. It is the only thing the worker's producer (`src/owner-workspace.mjs`) and every consumer (the relay's
+ * passthrough, the workspace) need to agree on, so it declares routes, method, query vocabulary and wire caps, and
+ * nothing else - no state, no data access, no HTTP.
  *
  * Rules for this file, because it is a contract and not an implementation detail:
  *
@@ -19,9 +19,18 @@
  *  - **Nothing internal crosses this boundary.** No ledger row, no `input`, no `items`, no scope, owner or agent key: the
  *    Task list is the browser's list. Internal rows are read through `/v1/tasks`, which stays the orchestrator's and the
  *    relay's own read and is not part of this contract.
+ *
+ * The Inbox mockup preview is here for one reason: it is the only browser read that needs a **new route** rather than a
+ * new field, and a new route is what a relay's fixed route table used to make a deployment. Adding it under this prefix
+ * means a worker can serve it to a relay that has never heard of it - the relay forwards a canonical suffix and a
+ * re-serialized query, and only this file decides what those name. Two shapes, deliberately: the payload is one JSON
+ * object, and one picture of it is one JSON object carrying a bounded base64 envelope (`MAX_PREVIEW_ASSET_BYTES` of
+ * raster is 699 KiB encoded, under the relay's generic 1 MiB cap), because the generic passthrough carries JSON and
+ * nothing else. Binary responses stay out of it.
  */
 import { createHash } from 'node:crypto';
 import { MAX_PREVIEW_FRAMES, MAX_PREVIEW_TITLE, PREVIEW_VERSION } from './inbox-preview.mjs';
+import { MAX_PREVIEW_ASSET_BYTES } from './preview-image.mjs';
 import {
   MAX_TASK_INPUT, MAX_TASK_LIST, MAX_TASK_NOTE, MAX_TASK_PROMPT, MAX_TASK_SUMMARY, MAX_TASK_TITLE,
 } from './view-limits.mjs';
@@ -30,9 +39,20 @@ export const OWNER_WORKSPACE_VERSION = 1;
 export const OWNER_WORKSPACE_PREFIX = '/v1/owner-workspace';
 export const OWNER_WORKSPACE_COUNTS_PATH = `${OWNER_WORKSPACE_PREFIX}/counts`;
 export const OWNER_WORKSPACE_TASKS_PATH = `${OWNER_WORKSPACE_PREFIX}/tasks`;
-// Both routes are reads. A method other than GET on a known route is a 405 with `allow: GET`; anything else under the
+// Every route is a read. A method other than GET on a known route is a 405 with `allow: GET`; anything else under the
 // prefix, including a body, is not part of the contract and is a 404.
 export const OWNER_WORKSPACE_METHOD = 'GET';
+
+// The preview routes. A Task id and an asset id are the ledger's own 32-hex ids, so a canonical path is all the relay has
+// to be able to forward: no percent-decoding, no dot segment, no case folding. The item an asset belongs to is a query
+// parameter because the route depth the relay forwards is fixed at four segments, and the asset id needs the fourth.
+export const OWNER_WORKSPACE_INBOX_PREFIX = `${OWNER_WORKSPACE_PREFIX}/inbox`;
+export const OWNER_WORKSPACE_PREVIEW_PATH = `${OWNER_WORKSPACE_INBOX_PREFIX}/{taskId}/preview`;
+export const OWNER_WORKSPACE_PREVIEW_ASSET_PATH = `${OWNER_WORKSPACE_PREVIEW_PATH}/{assetId}`;
+// The whole query vocabulary of these two routes: the Inbox item whose payload names the picture. A missing, malformed or
+// repeated value is the same 404 as an item that is not this owner's, so a caller cannot probe for one.
+export const OWNER_WORKSPACE_PREVIEW_ITEM_PARAM = 'item';
+const PREVIEW_ROUTE = new RegExp(`^${OWNER_WORKSPACE_INBOX_PREFIX}/([0-9a-f]{32})/preview(?:/([0-9a-f]{32}))?$`);
 
 // The History filter vocabulary the ledger already answers, plus `history` itself as the default. `active` is not one of
 // them: the active list is its own field of the same document, so a Task can never appear in both arrays of one answer.
@@ -60,6 +80,11 @@ export const OWNER_WORKSPACE_LIMITS = Object.freeze({
   previewVersion: PREVIEW_VERSION,
   previewFrames: MAX_PREVIEW_FRAMES,
   previewTitle: MAX_PREVIEW_TITLE,
+  // One raster, as base64, and the envelope that carries it. The byte cap is the ledger's own; the envelope is the exact
+  // base64 expansion of it plus room for the four fields around it, and it stays under the relay's generic 1 MiB answer
+  // cap, so a picture read is a document the passthrough already knows how to forward.
+  previewAssetBytes: MAX_PREVIEW_ASSET_BYTES,
+  previewAssetEnvelope: 4 * Math.ceil(MAX_PREVIEW_ASSET_BYTES / 3) + 512,
 });
 
 // The list-only Task row, in the order the relay's `taskRowView(row)` produced it. These are exactly the fields the
@@ -78,7 +103,12 @@ const CONTRACT = deepFreeze({
   version: OWNER_WORKSPACE_VERSION,
   prefix: OWNER_WORKSPACE_PREFIX,
   method: OWNER_WORKSPACE_METHOD,
-  routes: { counts: OWNER_WORKSPACE_COUNTS_PATH, tasks: OWNER_WORKSPACE_TASKS_PATH },
+  routes: {
+    counts: OWNER_WORKSPACE_COUNTS_PATH, tasks: OWNER_WORKSPACE_TASKS_PATH,
+    inboxPreview: `${OWNER_WORKSPACE_PREVIEW_PATH}?${OWNER_WORKSPACE_PREVIEW_ITEM_PARAM}={itemId}`,
+    inboxPreviewAsset: `${OWNER_WORKSPACE_PREVIEW_ASSET_PATH}?${OWNER_WORKSPACE_PREVIEW_ITEM_PARAM}={itemId}`,
+  },
+  query: Object.freeze({ [OWNER_WORKSPACE_PREVIEW_ITEM_PARAM]: '32-hex Inbox item id' }),
   limits: OWNER_WORKSPACE_LIMITS,
   counts: Object.freeze({ tasks: Object.freeze(['running', 'paused']), inbox: Object.freeze(['questions', 'reports']) }),
   tasks: Object.freeze({
@@ -100,10 +130,15 @@ function deepFreeze(value) {
 
 // The route a path names, or `undefined` for anything else. A consumer uses this both to decide precedence (the prefix
 // is reserved and must be claimed before a static workspace handler sees it) and to know which document it is reading.
+// The shape is `{ route, ...ids }`: the ids are the ones *this* fixed pattern matched, never a caller's own parse, and
+// the producer is handed them rather than a path.
 export function ownerWorkspaceRoute(path) {
-  if (path === OWNER_WORKSPACE_COUNTS_PATH) return 'counts';
-  if (path === OWNER_WORKSPACE_TASKS_PATH) return 'tasks';
-  return undefined;
+  if (path === OWNER_WORKSPACE_COUNTS_PATH) return { route: 'counts' };
+  if (path === OWNER_WORKSPACE_TASKS_PATH) return { route: 'tasks' };
+  const preview = PREVIEW_ROUTE.exec(path);
+  if (preview === null) return undefined;
+  const [, taskId, assetId] = preview;
+  return assetId === undefined ? { route: 'inbox-preview', taskId } : { route: 'inbox-preview-asset', taskId, assetId };
 }
 
 export function isOwnerWorkspacePath(path) {
