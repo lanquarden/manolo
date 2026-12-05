@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { validateHandoffRemote } from './github-policy.mjs';
+import { isMemoryNamespace, MAX_NAMESPACE_BYTES } from './memini-client.mjs';
 
 // Operator-owned Blueprint bundles. A bundle is a Git-managed manifest plus explicit Markdown files: nothing is
 // inherited from the parent conversation, and the manifest, not a repository file, decides tools and model profile.
@@ -25,6 +26,7 @@ const MAX_FILE_BYTES = 16 * 1024;
 const MAX_FILES = 8;
 const MAX_TOOLS = 64;
 const MAX_MANIFEST_BYTES = 32 * 1024;
+
 const LIFECYCLE_TOOLS = ['report_progress', 'post_inbox', 'finish'];
 const ROLES = new Set(['conversation', 'task']);
 const THINKING_LEVELS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
@@ -42,6 +44,7 @@ export function isSafeBranch(value) {
   if (value.includes('//') || value.includes('..') || value.includes('@{') || value.includes('\\')) return false;
   return value.split('/').every(part => part !== '' && part !== '.' && part !== '..' && !part.startsWith('.') && !part.endsWith('.lock'));
 }
+
 
 // JSON.parse silently keeps the last of two identical member names, which would let a duplicate Blueprint or profile id
 // through validation. Scan the raw text instead: a member name that is already present in the enclosing object fails.
@@ -170,7 +173,7 @@ function renderInstructions(files) {
 
 function blueprintConfig(root, id, value, profiles, repositories) {
   if (!BLUEPRINT_ID.test(id) || !isObject(value)) throw invalid('A Blueprint needs a valid id and an object value.');
-  const allowed = new Set(['description', 'role', 'files', 'tools', 'profile', 'repository', 'globalContext', 'orchestrator']);
+  const allowed = new Set(['description', 'role', 'files', 'tools', 'profile', 'repository', 'globalContext', 'orchestrator', 'memoryNamespace']);
   if (Object.keys(value).some(field => !allowed.has(field))) throw invalid(`Blueprint ${id} has an unknown field.`);
   const description = cleanText(value.description, MAX_DESCRIPTION, `Blueprint ${id} description`);
   const role = value.role ?? 'task';
@@ -185,6 +188,11 @@ function blueprintConfig(root, id, value, profiles, repositories) {
   if (Object.hasOwn(value, 'orchestrator')) {
     if (role !== 'task') throw invalid(`Blueprint ${id} orchestrator is only allowed for the task role.`);
     if (typeof value.orchestrator !== 'boolean') throw invalid(`Blueprint ${id} orchestrator must be a boolean.`);
+  }
+  // Either role may declare the Memini namespace its work is scoped to. It is explicit policy, never inherited, and it
+  // is pinned below so a Task queued against a Blueprint keeps addressing the namespace it was queued with.
+  if (Object.hasOwn(value, 'memoryNamespace') && !isMemoryNamespace(value.memoryNamespace)) {
+    throw invalid(`Blueprint ${id} memoryNamespace must be an explicit Memini namespace in canonical ASCII form, at most ${MAX_NAMESPACE_BYTES} bytes.`);
   }
   const refs = value.files ?? [];
   if (!Array.isArray(refs) || refs.length > MAX_FILES || refs.some(ref => typeof ref !== 'string')) {
@@ -233,6 +241,8 @@ function blueprintConfig(root, id, value, profiles, repositories) {
     ...(repo && { repository: { ...repo } }),
     ...(value.globalContext === true && { globalContext: true }),
     ...(value.orchestrator === true && { orchestrator: true }),
+    // Omitted stays omitted: a manifest that predates this field keeps the revision it already had.
+    ...(value.memoryNamespace !== undefined && { memoryNamespace: value.memoryNamespace }),
   };
   // Display-only sizes for the owner's capability review. They sit outside `pinned` on purpose: an existing manifest
   // keeps the revision it had before this field existed, so a Task queued earlier still verifies.
@@ -354,6 +364,13 @@ export function blueprintSnapshot(blueprint, { globalContextRevision } = {}) {
   if (blueprint.orchestrator === true && !Array.isArray(blueprint.tools)) {
     throw invalid('An Orchestrator Blueprint must pin an exact tools array.');
   }
+  // A legacy pin has no tool list or namespace policy to verify; only a bundle Blueprint can name a Memini namespace.
+  if (blueprint.legacy === true && blueprint.memoryNamespace !== undefined) {
+    throw invalid('A legacy Blueprint cannot pin a memory namespace.');
+  }
+  if (blueprint.memoryNamespace !== undefined && !isMemoryNamespace(blueprint.memoryNamespace)) {
+    throw invalid('A Task Blueprint memory namespace must be an explicit Memini namespace.');
+  }
   const optsIn = blueprint.globalContext === true;
   if (optsIn && globalContextRevision !== null && !isSha256(globalContextRevision)) {
     throw invalid('This Task Blueprint requires a valid active global context revision (SHA-256 or null).');
@@ -372,6 +389,7 @@ export function blueprintSnapshot(blueprint, { globalContextRevision } = {}) {
     files: (blueprint.files ?? []).map(file => ({ ...file })),
     ...(blueprint.legacy && { legacy: true }),
     ...(blueprint.orchestrator === true && { orchestrator: true }),
+    ...(blueprint.memoryNamespace !== undefined && { memoryNamespace: blueprint.memoryNamespace }),
     // A null active revision pins the absence of a bundle; dispatch has nothing to look up.
     ...(optsIn && globalContextRevision !== null && { globalContextRevision }),
   };
@@ -388,6 +406,8 @@ export function verifyBlueprintSnapshot(value) {
       // refused even though the seal hashes it exactly like the omitted field.
       (Object.hasOwn(value, 'orchestrator') && value.orchestrator !== true) ||
       (value.orchestrator === true && !Array.isArray(value.tools)) ||
+      // Presence is what counts here too: an explicitly-present undefined is not the omitted field.
+      (Object.hasOwn(value, 'memoryNamespace') && !isMemoryNamespace(value.memoryNamespace)) ||
       typeof value.description !== 'string' || value.description.length > MAX_DESCRIPTION ||
       typeof value.instructions !== 'string' || !value.instructions.trim() || value.instructions.length > MAX_INSTRUCTIONS ||
       (value.tools !== null && (!Array.isArray(value.tools) || value.tools.length > MAX_TOOLS ||
@@ -407,6 +427,8 @@ export function verifyBlueprintSnapshot(value) {
   }
   // A resealed handcrafted snapshot can carry both markers; a legacy pin has no tool list to verify, so carry neither.
   if (value.legacy === true && value.orchestrator === true) throw invalid('A legacy Blueprint cannot be an Orchestrator Blueprint.');
+  // A resealed handcrafted snapshot cannot give a legacy pin a namespace policy either: legacy pins carry none.
+  if (value.legacy === true && value.memoryNamespace !== undefined) throw invalid('A legacy Blueprint cannot pin a memory namespace.');
   if (value.tools !== null && value.tools.some(tool => !TOOL_ID.test(tool))) throw invalid('Invalid Blueprint snapshot tools.');
   if (unsafeText.test(value.instructions) || unsafeText.test(value.description)) throw invalid('Invalid Blueprint snapshot text.');
   const { revision, ...content } = value;

@@ -155,3 +155,125 @@ test('invalid bundles fail closed: lifecycle tools, profiles, paths, and non-own
   await write(duplicate);
   assert.throws(() => loadWorkBlueprints(legacy, { dir: root }), /defined twice/);
 });
+
+test('a memory namespace is optional on either role, pinned exactly, and old manifests keep their revision', async t => {
+  const { root, manifest } = await bundle(t);
+  const load = () => loadWorkBlueprints(undefined, { dir: root });
+  const write = value => writeFile(join(root, 'manifest.json'), JSON.stringify(value));
+  const baseline = load().blueprints.get('general');
+  assert.equal(Object.hasOwn(baseline, 'memoryNamespace'), false);
+  assert.equal(verifyBlueprintSnapshot(blueprintSnapshot(baseline)).revision, baseline.revision);
+  // A pin taken before the field existed has no namespace key at all and still verifies.
+  const { memoryNamespace: _absent, ...legacyPin } = blueprintSnapshot(baseline);
+  assert.equal(Object.hasOwn(legacyPin, 'memoryNamespace'), false);
+
+  // Both roles may declare one: the conversation Blueprint is prompt context and never pinned, but the manifest still
+  // accepts and validates it.
+  manifest.blueprints.general.memoryNamespace = 'manolo/general';
+  manifest.blueprints.main.memoryNamespace = 'manolo/main';
+  await write(manifest);
+  const scoped = load();
+  assert.equal(scoped.blueprints.get('general').memoryNamespace, 'manolo/general');
+  assert.equal(scoped.blueprints.get('main').memoryNamespace, 'manolo/main');
+  assert.throws(() => blueprintSnapshot(scoped.conversation), /task Blueprint/);
+
+  const general = scoped.blueprints.get('general');
+  // The namespace is part of the content-addressed revision: it is a new pin, not the old one with an extra hint.
+  assert.notEqual(general.revision, baseline.revision);
+  const snapshot = blueprintSnapshot(general);
+  assert.equal(snapshot.memoryNamespace, 'manolo/general');
+  assert.equal(snapshot.revision, general.revision);
+  assert.deepEqual(verifyBlueprintSnapshot(snapshot), snapshot);
+  // The pin is part of what the stored revision covers, so altering or stripping it under the old revision fails.
+  assert.throws(() => verifyBlueprintSnapshot({ ...snapshot, memoryNamespace: 'manolo/other' }), /revision does not match/);
+  const { memoryNamespace: _field, ...withoutNamespace } = snapshot;
+  assert.throws(() => verifyBlueprintSnapshot(withoutNamespace), /revision does not match/);
+  // A resealed pin without the field is simply an unscoped Task, which is the shape older pins already have.
+  assert.equal(Object.hasOwn(verifyBlueprintSnapshot(sealBlueprintSnapshot(withoutNamespace)), 'memoryNamespace'), false);
+  // Handcrafted snapshots cannot smuggle an invalid namespace past the verifier, whatever their revision.
+  for (const bad of ['', '  ', '///', null, 1, 'a'.repeat(257), 'manolo/\u0001general']) {
+    assert.throws(() => verifyBlueprintSnapshot(sealBlueprintSnapshot({ ...withoutNamespace, memoryNamespace: bad })),
+      /Invalid Blueprint snapshot/);
+  }
+  // Presence is what the verifier inspects, matching the rest of this snapshot contract.
+  assert.throws(() => verifyBlueprintSnapshot({ ...withoutNamespace, memoryNamespace: undefined }), /Invalid Blueprint snapshot/);
+  assert.throws(() => verifyBlueprintSnapshot(sealBlueprintSnapshot({ ...withoutNamespace, memoryNamespace: undefined })),
+    /Invalid Blueprint snapshot/);
+  assert.throws(() => verifyBlueprintSnapshot({ ...snapshot, description: 'Tampered' }), /revision does not match/);
+
+  // Removing the field from the manifest returns the exact earlier revision, so a queued old Task still resolves.
+  delete manifest.blueprints.general.memoryNamespace;
+  await write(manifest);
+  assert.equal(load().blueprints.get('general').revision, baseline.revision);
+});
+
+test('the memory namespace participates in a global-context pin and is bounded by Memini byte rules', async t => {
+  const { root, manifest } = await bundle(t);
+  const write = value => writeFile(join(root, 'manifest.json'), JSON.stringify(value));
+  const load = () => loadWorkBlueprints(undefined, { dir: root });
+  const contextRevision = 'e'.repeat(64);
+
+  manifest.blueprints.general.globalContext = true;
+  await write(manifest);
+  const unscoped = blueprintSnapshot(load().blueprints.get('general'), { globalContextRevision: contextRevision });
+  assert.equal(Object.hasOwn(unscoped, 'memoryNamespace'), false);
+
+  manifest.blueprints.general.memoryNamespace = 'manolo/project/deep';
+  await write(manifest);
+  const scoped = blueprintSnapshot(load().blueprints.get('general'), { globalContextRevision: contextRevision });
+  assert.equal(scoped.memoryNamespace, 'manolo/project/deep');
+  assert.equal(scoped.globalContextRevision, contextRevision);
+  assert.notEqual(scoped.revision, unscoped.revision);
+  // Two equally sealed pins differ by the namespace alone, and the seal still covers it.
+  const { memoryNamespace: _ns, ...scopedWithout } = scoped;
+  assert.deepEqual(sealBlueprintSnapshot(scopedWithout), unscoped);
+  assert.throws(() => verifyBlueprintSnapshot({ ...scoped, memoryNamespace: 'manolo/project/shallow' }), /revision does not match/);
+
+  // The header must be printable ASCII, and 256 bytes is the Memini cap.
+  const atCap = 'a'.repeat(256);
+  const overCap = 'a'.repeat(257);
+  for (const [value, accepted] of [[atCap, true], [overCap, false], ['mémoires', false]]) {
+    const next = structuredClone(manifest);
+    next.blueprints.general.memoryNamespace = value;
+    await write(next);
+    if (accepted) assert.equal(load().blueprints.get('general').memoryNamespace, value);
+    else assert.throws(load, /memoryNamespace must be an explicit Memini namespace/);
+  }
+});
+
+test('invalid memory namespaces fail closed and a legacy pin can never carry one', async t => {
+  const { root, manifest } = await bundle(t);
+  const write = value => writeFile(join(root, 'manifest.json'), JSON.stringify(value));
+  const invalid = async (value, pattern = /memoryNamespace must be an explicit Memini namespace/) => {
+    const next = structuredClone(manifest);
+    next.blueprints.general.memoryNamespace = value;
+    await write(next);
+    assert.throws(() => loadWorkBlueprints(undefined, { dir: root }), pattern);
+  };
+  // Absent is the only way to omit it: an empty, blank, slash-only, non-string, or control-bearing value is refused.
+  for (const value of ['', '   ', '///', '//   //', '/ns', 'ns/', 'parent//ns', ' ns ', null, true, 0, [], {}, ['ns'], 'ns\u0000null', 'ns\nheader']) {
+    await invalid(value);
+  }
+  // The same rules hold on the conversation role, and the error names the field rather than echoing the value.
+  const next = structuredClone(manifest);
+  next.blueprints.main.memoryNamespace = '///';
+  await write(next);
+  assert.throws(() => loadWorkBlueprints(undefined, { dir: root }),
+    error => /Blueprint main memoryNamespace/.test(error.message) && !error.message.includes('///'));
+
+  // A legacy text Blueprint has no namespace policy; the pin and the verifier both refuse the combination.
+  const legacy = loadWorkBlueprints(JSON.stringify({ review: { description: 'Review', instructions: 'Review locally.' } }))
+    .blueprints.get('review');
+  assert.equal(legacy.legacy, true);
+  assert.equal(Object.hasOwn(legacy, 'memoryNamespace'), false);
+  assert.throws(() => blueprintSnapshot({ ...legacy, memoryNamespace: 'manolo/review' }),
+    /A legacy Blueprint cannot pin a memory namespace/);
+  const resealed = sealBlueprintSnapshot({
+    id: 'review', role: 'task', description: 'Review', instructions: 'Review locally.',
+    tools: null, files: [], legacy: true, memoryNamespace: 'manolo/review',
+  });
+  assert.throws(() => verifyBlueprintSnapshot(resealed), /A legacy Blueprint cannot pin a memory namespace/);
+  // The rejection is the legacy marker alone: the same pin without it is a perfectly valid scoped Task.
+  const { legacy: _legacy, ...withoutLegacy } = resealed;
+  assert.equal(verifyBlueprintSnapshot(sealBlueprintSnapshot(withoutLegacy)).memoryNamespace, 'manolo/review');
+});
