@@ -38,9 +38,9 @@ test('a Task ledger refuses stale executions, keeps retries stable, and fences c
     assert.throws(() => store.progress({ taskId: task.id, executionId: 'f'.repeat(32), note: 'stale', key: 'p-1', submissionId: 'submission-1' }), { statusCode: 409 });
     assert.deepEqual(store.progress({ taskId: task.id, executionId, note: 'working', key: 'p-2', submissionId: 'submission-1' }), { ok: true });
     assert.deepEqual(store.progress({ taskId: task.id, executionId, note: 'working', key: 'p-2', submissionId: 'submission-1' }), { ok: true }, 'a replayed progress note is a receipt');
-    const parked = store.park({ taskId: task.id, executionId, kind: 'question', prompt: 'Which?', key: 'i-1', submissionId: 'submission-1' });
+    const parked = store.park({ taskId: task.id, executionId, kind: 'question', title: 'Which?', body: 'Which?', key: 'i-1', submissionId: 'submission-1' });
     assert.equal(parked.status, 'open');
-    assert.throws(() => store.park({ taskId: task.id, executionId, kind: 'question', prompt: 'Again?', key: 'i-2', submissionId: 'submission-1' }), { statusCode: 409 });
+    assert.throws(() => store.park({ taskId: task.id, executionId, kind: 'question', title: 'Again?', body: 'Again?', key: 'i-2', submissionId: 'submission-1' }), { statusCode: 409 });
     assert.equal(store.get(scope, task.id).status, 'waiting');
     assert.throws(() => store.progress({ taskId: task.id, executionId, note: 'after yield', key: 'p-3', submissionId: 'submission-1' }), { statusCode: 409 });
     // A response queues the same Task for the same execution and is idempotent.
@@ -58,7 +58,7 @@ test('a Task ledger refuses stale executions, keeps retries stable, and fences c
     assert.deepEqual(store.acceptFinish({ taskId: task.id, executionId, summary: 'Done', key: 'f-1', submissionId: 'submission-2' }), { accepted: true });
     assert.deepEqual(store.acceptFinish({ taskId: task.id, executionId, summary: 'Done', key: 'f-1', submissionId: 'submission-2' }), { accepted: true }, 'finish replay is a receipt');
     assert.equal(store.acceptFinish({ taskId: task.id, executionId, summary: 'Again', key: 'f-2', submissionId: 'submission-2' }).replay, true, 'one-way finish boundary');
-    assert.throws(() => store.park({ taskId: task.id, executionId, kind: 'question', prompt: 'After finish?', key: 'i-after', submissionId: 'submission-2' }), { statusCode: 409 });
+    assert.throws(() => store.park({ taskId: task.id, executionId, kind: 'question', title: 'After finish?', body: 'After finish?', key: 'i-after', submissionId: 'submission-2' }), { statusCode: 409 });
     assert.throws(() => store.progress({ taskId: task.id, executionId, note: 'After finish', key: 'p-after', submissionId: 'submission-2' }), { statusCode: 409 });
     assert.throws(() => store.settle({ taskId: task.id, executionId, outcome: 'failed', summary: 'After finish', key: 's-fail', submissionId: 'submission-2' }), { statusCode: 409 });
     assert.deepEqual(store.settle({ taskId: task.id, executionId, outcome: 'done', summary: 'Done', key: 's-1', submissionId: 'submission-2' }), { status: 'done', submissionId: 'submission-2' });
@@ -69,7 +69,7 @@ test('a Task ledger refuses stale executions, keeps retries stable, and fences c
     // Cancellation fences the execution and closes an open item. The park names the submission this Task admitted: an
     // Inbox item belongs to exactly one admission, so there is no unnamed form of it.
     store.recordAdmission({ taskId: second.id, executionId: claimedSecond.execution_id, submissionId: 'submission-9', now: T0 });
-    store.park({ taskId: second.id, executionId: claimedSecond.execution_id, kind: 'report', prompt: 'Review', key: 'i-3', submissionId: 'submission-9' });
+    store.park({ taskId: second.id, executionId: claimedSecond.execution_id, kind: 'report', title: 'Review', body: 'Review', key: 'i-3', submissionId: 'submission-9' });
     const cancelled = store.cancel(scope, second.id);
     assert.equal(cancelled.task.status, 'cancelled');
     assert.equal(cancelled.executionId, claimedSecond.execution_id, 'a waiting task still names the execution to abort');
@@ -185,12 +185,12 @@ test('the detail names the newest open item, and History pages and filters witho
     assert.equal(claimed.id, task.id);
     const executionId = claimed.execution_id;
     store.recordAdmission({ taskId: task.id, executionId, submissionId: 'submission-1', now: clock });
-    const first = store.park({ taskId: task.id, executionId, kind: 'question', prompt: 'First?', key: 'i-1', now: clock, submissionId: 'submission-1' });
+    const first = store.park({ taskId: task.id, executionId, kind: 'question', title: 'First?', body: 'First?', key: 'i-1', now: clock, submissionId: 'submission-1' });
     store.respond(scope, first.itemId, 'One', clock);
     clock += 1_000;
     assert.equal(store.claim(clock).execution_kind, 'resume');
     store.recordAdmission({ taskId: task.id, executionId, submissionId: 'submission-2', itemId: first.itemId, now: clock });
-    const second = store.park({ taskId: task.id, executionId, kind: 'report', prompt: 'Second?', key: 'i-2', now: clock + 1_000, submissionId: 'submission-2' });
+    const second = store.park({ taskId: task.id, executionId, kind: 'report', title: 'Second?', body: 'Second?', key: 'i-2', now: clock + 1_000, submissionId: 'submission-2' });
     const detail = store.get(scope, task.id, clock + 2_000);
     assert.deepEqual(detail.items.map(item => item.id), [second.itemId, first.itemId], 'items are newest first');
     assert.equal(detail.activeItem.id, second.itemId, 'the newest open item is the active one');

@@ -13,6 +13,9 @@ import { BrowserPanel } from "@/features/browser/browser-panel";
 import { CapabilitiesPanel } from "@/features/capabilities/capabilities-panel";
 import { DashboardPanel } from "@/features/dashboard/dashboard-panel";
 import { InboxPanel } from "@/features/inbox/inbox-panel";
+// The one owner of Task review drafts: the Inbox and the Tasks detail both show the same open item, so the text typed about
+// it lives above both of them rather than in either panel.
+import { ReviewDraftProvider } from "@/features/inbox/review-drafts";
 import { ConversationsPanel, type ConversationSelection } from "@/features/conversations/conversations-panel";
 import type { ConversationSummary } from "@/features/conversations/model";
 import { createSessionListReader, indexSessions, INITIAL_SESSION_LIST, type SessionSummary } from "@/features/sessions/session-list";
@@ -323,21 +326,25 @@ export function WorkspaceShell() {
           again; a message Manolo could not confirm is kept for a status check, never resent.</p>
         <Button type="button" onClick={() => renewSignIn()}>Sign in again</Button>
       </div>}
-      {available.map(({ key, label }) => <section key={key} id={`${key}-panel`} role="tabpanel"
-        aria-labelledby={`${key}-tab`} tabIndex={view === key ? 0 : -1} hidden={view !== key}
-        className={key === "tasks" || key === "inbox" ? "workspace-panel workspace-panel-own-header" : "workspace-panel"}>
-        {key === "chat" ? <Chat refreshToken={chatRefresh} onOpenTask={openTask} sessionsByTurn={sessionsByTurn}
-          onOpenSession={openChatSession} onRefreshSessionsForTurn={refreshSessionsForTurn} /> : view === key || retained[key] ? <>
-          {key !== "tasks" && key !== "inbox" && <header className="workspace-toolbar"><h1>{label}</h1></header>}
-          <div className="workspace-view" data-view={key}>
-            {key === "conversations" ? <ConversationsPanel active={view === "conversations"} selected={selectedConversation}
-              onOpen={chooseConversation} onBack={() => setSelectedConversation(null)} />
-              : key === "tasks" ? <TasksPanel key={linkedTask ?? "list"} visible={view === "tasks"} initialTaskId={linkedTask} />
-                : key === "dashboard" ? <DashboardPanel active={view === "dashboard"} /> : key === "browser" ? <BrowserPanel />
-                  : key === "inbox" ? <InboxPanel onOpenTask={openTask} onOpenChat={openChat} onCountsChanged={refreshCounts} /> : <CapabilitiesPanel />}
-          </div>
-        </> : null}
-      </section>)}
+      {/* The one owner of the review drafts of the owner's open Task items: the Inbox and the Tasks detail both show the same
+          item, so the notes typed about it live above both panels rather than in either one. */}
+      <ReviewDraftProvider>
+        {available.map(({ key, label }) => <section key={key} id={`${key}-panel`} role="tabpanel"
+          aria-labelledby={`${key}-tab`} tabIndex={view === key ? 0 : -1} hidden={view !== key}
+          className={key === "tasks" || key === "inbox" ? "workspace-panel workspace-panel-own-header" : "workspace-panel"}>
+          {key === "chat" ? <Chat refreshToken={chatRefresh} onOpenTask={openTask} sessionsByTurn={sessionsByTurn}
+            onOpenSession={openChatSession} onRefreshSessionsForTurn={refreshSessionsForTurn} /> : view === key || retained[key] ? <>
+            {key !== "tasks" && key !== "inbox" && <header className="workspace-toolbar"><h1>{label}</h1></header>}
+            <div className="workspace-view" data-view={key}>
+              {key === "conversations" ? <ConversationsPanel active={view === "conversations"} selected={selectedConversation}
+                onOpen={chooseConversation} onBack={() => setSelectedConversation(null)} />
+                : key === "tasks" ? <TasksPanel key={linkedTask ?? "list"} visible={view === "tasks"} initialTaskId={linkedTask} />
+                  : key === "dashboard" ? <DashboardPanel active={view === "dashboard"} /> : key === "browser" ? <BrowserPanel />
+                    : key === "inbox" ? <InboxPanel onOpenTask={openTask} onOpenChat={openChat} onCountsChanged={refreshCounts} /> : <CapabilitiesPanel />}
+            </div>
+          </> : null}
+        </section>)}
+      </ReviewDraftProvider>
     </main>
   </div>;
 }

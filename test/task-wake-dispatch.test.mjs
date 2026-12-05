@@ -241,7 +241,7 @@ test('an Inbox park keeps its wait: a pending child outcome never converts a per
   const parent = await runningParent(pod);
   // The parent takes a person's turn instead, which is the one waiting state a child event must never move.
   const asked = pod.store.park({
-    taskId: parent.taskId, executionId: parent.executionId, kind: 'question', prompt: 'Which target?',
+    taskId: parent.taskId, executionId: parent.executionId, kind: 'question', title: 'Which target?', body: 'Which target?',
     key: 'parent-question', submissionId: parent.submissionId, now: pod.clock.now,
   });
   assert.equal(pod.row(parent.taskId).status, 'waiting');

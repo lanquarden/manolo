@@ -19,11 +19,10 @@ import { isObject, matchingContentType, ownFields, parseUtf8Json, readBoundedBod
 import {
   MAX_TURN_INPUT, MAX_TURN_HISTORY, MAX_TURN_TOOLS, MAX_TOOL_DIAGNOSTICS, MAX_TOOL_IMAGES,
   MAX_TOOL_IMAGE_BASE64, MAX_TURN_IMAGE_BASE64, TOOL_IMAGE_TYPE, TASK_STATUSES,
-  MAX_TASK_TITLE, MAX_TASK_INPUT, MAX_TASK_PROMPT, MAX_TASK_NOTE, MAX_TASK_SUMMARY,
+  MAX_TASK_TITLE, MAX_TASK_INPUT, MAX_TASK_NOTE, MAX_TASK_SUMMARY,
   MAX_TASK_LIST, MAX_TASK_ITEMS, MAX_TASK_PROGRESS,
 } from './view-limits.mjs';
-import { MAX_PREVIEW_BYTES, MAX_PREVIEW_FRAMES, MAX_PREVIEW_TITLE, PREVIEW_VERSION, normaliseInboxPreview } from './inbox-preview.mjs';
-import { MAX_PREVIEW_ASSET_BYTES, PREVIEW_ASSET_MIMES, normalisePreviewAsset } from './preview-image.mjs';
+import { OWNER_WORKSPACE_PREFIX, OWNER_WORKSPACE_VERSION } from './owner-workspace-contract.mjs';
 import { createTelegramTransport } from './telegram.mjs';
 import {
   DOCUMENT_FAILURE_TEXT, DOCUMENT_NO_TOOLS_TEXT, DOCUMENT_REMOTE_WORKSPACE_TEXT, documentName, documentRelativePath,
@@ -551,35 +550,22 @@ function relayQuestion(payload) {
 // reads - the same fields, bounded and type-checked, so a version skew or a bug in a worker cannot hand a template a value
 // it would dereference and cannot stream an unbounded body onto the page. A malformed answer is a 503, never a partial row.
 const isTaskId = value => typeof value === 'string' && /^[0-9a-f]{32}$/.test(value);
-// The summary of an item's mockup preview: a version, a frame count, how many stages carry a labelled pair, and an optional
-// title. It is what a list or a detail carries instead of the payload, and it is checked here like every other forwarded
-// value - a version this relay does not draw, a frame count outside the cap, a pair count that cannot belong to the frame
-// count or a title that is not text means "no preview", never a partial one. No asset id is part of it.
-const previewSummaryView = value => {
-  if (!isObject(value) || value.version !== PREVIEW_VERSION) return undefined;
-  const { frames, images, title } = value;
-  if (!Number.isSafeInteger(frames) || frames < 1 || frames > MAX_PREVIEW_FRAMES) return undefined;
-  if (images !== undefined && (!Number.isSafeInteger(images) || images < 0 || images > frames)) return undefined;
-  if (title !== undefined && !isText(title)) return undefined;
-  return {
-    version: PREVIEW_VERSION, frames, ...(images !== undefined && { images }),
-    ...(title !== undefined && { title: title.slice(0, MAX_PREVIEW_TITLE) }),
-  };
-};
+// One Inbox item of a Task. Its `title` is the whole visible item - the one line the browser shows - and its optional
+// Markdown body is a read of its own, so a routine row carries no body, no flag about one and no artwork reference: the
+// body and the pictures it names are the delegated reads under `/api/agent-workspace/v2/inbox/...`. A malformed answer is a
+// 503 like every other projection here.
 const isTaskItem = item => isObject(item) && isTaskId(item.id) && ['question', 'report'].includes(item.kind) &&
-  typeof item.prompt === 'string';
+  typeof item.title === 'string';
 const taskItemView = item => {
   if (!isTaskItem(item) || !['open', 'answered', 'declined', 'cancelled', 'fenced'].includes(item.status)) return;
   // `taskId` is part of the Inbox list's shape, not of a Task's own item rows, so it is passed through when the worker sends
   // it and never required here. The Inbox projection validates it separately.
-  const preview = previewSummaryView(item.preview);
   return {
     id: item.id, ...(isTaskId(item.taskId) && { taskId: item.taskId }),
-    kind: item.kind, prompt: item.prompt.slice(0, MAX_TASK_PROMPT), status: item.status,
+    kind: item.kind, title: item.title.slice(0, MAX_TASK_TITLE), status: item.status,
     ...(typeof item.response === 'string' && { response: item.response.slice(0, MAX_TASK_INPUT) }),
     ...(clipText(item.respondedAt, 40) !== undefined && { respondedAt: item.respondedAt.slice(0, 40) }),
     ...(clipText(item.deliveredAt, 40) !== undefined && { deliveredAt: item.deliveredAt.slice(0, 40) }),
-    ...(preview && { preview }),
     ...(clipText(item.createdAt, 40) !== undefined && { createdAt: item.createdAt.slice(0, 40) }),
   };
 };
@@ -630,11 +616,11 @@ function relayTaskItems(payload) {
   if (!payload || typeof payload !== 'object' || !Array.isArray(payload.items)) throw fail(503);
   return payload.items.slice(0, MAX_TASK_ITEMS).flatMap(item => {
     if (!isTaskItem(item) || !isTaskId(item.taskId) || typeof item.createdAt !== 'string') return [];
-    const preview = previewSummaryView(item.preview);
+    // `taskTitle` is the Task the item belongs to and `title` the item itself: two different lines, never one field doing
+    // both jobs. The body of the item is a read of its own and is never part of this list.
     return [{
       id: item.id, taskId: item.taskId, taskTitle: clipText(item.taskTitle, MAX_TASK_TITLE) ?? '',
-      kind: item.kind, prompt: item.prompt.slice(0, MAX_TASK_PROMPT), createdAt: item.createdAt.slice(0, 40),
-      ...(preview && { preview }),
+      kind: item.kind, title: item.title.slice(0, MAX_TASK_TITLE), createdAt: item.createdAt.slice(0, 40),
     }];
   });
 }
@@ -760,28 +746,11 @@ async function workerImage(owner, path, { limit = MAX_TURN_BLOB_BYTES, types = T
   return { type, data };
 }
 
-// One picture of an Inbox preview. The relay does not take the pod's word for it: the bytes are sniffed, their header
-// dimensions are parsed and both caps are applied here, so a pod that answered an SVG, an HTML document, a GIF, a 900 KiB
-// body or a header claiming 30000x30000 is a 503 the browser never sees. What is served is the type this
-// validation read from the bytes, never the one the response claimed.
-async function workerPreviewAsset(owner, path) {
-  const { type, data } = await workerImage(owner, path, {
-    limit: MAX_PREVIEW_ASSET_BYTES,
-    types: new RegExp(`^(?:${PREVIEW_ASSET_MIMES.join('|')})$`),
-  });
-  let asset;
-  try { asset = normalisePreviewAsset({ bytes: data, mime: type }); } catch { throw fail(503); }
-  return { type: asset.mime, data: asset.bytes };
-}
-
-// A picture is bytes with the type this relay read from them, never cacheable and never sniffed. Each route names the one
-// header its own contract adds (`cross-origin-resource-policy` for an Inbox preview picture); the other picture routes keep
-// exactly the headers they had.
-function respondImage(res, { type, data }, extraHeaders = {}) {
+// A picture is bytes with the type this relay read from them, never cacheable and never sniffed.
+function respondImage(res, { type, data }) {
   res.writeHead(200, {
     'content-type': type, 'content-length': data.length, 'cache-control': 'no-store',
     'x-content-type-options': 'nosniff',
-    ...extraHeaders,
   });
   return res.end(data);
 }
@@ -1103,12 +1072,15 @@ function capabilityInventory(value) {
 // A bounded, read-only delegation to the worker's own workspace API. The relay used to reshape every one of these reads in
 // this process, which meant a view owned by the pod could not change without a relay release. This prefix removes that
 // coupling: the relay owns exactly two things here - who the browser is, and the one transformation
-// `/api/agent-workspace/v1/<segments>` -> `/v1/owner-workspace/<segments>` - and the worker owns the routes, the filters and
-// the documents under it. There is deliberately no route or parameter vocabulary in this file: a canonical suffix this build
-// has never heard of is the worker's to answer or refuse, and a new worker route needs no relay release at all.
+// `/api/agent-workspace/<version>/<segments>` -> `/v<N>/owner-workspace/<segments>` - and the worker owns the routes, the
+// filters and the documents under it, including an Inbox item's Markdown body and its pictures. There is deliberately no
+// route or parameter vocabulary in this file: a canonical suffix this build has never heard of is the worker's to answer or
+// refuse, and a new worker route needs no relay release at all.
 const AGENT_WORKSPACE_PREFIX = '/api/agent-workspace';
-const AGENT_WORKSPACE_VERSION = 'v1';
-const AGENT_WORKSPACE_WORKER_PREFIX = '/v1/owner-workspace';
+// The version this surface serves is the owner-workspace contract's own, read from it rather than repeated here, so the
+// browser's prefix and the worker's namespace cannot drift apart: `/api/agent-workspace/v2/...` is `/v2/owner-workspace/...`.
+const AGENT_WORKSPACE_VERSION = `v${OWNER_WORKSPACE_VERSION}`;
+const AGENT_WORKSPACE_WORKER_PREFIX = OWNER_WORKSPACE_PREFIX;
 // Canonical, ASCII, nonempty: nothing to percent-decode, no dot segment, no case folding and no empty segment, so a browser
 // cannot spell a worker path this process did not derive from its own fixed prefix. Depth and length are fixed and short.
 const AGENT_WORKSPACE_SEGMENT = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -1132,13 +1104,14 @@ function agentWorkspaceQuery(search) {
 }
 
 // The reserved prefix is answered entirely here: the version, the segments or the method decide what the browser gets, and an
-// unrecognised one is this surface's own refusal rather than another route's guess. Only a canonical version-1 read reaches
-// the worker's owner-workspace namespace, and it reaches it with the relay's own credential and owner assertion.
+// unrecognised one is this surface's own refusal rather than another route's guess. Only a canonical read at this build's
+// version reaches the worker's owner-workspace namespace, and it reaches it with the relay's own credential and owner
+// assertion.
 async function agentWorkspace(req, res, path, search, owner) {
   const rest = path.slice(AGENT_WORKSPACE_PREFIX.length);
   const segments = rest.startsWith('/') ? rest.slice(1).split('/') : [];
-  // A version is required and it is the only one this build serves: the bare prefix, a bare `/v1` and any other version are
-  // all 404 here, and none of them reaches a worker.
+  // A version is required and it is the only one this build serves: the bare prefix, a bare version segment and any other
+  // version are all 404 here, and none of them reaches a worker.
   if (segments.length < 2 || segments[0] !== AGENT_WORKSPACE_VERSION) throw fail(404);
   const suffix = segments.slice(1);
   if (suffix.length > AGENT_WORKSPACE_MAX_SEGMENTS ||
@@ -1385,31 +1358,9 @@ async function web(req, res, path, search = '') {
     });
     return respond(res, 200, details ? relayTaskTranscript(payload) : relayTaskDetail(payload));
   }
-  // One item's mockup preview, opened from the reference a card carries (`{ version, frames, title? }`) and never from a
-  // path or URL the browser invented. It is a read of its own so routine Inbox and Task reads stay small, and the relay
-  // validates the pod's answer itself before the browser sees it: the workspace's parser is the second check, not the first.
-  // One picture of that preview: a scoped asset id the payload names, resolved for this owner on this owner's agent. The
-  // relay's answer is bytes it has validated itself, with the ledger's MIME policy repeated here rather than trusted.
-  const taskPreviewAsset = /^\/api\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/preview\/([0-9a-f]{32})$/.exec(path);
-  if (req.method === 'GET' && taskPreviewAsset) {
-    if (!workSessionsEnabled(owner.agent)) throw fail(404);
-    // This route's own picture contract, and only this route's: a preview picture is a picture of the owner's own screen, so
-    // the browser is told it is same-origin data - the same header the pod's own answer carries - on top of `no-store` and
-    // `nosniff`. Scoping it here keeps the Task image and turn image routes answering exactly what they answered before.
-    return respondImage(res, await workerPreviewAsset(owner,
-      `/v1/tasks/${taskPreviewAsset[1]}/inbox/${taskPreviewAsset[2]}/preview/${taskPreviewAsset[3]}`),
-    { 'cross-origin-resource-policy': 'same-origin' });
-  }
-  const taskPreview = /^\/api\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/preview$/.exec(path);
-  if (req.method === 'GET' && taskPreview) {
-    if (!workSessionsEnabled(owner.agent)) throw fail(404);
-    const payload = await workerApi(owner.agent, `/v1/tasks/${taskPreview[1]}/inbox/${taskPreview[2]}/preview`, {
-      owner: owner.name, maxBytes: MAX_PREVIEW_BYTES * 2, timeout: 8000,
-    });
-    let preview;
-    try { preview = normaliseInboxPreview(payload?.preview); } catch { throw fail(503); }
-    return respond(res, 200, { preview });
-  }
+  // An item's Markdown body and the pictures it names are reads of their own, served under the delegated
+  // `/api/agent-workspace/v2/inbox/...` namespace above, so no bearer-shaped route of this table answers them: the relay
+  // forwards them without knowing what a body is, and a worker that changes one needs no relay release.
   const session = /^\/api\/sessions(?:\/([A-Za-z0-9_-]{1,128}))?$/.exec(path);
   if (req.method === 'GET' && session) return respond(res, 200, await workerSessions(owner, session[1]));
   if (path === '/api/chat/settings' && ['GET', 'PUT'].includes(req.method)) {

@@ -359,7 +359,7 @@ test('a signed UI-only release switches and rolls back on the same relay and wor
 });
 
 // The delegated workspace read is what lets the pod change in place: the browser asks this relay, this relay asks the
-// worker's `/v1/owner-workspace/counts`, and the answer is the worker's own. So the proof is one relay process, one owner
+// worker's `/v2/owner-workspace/counts`, and the answer is the worker's own. So the proof is one relay process, one owner
 // session and one worker listener held still while only the worker's code changes - and the same public route reports a
 // different count before, during and after the switch.
 test('an in-place switch of the delegated workspace implementation keeps one relay answering counts, and rollback restores them', {
@@ -382,7 +382,7 @@ test('an in-place switch of the delegated workspace implementation keeps one rel
   // The browser's own read, over the relay, as the owner: the delegated surface is the one the workspace uses, and the
   // relay forwards the worker's own document rather than a projection of its own.
   const counts = async () => {
-    const response = await get('/api/agent-workspace/v1/counts');
+    const response = await get('/api/agent-workspace/v2/counts');
     assert.equal(response.status, 200, await response.clone().text());
     return response.json();
   };

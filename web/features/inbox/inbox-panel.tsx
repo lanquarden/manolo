@@ -48,9 +48,12 @@ import {
   type QuestionReceipt,
   type TaskInboxItem,
 } from "@/features/inbox/model";
+import { composeReview, EMPTY_REVIEW, reviewDraftKey, setGeneralNote, type ReviewDraft } from "@/features/inbox/review";
+import { useReviewDrafts } from "@/features/inbox/review-drafts";
 import { formatTime, type TaskItemStatus } from "@/features/tasks/model";
 import { TaskItemForm } from "@/features/tasks/task-item-form";
-import { MockupPreview } from "@/features/inbox/mockup-preview";
+import { bodyTargets, InboxBodyView, useInboxBody } from "@/features/inbox/inbox-body";
+import { ReportReview, REVIEW_DECLINE_BLOCKED } from "@/features/inbox/report-review";
 import { isSignInExpired, SIGN_IN_EXPIRED, workspaceRequest } from "@/lib/workspace-api";
 import { failure, requestStatus } from "@/features/tasks/failure";
 
@@ -187,7 +190,11 @@ function InboxCardItem({
   disabled,
   draft,
   notice,
+  review,
+  reviewPending,
   onDraft,
+  onReview,
+  onReviewPending,
   onToggle,
   onNotice,
   onAnswer,
@@ -201,9 +208,16 @@ function InboxCardItem({
   question?: Question;
   expanded: boolean;
   disabled: boolean;
+  // The answer a Chat question or a Task question is typed into. A Task report's text lives in the review instead.
   draft: string;
   notice: string;
+  // The review of a Task report, shared with the Task detail: the general note and the numbered notes on quoted passages.
+  review: ReviewDraft;
+  // A POST for this item is in flight, from this card or from the Task detail. Both hold their controls shut.
+  reviewPending: boolean;
   onDraft: (text: string) => void;
+  onReview: (change: (current: ReviewDraft) => ReviewDraft) => void;
+  onReviewPending: (sending: boolean) => void;
   onToggle: (open: boolean) => void;
   onNotice: (message: string) => void;
   // Sends a Chat answer through the question store's own receipt route.
@@ -222,7 +236,38 @@ function InboxCardItem({
   const { Icon } = source;
   const open = isOpen(card);
   const taskId = card.taskId;
-  // The full prompt is in the body; the summary shows a preview so a collapsed list is still scannable.
+  // A Task report is reviewed as a whole: the body that is the report, and the numbered notes on quoted passages of it. A
+  // question keeps the plain text and answer field it has always had; a Chat question is its own prompt, and a Task
+  // question's text is its body.
+  const report = card.source === "task" && card.kind === "report";
+  const composed = composeReview(review);
+  // The item's body is read lazily, only while this card is expanded: a closed card costs nothing. A row from before bodies
+  // existed answers with none, and says so in bounded words instead of drawing a blank. Its pictures and diagrams are the
+  // note targets the review offers outside the body.
+  const body = useInboxBody({ taskId: taskId ?? "", itemId: card.id, enabled: expanded });
+  const targets = bodyTargets(body);
+  const bodyView = taskId ? <InboxBodyView itemId={card.id} state={body} taskId={taskId} /> : null;
+  const meta = (
+    <p className="text-xs text-muted-foreground">
+      {card.source === "task" ? (
+        <>
+          {onOpenTask && taskId ? (
+            <button className={LINK_CLASS} onClick={() => onOpenTask(taskId)} type="button">
+              {card.taskTitle ?? "Task"}
+            </button>
+          ) : (
+            <span className="font-medium">{card.taskTitle ?? "Task"}</span>
+          )}
+          {` · ${card.kind === "question" ? "question" : "report"}`}
+        </>
+      ) : (
+        "Asked in Chat"
+      )}
+    </p>
+  );
+  const state = open ? null : <p className="text-xs text-muted-foreground">{CARD_STATE[card.status]}</p>;
+  // The heading is the item's own short description; the body, read when the card opens, is what the owner answers or
+  // reviews. A collapsed list stays scannable because every row is a title.
   return (
     <li data-card={card.key} data-kind={card.kind} data-source={card.source}>
       <details className={CARD_CLASS} open={expanded} onToggle={(event) => onToggle(event.currentTarget.open)}>
@@ -232,43 +277,36 @@ function InboxCardItem({
               <Icon aria-hidden="true" className="size-3.5 shrink-0" />
               {source.label}
             </span>
-            <span className="min-w-0 flex-1 truncate">{card.prompt}</span>
+            <span className="min-w-0 flex-1 truncate">{card.title}</span>
             <CardTime card={card} />
           </span>
         </summary>
         <div className="flex flex-col gap-2 border-t border-border px-3 py-2">
-          <p className="whitespace-pre-wrap break-words text-sm">{card.prompt}</p>
-          <p className="text-xs text-muted-foreground">
-            {card.source === "task" ? (
-              <>
-                {onOpenTask && taskId ? (
-                  <button className={LINK_CLASS} onClick={() => onOpenTask(taskId)} type="button">
-                    {card.taskTitle ?? "Task"}
-                  </button>
-                ) : (
-                  <span className="font-medium">{card.taskTitle ?? "Task"}</span>
-                )}
-                {` · ${card.kind === "question" ? "question" : "report"}`}
-              </>
-            ) : (
-              "Asked in Chat"
-            )}
-          </p>
-          {open ? null : <p className="text-xs text-muted-foreground">{CARD_STATE[card.status]}</p>}
-          {/* A Task item's mockup, when it has one: the same component the Task detail uses, and it reads its payload only
-              when the owner opens it. Chat questions have none, and an item without one shows just its prompt. `active` is
-              this card's own disclosure: a closed card keeps its children in the document, so the card's close is what tells
-              an open preview to stop drawing its stage and fetching its pictures. The preview keeps its payload and its
-              stage, so reopening the card reveals the same preview again. */}
-          {card.source === "task" && card.taskId && card.preview ? (
-            <MockupPreview
-              active={expanded}
-              itemId={card.id}
-              key={`${card.taskId}:${card.id}`}
-              summary={card.preview}
-              taskId={card.taskId}
-            />
-          ) : null}
+          {report ? (
+            // The body is this region's child, so a selection made in the body's text is measured against this item and
+            // nothing else. The quoting controls are drawn by the review, outside the body.
+            <ReportReview
+              disabled={disabled || reviewPending}
+              draft={review}
+              identity={card.taskId ? `${card.taskId}:${card.id}` : card.id}
+              onDraft={onReview}
+              onNotice={onNotice}
+              targets={targets}
+            >
+              {meta}
+              {state}
+              {bodyView}
+            </ReportReview>
+          ) : (
+            <>
+              {card.source === "chat" ? (
+                <p className="whitespace-pre-wrap break-words text-sm">{card.prompt}</p>
+              ) : null}
+              {meta}
+              {state}
+              {bodyView}
+            </>
+          )}
           {open && question ? (
             <QuestionForm
               disabled={disabled}
@@ -281,14 +319,21 @@ function InboxCardItem({
           ) : null}
           {open && card.source === "task" ? (
             <TaskItemForm
-              disabled={disabled}
-              item={{ id: card.id, kind: card.kind, prompt: card.prompt }}
+              answerText={report ? composed.text : undefined}
+              declineBlocked={report && composed.notes > 0 ? REVIEW_DECLINE_BLOCKED : undefined}
+              disabled={disabled || reviewPending}
+              item={{ id: card.id, kind: card.kind, title: card.title }}
               onFailed={onFailed}
               onNotice={onNotice}
               onResponded={onResponded}
-              onValueChange={onDraft}
+              onSendingChange={onReviewPending}
+              onValueChange={
+                report
+                  ? (text) => onReview((current) => setGeneralNote(current, text))
+                  : onDraft
+              }
               taskId={card.taskId ?? ""}
-              value={draft}
+              value={report ? review.general : draft}
             />
           ) : null}
           {!open && card.continuationTurnId && onOpenChat ? (
@@ -306,6 +351,12 @@ function InboxCardItem({
 }
 
 export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged }: InboxPanelProps) {
+  // The workspace's one record of Task review drafts. A draft is keyed by the item it belongs to, so the Task detail and
+  // this card show the same notes, and a re-read, a closed card or a tab switch does not lose them.
+  const reviewDrafts = useReviewDrafts();
+  // The same function object for the life of the provider, so the read below can depend on it without re-reading the Inbox
+  // every time a draft is typed.
+  const pruneReviewDrafts = reviewDrafts.prune;
   const [notes, setNotes] = useState<AgentNote[]>([]);
   const [questions, setQuestions] = useState<Question[] | undefined>(undefined);
   const [taskItems, setTaskItems] = useState<TaskInboxItem[] | undefined>(undefined);
@@ -352,6 +403,12 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged }: InboxPan
     const openKeys = [...openCardKeys(listed.questions), ...openCardKeys(listed.reports)];
     setDrafts((current) => retainByKey(current, openKeys));
     setExpanded((current) => retainByKey(current, listedKeys));
+    // A review draft belongs to an item that is still open. The Inbox lists exactly those, so a draft whose item has closed
+    // - answered, declined or cancelled here or anywhere else - is dropped rather than offered against the next item. A pod
+    // that does not send the list at all says nothing about any item, so nothing is dropped on its word.
+    if (inbox.taskItems !== undefined) {
+      pruneReviewDrafts(new Set(inbox.taskItems.map((item) => reviewDraftKey(item.taskId, item.id))));
+    }
     if (verifyRef.current) {
       verifyRef.current = false;
       setVerify(false);
@@ -361,7 +418,7 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged }: InboxPan
     }
     setLoading(false);
     onCountsChanged?.();
-  }, [onCountsChanged]);
+  }, [onCountsChanged, pruneReviewDrafts]);
 
   const applyInboxError = useCallback((error: unknown) => {
     // An ended sign-in is not something a refresh can fix, so it is named once instead of being wrapped in a retry hint.
@@ -452,43 +509,57 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged }: InboxPan
 
   const controlsDisabled = loading || pending || verify;
 
-  const renderCard = (card: InboxCard, defaultOpenKey: string | undefined) => (
-    <InboxCardItem
-      card={card}
-      disabled={controlsDisabled}
-      draft={drafts[card.key] ?? ""}
-      expanded={cardExpanded(card.key, defaultOpenKey, expanded)}
-      key={card.key}
-      notice={itemNotices[card.id] ?? ""}
-      onAnswer={(body) => {
-        const question = questionsById.get(card.id);
-        if (question) void respondQuestion(question, body);
-      }}
-      onDraft={(text) => setDraft(card.key, text)}
-      onFailed={() => {
-        // The ledger may already hold this response: re-read so a resolved item is not offered again.
-        void load({ silent: true });
-      }}
-      onNotice={(message) => {
-        setItemNotices((current) => ({ ...current, [card.id]: message }));
-      }}
-      onOpenChat={onOpenChat}
-      onOpenTask={onOpenTask}
-      onResponded={(declined) => {
-        // A Task's item leaves the list when its receipt lands, because that list is open items only. The next read
-        // confirms it and nothing re-sends the response; the wording is the receipt's own.
-        setTaskItems((current) => removeTaskItem(current, card.id));
-        setStatus(
-          declined
-            ? "Declined. The Task is queued to continue."
-            : "Answer sent. The Task is queued to resume."
-        );
-        onCountsChanged?.();
-      }}
-      onToggle={(open) => toggleCard(card.key, open, defaultOpenKey)}
-      question={card.source === "chat" ? questionsById.get(card.id) : undefined}
-    />
-  );
+  const renderCard = (card: InboxCard, defaultOpenKey: string | undefined) => {
+    const reviewKey = card.source === "task" && card.taskId ? reviewDraftKey(card.taskId, card.id) : undefined;
+    return (
+      <InboxCardItem
+        card={card}
+        disabled={controlsDisabled}
+        draft={drafts[card.key] ?? ""}
+        expanded={cardExpanded(card.key, defaultOpenKey, expanded)}
+        key={card.key}
+        notice={itemNotices[card.id] ?? ""}
+        onAnswer={(body) => {
+          const question = questionsById.get(card.id);
+          if (question) void respondQuestion(question, body);
+        }}
+        onDraft={(text) => setDraft(card.key, text)}
+        onFailed={() => {
+          // The ledger may already hold this response: re-read so a resolved item is not offered again.
+          void load({ silent: true });
+        }}
+        onNotice={(message) => {
+          setItemNotices((current) => ({ ...current, [card.id]: message }));
+        }}
+        onOpenChat={onOpenChat}
+        onOpenTask={onOpenTask}
+        onResponded={(declined) => {
+          // A Task's item leaves the list when its receipt lands, because that list is open items only. The next read
+          // confirms it and nothing re-sends the response; the wording is the receipt's own.
+          setTaskItems((current) => removeTaskItem(current, card.id));
+          // The response is recorded, so the draft it was composed from is forgotten here rather than left to the next
+          // item: no text of this review can be shown, or sent, against another item.
+          if (reviewKey) reviewDrafts.forget(reviewKey);
+          setStatus(
+            declined
+              ? "Declined. The Task is queued to continue."
+              : "Answer sent. The Task is queued to resume."
+          );
+          onCountsChanged?.();
+        }}
+        onReview={(change) => {
+          if (reviewKey) reviewDrafts.update(reviewKey, change);
+        }}
+        onReviewPending={(sending) => {
+          if (reviewKey) reviewDrafts.setPending(reviewKey, sending);
+        }}
+        onToggle={(open) => toggleCard(card.key, open, defaultOpenKey)}
+        question={card.source === "chat" ? questionsById.get(card.id) : undefined}
+        review={reviewKey ? reviewDrafts.draft(reviewKey) : EMPTY_REVIEW}
+        reviewPending={reviewKey ? reviewDrafts.pending(reviewKey) : false}
+      />
+    );
+  };
 
   return (
     <section className="flex min-h-0 flex-1 flex-col gap-3">
@@ -542,8 +613,8 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged }: InboxPan
               </span>
             </h2>
             <p className="text-xs text-muted-foreground">
-              A Task is paused until you review its report or answer its question. A review note is optional: sending none
-              declines the report.
+              A Task is paused until you review its report or answer its question. Quote a passage to add a numbered note
+              about it; sending no text at all declines the report.
             </p>
             {cards.reports.length === 0 ? (
               <p className="text-xs text-muted-foreground">No reports to review.</p>

@@ -109,9 +109,9 @@ const fullRow = () => ({
   failure: 'F'.repeat(4000), executionId: id(), abortPending: true,
   stopConfirmedAt: new Date(T0).toISOString(), progress: 'P'.repeat(900),
   inboxItem: {
-    id: id(), kind: 'question', prompt: 'Q'.repeat(3000), status: 'open', response: 'R'.repeat(5000),
+    id: id(), kind: 'question', title: 'I'.repeat(400), status: 'open', response: 'R'.repeat(5000),
     respondedAt: new Date(T0).toISOString(), deliveredAt: new Date(T0).toISOString(),
-    preview: { version: 1, frames: 2, title: 'Preview title' }, createdAt: new Date(T0).toISOString(),
+    createdAt: new Date(T0).toISOString(),
   },
 });
 
@@ -119,27 +119,31 @@ const fullRow = () => ({
 // fingerprint, and the exact row field list the producer answers with. A published field that is not declared here - or a
 // declared one that stopped being produced - fails this test rather than a browser.
 test('the contract declares the versioned route and the exact browser row', () => {
-  assert.equal(OWNER_WORKSPACE_VERSION, 1);
+  assert.equal(OWNER_WORKSPACE_VERSION, 2);
   assert.equal(OWNER_WORKSPACE_METHOD, 'GET');
   assert.match(OWNER_WORKSPACE_FINGERPRINT, /^[0-9a-f]{64}$/);
   assert.deepEqual(ownerWorkspaceRoute(OWNER_WORKSPACE_COUNTS_PATH), { route: 'counts' });
   assert.deepEqual(ownerWorkspaceRoute(OWNER_WORKSPACE_TASKS_PATH), { route: 'tasks' });
-  // The Inbox preview's two routes are part of the same namespace and the same pattern language: a 32-hex Task id, the
-  // fixed word `preview`, and one optional 32-hex asset id as the fourth segment. The item is the query parameter, so the
-  // depth a relay forwards never has to grow for a picture.
-  assert.deepEqual(ownerWorkspaceRoute(`${OWNER_WORKSPACE_INBOX_PREFIX}/${'a'.repeat(32)}/preview`),
-    { route: 'inbox-preview', taskId: 'a'.repeat(32) });
-  assert.deepEqual(ownerWorkspaceRoute(`${OWNER_WORKSPACE_INBOX_PREFIX}/${'a'.repeat(32)}/preview/${'b'.repeat(32)}`),
-    { route: 'inbox-preview-asset', taskId: 'a'.repeat(32), assetId: 'b'.repeat(32) });
-  // Any other path is not one of this namespace's routes, and the reserved prefix is claimed as a whole.
-  for (const path of ['/v1/tasks', `${OWNER_WORKSPACE_PREFIX}`, `${OWNER_WORKSPACE_TASKS_PATH}/x`, '/v1/owner-workspacex',
-    `${OWNER_WORKSPACE_INBOX_PREFIX}/${'a'.repeat(32)}`, `${OWNER_WORKSPACE_INBOX_PREFIX}/${'a'.repeat(32)}/preview/${'b'.repeat(32)}/x`,
-    `${OWNER_WORKSPACE_INBOX_PREFIX}/${'A'.repeat(32)}/preview`, `${OWNER_WORKSPACE_INBOX_PREFIX}/not-a-task/preview`]) {
+  // The Inbox item's two reads are part of the same namespace and the same pattern language: a 32-hex Task id, the fixed
+  // word `body` or `assets`, and one 32-hex asset id as the fourth segment for a picture. The item is the query parameter,
+  // so the depth a relay forwards never has to grow for a body or a picture.
+  assert.deepEqual(ownerWorkspaceRoute(`${OWNER_WORKSPACE_INBOX_PREFIX}/${'a'.repeat(32)}/body`),
+    { route: 'inbox-body', taskId: 'a'.repeat(32) });
+  assert.deepEqual(ownerWorkspaceRoute(`${OWNER_WORKSPACE_INBOX_PREFIX}/${'a'.repeat(32)}/assets/${'b'.repeat(32)}`),
+    { route: 'inbox-asset', taskId: 'a'.repeat(32), assetId: 'b'.repeat(32) });
+  // Any other path is not one of this namespace's routes, and the reserved prefix is claimed as a whole. The preview routes
+  // this namespace used to carry are gone rather than aliased, so an old client's path is the same 404 as any other.
+  for (const path of ['/v1/tasks', `${OWNER_WORKSPACE_PREFIX}`, `${OWNER_WORKSPACE_TASKS_PATH}/x`, '/v2/owner-workspacex',
+    '/v1/owner-workspace/counts',
+    `${OWNER_WORKSPACE_INBOX_PREFIX}/${'a'.repeat(32)}`, `${OWNER_WORKSPACE_INBOX_PREFIX}/${'a'.repeat(32)}/preview`,
+    `${OWNER_WORKSPACE_INBOX_PREFIX}/${'a'.repeat(32)}/assets`, `${OWNER_WORKSPACE_INBOX_PREFIX}/${'a'.repeat(32)}/body/${'b'.repeat(32)}`,
+    `${OWNER_WORKSPACE_INBOX_PREFIX}/${'a'.repeat(32)}/assets/${'b'.repeat(32)}/x`, `${OWNER_WORKSPACE_INBOX_PREFIX}/not-a-task/body`]) {
     assert.equal(ownerWorkspaceRoute(path), undefined, path);
   }
   assert.equal(isOwnerWorkspacePath(OWNER_WORKSPACE_PREFIX), true);
   assert.equal(isOwnerWorkspacePath(OWNER_WORKSPACE_TASKS_PATH), true);
-  assert.equal(isOwnerWorkspacePath('/v1/owner-workspacex'), false);
+  assert.equal(isOwnerWorkspacePath('/v2/owner-workspacex'), false);
+  assert.equal(isOwnerWorkspacePath('/v1/owner-workspace/counts'), false, 'the v1 namespace is not this build\'s');
 
   // The row a producer answers with, in the declared order, and every value bounded by the declared caps.
   const row = taskListRow(fullRow());
@@ -150,8 +154,12 @@ test('the contract declares the versioned route and the exact browser row', () =
   assert.equal(row.outcome.length, 2500);
   assert.equal(row.blueprint.revision.length, 64);
   assert.equal(row.originTurnId.length, 128);
-  assert.equal(row.inboxItem.prompt.length, 2000);
-  assert.deepEqual(row.inboxItem.preview, { version: 1, frames: 2, title: 'Preview title' });
+  assert.equal(row.inboxItem.title.length, 120);
+  // The item is its title and its state: the body is a read of its own, and no preview shape survives on the row.
+  assert.deepEqual(Object.keys(row.inboxItem),
+    ['id', 'kind', 'title', 'status', 'response', 'respondedAt', 'deliveredAt', 'createdAt']);
+  assert.equal(row.inboxItem.preview, undefined);
+  assert.equal(row.inboxItem.hasBody, undefined);
   assert.equal(row.input, undefined);
   assert.equal(row.items, undefined);
   assert.equal(row.scope, undefined);
@@ -258,13 +266,15 @@ test('the list and the counts are this owner\'s own, in the browser\'s shape', {
     state(foreign.id, { status: 'done', outcome: 'Their own result.', updated_at: iso() });
 
     // One open question on the blocked Task and one open report on the other owner's Task: both counted, each only for its
-    // own owner, and the question's preview travels as a summary on the row that carries the item.
+    // own owner, and the question's title travels as the summary on the row that carries the item while its body stays a
+    // read of its own.
     const question = id();
-    db.prepare(`INSERT INTO task_inbox_items(id, task_id, kind, prompt, status, created_at, preview) VALUES(?,?,?,?, 'open',?,?)`)
+    db.prepare('INSERT INTO task_inbox_items(id, task_id, kind, title, status, created_at, body) VALUES(?,?,?,?, \'open\',?,?)')
       .run(question, blocked.id, 'question', 'Which date?', iso(),
-        JSON.stringify({ title: 'Which date?', frames: [{ blocks: [{ kind: 'text', text: 'Pick one' }] }] }));
-    db.prepare(`INSERT INTO task_inbox_items(id, task_id, kind, prompt, status, created_at) VALUES(?,?,?,?, 'open',?)`)
-      .run(id(), foreign.id, 'report', 'Their report', iso());
+        JSON.stringify({ version: 1, markdown: 'Pick one', images: [] }));
+    db.prepare('INSERT INTO task_inbox_items(id, task_id, kind, title, status, created_at, body) VALUES(?,?,?,?, \'open\',?,?)')
+      .run(id(), foreign.id, 'report', 'Their report', iso(),
+        JSON.stringify({ version: 1, markdown: 'Their report', images: [] }));
 
     const countsOf = async owner => {
       const response = await call(base, OWNER_WORKSPACE_COUNTS_PATH, { owner });
@@ -309,9 +319,9 @@ test('the list and the counts are this owner\'s own, in the browser\'s shape', {
     assert.equal(activeRows.get(blocked.id).blocked.length, 500);
     assert.equal(activeRows.get(running.id).progress.length, 500);
     assert.equal(activeRows.get(running.id).executionId, runningExecution);
-    // The item a Task row carries is the list's projection: no preview bytes and no prompt the detail read would carry.
+    // The item a Task row carries is the list's projection: no body and no prompt the detail read would carry.
     assert.deepEqual(activeRows.get(blocked.id).inboxItem,
-      { id: question, kind: 'question', prompt: 'Which date?', status: 'open' });
+      { id: question, kind: 'question', title: 'Which date?', status: 'open' });
 
     // The owner's own list is the only list: the other owner's Task appears in neither array.
     const foreignList = await listOf('tester');

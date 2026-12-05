@@ -1,6 +1,6 @@
 // The Next workspace's own read surface, and the one rule for a relay that predates it.
 //
-// The workspace asks `/api/agent-workspace/v1/*` first, because that is the route surface this workspace owns. A relay
+// The workspace asks `/api/agent-workspace/v2/*` first, because that is the route surface this workspace owns. A relay
 // deployed before that surface existed answers the read with a plain 404, and that one answer is the only reason to repeat
 // it on the retained route (`/api/workspace/counts`, `/api/tasks`) with the same query.
 //
@@ -11,7 +11,7 @@
 
 import { requestStatus, workspaceRequest, type WorkspaceRequestOptions } from "./workspace-api.ts";
 
-export const AGENT_WORKSPACE_PREFIX = "/api/agent-workspace/v1";
+export const AGENT_WORKSPACE_PREFIX = "/api/agent-workspace/v2";
 
 export type WorkspaceRoutePair = {
   // The route this workspace asks for first.

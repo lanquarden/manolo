@@ -241,7 +241,7 @@ a design, review, investigation or recommendation - the Task submits it through 
 default; a progress note, a final message or the finish summary is not the deliverable. If the owner already approved
 the substance, a report the owner asked to record says so instead of reopening the decision. For any Task, a material
 ambiguity in scope, target, acceptance criteria, risk or approval is one focused `question` asked before guessing,
-after checking what the existing evidence settles; related open questions travel in that item's single prompt text,
+after checking what the existing evidence settles; related open questions travel in that item's body,
 and small reversible details do not justify a pause. Implementation work keeps its ordinary commit/PR and `finish` path
 unless the owner asks for an Inbox report or review, and an explicit owner instruction may change the routing, for
 example to report in chat only.

@@ -96,7 +96,7 @@ test('parking, settling and cancelling each release the lease', () => {
     assert.equal(ledger().claim_expires, T0 + LEASE);
 
     // A parked Task is waiting for a person, and a person may take a day: nothing may treat that as an expired claim.
-    store.park({ taskId, executionId: claimed.execution_id, kind: 'question', prompt: 'which date?', key: 'park-release', now: T0 + 1_000, submissionId: 'submission-1' });
+    store.park({ taskId, executionId: claimed.execution_id, kind: 'question', title: 'which date?', body: 'which date?', key: 'park-release', now: T0 + 1_000, submissionId: 'submission-1' });
     assert.deepEqual([ledger().status, ledger().claim_expires], ['waiting', null]);
     assert.deepEqual(store.dueLease(T0 + 30 * LEASE), [], 'a parked Task has no live submission to read back');
 

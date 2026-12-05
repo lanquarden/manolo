@@ -121,7 +121,7 @@ test('invariant 3: a settlement records delivery from the child receipt and from
   const claimed = pod.claim();
   const executionId = claimed.execution_id;
   await pod.dispatch(claimed);
-  const item = pod.store.park({ taskId, executionId, kind: 'question', prompt: 'which?', key: 'park-1', now: pod.clock.now, submissionId: 'submission-1' });
+  const item = pod.store.park({ taskId, executionId, kind: 'question', title: 'which?', body: 'which?', key: 'park-1', now: pod.clock.now, submissionId: 'submission-1' });
   pod.store.respond(pod.scope, item.itemId, 'Tuesday', pod.clock.now);
   assert.equal(pod.store.inboxItem(item.itemId).delivered_at, null);
   assert.equal(pod.store.inboxItem(item.itemId).status, 'answered');
@@ -140,7 +140,7 @@ test('invariant 3: a settlement records delivery from the child receipt and from
   const otherClaim = pod.claim();
   const otherExecution = otherClaim.execution_id;
   await pod.dispatch(otherClaim);
-  const park = pod.store.park({ taskId: other, executionId: otherExecution, kind: 'report', prompt: 'review', key: 'park-2', now: pod.clock.now, submissionId: pod.row(other).admitted_submission_id });
+  const park = pod.store.park({ taskId: other, executionId: otherExecution, kind: 'report', title: 'review', body: 'review', key: 'park-2', now: pod.clock.now, submissionId: pod.row(other).admitted_submission_id });
   pod.store.respond(pod.scope, park.itemId, 'looks good', pod.clock.now);
   const queued = pod.store.claim(pod.clock.now);
   assert.deepEqual([queued.execution_kind, pod.row(other).status], ['resume', 'running']);
@@ -159,7 +159,7 @@ test('invariant 3: a settlement records delivery from the child receipt and from
   const thirdClaim = pod.claim();
   const thirdExecution = thirdClaim.execution_id;
   await pod.dispatch(thirdClaim);
-  const carried = pod.store.park({ taskId: third, executionId: thirdExecution, kind: 'question', prompt: 'q', key: 'park-3', now: pod.clock.now, submissionId: pod.row(third).admitted_submission_id });
+  const carried = pod.store.park({ taskId: third, executionId: thirdExecution, kind: 'question', title: 'q', body: 'q', key: 'park-3', now: pod.clock.now, submissionId: pod.row(third).admitted_submission_id });
   pod.store.respond(pod.scope, carried.itemId, 'yes', pod.clock.now);
   const thirdResumed = pod.store.claim(pod.clock.now);
   assert.equal(thirdResumed.execution_id, thirdExecution);
@@ -325,7 +325,7 @@ test('settle replay: answered by its own receipt, refusing silence, an admission
   const first = pod.claim();
   pod.store.recordAdmission({ taskId, executionId: first.execution_id, submissionId: 'submission-1', now: pod.clock.now });
   const parked = pod.store.park({
-    taskId, executionId: first.execution_id, kind: 'question', prompt: 'Which?', key: 'i-1', submissionId: 'submission-1',
+    taskId, executionId: first.execution_id, kind: 'question', title: 'Which?', body: 'Which?', key: 'i-1', submissionId: 'submission-1',
     now: pod.clock.now,
   });
   pod.store.respond(pod.scope, parked.itemId, 'That one', pod.clock.now);
@@ -395,7 +395,7 @@ test('invariant 8b: an answered Task whose execution record is gone fails instea
   const executionId = claimed.execution_id;
   await pod.dispatch(claimed);
   const parked = pod.store.park({
-    taskId, executionId, kind: 'question', prompt: 'which date?', key: 'park-lost', now: pod.clock.now,
+    taskId, executionId, kind: 'question', title: 'which date?', body: 'which date?', key: 'park-lost', now: pod.clock.now,
     submissionId: pod.row(taskId).admitted_submission_id,
   });
   pod.store.respond(pod.scope, parked.itemId, 'Tuesday', pod.clock.now);

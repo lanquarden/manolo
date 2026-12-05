@@ -16,7 +16,7 @@
 - [Worker tools and integrations](worker-tools.md) — shell and file access, Chromium, MCP, and SSH workspace targets.
 - [Global context](global-context.md) — manage an agent's `AGENTS.md` and skills.
 - [Conversation context cut](conversation-context.md) — how a large-window Conversation evicts its oldest turns instead of summarising them.
-- [Inbox mockup previews](tasks/inbox-previews.md) — the static, non-executable preview a Task can attach to a report: text blocks, a labelled before/after pair of screenshots per stage, and a bounded Mermaid diagram.
+- [Write an Inbox item](tasks/tools.md#write-an-inbox-item) — post a question or report with Markdown, diagrams, and images.
 - [Task Blueprints and workspaces](tasks/blueprints.md) — pin instructions, tools, models, and repositories.
 - [GitHub policy](tasks/github-policy.md) — allowed destinations and Task branch handoff.
 

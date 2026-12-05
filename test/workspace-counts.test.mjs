@@ -64,7 +64,7 @@ test('running and paused are disjoint aggregates, and queued, scheduled and fini
     const claimedWaiting = store.claim(T0);
     assert.equal(claimedWaiting.id, waiting.id);
     store.recordAdmission({ taskId: waiting.id, executionId: claimedWaiting.execution_id, submissionId: 'submission-1', now: T0 });
-    store.park({ taskId: waiting.id, executionId: claimedWaiting.execution_id, kind: 'question', prompt: 'Which?', key: 'i-1', submissionId: 'submission-1' });
+    store.park({ taskId: waiting.id, executionId: claimedWaiting.execution_id, kind: 'question', title: 'Which?', body: 'Which?', key: 'i-1', submissionId: 'submission-1' });
 
     // Genuinely blocked: still running in the ledger, but with a reason the owner cannot act on, so it is paused - and it
     // must not also be counted as running.
@@ -112,7 +112,7 @@ test('open Inbox items are counted by kind, open only, and never across scopes',
     const claimedQuestion = store.claim(T0);
     store.recordAdmission({ taskId: answerable.id, executionId: claimedQuestion.execution_id, submissionId: 'submission-1', now: T0 });
     const openQuestion = store.park({
-      taskId: answerable.id, executionId: claimedQuestion.execution_id, kind: 'question', prompt: 'Which day?',
+      taskId: answerable.id, executionId: claimedQuestion.execution_id, kind: 'question', title: 'Which day?', body: 'Which day?',
       key: 'i-question', submissionId: 'submission-1', now: T0,
     });
 
@@ -121,7 +121,7 @@ test('open Inbox items are counted by kind, open only, and never across scopes',
     assert.equal(claimedReport.id, reviewing.id);
     store.recordAdmission({ taskId: reviewing.id, executionId: claimedReport.execution_id, submissionId: 'submission-2', now: T0 });
     const openReport = store.park({
-      taskId: reviewing.id, executionId: claimedReport.execution_id, kind: 'report', prompt: 'Review this.',
+      taskId: reviewing.id, executionId: claimedReport.execution_id, kind: 'report', title: 'Review this.', body: 'Review this.',
       key: 'i-report', submissionId: 'submission-2', now: T0,
     });
 
@@ -132,7 +132,7 @@ test('open Inbox items are counted by kind, open only, and never across scopes',
     assert.equal(claimedAnother.id, another.id);
     store.recordAdmission({ taskId: another.id, executionId: claimedAnother.execution_id, submissionId: 'submission-3', now: T0 });
     store.park({
-      taskId: another.id, executionId: claimedAnother.execution_id, kind: 'report', prompt: 'And this.',
+      taskId: another.id, executionId: claimedAnother.execution_id, kind: 'report', title: 'And this.', body: 'And this.',
       key: 'i-report-2', submissionId: 'submission-3', now: T0,
     });
     assert.deepEqual(store.openItemCounts(scope), { questions: 1, reports: 2 });

@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { RELAY_ENV } from '../fixtures/admission.mjs';
 
 // The relay's half of the delegated owner-workspace API: one reserved browser prefix, `/api/agent-workspace/`, that maps a
-// canonical `/v1/<segments>` read onto the worker's `/v1/owner-workspace/<segments>` namespace. The relay knows no route and
+// canonical `/v2/<segments>` read onto the worker's `/v2/owner-workspace/<segments>` namespace. The relay knows no route and
 // no parameter name, so a test cannot assert a schema here - it asserts the translation, the credential, the bounds and the
 // status semantics. Each pod below is synthetic: nothing starts a real worker or touches a real ledger.
 //
@@ -69,7 +69,7 @@ function pod({ owner, counts = COUNTS_BODY, tasks = TASKS_BODY }) {
     if (state.mode === 'broken') return send({ error: 'boom' }, 500);
     if (state.mode === 'bad-request') return send({ error: 'bad_query' }, 400);
     if (state.mode === 'redirect') {
-      res.writeHead(302, { location: '/v1/owner-workspace/counts' });
+      res.writeHead(302, { location: '/v2/owner-workspace/counts' });
       return res.end();
     }
     if (state.mode === 'list') return send([{ marker: 'a-list' }]);
@@ -82,9 +82,9 @@ function pod({ owner, counts = COUNTS_BODY, tasks = TASKS_BODY }) {
     if (url.pathname === '/v1/tasks') return send(state.tasks);
     // One route under the worker's own namespace that the pod does not have, so "reach the worker and be its 404" is
     // distinguishable from "never forwarded".
-    if (url.pathname === '/v1/owner-workspace/absent/route') return send({ error: 'not_found' }, 404);
+    if (url.pathname === '/v2/owner-workspace/absent/route') return send({ error: 'not_found' }, 404);
     // Everything else in the namespace is the pod's to answer: it echoes what it received and adds nothing else.
-    if (url.pathname.startsWith('/v1/owner-workspace/')) {
+    if (url.pathname.startsWith('/v2/owner-workspace/')) {
       return send({ route: url.pathname, query: url.search, delegated: WORKER_MARKER });
     }
     return send({ error: 'not_found' }, 404);
@@ -92,7 +92,7 @@ function pod({ owner, counts = COUNTS_BODY, tasks = TASKS_BODY }) {
   return {
     server, seen, state,
     // The delegated namespace only, so a probe, a legacy read or a route that never arrived cannot satisfy an assertion.
-    delegated: () => seen.filter(entry => entry.path.startsWith('/v1/owner-workspace/')),
+    delegated: () => seen.filter(entry => entry.path.startsWith('/v2/owner-workspace/')),
     owner,
   };
 }
@@ -166,17 +166,17 @@ test('a delegated read reaches the owner’s worker as the relay, answers its ob
 
   // 1. The browser's own headers are noise, and none of them is carried across. It names another owner in the very header the
   // relay asserts, so an inherited value would be visible here rather than inferred.
-  const counts = await read(base, '/api/agent-workspace/v1/counts', {
+  const counts = await read(base, '/api/agent-workspace/v2/counts', {
     headers: {
       cookie: 'manolo_session=forged', 'x-manolo-owner': 'other', 'x-manolo-admission': 'forged',
       'x-manolo-approval': 'forged', 'content-type': 'text/plain; charset=utf-8', accept: 'text/html',
     },
   });
   assert.equal(counts.status, 200);
-  assert.deepEqual(counts.body, { route: '/v1/owner-workspace/counts', query: '', delegated: WORKER_MARKER },
+  assert.deepEqual(counts.body, { route: '/v2/owner-workspace/counts', query: '', delegated: WORKER_MARKER },
     'the worker’s own object is the answer');
   assert.deepEqual(primary.delegated().map(entry => [entry.method, entry.path, entry.search, entry.owner]),
-    [['GET', '/v1/owner-workspace/counts', '', 'owner']]);
+    [['GET', '/v2/owner-workspace/counts', '', 'owner']]);
   const first = primary.delegated()[0];
   assert.equal(first.authorization, `Bearer ${PRIMARY_TOKEN}`, 'the read is authenticated as the owning agent, not as the browser');
   assert.equal(first.headers.cookie, undefined, 'no browser cookie is forwarded');
@@ -186,7 +186,7 @@ test('a delegated read reaches the owner’s worker as the relay, answers its ob
   assert.equal(primary.seen.length, 1, 'one browser read is one worker read');
 
   // 2. The other owner's read goes to that owner's own worker, with that worker's token and that owner asserted.
-  const otherCounts = await read(base, '/api/agent-workspace/v1/counts', { auth: OTHER });
+  const otherCounts = await read(base, '/api/agent-workspace/v2/counts', { auth: OTHER });
   assert.equal(otherCounts.status, 200);
   assert.equal(secondary.delegated()[0].authorization, `Bearer ${SECONDARY_TOKEN}`);
   assert.equal(secondary.delegated()[0].owner, 'other');
@@ -201,9 +201,9 @@ test('a delegated read reaches the owner’s worker as the relay, answers its ob
   assert.deepEqual(legacyTasks.body, { active: [], history: [], historyCursor: '9', blueprints: ['house'] });
 
   // 4. The prefix is behind the same owner check as every other API read: no session, no delegation.
-  assert.equal((await read(base, '/api/agent-workspace/v1/counts', { auth: null })).status, 401);
+  assert.equal((await read(base, '/api/agent-workspace/v2/counts', { auth: null })).status, 401);
   assert.deepEqual(primary.delegated().map(entry => entry.path),
-    ['/v1/owner-workspace/counts'],
+    ['/v2/owner-workspace/counts'],
     'the anonymous read was refused before a worker was addressed');
 });
 
@@ -217,13 +217,13 @@ test('a canonical read the relay has never heard of is translated as-is and answ
   // 1. A two-segment route with a query of its own: the segments are carried over unchanged and the parameters keep their
   // meaning - order, repeats, empty values and encoded spaces - through the relay's canonical serialization.
   const query = '?since=2024-01-01&limit=20&tag=a+b&tag=c&text=hello%20world&flag=';
-  const read1 = await read(base, `/api/agent-workspace/v1/history/page-2${query}`);
+  const read1 = await read(base, `/api/agent-workspace/v2/history/page-2${query}`);
   assert.equal(read1.status, 200);
-  assert.equal(read1.body.route, '/v1/owner-workspace/history/page-2');
+  assert.equal(read1.body.route, '/v2/owner-workspace/history/page-2');
   assert.equal(read1.body.query, '?since=2024-01-01&limit=20&tag=a+b&tag=c&text=hello+world&flag=');
   assert.equal(read1.body.delegated, WORKER_MARKER);
   const reached = primary.delegated()[0];
-  assert.equal(reached.path, '/v1/owner-workspace/history/page-2');
+  assert.equal(reached.path, '/v2/owner-workspace/history/page-2');
   assert.equal(reached.search, '?since=2024-01-01&limit=20&tag=a+b&tag=c&text=hello+world&flag=');
   const forwarded = new URLSearchParams(reached.search);
   assert.deepEqual(forwarded.getAll('tag'), ['a b', 'c'], 'repeated parameters keep their values and their order');
@@ -233,24 +233,24 @@ test('a canonical read the relay has never heard of is translated as-is and answ
 
   // 2. The relay has no filter vocabulary of its own: a parameter it has never seen, and a value it would once have refused,
   // are both the worker's to interpret.
-  const unknown = await read(base, '/api/agent-workspace/v1/tasks?status=bogus&unknown=1&limit=1000');
+  const unknown = await read(base, '/api/agent-workspace/v2/tasks?status=bogus&unknown=1&limit=1000');
   assert.equal(unknown.status, 200, 'an unknown filter is not the relay’s refusal');
   assert.equal(primary.delegated()[1].search, '?status=bogus&unknown=1&limit=1000');
 
   // 3. The depth and segment-length bounds are the fixed ones, and a read at those bounds still reaches the worker.
   const deep = `/${'a'.repeat(32)}/b/c/d`;
-  const deepRead = await read(base, `/api/agent-workspace/v1${deep}`);
+  const deepRead = await read(base, `/api/agent-workspace/v2${deep}`);
   assert.equal(deepRead.status, 200);
-  assert.equal(deepRead.body.route, `/v1/owner-workspace${deep}`);
+  assert.equal(deepRead.body.route, `/v2/owner-workspace${deep}`);
 
   // 4. A route the worker does not have is the worker's 404, and it is still the worker that said so.
-  const absent = await read(base, '/api/agent-workspace/v1/absent/route');
+  const absent = await read(base, '/api/agent-workspace/v2/absent/route');
   assert.equal(absent.status, 404);
   assert.deepEqual(primary.delegated().map(entry => entry.path), [
-    '/v1/owner-workspace/history/page-2',
-    '/v1/owner-workspace/tasks',
-    `/v1/owner-workspace${deep}`,
-    '/v1/owner-workspace/absent/route',
+    '/v2/owner-workspace/history/page-2',
+    '/v2/owner-workspace/tasks',
+    `/v2/owner-workspace${deep}`,
+    '/v2/owner-workspace/absent/route',
   ], 'the canonical unknown route was forwarded, and only its worker answered 404');
 });
 
@@ -264,22 +264,24 @@ test('a malformed namespace, an unsupported version or any other method never re
   const refused = [
     '/api/agent-workspace',
     '/api/agent-workspace/',
-    '/api/agent-workspace/v1',
-    '/api/agent-workspace/v1/',
-    '/api/agent-workspace/v2/counts',
-    '/api/agent-workspace/v1.1/counts',
+    '/api/agent-workspace/v2',
+    '/api/agent-workspace/v2/',
+    // The version this build does not speak, in both directions: the one it moved off (v1) and the one it never had (v3).
+    '/api/agent-workspace/v1/counts',
+    '/api/agent-workspace/v3/counts',
+    '/api/agent-workspace/v2.1/counts',
     '/api/agent-workspace/V1/counts',
-    '/api/agent-workspace/v1/Counts',
-    '/api/agent-workspace/v1/counts/',
-    '/api/agent-workspace/v1//counts',
-    '/api/agent-workspace/v1/%2e%2e/counts',
-    '/api/agent-workspace/v1/counts%2f..%2ftasks',
-    '/api/agent-workspace/v1/counts.x',
-    '/api/agent-workspace/v1/counts_x',
-    '/api/agent-workspace/v1/-counts',
-    `/api/agent-workspace/v1/${'a'.repeat(33)}`,
-    '/api/agent-workspace/v1/a/b/c/d/e',
-    '/api/agent-workspace/v1/a/b/c/d/e/f',
+    '/api/agent-workspace/v2/Counts',
+    '/api/agent-workspace/v2/counts/',
+    '/api/agent-workspace/v2//counts',
+    '/api/agent-workspace/v2/%2e%2e/counts',
+    '/api/agent-workspace/v2/counts%2f..%2ftasks',
+    '/api/agent-workspace/v2/counts.x',
+    '/api/agent-workspace/v2/counts_x',
+    '/api/agent-workspace/v2/-counts',
+    `/api/agent-workspace/v2/${'a'.repeat(33)}`,
+    '/api/agent-workspace/v2/a/b/c/d/e',
+    '/api/agent-workspace/v2/a/b/c/d/e/f',
   ];
   for (const path of refused) {
     const answer = await read(base, path);
@@ -289,21 +291,21 @@ test('a malformed namespace, an unsupported version or any other method never re
   // A mutation has no route at all here, with or without the workspace's own mutation header. An unknown name stays a 404
   // whatever the method: only a read that exists is a method refusal.
   for (const method of ['POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']) {
-    const answer = await read(base, '/api/agent-workspace/v1/counts', { method });
+    const answer = await read(base, '/api/agent-workspace/v2/counts', { method });
     assert.equal(answer.status, 405, `${method} must be refused`);
     assert.equal(answer.headers.get('allow'), 'GET');
   }
   // The relay cannot know which names the worker serves, so the method rule is the namespace's: every canonical read is
   // GET-only, and a non-GET never becomes a forwarding decision at all.
-  assert.equal((await read(base, '/api/agent-workspace/v1/turns', { method: 'POST' })).status, 405);
-  assert.equal((await read(base, '/api/agent-workspace/v1/tasks', {
+  assert.equal((await read(base, '/api/agent-workspace/v2/turns', { method: 'POST' })).status, 405);
+  assert.equal((await read(base, '/api/agent-workspace/v2/tasks', {
     method: 'POST', headers: { 'x-manolo-request': '1' },
   })).status, 405, 'the mutation header does not open a read that is GET-only');
   assert.equal(primary.delegated().length, 0, 'no refused path reached the worker');
   assert.equal(secondary.delegated().length, 0);
 
   // The same prefix still answers a valid read, so the refusals above refused the path rather than the surface.
-  assert.equal((await read(base, '/api/agent-workspace/v1/counts')).status, 200);
+  assert.equal((await read(base, '/api/agent-workspace/v2/counts')).status, 200);
   assert.equal(primary.delegated().length, 1);
 });
 
@@ -317,24 +319,24 @@ test('the delegated query is bounded, canonicalized, and cannot carry a header o
   // 1. The raw query is bounded at 2048 characters: one over is refused here and never forwarded.
   const longest = `?t=${'a'.repeat(2045)}`;
   assert.equal(longest.length, 2048);
-  assert.equal((await read(base, `/api/agent-workspace/v1/tasks${longest}`)).status, 200);
+  assert.equal((await read(base, `/api/agent-workspace/v2/tasks${longest}`)).status, 200);
   assert.equal(primary.delegated()[0].search.length, 2048, 'the bound is the length, and the bound itself is allowed');
-  assert.equal((await read(base, `/api/agent-workspace/v1/tasks${longest}a`)).status, 414,
+  assert.equal((await read(base, `/api/agent-workspace/v2/tasks${longest}a`)).status, 414,
     'one character over the bound is refused');
   assert.equal(primary.delegated().length, 1, 'the over-long query was never forwarded');
 
   // 2. A lone `?` is no query, and a valueless key keeps its empty value.
-  assert.equal((await read(base, '/api/agent-workspace/v1/tasks?')).body.query, '');
-  assert.equal((await read(base, '/api/agent-workspace/v1/tasks?flag')).body.query, '?flag=');
+  assert.equal((await read(base, '/api/agent-workspace/v2/tasks?')).body.query, '');
+  assert.equal((await read(base, '/api/agent-workspace/v2/tasks?flag')).body.query, '?flag=');
 
   // 3. A CRLF in a parameter stays a parameter value: the canonical encoding is what the worker receives, and no header is
   // born from browser input.
-  const injected = await read(base, '/api/agent-workspace/v1/tasks?a=1%0d%0aX-Evil:%201');
+  const injected = await read(base, '/api/agent-workspace/v2/tasks?a=1%0d%0aX-Evil:%201');
   assert.equal(injected.status, 200);
   assert.equal(injected.body.query, '?a=1%0D%0AX-Evil%3A+1');
   const last = primary.delegated().at(-1);
   assert.equal(last.headers['x-evil'], undefined, 'no header is synthesized from a parameter');
-  assert.equal(last.path, '/v1/owner-workspace/tasks', 'no parameter can change the forwarded path');
+  assert.equal(last.path, '/v2/owner-workspace/tasks', 'no parameter can change the forwarded path');
   assert.equal(new URLSearchParams(last.search).get('a'), '1\r\nX-Evil: 1');
 });
 
@@ -342,7 +344,7 @@ test('a worker refusal is an outage here, never a browser sign-in', { timeout: 6
   const primary = await startPod(t, { owner: 'owner' });
   const secondary = await startPod(t, { owner: 'other' });
   const { base } = await startRelay(t, { primary, secondary });
-  const counts = () => read(base, '/api/agent-workspace/v1/counts');
+  const counts = () => read(base, '/api/agent-workspace/v2/counts');
 
   // The relay's own credential or owner assertion being refused is this process's problem: the browser is signed in and must
   // not be sent back to /login, so neither the status nor a challenge header is forwarded.
@@ -381,23 +383,23 @@ test('every delegated read shares one 1 MiB cap', { timeout: 60_000 }, async t =
 
   // A body over the cap never becomes a body here: the read is what refuses it, whatever the route.
   primary.state.mode = 'huge';
-  for (const path of ['/api/agent-workspace/v1/counts', '/api/agent-workspace/v1/history/page-2']) {
+  for (const path of ['/api/agent-workspace/v2/counts', '/api/agent-workspace/v2/history/page-2']) {
     assert.equal((await read(base, path)).status, 503, `${path} over the cap is refused`);
   }
   // A large but legal answer is still an answer: the cap is the legacy 1 MiB, not one of the relay's smaller defaults.
   primary.state.mode = 'large';
-  assert.equal((await read(base, '/api/agent-workspace/v1/counts')).status, 200);
-  assert.equal((await read(base, '/api/agent-workspace/v1/history/page-2')).status, 200);
+  assert.equal((await read(base, '/api/agent-workspace/v2/counts')).status, 200);
+  assert.equal((await read(base, '/api/agent-workspace/v2/history/page-2')).status, 200);
 });
 
 test('an agent that hosts no work sessions has no delegated surface', { timeout: 60_000 }, async t => {
   const primary = await startPod(t, { owner: 'owner' });
   const secondary = await startPod(t, { owner: 'other' });
   const { base } = await startRelay(t, { primary, secondary, agents: ['primary'] });
-  assert.equal((await read(base, '/api/agent-workspace/v1/counts', { auth: OTHER })).status, 404,
+  assert.equal((await read(base, '/api/agent-workspace/v2/counts', { auth: OTHER })).status, 404,
     'the other owner’s agent hosts no work sessions, so the read does not exist for it');
-  assert.equal((await read(base, '/api/agent-workspace/v1/history/page-2', { auth: OTHER })).status, 404);
+  assert.equal((await read(base, '/api/agent-workspace/v2/history/page-2', { auth: OTHER })).status, 404);
   assert.equal(secondary.delegated().length, 0, 'and its worker was never asked');
   // The agent that does host them still answers, so the 404 above is the policy and not the prefix.
-  assert.equal((await read(base, '/api/agent-workspace/v1/counts')).status, 200);
+  assert.equal((await read(base, '/api/agent-workspace/v2/counts')).status, 200);
 });

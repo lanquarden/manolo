@@ -21,11 +21,11 @@ function install(t, options) {
 
 test('the preferred and retained route names are the contract, spelled in one place', () => {
   assert.deepEqual(COUNTS_ROUTE, {
-    path: '/api/agent-workspace/v1/counts',
+    path: '/api/agent-workspace/v2/counts',
     fallbackPath: '/api/workspace/counts',
   });
   assert.deepEqual(TASKS_ROUTE, {
-    path: '/api/agent-workspace/v1/tasks',
+    path: '/api/agent-workspace/v2/tasks',
     fallbackPath: '/api/tasks',
   });
 });
