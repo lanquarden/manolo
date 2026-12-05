@@ -580,6 +580,10 @@ const taskItemView = item => {
     ...(clipText(item.respondedAt, 40) !== undefined && { respondedAt: item.respondedAt.slice(0, 40) }),
     ...(clipText(item.deliveredAt, 40) !== undefined && { deliveredAt: item.deliveredAt.slice(0, 40) }),
     ...(preview && { preview }),
+    // The item's own optional Markdown body is a read of its own, so a forwarded row carries only the fact that it has one.
+    // It is passed through as a bare `true` and never as text: a list, a detail or the artwork's own projection has nothing
+    // of the body to forward, and a worker that does not know the flag simply never sends it.
+    ...(item.hasBody === true && { hasBody: true }),
     ...(clipText(item.createdAt, 40) !== undefined && { createdAt: item.createdAt.slice(0, 40) }),
   };
 };
@@ -635,6 +639,7 @@ function relayTaskItems(payload) {
       id: item.id, taskId: item.taskId, taskTitle: clipText(item.taskTitle, MAX_TASK_TITLE) ?? '',
       kind: item.kind, prompt: item.prompt.slice(0, MAX_TASK_PROMPT), createdAt: item.createdAt.slice(0, 40),
       ...(preview && { preview }),
+      ...(item.hasBody === true && { hasBody: true }),
     }];
   });
 }

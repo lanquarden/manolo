@@ -68,6 +68,9 @@ export type TaskItem = {
   createdAt?: string;
   // The reference to this item's mockup preview, when the Task attached one. The preview itself is a read of its own.
   preview?: PreviewSummary;
+  // Optional and additive: the item has a rich Markdown body, read lazily from `…/inbox/{taskId}/body?item={itemId}`. A pod
+  // that does not send it leaves the prompt as the whole item, exactly as before.
+  hasBody?: true;
 };
 
 export type ProgressNote = { note: string; at: string };
@@ -182,6 +185,8 @@ export function parseTaskItem(raw: unknown): TaskItem | undefined {
     createdAt: historicalText(raw.createdAt),
     // A summary this build does not recognise is no preview: the item's prompt is still the whole item.
     preview: parsePreviewSummary(raw.preview),
+    // Only a literal `true` announces a body; anything else is "the prompt is the whole item".
+    ...(raw.hasBody === true && { hasBody: true as const }),
   };
 }
 

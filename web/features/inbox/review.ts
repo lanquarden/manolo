@@ -14,13 +14,24 @@
 // The relay refuses a Task answer longer than 4000 UTF-16 units, and the worker input ceiling is the same.
 export const REVIEW_INPUT_LIMIT = 4000;
 
+// The most of one passage a note carries into the answer. A rich body block can be several times the whole budget, and a
+// quote the owner cannot edit would otherwise make the review unsendable on its own; so the quote is bounded when the note
+// is added and the composed line says it is an excerpt. What is bounded is the *Task's words*, never the owner's note: the
+// note's own text is carried whole and the form refuses an over-long answer rather than cutting it.
+export const MAX_QUOTE = 500;
+
 export type ReviewQuote = {
-  // `report` for the item's own text, `preview:<frame>:<block>` and `preview:<frame>:<block>:<item>` for a preview block.
+  // `report` for the item's own text, `body:<n>` for a block of its rich body, `body:image:<n>` / `body:diagram:<n>` for a
+  // whole picture or diagram, and `preview:<frame>:<block>` / `preview:<frame>:<block>:<item>` for a preview block.
   blockId: string;
   start: number;
   end: number;
-  // The covered text, trimmed, exactly as `start`/`end` name it.
+  // The covered text, trimmed, exactly as `start`/`end` name it - or, when `excerpt` is set, the bounded part of it that the
+  // composed answer carries.
   quote: string;
+  // Whether `quote` is a leading excerpt of the passage rather than all of it. Nothing is cut silently: the composed line
+  // says so.
+  excerpt?: true;
 };
 
 export type ReviewNote = { id: string; text: string; quote?: ReviewQuote };
@@ -49,6 +60,19 @@ export function reviewDraftKey(taskId: string, itemId: string): string {
 export function blockLocation(blockId: string): string {
   if (blockId === "report") return "the report text";
   const parts = blockId.split(":");
+  if (parts[0] === "body") {
+    const at = (index: number) => {
+      const value = Number(parts[index]);
+      return Number.isInteger(value) && value >= 0 ? value : undefined;
+    };
+    // A rich body block is a position in the body this build drew, in the order it drew them.
+    if (parts.length === 2 && at(1) !== undefined) return `the report text, block ${at(1)! + 1}`;
+    // A whole picture or diagram is a labelled target: the note's quote is its alt text or title.
+    if (parts.length === 3 && (parts[1] === "image" || parts[1] === "diagram") && at(2) !== undefined) {
+      return `the report ${parts[1]} ${at(2)! + 1}`;
+    }
+    return "a quoted passage";
+  }
   if (parts[0] !== "preview") return "a quoted passage";
   const frame = Number(parts[1]);
   const block = Number(parts[2]);
@@ -91,9 +115,28 @@ function nextNoteId(notes: readonly ReviewNote[]): string {
   return String(highest + 1);
 }
 
+// The bounded form of one quote: at most `MAX_QUOTE` UTF-16 units, marked as an excerpt when anything was left out. The
+// ellipsis is part of the quote the answer carries, so what the Task reads is exactly what the owner saw.
+export function boundQuote(quote: { blockId: string; start: number; end: number; quote: string }): ReviewQuote {
+  if (quote.quote.length <= MAX_QUOTE) return quote;
+  const cut = quote.quote.slice(0, MAX_QUOTE - 1).trimEnd();
+  return { ...quote, quote: `${cut}\u2026`, excerpt: true };
+}
+
+// A quote becomes a numbered note. The passage is bounded here rather than at send time, so the note the owner sees is the
+// note that will be sent.
 export function addQuoteNote(draft: ReviewDraft, quote: ReviewQuote): ReviewDraft {
-  const note: ReviewNote = { id: nextNoteId(draft.notes), text: "", quote };
+  const note: ReviewNote = { id: nextNoteId(draft.notes), text: "", quote: boundQuote(quote) };
   return { ...draft, notes: [...draft.notes, note] };
+}
+
+// A note about a whole picture or diagram: the target is its own label (the picture's alt text, or the diagram's title), and
+// the place it belongs to is the id the renderer minted for it. There is no text range to measure - the owner selected
+// nothing - and the label is what the composed answer quotes, identified by `blockLocation`.
+export function addTargetNote(draft: ReviewDraft, blockId: string, label: string): ReviewDraft {
+  const text = label.trim();
+  if (!text) return draft;
+  return addQuoteNote(draft, { blockId, start: 0, end: text.length, quote: text });
 }
 
 export function setNoteText(draft: ReviewDraft, id: string, text: string): ReviewDraft {
@@ -117,7 +160,8 @@ export function composeReview(draft: ReviewDraft): ComposedReview {
     .filter((note) => note.text.length > 0 || note.quote !== undefined)
     .map((note, index) => {
       if (!note.quote) return `${index + 1}. ${note.text}`;
-      const line = `${index + 1}. \u201c${note.quote.quote}\u201d (${blockLocation(note.quote.blockId)})`;
+      const place = `${blockLocation(note.quote.blockId)}${note.quote.excerpt ? "; an excerpt" : ""}`;
+      const line = `${index + 1}. \u201c${note.quote.quote}\u201d (${place})`;
       return note.text.length > 0 ? `${line}\n   ${note.text}` : line;
     });
   const parts: string[] = [];

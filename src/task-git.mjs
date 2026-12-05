@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { copyFile, link, mkdir, readdir, readFile, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -29,6 +29,13 @@ async function git(args, cwd) {
 }
 
 const hash = value => createHash('sha256').update(value).digest('hex');
+// A trusted base directory, canonicalized once. `realpathSync` is only ever called on the operator's configured data
+// directory (never on a value read back from a Task record), so a symlinked `/data` or a temp root resolves here and every
+// path this service generates is then already canonical. A base that does not exist yet keeps its resolved form.
+function canonicalBase(dataDir) {
+  const resolved = resolve(dataDir);
+  try { return realpathSync(resolved); } catch { return resolved; }
+}
 const inside = (path, root) => path === root || path.startsWith(root.endsWith('/') ? root : `${root}/`);
 // `symbolic-ref --short` cannot shorten a branch that shares its name with a tag and then reports `heads/task/<id>`.
 // Identity is therefore compared on the full ref; the shortened form is only kept as human recovery metadata.
@@ -69,6 +76,11 @@ async function headIsProvenWorktree(path, { branch }) {
  */
 export function openTaskGit({ dataDir }) {
   const root = resolve(dataDir);
+  // The image root is the *canonical* form of the same trusted base, used for nothing but the workspace root an Inbox body's
+  // picture is read from. It is separate on purpose: a configured data directory that is itself a symlink must keep every
+  // existing behaviour (records, worktrees, Git stores and their recorded paths are all the logical `root`), while the read
+  // needs a root that is already canonical so `realpathSync(root) === root` can hold.
+  const imageBase = canonicalBase(dataDir);
   const reposDir = join(root, 'task-repos');
   const worktreesDir = join(root, 'task-worktrees');
   const scratchDir = join(root, 'task-workspaces');
@@ -83,6 +95,32 @@ export function openTaskGit({ dataDir }) {
   const metaPath = taskId => join(worktreesDir, `${taskId}.json`);
   const worktreePath = taskId => join(worktreesDir, taskId);
   const scratchPath = taskId => join(scratchDir, taskId);
+
+  // The recorded workspace root of one Task, read synchronously because its caller is already inside the ledger's park
+  // transaction (an Inbox body's pictures are read at the moment the item is stored). The record is not trusted for the
+  // *path*: it only says which kind of workspace this Task has, and the root is then the one this service generated from its
+  // own canonical data directory (`task-worktrees/<id>` or `task-workspaces/<id>`). A record naming another Task, another path
+  // or a cleaned/preserved workspace answers `undefined`, which the caller turns into a refusal - a picture is never read from
+  // a directory this pod cannot prove belongs to that Task.
+  function workspaceRoot(taskId) {
+    if (!TASK_ID.test(taskId)) return undefined;
+    let meta;
+    try { meta = JSON.parse(readFileSync(metaPath(taskId), 'utf8')); } catch { return undefined; }
+    if (!meta || meta.taskId !== taskId) return undefined;
+    const generated = meta.kind === 'worktree' ? worktreePath(taskId) : meta.kind === 'scratch' ? scratchPath(taskId) : undefined;
+    if (generated === undefined) return undefined;
+    // The recorded path only has to agree with this service's own logical path; it is never what the reader opens.
+    if (typeof meta.path !== 'string' || resolve(meta.path) !== resolve(generated)) return undefined;
+    if (!existsSync(generated)) return undefined;
+    // The root handed to the reader is the canonical equivalent of the generated path, derived from the canonical trusted base
+    // (`<imageBase>/task-worktrees/<id>` or `<imageBase>/task-workspaces/<id>`) - canonical by construction when the base is, which
+    // is what lets the reader require `realpathSync(root) === root`. Where the configured base is not a symlink these are the
+    // same string.
+    const directory = meta.kind === 'worktree' ? 'task-worktrees' : 'task-workspaces';
+    const canonical = join(imageBase, directory, taskId);
+    if (!existsSync(canonical)) return undefined;
+    return canonical;
+  }
 
   async function readMeta(taskId) {
     try { return JSON.parse(await readFile(metaPath(taskId), 'utf8')); } catch (error) {
@@ -653,5 +691,5 @@ export function openTaskGit({ dataDir }) {
     });
   }
 
-  return { prepare, prepareReview, prepareScratch, assertWorkspace, checkFinish, cleanup, status, readMeta, verifyWorktree };
+  return { prepare, prepareReview, prepareScratch, assertWorkspace, checkFinish, cleanup, status, readMeta, verifyWorktree, workspaceRoot };
 }

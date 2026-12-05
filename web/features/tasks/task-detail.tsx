@@ -8,6 +8,7 @@ import { StatusCue } from "@/components/status-cue";
 import { ToolActivity } from "@/components/tool-activity";
 import { Button } from "@/components/ui/button";
 import { TaskExecutionDetails } from "@/features/tasks/task-execution-details";
+import { bodyTargets, InboxBodyView, useInboxBody } from "@/features/inbox/inbox-body";
 import { MockupPreview } from "@/features/inbox/mockup-preview";
 import { ReportReview, REVIEW_DECLINE_BLOCKED } from "@/features/inbox/report-review";
 import { composeReview, EMPTY_REVIEW, reviewDraftKey, setGeneralNote } from "@/features/inbox/review";
@@ -58,6 +59,16 @@ export function TaskDetailView({
   const composed = composeReview(review);
   const report = active?.kind === "report";
   const reviewPending = activeKey ? reviewDrafts.pending(activeKey) : false;
+  // The same optional rich body the Inbox card draws, read for this item only while the detail is on screen: a Task that is
+  // left, a tab that is switched away or an item that is replaced aborts the read and takes its pictures with it.
+  const body = useInboxBody({
+    taskId: task?.id ?? "",
+    itemId: active?.id ?? "",
+    hasBody: active?.hasBody === true,
+    enabled: visible && Boolean(task && active),
+  });
+  const targets = bodyTargets(body);
+  const bodyView = task && active?.hasBody ? <InboxBodyView itemId={active.id} state={body} taskId={task.id} /> : null;
   // The preview is the same component the Inbox card draws, from the same reference: one read, one renderer. The key is the
   // pair the payload belongs to, so a new item in this Task mounts a fresh disclosure and a fresh read.
   const preview = active?.preview ? (
@@ -107,12 +118,15 @@ export function TaskDetailView({
               }}
               onNotice={onNotice}
               prompt={active.prompt}
+              targets={targets}
             >
+              {bodyView}
               {preview}
             </ReportReview>
           ) : (
             <>
               <p className="whitespace-pre-wrap break-words text-sm">{active.prompt}</p>
+              {bodyView}
               {preview}
             </>
           )}

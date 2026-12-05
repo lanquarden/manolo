@@ -29,6 +29,9 @@
  * nothing else. Binary responses stay out of it.
  */
 import { createHash } from 'node:crypto';
+import {
+  INBOX_BODY_VERSION, MAX_INBOX_BODY_BYTES, MAX_INBOX_BODY_IMAGES, MAX_INBOX_BODY_PAYLOAD, MAX_INBOX_BODY_SOURCE,
+} from './inbox-body.mjs';
 import { MAX_PREVIEW_FRAMES, MAX_PREVIEW_TITLE, PREVIEW_VERSION } from './inbox-preview.mjs';
 import { MAX_PREVIEW_ASSET_BYTES } from './preview-image.mjs';
 import {
@@ -49,10 +52,18 @@ export const OWNER_WORKSPACE_METHOD = 'GET';
 export const OWNER_WORKSPACE_INBOX_PREFIX = `${OWNER_WORKSPACE_PREFIX}/inbox`;
 export const OWNER_WORKSPACE_PREVIEW_PATH = `${OWNER_WORKSPACE_INBOX_PREFIX}/{taskId}/preview`;
 export const OWNER_WORKSPACE_PREVIEW_ASSET_PATH = `${OWNER_WORKSPACE_PREVIEW_PATH}/{assetId}`;
-// The whole query vocabulary of these two routes: the Inbox item whose payload names the picture. A missing, malformed or
-// repeated value is the same 404 as an item that is not this owner's, so a caller cannot probe for one.
+// The item's optional Markdown body. It is a route of its own for the same reason the preview is: it is a *read* of one item
+// that a routine list or Task detail must not carry, and it lives under this prefix so a worker can serve it to a relay that
+// has never heard of it - the relay forwards a canonical suffix and a re-serialized query, and only this file decides what
+// those name. The body names its images as Markdown sources (`![Chart](./charts/latency.png)`) and this route answers the
+// ledger's own asset ids beside them; the pictures themselves are the preview asset route below, one at a time.
+export const OWNER_WORKSPACE_BODY_PATH = `${OWNER_WORKSPACE_INBOX_PREFIX}/{taskId}/body`;
+// The whole query vocabulary of these three routes: the Inbox item whose payload names the picture, or whose body is being
+// read. A missing, malformed or repeated value is the same 404 as an item that is not this owner's, so a caller cannot probe
+// for one.
 export const OWNER_WORKSPACE_PREVIEW_ITEM_PARAM = 'item';
 const PREVIEW_ROUTE = new RegExp(`^${OWNER_WORKSPACE_INBOX_PREFIX}/([0-9a-f]{32})/preview(?:/([0-9a-f]{32}))?$`);
+const BODY_ROUTE = new RegExp(`^${OWNER_WORKSPACE_INBOX_PREFIX}/([0-9a-f]{32})/body$`);
 
 // The History filter vocabulary the ledger already answers, plus `history` itself as the default. `active` is not one of
 // them: the active list is its own field of the same document, so a Task can never appear in both arrays of one answer.
@@ -85,6 +96,14 @@ export const OWNER_WORKSPACE_LIMITS = Object.freeze({
   // cap, so a picture read is a document the passthrough already knows how to forward.
   previewAssetBytes: MAX_PREVIEW_ASSET_BYTES,
   previewAssetEnvelope: 4 * Math.ceil(MAX_PREVIEW_ASSET_BYTES / 3) + 512,
+  // The Markdown body document: its version, the UTF-8 size of its text, how many pictures it may name, the length of one
+  // source, and the whole serialized payload the route may answer. All five are the gate's own numbers, re-applied here so
+  // the wire never carries a document the contract does not declare.
+  bodyVersion: INBOX_BODY_VERSION,
+  bodyBytes: MAX_INBOX_BODY_BYTES,
+  bodyImages: MAX_INBOX_BODY_IMAGES,
+  bodySource: MAX_INBOX_BODY_SOURCE,
+  bodyPayload: MAX_INBOX_BODY_PAYLOAD,
 });
 
 // The list-only Task row, in the order the relay's `taskRowView(row)` produced it. These are exactly the fields the
@@ -107,6 +126,7 @@ const CONTRACT = deepFreeze({
     counts: OWNER_WORKSPACE_COUNTS_PATH, tasks: OWNER_WORKSPACE_TASKS_PATH,
     inboxPreview: `${OWNER_WORKSPACE_PREVIEW_PATH}?${OWNER_WORKSPACE_PREVIEW_ITEM_PARAM}={itemId}`,
     inboxPreviewAsset: `${OWNER_WORKSPACE_PREVIEW_ASSET_PATH}?${OWNER_WORKSPACE_PREVIEW_ITEM_PARAM}={itemId}`,
+    inboxBody: `${OWNER_WORKSPACE_BODY_PATH}?${OWNER_WORKSPACE_PREVIEW_ITEM_PARAM}={itemId}`,
   },
   query: Object.freeze({ [OWNER_WORKSPACE_PREVIEW_ITEM_PARAM]: '32-hex Inbox item id' }),
   limits: OWNER_WORKSPACE_LIMITS,
@@ -135,6 +155,8 @@ function deepFreeze(value) {
 export function ownerWorkspaceRoute(path) {
   if (path === OWNER_WORKSPACE_COUNTS_PATH) return { route: 'counts' };
   if (path === OWNER_WORKSPACE_TASKS_PATH) return { route: 'tasks' };
+  const body = BODY_ROUTE.exec(path);
+  if (body !== null) return { route: 'inbox-body', taskId: body[1] };
   const preview = PREVIEW_ROUTE.exec(path);
   if (preview === null) return undefined;
   const [, taskId, assetId] = preview;

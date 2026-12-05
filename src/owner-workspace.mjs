@@ -32,6 +32,7 @@ import {
   OWNER_WORKSPACE_TASK_STATUSES,
 } from './owner-workspace-contract.mjs';
 import { PREVIEW_ASSET_MIMES } from './preview-image.mjs';
+import { boundedInboxBody } from './inbox-body.mjs';
 import { TASK_STATUSES } from './view-limits.mjs';
 
 const TASK_ID = /^[0-9a-f]{32}$/;
@@ -82,6 +83,10 @@ function itemRow(item) {
     ...(clipText(item.respondedAt, LIMITS.timestamp) !== undefined && { respondedAt: item.respondedAt.slice(0, LIMITS.timestamp) }),
     ...(clipText(item.deliveredAt, LIMITS.timestamp) !== undefined && { deliveredAt: item.deliveredAt.slice(0, LIMITS.timestamp) }),
     ...(preview && { preview }),
+    // Additive, and only ever `true`: the item has a Markdown body of its own, readable through the body route. It is a fact
+    // about the item rather than its text, so a list or a detail can offer "read more" without carrying a character of it, and
+    // an item written before bodies existed simply says nothing.
+    ...(item.hasBody === true && { hasBody: true }),
     ...(clipText(item.createdAt, LIMITS.timestamp) !== undefined && { createdAt: item.createdAt.slice(0, LIMITS.timestamp) }),
   };
 }
@@ -157,14 +162,15 @@ export function createOwnerWorkspace({ ledger, inbox, agentId, sessionKey }) {
     };
   }
 
-  // The item a preview read is about. It is the contract's one query parameter, and anything that is not exactly one
+  // The item a preview or body read is about. It is the contract's one query parameter, and anything that is not exactly one
   // 32-hex value - missing, malformed, or sent twice with different values - is the same 404 as an item that is not this
   // owner's: a caller cannot tell a typo from a stranger's id, and no read has to decide which of two ids it meant.
-  function previewItem(query) {
+  function itemParam(query, message) {
     const items = query?.getAll(OWNER_WORKSPACE_PREVIEW_ITEM_PARAM) ?? [];
-    if (items.length !== 1 || !isTaskId(items[0])) throw statusError(404, 'preview not found');
+    if (items.length !== 1 || !isTaskId(items[0])) throw statusError(404, message);
     return items[0];
   }
+  const previewItem = query => itemParam(query, 'preview not found');
 
   // One item's mockup preview. The ledger is the authority on everything about it - this owner's scope, the Task, the
   // item, and a stored payload that still passes the contract's own gate (`storedInboxPreview`) - so a missing item, a
@@ -174,6 +180,20 @@ export function createOwnerWorkspace({ ledger, inbox, agentId, sessionKey }) {
     const value = ledger.inboxPreview(scopeOf(owner), params.taskId, itemId);
     if (!value) throw statusError(404, 'preview not found');
     return { preview: value };
+  }
+
+  // One item's Markdown body: the text the Task child wrote, the version of the shape, and the ledger's own asset id for each
+  // picture the text names, in the order it names them. The ledger applies the gate (scope, Task, item, the stored value's own
+  // bounds and a source list that matches the Markdown), and the caps are applied again here so the document that leaves this
+  // process is the one the contract declares. Everything this API cannot answer is the same 404: a missing item, another
+  // owner's item, an item without a body and a body that no longer passes the gate.
+  function body(owner, params, query) {
+    const itemId = itemParam(query, 'body not found');
+    const value = boundedInboxBody(ledger.inboxBody(scopeOf(owner), params.taskId, itemId));
+    if (!value) throw statusError(404, 'body not found');
+    const document = { body: value };
+    if (Buffer.byteLength(JSON.stringify(document), 'utf8') > LIMITS.bodyPayload) throw statusError(404, 'body not found');
+    return document;
   }
 
   // One picture of that preview, as the JSON envelope the generic passthrough can carry: a type, the two dimensions the
@@ -206,6 +226,7 @@ export function createOwnerWorkspace({ ledger, inbox, agentId, sessionKey }) {
       if (route === 'counts') return { status: 200, body: counts(owner) };
       if (route === 'tasks') return { status: 200, body: tasks(owner, query) };
       if (route === 'inbox-preview') return { status: 200, body: preview(owner, params, query) };
+      if (route === 'inbox-body') return { status: 200, body: body(owner, params, query) };
       if (route === 'inbox-preview-asset') return { status: 200, body: previewAsset(owner, params, query) };
       return { status: 404, body: { error: 'not found' } };
     },

@@ -159,8 +159,8 @@ refused by its rule rather than stored half-checked, and the title a routine rea
 
 ## Pictures: captured by the pod, named by the report
 
-A preview never carries image bytes and never names a file. The only way a picture reaches an Inbox item is through the
-Task's own **trusted capture**, and the only thing the report carries afterwards is a reference.
+A mockup preview never carries image bytes or names a file. Its pictures come from the Task's own **trusted capture**;
+the preview carries only a reference. For files the Task produces itself, use [Markdown body images](tools.md#write-an-inbox-item).
 
 - **Capture.** `preview_image` takes a screenshot from the pod's browser sidecar, validates it, stores it beside the
   ledger and returns `{ asset, width, height }`. The tool result, the model's context, the transcript and every log carry

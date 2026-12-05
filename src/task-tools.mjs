@@ -7,6 +7,8 @@ import {
 import { getSupportedThinkingLevels } from '@earendil-works/pi-ai';
 import { GITHUB_OPERATING_POLICY, githubRepository, validatePullRequestEvidence } from './github-policy.mjs';
 import { normaliseInboxPreview, previewImageRefs, redactInboxPreview } from './inbox-preview.mjs';
+import { normaliseInboxBody, redactInboxBody } from './inbox-body.mjs';
+import { readTaskWorkspaceImage } from './inbox-image-file.mjs';
 import { submissionIdentity } from './task-store.mjs';
 import { generationRetry, toolActivity } from './live-tool-activity.mjs';
 import { conversationTranscript, validToolImage } from './tool-transcript.mjs';
@@ -558,6 +560,19 @@ export function installTasks(registry, {
     },
   });
 
+  // The optional rich Markdown beside the prompt. A body is prose for the owner, rendered by the workspace's own bounded
+  // renderer; the one thing it may pull in is a raster picture that already lives in *this Task's* workspace, named the way
+  // Markdown has always named one. There is no attach call: the ledger reads the file once, at the moment the item is parked.
+  const BODY_GUIDE = 'Optionally attach body to give the owner rich Markdown beside the prompt: GitHub-flavoured prose and ' +
+    'tables, up to 16 KiB of UTF-8, rendered by the workspace with no raw HTML (HTML is shown as text, links are not ' +
+    'followed here). To include a picture that already exists in this Task\'s own workspace, write ordinary Markdown with a ' +
+    'path relative to the workspace root, for example ![Latency chart](./charts/latency.png): there is no attach call and no ' +
+    'asset id to pass - the file is read once when the item is posted, and what the owner reads afterwards is that snapshot, ' +
+    'so editing or deleting the file later changes nothing. Images must be PNG, JPEG or WebP, at most 512 KiB each and at ' +
+    'most 8 per body; a source must stay inside the workspace (no URL, no absolute path, no ..), and an image written inside ' +
+    'a code block is an example, not a file to read. The prompt stays the whole item: body is an addition, never a ' +
+    'replacement for it, and a body that breaks a rule is refused instead of being trimmed.';
+
   // The shape of a mockup preview, spelled out where the model reads it. It is prose plus a loose object schema on purpose:
   // the authority is `normaliseInboxPreview`, whose refusals name the exact rule, and a provider-side schema must never
   // be the thing that decides what this workspace renders.
@@ -609,7 +624,7 @@ export function installTasks(registry, {
   // caller wrote: the harness's own "Validation failed … Received arguments:" text quotes the whole call, preview included,
   // and that text is persisted as the tool result's content *and* its `invalid_arguments` diagnostic, so it would reach the
   // settled transcript and the live tool row of an owner's routine read.
-  const INBOX_ARGUMENTS = ['kind', 'prompt', 'preview'];
+  const INBOX_ARGUMENTS = ['kind', 'prompt', 'preview', 'body'];
   const INBOX_KINDS = ['question', 'report'];
   const refusedArguments = message => Object.assign(new Error(message), { statusCode: 400 });
 
@@ -637,19 +652,26 @@ export function installTasks(registry, {
     if (args.preview !== undefined) {
       try { normaliseInboxPreview(args.preview); } catch (error) { throw refusedArguments(error.message); }
     }
+    // The body's own gate, named exactly as `normaliseInboxBody` names it. Its refusals never repeat the caller's text (an
+    // image source is a path, so a refusal says which rule was broken and never quotes the path), which is what keeps a
+    // refused call's diagnostic safe to project.
+    if (args.body !== undefined) {
+      try { normaliseInboxBody(args.body); } catch (error) { throw refusedArguments(error.message); }
+    }
     return args;
   }
 
   const postInbox = defineTool({
     name: 'post_inbox', callers: ['model'], replay: 'safe',
-    description: `Open one typed Inbox item and park this Task until the owner responds. kind "question" asks for an answer; kind "report" asks for a review. Returns the response when it arrives. This is a yield boundary: end side-effectful work and let the call wait. ${PREVIEW_GUIDE}`,
+    description: `Open one typed Inbox item and park this Task until the owner responds. kind "question" asks for an answer; kind "report" asks for a review. Returns the response when it arrives. This is a yield boundary: end side-effectful work and let the call wait. ${PREVIEW_GUIDE} ${BODY_GUIDE}`,
     parameters: schema({
       kind: { enum: ['question', 'report'] },
       prompt: textField(MAX_PROMPT),
       preview: { type: 'object', description: PREVIEW_GUIDE },
+      body: { type: 'string', description: BODY_GUIDE },
     }, ['kind', 'prompt']),
     prepareArguments: prepareInboxArguments,
-    async execute({ kind, prompt, preview }, api, ctx) {
+    async execute({ kind, prompt, preview, body }, api, ctx) {
       prompt = boundedPlain(redact(prompt), MAX_PROMPT).trim();
       if (!prompt) throw new Error('A non-empty prompt is required.');
       // Validate before anything is written, so a refused preview names its rule and opens no item at all.
@@ -668,6 +690,31 @@ export function installTasks(registry, {
       if (run.yielded !== undefined && run.yielded !== api.taskId) {
         return toolResult({ error: 'This execution already yielded; no Inbox item was opened.' }, true);
       }
+      // The optional Markdown body. It is validated and redacted here so a refusal names its rule before anything is written,
+      // and the *redacted* text is what the ledger re-validates and stores: the image sources a reader resolves are always
+      // the ones the stored text itself names.
+      let markdown;
+      let imageCount = 0;
+      if (body !== undefined) {
+        try {
+          const prepared = redactInboxBody(body, redact);
+          markdown = prepared.markdown;
+          imageCount = prepared.images.length;
+        } catch (error) { return toolResult({ error: error.message }, true); }
+      }
+      // A body's pictures come from this Task's own workspace, and the workspace root is the Task's recorded one - never this
+      // pod's own working directory, which every Task shares. The lookup is read-only and cheap; the files themselves are read
+      // by the ledger, inside its park transaction, only once the fences have passed - so a refused or replayed park opens no
+      // file at all. Without a proven Task workspace there is no picture to read, and saying so opens no item.
+      let readImage;
+      if (markdown !== undefined && imageCount > 0) {
+        let root;
+        try { root = taskGit?.workspaceRoot?.(run.taskId); } catch { root = undefined; }
+        if (root === undefined) {
+          return toolResult({ error: 'An image in body needs this Task\u2019s own workspace, which is not available; no Inbox item was opened.' }, true);
+        }
+        readImage = source => readTaskWorkspaceImage(root, source);
+      }
       // A picture in a payload is a reference to something this Task captured itself. The check is here as well as in the
       // ledger, because the message a Task child reads should name the fix; the ledger's own gate is what makes it true.
       if (attached) {
@@ -683,11 +730,19 @@ export function installTasks(registry, {
         const execution = await harness.snapshot(TaskExecution, run.taskId, context).catch(() => undefined);
         parked = store.park({
           taskId: run.taskId, executionId: run.executionId, kind, prompt, preview: attached,
+          ...(markdown !== undefined && { body: markdown, readImage }),
           submissionId: execution?.submissionId,
           key: idempotency('inbox', run.taskId, api.taskId), now: now(),
         });
       } catch (error) {
-        return toolResult({ error: error?.statusCode === 409 ? 'This Task already has an open Inbox item or is no longer running.' : 'The Inbox item could not be opened.' }, true);
+        // A refused body or a picture the gate would not accept is the caller's answer and already names its rule; a fence is
+        // the one conflict this tool reports as such. Nothing here repeats the body, an image source or a filesystem error.
+        const message = error?.statusCode === 400 || error?.statusCode === 429
+          ? error.message
+          : error?.statusCode === 409
+            ? 'This Task already has an open Inbox item or is no longer running.'
+            : 'The Inbox item could not be opened.';
+        return toolResult({ error: message }, true);
       }
       const itemId = parked.itemId;
       // A replay after the wake reads the delivered value; a fresh call parks. Both paths use the same receipt.

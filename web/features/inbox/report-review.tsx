@@ -24,9 +24,12 @@ import { useEffect, useId, useRef } from "react";
 import type { ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import type { InboxBodyTarget } from "@/features/inbox/inbox-body";
 import {
   addQuoteNote,
+  addTargetNote,
   blockLocation,
+  boundQuote,
   measureSelection,
   removeNote,
   REVIEW_INPUT_LIMIT,
@@ -37,7 +40,7 @@ import {
 
 const BLOCK_ATTRIBUTE = "data-review-block";
 const REPORT_BLOCK = "report";
-const NOTES_HELP = "Select text in the report or its preview, then quote it to add a numbered note.";
+const NOTES_HELP = "Select text in the report, its formatted text or its preview, then quote it to add a numbered note.";
 // Declining is the owner's explicit "nothing to send". A numbered note is text the same route would discard, so the
 // Decline control names it instead of taking the notes down with the decline.
 export const REVIEW_DECLINE_BLOCKED =
@@ -85,14 +88,17 @@ export type ReportReviewProps = {
   identity: string;
   // The report's own text. It is drawn here because its block id belongs here; nothing about it is editable.
   prompt: string;
-  // The item's mockup, drawn inside the same region so a selection in it can be quoted.
+  // The item's mockup and its optional rich body, drawn inside the same region so a selection in them can be quoted.
   children?: ReactNode;
+  // The whole pictures and diagrams of that body, each with the label the Task wrote and the id the renderer minted. They are
+  // offered as one control each, outside the body: the body itself is never made clickable.
+  targets?: readonly InboxBodyTarget[];
   disabled?: boolean;
   onDraft: (change: (current: ReviewDraft) => ReviewDraft) => void;
   onNotice: (message: string) => void;
 };
 
-export function ReportReview({ draft, identity, prompt, children, disabled = false, onDraft, onNotice }: ReportReviewProps) {
+export function ReportReview({ draft, identity, prompt, children, targets = [], disabled = false, onDraft, onNotice }: ReportReviewProps) {
   const region = useRef<HTMLDivElement | null>(null);
   const fieldId = useId();
   const reportBlock = useRef<HTMLParagraphElement | null>(null);
@@ -131,10 +137,28 @@ export function ReportReview({ draft, identity, prompt, children, disabled = fal
       onNotice(`That ${source} text changed on screen. Select it again to quote it.`);
       return;
     }
+    // A rich body block can be longer than the whole answer budget. The note carries a bounded excerpt of it and says so,
+    // rather than making the review unsendable on its own or cutting the passage silently.
+    const bounded = boundQuote(selection);
     onDraft((draftNow) => addQuoteNote(draftNow, selection));
     picked.current = undefined;
     window.getSelection()?.removeAllRanges();
-    onNotice(`Quoted “${selection.quote}”. Add what you want changed, or remove the note.`);
+    onNotice(
+      bounded.excerpt
+        ? `Quoted the first ${bounded.quote.length - 1} characters of the passage as an excerpt. Add what you want changed, or remove the note.`
+        : `Quoted “${selection.quote}”. Add what you want changed, or remove the note.`
+    );
+  };
+
+  // A whole picture or diagram is one control of its own: a target the body only labels, never a thing inside it to press.
+  const noteTarget = (target: InboxBodyTarget) => {
+    const bounded = boundQuote({ blockId: target.blockId, start: 0, end: target.label.length, quote: target.label });
+    onDraft((draftNow) => addTargetNote(draftNow, target.blockId, target.label));
+    onNotice(
+      bounded.excerpt
+        ? `Added an excerpt of the ${target.kind} as a numbered note.`
+        : `Added a note about the ${target.kind} “${target.label}”.`
+    );
   };
 
   const quoteSelection = () => {
@@ -179,6 +203,22 @@ export function ReportReview({ draft, identity, prompt, children, disabled = fal
             Quote the report text
           </Button>
         </div>
+        {targets.length === 0 ? null : (
+          <div className="flex flex-wrap items-center gap-2" data-review-targets={targets.length}>
+            {targets.map((target) => (
+              <Button
+                disabled={disabled}
+                key={target.blockId}
+                onClick={() => noteTarget(target)}
+                size="sm"
+                type="button"
+                variant="outline"
+              >
+                {`Note the ${target.kind}: ${target.label.length > 60 ? `${target.label.slice(0, 59)}…` : target.label}`}
+              </Button>
+            ))}
+          </div>
+        )}
         <p className="text-xs text-muted-foreground">{NOTES_HELP}</p>
         {draft.notes.length === 0 ? null : (
           <ol className="flex flex-col gap-2" data-review-notes={draft.notes.length}>

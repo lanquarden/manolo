@@ -8,13 +8,14 @@ const MAX_TOOL_ARGS = 2000;
 const MAX_TOOL_OUTPUT = 6000;
 const MAX_TOOL_DIFF = 6000;
 
-// Some tool arguments are payloads rather than prose. The Inbox mockup preview is the one that exists today: a Task child
-// sends it once, the ledger stores it, and it is read back only through the owner- and Task-scoped preview route. Every
-// other projection of that call - the live tool activity of a running Task, a settled turn's tool list, a Task's execution
-// history - is a routine read an owner opens without asking for the picture, so it must not carry the picture's text. The
-// payload is projected out *before* serialization, by argument name, so not even a truncated or JSON-escaped copy can
-// smuggle a frame label or a caption into one of those reads; the call stays visible, with a note saying where it lives.
-export const PAYLOAD_ARGUMENTS = Object.freeze(['preview']);
+// Some tool arguments are payloads rather than prose. The Inbox mockup preview and the item's Markdown body are the two that
+// exist today: a Task child sends them once, the ledger stores them, and they are read back only through the owner- and
+// Task-scoped preview and body routes. Every other projection of that call - the live tool activity of a running Task, a
+// settled turn's tool list, a Task's execution history - is a routine read an owner opens without asking for the picture or
+// the prose, so it must not carry either one's text. The payload is projected out *before* serialization, by argument name,
+// so not even a truncated or JSON-escaped copy can smuggle a frame label, a caption, a line of Markdown or a workspace path
+// into one of those reads; the call stays visible, with a note saying where it lives.
+export const PAYLOAD_ARGUMENTS = Object.freeze(['preview', 'body']);
 export const OMITTED_PAYLOAD_ARGUMENT = '[stored with the Inbox item; open it there]';
 // The tools that accept a payload argument. A call of one of them counts as payload-bearing even when its arguments cannot
 // be read at all - a provider that could not parse them leaves no object for PAYLOAD_ARGUMENTS to find - because that is

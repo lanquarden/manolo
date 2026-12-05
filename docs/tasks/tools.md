@@ -48,7 +48,7 @@ Blueprint lists it and the parent-event transport is ready, `wait_for_children`;
 | --- | --- | --- |
 | `report_progress` | **Shipped** | Save a concise milestone without pausing. Visible in Task details; no conversation interruption. |
 | `finish` | **Shipped** | The only success path and a one-way durable boundary. Validates the Task workspace read-only (dirty/untracked work and an unverified handoff commit are refused with an actionable error), records replay-stable finish evidence, and blocks all later tools/progress/Inbox work. A lost acknowledgement is reconciled from relay state without resampling Git. A required pull request must carry a URL bound to the accepted commit. A bare final turn gets one corrective turn in the same session; a second one fails the Task. |
-| `post_inbox` | **Shipped** | Open one typed **question** or **report for review**, park the Task, and release its execution slot. Returns the owner's response when it arrives. This is a yield boundary: the tool parks on a durable signal, a guard refuses every other tool in that execution, and the relay refuses progress, another item, or a settle from the yielded execution. An optional `preview` attaches a small static mockup — up to sixteen labelled stages of text blocks, with an optional labelled before/after pair per stage (scoped asset ids, never bytes or paths) and a bounded Mermaid block drawn by the workspace's own sanitizer. It is validated against a closed set and refused rather than trimmed when it breaks a rule; see [Inbox mockup previews](inbox-previews.md). |
+| `post_inbox` | **Shipped** | Open one **question** or **report for review** and release the Task's execution slot until the owner responds. Add a [Markdown body](#write-an-inbox-item) for a document, or a [mockup preview](inbox-previews.md) for a staged layout. The call parks on a durable signal; this execution does no further work while waiting. |
 | `preview_image` | **Fixture only** | Capture the pod's own *disposable* browser as one preview picture. Returns `{ asset, width, height }` and **not** the image: the bytes are validated (PNG/JPEG/WebP sniffed from them, header dimensions, byte/side/pixel caps), stored beside the ledger under the Task, and named by the report's `images` pair. Two gates decide whether it exists at all: the worker has a browser sidecar (`MANOLO_BROWSER_CDP`) **and** runs as a fixture pod (`MANOLO_MODE=fixture`). A live pod never installs it — its sidecar is the agent's signed-in browser, and a display feature does not screenshot it — so a Blueprint that names it on a live pod fails closed rather than degrading. A Task that needs a picture a live pod cannot capture asks the owner. |
 | `get_task_context` | **Proposed** | The child receives its assignment, blueprint, and any response in its input and the tool result. |
 | `propose_follow_up` | **Proposed** | Follow-up proposals do not ship; the Conversation, or an Orchestrator Task inside it, creates Tasks directly. |
@@ -59,6 +59,25 @@ the chat shows it as a durable notice, and the next Conversation turn receives u
 Task's outcome takes the same route under the ledger's own event id; an Orchestrator Task's child outcomes resume that
 Task instead. The Conversation does not have to poll `get_task` to learn that input is needed. An Inbox response goes to
 the Task, not through model interpretation of a chat reply.
+
+### Write an Inbox item
+
+Write a short plain-text `prompt` for the Inbox list. Put the details in the optional Markdown `body`. For a diagram,
+use a fenced `mermaid` block. To show a picture, first create a PNG, JPEG, or WebP file in the Task workspace, then
+reference it with ordinary Markdown image syntax. Paths are relative to the Task workspace root.
+
+```json
+{
+  "kind": "report",
+  "prompt": "Review the checkout latency comparison.",
+  "body": "## Results\n\nPeak latency fell after batching.\n\n![Checkout latency by step](./charts/latency.png)"
+}
+```
+
+There is no attachment step: posting validates and snapshots the referenced files, so the owner reviews the posted
+versions even if the Task later changes the originals. Use local raster files, not absolute paths or remote image URLs.
+The body doesn't load raw HTML or navigate to links. The owner can quote passages in a report and send those notes with
+a general review. The waiting Task receives one response only after the owner sends it.
 
 ## Blocked and recovered
 

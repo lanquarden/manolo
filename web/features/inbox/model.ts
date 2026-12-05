@@ -14,6 +14,7 @@
 // **Reports** stays what it was: the open reports a Task is waiting on. Agent notes are not reports, and neither is history.
 
 import type { TaskItemKind, TaskItemStatus } from "@/features/tasks/model";
+import { hasBody } from "./body-model.ts";
 import { parsePreviewSummary, type PreviewSummary } from "./preview-model.ts";
 
 // The same rule the relay and `@/features/tasks/model` apply to a Task ID. Restated here so this module has no runtime import
@@ -52,6 +53,9 @@ export type TaskInboxItem = {
   createdAt?: string;
   // The reference to the item's mockup preview, when the Task attached one. The payload is read only when it is opened.
   preview?: PreviewSummary;
+  // Optional and additive: the row says the item has a rich Markdown body, which is a read of its own (`body-model.ts`). A row
+  // from a pod that predates it has none, and its prompt is the whole item.
+  hasBody?: true;
 };
 
 export type InboxData = {
@@ -145,6 +149,8 @@ export function parseTaskItems(raw: unknown): TaskInboxItem[] {
         // A row without a preview, or with one this build does not recognise, simply has none: its prompt is still the
         // whole item, which is what every item written before previews existed looks like.
         preview: parsePreviewSummary(row.preview),
+        // A body this pod does not announce is no body; nothing is read for the item and its prompt stays the whole item.
+        ...(hasBody(row.hasBody) && { hasBody: true as const }),
       },
     ];
   });
@@ -175,6 +181,7 @@ export type InboxCard = {
   taskTitle?: string;
   continuationTurnId?: string;
   preview?: PreviewSummary;
+  hasBody?: true;
 };
 
 export type InboxCards = { questions: InboxCard[]; reports: InboxCard[] };
@@ -225,6 +232,7 @@ export function buildInboxCards(inbox: { questions?: Question[]; taskItems?: Tas
       taskId: item.taskId,
       taskTitle: item.taskTitle,
       preview: item.preview,
+      ...(item.hasBody === true && { hasBody: true as const }),
     };
     (item.kind === "report" ? reports : questions).push(card);
   }

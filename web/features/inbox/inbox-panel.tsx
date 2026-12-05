@@ -52,6 +52,7 @@ import { composeReview, EMPTY_REVIEW, reviewDraftKey, setGeneralNote, type Revie
 import { useReviewDrafts } from "@/features/inbox/review-drafts";
 import { formatTime, type TaskItemStatus } from "@/features/tasks/model";
 import { TaskItemForm } from "@/features/tasks/task-item-form";
+import { bodyTargets, InboxBodyView, useInboxBody } from "@/features/inbox/inbox-body";
 import { MockupPreview } from "@/features/inbox/mockup-preview";
 import { ReportReview, REVIEW_DECLINE_BLOCKED } from "@/features/inbox/report-review";
 import { isSignInExpired, SIGN_IN_EXPIRED, workspaceRequest } from "@/lib/workspace-api";
@@ -240,6 +241,17 @@ function InboxCardItem({
   // the plain prompt and answer field it has always had.
   const report = card.source === "task" && card.kind === "report";
   const composed = composeReview(review);
+  // The item's optional rich body is read lazily, only while this card is expanded: a closed card costs nothing, and a card
+  // whose item has no body (or a pod that does not announce one) never asks. Its pictures and diagrams are the note targets
+  // the review offers outside the body.
+  const body = useInboxBody({
+    taskId: taskId ?? "",
+    itemId: card.id,
+    hasBody: card.source === "task" && card.hasBody === true,
+    enabled: expanded,
+  });
+  const targets = bodyTargets(body);
+  const bodyView = taskId && card.hasBody ? <InboxBodyView itemId={card.id} state={body} taskId={taskId} /> : null;
   const preview = card.source === "task" && card.taskId && card.preview ? (
     <MockupPreview
       active={expanded}
@@ -293,9 +305,11 @@ function InboxCardItem({
               onDraft={onReview}
               onNotice={onNotice}
               prompt={card.prompt}
+              targets={targets}
             >
               {meta}
               {state}
+              {bodyView}
               {preview}
             </ReportReview>
           ) : (
@@ -303,6 +317,7 @@ function InboxCardItem({
               <p className="whitespace-pre-wrap break-words text-sm">{card.prompt}</p>
               {meta}
               {state}
+              {bodyView}
               {preview}
             </>
           )}

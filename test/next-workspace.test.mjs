@@ -3132,3 +3132,236 @@ test('an Inbox report review quotes only text selected inside the report it belo
   assert.deepEqual(security, []);
   assert.deepEqual(requests.filter(entry => !entry.url.startsWith(base)), [], 'the review loads nothing outside this origin');
 });
+
+// A report that carries an optional rich Markdown body, read from its own route only while the card is open. The body writes
+// the same local picture nine times - which is what proves the render-time picture bound, since the payload only bounds the
+// number of distinct sources - and one ordinary Mermaid diagram, written with the language spelled `Mermaid` so the
+// recognised spelling has to be normalised. A second report is a row from a pod that predates rich bodies, so it never asks
+// for one and keeps its prompt as the whole item.
+function richBodyFixture() {
+  const TASK = 'e'.repeat(32);
+  const ids = { rich: '4'.repeat(32), old: '5'.repeat(32) };
+  const PICTURE = '9'.repeat(32);
+  // One declared picture the pod cannot serve: the first image the body writes, so it is inside the picture bound and its
+  // failure is a picture's own - the caption and the notice stay, and the pictures after it still paint.
+  const BROKEN = '8'.repeat(32);
+  const broken = 'captures/missing.png';
+  const source = 'captures/checkout.png';
+  const bytes = pngBytes(4, 3, [40, 120, 60]);
+  const markdown = [
+    '# Checkout review',
+    '',
+    'The **after** frame comes from `captures/checkout.png`.',
+    '',
+    '- one',
+    '- two',
+    '',
+    '[the run log](https://example.test/run)',
+    '',
+    '<script>alert(1)</script>',
+    '',
+    '```Mermaid Flow',
+    'flowchart LR',
+    '  A[Start] --> B[End]',
+    '```',
+    '',
+    `![Broken capture](${broken})`,
+    '',
+    ...Array.from({ length: 8 }, () => `![Checkout panel](${source})`),
+  ].join('\n');
+  const reads = { bodies: [], assets: [], responds: [] };
+  const items = [
+    { id: ids.rich, taskId: TASK, taskTitle: 'Checkout review', kind: 'report', hasBody: true,
+      prompt: 'Compare the after frame before I continue.', createdAt: '2026-01-01T09:00:00.000Z' },
+    { id: ids.old, taskId: TASK, taskTitle: 'Old report', kind: 'report',
+      prompt: 'A row from a pod without rich bodies.', createdAt: '2025-12-01T09:00:00.000Z' },
+  ];
+  const open = () => items.filter(item => !reads.responds.some(seen => seen.itemId === item.id));
+  function handler(req, res) {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const path = url.pathname;
+    const send = (payload, code = 200) => {
+      res.writeHead(code, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    };
+    if (req.headers['x-manolo-owner'] !== 'owner') return send({ error: 'not_found' }, 404);
+    if (path === '/v1/conversations') return send({ turns: [] });
+    if (path === '/v1/tasks/events') return send({ events: [] });
+    if (path === '/v1/inbox') return send({ questions: [] });
+    if (path === '/v1/tasks/inbox') {
+      return send({ items: open().map(({ id, taskId, taskTitle, kind, prompt, createdAt, hasBody }) => ({
+        id, taskId, taskTitle, kind, prompt, createdAt, ...(hasBody && { hasBody }),
+      })) });
+    }
+    if (path === '/v1/workspace/counts') {
+      return send({ tasks: { running: 0, paused: open().length }, inbox: { questions: 0, reports: open().length } });
+    }
+    if (path === '/v1/tasks') return send({ active: [], history: [], blueprints: [] });
+    // The rich body is a read of its own, under the delegated prefix: the Task is a segment and the item is the query.
+    const body = /^\/v1\/owner-workspace\/inbox\/([0-9a-f]{32})\/body$/.exec(path);
+    if (body) {
+      const item = url.searchParams.get('item');
+      reads.bodies.push(item);
+      if (req.method !== 'GET') return send({ error: 'method_not_allowed' }, 405);
+      if (body[1] !== TASK || item !== ids.rich) return send({ error: 'not_found' }, 404);
+      return send({ body: { version: 1, markdown, images: [{ source: broken, asset: BROKEN }, { source, asset: PICTURE }] } });
+    }
+    // One picture of it: the same bounded JSON envelope the mockup preview uses, from the asset id alone. The first-declared
+    // picture is the pod's own 404, so one picture fails while the others paint.
+    const asset = /^\/v1\/owner-workspace\/inbox\/([0-9a-f]{32})\/preview\/([0-9a-f]{32})$/.exec(path);
+    if (asset) {
+      reads.assets.push(asset[2]);
+      if (asset[1] !== TASK || url.searchParams.get('item') !== ids.rich || asset[2] === BROKEN) {
+        return send({ error: 'not_found' }, 404);
+      }
+      if (asset[2] !== PICTURE) return send({ error: 'not_found' }, 404);
+      return send({ asset: { mime: 'image/png', width: 4, height: 3, bytes: bytes.length, data: bytes.toString('base64') } });
+    }
+    const respond = /^\/v1\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/respond$/.exec(path);
+    if (respond && req.method === 'POST') {
+      const chunks = [];
+      req.on('data', chunk => chunks.push(chunk));
+      req.on('end', () => {
+        const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        reads.responds.push({ itemId: respond[2], body: payload });
+        send({ itemId: respond[2], taskId: respond[1], status: payload.decline === true ? 'declined' : 'answered', taskStatus: 'queued' });
+      });
+      return undefined;
+    }
+    return send({ error: 'not_found' }, 404);
+  }
+  return { TASK, ids, PICTURE, BROKEN, source, broken, reads, handler };
+}
+
+test('an Inbox item’s rich body is read on demand, drawn inertly, and reviewed as one answer', {
+  timeout: 120_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  const fixture = richBodyFixture();
+  const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
+  const { command, run, security, requests } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  await command('Emulation.setDeviceMetricsOverride', { width: 1000, height: 1400, deviceScaleFactor: 1, mobile: false });
+  await command('Page.navigate', { url: `${base}/next-workspace/` });
+  const wait = async (js, label) => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      if (await run(js)) return;
+      await sleep(50);
+    }
+    assert.fail(label);
+  };
+  const press = (scope, label) =>
+    `[...${scope}.querySelectorAll('button')].find(button => button.textContent.trim() === ${JSON.stringify(label)}).click()`;
+  const select = (element, from, to) => `(() => {
+    const node = ${element};
+    const range = document.createRange();
+    range.setStart(node.firstChild, ${from});
+    range.setEnd(node.firstChild, ${to});
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    document.dispatchEvent(new Event('selectionchange'));
+    return selection.toString();
+  })()`;
+  const type = (selector, text) => `(() => {
+    const field = ${selector};
+    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set.call(field, ${JSON.stringify(text)});
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+    return field.value;
+  })()`;
+
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'workspace did not load');
+  await run(`document.querySelector('#inbox-tab').click()`);
+  await wait(`document.querySelectorAll('#inbox-panel [data-list="reports"] > li').length === 2`, 'the report cards did not load');
+
+  const card = id => `document.querySelector('#inbox-panel [data-card="task:${id}"]')`;
+  const rich = card(fixture.ids.rich);
+  const old = card(fixture.ids.old);
+  const disclosure = `${rich}.querySelector(':scope > details')`;
+  const body = `${rich}.querySelector('[data-inbox-body]')`;
+  // 1. The row from a pod without bodies keeps its prompt as the whole item, and asks for nothing.
+  assert.equal(await run(`(${old}.innerText || '').includes('A row from a pod without rich bodies.')`), true);
+  assert.equal(await run(`Boolean(${old}.querySelector('[data-inbox-body]'))`), false, 'an item without a body must not offer one');
+  assert.deepEqual(fixture.reads.bodies, [], 'a closed card and a plain row must read no body');
+
+  // 2. Opening the card reads the body exactly once, under the delegated prefix with the item in the query.
+  await run(`${disclosure}.querySelector(':scope > summary').click()`);
+  await wait(`${disclosure}.open && Boolean(${body})`, 'opening the card did not draw its rich body');
+  assert.deepEqual(fixture.reads.bodies, [fixture.ids.rich], 'the body is read once, for the item whose card is open');
+  assert.ok(await run(`(${body}.innerText || '').includes('The after frame comes from captures/checkout.png.')`));
+
+  // 3. The Markdown is drawn inertly: a real heading and inline formatting, escaped raw HTML, a link with no destination, and
+  //    no element that can load, navigate, submit or run anything.
+  assert.ok(await run(`Boolean(${body}.querySelector('h1[data-review-block]'))`), 'a heading is a heading, and an anchored block');
+  assert.ok(await run(`Boolean(${body}.querySelector('strong')) && Boolean(${body}.querySelector('ul li'))`), 'inline and list formatting is drawn');
+  assert.ok(await run(`(${body}.innerText || '').includes('<script>alert(1)</script>')`), 'raw HTML is characters, not markup');
+  assert.ok(await run(`(${body}.innerText || '').includes('the run log')`), 'a link keeps its label');
+  assert.deepEqual(await run(`[...${body}.querySelectorAll('*')].flatMap(element =>
+    [...element.attributes].map(attribute => attribute.name)).filter(name => /^(href|src|srcset|action|formaction|style|sandbox|srcdoc|target|on)/.test(name))`), [],
+  'the body carries no attribute that could load, navigate, style or run something');
+  assert.equal(await run(`Boolean(${body}.querySelector('a, img, iframe, form, input, button, script, object, embed'))`), false,
+    'the body draws no active element');
+
+  // 4. One allowed Mermaid fence is drawn by the workspace's own renderer - same origin, no external load.
+  await wait(`Boolean(${body}.querySelector('svg[role="img"]'))`, 'the body’s diagram did not render');
+  assert.ok(await run(`(${body}.innerText || '').includes('Mermaid source')`), 'the diagram keeps its source as text');
+
+  // 5. Nine image occurrences: the first is a declared picture the pod cannot serve, and the rest write the same named
+  //    source. Only the first eight occurrences are paint targets - each one is its own decoded bitmap - so the ninth stays
+  //    the inert caption it was given. The failed picture keeps its caption next to a bounded notice and no canvas; the ones
+  //    after it still paint.
+  await wait(`(() => {
+    const pictures = [...${body}.querySelectorAll('canvas')];
+    return pictures.length === 7 && pictures.every(canvas => !canvas.hidden && canvas.width === 4 && canvas.height === 3 &&
+      [...canvas.getContext('2d').getImageData(1, 1, 1, 1).data].some(channel => channel > 0));
+  })()`, 'the body’s pictures did not paint');
+  assert.deepEqual(await run(`[...${body}.querySelectorAll('canvas')].map(canvas => canvas.getAttribute('aria-label'))`),
+    Array.from({ length: 7 }, () => 'Checkout panel'));
+  // The failed picture: no canvas, its alt text still there, and the notice says what happened without echoing the pod.
+  const failed = `${body}.querySelector('[data-inbox-picture="0"]')`;
+  assert.equal(await run(`Boolean(${failed}.querySelector('canvas'))`), false, 'a failed picture must draw no canvas');
+  assert.ok(await run(`(${failed}.innerText || '').includes('Broken capture')`), 'a failed picture keeps its caption');
+  assert.ok(await run(`(${failed}.innerText || '').includes('could not be loaded')`), 'a failed picture says so in bounded words');
+  assert.equal(await run(`Boolean(${body}.querySelector('[data-inbox-picture="8"] canvas'))`), false,
+    'the ninth occurrence must not be painted');
+  assert.ok(await run(`(${body}.querySelector('[data-inbox-picture="8"]').innerText || '').includes('Checkout panel')`),
+    'the ninth occurrence keeps its alt text');
+  // Eight pictures are read, and no more: the failed one, then seven of the eight occurrences of the healthy one.
+  assert.deepEqual(fixture.reads.assets, [fixture.BROKEN, ...Array.from({ length: 7 }, () => fixture.PICTURE)],
+    'eight pictures are read, and no more');
+  const picturePaths = requests
+    .filter(entry => entry.url.includes('/preview/'))
+    .map(entry => new URL(entry.url).pathname);
+  assert.deepEqual(picturePaths, [
+    `/api/agent-workspace/v1/inbox/${fixture.TASK}/preview/${fixture.BROKEN}`,
+    ...Array.from({ length: 7 }, () => `/api/agent-workspace/v1/inbox/${fixture.TASK}/preview/${fixture.PICTURE}`),
+  ], 'each picture is the scoped asset read, built from the validated id alone');
+  assert.deepEqual(requests.filter(entry => !entry.url.startsWith(base)), [], 'the body loads nothing outside this origin');
+  assert.deepEqual(security, []);
+
+  // 6. A selection inside one owned block becomes an anchored note; a whole diagram is its own target, chosen outside the body.
+  const paragraph = `[...${body}.querySelectorAll('[data-review-block^="body:"]')].find(element => element.textContent.includes('after frame comes from'))`;
+  const strong = `${paragraph}.querySelector('strong')`;
+  assert.equal(await run(select(strong, 0, 5)), 'after');
+  await run(press(rich, 'Quote selection'));
+  await wait(`${rich}.querySelectorAll('[data-review-note]').length === 1`, 'the anchored note was not added');
+  assert.match(await run(`${rich}.querySelector('[data-review-note="1"]').innerText`), /“after”\s*\(the report text, block \d+\)/);
+  await run(press(rich, 'Note the diagram: Flow'));
+  await wait(`${rich}.querySelectorAll('[data-review-note]').length === 2`, 'the whole-diagram target did not add a note');
+  assert.match(await run(`${rich}.querySelector('[data-review-note="2"]').innerText`), /“Flow”\s*\(the report diagram 1\)/);
+  assert.deepEqual(fixture.reads.responds, [], 'drafting notes posts nothing');
+
+  // 7. Sending is still the one existing answer for this item, and the card leaves the open list.
+  assert.equal(await run(type(`${rich}.querySelector('form textarea')`, 'Please check the after frame.')), 'Please check the after frame.');
+  await run(press(rich, 'Send review'));
+  for (let attempt = 0; attempt < 100 && fixture.reads.responds.length === 0; attempt++) await sleep(25);
+  assert.equal(fixture.reads.responds.length, 1, 'Send review must post exactly once');
+  const sent = fixture.reads.responds[0];
+  assert.equal(sent.itemId, fixture.ids.rich);
+  assert.deepEqual(Object.keys(sent.body), ['answer'], 'the route carries one answer and no note objects');
+  assert.match(sent.body.answer, /Please check the after frame\./);
+  assert.match(sent.body.answer, /1\. “after” \(the report text, block \d+\)/);
+  assert.ok(sent.body.answer.includes('2. “Flow” (the report diagram 1)'), 'the whole-diagram note is composed too');
+  await wait(`document.querySelector('#inbox-panel [data-card="task:${fixture.ids.rich}"]') === null`, 'the answered card did not leave the list');
+  assert.deepEqual(security, []);
+});

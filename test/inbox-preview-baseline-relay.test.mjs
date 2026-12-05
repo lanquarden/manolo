@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { RELAY_ENV, workerEnv } from '../fixtures/admission.mjs';
 import { pngBytes } from '../fixtures/preview-assets.mjs';
 import { workspaceChromium } from '../fixtures/workspace-chromium.mjs';
+import { normaliseInboxBody } from '../src/inbox-body.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
 
 // The mixed-version proof: a **new** worker and the **built** workspace, served by the relay that is deployed today.
@@ -91,7 +92,7 @@ const noBaseline = tree === undefined &&
 
 // One Task mid-run, holding one report whose mockup names a labelled pair of real PNGs and an ordinary two-node Mermaid
 // flowchart. Written the way the scheduler writes it.
-function seedWorker(dir) {
+function seedWorker(dir, bodyMarkdown) {
   const store = openTaskStore(new DatabaseSync(join(dir, 'harness.sqlite')));
   const task = store.create({
     owner: 'owner', agent: agentId, scope: scopeOf('owner'), originTurnId: 'turn-origin', title: 'Checkout review',
@@ -123,6 +124,10 @@ function seedWorker(dir) {
   const parked = store.park({
     taskId: task.id, executionId: claimed.execution_id, kind: 'report', prompt: 'Compare the two stages, then answer.',
     preview, key: 'park-baseline', submissionId, now: Date.now(),
+    ...(bodyMarkdown && {
+      body: normaliseInboxBody(bodyMarkdown),
+      readImage: () => pngBytes(5, 4, [20, 40, 100]),
+    }),
   });
   store.db.close();
   return {
@@ -156,11 +161,11 @@ function launchWorker(t, dir) {
   };
 }
 
-// The baseline relay, run from its own tree, configured for this test's one agent and one owner. `MANOLO_DEMO` and
+// Normally the baseline relay run from its own tree, configured for this test's one agent and one owner. `MANOLO_DEMO` and
 // `MANOLO_NEXT_WORKSPACE_DIR` are the relay's own long-standing local-export posture: they let it serve a built export
 // under `/next-workspace/` behind the same owner check and the same CSP, so the browser half needs nothing the deployed
 // relay does not already do.
-async function startBaselineRelay(t, workerUrl) {
+async function startRelay(t, workerUrl, relayTree = tree) {
   const dataDir = await mkdtemp(join(tmpdir(), 'manolo-baseline-relay-data-'));
   t.after(() => rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const config = join(dataDir, 'relay.json');
@@ -171,8 +176,8 @@ async function startBaselineRelay(t, workerUrl) {
     owners: { owner: { agent: 'primary', passwordEnv: 'OWNER_PASSWORD' } },
     routes: [], inbox: [],
   }));
-  const child = spawn(process.execPath, [join(tree, 'src/relay.mjs')], {
-    cwd: tree, stdio: ['ignore', 'pipe', 'pipe'],
+  const child = spawn(process.execPath, [join(relayTree, 'src/relay.mjs')], {
+    cwd: relayTree, stdio: ['ignore', 'pipe', 'pipe'],
     env: {
       PATH: process.env.PATH, ...RELAY_ENV, MANOLO_RELAY_CONFIG: config, MANOLO_DATA_DIR: dataDir,
       MANOLO_DEMO: '1', MANOLO_COOKIE_SECURE: '0', MANOLO_WORK_SESSION_AGENT: 'primary',
@@ -191,7 +196,7 @@ async function startBaselineRelay(t, workerUrl) {
     assert.equal(child.exitCode, null, logs);
     const port = /web listening on .*:(\d+)/.exec(logs)?.[1];
     return port && `http://127.0.0.1:${port}`;
-  }, 'the baseline relay listener');
+  }, 'the relay listener');
   return { base, logs: () => logs };
 }
 
@@ -219,7 +224,7 @@ test('the preview reads through the deployed baseline relay, unmodified', {
   const seeded = seedWorker(dir);
   const { url } = launchWorker(t, dir);
   const worker = await url();
-  const { base } = await startBaselineRelay(t, worker);
+  const { base } = await startRelay(t, worker);
 
   const get = (path, headers = basic) => fetch(`${base}${path}`, { headers, signal: AbortSignal.timeout(10_000) });
 
@@ -290,7 +295,7 @@ test('the built workspace draws the payload, its pair and its diagram through th
   t.after(() => rm(dir, { recursive: true, force: true }));
   const seeded = seedWorker(dir);
   const { url } = launchWorker(t, dir);
-  const { base } = await startBaselineRelay(t, await url());
+  const { base } = await startRelay(t, await url());
   const { command, run, security, requests } = await workspaceChromium(t);
   await command('Network.setExtraHTTPHeaders', { headers: basic });
   await command('Emulation.setDeviceMetricsOverride', { width: 900, height: 1200, deviceScaleFactor: 1, mobile: false });
@@ -356,4 +361,59 @@ test('the built workspace draws the payload, its pair and its diagram through th
   assert.ok(before === 0, 'an unopened preview read nothing');
   assert.deepEqual(requests.filter(entry => !entry.url.startsWith(base)), [], 'the preview loads nothing outside this origin');
   assert.deepEqual(security, [], 'the baseline relay\'s CSP was not violated by the picture or the diagram');
+});
+
+test('the current relay serves a Task’s Markdown body and records its anchored review from the real workspace', {
+  timeout: 120_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'manolo-body-browser-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const seeded = seedWorker(dir, '## Follow-up\n\nCheck the **p95 latency**.\n\n![Latency chart](./chart.png)');
+  const { url } = launchWorker(t, dir);
+  const { base } = await startRelay(t, await url(), app);
+  const inbox = await fetch(`${base}/api/inbox`, { headers: basic });
+  assert.equal(inbox.status, 200);
+  const inboxData = await inbox.json();
+  assert.equal(inboxData.taskItems.find(item => item.id === seeded.itemId)?.hasBody, true);
+  assert.doesNotMatch(JSON.stringify(inboxData), /p95 latency|chart\.png/);
+
+  const { command, run, security, requests } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: basic });
+  await command('Page.navigate', { url: `${base}/next-workspace/` });
+  await until(() => run(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`), 'the workspace loaded');
+  await run(`document.querySelector('#inbox-tab').click()`);
+  const card = `document.querySelector('#inbox-panel [data-card="task:${seeded.itemId}"]')`;
+  await until(() => run(`Boolean(${card})`), 'the report card');
+  await run(`if (!${card}.querySelector('details').open) ${card}.querySelector('summary').click()`);
+  await until(() => run(`Boolean(${card}.querySelector('strong'))`), 'the Markdown body rendered');
+  await until(() => run(`Boolean(${card}.querySelector('canvas[width="5"][height="4"]'))`), 'the body image snapshot drew');
+  await run(`(() => {
+    const range = document.createRange(); range.selectNodeContents(${card}.querySelector('strong'));
+    const selection = window.getSelection(); selection.removeAllRanges(); selection.addRange(range);
+    [...${card}.querySelectorAll('button')].find(button => button.textContent.trim() === 'Quote selection').click();
+  })()`);
+  await until(() => run(`Boolean(${card}.querySelector('[data-review-note-text]'))`), 'the quote became a note');
+  await run(`[...${card}.querySelectorAll('button')].find(button => button.textContent.trim() === 'Note the image: Latency chart').click()`);
+  await until(() => run(`${card}.querySelectorAll('[data-review-note-text]').length === 2`), 'the image became a note target');
+  await run(`(() => {
+    const comments = ['Show one more sample.', 'Label the vertical axis.'];
+    const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+    ${card}.querySelectorAll('[data-review-note-text]').forEach((editor, index) => {
+      setValue.call(editor, comments[index]);
+      editor.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  })()`);
+  await run(`[...${card}.querySelectorAll('button')].find(button => button.textContent.trim() === 'Send review').click()`);
+  const detail = async () => {
+    const response = await fetch(`${base}/api/tasks/${seeded.taskId}`, { headers: basic });
+    assert.equal(response.status, 200);
+    return (await response.json()).task.items.find(item => item.id === seeded.itemId);
+  };
+  const answered = await until(async () => { const item = await detail(); return item?.status === 'answered' && item; }, 'the Task ledger recorded the answer');
+  assert.equal(answered.hasBody, true);
+  assert.match(answered.response, /p95 latency[\s\S]*Show one more sample\./);
+  assert.match(answered.response, /Latency chart[\s\S]*Label the vertical axis\./);
+  assert.equal(requests.filter(entry => entry.url.endsWith(`/inbox/${seeded.itemId}/respond`)).length, 1);
+  assert.deepEqual(security, []);
 });

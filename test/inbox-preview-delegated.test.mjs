@@ -10,10 +10,11 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { OWNER_HEADER } from '../src/authority.mjs';
 import {
-  OWNER_WORKSPACE_INBOX_PREFIX, OWNER_WORKSPACE_LIMITS, OWNER_WORKSPACE_PREVIEW_ASSET_PATH,
+  OWNER_WORKSPACE_BODY_PATH, OWNER_WORKSPACE_INBOX_PREFIX, OWNER_WORKSPACE_LIMITS, OWNER_WORKSPACE_PREVIEW_ASSET_PATH,
   OWNER_WORKSPACE_PREVIEW_ITEM_PARAM, OWNER_WORKSPACE_PREVIEW_PATH,
 } from '../src/owner-workspace-contract.mjs';
-import { MAX_PREVIEW_ASSET_BYTES } from '../src/preview-image.mjs';
+import { normaliseInboxBody } from '../src/inbox-body.mjs';
+import { MAX_PREVIEW_ASSET_BYTES, normalisePreviewAsset } from '../src/preview-image.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
 import { workerEnv } from '../fixtures/admission.mjs';
 import { pngBytes } from '../fixtures/preview-assets.mjs';
@@ -94,20 +95,22 @@ function seed(dir) {
     owner, agent: agentId, scope: scopeOf(owner), originTurnId: 'turn-origin', title: 'Checkout review',
     input: 'Compare the two stages', finishRequired: false, key: `seed-${owner}-${id()}`, now: T0,
   });
-  const park = (owner, taskId, preview) => {
+  const park = (owner, taskId, preview, extra = {}) => {
     const claimed = store.claim(Date.now());
     assert.equal(claimed.id, taskId, 'the seeded claim is the Task the preview belongs to');
     const submissionId = `submission-${taskId}`;
     store.recordAdmission({ taskId, executionId: claimed.execution_id, submissionId, now: Date.now() });
     return store.park({
       taskId, executionId: claimed.execution_id, kind: 'report', prompt: 'Compare the two stages, then answer.',
-      preview, key: `park-${taskId}`, submissionId, now: Date.now(),
+      preview, key: `park-${taskId}`, submissionId, now: Date.now(), ...extra,
     });
   };
 
   const task = create('owner');
   const before = store.putPreviewAsset({ taskId: task.id, bytes: pngBytes(6, 4, [40, 120, 60]), now: Date.now() });
   const after = store.putPreviewAsset({ taskId: task.id, bytes: pngBytes(6, 4, [40, 60, 180]), now: Date.now() });
+  const markdown = '## Latency by step\n\n![Checkout latency](./latency.png)';
+  const bodyBytes = pngBytes(7, 5, [20, 50, 180]);
   const parked = park('owner', task.id, {
     title: 'Checkout review',
     caption: 'One step, then the same step after the change.',
@@ -122,6 +125,12 @@ function seed(dir) {
         after: { asset: after.assetId, alt: 'Checkout panel after the change' },
       },
     }],
+  }, {
+    body: normaliseInboxBody(markdown),
+    readImage(source) {
+      assert.equal(source, './latency.png');
+      return normalisePreviewAsset({ bytes: bodyBytes });
+    },
   });
 
   // Another owner's Task with its own preview and its own picture: the pair a scope must never mix up.
@@ -145,7 +154,7 @@ function seed(dir) {
   store.db.prepare('DELETE FROM task_preview_assets WHERE id=?').run(prunedAsset.assetId);
   const bytes = new Map([[before.assetId, pngBytes(6, 4, [40, 120, 60])], [after.assetId, pngBytes(6, 4, [40, 60, 180])]]);
   const result = {
-    taskId: task.id, itemId: parked.itemId, before: before.assetId, after: after.assetId, bytes,
+    taskId: task.id, itemId: parked.itemId, before: before.assetId, after: after.assetId, bytes, markdown, bodyBytes,
     foreignTaskId: foreignTask.id, foreignItemId: foreignParked.itemId, foreignAsset: foreignAsset.assetId,
     prunedTaskId: prunedTask.id, prunedItemId: prunedParked.itemId, prunedAsset: prunedAsset.assetId,
     unattached: store.putPreviewAsset({ taskId: task.id, bytes: pngBytes(3, 3, [1, 2, 3]), now: Date.now() }).assetId,
@@ -171,6 +180,7 @@ function seed(dir) {
 
 // The browser-facing spelling of both routes, built the way the workspace builds it: under the delegated prefix, with the
 // item as the one query parameter and the picture's id as the fourth segment.
+const bodyPath = (taskId, itemId) => `${OWNER_WORKSPACE_INBOX_PREFIX}/${taskId}/body?${OWNER_WORKSPACE_PREVIEW_ITEM_PARAM}=${itemId}`;
 const payloadPath = (taskId, itemId) => `${OWNER_WORKSPACE_INBOX_PREFIX}/${taskId}/preview?${OWNER_WORKSPACE_PREVIEW_ITEM_PARAM}=${itemId}`;
 const picturePath = (taskId, itemId, assetId) =>
   `${OWNER_WORKSPACE_INBOX_PREFIX}/${taskId}/preview/${assetId}?${OWNER_WORKSPACE_PREVIEW_ITEM_PARAM}=${itemId}`;
@@ -178,6 +188,7 @@ const picturePath = (taskId, itemId, assetId) =>
 test('the delegated preview shapes are the ones the workspace spells', () => {
   // The contract's declared templates and the workspace's own string builders have to name the same routes: a suffix, a
   // 32-hex Task id, `preview`, and one optional fourth segment, with the item in the query.
+  assert.equal(OWNER_WORKSPACE_BODY_PATH, `${OWNER_WORKSPACE_INBOX_PREFIX}/{taskId}/body`);
   assert.equal(OWNER_WORKSPACE_PREVIEW_PATH, `${OWNER_WORKSPACE_INBOX_PREFIX}/{taskId}/preview`);
   assert.equal(OWNER_WORKSPACE_PREVIEW_ASSET_PATH, `${OWNER_WORKSPACE_PREVIEW_PATH}/{assetId}`);
   assert.equal(OWNER_WORKSPACE_PREVIEW_ITEM_PARAM, 'item');
@@ -191,7 +202,7 @@ test('the delegated preview shapes are the ones the workspace spells', () => {
     `/v1/owner-workspace/inbox/${'a'.repeat(32)}/preview/${'c'.repeat(32)}?item=${'b'.repeat(32)}`);
 });
 
-test('one item’s payload and one of its pictures are read under the delegated prefix, scoped to the owner', { timeout: 60_000 }, async t => {
+test('a preview, Markdown body and their pictures are read under the delegated prefix, scoped to the owner', { timeout: 60_000 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'manolo-preview-delegated-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const seeded = seed(dir);
@@ -221,6 +232,34 @@ test('one item’s payload and one of its pictures are read under the delegated 
   const second = await call(base, picturePath(seeded.taskId, seeded.itemId, seeded.after), { owner: 'owner' });
   assert.equal(second.status, 200);
   assert.deepEqual(Buffer.from((await second.json()).asset.data, 'base64'), seeded.bytes.get(seeded.after));
+
+  // A Markdown body and a mockup can coexist on the same item. The ordinary list exposes only a presence flag;
+  // the existing picture route serves the exact snapshot named by the delegated body read.
+  const open = await call(base, '/v1/tasks/inbox', { owner: 'owner' });
+  assert.equal(open.status, 200);
+  const { items } = await open.json();
+  const item = items.find(row => row.id === seeded.itemId);
+  assert.equal(item.hasBody, true);
+  assert.doesNotMatch(JSON.stringify(item), /latency\.png|Latency by step/);
+  assert.equal('hasBody' in items.find(row => row.id === seeded.prunedItemId), false);
+  const bodyResponse = await call(base, bodyPath(seeded.taskId, seeded.itemId), { owner: 'owner' });
+  assert.equal(bodyResponse.status, 200);
+  assert.equal(bodyResponse.headers.get('cache-control'), 'no-store');
+  const { body } = await bodyResponse.json();
+  const assetId = body.images[0].asset;
+  assert.match(assetId, /^[0-9a-f]{32}$/);
+  assert.deepEqual(body, { version: 1, markdown: seeded.markdown, images: [{ source: './latency.png', asset: assetId }] });
+  const bodyPicture = await call(base, picturePath(seeded.taskId, seeded.itemId, assetId), { owner: 'owner' });
+  assert.equal(bodyPicture.status, 200);
+  assert.deepEqual(Buffer.from((await bodyPicture.json()).asset.data, 'base64'), seeded.bodyBytes);
+  for (const [path, owner] of [
+    [bodyPath(seeded.taskId, seeded.itemId), 'tester'],
+    [bodyPath(seeded.taskId, seeded.prunedItemId), 'owner'],
+    [bodyPath(seeded.prunedTaskId, seeded.prunedItemId), 'owner'],
+    [`${bodyPath(seeded.taskId, seeded.itemId)}&item=${seeded.itemId}`, 'owner'],
+    [picturePath(seeded.taskId, seeded.itemId, assetId), 'tester'],
+    [picturePath(seeded.taskId, seeded.foreignItemId, assetId), 'owner'],
+  ]) assert.equal((await call(base, path, { owner })).status, 404, `${owner} ${path}`);
 
   // --- Every mismatch the ledger refuses is the same 404: another owner asking for this item, this owner asking for
   // another owner's item, another Task's id with this item's, and an item that is not this Task's at all.

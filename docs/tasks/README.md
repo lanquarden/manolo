@@ -23,12 +23,12 @@ conversation and is recorded in the worker's SQLite ledger.
 - In **Inbox**, answer a question or review a report to resume the same Task.
   The Task releases its execution slot while waiting. The response does not
   add a new chat turn; the originating chat gets durable Task notices.
-- A report or question may carry an optional **mockup preview**: a small static
-  layout of labelled frames that the Next workspace draws beside the prompt
-  once you open it. It is data, not HTML — no links, images, scripts or remote
-  loads — and the prompt is still the item you answer. See
-  [Inbox mockup previews](inbox-previews.md) for the contract, the caps, the joint review example with the
-  Chat comparison, and how a later Task posts a comparison as a real report.
+- A report or question can have a [Markdown body](tools.md#write-an-inbox-item)
+  with Mermaid diagrams and images from the Task workspace. In a report, quote
+  a passage or note an image or diagram, then send all notes in one review.
+- An optional [mockup preview](inbox-previews.md) shows labelled stages of a
+  layout beside the prompt. The workspace draws both Markdown bodies and
+  previews without following Task-supplied links or making remote requests.
 - Cancelling closes the pending item and prevents further updates from that
   execution. The worker stop is confirmed separately and doesn't undo
   actions already taken outside Manolo.
