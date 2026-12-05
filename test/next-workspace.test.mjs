@@ -2702,3 +2702,433 @@ test('a preview payload this build refuses says so in bounded words and is retri
   assert.deepEqual(requests.filter(entry => !entry.url.startsWith(base)), [], 'the preview loads nothing outside this origin');
   assert.deepEqual(security, []);
 });
+
+// Inline review notes on a Task report, end to end. Two open reports from two different Tasks: the first is reviewed by
+// quoting its own text and one preview text block, edited and trimmed, then sent from the *Task detail* after being typed
+// in the Inbox - so "one draft, two surfaces" and "one composed answer" are facts about the request body, not promises. The
+// second report starts with nothing and its decline is refused while it still has a numbered note.
+function inlineReviewFixture() {
+  const TASK = 'c'.repeat(32);
+  const OTHER = 'd'.repeat(32);
+  const ids = { first: '1'.repeat(32), second: '2'.repeat(32) };
+  const items = [
+    { id: ids.first, taskId: TASK, taskTitle: 'Checkout review', kind: 'report',
+      prompt: 'Compare the two stages before I continue.', createdAt: '2026-01-01T09:00:00.000Z',
+      preview: { version: 1, frames: 1, title: 'Checkout' } },
+    { id: ids.second, taskId: OTHER, taskTitle: 'Other report', kind: 'report',
+      prompt: 'A second report that must start with no notes.', createdAt: '2026-01-02T09:00:00.000Z' },
+  ];
+  const preview = {
+    title: 'Checkout',
+    frames: [{ label: 'Now', blocks: [
+      { kind: 'text', text: 'Two invoices are listed.' },
+      { kind: 'button', label: 'Save' },
+    ] }],
+  };
+  const responded = new Map();
+  const reads = { responds: [], previews: [] };
+  const open = () => items.filter(item => !responded.has(item.id));
+  const view = item => ({
+    id: item.id, kind: item.kind, prompt: item.prompt, status: 'open', preview: item.preview,
+    createdAt: item.createdAt,
+  });
+  function handler(req, res) {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const path = url.pathname;
+    const send = (body, code = 200) => {
+      res.writeHead(code, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(body));
+    };
+    if (req.headers['x-manolo-owner'] !== 'owner') return send({ error: 'not_found' }, 404);
+    if (path === '/v1/conversations') return send({ turns: [] });
+    if (path === '/v1/tasks/events') return send({ events: [] });
+    if (path === '/v1/inbox') return send({ questions: [] });
+    if (path === '/v1/tasks/inbox') {
+      return send({ items: open().map(item => ({
+        id: item.id, taskId: item.taskId, taskTitle: item.taskTitle, kind: item.kind,
+        prompt: item.prompt, createdAt: item.createdAt, preview: item.preview,
+      })) });
+    }
+    if (path === '/v1/workspace/counts') {
+      return send({ tasks: { running: 0, paused: open().length }, inbox: { questions: 0, reports: open().length } });
+    }
+    if (path === '/v1/tasks') {
+      return send({
+        active: open().map(item => ({
+          id: item.taskId, title: item.taskTitle, status: 'waiting', scheduled: false, createdAt: item.createdAt,
+        })),
+        history: [], blueprints: [],
+      });
+    }
+    const detail = /^\/v1\/tasks\/([0-9a-f]{32})$/.exec(path);
+    if (detail) {
+      const taskId = detail[1];
+      const item = open().find(entry => entry.taskId === taskId);
+      const title = items.find(entry => entry.taskId === taskId)?.taskTitle ?? 'Task';
+      return send({
+        task: { id: taskId, title, status: 'waiting', scheduled: false, createdAt: '2026-01-01T09:00:00.000Z',
+          input: 'Do the work.', items: item ? [view(item)] : [], ...(item && { activeItem: view(item) }), progress: [] },
+        transcript: [{ role: 'user', text: 'Do the work.' }],
+      });
+    }
+    const previewPath = /^\/v1\/owner-workspace\/inbox\/([0-9a-f]{32})\/preview$/.exec(path);
+    if (previewPath) {
+      const itemId = url.searchParams.get('item');
+      reads.previews.push(itemId);
+      if (previewPath[1] !== TASK || itemId !== ids.first) return send({ error: 'not_found' }, 404);
+      return send({ preview });
+    }
+    const respond = /^\/v1\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/respond$/.exec(path);
+    if (respond && req.method === 'POST') {
+      const chunks = [];
+      req.on('data', chunk => chunks.push(chunk));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const declined = body.decline === true;
+        reads.responds.push({ itemId: respond[2], taskId: respond[1], body });
+        responded.set(respond[2], declined ? 'declined' : 'answered');
+        send({ itemId: respond[2], taskId: respond[1], status: declined ? 'declined' : 'answered', taskStatus: 'queued' });
+      });
+      return undefined;
+    }
+    return send({ error: 'not_found' }, 404);
+  }
+  return { TASK, OTHER, ids, items, preview, reads, responded, handler };
+}
+
+test('an Inbox report review quotes text into numbered notes and sends one composed answer', {
+  timeout: 120_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  const fixture = inlineReviewFixture();
+  const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
+  const { command, run, security, requests } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  await command('Emulation.setDeviceMetricsOverride', { width: 1000, height: 1400, deviceScaleFactor: 1, mobile: false });
+  await command('Page.navigate', { url: `${base}/next-workspace/` });
+  const wait = async (js, label) => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      if (await run(js)) return;
+      await sleep(50);
+    }
+    assert.fail(label);
+  };
+  // A real selection over real text nodes, and the event a browser fires for it.
+  const select = (startSelector, from, endSelector, to) => `(() => {
+    const start = ${startSelector};
+    const end = ${endSelector};
+    const range = document.createRange();
+    range.setStart(start.firstChild, ${from});
+    range.setEnd(end.firstChild, ${to});
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    document.dispatchEvent(new Event('selectionchange'));
+    return selection.toString();
+  })()`;
+  const press = (scope, label) =>
+    `[...${scope}.querySelectorAll('button')].find(button => button.textContent.trim() === ${JSON.stringify(label)}).click()`;
+  // React's own value tracker is bypassed exactly as a browser would: through the element's native setter.
+  const type = (selector, text) => `(() => {
+    const field = ${selector};
+    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set.call(field, ${JSON.stringify(text)});
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+    return field.value;
+  })()`;
+
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'workspace did not load');
+  await run(`document.querySelector('#inbox-tab').click()`);
+  await wait(`document.querySelectorAll('#inbox-panel [data-list="reports"] > li').length === 2`, 'the report cards did not load');
+
+  const card = id => `document.querySelector('#inbox-panel [data-card="task:${id}"]')`;
+  const first = card(fixture.ids.first);
+  const second = card(fixture.ids.second);
+  await wait(`${first}.querySelector(':scope > details').open`, 'the oldest open report did not open itself');
+  assert.ok(await run(`(${first}.innerText || '').includes('Compare the two stages before I continue.')`),
+    'the report keeps its own text');
+
+  // 1. A selection inside the report's paragraph becomes a numbered note with the quote and where it came from. Nothing is
+  //    posted: drafting is not answering.
+  const reportBlock = `${first}.querySelector('[data-review-block="report"]')`;
+  const prompt = fixture.items[0].prompt;
+  const quoteFrom = prompt.indexOf('the two stages');
+  assert.ok(quoteFrom > 0);
+  assert.equal(await run(select(reportBlock, quoteFrom, reportBlock, quoteFrom + 'the two stages'.length)), 'the two stages');
+  await run(press(first, 'Quote selection'));
+  await wait(`${first}.querySelectorAll('[data-review-note]').length === 1`, 'the quoted note was not added');
+  assert.match(await run(`${first}.querySelector('[data-review-note="1"]').innerText`),
+    /“the two stages”\s*\(the report text\)/);
+  assert.equal(await run(`${first}.querySelectorAll('[data-review-note] textarea').length`), 1);
+  assert.deepEqual(fixture.reads.responds, [], 'drafting a note must not post anything');
+
+  // 2. The preview opens on demand, and a selection that starts in the report and ends in the preview is not a quote of
+  //    either: the note list is unchanged and the owner is told why.
+  const preview = `${first}.querySelector('details[data-preview-frames]')`;
+  await run(`${preview}.querySelector(':scope > summary').click()`);
+  await wait(`${preview}.dataset.previewState === 'ready' && Boolean(${preview}.querySelector('figure'))`, 'the preview did not open');
+  const previewText = `${preview}.querySelector('[data-review-block="preview:0:0"]')`;
+  await run(select(reportBlock, quoteFrom, previewText, 3));
+  await run(press(first, 'Quote selection'));
+  await wait(`(${first}.innerText || '').includes('Only one block at a time')`, 'a cross-block selection was not refused');
+  assert.equal(await run(`${first}.querySelectorAll('[data-review-note]').length`), 1, 'a cross-block selection must not add a note');
+
+  // 3. A selection inside one preview text block is a quote of that block.
+  assert.equal(await run(select(previewText, 4, previewText, 12)), 'invoices');
+  await run(press(first, 'Quote selection'));
+  await wait(`${first}.querySelectorAll('[data-review-note]').length === 2`, 'the preview quote was not added');
+  assert.match(await run(`${first}.querySelector('[data-review-note="2"]').innerText`),
+    /“invoices”\s*\(preview frame 1, paragraph 1\)/);
+
+  // 4. Notes are edited in place and removed by their own control.
+  assert.equal(await run(type(`${first}.querySelector('[data-review-note-text="1"]')`, 'The first stage wins.')),
+    'The first stage wins.');
+  await wait(`${first}.querySelector('[data-review-note-text="1"]').value === 'The first stage wins.'`, 'the note text did not stick');
+  await run(press(first, 'Remove note 2'));
+  await wait(`${first}.querySelectorAll('[data-review-note]').length === 1`, 'the second note was not removed');
+  assert.deepEqual(fixture.reads.responds, [], 'editing and removing notes post nothing');
+
+  // 5. The draft survives the card closing, and survives a re-read of the Inbox while its item is still open.
+  const cardDisclosure = `${first}.querySelector(':scope > details')`;
+  await run(`${cardDisclosure}.querySelector(':scope > summary').click()`);
+  await wait(`!${cardDisclosure}.open`, 'the card did not close');
+  await run(`${cardDisclosure}.querySelector(':scope > summary').click()`);
+  await wait(`${cardDisclosure}.open`, 'the card did not reopen');
+  assert.equal(await run(`${first}.querySelector('[data-review-note-text="1"]').value`), 'The first stage wins.');
+  await run(`document.querySelector('#inbox-panel button[aria-label="Refresh inbox"]').click()`);
+  await wait(`Boolean(${first}) && ${first}.querySelectorAll('[data-review-note]').length === 1`, 'the re-read lost the draft');
+  assert.equal(await run(`${first}.querySelector('[data-review-note-text="1"]').value`), 'The first stage wins.',
+    'the re-read kept the note text');
+
+  // 6. The general note is the form's own field, and the review is still nothing that was sent.
+  assert.equal(await run(type(`${first}.querySelector('form textarea')`, 'Please check both stages.')), 'Please check both stages.');
+  assert.deepEqual(fixture.reads.responds, [], 'typing the review note posts nothing');
+
+  // 7. The Task detail shows the same draft, because both surfaces read the workspace's one record.
+  await run(press(first, 'Checkout review'));
+  await wait(`Boolean(document.querySelector('#tasks-panel [data-review-region]'))`, 'the Task detail did not open the item');
+  const detail = `document.querySelector('#tasks-panel')`;
+  await wait(`${detail}.querySelector('[data-review-note-text="1"]')?.value === 'The first stage wins.'`,
+    'the Task detail did not share the note typed in the Inbox');
+  assert.match(await run(`${detail}.querySelector('[data-review-note="1"]').innerText`), /“the two stages”/);
+  assert.equal(await run(`${detail}.querySelector('form textarea').value`), 'Please check both stages.',
+    'the general note is the same draft too');
+
+  // 8. Sending submits exactly one existing `{ answer }`: the general note, then the numbered notes with their quotes and
+  //    places. An anchored note with no sentence of its own would have been answered, not declined - here it has both.
+  await run(press(detail, 'Send review'));
+  for (let attempt = 0; attempt < 100 && fixture.reads.responds.length === 0; attempt++) await sleep(25);
+  assert.equal(fixture.reads.responds.length, 1, 'Send review must post exactly once');
+  const sent = fixture.reads.responds[0];
+  assert.equal(sent.itemId, fixture.ids.first);
+  assert.equal(sent.taskId, fixture.TASK);
+  assert.deepEqual(Object.keys(sent.body), ['answer'], 'the route carries one answer and no note objects');
+  assert.equal(sent.body.answer, [
+    'Please check both stages.',
+    '',
+    'Notes on this report:',
+    '1. “the two stages” (the report text)',
+    '   The first stage wins.',
+  ].join('\n'));
+  await wait(`Boolean(document.querySelector('#tasks-panel [data-review-region]')) === false`,
+    'the detail still offers the answered item');
+
+  // 9. The next item starts empty: back in the Inbox, the answered card is gone after a re-read and the other Task's report
+  //    has no note, no quote and no review note of its own.
+  await run(`document.querySelector('#inbox-tab').click()`);
+  await run(`document.querySelector('#inbox-panel button[aria-label="Refresh inbox"]').click()`);
+  await wait(`document.querySelectorAll('#inbox-panel [data-list="reports"] > li').length === 1`, 'the answered report did not leave the Inbox');
+  await wait(`${second}.querySelector(':scope > details').open`, 'the remaining report did not open');
+  assert.equal(await run(`${second}.querySelectorAll('[data-review-note]').length`), 0, 'the next item must start with no notes');
+  assert.equal(await run(`${second}.querySelector('form textarea').value`), '', 'and with no review note');
+  assert.equal(await run(`${second}.innerText.includes('the two stages')`), false,
+    'the answered item’s quote must not appear against another item');
+
+  // 10. A numbered note is not silently discarded by an explicit decline: the control names it and posts nothing. Removing
+  //     the note leaves the old behaviour intact - an empty review is the same route's `{decline:true}`.
+  const secondBlock = `${second}.querySelector('[data-review-block="report"]')`;
+  await run(select(secondBlock, 2, secondBlock, 8));
+  await run(press(second, 'Quote selection'));
+  await wait(`${second}.querySelectorAll('[data-review-note]').length === 1`, 'the second report could not be quoted');
+  await run(press(second, 'Decline'));
+  await wait(`(${second}.innerText || '').includes('numbered notes')`, 'declining a report with notes was not refused');
+  assert.equal(fixture.reads.responds.length, 1, 'a refused decline posts nothing');
+  await run(press(second, 'Remove note 1'));
+  await wait(`${second}.querySelectorAll('[data-review-note]').length === 0`, 'the note was not removed');
+  await run(press(second, 'Decline'));
+  for (let attempt = 0; attempt < 100 && fixture.reads.responds.length < 2; attempt++) await sleep(25);
+  assert.equal(fixture.reads.responds.length, 2);
+  assert.deepEqual(fixture.reads.responds[1].body, { decline: true });
+  assert.equal(fixture.reads.responds[1].itemId, fixture.ids.second);
+
+  assert.deepEqual(security, []);
+  assert.deepEqual(requests.filter(entry => !entry.url.startsWith(base)), [], 'the review loads nothing outside this origin');
+  // The preview is still read on demand only, and only the item that has one.
+  assert.deepEqual(fixture.reads.previews, [fixture.ids.first]);
+});
+
+// Two open reports whose text is word for word the same. A block id only means anything inside its own item, so the review
+// has to prove a selection belongs to it before it quotes anything: with two identical reports mounted, the old walk from
+// the selected node found the *other* report's block first and quoted it into this one. Everything here is one relay and one
+// page; nothing is posted (an inline note is a draft), and the last step is a real pointer click so the collapse a browser
+// performs on mousedown is exercised rather than assumed.
+function duplicateReportTextFixture() {
+  const TASK = 'e'.repeat(32);
+  const OTHER = 'f'.repeat(32);
+  const ids = { first: '5'.repeat(32), second: '6'.repeat(32) };
+  const prompt = 'The same words in both reports.';
+  const items = [
+    { id: ids.first, taskId: TASK, taskTitle: 'First report', prompt, createdAt: '2026-01-01T09:00:00.000Z' },
+    { id: ids.second, taskId: OTHER, taskTitle: 'Second report', prompt, createdAt: '2026-01-02T09:00:00.000Z' },
+  ];
+  const reads = { responds: [] };
+  function handler(req, res) {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const path = url.pathname;
+    const send = (body, code = 200) => {
+      res.writeHead(code, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(body));
+    };
+    if (req.headers['x-manolo-owner'] !== 'owner') return send({ error: 'not_found' }, 404);
+    if (path === '/v1/conversations') return send({ turns: [] });
+    if (path === '/v1/tasks/events') return send({ events: [] });
+    if (path === '/v1/inbox') return send({ questions: [] });
+    if (path === '/v1/tasks/inbox') {
+      return send({ items: items.map(item => ({
+        id: item.id, taskId: item.taskId, taskTitle: item.taskTitle, kind: 'report',
+        prompt: item.prompt, createdAt: item.createdAt,
+      })) });
+    }
+    if (path === '/v1/workspace/counts') {
+      return send({ tasks: { running: 0, paused: 2 }, inbox: { questions: 0, reports: 2 } });
+    }
+    if (path === '/v1/tasks') return send({ active: [], history: [], blueprints: [] });
+    const respond = /^\/v1\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/respond$/.exec(path);
+    if (respond && req.method === 'POST') {
+      const chunks = [];
+      req.on('data', chunk => chunks.push(chunk));
+      req.on('end', () => {
+        reads.responds.push({ itemId: respond[2], body: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
+        send({ itemId: respond[2], taskId: respond[1], status: 'answered', taskStatus: 'queued' });
+      });
+      return undefined;
+    }
+    return send({ error: 'not_found' }, 404);
+  }
+  return { TASK, OTHER, ids, items, prompt, reads, handler };
+}
+
+test('an Inbox report review quotes only text selected inside the report it belongs to', {
+  timeout: 120_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  const fixture = duplicateReportTextFixture();
+  const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
+  const { command, run, security, requests } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  await command('Emulation.setDeviceMetricsOverride', { width: 1000, height: 1400, deviceScaleFactor: 1, mobile: false });
+  await command('Page.navigate', { url: `${base}/next-workspace/` });
+  const wait = async (js, label) => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      if (await run(js)) return;
+      await sleep(50);
+    }
+    assert.fail(label);
+  };
+  const select = (startSelector, from, endSelector, to) => `(() => {
+    const start = ${startSelector};
+    const end = ${endSelector};
+    const range = document.createRange();
+    range.setStart(start.firstChild, ${from});
+    range.setEnd(end.firstChild, ${to});
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    document.dispatchEvent(new Event('selectionchange'));
+    return selection.toString();
+  })()`;
+  const press = (scope, label) =>
+    `[...${scope}.querySelectorAll('button')].find(button => button.textContent.trim() === ${JSON.stringify(label)}).click()`;
+
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'workspace did not load');
+  await run(`document.querySelector('#inbox-tab').click()`);
+  await wait(`document.querySelectorAll('#inbox-panel [data-list="reports"] > li').length === 2`, 'the report cards did not load');
+
+  const card = id => `document.querySelector('#inbox-panel [data-card="task:${id}"]')`;
+  const first = card(fixture.ids.first);
+  const second = card(fixture.ids.second);
+  // Both cards open, so a real pointer click can reach either report's controls.
+  await run(`(() => { for (const card of [${first}, ${second}]) {
+    const disclosure = card.querySelector(':scope > details');
+    if (!disclosure.open) disclosure.querySelector(':scope > summary').click();
+  } })()`);
+  await wait(`${first}.querySelector(':scope > details').open && ${second}.querySelector(':scope > details').open`,
+    'both report cards did not open');
+  const firstBlock = `${first}.querySelector('[data-review-block="report"]')`;
+  const secondBlock = `${second}.querySelector('[data-review-block="report"]')`;
+  assert.equal(await run(`${firstBlock}.textContent`), await run(`${secondBlock}.textContent`),
+    'the two reports must carry the same words for this to mean anything');
+  const from = fixture.prompt.indexOf('same');
+  // The word is the same in both reports, so only the *item* a selection was made in can tell them apart.
+
+  // 1. A selection inside the second report, then the first report's own Quote control. The block the selection is in is not
+  //    inside the first report's review, so it cannot be quoted there: no note is added, and the owner is told why.
+  assert.equal(await run(select(secondBlock, from, secondBlock, from + 4)), 'same');
+  await run(press(first, 'Quote selection'));
+  await sleep(250);
+  assert.equal(await run(`${first}.querySelectorAll('[data-review-note]').length`), 0,
+    'a selection in another report must not become a note in this one');
+  assert.match(await run(`${first}.innerText || ''`), /Only one block at a time can be quoted/,
+    'the refusal is worded as the one-block rule');
+  assert.equal(await run(`${second}.querySelectorAll('[data-review-note]').length`), 0,
+    'and it must not become a note in its own report either, because the Quote control pressed was the other report’s');
+
+  // 2. A valid selection in this report that was *not* quoted, then a selection this review cannot quote. The second
+  //    selection must retire the first rather than leave it armed: pressing Quote now refuses instead of quoting old text.
+  await run(select(firstBlock, from, firstBlock, from + 4));
+  // A forward selection that starts in the *other* report and ends in this one: the browser holds a real, non-collapsed
+  // selection, and this report cannot quote it. (The other report is the earlier card, so this range runs forwards.)
+  await run(select(secondBlock, 3, firstBlock, from + 4));
+  await run(press(first, 'Quote selection'));
+  await sleep(250);
+  assert.equal(await run(`${first}.querySelectorAll('[data-review-note]').length`), 0,
+    'an unsupported selection must not resurrect the quote that came before it');
+  assert.match(await run(`${first}.innerText || ''`), /Only one block at a time can be quoted/);
+
+  // 3. The real control, pressed with a real pointer after a real selection: pressing a button can collapse the browser's
+  //    own selection before the click is handled, and the quote made a moment ago is still the quote the owner means.
+  await run(select(firstBlock, from, firstBlock, from + 4));
+  const point = await run(`(() => {
+    const button = [...${first}.querySelectorAll('button')].find(candidate => candidate.textContent.trim() === 'Quote selection');
+    button.scrollIntoView({ block: 'center' });
+    const rect = button.getBoundingClientRect();
+    return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+  })()`);
+  await command('Input.dispatchMouseEvent', { type: 'mousePressed', x: point.x, y: point.y, button: 'left', clickCount: 1 });
+  // What the browser did to the selection on mousedown, recorded so the evidence says whether this was the collapsed path.
+  const collapsedOnPress = await run(`window.getSelection().isCollapsed`);
+  await command('Input.dispatchMouseEvent', { type: 'mouseReleased', x: point.x, y: point.y, button: 'left', clickCount: 1 });
+  await wait(`${first}.querySelectorAll('[data-review-note]').length === 1`, 'a real click did not quote the selected text');
+  assert.match(await run(`${first}.querySelector('[data-review-note="1"]').innerText`), /“same”\s*\(the report text\)/);
+  t.diagnostic(`selection collapsed on mousedown: ${collapsedOnPress}`);
+
+  // 4. The same press on a browser that *does* collapse the selection (the caret a mousedown leaves) still quotes what was
+  //    selected a moment ago, and only once: the quote is spent when the note is added, so a second press adds nothing.
+  await run(select(firstBlock, from, firstBlock, from + 4));
+  assert.equal(await run(`(() => {
+    const selection = window.getSelection();
+    const range = selection.getRangeAt(0);
+    selection.collapse(range.startContainer, range.startOffset);
+    document.dispatchEvent(new Event('selectionchange'));
+    return selection.isCollapsed;
+  })()`), true);
+  await run(press(first, 'Quote selection'));
+  await wait(`${first}.querySelectorAll('[data-review-note]').length === 2`, 'a collapsed selection lost the quote made before it');
+  assert.match(await run(`${first}.querySelector('[data-review-note="2"]').innerText`), /“same”\s*\(the report text\)/);
+  await run(press(first, 'Quote selection'));
+  await sleep(150);
+  assert.equal(await run(`${first}.querySelectorAll('[data-review-note]').length`), 2,
+    'a spent quote must not be added twice');
+  assert.deepEqual(fixture.reads.responds, [], 'none of this posts anything');
+  assert.deepEqual(security, []);
+  assert.deepEqual(requests.filter(entry => !entry.url.startsWith(base)), [], 'the review loads nothing outside this origin');
+});

@@ -12,6 +12,10 @@
 // this renderer instead, and `test/next-workspace.test.mjs` checks it in a real browser: the opened preview adds no
 // request and no element that can load, navigate or submit.
 //
+// A text block also carries one inert `data-review-block` id, so the report review outside the figure can quote the words a
+// person selected there. It is the only attribute the review adds, it is a position in the payload rather than anything the
+// Task wrote, and it makes nothing operable: the review's own controls are drawn outside the figure.
+//
 // The reference a card carries is only `{ version, frames, title? }`. The payload is read when the owner opens the
 // disclosure, from the owner-scoped read, so an Inbox list or a Task detail never carries preview bytes - and it is drawn
 // only while the disclosure is open. A `<details>` keeps its closed children in the document, so a payload that arrives
@@ -112,24 +116,40 @@ function Mermaid({ block }: { block: Extract<PreviewBlock, { kind: "mermaid" }> 
 
 // One block, drawn. `button` is a `<span>`: a mockup's control-shaped label is a picture of a button, and a real `<button>`
 // here would be a control the Task child invented and this workspace then made operable.
-function Block({ block, stage }: { block: PreviewBlock; stage: number }) {
+//
+// A text block also carries one inert `data-review-block` id naming the place it was drawn for - frame and position in the
+// payload, never anything the Task wrote - so the report review outside this figure can quote the characters a person
+// selected. Nothing here reads it, nothing here is focusable, and no control is added: the quoting buttons are the
+// review's own and live outside the figure.
+function Block({ block, stage, index }: { block: PreviewBlock; stage: number; index: number }) {
+  const reviewBlock = `preview:${stage}:${index}`;
   switch (block.kind) {
     case "heading":
-      return <p className="whitespace-pre-wrap break-words text-sm font-semibold">{block.text}</p>;
+      return (
+        <p className="whitespace-pre-wrap break-words text-sm font-semibold" data-review-block={reviewBlock}>
+          {block.text}
+        </p>
+      );
     case "text":
-      return <p className={BLOCK_TEXT_CLASS}>{block.text}</p>;
+      return (
+        <p className={BLOCK_TEXT_CLASS} data-review-block={reviewBlock}>
+          {block.text}
+        </p>
+      );
     case "panel":
       return (
         <div className="flex flex-col gap-1 rounded-md border border-border bg-muted/40 px-2 py-1.5">
           {block.title ? <p className={BLOCK_LABEL_CLASS}>{block.title}</p> : null}
-          <p className={BLOCK_TEXT_CLASS}>{block.text}</p>
+          <p className={BLOCK_TEXT_CLASS} data-review-block={reviewBlock}>
+            {block.text}
+          </p>
         </div>
       );
     case "list":
       return (
         <ul className="flex list-disc flex-col gap-0.5 pl-5">
-          {block.items.map((item, index) => (
-            <li className={BLOCK_TEXT_CLASS} key={`${index}-${item}`}>
+          {block.items.map((item, at) => (
+            <li className={BLOCK_TEXT_CLASS} data-review-block={`${reviewBlock}:${at}`} key={`${at}-${item}`}>
               {item}
             </li>
           ))}
@@ -294,7 +314,7 @@ function Frame({ frame, index, taskId, itemId }: { frame: PreviewFrame; index: n
       ) : (
         // The stage is part of every block's key: a block, its picture and its diagram belong to the stage they were drawn
         // for, so nothing a previous stage left behind can be reconciled as this stage's.
-        frame.blocks.map((block, at) => <Block block={block} key={`${index}-${at}-${block.kind}`} stage={index} />)
+        frame.blocks.map((block, at) => <Block block={block} index={at} key={`${index}-${at}-${block.kind}`} stage={index} />)
       )}
     </div>
   );
