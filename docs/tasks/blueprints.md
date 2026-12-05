@@ -50,6 +50,12 @@ The optional boolean `globalContext` is accepted only on `task` Blueprints. Set 
 pod global guidance. Omit it or set it to `false` to keep the Task isolated from that guidance. This field does not
 control conversation context.
 
+Both roles accept an optional `memoryNamespace`, for example `"memoryNamespace": "manolo/tasks/review"`.
+Private Conversations use the Conversation Blueprint's namespace; each Task pins its own Blueprint's namespace
+at creation. Omit the field for no memory, or reuse the same name to deliberately share memory. Shared rooms never
+use it. Use a canonical printable ASCII name (up to 256 bytes, with no surrounding whitespace or empty slash-separated
+segments). See [Memini](../worker-tools.md#memini) for worker credentials, automatic capture, and optional memory tools.
+
 The legacy `MANOLO_WORK_BLUEPRINTS` text map still loads and keeps the old behavior: no explicit tool set, profile,
 or pod global guidance. Duplicate ids between the two formats are refused. A legacy Blueprint is never an Orchestrator
 Blueprint.

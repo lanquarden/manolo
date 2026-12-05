@@ -12,6 +12,7 @@ import { generationRetry, toolActivity } from './live-tool-activity.mjs';
 import { conversationTranscript, validToolImage } from './tool-transcript.mjs';
 import { conversationUsage, modelLabel } from './model-usage.mjs';
 import { placedUserInput } from './run-inputs.mjs';
+import { bindMemini, markMeminiTaskInput, MEMINI_EXTENSION } from './memini.mjs';
 import { BLUEPRINT_ID, blueprintSnapshot, sealBlueprintSnapshot, verifyBlueprintSnapshot, verifyProfileSnapshot } from './work-blueprints.mjs';
 
 // Durable Tasks inside the pod. The ledger is this process's own database (design §4/S2): this module owns *what* an
@@ -139,7 +140,7 @@ const sessionIdentity = submissionIdentity;
 export function installTasks(registry, {
   store, scopeOfTurn, scopeOfOwner, cfg, model, thinkingLevel, models, profiles = new Map(), Turns, redact,
   blueprints = new Map(), taskGit, activeGlobalContext, readGlobalContext, subscriptionUsage, captureScreenshot,
-  parentEvents, now = () => Date.now(),
+  parentEvents, memini, now = () => Date.now(),
 }) {
   let harness;
   // The parent-event transport. The pod now dispatches the wake itself (`dispatchWake` below), so the ledger's own read side
@@ -298,6 +299,7 @@ export function installTasks(registry, {
       .filter(entry => entry.extension.name !== 'manolo-task-orchestrator'
         || (orchestrator && entry.tool.name === 'create_task'))
       .filter(entry => entry.extension.name !== TASK_WAIT_EXTENSION || waiting)
+      .filter(entry => entry.extension.name !== MEMINI_EXTENSION || (pinned && memini?.enabled && blueprint.memoryNamespace !== undefined))
       .map(entry => [entry.tool.name, entry.tool]));
     return blueprint.tools.map(name => {
       const tool = available.get(name);
@@ -1090,6 +1092,7 @@ export function installTasks(registry, {
         type: 'input', requestId: `task-${taskId}-${executionId}-continue-${next}`, whenBusy: 'reject',
         content: `${CONTINUE_TEXT}${note ? `\n\n${note}` : ''}`,
       });
+      if (memini?.enabled && itemId && note) await markMeminiTaskInput(tx, submissionId, record.conversationId);
       await configure(tx, record.conversationId, { compaction: null });
       record.continuations = next;
       record.submissionId = submissionId;
@@ -1392,6 +1395,8 @@ export function installTasks(registry, {
       // The child's extension set is the worker's, plus the orchestrator's own registration only when this verified snapshot
       // explicitly lists create_task. Nothing else of that extension is installed or enabled here.
       const extensions = tools?.some(tool => tool.name === 'create_task') ? [worker, orchestrator] : [worker];
+      const memoryNamespace = memini?.enabled ? blueprint?.memoryNamespace : undefined;
+      if (memoryNamespace !== undefined) extensions.push(memini.extension);
       conversationId = await harness.commit(async tx => {
         const { id } = await tx.createConversation({ ownership: { kind: 'ownerless' } });
         await configure(tx, id, {
@@ -1400,6 +1405,7 @@ export function installTasks(registry, {
           // `tools` enables the listed registrations; `modelTools` is what actually offers deferred ones to the model.
           ...(tools !== undefined && { tools, modelTools: tools }),
         });
+        if (memoryNamespace !== undefined) await bindMemini(tx, id, memoryNamespace, task.id);
         if (workspace) Object.assign(await tx.doc(TaskWorkspace, id, null), {
           path: workspace.path,
           ...(workspace.kind === 'worktree' && {
@@ -1470,6 +1476,7 @@ export function installTasks(registry, {
       if (!target.allowed) return { refused: target.reason === 'cancelled' ? 'task_cancelled' : 'not_current' };
       // Admit before the commit's first table write, as the harness requires; then record the identity it returns.
       const admitted = await conversation.admit(tx, { type: 'input', content: text, requestId, whenBusy: 'reject' });
+      if (memini?.enabled && blueprint?.memoryNamespace !== undefined) await markMeminiTaskInput(tx, admitted, conversationId);
       await configure(tx, conversationId, { compaction: null });
       delete execution.itemId;
       delete execution.result;

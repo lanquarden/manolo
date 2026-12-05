@@ -35,6 +35,26 @@ a bounded section so the model can read the relevant skill when needed.
 Use [Global context](global-context.md) to edit the pod-wide instructions
 and skills without a restart. Room turns don't get the private skills list.
 
+## Memini
+
+1. Give the worker `MEMINI_BASE_URL` (the HTTP(S) origin) and `MEMINI_API_KEY` from its Secret. No relay
+   config is needed. Use HTTPS outside a trusted private network. Omit both variables to disable Memini.
+2. Set [`memoryNamespace`](tasks/blueprints.md#bundle-layout) on each Conversation or Task Blueprint that
+   should use it. A Conversation change takes effect on its next idle admission; Task assignments keep their pinned binding.
+
+A bound run searches the namespace using the input text and supplies a few results to the model as read-only
+context. After a successful turn, Manolo sends bounded text from the input and reply, or the accepted Task finish
+summary, to Memini as an episodic memory. Shared rooms, synthetic wake-ups, failed model runs and unbound Blueprints
+do not send turns. Automatic memory is best effort; a Memini outage doesn't fail the turn.
+
+`memory_recall`, `memory_briefing`, and `memory_remember` are available in the bound namespace. If a Blueprint
+has an exact `tools` list, name the tools you want there; the automatic hooks don't depend on the list. On a bound
+Conversation Blueprint that uses the default tool set, all three are offered.
+
+Only enable capture for text you want stored in Memini. Manolo redacts its configured credentials, not arbitrary
+secrets in a prompt. A namespace separates routing, not access: a Memini key's default namespace does not restrict
+its reads, and an admin key gives the worker server-wide privileges. Use separate deployments for enforced isolation.
+
 ## Shared Chromium
 
 Set `agents.<id>.browser.enabled: true` and pin a `jlesage/chromium` digest
