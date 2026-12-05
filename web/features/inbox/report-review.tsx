@@ -1,24 +1,24 @@
 "use client";
 
-// The review of one Task report: its text, its mockup (passed as children), and the numbered notes on quoted passages.
+// The review of one Task report: the body that is the report (passed as children), and the numbered notes on quoted
+// passages of it.
 //
-// What can be quoted is exactly what this workspace drew as text: the report's own paragraph, and the text blocks of the
-// preview the Task sent. Each of those is one element carrying an inert `data-review-block` id - added by this file for the
-// report and by `mockup-preview.tsx` for the preview's blocks - and a quote is an offset range inside one of them. Nothing
-// is read from the preview's payload and nothing is made interactive: the figure stays a picture of a layout, and every
-// control this file draws is a sibling of it, outside the figure and outside the frame.
+// What can be quoted is exactly what this workspace drew as text: every block of the report's body carries an element with
+// an inert `data-review-block` id (`features/chat/markdown.ts`), and a quote is an offset range inside one of them. The item's
+// title is a heading, not a passage to annotate, so there is no title-quoting control: the body is what the owner comments
+// on. Nothing is read from the body's payload and nothing is made interactive: every control this file draws is a sibling of
+// the body, never inside it.
 //
 // The measurement is deliberately narrow. A selection that starts in one block and ends in another, or in a block this
-// build did not mark, is not a quote: the owner's ordinary general note is the way to talk about anything else (a diagram,
-// a picture, two paragraphs at once). Offsets are taken from the block's own text, so no unrelated text on the page can
-// leak into a quote, and the covered characters are re-read from the block when the button is pressed - a selection made
-// before a re-read draws different text is refused rather than trusted.
+// build did not mark, is not a quote: the owner's ordinary general note is the way to talk about anything else (two
+// paragraphs at once, or a picture or diagram as a whole, which is one control per named target). Offsets are taken from
+// the block's own text, so no unrelated text on the page can leak into a quote, and the covered characters are re-read from
+// the block when the button is pressed - a selection made before a re-read draws different text is refused rather than
+// trusted.
 //
-// The controls are ordinary buttons, so they are usable from the keyboard: Tab reaches them, and "Quote the report text"
-// quotes the whole report without any selection at all. The report's own paragraph is focusable so the text can be reached
-// and read from the keyboard, but a *selection* still needs the platform's own text selection - in Chromium, caret browsing -
-// so nothing here claims a keyboard selection works where the browser does not offer one. The preview is not focusable: it
-// stays a picture nothing can operate.
+// The controls are ordinary buttons, so they are usable from the keyboard: Tab reaches them. A *selection* still needs the
+// platform's own text selection - in Chromium, caret browsing - so nothing here claims a keyboard selection works where the
+// browser does not offer one.
 
 import { useEffect, useId, useRef } from "react";
 import type { ReactNode } from "react";
@@ -39,8 +39,7 @@ import {
 } from "@/features/inbox/review";
 
 const BLOCK_ATTRIBUTE = "data-review-block";
-const REPORT_BLOCK = "report";
-const NOTES_HELP = "Select text in the report, its formatted text or its preview, then quote it to add a numbered note.";
+const NOTES_HELP = "Select text in the report’s body, then quote it to add a numbered note.";
 // Declining is the owner's explicit "nothing to send". A numbered note is text the same route would discard, so the
 // Decline control names it instead of taking the notes down with the decline.
 export const REVIEW_DECLINE_BLOCKED =
@@ -86,9 +85,7 @@ export type ReportReviewProps = {
   // The item this review belongs to. A different item is a different review, so a selection made about the previous one is
   // dropped rather than offered against this one.
   identity: string;
-  // The report's own text. It is drawn here because its block id belongs here; nothing about it is editable.
-  prompt: string;
-  // The item's mockup and its optional rich body, drawn inside the same region so a selection in them can be quoted.
+  // The item's body, drawn inside the same region so a selection in it can be quoted, and its meta line and state.
   children?: ReactNode;
   // The whole pictures and diagrams of that body, each with the label the Task wrote and the id the renderer minted. They are
   // offered as one control each, outside the body: the body itself is never made clickable.
@@ -98,10 +95,9 @@ export type ReportReviewProps = {
   onNotice: (message: string) => void;
 };
 
-export function ReportReview({ draft, identity, prompt, children, targets = [], disabled = false, onDraft, onNotice }: ReportReviewProps) {
+export function ReportReview({ draft, identity, children, targets = [], disabled = false, onDraft, onNotice }: ReportReviewProps) {
   const region = useRef<HTMLDivElement | null>(null);
   const fieldId = useId();
-  const reportBlock = useRef<HTMLParagraphElement | null>(null);
   // Keep the last quotable selection through a collapse so pressing a control can still use it. A non-collapsed
   // selection replaces it (with undefined when unquotable), and moving to another item clears it.
   const picked = useRef<ReviewQuote | undefined>(undefined);
@@ -176,31 +172,13 @@ export function ReportReview({ draft, identity, prompt, children, targets = [], 
     else quote(undefined, "selected");
   };
 
-  const quoteReport = () => {
-    const block = reportBlock.current;
-    const text = block?.textContent ?? "";
-    const measured = measureSelection(text, 0, text.length);
-    quote(measured ? { blockId: REPORT_BLOCK, ...measured } : undefined, "report");
-  };
-
   return (
     <div className="flex flex-col gap-2" data-review-region="" ref={region}>
-      <p
-        className="whitespace-pre-wrap break-words rounded-sm text-sm outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
-        data-review-block={REPORT_BLOCK}
-        ref={reportBlock}
-        tabIndex={0}
-      >
-        {prompt}
-      </p>
       {children}
       <div className="flex flex-col gap-1.5">
         <div className="flex flex-wrap items-center gap-2">
           <Button disabled={disabled} onClick={quoteSelection} size="sm" type="button" variant="outline">
             Quote selection
-          </Button>
-          <Button disabled={disabled} onClick={quoteReport} size="sm" type="button" variant="outline">
-            Quote the report text
           </Button>
         </div>
         {targets.length === 0 ? null : (

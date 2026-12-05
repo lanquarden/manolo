@@ -28,12 +28,12 @@ test("only a row whose displayed fields are unchanged may skip rendering", () =>
   const left = row({
     blueprint: { id: "review" },
     progress: "Read one page",
-    inboxItem: { id: "b".repeat(32), kind: "question", prompt: "Which day?", status: "open" },
+    inboxItem: { id: "b".repeat(32), kind: "question", title: "Which day?", status: "open" },
   });
   const copy = row({
     blueprint: { id: "review" },
     progress: "Read one page",
-    inboxItem: { id: "b".repeat(32), kind: "question", prompt: "Which day?", status: "open" },
+    inboxItem: { id: "b".repeat(32), kind: "question", title: "Which day?", status: "open" },
   });
   assert.equal(sameTaskRow(left, copy), true);
   assert.notEqual(left, copy, "the poll hands over a new object; identity alone must not decide");
@@ -53,7 +53,7 @@ test("only a row whose displayed fields are unchanged may skip rendering", () =>
     ["blocked", { blocked: "The worktree is missing." }],
     ["abortPending", { abortPending: true }],
     ["stopConfirmedAt", { stopConfirmedAt: "2026-01-06T00:00:00.000Z" }],
-    ["inboxItem", { inboxItem: { id: "b".repeat(32), kind: "report", prompt: "Which day?", status: "open" } }],
+    ["inboxItem", { inboxItem: { id: "b".repeat(32), kind: "report", title: "Which day?", status: "open" } }],
   ];
   for (const [field, change] of changes) {
     assert.equal(sameTaskRow(left, { ...left, ...change }), false, `${field} must rerender its row`);
@@ -61,17 +61,16 @@ test("only a row whose displayed fields are unchanged may skip rendering", () =>
   assert.equal(sameTaskRow(left, row({ title: "Another task" })), false, "a different Task is a different row");
 });
 
-// A Task detail's item carries the same reference the Inbox card does; the payload is a separate read, and an item written
-// before previews existed (or a reference this build does not recognise) has none.
-test('a Task item names its mockup reference and never carries the frames', () => {
-  const item = parseTaskItem({
-    id: TASK, kind: 'report', prompt: 'Compare.', status: 'open',
-    preview: { version: 1, frames: 2, title: 'Billing panel' },
-  });
-  assert.deepEqual(item.preview, { version: 1, frames: 2, title: 'Billing panel' });
-  assert.equal('frames' in item, false);
-  assert.equal(parseTaskItem({ id: TASK, kind: 'report', prompt: 'Plain.', status: 'open' }).preview, undefined);
-  assert.equal(parseTaskItem({
-    id: TASK, kind: 'report', prompt: 'Later.', status: 'open', preview: { version: 2, frames: 1 },
-  }).preview, undefined);
+// A Task detail's item is named by its title, and carries no body: the body is a read of its own, made while the item is on
+// screen. An item written before titles existed has no heading this build can name, so it is not an item.
+test('a Task item keeps its title and never carries a body', () => {
+  const item = parseTaskItem({ id: TASK, kind: 'report', title: 'Billing panel', status: 'open' });
+  assert.equal(item.title, 'Billing panel');
+  assert.equal('prompt' in item, false);
+  assert.equal('hasBody' in item, false);
+  assert.equal('preview' in item, false);
+  // A row with no title at all, or one that is only whitespace, is dropped rather than shown under invented text.
+  assert.equal(parseTaskItem({ id: TASK, kind: 'report', prompt: 'Compare.', status: 'open' }), undefined);
+  assert.equal(parseTaskItem({ id: TASK, kind: 'report', title: '   ', status: 'open' }), undefined);
+  assert.equal(parseTaskItem({ id: TASK, kind: 'report', title: 'Later.', status: 'open', hasBody: true }).title, 'Later.');
 });

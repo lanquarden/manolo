@@ -1,12 +1,12 @@
 "use client";
 
-// An Inbox item's optional rich body: the lazy read of it, and the inert way it is drawn.
+// An Inbox item's body: the lazy read of it, and the inert way it is drawn.
 //
 // The body is a read of its own (`GET …/inbox/{taskId}/body?item={itemId}`), made only while the surface showing the item is
-// on screen: an Inbox card that is closed, a Task detail that is gone, and an item that never had a body all cost nothing. A
-// payload belongs to the pair of ids it was read for, never to the position in the tree this hook happens to hold, so a slow
-// answer for the item the owner just left is dropped instead of being drawn under the next one. Closing a card aborts a read
-// in flight and unmounts the drawing, which aborts the pictures too.
+// on screen: an Inbox card that is closed and a Task detail that is gone both cost nothing. A payload belongs to the pair of
+// ids it was read for, never to the position in the tree this hook happens to hold, so a slow answer for the item the owner
+// just left is dropped instead of being drawn under the next one. Closing a card aborts a read in flight and unmounts the
+// drawing, which aborts the pictures too.
 //
 // What is drawn is the pinned markdown-it in its Inert Inbox profile (`features/chat/markdown.ts`): raw HTML is characters,
 // a link is its label with no destination, an image is a placeholder this build fills only for an id the payload named, and
@@ -14,8 +14,9 @@
 // carries an inert `data-review-block` id so the report review outside it can quote a selected passage, a whole picture or a
 // whole diagram; nothing in the body is focusable or operable.
 //
-// A body that cannot be read, or one this build refuses, is a stated failure rather than a blank: the item's prompt above it
-// is still the item, and the response form below it is untouched.
+// An item written before bodies existed has none. That is stated in bounded words - the item's title is the whole item - and
+// never drawn as a blank, and the response form below it is untouched. A body that cannot be read, or one this build
+// refuses, is the same kind of statement.
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -29,13 +30,15 @@ import {
 import { enhanceMermaid } from "@/features/chat/mermaid";
 import { bodyPath, parseInboxBody, type InboxBody } from "@/features/inbox/body-model";
 import { paintInboxPictures } from "@/features/inbox/body-pictures";
-import { failure } from "@/features/tasks/failure";
+import { failure, requestStatus } from "@/features/tasks/failure";
 import { isSignInExpired, SIGN_IN_EXPIRED, workspaceRequest } from "@/lib/workspace-api";
 
-// What the two surfaces say while a body is being read, when it cannot be read, and when the rendering engine itself never
-// arrives. Each sentence points back at the prompt, which is the whole item either way.
+// What the two surfaces say while a body is being read, when the item has none, and when it cannot be read. Each sentence
+// points back at the title, which is the whole item either way, and none of them repeats anything the pod said.
 export const BODY_LOADING = "Loading the item’s formatted text…";
-export const BODY_UNREADABLE = "This item’s formatted text could not be read. The summary above is the whole item.";
+export const BODY_MISSING =
+  "This item has no body; its title is the whole item. You can still respond below.";
+export const BODY_UNREADABLE = "This item’s formatted text could not be read. Its title is the whole item.";
 
 // The Markdown wrapper's own styles. They are descendant utilities on this element, not a `style` attribute, so the relay's
 // `style-src 'self'` holds; a body cannot add, replace or restyle any of them.
@@ -85,12 +88,10 @@ const IDLE: InboxBodyLoad = { status: "idle" };
 export function useInboxBody({
   taskId,
   itemId,
-  hasBody,
   enabled,
 }: {
   taskId: string;
   itemId: string;
-  hasBody: boolean;
   enabled: boolean;
 }): InboxBodyState {
   const identity = `${taskId}:${itemId}`;
@@ -115,7 +116,7 @@ export function useInboxBody({
   }, [engine]);
 
   useEffect(() => {
-    if (!enabled || !hasBody) return undefined;
+    if (!enabled) return undefined;
     const cached = cache.current.for === identity ? cache.current.body : undefined;
     if (cached) {
       // The same item, reopened: the payload already in hand is drawn, not read again.
@@ -134,6 +135,12 @@ export function useInboxBody({
       try {
         const payload = await workspaceRequest<{ body?: unknown }>(path, { signal: controller.signal });
         if (!live) return;
+        // A row written before bodies existed answers with no body at all: that is a fact about the item, not a failed
+        // read, and it is worded as one.
+        if (!payload || (payload as { body?: unknown }).body === undefined) {
+          setLoaded({ for: identity, state: { status: "failed", message: BODY_MISSING } });
+          return;
+        }
         let body: InboxBody;
         try {
           body = parseInboxBody((payload as { body?: unknown }).body);
@@ -147,11 +154,16 @@ export function useInboxBody({
         setLoaded({ for: identity, state: { status: "ready", body } });
       } catch (error) {
         if (!live || controller.signal.aborted) return;
+        // The pod's own 404 for an item with no body (an old row) is the same statement as a payload without one.
+        if (requestStatus(error) === 404) {
+          setLoaded({ for: identity, state: { status: "failed", message: BODY_MISSING } });
+          return;
+        }
         setLoaded({
           for: identity,
           state: {
             status: "failed",
-            message: isSignInExpired(error) ? SIGN_IN_EXPIRED : `${failure(error)} The summary above is the whole item.`,
+            message: isSignInExpired(error) ? SIGN_IN_EXPIRED : `${failure(error)} Its title is the whole item.`,
           },
         });
       }
@@ -160,7 +172,7 @@ export function useInboxBody({
       live = false;
       controller.abort();
     };
-  }, [identity, enabled, hasBody, taskId, itemId]);
+  }, [identity, enabled, taskId, itemId]);
 
   // The rendered view is derived, not state: the same body and the same engine always produce the same picture and diagram
   // positions, and the ids a note is anchored to are those positions.

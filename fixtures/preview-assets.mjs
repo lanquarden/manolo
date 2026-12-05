@@ -1,4 +1,14 @@
+import { randomBytes } from 'node:crypto';
 import { deflateSync } from 'node:zlib';
+
+// Seed an older retained or unattached raster to test expiry, budget, or scope. New images go through park().
+export function seedRaster(store, taskId, now, { attachedItemId = null } = {}) {
+  const id = randomBytes(16).toString('hex');
+  const data = pngBytes();
+  store.db.prepare(`INSERT INTO task_preview_assets(id,task_id,mime,width,height,bytes,data,attached_item_id,created_at)
+    VALUES(?,?,'image/png',2,2,?,?,?,?)`).run(id, taskId, data.length, data, attachedItemId, new Date(now).toISOString());
+  return id;
+}
 
 // Benign synthetic rasters for the preview-image tests: a real, decodable PNG of a few flat pixels (so a browser can draw
 // it and the test can check what it drew), and *header-only* JPEG and WebP byte strings for the format gate. Nothing here

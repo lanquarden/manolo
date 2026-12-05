@@ -184,7 +184,7 @@ test('promotion never wakes a running parent and never touches an Inbox park', (
   const inbox = parent({ withChild: true });
   const parked = store.park({
     taskId: inbox.taskId, executionId: inbox.executionId, submissionId: inbox.submission,
-    kind: 'question', prompt: 'Which one?', key: 'inbox', now: T0,
+    kind: 'question', title: 'Which one?', body: 'Which one?', key: 'inbox', now: T0,
   });
   pending(inbox.taskId, [12]);
   assert.deepEqual(store.waits.promoteChildWaits({ now: T0 }), []);
@@ -327,7 +327,7 @@ test('an open Inbox item stays open and never obtains a child wake', () => {
   // The run opened an Inbox item while its child wait was still armed: the person's turn is now on the row.
   const parked = store.park({
     taskId: owner.taskId, executionId: owner.executionId, submissionId: owner.submission,
-    kind: 'question', prompt: 'Which one?', key: 'inbox', now: T0,
+    kind: 'question', title: 'Which one?', body: 'Which one?', key: 'inbox', now: T0,
   });
   pending(owner.taskId, [66]);
 
@@ -356,7 +356,7 @@ test('a child-wait replay after the Task moved on to an Inbox item is refused, n
   assert.equal(store.recordAdmission({ taskId: owner.taskId, executionId: owner.executionId, submissionId: 'sub-next', now: T0 + 1 }), true);
   const parked = store.park({
     taskId: owner.taskId, executionId: owner.executionId, submissionId: 'sub-next',
-    kind: 'report', prompt: 'Review please', key: 'inbox-next', now: T0 + 2,
+    kind: 'report', title: 'Review please', body: 'Review please', key: 'inbox-next', now: T0 + 2,
   });
 
   // The old submission's completion is a replay of a wake that has since been superseded by a person's turn.

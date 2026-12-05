@@ -1,22 +1,20 @@
-// The browser's half of the Inbox rich body contract: the Markdown an item may carry, and the pictures of it this build is
-// allowed to ask for.
+// The browser's half of the Inbox body contract: the Markdown an item carries, the pictures of it this build is allowed to
+// ask for, and the two owner-scoped reads that fetch them.
 //
-// A body is optional and additive: an item a pod does not describe with `hasBody` has none, and its plain `prompt` is the
-// whole item, exactly as before. When an item does have one, the body is a read of its own - it is never part of the Inbox
-// list or the Task detail - and this module is the *second* line behind the pod (`src/inbox-body.mjs`) and the relay: a
-// payload that does not survive these parsers is not rendered, and the item's plain prompt stays the whole item.
+// Every Task item has a body. It is a read of its own - it is never part of the Inbox list or the Task detail - and this
+// module is the *second* line behind the pod (`src/inbox-body.mjs`) and the relay: a payload that does not survive these
+// parsers is not rendered, and the item's title stays the whole item. A row written before bodies existed has none; the
+// read answers 404 and the surfaces state that instead of drawing anything (see `inbox-body.tsx`).
 //
 // Nothing here produces markup. The Markdown is drawn by the pinned markdown-it in its inert Inbox profile
 // (`features/chat/markdown.ts`), which escapes everything, emits no link destination, and draws no picture of its own. An
 // image is named by two ids this module validates: the exact canonical `source` the renderer sees on the image token, and
 // the 32-hex `asset` the pod minted. The only request a body can cause is one of those assets, from the delegated
-// owner-scoped picture read (`previewAssetPath`) - never the local path in the Markdown, never a remote origin, and never
+// owner-scoped picture read (`bodyAssetPath`) - never the local path in the Markdown, never a remote origin, and never
 // anything the item's text chose outside that validated list.
 //
 // The caps mirror `src/inbox-body.mjs`. They are repeated rather than imported because `web/` is a separate package with its
 // own pin file and no import path into `src/`.
-
-import { PREVIEW_API_PREFIX } from "./preview-model.ts";
 
 export const BODY_VERSION = 1;
 // The Markdown itself, measured in UTF-8 bytes of the shipped string.
@@ -100,13 +98,24 @@ export function bodyImages(body: InboxBody): ReadonlyMap<string, string> {
   return new Map(body.images.map((image) => [image.source, image.asset]));
 }
 
-// The owner-scoped read, under the same delegated prefix as the preview: the Task id is a segment and the Inbox item is the
-// one query parameter, so a card cannot name another owner's item by putting one in a path here.
+// The delegated prefix these two reads live under. A relay forwards it as a canonical suffix plus a re-serialized query
+// without knowing the routes inside it, so the worker owns every route below it. The prefix is versioned as a whole: the
+// body and its pictures moved to `/v2` together, and the counts and Tasks paths this workspace reads are unchanged under
+// it.
+export const BODY_API_PREFIX = "/api/agent-workspace/v2";
+
+const TASK_ID = /^[0-9a-f]{32}$/;
+
+// The owner-scoped body read: the Task id is a segment and the Inbox item is the one query parameter, so a card cannot name
+// another owner's item by putting one in a path here.
 export function bodyPath(taskId: string, itemId: string): string | undefined {
-  if (!/^[0-9a-f]{32}$/.test(taskId) || !/^[0-9a-f]{32}$/.test(itemId)) return undefined;
-  return `${PREVIEW_API_PREFIX}/inbox/${taskId}/body?item=${itemId}`;
+  if (!TASK_ID.test(taskId) || !TASK_ID.test(itemId)) return undefined;
+  return `${BODY_API_PREFIX}/inbox/${taskId}/body?item=${itemId}`;
 }
 
-// Whether an item's row tells this build it has a body at all. Additive and default-false: a pod that predates the field
-// answers `undefined`, which is "the prompt is the whole item".
-export const hasBody = (value: unknown): true | undefined => (value === true ? true : undefined);
+// One picture of that body: the same pair of ids plus an asset id the payload named, and nothing else. The answer is the
+// bounded JSON envelope `body-image.ts` reads, never a body of its own.
+export function bodyAssetPath(taskId: string, itemId: string, assetId: string): string | undefined {
+  if (!TASK_ID.test(taskId) || !TASK_ID.test(itemId) || !ASSET_ID.test(assetId)) return undefined;
+  return `${BODY_API_PREFIX}/inbox/${taskId}/assets/${assetId}?item=${itemId}`;
+}

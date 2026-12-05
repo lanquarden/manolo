@@ -99,7 +99,7 @@ const active = [
     progress: 'Read three of five pages', blocked: 'The Task worktree is missing. Restore it; the Task will resume.' },
   { id: '4'.repeat(32), title: 'Pick a moving date', status: 'waiting', scheduled: false,
     createdAt: '2026-01-01T11:00:00.000Z', blueprint: { id: 'moving', revision }, originTurnId: 'turn-4',
-    inboxItem: { id: 'b'.repeat(32), kind: 'question', prompt: 'Which weekday suits you?', status: 'open' } },
+    inboxItem: { id: 'b'.repeat(32), kind: 'question', title: 'Which weekday suits you?', status: 'open' } },
 ];
 const history = [];
 for (let index = 0; index < 30; index++) {
@@ -167,7 +167,7 @@ test('the Tasks view groups active work, filters and pages history, answers the 
       return json({
         messages: [],
         taskItems: [{ id: 'b'.repeat(32), taskId: '4'.repeat(32), taskTitle: 'Pick a moving date', kind: 'question',
-          prompt: 'Which weekday suits you?', createdAt: '2026-01-01T11:01:00.000Z' }],
+          title: 'Which weekday suits you?', createdAt: '2026-01-01T11:01:00.000Z' }],
       });
     }
     if (url === '/api/tasks/events') return json({ events });
@@ -222,8 +222,8 @@ test('the Tasks view groups active work, filters and pages history, answers the 
       if (!task) return json({}, 404);
       const items = task.id === '4'.repeat(32)
         ? [
-          { id: 'b'.repeat(32), kind: 'question', prompt: 'Which weekday suits you?', status: 'open', createdAt: '2026-01-01T11:05:00.000Z' },
-          { id: 'a'.repeat(32), kind: 'question', prompt: 'Which month?', status: 'answered', response: 'May', createdAt: '2026-01-01T11:01:00.000Z' },
+          { id: 'b'.repeat(32), kind: 'question', title: 'Which weekday suits you?', status: 'open', createdAt: '2026-01-01T11:05:00.000Z' },
+          { id: 'a'.repeat(32), kind: 'question', title: 'Which month?', status: 'answered', response: 'May', createdAt: '2026-01-01T11:01:00.000Z' },
         ]
         : task.inboxItem ? [{ ...task.inboxItem, createdAt: '2026-01-01T11:01:00.000Z' }] : [];
       return json({

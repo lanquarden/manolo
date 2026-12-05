@@ -76,7 +76,7 @@ test('T2 a parked Task survives a restart as waiting with its item open and is n
   const claimed = h.claim();
   h.store.recordAdmission({ taskId, executionId: claimed.execution_id, submissionId: 'submission-1', now: h.clock.now });
   // commit
-  const parked = h.store.park({ taskId, executionId: claimed.execution_id, kind: 'question', prompt: 'which date?', key: 'park', now: h.clock.now, submissionId: 'submission-1' });
+  const parked = h.store.park({ taskId, executionId: claimed.execution_id, kind: 'question', title: 'which date?', body: 'which date?', key: 'park', now: h.clock.now, submissionId: 'submission-1' });
   assert.deepEqual([h.row(taskId).status, h.row(taskId).claim_expires], ['waiting', null]);
 
   // die
@@ -112,7 +112,7 @@ test('T3 an answered Task restarts onto the same execution and opens no second i
   const claimed = h.claim();
   h.store.recordAdmission({ taskId, executionId: claimed.execution_id, submissionId: 'submission-1', now: h.clock.now });
   const parked = h.store.park({
-    taskId, executionId: claimed.execution_id, kind: 'question', prompt: 'which date?', key: 'park', now: h.clock.now,
+    taskId, executionId: claimed.execution_id, kind: 'question', title: 'which date?', body: 'which date?', key: 'park', now: h.clock.now,
     submissionId: 'submission-1',
   });
   // commit
@@ -173,7 +173,7 @@ test('T4 the exact fence refuses every unnamed and stale report, and the admissi
   }), { statusCode: 409, message: 'This execution has not admitted a submission yet' });
   // Neither is it a hole that another kind of write can climb through: a park and a finish are fenced by the same identity.
   assert.throws(() => h.store.park({
-    taskId, executionId, kind: 'question', prompt: 'unnamed park', key: 'window-park', now: h.clock.now,
+    taskId, executionId, kind: 'question', title: 'unnamed park', body: 'unnamed park', key: 'window-park', now: h.clock.now,
   }), { statusCode: 409, message: 'This execution has not admitted a submission yet' });
   assert.throws(() => h.store.acceptFinish({
     taskId, executionId, summary: 'unnamed finish', key: 'window-finish', now: h.clock.now,
@@ -211,7 +211,7 @@ test('T4 the exact fence refuses every unnamed and stale report, and the admissi
     submissionId: 'submission-1', now: second.clock.now,
   }), { statusCode: 409, message: 'An admission is in progress for this execution' });
   assert.throws(() => second.store.park({
-    taskId: secondId, executionId: firstClaim.execution_id, kind: 'question', prompt: 'during the window', key: 'park-window',
+    taskId: secondId, executionId: firstClaim.execution_id, kind: 'question', title: 'during the window', body: 'during the window', key: 'park-window',
     now: second.clock.now,
   }), { statusCode: 409, message: 'An admission is in progress for this execution' });
   // A death inside the window leaves it open and still failing closed; the re-drive re-opens nothing and records the identity
@@ -244,7 +244,7 @@ test('T4 the exact fence refuses every unnamed and stale report, and the admissi
   const thirdClaim = third.claim();
   third.store.recordAdmission({ taskId: thirdId, executionId: thirdClaim.execution_id, submissionId: 'submission-1', now: third.clock.now });
   const item = third.store.park({
-    taskId: thirdId, executionId: thirdClaim.execution_id, kind: 'question', prompt: 'which?', key: 'park-replay',
+    taskId: thirdId, executionId: thirdClaim.execution_id, kind: 'question', title: 'which?', body: 'which?', key: 'park-replay',
     submissionId: 'submission-1', now: third.clock.now,
   });
   third.store.respond(third.scope, item.itemId, 'Tuesday', third.clock.now);

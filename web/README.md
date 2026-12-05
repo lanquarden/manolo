@@ -112,18 +112,11 @@ reports) as two card lists, newest first, each card a native `<details>` disclos
 - ordering uses the timestamp the pod records (a Chat question now projects `createdAt` too, `src/inbox-store.mjs`). A row
   from a pod that predates it sorts after the dated rows and shows no date at all – the panel never invents one.
 
-A Task item may also carry a **mockup preview**: a labelled set of static frames the child attached to its report or
-question. The card carries only a reference (`{ version, frames, images?, title? }`); opening the preview's own `<details>`
-reads the payload, once, from `GET /api/agent-workspace/v1/inbox/{taskId}/preview?item={itemId}` — the delegated prefix a
-relay forwards without knowing its routes — and draws it with `features/inbox/mockup-preview.tsx`. Each side of a stage's
-before/after pair is one more read under the same prefix (`…/preview/{assetId}?item={itemId}`) that answers a bounded JSON
-envelope, which `features/inbox/preview-image.ts` decodes and paints on a canvas: the workspace CSP is `img-src 'self'`, so a
-`blob:` image URL is refused, and the relay that sets that header is not part of a UI update.
-That component renders a closed set of text blocks with its own elements — no HTML string, no `dangerouslySetInnerHTML`, no
-iframe and no element that can load, navigate, style or submit — so a Task's text is characters, never markup. Frames are
-chosen by a native radio group, the caption is the text alternative, and a failed read says so and leaves the item's prompt
-and response form untouched. Nothing outside this origin is requested, and the export still carries no inline CSS. The
-contract, the caps and the tests are in [Inbox mockup previews](../docs/tasks/inbox-previews.md).
+A Task item shows a short title. Opening it reads its plain-text or Markdown body from
+`GET /api/agent-workspace/v2/inbox/{taskId}/body?item={itemId}`. The workspace renders Mermaid and draws each local image
+snapshot from `…/assets/{assetId}?item={itemId}` onto a canvas. It never follows links or loads Task-supplied URLs.
+Report drafts can include a general note, quotes from the body, and notes on whole pictures or diagrams. Inbox and Task
+Detail share the draft; **Send review** returns one answer. See [Write an Inbox item](../docs/tasks/tools.md#write-an-inbox-item).
 
 ## Sign-in expiry
 

@@ -8,14 +8,13 @@ const MAX_TOOL_ARGS = 2000;
 const MAX_TOOL_OUTPUT = 6000;
 const MAX_TOOL_DIFF = 6000;
 
-// Some tool arguments are payloads rather than prose. The Inbox mockup preview and the item's Markdown body are the two that
-// exist today: a Task child sends them once, the ledger stores them, and they are read back only through the owner- and
-// Task-scoped preview and body routes. Every other projection of that call - the live tool activity of a running Task, a
-// settled turn's tool list, a Task's execution history - is a routine read an owner opens without asking for the picture or
-// the prose, so it must not carry either one's text. The payload is projected out *before* serialization, by argument name,
-// so not even a truncated or JSON-escaped copy can smuggle a frame label, a caption, a line of Markdown or a workspace path
-// into one of those reads; the call stays visible, with a note saying where it lives.
-export const PAYLOAD_ARGUMENTS = Object.freeze(['preview', 'body']);
+// Some tool arguments are payloads rather than prose. The Inbox item's Markdown body is the one that exists today: a Task
+// child sends it once, the ledger stores it, and it is read back only through the owner- and Task-scoped body route. Every
+// other projection of that call - the live tool activity of a running Task, a settled turn's tool list, a Task's execution
+// history - is a routine read an owner opens without asking for the prose, so it must not carry the text. The payload is
+// projected out *before* serialization, by argument name, so not even a truncated or JSON-escaped copy can smuggle a line of
+// Markdown or a workspace path into one of those reads; the call stays visible, with a note saying where it lives.
+export const PAYLOAD_ARGUMENTS = Object.freeze(['body']);
 export const OMITTED_PAYLOAD_ARGUMENT = '[stored with the Inbox item; open it there]';
 // The tools that accept a payload argument. A call of one of them counts as payload-bearing even when its arguments cannot
 // be read at all - a provider that could not parse them leaves no object for PAYLOAD_ARGUMENTS to find - because that is
@@ -29,26 +28,26 @@ const payloadArguments = new Set(PAYLOAD_ARGUMENTS);
 const payloadTools = new Set(PAYLOAD_TOOLS);
 const isObject = value => typeof value === 'object' && value !== null && !Array.isArray(value);
 
-// Whether a call can carry a payload. By argument, so another tool that happens to take a `preview` is covered and every
-// tool that does not is untouched. By tool, for the call whose arguments cannot be read at all - a provider that could not
-// parse them leaves no object for a payload key to be found in, and that is exactly the call whose rejection the harness
-// quotes in full - so a payload tool fails closed there. A payload tool with readable arguments and no payload is not a
-// payload call: its refusal is the diagnostic an owner needs, and there is nothing in it to disclose.
+// Whether a call can carry a payload. By argument, so another tool that happens to take a `body` is covered and every tool
+// that does not is untouched. A post_inbox refusal always fails closed: invalid arguments may carry prose under a
+// removed or invented key, and the harness may repeat those arguments in its diagnostics.
 export function carriesPayload(name, arguments_, argumentsError) {
   if (isObject(arguments_)) {
-    if (Object.keys(arguments_).some(key => payloadArguments.has(key))) return true;
-    return false;
+    return payloadTools.has(name) || Object.keys(arguments_).some(key => payloadArguments.has(key));
   }
   return argumentsError !== undefined || payloadTools.has(name);
 }
 
 // The argument text one projection carries. A payload-bearing key is replaced by one fixed note, not emptied and not
 // summarised: a summary would still be text the child chose, and the item already carries the reference a reader needs.
-function argumentText(arguments_, redact) {
+function argumentText(name, arguments_, redact) {
   const raw = arguments_ ?? {};
+  const inbox = payloadTools.has(name);
   const projected = isObject(raw)
-    ? Object.fromEntries(Object.entries(raw).map(([key, value]) => [key, payloadArguments.has(key) ? OMITTED_PAYLOAD_ARGUMENT : value]))
-    : raw;
+    ? Object.fromEntries(Object.entries(raw)
+      .filter(([key]) => !inbox || key === 'kind' || key === 'title' || payloadArguments.has(key))
+      .map(([key, value]) => [key, payloadArguments.has(key) ? OMITTED_PAYLOAD_ARGUMENT : value]))
+    : inbox ? {} : raw;
   return clip(redact(JSON.stringify(projected)), MAX_TOOL_ARGS);
 }
 
@@ -73,7 +72,7 @@ export function toolTranscript(entries, redact, { onCall, imageFor, maxTools = M
     if (AssistantEntry.is(entry)) {
       for (const block of message?.content ?? []) {
         if (block.type !== 'toolCall' || tools.length >= maxTools) continue;
-        const tool = { name: clip(redact(block.name), 64), status: 'pending', args: argumentText(block.arguments, redact) };
+        const tool = { name: clip(redact(block.name), 64), status: 'pending', args: argumentText(block.name, block.arguments, redact) };
         tools.push(tool);
         onCall?.(entry, tool, block.id);
         byCall.set(block.id, tool);

@@ -4,12 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { pngBytes } from '../fixtures/preview-assets.mjs';
+import { pngBytes, seedRaster } from '../fixtures/preview-assets.mjs';
 import {
   INBOX_BODY_VERSION, MAX_INBOX_BODY_IMAGES, inboxBodyImageRefs, normaliseInboxBody, redactInboxBody, storedInboxBody,
 } from '../src/inbox-body.mjs';
 import { readTaskWorkspaceImage } from '../src/inbox-image-file.mjs';
-import { PREVIEW_ASSET_UNATTACHED_TTL_MS } from '../src/preview-image.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
 
 // The rich Markdown body of an Inbox item, at the three layers the feature has: the admission gate, the bounded read from
@@ -155,10 +154,6 @@ test('a configured data directory that is a symlink keeps its logical paths and 
   assert.ok(readTaskWorkspaceImage(root, './chart.png').bytes.length > 0);
 });
 
-// A picture this Task captured in an earlier call, bound to an earlier item - what fills a near-full pool.
-const attachTo = (store, taskId, itemId) => store.db
-  .prepare('UPDATE task_preview_assets SET attached_item_id=? WHERE task_id=?').run(itemId, taskId);
-
 test('a body whose pictures no longer fit the Task budget is refused whole, and no picture is evicted to make room', t => {
   const dir = workspace();
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -170,13 +165,12 @@ test('a body whose pictures no longer fit the Task budget is refused whole, and 
   // One below the count limit, every row attached to an earlier item: there is no spare capture to reclaim, so a two-picture
   // body can fit its first picture and not its second.
   for (let index = 0; index < 31; index += 1) {
-    store.putPreviewAsset({ taskId: id, bytes: pngBytes(4, 3, [index, 8, 90]), mime: 'image/png', now: NOW });
+    seedRaster(store, id, NOW, { attachedItemId: 'earlier-item' });
   }
-  attachTo(store, id, 'earlier-item');
   const readImage = source => readTaskWorkspaceImage(dir, source);
 
   assert.throws(() => store.park({
-    taskId: id, executionId, kind: 'report', prompt: 'two pictures',
+    taskId: id, executionId, kind: 'report', title: 'Two pictures',
     body: '![one](./charts/one.png)\n\n![two](./charts/two.png)',
     readImage, key: 'park-budget', submissionId, now: NOW + 2,
   }), error => error.statusCode === 429);
@@ -190,112 +184,14 @@ test('a body whose pictures no longer fit the Task budget is refused whole, and 
 
   // One picture fits the single remaining slot, and the post stores exactly what it named - the id it answers is real.
   const parked = store.park({
-    taskId: id, executionId, kind: 'report', prompt: 'one picture', body: '![one](./charts/one.png)',
+    taskId: id, executionId, kind: 'report', title: 'One picture', body: '![one](./charts/one.png)',
     readImage, key: 'park-budget-ok', submissionId, now: NOW + 3,
   });
   const body = store.inboxBody('scope', id, parked.itemId);
   assert.equal(body.images.length, 1);
-  assert.ok(store.inboxPreviewAsset('scope', id, parked.itemId, body.images[0].asset), 'the id the body names is answerable');
+  assert.ok(store.inboxAsset('scope', id, parked.itemId, body.images[0].asset), 'the id the body names is answerable');
   assert.equal(store.db.prepare('SELECT COUNT(*) AS count FROM task_preview_assets WHERE task_id=? AND attached_item_id=?')
     .get(id, 'earlier-item').count, 31, 'no earlier picture was taken');
-});
-
-test('a mixed preview and body keeps every named legacy asset attached, or refuses as one transaction', t => {
-  const dir = workspace();
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  writeFileSync(join(dir, 'charts', 'one.png'), pngBytes(4, 3, [7, 7, 7]));
-  const NOW = Date.now();
-  const readImage = source => readTaskWorkspaceImage(dir, source);
-  const previewOf = assetId => ({ frames: [{ blocks: [{ kind: 'text', text: 'Checkout panel.' }],
-    images: { before: { asset: assetId, alt: 'Before' }, after: { asset: assetId, alt: 'After' } } }] });
-
-  // A pool one below the limit with a single reclaimable capture, and a legacy preview reference that is still unattached when
-  // the park starts - exactly the reference a naive sweep would drop to make room for the body's picture.
-  const first = openLedger();
-  t.after(() => first.store.db.close());
-  for (let index = 0; index < 30; index += 1) {
-    first.store.putPreviewAsset({ taskId: first.taskId, bytes: pngBytes(4, 3, [index, 3, 3]), mime: 'image/png', now: NOW });
-  }
-  attachTo(first.store, first.taskId, 'earlier-item');
-  const spare = first.store.putPreviewAsset({ taskId: first.taskId, bytes: pngBytes(3, 3, [1, 1, 1]), mime: 'image/png', now: NOW + 1 });
-  const named = first.store.putPreviewAsset({ taskId: first.taskId, bytes: pngBytes(5, 4, [9, 9, 200]), mime: 'image/png', now: NOW + 2 });
-  const parked = first.store.park({
-    taskId: first.taskId, executionId: first.executionId, kind: 'report', prompt: 'preview and body',
-    preview: previewOf(named.assetId), body: '![one](./charts/one.png)', readImage,
-    key: 'park-mixed', submissionId: first.submissionId, now: NOW + 3,
-  });
-  // Both payloads' pictures are answerable: the preview's reference survived, the body's snapshot is there, and the only row
-  // the budget reclaimed was the unattached capture.
-  assert.equal(first.store.inboxPreviewAsset('scope', first.taskId, parked.itemId, named.assetId).height, 4);
-  const bodyAsset = first.store.inboxBody('scope', first.taskId, parked.itemId).images[0].asset;
-  assert.ok(first.store.inboxPreviewAsset('scope', first.taskId, parked.itemId, bodyAsset));
-  assert.equal(first.store.previewAssetOwner(first.taskId, spare.assetId), false, 'only the spare capture was reclaimed');
-  assert.equal(first.store.db.prepare('SELECT COUNT(*) AS count FROM task_preview_assets WHERE task_id=? AND attached_item_id=?')
-    .get(first.taskId, parked.itemId).count, 2);
-
-  // Now with no slot at all: the whole park is refused as one transaction. The item is not written, no asset is created, and
-  // the earlier item's bindings are exactly as they were.
-  const second = openLedger();
-  t.after(() => second.store.db.close());
-  for (let index = 0; index < 32; index += 1) {
-    second.store.putPreviewAsset({ taskId: second.taskId, bytes: pngBytes(4, 3, [index, 4, 4]), mime: 'image/png', now: NOW });
-  }
-  attachTo(second.store, second.taskId, 'earlier-item');
-  const stranded = second.store.db.prepare('SELECT id FROM task_preview_assets WHERE task_id=? ORDER BY rowid LIMIT 1').get(second.taskId);
-  assert.throws(() => second.store.park({
-    taskId: second.taskId, executionId: second.executionId, kind: 'report', prompt: 'no room',
-    preview: previewOf(stranded.id), body: '![one](./charts/one.png)', readImage,
-    key: 'park-full', submissionId: second.submissionId, now: NOW + 4,
-  }), error => error.statusCode === 429);
-  assert.equal(second.store.get('scope', second.taskId).items.length, 0);
-  assert.equal(second.store.db.prepare('SELECT COUNT(*) AS count FROM task_inbox_items').get().count, 0);
-  assert.equal(second.store.db.prepare('SELECT COUNT(*) AS count FROM task_preview_assets WHERE task_id=?').get(second.taskId).count, 32);
-  assert.equal(second.store.db.prepare('SELECT COUNT(*) AS count FROM task_preview_assets WHERE task_id=? AND attached_item_id=?')
-    .get(second.taskId, 'earlier-item').count, 32);
-  assert.equal(second.store.db.prepare('SELECT COUNT(*) AS count FROM task_preview_assets WHERE task_id=? AND attached_item_id IS NULL')
-    .get(second.taskId).count, 0);
-});
-
-test('a legacy preview reference older than retention is refused, never revived by the post that names it', t => {
-  const dir = workspace();
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  writeFileSync(join(dir, 'charts', 'one.png'), pngBytes(4, 3, [5, 5, 5]));
-  const { store, taskId: id, executionId, submissionId } = openLedger();
-  t.after(() => store.db.close());
-  const NOW = Date.now();
-  // A capture from an earlier call that has already left its unattached window. No later insert sweeps it, so the row is still
-  // on disk when the park starts - exactly the state a routine read would already refuse.
-  const stale = store.putPreviewAsset({
-    taskId: id, bytes: pngBytes(4, 3, [9, 9, 9]), mime: 'image/png', now: NOW - PREVIEW_ASSET_UNATTACHED_TTL_MS - 60_000,
-  });
-  const preview = { frames: [{ blocks: [{ kind: 'text', text: 'Checkout panel.' }],
-    images: { before: { asset: stale.assetId, alt: 'Before' }, after: { asset: stale.assetId, alt: 'After' } } }] };
-
-  // Naming it does not resurrect it: retention is applied before the reference is checked, so this is an ordinary missing id.
-  assert.throws(() => store.park({
-    taskId: id, executionId, kind: 'report', prompt: 'stale reference', preview,
-    body: '![one](./charts/one.png)', readImage: source => readTaskWorkspaceImage(dir, source),
-    key: 'park-stale', submissionId, now: NOW,
-  }), error => error.statusCode === 400);
-  // The whole park is atomic with it: no item, no body snapshot, and the aged row is exactly as it was - still there, still
-  // unattached, and never revived by a post that named it (the retention pass that removed it ran inside the refused
-  // transaction, so nothing about it changed either).
-  assert.equal(store.get('scope', id).items.length, 0);
-  assert.equal(store.db.prepare('SELECT COUNT(*) AS count FROM task_inbox_items').get().count, 0);
-  const aged = store.db.prepare('SELECT attached_item_id FROM task_preview_assets WHERE id=?').get(stale.assetId);
-  assert.equal(aged.attached_item_id, null, 'the stale reference is not pre-attached');
-  assert.equal(store.previewAssetOwner(id, stale.assetId), true, 'the row itself is untouched by the refusal');
-  // A fresh capture and the same body still park normally afterwards.
-  const fresh = store.putPreviewAsset({ taskId: id, bytes: pngBytes(4, 3, [8, 8, 8]), mime: 'image/png', now: NOW + 1 });
-  const parked = store.park({
-    taskId: id, executionId, kind: 'report', prompt: 'fresh reference',
-    preview: { frames: [{ blocks: [{ kind: 'text', text: 'Checkout panel.' }],
-      images: { before: { asset: fresh.assetId, alt: 'Before' }, after: { asset: fresh.assetId, alt: 'After' } } }] },
-    body: '![one](./charts/one.png)', readImage: source => readTaskWorkspaceImage(dir, source),
-    key: 'park-fresh', submissionId, now: NOW + 2,
-  });
-  assert.ok(store.inboxPreviewAsset('scope', id, parked.itemId, fresh.assetId));
-  assert.ok(store.inboxPreviewAsset('scope', id, parked.itemId, store.inboxBody('scope', id, parked.itemId).images[0].asset));
 });
 
 // --- The ledger's park ----------------------------------------------------------------------------------------------
@@ -325,16 +221,16 @@ test('a body is stored with its picture, is immutable afterwards, and a replay r
   const NOW = Date.now();
   let reads = 0;
   const park = (key, readImage) => store.park({
-    taskId: id, executionId, kind: 'report', prompt: 'Review the latency chart.',
+    taskId: id, executionId, kind: 'report', title: 'Review the latency chart.',
     body: '## Latency\n\n![Chart](./charts/latency.png)\n\nMedian fell to 120 ms.', readImage,
     key, submissionId, now: NOW,
   });
   const parked = park('park-1', source => { reads += 1; return readTaskWorkspaceImage(dir, source); });
   assert.equal(reads, 1);
 
-  // The item says it has a body; nothing routine carries the text or the path.
+  // The routine projection carries the title and nothing of the body.
   const detail = store.get('scope', id);
-  assert.equal(detail.items[0].hasBody, true);
+  assert.equal(detail.items[0].title, 'Review the latency chart.');
   assert.equal(JSON.stringify(detail.items).includes('Median fell'), false);
   assert.equal(JSON.stringify(store.openItems('scope')).includes('latency.png'), false);
   assert.equal(JSON.stringify(detail.activeItem ?? {}).includes('Median fell'), false);
@@ -344,14 +240,14 @@ test('a body is stored with its picture, is immutable afterwards, and a replay r
   assert.equal(body.markdown.includes('Median fell to 120 ms.'), true);
   assert.deepEqual(body.images.map(image => image.source), ['./charts/latency.png']);
   assert.match(body.images[0].asset, /^[0-9a-f]{32}$/);
-  const asset = store.inboxPreviewAsset('scope', id, parked.itemId, body.images[0].asset);
+  const asset = store.inboxAsset('scope', id, parked.itemId, body.images[0].asset);
   assert.ok(asset.data.equals(chart), 'the exact bytes the file held when the item was parked');
 
   // Snapshot, not a link: rewriting and then deleting the file changes nothing the owner reads.
   writeFileSync(join(dir, 'charts', 'latency.png'), pngBytes(3, 3, [200, 10, 10]));
-  assert.ok(store.inboxPreviewAsset('scope', id, parked.itemId, body.images[0].asset).data.equals(chart));
+  assert.ok(store.inboxAsset('scope', id, parked.itemId, body.images[0].asset).data.equals(chart));
   rmSync(join(dir, 'charts', 'latency.png'));
-  assert.ok(store.inboxPreviewAsset('scope', id, parked.itemId, body.images[0].asset).data.equals(chart));
+  assert.ok(store.inboxAsset('scope', id, parked.itemId, body.images[0].asset).data.equals(chart));
 
   // And a replay of the same park returns the same receipt without touching the file at all.
   const replay = park('park-1', () => { throw new Error('a replay must not read the workspace'); });
@@ -373,7 +269,7 @@ test('a refused body opens no item and stores no picture, and the pictures stay 
 
   // Two images, the second not a raster: the whole park is refused, so not even the first picture is left behind.
   assert.throws(() => store.park({
-    taskId: id, executionId, kind: 'report', prompt: 'two images',
+    taskId: id, executionId, kind: 'report', title: 'Two images',
     body: '![ok](./charts/latency.png)\n\n![bad](./notes.txt)', readImage, key: 'park-bad', submissionId, now: NOW,
   }), error => error.statusCode === 400);
   assert.equal(store.db.prepare('SELECT COUNT(*) AS count FROM task_inbox_items').get().count, 0);
@@ -382,36 +278,33 @@ test('a refused body opens no item and stores no picture, and the pictures stay 
 
   // A body whose picture the pod cannot read at all is the same refusal.
   assert.throws(() => store.park({
-    taskId: id, executionId, kind: 'report', prompt: 'gone', body: '![x](./charts/missing.png)', readImage,
+    taskId: id, executionId, kind: 'report', title: 'Gone', body: '![x](./charts/missing.png)', readImage,
     key: 'park-missing', submissionId, now: NOW + 1,
   }), error => error.statusCode === 400);
   assert.equal(store.db.prepare('SELECT COUNT(*) AS count FROM task_inbox_items').get().count, 0);
 
   // The good park, then every scope mismatch is the same absence.
   const parked = store.park({
-    taskId: id, executionId, kind: 'report', prompt: 'one image', body: '![Chart](./charts/latency.png)', readImage,
+    taskId: id, executionId, kind: 'report', title: 'One image', body: '![Chart](./charts/latency.png)', readImage,
     key: 'park-ok', submissionId, now: NOW + 2,
   });
   const assetId = store.inboxBody('scope', id, parked.itemId).images[0].asset;
   assert.equal(store.inboxBody('other-scope', id, parked.itemId), undefined);
   assert.equal(store.inboxBody('scope', 'f'.repeat(32), parked.itemId), undefined);
   assert.equal(store.inboxBody('scope', id, 'e'.repeat(32)), undefined);
-  assert.equal(store.inboxPreviewAsset('other-scope', id, parked.itemId, assetId), undefined);
-  assert.equal(store.inboxPreviewAsset('scope', 'f'.repeat(32), parked.itemId, assetId), undefined);
-  assert.equal(store.inboxPreviewAsset('scope', id, 'e'.repeat(32), assetId), undefined);
+  assert.equal(store.inboxAsset('other-scope', id, parked.itemId, assetId), undefined);
+  assert.equal(store.inboxAsset('scope', 'f'.repeat(32), parked.itemId, assetId), undefined);
+  assert.equal(store.inboxAsset('scope', id, 'e'.repeat(32), assetId), undefined);
   // An id the item never named is not answerable through it, even though the Task does hold it.
-  const stray = store.putPreviewAsset({ taskId: id, bytes: pngBytes(2, 2), mime: 'image/png', now: NOW + 3 });
-  assert.equal(store.inboxPreviewAsset('scope', id, parked.itemId, stray.assetId), undefined);
-  // A body without pictures is stored as such, and an item written before this feature simply has no `hasBody`.
+  const stray = seedRaster(store, id, NOW + 3);
+  assert.equal(store.inboxAsset('scope', id, parked.itemId, stray), undefined);
+  // A body without pictures is stored with an empty image list.
   const other = openLedger();
   t.after(() => other.store.db.close());
   const plain = other.store.park({
-    taskId: other.taskId, executionId: other.executionId, kind: 'question', prompt: 'Prose only.',
+    taskId: other.taskId, executionId: other.executionId, kind: 'question', title: 'Prose only.',
     body: '## Notes\n\nNo pictures here.', key: 'park-plain', submissionId: other.submissionId, now: NOW + 4,
   });
   assert.deepEqual(other.store.inboxBody('scope', other.taskId, plain.itemId).images, []);
-  const legacy = other.store.db.prepare('SELECT id FROM task_inbox_items WHERE id=?').get(plain.itemId);
-  other.store.db.prepare('UPDATE task_inbox_items SET body=NULL WHERE id=?').run(legacy.id);
-  assert.equal(other.store.get('scope', other.taskId).items[0].hasBody, undefined, 'an item without a body says nothing');
-  assert.equal(other.store.inboxBody('scope', other.taskId, plain.itemId), undefined);
+  assert.equal(other.store.get('scope', other.taskId).items[0].title, 'Prose only.');
 });

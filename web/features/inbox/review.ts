@@ -5,24 +5,24 @@
 // Markdown, no per-note request and no second turn: the notes are numbered lines in the same text a person would have
 // typed, and a quote is the covered characters plus the place they came from in words.
 //
-// A quote is an offset into one identifiable block (`start`/`end`, both in UTF-16 units of that block's text). It is
-// deliberately positional and block-scoped: the item identity is the draft's own key (`reviewDraftKey`), so the same
-// block id means the same place in the same item and never in the next one. Text that is not one block - a selection
-// across two paragraphs, a diagram, a picture, an unknown id - has no quote, and the owner's way to say something about
-// it stays the ordinary general note.
+// A quote is an offset into one identifiable block of the item's body (`start`/`end`, both in UTF-16 units of that block's
+// text). It is deliberately positional and block-scoped: the item identity is the draft's own key (`reviewDraftKey`), so
+// the same block id means the same place in the same item and never in the next one. Text that is not one block - a
+// selection across two paragraphs, an unknown id - has no quote, and the owner's way to say something about it stays the
+// ordinary general note. A whole picture or diagram is a named target rather than a text range: the note quotes its alt
+// text or title.
 
 // The relay refuses a Task answer longer than 4000 UTF-16 units, and the worker input ceiling is the same.
 export const REVIEW_INPUT_LIMIT = 4000;
 
-// The most of one passage a note carries into the answer. A rich body block can be several times the whole budget, and a
+// The most of one passage a note carries into the answer. A body block can be several times the whole budget, and a
 // quote the owner cannot edit would otherwise make the review unsendable on its own; so the quote is bounded when the note
 // is added and the composed line says it is an excerpt. What is bounded is the *Task's words*, never the owner's note: the
 // note's own text is carried whole and the form refuses an over-long answer rather than cutting it.
 export const MAX_QUOTE = 500;
 
 export type ReviewQuote = {
-  // `report` for the item's own text, `body:<n>` for a block of its rich body, `body:image:<n>` / `body:diagram:<n>` for a
-  // whole picture or diagram, and `preview:<frame>:<block>` / `preview:<frame>:<block>:<item>` for a preview block.
+  // `body:<n>` for a block of the item's body, `body:image:<n>` / `body:diagram:<n>` for a whole picture or diagram.
   blockId: string;
   start: number;
   end: number;
@@ -58,33 +58,20 @@ export function reviewDraftKey(taskId: string, itemId: string): string {
 // The words a composed answer uses for a block. An id this build does not mint is still described, so a quote is never
 // anonymous in the text the Task reads.
 export function blockLocation(blockId: string): string {
-  if (blockId === "report") return "the report text";
   const parts = blockId.split(":");
   if (parts[0] === "body") {
     const at = (index: number) => {
       const value = Number(parts[index]);
       return Number.isInteger(value) && value >= 0 ? value : undefined;
     };
-    // A rich body block is a position in the body this build drew, in the order it drew them.
-    if (parts.length === 2 && at(1) !== undefined) return `the report text, block ${at(1)! + 1}`;
+    // A body block is a position in the body this build drew, in the order it drew them.
+    if (parts.length === 2 && at(1) !== undefined) return `the report body, block ${at(1)! + 1}`;
     // A whole picture or diagram is a labelled target: the note's quote is its alt text or title.
     if (parts.length === 3 && (parts[1] === "image" || parts[1] === "diagram") && at(2) !== undefined) {
       return `the report ${parts[1]} ${at(2)! + 1}`;
     }
-    return "a quoted passage";
   }
-  if (parts[0] !== "preview") return "a quoted passage";
-  const frame = Number(parts[1]);
-  const block = Number(parts[2]);
-  if (!Number.isInteger(frame) || !Number.isInteger(block) || frame < 0 || block < 0) return "a quoted passage";
-  if (parts.length === 4) {
-    const item = Number(parts[3]);
-    if (Number.isInteger(item) && item >= 0) {
-      return `preview frame ${frame + 1}, list ${block + 1} item ${item + 1}`;
-    }
-  }
-  if (parts.length !== 3) return "a quoted passage";
-  return `preview frame ${frame + 1}, paragraph ${block + 1}`;
+  return "a quoted passage";
 }
 
 // What a selection of one block's text is worth. Whitespace on either end is not the quote; a caret, an empty trim or an

@@ -14,9 +14,9 @@ import {
 } from './review.ts';
 
 // The review model without a browser: what a selection becomes, what a numbered note is, and the one plain text the
-// existing answer route carries. Nothing here knows about a Task, a preview or a request.
+// existing answer route carries. Nothing here knows about a Task or a request.
 
-const quoteOf = (quote, blockId = 'report', start = 0, end = quote.length) => ({ blockId, start, end, quote });
+const quoteOf = (quote, blockId = 'body:0', start = 0, end = quote.length) => ({ blockId, start, end, quote });
 
 test('a selection is measured inside one block and trimmed to the text it covers', () => {
   const text = '  Compare the two stages.  ';
@@ -31,10 +31,10 @@ test('a selection is measured inside one block and trimmed to the text it covers
   assert.equal(measureSelection(text, -1, 8), undefined);
 });
 
-test('a block id names its place in the report in words', () => {
-  assert.equal(blockLocation('report'), 'the report text');
-  assert.equal(blockLocation('preview:1:2'), 'preview frame 2, paragraph 3');
-  assert.equal(blockLocation('preview:0:1:2'), 'preview frame 1, list 2 item 3');
+test('a block id names its place in the report body in words', () => {
+  assert.equal(blockLocation('body:1'), 'the report body, block 2');
+  assert.equal(blockLocation('body:image:0'), 'the report image 1');
+  assert.equal(blockLocation('body:diagram:2'), 'the report diagram 3');
   // An id this build does not mint is still described, never left blank in the composed answer.
   assert.equal(blockLocation('something-else'), 'a quoted passage');
 });
@@ -47,7 +47,7 @@ test('a quote becomes a numbered note, and the notes are edited and removed by i
   // The draft is a value: the one that was passed in is untouched.
   assert.equal(EMPTY_REVIEW.notes.length, 0);
 
-  const two = addQuoteNote(setNoteText(one, one.notes[0].id, 'Which stage is right?'), quoteOf('March', 'preview:0:1:0'));
+  const two = addQuoteNote(setNoteText(one, one.notes[0].id, 'Which stage is right?'), quoteOf('March', 'body:1'));
   assert.deepEqual(two.notes.map(note => note.id), ['1', '2']);
   assert.equal(two.notes[0].text, 'Which stage is right?');
 
@@ -75,27 +75,27 @@ test('the composed answer is the general note then the numbered notes with their
   assert.equal(generalOnly.notes, 0);
 
   // Anchored text with no sentence of its own is still a review: it is answered, never declined, and it is not dropped.
-  const anchoredOnly = composeReview(addQuoteNote(EMPTY_REVIEW, quoteOf('Two invoices are listed.', 'preview:1:0')));
+  const anchoredOnly = composeReview(addQuoteNote(EMPTY_REVIEW, quoteOf('Two invoices are listed.')));
   assert.equal(anchoredOnly.text,
-    'Notes on this report:\n1. “Two invoices are listed.” (preview frame 2, paragraph 1)');
+    'Notes on this report:\n1. “Two invoices are listed.” (the report body, block 1)');
   assert.equal(anchoredOnly.content, true);
 
   const drafted = addQuoteNote(addQuoteNote(
     setGeneralNote(EMPTY_REVIEW, 'Please check both stages.'),
     quoteOf('Compare the two stages.')
-  ), quoteOf('March', 'preview:0:1:0'));
+  ), quoteOf('March', 'body:1'));
   const both = composeReview(drafted);
   assert.equal(both.text, [
     'Please check both stages.',
     '',
     'Notes on this report:',
-    '1. “Compare the two stages.” (the report text)',
-    '2. “March” (preview frame 1, list 2 item 1)',
+    '1. “Compare the two stages.” (the report body, block 1)',
+    '2. “March” (the report body, block 2)',
   ].join('\n'));
   assert.equal(both.notes, 2);
 
   const withText = composeReview(setNoteText(drafted, '1', '  The first stage wins.  '));
-  assert.match(withText.text, /1\. “Compare the two stages\.” \(the report text\)\n {3}The first stage wins\./);
+  assert.match(withText.text, /1\. “Compare the two stages\.” \(the report body, block 1\)\n {3}The first stage wins\./);
   assert.equal(withText.overBy, 0);
 });
 
@@ -107,7 +107,7 @@ test('the composed answer is never truncated: it reports exactly how far over th
   assert.equal(composed.length, composed.text.length, 'the length is the whole text, not a cut one');
   assert.equal(composed.overBy, composed.length - REVIEW_INPUT_LIMIT);
   assert.ok(composed.text.startsWith(general), 'the general note is not cut');
-  assert.ok(composed.text.includes('“March” (the report text)'), 'and neither is the note after it');
+  assert.ok(composed.text.includes('“March” (the report body, block 1)'), 'and neither is the note after it');
   assert.equal(composed.content, true);
 
   // An empty note is not a note: it neither composes nor counts towards an answer.

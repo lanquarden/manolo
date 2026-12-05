@@ -7,9 +7,6 @@
 // that one bad row does not take the rest of the list down with it.
 
 import type { ContextWindow, Live, TokenUsage, Tool, ToolDiagnostic, TurnUsageStep } from "@/features/chat/api";
-// A value import with its extension, because this module is loaded directly by `node --test` as well as bundled: the two
-// parsers below have to agree with the card the Inbox builds, so there is one implementation of the preview reference.
-import { parsePreviewSummary, type PreviewSummary } from "../inbox/preview-model.ts";
 
 export const TASK_ID = /^[0-9a-f]{32}$/;
 
@@ -30,8 +27,9 @@ export const TASK_TERMINAL: ReadonlySet<TaskStatus> = new Set(["done", "failed",
 export type TaskBlueprint = { id: string; revision?: string };
 export type TaskProfile = { id: string; model: string; thinkingLevel?: string };
 
-// The row-level inbox summary a list carries, and the full item a detail carries.
-export type TaskInboxSummary = { id: string; kind: string; prompt: string; status: string };
+// The row-level inbox summary a list carries, and the full item a detail carries. Both name the item by its title: the body
+// is a read of its own, made only while the item is on screen (`features/inbox/inbox-body.tsx`).
+export type TaskInboxSummary = { id: string; kind: string; title: string; status: string };
 
 export type TaskSummary = {
   id: string;
@@ -61,16 +59,13 @@ export type TaskItem = {
   id: string;
   taskId?: string;
   kind: TaskItemKind;
-  prompt: string;
+  // The item's short heading, and the whole item when its body cannot be read. The body itself is never part of this
+  // projection: it is a read of its own, made when the item is opened.
+  title: string;
   status: TaskItemStatus;
   response?: string;
   respondedAt?: string;
   createdAt?: string;
-  // The reference to this item's mockup preview, when the Task attached one. The preview itself is a read of its own.
-  preview?: PreviewSummary;
-  // Optional and additive: the item has a rich Markdown body, read lazily from `…/inbox/{taskId}/body?item={itemId}`. A pod
-  // that does not send it leaves the prompt as the whole item, exactly as before.
-  hasBody?: true;
 };
 
 export type ProgressNote = { note: string; at: string };
@@ -134,7 +129,7 @@ export function parseTask(raw: unknown): TaskSummary | undefined {
       ? {
           id: raw.inboxItem.id,
           kind: typeof raw.inboxItem.kind === "string" ? raw.inboxItem.kind : "",
-          prompt: typeof raw.inboxItem.prompt === "string" ? raw.inboxItem.prompt : "",
+          title: typeof raw.inboxItem.title === "string" ? raw.inboxItem.title : "",
           status: typeof raw.inboxItem.status === "string" ? raw.inboxItem.status : "",
         }
       : undefined;
@@ -172,21 +167,17 @@ export function parseTaskItem(raw: unknown): TaskItem | undefined {
     raw.status === "fenced"
       ? raw.status
       : undefined;
-  if (!id || !kind || !status || typeof raw.prompt !== "string") return undefined;
+  if (!id || !kind || !status || typeof raw.title !== "string" || raw.title.trim().length === 0) return undefined;
   return {
     id,
     taskId:
       typeof raw.taskId === "string" && TASK_ID.test(raw.taskId) ? raw.taskId : undefined,
     kind,
-    prompt: raw.prompt,
+    title: raw.title,
     status,
     response: historicalText(raw.response),
     respondedAt: historicalText(raw.respondedAt),
     createdAt: historicalText(raw.createdAt),
-    // A summary this build does not recognise is no preview: the item's prompt is still the whole item.
-    preview: parsePreviewSummary(raw.preview),
-    // Only a literal `true` announces a body; anything else is "the prompt is the whole item".
-    ...(raw.hasBody === true && { hasBody: true as const }),
   };
 }
 
@@ -466,7 +457,7 @@ export function sameTaskRow(left: TaskSummary, right: TaskSummary): boolean {
     left.blocked === right.blocked && left.abortPending === right.abortPending &&
     left.stopConfirmedAt === right.stopConfirmedAt &&
     left.inboxItem?.id === right.inboxItem?.id && left.inboxItem?.kind === right.inboxItem?.kind &&
-    left.inboxItem?.prompt === right.inboxItem?.prompt && left.inboxItem?.status === right.inboxItem?.status;
+    left.inboxItem?.title === right.inboxItem?.title && left.inboxItem?.status === right.inboxItem?.status;
 }
 
 // The meta lines a Task row and its detail share. `Latest:` is only for a list row: a detail's `progress` is the full note

@@ -53,7 +53,6 @@ import { useReviewDrafts } from "@/features/inbox/review-drafts";
 import { formatTime, type TaskItemStatus } from "@/features/tasks/model";
 import { TaskItemForm } from "@/features/tasks/task-item-form";
 import { bodyTargets, InboxBodyView, useInboxBody } from "@/features/inbox/inbox-body";
-import { MockupPreview } from "@/features/inbox/mockup-preview";
 import { ReportReview, REVIEW_DECLINE_BLOCKED } from "@/features/inbox/report-review";
 import { isSignInExpired, SIGN_IN_EXPIRED, workspaceRequest } from "@/lib/workspace-api";
 import { failure, requestStatus } from "@/features/tasks/failure";
@@ -237,30 +236,17 @@ function InboxCardItem({
   const { Icon } = source;
   const open = isOpen(card);
   const taskId = card.taskId;
-  // A Task report is reviewed as a whole: its text, its preview and the numbered notes on quoted passages. A question keeps
-  // the plain prompt and answer field it has always had.
+  // A Task report is reviewed as a whole: the body that is the report, and the numbered notes on quoted passages of it. A
+  // question keeps the plain text and answer field it has always had; a Chat question is its own prompt, and a Task
+  // question's text is its body.
   const report = card.source === "task" && card.kind === "report";
   const composed = composeReview(review);
-  // The item's optional rich body is read lazily, only while this card is expanded: a closed card costs nothing, and a card
-  // whose item has no body (or a pod that does not announce one) never asks. Its pictures and diagrams are the note targets
-  // the review offers outside the body.
-  const body = useInboxBody({
-    taskId: taskId ?? "",
-    itemId: card.id,
-    hasBody: card.source === "task" && card.hasBody === true,
-    enabled: expanded,
-  });
+  // The item's body is read lazily, only while this card is expanded: a closed card costs nothing. A row from before bodies
+  // existed answers with none, and says so in bounded words instead of drawing a blank. Its pictures and diagrams are the
+  // note targets the review offers outside the body.
+  const body = useInboxBody({ taskId: taskId ?? "", itemId: card.id, enabled: expanded });
   const targets = bodyTargets(body);
-  const bodyView = taskId && card.hasBody ? <InboxBodyView itemId={card.id} state={body} taskId={taskId} /> : null;
-  const preview = card.source === "task" && card.taskId && card.preview ? (
-    <MockupPreview
-      active={expanded}
-      itemId={card.id}
-      key={`${card.taskId}:${card.id}`}
-      summary={card.preview}
-      taskId={card.taskId}
-    />
-  ) : null;
+  const bodyView = taskId ? <InboxBodyView itemId={card.id} state={body} taskId={taskId} /> : null;
   const meta = (
     <p className="text-xs text-muted-foreground">
       {card.source === "task" ? (
@@ -280,7 +266,8 @@ function InboxCardItem({
     </p>
   );
   const state = open ? null : <p className="text-xs text-muted-foreground">{CARD_STATE[card.status]}</p>;
-  // The full prompt is in the body; the summary shows a preview so a collapsed list is still scannable.
+  // The heading is the item's own short description; the body, read when the card opens, is what the owner answers or
+  // reviews. A collapsed list stays scannable because every row is a title.
   return (
     <li data-card={card.key} data-kind={card.kind} data-source={card.source}>
       <details className={CARD_CLASS} open={expanded} onToggle={(event) => onToggle(event.currentTarget.open)}>
@@ -290,35 +277,34 @@ function InboxCardItem({
               <Icon aria-hidden="true" className="size-3.5 shrink-0" />
               {source.label}
             </span>
-            <span className="min-w-0 flex-1 truncate">{card.prompt}</span>
+            <span className="min-w-0 flex-1 truncate">{card.title}</span>
             <CardTime card={card} />
           </span>
         </summary>
         <div className="flex flex-col gap-2 border-t border-border px-3 py-2">
           {report ? (
-            // The preview is this region's child, so a selection made in the preview's text is measured against this item
-            // and nothing else. The quoting controls are drawn by the review, outside the figure.
+            // The body is this region's child, so a selection made in the body's text is measured against this item and
+            // nothing else. The quoting controls are drawn by the review, outside the body.
             <ReportReview
               disabled={disabled || reviewPending}
               draft={review}
               identity={card.taskId ? `${card.taskId}:${card.id}` : card.id}
               onDraft={onReview}
               onNotice={onNotice}
-              prompt={card.prompt}
               targets={targets}
             >
               {meta}
               {state}
               {bodyView}
-              {preview}
             </ReportReview>
           ) : (
             <>
-              <p className="whitespace-pre-wrap break-words text-sm">{card.prompt}</p>
+              {card.source === "chat" ? (
+                <p className="whitespace-pre-wrap break-words text-sm">{card.prompt}</p>
+              ) : null}
               {meta}
               {state}
               {bodyView}
-              {preview}
             </>
           )}
           {open && question ? (
@@ -336,7 +322,7 @@ function InboxCardItem({
               answerText={report ? composed.text : undefined}
               declineBlocked={report && composed.notes > 0 ? REVIEW_DECLINE_BLOCKED : undefined}
               disabled={disabled || reviewPending}
-              item={{ id: card.id, kind: card.kind, prompt: card.prompt }}
+              item={{ id: card.id, kind: card.kind, title: card.title }}
               onFailed={onFailed}
               onNotice={onNotice}
               onResponded={onResponded}

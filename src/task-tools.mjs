@@ -6,7 +6,6 @@ import {
 } from '@earendil-works/pi-durable';
 import { getSupportedThinkingLevels } from '@earendil-works/pi-ai';
 import { GITHUB_OPERATING_POLICY, githubRepository, validatePullRequestEvidence } from './github-policy.mjs';
-import { normaliseInboxPreview, previewImageRefs, redactInboxPreview } from './inbox-preview.mjs';
 import { normaliseInboxBody, redactInboxBody } from './inbox-body.mjs';
 import { readTaskWorkspaceImage } from './inbox-image-file.mjs';
 import { submissionIdentity } from './task-store.mjs';
@@ -24,7 +23,6 @@ import { BLUEPRINT_ID, blueprintSnapshot, sealBlueprintSnapshot, verifyBlueprint
 
 const MAX_TITLE = 120;
 const MAX_TASK = 4000;
-const MAX_PROMPT = 2000;
 const MAX_NOTE = 500;
 const MAX_RESULT = 2500;
 const MAX_TRANSCRIPT = 16_000;
@@ -66,7 +64,8 @@ export const TASK_CHILD_RULES = [
   'When the deliverable is read-only findings for the owner - a design, review, investigation or recommendation - submit that deliverable with post_inbox kind "report" by default; a progress note, a final message or a finish summary is not the deliverable.',
   'If the owner already approved the substance, a report you were asked to record says so instead of reopening the decision.',
   'For any Task, when scope, target, acceptance criteria, risk or approval is materially ambiguous - at the outset or later - first check what the existing evidence can settle, then ask one focused post_inbox kind "question" and wait instead of guessing.',
-  'Bundle related open questions into that one item using its single prompt text; do not wait on small reversible details.',
+  'Every post_inbox item has a plain one-line title and a Markdown body; the title is the summary a list shows and the body is what the owner reads in full.',
+  'Bundle related open questions into that one item rather than opening several; do not wait on small reversible details.',
   'Never simulate an answer, and never open a generic report to satisfy this wording: route from the assignment, not from which tools ran.',
   'Implementation work keeps its normal commit/PR and finish path unless the owner explicitly asks for an Inbox report or review; an explicit owner instruction may change this routing, for example to report in chat only.',
   'The shell is not a sandbox: bash can run installed binaries and use credentials available to this pod.',
@@ -141,7 +140,7 @@ const sessionIdentity = submissionIdentity;
 // a pinned revision for the child's workspace and exact tool names (throwing if the revision cannot be read).
 export function installTasks(registry, {
   store, scopeOfTurn, scopeOfOwner, cfg, model, thinkingLevel, models, profiles = new Map(), Turns, redact,
-  blueprints = new Map(), taskGit, activeGlobalContext, readGlobalContext, subscriptionUsage, captureScreenshot,
+  blueprints = new Map(), taskGit, activeGlobalContext, readGlobalContext, subscriptionUsage,
   parentEvents, memini, now = () => Date.now(),
 }) {
   let harness;
@@ -560,80 +559,39 @@ export function installTasks(registry, {
     },
   });
 
-  // The optional rich Markdown beside the prompt. A body is prose for the owner, rendered by the workspace's own bounded
-  // renderer; the one thing it may pull in is a raster picture that already lives in *this Task's* workspace, named the way
-  // Markdown has always named one. There is no attach call: the ledger reads the file once, at the moment the item is parked.
-  const BODY_GUIDE = 'Optionally attach body to give the owner rich Markdown beside the prompt: GitHub-flavoured prose and ' +
+  // The mandatory rich Markdown that carries the item itself, beside its one-line title. A body is prose for the owner,
+  // rendered by the workspace's own bounded renderer; the one thing it may pull in is a raster picture that already lives in
+  // *this Task's* workspace, named the way Markdown has always named one. There is no attach call: the ledger reads the file
+  // once, at the moment the item is parked.
+  const BODY_GUIDE = 'body carries the item itself, as GitHub-flavoured Markdown beside the one-line title: prose and ' +
     'tables, up to 16 KiB of UTF-8, rendered by the workspace with no raw HTML (HTML is shown as text, links are not ' +
     'followed here). To include a picture that already exists in this Task\'s own workspace, write ordinary Markdown with a ' +
     'path relative to the workspace root, for example ![Latency chart](./charts/latency.png): there is no attach call and no ' +
     'asset id to pass - the file is read once when the item is posted, and what the owner reads afterwards is that snapshot, ' +
     'so editing or deleting the file later changes nothing. Images must be PNG, JPEG or WebP, at most 512 KiB each and at ' +
     'most 8 per body; a source must stay inside the workspace (no URL, no absolute path, no ..), and an image written inside ' +
-    'a code block is an example, not a file to read. The prompt stays the whole item: body is an addition, never a ' +
-    'replacement for it, and a body that breaks a rule is refused instead of being trimmed.';
+    'a code block is an example, not a file to read. The title is the summary and never a substitute for the body, the body is ' +
+    'never a mockup or a markup language of its own, and a body that breaks a rule is refused instead of being trimmed.';
 
-  // The shape of a mockup preview, spelled out where the model reads it. It is prose plus a loose object schema on purpose:
-  // the authority is `normaliseInboxPreview`, whose refusals name the exact rule, and a provider-side schema must never
-  // be the thing that decides what this workspace renders.
-  const PREVIEW_GUIDE = 'Optionally attach preview to show a small static mockup of the layout beside the prompt: ' +
-    '{title?, caption?, frames: [{label?, blocks: [...], images?}]}, at most 16 frames and 24 blocks in total, under 16 KiB. ' +
-    'Block kinds are heading{text}, text{text}, panel{title?, text}, list{items: [text]}, button{label}, divider{} and ' +
-    'mermaid{title?, source}. button draws a static control-shaped label - it is not a working button; mermaid draws a ' +
-    'bounded diagram from its source text with the workspace\'s own sanitizer (no SVG or HTML is accepted), at most 2 per ' +
-    'preview. images is a labelled before/after pair for one stage: {before: {asset, alt, label?}, after: {asset, alt, label?}}, ' +
-    'where each asset is an id returned by the preview_image tool (a screenshot of the shared browser; never a path or a URL), ' +
-    'and alt is the text a reader who cannot see the picture needs. A preview is data, not HTML: there are no links, styles, ' +
-    'scripts, file paths or forms anywhere in it, an unknown field is refused, and every string is length-capped (title 120, ' +
-    'caption 500, text 400, label 40, alt 200, list item 200, up to 6 list items, mermaid source 1500). Use frames for a ' +
-    'before/after or stage comparison and title and caption to say what it shows; the prompt text remains the whole item. A ' +
-    'preview that breaks a rule is refused instead of being trimmed, so keep it small.';
-
-  // A screenshot for the preview, and nothing else. The bytes never go to the model: the capture is validated, stored beside
-  // the ledger and named by a scoped id, so the tool result carries a reference a report can use and no picture at all - no
-  // image content in the prompt, the tool history, the transcript or a log. `captureScreenshot` is the pod's own trusted
-  // browser, injected by the process that owns it, and the second half of the gate is here as well as in the worker that
-  // injects it: a capture is a *fixture* capability - a disposable browser a test owns - so a live pod never installs this
-  // tool even if a caller passes a capture in. Both halves fail closed; neither is a default.
-  const previewImage = captureScreenshot && cfg?.mode === 'fixture' && defineTool({
-    name: 'preview_image', callers: ['model'], replay: 'unsafe',
-    description: 'Capture what this pod\u2019s own disposable browser is showing as a preview image for post_inbox. Returns an asset id, ' +
-      'not the picture: use it as images.before.asset or images.after.asset of one preview frame, with alt text. The ' +
-      'screenshot is bounded and stored beside this Task; nothing about it appears in this result or in the transcript.',
-    parameters: schema({}),
-    async execute(_args, api, ctx) {
-      const run = await api.commit(tx => readRun(api, tx), ctx);
-      if (run.yielded !== undefined) return toolResult({ error: 'This execution already yielded; no capture was taken.' }, true);
-      let capture;
-      try {
-        capture = await captureScreenshot();
-      } catch (error) {
-        return toolResult({ error: `The browser capture failed; no preview image was stored. ${boundedPlain(String(error?.message ?? ''), MAX_NOTE)}`.trim() }, true);
-      }
-      try {
-        const asset = store.putPreviewAsset({ taskId: run.taskId, bytes: capture.bytes, mime: capture.mime, now: now() });
-        // Only what a report needs to reference it: an id and its own dimensions. No bytes, no data URL, no thumbnail.
-        return toolResult({ asset: asset.assetId, width: asset.width, height: asset.height });
-      } catch (error) {
-        return toolResult({ error: error?.message ?? 'The preview image could not be stored.' }, true);
-      }
-    },
-  });
+  // The title is the whole visible one-liner: plain text, no Markdown, no path, and short enough for a list row. It is
+  // declared here so the model reads the same bound the ledger enforces.
+  const TITLE_GUIDE = 'title is a plain one-line summary of the item, at most 120 characters: no Markdown, no code, no file ' +
+    'paths and no newlines. It is what a list, a Task row and a notification show; the body carries the detail.';
 
   // The one fixed refusal the harness records for a call rejected before `execute()` ran. It names the rule and nothing the
-  // caller wrote: the harness's own "Validation failed … Received arguments:" text quotes the whole call, preview included,
-  // and that text is persisted as the tool result's content *and* its `invalid_arguments` diagnostic, so it would reach the
-  // settled transcript and the live tool row of an owner's routine read.
-  const INBOX_ARGUMENTS = ['kind', 'prompt', 'preview', 'body'];
+  // caller wrote: the harness's own "Validation failed … Received arguments:" text quotes the whole call, title and body
+  // included, and that text is persisted as the tool result's content *and* its `invalid_arguments` diagnostic, so it would
+  // reach the settled transcript and the live tool row of an owner's routine read.
+  const INBOX_ARGUMENTS = ['kind', 'title', 'body'];
   const INBOX_KINDS = ['question', 'report'];
   const refusedArguments = message => Object.assign(new Error(message), { statusCode: 400 });
 
   // `prepareArguments` is the harness's supported pre-validation hook: it runs before the schema is checked, and a throw
   // there is recorded as `invalid_arguments` with only the thrown message (`ToolRegistration.prepareArguments`, Pi Durable).
   // This repeats the checks the schema declares - it does not replace or weaken them, and the schema below still refuses
-  // anything this returns that does not fit - so the failure that used to quote the call is refused here instead. The
-  // preview's own rules are named exactly as `normaliseInboxPreview` names them, which never repeats a value or a
-  // child-chosen key; everything else is one fixed sentence. It is pure and returns its argument untouched.
+  // anything this returns that does not fit - so the failure that used to quote the call is refused here instead. The body's
+  // own rules are named exactly as `normaliseInboxBody` names them, which never repeats a value or a child-chosen key;
+  // everything else is one fixed sentence. It is pure and returns its argument untouched.
   function prepareInboxArguments(args) {
     if (typeof args !== 'object' || args === null || Array.isArray(args)) {
       throw refusedArguments(`post_inbox arguments must be an object with ${INBOX_ARGUMENTS.join(', ')}.`);
@@ -646,68 +604,51 @@ export function installTasks(registry, {
     if (typeof args.kind !== 'string' || !INBOX_KINDS.includes(args.kind)) {
       throw refusedArguments(`kind must be one of ${INBOX_KINDS.join(', ')}.`);
     }
-    if (typeof args.prompt !== 'string') throw refusedArguments('prompt must be text.');
-    if (args.prompt.length === 0) throw refusedArguments('prompt must not be empty.');
-    if (args.prompt.length > MAX_PROMPT) throw refusedArguments(`prompt must be ${MAX_PROMPT} characters or fewer.`);
-    if (args.preview !== undefined) {
-      try { normaliseInboxPreview(args.preview); } catch (error) { throw refusedArguments(error.message); }
-    }
-    // The body's own gate, named exactly as `normaliseInboxBody` names it. Its refusals never repeat the caller's text (an
-    // image source is a path, so a refusal says which rule was broken and never quotes the path), which is what keeps a
-    // refused call's diagnostic safe to project.
-    if (args.body !== undefined) {
-      try { normaliseInboxBody(args.body); } catch (error) { throw refusedArguments(error.message); }
-    }
+    if (typeof args.title !== 'string') throw refusedArguments('title must be text.');
+    if (args.title.trim().length === 0) throw refusedArguments('title must not be empty.');
+    if (args.title.length > MAX_TITLE) throw refusedArguments(`title must be ${MAX_TITLE} characters or fewer.`);
+    // The body is mandatory, and its own gate is named exactly as `normaliseInboxBody` names it. Its refusals never repeat the
+    // caller's text (an image source is a path, so a refusal says which rule was broken and never quotes the path), which is
+    // what keeps a refused call's diagnostic safe to project.
+    if (typeof args.body !== 'string') throw refusedArguments('body must be text.');
+    try { normaliseInboxBody(args.body); } catch (error) { throw refusedArguments(error.message); }
     return args;
   }
 
   const postInbox = defineTool({
     name: 'post_inbox', callers: ['model'], replay: 'safe',
-    description: `Open one typed Inbox item and park this Task until the owner responds. kind "question" asks for an answer; kind "report" asks for a review. Returns the response when it arrives. This is a yield boundary: end side-effectful work and let the call wait. ${PREVIEW_GUIDE} ${BODY_GUIDE}`,
+    description: `Open one typed Inbox item and park this Task until the owner responds. kind "question" asks for an answer; kind "report" asks for a review. Every item has a title and a body. Returns the response when it arrives. This is a yield boundary: end side-effectful work and let the call wait. ${TITLE_GUIDE} ${BODY_GUIDE}`,
     parameters: schema({
       kind: { enum: ['question', 'report'] },
-      prompt: textField(MAX_PROMPT),
-      preview: { type: 'object', description: PREVIEW_GUIDE },
-      body: { type: 'string', description: BODY_GUIDE },
-    }, ['kind', 'prompt']),
+      title: textField(MAX_TITLE),
+      body: { type: 'string', minLength: 1, description: BODY_GUIDE },
+    }, ['kind', 'title', 'body']),
     prepareArguments: prepareInboxArguments,
-    async execute({ kind, prompt, preview, body }, api, ctx) {
-      prompt = boundedPlain(redact(prompt), MAX_PROMPT).trim();
-      if (!prompt) throw new Error('A non-empty prompt is required.');
-      // Validate before anything is written, so a refused preview names its rule and opens no item at all.
-      let attached;
-      if (preview !== undefined) {
-        try {
-          attached = normaliseInboxPreview(preview);
-          // Every string in the preview is owner-visible text, so the worker's secret redaction applies to it before the
-          // ledger stores it, exactly as it applies to the prompt. The redacted value is put through the same gate again, so
-          // the byte budget and the shape are checked on what is actually written - a preview that only fits before
-          // redaction is refused, never stored half-checked. Nothing of the payload is echoed back here.
-          attached = redactInboxPreview(attached, redact);
-        } catch (error) { return toolResult({ error: error.message }, true); }
-      }
+    async execute({ kind, title, body }, api, ctx) {
+      // Redaction can lengthen the title; apply the same bound to what will actually be stored.
+      title = String(redact(title)).toWellFormed().replace(unsafe, '').trim();
+      if (!title) return toolResult({ error: 'A non-empty title is required.' }, true);
+      if (title.length > MAX_TITLE) return toolResult({ error: `title must be ${MAX_TITLE} characters or fewer.` }, true);
+      // The body is mandatory and is validated and redacted here so a refusal names its rule before anything is written. The
+      // *redacted* text is what the ledger re-validates and stores, so the image sources a reader resolves are always the
+      // ones the stored text itself names.
+      let markdown;
+      let imageCount = 0;
+      try {
+        const prepared = redactInboxBody(body, redact);
+        markdown = prepared.markdown;
+        imageCount = prepared.images.length;
+      } catch (error) { return toolResult({ error: error.message }, true); }
       const run = await api.commit(tx => readRun(api, tx), ctx);
       if (run.yielded !== undefined && run.yielded !== api.taskId) {
         return toolResult({ error: 'This execution already yielded; no Inbox item was opened.' }, true);
-      }
-      // The optional Markdown body. It is validated and redacted here so a refusal names its rule before anything is written,
-      // and the *redacted* text is what the ledger re-validates and stores: the image sources a reader resolves are always
-      // the ones the stored text itself names.
-      let markdown;
-      let imageCount = 0;
-      if (body !== undefined) {
-        try {
-          const prepared = redactInboxBody(body, redact);
-          markdown = prepared.markdown;
-          imageCount = prepared.images.length;
-        } catch (error) { return toolResult({ error: error.message }, true); }
       }
       // A body's pictures come from this Task's own workspace, and the workspace root is the Task's recorded one - never this
       // pod's own working directory, which every Task shares. The lookup is read-only and cheap; the files themselves are read
       // by the ledger, inside its park transaction, only once the fences have passed - so a refused or replayed park opens no
       // file at all. Without a proven Task workspace there is no picture to read, and saying so opens no item.
       let readImage;
-      if (markdown !== undefined && imageCount > 0) {
+      if (imageCount > 0) {
         let root;
         try { root = taskGit?.workspaceRoot?.(run.taskId); } catch { root = undefined; }
         if (root === undefined) {
@@ -715,22 +656,13 @@ export function installTasks(registry, {
         }
         readImage = source => readTaskWorkspaceImage(root, source);
       }
-      // A picture in a payload is a reference to something this Task captured itself. The check is here as well as in the
-      // ledger, because the message a Task child reads should name the fix; the ledger's own gate is what makes it true.
-      if (attached) {
-        for (const assetId of previewImageRefs(attached)) {
-          if (!store.previewAssetOwner(run.taskId, assetId)) {
-            return toolResult({ error: 'A preview image in this preview was not captured for this Task. Use preview_image and its asset id.' }, true);
-          }
-        }
-      }
       let parked;
       try {
-        // A park suspends the Task, so it names its admission for the same reason a finish does.
+        // A park suspends the Task, so it names its admission for the same reason a finish does. Both fields are mandatory,
+        // and the pictures the body names are read by the ledger inside this same transaction, once the fences have passed.
         const execution = await harness.snapshot(TaskExecution, run.taskId, context).catch(() => undefined);
         parked = store.park({
-          taskId: run.taskId, executionId: run.executionId, kind, prompt, preview: attached,
-          ...(markdown !== undefined && { body: markdown, readImage }),
+          taskId: run.taskId, executionId: run.executionId, kind, title, body: markdown, readImage,
           submissionId: execution?.submissionId,
           key: idempotency('inbox', run.taskId, api.taskId), now: now(),
         });
@@ -903,7 +835,7 @@ export function installTasks(registry, {
   });
   const worker = defineExtension({
     name: 'manolo-task-worker',
-    tools: [reportProgress, postInbox, finishTask, ...(previewImage ? [previewImage] : [])],
+    tools: [reportProgress, postInbox, finishTask],
     hooks: [guard],
   });
   // Its own extension, never one of the defaults and never the chat-only orchestrator extension's. With no ready transport

@@ -1,15 +1,14 @@
-// The pictures of an Inbox item's rich body, painted into the inert placeholders the Markdown profile left for them.
+// The pictures of an Inbox item's body, painted into the inert placeholders the Markdown profile left for them.
 //
-// This is the same discipline the mockup preview's stage picture uses (`mockup-preview.tsx`), for the same reasons: the
-// workspace is served under `default-src 'none'; img-src 'self'`, so a body picture cannot be a `blob:` or `data:` image URL,
-// and the relay that sets that policy is not part of a UI update. It arrives as the bounded base64 envelope the delegated
-// prefix carries (`preview-image.ts`), the bytes are sniffed before anything is decoded, and the picture is drawn on a
-// canvas this file owns. A canvas can load, navigate and run nothing.
+// The workspace is served under `default-src 'none'; img-src 'self'`, so a body picture cannot be a `blob:` or `data:` image
+// URL, and the relay that sets that policy is not part of a UI update. It arrives as the bounded base64 envelope the
+// delegated prefix carries (`body-image.ts`), the bytes are sniffed before anything is decoded, and the picture is drawn on
+// a canvas this file owns. A canvas can load, navigate and run nothing.
 //
 // Three properties are the whole point:
 //
 //  - **Only validated ids are asked for.** The placeholder is looked up by the position the renderer minted, and the request
-//    is built from the Task, the Inbox item and that placeholder's own asset id (`previewAssetPath`) - never from the source
+//    is built from the Task, the Inbox item and that placeholder's own asset id (`bodyAssetPath`) - never from the source
 //    the Markdown wrote. A body naming a local path, a remote origin or an id the pod did not mint simply stays text; that
 //    holds for the whole region even when the batch it came with was refused, because no picture here is derived from a
 //    source at all.
@@ -24,8 +23,8 @@
 // more than the bound, and the rest keep the inert alt text their placeholders were given.
 
 import { MAX_INBOX_PICTURES } from "@/features/chat/markdown";
-import { parsePreviewAsset, decodePreviewAsset } from "@/features/inbox/preview-image";
-import { previewAssetPath } from "@/features/inbox/preview-model";
+import { parseBodyAsset, decodeBodyAsset } from "@/features/inbox/body-image";
+import { bodyAssetPath } from "@/features/inbox/body-model";
 import type { InboxMarkdownPicture } from "@/features/chat/markdown";
 import { failure } from "@/features/tasks/failure";
 import { isSignInExpired, SIGN_IN_EXPIRED, workspaceRequest } from "@/lib/workspace-api";
@@ -61,10 +60,10 @@ export function paintInboxPictures(container: HTMLElement, scope: InboxPictureSc
 
 function paintOne(container: HTMLElement, scope: InboxPictureScope, picture: InboxMarkdownPicture, signal: AbortSignal): () => void {
   const asset = picture.asset;
-  // The one request this picture can make, built from the id alone. `previewAssetPath` refuses anything that is not a 32-hex
+  // The one request this picture can make, built from the id alone. `bodyAssetPath` refuses anything that is not a 32-hex
   // asset id and the three ids are the ones the card was rendered for, so no path, scheme or origin in the Markdown can reach
   // this line - and the source is not even read here.
-  const src = asset === undefined ? undefined : previewAssetPath(scope.taskId, scope.itemId, asset);
+  const src = asset === undefined ? undefined : bodyAssetPath(scope.taskId, scope.itemId, asset);
   // The placeholder the renderer left, by the position it minted: nothing the body wrote is part of this lookup.
   const holder = container.querySelector<HTMLElement>(`[data-inbox-picture="${picture.index}"]`);
   if (!src || !holder) return () => {};
@@ -105,8 +104,8 @@ function paintOne(container: HTMLElement, scope: InboxPictureScope, picture: Inb
     try {
       const payload = await workspaceRequest<{ asset?: unknown }>(src, { signal });
       if (signal.aborted) return;
-      const envelope = parsePreviewAsset(payload.asset);
-      const bytes = decodePreviewAsset(envelope);
+      const envelope = parseBodyAsset(payload.asset);
+      const bytes = decodeBodyAsset(envelope);
       bitmap = await createImageBitmap(new Blob([bytes], { type: envelope.mime }));
       if (signal.aborted) {
         release();

@@ -9,7 +9,6 @@ import { ToolActivity } from "@/components/tool-activity";
 import { Button } from "@/components/ui/button";
 import { TaskExecutionDetails } from "@/features/tasks/task-execution-details";
 import { bodyTargets, InboxBodyView, useInboxBody } from "@/features/inbox/inbox-body";
-import { MockupPreview } from "@/features/inbox/mockup-preview";
 import { ReportReview, REVIEW_DECLINE_BLOCKED } from "@/features/inbox/report-review";
 import { composeReview, EMPTY_REVIEW, reviewDraftKey, setGeneralNote } from "@/features/inbox/review";
 import { useReviewDrafts } from "@/features/inbox/review-drafts";
@@ -59,21 +58,15 @@ export function TaskDetailView({
   const composed = composeReview(review);
   const report = active?.kind === "report";
   const reviewPending = activeKey ? reviewDrafts.pending(activeKey) : false;
-  // The same optional rich body the Inbox card draws, read for this item only while the detail is on screen: a Task that is
-  // left, a tab that is switched away or an item that is replaced aborts the read and takes its pictures with it.
+  // The same body the Inbox card draws, read for this item only while the detail is on screen: a Task that is left, a tab
+  // that is switched away or an item that is replaced aborts the read and takes its pictures with it.
   const body = useInboxBody({
     taskId: task?.id ?? "",
     itemId: active?.id ?? "",
-    hasBody: active?.hasBody === true,
     enabled: visible && Boolean(task && active),
   });
   const targets = bodyTargets(body);
-  const bodyView = task && active?.hasBody ? <InboxBodyView itemId={active.id} state={body} taskId={task.id} /> : null;
-  // The preview is the same component the Inbox card draws, from the same reference: one read, one renderer. The key is the
-  // pair the payload belongs to, so a new item in this Task mounts a fresh disclosure and a fresh read.
-  const preview = active?.preview ? (
-    <MockupPreview itemId={active.id} key={`${task?.id}:${active.id}`} summary={active.preview} taskId={task?.id ?? ""} />
-  ) : null;
+  const bodyView = task && active ? <InboxBodyView itemId={active.id} state={body} taskId={task.id} /> : null;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto">
@@ -100,12 +93,13 @@ export function TaskDetailView({
           <h3 className="text-sm font-semibold" id={inboxHeadingId}>
             Inbox item
           </h3>
+          <p className="break-words text-sm font-medium">{active.title}</p>
           <p className="text-xs text-muted-foreground">
             {`${active.kind === "question" ? "Question" : "Report"} · ${active.status}`}
           </p>
           {report ? (
-            // A report is reviewed as a whole: its text, its preview and the numbered notes on quoted passages. The quoting
-            // controls are drawn outside the figure, and the figure itself stays inert.
+            // A report is reviewed as a whole: the body that is the report, and the numbered notes on quoted passages. The
+            // quoting controls are drawn outside the body, and the body itself stays inert.
             <ReportReview
               disabled={canceling || TASK_TERMINAL.has(task.status) || reviewPending}
               draft={review}
@@ -117,18 +111,12 @@ export function TaskDetailView({
                 if (activeKey) reviewDrafts.update(activeKey, change);
               }}
               onNotice={onNotice}
-              prompt={active.prompt}
               targets={targets}
             >
               {bodyView}
-              {preview}
             </ReportReview>
           ) : (
-            <>
-              <p className="whitespace-pre-wrap break-words text-sm">{active.prompt}</p>
-              {bodyView}
-              {preview}
-            </>
+            bodyView
           )}
           {active.status === "open" ? (
             <TaskItemForm

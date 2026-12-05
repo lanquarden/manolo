@@ -29,7 +29,9 @@ const TASK_INPUT_LIMIT = 4000;
 export type TaskItemTarget = {
   id: string;
   kind: TaskItemKind;
-  prompt: string;
+  // The item's heading. The form does not read it; it is carried because a caller holds one row's worth of the item, and a
+  // response is bound to the id and kind alone.
+  title: string;
 };
 
 export type TaskItemFormProps = {

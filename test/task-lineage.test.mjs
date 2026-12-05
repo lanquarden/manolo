@@ -337,7 +337,7 @@ test('cancelling a parent closes its children, owes their aborts and leaves term
     const waitingClaim = store.claim(T0 + 40);
     assert.equal(waitingClaim.id, waiting.id);
     store.recordAdmission({ taskId: waiting.id, executionId: waitingClaim.execution_id, submissionId: 'sub-waiting', now: T0 + 40 });
-    store.park({ taskId: waiting.id, executionId: waitingClaim.execution_id, kind: 'question', prompt: 'which date?', key: 'waiting-park', submissionId: 'sub-waiting', now: T0 + 50 });
+    store.park({ taskId: waiting.id, executionId: waitingClaim.execution_id, kind: 'question', title: 'which date?', body: 'which date?', key: 'waiting-park', submissionId: 'sub-waiting', now: T0 + 50 });
     const waitingItem = raw(waiting.id).resume_item_id;
     assert.equal(store.get('scope', waiting.id, T0 + 51).status, 'waiting');
 

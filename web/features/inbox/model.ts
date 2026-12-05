@@ -11,11 +11,13 @@
 // guessed one, it sorts after the dated rows, and the tie-break is the row's own key so two reads of the same state always
 // produce the same order.
 //
+// A Task item carries a **title** and a body. The title is the row's heading - short, low friction, there to say what the
+// item is about - and the body is the authored plain text or Markdown the owner comments on. The body is never part of this
+// payload: it is a read of its own, made when the item is opened (`body-model.ts`, `inbox-body.tsx`).
+//
 // **Reports** stays what it was: the open reports a Task is waiting on. Agent notes are not reports, and neither is history.
 
 import type { TaskItemKind, TaskItemStatus } from "@/features/tasks/model";
-import { hasBody } from "./body-model.ts";
-import { parsePreviewSummary, type PreviewSummary } from "./preview-model.ts";
 
 // The same rule the relay and `@/features/tasks/model` apply to a Task ID. Restated here so this module has no runtime import
 // outside itself: `node --test` runs it directly with the type stripping the image's Node provides, and a path alias is not
@@ -47,15 +49,11 @@ export type TaskInboxItem = {
   taskId: string;
   taskTitle: string;
   kind: TaskItemKind;
-  prompt: string;
+  // The row's heading, and the whole item when its body cannot be read: short, authored by the Task, and never Markdown.
+  title: string;
   // The Task Inbox only ever lists open items, so the status is the list's own fact rather than a field to re-check.
   status: TaskItemStatus;
   createdAt?: string;
-  // The reference to the item's mockup preview, when the Task attached one. The payload is read only when it is opened.
-  preview?: PreviewSummary;
-  // Optional and additive: the row says the item has a rich Markdown body, which is a read of its own (`body-model.ts`). A row
-  // from a pod that predates it has none, and its prompt is the whole item.
-  hasBody?: true;
 };
 
 export type InboxData = {
@@ -132,8 +130,8 @@ export function parseTaskItems(raw: unknown): TaskInboxItem[] {
       typeof row.taskId !== "string" ||
       !TASK_ID.test(row.taskId) ||
       (row.kind !== "question" && row.kind !== "report") ||
-      typeof row.prompt !== "string" ||
-      row.prompt.length === 0
+      typeof row.title !== "string" ||
+      row.title.trim().length === 0
     ) {
       return [];
     }
@@ -142,15 +140,10 @@ export function parseTaskItems(raw: unknown): TaskInboxItem[] {
         id: row.id,
         taskId: row.taskId,
         kind: row.kind,
-        prompt: row.prompt,
+        title: row.title,
         taskTitle: typeof row.taskTitle === "string" ? row.taskTitle : "Task",
         status: "open",
         createdAt: recordedAt(row.createdAt),
-        // A row without a preview, or with one this build does not recognise, simply has none: its prompt is still the
-        // whole item, which is what every item written before previews existed looks like.
-        preview: parsePreviewSummary(row.preview),
-        // A body this pod does not announce is no body; nothing is read for the item and its prompt stays the whole item.
-        ...(hasBody(row.hasBody) && { hasBody: true as const }),
       },
     ];
   });
@@ -174,14 +167,16 @@ export type InboxCard = {
   id: string;
   source: InboxCardSource;
   kind: TaskItemKind;
-  prompt: string;
+  // The row's heading: a Task item's title, or the prompt a Chat question asked.
+  title: string;
+  // A Chat question's prompt, which is also its whole text and the budget its answer is measured against. A Task item has
+  // no prompt: its body is the content, and it is read when the card is opened.
+  prompt?: string;
   status: TaskItemStatus;
   createdAt?: string;
   taskId?: string;
   taskTitle?: string;
   continuationTurnId?: string;
-  preview?: PreviewSummary;
-  hasBody?: true;
 };
 
 export type InboxCards = { questions: InboxCard[]; reports: InboxCard[] };
@@ -214,6 +209,7 @@ export function buildInboxCards(inbox: { questions?: Question[]; taskItems?: Tas
     id: question.id,
     source: "chat",
     kind: "question",
+    title: question.prompt,
     prompt: question.prompt,
     status: question.status,
     createdAt: question.createdAt,
@@ -226,13 +222,11 @@ export function buildInboxCards(inbox: { questions?: Question[]; taskItems?: Tas
       id: item.id,
       source: "task",
       kind: item.kind,
-      prompt: item.prompt,
+      title: item.title,
       status: item.status,
       createdAt: item.createdAt,
       taskId: item.taskId,
       taskTitle: item.taskTitle,
-      preview: item.preview,
-      ...(item.hasBody === true && { hasBody: true as const }),
     };
     (item.kind === "report" ? reports : questions).push(card);
   }

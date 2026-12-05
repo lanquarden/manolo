@@ -1,9 +1,9 @@
-// The optional rich Markdown an Inbox item may carry, and the only code that decides what it may contain.
+// The rich Markdown an Inbox item's `body` carries, and the only code that decides what it may contain.
 //
-// `post_inbox` already takes a plain `prompt` - the whole item, and still the whole item - plus an optional structured
-// mockup `preview` (`src/inbox-preview.mjs`). This is the third, independent shape: owner-facing prose written in Markdown,
-// which the workspace renders with its own bounded renderer. It is *text and references*, never markup this pod executes,
-// never bytes, and never a URL the browser follows on its own:
+// `post_inbox` takes a plain `title` - the whole visible item - and a mandatory Markdown `body`. The title is what a list,
+// a Task row and a transcript show. The body is owner-facing prose written in Markdown, which the workspace renders with
+// its own bounded renderer. It is *text and references*, never markup this pod executes, never bytes, and never a URL the
+// browser follows on its own:
 //
 //   - the Markdown itself is bounded plain text (16 KiB of UTF-8) with the ledger's usual invisible-character policy;
 //   - the only thing a body may *pull in* is a raster picture that already lives in the **producing Task's own workspace**.
@@ -23,8 +23,8 @@ import MarkdownIt from 'markdown-it';
 import { validPreviewAssetId } from './preview-image.mjs';
 
 export const INBOX_BODY_VERSION = 1;
-// The Markdown text, before any picture is named. A body is owner-facing prose beside a prompt, not a document: the prompt
-// is still the item, and this is the rendering of what the owner should read.
+// The Markdown text, before any picture is named. A body is owner-facing prose, and the item's title is its one-line
+// summary: this is the rendering of what the owner should read in full.
 export const MAX_INBOX_BODY_BYTES = 16 * 1024;
 // One image source, in UTF-16 units: a workspace-relative path, never a URL. The path is resolved inside the Task's own
 // workspace, so its length is bounded here and its shape is checked below.
@@ -155,7 +155,7 @@ export function redactInboxBody(markdown, redact) {
 
 // A stored body, as an object, is only a body if it still passes the gate - and only if the sources it lists are exactly
 // the ones its own Markdown names. A row written by an older build, a truncated write or a hand-edited database row is not
-// an error to report on every read: it is simply no body, and the item's prompt is the whole item again.
+// an error to report on every read: it is simply no body, and the item's title is what the owner still reads.
 export function boundedInboxBody(value) {
   if (!isObject(value) || value.version !== INBOX_BODY_VERSION) return undefined;
   const { markdown, images } = value;
@@ -196,11 +196,4 @@ export function storedInboxBody(value) {
 // an id is one *this body* actually names, so a picture is answerable only through the item that stored it.
 export function inboxBodyImageRefs(body) {
   return (body?.images ?? []).map(image => image.asset).filter(validPreviewAssetId);
-}
-
-// What a routine read carries instead of the body: one boolean, and only when a body is actually readable. It is a fact
-// about the item, not its text - so a list, a Task detail and a transcript can say "this item has more to read" without
-// carrying a character of it, and an item written before this feature simply has nothing to say.
-export function inboxBodySummary(stored) {
-  return storedInboxBody(stored) === undefined ? undefined : { hasBody: true };
 }

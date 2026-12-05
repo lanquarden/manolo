@@ -55,8 +55,8 @@ function opaqueRedirect() {
 export const relayAnswers = (path, init = {}) => {
   const method = init.method ?? "GET";
   if (path === "/api/session") return { body: { user: "owner", agent: "primary", via: "proxy", browser: false } };
-  if (path === "/api/agent-workspace/v1/counts") return { body: { tasks: { running: 0, paused: 0 }, inbox: { questions: 0, reports: 0 } } };
-  if (path.startsWith("/api/agent-workspace/v1/tasks?")) return { body: { active: [], history: [], blueprints: [] } };
+  if (path === "/api/agent-workspace/v2/counts") return { body: { tasks: { running: 0, paused: 0 }, inbox: { questions: 0, reports: 0 } } };
+  if (path.startsWith("/api/agent-workspace/v2/tasks?")) return { body: { active: [], history: [], blueprints: [] } };
   if (path.startsWith("/api/tasks?")) return { body: { active: [], history: [], blueprints: [] } };
   if (path === "/api/workspace/counts") return { body: { tasks: { running: 0, paused: 0 }, inbox: { questions: 0, reports: 0 } } };
   if (path === "/api/turns" && method === "POST") return { body: { status: "pending", activity: "queued" } };

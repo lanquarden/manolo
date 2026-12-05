@@ -21,7 +21,7 @@ import { OMITTED_PAYLOAD_ARGUMENT } from '../src/tool-transcript.mjs';
 // The claims:
 //   1. `post_inbox` accepts `body`, reads `![Chart](./charts/latency.png)` from *this Task's* workspace with no attach call,
 //      and the item answers its body and its picture under the owner- and item-scoped reads;
-//   2. every routine projection - the Task row, the Task detail, the settled transcript - says only `hasBody`, and never
+//   2. every routine projection - the Task row, the Task detail, the settled transcript - carries the plain title, and never
 //      carries the prose, the source or the picture;
 //   3. what was read is a snapshot: rewriting the file afterwards changes nothing, and the same execution still resumes with
 //      the owner's answer;
@@ -133,7 +133,7 @@ test('a body names a picture in the Task workspace, parks with a snapshot, and r
     title: 'rich report',
     prepare: () => {
       writeFileSync(join(dir, 'charts', 'latency.png'), chart);
-      return callDirective('post_inbox', { kind: 'report', prompt: 'Review the latency report.', body: markdown });
+      return callDirective('post_inbox', { kind: 'report', title: 'Review the latency report.', body: markdown });
     },
   });
   assert.equal(outcome, 'admitted');
@@ -146,7 +146,7 @@ test('a body names a picture in the Task workspace, parks with a snapshot, and r
 
   // The routine reads say the item has more to read, and carry none of it. (The Task's own `input` is not part of this
   // claim: it is the assignment, where this fixture stands in for the model's call, so a Task detail legitimately holds it.)
-  assert.equal(waiting.activeItem.hasBody, true);
+  assert.equal(waiting.activeItem.title, 'Review the latency report.');
   for (const projection of [waiting.items, waiting.activeItem, pod.store.openItems('scope')]) {
     const text = JSON.stringify(projection);
     assert.equal(text.includes(MARK), false, 'no body prose in a routine read');
@@ -160,11 +160,9 @@ test('a body names a picture in the Task workspace, parks with a snapshot, and r
   assert.deepEqual(body.images.map(image => image.source), ['./charts/latency.png']);
   const assetId = body.images[0].asset;
   assert.match(assetId, /^[0-9a-f]{32}$/);
-  const picture = pod.store.inboxPreviewAsset('scope', id, itemId, assetId);
+  const picture = pod.store.inboxAsset('scope', id, itemId, assetId);
   assert.equal(picture.mime, 'image/png');
   assert.ok(picture.data.equals(chart), 'the bytes the file held when the item was parked');
-  // The legacy preview route's own contract is unchanged: this item has no mockup at all.
-  assert.equal(pod.store.inboxPreview('scope', id, itemId), undefined);
 
   // The settled transcript keeps the call, replaces both payload arguments with the note, and repeats neither the prose nor
   // the path. The body is a read of its own, so a routine transcript is not the place to find it.
@@ -178,7 +176,7 @@ test('a body names a picture in the Task workspace, parks with a snapshot, and r
 
   // Snapshot, not a link: the file is rewritten after the item exists, and the owner still reads what was posted.
   writeFileSync(join(dir, 'charts', 'latency.png'), pngBytes(3, 3, [200, 20, 20]));
-  assert.ok(pod.store.inboxPreviewAsset('scope', id, itemId, assetId).data.equals(chart));
+  assert.ok(pod.store.inboxAsset('scope', id, itemId, assetId).data.equals(chart));
 
   // The answer reaches the same execution, whose call returns it, and the Task finishes normally.
   pod.store.respond('scope', itemId, 'The report looks right.');
@@ -193,7 +191,7 @@ test('a body names a picture in the Task workspace, parks with a snapshot, and r
   const results = toolResultsFor(pod.seen, 'post_inbox');
   assert.equal(results.some(result => result.text.includes('The report looks right.')), true, 'the call returns the answer');
   // After the answer, the reviewed report still reads exactly as it did before it.
-  assert.ok(pod.store.inboxPreviewAsset('scope', id, itemId, assetId).data.equals(chart));
+  assert.ok(pod.store.inboxAsset('scope', id, itemId, assetId).data.equals(chart));
   assert.equal(pod.store.inboxBody('scope', id, itemId).markdown, body.markdown);
 });
 
@@ -214,7 +212,7 @@ test('a body naming something this pod will not read is refused, opens no item a
     const pod = await openPod(t, { workspaceRoot: () => dir });
     const { id, outcome } = await startTask(pod, {
       title: 'refused body',
-      input: callDirective('post_inbox', { kind: 'report', prompt: 'Review this.', body: markdown }),
+      input: callDirective('post_inbox', { kind: 'report', title: 'Review this.', body: markdown }),
     });
     assert.equal(outcome, 'admitted');
     assert.equal((await terminal(pod.store, id)).status, 'done', 'the Task continues after the refusal');
@@ -232,7 +230,7 @@ test('a body naming something this pod will not read is refused, opens no item a
   const bare = await openPod(t);
   const refused = await startTask(bare, {
     title: 'no workspace',
-    input: callDirective('post_inbox', { kind: 'report', prompt: 'Review this.', body: '![x](./charts/latency.png)' }),
+    input: callDirective('post_inbox', { kind: 'report', title: 'Review this.', body: '![x](./charts/latency.png)' }),
   });
   assert.equal(refused.outcome, 'admitted');
   assert.equal((await terminal(bare.store, refused.id)).status, 'done');
@@ -241,12 +239,12 @@ test('a body naming something this pod will not read is refused, opens no item a
   // A body without pictures needs no workspace at all: it is prose, and it parks exactly like the prompt does.
   const prose = await startTask(bare, {
     title: 'prose only',
-    input: callDirective('post_inbox', { kind: 'report', prompt: 'Review this.', body: '## Notes\n\nNo pictures here.' }),
+    input: callDirective('post_inbox', { kind: 'report', title: 'Review this.', body: '## Notes\n\nNo pictures here.' }),
   });
   const parked = await until(() => {
     const detail = bare.store.get('scope', prose.id);
     return detail.status === 'waiting' && detail.activeItem?.id && detail;
   }, 'a prose-only body parks');
-  assert.equal(parked.activeItem.hasBody, true);
+  assert.equal(parked.activeItem.title, 'Review this.');
   assert.deepEqual(bare.store.inboxBody('scope', prose.id, parked.activeItem.id).images, []);
 });
