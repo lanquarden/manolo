@@ -8,23 +8,21 @@ import { createWorkerModels } from '../src/worker-runtime.mjs';
 import { installTasks } from '../src/task-tools.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
 import { sealBlueprintSnapshot } from '../src/work-blueprints.mjs';
-import { PREVIEW_VERSION } from '../src/inbox-preview.mjs';
+import { INBOX_BODY_VERSION } from '../src/inbox-body.mjs';
 import { REFUSED_PAYLOAD_DETAIL } from '../src/tool-transcript.mjs';
 
-// A rejected `post_inbox` call, driven through a real Pi harness, the pod's real Task tools and a real ledger, with only the
-// model faked. Two claims, both about a call that never opened an item:
+// Rejected `post_inbox` calls, driven through a real Pi harness, the pod's real Task tools and a real ledger, with only the
+// model faked. Two claims, both about what the author contract is and is not:
 //
-//   1. The refusal is pre-execution. Pi validates a call's arguments against the tool's schema *before* `execute()` runs, and
-//      its `invalid_arguments` message quotes the whole call - "Received arguments:" and then the arguments, preview
-//      included - and that text is what the harness persists as the tool result's content and its structured diagnostic.
-//      So the payload's own gate in `execute()` cannot be the thing that closes this: the tool refuses the call in
-//      `prepareArguments` (the harness's supported pre-validation hook) with one fixed sentence, and nothing of the call is
-//      recorded, carried to the model, or projected to the owner.
-//   2. The valid path is unchanged: the same tool still parks, still opens exactly one item with the preview stored and
-//      projected as a reference, and the owner's answer still wakes that same submission.
+//   1. The author contract is `{kind, title, body}` and nothing else. Pi validates a call's arguments against the tool's
+//      schema *before* `execute()` runs, and its `invalid_arguments` message quotes the whole call - "Received arguments:"
+//      and then the arguments. The tool refuses an unknown argument in `prepareArguments` (the harness's supported
+//      pre-validation hook) with one fixed sentence, so neither a removed `preview` nor the old `prompt` is accepted and no
+//      part of the call is persisted, carried to the model, or projected to the owner.
+//   2. The valid path is unchanged: the same tool parks, opens exactly one item whose title is projected and whose body is
+//      read through its own route, and the owner's answer still wakes that same submission.
 //
-// Everything here is benign synthetic text - a phrase standing in for a caption and a marker that must not travel - so no
-// exploit payload is built and no real transcript is read.
+// Everything here is benign synthetic text - a phrase standing in for a removed argument and a marker that must not travel.
 
 const durable = name => import(pathToFileURL(join(import.meta.dirname, `../node_modules/@earendil-works/pi-durable/dist/${name}`)));
 const { BACKGROUND_CONTEXT: context } = await import(pathToFileURL(join(import.meta.dirname, '../node_modules/@earendil-works/chord/dist/context/index.js')));
@@ -32,7 +30,7 @@ const { Harness, createRegistry } = await durable('index.js');
 const { MemoryStorage } = await durable('storage/memory.js');
 
 const TASK_TOOLS = ['report_progress', 'post_inbox', 'finish'];
-const MARK = 'K7REJECTEDPREVIEWMARKER';
+const MARK = 'K7REJECTEDARGUMENTMARKER';
 
 const until = async (check, label) => {
   const deadline = Date.now() + 15_000;
@@ -108,54 +106,49 @@ const toolResultsFor = (seen, name) => seen.flat()
   .map(message => ({ isError: Boolean(message.isError), text: (message.content ?? [])
     .filter(block => block.type === 'text').map(block => block.text).join('\n') }));
 
-test('a real harness refuses an invalid preview call without recording, sending or projecting its arguments', async t => {
+test('a real harness refuses a removed preview or prompt argument without recording, sending or projecting it', async t => {
   const pod = await openPod(t);
-  // A benign call whose preview is a sentence where the contract wants an object. Before the pre-validation hook this is the
-  // call Pi refuses itself, quoting the sentence back in the persisted tool result and its diagnostic.
-  const { id, outcome } = await startTask(pod, {
-    title: 'refused preview',
-    input: callDirective({ kind: 'question', prompt: 'Does this screen look right?', preview: `A static ${MARK} caption instead of frames.` }),
-  });
-  assert.equal(outcome, 'admitted');
-  const settled = await terminal(pod.store, id);
-  assert.equal(settled.status, 'done', 'the Task continues after the refused call instead of failing');
+  // Two calls the old contract accepted: `preview`, a payload this build no longer has, and `prompt`, the field `title`
+  // replaced. Each carries a benign marker, so "the call never travelled" is a fact about the text.
+  const cases = [
+    ['removed preview', { kind: 'question', title: 'Does this screen look right?', body: 'Screenshot attached.',
+      preview: `A static ${MARK} caption instead of frames.` }, /unknown argument/],
+    ['removed prompt', { kind: 'question', title: 'Which day?', body: 'Two options.', prompt: `Old ${MARK} question text.` },
+      /unknown argument/],
+  ];
+  for (const [label, args, expected] of cases) {
+    const { id, outcome } = await startTask(pod, { title: label, input: callDirective(args) });
+    assert.equal(outcome, 'admitted');
+    const settled = await terminal(pod.store, id);
+    assert.equal(settled.status, 'done', `${label}: the Task continues after the refused call instead of failing`);
 
-  // Nothing was opened, and the call was refused by the tool's own rule rather than by the schema: the fixed sentence names
-  // the rule and nothing the caller wrote.
-  const detail = pod.store.get('scope', id);
-  assert.equal(detail.items.length, 0, 'a refused call opens no Inbox item');
-  const [refusedResult] = toolResultsFor(pod.seen, 'post_inbox');
-  assert.ok(refusedResult, 'the model was handed the refusal');
-  assert.equal(refusedResult.isError, true);
-  assert.match(refusedResult.text, /preview must be an object with frames\./);
-  assert.equal(refusedResult.text.includes(MARK), false, 'the persisted tool result quotes none of the call');
+    // Nothing was opened, and the call was refused by the tool's own rule rather than by the provider-side schema: the
+    // fixed sentence names the rule and nothing the caller wrote.
+    assert.equal(pod.store.get('scope', id).items.length, 0, `${label}: a refused call opens no Inbox item`);
+    const refusedResult = toolResultsFor(pod.seen, 'post_inbox').at(-1);
+    assert.ok(refusedResult, `${label}: the model was handed the refusal`);
+    assert.equal(refusedResult.isError, true);
+    assert.match(refusedResult.text, expected, label);
+    assert.equal(refusedResult.text.includes(MARK), false, `${label}: the persisted tool result quotes none of the call`);
 
-  // And every later generation is handed a tool result that quotes nothing of the call: this is the persisted record the
-  // settled transcript projects, asserted from the side the model reads. (The Task's own input is not part of this claim:
-  // it is the assignment the owner approved, and it is where the fixture stands in for the model's call.)
-  assert.equal(JSON.stringify(toolResultsFor(pod.seen, 'post_inbox')).includes(MARK), false);
-
-  // The owner-facing settled projection: the call stays visible with its error state, and carries neither the refusal text
-  // nor any diagnostics.
-  const history = await pod.tasks.detailedTranscript(id);
-  const row = history.entries.flatMap(entry => entry.tools ?? []).find(tool => tool.name === 'post_inbox');
-  assert.ok(row, 'the refused call is still shown');
-  assert.equal(row.status, 'error');
-  assert.equal(row.output, REFUSED_PAYLOAD_DETAIL);
-  assert.equal(row.diagnostics, undefined);
-  assert.equal(JSON.stringify(history.entries.flatMap(entry => entry.tools ?? [])).includes(MARK), false);
+    // The owner-facing settled projection: the call stays visible with its error state, and carries neither the refusal text
+    // nor any diagnostics.
+    const history = await pod.tasks.detailedTranscript(id);
+    const row = history.entries.flatMap(entry => entry.tools ?? []).find(tool => tool.name === 'post_inbox');
+    assert.ok(row, `${label}: the refused call is still shown`);
+    assert.equal(row.status, 'error');
+    assert.equal(row.output, REFUSED_PAYLOAD_DETAIL);
+    assert.equal(row.diagnostics, undefined);
+    assert.equal(JSON.stringify(history.entries.flatMap(entry => entry.tools ?? [])).includes(MARK), false);
+  }
 });
 
-test('a real harness still parks a valid preview call, stores it, and resumes the same submission with the answer', async t => {
+test('a real harness still parks a valid title and body call, stores it, and resumes the same submission with the answer', async t => {
   const pod = await openPod(t);
-  const preview = {
-    title: 'Billing panel',
-    caption: 'One invoice listed, then two.',
-    frames: [{ label: 'Before', blocks: [{ kind: 'text', text: 'One invoice is listed.' }] }],
-  };
+  const payload = '## Findings\n\nOne invoice is listed, then two.\n\n| Stage | Rows |\n| --- | --- |\n| Before | 1 |\n| After | 2 |';
   const { id, outcome } = await startTask(pod, {
-    title: 'valid preview',
-    input: callDirective({ kind: 'report', prompt: 'Review the mockup.', preview }),
+    title: 'valid report',
+    input: callDirective({ kind: 'report', title: 'Review the billing change.', body: payload }),
   });
   assert.equal(outcome, 'admitted');
 
@@ -164,11 +157,16 @@ test('a real harness still parks a valid preview call, stores it, and resumes th
     return detail.status === 'waiting' && detail.activeItem?.id && detail;
   }, 'the Task parked on its Inbox item');
   assert.equal(waiting.items.length, 1);
-  assert.equal(waiting.activeItem.prompt, 'Review the mockup.');
-  // The routine read carries the reference, and the payload is the item's own scoped read.
-  assert.deepEqual(waiting.activeItem.preview, { version: PREVIEW_VERSION, frames: 1, title: 'Billing panel' });
-  assert.deepEqual(pod.store.inboxPreview('scope', id, waiting.activeItem.id), normalise(preview));
-  assert.equal(pod.store.inboxPreview('other-scope', id, waiting.activeItem.id), undefined);
+  assert.equal(waiting.activeItem.title, 'Review the billing change.');
+  assert.equal('prompt' in waiting.activeItem, false);
+  assert.equal('hasBody' in waiting.activeItem, false);
+  assert.equal(JSON.stringify(waiting.items).includes('Findings'), false, 'a routine detail carries no body');
+
+  // The body is the item's own scoped read, and another owner's scope is the same absence.
+  const stored = pod.store.inboxBody('scope', id, waiting.activeItem.id);
+  assert.equal(stored.version, INBOX_BODY_VERSION);
+  assert.equal(stored.markdown, payload);
+  assert.equal(pod.store.inboxBody('other-scope', id, waiting.activeItem.id), undefined);
 
   pod.store.respond('scope', waiting.activeItem.id, 'Looks right.');
   // A resume delivers the recorded answer to the parked call of the same submission; the park marker is written just before
@@ -186,21 +184,12 @@ test('a real harness still parks a valid preview call, stores it, and resumes th
   assert.ok(answered);
   const finished = await terminal(pod.store, id);
   assert.equal(finished.status, 'done');
-  // One item, and the preview is never repeated in the projection of the calls that carried it: the settled rows keep the
-  // call, its prompt and the fixed note, not the frames. (The Task's own input is not part of this claim.)
+  // One item, and the body is never repeated in the projection of the call that carried it: the settled row keeps the call,
+  // its title and the fixed note. (The Task's own input is not part of this claim.)
   assert.equal(pod.store.get('scope', id).items.length, 1);
   const rows = (await pod.tasks.detailedTranscript(id)).entries.flatMap(entry => entry.tools ?? [])
     .filter(tool => tool.name === 'post_inbox');
   assert.equal(rows.length, 1, 'the parked call is projected once');
-  assert.equal(JSON.stringify(rows).includes('One invoice is listed.'), false);
-  assert.ok(rows[0].args.includes('Review the mockup.'), 'the call keeps its own prompt');
-});
-
-// The workspace-side normal form, so the assertion above compares what the pod stores rather than a hand-written copy.
-const normalise = preview => ({
-  title: preview.title, caption: preview.caption,
-  frames: preview.frames.map((frame, index) => ({
-    label: frame.label ?? `Frame ${index + 1}`,
-    blocks: frame.blocks.map(block => ({ ...block })),
-  })),
+  assert.equal(JSON.stringify(rows).includes('One invoice is listed'), false);
+  assert.ok(rows[0].args.includes('Review the billing change.'), 'the call keeps its own title');
 });

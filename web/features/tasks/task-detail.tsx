@@ -8,7 +8,10 @@ import { StatusCue } from "@/components/status-cue";
 import { ToolActivity } from "@/components/tool-activity";
 import { Button } from "@/components/ui/button";
 import { TaskExecutionDetails } from "@/features/tasks/task-execution-details";
-import { MockupPreview } from "@/features/inbox/mockup-preview";
+import { bodyTargets, InboxBodyView, useInboxBody } from "@/features/inbox/inbox-body";
+import { ReportReview, REVIEW_DECLINE_BLOCKED } from "@/features/inbox/report-review";
+import { composeReview, EMPTY_REVIEW, reviewDraftKey, setGeneralNote } from "@/features/inbox/review";
+import { useReviewDrafts } from "@/features/inbox/review-drafts";
 import { TaskItemForm } from "@/features/tasks/task-item-form";
 import { TaskMeta } from "@/features/tasks/task-meta";
 import {
@@ -47,6 +50,23 @@ export function TaskDetailView({
   const progressHeadingId = useId();
   const transcriptHeadingId = useId();
   const active = task?.activeItem;
+  // The same review the Inbox card holds, from the workspace's one record: this item's general note and numbered notes are
+  // the ones typed in either place, and neither view loses them when the other re-reads.
+  const reviewDrafts = useReviewDrafts();
+  const activeKey = task && active ? reviewDraftKey(task.id, active.id) : undefined;
+  const review = activeKey ? reviewDrafts.draft(activeKey) : EMPTY_REVIEW;
+  const composed = composeReview(review);
+  const report = active?.kind === "report";
+  const reviewPending = activeKey ? reviewDrafts.pending(activeKey) : false;
+  // The same body the Inbox card draws, read for this item only while the detail is on screen: a Task that is left, a tab
+  // that is switched away or an item that is replaced aborts the read and takes its pictures with it.
+  const body = useInboxBody({
+    taskId: task?.id ?? "",
+    itemId: active?.id ?? "",
+    enabled: visible && Boolean(task && active),
+  });
+  const targets = bodyTargets(body);
+  const bodyView = task && active ? <InboxBodyView itemId={active.id} state={body} taskId={task.id} /> : null;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto">
@@ -73,18 +93,36 @@ export function TaskDetailView({
           <h3 className="text-sm font-semibold" id={inboxHeadingId}>
             Inbox item
           </h3>
-          <p className="whitespace-pre-wrap break-words text-sm">
-            {`${active.kind === "question" ? "Question" : "Report"} · ${active.status}: ${active.prompt}`}
+          <p className="break-words text-sm font-medium">{active.title}</p>
+          <p className="text-xs text-muted-foreground">
+            {`${active.kind === "question" ? "Question" : "Report"} · ${active.status}`}
           </p>
-          {/* The same preview the Inbox card draws, from the same reference: one component, one read, one renderer. The key is
-              the pair the payload belongs to, so a new item in this Task mounts a fresh disclosure and a fresh read instead of
-              reusing the answered one's state. */}
-          {active.preview ? (
-            <MockupPreview itemId={active.id} key={`${task.id}:${active.id}`} summary={active.preview} taskId={task.id} />
-          ) : null}
+          {report ? (
+            // A report is reviewed as a whole: the body that is the report, and the numbered notes on quoted passages. The
+            // quoting controls are drawn outside the body, and the body itself stays inert.
+            <ReportReview
+              disabled={canceling || TASK_TERMINAL.has(task.status) || reviewPending}
+              draft={review}
+              identity={activeKey ?? active.id}
+              // Keyed apart from the form below, which carries the item's own id: two siblings cannot share a key, and this
+              // one also makes a new item a new review rather than the previous item's notes redrawn with new text.
+              key={`review:${active.id}`}
+              onDraft={(change) => {
+                if (activeKey) reviewDrafts.update(activeKey, change);
+              }}
+              onNotice={onNotice}
+              targets={targets}
+            >
+              {bodyView}
+            </ReportReview>
+          ) : (
+            bodyView
+          )}
           {active.status === "open" ? (
             <TaskItemForm
-              disabled={canceling || TASK_TERMINAL.has(task.status)}
+              answerText={report ? composed.text : undefined}
+              declineBlocked={report && composed.notes > 0 ? REVIEW_DECLINE_BLOCKED : undefined}
+              disabled={canceling || TASK_TERMINAL.has(task.status) || reviewPending}
               item={active}
               key={active.id}
               onFailed={() => {
@@ -92,9 +130,23 @@ export function TaskDetailView({
               }}
               onNotice={onNotice}
               onResponded={() => {
+                // The response is recorded, so this item's draft is forgotten rather than shown against the item the Task
+                // opens next.
+                if (activeKey) reviewDrafts.forget(activeKey);
                 onSettled();
               }}
+              onSendingChange={(sending) => {
+                if (activeKey) reviewDrafts.setPending(activeKey, sending);
+              }}
+              onValueChange={
+                report
+                  ? (text) => {
+                    if (activeKey) reviewDrafts.update(activeKey, (current) => setGeneralNote(current, text));
+                  }
+                  : undefined
+              }
               taskId={task.id}
+              value={report ? review.general : undefined}
             />
           ) : typeof active.response === "string" ? (
             <p className="whitespace-pre-wrap break-words text-sm text-muted-foreground">

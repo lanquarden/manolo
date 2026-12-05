@@ -28,7 +28,7 @@ const chatQuestion = ({ id, createdAt, status = 'open', prompt = `Chat ${id}` })
   id, parentTurnId: 'turn-1', prompt, status, ...(createdAt && { createdAt }),
 });
 const taskItem = ({ id, kind, createdAt, taskId = TASK('9'), taskTitle = 'Moving' }) => ({
-  id, taskId, taskTitle, kind, prompt: `${kind} ${id}`, createdAt,
+  id, taskId, taskTitle, kind, title: `${kind} title ${id}`, createdAt,
 });
 
 // Newest first, and the rows a pod that predates the timestamp sorts after the dated ones; the reports list holds reports
@@ -204,24 +204,28 @@ test('an absent list stays absent and a malformed one is an error, so a feature 
   assert.deepEqual(rows.taskItems, []);
 });
 
-// A Task item's mockup is a reference, not a payload: the card keeps `{ version, frames, title? }` and the frames are a
-// read of their own. A row from a pod that predates previews, and a reference this build does not draw, both read as "no
-// preview" - the item's text is then the whole item, which is what every existing item already is.
-test('a Task item keeps the reference to its mockup, and a row without one has none', () => {
+// A Task item is named by its title; the body it carries is a read of its own, made when the item is opened, and is never
+// part of this payload. A row from a pod that predates titles is not a row this build can name, so it is dropped rather
+// than shown under invented text.
+test('a Task item keeps its title, and a row without one is dropped', () => {
   const inbox = parseInbox({
     messages: [],
     taskItems: [
-      { ...taskItem({ id: TASK_REPORT, kind: 'report', createdAt: '2026-01-05T09:00:00.000Z' }),
-        preview: { version: 1, frames: 2, title: 'Billing panel' } },
-      { ...taskItem({ id: TASK_REPORT_NEW, kind: 'report', createdAt: '2026-01-06T09:00:00.000Z' }),
-        preview: { version: 9, frames: 2 } },
-      taskItem({ id: TASK_QUESTION, kind: 'question', createdAt: '2026-01-03T09:00:00.000Z' }),
+      { ...taskItem({ id: TASK_REPORT, kind: 'report', createdAt: '2026-01-05T09:00:00.000Z' }), title: 'Billing panel' },
+      { ...taskItem({ id: TASK_REPORT_NEW, kind: 'report', createdAt: '2026-01-06T09:00:00.000Z' }), title: '   ' },
+      { ...taskItem({ id: TASK_QUESTION, kind: 'question', createdAt: '2026-01-03T09:00:00.000Z' }), title: undefined },
+      { ...taskItem({ id: TASK_QUESTION, kind: 'question', createdAt: '2026-01-03T09:00:00.000Z' }), title: undefined, prompt: 'Old shape.' },
     ],
   });
   const cards = buildInboxCards(inbox);
-  assert.deepEqual(cards.reports.map(card => [card.id, card.preview]),
-    [[TASK_REPORT_NEW, undefined], [TASK_REPORT, { version: 1, frames: 2, title: 'Billing panel' }]]);
-  assert.equal(cards.questions[0].preview, undefined);
-  // The prompt still travels with the reference: the preview never replaces the text the owner answers.
-  assert.equal(cards.reports[1].prompt, `report ${TASK_REPORT}`);
+  assert.deepEqual(cards.reports.map(card => [card.id, card.title]), [[TASK_REPORT, 'Billing panel']]);
+  // A Task card carries no prompt: its title is the heading and its body is read from the pod.
+  assert.equal(cards.reports[0].prompt, undefined);
+  assert.equal(cards.questions.length, 0);
+  // A Chat question keeps its prompt, because that prompt is the whole thing it asked.
+  const chat = buildInboxCards(parseInbox({
+    messages: [], questions: [chatQuestion({ id: CHAT_OLD })],
+  }));
+  assert.equal(chat.questions[0].title, `Chat ${CHAT_OLD}`);
+  assert.equal(chat.questions[0].prompt, `Chat ${CHAT_OLD}`);
 });

@@ -77,9 +77,9 @@ function fixture(db = new DatabaseSync(':memory:')) {
     return lastEvent().seq;
   };
 
-  const park = (task, kind, prompt, now = T0) => {
+  const park = (task, kind, title, now = T0) => {
     store.park({
-      taskId: task.taskId, executionId: task.executionId, kind, prompt,
+      taskId: task.taskId, executionId: task.executionId, kind, title, body: title,
       key: `park-${task.taskId}`, submissionId: task.submission, now,
     });
     const item = store.db.prepare("SELECT id FROM task_inbox_items WHERE task_id=? AND status='open'").get(task.taskId);

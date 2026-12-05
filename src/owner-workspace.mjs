@@ -1,6 +1,6 @@
 /**
- * The delegated owner-workspace API: the worker's answer to `/v1/owner-workspace/...` - the sidebar counts, the Task
- * list, and the Inbox mockup preview's payload and one picture of it.
+ * The delegated owner-workspace API: the worker's answer to `/v2/owner-workspace/...` - the sidebar counts, the Task
+ * list, one Inbox item's Markdown body and one picture that body names.
  *
  * This module is the *producer* half of `src/owner-workspace-contract.mjs`. It owns everything a delegated UI API needs
  * the pod to own - parsing the query, reading this owner's own state, and projecting it into the browser's shape and
@@ -20,18 +20,19 @@
  *    worker's agent. A route cannot name another owner's state, and a caller cannot see whether it exists.
  *  - Bounds are applied before the answer is built, so the wire never carries a longer row than the contract declares.
  *
- * The preview routes are where both rules have to hold twice over. The ids come from the path the *contract's* pattern
+ * The Inbox routes are where both rules have to hold twice over. The ids come from the path the *contract's* pattern
  * matched, the item comes from the one query parameter the contract declares, and the ledger resolves all three against
- * this owner's scope, this Task, this item and the item's own payload before any bytes are encoded. A picture is
+ * this owner's scope, this Task, this item and the item's own stored body before any bytes are encoded. A picture is
  * answered as a base64 envelope because the generic passthrough carries JSON; the envelope is bounded by the declared
  * caps before it is built, so a `413` cannot arrive one layer up as a body somebody has to truncate.
  */
 import { BLUEPRINT_ID } from './work-blueprints.mjs';
 import {
-  OWNER_WORKSPACE_LIMITS as LIMITS, OWNER_WORKSPACE_METHOD, OWNER_WORKSPACE_PREVIEW_ITEM_PARAM,
+  OWNER_WORKSPACE_LIMITS as LIMITS, OWNER_WORKSPACE_METHOD, OWNER_WORKSPACE_ITEM_PARAM,
   OWNER_WORKSPACE_TASK_STATUSES,
 } from './owner-workspace-contract.mjs';
 import { PREVIEW_ASSET_MIMES } from './preview-image.mjs';
+import { boundedInboxBody } from './inbox-body.mjs';
 import { TASK_STATUSES } from './view-limits.mjs';
 
 const TASK_ID = /^[0-9a-f]{32}$/;
@@ -40,8 +41,6 @@ const TASK_CURSOR = /^[0-9]{1,16}$/;
 const ITEM_STATUSES = Object.freeze(['open', 'answered', 'declined', 'cancelled', 'fenced']);
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const clipText = (value, limit) => typeof value === 'string' ? value.slice(0, limit) : undefined;
-// Non-empty, bounded text: the preview title is the one string a summary carries that a row did not bound itself.
-const isText = value => typeof value === 'string' && value.length > 0 && value.length <= LIMITS.text && value.trim().length > 0;
 
 const statusError = (statusCode, message) => Object.assign(new Error(message), { statusCode });
 
@@ -59,29 +58,18 @@ export function parseTaskListQuery(query) {
   return { status, blueprint, text, cursor };
 }
 
-// The item's mockup preview as a list carries it: a version, a frame count and an optional title. A version this build
-// does not draw, a frame count outside the cap or a title that is not text means "no preview" rather than a partial one.
-function previewSummary(value) {
-  if (!isObject(value) || value.version !== LIMITS.previewVersion) return undefined;
-  const { frames, title } = value;
-  if (!Number.isSafeInteger(frames) || frames < 1 || frames > LIMITS.previewFrames) return undefined;
-  if (title !== undefined && !isText(title)) return undefined;
-  return { version: LIMITS.previewVersion, frames, ...(title !== undefined && { title: title.slice(0, LIMITS.previewTitle) }) };
-}
-
 // One Inbox item as a Task row carries it. `taskId` belongs to the Inbox list's shape rather than to a Task's own item
-// rows, so it is passed through only when it is a Task id.
+// rows, so it is passed through only when it is a Task id. The item's `title` is the whole visible item; its Markdown
+// body is a read of its own and never part of a routine row.
 function itemRow(item) {
   if (!isObject(item) || !isTaskId(item.id) || !['question', 'report'].includes(item.kind) ||
-      typeof item.prompt !== 'string' || !ITEM_STATUSES.includes(item.status)) return undefined;
-  const preview = previewSummary(item.preview);
+      typeof item.title !== 'string' || !ITEM_STATUSES.includes(item.status)) return undefined;
   return {
     id: item.id, ...(isTaskId(item.taskId) && { taskId: item.taskId }),
-    kind: item.kind, prompt: item.prompt.slice(0, LIMITS.prompt), status: item.status,
+    kind: item.kind, title: item.title.slice(0, LIMITS.title), status: item.status,
     ...(typeof item.response === 'string' && { response: item.response.slice(0, LIMITS.input) }),
     ...(clipText(item.respondedAt, LIMITS.timestamp) !== undefined && { respondedAt: item.respondedAt.slice(0, LIMITS.timestamp) }),
     ...(clipText(item.deliveredAt, LIMITS.timestamp) !== undefined && { deliveredAt: item.deliveredAt.slice(0, LIMITS.timestamp) }),
-    ...(preview && { preview }),
     ...(clipText(item.createdAt, LIMITS.timestamp) !== undefined && { createdAt: item.createdAt.slice(0, LIMITS.timestamp) }),
   };
 }
@@ -157,41 +145,45 @@ export function createOwnerWorkspace({ ledger, inbox, agentId, sessionKey }) {
     };
   }
 
-  // The item a preview read is about. It is the contract's one query parameter, and anything that is not exactly one
+  // The item a body or asset read is about. It is the contract's one query parameter, and anything that is not exactly one
   // 32-hex value - missing, malformed, or sent twice with different values - is the same 404 as an item that is not this
   // owner's: a caller cannot tell a typo from a stranger's id, and no read has to decide which of two ids it meant.
-  function previewItem(query) {
-    const items = query?.getAll(OWNER_WORKSPACE_PREVIEW_ITEM_PARAM) ?? [];
-    if (items.length !== 1 || !isTaskId(items[0])) throw statusError(404, 'preview not found');
+  function itemParam(query) {
+    const items = query?.getAll(OWNER_WORKSPACE_ITEM_PARAM) ?? [];
+    if (items.length !== 1 || !isTaskId(items[0])) throw statusError(404, 'item not found');
     return items[0];
   }
 
-  // One item's mockup preview. The ledger is the authority on everything about it - this owner's scope, the Task, the
-  // item, and a stored payload that still passes the contract's own gate (`storedInboxPreview`) - so a missing item, a
-  // foreign one, an item with no preview and a payload written by an older build are the same answer: no preview.
-  function preview(owner, params, query) {
-    const itemId = previewItem(query);
-    const value = ledger.inboxPreview(scopeOf(owner), params.taskId, itemId);
-    if (!value) throw statusError(404, 'preview not found');
-    return { preview: value };
+  // One item's Markdown body: the text the Task child wrote, the version of the shape, and the ledger's own asset id for each
+  // picture the text names, in the order it names them. The ledger applies the gate (scope, Task, item, the stored value's own
+  // bounds and a source list that matches the Markdown), and the caps are applied again here so the document that leaves this
+  // process is the one the contract declares. Everything this API cannot answer is the same 404: a missing item, another
+  // owner's item, an item without a body and a body that no longer passes the gate.
+  function body(owner, params, query) {
+    const itemId = itemParam(query);
+    const value = boundedInboxBody(ledger.inboxBody(scopeOf(owner), params.taskId, itemId));
+    if (!value) throw statusError(404, 'body not found');
+    const document = { body: value };
+    if (Buffer.byteLength(JSON.stringify(document), 'utf8') > LIMITS.bodyPayload) throw statusError(404, 'body not found');
+    return document;
   }
 
-  // One picture of that preview, as the JSON envelope the generic passthrough can carry: a type, the two dimensions the
-  // ledger read from the header, the byte count and the bytes as base64. `inboxPreviewAsset` is the whole scoping
-  // answer - the asset exists for this Task, this item's own payload names it, and it is still inside its review window -
-  // so every other combination is one 404. The caps are re-applied here rather than trusted: a row that no longer fits
-  // the declared envelope is not served, half-encoded or truncated.
-  function previewAsset(owner, params, query) {
-    const itemId = previewItem(query);
-    const asset = ledger.inboxPreviewAsset(scopeOf(owner), params.taskId, itemId, params.assetId);
-    if (!asset || !PREVIEW_ASSET_MIMES.includes(asset.mime) || !Buffer.isBuffer(asset.data) ||
-        asset.data.length === 0 || asset.data.length > LIMITS.previewAssetBytes ||
-        !Number.isSafeInteger(asset.width) || !Number.isSafeInteger(asset.height)) {
-      throw statusError(404, 'preview image not found');
+  // One picture that this item's stored body names, as the JSON envelope the generic passthrough can carry: a type, the
+  // two dimensions the ledger read from the header, the byte count and the bytes as base64. `inboxAsset` is the whole
+  // scoping answer - the asset exists for this Task, this item's own stored body names it, and it is still inside its
+  // review window - so every other combination is one 404. The caps are re-applied here rather than trusted: a row that no
+  // longer fits the declared envelope is not served, half-encoded or truncated.
+  function asset(owner, params, query) {
+    const itemId = itemParam(query);
+    const picture = ledger.inboxAsset(scopeOf(owner), params.taskId, itemId, params.assetId);
+    if (!picture || !PREVIEW_ASSET_MIMES.includes(picture.mime) || !Buffer.isBuffer(picture.data) ||
+        picture.data.length === 0 || picture.data.length > LIMITS.previewAssetBytes ||
+        !Number.isSafeInteger(picture.width) || !Number.isSafeInteger(picture.height)) {
+      throw statusError(404, 'asset not found');
     }
-    const data = asset.data.toString('base64');
-    if (data.length > LIMITS.previewAssetEnvelope) throw statusError(404, 'preview image not found');
-    return { asset: { mime: asset.mime, width: asset.width, height: asset.height, bytes: asset.data.length, data } };
+    const data = picture.data.toString('base64');
+    if (data.length > LIMITS.previewAssetEnvelope) throw statusError(404, 'asset not found');
+    return { asset: { mime: picture.mime, width: picture.width, height: picture.height, bytes: picture.data.length, data } };
   }
 
   return {
@@ -205,8 +197,8 @@ export function createOwnerWorkspace({ ledger, inbox, agentId, sessionKey }) {
       }
       if (route === 'counts') return { status: 200, body: counts(owner) };
       if (route === 'tasks') return { status: 200, body: tasks(owner, query) };
-      if (route === 'inbox-preview') return { status: 200, body: preview(owner, params, query) };
-      if (route === 'inbox-preview-asset') return { status: 200, body: previewAsset(owner, params, query) };
+      if (route === 'inbox-body') return { status: 200, body: body(owner, params, query) };
+      if (route === 'inbox-asset') return { status: 200, body: asset(owner, params, query) };
       return { status: 404, body: { error: 'not found' } };
     },
   };

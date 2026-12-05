@@ -4,6 +4,11 @@
 // be declined. It is one component because both surfaces post to the same route and must read the same receipt:
 // `POST /api/tasks/{taskId}/inbox/{itemId}/respond` answers with `{ itemId, taskId, status, taskStatus }`.
 //
+// A report's review can carry numbered notes on quoted passages, which the panel composes into the same single `{ answer }`
+// (`answerText`). This component keeps the one route, the one receipt and the one ceiling: the composed text is checked
+// against the ceiling whole and refused with its overage rather than cut, and a decline that would discard numbered notes is
+// named instead of being taken.
+//
 // Two unhappy paths matter here and are not guessed at:
 //   - a transport failure, a timeout or a 5xx says nothing about whether the response was recorded, so the message says the
 //     ledger may already have it and asks for a refresh/re-read before a retry; the form does not replay the POST itself.
@@ -24,7 +29,9 @@ const TASK_INPUT_LIMIT = 4000;
 export type TaskItemTarget = {
   id: string;
   kind: TaskItemKind;
-  prompt: string;
+  // The item's heading. The form does not read it; it is carried because a caller holds one row's worth of the item, and a
+  // response is bound to the id and kind alone.
+  title: string;
 };
 
 export type TaskItemFormProps = {
@@ -35,12 +42,20 @@ export type TaskItemFormProps = {
   // two the form keeps its own text, which is what the Task detail uses.
   value?: string;
   onValueChange?: (text: string) => void;
+  // The whole response text, when the caller composes it from more than this field: a report's general note plus its
+  // numbered notes on quoted passages. The field still shows the general note; this is what `{ answer }` carries, and it is
+  // what the ceiling is checked against. A question never passes one.
+  answerText?: string;
+  // Why this route's decline is not available right now, when declining would discard a number of notes the owner wrote.
+  declineBlocked?: string;
   onNotice: (message: string) => void;
   // The response is recorded; the caller re-reads the Task. A decline is reported too, because the Task is queued to
   // continue either way and the row that showed the item is about to disappear.
   onResponded: (declined: boolean) => void;
   // The response may or may not be recorded; the caller re-reads before offering another attempt.
   onFailed: () => void;
+  // The moment the one POST is in flight, so every surface showing this item holds its controls shut while it is real.
+  onSendingChange?: (sending: boolean) => void;
 };
 
 export function TaskItemForm({
@@ -49,9 +64,12 @@ export function TaskItemForm({
   disabled = false,
   value,
   onValueChange,
+  answerText,
+  declineBlocked,
   onNotice,
   onResponded,
   onFailed,
+  onSendingChange,
 }: TaskItemFormProps) {
   const [ownNote, setOwnNote] = useState("");
   const [busy, setBusy] = useState(false);
@@ -60,6 +78,9 @@ export function TaskItemForm({
   const inactive = disabled || busy;
   const controlled = value !== undefined;
   const note = controlled ? value : ownNote;
+  // The text this form answers with: the field itself, unless the caller composed it from more (a report's numbered notes).
+  const responseText = answerText === undefined ? note.trim() : answerText.trim();
+  const overBy = Math.max(0, responseText.length - TASK_INPUT_LIMIT);
   const setNote = (next: string) => {
     if (!controlled) setOwnNote(next);
     onValueChange?.(next);
@@ -67,9 +88,10 @@ export function TaskItemForm({
 
   const respond = async (decline: boolean) => {
     setBusy(true);
+    onSendingChange?.(true);
     onNotice(decline ? "Declining…" : "Sending…");
     try {
-      const body = decline ? { decline: true } : { answer: note.trim() };
+      const body = decline ? { decline: true } : { answer: responseText };
       const receipt = await workspaceRequest<TaskRespondReceipt>(
         `/api/tasks/${encodeURIComponent(taskId)}/inbox/${encodeURIComponent(item.id)}/respond`,
         { method: "POST", body }
@@ -92,13 +114,16 @@ export function TaskItemForm({
       // The caller re-reads so a resolved item is not offered again; this control is re-enabled in case it is still open.
       onFailed();
       setBusy(false);
+    } finally {
+      // The request is over either way. The form's own disabled state on success is the receipt's business, not this guard's.
+      onSendingChange?.(false);
     }
   };
 
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (inactive) return;
-    const text = note.trim();
+    const text = responseText;
     // A question needs an answer. A report's note is optional: the same route's `{decline:true}` is what an empty review
     // means, exactly as the legacy workspace sends it.
     if (!text && isQuestion) {
@@ -106,7 +131,11 @@ export function TaskItemForm({
       return;
     }
     if (text.length > TASK_INPUT_LIMIT) {
-      onNotice("This answer is too long. Shorten it and try again.");
+      // Never a silent cut: the composed text is refused whole, with the number of characters over the ceiling.
+      onNotice(
+        `This ${isQuestion ? "answer" : "review"} is ${text.length - TASK_INPUT_LIMIT} characters over the ` +
+          `${TASK_INPUT_LIMIT} the Task accepts. Shorten it and try again.`
+      );
       return;
     }
     void respond(!text);
@@ -130,13 +159,19 @@ export function TaskItemForm({
         />
       </div>
       <div className="flex flex-wrap items-center gap-2">
-        <Button disabled={inactive} size="sm" type="submit">
+        <Button disabled={inactive || overBy > 0} size="sm" type="submit">
           {isQuestion ? "Send answer" : "Send review"}
         </Button>
         <Button
           disabled={inactive}
           onClick={() => {
             if (inactive) return;
+            // Declining is the owner's explicit "nothing to send". A numbered note is text this route would discard, so it
+            // is named instead of being thrown away with the decline.
+            if (declineBlocked) {
+              onNotice(declineBlocked);
+              return;
+            }
             void respond(true);
           }}
           size="sm"
@@ -146,6 +181,12 @@ export function TaskItemForm({
           Decline
         </Button>
       </div>
+      {overBy > 0 ? (
+        <p className="text-xs text-muted-foreground" role="status">
+          {`This ${isQuestion ? "answer" : "review"} is ${overBy} characters over the ${TASK_INPUT_LIMIT} the Task accepts. ` +
+            "Shorten it and try again."}
+        </p>
+      ) : null}
     </form>
   );
 }

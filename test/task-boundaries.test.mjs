@@ -66,12 +66,12 @@ test('a late Inbox acknowledgement cannot clear a newer response', () => {
   try {
     const { taskId, executionId } = fixture(store);
     // The first answer is delivered and the Task is resumed, so the second answer belongs to a newer admission.
-    const first = store.park({ taskId, executionId, kind: 'question', prompt: 'First?', key: 'park-1', now: T0 + 1_000, submissionId: 'submission-1' });
+    const first = store.park({ taskId, executionId, kind: 'question', title: 'First?', body: 'First?', key: 'park-1', now: T0 + 1_000, submissionId: 'submission-1' });
     store.respond('scope', first.itemId, 'One', T0 + 2_000);
     const resumed = store.claim(T0 + 3_000);
     assert.equal(resumed.execution_kind, 'resume');
     store.recordAdmission({ taskId, executionId, submissionId: 'submission-2', itemId: first.itemId, now: T0 + 3_000 });
-    const second = store.park({ taskId, executionId, kind: 'question', prompt: 'Second?', key: 'park-2', now: T0 + 4_000, submissionId: 'submission-2' });
+    const second = store.park({ taskId, executionId, kind: 'question', title: 'Second?', body: 'Second?', key: 'park-2', now: T0 + 4_000, submissionId: 'submission-2' });
     store.respond('scope', second.itemId, 'Two', T0 + 5_000);
 
     // A report of the *first* item's delivery, arriving after the second answer queued the Task, records nothing new: the
@@ -184,8 +184,8 @@ test('the fence settles an accepted finish, tells a withdrawal from an observati
     assert.equal(store.meta(retired.taskId).finishAccepted, false);
     assert.throws(() => store.settle({ taskId: retired.taskId, executionId: retired.executionId, outcome: 'failed', summary: 'runless', key: 'settle-runless' }), { statusCode: 409 });
     assert.throws(() => store.acceptFinish({ taskId: retired.taskId, executionId: retired.executionId, summary: 'runless finish', key: 'finish-runless' }), { statusCode: 409 });
-    assert.throws(() => store.park({ taskId: retired.taskId, executionId: retired.executionId, kind: 'question', prompt: 'again?', key: 'park-runless' }), { statusCode: 409 });
-    assert.throws(() => store.park({ taskId: retired.taskId, executionId: retired.executionId, kind: 'question', prompt: 'again?', key: 'park-stale', submissionId: 'submission-1' }), { statusCode: 409 });
+    assert.throws(() => store.park({ taskId: retired.taskId, executionId: retired.executionId, kind: 'question', title: 'again?', body: 'again?', key: 'park-runless' }), { statusCode: 409 });
+    assert.throws(() => store.park({ taskId: retired.taskId, executionId: retired.executionId, kind: 'question', title: 'again?', body: 'again?', key: 'park-stale', submissionId: 'submission-1' }), { statusCode: 409 });
 
     // The superseded admission stays refused after the continuation is current, and the continuation settles from its own.
     assert.equal(store.recordAdmission({ taskId: retired.taskId, executionId: retired.executionId, submissionId: 'submission-2', clearBlock: true, now: T0 + 61_000 }), true);

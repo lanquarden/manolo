@@ -2010,7 +2010,7 @@ function taskSummary(raw) {
     ? { id: raw.blueprint.id, revision: typeof raw.blueprint.revision === 'string' ? raw.blueprint.revision : undefined }
     : undefined;
   const inboxItem = raw.inboxItem && validTaskId(raw.inboxItem.id)
-    ? { id: raw.inboxItem.id, kind: raw.inboxItem.kind, status: raw.inboxItem.status, prompt: raw.inboxItem.prompt }
+    ? { id: raw.inboxItem.id, kind: raw.inboxItem.kind, status: raw.inboxItem.status, title: raw.inboxItem.title }
     : undefined;
   return {
     id: raw.id,
@@ -2277,10 +2277,10 @@ async function refreshTaskDetail() {
     // The ledger names the item the owner should act on: the newest open item, else the newest item.
     const active = raw.activeItem && validTaskId(raw.activeItem.id) ? raw.activeItem : undefined;
     taskDetailInbox.hidden = !active;
-    if (active) taskDetailInboxBody.textContent = `${active.kind === 'question' ? 'Question' : 'Report'} · ${active.status}: ${active.prompt}`;
+    if (active) taskDetailInboxBody.textContent = `${active.kind === 'question' ? 'Question' : 'Report'} · ${active.status}: ${active.title}`;
     taskDetailInboxForm.replaceChildren();
     if (active?.status === 'open') {
-      taskDetailInboxForm.append(taskItemForm({ id: active.id, taskId: task.id, taskTitle: task.title, kind: active.kind, prompt: active.prompt },
+      taskDetailInboxForm.append(taskItemForm({ id: active.id, taskId: task.id, taskTitle: task.title, kind: active.kind },
         message => { taskDetailStatus.textContent = message; }));
     } else if (typeof active?.response === 'string') {
       taskDetailInboxForm.append(textNode('p', `Your response: ${active.response}`, 'plain-text'));
@@ -2365,11 +2365,11 @@ cancelTaskButton.addEventListener('click', async () => {
 // Inbox items a Task opened. Answering one resumes that Task; it never starts a chat turn.
 function inboxTaskItem(raw) {
   if (!raw || typeof raw !== 'object' || !validTaskId(raw.id) || !validTaskId(raw.taskId) ||
-      !['question', 'report'].includes(raw.kind) || typeof raw.prompt !== 'string' || raw.prompt.length === 0) {
+      !['question', 'report'].includes(raw.kind) || typeof raw.title !== 'string' || raw.title.length === 0) {
     throw new Error('Unexpected task item');
   }
   return {
-    id: raw.id, taskId: raw.taskId, kind: raw.kind, prompt: raw.prompt,
+    id: raw.id, taskId: raw.taskId, kind: raw.kind, title: raw.title,
     taskTitle: typeof raw.taskTitle === 'string' ? raw.taskTitle : 'Task',
   };
 }
@@ -2439,7 +2439,7 @@ function renderInboxTaskItems(items) {
     const row = document.createElement('li');
     row.className = 'inbox-question';
     row.append(textNode('p', `${item.taskTitle} · ${item.kind === 'question' ? 'question' : 'report'}`, 'question-state'),
-      textNode('p', item.prompt, 'plain-text'));
+      textNode('p', item.title, 'plain-text'));
     const status = textNode('p', '', 'question-state');
     status.setAttribute('role', 'status');
     row.append(taskItemForm(item, message => { status.textContent = message; }), status);

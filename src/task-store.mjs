@@ -1,6 +1,9 @@
 import { randomBytes } from 'node:crypto';
 import { githubRepository, validatePullRequestEvidence } from './github-policy.mjs';
-import { inboxPreviewSummary, normaliseInboxPreview, previewImageRefs, storedInboxPreview } from './inbox-preview.mjs';
+import {
+  INBOX_BODY_VERSION, MAX_INBOX_BODY_BYTES, MAX_INBOX_BODY_IMAGES, MAX_INBOX_BODY_PAYLOAD, MAX_INBOX_BODY_SOURCE,
+  inboxBodyImageRefs, normaliseInboxBody, storedInboxBody,
+} from './inbox-body.mjs';
 import {
   MAX_PREVIEW_TASK_ASSETS, MAX_PREVIEW_TASK_BYTES, PREVIEW_ASSET_SWEEP_MS, PREVIEW_ASSET_TTL_MS,
   PREVIEW_ASSET_UNATTACHED_TTL_MS, normalisePreviewAsset, validPreviewAssetId,
@@ -8,7 +11,7 @@ import {
 import { withImmediateTransaction } from './sqlite.mjs';
 import { createChildWaits } from './task-wait.mjs';
 import {
-  TASK_STATUSES, MAX_TASK_TITLE as MAX_TITLE, MAX_TASK_INPUT as MAX_INPUT, MAX_TASK_PROMPT as MAX_PROMPT,
+  TASK_STATUSES, MAX_TASK_TITLE as MAX_TITLE, MAX_TASK_INPUT as MAX_INPUT,
   MAX_TASK_NOTE as MAX_NOTE, MAX_TASK_SUMMARY as MAX_SUMMARY, MAX_TASK_LIST as MAX_LIST,
   MAX_TASK_ITEMS as MAX_ITEMS, MAX_TASK_PROGRESS as MAX_PROGRESS,
 } from './view-limits.mjs';
@@ -116,19 +119,15 @@ export function taskView(row, now = Date.now()) {
   };
 }
 
-// An item's row view carries the *summary* of its mockup preview, never the frames themselves: a Task detail lists every
-// item, so a routine read must not carry preview bytes. The payload comes from `inboxPreview` on an explicit open.
-const itemView = item => {
-  const preview = inboxPreviewSummary(storedInboxPreview(item.preview));
-  return {
-    id: item.id, kind: item.kind, prompt: item.prompt, status: item.status,
-    ...(item.response !== null && { response: item.response }),
-    ...(item.responded_at && { respondedAt: item.responded_at }),
-    ...(item.delivered_at && { deliveredAt: item.delivered_at }),
-    ...(preview && { preview }),
-    createdAt: item.created_at,
-  };
-};
+// An item's row view is its title and its receipt: a Task detail lists every item, so a routine read carries the one-line
+// item and never the Markdown body, which is read through its own scoped route (`inboxBody`).
+const itemView = item => ({
+  id: item.id, kind: item.kind, title: item.title, status: item.status,
+  ...(item.response !== null && { response: item.response }),
+  ...(item.responded_at && { respondedAt: item.responded_at }),
+  ...(item.delivered_at && { deliveredAt: item.delivered_at }),
+  createdAt: item.created_at,
+});
 
 function detailView(row, items, progress, now) {
   const views = items.map(itemView);
@@ -208,18 +207,18 @@ export function openTaskStore(db, { pendingEvent } = {}) {
       id TEXT PRIMARY KEY NOT NULL,
       task_id TEXT NOT NULL,
       kind TEXT NOT NULL CHECK(kind IN ('question','report')),
-      prompt TEXT NOT NULL,
+      title TEXT NOT NULL,
       status TEXT NOT NULL CHECK(status IN ('open','answered','declined','cancelled','fenced')),
       response TEXT,
       responded_at TEXT,
       delivered_at TEXT,
       created_at TEXT NOT NULL,
-      preview TEXT
+      body TEXT NOT NULL
     );
     CREATE UNIQUE INDEX IF NOT EXISTS task_inbox_open ON task_inbox_items(task_id) WHERE status = 'open';
     CREATE INDEX IF NOT EXISTS task_inbox_task ON task_inbox_items(task_id, created_at);
-    -- A preview's pictures. The bytes live here, never in the item's JSON: a routine Inbox read, a Task detail and the
-    -- preview payload itself carry only the asset id, and this row is what a scoped read resolves it against. Its task_id
+    -- A body's pictures. The bytes live here, never in the item's JSON: a routine Inbox read, a Task detail and the
+    -- body payload itself carry only the asset id, and this row is what a scoped read resolves it against. Its task_id
     -- is the binding that matters: an asset belongs to exactly one Task, and the item that names it must belong to the
     -- same Task and the same owner scope.
     CREATE TABLE IF NOT EXISTS task_preview_assets (
@@ -308,8 +307,11 @@ export function openTaskStore(db, { pendingEvent } = {}) {
   const taskColumns = new Set(db.prepare('PRAGMA table_info(task_ledger)').all().map(column => column.name));
   const eventColumns = new Set(db.prepare('PRAGMA table_info(task_events)').all().map(column => column.name));
   const claimColumns = new Set(db.prepare('PRAGMA table_info(task_notice_claims)').all().map(column => column.name));
-  // The Inbox item's optional mockup preview is additive too: an item written before it has no column value and reads as
-  // an item without a preview, which is exactly what the workspace shows for it.
+  // The Inbox item's title and body are its two fields, and a ledger written by an earlier slice called the title `prompt`
+  // and had no body column. The rename below is guarded by the column set, so a fresh ledger (which declares `title`) and a
+  // migrated one end up with the same physical column, and the item's rows keep their text either way. `body` is added
+  // nullable for such a ledger: a row written before bodies were mandatory keeps its title and reads as an item with no
+  // body, which is exactly what the workspace shows for it. Nothing is dropped and no Task row is touched.
   const itemColumns = new Set(db.prepare('PRAGMA table_info(task_inbox_items)').all().map(column => column.name));
   const transaction = run => withImmediateTransaction(db, run);
   transaction(() => {
@@ -368,7 +370,14 @@ export function openTaskStore(db, { pendingEvent } = {}) {
     // Keep the marker across a death during migration; all new claims write their own classification explicitly.
     if (!claimColumns.has('before_admission')) db.exec('ALTER TABLE task_notice_claims ADD COLUMN before_admission INTEGER NOT NULL DEFAULT -1');
     if (!claimColumns.has('pi_turn')) db.exec('ALTER TABLE task_notice_claims ADD COLUMN pi_turn TEXT');
-    if (!itemColumns.has('preview')) db.exec('ALTER TABLE task_inbox_items ADD COLUMN preview TEXT');
+    if (itemColumns.has('prompt') && !itemColumns.has('title')) {
+      db.exec('ALTER TABLE task_inbox_items RENAME COLUMN prompt TO title');
+    } else if (!itemColumns.has('title')) {
+      // Defensive: a ledger that has neither name (a shape nothing in this tree writes) gains the column rather than
+      // failing to open. Existing rows then read an empty title, and every new park writes its own.
+      db.exec("ALTER TABLE task_inbox_items ADD COLUMN title TEXT NOT NULL DEFAULT ''");
+    }
+    if (!itemColumns.has('body')) db.exec('ALTER TABLE task_inbox_items ADD COLUMN body TEXT');
     // A ledger written by an earlier candidate can hold a resume that was already delivered: the response reached the
     // child, the slot was cleared, but `execution_kind` stayed 'resume' with no item left to deliver. The loop would read
     // that as an empty resume and fail the Task. The recorded delivery on this Task's own item is the durable evidence, so
@@ -396,7 +405,7 @@ export function openTaskStore(db, { pendingEvent } = {}) {
     WHERE scope=? AND parent_session_id=? AND status IN ('queued','running','waiting')`);
   const itemList = db.prepare('SELECT *, rowid AS seqrowid FROM task_inbox_items WHERE task_id=? ORDER BY rowid DESC LIMIT ?');
   const lastProgress = db.prepare('SELECT note FROM task_progress WHERE task_id=? ORDER BY seq DESC LIMIT 1');
-  const lastItem = db.prepare('SELECT id, kind, prompt, status FROM task_inbox_items WHERE task_id=? ORDER BY rowid DESC LIMIT 1');
+  const lastItem = db.prepare('SELECT id, kind, title, status FROM task_inbox_items WHERE task_id=? ORDER BY rowid DESC LIMIT 1');
   const progressList = db.prepare('SELECT * FROM task_progress WHERE task_id=? ORDER BY seq DESC LIMIT ?');
   const operation = db.prepare('SELECT task_id, kind, receipt FROM task_operations WHERE key=?');
   const addOperation = db.prepare('INSERT INTO task_operations(key,task_id,kind,receipt,created_at) VALUES(?,?,?,?,?)');
@@ -481,20 +490,20 @@ export function openTaskStore(db, { pendingEvent } = {}) {
     WHERE seq=? AND submission_id IS NULL`);
   const openItem = db.prepare(`SELECT * FROM task_inbox_items WHERE task_id=? AND status='open'`);
   const item = db.prepare('SELECT * FROM task_inbox_items WHERE id=?');
-  // The one payload read of the mockup preview: the owner's scope, the Task and the item must name the same row.
-  const ownedPreview = db.prepare(`SELECT i.preview FROM task_inbox_items i JOIN task_ledger t ON t.id=i.task_id
+  // The three-way read for the item's Markdown body. It is its own statement because it is its own route: a routine list or
+  // detail never selects it, and the body is only ever answered to the owner, Task and item that name it.
+  const ownedBody = db.prepare(`SELECT i.body FROM task_inbox_items i JOIN task_ledger t ON t.id=i.task_id
     WHERE t.scope=? AND i.task_id=? AND i.id=?`);
-  // A picture is resolved through all three: the owner's scope, the Task, and the item whose payload names it. The blob is
-  // only ever selected by this join, so an id from another Task, another item or another owner has no row here. The last
+  // A picture is resolved through all three: the owner's scope, the Task, and the item whose stored body names it. The blob
+  // is only ever selected by this join, so an id from another Task, another item or another owner has no row here. The last
   // predicate is the review window: an asset past its retention is *not served* whether or not the sweep has reached its
   // row yet, so the documented lifetime holds on a pod that has been idle for weeks.
-  const ownedPreviewAsset = db.prepare(`SELECT a.mime, a.width, a.height, a.data, i.preview AS item_preview
+  const ownedBodyAsset = db.prepare(`SELECT a.mime, a.width, a.height, a.data, i.body AS item_body
     FROM task_preview_assets a JOIN task_inbox_items i ON i.id=? AND i.task_id=a.task_id
     JOIN task_ledger t ON t.id=i.task_id
     WHERE t.scope=? AND a.task_id=? AND a.id=? AND a.created_at >= ?`);
-  const addPreviewAsset = db.prepare(`INSERT INTO task_preview_assets(id,task_id,mime,width,height,bytes,data,created_at)
-    VALUES(?,?,?,?,?,?,?,?)`);
-  const attachPreviewAsset = db.prepare('UPDATE task_preview_assets SET attached_item_id=? WHERE id=? AND task_id=?');
+  const addPreviewAsset = db.prepare(`INSERT INTO task_preview_assets(id,task_id,mime,width,height,bytes,data,created_at,attached_item_id)
+    VALUES(?,?,?,?,?,?,?,?,?)`);
   const assetAttachment = db.prepare('SELECT 1 AS held FROM task_preview_assets WHERE id=? AND task_id=?');
   const previewAssetBudget = db.prepare(`SELECT COUNT(*) AS count, COALESCE(SUM(bytes),0) AS bytes
     FROM task_preview_assets WHERE task_id=?`);
@@ -518,6 +527,36 @@ export function openTaskStore(db, { pendingEvent } = {}) {
     return transaction(() => expirePreviewAssets.run(
       iso(now - PREVIEW_ASSET_UNATTACHED_TTL_MS), iso(now - PREVIEW_ASSET_TTL_MS)).changes);
   };
+  // One already-validated raster becomes a row for this Task, inside the caller's transaction. Both the capture tool and the
+  // Inbox body's own read use it, so the budget is one rule: the oldest *unattached* capture is dropped to make room, never an
+  // attached one, and a Task whose attached pictures already fill the budget is refused rather than quietly overwritten. The
+  // body path calls it inside the park transaction, so a body whose second picture is refused leaves no first picture behind.
+  //
+  // `attachedItemId` binds a picture to its item *at insert*. A body's pictures are minted during the park, before the item row
+  // exists, so binding them here is what keeps an earlier picture of the same post from being treated as a spare capture and
+  // evicted by a later one - the exact way a park could otherwise succeed with a body naming an id that no longer exists. A
+  // capture (`preview_image`) still inserts unattached, which is what the retention pass and the budget are about.
+  function insertPreviewAsset({ taskId, asset, now, attachedItemId = null }) {
+    expirePreviewAssets.run(iso(now - PREVIEW_ASSET_UNATTACHED_TTL_MS), iso(now - PREVIEW_ASSET_TTL_MS));
+    previewAssetsSweptAt = now;
+    const budget = previewAssetBudget.get(taskId);
+    let count = Number(budget?.count ?? 0);
+    let total = Number(budget?.bytes ?? 0);
+    if (count >= MAX_PREVIEW_TASK_ASSETS || total + asset.bytes.length > MAX_PREVIEW_TASK_BYTES) {
+      // Only genuinely unattached captures are candidates: a row bound to an item (a body's snapshot) is never a spare.
+      for (const spare of oldestUnattachedAssets.all(taskId, Math.max(1, count))) {
+        if (count < MAX_PREVIEW_TASK_ASSETS && total + asset.bytes.length <= MAX_PREVIEW_TASK_BYTES) break;
+        dropPreviewAsset.run(spare.id);
+        count -= 1;
+        total -= Number(spare.bytes);
+      }
+    }
+    if (count >= MAX_PREVIEW_TASK_ASSETS) throw bad(429, 'This Task already holds the maximum number of preview images; attach or discard one first.');
+    if (total + asset.bytes.length > MAX_PREVIEW_TASK_BYTES) throw bad(429, 'This Task already holds the maximum preview image bytes; attach or discard one first.');
+    const id = newId();
+    addPreviewAsset.run(id, taskId, asset.mime, asset.width, asset.height, asset.bytes.length, asset.bytes, iso(now), attachedItemId);
+    return { assetId: id, mime: asset.mime, width: asset.width, height: asset.height, bytes: asset.bytes.length };
+  }
   // The sidebar's two Task counts are aggregates over the whole scope, never a length of a bounded page. `running` is work
   // the ledger holds as genuinely active; a running Task with a `blocked_reason` is waiting on something outside the owner
   // (a restored workspace, a profile, a file), so it is paused and is deliberately *not* counted as running too.
@@ -537,11 +576,15 @@ export function openTaskStore(db, { pendingEvent } = {}) {
       : { id: 'COALESCE(c.pi_turn, c.turn)', join: '' };
   }
 
-  const summary = (task, now) => ({
-    ...taskView(task, now),
-    ...(lastProgress.get(task.id) && { progress: lastProgress.get(task.id).note }),
-    ...(lastItem.get(task.id) && { inboxItem: lastItem.get(task.id) }),
-  });
+  const summary = (task, now) => {
+    const last = lastItem.get(task.id);
+    return {
+      ...taskView(task, now),
+      ...(lastProgress.get(task.id) && { progress: lastProgress.get(task.id).note }),
+      // A Task row's own newest item gets the same projection a detail's item does: its title and status, never its body.
+      ...(last && { inboxItem: { id: last.id, kind: last.kind, title: last.title, status: last.status } }),
+    };
+  };
 
   // `order` is a code literal, never caller input. `before` is a rowid keyset for History paging.
   function taskQuery(scope, { status, blueprint, text, limit = MAX_LIST, before, order = 'rowid DESC' }) {
@@ -1027,83 +1070,49 @@ export function openTaskStore(db, { pendingEvent } = {}) {
       return detailView(task, itemList.all(id, MAX_ITEMS), progressList.all(id, MAX_PROGRESS), now);
     },
 
-    // Open Inbox items of one conversation, for the web Inbox. Only the owner's own scope is visible. The mockup preview
-    // travels as its summary only: opening one is a read of its own (`inboxPreview`), so this list and the sidebar counts
-    // never carry preview bytes.
+    // Open Inbox items of one conversation, for the web Inbox. Only the owner's own scope is visible, and the Markdown body
+    // never travels with the list: it is a read of its own (`inboxBody`), so this list and the sidebar counts stay small.
     openItems(scope) {
-      return db.prepare(`SELECT i.id, i.task_id, i.kind, i.prompt, i.created_at, i.preview, t.title FROM task_inbox_items i
+      return db.prepare(`SELECT i.id, i.task_id, i.kind, i.title, i.created_at, t.title AS task_title FROM task_inbox_items i
         JOIN task_ledger t ON t.id=i.task_id WHERE t.scope=? AND i.status='open' ORDER BY i.rowid DESC LIMIT ?`)
-        .all(scope, MAX_ITEMS).map(item => {
-          const preview = inboxPreviewSummary(storedInboxPreview(item.preview));
-          return {
-            id: item.id, taskId: item.task_id, taskTitle: item.title, kind: item.kind, prompt: item.prompt,
-            ...(preview && { preview }),
-            createdAt: item.created_at,
-          };
-        });
+        .all(scope, MAX_ITEMS).map(item => ({
+          id: item.id, taskId: item.task_id, taskTitle: item.task_title, kind: item.kind, title: item.title,
+          createdAt: item.created_at,
+        }));
     },
 
-    // The full mockup preview of one item, and only for the owner whose scope owns the Task: the reference is the pair
-    // (task, item), never a path or a URL the caller chose. An item with no preview, a preview that no longer passes the
-    // gate, or an item of somebody else's Task all answer the same `undefined`, so a caller cannot probe for one.
-    inboxPreview(scope, taskId, itemId) {
+    // One item's Markdown body, under the three-way reference of this owner's scope, this Task and this item. An item that
+    // never had a body, a body that no longer passes the gate, and another owner's item are one answer - no body - so the
+    // route that calls this cannot be used to probe for somebody else's report.
+    inboxBody(scope, taskId, itemId) {
       if (typeof taskId !== 'string' || typeof itemId !== 'string') return undefined;
-      const owned = ownedPreview.get(scope, taskId, itemId);
-      return owned ? storedInboxPreview(owned.preview) : undefined;
+      const owned = ownedBody.get(scope, taskId, itemId);
+      return owned ? storedInboxBody(owned.body) : undefined;
     },
 
-    // One picture of one item's preview, as bytes, and only when *this item's* payload names it: the asset exists for the
-    // Task, the Task belongs to the owner's scope, the item belongs to that Task, the stored payload references the id, and
-    // the picture is still inside its retention. Every other combination - another owner, another Task's asset, another
-    // item's asset, an id that was never attached, a payload that no longer passes the gate, a picture past the review
-    // window - is the same `undefined`, exactly like a preview that never existed, so a caller cannot probe for the
-    // difference. Expiry is a *logical* deletion first: the row may still be on disk when it stops being answerable here,
-    // and the sweep below is what removes the bytes.
-    inboxPreviewAsset(scope, taskId, itemId, assetId, { now = Date.now() } = {}) {
+    // One picture of one item's body, as bytes, and only when *this item's stored body* names it: the asset exists for the
+    // Task, the Task belongs to the owner's scope, the item belongs to that Task, the stored body references the id, and the
+    // picture is still inside its retention. Every other combination - another owner, another Task's asset, another item's
+    // asset, an id that was never attached, a body that no longer passes the gate, a picture past the review window - is the
+    // same `undefined`, exactly like a picture that never existed, so a caller cannot probe for the difference. Expiry is a
+    // *logical* deletion first: the row may still be on disk when it stops being answerable here, and the sweep below is what
+    // removes the bytes.
+    inboxAsset(scope, taskId, itemId, assetId, { now = Date.now() } = {}) {
       if (typeof taskId !== 'string' || typeof itemId !== 'string' || !validPreviewAssetId(assetId)) return undefined;
       // A read is also where an idle pod notices that its volume should shrink: at most once an hour, never per request.
       sweepPreviewAssets(now);
-      const row = ownedPreviewAsset.get(itemId, scope, taskId, assetId, iso(now - PREVIEW_ASSET_TTL_MS));
+      const row = ownedBodyAsset.get(itemId, scope, taskId, assetId, iso(now - PREVIEW_ASSET_TTL_MS));
       if (!row) return undefined;
-      const preview = storedInboxPreview(row.item_preview);
-      if (!preview || !previewImageRefs(preview).includes(assetId)) return undefined;
+      const body = storedInboxBody(row.item_body);
+      if (body === undefined || !inboxBodyImageRefs(body).includes(assetId)) return undefined;
       return { mime: row.mime, width: Number(row.width), height: Number(row.height), data: Buffer.from(row.data) };
     },
 
-    // Whether this Task captured that picture. The attach gate's own question, answered without reading bytes: a Task child
-    // that named another Task's asset is told to capture its own, and nothing about the other Task's item is disclosed.
-    previewAssetOwner(taskId, assetId) {
+    // Whether this Task holds that picture at all. A Task child that named another Task's asset is told to name its own, and
+    // nothing about the other Task's item is disclosed.
+    assetOwner(taskId, assetId) {
       if (typeof taskId !== 'string' || !validPreviewAssetId(assetId)) return false;
       return Boolean(assetAttachment.get(assetId, taskId));
-    },
-
-    // A capture becomes an asset for exactly one Task. The bytes are validated here as well as by the capture tool, because
-    // the ledger is the last place that decides what is stored: a refused picture throws and stores nothing. The per-Task
-    // budget is the finite part of the feature - the oldest unattached capture is dropped to make room, never an attached
-    // one, so a Task can always attach the pairs it has just made.
-    putPreviewAsset({ taskId, bytes, mime, now = Date.now() }) {
-      const asset = normalisePreviewAsset({ bytes, mime });
-      return transaction(() => {
-        if (typeof taskId !== 'string' || !row.get(taskId)) throw bad(404, 'task not found');
-        expirePreviewAssets.run(iso(now - PREVIEW_ASSET_UNATTACHED_TTL_MS), iso(now - PREVIEW_ASSET_TTL_MS));
-        previewAssetsSweptAt = now;
-        const budget = previewAssetBudget.get(taskId);
-        let count = Number(budget?.count ?? 0);
-        let total = Number(budget?.bytes ?? 0);
-        if (count >= MAX_PREVIEW_TASK_ASSETS || total + asset.bytes.length > MAX_PREVIEW_TASK_BYTES) {
-          for (const spare of oldestUnattachedAssets.all(taskId, Math.max(1, count))) {
-            if (count < MAX_PREVIEW_TASK_ASSETS && total + asset.bytes.length <= MAX_PREVIEW_TASK_BYTES) break;
-            dropPreviewAsset.run(spare.id);
-            count -= 1;
-            total -= Number(spare.bytes);
-          }
-        }
-        if (count >= MAX_PREVIEW_TASK_ASSETS) throw bad(429, 'This Task already holds the maximum number of preview images; attach or discard one first.');
-        if (total + asset.bytes.length > MAX_PREVIEW_TASK_BYTES) throw bad(429, 'This Task already holds the maximum preview image bytes; attach or discard one first.');
-        const id = newId();
-        addPreviewAsset.run(id, taskId, asset.mime, asset.width, asset.height, asset.bytes.length, asset.bytes, iso(now));
-        return { assetId: id, mime: asset.mime, width: asset.width, height: asset.height, bytes: asset.bytes.length };
-      });
     },
 
     // Retention, as one operation: the startup pass calls it, and a read calls the same statement at most once an hour
@@ -1335,10 +1344,18 @@ export function openTaskStore(db, { pendingEvent } = {}) {
       });
     },
 
-    // `preview` is the optional mockup the workspace draws beside the prompt. It is validated here as well as by the tool,
-    // because the ledger is the last place that decides what may become a row: an invalid preview refuses the park rather
-    // than being stored half-checked, and the plain prompt is never lost to it.
-    park({ taskId, executionId, kind, prompt, preview, key, submissionId, now = Date.now() }) {
+    // An item's two fields are its `title` and its Markdown `body`, and both are mandatory. The title is validated here as
+    // well as by the tool because the ledger is the last place that decides what may become a row: an over-long or empty
+    // title refuses the park rather than being stored trimmed. `readImage` is the pod's bounded reader for one of the
+    // pictures the body names.
+    //
+    // The body gate is the ledger's own too, and the reader is invoked *here*, after the operation receipt, the execution
+    // fence, the submission fence and the open-item check have all passed, and only for a park that is actually going to
+    // write - so a replayed receipt never re-reads a file that has since changed or been deleted, and no read happens for a
+    // park the ledger is about to refuse. Every read, every raster gate and the whole picture budget are checked before the
+    // item row exists, and the row, its assets and its body are one transaction: a body that is refused leaves no item and
+    // no picture behind.
+    park({ taskId, executionId, kind, title, body, readImage, key, submissionId, now = Date.now() }) {
       return transaction(() => {
         const previous = receipt(key, taskId, 'inbox');
         if (previous) return previous;
@@ -1348,28 +1365,52 @@ export function openTaskStore(db, { pendingEvent } = {}) {
         submissionFence(task, submissionId);
         if (task.finish_accepted_at) throw bad(409, 'Finish was accepted; this execution cannot open another Inbox item');
         if (openItem.get(taskId)) throw bad(409, 'This task already has an open Inbox item');
-        const normalised = preview === undefined ? undefined : normaliseInboxPreview(preview);
-        const stored = normalised === undefined ? null : JSON.stringify(normalised);
-        const assetIds = normalised === undefined ? [] : previewImageRefs(normalised);
+        // The title is a plain, single-line item: the ledger applies its own bound and invisible-character policy, and a
+        // blank or over-long value is refused whole rather than trimmed into something the child did not write.
+        if (typeof title !== 'string') throw bad(400, 'title must be text');
+        const storedTitle = title.toWellFormed().replace(unsafe, '');
+        if (storedTitle.trim().length === 0) throw bad(400, 'title must not be empty');
+        if (storedTitle.length > MAX_TITLE) throw bad(400, `title must be ${MAX_TITLE} characters or fewer`);
         const id = newId();
-        // A picture belongs to the Task that captured it, and the item is the only thing that may name it. The binding is
-        // checked here, before the row is written: an id this Task never captured is refused, and the refusal opens no
-        // item, so a payload cannot point at somebody else's picture even if a tool forgot to check.
-        for (const assetId of assetIds) {
-          if (!assetAttachment.get(assetId, taskId)) throw bad(400, 'A preview image is not attached to this Task.');
+        // The Markdown body, re-validated here as the ledger's own gate and mandatory for every new item. Its pictures are
+        // read now, once each, from this Task's own workspace through the reader the caller injected; the results are the
+        // ledger's assets, so what the owner reads later is what the file contained at the moment the item was parked, not
+        // whatever the path holds afterwards.
+        const bodyText = typeof body === 'string' ? body : body?.markdown;
+        if (bodyText === undefined) throw bad(400, 'body is required.');
+        const preparedBody = normaliseInboxBody(bodyText);
+        const bodyImages = [];
+        for (const image of preparedBody.images) {
+          if (typeof readImage !== 'function') throw bad(400, 'An image in body could not be read from this Task workspace.');
+          // The reader may hand back the bytes or the asset shape it already validated; either way the ledger's own gate is
+          // what decides, so a reader that skipped a check cannot widen what is stored. The item id is bound at insert, so
+          // the budget below can only ever drop a capture, never a reference this park is about to store.
+          const read = readImage(image.source);
+          const bytes = Buffer.isBuffer(read) ? read : read?.bytes;
+          const asset = normalisePreviewAsset({ bytes });
+          const storedAsset = insertPreviewAsset({ taskId, asset, now, attachedItemId: id });
+          bodyImages.push({ source: image.source, asset: storedAsset.assetId });
         }
-        db.prepare('INSERT INTO task_inbox_items(id,task_id,kind,prompt,status,created_at,preview) VALUES(?,?,?,?, \'open\', ?,?)')
-          .run(id, taskId, kind, plain(prompt, MAX_PROMPT), iso(now), stored);
-        // The payload is now the item's, so its pictures survive the unattached retention pass until the review window ends.
-        for (const assetId of assetIds) attachPreviewAsset.run(id, assetId, taskId);
+        const storedBody = JSON.stringify({
+          version: INBOX_BODY_VERSION, markdown: preparedBody.markdown, images: bodyImages,
+        });
+        if (Buffer.byteLength(storedBody, 'utf8') > MAX_INBOX_BODY_PAYLOAD) {
+          throw bad(400, `body is larger than the ${MAX_INBOX_BODY_PAYLOAD}-byte body payload limit once its images are stored.`);
+        }
+        db.prepare('INSERT INTO task_inbox_items(id,task_id,kind,title,status,created_at,body) VALUES(?,?,?,?, \'open\', ?,?)')
+          .run(id, taskId, kind, storedTitle, iso(now), storedBody);
+        // The body is now the item's, so its pictures survive the unattached retention pass until the review window ends:
+        // each was bound to this item at insert, before the row exists, and the whole thing is one transaction.
         // A parked Task is waiting for a person, and a person may take a day: the lease is released rather than allowed to
         // expire on work nobody is running (design §4 T2).
         db.prepare(`UPDATE task_ledger SET status='waiting', execution_kind='resume', resume_item_id=?, context=?, claim_at=NULL,
           claim_expires=NULL, next_at=0, updated_at=? WHERE id=?`)
           .run(id, null, iso(now), taskId);
+        // The notice carries the title only: the body is owner-facing prose, read through its own scoped route, and an
+        // event is a routine read of the conversation.
         const text = kind === 'question'
-          ? `Task “${task.title}” is waiting for input: ${plain(prompt, MAX_NOTE)}`
-          : `Task “${task.title}” submitted a report for review: ${plain(prompt, MAX_NOTE)}`;
+          ? `Task “${task.title}” is waiting for input: ${storedTitle.slice(0, MAX_NOTE)}`
+          : `Task “${task.title}” submitted a report for review: ${storedTitle.slice(0, MAX_NOTE)}`;
         addEvent.run(taskId, task.scope, 'inbox', text, iso(now));
         return remember(key, taskId, 'inbox', { itemId: id, status: 'open' }, now);
       });
@@ -1471,8 +1512,8 @@ export function openTaskStore(db, { pendingEvent } = {}) {
           .run(status, response, iso(now), itemId);
         if (changed.changes !== 1) throw bad(409, 'This Inbox item is already resolved');
         const context = response === null
-          ? `The owner declined the ${record.kind} “${record.prompt}”. Continue without that input, or finish and explain what is blocked.`
-          : `The owner answered the ${record.kind} “${record.prompt}”:\n${response}`;
+          ? `The owner declined the ${record.kind} “${record.title}”. Continue without that input, or finish and explain what is blocked.`
+          : `The owner answered the ${record.kind} “${record.title}”:\n${response}`;
         db.prepare(`UPDATE task_ledger SET status='queued', execution_kind='resume', resume_item_id=?, context=?, next_at=0,
           updated_at=? WHERE id=?`).run(itemId, plain(context, MAX_CONTEXT), iso(now), task.id);
         addEvent.run(task.id, task.scope, 'response',

@@ -23,12 +23,10 @@ conversation and is recorded in the worker's SQLite ledger.
 - In **Inbox**, answer a question or review a report to resume the same Task.
   The Task releases its execution slot while waiting. The response does not
   add a new chat turn; the originating chat gets durable Task notices.
-- A report or question may carry an optional **mockup preview**: a small static
-  layout of labelled frames that the Next workspace draws beside the prompt
-  once you open it. It is data, not HTML — no links, images, scripts or remote
-  loads — and the prompt is still the item you answer. See
-  [Inbox mockup previews](inbox-previews.md) for the contract, the caps, the joint review example with the
-  Chat comparison, and how a later Task posts a comparison as a real report.
+- Every Task Inbox item has a title and a [body](tools.md#write-an-inbox-item)
+  in plain text or Markdown. Use Mermaid for diagrams and reference Task-produced
+  pictures, including mockup captures, as Markdown images. In a report, quote a
+  passage or comment on an image or diagram, then send all notes in one review.
 - Cancelling closes the pending item and prevents further updates from that
   execution. The worker stop is confirmed separately and doesn't undo
   actions already taken outside Manolo.
@@ -79,7 +77,7 @@ One durable path, end to end, for flagged web conversations. Everything below is
 | Blueprint bundles, snapshot pinning, profiles, finish gate, Task worktrees | [`src/work-blueprints.mjs`](../../src/work-blueprints.mjs), [`src/task-tools.mjs`](../../src/task-tools.mjs), [`src/task-git.mjs`](../../src/task-git.mjs), [design](blueprints.md) |
 | GitHub operating policy and structured handoff validation | [`src/github-policy.mjs`](../../src/github-policy.mjs), [policy](github-policy.md) |
 | Tasks view: active tree, history filters, detail, chat notices | [`src/web/app.js`](../../src/web/app.js#L1315), [`src/web/index.html`](../../src/web/index.html) |
-| Inbox mockup previews: the block contract, the caps, the owner-scoped read route | [`src/inbox-preview.mjs`](../../src/inbox-preview.mjs), [`web/features/inbox/mockup-preview.tsx`](../../web/features/inbox/mockup-preview.tsx), [design](inbox-previews.md) |
+| Inbox Markdown bodies, image references, and the scoped read | [`src/inbox-body.mjs`](../../src/inbox-body.mjs), [`web/features/inbox/inbox-body.tsx`](../../web/features/inbox/inbox-body.tsx), [authoring](tools.md#write-an-inbox-item) |
 
 ### Flow, as implemented
 
