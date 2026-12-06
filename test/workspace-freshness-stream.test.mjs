@@ -151,7 +151,7 @@ test('the worker stream sends ready, one dirty frame per committed change, and n
   assert.equal(response.status, 200);
   assert.match(response.headers.get('content-type'), /^text\/event-stream/);
   assert.equal(response.headers.get('cache-control'), 'no-store');
-  const ready = await frames.next();
+  const ready = await frames.nextState();
   assert.equal(ready.type, 'ready');
   assert.deepEqual(ready.revisions, { tasks: 0, inbox: 0, questions: 0, notes: 0 });
   assert.equal(ready.epoch, worker.feed.epoch);
@@ -159,7 +159,7 @@ test('the worker stream sends ready, one dirty frame per committed change, and n
   // A visible change: one create, one dirty frame, carrying the topic that moved and the new vector.
   const created = Date.now();
   const task = worker.ledger.create({ ...scopeOf, originTurnId: 'turn', title: 'A task', input: 'do it', key: 'create-1', now: T0 });
-  const dirty = await frames.next();
+  const dirty = await frames.nextState();
   const latency = Date.now() - created;
   assert.equal(dirty.type, 'dirty');
   assert.deepEqual(dirty.topics, ['tasks']);
@@ -223,7 +223,7 @@ test('the cap is a refusal, and a disconnect frees the slot', async t => {
   for (let index = 0; index < MAX_WORKER_STREAMS_PER_SCOPE; index++) {
     const stream = await openStream(worker);
     assert.equal(stream.response.status, 200);
-    assert.equal((await stream.frames.next()).type, 'ready');
+    assert.equal((await stream.frames.nextState()).type, 'ready');
     opened.push(stream);
   }
   const refused = await openStream(worker);
@@ -241,7 +241,7 @@ test('the cap is a refusal, and a disconnect frees the slot', async t => {
   assert.equal(worker.events.size(), MAX_WORKER_STREAMS_PER_SCOPE - 1);
   const again = await openStream(worker);
   assert.equal(again.response.status, 200);
-  await again.frames.next();
+  await again.frames.nextState();
   for (const stream of [...opened.slice(1), again]) stream.controller.abort();
 });
 
@@ -249,8 +249,8 @@ test('two owners are two scopes: one is never told about the other', async t => 
   const worker = await startWorker(t);
   const mine = await openStream(worker, 'owner');
   const theirs = await openStream(worker, 'other');
-  const mineReady = await mine.frames.next();
-  const theirReady = await theirs.frames.next();
+  const mineReady = await mine.frames.nextState();
+  const theirReady = await theirs.frames.nextState();
   assert.deepEqual(mineReady.revisions, { tasks: 0, inbox: 0, questions: 0, notes: 0 });
   assert.deepEqual(theirReady.revisions, { tasks: 0, inbox: 0, questions: 0, notes: 0 });
 
