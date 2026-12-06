@@ -29,6 +29,15 @@ const readyTransport = () => ({ pending: () => undefined, acknowledge: async () 
 
 const toolApi = (pod, conversationId, taskId) => ({ conversationId, taskId, commit: pod.harness.commit, now: () => pod.clock.now });
 const flush = async () => { for (let i = 0; i < 8; i += 1) await new Promise(resolve => setImmediate(resolve)); };
+const until = async (check, label, ms = 5_000) => {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    const value = await check();
+    if (value) return value;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.fail(`Timed out: ${label}`);
+};
 const text = result => JSON.parse(result.output[0].text);
 const CORRECTIVE = /without calling finish/;
 
@@ -164,4 +173,80 @@ test('the wait extension is exposed for exclusion and never selectable by an ord
   assert.equal((await ready.dispatch(claimed)).outcome, 'blocked');
   assert.match(ready.row(ordinary).blocked_reason, /not installed on this worker/);
   assert.equal(ready.row(ordinary).task_session_id, null, 'nothing was started for a refused tool list');
+});
+
+test('a pinned Orchestrator conversation selects the wait extension; an ordinary Task does not', async t => {
+  // Resolving the tool into `tools`/`modelTools` is not what offers it: Pi composes the offered set from the extensions the
+  // conversation selected, and drops a listed name it cannot find. A conversation that selects the worker and the
+  // orchestrator but not the wait offers every other Blueprint tool and silently omits the yield.
+  const pod = await createTaskPod(t, { parentEvents: readyTransport() });
+  const parent = await orchestratorTask(pod);
+  const selected = pod.docs.get(`pi.agent:${parent.conversationId}`).extensions.add;
+  assert.ok(selected.includes('manolo-task-worker'));
+  assert.ok(selected.includes('manolo-task-orchestrator'));
+  assert.ok(selected.includes(TASK_WAIT_EXTENSION),
+    'the yield is selectable only from the extension that owns it, so the conversation has to select it');
+
+  // The same pod, an ordinary pinned Task: it may not name the yield, so its conversation never selects that extension.
+  const pin = workerSnapshot(['finish']);
+  const ordinary = pod.createTask({
+    title: 'Ordinary', input: 'work', finishRequired: true, blueprintSnapshot: pin, blueprint: { id: pin.id, revision: pin.revision },
+  });
+  const claimed = pod.claim();
+  assert.equal(claimed.id, ordinary);
+  assert.equal((await pod.dispatch(claimed)).outcome, 'admitted');
+  const workerSelection = pod.docs.get(`pi.agent:${pod.document(ordinary).conversationId}`).extensions.add;
+  assert.ok(!workerSelection.includes(TASK_WAIT_EXTENSION));
+});
+
+test('a finish refused because children are unfinished names that reason and the yield, not a stale fence', async t => {
+  const pod = await createTaskPod(t, { parentEvents: readyTransport() });
+  const parent = await orchestratorTask(pod);
+  pod.docs.set(`pi.live:${parent.conversationId}`, { tools: [{ taskId: 'child-call' }] });
+  const createTask = pod.tasks.orchestrator.tools.find(tool => tool.name === 'create_task');
+  await createTask.execute({ title: 'Child', task: 'work' }, toolApi(pod, parent.conversationId, 'child-call'), {});
+
+  const api = { conversationId: parent.conversationId, taskId: 'finish-call', commit: pod.harness.commit, now: () => pod.clock.now };
+  const refused = await pod.tasks.worker.tools.find(tool => tool.name === 'finish').execute({ summary: 'closing early' }, api, {});
+  assert.equal(refused.isError, true);
+  const body = text(refused);
+  assert.equal(body.code, 'children_pending');
+  assert.match(body.error, /1 unfinished child Task/);
+  assert.match(body.error, /wait_for_children/);
+  assert.doesNotMatch(body.error, /no longer current or the Task is terminal/,
+    'a parent whose children still run is not a stale execution, and saying so is what made the model give up');
+  assert.equal(pod.store.meta(parent.taskId).finishAccepted, false, 'the refusal accepted nothing');
+});
+
+test('the corrective turn of an Orchestrator names the yield; an ordinary Task keeps the finish-only instruction', async t => {
+  const pod = await createTaskPod(t, { parentEvents: readyTransport() });
+  const parent = await orchestratorTask(pod);
+  pod.docs.set(`pi.live:${parent.conversationId}`, { tools: [{ taskId: 'child-call' }] });
+  const createTask = pod.tasks.orchestrator.tools.find(tool => tool.name === 'create_task');
+  await createTask.execute({ title: 'Child', task: 'work' }, toolApi(pod, parent.conversationId, 'child-call'), {});
+
+  pod.pi.settle(pod.document(parent.taskId).submissionId, { status: 'done' });
+  const correctiveAdmissions = () => {
+    const found = pod.pi.admissions.filter(admission => /corrective-1$/.test(admission.requestId));
+    return found.length ? found : undefined;
+  };
+  const orchestratorCorrective = await until(correctiveAdmissions, 'the Orchestrator corrective admission');
+  assert.equal(orchestratorCorrective.length, 1, 'one corrective turn replaced the run that ended bare');
+  assert.match(orchestratorCorrective[0].content, /Call the finish tool now/);
+  assert.match(orchestratorCorrective[0].content, /wait_for_children/,
+    'the only other legal move a parent with a running child has is the yield, so the corrective has to name it');
+
+  // An ordinary Task cannot yield, so its corrective is exactly the finish instruction it always was.
+  const plain = await createTaskPod(t);
+  const taskId = plain.createTask({ title: 'Plain', input: 'work', finishRequired: true });
+  const claimed = plain.claim();
+  assert.equal(claimed.id, taskId);
+  await plain.dispatch(claimed);
+  plain.pi.settle(plain.row(taskId).admitted_submission_id, { status: 'done' });
+  const plainCorrective = await until(() => {
+    const found = plain.pi.admissions.filter(admission => /corrective-1$/.test(admission.requestId));
+    return found.length ? found : undefined;
+  }, 'the ordinary Task corrective admission');
+  assert.equal(plainCorrective.length, 1);
+  assert.doesNotMatch(plainCorrective[0].content, /wait_for_children/);
 });
