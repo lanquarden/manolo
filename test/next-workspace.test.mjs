@@ -604,12 +604,14 @@ test('the built Next export signs in and completes a fixture chat turn through t
   // Drop only the first status read. The real relay should receive one submission, and retry should read its same ID.
   await run(`(() => {
     const fetchForTest = window.fetch.bind(window);
-    window.turnRequests = { posts: 0, reads: [] };
+    window.turnRequests = { posts: 0, reads: [], usage: 0 };
     window.fetch = (input, init) => {
       const path = new URL(input, location.origin).pathname;
       if (path === '/api/turns' && init?.method === 'POST') window.turnRequests.posts++;
       if (path.startsWith('/api/turns/')) {
-        window.turnRequests.reads.push(path);
+        // A turn's token ledger is a different read of the same turn, not a second turn: the turn ID is the path's own.
+        if (path.endsWith('/usage')) window.turnRequests.usage++;
+        else window.turnRequests.reads.push(path);
         if (window.turnRequests.reads.length === 1) return Promise.reject(new TypeError('Simulated status interruption'));
       }
       return fetchForTest(input, init);
@@ -677,12 +679,12 @@ test('the built Next export signs in and completes a fixture chat turn through t
   assert.deepEqual(security, [], 'the page was served with a CSP that blocked part of it');
 });
 
-test('Next Chat rolls live tools up and reveals their full output on demand', {
+test('Next Chat keeps one status line for a turn and opens its calls, one row each, on demand', {
   timeout: 40_000,
   skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
 }, async t => {
   const queued = { name: 'read', status: 'pending' };
-  const bash = { name: 'bash', status: 'running' };
+  const shell = { name: 'shell', status: 'running' };
   const live = (tools, turns = 1) => ({ status: 'pending', activity: 'running', live: { tools, turns } });
   const output = 'older line\n' + 'wide '.repeat(200) + '\n<img src=x>\n';
   let result = { status: 'pending', activity: 'queued' };
@@ -731,58 +733,96 @@ test('Next Chat rolls live tools up and reveals their full output on demand', {
   await run(`document.querySelector('#chat-panel textarea').focus()`);
   await command('Input.insertText', { text: 'Watch some tools' });
   await run(`document.querySelector('#chat-panel button[type="submit"]').click()`);
-  await wait(`document.querySelector('#chat-panel [role="log"]').innerText.includes('Queued.')`, 'queued fallback is missing');
 
-  const group = `document.querySelector('#chat-panel details.tool-activity')`;
-  const summary = `${group}?.querySelector(':scope > summary')`;
-  const cards = `${group}.querySelectorAll('details.tool-card')`;
-  const toolOutput = `${cards}[0].querySelector('[aria-label="Tool output"]')`;
-  result = live([bash, queued]);
-  await wait(`${summary}?.innerText.includes('Waiting for output')`, 'running tool did not replace the queued fallback');
-  assert.equal(await run(`${group}.open`), false);
-  assert.match(await run(`${summary}.innerText`), /bash\s*· running · ~\d+s\s*· 1 queued/);
-  await wait(`/~[1-9]\\d*s/.test(${summary}.innerText)`, 'elapsed time did not tick without new output');
+  // One line owns the turn's state, and it says the state in words rather than a sentence with a full stop.
+  await wait(`document.querySelector('#chat-panel [role="log"]').innerText.includes('Queued')`, 'the queued line is missing');
+  const line = `document.querySelector('#chat-panel [data-activity-line]')`;
+  const summary = `${line}?.querySelector(':scope > summary')`;
+  const rows = `${line}.querySelectorAll('[data-activity-row]')`;
+  const firstRow = `${rows}[0]`;
+  const toolOutput = `${firstRow}.querySelector('[aria-label="Tool output"]')`;
+  assert.equal(await run(`Boolean(${summary})`), false, 'a queued turn has nothing to open, so it has no disclosure');
+  assert.match(await run(`${line}.innerText`), /waiting for the worker/);
 
-  result = live([{ ...bash, output }, { ...queued, status: 'running', output: 'reading' }]);
-  await wait(`${summary}?.innerText.includes('<img src=x>')`, 'rolling tail did not update');
+  result = live([shell, queued]);
+  await wait(`${summary}?.innerText.includes('Running')`, 'the running line did not replace the queued one');
+  assert.equal(await run(`${line}.open`), false, 'a live turn starts folded');
+  // The line names the call and its key info, and shows that call's last two output lines rather than a growing log.
+  assert.match(await run(`${summary}.innerText`), /Running/);
+  assert.match(await run(`${summary}.innerText`), /2 calls/);
+  assert.match(await run(`${summary}.innerText`), /shell/);
+  // The elapsed clock ticks without new output, the same way the tool cards' did.
+  const before = await run(`${summary}.innerText`);
+  await sleep(1300);
+  const after = await run(`${summary}.innerText`);
+  assert.notEqual(after, before, 'the elapsed clock did not tick');
+  assert.match(after, /\d+s/, 'the usage carries no clock');
+  assert.equal(await run(`${line}.querySelectorAll('[data-activity-row]').length`), 2, 'both calls of the round are listed');
+
+  result = live([{ ...shell, output }, { ...queued, status: 'running', output: 'reading' }]);
+  await wait(`${summary}?.innerText.includes('<img src=x>')`, 'the rolling tail did not update');
   const tail = `${summary}.querySelector('.tool-output-tail')`;
   assert.equal(await run(`${tail}.children.length`), 2);
+  // The tail is text: an image tag in a tool's output is never rendered, and the oldest line has rolled away.
   assert.equal(await run(`${tail}.textContent.includes('older line') || Boolean(${tail}.querySelector('img'))`), false);
-  assert.match(await run(`${summary}.innerText`), /\+1 running/);
-  assert.equal(await run(`${group}.getBoundingClientRect().right <= innerWidth`), true, 'long output made the phone layout overflow');
+  assert.equal(await run(`${line}.getBoundingClientRect().right <= innerWidth`), true, 'long output made the phone layout overflow');
+
+  // Opening the line shows one row per call, in start order, each with the call's own right-aligned time.
   await run(`${summary}.click()`);
   assert.equal(await run(`${tail}.checkVisibility()`), false, 'the summary does not repeat the expanded running preview');
-  assert.equal(await run(`${cards}[0].open || ${cards}[1].open`), false);
-  assert.ok(await run(`${cards}[1].querySelector('summary').innerText.includes('reading')`));
-  await run(`${cards}[0].querySelector('summary').click()`);
+  assert.equal(await run(`${rows}.length`), 2);
+  assert.match(await run(`${firstRow}.innerText`), /shell/);
+  assert.match(await run(`${rows}[1].innerText`), /read/);
+  assert.equal(await run(`${firstRow}.open || ${rows}[1].open`), false, 'rows start folded inside the list');
+
+  // Opening one row shows its key info and the whole output, not the tail.
+  await run(`${firstRow}.querySelector('summary').click()`);
   assert.equal(await run(`${toolOutput}.textContent`), output);
-  result = live([{ ...bash, output: 'new round, same tool' }], 2);
-  await wait(`${cards}[0]?.querySelector('summary').innerText.includes('new round, same tool')`, 'the next round did not replace the live slots');
-  assert.equal(await run(`${cards}[0].open`), false, 'details for an old tool must not open a new same-name slot');
+  assert.match(await run(`${firstRow}.innerText`), /shell/);
+  // Fold it again: the line's own second and third lines only belong to the folded state.
+  await run(`${line}.open = false`);
+
+  // A new model turn keeps the finished round in the same flat list: no per-round group, no vanished calls.
+  result = live([{ ...shell, output: 'new round, same tool' }], 2);
+  await wait(`${rows}.length === 3`, 'the finished round was dropped when the next one started');
+  // The row the owner opened is still that row, and the new round's row starts folded rather than inheriting its state.
+  assert.equal(await run(`${firstRow}.open`), true, 'the opened row closed itself when the next round started');
+  assert.equal(await run(`${rows}[2].open`), false, "a new row must not inherit the state of the row above it");
+  // The usage counts every call of the turn, including the retained round's.
+  assert.match(await run(`${summary}.innerText`), /3 calls/);
+
   result = live([
-    { name: 'bash', status: 'ok', output: 'Retained result', diff: '+ change', durationMs: 1250 },
+    { name: 'shell', status: 'ok', output: 'Retained result', diff: '+ change', durationMs: 1250 },
     { ...queued, status: 'running', output: 'next tool' },
   ], 2);
-  await wait(`${summary}?.innerText.includes('read')`, 'the summary did not move to the next active tool');
-  await run(`${cards}[0].querySelector('summary').click()`);
-  assert.equal(await run(`${toolOutput}.innerText`), 'Retained result');
-  assert.equal(await run(`${cards}[0].querySelector('[aria-label="Tool diff"]').innerText`), '+ change');
+  await wait(`${summary}?.innerText.includes('read')`, 'the line did not move to the running call');
 
+  // A settled turn folds to one line: the word, then the usage, and no second line at all.
   result = { status: 'done', text: 'Tools finished.', tools: [
-    { name: 'bash', status: 'ok', output: 'Final bash output', durationMs: 1250 },
-    { name: 'read', status: 'error', output: 'Final error output' },
+    { name: 'shell', status: 'ok', args: JSON.stringify({ command: 'npm test' }), output: 'Final shell output', durationMs: 1250 },
+    { name: 'read', status: 'error', args: JSON.stringify({ path: 'docs/notes.md' }), output: 'Final error output' },
   ] };
-  await wait(`${summary}?.innerText.includes('2 tool calls')`, 'the settled tool list did not replace the live round');
-  assert.equal(await run(`${group}.open`), true, 'settling must preserve the group disclosure');
-  assert.match(await run(`${summary}.innerText`), /1 failed/);
+  await wait(`${summary}?.innerText.includes('Done')`, 'the settled line did not replace the live one');
+  assert.equal(await run(`${line}.open`), false, 'a settled turn starts folded, showing one line');
+  assert.equal(await run(`${rows}[0].checkVisibility()`), false);
+  assert.match(await run(`${summary}.innerText`), /2 calls · 1\.3s/);
+  // The failure is on its row, with its own tone, not in the line's word.
+  assert.equal(await run(`${rows}[1].querySelector('[role="img"]').getAttribute('data-status')`), 'failure');
+  await run(`${summary}.click()`);
+  await run(`${rows}[0].querySelector('summary').click()`);
+  assert.equal(await run(`${toolOutput}.innerText`), 'Final shell output');
+  // The row's key info is the command, not the arguments blob.
+  assert.match(await run(`${rows}[0].innerText`), /command: npm test/);
+  assert.equal(await run(`${rows}[0].innerText.includes('{"command"')`), false);
+
+  // A reload reads the same settled turn from history: still one line, still one row per call.
   await command('Page.reload');
-  await wait(`${summary}?.innerText.includes('2 tool calls')`, 'the history tool summary did not load');
-  assert.equal(await run(`${group}.open`), false, 'finished history must start collapsed');
+  await wait(`${summary}?.innerText.includes('Done')`, 'the history line did not load');
+  assert.equal(await run(`${line}.open`), false, 'finished history must start collapsed');
   assert.equal(await run(`${toolOutput}.checkVisibility()`), false);
   await run(`${summary}.click()`);
-  await run(`${cards}[0].querySelector('summary').click()`);
-  assert.equal(await run(`${toolOutput}.innerText`), 'Final bash output');
-  assert.match(await run(`${cards}[0].innerText`), /1250 ms/);
+  await run(`${rows}[0].querySelector('summary').click()`);
+  assert.equal(await run(`${toolOutput}.innerText`), 'Final shell output');
   assert.deepEqual(security, []);
 });
 

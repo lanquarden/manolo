@@ -53,13 +53,6 @@ export function chatUsageLine(usage?: TokenUsage, context?: ContextWindow): stri
 export const profileLabel = ({ model, thinkingLevel }: ModelDescriptor) =>
   `${model}${thinkingLevel ? ` · ${thinkingLevel}` : ""}`;
 
-// What a pending turn says about itself. The relay omits the activity on an older answer, which is still "pending".
-export function activityLabel(activity?: "queued" | "running"): string {
-  if (activity === "queued") return "Queued.";
-  if (activity === "running") return "Running.";
-  return "Reply pending.";
-}
-
 export function stepText(step: TurnUsageStep): string {
   const status = step.status === "error" ? " · Failed" : step.status === "aborted" ? " · Aborted" : "";
   return `${step.model}${status} — ${usageText(step.usage)}`;

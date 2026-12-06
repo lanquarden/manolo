@@ -2,9 +2,10 @@
 // network, so the merge rules below read as the rules they are: history is authoritative about settled turns, a snapshot
 // never demotes a reply this page already read, and an in-page turn the relay has not projected yet keeps its place.
 
-import type { HistoryTurn, Live, Tool, TurnReply } from "@/features/chat/api";
+import type { HistoryTurn, Live, Tool, TurnReply, TurnUsage } from "@/features/chat/api";
 import { HISTORY_LIMIT } from "@/features/chat/api";
 import type { PromptImage } from "@/features/chat/attachments";
+import { nextPriorTools } from "@/features/chat/activity";
 
 export type Turn = {
   id: string;
@@ -19,6 +20,13 @@ export type Turn = {
   reply?: string;
   tools?: Tool[];
   live?: Live;
+  // The calls of rounds this screen already watched. The relay projects only the current round's tools, so a finished
+  // round would vanish the moment the model starts again; keeping them here is what lets the Chat status line list every
+  // call of the turn in one flat list, in start order.
+  priorTools?: Tool[];
+  // The turn's token ledger, once this screen has read it. The status line shows a token count only from here: it is the
+  // relay's own number, never an estimate.
+  usage?: TurnUsage;
   // A local-only sentence about this screen's own uncertainty (an unconfirmed submit, a reply it could not read). Cleared
   // as soon as the relay answers for the turn.
   note?: string;
@@ -53,6 +61,8 @@ export function replyPatch(turn: Turn, result: TurnReply): TurnPatch {
       tools: result.tools,
       activity: undefined,
       live: undefined,
+      // The settled reply carries the turn's whole transcript, so the retained rounds are no longer needed.
+      priorTools: undefined,
       note: undefined,
     };
   }
@@ -63,14 +73,18 @@ export function replyPatch(turn: Turn, result: TurnReply): TurnPatch {
       tools: result.tools,
       activity: undefined,
       live: undefined,
+      priorTools: undefined,
       note: undefined,
     };
   }
+  const live = result.live ?? turn.live;
   return {
     status: "pending",
     relayConfirmed: true,
     activity: result.activity ?? turn.activity,
-    live: result.live ?? turn.live,
+    live,
+    // The calls of rounds this screen already watched, kept in start order for the Chat status line's flat list.
+    priorTools: nextPriorTools({ ...(turn.priorTools !== undefined && { priorTools: turn.priorTools }), ...(turn.live !== undefined && { previousLive: turn.live }), ...(live !== undefined && { nextLive: live }) }),
   };
 }
 
