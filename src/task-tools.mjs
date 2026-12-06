@@ -51,6 +51,10 @@ export const TASK_WAIT_TOOL = 'wait_for_children';
 export const TASK_WAIT_EXTENSION = 'manolo-task-wait';
 export const TASK_TOOL_NAMES = [...TASK_ORCHESTRATOR_TOOLS, ...TASK_WORKER_TOOLS];
 const CORRECTIVE_TEXT = 'You ended this Task without calling finish. Call the finish tool now with a concise summary of the work and the verification you performed. Do not start new work unless it is needed to make finish valid. A second final message without finish fails this Task.';
+// The same instruction for an Orchestrator. A parent with a child still running cannot finish - the ledger refuses a
+// summary of an outcome its children have not reached - so the corrective names the yield as the other legal move instead
+// of ordering a call that can only be refused.
+const CORRECTIVE_WAIT_TEXT = ' You started child work: if what remains is a child\'s outcome, call wait_for_children as the only tool call of this round instead of finish, and finish when the children are done.';
 
 export const TASK_PARENT_RULES = '\n\nYou can create durable Tasks with create_task. A Task keeps its own identity and runs in a separate pod session; it can wait for a person in Inbox without blocking this conversation. Use create_task for delegated work the user should be able to follow, list_tasks and get_task to read status, and cancel_task to stop one. Task notifications also arrive in this conversation; do not poll to learn that input is needed.';
 // The one text every Task child receives, whatever Blueprint is pinned. Routing belongs here, not in a Blueprint and not
@@ -793,6 +797,15 @@ export function installTasks(registry, {
         if (after?.finishAccepted) {
           return remember({ replay: true, summary: after.finishSummary ?? summary, evidence: after.handoff });
         }
+        // A parent with unfinished children is not a stale fence: the ledger refused because the work this Task started is
+        // still running, and the yield is the other legal move. Reporting that reason is what lets the model take it.
+        if (error?.code === 'children_pending') {
+          return toolResult({
+            error: `${error.message}. If what remains is that child's outcome, call wait_for_children as the only tool call of this round; finish once the children are done.`,
+            code: 'children_pending',
+            children: error.children,
+          }, true);
+        }
         return toolResult({ error: 'This finish was refused; this execution is no longer current or the Task is terminal.' }, true);
       }
       return remember({ summary, evidence });
@@ -956,6 +969,20 @@ export function installTasks(registry, {
     }, context);
   }
 
+  // The corrective is the only instruction a bare final earns, so it has to name every legal move the Task actually has.
+  // The ledger's own answer here is the pinned snapshot: an Orchestrator whose remaining work is a child's outcome cannot
+  // finish while that child runs, so it is told about the yield too. Every other Task keeps the finish-only text.
+  function correctiveText(taskId) {
+    let orchestrator = false;
+    try {
+      const snapshot = store.task(taskId)?.blueprint_snapshot;
+      orchestrator = snapshot ? JSON.parse(snapshot)?.orchestrator === true : false;
+    } catch {
+      orchestrator = false;
+    }
+    return orchestrator ? `${CORRECTIVE_TEXT}${CORRECTIVE_WAIT_TEXT}` : CORRECTIVE_TEXT;
+  }
+
   // Exactly one durable corrective turn per execution: a bare final turn is never success, and a second one fails the
   // Task instead of restarting the child in a loop. The counter lives in the execution document, so a worker restart
   // continues the same Task and session rather than granting a fresh corrective.
@@ -980,7 +1007,7 @@ export function installTasks(registry, {
       if (!store.admissionTarget({ taskId, executionId }).allowed) return undefined;
       const next = (execution.run ?? 1) + 1;
       const id = await conversation.admit(tx, {
-        type: 'input', content: CORRECTIVE_TEXT, requestId: `task-${taskId}-${executionId}-corrective-1`, whenBusy: 'reject',
+        type: 'input', content: correctiveText(taskId), requestId: `task-${taskId}-${executionId}-corrective-1`, whenBusy: 'reject',
       });
       await configure(tx, before.conversationId, { compaction: null });
       execution.correctives = 1;
@@ -1382,6 +1409,11 @@ export function installTasks(registry, {
       // The child's extension set is the worker's, plus the orchestrator's own registration only when this verified snapshot
       // explicitly lists create_task. Nothing else of that extension is installed or enabled here.
       const extensions = tools?.some(tool => tool.name === 'create_task') ? [worker, orchestrator] : [worker];
+      // The yield is its own extension, so selecting it is part of the same decision as resolving it into `tools`: Pi
+      // offers the model the tools of the extensions a conversation selected, and a `modelTools` name from an extension
+      // this conversation never selected is dropped without an error. A resolved wait that is not selected here is a
+      // Blueprint tool the model is told about in its instructions and cannot call.
+      if (waitExtension && tools?.some(tool => tool.name === TASK_WAIT_TOOL)) extensions.push(waitExtension);
       const memoryNamespace = memini?.enabled ? blueprint?.memoryNamespace : undefined;
       if (memoryNamespace !== undefined) extensions.push(memini.extension);
       conversationId = await harness.commit(async tx => {
