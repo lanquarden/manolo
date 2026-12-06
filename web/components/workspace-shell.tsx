@@ -385,7 +385,7 @@ export function WorkspaceShell() {
     </aside>
   );
 
-  return <div className="workspace-shell">
+  return <div className="workspace-shell" data-freshness={freshness}>
     <header className="workspace-mobile-header">
       <Button ref={menuButton} className="size-11" variant="ghost" size="icon-lg" type="button"
         aria-label="Open workspace menu" aria-haspopup="dialog" aria-controls="workspace-menu" aria-expanded={mobile && menuOpen}

@@ -354,16 +354,33 @@ export function TasksPanel({
   // re-reads the first page it shows. The 4 s active-work poll that used to run here is gone with it - the reason it
   // existed (a list that could not hear about a child's claim) is the reason the stream exists.
   const live = events?.healthy === true;
+  // A retained panel behind another tab is *marked*, not read: one coordinator reads what the owner is looking at, and a
+  // panel that is not shown re-reads once when it is. That keeps a hidden Tasks panel from issuing a list GET per commit.
+  const markedDirty = useRef(false);
   useEffect(() => {
     if (!events) return;
     return events.subscribe((topics) => {
       if (!topics.includes("tasks")) return;
+      if (!visible) {
+        markedDirty.current = true;
+        return;
+      }
       void loadTasks({ background: true });
       // Only the selected detail is re-read about a Task topic, and only while it is on screen: the stream carries no IDs.
       const selected = selectedIdRef.current;
       if (selected) void loadDetail(selected);
     });
-  }, [events, loadDetail, loadTasks]);
+  }, [events, loadDetail, loadTasks, visible]);
+
+  // Entry/re-entry, and the foreground catch-up the shell fans out as a whole-vector invalidation: a panel that was marked
+  // reads once, so it never shows a list it was already told had moved.
+  useEffect(() => {
+    if (!visible || !markedDirty.current) return;
+    markedDirty.current = false;
+    void loadTasks({ background: true });
+    const selected = selectedIdRef.current;
+    if (selected) void loadDetail(selected);
+  }, [visible, loadDetail, loadTasks]);
 
   // One poll, two duties. While the stream is healthy there is none: a visible tab relies on invalidations, and a tab that
   // has active work is no exception. Without a stream - missing, refused, disconnected - the panel falls back to the

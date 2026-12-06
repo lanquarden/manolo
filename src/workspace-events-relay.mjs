@@ -111,6 +111,15 @@ export function createRelayEvents({
       upstream.vector = { ...frame.revisions };
       hub.publish(key, frame.topics);
     }
+    // A **clean** end of the worker's body, with no reset to explain it: the pod hung up (a drain that closed its listener, a
+    // proxy that ended the response, a socket that went away between two frames). The loop above simply finished, so there is
+    // nothing more to read - and a browser left attached would stay `live` with no upstream behind it until its own rotation,
+    // which is exactly the silence this guard removes. Every subscriber is told to reset and reconnect, and the last one
+    // leaving frees the (already dead) upstream; the reconnect opens a new one.
+    if (upstream.controller.signal.aborted) return;
+    upstream.error = 'upstream ended';
+    settleReady();
+    hub.closeFor(key, 'upstream');
   }
 
   function ensureUpstream(key, owner) {

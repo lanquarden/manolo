@@ -68,13 +68,16 @@ export function createStreamHub({
   const registry = createStreamRegistry({ maxPerScope, maxTotal });
   const streams = new Set();
 
-  function write(stream, frame) {
+  function write(stream, frame, { final = false } = {}) {
     if (stream.closed) return;
     // A payload the contract does not allow is the far end's mistake. This writer never sends it, and a body that grew past
     // the bound is turned into a reset rather than forwarded.
     const text = frameText(frame);
-    if (text.length > MAX_FRAME_BYTES) return end(stream, 'invalid');
-    if ((stream.res.writableLength ?? 0) > maxPendingBytes) return end(stream, 'slow');
+    if (!final && text.length > MAX_FRAME_BYTES) return end(stream, 'invalid');
+    // A reader that has stopped draining is not given more, not even a reset: the frame that retires it is written by
+    // `end` with `final`, which skips this check. Without that flag `write` -> `end` -> `write` would recurse until the stack
+    // ran out, which is the one failure mode a slow consumer must never be able to cause in this process.
+    if (!final && (stream.res.writableLength ?? 0) > maxPendingBytes) return end(stream, 'slow');
     try {
       stream.res.write(text);
     } catch {
@@ -96,7 +99,8 @@ export function createStreamHub({
 
   function end(stream, reason) {
     if (stream.closed) return;
-    write(stream, resetFrame(reason));
+    // The one frame a reader that is not keeping up still receives: it tells it to reconnect and read a fresh baseline.
+    write(stream, resetFrame(reason), { final: true });
     detach(stream);
   }
 

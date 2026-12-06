@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  DEGRADED_COUNTS_POLL_MS, DEGRADED_INBOX_POLL_MS, DEGRADED_TASKS_POLL_MS, EVENT_TOPICS, MAX_EVENT_BYTES,
-  createWorkspaceFreshness, parseEventFrame, readEventStream,
+  DEGRADED_COUNTS_POLL_MS, DEGRADED_INBOX_POLL_MS, DEGRADED_TASKS_POLL_MS, DIRTY_WINDOW_MS, EVENT_TOPICS,
+  MAX_EVENT_BYTES, createWorkspaceFreshness, parseEventFrame, readEventStream,
 } from '../web/features/workspace/events.ts';
 
 // The browser's freshness state machine, driven without a browser: an injected clock, an injected stream and an injected
@@ -66,9 +66,16 @@ function harness({ visible = true, expired = false, connect } = {}) {
       // The default: a stream that stays open until the test ends it, and reports ready at once.
       return new Promise(resolve => {
         const stream = {
-          signal, onFrame, ended: resolve,
-          ready: (revisions = { tasks: 1 }) => onFrame({ type: 'ready', epoch: 'epoch-abc12345', revisions: { tasks: 0, inbox: 0, questions: 0, notes: 0, ...revisions } }),
-          dirty: topics => onFrame({ type: 'dirty', topics, revisions: { tasks: 1, inbox: 0, questions: 0, notes: 0 } }),
+          signal, onFrame, ended: resolve, epoch: 'epoch-abc12345',
+          vector: { tasks: 0, inbox: 0, questions: 0, notes: 0 },
+          ready(revisions = { tasks: 1 }) {
+            this.vector = { ...this.vector, ...revisions };
+            onFrame({ type: 'ready', epoch: this.epoch, revisions: this.vector });
+          },
+          dirty(topics, revisions) {
+            if (revisions) this.vector = { ...this.vector, ...revisions };
+            onFrame({ type: 'dirty', topics, revisions: this.vector });
+          },
           reset: reason => onFrame({ type: 'reset', reason }),
           end: () => resolve(),
         };
@@ -83,7 +90,7 @@ function harness({ visible = true, expired = false, connect } = {}) {
     watchOnline: listener => { online.add(listener); return () => online.delete(listener); },
     expired: () => expired,
     random: () => 0.5,
-    dirtyWindowMs: 250,
+    dirtyWindowMs: DIRTY_WINDOW_MS,
     initialBackoffMs: 1_000,
     maxBackoffMs: 60_000,
     timers: clock,
@@ -160,7 +167,7 @@ test('a healthy stream: one baseline, coalesced dirty batches, one trailing batc
   run.streams[0].dirty(['inbox']);
   run.streams[0].dirty(['tasks']);
   assert.deepEqual(run.dirty, [], 'nothing is delivered before the window closes');
-  await run.clock.advance(250);
+  await run.clock.advance(DIRTY_WINDOW_MS);
   assert.deepEqual(run.dirty, [['tasks', 'inbox']], 'a burst is one batch, in vocabulary order');
 
   // A change that arrives inside a pending batch joins it - there is no batch that can drop a topic - and one that arrives
@@ -168,10 +175,10 @@ test('a healthy stream: one baseline, coalesced dirty batches, one trailing batc
   run.streams[0].dirty(['questions']);
   await run.clock.advance(100);
   run.streams[0].dirty(['notes']);
-  await run.clock.advance(150);
+  await run.clock.advance(DIRTY_WINDOW_MS - 100);
   assert.deepEqual(run.dirty.at(-1), ['questions', 'notes'], 'a change inside the window is in that batch, never lost');
   run.streams[0].dirty(['inbox']);
-  await run.clock.advance(250);
+  await run.clock.advance(DIRTY_WINDOW_MS);
   assert.deepEqual(run.dirty.at(-1), ['inbox'], 'and a later change is its own batch');
 
   // Heartbeats are not changes, and neither is anything else while the tab is idle.
@@ -182,28 +189,65 @@ test('a healthy stream: one baseline, coalesced dirty batches, one trailing batc
   assert.equal(run.attempts(), 1, 'no reconnect while the stream is open');
 });
 
-test('a reset reads a fresh baseline, and a rotation reattaches at once', async () => {
+test('a rotation costs one batch, not three, and the handshake that follows reads nothing', async () => {
   const run = harness();
   run.coordinator.start();
   await run.clock.advance(0);
-  run.streams[0].ready();
+  run.streams[0].ready({ tasks: 1 });
   await run.clock.advance(0);
+  assert.deepEqual(run.baselines, ['ready']);
 
+  // The server's planned close: a reset that names the rotation, then the socket ending. A reset is not itself a read any
+  // more - the catch-up read happens once, when the stream is known to have ended.
   run.streams[0].reset('rotate');
   await run.clock.advance(0);
-  assert.deepEqual(run.baselines, ['ready', 'reset'], 'a reset is a fresh baseline');
-
-  // The server closes the rotated stream; the tab reattaches immediately, because a rotation is a planned close.
+  assert.deepEqual(run.baselines, ['ready'], 'a reset reads nothing by itself');
   run.streams[0].end();
   await run.clock.advance(0);
+  assert.deepEqual(run.baselines, ['ready', 'reconnect'], 'exactly one catch-up read for the closed stream');
   assert.equal(run.states.at(-1), 'degraded');
+
+  // The tab reattaches at once, because a rotation is a planned close rather than a failure.
   await run.clock.advance(60);
   assert.equal(run.attempts(), 2, 'a rotation reattaches without a backoff');
-  run.streams[1].ready();
+  run.streams[1].ready({ tasks: 1 });
   await run.clock.advance(0);
   assert.equal(run.coordinator.healthy(), true);
-  assert.equal(run.baselines.filter(reason => reason === 'reconnect').length, 1,
-    'one reconnect catch-up read for the tab that was live');
+  // The handshake reports the vector this tab has just read, in the same epoch: nothing committed, so nothing is re-read.
+  assert.deepEqual(run.baselines, ['ready', 'reconnect'], 'the handshake adds no second read after a rotation');
+});
+
+test('a handshake over a changed vector reads once, and a new epoch always does', async () => {
+  const run = harness();
+  run.coordinator.start();
+  await run.clock.advance(0);
+  run.streams[0].ready({ tasks: 1 });
+  await run.clock.advance(0);
+
+  // A commit landed while the stream was closing, so the vector the tab read against is behind the one the handshake reports.
+  run.streams[0].reset('rotate');
+  run.streams[0].end();
+  await run.clock.advance(0);
+  await run.clock.advance(60);
+  run.streams[1].ready({ tasks: 2 });
+  await run.clock.advance(0);
+  assert.deepEqual(run.baselines, ['ready', 'reconnect', 'ready'], 'a missed commit is read once on the handshake');
+
+  // A restart discards the cursor: the read belongs to the handshake that knows the new epoch's vector, and there is one.
+  const fresh = harness();
+  fresh.coordinator.start();
+  await fresh.clock.advance(0);
+  fresh.streams[0].ready({ tasks: 1 });
+  await fresh.clock.advance(0);
+  fresh.streams[0].reset('restart');
+  fresh.streams[0].end();
+  await fresh.clock.advance(0);
+  await fresh.clock.advance(1_000);
+  assert.deepEqual(fresh.baselines, ['ready'], 'a discarded cursor reads on the handshake, not twice');
+  fresh.streams[1].epoch = 'epoch-restarted-1';
+  fresh.streams[1].ready({ tasks: 1 });
+  await fresh.clock.advance(0);
+  assert.deepEqual(fresh.baselines, ['ready', 'reset'], 'a new epoch is a fresh baseline, once');
 });
 
 test('a failed attach degrades, backoff grows and jitters, and a tab that was never live does not re-read', async () => {

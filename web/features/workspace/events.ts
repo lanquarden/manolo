@@ -126,6 +126,11 @@ export async function readEventStream(
 
 export type FreshnessState = "idle" | "connecting" | "live" | "degraded";
 
+// The batch window. The design allows at most one authoritative batch per ~500 ms plus one trailing batch; the coordinator
+// implements exactly that one number, and `docs/workspace-events.md` records the measured commit-to-render latency it
+// leaves against the 1 s p95 target.
+export const DIRTY_WINDOW_MS = 500;
+
 export type BaselineReason = "ready" | "reset" | "reconnect" | "foreground" | "online" | "degraded";
 
 export type FreshnessOptions = {
@@ -157,9 +162,10 @@ export function createWorkspaceFreshness({
   connect, onBaseline, onDirty, onStateChange, isVisible = () => true,
   watchVisibility = noopWatch, watchOnline = noopWatch, expired = () => false, random = Math.random,
   timers = { setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: handle => clearTimeout(handle as ReturnType<typeof setTimeout>) },
-  // A batch at most every quarter second, with one trailing batch: a burst of commits is one read, and the read still
-  // lands inside the one-second target after the two hops before this one.
-  dirtyWindowMs = 250, initialBackoffMs = 1_000, maxBackoffMs = 60_000,
+  // A batch at most every half second, with one trailing batch: a burst of commits is one read, and the read still lands
+  // inside the one-second target after the two hops before this one. This is the design's own number ("at most one batch
+  // per ~500 ms plus a trailing batch"); see `docs/workspace-events.md` for the measured latency it leaves.
+  dirtyWindowMs = DIRTY_WINDOW_MS, initialBackoffMs = 1_000, maxBackoffMs = 60_000,
 }: FreshnessOptions) {
   let state: FreshnessState = "idle";
   let controller: AbortController | undefined;
@@ -171,6 +177,26 @@ export function createWorkspaceFreshness({
   const pending = new Set<EventTopic>();
   const stateListeners = new Set<(state: FreshnessState) => void>();
   let unsubscribers: Array<() => void> = [];
+  // The revision vector, and the epoch it belongs to, that the data this tab has asked for corresponds to. It is what lets
+  // a rotation cost one read instead of three: the handshake that follows a rotation reports the same vector, so the tab
+  // already has that state and re-reading it would be a read nobody asked for. The vector is durable and the epoch changes
+  // when the process that minted it restarts, so "same epoch, same vector" means "nothing committed since that read".
+  let cursor: EventRevisions | undefined;
+  let cursorEpoch: string | undefined;
+  let covered: EventRevisions | undefined;
+  let coveredEpoch: string | undefined;
+  // Whether the cursor is still usable. A reset that is not a planned close (a restart, an overflow, a slow reader, a frame
+  // this build does not speak) discards it, so the next handshake reads rather than compares - and the read reports the reset
+  // as its reason.
+  let discarded = false;
+  let pendingReason: BaselineReason = "ready";
+
+  function discardCursor() {
+    discarded = true;
+    pendingReason = "reset";
+    cursor = undefined;
+    cursorEpoch = undefined;
+  }
 
   function publish(next: FreshnessState) {
     if (state === next) return;
@@ -196,6 +222,19 @@ export function createWorkspaceFreshness({
   function drop() {
     controller?.abort();
     controller = undefined;
+  }
+
+  // One catch-up read, recorded as the state this tab now holds. Every caller is a moment at which the tab may have missed a
+  // commit, so the reason travels for a test and for an operator, and the vector it read against is the last one a frame
+  // reported.
+  function catchUp(reason: BaselineReason) {
+    onBaseline(reason);
+    covered = cursor === undefined ? undefined : { ...cursor };
+    coveredEpoch = cursorEpoch;
+  }
+
+  function sameVector(a: EventRevisions | undefined, b: EventRevisions): boolean {
+    return a !== undefined && EVENT_TOPICS.every(topic => a[topic] === b[topic]);
   }
 
   function scheduleReconnect(fast: boolean, delayMs?: number) {
@@ -228,45 +267,81 @@ export function createWorkspaceFreshness({
     publish("connecting");
     let rotated = false;
     let sawReady = false;
+    // The stream was ended by this tab (an unparsable frame), so its own abort is not a disconnect somebody else caused.
+    let endedByUs = false;
+    const established = () => wasLive || sawReady;
     try {
       await connect(own.signal, frame => {
         if (own.signal.aborted) return;
-        if (frame === undefined) { rotated = true; drop(); return; }
+        if (frame === undefined) {
+          // Not this contract: the cursor cannot be trusted, so it is discarded and the stream ends. The reattach waits on the
+          // same ladder every other failure uses - a peer that keeps answering garbage must not become a 20 Hz reconnect loop.
+          discardCursor();
+          endedByUs = true;
+          own.abort();
+          return;
+        }
         if (frame.type === "ping") return;
         if (frame.type === "reset") {
-          // The cursor is not usable: discard it, read a fresh baseline, and let the connection end.
+          // A rotation or a drain is a planned close: the vector is durable and the epoch is unchanged, so the tab keeps the
+          // cursor it has and the next handshake decides by comparison whether anything needs reading. Any other reset is a
+          // gap - a restart, an overflow, a slow reader - and that cursor is thrown away.
           rotated = frame.reason === "rotate";
-          onBaseline("reset");
+          if (!rotated && frame.reason !== "drain") discardCursor();
           return;
         }
         if (frame.type === "ready") {
-          if (!sawReady) {
-            sawReady = true;
-            attempt = 0;
-            publish("live");
-            onBaseline("ready");
+          if (sawReady) return;
+          sawReady = true;
+          attempt = 0;
+          publish("live");
+          // The one baseline this tab needs is the one that fills it: a handshake that reports the state this tab already read
+          // (the same epoch, the same vector) asks for nothing, which is what leaves a rotation with a single catch-up read.
+          if (!discarded && coveredEpoch === frame.epoch && sameVector(covered, frame.revisions)) {
+            cursor = { ...frame.revisions };
+            cursorEpoch = frame.epoch;
+            return;
           }
+          cursor = { ...frame.revisions };
+          cursorEpoch = frame.epoch;
+          catchUp(pendingReason);
+          discarded = false;
+          pendingReason = "ready";
           return;
         }
+        // A `dirty` frame restates the whole vector, so the cursor always describes this stream - including when it is used
+        // for the comparison above.
+        cursor = { ...frame.revisions };
         noteDirty(frame.topics);
       });
       // The stream ended by itself (rotation, drain, a proxy that closed it). That is not an outage, but the tab is not live
       // until it reattaches - and it reads once now, because anything that changed while the stream was closing is not
       // going to be announced.
       if (controller === own) { controller = undefined; }
-      if (own.signal.aborted || stopped) return;
+      if (stopped) return;
+      // An abort this tab did not ask for is a visibility change, a stop or an `online` recheck: that path already owns what
+      // happens next, and re-scheduling here would give a hidden tab a timer.
+      if (own.signal.aborted && !endedByUs) return;
       publish("degraded");
       // A stream that was live and ended is the one case a reconnect catch-up is for: anything that changed while it was
       // closing is not going to be announced. An attempt that never reached `live` reads nothing here - the fallback's own
       // cadence is what keeps that tab current, and re-reading on every failed attempt would be a poll under another name.
-      if (wasLive || sawReady) onBaseline("reconnect");
-      scheduleReconnect(rotated);
+      // When the cursor was discarded the read belongs to the next handshake (which knows the new epoch and vector), so it is
+      // not taken twice.
+      if (established() && !discarded) catchUp("reconnect");
+      const delay = jitter(attempt);
+      // Only a planned close reattaches at once. Everything else - a drain, a 200 that only carried a reset, a peer that is not
+      // speaking this contract - climbs the ladder, so a relay with no worker behind it costs a handful of attempts a minute
+      // rather than one a second (and no read on any of them).
+      if (!rotated) attempt += 1;
+      scheduleReconnect(rotated, rotated ? undefined : delay);
     } catch {
       if (controller === own) controller = undefined;
-      if (own.signal.aborted || stopped) return;
+      if (stopped) return;
+      if (own.signal.aborted && !endedByUs) return;
       publish("degraded");
       // Only a tab that was live has something to catch up on (see above).
-      if (wasLive || sawReady) onBaseline("degraded");
+      if (established() && !discarded) catchUp("degraded");
       // The first retry waits the initial interval, then it doubles: the attempt counter is the number of failures already
       // behind this one.
       const delay = jitter(attempt);
@@ -287,8 +362,9 @@ export function createWorkspaceFreshness({
       return;
     }
     if (expired()) return;
-    // Becoming visible is a recheck, not a resume: one baseline read, then attach.
-    onBaseline("foreground");
+    // Becoming visible is a recheck, not a resume: one baseline read, then attach (and the handshake reads nothing more when
+    // it reports the vector that read already covered).
+    catchUp("foreground");
     void open();
   }
 
@@ -312,7 +388,7 @@ export function createWorkspaceFreshness({
       started = true;
       unsubscribers = [watchVisibility(onVisibility), watchOnline(() => {
         if (!isVisible() || expired()) return;
-        onBaseline("online");
+        catchUp("online");
         drop();
         timers.clearTimeout(reconnect);
         reconnect = undefined;

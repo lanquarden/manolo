@@ -12,6 +12,7 @@ import {
 import { createRelayEvents } from '../src/workspace-events-relay.mjs';
 import { frameText, readyFrame, dirtyFrame } from '../src/workspace-events-contract.mjs';
 import { readEventStream } from '../src/workspace-events-stream.mjs';
+import { createWorkspaceFreshness } from '../web/features/workspace/events.ts';
 import { createRevisionFeed } from '../src/workspace-revisions.mjs';
 
 // The relay's freshness stream, against a *real* upstream: a loopback pod that speaks the worker's frame schema, a real
@@ -333,4 +334,215 @@ test('an unreachable worker degrades the stream instead of hanging it', async t 
   assert.ok(seen.some(frame => frame.type === 'reset' && frame.reason === 'upstream'), JSON.stringify(seen));
   tab.controller.abort();
   await tab.frames.close();
+});
+
+test('a worker that hangs up cleanly never leaves a tab looking live: every stream resets and reconnects', async t => {
+  const pod = await startPod(t);
+  const relay = await startRelayStream(t, { pod, rotateMs: 5_000 });
+  const tab = await relay.open();
+  assert.equal(tab.response.status, 200);
+  const ready = await tab.frames.next();
+  assert.equal(ready.type, 'ready');
+  const seen = [];
+  // The pod's body ends with no reset frame: a drain that closed its listener, a proxy that ended the response. The relay's
+  // reader simply finishes, and a relay that treated that as "still live" would leave this tab with no upstream and no
+  // frames until its own rotation - the silence this guard exists to remove.
+  pod.closeSubscribers();
+  for (;;) {
+    const frame = await tab.frames.next(2_500).catch(() => undefined);
+    if (frame === undefined) break;
+    seen.push(frame);
+    if (frame.type === 'reset') break;
+  }
+  assert.ok(seen.some(frame => frame.type === 'reset' && frame.reason === 'upstream'),
+    `a clean upstream EOF resets the attached tab (${JSON.stringify(seen)})`);
+  tab.controller.abort();
+  await tab.frames.close();
+
+  // The reset is the whole recovery path: the tab reconnects, and that reconnect opens a *new* upstream, so the feed is live
+  // again without waiting for a rotation.
+  const subscriptionsBefore = pod.seen.length;
+  const again = await relay.open();
+  const second = await again.frames.next();
+  assert.equal(second.type, 'ready');
+  assert.ok(pod.seen.length > subscriptionsBefore, 'the reattach opened a fresh worker subscription');
+  again.controller.abort();
+  await again.frames.close();
+});
+
+test('a relay in front of a stopped worker costs a handful of attempts and no read in 20 s', async t => {
+  // The worker is not there: the relay answers 200, writes `reset(upstream)` and closes, exactly as it does when the pod is
+  // down. The browser's coordinator must treat that as a failure that climbs its ladder - not as a rotation it reattaches
+  // from at once, and not as a reason to read a baseline on every attempt.
+  const relay = await startRelayStream(t, { pod: { url: 'http://127.0.0.1:1' }, rotateMs: 5_000 });
+  const clock = fakeClock();
+  const attempts = [];
+  const baselines = [];
+  const states = [];
+  const coordinator = createWorkspaceFreshness({
+    connect: async (signal, onFrame) => {
+      attempts.push(clock.now());
+      const response = await fetch(`${relay.url}${WORKSPACE_EVENTS_PATH}`, {
+        headers: { accept: 'text/event-stream', cookie: `manolo_session=${SESSION}` },
+        redirect: 'manual', signal,
+      });
+      if (!response.ok) throw new Error(`stream answered ${response.status}`);
+      await readEventStream(response.body, onFrame, signal);
+    },
+    onBaseline: reason => baselines.push(reason),
+    onDirty: () => {},
+    onStateChange: state => states.push(state),
+    isVisible: () => true,
+    expired: () => false,
+    random: () => 0.5,
+    initialBackoffMs: 1_000,
+    maxBackoffMs: 60_000,
+    timers: clock,
+  });
+  coordinator.start();
+  // Every step is a simulated second; the small real wait lets the loopback round trip that the timer started finish before
+  // the next step, so the counting is about the coordinator's ladder and never about the machine.
+  for (let second = 0; second < 20; second++) {
+    await clock.advance(1_000);
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.ok(attempts.length >= 3, `the tab kept trying (${attempts.length})`);
+  assert.ok(attempts.length <= 6, `20 s of a stopped worker is a handful of attempts, not twenty (${attempts.length})`);
+  assert.deepEqual(baselines, [], 'and not one of them read the workspace');
+  assert.equal(coordinator.healthy(), false);
+  assert.equal(states.at(-1), 'degraded');
+  // The ladder is a ladder: the gap between attempts grows.
+  const gaps = attempts.slice(1).map((at, index) => at - attempts[index]);
+  assert.ok(gaps.at(-1) > gaps[0], `the retry interval grows (${JSON.stringify(gaps)})`);
+  coordinator.stop();
+  await clock.advance(0);
+  const settled = attempts.length;
+  await clock.advance(120_000);
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(attempts.length, settled, 'and a stopped coordinator asks for nothing more');
+});
+
+// A clock a test drives by hand: the coordinator's backoff arithmetic is asserted, not waited for. The `advance` helper lets
+// a callback's promise chain settle before the next timer runs, so the loopback request a timer starts is finished before the
+// next step counts an attempt.
+function fakeClock() {
+  let now = 0;
+  let nextId = 1;
+  const pending = new Map();
+  return {
+    now: () => now,
+    setTimeout(fn, ms) {
+      const id = nextId++;
+      pending.set(id, { at: now + ms, fn });
+      return id;
+    },
+    clearTimeout(id) { pending.delete(id); },
+    async advance(ms) {
+      const target = now + ms;
+      for (;;) {
+        const due = [...pending.entries()].filter(([, entry]) => entry.at <= target).sort((a, b) => a[1].at - b[1].at);
+        if (due.length === 0) break;
+        const [id, entry] = due[0];
+        pending.delete(id);
+        now = entry.at;
+        entry.fn();
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      now = target;
+      await new Promise(resolve => setImmediate(resolve));
+    },
+    pendingCount: () => pending.size,
+  };
+}
+
+test('a drain closes the attached streams with reset and aborts every upstream', async t => {
+  const pod = await startPod(t);
+  const relay = await startRelayStream(t, { pod, rotateMs: 10_000 });
+  const tab = await relay.open();
+  assert.equal((await tab.frames.next()).type, 'ready');
+  assert.equal(pod.subscriptions(), 1);
+  const seen = [];
+  // A draining relay closes instead of waiting for the stream to idle: the tab is told its cursor is over, and the worker's
+  // subscription goes with it.
+  relay.events.closeAll('drain');
+  for (;;) {
+    const frame = await tab.frames.next(2_000).catch(() => undefined);
+    if (frame === undefined) break;
+    seen.push(frame);
+    if (frame.type === 'reset') break;
+  }
+  assert.ok(seen.some(frame => frame.type === 'reset' && frame.reason === 'drain'), JSON.stringify(seen));
+  await tab.frames.close();
+  for (let attempt = 0; attempt < 80 && pod.subscriptions() !== 0; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.equal(pod.subscriptions(), 0, 'the drain freed the worker subscription');
+  assert.equal(relay.events.size(), 0);
+});
+
+test('two agents are two upstreams, and one agent\'s note never reaches the other agent\'s owner', async t => {
+  const podA = await startPod(t, { epoch: 'epoch-agent-a001' });
+  const podB = await startPod(t, { epoch: 'epoch-agent-b001' });
+  const dir = await mkdtemp(join(tmpdir(), 'manolo-relay-isolation-'));
+  const feed = createRevisionFeed({ epoch: mintEpoch() });
+  const store = openRelayStore(join(dir, 'relay.sqlite'), { feed });
+  const sessionA = 'session-token-owner-a';
+  const sessionB = 'session-token-owner-b';
+  const ownerA = { name: 'owner-a', agent: 'agent-a', via: 'cookie', token: sessionA };
+  const ownerB = { name: 'owner-b', agent: 'agent-b', via: 'cookie', token: sessionB };
+  const events = createRelayEvents({
+    agents: new Map([['agent-a', { url: podA.url, token: TOKEN }], ['agent-b', { url: podB.url, token: TOKEN }]]),
+    sessions: { resolve: token => (token === sessionA ? ownerA : token === sessionB ? ownerB : undefined) },
+    noteRevisions: store.revisions, noteFeed: feed, heartbeatMs: 60, rotateMs: 10_000,
+  });
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const cookie = /manolo_session=([^;]+)/.exec(req.headers.cookie ?? '')?.[1];
+    const owner = cookie === sessionA ? ownerA : cookie === sessionB ? ownerB : undefined;
+    if (url.pathname !== WORKSPACE_EVENTS_PATH || !owner) {
+      res.writeHead(404, { 'content-type': 'application/json' });
+      return res.end('{}');
+    }
+    events.attach(req, res, owner);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    events.dispose();
+    server.closeAllConnections();
+    server.close();
+    store.db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const open = async session => {
+    const controller = new AbortController();
+    const response = await fetch(`http://127.0.0.1:${server.address().port}${WORKSPACE_EVENTS_PATH}`, {
+      headers: { accept: 'text/event-stream', cookie: `manolo_session=${session}` }, redirect: 'manual', signal: controller.signal,
+    });
+    return { controller, frames: framesOf(response) };
+  };
+  const tabA = await open(sessionA);
+  const tabB = await open(sessionB);
+  assert.equal((await tabA.frames.next()).type, 'ready');
+  assert.equal((await tabB.frames.next()).type, 'ready');
+  // One upstream each, and neither worker is asked about the other owner.
+  assert.equal(podA.seen.at(-1).owner, 'owner-a');
+  assert.equal(podB.seen.at(-1).owner, 'owner-b');
+  assert.equal(events.upstreamCount(), 2);
+
+  // A note for agent B reaches owner B's stream and never owner A's: the note audience is the recipient agent.
+  store.inbox('peer', 'agent-b', 'for b only', 'note-b-1');
+  const heardB = await tabB.frames.nextState();
+  assert.deepEqual(heardB.topics, ['notes']);
+  assert.equal(heardB.revisions.notes, 1);
+  assert.equal(await tabA.frames.silent(200), true, 'owner A was never told about a note to agent B');
+
+  // A commit on agent A's own vector reaches A and not B.
+  podA.dirty(['tasks'], { tasks: 9, inbox: 1, questions: 0, notes: 0 });
+  const heardA = await tabA.frames.nextState();
+  assert.deepEqual(heardA.topics, ['tasks']);
+  assert.equal(heardA.revisions.tasks, 9);
+  assert.equal(await tabB.frames.silent(200), true, 'and owner B was not told about agent A\'s Task');
+  tabA.controller.abort(); tabB.controller.abort();
+  await tabA.frames.close(); await tabB.frames.close();
 });

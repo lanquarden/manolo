@@ -450,13 +450,28 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
 
   // The stream's invalidations: a committed Task item, question or note is the whole reason to re-read, and nothing else is.
   const live = events?.healthy === true;
+  // A retained panel behind another tab is *marked*, not read, and reads once on entry: the coordinator reads what the owner
+  // is looking at, so a hidden Inbox cannot issue a GET per commit.
+  const markedDirty = useRef(false);
   useEffect(() => {
     if (!events) return;
     return events.subscribe((topics) => {
-      if (!topics.some((topic) => topic === "inbox" || topic === "questions" || topic === "notes")) return;
+      if (!topics.some((topic) => topic === "inbox" || topic === "questions" || topic === "notes" || topic === "tasks")) return;
+      if (!visible) {
+        markedDirty.current = true;
+        return;
+      }
       void load({ silent: true, background: true });
     });
-  }, [events, load]);
+  }, [events, load, visible]);
+
+  // Entry/re-entry, and the shell's foreground catch-up: a panel that was marked reads once, so it never shows a card the
+  // feed already said had moved.
+  useEffect(() => {
+    if (!visible || !markedDirty.current) return;
+    markedDirty.current = false;
+    void load({ silent: true, background: true });
+  }, [visible, load]);
 
   // The degraded fallback: 10 s while this panel is the shown tab and the page is visible. A retained panel behind another
   // tab is not something the owner is looking at, so it issues no read; and while the stream is healthy there is no timer

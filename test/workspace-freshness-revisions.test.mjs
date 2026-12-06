@@ -218,8 +218,37 @@ test('every visible Task mutation moves its topic exactly once, and bookkeeping 
   taskChange('create second');
   assert.equal(store.cancel(scope, second, T0).task.status, 'cancelled');
   taskChange('cancel');
+  assert.deepEqual(heard.at(-1).topics, [TASKS_TOPIC], 'a Task with no Inbox item moves the list only');
   store.cancel(scope, second, T0);
   steady('cancel replay');
+
+  // A cancelled Task that holds the owner's open item closes it in the same commit, so the card cannot outlive its badge by a
+  // fallback interval: both topics, one announcement.
+  const third = harness.createTask({ key: 'create-third' });
+  taskChange('create third');
+  const thirdClaim = harness.claim();
+  assert.equal(thirdClaim.id, third);
+  taskChange('third claim');
+  assert.equal(store.recordAdmission({ taskId: third, executionId: thirdClaim.execution_id, submissionId: 'submission-3', now: T0 }), true);
+  taskChange('admission third');
+  const thirdItem = store.park({
+    taskId: third, executionId: thirdClaim.execution_id, kind: 'question', title: 'Still needed?',
+    body: 'Still needed?', key: 'i-third', submissionId: 'submission-3', now: T0,
+  });
+  itemChange('park third');
+  assert.equal(store.cancel(scope, third, T0).task.status, 'cancelled');
+  itemChange('cancel with an open item');
+  assert.deepEqual(heard.at(-1).topics, [TASKS_TOPIC, INBOX_TOPIC],
+    'a tombstone that closes an Inbox item announces both topics');
+  assert.equal(store.db.prepare('SELECT status FROM task_inbox_items WHERE id=?').get(thirdItem.itemId).status, 'cancelled');
+
+  // Discharging the abort debt moves the detail's `abortPending` and `stopConfirmedAt`, not the list row: `tasks`, once. A
+  // replay of a discharge that is no longer owed writes nothing and announces nothing.
+  assert.equal(store.dischargeAbort({ taskId: third, reason: 'aborted', now: T0 }), true);
+  taskChange('discharge abort');
+  assert.deepEqual(heard.at(-1).topics, [TASKS_TOPIC], 'a discharged abort is a Task detail change');
+  assert.equal(store.dischargeAbort({ taskId: third, reason: 'aborted', now: T0 }), false);
+  steady('discharge replay');
 
   // Nothing above published twice: every mutation that moved a topic announced exactly once, for this scope only.
   const visible = { tasks, inbox };
@@ -352,4 +381,87 @@ test('a ledger restarted on the same file reports the committed revision, and a 
   // The process that restarted mints a new epoch; a cursor from the old one is a reset, and the next ready carries this.
   const restarted = createRevisionFeed({ epoch: mintEpoch() });
   assert.notEqual(restarted.epoch, feed.epoch);
+});
+
+test('a cancelled parent announces the Inbox its child was holding, and a child-wait park and wake announce theirs', async t => {
+  const { feed, heard } = recordingFeed();
+  const harness = await createTaskLedgerHarness(t, { feed });
+  const store = harness.store;
+  const revisions = () => openRevisions(store.db).read(OWNER);
+  const ORCHESTRATOR = { id: 'orchestrator', revision: 'r1', orchestrator: true };
+  const pendingEvents = new Map();
+  // The child-wait boundary shares this ledger's publisher: its two visible writes are announced through it, in the same
+  // transaction, for the row's own owner.
+  const waits = store.waits;
+  assert.ok(waits, 'the ledger exposes its child-wait boundary');
+
+  const parent = store.create({
+    owner: OWNER, agent: 'agent', scope: harness.scope, originTurnId: 'turn', title: 'parent', input: 'parent',
+    blueprintSnapshot: ORCHESTRATOR, parentSessionId: 'conversation-1', key: 'create-parent', now: T0,
+  });
+  const parentClaim = store.claim(T0);
+  assert.equal(parentClaim.id, parent.id);
+  assert.equal(store.bindTaskSession({ taskId: parent.id, executionId: parentClaim.execution_id, sessionId: 'pi-1', now: T0 }), true);
+  assert.equal(store.recordAdmission({ taskId: parent.id, executionId: parentClaim.execution_id, submissionId: 'sub-parent', now: T0 }), true);
+  const child = store.create({
+    owner: OWNER, agent: 'agent', scope: harness.scope, originTurnId: 'turn', title: 'child', input: 'child',
+    parentSessionId: 'pi-1', key: 'create-child', now: T0,
+    parentExecution: { taskId: parent.id, executionId: parentClaim.execution_id, submissionId: 'sub-parent' },
+  });
+  const childClaim = store.claim(T0);
+  assert.equal(childClaim.id, child.id);
+  assert.equal(store.recordAdmission({ taskId: child.id, executionId: childClaim.execution_id, submissionId: 'sub-child', now: T0 }), true);
+  const item = store.park({
+    taskId: child.id, executionId: childClaim.execution_id, kind: 'report', title: 'Review this',
+    body: 'A report the owner has not read yet.', key: 'park-child', submissionId: 'sub-child', now: T0,
+  });
+
+  // Cancelling the parent cancels the child with it, and the child was holding the owner's open item: the tombstone is two
+  // topics, not the list alone.
+  const before = { ...revisions() };
+  assert.deepEqual(store.cancel(harness.scope, parent.id, T0).descendants, [child.id]);
+  assert.deepEqual(revisions(), { ...before, tasks: before.tasks + 1, inbox: before.inbox + 1 });
+  assert.deepEqual(heard.at(-1).topics, [TASKS_TOPIC, INBOX_TOPIC],
+    'the cascade closes a descendant item, so the Inbox moves with the tombstone');
+  assert.equal(store.db.prepare('SELECT status FROM task_inbox_items WHERE id=?').get(item.itemId).status, 'cancelled');
+
+  // A second family for the child-wait writes: arming is bookkeeping, the park is a visible waiting state, and the wake is a
+  // visible return to `queued`.
+  const orchestrator = store.create({
+    owner: OWNER, agent: 'agent', scope: harness.scope, originTurnId: 'turn', title: 'waiter', input: 'waiter',
+    blueprintSnapshot: ORCHESTRATOR, parentSessionId: 'conversation-2', key: 'create-waiter', now: T0,
+  });
+  const waitingClaim = store.claim(T0);
+  assert.equal(waitingClaim.id, orchestrator.id);
+  assert.equal(store.bindTaskSession({ taskId: orchestrator.id, executionId: waitingClaim.execution_id, sessionId: 'pi-2', now: T0 }), true);
+  assert.equal(store.recordAdmission({ taskId: orchestrator.id, executionId: waitingClaim.execution_id, submissionId: 'sub-wait', now: T0 }), true);
+  store.create({
+    owner: OWNER, agent: 'agent', scope: harness.scope, originTurnId: 'turn', title: 'grandchild', input: 'work',
+    parentSessionId: 'pi-2', key: 'create-grandchild', now: T0,
+    parentExecution: { taskId: orchestrator.id, executionId: waitingClaim.execution_id, submissionId: 'sub-wait' },
+  });
+
+  const armedAt = heard.length;
+  const armed = waits.armChildWait({ taskId: orchestrator.id, executionId: waitingClaim.execution_id, submissionId: 'sub-wait', key: 'wait', now: T0 });
+  assert.equal(armed.state, 'armed');
+  assert.equal(heard.length, armedAt, 'arming a wait changes nothing the owner reads');
+
+  const parkAt = revisions();
+  assert.equal(waits.completeChildWait({ taskId: orchestrator.id, executionId: waitingClaim.execution_id, submissionId: 'sub-wait', now: T0 }).state, 'waiting');
+  assert.deepEqual(revisions(), { ...parkAt, tasks: parkAt.tasks + 1 }, 'the park moved the Task list');
+  assert.deepEqual(heard.at(-1).topics, [TASKS_TOPIC], 'and announced it once, on `tasks`');
+  const parkedAt = heard.length;
+  waits.completeChildWait({ taskId: orchestrator.id, executionId: waitingClaim.execution_id, submissionId: 'sub-wait', now: T0 + 1 });
+  assert.equal(heard.length, parkedAt, 'a repeated completion of the same park writes nothing');
+
+  // A pending event wakes the parent: `waiting` -> `queued`, which the list and the counts show.
+  pendingEvents.set(orchestrator.id, [{ seq: 7 }]);
+  const beforeWake = revisions();
+  const promoted = waits.promoteChildWaits({ now: T0 + 2, pendingEvent: ({ taskId }) => pendingEvents.get(taskId) });
+  assert.deepEqual(promoted, [{ taskId: orchestrator.id, executionId: waitingClaim.execution_id, wakeSeq: 7 }]);
+  assert.deepEqual(revisions(), { ...beforeWake, tasks: beforeWake.tasks + 1 }, 'the wake moved the Task list');
+  assert.deepEqual(heard.at(-1).topics, [TASKS_TOPIC], 'and announced it once, on `tasks`');
+  const wokenAt = heard.length;
+  waits.promoteChildWaits({ now: T0 + 3, pendingEvent: ({ taskId }) => pendingEvents.get(taskId) });
+  assert.equal(heard.length, wokenAt, 'a wait that is already woken is never promoted twice');
 });

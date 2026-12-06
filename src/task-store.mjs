@@ -748,7 +748,8 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
 
   // The tombstone one row earns, which the single cancellation and the lineage cascade share. A Task that never had an
   // execution owes no abort; one that has an execution leaves the debt and names no lease, because the claim it recorded
-  // is the claim the tombstone ended.
+  // is the claim the tombstone ended. A row that held an open Inbox item closes it here, so the caller has to announce the
+  // Inbox too: the card leaves the Inbox in the same commit that empties its badge, never one topic behind it.
   function cancelRow(task, now) {
     const open = openItem.get(task.id);
     if (open) db.prepare(`UPDATE task_inbox_items SET status='cancelled', responded_at=? WHERE id=?`).run(iso(now), open.id);
@@ -756,7 +757,7 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
     db.prepare(`UPDATE task_ledger SET status='cancelled', execution_kind='start', resume_item_id=NULL, context=NULL,
       admission_pending=0, claim_at=NULL, claim_expires=NULL, next_at=0, blocked_reason=NULL,
       abort_pending=?, updated_at=? WHERE id=?`).run(owed, iso(now), task.id);
-    return owed;
+    return { owed, closedItem: open !== undefined };
   }
 
   // Cancelling a parent cancels the work it started, in the same transaction that writes its own tombstone: a child left
@@ -768,6 +769,7 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
     const cancelled = [];
     const seen = new Set([task.id]);
     const queue = [task];
+    let closedItem = false;
     while (queue.length > 0) {
       const current = queue.shift();
       const session = sessionIdentity(current.task_session_id);
@@ -776,14 +778,15 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
         if (seen.has(child.id)) continue;
         seen.add(child.id);
         if (TERMINAL.has(child.status)) continue;
-        cancelRow(child, now);
+        // A descendant can hold the owner's Inbox turn just as the cancelled Task can: its item closes with the tombstone.
+        if (cancelRow(child, now).closedItem) closedItem = true;
         addEvent.run(child.id, child.scope, 'outcome',
           `Task “${child.title}” was cancelled with its parent Task.`, iso(now));
         cancelled.push(child.id);
         queue.push(child);
       }
     }
-    return cancelled;
+    return { cancelled, closedItem };
   }
 
   // The parent-outcome boundary: the child terminal an Orchestrator yields for, read through the ledger's own lineage and
@@ -876,7 +879,7 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
   // The child-wait boundary beside the ledger (the Orchestrator's yield on work it started). It shares this handle and its
   // writes are immediate transactions on the same file; the event lookup is injected because the parent-event API is a
   // separate slice.
-  const waits = createChildWaits({ db, pendingEvent });
+  const waits = createChildWaits({ db, pendingEvent, publisher });
 
   return {
     db,
@@ -1598,16 +1601,18 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
         // A Task that never had an execution has nothing to abort, so it owes no debt. (The legacy `stop_pending` column is
         // not written again: `abort_pending` is the one fact this cancels, and nothing reads the other.) The claim lease
         // goes with the claim the cancellation ended: nothing may reclaim a row the owner has already stopped.
-        const owed = cancelRow(task, now);
+        const tombstone = cancelRow(task, now);
         addEvent.run(id, task.scope, 'outcome', `Task “${task.title}” was cancelled.`, iso(now));
         // The descendants commit with the parent's tombstone, so a child can never be started by a claim that reads a row
         // its parent has already stopped in the same file.
         const descendants = cancelDescendants(task, now);
-        // The tombstone is the visible terminal state of this Task and of every descendant it stopped.
-        publisher.bump(task.owner, TASKS_TOPIC);
+        // The tombstone is the visible terminal state of this Task and of every descendant it stopped; an Inbox item that
+        // closed with a tombstone is the Inbox's own change. Both topics move in this commit or the card outlives its badge.
+        publisher.bump(task.owner,
+          tombstone.closedItem || descendants.closedItem ? [TASKS_TOPIC, INBOX_TOPIC] : TASKS_TOPIC);
         return {
-          task: taskView(row.get(id), now), executionId: task.execution_id ?? null, abortPending: owed === 1,
-          ...(descendants.length > 0 && { descendants }),
+          task: taskView(row.get(id), now), executionId: task.execution_id ?? null, abortPending: tombstone.owed === 1,
+          ...(descendants.cancelled.length > 0 && { descendants: descendants.cancelled }),
         };
       });
     },
@@ -1623,10 +1628,18 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
     // `no_execution` are the definitive ones that can never be met again; anything else stays owed and is retried with a
     // local backoff. A definitive not-found is only ever recorded from Pi's own answer, never inferred from a caught error.
     dischargeAbort({ taskId, reason, now = Date.now() }) {
-      const changed = db.prepare(`UPDATE task_ledger SET abort_pending=0, stop_confirmed_at=?, abort_reason=?,
-        updated_at=? WHERE id=? AND status='cancelled' AND abort_pending=1`)
-        .run(iso(now), plain(reason, MAX_NOTE), iso(now), taskId);
-      return changed.changes === 1;
+      return transaction(() => {
+        const changed = db.prepare(`UPDATE task_ledger SET abort_pending=0, stop_confirmed_at=?, abort_reason=?,
+          updated_at=? WHERE id=? AND status='cancelled' AND abort_pending=1`)
+          .run(iso(now), plain(reason, MAX_NOTE), iso(now), taskId);
+        // Nothing was owed (a replay, or a row somebody else's discharge already confirmed): no write, no announcement.
+        if (changed.changes !== 1) return false;
+        // The detail the owner reads carries `abortPending` and `stopConfirmedAt`, so confirming the stop is a visible change
+        // of that detail even though the Task's status does not move.
+        const task = row.get(taskId);
+        if (task) publisher.bump(task.owner, TASKS_TOPIC);
+        return true;
+      });
     },
 
     // An abort that could not be completed yet stays owed; the retry is behind a local backoff so a dead conversation is

@@ -47,7 +47,12 @@ export async function workspaceChromium(t) {
       // browser's own list, not a promise the page's code keeps.
       if (method === 'Network.requestWillBeSent' && typeof params?.request?.url === 'string') {
         // The session id is kept: two tabs are two sessions, and "this tab opened a stream" is a question about one of them.
-        requests.push({ url: params.request.url, type: params.type ?? params.initiator?.type, sessionId: eventSession, at: Date.now() });
+        // The method is kept because "exactly one POST" is an assertion about how many writes the page made, not how many
+        // URLs match a pattern.
+        requests.push({
+          url: params.request.url, type: params.type ?? params.initiator?.type, method: params.request.method,
+          sessionId: eventSession, at: Date.now(),
+        });
       }
       waiting.get(id)?.(error ? new Error(error.message) : null, result);
       waiting.delete(id);

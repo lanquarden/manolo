@@ -9,9 +9,9 @@ import test from 'node:test';
 import { openInboxStore } from '../src/inbox-store.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
 import {
-  MAX_WORKER_STREAMS_PER_SCOPE, WORKER_EVENTS_PATH, mintEpoch,
+  MAX_STREAMS_PER_SCOPE, MAX_WORKER_STREAMS_PER_SCOPE, WORKER_EVENTS_PATH, mintEpoch,
 } from '../src/workspace-events-contract.mjs';
-import { readEventStream } from '../src/workspace-events-stream.mjs';
+import { createStreamHub, readEventStream } from '../src/workspace-events-stream.mjs';
 import { createWorkerEvents } from '../src/workspace-events-worker.mjs';
 import { createRevisionFeed, openRevisions } from '../src/workspace-revisions.mjs';
 
@@ -292,4 +292,98 @@ test('a disabled or skewed worker never answers a stream with a JSON body on the
 test('stream constants stay inside the design', () => {
   assert.equal(MAX_WORKER_STREAMS_PER_SCOPE, 4);
   assert.match(mintEpoch(), /^[A-Za-z0-9_-]{8,64}$/);
+});
+
+// The hub on its own, with a response object whose buffered bytes a test controls: this is the one path a *slow consumer*
+// takes, and it must never be able to make the process fail.
+function fakeResponse(t, { writableLength = 0 } = {}) {
+  const written = [];
+  const state = { ended: false, length: writableLength };
+  const res = {
+    writeHead() { return this; },
+    flushHeaders() {},
+    write(text) {
+      if (state.ended) throw new Error('write after end');
+      // A reader that is not draining keeps its backlog: the more this hub writes, the further behind it falls.
+      state.length += text.length;
+      written.push(text);
+      return false;
+    },
+    end() { state.ended = true; },
+    once() {},
+    get writableLength() { return state.length; },
+  };
+  return { res, written, state };
+}
+
+test('a slow reader is retired with one reset, not buffered and not a stack overflow', async t => {
+  const hub = createStreamHub({ maxPerScope: 2, maxTotal: 4, maxPendingBytes: 1_000, dirtyWindowMs: 1 });
+  const { res, written, state } = fakeResponse(t);
+  const attached = hub.attach({ res, scope: OWNER, cursor: () => ({ tasks: 1, inbox: 0, questions: 0, notes: 0 }), epoch: 'epoch-slow-0001' });
+  assert.equal(attached.ok, true);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(written.length, 1, 'the handshake was written');
+  // The socket stops draining. The next frame cannot be written, so the reader is retired: exactly one `reset`, and the slot
+  // is freed. The recursion this test exists for (`write` -> `end` -> `write` -> ...) would have thrown a RangeError here.
+  state.length = 2_000;
+  assert.doesNotThrow(() => hub.publish(OWNER, ['tasks']));
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(written.length, 2, `one reset and nothing else (${JSON.stringify(written.map(text => text.slice(0, 24)))})`);
+  assert.match(written[1], /"type":"reset"/);
+  assert.match(written[1], /"reason":"slow"/);
+  assert.equal(state.ended, true);
+  assert.equal(hub.size(), 0, 'the retired stream freed its slot');
+  assert.equal(hub.registry.sizeOf(OWNER), 0);
+});
+
+test('the process-wide cap is the design number, per scope and in total', () => {
+  // Four per owner+agent and thirty-two per relay: the two numbers the design proposes, asserted where they are enforced.
+  const hub = createStreamHub({ maxPerScope: 4, maxTotal: 8 });
+  const attached = [];
+  for (let index = 0; index < 8; index++) {
+    const { res } = fakeResponse();
+    const scope = `owner-${Math.floor(index / 4)}`;
+    const result = hub.attach({ res, scope, cursor: () => ({}), epoch: 'epoch-cap-000001' });
+    attached.push({ scope, result });
+    if (result.ok) continue;
+    assert.equal(result.reason, 'scope');
+  }
+  assert.equal(hub.size(), 8);
+  const extra = hub.attach({ res: fakeResponse().res, scope: 'owner-0', cursor: () => ({}), epoch: 'epoch-cap-000001' });
+  assert.deepEqual(extra, { ok: false, reason: 'scope' });
+  for (const entry of attached) if (entry.result.ok) hub.registry.release(entry.scope);
+  for (let index = 0; index < 8; index++) {
+    const scope = `owner-${index}`;
+    assert.equal(hub.attach({ res: fakeResponse().res, scope, cursor: () => ({}), epoch: 'epoch-cap-000001' }).ok, true);
+  }
+  const over = hub.attach({ res: fakeResponse().res, scope: 'owner-9', cursor: () => ({}), epoch: 'epoch-cap-000001' });
+  assert.deepEqual(over, { ok: false, reason: 'total' }, 'the relay-wide cap refuses a ninth owner too');
+  assert.equal(MAX_WORKER_STREAMS_PER_SCOPE, MAX_STREAMS_PER_SCOPE, 'the worker and the relay agree on the per-scope cap');
+});
+
+test('a cancellation that closes an owner item names the Inbox in the frame, so no card outlives its badge', async t => {
+  const worker = await startWorker(t, { dirtyWindowMs: 5 });
+  const { frames } = await openStream(worker);
+  assert.equal((await frames.nextState()).type, 'ready');
+
+  // A Task that is running and holding the owner's open question: the Inbox has a card and the rail a count.
+  const task = worker.ledger.create({ ...scopeOf, originTurnId: 'turn', title: 'Ask', input: 'work', key: 'create-cancel', now: T0 });
+  const claimed = worker.ledger.claim(T0);
+  assert.equal(claimed.id, task.id);
+  worker.ledger.recordAdmission({ taskId: task.id, executionId: claimed.execution_id, submissionId: 'sub-1', now: T0 });
+  const parked = worker.ledger.park({
+    taskId: task.id, executionId: claimed.execution_id, kind: 'question', title: 'Which?', body: 'Which?',
+    key: 'park-cancel', submissionId: 'sub-1', now: T0,
+  });
+  // Drain the park's own frame, whatever it coalesced into.
+  const parkedFrame = await frames.nextState();
+  assert.ok(parkedFrame.topics.includes('inbox'), JSON.stringify(parkedFrame.topics));
+
+  worker.ledger.cancel('scope', task.id, T0);
+  const frame = await frames.nextState();
+  assert.equal(frame.type, 'dirty');
+  assert.deepEqual(frame.topics, ['tasks', 'inbox'],
+    'the tombstone closed the item, so the frame names both topics and the browser re-reads the Inbox');
+  assert.equal(worker.ledger.get('scope', task.id).items.find(entry => entry.id === parked.itemId).status, 'cancelled');
+  await frames.close();
 });
