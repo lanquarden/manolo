@@ -146,7 +146,8 @@ function OutputTail({ output }: { output?: string }) {
   );
 }
 
-function Elapsed({ startedAt }: { startedAt?: number }) {
+// The live clock of a running call. Exported so the Chat status line ticks with the same rule the tool cards use.
+export function Elapsed({ startedAt }: { startedAt?: number }) {
   const [seconds, setSeconds] = useState(0);
   useEffect(() => {
     const seenAt = performance.now();
