@@ -1461,7 +1461,12 @@ export function openTaskStore(db, { pendingEvent } = {}) {
         const parentSession = sessionIdentity(task.task_session_id);
         const pendingChildren = parentSession === undefined ? 0 : Number(unfinishedChildren.get(task.scope, parentSession)?.count ?? 0);
         if (pendingChildren > 0) {
-          throw bad(409, `This Task still has ${pendingChildren} unfinished child Task${pendingChildren === 1 ? '' : 's'}`);
+          // The one refusal a caller can act on is named as such: it is not a stale fence, and the caller's other legal move
+          // is the yield. `children_pending` is what the finish tool reports instead of its generic reconciliation message.
+          throw Object.assign(
+            bad(409, `This Task still has ${pendingChildren} unfinished child Task${pendingChildren === 1 ? '' : 's'}`),
+            { code: 'children_pending', children: pendingChildren },
+          );
         }
         // A pull request is mandatory evidence for this Task, whatever the rollout mode says about finish enforcement.
         if (task.requires_pr === 1) {
