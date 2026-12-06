@@ -1,0 +1,355 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { openInboxStore } from '../src/inbox-store.mjs';
+import { openRelayStore } from '../src/relay-store.mjs';
+import { openTaskStore } from '../src/task-store.mjs';
+import {
+  ALL_TOPICS, INBOX_TOPIC, MAX_FRAME_BYTES, NOTES_TOPIC, QUESTIONS_TOPIC, TASKS_TOPIC, WORKER_TOPICS,
+  changedTopics, dirtyFrame, frameText, mintEpoch, parseEventFrame, pingFrame, readyFrame, resetFrame, revisionVector,
+} from '../src/workspace-events-contract.mjs';
+import { bindRevisionPublisher, createRevisionFeed, openRevisions } from '../src/workspace-revisions.mjs';
+import { createTaskLedgerHarness } from '../fixtures/task-ledger-harness.mjs';
+
+// The freshness feed's foundation: what a revision is, when it moves, and - at least as importantly - when it does not.
+//
+// Every case here is deterministic. There is no stream, no clock and no sleep: a store is driven directly, and the only
+// observable is the durable vector plus what the in-process feed heard. That separation is what makes "zero dirty frames
+// while idle" a property of the code rather than of a machine.
+
+const T0 = 1_700_000_000_000;
+const OWNER = 'owner';
+
+function recordingFeed(epoch = 'epoch-000000001') {
+  const heard = [];
+  const feed = createRevisionFeed({ epoch, now: () => T0 });
+  feed.subscribe(({ scope, topics }) => heard.push({ scope, topics: [...topics] }));
+  return { feed, heard };
+}
+
+test('the frame contract is small, strict and content-free', () => {
+  // A vector names every topic, in the vocabulary's order, and an unknown one is zero rather than absent.
+  assert.deepEqual(revisionVector({ tasks: 3 }), { tasks: 3, inbox: 0, questions: 0, notes: 0 });
+  assert.deepEqual(Object.keys(revisionVector()).sort(), [...ALL_TOPICS].sort());
+  assert.deepEqual(WORKER_TOPICS, [TASKS_TOPIC, INBOX_TOPIC, QUESTIONS_TOPIC]);
+  assert.deepEqual(changedTopics({ tasks: 2, inbox: 1 }, { tasks: 1, inbox: 1 }), ['tasks']);
+  assert.deepEqual(changedTopics({ tasks: 1 }, { tasks: 1 }), []);
+
+  const ready = readyFrame({ epoch: 'epoch-abc12345', revisions: { tasks: 1, notes: 2 } });
+  assert.deepEqual(parseEventFrame(frameText(ready).split('data: ')[1].trim()), ready);
+  // The wire is one `event:` line and one `data:` line: an intermediary only has to forward bytes.
+  const text = frameText(ready);
+  assert.match(text, /^event: ready\ndata: \{.*\}\n\n$/);
+  assert.deepEqual(parseEventFrame(ready), ready);
+  assert.deepEqual(parseEventFrame(pingFrame()), { v: 1, type: 'ping' });
+  assert.deepEqual(parseEventFrame(resetFrame('rotate')), { v: 1, type: 'reset', reason: 'rotate' });
+  assert.deepEqual(parseEventFrame(resetFrame('nonsense')), { v: 1, type: 'reset', reason: 'invalid' });
+
+  // A dirty frame lists the topics that moved, in vocabulary order, whatever order the writer used.
+  const dirty = dirtyFrame({ topics: ['inbox', 'tasks'], revisions: { tasks: 4, inbox: 2 } });
+  assert.deepEqual(dirty.topics, ['tasks', 'inbox']);
+  assert.deepEqual(parseEventFrame(dirty), dirty);
+
+  // Refusals: an unknown version, an unknown type or topic, a fractional or negative revision, a missing epoch, and a body
+  // past the frame bound are all "not this contract", which the relay turns into a reset.
+  for (const refused of [
+    { v: 2, type: 'ready', epoch: 'epoch-abc12345', revisions: {} },
+    { v: 1, type: 'payload', revisions: {} },
+    { v: 1, type: 'dirty', topics: ['tasks', 'secrets'], revisions: {} },
+    { v: 1, type: 'dirty', topics: [], revisions: {} },
+    { v: 1, type: 'ready', epoch: 'short', revisions: {} },
+    { v: 1, type: 'ready', epoch: 'epoch-abc12345', revisions: { tasks: 1.5 } },
+    { v: 1, type: 'ready', epoch: 'epoch-abc12345', revisions: { tasks: -1 } },
+    { v: 1, type: 'ready', epoch: 'epoch-abc12345' },
+  ]) {
+    assert.equal(parseEventFrame(refused), undefined, JSON.stringify(refused));
+  }
+  assert.equal(parseEventFrame('{"v":1,"type":"dirty","topics":["tasks"],"revisions":{},"x":"' + 'y'.repeat(MAX_FRAME_BYTES) + '"}'), undefined);
+  // No frame a real build writes is anywhere near the bound, and none carries a Task id, a title or a note body.
+  for (const frame of [ready, dirty, pingFrame(), resetFrame('epoch')]) {
+    const text = frameText(frame);
+    assert.ok(text.length < 300, `a frame is small (${text.length} bytes)`);
+    assert.doesNotMatch(text, /[0-9a-f]{32}/);
+  }
+  assert.match(mintEpoch(), /^[A-Za-z0-9_-]{8,64}$/);
+  assert.notEqual(mintEpoch(), mintEpoch());
+});
+
+test('the revision publisher commits with the change and announces only after it', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'manolo-revisions-'));
+  const db = new DatabaseSync(join(dir, 'revisions.sqlite'));
+  try {
+    const revisions = openRevisions(db);
+    const { feed, heard } = recordingFeed();
+    const publisher = bindRevisionPublisher(db, { revisions, feed });
+    assert.deepEqual(revisions.read(OWNER), revisionVector());
+
+    // A committed transaction: the row is durable and the feed heard it once, with the topics it moved.
+    publisher.transaction(() => publisher.bump(OWNER, [TASKS_TOPIC, INBOX_TOPIC]));
+    assert.deepEqual(revisions.read(OWNER), { tasks: 1, inbox: 1, questions: 0, notes: 0 });
+    assert.deepEqual(heard, [{ scope: OWNER, topics: [TASKS_TOPIC, INBOX_TOPIC] }]);
+
+    // A rolled-back transaction: neither the row nor the announcement exists.
+    assert.throws(() => publisher.transaction(() => {
+      publisher.bump(OWNER, TASKS_TOPIC);
+      throw new Error('rollback');
+    }), /rollback/);
+    assert.deepEqual(revisions.read(OWNER), { tasks: 1, inbox: 1, questions: 0, notes: 0 }, 'a rollback takes the revision with it');
+    assert.equal(heard.length, 1, 'a rollback announces nothing');
+
+    // A bump without a listener is still durable: this is the commit-before-notify crash window. The process that would
+    // have been told is gone, the number it needed is not.
+    const silent = bindRevisionPublisher(db, { revisions });
+    silent.transaction(() => silent.bump(OWNER, QUESTIONS_TOPIC));
+    const late = recordingFeed('epoch-late-0001');
+    assert.deepEqual(revisions.read(OWNER), { tasks: 1, inbox: 1, questions: 1, notes: 0 });
+    assert.equal(late.heard.length, 0, 'attaching is not a publication');
+    assert.deepEqual(late.feed.epoch, 'epoch-late-0001');
+    // A restart mints a different epoch, which is what makes an old cursor a reset rather than a silent gap.
+    assert.notEqual(mintEpoch(), mintEpoch());
+
+    // Scopes are owners: one owner's write is not another's news.
+    publisher.transaction(() => publisher.bump('other', TASKS_TOPIC));
+    assert.deepEqual(revisions.read('other'), { tasks: 1, inbox: 0, questions: 0, notes: 0 });
+    assert.deepEqual(revisions.read(OWNER), { tasks: 1, inbox: 1, questions: 1, notes: 0 });
+    assert.deepEqual(heard.at(-1), { scope: 'other', topics: [TASKS_TOPIC] });
+  } finally {
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('every visible Task mutation moves its topic exactly once, and bookkeeping moves nothing', async t => {
+  const { feed, heard } = recordingFeed();
+  const harness = await createTaskLedgerHarness(t, { feed });
+  const store = harness.store;
+  const scope = harness.scope;
+  const revisions = () => openRevisions(store.db).read(OWNER);
+  const heardCount = () => heard.filter(entry => entry.scope === OWNER).length;
+
+  let tasks = 0;
+  let inbox = 0;
+  // One visible change: it moves the topics it names by exactly one each, and says so once.
+  const moved = ({ tasks: t = 0, inbox: i = 0 }, note = '') => {
+    tasks += t;
+    inbox += i;
+    assert.deepEqual(revisions(), { tasks, inbox, questions: 0, notes: 0 }, note);
+  };
+  const steady = note => moved({}, note);
+  const taskChange = note => moved({ tasks: 1 }, note);
+  const itemChange = note => moved({ tasks: 1, inbox: 1 }, note);
+
+  // create (root)
+  const taskId = harness.createTask({ key: 'create-root' });
+  taskChange('create');
+  assert.deepEqual(heard.at(-1).topics, [TASKS_TOPIC]);
+  // a replayed create is a receipt, not a change
+  harness.createTask({ key: 'create-root' });
+  steady('create replay');
+
+  // A read moves nothing, whatever it reads.
+  store.counts(scope); store.active(scope); store.history(scope); store.get(scope, taskId);
+  store.openItems(scope); store.openItemCounts(scope); store.list(scope); store.notices(scope); store.pendingNotices(scope);
+  steady('reads');
+
+  // claim
+  const claimed = harness.claim();
+  assert.equal(claimed.id, taskId);
+  taskChange('claim');
+  assert.equal(store.claim(T0), undefined, 'no second claim');
+  steady('a claim that found nothing');
+
+  const executionId = claimed.execution_id;
+  // The admission window and the admission itself: the window is bookkeeping, the admission is visible.
+  assert.deepEqual(store.beginAdmission({ taskId, executionId, now: T0 }), { allowed: true });
+  steady('admission window');
+  assert.equal(store.recordAdmission({ taskId, executionId, submissionId: 'submission-1', now: T0 }), true);
+  taskChange('admission');
+
+  // A block with a new reason is visible; repeating the same reason (a retry horizon) is not.
+  assert.equal(store.block({ taskId, executionId, reason: 'workspace is unavailable', now: T0, expectedSubmissionId: 'submission-1' }), true);
+  taskChange('block');
+  store.block({ taskId, executionId, reason: 'workspace is unavailable', now: T0, expectedSubmissionId: 'submission-1' });
+  steady('a repeated block is a retry horizon');
+
+  // progress: one visible note per first receipt; a replay writes nothing.
+  assert.deepEqual(store.progress({ taskId, executionId, note: 'working', key: 'p-1', submissionId: 'submission-1', now: T0 }), { ok: true });
+  taskChange('progress');
+  store.progress({ taskId, executionId, note: 'working', key: 'p-1', submissionId: 'submission-1', now: T0 });
+  steady('progress replay');
+
+  // park: the Task moved to waiting and the Inbox gained an item.
+  const parked = store.park({ taskId, executionId, kind: 'question', title: 'Which?', body: 'Which?', key: 'i-1', submissionId: 'submission-1', now: T0 });
+  itemChange('park');
+  assert.throws(() => store.park({ taskId, executionId, kind: 'question', title: 'Again?', body: 'Again?', key: 'i-2', submissionId: 'submission-1', now: T0 }), { statusCode: 409 });
+  steady('a refused park');
+
+  // respond: the item closed and the Task is queued. A repeat and a conflict change nothing.
+  const receipt = store.respond(scope, parked.itemId, 'Answer', T0);
+  itemChange('respond');
+  assert.deepEqual(store.respond(scope, parked.itemId, 'Answer', T0), receipt);
+  steady('respond replay');
+  assert.throws(() => store.respond(scope, parked.itemId, 'Other', T0), { statusCode: 409 });
+  steady('respond conflict');
+
+  // The resume: claim again, then an admission that delivers the answer stamps the item and clears the block.
+  const resumed = harness.claim();
+  assert.equal(resumed.execution_id, executionId);
+  taskChange('resume claim');
+  assert.equal(store.recordAdmission({ taskId, executionId, submissionId: 'submission-2', itemId: parked.itemId, clearBlock: true, now: T0 }), true);
+  itemChange('a delivering admission');
+
+  // acceptFinish and settle.
+  assert.deepEqual(store.acceptFinish({ taskId, executionId, summary: 'Done', key: 'f-1', submissionId: 'submission-2', now: T0 }), { accepted: true });
+  taskChange('finish');
+  store.acceptFinish({ taskId, executionId, summary: 'Done', key: 'f-1', submissionId: 'submission-2', now: T0 });
+  steady('finish replay');
+  const settled = store.settle({ taskId, executionId, outcome: 'done', summary: 'Done', key: 's-1', submissionId: 'submission-2', now: T0 });
+  assert.equal(settled.status, 'done');
+  taskChange('settle');
+  store.settle({ taskId, executionId, outcome: 'done', summary: 'Done', key: 's-1', submissionId: 'submission-2', now: T0 });
+  steady('settle replay');
+
+  // cancel is a visible tombstone; a second cancellation is the same tombstone.
+  const second = harness.createTask({ key: 'create-second' });
+  taskChange('create second');
+  assert.equal(store.cancel(scope, second, T0).task.status, 'cancelled');
+  taskChange('cancel');
+  store.cancel(scope, second, T0);
+  steady('cancel replay');
+
+  // Nothing above published twice: every mutation that moved a topic announced exactly once, for this scope only.
+  const visible = { tasks, inbox };
+  assert.deepEqual(revisions(), { ...visible, questions: 0, notes: 0 });
+  assert.equal(heard.length, heardCount(), 'every publication was for this scope');
+  assert.equal(heard.length, tasks, 'one announcement per visible Task change');
+  assert.equal(heard.filter(entry => entry.topics.includes(INBOX_TOPIC)).length, inbox, 'and one per Inbox change');
+});
+
+test('excluded bookkeeping and reads move nothing at all', async t => {
+  const { feed, heard } = recordingFeed();
+  const harness = await createTaskLedgerHarness(t, { feed });
+  const store = harness.store;
+  const before = () => openRevisions(store.db).read(OWNER);
+  const taskId = harness.createTask({ key: 'create' });
+  const claimed = harness.claim();
+  const executionId = claimed.execution_id;
+  store.beginAdmission({ taskId, executionId, now: T0 });
+  store.recordAdmission({ taskId, executionId, submissionId: 'submission-1', now: T0 });
+  const baseline = before();
+  const announcements = heard.length;
+
+  // A lease read and renewal is not a change; neither is a deferred intent or an abort retry ladder.
+  store.dueLease(0);
+  store.dueIntents(0);
+  store.admitLease?.({ taskId, executionId, now: T0 });
+  store.deferIntent({ taskId, executionId, ms: 1_000, now: T0 });
+  store.retryAbort({ taskId, now: T0 });
+  store.unstampedNotices();
+  store.noticeClaims();
+  store.unclassifiedNoticeTurns();
+  store.classifyNoticeTurn('turn', true);
+  store.claimNotices('scope', { turn: 'turn', beforeAdmission: true, now: T0 });
+  store.stampNotices({ seqs: [], submissionId: 'submission-1', turnId: 'turn', turn: 'turn', now: T0 });
+  store.releaseNotices({ seqs: [], turn: 'turn' });
+  store.prunePreviewAssets({ now: T0 });
+  store.dueAbort(0);
+  store.dueConversationOutcomes(0);
+  store.meta(taskId); store.task(taskId); store.status(taskId); store.children('scope', 'no-session');
+  store.inboxBody('scope', taskId, 'f'.repeat(32));
+  store.inboxItem('f'.repeat(32));
+
+  assert.deepEqual(before(), baseline, 'bookkeeping and reads moved no topic');
+  assert.equal(heard.length, announcements, 'and announced nothing');
+
+  // A refused mutation is a caller's error, not a change: a create with a foreign parent throws before it writes.
+  assert.throws(() => store.create({
+    owner: 'owner', agent: 'agent', scope: 'scope', originTurnId: 'turn', title: 'x', input: 'y',
+    parentSessionId: 'session-of-nothing', parentExecution: { taskId, executionId }, key: 'create-child-bad', now: T0,
+  }), { statusCode: 409 });
+  assert.deepEqual(before(), baseline);
+  assert.equal(heard.length, announcements);
+});
+
+test('the question store publishes open, answer and admission, and nothing on a replay', async t => {
+  const { feed, heard } = recordingFeed();
+  const harness = await createTaskLedgerHarness(t, { feed });
+  const store = harness.store;
+  const inbox = openInboxStore(store.db, { feed });
+  const revisions = () => openRevisions(store.db).read(OWNER);
+  const owner = 'owner';
+  const agent = 'agent';
+  const parentTurn = 'a'.repeat(64);
+
+  const asked = inbox.ask({ agent, owner, parentTurn, parentClientId: 'turn-1', prompt: 'Ready?', idempotencyKey: 'k-1', now: T0 });
+  assert.deepEqual(revisions(), { tasks: 0, inbox: 0, questions: 1, notes: 0 });
+  assert.deepEqual(heard.at(-1), { scope: owner, topics: [QUESTIONS_TOPIC] });
+  // A replay of the same idempotency key is the same question and no change.
+  inbox.ask({ agent, owner, parentTurn, parentClientId: 'turn-1', prompt: 'Ready?', idempotencyKey: 'k-1', now: T0 });
+  assert.equal(revisions().questions, 1);
+
+  const receipt = inbox.respond({ owner, agent, id: asked.id, answer: 'Yes', now: T0 });
+  assert.equal(receipt.status, 'answered');
+  assert.equal(revisions().questions, 2);
+  // The same judgement again is the recorded receipt, and a different one is a conflict: neither moves the topic.
+  inbox.respond({ owner, agent, id: asked.id, answer: 'Yes', now: T0 });
+  assert.throws(() => inbox.respond({ owner, agent, id: asked.id, answer: 'No', now: T0 }), { statusCode: 409 });
+  assert.equal(revisions().questions, 2);
+
+  // The drain's own reads are invisible; the admission it records is the visible half.
+  inbox.pending(T0);
+  inbox.intent(receipt.continuationTurnId);
+  assert.equal(revisions().questions, 2);
+  assert.equal(inbox.admitted(receipt.continuationTurnId), true);
+  assert.equal(revisions().questions, 3);
+  assert.equal(inbox.admitted(receipt.continuationTurnId), false, 'a second admission discharges nothing');
+  assert.equal(revisions().questions, 3);
+
+  // A foreign owner sees none of it.
+  assert.deepEqual(openRevisions(store.db).read('other'), revisionVector());
+});
+
+test('a relay note commits with its revision, for the recipient only, and a replay does not', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'manolo-note-revisions-'));
+  const { feed, heard } = recordingFeed();
+  const store = openRelayStore(join(dir, 'relay.sqlite'), { feed });
+  t.after(async () => {
+    store.db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  assert.deepEqual(store.revisions.read('agent'), revisionVector());
+  const first = store.inbox('peer', 'agent', 'a note', 'key-1');
+  assert.deepEqual(store.revisions.read('agent'), { tasks: 0, inbox: 0, questions: 0, notes: 1 });
+  assert.deepEqual(heard, [{ scope: 'agent', topics: [NOTES_TOPIC] }]);
+  // A replay of the same note under the same key writes nothing and announces nothing.
+  assert.deepEqual(store.inbox('peer', 'agent', 'a note', 'key-1'), first);
+  assert.equal(store.revisions.read('agent').notes, 1);
+  assert.equal(heard.length, 1);
+  // A different body under a used key is the same 409 it always was, and still no change.
+  assert.throws(() => store.inbox('peer', 'agent', 'another note', 'key-1'), { statusCode: 409 });
+  assert.equal(store.revisions.read('agent').notes, 1);
+  // Reads are reads.
+  store.messages('agent');
+  store.conversationRows('agent', 10);
+  assert.equal(store.revisions.read('agent').notes, 1);
+  // The topic is keyed by the recipient, which is the audience `/api/inbox` reads: another agent is untouched.
+  store.inbox('peer', 'someone-else', 'private', 'key-2');
+  assert.equal(store.revisions.read('agent').notes, 1);
+  assert.equal(store.revisions.read('someone-else').notes, 1);
+});
+
+test('a ledger restarted on the same file reports the committed revision, and a fresh epoch', async t => {
+  const { feed } = recordingFeed();
+  const harness = await createTaskLedgerHarness(t, { feed });
+  harness.createTask({ key: 'create', title: 'before restart' });
+  const committed = openRevisions(harness.store.db).read(OWNER);
+  assert.equal(committed.tasks, 1);
+  harness.restart();
+  assert.deepEqual(openRevisions(harness.store.db).read(OWNER), committed, 'the revision is durable, not in memory');
+  // The process that restarted mints a new epoch; a cursor from the old one is a reset, and the next ready carries this.
+  const restarted = createRevisionFeed({ epoch: mintEpoch() });
+  assert.notEqual(restarted.epoch, feed.epoch);
+});

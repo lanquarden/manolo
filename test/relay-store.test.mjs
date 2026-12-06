@@ -75,6 +75,9 @@ test('Discord admission deduplicates events, persists pending sends, and keeps b
 // behaviour is the worker's now (`src/turn-store.mjs`, proven by `test/turn-store.test.mjs`); what the relay must prove
 // instead is that it has none of it - no table, no row, and no entrypoint that could write one.
 const tableNames = db => db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map(row => row.name);
+// The relay's own tables: the transport queues, the agent-to-agent inbox, and - additive with the workspace freshness feed -
+// the note log's revision, which is the relay's own state and commits in the same transaction as a note.
+const RELAY_TABLES = ['discord_jobs', 'relay_inbox', 'telegram_jobs', 'telegram_state', 'workspace_revisions'];
 
 test('the relay store holds no turn state: neither turn table exists and no turn surface is exposed', t => {
   const store = openRelayStore(join(workspace(t), 'store.sqlite'));
@@ -90,7 +93,7 @@ test('the relay store holds no turn state: neither turn table exists and no turn
     // Everything that is not a Task table (which S2 moves) is the state the relay still owns: the transport queues and the
     // agent-to-agent inbox, which becomes A2A in S4.
     assert.deepEqual(tableNames(store.db).filter(name => !name.startsWith('task')),
-      ['discord_jobs', 'relay_inbox', 'telegram_jobs', 'telegram_state']);
+      RELAY_TABLES);
     for (const dead of ['webSubmit', 'webTurn', 'webHistory', 'webReady', 'webAdvance', 'webImage', 'webTurnRow',
       'webClientTurnId', 'openInboxQuestion', 'inboxQuestions', 'respondInboxQuestion']) {
       assert.equal(store[dead], undefined, `${dead} is not part of the relay store`);
@@ -138,7 +141,7 @@ test('a relay database from before the split drops its turn tables and never rea
   let store = openRelayStore(path);
   try {
     assert.deepEqual(tableNames(store.db).filter(name => !name.startsWith('task')),
-      ['discord_jobs', 'relay_inbox', 'telegram_jobs', 'telegram_state']);
+      RELAY_TABLES);
     // The stale turn rows, their images, the relay's device registry and its Inbox questions are gone rather than merely
     // unread. Only the pod can say which owner a question belongs to, and reading a stale copy of a turn to recover it is
     // exactly the fallback this slice removes - so an open decision from before the cutover is dropped (§11 prices it).
@@ -153,7 +156,7 @@ test('a relay database from before the split drops its turn tables and never rea
     assert.deepEqual(store.db.prepare('PRAGMA table_info(web_turns)').all(), []);
     assert.deepEqual(store.db.prepare('PRAGMA table_info(relay_inbox_questions)').all(), []);
     assert.deepEqual(tableNames(store.db).filter(name => !name.startsWith('task')),
-      ['discord_jobs', 'relay_inbox', 'telegram_jobs', 'telegram_state']);
+      RELAY_TABLES);
   } finally { store.db.close(); }
 });
 

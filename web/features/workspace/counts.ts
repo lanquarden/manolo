@@ -64,6 +64,10 @@ export type CountsReaderOptions = {
   publish: (snapshot: CountsSnapshot) => void;
   // The reader owns the cadence but not the visibility API, so a test can drive both.
   isVisible?: () => boolean;
+  // Whether the periodic read should run at all. The workspace stops it while the freshness stream is healthy (the stream
+  // drives every read then) and re-arms it the moment that stream is gone; a manual refresh and the first visible read are
+  // unaffected.
+  isPolling?: () => boolean;
   pollMs?: number;
   retryMs?: number;
 };
@@ -74,6 +78,7 @@ export function createCountsReader({
   read,
   publish,
   isVisible = () => true,
+  isPolling = () => true,
   pollMs = COUNT_POLL_MS,
   retryMs = COUNT_RETRY_MS,
 }: CountsReaderOptions) {
@@ -86,10 +91,10 @@ export function createCountsReader({
   function schedule(delay: number) {
     clearTimeout(timer);
     timer = undefined;
-    if (disposed || !isVisible()) return;
+    if (disposed || !isVisible() || !isPolling()) return;
     timer = setTimeout(() => {
       timer = undefined;
-      if (!isVisible()) return;
+      if (!isVisible() || !isPolling()) return;
       void refresh();
     }, delay);
   }

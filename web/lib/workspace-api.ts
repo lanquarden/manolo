@@ -92,6 +92,10 @@ export function renewSignIn() {
   window.location.reload();
 }
 
+// The freshness stream's path. It is deliberately outside `/api/agent-workspace/v2`: that prefix forwards bounded JSON
+// reads and cannot stream. This is the one same-origin, owner-authenticated GET the workspace keeps open.
+export const WORKSPACE_EVENTS_PATH = "/api/workspace/events";
+
 export type WorkspaceRequestOptions = {
   method?: string;
   body?: unknown;
@@ -131,6 +135,34 @@ export async function workspaceFetch(path: string, options: WorkspaceRequestOpti
   }
   // The relay's own refusal of an unauthenticated request. It reaches the caller as the 401 it is, but it is also the same
   // fact about this tab, so the workspace treats it as the end of the session too.
+  if (response.status === 401) noteSignInExpired();
+  return response;
+}
+
+/**
+ * The streaming GET: the same origin, the same credentials, the same observable redirect - and no total-duration timeout,
+ * because a stream is meant to outlive one. The caller owns an AbortController and aborts it when the tab hides, when the
+ * session is over or when the page goes away; a rotation ends the response from the server side and the caller reconnects.
+ *
+ * A challenge and the relay's own 401 are the same two facts a JSON read reports, and they latch the same way: the
+ * workspace must not keep retrying a stream behind a sign-in that ended.
+ */
+export async function workspaceEventStream(signal: AbortSignal): Promise<Response> {
+  if (signedOut) throw new SignInExpiredError();
+  const response = await fetch(WORKSPACE_EVENTS_PATH, {
+    method: "GET",
+    headers: { Accept: "text/event-stream" },
+    credentials: "same-origin",
+    mode: "same-origin",
+    // See the top of this file: a gateway challenge stays distinguishable from a dead connection.
+    redirect: "manual",
+    cache: "no-store",
+    signal,
+  });
+  if (response.type === "opaqueredirect" || response.status === 0) {
+    noteSignInExpired();
+    throw new SignInExpiredError();
+  }
   if (response.status === 401) noteSignInExpired();
   return response;
 }

@@ -54,6 +54,7 @@ import { formatTime, type TaskItemStatus } from "@/features/tasks/model";
 import { TaskItemForm } from "@/features/tasks/task-item-form";
 import { bodyTargets, InboxBodyView, useInboxBody } from "@/features/inbox/inbox-body";
 import { ReportReview, REVIEW_DECLINE_BLOCKED } from "@/features/inbox/report-review";
+import { DEGRADED_INBOX_POLL_MS, type WorkspaceEventFeed } from "@/features/workspace/events";
 import { isSignInExpired, SIGN_IN_EXPIRED, workspaceRequest } from "@/lib/workspace-api";
 import { failure, requestStatus } from "@/features/tasks/failure";
 
@@ -68,6 +69,11 @@ export type InboxPanelProps = {
   onOpenChat?: () => void;
   // A response or a re-read changed what is open, so the shell's sidebar counts re-read the pod's aggregate.
   onCountsChanged?: () => void;
+  // The shell's one freshness feed. While it is healthy this panel re-reads because a committed change said so; while it is
+  // not, the bounded fallback below runs - which is the routine Inbox read this panel never had.
+  events?: WorkspaceEventFeed;
+  // Whether this panel's tab is the shown one. A hidden tab keeps its state and issues no routine read.
+  visible?: boolean;
 };
 
 // The state a card reports once it is no longer open. A Task item the ledger closed leaves the list instead, so only a Chat
@@ -350,7 +356,7 @@ function InboxCardItem({
   );
 }
 
-export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged }: InboxPanelProps) {
+export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, visible = true }: InboxPanelProps) {
   // The workspace's one record of Task review drafts. A draft is keyed by the item it belongs to, so the Task detail and
   // this card show the same notes, and a re-read, a closed card or a tab switch does not lose them.
   const reviewDrafts = useReviewDrafts();
@@ -426,19 +432,43 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged }: InboxPan
     setLoading(false);
   }, []);
 
-  const load = useCallback(async ({ silent = false }: { silent?: boolean } = {}) => {
+  const load = useCallback(async ({ silent = false, background = false }: { silent?: boolean; background?: boolean } = {}) => {
     const seq = ++sequence.current;
-    setLoading(true);
-    if (!silent) setStatus("Loading inbox…");
+    // A background re-read (a stream invalidation, a fallback tick) changes no control state: the owner may be typing into a
+    // draft, and a read that disabled the form every ten seconds would be worse than no read at all.
+    if (!background) setLoading(true);
+    if (!silent && !background) setStatus("Loading inbox…");
     try {
       const payload = await workspaceRequest<unknown>(INBOX_PATH);
       if (sequence.current !== seq) return;
-      applyInbox(parseInbox(payload), silent);
+      applyInbox(parseInbox(payload), silent || background);
     } catch (error) {
       if (sequence.current !== seq) return;
       applyInboxError(error);
     }
   }, [applyInbox, applyInboxError]);
+
+  // The stream's invalidations: a committed Task item, question or note is the whole reason to re-read, and nothing else is.
+  const live = events?.healthy === true;
+  useEffect(() => {
+    if (!events) return;
+    return events.subscribe((topics) => {
+      if (!topics.some((topic) => topic === "inbox" || topic === "questions" || topic === "notes")) return;
+      void load({ silent: true, background: true });
+    });
+  }, [events, load]);
+
+  // The degraded fallback: 10 s while this panel is the shown tab and the page is visible. A retained panel behind another
+  // tab is not something the owner is looking at, so it issues no read; and while the stream is healthy there is no timer
+  // at all.
+  useEffect(() => {
+    if (live || !visible) return;
+    const timer = setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      void load({ silent: true, background: true });
+    }, DEGRADED_INBOX_POLL_MS);
+    return () => clearInterval(timer);
+  }, [live, load, visible]);
 
   // The mount read, wired the same way the list effect in `TasksPanel` is: the effect starts the request, and state is
   // applied in its continuation, never synchronously in the effect body.
@@ -472,7 +502,13 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged }: InboxPan
           throw new Error("Unexpected question receipt");
         }
         setQuestions((current) => applyQuestionReceipt(current, receipt));
-        setStatus(decline ? "Question declined." : "Answer sent.");
+        // The receipt is the record, so the words are the receipt's: recorded, not "sent" and not a Task. A Chat answer
+        // continues the Conversation it was asked in; it never queues a Task and never says it did.
+        setStatus(decline
+          ? "Decline recorded."
+          : receipt.continuationTurnId
+            ? "Answer recorded. Chat continues in that conversation."
+            : "Answer recorded.");
         onCountsChanged?.();
       } catch (error) {
         const code = requestStatus(error);
@@ -542,8 +578,8 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged }: InboxPan
           if (reviewKey) reviewDrafts.forget(reviewKey);
           setStatus(
             declined
-              ? "Declined. The Task is queued to continue."
-              : "Answer sent. The Task is queued to resume."
+              ? "Decline recorded. The Task is queued to continue."
+              : "Answer recorded. The Task is queued to resume."
           );
           onCountsChanged?.();
         }}

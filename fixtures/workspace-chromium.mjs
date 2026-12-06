@@ -13,7 +13,8 @@ export async function workspaceChromium(t) {
     '--disable-background-networking', '--disable-component-update', '--no-proxy-server',
     '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
     `--user-data-dir=${profile}`, '--remote-debugging-pipe',
-  ], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
+  // MANOLO_CHROMIUM_DEBUG forwards the browser's own diagnostics: a run that dies mid-command has to say why.
+  ], { stdio: ['ignore', 'ignore', process.env.MANOLO_CHROMIUM_DEBUG ? 'inherit' : 'ignore', 'pipe', 'pipe'] });
   const closed = new Promise(resolve => browser.once('close', resolve));
   t.after(async () => {
     browser.kill();
@@ -39,13 +40,14 @@ export async function workspaceChromium(t) {
     buffer += chunk;
     let end;
     while ((end = buffer.indexOf('\0')) !== -1) {
-      const { id, result, error, method, params } = JSON.parse(buffer.slice(0, end));
+      const { id, result, error, method, params, sessionId: eventSession } = JSON.parse(buffer.slice(0, end));
       buffer = buffer.slice(end + 1);
       if (method === 'Log.entryAdded' && params?.entry?.source === 'security') security.push(params.entry.text);
       // Every request the page made, as the browser saw it. A test that claims "nothing left this origin" needs the
       // browser's own list, not a promise the page's code keeps.
       if (method === 'Network.requestWillBeSent' && typeof params?.request?.url === 'string') {
-        requests.push({ url: params.request.url, type: params.type ?? params.initiator?.type });
+        // The session id is kept: two tabs are two sessions, and "this tab opened a stream" is a question about one of them.
+        requests.push({ url: params.request.url, type: params.type ?? params.initiator?.type, sessionId: eventSession, at: Date.now() });
       }
       waiting.get(id)?.(error ? new Error(error.message) : null, result);
       waiting.delete(id);
@@ -76,5 +78,30 @@ export async function workspaceChromium(t) {
     assert.ok(!exceptionDetails, result?.description ?? 'page exception');
     return result.value;
   };
-  return { command, run, security, requests };
+  // A second tab in the same browser: the same profile, the same cookies, its own page and its own stream. `activate`
+  // makes one of them the foreground tab, which is what decides `document.visibilityState` for the other.
+  const openTab = async () => {
+    const created = await send('Target.createTarget', { url: 'about:blank' });
+    const attached = await send('Target.attachToTarget', { targetId: created.targetId, flatten: true });
+    const tabCommand = (method, params = {}) => send(method, params, attached.sessionId);
+    await tabCommand('Log.enable');
+    await tabCommand('Network.enable');
+    return {
+      targetId: created.targetId,
+      sessionId: attached.sessionId,
+      command: tabCommand,
+      activate: () => send('Target.activateTarget', { targetId: created.targetId }),
+      run: async expression => {
+        const { result, exceptionDetails } = await tabCommand('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+        assert.ok(!exceptionDetails, result?.description ?? 'page exception');
+        return result.value;
+      },
+    };
+  };
+  const activate = () => send('Target.activateTarget', { targetId });
+  return {
+    command, run, security, requests, openTab, activate, sessionId,
+    // This tab's own requests, in order.
+    requestsOf: session => requests.filter(entry => entry.sessionId === session),
+  };
 }

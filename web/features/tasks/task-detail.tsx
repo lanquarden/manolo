@@ -15,6 +15,7 @@ import { useReviewDrafts } from "@/features/inbox/review-drafts";
 import { TaskItemForm } from "@/features/tasks/task-item-form";
 import { TaskMeta } from "@/features/tasks/task-meta";
 import {
+  deliveryCue,
   formatTime,
   TASK_TERMINAL,
   type TaskDetail,
@@ -88,6 +89,10 @@ export function TaskDetailView({
         {status || (task === undefined ? "Loading task…" : "")}
       </p>
       {task ? <TaskMeta task={task} /> : null}
+      {/* Three records, named apart: the answer was recorded, the Task is queued, the child has (or has not) received it. */}
+      {task && deliveryCue(task) ? (
+        <p className="text-xs text-muted-foreground" data-delivery-cue="true">{deliveryCue(task)}</p>
+      ) : null}
       {task && active ? (
         <section className="flex flex-col gap-2" aria-labelledby={inboxHeadingId}>
           <h3 className="text-sm font-semibold" id={inboxHeadingId}>

@@ -23,12 +23,22 @@ import { requestSessions } from "@/features/sessions/sessions-api";
 import { TasksPanel } from "@/features/tasks/tasks-panel";
 import { createCountsReader, INITIAL_COUNTS, type CountsSnapshot } from "@/features/workspace/counts";
 import { requestWorkspaceCounts } from "@/features/workspace/counts-api";
+import {
+  createWorkspaceFreshness,
+  EVENT_TOPICS,
+  readEventStream,
+  type EventTopic,
+  type FreshnessState,
+  type WorkspaceEventFeed,
+  type WorkspaceFreshness,
+} from "@/features/workspace/events";
 import { sidebarBadges } from "@/features/workspace/sidebar-badges";
 import {
   isSignInExpired,
   renewSignIn,
   signInExpired,
   subscribeSignInExpired,
+  workspaceEventStream,
   workspaceRequest,
   WorkspaceRequestError,
   type WorkspaceSession,
@@ -110,9 +120,26 @@ export function WorkspaceShell() {
   const [sessionStatus, setSessionStatus] = useState("");
   const [signingOut, setSigningOut] = useState(false);
   // The sidebar's counts live here rather than in a panel: the rail is visible before any panel has been opened, so one
-  // reader in the shell answers for every badge. It is the only loop that reads them.
+  // reader in the shell answers for every badge. It is the only loop that reads them - and while the freshness stream is
+  // healthy it is not a loop at all, because the stream says when to read.
   const [counts, setCounts] = useState<CountsSnapshot>(INITIAL_COUNTS);
   const countsReader = useRef<ReturnType<typeof createCountsReader> | null>(null);
+  // The freshness feed: one stream for this tab, one coordinator for every panel in it. A panel subscribes to the topics it
+  // renders; it never opens a stream of its own and never polls while this is healthy.
+  const [freshness, setFreshness] = useState<FreshnessState>("idle");
+  const freshnessRef = useRef<WorkspaceFreshness | null>(null);
+  const healthyRef = useRef(false);
+  const eventListeners = useRef(new Set<(topics: readonly EventTopic[]) => void>());
+  const subscribeEvents = useCallback((listener: (topics: readonly EventTopic[]) => void) => {
+    eventListeners.current.add(listener);
+    return () => {
+      eventListeners.current.delete(listener);
+    };
+  }, []);
+  const eventFeed = useMemo<WorkspaceEventFeed>(
+    () => ({ healthy: freshness === "live", subscribe: subscribeEvents }),
+    [freshness, subscribeEvents]
+  );
   const tabs = useRef<Partial<Record<View, HTMLButtonElement | null>>>({});
   const menu = useRef<HTMLDialogElement>(null);
   const menuButton = useRef<HTMLButtonElement>(null);
@@ -135,6 +162,10 @@ export function WorkspaceShell() {
       read: requestWorkspaceCounts,
       publish: setCounts,
       isVisible: () => document.visibilityState === "visible",
+      // The stream replaces the tick while it is healthy: a count changes because a commit said so, not because ten
+      // seconds passed. The reader still owns the read (one in flight, coalesced, visibility aware), so the fallback and
+      // the push path cannot disagree.
+      isPolling: () => !healthyRef.current,
     });
     countsReader.current = reader;
     // A hidden tab keeps no loop; showing it again reads once and re-arms. Focus is the same signal for a window that was
@@ -159,6 +190,64 @@ export function WorkspaceShell() {
   const refreshCounts = useCallback(() => {
     void countsReader.current?.refresh();
   }, []);
+
+  // One stream, one coordinator, for the life of the page. It is created after the counts reader so a baseline can ask for
+  // a count read, and it never performs a read itself: onBaseline and onDirty fan out to the readers and panels that do,
+  // which is what keeps every panel's own ordering guard in charge of what it shows.
+  useEffect(() => {
+    const listeners = eventListeners.current;
+    const coordinator = createWorkspaceFreshness({
+      connect: async (signal, onFrame) => {
+        const response = await workspaceEventStream(signal);
+        // A relay that does not have this route (404), is at capacity (429), or cannot reach the pod (503) is degradation,
+        // never an empty workspace and never a sign-in problem: workspaceEventStream has already latched the one failure
+        // that is a sign-in.
+        if (!response.ok) throw new WorkspaceRequestError(response.status);
+        await readEventStream(response.body, onFrame, signal);
+      },
+      onBaseline: () => {
+        // The handshake, a reset, a reconnect, a foreground or an online event: read what this tab shows once, now.
+        void countsReader.current?.refresh();
+        for (const listener of [...listeners]) listener(EVENT_TOPICS);
+      },
+      onDirty: (topics) => {
+        void countsReader.current?.refresh();
+        for (const listener of [...listeners]) listener(topics);
+      },
+      onStateChange: (state) => {
+        const wasHealthy = healthyRef.current;
+        healthyRef.current = state === "live";
+        setFreshness(state);
+        // Losing a healthy stream re-arms the counts loop immediately with one read, so the fallback starts from the truth
+        // rather than from the last number the stream delivered. A tab that *starts* degraded does not: its mount read is
+        // already that read, and re-reading on every retry would be a poll under another name.
+        if (wasHealthy && state !== "live") void countsReader.current?.refresh();
+      },
+      isVisible: () => document.visibilityState === "visible",
+      watchVisibility: (listener) => {
+        document.addEventListener("visibilitychange", listener);
+        return () => document.removeEventListener("visibilitychange", listener);
+      },
+      watchOnline: (listener) => {
+        window.addEventListener("online", listener);
+        return () => window.removeEventListener("online", listener);
+      },
+      // The one-way latch the rest of the workspace reads: a stream never retries behind a sign-in that ended.
+      expired: () => signInExpired(),
+    });
+    freshnessRef.current = coordinator;
+    coordinator.start();
+    return () => {
+      freshnessRef.current = null;
+      healthyRef.current = false;
+      coordinator.stop();
+    };
+  }, []);
+
+  // Once the sign-in is known to be over, the stream stops for good instead of retrying behind a challenge.
+  useEffect(() => {
+    if (expired) freshnessRef.current?.expire();
+  }, [expired]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -338,9 +427,9 @@ export function WorkspaceShell() {
             <div className="workspace-view" data-view={key}>
               {key === "conversations" ? <ConversationsPanel active={view === "conversations"} selected={selectedConversation}
                 onOpen={chooseConversation} onBack={() => setSelectedConversation(null)} />
-                : key === "tasks" ? <TasksPanel key={linkedTask ?? "list"} visible={view === "tasks"} initialTaskId={linkedTask} />
+                : key === "tasks" ? <TasksPanel key={linkedTask ?? "list"} visible={view === "tasks"} events={eventFeed} initialTaskId={linkedTask} />
                   : key === "dashboard" ? <DashboardPanel active={view === "dashboard"} /> : key === "browser" ? <BrowserPanel />
-                    : key === "inbox" ? <InboxPanel onOpenTask={openTask} onOpenChat={openChat} onCountsChanged={refreshCounts} /> : <CapabilitiesPanel />}
+                    : key === "inbox" ? <InboxPanel events={eventFeed} visible={view === "inbox"} onOpenTask={openTask} onOpenChat={openChat} onCountsChanged={refreshCounts} /> : <CapabilitiesPanel />}
             </div>
           </> : null}
         </section>)}

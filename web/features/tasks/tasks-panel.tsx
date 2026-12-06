@@ -28,20 +28,19 @@ import {
   taskSummaryMeta,
   TASK_ID,
   TASK_STATUS_LABEL,
-  TASK_TERMINAL,
   type TaskDetail,
   type TaskGroup,
   type TaskList,
   type TaskSummary,
   type TranscriptEntry,
 } from "@/features/tasks/model";
+import { DEGRADED_TASKS_POLL_MS, type WorkspaceEventFeed } from "@/features/workspace/events";
 import { isSignInExpired, workspaceRequest } from "@/lib/workspace-api";
 import { failure, requestStatus } from "@/features/tasks/failure";
 
 const TASKS_PATH = "/api/tasks";
 // The list itself prefers the Next workspace's own Tasks route (`features/tasks/task-list.ts`); a Task's detail, its
 // mutations and the notice stream stay on the retained routes they already use.
-const POLL_INTERVAL_MS = 4000;
 const RUNNING_DETAIL_POLL_MS = 1000;
 const TEXT_FILTER_DEBOUNCE_MS = 250;
 
@@ -133,7 +132,9 @@ const HistoryRow = memo(
 type ListMode = { append: boolean; paging: boolean };
 type ListOutcome = { list: TaskList } | { error: unknown };
 
-export function TasksPanel({ initialTaskId, visible = true }: { initialTaskId?: string; visible?: boolean } = {}) {
+export function TasksPanel({
+  initialTaskId, visible = true, events,
+}: { initialTaskId?: string; visible?: boolean; events?: WorkspaceEventFeed } = {}) {
   const [active, setActive] = useState<TaskSummary[] | undefined>(undefined);
   const [history, setHistory] = useState<TaskSummary[] | undefined>(undefined);
   const [historyCursor, setHistoryCursor] = useState<string | undefined>(undefined);
@@ -349,23 +350,40 @@ export function TasksPanel({ initialTaskId, visible = true }: { initialTaskId?: 
     return () => clearTimeout(timer);
   }, [textFilter]);
 
-  const hasActiveWork = (visible ? active ?? [] : []).some((task) => !TASK_TERMINAL.has(task.status));
+  // The stream is the list's cadence while it is healthy: a committed change arrives as an invalidation and this panel
+  // re-reads the first page it shows. The 4 s active-work poll that used to run here is gone with it - the reason it
+  // existed (a list that could not hear about a child's claim) is the reason the stream exists.
+  const live = events?.healthy === true;
   useEffect(() => {
-    if (!hasActiveWork) return;
+    if (!events) return;
+    return events.subscribe((topics) => {
+      if (!topics.includes("tasks")) return;
+      void loadTasks({ background: true });
+      // Only the selected detail is re-read about a Task topic, and only while it is on screen: the stream carries no IDs.
+      const selected = selectedIdRef.current;
+      if (selected) void loadDetail(selected);
+    });
+  }, [events, loadDetail, loadTasks]);
+
+  // One poll, two duties. While the stream is healthy there is none: a visible tab relies on invalidations, and a tab that
+  // has active work is no exception. Without a stream - missing, refused, disconnected - the panel falls back to the
+  // design's bounded cadence, whether or not any pane currently has a row.
+  useEffect(() => {
+    if (!visible || live) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     function schedule() {
       timer = setTimeout(async () => {
         await loadTasks({ background: true });
         if (!stopped) schedule();
-      }, POLL_INTERVAL_MS);
+      }, DEGRADED_TASKS_POLL_MS);
     }
     schedule();
     return () => {
       stopped = true;
       clearTimeout(timer);
     };
-  }, [hasActiveWork, loadTasks]);
+  }, [live, loadTasks, visible]);
 
   const openTask = useCallback((id: string) => {
     if (!TASK_ID.test(id)) return;

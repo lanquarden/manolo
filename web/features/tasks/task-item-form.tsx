@@ -104,7 +104,9 @@ export function TaskItemForm({
         throw new Error("Unexpected task receipt");
       }
       onNotice(
-        decline ? "Declined. The Task is queued to continue." : "Answer sent. The Task is queued to resume."
+        // The receipt is the record: the answer/review is stored, and the Task is queued to resume. Nothing here claims the
+        // child has run, and nothing here claims delivery - that is the ledger's `deliveredAt`, shown in the detail.
+        decline ? "Decline recorded. The Task is queued to continue." : "Answer recorded. The Task is queued to resume."
       );
       // The form stays disabled from here: the caller re-reads the Task and renders the closed item, so no second click can
       // race the receipt. There is deliberately no `finally` that re-enables it.
