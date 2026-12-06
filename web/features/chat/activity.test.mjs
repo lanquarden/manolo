@@ -108,7 +108,9 @@ test('a finished round while the model works again reads as that round, never as
   const done = [{ ...read, durationMs: 5_200 }, read];
   const activity = foldTurnActivity({ status: 'pending', live: { turns: 0, tools: done } });
   assert.equal(activity.label, 'Succeeded');
-  assert.equal(activity.summary, 'read · all finished');
+  // Nothing is running any more, so the line carries no second line: the word and the usage say it.
+  assert.equal(activity.summary, undefined);
+  assert.deepEqual(activity.tails, []);
   assert.deepEqual(activity.rows.map((row) => row.label), ['read', 'read']);
   assert.equal(activity.settled, false);
   // A running call outranks a success, so a half-finished round is still "Running".

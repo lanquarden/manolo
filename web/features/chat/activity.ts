@@ -240,18 +240,9 @@ export function foldTurnActivity({ status, activity, live, tools, priorTools, to
       };
     }
     // The round's calls all finished while the model works again: the round's own cue, never a green "Done" the turn has
-    // not reached.
+    // not reached. Nothing is running, so the line stays folded - the word and the usage already say all of it.
     const cue = roundCue(current.map((tool) => tool.status));
-    const names = [...new Set(listed.map((tool) => tool.name))];
-    return {
-      tone: cue.tone,
-      label: cue.label,
-      summary: `${names.join(", ")} · ${current.length === 1 ? "finished" : "all finished"}`,
-      usage,
-      tails: [],
-      rows,
-      settled: false,
-    };
+    return { tone: cue.tone, label: cue.label, usage, tails: [], rows, settled: false };
   }
 
   if (live?.text) {
