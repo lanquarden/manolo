@@ -795,3 +795,49 @@ test('an applied batch covers its vector, so the rotation that follows costs no 
   assert.equal(coordinator.healthy(), true, 'and the tab is live again at once');
   coordinator.stop();
 });
+
+test('a retry rung defers to a batch that is already armed, so one window costs one read', async () => {
+  // The review asked for the baseline retry to be *coalesced* with the work the tab is already doing rather than added to
+  // it. The ladder therefore never dispatches while a batch is armed: the batch reads those topics in a moment, and the
+  // rung arms again for when it has answered. Here the batch window (2 s) is longer than the first rung (0.5 s), so the rung
+  // definitely fires while the batch is still pending.
+  const clock = fakeClock();
+  const baselines = [];
+  const batches = [];
+  const states = [];
+  const streams = [];
+  let landBaseline = false;
+  const coordinator = createWorkspaceFreshness({
+    connect: streamFactory(streams, 'epoch-coalesce-0001'),
+    onBaseline: reason => { baselines.push(reason); return landBaseline; },
+    onDirty: topics => { batches.push([...topics]); return true; },
+    onStateChange: state => states.push(state),
+    isVisible: () => true,
+    random: () => 0.5,
+    dirtyWindowMs: 2_000,
+    owedRetryMs: 500,
+    owedRetryMaxMs: 10_000,
+    timers: clock,
+  });
+  coordinator.start();
+  await clock.advance(0);
+  streams[0].ready({ tasks: 1 });
+  await clock.advance(0);
+  assert.deepEqual(baselines, ['ready'], 'the handshake read and did not land');
+  assert.equal(coordinator.healthy(), false, 'and the tab is not live on a dispatch');
+
+  // A commit arrives: its batch is armed for the 2 s window.
+  streams[0].dirty(['tasks'], { tasks: 2 });
+  assert.deepEqual(batches, [], 'the batch is coalescing, not dispatched yet');
+  // The first rung (0.5 s) would have read a baseline. It defers to the armed batch instead, and re-arms itself.
+  await clock.advance(500);
+  assert.deepEqual(baselines, ['ready'], 'the rung did not add a baseline read beside an armed batch');
+  assert.deepEqual(batches, [], 'and it did not dispatch the batch early either');
+
+  // The batch fires when its window closes, and it is what makes the tab live: an applied read at the reported vector.
+  await clock.advance(1_500);
+  assert.deepEqual(batches, [['tasks']], 'the coalesced batch read once');
+  assert.equal(coordinator.healthy(), true, 'an applied batch covers the vector, so the tab is live');
+  assert.deepEqual(baselines, ['ready'], 'and no baseline was ever read twice for the same handshake');
+  coordinator.stop();
+});

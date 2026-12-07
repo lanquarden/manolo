@@ -352,6 +352,15 @@ export function createWorkspaceFreshness({
     owedTimer = timers.setTimeout(() => {
       owedTimer = undefined;
       if (stopped || !isVisible() || expired()) return;
+      // A batch is already coalesced and will read in a moment: the ladder waits for it rather than paying a second read in
+      // the same window. It arms itself again for when that batch has answered.
+      if (dirtyTimer !== undefined) { owedRound = Math.max(0, owedRound - 1); scheduleOwed(); return; }
+      // A topic read that did not land is worked first: it is the newer state, and a baseline dispatched at an older vector
+      // would settle less than this does. Once nothing is owed the rung below takes over.
+      if (owed.size > 0) {
+        void deliver(EVENT_TOPICS.filter(topic => owed.has(topic)));
+        return;
+      }
       // A baseline that did not land is retried as a baseline. Without this the tab would wait for the stream's rotation -
       // up to a minute of showing state the stream already told it had moved - because nothing else asks for that read.
       if (baselineOwed) {
@@ -366,11 +375,7 @@ export function createWorkspaceFreshness({
           publish("degraded");
           scheduleOwed();
         });
-        return;
       }
-      if (owed.size === 0) return;
-      const topics = EVENT_TOPICS.filter(topic => owed.has(topic));
-      void deliver(topics);
     }, delay);
   }
 
@@ -566,10 +571,11 @@ export function createWorkspaceFreshness({
             if (stopped || own.signal.aborted) return;
             if (applied) { maybeLive(); return; }
             // The read did not land. The tab falls back to its bounded cadence and the baseline joins the owed ladder, so
-            // the read is retried now rather than at the stream's next rotation.
+            // the read is retried now rather than at the stream's next rotation. It is one rung, not two: the ladder reads
+            // the topics a failed batch owes first and only falls back to a baseline when nothing else is owed, so a commit
+            // that arrives in the meantime is what gets read.
             publish("degraded");
             baselineOwed = true;
-            for (const topic of EVENT_TOPICS) owed.set(topic, Math.max(owed.get(topic) ?? 0, cursor?.[topic] ?? 0));
             scheduleOwed();
           });
           return;
