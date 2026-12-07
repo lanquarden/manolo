@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  DESCRIPTION_CAP, EMPTY, FILE_CAP, LEGEND, LEGEND_TEXT, OMITTED_NOTE, PROVENANCE_EXPLANATION, PROVENANCE_HINT,
-  PROVENANCE_LABEL, TOOL_CAP, UNPROVABLE, WORKER_INTRO, descriptionClipped, detailOmitted, inventoryRows, limitsNote,
-  rowBody, rowSummary, toolState, toolsChip, workerGroups,
+  DESCRIPTION_CAP, EMPTY, FILE_CAP, INSTRUCTION_CAP, LEGEND, LEGEND_TEXT, OMITTED_NOTE, PROVENANCE_EXPLANATION,
+  PROVENANCE_HINT, PROVENANCE_LABEL, TOOL_CAP, UNPROVABLE, WORKER_INTRO, descriptionClipped, detailOmitted,
+  instructionClipped, inventoryRows, legacyText, limitsNote, rowBody, rowSummary, toolState, toolsChip, workerGroups,
 } from "./inventory-view.ts";
 
 const revision = "3f9c2a1b7d4e5c60a1b2c3d4e5f60718293a4b5c6d7e8f9012345678abcdef01";
@@ -29,9 +29,18 @@ const task = {
 const repositoryTask = { ...task, id: "repo-maintainer", globalContext: false, repository: { name: "sample-repo", base: "main" } };
 const legacy = { id: "legacy-notes", role: "task", description: "Legacy text Blueprint.", tools: null, files: [] };
 const omitted = { id: "audit-report", role: "task", description: "Long read-only audit." };
+// Exactly what `examples/blueprints/manolo/manifest.json` produces for the conversation Blueprint: tools omitted, no profile,
+// and CONVERSATION.md in the payload. Its tools being unset is its documented default, not the legacy text format.
+const sampleConversation = {
+  id: "conversation",
+  role: "conversation",
+  description: "Main conversation context. Never a delegation target.",
+  tools: null,
+  files: [{ path: "CONVERSATION.md", bytes: 247 }],
+};
 
 const inventory = {
-  agent: { id: "atlas", instructions: "You are Atlas." },
+  agent: { id: "atlas", instructions: "You are Atlas.", workSessionRules: "Work in small steps and run the real check." },
   conversation,
   blueprints: [task, repositoryTask, legacy, omitted],
   profiles: [{ id: "standard", model: "vendor/harbor-2", thinkingLevel: "medium" }],
@@ -79,6 +88,38 @@ test("a collapsed row is compact identity only", () => {
   assert.equal(rowSummary(repositoryTask).repository, "repo sample-repo");
   assert.equal(rowSummary({ id: "no-profile", role: "task" }).profile, null);
   assert.equal(rowSummary({ id: "blank", description: "   " }).description, null);
+});
+
+test("a Conversation Blueprint that omits tools keeps its documented default and its instruction files", () => {
+  // The same wire value (`tools: null`) means two different things by role, and only a Task row can be the legacy format.
+  assert.equal(toolState(sampleConversation), "worker-default");
+  assert.equal(legacyText(sampleConversation), false);
+  assert.equal(legacyText(legacy), true);
+  assert.equal(toolsChip(sampleConversation), "worker default tools");
+
+  const tools = group(rowBody(sampleConversation), "tools");
+  assert.equal(tools.provenance, "unlisted");
+  assert.match(tools.note, /documented default/);
+  assert.match(tools.note, /cannot enumerate it/);
+  assert.doesNotMatch(tools.note, /legacy/i);
+
+  // The blocker: the payload carries CONVERSATION.md, and the legacy wording hid it behind "Nothing is listed here".
+  const instructions = group(rowBody(sampleConversation), "instructions");
+  assert.equal(instructions.provenance, "configured");
+  assert.deepEqual(instructions.files, [{ path: "CONVERSATION.md", bytes: 247 }]);
+  assert.doesNotMatch(instructions.note, /legacy|Nothing is listed here/i);
+
+  // The legacy Task row still says its instructions are text the inventory does not carry.
+  assert.equal(group(rowBody(legacy), "instructions").provenance, "unlisted");
+  assert.match(group(rowBody(legacy), "instructions").note, /Nothing is listed here/);
+
+  // A conversation with declared tools is a configured list, not a default, and its copy does not talk about dispatch.
+  assert.equal(legacyText({ ...conversation, tools: ["read"] }), false);
+  const declared = group(rowBody({ ...conversation, tools: ["read"] }), "tools");
+  assert.deepEqual(declared.names, ["read"]);
+  assert.doesNotMatch(declared.note, /dispatched/);
+  assert.match(declared.note, /refused rather than dropping it/);
+  assert.match(group(rowBody(task), "tools").note, /accepted when the Task is dispatched/);
 });
 
 test("the three tool states stay apart and neither of the two non-lists is called empty", () => {
@@ -143,6 +184,24 @@ test("profile facts separate what the bundle configured from what this worker re
   assert.deepEqual(noProfile.facts, [
     { term: "Profile", value: "No profile — the worker default applies", provenance: "unlisted" },
   ]);
+
+  // A conversation row carries a model only when this worker resolved the profile, so a profile with no model is one it
+  // cannot reach; the worker refuses the turn (409) instead of running on its default, so the copy may not promise a run.
+  const unreachable = group(rowBody({
+    id: "conversation", role: "conversation", tools: null, profile: { id: "not-served" },
+  }), "profile");
+  assert.equal(unreachable.provenance, "resolved");
+  assert.deepEqual(unreachable.facts, [
+    { term: "Profile", value: "not-served", provenance: "configured" },
+    { term: "Model", value: "Not listed — this profile is not reachable on this worker", provenance: "unlisted" },
+    { term: "Reasoning", value: "Not listed — this profile is not reachable on this worker", provenance: "unlisted" },
+  ]);
+  assert.match(unreachable.note, /refused \(409\)/);
+  assert.match(unreachable.note, /would not run/);
+  assert.doesNotMatch(unreachable.note, /default applies/);
+
+  // A Task row's absent model is still the worker default, and a Task whose profile is unreachable is not listed at all.
+  assert.equal(group(rowBody(repositoryTask), "profile").note, undefined);
 });
 
 test("instruction files are paths and sizes, and a legacy row says its text is not shown", () => {
@@ -178,25 +237,41 @@ test("Global context is a Task opt-in with the active revision, and never applic
 });
 
 test("skills are worker-wide and the copy never claims one applies", () => {
-  const taskSkills = group(rowBody(task, { skillCount: 3 }), "skills");
+  // A Task gets a skill section only when its Blueprint opts in to Global context AND a revision is pinned: the worker
+  // calls readGlobalContext only for a pinned `globalContextRevision` (`src/task-tools.mjs`), never for `read` alone.
+  const taskSkills = group(rowBody(task, { skillCount: 3, revision }), "skills");
   assert.match(taskSkills.note, /worker-wide, not a membership/);
   assert.match(taskSkills.note, /offered repository skills/);
-  assert.match(taskSkills.note, /opted in to Global context/);
+  assert.match(taskSkills.note, /global skills in that revision/);
+  assert.match(taskSkills.note, new RegExp(`revision ${revision.slice(0, 8)}`));
   assert.match(taskSkills.note, /cannot be proven here/);
   assert.doesNotMatch(taskSkills.note, /\bapply\b|\bapplies\b|\bapplied\b/);
 
-  // A Task that does not opt in is offered repository skills only.
-  const plain = group(rowBody(repositoryTask, { skillCount: 3 }), "skills");
-  assert.match(plain.note, /global skills are not offered/);
+  // The blocker: `read` alone does not get a Task a skill section. With no pinned revision the row claims nothing.
+  const noRevision = group(rowBody(task, { skillCount: 3, revision: null }), "skills");
+  assert.doesNotMatch(noRevision.note, /offered repository skills/);
+  assert.match(noRevision.note, /no skill section/);
+  assert.match(noRevision.note, /opted in, but no Global context revision is saved/);
+  const noContext = group(rowBody(task, { skillCount: 3 }), "skills");
+  assert.doesNotMatch(noContext.note, /offered repository skills/);
+  assert.match(noContext.note, /no skill section/);
 
-  // No `read` in the resolved tool list means no skill section at all.
-  const noRead = group(rowBody({ id: "no-read", role: "task", tools: ["bash"] }, { skillCount: 3 }), "skills");
+  // A Task that does not opt in is offered neither repository nor global skills, whatever its tools.
+  const plain = group(rowBody(repositoryTask, { skillCount: 3, revision }), "skills");
+  assert.doesNotMatch(plain.note, /offered repository skills/);
+  assert.match(plain.note, /does not opt in to Global context, so a Task from it gets no skill section/);
+  assert.match(plain.note, /repository skills included/);
+
+  // No `read` in a declared tool list means no skill section even when the Blueprint opts in and the payload proves it.
+  const noRead = group(rowBody({ id: "no-read", role: "task", tools: ["bash"], globalContext: true }, { skillCount: 3, revision }), "skills");
   assert.match(noRead.note, /read is not in this tool list, so no skill section/);
 
   // A conversation turn always gets repository skills; global skills only with `read`.
   assert.match(group(rowBody(conversation, { skillCount: 3 }), "skills").note, /always offered repository skills/);
   const chatNoRead = group(rowBody({ ...conversation, tools: ["bash"] }, { skillCount: 3 }), "skills");
   assert.match(chatNoRead.note, /global skills are not offered because read is not in this tool list/);
+  // A conversation with the default tool set cannot prove whether read is in it.
+  assert.match(group(rowBody(sampleConversation, { skillCount: 3 }), "skills").note, /cannot be proven here/);
 
   // The state where the payload cannot prove the tool set: the row says so instead of guessing. An omitted row has no
   // groups at all, so it cannot claim anything about skills either.
@@ -206,7 +281,7 @@ test("skills are worker-wide and the copy never claims one applies", () => {
   assert.deepEqual(rowBody(omitted, { skillCount: 3 }).groups, []);
 
   // Nothing discovered is an absence, not a claim that no skill would be read.
-  assert.match(group(rowBody(task, { skillCount: 0 }), "skills").note, /No skills found/);
+  assert.match(group(rowBody(task, { skillCount: 0 }), "skills").note, /No skills came back/);
 });
 
 test("repository is a binding by name and base, and never its remote or handoff", () => {
@@ -257,7 +332,7 @@ test("an omitted row is one statement and does not claim any field is empty", ()
 });
 
 test("a row body always ends with what this payload cannot show", () => {
-  for (const row of [conversation, task, repositoryTask, legacy]) {
+  for (const row of [conversation, task, repositoryTask, legacy, sampleConversation]) {
     const body = rowBody(row);
     assert.equal(body.omitted, false);
     assert.deepEqual(body.groups.map((entry) => entry.key), [
@@ -267,6 +342,9 @@ test("a row body always ends with what this payload cannot show", () => {
   }
   assert.match(limitsNote(legacy), /effective tool set, and the model it will use/);
   assert.doesNotMatch(limitsNote(task), /effective tool set/);
+  // A conversation row with a resolved model shows it, so the model is not part of what it cannot show.
+  assert.doesNotMatch(limitsNote({ ...sampleConversation, profile: { id: "chat", model: "vendor/harbor-2" } }), /model it will use/);
+  assert.match(limitsNote(sampleConversation), /effective tool set, and the model it will use/);
 });
 
 test("the worker-wide inventory is one group per list, labelled as worker-wide", () => {
@@ -284,7 +362,29 @@ test("the worker-wide inventory is one group per list, labelled as worker-wide",
     primary: "house-style", tags: ["global", "/skill:house-style"], detail: ".agents/skills/house-style/SKILL.md",
   });
   assert.equal(groups[4].text, "You are Atlas.");
-  assert.match(groups[4].note, /not a Blueprint's text/);
+  assert.match(groups[4].note, /Neither is a Blueprint's text/);
+  // The runtime's own work-session rules are shown beside the operator's text, not dropped.
+  assert.equal(groups[4].rules, "Work in small steps and run the real check.");
+});
+
+test("both prompt texts are flagged at the 4,000-character wire cap", () => {
+  assert.equal(INSTRUCTION_CAP, 4000);
+  const at = (agent) => ({ ...inventory, agent: { id: "atlas", ...agent } });
+  const cappedInstructions = workerGroups(at({ instructions: "i".repeat(INSTRUCTION_CAP) }))[4];
+  assert.equal(instructionClipped(cappedInstructions.text), true);
+  assert.equal(cappedInstructions.clipped, true);
+  assert.match(cappedInstructions.note, /4,000-character cap/);
+
+  const cappedRules = workerGroups(at({ instructions: "You are Atlas.", workSessionRules: "r".repeat(INSTRUCTION_CAP) }))[4];
+  assert.equal(cappedRules.clipped, true);
+  assert.match(cappedRules.note, /4,000-character cap/);
+
+  // Under the cap neither text is hedged, and the rules are absent when the worker does not report them.
+  const short = workerGroups(at({ instructions: "You are Atlas." }))[4];
+  assert.equal(short.clipped, undefined);
+  assert.equal(short.rules, undefined);
+  assert.doesNotMatch(short.note, /4,000-character cap/);
+  assert.equal(instructionClipped(undefined), false);
 });
 
 test("every worker-wide group has an empty state in its own words", () => {
@@ -301,4 +401,14 @@ test("every worker-wide group has an empty state in its own words", () => {
   assert.equal(EMPTY.instructions.length > 0, true);
   assert.equal(EMPTY.conversation.length > 0, true);
   assert.equal(EMPTY.tasks.length > 0, true);
+
+  // A list the 8 KiB budget can empty is not reported as an empty worker: the state says it can be an omission.
+  for (const key of ["tools", "skills", "agentsFiles"]) {
+    assert.match(EMPTY[key], /cut to 8 KiB/, key);
+    assert.match(EMPTY[key], /none/, key);
+  }
+  // Profiles are never trimmed for the budget, so that empty state is still a real absence - and does not name one.
+  assert.doesNotMatch(EMPTY.profiles, /8 KiB/);
+  assert.match(EMPTY.tools, /No tool names came back/);
+  assert.doesNotMatch(EMPTY.tools, /empty tool inventory/);
 });

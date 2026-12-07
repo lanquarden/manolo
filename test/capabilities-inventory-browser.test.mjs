@@ -28,12 +28,13 @@ const CAPABILITIES = {
     workSessionRules: 'Work in small steps and run the real check.',
   },
   conversation: {
+    // Exactly the shape `examples/blueprints/manolo/manifest.json` produces: tools omitted (the documented default set),
+    // no profile, and a CONVERSATION.md whose size is in the payload.
     id: 'conversation',
     role: 'conversation',
-    description: 'The main Chat conversation: identity, tone, and the tools a private turn may use.',
-    profile: { id: 'chat-standard', model: 'vendor/harbor-2' },
-    tools: ['read', 'write', 'bash'],
-    files: [{ path: 'IDENTITY.md', bytes: 1842 }, { path: 'CHAT.md', bytes: 1204 }],
+    description: 'Main conversation context. Never a delegation target.',
+    tools: null,
+    files: [{ path: 'CONVERSATION.md', bytes: 247 }],
   },
   blueprints: [
     {
@@ -137,8 +138,22 @@ const READ_PANEL = `(() => {
       undoDisabled: panel.querySelector('[data-testid="global-context-undo"]')?.disabled ?? null,
       text: panel.querySelector('[data-testid="global-context-text"]')?.value ?? null,
     },
-    // What a horizontal overflow would show up as: the document's own scroll width against the viewport.
-    width: { scroll: document.documentElement.scrollWidth, inner: window.innerWidth },
+    // What a horizontal overflow would show up as. The document itself never scrolls - the shell is a grid whose
+    // .workspace-view is the one scroller - so the element measured is that scroller, and an offender list says which
+    // child grew past it.
+    width: (() => {
+      const view = document.querySelector('.workspace-view[data-view="capabilities"]');
+      const panel = view ? view.getBoundingClientRect() : null;
+      const offenders = view ? [...view.querySelectorAll('*')]
+        .map((node) => ({ tag: node.tagName.toLowerCase(), testid: node.dataset.testid ?? null, right: Math.round(node.getBoundingClientRect().right) }))
+        .filter((node) => node.right > panel.right + 1)
+        .slice(0, 8) : [];
+      return {
+        scroll: document.documentElement.scrollWidth, inner: window.innerWidth,
+        view: view ? { scroll: view.scrollWidth, client: view.clientWidth } : null,
+        offenders,
+      };
+    })(),
     overflows: rows
       .map((row) => {
         const summary = row.querySelector('summary').getBoundingClientRect();
@@ -231,8 +246,10 @@ test('the built inventory lists every Blueprint, expands by keyboard and never o
   assert.ok(wide.rows.every((row) => row.open === false), 'every row starts collapsed');
   assert.ok(wide.rows.every((row) => row.summaryTabIndex >= 0), 'each summary is a focus stop');
   assert.match(wide.rows[0].summary, /conversation/);
-  assert.match(wide.rows[0].summary, /profile chat-standard/);
-  assert.match(wide.rows[0].summary, /3 tools/);
+  assert.match(wide.rows[0].summary, /no profile/);
+  // Tools omitted on a Conversation Blueprint is its documented default set, worded exactly like a legacy row's state and
+  // never as an empty list.
+  assert.match(wide.rows[0].summary, /worker default tools/);
   assert.match(wide.rows[1].summary, /profile standard/);
   assert.match(wide.rows[1].summary, /5 tools/);
   assert.match(wide.rows[1].summary, /git context|global context/);
@@ -240,6 +257,7 @@ test('the built inventory lists every Blueprint, expands by keyboard and never o
   // The two states that are not an empty list are not worded as one.
   assert.match(wide.rows[3].summary, /worker default tools/);
   assert.match(wide.rows[4].summary, /configuration omitted/);
+  assert.doesNotMatch(wide.rows[0].summary, /no tools/i);
   assert.doesNotMatch(wide.rows[3].summary, /no tools/i);
   assert.doesNotMatch(wide.rows[4].summary, /no tools/i);
 
@@ -258,6 +276,13 @@ test('the built inventory lists every Blueprint, expands by keyboard and never o
   assert.match(wide.workerWide[0].summary, /3 listed/);
   assert.match(wide.workerWide[2].summary, /discovered/);
   assert.match(wide.workerWide[4].summary, /worker configuration/);
+  // The runtime's work-session rules are shown beside the operator's instructions: they are part of what every turn starts
+  // from, and the redesign must not drop them silently.
+  await run(`document.querySelector('details[data-testid="worker-wide-instructions"]').open = true`);
+  const prompts = await waitFor(run, (seen) => /Work session rules/.test(seen.workerWide[4].body), 'the worker prompt texts');
+  assert.match(prompts.workerWide[4].body, /You are Atlas/);
+  assert.match(prompts.workerWide[4].body, /Work in small steps and run the real check/);
+  await run(`document.querySelector('details[data-testid="worker-wide-instructions"]').open = false`);
 
   // ---- Disclosure open/close through the keyboard, on the same native summary.
   await focusSummary(run, 'general');
@@ -285,7 +310,14 @@ test('the built inventory lists every Blueprint, expands by keyboard and never o
   await press(command, ' ');
   opened = await waitFor(run, (seen) => seen.rows[0].open, 'the conversation row opened with Space');
   assert.match(opened.rows[0].body, /Not applicable: only Task Blueprints can opt in/);
-  assert.match(opened.rows[0].body, /Not listed — the worker default applies/);
+  assert.match(opened.rows[0].body, /No profile — the worker default applies/);
+  // The real sample bundle's conversation row carries CONVERSATION.md: a conversation that leaves tools unset is not the
+  // legacy text format, so its instruction file is listed instead of hidden behind "Nothing is listed here".
+  assert.match(opened.rows[0].body, /CONVERSATION\.md/);
+  assert.match(opened.rows[0].body, /247 B/);
+  assert.match(opened.rows[0].body, /documented default/);
+  assert.doesNotMatch(opened.rows[0].body, /legacy/i);
+  assert.doesNotMatch(opened.rows[0].body, /Nothing is listed here/);
   assert.doesNotMatch(opened.rows[0].body, /You are Atlas|household/);
   // A legacy row says its tool set cannot be enumerated, and its omitted sibling says nothing is claimed.
   await focusSummary(run, 'legacy-notes');
@@ -319,7 +351,12 @@ test('the built inventory lists every Blueprint, expands by keyboard and never o
   // ---- Narrow width: same list, no horizontal overflow, metadata under the id.
   await command('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
   const narrow = await waitFor(run, (seen) => seen.width.inner === 390, 'the 390 px viewport');
-  assert.equal(narrow.width.scroll <= 390, true, `no horizontal overflow at 390 px (scrollWidth ${narrow.width.scroll})`);
+  // The document itself never scrolls: the shell is a grid and `.workspace-view` is the one scroller. Measuring
+  // documentElement.scrollWidth would pass while the real scroller was wide of the viewport, so this asserts the element
+  // that actually scrolls and names what grew past it.
+  assert.ok(narrow.width.view, 'the capabilities view scroller is on the page');
+  assert.equal(narrow.width.view.scroll <= narrow.width.view.client, true,
+    `no horizontal overflow inside .workspace-view at 390 px (scrollWidth ${narrow.width.view.scroll}, clientWidth ${narrow.width.view.client}, offenders ${JSON.stringify(narrow.width.offenders)})`);
   for (const row of narrow.overflows) assert.ok(row.right <= 390, `the ${row.id} summary stays inside 390 px (right ${row.right})`);
   const stacked = await run(`(() => {
     const row = document.querySelector('details[data-testid="capability-row-general"]');

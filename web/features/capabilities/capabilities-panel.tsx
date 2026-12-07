@@ -172,6 +172,16 @@ function WorkerGroupBody({ group }: { group: WorkerGroup }) {
           {group.text || "(none)"}
         </pre>
       ) : null}
+      {/* The runtime's own rules sit beside the operator's text: both are what every turn starts from, and neither is a
+          Blueprint membership. */}
+      {group.rules !== undefined ? (
+        <>
+          <h3 className="mt-3 text-xs font-semibold">Work session rules</h3>
+          <pre className="mt-1.5 max-h-60 overflow-auto rounded-md bg-muted p-2 font-mono text-xs break-words whitespace-pre-wrap">
+            {group.rules || "(none)"}
+          </pre>
+        </>
+      ) : null}
       {group.items.length === 0 && group.text === undefined ? (
         <p className={`mt-2 ${NOTE}`}>{EMPTY[group.key]}</p>
       ) : (
@@ -666,12 +676,13 @@ export function CapabilitiesPanel() {
               </div>
             ) : null}
 
-            <p className={NOTE}>
+            {/* A revision is 64 unbroken hex characters: it must wrap, or the workspace's one scroller scrolls sideways. */}
+            <p className={`${NOTE} break-words`}>
               {dirty
                 ? `Unsaved changes · ${draft.size} file(s) · ${bundleBytes(draft)} bytes of text.`
                 : `Revision ${saved.revision ?? "none yet"}${saved.previous ? " · a previous revision can be restored." : ""}`}
             </p>
-            <p className={NOTE}>
+            <p className={`${NOTE} break-words`}>
               The inventory above only reads the opt-in flag and the active revision. It never writes this bundle.
             </p>
           </div>

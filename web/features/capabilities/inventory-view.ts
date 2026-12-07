@@ -9,8 +9,10 @@
 //  - **not listed**: the payload does not carry the field. It may still exist, and it is not "off";
 //  - **omitted**: the response was cut to fit its 8 KiB budget. The Blueprint is still selectable by id.
 //
-// `tools === null` is the legacy "worker default tool set" and `tools === undefined` is the omitted detail; neither is an
-// empty list. Skills are worker-wide: they are never a membership of a Blueprint, so nothing here says a skill applies.
+// `tools === null` is the worker's default tool set and `tools === undefined` is the omitted detail; neither is an empty
+// list. Only a Task row can carry the legacy text format, and only a Conversation row can leave `tools` unset as its
+// documented default, so the two `null` cases are told apart by role. Skills are worker-wide: they are never a membership
+// of a Blueprint, so nothing here says a skill applies.
 //
 // No runtime imports, so `node --test` runs this file directly under the workspace's type stripping.
 import type { CapabilityBlueprint, CapabilityInventory } from "./capabilities-model";
@@ -49,6 +51,9 @@ export const OMITTED_NOTE = "Configuration omitted to keep this response inside 
 export const TOOL_CAP = 64;
 export const FILE_CAP = 8;
 export const DESCRIPTION_CAP = 160;
+// The worker clips the operator instructions and the work-session rules to this many characters (`src/capabilities.mjs`),
+// and the relay forwards at most the same. Text at the cap may have been cut.
+export const INSTRUCTION_CAP = 4000;
 
 /** The label key: what the four provenance words mean, in the panel's own words. */
 export const PROVENANCE_EXPLANATION: Array<{ kind: Provenance; text: string }> = [
@@ -74,17 +79,20 @@ export const PROVENANCE_EXPLANATION: Array<{ kind: Provenance; text: string }> =
 export const UNPROVABLE = [
   "The inventory is the bundle loaded at worker start. The conversation selection re-reads it each turn, so a row can lag an operator edit by one restart.",
   "Never in this payload: a Blueprint's revision, memory namespace, orchestrator grant, repository remote or handoff, and instruction text.",
-  "Skills are worker-wide, never a Blueprint membership. A prompt is offered them only when its resolved tools include read, and global skills only for an opted-in Task. Whether a model reads one cannot be proven here.",
+  "Skills are worker-wide, never a Blueprint membership. A private turn is always offered repository skills and, with read in its tools, the global ones; a Task's prompt gets a skill section only when its Blueprint opts in to Global context and a revision is pinned. Whether a model reads one cannot be proven here.",
   "Whether a named tool is installed on this worker or accepted at dispatch is not in this payload.",
 ];
+
+// A list the 8 KiB budget can empty loses entries from its end to fit, so an empty one is not proof of an empty worker.
+const TRIMMABLE = "The response is cut to 8 KiB and gives up list entries from its end to fit, so an empty list here can mean those entries were omitted rather than that none exist.";
 
 export const EMPTY = {
   conversation: "This worker reported no conversation Blueprint. Private turns use the worker defaults, and their model and reasoning are not listed here.",
   tasks: "No Task Blueprints are configured. create_task can still create a Task with no Blueprint, but this view cannot show with what.",
-  tools: "The worker reported an empty tool inventory. A Blueprint that names a tool would fail on it.",
-  profiles: "No model profiles are reachable here. Only the worker's default model can run, and its name is not in this payload.",
-  skills: "No skills found in the workspace, its repository root or the active Global context.",
-  agentsFiles: "No AGENTS.md found between the workspace and its repository root.",
+  tools: `No tool names came back. ${TRIMMABLE}`,
+  profiles: "The worker listed no model profiles it can reach, so only its default model can run, and that model's name is not in this payload.",
+  skills: `No skills came back. ${TRIMMABLE}`,
+  agentsFiles: `No AGENTS.md files came back. ${TRIMMABLE}`,
   instructions: "The worker reported no operator instructions.",
 } as const;
 
@@ -99,6 +107,16 @@ export function toolState(row: CapabilityBlueprint): ToolState {
 
 export function detailOmitted(row: CapabilityBlueprint): boolean {
   return toolState(row) === "omitted";
+}
+
+/**
+ * The legacy text format is the only producer of a Task row whose `tools` is `null`: a bundle Task Blueprint must list its
+ * exact tools. A Conversation Blueprint is allowed to leave `tools` unset, and that is its documented default — the worker's
+ * own tool set — with its instruction files still in the payload. Reading that `null` as "legacy text Blueprint" hides
+ * files the payload does carry, so the two are told apart by role.
+ */
+export function legacyText(row: CapabilityBlueprint): boolean {
+  return row.tools === null && row.role !== "conversation";
 }
 
 /** The one-word identity the collapsed row shows for its tools, next to the profile and repository chips. */
@@ -191,25 +209,41 @@ function profileGroup(row: CapabilityBlueprint): Group {
     };
   }
   const facts: Fact[] = [{ term: "Profile", value: profile.id, provenance: "configured" }];
+  // A conversation row carries a model only when this worker resolved its profile (`src/capabilities.mjs` never falls back
+  // to manifest text for it). So a profile with no model on this row is one the worker cannot reach — and a private turn
+  // is then refused at admission (409, "model profile unavailable") rather than run on the worker default, which is not
+  // something the panel may imply.
+  const unreachable = row.role === "conversation" && !profile.model;
+  const missing = unreachable ? "Not listed — this profile is not reachable on this worker" : "Not listed — the worker default applies";
   facts.push(profile.model
     ? { term: "Model", value: profile.model, provenance: "resolved" }
-    : { term: "Model", value: "Not listed — the worker default applies", provenance: "unlisted" });
+    : { term: "Model", value: missing, provenance: "unlisted" });
   facts.push(profile.thinkingLevel
     ? { term: "Reasoning", value: profile.thinkingLevel, provenance: "resolved" }
-    : { term: "Reasoning", value: "Not listed — the worker default applies", provenance: "unlisted" });
-  return { key: "profile", title: "Profile & model", provenance: "resolved", facts };
+    : { term: "Reasoning", value: missing, provenance: "unlisted" });
+  return {
+    key: "profile",
+    title: "Profile & model",
+    provenance: "resolved",
+    facts,
+    ...(unreachable && {
+      note: "A private turn whose Conversation Blueprint names a profile this worker cannot resolve is refused (409) instead of falling back to the worker default, so a turn here would not run until the profile is reachable or the manifest changes.",
+    }),
+  };
 }
 
 function toolsGroup(row: CapabilityBlueprint): Group {
   const state = toolState(row);
-  // An omitted detail never reaches here: the whole body is the omission statement. What remains is the legacy default
-  // set and a declared list.
+  // An omitted detail never reaches here: the whole body is the omission statement. What remains is the worker's default
+  // tool set (a legacy Task, or a Conversation Blueprint that left `tools` unset) and a declared list.
   if (state === "worker-default") {
     return {
       key: "tools",
       title: "Tools",
       provenance: "unlisted",
-      note: "The worker's default tool set (a legacy text Blueprint). This view cannot enumerate it; see Worker-wide tools for what this worker has installed.",
+      note: legacyText(row)
+        ? "The legacy text format declares no tool list, so the worker's default tool set applies. This view cannot enumerate it; see Worker-wide tools for what this worker has installed."
+        : "This Conversation Blueprint leaves tools unset, which is its documented default: a private turn runs with the worker's own default tool set. This view cannot enumerate it; see Worker-wide tools for what this worker has installed.",
     };
   }
   const names = row.tools ?? [];
@@ -220,15 +254,18 @@ function toolsGroup(row: CapabilityBlueprint): Group {
     names,
     note: (names.length === 0
       ? "No tool names are declared, so the resolved set is empty and a turn would fail on any tool."
-      : "The exact declared names. This view cannot prove they are installed on this worker, or accepted when the Task is dispatched.")
+      : row.role === "conversation"
+        ? "The exact declared names. This view cannot prove they are installed on this worker; a private turn naming one it does not have is refused rather than dropping it."
+        : "The exact declared names. This view cannot prove they are installed on this worker, or accepted when the Task is dispatched.")
       + toolCapNote(names.length),
   };
 }
 
 function instructionsGroup(row: CapabilityBlueprint): Group {
-  // The legacy text format carries its instruction text inside the manifest; the inventory never includes that text, and
-  // "no files" would be a different claim.
-  if (toolState(row) === "worker-default") {
+  // Only the legacy text format carries its instruction text inside the manifest instead of as files, and the inventory
+  // never includes that text: "no files" would be a different claim. A Conversation Blueprint's files are in the payload
+  // even when its tools are unset, so they are listed like any other Blueprint's.
+  if (legacyText(row)) {
     return {
       key: "instructions",
       title: "Instructions",
@@ -306,7 +343,7 @@ function skillsGroup(row: CapabilityBlueprint, context: RowContext): Group {
       key: "skills",
       title,
       provenance: "unlisted",
-      note: "Skills are worker-wide, not a membership of this row. This Blueprint uses the worker's default tool set, which this view cannot enumerate, so whether read — and therefore whether skills are offered — cannot be proven here.",
+      note: `Skills are worker-wide, not a membership of this row. This Blueprint leaves the tool set to the worker's default, which this view cannot enumerate, so whether read is in it — and therefore whether skills are offered — cannot be proven here.`,
     };
   }
   const canRead = (row.tools ?? []).includes("read");
@@ -338,15 +375,31 @@ function skillsGroup(row: CapabilityBlueprint, context: RowContext): Group {
       ].join(" "),
     };
   }
+  // A Task's prompt gets a skill section only when its pinned Blueprint carries a Global context revision
+  // (`src/task-tools.mjs`: `readGlobalContext` is called only for `globalContextRevision !== undefined`, which the snapshot
+  // sets only for an opted-in Blueprint with a saved revision). With `read` alone the worker appends nothing, so the row
+  // claims nothing.
+  const pinned = typeof context.revision === "string" && context.revision !== "" ? context.revision : null;
+  if (!(row.globalContext === true && pinned !== null)) {
+    return {
+      key: "skills",
+      title,
+      note: [
+        intro,
+        "read is in the tool list, but the worker appends no skill section to a Task's prompt unless the Blueprint opts in to Global context and a revision is pinned.",
+        row.globalContext === true
+          ? "This Blueprint is opted in, but no Global context revision is saved, so a Task from it pins none and gets no skill section — repository skills included."
+          : "This Blueprint does not opt in to Global context, so a Task from it gets no skill section — repository skills included.",
+        "Whether the model would read one cannot be proven here.",
+      ].join(" "),
+    };
+  }
   return {
     key: "skills",
     title,
     note: [
       intro,
-      "read is in the tool list, so a Task from this Blueprint is offered repository skills from its own checkout (a repository skill wins a name collision).",
-      row.globalContext === true
-        ? "It is opted in to Global context, so the global skills in its pinned revision are offered too."
-        : "It does not opt in to Global context, so the global skills are not offered.",
+      `read is in the tool list and this Blueprint opts in to Global context: a Task created while revision ${pinned.slice(0, 8)} is active pins it, and is offered repository skills from its own checkout plus the global skills in that revision (a repository skill wins a name collision).`,
       "Whether the model reads one cannot be proven here.",
     ].join(" "),
   };
@@ -381,7 +434,9 @@ export function limitsNote(row: CapabilityBlueprint): string {
     ...((row.files?.length ?? 0) >= FILE_CAP ? ["the complete instruction-file list"] : []),
   ];
   const head = "Not shown for this Blueprint: revision, memory namespace, orchestrator grant, instruction text";
-  if (toolState(row) === "worker-default") return `${head}, the effective tool set, and the model it will use.`;
+  // The model is only unlisted when this row does not carry one; a resolved model is shown, so it is not a limit.
+  const model = row.profile?.model ? "" : ", and the model it will use";
+  if (toolState(row) === "worker-default") return `${head}, the effective tool set${model}.`;
   const tail = "whether the named tools are installed on this worker or accepted at dispatch";
   return `${head}${truncated.length > 0 ? `, ${truncated.join(" and ")}` : ""}, and ${tail}.`;
 }
@@ -435,8 +490,18 @@ export type WorkerGroup = {
   count: string;
   note: string;
   items: Array<{ primary: string; tags: string[]; detail?: string }>;
+  /** The operator instructions, shown verbatim. */
   text?: string;
+  /** The runtime's work-session rules, shown beside the operator instructions and owned by the same worker. */
+  rules?: string;
+  /** One of the two texts is at the 4,000-character wire cap, so it may have been clipped rather than ending there. */
+  clipped?: boolean;
 };
+
+/** The worker clips both prompt texts to 4,000 characters; one at the cap may have been cut. */
+export function instructionClipped(text: string | undefined): boolean {
+  return (text?.length ?? 0) >= INSTRUCTION_CAP;
+}
 
 /**
  * The worker-wide inventory: one disclosure group per list the payload carries. Nothing here is a Blueprint membership — a
@@ -448,7 +513,7 @@ export function workerGroups(inventory: CapabilityInventory): WorkerGroup[] {
     title: "Tools",
     tag: "installed on this worker",
     count: `${inventory.tools.length} listed`,
-    note: "Installed when the worker started. This list is capped at 128 and can lose its tail to the budget, so a missing name is not proof that a tool is unavailable.",
+    note: "Installed when the worker started. This list is capped at 128 and can lose its tail to the 8 KiB budget, so a missing name is not proof that a tool is unavailable.",
     items: inventory.tools.map((tool) => ({
       primary: tool.name,
       tags: tool.source ? [tool.source] : [],
@@ -460,7 +525,7 @@ export function workerGroups(inventory: CapabilityInventory): WorkerGroup[] {
     title: "Model profiles",
     tag: "reachable here",
     count: `${inventory.profiles.length} listed`,
-    note: "Resolved against this worker's own catalog. A declared profile it cannot reach is dropped, and a Blueprint pinned to it is not listed at all.",
+    note: "Resolved against this worker's own catalog. A declared profile it cannot reach is dropped, and a Blueprint pinned to it is not listed at all. This list is never trimmed for the budget: it is empty only when nothing is reachable.",
     items: inventory.profiles.map((profile) => ({
       primary: profile.id,
       tags: [profile.model ? `${profile.model}${profile.thinkingLevel ? ` · ${profile.thinkingLevel}` : ""}` : "model not listed"],
@@ -472,7 +537,7 @@ export function workerGroups(inventory: CapabilityInventory): WorkerGroup[] {
     title: "Skills",
     tag: "discovered",
     count: `${inventory.skills.length} listed`,
-    note: "Discovered in the workspace, its repository root and the active Global context. They are not attached to a Blueprint; each Blueprint's Skills line says whether a prompt would be offered them.",
+    note: "Discovered in the workspace, its repository root and the active Global context. They are not attached to a Blueprint; each Blueprint's Skills line says whether a prompt would be offered them. At most 12 are listed, and the list can lose its tail to the 8 KiB budget, so a missing skill is not proof that it does not exist.",
     items: inventory.skills.map((skill) => ({
       primary: skill.name,
       tags: [skill.source ?? "source not listed", ...(skill.manual ? [`/skill:${skill.name}`] : [])],
@@ -484,20 +549,31 @@ export function workerGroups(inventory: CapabilityInventory): WorkerGroup[] {
     title: "AGENTS.md files",
     tag: "workspace + repository root",
     count: `${inventory.agentsFiles.length} listed`,
-    note: "Read from the workspace up to its repository root. The Global context copy is separate and belongs to the editor below. Sizes only; contents are not in this inventory.",
+    note: "Read from the workspace up to its repository root. The Global context copy is separate and belongs to the editor below. Sizes only; contents are not in this inventory. At most 16 are listed, and the list can lose its tail to the 8 KiB budget.",
     items: inventory.agentsFiles.map((file) => ({
       primary: file.path,
       tags: [`${file.bytes} B`, ...(file.source === "global" ? ["Global context"] : [])],
     })),
   };
+  // The two prompt texts the worker composes every turn from: the operator's instructions and the runtime's own work-session
+  // rules. Both are clipped to 4,000 characters on the wire, which the copy says out loud rather than presenting a clipped
+  // text as a complete one.
+  const rules = inventory.agent.workSessionRules;
   const instructions: WorkerGroup = {
     key: "instructions",
     title: "Operator instructions",
     tag: "worker configuration",
     count: `${inventory.agent.instructions.length} characters`,
-    note: "The worker's operator instructions. This is not a Blueprint's text: a Blueprint's instruction files are listed on its row, and their contents are not in this inventory.",
+    note: [
+      "The worker's operator instructions, and the runtime's work-session rules beside them. Neither is a Blueprint's text: a Blueprint's instruction files are listed on its row, and their contents are not in this inventory.",
+      instructionClipped(inventory.agent.instructions) || instructionClipped(rules)
+        ? `Shown at the ${INSTRUCTION_CAP.toLocaleString("en-US")}-character cap: the worker clips both texts there, so the end may be cut rather than absent.`
+        : "",
+    ].filter(Boolean).join(" "),
     items: [],
     text: inventory.agent.instructions,
+    ...(rules !== undefined && { rules }),
+    ...(instructionClipped(inventory.agent.instructions) || instructionClipped(rules) ? { clipped: true } : {}),
   };
   return [tools, profiles, skills, agentsFiles, instructions];
 }

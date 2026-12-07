@@ -90,6 +90,15 @@ listed** in this payload, or **omitted** to fit the response budget. A field the
 is stated as missing rather than drawn as empty, and skills are worker-wide: they are listed under
 **Worker-wide**, never inside a Blueprint row.
 
+Two states are not the same thing even though the wire carries them the same way. A Conversation
+Blueprint may leave `tools` unset, and that is its documented default - the worker's own tool set - so
+its row says so and still lists its instruction files; only a Task row can be the legacy text format,
+whose instruction text is not in the payload at all. A Task's prompt is offered skills only when its
+Blueprint opts in to Global context *and* a revision is pinned, so a row with `read` alone claims
+nothing. **Worker-wide** shows the operator instructions and the runtime's work-session rules, each
+flagged when it reaches the 4,000-character wire cap, and an empty list that the 8 KiB budget can trim
+is worded as an omission rather than as an empty worker.
+
 Use [Global context](global-context.md) to edit the pod-wide `AGENTS.md` and skills for this agent;
 changes apply to the next new private turn. It stays a separate surface on the same screen, below the
 inventory: the inventory only reads a Blueprint's opt-in flag and the active revision, and never writes
