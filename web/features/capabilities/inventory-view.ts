@@ -185,9 +185,37 @@ export type Group = {
 export type RowContext = {
   /** The active Global context revision, read separately by its editor, or `null` when no bundle has been saved. */
   revision?: string | null;
-  /** How many skills the worker discovered; used for the empty case only, never to claim one applies. */
+  /**
+   * How many skills the returned worker-wide list carries. It only words that list: the count is never a gate on whether a
+   * prompt is offered skills, because an empty one proves neither ineligibility (a Task's checkout is a separate source) nor
+   * completeness (the 8 KiB budget gives up list entries from its end).
+   */
   skillCount?: number;
 };
+
+/**
+ * A Conversation Blueprint whose profile this worker cannot resolve is refused at admission (409, "model profile
+ * unavailable"), so no private turn runs. Copy about what a turn does must not promise a run that this worker refuses.
+ */
+export function conversationUnreachable(row: CapabilityBlueprint): boolean {
+  return row.role === "conversation" && row.profile !== undefined && !row.profile.model;
+}
+
+const refusedRun = " A private turn is refused before it runs while this Conversation Blueprint names a profile this worker cannot resolve.";
+
+/** A Task's skill section comes from its own checkout, which this worker-wide payload never lists. */
+function taskSkillsUnlisted(context: RowContext): string {
+  return (context.skillCount ?? 0) === 0
+    ? "The offered set is not listed here: this response returned no skills, which can be an omission (the 8 KiB budget gives up list entries from its end) rather than none existing, and a Task's own checkout can supply skills this payload does not list."
+    : "The offered set is not listed here: this payload carries worker-wide discovery, not the Task checkout's skills, and the 8 KiB budget can drop entries.";
+}
+
+/** The worker-wide list is a private turn's own workspace discovery, so only its completeness is uncertain. */
+function conversationSkillsUnlisted(context: RowContext): string {
+  return (context.skillCount ?? 0) === 0
+    ? "This response listed no skills, which can be a budget omission rather than proof that no repository or global skill exists."
+    : "";
+}
 
 const fileCapNote = (count: number) => (count >= FILE_CAP
   ? ` ${FILE_CAP} files shown — the payload caps this list at ${FILE_CAP}, so more may exist.`
@@ -213,7 +241,7 @@ function profileGroup(row: CapabilityBlueprint): Group {
   // to manifest text for it). So a profile with no model on this row is one the worker cannot reach — and a private turn
   // is then refused at admission (409, "model profile unavailable") rather than run on the worker default, which is not
   // something the panel may imply.
-  const unreachable = row.role === "conversation" && !profile.model;
+  const unreachable = conversationUnreachable(row);
   const missing = unreachable ? "Not listed — this profile is not reachable on this worker" : "Not listed — the worker default applies";
   facts.push(profile.model
     ? { term: "Model", value: profile.model, provenance: "resolved" }
@@ -243,7 +271,7 @@ function toolsGroup(row: CapabilityBlueprint): Group {
       provenance: "unlisted",
       note: legacyText(row)
         ? "The legacy text format declares no tool list, so the worker's default tool set applies. This view cannot enumerate it; see Worker-wide tools for what this worker has installed."
-        : "This Conversation Blueprint leaves tools unset, which is its documented default: a private turn runs with the worker's own default tool set. This view cannot enumerate it; see Worker-wide tools for what this worker has installed.",
+        : `This Conversation Blueprint leaves tools unset, which is its documented default: a private turn runs with the worker's own default tool set. This view cannot enumerate it; see Worker-wide tools for what this worker has installed.${conversationUnreachable(row) ? refusedRun : ""}`,
     };
   }
   const names = row.tools ?? [];
@@ -298,7 +326,7 @@ function globalContextGroup(row: CapabilityBlueprint, context: RowContext): Grou
     return {
       key: "global-context",
       title: "Global context",
-      note: "Not applicable: only Task Blueprints can opt in. A private turn still reads the active revision directly.",
+      note: `Not applicable: only Task Blueprints can opt in. A private turn ${conversationUnreachable(row) ? "would read the active revision directly, once its profile is reachable; while it is not, the turn is refused before it runs." : "still reads the active revision directly."}`,
     };
   }
   if (toolState(row) === "worker-default") {
@@ -331,19 +359,12 @@ function globalContextGroup(row: CapabilityBlueprint, context: RowContext): Grou
 
 function skillsGroup(row: CapabilityBlueprint, context: RowContext): Group {
   const title = "Skills";
-  if (context.skillCount === 0) {
-    return {
-      key: "skills",
-      title,
-      note: `${EMPTY.skills} No skill can be offered to a prompt from this Blueprint.`,
-    };
-  }
   if (toolState(row) === "worker-default") {
     return {
       key: "skills",
       title,
       provenance: "unlisted",
-      note: `Skills are worker-wide, not a membership of this row. This Blueprint leaves the tool set to the worker's default, which this view cannot enumerate, so whether read is in it — and therefore whether skills are offered — cannot be proven here.`,
+      note: `Skills are worker-wide, not a membership of this row. This Blueprint leaves the tool set to the worker's default, which this view cannot enumerate, so whether read is in it — and therefore whether skills are offered — cannot be proven here.${row.role === "conversation" && conversationUnreachable(row) ? refusedRun : ""}`,
     };
   }
   const canRead = (row.tools ?? []).includes("read");
@@ -358,7 +379,29 @@ function skillsGroup(row: CapabilityBlueprint, context: RowContext): Group {
         canRead
           ? "A private turn is always offered repository skills, and the global skills are offered because read is in this tool list."
           : "A private turn is always offered repository skills; the global skills are not offered because read is not in this tool list.",
-        "Whether the model reads one cannot be proven here.",
+        conversationSkillsUnlisted(context),
+        conversationUnreachable(row)
+          ? "A private turn is refused before it runs while its profile is not reachable, so none of this is exercised today."
+          : "Whether the model reads one cannot be proven here.",
+      ].filter(Boolean).join(" "),
+    };
+  }
+  // A Task's prompt gets a skill section only when its pinned Blueprint carries a Global context revision
+  // (`src/task-tools.mjs`: `readGlobalContext` is called only for `globalContextRevision !== undefined`, which the snapshot
+  // sets only for an opted-in Blueprint with a saved revision). Without that pin the worker appends nothing, whatever the
+  // tools say, so the row claims nothing.
+  const pinned = typeof context.revision === "string" && context.revision !== "" ? context.revision : null;
+  if (!(row.globalContext === true && pinned !== null)) {
+    return {
+      key: "skills",
+      title,
+      note: [
+        intro,
+        "The worker appends no skill section to a Task's prompt unless the Blueprint opts in to Global context and a revision is pinned.",
+        row.globalContext === true
+          ? "This Blueprint is opted in, but no Global context revision is saved, so a Task from it pins none and gets no skill section — repository skills included."
+          : "This Blueprint does not opt in to Global context, so a Task from it gets no skill section — repository skills included.",
+        "Whether the model would read one cannot be proven here.",
       ].join(" "),
     };
   }
@@ -368,28 +411,8 @@ function skillsGroup(row: CapabilityBlueprint, context: RowContext): Group {
       title,
       note: [
         intro,
-        (row.tools ?? []).length === 0
-          ? "No tools are declared, so no skill section is appended to this Blueprint's prompt."
-          : "read is not in this tool list, so no skill section is appended to this Blueprint's prompt.",
-        "Whether the model would read one cannot be proven here.",
-      ].join(" "),
-    };
-  }
-  // A Task's prompt gets a skill section only when its pinned Blueprint carries a Global context revision
-  // (`src/task-tools.mjs`: `readGlobalContext` is called only for `globalContextRevision !== undefined`, which the snapshot
-  // sets only for an opted-in Blueprint with a saved revision). With `read` alone the worker appends nothing, so the row
-  // claims nothing.
-  const pinned = typeof context.revision === "string" && context.revision !== "" ? context.revision : null;
-  if (!(row.globalContext === true && pinned !== null)) {
-    return {
-      key: "skills",
-      title,
-      note: [
-        intro,
-        "read is in the tool list, but the worker appends no skill section to a Task's prompt unless the Blueprint opts in to Global context and a revision is pinned.",
-        row.globalContext === true
-          ? "This Blueprint is opted in, but no Global context revision is saved, so a Task from it pins none and gets no skill section — repository skills included."
-          : "This Blueprint does not opt in to Global context, so a Task from it gets no skill section — repository skills included.",
+        "read is not in this tool list, so the global skills in the pinned revision are not offered to this Blueprint's prompt.",
+        "A Task's own checkout can still supply repository skills to the renderer; which ones is not listed here.",
         "Whether the model would read one cannot be proven here.",
       ].join(" "),
     };
@@ -399,7 +422,8 @@ function skillsGroup(row: CapabilityBlueprint, context: RowContext): Group {
     title,
     note: [
       intro,
-      `read is in the tool list and this Blueprint opts in to Global context: a Task created while revision ${pinned.slice(0, 8)} is active pins it, and is offered repository skills from its own checkout plus the global skills in that revision (a repository skill wins a name collision).`,
+      `read is in the tool list and this Blueprint opts in to Global context: a Task created while revision ${pinned.slice(0, 8)} is active pins it, so the renderer appends a skill section built from the Task's own checkout and the global skills in that revision (a repository skill wins a name collision).`,
+      taskSkillsUnlisted(context),
       "Whether the model reads one cannot be proven here.",
     ].join(" "),
   };
@@ -411,7 +435,9 @@ function repositoryGroup(row: CapabilityBlueprint): Group {
       key: "repository",
       title: "Repository",
       note: row.role === "conversation"
-        ? "Not bound — the conversation runs in the pod workspace."
+        ? (conversationUnreachable(row)
+          ? "Not bound — the conversation would run in the pod workspace, but a private turn is refused before it runs while its profile is not reachable."
+          : "Not bound — the conversation runs in the pod workspace.")
         : "Not bound — the Task runs in the pod workspace.",
     };
   }
@@ -494,6 +520,8 @@ export type WorkerGroup = {
   text?: string;
   /** The runtime's work-session rules, shown beside the operator instructions and owned by the same worker. */
   rules?: string;
+  /** The rules are not in this payload: this worker sends none, or the 8 KiB budget dropped them to fit. */
+  rulesUnlisted?: boolean;
   /** One of the two texts is at the 4,000-character wire cap, so it may have been clipped rather than ending there. */
   clipped?: boolean;
 };
@@ -525,7 +553,7 @@ export function workerGroups(inventory: CapabilityInventory): WorkerGroup[] {
     title: "Model profiles",
     tag: "reachable here",
     count: `${inventory.profiles.length} listed`,
-    note: "Resolved against this worker's own catalog. A declared profile it cannot reach is dropped, and a Blueprint pinned to it is not listed at all. This list is never trimmed for the budget: it is empty only when nothing is reachable.",
+    note: "Resolved against this worker's own catalog. A declared profile it cannot reach is dropped, and a Task Blueprint pinned to it is not in the catalog at all; the Conversation row is still listed, with its model unlisted, because its turns are refused rather than run on the worker default. This list is never trimmed for the budget: it is empty only when nothing is reachable.",
     items: inventory.profiles.map((profile) => ({
       primary: profile.id,
       tags: [profile.model ? `${profile.model}${profile.thinkingLevel ? ` · ${profile.thinkingLevel}` : ""}` : "model not listed"],
@@ -537,7 +565,9 @@ export function workerGroups(inventory: CapabilityInventory): WorkerGroup[] {
     title: "Skills",
     tag: "discovered",
     count: `${inventory.skills.length} listed`,
-    note: "Discovered in the workspace, its repository root and the active Global context. They are not attached to a Blueprint; each Blueprint's Skills line says whether a prompt would be offered them. At most 12 are listed, and the list can lose its tail to the 8 KiB budget, so a missing skill is not proof that it does not exist.",
+    note: inventory.skills.length === 0
+      ? `Discovered in the workspace, its repository root and the active Global context. None came back: the response is cut to 8 KiB and gives up list entries from its end to fit, so an empty list here is an omission rather than proof that no skill exists. They are not attached to a Blueprint; each Blueprint's Skills line says whether a prompt would be offered them.`
+      : "Discovered in the workspace, its repository root and the active Global context. They are not attached to a Blueprint; each Blueprint's Skills line says whether a prompt would be offered them. At most 12 are listed, and the list can lose its tail to the 8 KiB budget, so a missing skill is not proof that it does not exist.",
     items: inventory.skills.map((skill) => ({
       primary: skill.name,
       tags: [skill.source ?? "source not listed", ...(skill.manual ? [`/skill:${skill.name}`] : [])],
@@ -559,6 +589,8 @@ export function workerGroups(inventory: CapabilityInventory): WorkerGroup[] {
   // rules. Both are clipped to 4,000 characters on the wire, which the copy says out loud rather than presenting a clipped
   // text as a complete one.
   const rules = inventory.agent.workSessionRules;
+  const rulesUnlisted = rules === undefined;
+  const clipped = instructionClipped(inventory.agent.instructions) || instructionClipped(rules);
   const instructions: WorkerGroup = {
     key: "instructions",
     title: "Operator instructions",
@@ -566,14 +598,21 @@ export function workerGroups(inventory: CapabilityInventory): WorkerGroup[] {
     count: `${inventory.agent.instructions.length} characters`,
     note: [
       "The worker's operator instructions, and the runtime's work-session rules beside them. Neither is a Blueprint's text: a Blueprint's instruction files are listed on its row, and their contents are not in this inventory.",
-      instructionClipped(inventory.agent.instructions) || instructionClipped(rules)
+      clipped
         ? `Shown at the ${INSTRUCTION_CAP.toLocaleString("en-US")}-character cap: the worker clips both texts there, so the end may be cut rather than absent.`
+        : "",
+      // `fitBudget` drops the rules first and only then clips the operator text, so an unlisted rules field is the one
+      // observable sign that a text short of the cap can still have been cut. Saying only "under the cap" would present a
+      // truncated instruction as a complete one.
+      rulesUnlisted
+        ? `The runtime's work-session rules are not listed here: this worker reports none, or the 8 KiB budget dropped them first to fit. When the budget drops them it can also clip the operator instructions below ${INSTRUCTION_CAP.toLocaleString("en-US")} characters, so a text that ends short of that cap is not proof that it is complete.`
         : "",
     ].filter(Boolean).join(" "),
     items: [],
     text: inventory.agent.instructions,
     ...(rules !== undefined && { rules }),
-    ...(instructionClipped(inventory.agent.instructions) || instructionClipped(rules) ? { clipped: true } : {}),
+    ...(rulesUnlisted && { rulesUnlisted: true }),
+    ...(clipped ? { clipped: true } : {}),
   };
   return [tools, profiles, skills, agentsFiles, instructions];
 }

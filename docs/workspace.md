@@ -95,9 +95,11 @@ Blueprint may leave `tools` unset, and that is its documented default - the work
 its row says so and still lists its instruction files; only a Task row can be the legacy text format,
 whose instruction text is not in the payload at all. A Task's prompt is offered skills only when its
 Blueprint opts in to Global context *and* a revision is pinned, so a row with `read` alone claims
-nothing. **Worker-wide** shows the operator instructions and the runtime's work-session rules, each
-flagged when it reaches the 4,000-character wire cap, and an empty list that the 8 KiB budget can trim
-is worded as an omission rather than as an empty worker.
+nothing; an empty returned skill list is worded as an omission, never as proof that no skill would be
+offered, because a Task's own checkout is a source the inventory never lists. **Worker-wide** shows the
+operator instructions and the runtime's work-session rules, each flagged when it reaches the
+4,000-character wire cap; when the budget drops the rules first, that is said where they would have
+been, together with the clip the same budget can apply below the cap.
 
 Use [Global context](global-context.md) to edit the pod-wide `AGENTS.md` and skills for this agent;
 changes apply to the next new private turn. It stays a separate surface on the same screen, below the

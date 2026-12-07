@@ -241,30 +241,34 @@ test("skills are worker-wide and the copy never claims one applies", () => {
   // calls readGlobalContext only for a pinned `globalContextRevision` (`src/task-tools.mjs`), never for `read` alone.
   const taskSkills = group(rowBody(task, { skillCount: 3, revision }), "skills");
   assert.match(taskSkills.note, /worker-wide, not a membership/);
-  assert.match(taskSkills.note, /offered repository skills/);
+  assert.match(taskSkills.note, /skill section built from the Task's own checkout/);
   assert.match(taskSkills.note, /global skills in that revision/);
   assert.match(taskSkills.note, new RegExp(`revision ${revision.slice(0, 8)}`));
+  assert.match(taskSkills.note, /offered set is not listed/);
   assert.match(taskSkills.note, /cannot be proven here/);
   assert.doesNotMatch(taskSkills.note, /\bapply\b|\bapplies\b|\bapplied\b/);
 
-  // The blocker: `read` alone does not get a Task a skill section. With no pinned revision the row claims nothing.
+  // `read` alone does not get a Task a skill section. With no pinned revision the row claims nothing.
   const noRevision = group(rowBody(task, { skillCount: 3, revision: null }), "skills");
-  assert.doesNotMatch(noRevision.note, /offered repository skills/);
+  assert.doesNotMatch(noRevision.note, /skill section built from/);
   assert.match(noRevision.note, /no skill section/);
   assert.match(noRevision.note, /opted in, but no Global context revision is saved/);
   const noContext = group(rowBody(task, { skillCount: 3 }), "skills");
-  assert.doesNotMatch(noContext.note, /offered repository skills/);
+  assert.doesNotMatch(noContext.note, /skill section built from/);
   assert.match(noContext.note, /no skill section/);
 
   // A Task that does not opt in is offered neither repository nor global skills, whatever its tools.
   const plain = group(rowBody(repositoryTask, { skillCount: 3, revision }), "skills");
-  assert.doesNotMatch(plain.note, /offered repository skills/);
+  assert.doesNotMatch(plain.note, /skill section built from/);
   assert.match(plain.note, /does not opt in to Global context, so a Task from it gets no skill section/);
   assert.match(plain.note, /repository skills included/);
 
-  // No `read` in a declared tool list means no skill section even when the Blueprint opts in and the payload proves it.
+  // Without `read` the global skills cannot be offered. The Task's own checkout is a separate source this payload never
+  // lists, so the row states that instead of claiming no section exists.
   const noRead = group(rowBody({ id: "no-read", role: "task", tools: ["bash"], globalContext: true }, { skillCount: 3, revision }), "skills");
-  assert.match(noRead.note, /read is not in this tool list, so no skill section/);
+  assert.match(noRead.note, /global skills in the pinned revision are not offered/);
+  assert.match(noRead.note, /own checkout can still supply repository skills/);
+  assert.doesNotMatch(noRead.note, /so no skill section/);
 
   // A conversation turn always gets repository skills; global skills only with `read`.
   assert.match(group(rowBody(conversation, { skillCount: 3 }), "skills").note, /always offered repository skills/);
@@ -279,9 +283,57 @@ test("skills are worker-wide and the copy never claims one applies", () => {
   assert.equal(legacySkills.provenance, "unlisted");
   assert.match(legacySkills.note, /cannot be proven here/);
   assert.deepEqual(rowBody(omitted, { skillCount: 3 }).groups, []);
+});
 
-  // Nothing discovered is an absence, not a claim that no skill would be read.
-  assert.match(group(rowBody(task, { skillCount: 0 }), "skills").note, /No skills came back/);
+test("an empty returned skill list does not make an eligible Task ineligible", () => {
+  // Regression for the blocker: with read, the Global context opt-in and a pinned revision, the renderer appends a skill
+  // section whatever the worker-wide list carries. An empty returned list is not proof of ineligibility — a Task's own
+  // checkout is another source — so the claim must not depend on the count.
+  const empty = group(rowBody(task, { skillCount: 0, revision }), "skills");
+  assert.match(empty.note, /read is in the tool list and this Blueprint opts in to Global context/);
+  assert.match(empty.note, new RegExp(`revision ${revision.slice(0, 8)}`));
+  assert.match(empty.note, /offered set is not listed/);
+  assert.doesNotMatch(empty.note, /No skill can be offered/);
+  assert.doesNotMatch(empty.note, /no skill section/);
+  // A populated list makes the same claim: the count never changed eligibility either way.
+  const listed = group(rowBody(task, { skillCount: 3, revision }), "skills");
+  assert.match(listed.note, /skill section built from/);
+  assert.doesNotMatch(listed.note, /No skill can be offered/);
+  // The same row with no context passed at all does not fall back to an ineligibility claim either.
+  assert.doesNotMatch(group(rowBody(task), "skills").note, /No skill can be offered/);
+});
+
+test("a budget-omitted skill list reads as omission, not emptiness", () => {
+  // The 8 KiB budget gives up list entries from its end, so an empty list is the extreme of an omission, not proof that
+  // the worker has no skills. Both the row and the worker-wide group say so.
+  const row = group(rowBody(task, { skillCount: 0, revision }), "skills");
+  assert.match(row.note, /8 KiB budget gives up list entries/);
+  assert.match(row.note, /can be an omission/);
+  assert.match(row.note, /rather than none existing/);
+  assert.doesNotMatch(row.note, /no skills exist/i);
+  const conversationRow = group(rowBody(conversation, { skillCount: 0 }), "skills");
+  assert.match(conversationRow.note, /can be a budget omission/);
+  assert.doesNotMatch(conversationRow.note, /no skill exists/i);
+
+  const skills = workerGroups({ ...inventory, skills: [] }).find((entry) => entry.key === "skills");
+  assert.equal(skills.count, "0 listed");
+  assert.match(skills.note, /empty list here is an omission/);
+  assert.doesNotMatch(skills.note, /no skills exist/i);
+  assert.match(EMPTY.skills, /can mean those entries were omitted/);
+});
+
+test("an ineligible Task still shows no skill section", () => {
+  // No opt-in and no pinned revision means readGlobalContext is never called, so no section is appended whatever the tool
+  // list or the returned skills say.
+  for (const row of [repositoryTask, { ...task, globalContext: false }]) {
+    for (const skillCount of [0, 3]) {
+      const skills = group(rowBody(row, { skillCount, revision }), "skills");
+      assert.match(skills.note, /no skill section/);
+      assert.doesNotMatch(skills.note, /offered set is not listed/);
+      assert.doesNotMatch(skills.note, /No skill can be offered/);
+    }
+  }
+  assert.match(group(rowBody(task, { skillCount: 0, revision: null }), "skills").note, /no Global context revision is saved/);
 });
 
 test("repository is a binding by name and base, and never its remote or handoff", () => {
@@ -385,6 +437,48 @@ test("both prompt texts are flagged at the 4,000-character wire cap", () => {
   assert.equal(short.rules, undefined);
   assert.doesNotMatch(short.note, /4,000-character cap/);
   assert.equal(instructionClipped(undefined), false);
+});
+
+test("work-session rules dropped for the budget are stated, not silently missing", () => {
+  const at = (agent) => ({ ...inventory, agent: { id: "atlas", ...agent } });
+  // `fitBudget` drops the rules before it touches the operator's instructions, so an absent rules field is stated where
+  // the rules would be shown, together with the clip that the same budget can apply below the cap.
+  const dropped = workerGroups(at({ instructions: "You are Atlas." }))[4];
+  assert.equal(dropped.rules, undefined);
+  assert.equal(dropped.rulesUnlisted, true);
+  assert.match(dropped.note, /work-session rules are not listed here/);
+  assert.match(dropped.note, /8 KiB budget dropped them first/);
+  assert.match(dropped.note, /clip the operator instructions below 4,000 characters/);
+  assert.match(dropped.note, /not proof that it is complete/);
+  // A short instruction text is not presented as complete while that clip is possible.
+  assert.equal(dropped.clipped, undefined);
+
+  // When the rules are present the response fit without dropping them, so the instruction text is not hedged as clipped.
+  const present = workerGroups(at({ instructions: "You are Atlas.", workSessionRules: "Rules." }))[4];
+  assert.equal(present.rulesUnlisted, undefined);
+  assert.doesNotMatch(present.note, /not listed here/);
+  assert.doesNotMatch(present.note, /not proof that it is complete/);
+});
+
+test("an unreachable Conversation profile never promises a run the worker refuses", () => {
+  const unreachable = { ...conversation, profile: { id: "chat-standard" } };
+  // The profile row already says the turn is refused (409); it must not promise that a run succeeds.
+  const profile = group(rowBody(unreachable), "profile");
+  assert.match(profile.note, /refused \(409\)/);
+  assert.doesNotMatch(profile.note, /would run|will run|succeeds/);
+  // Every group that describes what a private turn does says the turn is refused before it runs.
+  assert.match(group(rowBody({ ...unreachable, tools: null }), "tools").note, /refused before it runs/);
+  assert.match(group(rowBody(unreachable), "global-context").note, /refused before it runs/);
+  assert.match(group(rowBody(unreachable), "skills").note, /refused before it runs/);
+  assert.match(group(rowBody(unreachable), "repository").note, /refused before it runs/);
+  // A reachable conversation keeps the plain copy: no refusal is invented.
+  assert.doesNotMatch(group(rowBody(conversation), "tools").note, /refused before it runs/);
+
+  // The worker-wide profiles note no longer implies that a Blueprint pinned to an unreachable profile is hidden. The
+  // Conversation row is still listed, with its model unlisted.
+  const profiles = workerGroups(inventory).find((entry) => entry.key === "profiles");
+  assert.doesNotMatch(profiles.note, /not listed at all/);
+  assert.match(profiles.note, /Conversation row is still listed/);
 });
 
 test("every worker-wide group has an empty state in its own words", () => {

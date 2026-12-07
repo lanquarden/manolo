@@ -294,6 +294,9 @@ test('the built inventory lists every Blueprint, expands by keyboard and never o
   assert.match(opened.rows[1].body, /IDENTITY\.md/);
   assert.match(opened.rows[1].body, /Opted in/);
   assert.match(opened.rows[1].body, /Skills are worker-wide, not a membership of this row/);
+  // The returned list is not the Task's offered set, and the row never turns an empty list into ineligibility.
+  assert.match(opened.rows[1].body, /offered set is not listed/);
+  assert.doesNotMatch(opened.rows[1].body, /No skill can be offered/);
   assert.match(opened.rows[1].body, /Not shown for this Blueprint/);
   // The chevron is drawn from the open state, so the expanded row is visibly open and not only semantically so.
   await sleep(250);

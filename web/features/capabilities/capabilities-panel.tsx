@@ -181,6 +181,16 @@ function WorkerGroupBody({ group }: { group: WorkerGroup }) {
             {group.rules || "(none)"}
           </pre>
         </>
+      ) : group.rulesUnlisted ? (
+        // The budget drops the rules before it touches the operator's text, so their absence is stated where they would
+        // otherwise simply vanish from a group that promises them.
+        <>
+          <h3 className="mt-3 text-xs font-semibold">Work session rules</h3>
+          <p className={`mt-1.5 ${NOTE} break-words`} data-testid="worker-wide-rules-unlisted">
+            Not listed in this response: this worker reports none, or the 8 KiB budget dropped them. That is not the same as
+            no rules, and the note above says what the same budget can do to the instruction text.
+          </p>
+        </>
       ) : null}
       {group.items.length === 0 && group.text === undefined ? (
         <p className={`mt-2 ${NOTE}`}>{EMPTY[group.key]}</p>
