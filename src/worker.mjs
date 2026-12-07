@@ -126,6 +126,10 @@ const ROOM_RULES = 'This is a shared Telegram room. Answer in text for the whole
 const PENDING = { status: 'pending' };
 const FAILED = { status: 'failed' };
 const MAX_TURN_ENTRIES = 200;
+// How many settled turns one history read may ask Pi for a token ledger about. Ordinary turns are captured when they
+// settle, so this only bounds the rows recorded before `turns.usage` existed and any row whose ledger read failed; the
+// rest are picked up by a later load rather than turning one list read into thirty ledger reads.
+const MAX_USAGE_BACKFILL = 10;
 const digest = value => createHash('sha256').update(value).digest();
 // The relay's turn-key derivation (`key(...)` in `src/relay-config.mjs`), kept identical because both processes must name
 // the same turn: `sha256(JSON.stringify(parts))`. `turn-store.mjs` derives its stored key the same way.
@@ -941,6 +945,29 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
     }
   }
 
+  // The settled token aggregate the Chat status line shows, read from Pi once and then kept on the turn's row
+  // (design §4: the store is the owner-side projection every client read is served from). A reload must show the same
+  // totals the settle read showed, and a list of thirty turns must not become thirty ledger reads - on this worker or in
+  // the browser. A turn that reports no ledger records that decision, so it is not asked again on every load; a read that
+  // failed records nothing, because a failure here is not evidence about the turn, so the next settled read tries again.
+  // Returns which of those happened, so a caller can re-read only the row that changed and count what it spent.
+  async function captureUsage(owner, id) {
+    try {
+      const row = store.row({ owner, agent: agentId, id });
+      // Empty means nobody has asked Pi; `none` and a recorded aggregate are both settled decisions.
+      if (!row || (typeof row.usage === 'string' && row.usage !== '')) return 'settled';
+      const ledger = await turns.usage(store.piTurn(row));
+      const total = ledger?.usage;
+      store.recordUsage({
+        owner, agent: agentId, id,
+        usage: total && { input: total.input, output: total.output },
+      });
+      return 'recorded';
+    } catch {
+      return 'unknown';
+    }
+  }
+
   // The agent's own Device API and runtime execution (design §2, §4, §9/S1). Both are decided in this process from this
   // worker's own state: a device token is verified here and its turn is admitted under `device:<subject>`, and an
   // execution is answered by the turn store rather than by a relay lease. The relay's copies still serve the wire until
@@ -1507,7 +1534,26 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
             const fresh = store.entry({ owner, agent: agentId, id: entry.id }) ?? entry;
             projected.push(live === undefined ? fresh : { ...fresh, live });
           }
-          reply(res, 200, { turns: projected });
+          // The settled rows' token aggregates: what the row already carries, plus a bounded number of rows recorded before
+          // the field existed or whose ledger read failed. Each costs one Pi read at most once, and never one per rendered
+          // turn on the browser.
+          let backfill = MAX_USAGE_BACKFILL;
+          const listed = [];
+          for (const row of projected) {
+            if (row.status === 'pending' || backfill <= 0) {
+              listed.push(row);
+              continue;
+            }
+            const outcome = await captureUsage(owner, row.id);
+            if (outcome === 'settled') {
+              listed.push(row);
+              continue;
+            }
+            backfill -= 1;
+            listed.push(outcome === 'recorded'
+              ? store.entry({ owner, agent: agentId, id: row.id }) ?? row : row);
+          }
+          reply(res, 200, { turns: listed });
           return;
         }
         if (sessionsPath || sessionPath) {
@@ -1642,6 +1688,10 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         const row = storedTurn(owner, match[1]);
         const result = await turns.get(store.piTurn(row));
         record(owner, match[1], result);
+        // The turn's token aggregate is read here, at the one read that sees the settle, and kept on the row for the
+        // history that reloads next: the status line shows it without a per-turn request, and a reload shows the same
+        // totals this reply showed. A turn that is still pending reports no total, because it has not finished spending.
+        if (result.status !== 'pending') await captureUsage(owner, match[1]);
         const view = store.turn({ owner, agent: agentId, id: match[1], includeActivity: true }) ?? {};
         reply(res, 200, { ...view, ...(result.status === 'pending' && result.live !== undefined && { live: result.live }) });
       } else {

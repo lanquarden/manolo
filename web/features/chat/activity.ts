@@ -8,8 +8,9 @@
 //   - which calls are listed, in what order, and with what key info: a shell call's command, a read or write call's path,
 //     never the raw arguments JSON;
 //   - what the right-aligned usage may claim. A call count and a total time come from the tools the projection carries. A
-//     token count comes only from the turn's own usage ledger once this screen has read it; when it has not, the tokens are
-//     left out rather than guessed. Nothing here invents a number to fill the line.
+//     token count comes only from the aggregate the worker recorded for this turn when it settled - input and output, both
+//     or neither; when the turn reported none, the tokens are left out rather than guessed. Nothing here invents a number to
+//     fill the line.
 //
 // The list is flat on purpose. A finished round's calls stay in their start order beside the current round's, with no
 // per-round group or wrapper row, because the relay projects only the current round's tools and this screen keeps the rest.

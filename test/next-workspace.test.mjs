@@ -413,7 +413,7 @@ test('the built Next export signs in and completes a fixture chat turn through t
   }
   assert.ok(base, demoLog);
 
-  const { command: send, run, security } = await workspaceChromium(t);
+  const { command: send, run, security, requests: browserRequests } = await workspaceChromium(t);
   // Use the relay's actual demo login. Install its cookie in the fresh Chromium profile, so the page's own API
   // requests authenticate exactly as they do after browser sign-in, without attaching a test-only request header.
   const login = await fetch(`${base}/login`, {
@@ -513,13 +513,13 @@ test('the built Next export signs in and completes a fixture chat turn through t
     const usage = document.querySelector('#chat-usage').getBoundingClientRect();
     return picker.top >= composer.bottom && usage.top >= picker.bottom;
   })()`), 'the usage line is below the picker, which is below the composer');
-  const usageSummary = `document.querySelector('#chat-panel details.turn-usage > summary')`;
-  assert.equal(await run(`${usageSummary}.textContent`), 'Usage');
-  assert.equal(await run(`${usageSummary}.parentElement.open`), false);
-  await run(`${usageSummary}.click()`);
-  await waitFor(`${usageSummary}.parentElement.textContent.includes('Model steps total:')`,
-    'opening the compact disclosure did not load per-turn usage');
-  await run(`${usageSummary}.click()`);
+  // The turn's own input and output tokens are on its status line as soon as it settles: no disclosure to open, and
+  // nothing read for them - the aggregate is the one its worker recorded and the history row already carries.
+  const settledLine = `[...document.querySelectorAll('#chat-panel [data-turn-id]')].at(-1).querySelector('[data-activity-line]')`;
+  assert.match(await run(`${settledLine}.innerText`), /↑[\d.]+k? ↓[\d.]+k?/,
+    'the settled turn does not show its recorded token totals');
+  assert.equal(await run(`Boolean(document.querySelector('#chat-panel details.turn-usage'))`), false,
+    'the separate Usage disclosure is gone');
 
   // Exercise the real relay's local Markdown engine and check the rendered DOM, not merely the reply text.
   await run(`document.querySelector('#chat-panel textarea').focus()`);
@@ -657,6 +657,9 @@ test('the built Next export signs in and completes a fixture chat turn through t
   const bottomGap = `(${scroller}.firstElementChild.getBoundingClientRect().bottom - ${scroller}.getBoundingClientRect().bottom)`;
   await waitFor(`document.querySelector('[role="log"]')?.innerText.includes(${JSON.stringify('Fixture: ' + recoveryPrompt)})
     && Boolean(document.querySelector('#chat-usage'))`, 'settled chat history and controls did not load across a browser reload');
+  // A fresh load draws the same totals from the history row: no click, and no per-turn ledger read behind it.
+  assert.match(await run(`[...document.querySelectorAll('#chat-panel [data-turn-id]')].at(-1).querySelector('[data-activity-line]').innerText`),
+    /↑[\d.]+k? ↓[\d.]+k?/, 'the reloaded transcript lost the token totals');
   assert.ok(await run(`${scroller}.scrollHeight > ${scroller}.clientHeight`), 'the loaded history has to overflow');
   await waitFor(`${bottomGap} <= 1`, 'reloaded chat did not open on the newest reply');
   const chatHeight = await run(`${scroller}.clientHeight`);
@@ -681,11 +684,14 @@ test('the built Next export signs in and completes a fixture chat turn through t
   await run(`${jumpButton}.click()`);
   await waitFor(`${bottomGap} <= 1 && !${jumpButton}`, 'jump to latest did not return to the bottom');
   assert.equal(await run(`document.documentElement.dataset.theme`), 'solarized-dark', 'the legacy theme key survives reload');
+  // The browser's own request list: nothing asked for a per-turn ledger, because nothing needed to.
+  assert.deepEqual(browserRequests.filter(entry => /\/api\/turns\/[^/]+\/usage$/.test(entry.url)).map(entry => entry.url), [],
+    'the status line never reads a per-turn usage ledger');
   assert.deepEqual(security, [], 'the page was served with a CSP that blocked part of it');
 });
 
 test('Next Chat keeps one status line for a turn and opens its calls, one row each, on demand', {
-  timeout: 40_000,
+  timeout: 60_000,
   skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
 }, async t => {
   const queued = { name: 'read', status: 'pending' };
@@ -694,6 +700,10 @@ test('Next Chat keeps one status line for a turn and opens its calls, one row ea
   const output = 'older line\n' + 'wide '.repeat(200) + '\n<img src=x>\n';
   let result = { status: 'pending', activity: 'queued' };
   let turnId;
+  // What the worker recorded for this turn when it settled. The history row and the settled reply carry it, so the status
+  // line can show the totals with nothing to open - and the count below proves no rendered turn reads a ledger of its own.
+  let usage = { input: 4_321, output: 56 };
+  let usageReads = 0;
   const { base } = await startRelay(t, {
     dir: builtDir,
     workerRoute(req, res) {
@@ -702,10 +712,13 @@ test('Next Chat keeps one status line for a turn and opens its calls, one row ea
         if (req.url === '/v1/conversations') {
           payload = { turns: result.status === 'done' ? [{
             id: turnId, text: 'Watch some tools', createdAt: '2026-01-01T12:00:00Z',
-            status: 'done', reply: result.text, tools: result.tools,
+            status: 'done', reply: result.text, tools: result.tools, ...(usage && { usage }),
           }] : [] };
         } else if (req.url.startsWith('/v1/turns/')) {
-          if (req.method === 'PUT') {
+          if (req.url.endsWith('/usage')) {
+            usageReads += 1;
+            payload = { steps: [] };
+          } else if (req.method === 'PUT') {
             let body = '';
             req.setEncoding('utf8');
             req.on('data', chunk => { body += chunk; });
@@ -716,7 +729,8 @@ test('Next Chat keeps one status line for a turn and opens its calls, one row ea
             });
             return;
           }
-          if (req.url === `/v1/turns/${turnId}`) payload = result;
+          // A settled turn's reply carries the aggregate its worker recorded, exactly as `/v1/turns/:id` does.
+          if (req.url === `/v1/turns/${turnId}`) payload = { ...result, ...(result.status === 'done' && usage && { usage }) };
         }
       }
       res.writeHead(payload ? 200 : 404, { 'content-type': 'application/json' });
@@ -810,7 +824,9 @@ test('Next Chat keeps one status line for a turn and opens its calls, one row ea
   await wait(`${summary}?.innerText.includes('Done')`, 'the settled line did not replace the live one');
   assert.equal(await run(`${line}.open`), false, 'a settled turn starts folded, showing one line');
   assert.equal(await run(`${rows}[0].checkVisibility()`), false);
-  assert.match(await run(`${summary}.innerText`), /2 calls · 1\.3s/);
+  // One right-aligned group: the two calls, the turn's own recorded tokens, and the settled time.
+  assert.match(await run(`${summary}.innerText`), /2 calls · ↑4\.3k ↓56 · 1\.3s/);
+  assert.equal(await run(`Boolean(${line}.querySelector('details.turn-usage'))`), false, 'the separate Usage disclosure is gone');
   // The failure is on its row, with its own tone, not in the line's word.
   assert.equal(await run(`${rows}[1].querySelector('[role="img"]').getAttribute('data-status')`), 'failure');
   await run(`${summary}.click()`);
@@ -823,11 +839,31 @@ test('Next Chat keeps one status line for a turn and opens its calls, one row ea
   // A reload reads the same settled turn from history: still one line, still one row per call.
   await command('Page.reload');
   await wait(`${summary}?.innerText.includes('Done')`, 'the history line did not load');
+  // A fresh load shows the same totals the settle read showed, without a click: they came with the history row.
+  assert.match(await run(`${summary}.innerText`), /↑4\.3k ↓56/, 'a reload lost the recorded token totals');
   assert.equal(await run(`${line}.open`), false, 'finished history must start collapsed');
   assert.equal(await run(`${toolOutput}.checkVisibility()`), false);
   await run(`${summary}.click()`);
   await run(`${rows}[0].querySelector('summary').click()`);
   assert.equal(await run(`${toolOutput}.innerText`), 'Final shell output');
+
+  // A row whose worker recorded no aggregate claims nothing at all: no count, and above all no invented zero.
+  usage = undefined;
+  await command('Page.reload');
+  await wait(`${summary}?.innerText.includes('Done')`, 'the history line did not reload without an aggregate');
+  assert.equal(await run(`/↑|↓/.test(${summary}.innerText)`), false, 'a turn with no recorded aggregate showed a token count');
+  // A pair that is not two counters is not a total either, so the same line stays silent.
+  usage = { input: 7 };
+  await command('Page.reload');
+  await wait(`${summary}?.innerText.includes('Done')`, 'the history line did not reload with a partial aggregate');
+  assert.equal(await run(`/↑|↓/.test(${summary}.innerText)`), false, 'a partial pair was served as a total');
+  // A real zero is a reported number, so it keeps its digits.
+  usage = { input: 0, output: 0 };
+  await command('Page.reload');
+  await wait(`${summary}?.innerText.includes('Done')`, 'the history line did not reload with a zero');
+  assert.match(await run(`${summary}.innerText`), /↑0 ↓0/, 'a real zero was dropped instead of shown');
+  // Five loads and not one per-turn ledger read: the totals always came with rows the page already reads.
+  assert.equal(usageReads, 0, 'a rendered turn read a usage ledger of its own');
   assert.deepEqual(security, []);
 });
 

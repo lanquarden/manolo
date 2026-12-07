@@ -92,6 +92,11 @@ function put(url, id, text, owner = 'alice', options = {}, fields = {}) {
   }, { method: 'PUT', body: JSON.stringify({ sessionId: sessionId(owner), text, ...fields }) });
 }
 
+// A settled turn's reply carries two things: the state and text these assertions are about, and the token aggregate its
+// worker recorded. The aggregate is asserted where it is the point (the first test below); the other shapes are compared
+// without it, so a fixture's prompt length cannot make a state assertion flaky.
+const withoutUsage = ({ usage, ...rest }) => rest;
+
 // Reads are scoped by the asserted owner alone; the relay strips anything a client sends and re-injects this header.
 const readHeaders = owner => ({ ...auth, [OWNER_HEADER]: owner });
 const read = (url, path, owner) => request(url, path, readHeaders(owner));
@@ -117,12 +122,19 @@ test('a turn is admitted, read back, re-admitted idempotently, and projected for
     const result = await read(url, '/v1/turns/lamp', 'alice');
     return result.code === 200 && result.body.status === 'done' ? result.body : undefined;
   }, 'admitted turn to finish');
-  assert.deepEqual(done, { status: 'done', text: 'Fixture: Switch on the lamp' });
+  // The settled reply carries the turn's own token aggregate, read from Pi once and kept on the row: the Chat status line
+  // shows it on the turn, and a reload reads it back from the history instead of asking for a ledger per rendered turn.
+  const { usage } = done;
+  assert.ok(Number.isSafeInteger(usage?.input) && usage.input > 0 && Number.isSafeInteger(usage?.output) && usage.output > 0,
+    JSON.stringify(usage));
+  assert.deepEqual(withoutUsage(done), { status: 'done', text: 'Fixture: Switch on the lamp' });
 
   const conversations = await read(url, '/v1/conversations', 'alice');
   assert.equal(conversations.code, 200);
   assert.deepEqual(conversations.body.turns.map(turn => [turn.id, turn.text, turn.status, turn.reply]),
-    [['lamp', 'Switch on the lamp', 'done', 'Fixture: Switch on the lamp']]);
+    [['lamp', 'Switch on the lamp', 'done', 'Fixture: Switch on the lamp']],
+    'the history row carries the same turn');
+  assert.deepEqual(conversations.body.turns[0].usage, usage, 'history reports the aggregate the settled reply reported');
 
   const sessions = await read(url, '/v1/sessions', 'alice');
   assert.equal(sessions.code, 200);
@@ -136,6 +148,27 @@ test('a turn is admitted, read back, re-admitted idempotently, and projected for
     'another owner resolves to another scope, never this one');
 });
 
+test('a history read that settles a turn reports its token aggregate in the same answer', { timeout: 15_000 }, async t => {
+  const url = await launch(t, await dataDir(t)).start();
+  assert.equal((await put(url, 'settling', 'Switch on the lamp')).code, 202);
+
+  // Nothing polls this turn: the history read is what reconciles it with Pi on a reload. The answer that first reports it
+  // settled carries its aggregate too, because the aggregate is captured once the row is no longer pending.
+  const settled = await until(async () => {
+    const result = await read(url, '/v1/conversations', 'alice');
+    const row = result.body.turns.find(turn => turn.id === 'settling');
+    return row?.status === 'done' ? row : undefined;
+  }, 'the history read to settle the turn');
+  assert.ok(Number.isSafeInteger(settled.usage?.input) && settled.usage.input > 0 &&
+    Number.isSafeInteger(settled.usage?.output) && settled.usage.output > 0, JSON.stringify(settled.usage));
+
+  // The next read serves the same pair from the row: history does not ask Pi for a ledger per rendered turn.
+  const again = (await read(url, '/v1/conversations', 'alice')).body.turns.find(turn => turn.id === 'settling');
+  assert.deepEqual(again.usage, settled.usage);
+  assert.deepEqual((await read(url, '/v1/turns/settling', 'alice')).body.usage, settled.usage,
+    'the per-turn read and the history row report one aggregate');
+});
+
 test('reusing a turn ID with different text is a 409 and leaves the admitted turn intact', { timeout: 15_000 }, async t => {
   const url = await launch(t, await dataDir(t)).start();
   assert.equal((await put(url, 'once', 'first input')).code, 202);
@@ -146,7 +179,7 @@ test('reusing a turn ID with different text is a 409 and leaves the admitted tur
     const result = await read(url, '/v1/turns/once', 'alice');
     return result.code === 200 && result.body.status === 'done' ? result.body : undefined;
   }, 'first admission to finish');
-  assert.deepEqual(done, { status: 'done', text: 'Fixture: first input' });
+  assert.deepEqual(withoutUsage(done), { status: 'done', text: 'Fixture: first input' });
   const conversations = await read(url, '/v1/conversations', 'alice');
   assert.equal(conversations.body.turns.length, 1);
   assert.equal(conversations.body.turns[0].text, 'first input');

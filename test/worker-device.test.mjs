@@ -40,6 +40,10 @@ const turnKey = (subject, id) => createHash('sha256')
 // A signed mint whose clock is already past its window: the signature is real and the token is still refused.
 const stale = createAdmission({ privateKey: privateKeyJwk, publicKeys: publicKeysJwk, kid: KID, now: () => Date.now() - 120_000 });
 
+// A browser-route read of a settled turn carries the token aggregate its worker recorded beside the state and text. The
+// two assertions below are about the state; the aggregate has its own coverage in the turn store and turn-owner tests.
+const withoutUsage = ({ usage, ...rest }) => rest;
+
 async function until(check, label) {
   const deadline = Date.now() + 5000;
   do {
@@ -1113,7 +1117,7 @@ test('the worker executes on a paired runtime only while its own turn row says t
     const read = await call('/v1/turns/b1', { headers: asWorker('owner') });
     return read.code === 200 && read.body.status === 'done' ? read.body : undefined;
   }, 'the browser turn to finish');
-  assert.deepEqual(finished, { status: 'done', text: 'Fixture: Switch on the lamp' });
+  assert.deepEqual(withoutUsage(finished), { status: 'done', text: 'Fixture: Switch on the lamp' });
   // The admission token is what the in-pod tool presents, and it is not a turn field: no read of this turn, and no log
   // line, carries it.
   assert.ok(!JSON.stringify(finished).includes(token));
@@ -1256,7 +1260,7 @@ test('a turn Pi has finished refuses an execution even though no read refreshed 
 
   // And the turn really had finished: reading it now says so, and the read is what would have refreshed the row the
   // refusal above could not rely on.
-  assert.deepEqual((await call('/v1/turns/b1', { headers: asWorker('owner') })).body,
+  assert.deepEqual(withoutUsage((await call('/v1/turns/b1', { headers: asWorker('owner') })).body),
     { status: 'done', text: 'Fixture: Switch on the lamp' });
 });
 

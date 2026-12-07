@@ -77,6 +77,22 @@ test('usage carries the call count and the settled time, and tokens only when a 
   assert.deepEqual(withTokens, { count: '1 call', tokens: '↑4.4k ↓560', time: '0.1s' });
 });
 
+test('a settled turn carries its recorded input and output totals on the line itself', () => {
+  // The totals the worker recorded ride the turn, so they are on the folded line with no disclosure to open and no
+  // per-turn ledger read: this is the line a fresh reload draws.
+  const activity = foldTurnActivity({ status: 'done', tokens: { input: 1_250, output: 34 } });
+  assert.equal(activity.settled, true);
+  assert.deepEqual(activity.usage, { tokens: '↑1.3k ↓34' });
+  // With calls beside them, in one right-aligned group.
+  const withCalls = foldTurnActivity({ status: 'done', tools: [{ ...read, durationMs: 5_200 }], tokens: { input: 900, output: 3 } });
+  assert.deepEqual(withCalls.usage, { count: '1 call', tokens: '↑900 ↓3', time: '5.2s' });
+  // A real zero is a reported number, so it keeps its digits.
+  assert.deepEqual(foldTurnActivity({ status: 'done', tokens: { input: 0, output: 0 } }).usage, { tokens: '↑0 ↓0' });
+  // A turn with no aggregate claims nothing: no count, no time, and above all no invented zero.
+  assert.deepEqual(foldTurnActivity({ status: 'done' }).usage, {});
+  assert.equal(foldTurnActivity({ status: 'done' }).usage.tokens, undefined);
+});
+
 test('a queued turn says where it is waiting, and lists nothing', () => {
   const activity = foldTurnActivity({ status: 'pending', activity: 'queued' });
   assert.equal(activity.label, 'Queued');
