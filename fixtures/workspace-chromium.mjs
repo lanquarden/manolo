@@ -25,6 +25,10 @@ export async function workspaceChromium(t) {
   const waiting = new Map();
   const security = [];
   const requests = [];
+  // One Fetch-domain handler per attached session, for the tests that need to hold a request open (a read that was stale
+  // before a receipt landed) or to fail one *after* the server applied it (a lost receipt). Everything else about the
+  // fixture is unchanged: interception exists only where a test asks for it.
+  const taps = new Map();
   let nextId = 0;
   let buffer = '';
   let stopped;
@@ -43,6 +47,7 @@ export async function workspaceChromium(t) {
       const { id, result, error, method, params, sessionId: eventSession } = JSON.parse(buffer.slice(0, end));
       buffer = buffer.slice(end + 1);
       if (method === 'Log.entryAdded' && params?.entry?.source === 'security') security.push(params.entry.text);
+      if (method === 'Fetch.requestPaused') taps.get(eventSession)?.(params);
       // Every request the page made, as the browser saw it. A test that claims "nothing left this origin" needs the
       // browser's own list, not a promise the page's code keeps.
       if (method === 'Network.requestWillBeSent' && typeof params?.request?.url === 'string') {
@@ -104,8 +109,49 @@ export async function workspaceChromium(t) {
     };
   };
   const activate = () => send('Target.activateTarget', { targetId });
+  // Pause the requests one tab makes on one route, and answer each one by hand. `requestStage: 'Response'` is what makes a
+  // snapshot *stale*: the server has already answered, so the body is the one from before whatever the test commits next.
+  const intercept = async (session, sessionCommand, { urlPattern = '*', method: only, stage = 'Request', hold = 1 } = {}) => {
+    const paused = [];
+    const waiters = [];
+    const continueOne = params => sessionCommand(stage === 'Response' ? 'Fetch.continueResponse' : 'Fetch.continueRequest',
+      { requestId: params.requestId });
+    const tap = params => {
+      if (only && params.request.method !== only) { void continueOne(params).catch(() => {}); return; }
+      if (paused.length >= hold) { void continueOne(params).catch(() => {}); return; }
+      paused.push(params);
+      for (const waiter of waiters.splice(0)) waiter();
+    };
+    taps.set(session, tap);
+    await sessionCommand('Fetch.enable', { patterns: [{ urlPattern, requestStage: stage }] });
+    return {
+      paused,
+      async next(timeoutMs = 8_000) {
+        const deadline = Date.now() + timeoutMs;
+        while (paused.length === 0) {
+          if (Date.now() > deadline) assert.fail(`nothing was paused on ${urlPattern} (${stage})`);
+          await new Promise(resolve => {
+            waiters.push(resolve);
+            setTimeout(resolve, 50);
+          });
+        }
+        return paused.at(-1);
+      },
+      async release(params, { fail, errorReason = 'ConnectionReset' } = {}) {
+        const at = paused.indexOf(params);
+        if (at !== -1) paused.splice(at, 1);
+        if (fail) await sessionCommand('Fetch.failRequest', { requestId: params.requestId, errorReason });
+        else await continueOne(params);
+      },
+      async stop() {
+        taps.delete(session);
+        for (const params of paused.splice(0)) await continueOne(params).catch(() => {});
+        await sessionCommand('Fetch.disable').catch(() => {});
+      },
+    };
+  };
   return {
-    command, run, security, requests, openTab, activate, sessionId,
+    command, run, security, requests, openTab, activate, sessionId, intercept,
     // This tab's own requests, in order.
     requestsOf: session => requests.filter(entry => entry.sessionId === session),
   };

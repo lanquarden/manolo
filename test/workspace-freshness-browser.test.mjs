@@ -478,16 +478,39 @@ test('the built workspace is stream-driven, measured at every target, and degrad
   assert.equal(secondIdle.counts, 0, 'and reads no counts');
   assert.ok(countClasses(requestsOf(second.sessionId).slice(secondFrom).map(entry => entry.url)).events >= 1,
     'the second tab opened a stream of its own');
-  // A backgrounded tab is a hidden document. This browser has one window, so the lifecycle state is what a tab switch looks
-  // like to the page: Chrome reports `hidden` for a backgrounded tab exactly as this does.
+  // A backgrounded tab is a **hidden but running** document, and that is the state a freeze alone does not produce: a frozen
+  // page cannot run a timer, so "it issued nothing" would prove nothing about the code. Freeze makes Chrome report the
+  // document `hidden`; activating it again lets the page run. The interval counter proves it is running, and the window
+  // counts every request class, not just the ones a poll would have made.
+  await run(`window.__ticks = 0; window.__tickTimer = setInterval(() => { window.__ticks += 1; }, 100); true`);
   await command('Page.setWebLifecycleState', { state: 'frozen' });
+  await sleep(250);
+  await command('Page.setWebLifecycleState', { state: 'active' });
   await until(() => run(`document.visibilityState === 'hidden'`), 'the first tab is in the background', 5_000);
   const hiddenTabFrom = requestsOf(sessionId).length;
-  await sleep(6_000);
+  const hiddenAt = Date.now();
+  await sleep(12_000);
+  const hiddenWindowMs = Date.now() - hiddenAt;
+  const hiddenTicks = await run(`window.__ticks`);
   const firstWhileHidden = countClasses(requestsOf(sessionId).slice(hiddenTabFrom).map(entry => entry.url));
-  assert.equal(firstWhileHidden.events, 0, `a hidden tab opens no stream (${JSON.stringify(firstWhileHidden)})`);
-  assert.equal(firstWhileHidden.taskList, 0, `a hidden tab polls nothing (${JSON.stringify(firstWhileHidden)})`);
-  assert.equal(firstWhileHidden.inbox, 0, 'and no Inbox read either');
+  t.diagnostic('checkpoint hidden-running ' + JSON.stringify({ firstWhileHidden, hiddenWindowMs, hiddenTicks }));
+  assert.ok(hiddenTicks > 3, `the hidden page kept running (${hiddenTicks} ticks in ${hiddenWindowMs} ms)`);
+  for (const [name, count] of Object.entries(firstWhileHidden)) {
+    assert.equal(count, 0, `a hidden but running page issued no ${name} request (${JSON.stringify(firstWhileHidden)})`);
+  }
+  // Showing it again is the browser's own visible transition, and the tab re-arms: one catch-up read and its stream back.
+  const showFrom = requestsOf(sessionId).length;
+  await command('Emulation.setFocusEmulationEnabled', { enabled: true });
+  await until(() => run(`document.visibilityState === 'visible'`), 'the first tab is on screen again', 5_000);
+  await until(() => run(`${freshnessState} === 'live'`), 'the first tab re-armed its stream', 20_000);
+  await sleep(1_000);
+  const onShow = countClasses(requestsOf(sessionId).slice(showFrom).map(entry => entry.url));
+  t.diagnostic('checkpoint reshow ' + JSON.stringify(onShow));
+  assert.ok(onShow.events >= 1, `showing it again reattached its stream (${JSON.stringify(onShow)})`);
+  assert.ok(onShow.taskList + onShow.counts >= 1, 'and it took one catch-up read of what it shows');
+  // Back to the state the rest of the run expects: this tab in the background, the second tab on screen for the drain.
+  await command('Emulation.setFocusEmulationEnabled', { enabled: false });
+  await sleep(500);
   await second.activate();
 
   // ---- Degraded: no stream at all. The visible tab polls at the design's cadence, a hidden one polls nothing, and the

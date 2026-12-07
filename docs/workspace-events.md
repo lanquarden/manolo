@@ -144,25 +144,64 @@ What each number **covers**, because the difference matters:
   `test/workspace-freshness-relay.test.mjs`, `test/workspace-freshness-stream.test.mjs` and
   `test/workspace-freshness-revisions.test.mjs` - no browser, no sleep, no wall clock.
 
-The last measured run on this branch (loopback worker and relay on one machine, every GET well inside 250 ms):
+The last measured run on this branch's head (loopback worker and relay on one machine, every GET well inside 250 ms,
+headless Chrome against the built export). Two files produce it: the measurement test for what each number covers and the
+evidence test for what exactly happened.
 
 | Target (from the design) | Measured | What the number covers |
 | --- | --- | --- |
-| Receipt → rendered confirmation **≤ 250 ms** | **32 ms** from the answer `POST` completing to the words "Answer recorded"; the round trip itself was **13 ms**; the rail badge followed in **51 ms** and the card left in **45 ms** (both measured from the click, so they include the round trip) | wall clock, response end → rendered words |
-| Committed external change → rendered UI **≤ 1 s p95, ≤ 2 s max** | **25 samples**: p50 **771 ms**, **p95 781 ms**, max **784 ms** - Tasks list (10), Inbox card for an answer (7) and for a cancel (7), selected detail (1) | wall clock, POST completion → rendered DOM |
-| Badge (rail counts) **≤ 1 s p95** | **17 samples**: p50 766 ms, p95 **773 ms**, max 773 ms | wall clock, POST completion → rendered badge |
-| Idle steady state: **zero** routine list/count/Inbox GETs | **60 s** with `data-freshness=live` at both ends: 0 list, 0 detail, 0 counts, 0 Inbox, 0 stream GETs | counted requests |
+| Receipt → rendered confirmation **≤ 250 ms** | **26 ms** from the answer `POST` completing to the words "Answer recorded"; the round trip itself was **11 ms**; the rail badge and the card both followed in **38 ms** (measured from the click, so they include the round trip) | wall clock, response end → rendered words |
+| Committed external change → rendered UI **≤ 1 s p95, ≤ 2 s max** | **25 samples**: p50 **772 ms**, **p95 782 ms**, max **792 ms** - Tasks list (10), Inbox card for an answer (7) and for a cancel (7), selected detail (1) | wall clock, POST completion → rendered DOM |
+| Badge (rail counts) **≤ 1 s p95** | **17 samples**: p50 765 ms, p95 **782 ms**, max 782 ms | wall clock, POST completion → rendered badge |
+| Idle steady state: **zero** routine list/count/Inbox GETs | **60 s** with `data-freshness=live` asserted at both ends: 0 list, 0 detail, 0 counts, 0 Inbox, 0 stream GETs | counted requests |
+| A **hidden but running** page issues **nothing of any class** | **12 s** window (12 s also in the evidence file's 15 s window): 0 list, 0 detail, 0 counts, 0 Inbox, 0 stream, 0 unclassified - and an interval counter proving the page was still running | counted requests, plus a page-side timer |
+| Showing it again re-arms | the stream reattached (**1** stream GET) and **1-2** catch-up reads; `live` again and the change it could not hear about rendered **≤ 30 ms** after the visible transition | counted requests; wall clock |
 | Selected running detail **≤ 1 s** (this slice keeps the poll) | 11 reads in 12.0 s: a mean interval of **1 091 ms**, inside the design's 60/min cap | counted requests over a window |
 | Entry/re-entry of a retained panel **≤ 1 s** | a commit while the panel was hidden issued **0** reads; switching back re-read once in **3 ms** | counted requests; wall clock for the entry |
-| Degraded **≤ 6 s** Tasks, **≤ 12 s** Inbox/badges | 2 Tasks reads, 1 counts read and 1 Inbox read per 11 s while those panels are shown; 0 list and 0 Inbox reads while neither is, with the rail's counts at 1 per 11 s | counted requests |
-| Fallback stops after recovery | 0 list, 0 counts, 0 Inbox reads in the 15 s after the stream came back (one reattach attempt) | counted requests |
+| Degraded **≤ 6 s** Tasks, **≤ 12 s** Inbox/badges | 2 Tasks reads, 1 counts read and 1 Inbox read per 11 s while those panels are shown; 0 list and 0 Inbox reads while neither is, with the rail's counts at 1 per 11 s - and the same cadence on an **empty** workspace (2 / 1 / 1 per 11 s, hidden 0) | counted requests |
+| Fallback stops after recovery | 0 list, 0 counts, 0 Inbox reads in the 12-15 s after the stream came back (one reattach attempt) | counted requests |
 | Drain | the tab kept its last data and its DOM without a reload, degraded, and reattached | counted requests |
 | One POST per receipt, both item kinds, both surfaces | **1** answer POST from the Inbox, **1** decline POST from the Inbox, **1** answer POST from the Tasks detail's own form - each button clicked **twice in the same tick** | counted requests; the ledger's item status is asserted beside it |
 
 Two costs are deliberately *not* in the table: a worker restart or an overflow reads one fresh baseline (rare, and
-correct), and the selected running Task's 1 s detail read is the poll this slice keeps on purpose. A rotation costs nothing
-when the vector did not move and one batch when it did - both proven deterministically, and neither is inside the 60 s idle
-window (the fixture's rotation is 180 s).
+correct: the evidence file restarts the worker on the same port and asserts one catch-up read, a new epoch and every piece
+of owner state preserved), and the selected running Task's 1 s detail read is the poll this slice keeps on purpose. A
+rotation costs nothing when the vector did not move and one batch when it did - both proven deterministically, and neither
+is inside the 60 s idle window (the fixture's rotation is 180 s).
+
+### Evidence beyond timings
+
+`test/workspace-freshness-evidence.test.mjs` drives the same fixture and answers "what exactly happened", at the browser
+level, because a timing can be right for the wrong reason:
+
+| Claim | How it is proven |
+| --- | --- |
+| A **hidden but running** page reads nothing, and re-arms on show | The headless shell cannot switch tabs, and `frozen` alone would prove nothing (a frozen page cannot run a timer). The test freezes and then activates the page - Chrome then reports `document.visibilityState === 'hidden'` while the page runs, which a live interval counter proves - counts **every** request class over 15 s, then shows the page with the browser's own visible transition and asserts one catch-up read, a reattached stream and the missed change rendered |
+| A read in flight when a receipt lands cannot reopen the card | The Inbox read is paused at the **response** stage (the server has already answered with the pre-answer snapshot), the page answers while it is held, and the snapshot is then released. The card does not come back, its form does not re-enable, and **one** POST left the page though the button was clicked twice |
+| Chat questions and Task reports, both directions | A Chat question answered ("Answer recorded. Chat continues in that conversation.") and declined ("Decline recorded."), a Task report answered ("Answer recorded. The Task is queued to resume.") and declined ("Decline recorded. The Task is queued to continue.") - each one POST, each confirmed against the authority's own record (a Chat answer owes a continuation; a decline owes none) |
+| The receipt's words are not the ledger's stage | The same run reads the Task's detail after the receipt: **"Queued to resume once a worker claims it."**, and the ledger has stamped no `deliveredAt`. The two later rungs (claimed without delivery, and the `deliveredAt` stamp) need a live child this fixture does not have; they are asserted deterministically against `deliveryCue` in `test/web-workspace-records.test.mjs` |
+| A **lost receipt** mutates once and is never replayed | The POST reaches the worker and is applied, then its **response** is failed. The page says the outcome is unknown and names the check, then takes a GET; exactly **one** POST left the page, the ledger holds one answer with the typed text, and the verifying read closed the card. A Chat question's unknown outcome holds its controls shut the same way |
+| Drafts, focus, filter, selection and scroll survive | A dirty refresh keeps the draft's text and the focus in it; a filter and the list's scroll position survive a commit; a selected detail stays selected; and after a **worker restart** (new epoch, observed as an outage first) the selection, the filter and the draft are all still there after one catch-up read |
+| The hub's caps are refusals | Nine real workers, nine owners, thirty-two real SSE streams: the relay serves exactly 32, refuses the 33rd with `429` and a `retry-after`, refuses a fifth tab of one owner, and accepts a new tab in a freed slot |
+| A revoked cookie ends exactly its own stream | A real form sign-in, then `POST /logout` with the session cookie: that stream is ended with `reset('revoked')` and nothing after it; the other agent's stream is not told anything, before or after |
+| Another agent's commits never arrive | Two workers, two owners: a commit in the primary agent's ledger reaches the primary stream as `tasks` and the secondary stream stays silent for the whole window |
+
+### What this run does *not* cover
+
+- **One machine, loopback, synthetic.** The fixture's relay and worker are in-process neighbours; a phone on a slow network
+  adds the round trip to every number above. The design's numbers are the targets; these are what one honest run of the
+  fixture measured.
+- **No gateway.** Nothing here went through Envoy, an OIDC policy or any intermediary that could buffer or time out the
+  stream. The watchdogs are what a buffering proxy now produces (a degraded tab, not a silent one); they are not a
+  substitute for the staging checks below.
+- **No owner data, no deployment, no live browser session.** The Chrome is headless, the ledger is seeded by the test, and
+  every credential in it is generated by the test.
+- **A freeze, then an activate, is how this browser reports a hidden page.** A real tab switch is the same state to the page
+  (`document.visibilityState` plus `visibilitychange`), but a suspended tab - Chrome's own battery saver freezing a
+  background tab - stops timers altogether, and that case is not measured here.
+- **The claimed and delivered rungs of the delivery ladder are unit-level.** A fixture has no Pi child to claim a queued
+  Task or to be delivered an answer to, and a resume row written into a running pod's ledger is reconciled away by the pod's
+  own recovery, so the browser cannot render those two stages honestly.
 
 ### What this run does *not* cover
 

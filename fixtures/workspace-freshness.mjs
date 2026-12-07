@@ -40,7 +40,8 @@ export const ROUTE_CLASSES = [
   ['counts', path => path === '/api/workspace/counts' || path === '/api/agent-workspace/v2/counts'],
   ['inbox', path => path === '/api/inbox'],
   ['events', path => path === '/api/workspace/events'],
-  ['respond', path => /^\/api\/(tasks\/[0-9a-f]{32}\/inbox\/[0-9a-f]{32}\/respond|inbox\/questions\/[0-9a-f]{32}\/respond)$/.test(path)],
+  // A Task item's ID is 32 hex; a Chat question's is 64 (it is a hash of the agent and the idempotency key).
+  ['respond', path => /^\/api\/(tasks\/[0-9a-f]{32}\/inbox\/[0-9a-f]{32}\/respond|inbox\/questions\/[0-9a-f]{64}\/respond)$/.test(path)],
   ['cancel', path => /^\/api\/tasks\/[0-9a-f]{32}\/cancel$/.test(path)],
 ];
 export const classify = url => {
@@ -134,19 +135,31 @@ export function launchWorker(t, dir, options = {}) {
  * owner+agent every measurement uses.
  */
 export async function startRelay(t, options = {}) {
+  // `agents` is a map of relay agent name to that worker's origin. The relay's own config wants a credential *env var* per
+  // agent (`tokenEnv`), so the env names are derived here and filled below: a caller that adds an agent gets its token env
+  // without having to remember the shape. This is what the browser test drove when these numbers were taken; the earlier
+  // shape (a bare URL) is not a relay config at all, and the relay refuses it at load.
   const agents = options.agents ?? { primary: options.workerUrl };
+  const tokenEnvOf = name => `${name.replace(/[^A-Za-z0-9]/g, '_').toUpperCase()}_TOKEN`;
   const owners = options.owners ?? {
     owner: { agent: 'primary', passwordEnv: 'OWNER_PASSWORD' },
   };
-  const workAgents = options.workAgents ?? ['primary'];
+  const workAgents = options.workAgents ?? [...new Set(Object.values(owners).map(entry => entry.agent))];
+  const agentEnv = Object.fromEntries(Object.keys(agents).map(name => [tokenEnvOf(name), options.tokens?.[name] ?? PRIMARY_TOKEN]));
+  const ownerEnv = Object.fromEntries(Object.values(owners).map(entry =>
+    [entry.passwordEnv, options.passwords?.[entry.passwordEnv] ?? PASSWORD]));
   const dataDir = await mkdtemp(join(tmpdir(), 'manolo-freshness-browser-data-'));
   t.after(() => rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const config = join(dataDir, 'relay.json');
-  await writeFile(config, JSON.stringify({ agents, owners, routes: [], inbox: [] }));
+  await writeFile(config, JSON.stringify({
+    agents: Object.fromEntries(Object.entries(agents).map(([name, url]) => [name, { url, tokenEnv: tokenEnvOf(name) }])),
+    owners, routes: [], inbox: [],
+  }));
   const child = spawn(process.execPath, [relayPath], {
     cwd: app, stdio: ['ignore', 'pipe', 'pipe'],
     env: {
       PATH: process.env.PATH, ...RELAY_ENV, MANOLO_RELAY_CONFIG: config, MANOLO_DATA_DIR: dataDir,
+      ...agentEnv, ...ownerEnv,
       MANOLO_DEMO: '1', MANOLO_COOKIE_SECURE: '0', MANOLO_WORK_SESSION_AGENT: workAgents.join(','),
       MANOLO_NEXT_WORKSPACE_DIR: builtDir,
       // A rotation is a baseline read by design, so a measurement window has to stay inside one: 180 s here, far longer than
