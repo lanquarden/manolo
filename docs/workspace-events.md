@@ -30,9 +30,9 @@ moves whatever else it changed**. A tombstone that closes the owner's open card 
 cannot outlive its badge by a fallback interval; a discharged abort moves `tasks` alone, because it changes the detail's
 `abortPending` and nothing the Inbox shows.
 
-The vocabulary is coarse on purpose. A topic names a projection family, never a row, so a frame cannot leak an ID and the
-browser cannot name one. The ledger's `task_events` FIFO (`src/task-wait.mjs`) is a different record with a different job;
-this feed is not an audit log and nothing here changes scheduler order, authority, retries or notice policy.
+A topic names a projection family, never a row. The worker registers its topic names and the workspace chooses which ones
+it reads; neither accepts an owner, route, or subscription selector in a frame. The relay owns only the `notes` topic.
+The ledger's `task_events` FIFO (`src/task-wait.mjs`) is a separate record for waking Orchestrators, not this feed.
 
 ## The wire
 
@@ -52,6 +52,10 @@ Frames are Server-Sent Events with one `data:` line of JSON, and the whole schem
 
 - **Path.** The browser route is outside `/api/agent-workspace/v2`: that prefix forwards bounded JSON GETs (1 MiB, 8 s) and
   cannot stream. The worker route is internal; only the relay calls it, with its own credential and the owner it asserted.
+- **Worker-owned topics.** The relay validates the envelope, merges its own `notes`, and fans out without knowing the
+  worker's topic registry. Names are short ASCII labels; revisions are nonnegative safe integers. The worker has up to
+  15 topics, with one slot reserved for relay `notes`, inside the 2 KiB wire bound. A workspace ignores a valid topic it
+  has no reader for, while still comparing the revisions it understands. The worker's topic set is stable within its feed epoch.
 - **Epoch.** Minted when the process that owns the revisions starts. A cursor from another epoch is a `reset`, which makes
   a restart or a scope change a fresh baseline rather than a silent gap. The epoch a **relay** reports covers both
   generations a frame there is minted from: `relayEpoch(workerEpoch, noteEpoch)` in the contract module hashes the worker's
@@ -81,7 +85,7 @@ Frames are Server-Sent Events with one `data:` line of JSON, and the whole schem
   `reset` instead of buffered (the retirement frame is written even though the socket is already over its bound, so a slow
   consumer can never make the writer recurse), and **at most four dirty frames a second per scope measured on the wire**.
   That last number is a *wire* budget and it is shared: `src/workspace-events-stream.mjs` keeps one pending topic set and
-  one window per scope, a flush writes the same frame to every stream attached to it, and the window is the design's
+  one window per scope, a flush fans out the latest vector, and the window is the design's
   `250 ms` **times the number of subscribers** - so one tab flushes four times a second, two tabs twice a second, four tabs
   once a second, and the frames that reach the wire in a second stay four between them whatever the fan-out is. A window
   per subscriber would have been four a second *each*: sixteen frames a second on the wire for four tabs, and the same
@@ -335,24 +339,20 @@ level, because a timing can be right for the wrong reason:
 
 ## Rollout
 
-New revision code in `src/task-store.mjs`, `src/task-wait.mjs`, `src/inbox-store.mjs` and `src/relay-store.mjs`, new routes
-in `src/worker.mjs` and `src/relay.mjs`, and the new contract module are **all guard paths in
-`tools/worker-releases.mjs` and inside the backend fingerprint** (`src/workspace-artifact.mjs`). A revision-feed change
-therefore cannot be staged in place:
+Roll out the worker-owned stream and Next-only UI together. The relay, worker and workspace should all be on the new
+baseline before a worker adds its first new topic. Reload old tabs to pick up the Next workspace.
 
-1. Build and roll out **one image** carrying worker, relay and the bundled Next workspace at the same commit.
-2. Verify the relay's route answers (a `ready` frame) and the workspace's sidebar counts, Tasks and Inbox render from it.
-3. Only then consider a UI-only activation for a later UI change, with the read-only preflight re-run against the running
-   process.
+After that, adding a worker topic inside the wire bounds does not require relay code or a new relay image. Change the worker
+registry and its publisher, then add a workspace reader that handles both subscription and an authoritative initial read.
+A workspace using a new topic must allow for an older feed that never reports it. This is topic compatibility, not a bypass
+of the worker protocol gate or the [signed UI backend check](workspace-updates.md#compare-the-backend). Deploy backend
+changes normally. The production relay still serves the bundled UI by default, so make a matching UI available through the
+normal rollout or the authorized signed UI procedure; the wire change alone does not change how UI files are shipped.
 
-A partial rollout of this slice is safe but not useful: the browser on the previous UI has no stream client, and the new UI
-against an old relay degrades to its polling fallback. **Matched rollout is required, and not only for the UI**: the
-revision publishers live in `src/task-store.mjs`, `src/task-wait.mjs`, `src/inbox-store.mjs` and `src/relay-store.mjs`, the
-routes in `src/worker.mjs` and `src/relay.mjs`, and the contract module - all of them inside the backend fingerprint - so the
-relay, the worker and the bundled workspace must ship as **one image**, and a signed UI-only activation is *not* available
-for this change. Nothing here has been rolled out, staged or activated.
+The relay is still in the request path for the stream and the reads. A relay outage is not covered by this compatibility
+change; fallback polling requires a reachable relay.
 
-### Before any deployment: gateway checks (not run in this Task)
+### Gateway checks
 
 The relay sits behind an Envoy HTTPRoute with an OIDC SecurityPolicy. Git and CI do not prove what that gateway does to a
 long-lived response, so a deployment should first verify, against a loopback or an authorized staging gateway:
@@ -368,6 +368,4 @@ long-lived response, so a deployment should first verify, against a loopback or 
 - **fallback** - a stream the gateway refuses (a challenge page, a 502, a buffered 200) leaves the workspace on its bounded
   polling cadence with its data intact, rather than on an empty view.
 
-**None of that was run for this change.** This Task used loopback fixtures and a local headless browser only: no staging
-gateway, no deployment, no activation, and no live owner session. The checks above are the ones a deployment still needs,
-written down here so that "it works on loopback" is not mistaken for "the gateway carries it".
+These are deployment checks; loopback tests establish protocol and browser behavior but do not replace them.

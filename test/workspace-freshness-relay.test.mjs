@@ -7,8 +7,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { openRelayStore } from '../src/relay-store.mjs';
 import {
-  MAX_STREAMS_PER_SCOPE, STREAM_DIRTY_FRAMES_PER_SECOND, WORKER_EVENTS_PATH, WORKSPACE_EVENTS_PATH, mintEpoch,
-  relayEpoch,
+  MAX_FRAME_BYTES, MAX_STREAMS_PER_SCOPE, MAX_WORKER_EVENT_TOPICS, STREAM_DIRTY_FRAMES_PER_SECOND, WORKER_EVENTS_PATH,
+  WORKSPACE_EVENTS_PATH, mintEpoch, relayEpoch,
 } from '../src/workspace-events-contract.mjs';
 import { createRelayEvents } from '../src/workspace-events-relay.mjs';
 import { frameText, readyFrame, dirtyFrame, pingFrame } from '../src/workspace-events-contract.mjs';
@@ -86,12 +86,21 @@ function framesOf(response) {
 // The upstream pod: it records every subscription (and its abort), a test pushes frames through it, and it beats like a real
 // worker does. The heartbeat matters to more than realism: the relay ends an upstream that has said nothing for three
 // heartbeats, so a fake worker that never pings would be a stalled worker as far as the relay is concerned.
-async function startPod(t, { epoch = 'epoch-pod-000001', vector = { tasks: 1, inbox: 2, questions: 3, notes: 0 }, ready = true, beatMs = 20 } = {}) {
+//
+// `contentType` and `extra` are what make a *lying* upstream possible: a pod that answers `200` with something that is not a
+// stream, or one that writes frames before (or after) the handshake it is supposed to write exactly once.
+async function startPod(t, {
+  epoch = 'epoch-pod-000001', vector = { tasks: 1, inbox: 2, questions: 3, notes: 0 }, ready = true, beatMs = 20,
+  contentType = 'text/event-stream', extra = [],
+} = {}) {
   const subscribers = new Set();
   const seen = [];
   const server = createServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
-    seen.push({ path: url.pathname, owner: req.headers['x-manolo-owner'], authorization: req.headers.authorization, search: url.search });
+    seen.push({
+      path: url.pathname, owner: req.headers['x-manolo-owner'], authorization: req.headers.authorization,
+      search: url.search, cookie: req.headers.cookie, probe: req.headers['x-manolo-probe'],
+    });
     if (url.pathname !== WORKER_EVENTS_PATH) {
       res.writeHead(404, { 'content-type': 'application/json' });
       return res.end('{}');
@@ -100,12 +109,13 @@ async function startPod(t, { epoch = 'epoch-pod-000001', vector = { tasks: 1, in
       res.writeHead(401);
       return res.end();
     }
-    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.writeHead(200, { 'content-type': contentType });
     res.flushHeaders();
     const subscriber = { res };
     subscribers.add(subscriber);
     res.once('close', () => subscribers.delete(subscriber));
     if (ready) res.write(frameText(readyFrame({ epoch, revisions: vector })));
+    for (const text of extra) res.write(text);
   });
   // A worker that says nothing at all (no ready, no ping) is a stalled upstream; `beatMs: 0` models it.
   const beat = beatMs > 0
@@ -163,10 +173,10 @@ async function startRelayStream(t, { pod, heartbeatMs = 60, rotateMs = 2_000, no
   return {
     url: `http://127.0.0.1:${server.address().port}`, store, events, feed,
     revoke() { revoked.add(SESSION); },
-    async open(path = WORKSPACE_EVENTS_PATH) {
+    async open(path = WORKSPACE_EVENTS_PATH, headers = {}) {
       const controller = new AbortController();
       const response = await fetch(`${this.url}${path}`, {
-        headers: { accept: 'text/event-stream', cookie: `manolo_session=${SESSION}` },
+        headers: { accept: 'text/event-stream', cookie: `manolo_session=${SESSION}`, ...headers },
         redirect: 'manual', signal: controller.signal,
       });
       return { response, controller, frames: response.status === 200 ? framesOf(response) : undefined };
@@ -652,7 +662,7 @@ test('two agents are two upstreams, and one agent\'s note never reaches the othe
   assert.equal(await tabA.frames.silent(200), true, 'owner A was never told about a note to agent B');
 
   // A commit on agent A's own vector reaches A and not B.
-  podA.dirty(['tasks'], { tasks: 9, inbox: 1, questions: 0, notes: 0 });
+  podA.dirty(['tasks'], { tasks: 9, inbox: 2, questions: 3, notes: 0 });
   const heardA = await tabA.frames.nextState();
   assert.deepEqual(heardA.topics, ['tasks']);
   assert.equal(heardA.revisions.tasks, 9);
@@ -715,6 +725,201 @@ test('four real tabs on one relay share the design\'s four dirty frames a second
   }
   for (const tab of tabs) tab.controller.abort();
   for (const tab of tabs) await tab.frames.close();
+});
+
+// Open a tab and collect what it sees until the stream ends, ignoring heartbeats. Every case below that asserts a refusal
+// wants the same two facts: the stream ended with the reason the failure was, and nothing was ever forwarded to the tab. A
+// refusal that arrives in the same body as the handshake it repeats may hand the tab one baseline first, so the strict
+// "not even a ready" is asserted only where the worker never sent an acceptable one.
+async function refusal(t, pod, label) {
+  const relay = await startRelayStream(t, { pod, rotateMs: 10_000 });
+  const tab = await relay.open();
+  assert.equal(tab.response.status, 200, label);
+  const seen = [];
+  for (;;) {
+    const frame = await tab.frames.next(4_000).catch(() => undefined);
+    if (frame === undefined) break;
+    if (frame.type !== 'ping') seen.push(frame);
+    if (frame.type === 'reset') break;
+  }
+  tab.controller.abort();
+  await tab.frames.close();
+  return { seen, relay };
+}
+
+test('a projection family this build has never heard of crosses the relay, merged with the relay\'s own notes', async t => {
+  // The wire is generic: the worker declares its own vocabulary in the handshake, and every frame the relay writes carries
+  // it. Nothing here enumerates topics - the relay validates shape, bounds the keyset the worker froze and forwards - so a
+  // topic a later worker owns reaches a tab without a relay change. `notes` is the exception, and it is the relay's.
+  const VECTOR = { tasks: 1, inbox: 2, questions: 3, builds: 7, 'work-sessions': 4, notes: 0 };
+  const pod = await startPod(t, { vector: VECTOR });
+  const relay = await startRelayStream(t, { pod, note: 1, heartbeatMs: 60, rotateMs: 10_000 });
+  // The browser's request decides nothing about the upstream: a fake owner header, a header of its own and a query naming
+  // another scope all leave the relay's own credential, its own owner and a request with no selector on it.
+  const tab = await relay.open(`${WORKSPACE_EVENTS_PATH}?owner=someone-else&agent=x`, {
+    'x-manolo-owner': 'someone-else', 'x-manolo-probe': 'browser',
+  });
+  const ready = await tab.frames.nextState();
+  assert.equal(ready.type, 'ready');
+  assert.deepEqual(ready.revisions, { tasks: 1, inbox: 2, questions: 3, builds: 7, 'work-sessions': 4, notes: 1 });
+  assert.equal(pod.seen.length, 1);
+  assert.equal(pod.seen[0].owner, 'owner');
+  assert.equal(pod.seen[0].authorization, `Bearer ${TOKEN}`, 'the relay\'s own agent credential');
+  assert.equal(pod.seen[0].search, '', 'and no selector of any kind');
+  assert.equal(pod.seen[0].cookie, undefined, 'and never the browser\'s session');
+  assert.equal(pod.seen[0].probe, undefined, 'and no header of the browser\'s');
+
+  // A commit on a novel topic is an invalidation like any other, with the whole merged vector behind it.
+  pod.dirty(['builds'], { ...VECTOR, builds: 8 });
+  const dirty = await tab.frames.nextState();
+  assert.deepEqual(dirty.topics, ['builds']);
+  assert.equal(dirty.revisions.builds, 8);
+  assert.equal(dirty.revisions.notes, 1, 'the relay\'s note revision is still merged into every frame');
+
+  // Two novel topics in one frame stay two topics, in the envelope's canonical (sorted) order.
+  pod.dirty(['work-sessions', 'builds'], { ...VECTOR, builds: 9, 'work-sessions': 5 });
+  const pair = await tab.frames.nextState();
+  assert.deepEqual(pair.topics, ['builds', 'work-sessions']);
+  assert.equal(pair.revisions.builds, 9);
+  assert.equal(pair.revisions['work-sessions'], 5);
+  tab.controller.abort();
+  await tab.frames.close();
+});
+
+test('a worker\'s own `notes` is untrusted in transit: it is stripped, never announced and never compared', async t => {
+  // `notes` is the relay's projection of **its** SQLite, so a worker's number for that name is not forwarded, not merged and
+  // not announced. A dirty frame whose only news is a spoofed note therefore carries nothing this process may publish - and
+  // it is not a failure either, so the tab is neither reset nor told to re-read notes that did not move.
+  const pod = await startPod(t, { vector: { tasks: 1, inbox: 0, questions: 0, notes: 41 } });
+  const relay = await startRelayStream(t, { pod, note: 2, heartbeatMs: 60, rotateMs: 10_000 });
+  const tab = await relay.open();
+  const ready = await tab.frames.nextState();
+  assert.equal(ready.revisions.notes, 2, 'the relay\'s own note revision, never the worker\'s 41');
+  assert.equal(ready.revisions.tasks, 1, 'while the worker\'s own topics are carried as they were declared');
+
+  pod.dirty(['notes'], { tasks: 1, inbox: 0, questions: 0, notes: 42 });
+  assert.equal(await tab.frames.silent(300), true, 'a spoofed note is not an invalidation');
+
+  // The reserved flag cannot suppress a real change in the worker's revision vector.
+  pod.dirty(['notes'], { tasks: 2, inbox: 0, questions: 0, notes: 43 });
+  const real = await tab.frames.nextState();
+  assert.deepEqual(real.topics, ['tasks']);
+  assert.equal(real.revisions.tasks, 2);
+  assert.equal(real.revisions.notes, 2);
+
+  // The real note log is the one that reaches the tab, once, with its own number.
+  relay.store.inbox('peer', AGENT, 'a real note', 'note-real-1');
+  const noteFrame = await tab.frames.nextState();
+  assert.deepEqual(noteFrame.topics, ['notes']);
+  assert.equal(noteFrame.revisions.notes, 3);
+  tab.controller.abort();
+  await tab.frames.close();
+});
+
+test('an upstream that is not a stream, or not a handshake, never becomes a live one', async t => {
+  // Every case here is a worker that answered `200` and was still not serving this contract. The relay's answer is the same
+  // in all of them - no `ready` reaches the browser, and the stream ends with `reset` - because a handshake written over
+  // anything else would tell every tab the workspace is current when nothing behind it can say so.
+  const VECTOR = { tasks: 1, inbox: 0, questions: 0, notes: 0 };
+
+  // A `200` whose body is not an event stream. `text/event-streaming` is the substring test that must not pass.
+  for (const contentType of ['text/event-streaming', 'application/json', 'text/event-stream2']) {
+    const refused = await refusal(t, await startPod(t, { vector: VECTOR, contentType }), contentType);
+    assert.deepEqual(refused.seen.map(frame => frame.type), ['reset'], `${contentType} was never a ready`);
+    assert.equal(refused.seen[0].reason, 'upstream', contentType);
+  }
+
+  // A dirty frame before the handshake: a worker that has not said what it serves cannot be held to it, so this is a
+  // failure rather than a stream that becomes live on its first change.
+  const early = await startPod(t, {
+    ready: false, vector: VECTOR, extra: [frameText(dirtyFrame({ topics: ['tasks'], revisions: { tasks: 1 } }))],
+  });
+  const dirtyFirst = await refusal(t, early, 'dirty before ready');
+  assert.deepEqual(dirtyFirst.seen.map(frame => frame.type), ['reset']);
+  assert.equal(dirtyFirst.seen[0].reason, 'invalid');
+
+  // A second handshake on the same stream: a duplicate, or a change of epoch mid-stream. Either way the vocabulary of this
+  // upstream is ambiguous, and a relay that picked one of the two would be guessing. The tab may have been handed the first
+  // baseline already (both frames arrive in one body), so what is asserted is the tail: the stream ends with `reset`, no
+  // second baseline is written and nothing is forwarded.
+  const handshake = frameText(readyFrame({ epoch: 'epoch-pod-000001', revisions: VECTOR }));
+  const twice = await startPod(t, { vector: VECTOR, extra: [handshake] });
+  const duplicated = await refusal(t, twice, 'duplicate handshake');
+  const refusedTail = (seen, label) => {
+    assert.ok(seen.length > 0, label);
+    assert.equal(seen.at(-1).type, 'reset', `${label}: ${JSON.stringify(seen)}`);
+    assert.equal(seen.at(-1).reason, 'invalid', label);
+    assert.ok(seen.filter(frame => frame.type === 'ready').length <= 1, `${label}: no second baseline`);
+    assert.equal(seen.filter(frame => frame.type === 'dirty').length, 0, `${label}: nothing was forwarded`);
+  };
+  refusedTail(duplicated.seen, 'duplicate handshake');
+  const changed = await startPod(t, {
+    vector: VECTOR, extra: [frameText(readyFrame({ epoch: 'epoch-pod-000002', revisions: VECTOR }))],
+  });
+  const reEpoch = await refusal(t, changed, 'epoch change mid-stream');
+  refusedTail(reEpoch.seen, 'epoch change mid-stream');
+
+  // A keyset that grows inside one epoch: the worker's first `ready` froze what this stream may ever name, and a topic that
+  // was not in it has no baseline a reader could compare, so the stream is reset rather than told about it.
+  const growth = await startPod(t, { vector: VECTOR });
+  const growing = await startRelayStream(t, { pod: growth, rotateMs: 10_000 });
+  const growingTab = await growing.open();
+  assert.equal((await growingTab.frames.nextState()).type, 'ready');
+  growth.push(frameText(dirtyFrame({ topics: ['builds'], revisions: { ...VECTOR, builds: 1 } })));
+  const grown = [];
+  for (;;) {
+    const frame = await growingTab.frames.next(4_000).catch(() => undefined);
+    if (frame === undefined) break;
+    if (frame.type !== 'ping') grown.push(frame);
+    if (frame.type === 'reset') break;
+  }
+  growingTab.controller.abort();
+  await growingTab.frames.close();
+  assert.deepEqual(grown.map(frame => frame.type), ['reset'], `a grown keyset was refused (${JSON.stringify(grown)})`);
+  assert.equal(grown[0].reason, 'invalid');
+
+  // A handshake past the worker's own bound. Fifteen topics plus the relay's `notes` is the frame bound, so sixteen worker
+  // topics could only be forwarded by lying about the vector.
+  const tooMany = {};
+  for (let index = 0; index < MAX_WORKER_EVENT_TOPICS + 1; index++) tooMany[`family-${index}`] = index;
+  const overfull = await refusal(t, await startPod(t, { vector: tooMany }), 'keyset over the bound');
+  assert.deepEqual(overfull.seen.map(frame => frame.type), ['reset']);
+  assert.equal(overfull.seen[0].reason, 'invalid');
+
+  // And one past the frame bound in a body: a topic name no slug may be. The worker writes no handshake here, so nothing
+  // could have been reported live before the malformed frame arrived.
+  const malformed = await startPod(t, {
+    ready: false,
+    extra: [`event: dirty\ndata: {"v":1,"type":"dirty","topics":["Tasks"],"revisions":{"Tasks":1}}\n\n`],
+  });
+  const illNamed = await refusal(t, malformed, 'malformed topic');
+  assert.deepEqual(illNamed.seen.map(frame => frame.type), ['reset']);
+  assert.equal(illNamed.seen[0].reason, 'invalid');
+});
+
+test('the worker\'s bound is spent before the relay\'s: fifteen novel topics and `notes` fill one frame exactly', async t => {
+  // The bound is arithmetic, and it is asserted rather than assumed: `MAX_WORKER_EVENT_TOPICS` topics plus the relay's own
+  // `notes` is `MAX_EVENT_TOPICS` keys and still inside the frame bound, and every one of them reaches the tab.
+  const vector = {};
+  for (let index = 0; index < MAX_WORKER_EVENT_TOPICS; index++) vector[`family-${index}`] = index + 1;
+  vector.notes = 0;
+  const pod = await startPod(t, { vector });
+  const relay = await startRelayStream(t, { pod, heartbeatMs: 60, rotateMs: 10_000 });
+  const tab = await relay.open();
+  const ready = await tab.frames.nextState();
+  assert.equal(ready.type, 'ready');
+  assert.equal(Object.keys(ready.revisions).length, MAX_WORKER_EVENT_TOPICS + 1);
+  assert.equal(ready.revisions['family-0'], 1);
+  assert.equal(ready.revisions[`family-${MAX_WORKER_EVENT_TOPICS - 1}`], MAX_WORKER_EVENT_TOPICS);
+  assert.equal(ready.revisions.notes, 0);
+  assert.ok(frameText(ready).length < MAX_FRAME_BYTES,
+    `a full vector is inside the frame bound (${frameText(ready).length} bytes)`);
+  pod.dirty([`family-3`], { ...vector, 'family-3': 99 });
+  const dirty = await tab.frames.nextState();
+  assert.deepEqual(dirty.topics, ['family-3']);
+  assert.equal(dirty.revisions['family-3'], 99);
+  tab.controller.abort();
+  await tab.frames.close();
 });
 
 function countsOf(values) {

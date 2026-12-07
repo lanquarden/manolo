@@ -7,13 +7,13 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { openWorkspaceSelection, workspaceBackendOnDisk, WORKSPACE_REVISION } from '../src/workspace-artifact.mjs';
-import { NEXT_WORKSPACE_LIMITS, verifyNextWorkspace, verifyWorkspace, workspaceBundle } from '../src/workspace-release.mjs';
+import { NEXT_WORKSPACE_LIMITS, verifyNextWorkspace } from '../src/workspace-release.mjs';
 import { readNextExport } from '../tools/workspace-artifact.mjs';
 
 // The artifact tool is the only place a built Next export becomes a signed payload, so these tests drive it the way CI
 // does: a real `git` revision, a real export directory on disk and the real verifiers. Two things they pin that the relay
-// tests cannot: that the legacy bundle it prints is still byte for byte the v1 one, and that the export reader packages
-// exactly `index.html` plus the typed chunks under `_next/static/` - no second page, no source map, no `.txt`.
+// tests cannot: that the reader packages exactly `index.html` plus the typed chunks under `_next/static/` - no second
+// page, no source map, no `.txt` - and that the v1 shell bundle is no longer something the tool can be asked to print.
 
 const app = resolve(import.meta.dirname, '..');
 const tool = join(app, 'tools/workspace-artifact.mjs');
@@ -134,19 +134,12 @@ test('the reader refuses an export with no page, no static directory, a symlink 
   assert.throws(() => readNextExport(anyDir, 'not-a-sha'), /full 40-character commit SHA/);
 });
 
-test('the legacy command still prints the same v1 artifact', { timeout: 60_000 }, t => {
+test('there is no v1 artifact to print any more, and the tool says so', { timeout: 60_000 }, t => {
   const { repo, revision } = revisionRepo(t);
-  const { id, assets } = workspaceBundle(name => readFileSync(join(repo, 'src/web', name)));
-  const manifest = { revision, backend: workspaceBackendOnDisk(repo), bundleId: id };
-  assert.deepEqual(artifact(repo, 'build', revision), { manifest, assets });
-  // The signed shape is the same fields plus the detached approval and the manifest signature; the approval verifies
-  // against the id of exactly these bytes.
-  const { privateKey } = generateKeyPairSync('ed25519');
-  const pem = join(temp(t, 'manolo-artifact-key-'), 'key.pem');
-  writeFileSync(pem, privateKey.export({ type: 'pkcs8', format: 'pem' }));
-  const signed = artifact(repo, 'build', revision, pem);
-  assert.deepEqual(Object.keys(signed).sort(), ['approval', 'assets', 'manifest', 'signature']);
-  assert.deepEqual(verifyWorkspace({ assets: signed.assets, approval: signed.approval }, id, privateKey).id, id);
+  // The legacy invocation used to print the six-file shell bundle. It is not a mode of this tool: the directory is named
+  // every time, so a caller who forgot it gets a usage error rather than a v1 artifact nothing can serve.
+  assert.match(failure(repo, 'build', revision), /--next is required/);
+  assert.match(failure(repo, 'build', revision), /Usage: node tools\/workspace-artifact\.mjs build/);
 });
 
 test('the packaged command prints a next-v2 artifact that the worker verifier accepts', { timeout: 90_000 }, async t => {
@@ -216,12 +209,12 @@ test('the packaged command refuses another revision, a demo export and malformed
   });
   assert.match(failure(repo, 'build', revision, '--next', demo), /demo namespace \/next-workspace\//);
 
-  assert.match(failure(repo, 'build'), /^Usage: node tools\/workspace-artifact\.mjs build/);
+  assert.match(failure(repo, 'build'), /--next is required\nUsage: node tools\/workspace-artifact\.mjs build/);
   assert.match(failure(repo, 'build', revision, '--next'), /--next needs an export directory/);
   assert.match(failure(repo, 'build', revision, '--next', demo, '--next', demo), /--next may be given only once/);
   assert.match(failure(repo, 'build', revision, '--sign'), /Unknown option --sign/);
-  assert.match(failure(repo, 'build', revision, 'key', 'extra'), /^Usage: node tools\/workspace-artifact\.mjs build/);
-  // The legacy invocation keeps working while the new option is present in either order, as `[key] --next <dir>`.
+  assert.match(failure(repo, 'build', revision, 'key', 'extra'), /Usage: node tools\/workspace-artifact\.mjs build <full-commit-sha>/);
+  // The invocation keeps the same shape with the option present in either order, as `<key> --next <dir>`.
   const dir = await exportDir(t, { revision });
   const viaOptionAfterKey = artifact(repo, 'build', revision, '--next', dir);
   assert.equal(viaOptionAfterKey.format, 'next-v2');

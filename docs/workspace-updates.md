@@ -2,11 +2,11 @@
 
 The production image includes the Next.js workspace. After sign-in, the relay serves it directly at `/`; the gateway does not need a redirect or rewrite. A new image starts with its bundled Next workspace unless a compatible signed Next override is selected. No artifact activation is needed to serve the bundled UI.
 
-Use a signed Next artifact to try a compatible UI change in Pepijn without replacing the worker process or rolling pods. The legacy renderer and protocol remain for backwards compatibility, including source checkouts without a bundled Next export. Legacy UI selections do not override the production image's bundled Next workspace. Compatibility is the worker's backend fingerprint, so an implementation-only change in one delegated read module does not invalidate a UI while a changed route contract, store or dependency still does; see [what the fingerprint covers](#what-the-backend-fingerprint-covers). For changes to worker code or the legacy signed-stdin approval flow, see [in-place worker updates](worker-updates.md).
+Next is the only workspace renderer. Use a signed `next-v2` artifact to try a UI change in Pepijn without replacing the worker process or rolling pods. The artifact must match the running worker's [backend fingerprint](#what-the-backend-fingerprint-covers). To update worker code instead, see [in-place worker updates](worker-updates.md).
 
 ## Review a PR offline
 
-On a pull request, **Workspace preview (unsigned)** waits for **Tests** to pass, then uploads short-lived, unsigned artifacts. Use `workspace-next-preview-<Actions SHA>` for Next or `workspace-preview-<Actions SHA>` for the legacy UI. Both contain `workspace.json`. Use the SHA of the tested Actions run (which can be a synthetic merge commit), not the PR head SHA.
+On a pull request, **Workspace preview (unsigned)** waits for **Tests** to pass, then uploads `workspace-next-preview-<Actions SHA>` containing `workspace.json`. Use the SHA of the tested Actions run (which can be a synthetic merge commit), not the PR head SHA.
 
 From a **trusted checkout** with dependencies installed, download by Actions run ID and start the read-only fixture server:
 
@@ -20,7 +20,7 @@ Open the printed loopback URL in a disposable browser profile with no real crede
 
 ## Try the Next.js workspace locally
 
-The loopback demo from a source checkout can still serve Next at `/next-workspace/` alongside the legacy UI. From the repository root:
+Build the Next export before running the loopback demo from a source checkout. From the repository root:
 
 ```sh
 mise install
@@ -32,9 +32,7 @@ NEXT_TELEMETRY_DISABLED=1 mise exec -- npm --prefix web run build
 MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" mise exec -- npm run demo
 ```
 
-Sign in at the printed URL with `owner` / `owner`, then open `/next-workspace/`
-on that same origin. The relay serves the demo static export; no Next.js
-server is running. To exercise the built export in Chromium:
+Sign in at the printed URL with `owner` / `owner`. The relay serves the static export at `/`; no Next.js server is running. To exercise the built export in Chromium:
 
 ```sh
 MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" mise exec -- node --test test/next-workspace.test.mjs
@@ -49,7 +47,7 @@ To enable signed hot updates, set `inPlaceUpdates` on Pepijn in Helm and set `wo
 
 ## Activate a signed Next workspace on Pepijn
 
-After a merge to `main`, **Next workspace artifact (signed)** signs and uploads `workspace-next-<full merged sha>` containing `workspace.json`. This job runs independently of **Image** and the legacy signing job, and it signs even when CI skips the image build for a UI-only change. Require **Tests** on the PR before merging; those tests do not run again on `main`. The override needs a relay and worker image that already understand the `next-v2` format; an older pair cannot serve it, and the worker refuses an unknown artifact format.
+After a merge to `main`, **Next workspace artifact (signed)** signs and uploads `workspace-next-<full merged sha>` containing `workspace.json`. This job runs independently of **Image**, including for UI-only changes that skip the image build. Require **Tests** on the PR before merging; those tests do not run again on `main`.
 
 A signed artifact is a candidate, not an instruction to apply it. The procedure has three separate phases: a read-only preflight (including the backend comparison), an explicitly authorized UI-only activation, and verification or operator handoff. Being signed, green, and compatible is still not authority to activate. An activation only selects a compatible override for the Next workspace the image already serves at `/`; it changes no route, image, or Helm value, and an image rollout never needs a second step to serve its own bundled UI.
 
@@ -70,8 +68,7 @@ gh run view <run-id> -R lanquarden/manolo --json jobs \
 
 Use the `push` (or `workflow_dispatch`) run whose `headSha` is that full SHA and
 whose **Next workspace artifact (signed)** job is `completed` / `success`. Judge
-the job, not the run: the Next, legacy, and Image jobs are independent, so
-another failing job does not disqualify a successful Next artifact. A pending
+the job, not the run: the signing and Image jobs are independent, so another failing job does not disqualify a successful Next artifact. A pending
 or failed Next job means the signed bundle is not ready; say so and stop.
 `tools/preview-ui` repeats the SHA, job, download, and envelope checks, but it
 also activates at the end and never reads the worker's backend, so it is not a
@@ -130,11 +127,11 @@ That is also the UI author's obligation, and it is the one obligation this
 split creates. Do not use a new route or field until the contract that declares
 it is in the worker whose fingerprint the artifact names; until then, handle the
 field's absence, or keep the field inside the version the consumer pins. A new
-route, method or query parameter is never UI-only: the relay's fixed route table
-names it, so the change needs a normal rollout rather than a worker-and-UI
-pairing. The wire formats, the approval domains and the manifest signature are
-unchanged: a legacy v1 and a Next v2 artifact both still name the one status
-backend the worker reports.
+route, method or query parameter is never UI-only. A change to a fixed relay
+route needs a relay rollout; additions behind a delegated boundary do not change
+that boundary. For example, [workspace stream topics](workspace-events.md#the-wire)
+can change in the worker without a relay release, but still change the worker
+fingerprint when the backend changes. The signed artifact names the backend the worker reports.
 
 ### Compare the backend
 
@@ -170,8 +167,7 @@ If the hashes differ, stop and report:
   If CI [skipped the image build](worker-updates.md#bootstrap-once) for this
   commit, say that no digest was published.
 
-Stopping means: no activation, no route change, and no legacy or unsigned
-bundle as a workaround. A mismatch is a statement about the pair, not a fault
+Stopping means: no activation, no route change, and no unsigned bundle as a workaround. A mismatch is a statement about the pair, not a fault
 in the artifact, and the fingerprint no longer moves for implementation-only
 changes in `src/owner-workspace.mjs`:
 
@@ -201,7 +197,7 @@ Choose the path from where you are, never from convenience:
   `ui status` answers with a `backend` instead of an error, which means
   workspace signing and the update launcher are configured.
 - **Operator workstation.** Every other case. Give the owner the full SHA and
-  `bash tools/preview-ui --next <full-merged-sha>` to run on the workstation,
+  `bash tools/preview-ui <full-merged-sha>` to run on the workstation,
   and stop there. Do not copy a kubeconfig, cluster credentials, or a GitHub
   token into a worker to avoid the handoff.
 
@@ -217,14 +213,8 @@ The workstation form is the same activation through `kubectl`:
 kubectl -n manolo exec -i deploy/manolo-pepijn -c worker -- manolo-update ui activate "$sha" < "$dir/workspace.json"
 ```
 
-`bash tools/preview-ui --next "$sha"` does the download and envelope checks and
-then runs this command for you; it does not compare the backend first, so run
-the comparison above before using it. Do not rebuild, re-sign, edit, or
-re-download the artifact: the signed bytes are what the supervisor verifies.
-`tools/sign-workspace.mjs` belongs to the
-[legacy worker-code path](worker-updates.md#legacy-approve-workspace-assets-when-activating-worker-code),
-not this one. The supervisor rejects a wrong signature, altered bytes, or a
-backend mismatch; its refusal is the answer, not something to work around.
+`bash tools/preview-ui "$sha"` downloads and checks the envelope, then runs this command. Compare the backend first.
+The supervisor verifies the exact signed bytes and refuses a wrong signature, altered bytes, or a backend mismatch.
 
 UI activation is local and UI only. It selects the bundle without draining a
 turn or restarting the worker, relay, or pod, and it changes no route, image, or
@@ -243,14 +233,12 @@ artifact's `.manifest.bundleId`; `previous` should be the prior selection or
 `active`/`imageRevision` as before the switch. On the workstation, the pod UID
 and restart count should also be unchanged. Reload `/` on the shared origin and
 send a small chat turn; a turn started before the switch should still finish on
-the workspace it began on. The production image serves the Next workspace at
-`/` either way, so the reload is the verification; `/next-workspace/` is only an
-alias kept for links and staged gateway rollouts, not a separate preview.
+the workspace it began on. Verify by reloading the same URL (`/`).
 
 If `/` does not serve the selected bundle after a compatible activation, check
 `ui status` and the relay log, then roll back and stop: usually the relay is
 older than the worker and needs its own rollout, or it refused the selection.
-Do not substitute the legacy or an unsigned bundle.
+Do not substitute an unsigned bundle.
 
 To revert, run `manolo-update ui rollback` (or the `kubectl exec` form) and
 reload. Rollback swaps the active and previous selection, or returns to the

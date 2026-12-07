@@ -16,9 +16,14 @@
  *
  * Rules for this file:
  *
- *  - a topic is coarse and fixed. It names a projection family, never a row: `tasks` (list, history, counts, detail),
- *    `inbox` (the Task Inbox item list), `questions` (Chat questions) and `notes` (the relay's own note log). Because no
- *    ID crosses the wire, a frame cannot leak one and the browser cannot name a row.
+ *  - a topic is coarse and is checked by **shape, not by a list of names**. It names a projection family, never a row:
+ *    `tasks` (list, history, counts, detail), `inbox` (the Task Inbox item list), `questions` (Chat questions) and `notes`
+ *    (the relay's own note log) are the ones this deployment ships, and a process that owns a projection may add its own
+ *    name (`builds`, `work-sessions`) because the topic belongs to whoever commits the revision. Use a short lower-case
+ *    label from the owning process's registry, never a row identifier or a value from the request.
+ *  - there is **one envelope on the wire**. The ready vector declares the worker's supported topics (zero if unseen for
+ *    this owner). A dirty frame names only topics its vector carries. No narrower vocabulary is negotiated, so a worker
+ *    can add a topic without changing the relay.
  *  - a frame carries revisions and flags only. No Task title, note body, prompt, transcript, tool output, owner, agent or
  *    credential is in it, and the relay refuses anything outside this schema rather than forwarding it.
  *  - the feed is not an audit log. The revision of a topic is a counter an owner's browser compares; nothing replays an
@@ -35,15 +40,29 @@ export const WORKSPACE_EVENTS_PATH = '/api/workspace/events';
 // owner it asserted. A browser cannot name a scope or a worker URL on either hop.
 export const WORKER_EVENTS_PATH = '/v1/workspace/events';
 
-// The topic vocabulary, in the order a dirty frame lists it. `notes` is the relay's: its note log commits in the relay's
-// own SQLite, on its own connection, and the relay merges that revision into the `ready`/`dirty` frames it re-emits.
+// The topic names this deployment's stores already write. They are *constants*, not a vocabulary: a process may configure
+// any set of valid topics (`src/workspace-revisions.mjs`), and a name this build has never heard of travels as well as
+// these do. `notes` is the relay's - its note log commits in the relay's own SQLite, on its own connection, and the relay
+// merges that revision into the `ready`/`dirty` frames it re-emits - so it is not in a worker's set.
 export const TASKS_TOPIC = 'tasks';
 export const INBOX_TOPIC = 'inbox';
 export const QUESTIONS_TOPIC = 'questions';
 export const NOTES_TOPIC = 'notes';
-export const WORKER_TOPICS = Object.freeze([TASKS_TOPIC, INBOX_TOPIC, QUESTIONS_TOPIC]);
+// The default topic set of a store or feed that was not configured with one. It is exactly what this deployment ships, in
+// the order those projections have always been listed; a caller with its own set passes it instead.
 export const ALL_TOPICS = Object.freeze([TASKS_TOPIC, INBOX_TOPIC, QUESTIONS_TOPIC, NOTES_TOPIC]);
-const TOPIC_SET = new Set(ALL_TOPICS);
+
+// A topic is coarse and **shape-checked, not name-checked**: it names a projection family (`tasks`, `builds`,
+// `work-sessions`), never a row, and it is a short lowercase slug so that nothing a frame carries can be content.
+// `MAX_EVENT_TOPICS` is the most topics one frame may carry and `MAX_WORKER_EVENT_TOPICS` is the most a worker may own,
+// which leaves exactly one slot for the relay's own `notes` - so a merged relay vector is always inside the frame bound.
+export const MAX_EVENT_TOPICS = 16;
+export const MAX_WORKER_EVENT_TOPICS = MAX_EVENT_TOPICS - 1;
+const TOPIC_NAME = /^[a-z][a-z0-9-]{0,23}$/;
+// A name is a property key on a vector, and a vector is merged into one object per frame. These pass the shape and would
+// still reach an object's prototype chain instead of defining a key, so they are not topics: one frame's numbers must never
+// be reachable through another frame's vector.
+const RESERVED_TOPIC_NAMES = new Set(['__proto__', 'constructor', 'prototype']);
 
 // The frame types. `ready` is the one frame that carries a cursor; `dirty` says which topics moved; `reset` means the
 // cursor is not usable (restart, rotation, overflow, scope change) and the reader must take a fresh baseline; `ping` is
@@ -96,49 +115,70 @@ export const MAX_STREAMS_PER_RELAY = 32;
 // one subscription per active scope and never one per tab.
 export const MAX_WORKER_STREAMS = 32;
 export const MAX_WORKER_STREAMS_PER_SCOPE = 4;
-// How many events a subscriber may be behind before its next frame is a `reset`. It never grows past the topic count.
-export const MAX_PENDING_TOPICS = ALL_TOPICS.length;
+// How many topics one `dirty` frame may name. Bounded by the map it carries, which is bounded by the vocabulary.
+export const MAX_PENDING_TOPICS = MAX_EVENT_TOPICS;
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const isRevision = value => Number.isSafeInteger(value) && value >= 0 && value <= MAX_REVISION;
 
+/** A topic name is a short lowercase slug, checked by **shape and never by a list of names**. */
+export function isEventTopic(value) {
+  return typeof value === 'string' && TOPIC_NAME.test(value) && !RESERVED_TOPIC_NAMES.has(value);
+}
+
 /**
- * A revision vector for one scope: every topic the feed knows, defaulted to zero, in the vocabulary's order. A missing
- * topic is zero rather than absent, so a reader compares numbers and never has to tell "no change yet" from "no such
- * topic".
+ * A revision map as a frame carries it: valid topic names only, non-negative safe counters only, at most
+ * `MAX_EVENT_TOPICS` of them, in one canonical order.
+ *
+ * Strict, because this is the writer's side: an invalid name (an ID, a capital, a prototype slot, a length past the bound)
+ * or a counter that is not a revision is a caller's bug, and throwing here is what stops it before it reaches a frame. The
+ * order is the sorted one, so the same vector is the same bytes whichever hop built it and a test can compare frames.
+ * Nothing is filled in: a topic the caller's cursor does not carry is absent, and a reader treats a missing topic as zero.
  */
-export function revisionVector(values = {}) {
-  const vector = {};
-  for (const topic of ALL_TOPICS) {
-    const value = values[topic];
-    vector[topic] = isRevision(value) ? value : 0;
+export function eventRevisions(values) {
+  if (!isObject(values)) throw new TypeError('A revision map is required');
+  const names = Object.keys(values);
+  if (names.length > MAX_EVENT_TOPICS) throw new TypeError(`A revision map carries at most ${MAX_EVENT_TOPICS} topics`);
+  for (const name of names) {
+    if (!isEventTopic(name)) throw new TypeError(`Not a revision topic: ${JSON.stringify(name)}`);
+    if (!isRevision(values[name])) throw new TypeError(`Not a revision counter for ${JSON.stringify(name)}`);
   }
+  const vector = {};
+  // `names` is validated against the topic grammar and the reserved-name list above, so every entry is a plain own
+  // property and none of them can reach a prototype slot.
+  for (const name of names.sort()) vector[name] = values[name];
   return vector;
 }
 
-/** The topics of `vector` that differ from `previous`; a reader only needs to re-read these. */
-export function changedTopics(vector, previous) {
-  return ALL_TOPICS.filter(topic => revisionVector(vector)[topic] !== revisionVector(previous)[topic]);
-}
-
-export function isEventTopic(value) {
-  return typeof value === 'string' && TOPIC_SET.has(value);
+// The canonical order of a topic list: lexicographic, so no vocabulary is privileged and the same set of names always
+// serialises the same way. It is one function because a frame's `topics` and its `revisions` keys must agree.
+function orderedTopics(names) {
+  return [...new Set(names)].filter(isEventTopic).sort();
 }
 
 /**
  * One frame. `ready` and `dirty` carry the current vector as a whole (a reader that missed a dirty frame still converges
  * on the numbers), and every other frame is a two-field object. The order of the keys is fixed here so a test can compare
  * the exact bytes.
+ *
+ * The vector is written **as the caller's cursor gave it**: the hub adds and projects nothing, because what a scope carries
+ * is the store's decision and not the stream's.
  */
 export function readyFrame({ epoch, revisions }) {
   if (typeof epoch !== 'string' || !EPOCH.test(epoch)) throw new TypeError('An epoch is required for a ready frame');
-  return { v: WORKSPACE_EVENTS_VERSION, type: 'ready', epoch, revisions: revisionVector(revisions) };
+  return { v: WORKSPACE_EVENTS_VERSION, type: 'ready', epoch, revisions: eventRevisions(revisions) };
 }
 
 export function dirtyFrame({ topics, revisions }) {
-  const listed = ALL_TOPICS.filter(topic => Array.isArray(topics) && topics.includes(topic));
-  if (listed.length === 0) throw new TypeError('A dirty frame names at least one topic');
-  return { v: WORKSPACE_EVENTS_VERSION, type: 'dirty', topics: listed, revisions: revisionVector(revisions) };
+  const vector = eventRevisions(revisions);
+  if (!Array.isArray(topics) || topics.length === 0) throw new TypeError('A dirty frame names at least one topic');
+  if (topics.length > MAX_PENDING_TOPICS) throw new TypeError(`A dirty frame names at most ${MAX_PENDING_TOPICS} topics`);
+  const listed = orderedTopics(topics);
+  // A name that is not a topic, or the same topic twice, is not a topic list.
+  if (listed.length !== topics.length) throw new TypeError('A dirty frame names each of its topics once');
+  // And a topic it names must be in the vector it carries, or the frame asks a reader to compare against nothing.
+  for (const topic of listed) if (!Object.hasOwn(vector, topic)) throw new TypeError(`A dirty frame names a topic it does not carry: ${topic}`);
+  return { v: WORKSPACE_EVENTS_VERSION, type: 'dirty', topics: listed, revisions: vector };
 }
 
 export function resetFrame(reason) {
@@ -159,8 +199,13 @@ export function frameText(frame) {
 
 /**
  * A frame read back from the wire, or `undefined`. Strict on purpose: this is what the relay applies to everything the
- * worker sends, so an unknown version, an unknown type, an unknown topic, a fractional revision or an oversized body is
- * refused here and becomes a `reset` at the far end - never a forwarded payload.
+ * worker sends, so an unknown version, an unknown type, a malformed topic, a duplicate topic, a fractional revision or an
+ * oversized body is refused here and becomes a `reset` at the far end - never a forwarded payload.
+ *
+ * "Malformed topic" means a name that is not a short lowercase slug, or a frame that carries more of them than
+ * `MAX_EVENT_TOPICS` - never a name this build does not happen to know, because carrying a topic the far end owns is the
+ * whole point. Fields this schema does not define are dropped by re-encoding, so nothing travels through this function that
+ * the frame below does not name.
  */
 export function parseEventFrame(value) {
   let frame;
@@ -176,24 +221,43 @@ export function parseEventFrame(value) {
     return { v: WORKSPACE_EVENTS_VERSION, type: 'reset', reason: REASON_SET.has(frame.reason) ? frame.reason : 'invalid' };
   }
   if (!isObject(frame.revisions)) return undefined;
+  const entries = Object.entries(frame.revisions);
+  if (entries.length > MAX_EVENT_TOPICS) return undefined;
   const revisions = {};
-  for (const topic of ALL_TOPICS) {
-    const value = frame.revisions[topic];
-    if (value !== undefined && !isRevision(value)) return undefined;
-    revisions[topic] = isRevision(value) ? value : 0;
+  for (const [topic, value] of entries) {
+    // A key that is not a topic, or a value that is not a revision, is not a frame this contract can act on. A missing
+    // topic stays missing (the writer said what it knows) and an extra one is refused, never dropped silently.
+    if (!isEventTopic(topic) || !isRevision(value)) return undefined;
+    revisions[topic] = value;
   }
   if (frame.type === 'ready') {
     if (typeof frame.epoch !== 'string' || !EPOCH.test(frame.epoch)) return undefined;
     return { v: WORKSPACE_EVENTS_VERSION, type: 'ready', epoch: frame.epoch, revisions };
   }
   if (!Array.isArray(frame.topics) || frame.topics.length === 0 || frame.topics.length > MAX_PENDING_TOPICS) return undefined;
-  const topics = ALL_TOPICS.filter(topic => frame.topics.includes(topic));
+  const topics = orderedTopics(frame.topics);
+  // A topic named twice is not a topic list, and a topic named with no revision in the same frame has nothing to be compared
+  // against: both are malformed frames rather than two changes or an empty one.
   if (topics.length !== frame.topics.length) return undefined;
+  if (!topics.every(topic => Object.hasOwn(revisions, topic))) return undefined;
   return { v: WORKSPACE_EVENTS_VERSION, type: 'dirty', topics, revisions };
 }
 
 /**
- * The status a refused subscription answers. A cap is *capacity*, not an outage and not a sign-in problem: the browser
+ * Whether a response's `content-type` is this stream, checked by **media type and not by substring**.
+ *
+ * A worker that answers `200` with a JSON body has not opened a stream, and a reader that forwards it as one is holding a
+ * browser stream open behind nothing. `text/event-streaming` is not `text/event-stream`, and a body where the type appears
+ * in a parameter is not a stream either, so the base type is compared exactly (case-insensitively, as media types are) and
+ * any parameters are ignored.
+ */
+export function isEventStreamContentType(value) {
+  if (typeof value !== 'string') return false;
+  const base = value.split(';')[0].trim().toLowerCase();
+  return base === 'text/event-stream';
+}
+
+/** The status a refused subscription answers. A cap is *capacity*, not an outage and not a sign-in problem: the browser
  * must degrade to bounded polling without latching anything, so it is a `429` with a `retry-after`, and never a 5xx that
  * reads as "Manolo is down" or a 401 that reads as "signed out".
  */

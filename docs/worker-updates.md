@@ -30,7 +30,7 @@ The UI the relay serves and the worker that answers it are matched by the worker
 
 - **An implementation-only change in `src/owner-workspace.mjs`** stages and activates here without a relay rollout, a pod roll, or a new signed UI. The fingerprint is identical, so a selected UI bundle stays selected and compatible, and an operator can roll the UI separately with [workspace UI updates](workspace-updates.md).
 - **A contract change in `src/owner-workspace-contract.mjs`** moves the fingerprint. A worker-plus-UI pairing is enough only if the change can stage under the guard rules and the relay still accepts and forwards the same browser requests. Use a signed UI artifact whose `manifest.backend` names the new fingerprint.
-- **The workspace freshness feed needs a normal rollout.** The scoped revision tables live in the Task ledger, the question store and the relay's own note log; the worker's `/v1/workspace/events` and the relay's `/api/workspace/events` are new routes in `src/worker.mjs` and `src/relay.mjs`; and the frame contract is `src/workspace-events-contract.mjs`. Every one of those is a guard path and inside the backend fingerprint, so worker, relay and the bundled workspace ship as one matching image (`docs/workspace-events.md`). Staging this change in place would leave the browser on the previous stream route, which the workspace treats as degraded rather than broken - bounded polling - but the feed itself only exists after the rollout.
+- **The worker-owned freshness cutover needs a normal rollout.** Roll the relay, workers, and bundled Next workspace together. After that, a worker topic that fits the [stream envelope](workspace-events.md#the-wire) does not need a relay code change. Guard paths and the signed UI backend fingerprint still apply.
 - **A change to the relay's fixed routes or accepted versions** needs a normal rollout. The Inbox switch to `/api/agent-workspace/v2/...` changes the relay and ledger together, so ship the worker, relay, and bundled workspace as a matching image. Finish or cancel Tasks still waiting on an old-format Inbox item before that rollout; the old mockup format and tool arguments are no longer supported.
 
 The architecture part happens once. The fingerprint rule lives in `src/workspace-artifact.mjs`, which is a guard path, so the slice that introduced it needs a normal rollout. After that baseline, compatible worker implementations stage and activate without another architecture change.
@@ -38,34 +38,6 @@ The architecture part happens once. The fingerprint rule lives in `src/workspace
 Guard paths still apply, so this is not a general in-place path: the wire and verification code, the protocol, the relay and worker entrypoints, the stores and both dependency manifests remain rollout-only. A route shape that needs a different dependency or a store migration is therefore a rollout, not a worker-plus-UI pairing.
 
 Before any UI activation that follows a worker move, re-run the [read-only workspace preflight](workspace-updates.md#read-only-preflight): the worker's `backend` is read from the process now running, and the comparison is only valid against that process. Being compatible, signed and green is still not authority to activate.
-
-## Legacy: approve workspace assets when activating worker code
-
-This backwards-compatibility flow covers `activate <sha> --ui-approval-stdin`: a detached signature for the staged worker's legacy UI supplied as part of a worker process switch. It does not consume the CI `workspace.json` used for a UI-only update or override the production image's bundled Next workspace.
-
-When serving the legacy renderer with worker-hosted UI enabled, the workspace files in `src/web/` follow the active worker revision. The relay still owns the public URL, login, owner routing, authorization, and messaging. The login page and pinned third-party browser dependencies stay on the relay image.
-
-1. **Key setup for legacy local signing:** if there is no trusted workspace key configured, create a dedicated Ed25519 workspace signing key on the operator workstation. Keep its private half off cluster and out of the repo, CI logs, and agent workspace. To create a new key and print the Helm value:
-
-   ```sh
-   key=/path/to/new/workspace-ui.pem
-   (umask 077; test ! -e "$key" && openssl genpkey -algorithm ED25519 -out "$key")
-   node --input-type=module -e 'import {createPublicKey} from "node:crypto"; import {readFileSync} from "node:fs"; console.log(createPublicKey(readFileSync(process.argv[1])).export({format:"jwk"}).x)' "$key"
-   ```
-
-   Roll the relay and workers that have browser owners from the same verified image, with Helm `workspacePublicKey` set to that public value and `inPlaceUpdates: true` on the development worker. For deployments serving the legacy renderer, setting the key enables worker-hosted legacy UI; without it the relay serves its own legacy assets. Wait for both workloads to be ready before testing the workspace. Never reuse the relay admission key.
-2. **When the staged worker changes the UI**, stage the reviewed upstream SHA as above. Use the signer corresponding to the pinned public key. If that is the operator's local key, sign the exact UI bytes in a checkout with that commit and pass only the detached approval into the normal activation:
-
-   ```sh
-   approval=$(node tools/sign-workspace.mjs "$sha" "$key") &&
-     printf '%s\n' "$approval" |
-       kubectl -n manolo exec -i deploy/manolo-pepijn -c worker -- manolo-update activate "$sha" --ui-approval-stdin
-   ```
-
-   Activation refuses a changed, unapproved bundle before draining. Unchanged UI bytes reuse their existing approval; baked bytes need no signature. The relay independently verifies the returned bytes before serving any HTML or JS on the owner origin. During a switch, reload a temporarily unavailable workspace; the relay does not serve unverified assets.
-3. **Verify on a legacy-renderer deployment:** reload the workspace, check the UI change and a smoke turn, then compare the worker pod UID and relay rollout before/after. `manolo-update rollback` restores the previous approved legacy bundle along with the worker code; `rollback image` restores the image worker and its legacy bundle. An already open page won't update on its own.
-
-A worker cannot authorize new browser code. It can still withhold the UI or replay previously approved bytes; verifying the bundle is not an availability guarantee or a rollback lock. If the signing key is lost or suspected exposed, replace it and the pinned public key with a normal rollout; do not place the private half on the worker to automate approvals.
 
 ## When to use a normal rollout instead
 

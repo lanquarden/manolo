@@ -11,7 +11,8 @@ import { fileURLToPath } from 'node:url';
 import { RELAY_ENV, workerEnv } from '../fixtures/admission.mjs';
 import { WORKER_EVENTS_PATH, WORKSPACE_EVENTS_PATH } from '../src/workspace-events-contract.mjs';
 import { readEventStream } from '../src/workspace-events-stream.mjs';
-import { frameText, readyFrame } from '../src/workspace-events-contract.mjs';
+import { dirtyFrame, frameText, pingFrame, readyFrame } from '../src/workspace-events-contract.mjs';
+import { WORKER_WORKSPACE_TOPICS } from '../src/worker-workspace-topics.mjs';
 
 // The two real processes on the freshness path: the relay's browser-facing route and the worker's internal one. The pods
 // are fixtures - a scripted upstream on the relay's side, the worker's own fixture mode on the other - so nothing here
@@ -83,7 +84,10 @@ async function framesOf(body) {
 }
 
 // A scripted pod for the relay: it speaks the worker's stream schema and records who subscribed.
-async function startPod(t) {
+//
+const POD_VECTOR = Object.freeze({ tasks: 2, inbox: 1, questions: 0, notes: 0 });
+
+async function startPod(t, { vector = POD_VECTOR, contentType = 'text/event-stream', beatMs = 0 } = {}) {
   const seen = [];
   const subscribers = new Set();
   const server = createServer((req, res) => {
@@ -93,17 +97,27 @@ async function startPod(t) {
       res.writeHead(404, { 'content-type': 'application/json' });
       return res.end('{}');
     }
-    seen.push({ path: url.pathname, owner: req.headers['x-manolo-owner'], authorization: req.headers.authorization });
-    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    seen.push({
+      path: url.pathname, owner: req.headers['x-manolo-owner'], authorization: req.headers.authorization,
+      cookie: req.headers.cookie, search: url.search,
+    });
+    res.writeHead(200, { 'content-type': contentType });
     res.flushHeaders();
     const subscriber = { res };
     subscribers.add(subscriber);
     res.once('close', () => subscribers.delete(subscriber));
-    res.write(frameText(readyFrame({ epoch: 'epoch-pod-000001', revisions: { tasks: 2, inbox: 1, questions: 0, notes: 0 } })));
+    res.write(frameText(readyFrame({ epoch: 'epoch-pod-000001', revisions: vector })));
   });
+  // A worker that never speaks at all is a stalled upstream, not a live one; `beatMs: 0` models it (or a body that is not
+  // a stream and therefore never yields a frame).
+  const beat = beatMs > 0
+    ? setInterval(() => { for (const subscriber of subscribers) subscriber.res.write(frameText(pingFrame())); }, beatMs)
+    : undefined;
+  beat?.unref?.();
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => {
+    if (beat) clearInterval(beat);
     for (const subscriber of subscribers) subscriber.destroy?.();
     server.closeAllConnections();
     server.close();
@@ -112,15 +126,15 @@ async function startPod(t) {
     url: `http://127.0.0.1:${server.address().port}`,
     seen,
     subscriptions: () => subscribers.size,
-    dirty: topics => {
+    dirty: (topics, revisions) => {
       for (const subscriber of subscribers) {
-        subscriber.res.write(frameText({ v: 1, type: 'dirty', topics, revisions: { tasks: 3, inbox: 1, questions: 0, notes: 0 } }));
+        subscriber.res.write(frameText(dirtyFrame({ topics, revisions })));
       }
     },
   };
 }
 
-async function startRelay(t, pod) {
+async function startRelay(t, pod, overrides = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'manolo-events-relay-route-'));
   const config = join(dir, 'relay.json');
   await writeFile(config, JSON.stringify({
@@ -140,7 +154,7 @@ async function startRelay(t, pod) {
     MANOLO_WORK_SESSION_AGENT: 'primary',
     MANOLO_EVENTS_HEARTBEAT_MS: '100', MANOLO_EVENTS_ROTATE_MS: '900',
     PRIMARY_TOKEN: TOKEN, IDLE_TOKEN: 'i'.repeat(40), OWNER_PASSWORD: PASSWORD, OTHER_PASSWORD: 'q'.repeat(32),
-    PORT: '0', MANOLO_INTERNAL_PORT: '0',
+    PORT: '0', MANOLO_INTERNAL_PORT: '0', ...overrides,
   });
   const port = await relay.port(/web listening on .*:(\d+)/);
   t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
@@ -177,7 +191,7 @@ test('the relay claims the stream route after the owner check, refuses its own w
   assert.equal(pod.seen[0].authorization, `Bearer ${TOKEN}`);
 
   // The worker's own invalidations arrive as the same frame shape.
-  pod.dirty(['tasks']);
+  pod.dirty(['tasks'], { ...POD_VECTOR, tasks: 3 });
   const dirty = await frames.next();
   assert.equal(dirty.type, 'dirty');
   assert.deepEqual(dirty.topics, ['tasks']);
@@ -203,6 +217,78 @@ test('the relay claims the stream route after the owner check, refuses its own w
   assert.equal(idle.status, 404);
   assert.equal(pod.seen.length, 1, 'a refused route never addresses the pod');
   assert.ok(relay.logs().includes('web listening'));
+});
+
+test('a topic the relay has never heard of crosses it, and a worker cannot move its notes', {
+  timeout: 90_000,
+}, async t => {
+  // The relay carries envelopes, not a vocabulary: whatever topics a worker declares are the topics its frames name, and
+  // the only name the relay owns is `notes`. This is the whole hop - a real relay process, its own SQLite, a scripted pod
+  // that owns a topic this build has no consumer for - so nothing here can pass because two modules agreed on a constant.
+  const vector = { tasks: 2, inbox: 1, questions: 0, builds: 6, notes: 41 };
+  const pod = await startPod(t, { vector, beatMs: 40 });
+  const { base } = await startRelay(t, pod, { MANOLO_EVENTS_ROTATE_MS: '30000' });
+
+  const controller = new AbortController();
+  const response = await fetch(new URL(`${WORKSPACE_EVENTS_PATH}?owner=other&scope=x`, base), {
+    headers: {
+      authorization: OWNER, accept: 'text/event-stream',
+      // A caller's guess at a scope, its own identity header and a stranger's cookie: none of them may reach the worker.
+      'x-manolo-owner': 'other', cookie: 'manolo_session=someone-elses',
+    },
+    redirect: 'manual', signal: controller.signal,
+  });
+  assert.equal(response.status, 200);
+  const frames = await framesOf(response.body);
+  const ready = await frames.next();
+  assert.equal(ready.type, 'ready');
+  // The worker's own vocabulary, merged with the relay's note revision - never the worker's 41.
+  assert.deepEqual(ready.revisions, { tasks: 2, inbox: 1, questions: 0, builds: 6, notes: 0 });
+  assert.equal(pod.seen.length, 1);
+  assert.equal(pod.seen[0].owner, 'owner', 'the scope is the authenticated session\'s, whatever the query named');
+  assert.equal(pod.seen[0].authorization, `Bearer ${TOKEN}`, 'and the credential is the relay\'s agent token');
+  assert.equal(pod.seen[0].cookie, undefined, 'the browser\'s own session never reaches the worker');
+  assert.equal(pod.seen[0].search, '', 'and nothing of the request is forwarded as a selector');
+
+  // A commit on the novel topic is an invalidation like any other, with the whole merged vector behind it.
+  pod.dirty(['builds'], { ...vector, builds: 7, notes: 42 });
+  const dirty = await frames.next();
+  assert.equal(dirty.type, 'dirty');
+  assert.deepEqual(dirty.topics, ['builds']);
+  assert.equal(dirty.revisions.builds, 7);
+  assert.equal(dirty.revisions.notes, 0, 'a spoofed note is neither forwarded nor announced');
+
+  // A frame whose only news is the reserved topic writes nothing at all: the tab is not told, and it is not reset either.
+  pod.dirty(['notes'], { ...vector, builds: 7, notes: 43 });
+  assert.equal(await frames.next(600), undefined, 'a worker\'s `notes` is not an invalidation on this hop');
+  assert.equal(pod.subscriptions(), 1, 'and the one upstream is still the one upstream');
+  controller.abort();
+});
+
+test('a worker that answers 200 with a body that is not a stream degrades the tab', { timeout: 90_000 }, async t => {
+  // `text/event-streaming` is not `text/event-stream`, and a JSON body behind a stream header is not a stream either. The
+  // relay checks the media type exactly: a tab whose worker answered one of these must degrade to bounded polling, never sit
+  // `live` on a body that cannot yield a frame.
+  for (const contentType of ['application/json', 'text/event-streaming']) {
+    const pod = await startPod(t, { contentType, beatMs: 0 });
+    const { base } = await startRelay(t, pod, { MANOLO_EVENTS_ROTATE_MS: '30000' });
+    const controller = new AbortController();
+    const response = await fetch(new URL(WORKSPACE_EVENTS_PATH, base), {
+      headers: { authorization: OWNER, accept: 'text/event-stream' }, redirect: 'manual', signal: controller.signal,
+    });
+    assert.equal(response.status, 200, contentType);
+    const frames = await framesOf(response.body);
+    const seen = [];
+    for (;;) {
+      const frame = await frames.next(4_000);
+      if (frame === undefined) break;
+      seen.push(frame);
+      if (frame.type === 'reset') break;
+    }
+    assert.deepEqual(seen.map(frame => frame.type), ['reset'], `${contentType}: ${JSON.stringify(seen)}`);
+    assert.equal(seen[0].reason, 'upstream', contentType);
+    controller.abort();
+  }
 });
 
 test('the relay caps one owner+agent at four streams and degrades a fifth', { timeout: 90_000 }, async t => {
@@ -261,8 +347,9 @@ test('the real worker answers its stream only to the relay, and rotates it', { t
   const frames = await framesOf(response.body);
   const ready = await frames.next();
   assert.equal(ready.type, 'ready');
-  // A fresh worker holds no visible state: the vector is zeros, and the epoch is its own.
-  assert.deepEqual(ready.revisions, { tasks: 0, inbox: 0, questions: 0, notes: 0 });
+  // A fresh worker holds no visible state: its own registry, every counter zero, and no `notes` - that key belongs to the
+  // relay, and this stream is the worker's. The epoch is its own.
+  assert.deepEqual(ready.revisions, Object.fromEntries(WORKER_WORKSPACE_TOPICS.map(topic => [topic, 0])));
   assert.match(ready.epoch, /^[A-Za-z0-9_-]{8,64}$/);
   // Rotation, through the real server.
   const rest = [];

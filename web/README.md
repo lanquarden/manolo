@@ -1,6 +1,6 @@
 # Next workspace
 
-The Manolo workspace uses **Next.js App Router and TypeScript** and ships as a **static export**. The production relay serves Next directly at `/`. The loopback source demo can serve it at `/next-workspace/` alongside the legacy UI. Tabs are local React state; there is no Next.js production server or client router.
+The Manolo workspace uses **Next.js App Router and TypeScript** and ships as a **static export**. The production relay and the loopback source demo both serve it at `/`. Tabs are local React state; there is no Next.js production server or client router.
 
 This package has its own pin file. The repository root's `package.json` and `package-lock.json` are untouched, and every
 dependency here is pinned exactly in `web/package-lock.json` (Node 24, per `engines`).
@@ -11,7 +11,7 @@ Two builds come out of this directory. Without an environment variable it is the
 
 ```sh
 npm --prefix web ci
-NEXT_TELEMETRY_DISABLED=1 npm --prefix web run build   # writes web/out, served at /next-workspace/
+NEXT_TELEMETRY_DISABLED=1 npm --prefix web run build   # writes web/out, served at / by the demo
 npm --prefix web run check                              # eslint . && tsc --noEmit
 ```
 
@@ -31,7 +31,7 @@ node tools/workspace-artifact.mjs build "$(git rev-parse HEAD)" --next web/out
 
 What changes, and why:
 
-- No `basePath`. The packaged page does not depend on the demo's `/next-workspace/` mount. The not-found screen links relatively, not to a literal path.
+- No `basePath`. The demo's build uses `/next-workspace/` only as its static asset namespace; the workspace page is at `/` in both builds.
 - `assetPrefix` is `/workspace-next/<revision>`, so the asset URLs, including chunk references in the inline flight payload,
   carry the commit they were built from. `next build` emits those paths directly.
 - The build ID is the revision, so a page reports the commit it came from instead of a constant both builds could share.
@@ -98,9 +98,9 @@ and reports are open. Three rules shape that:
   parse is dropped by `features/workspace/counts.ts`. In all three cases the rail draws no chip, keeps the counts it last
   read, and makes no claim. A real zero keeps its chip.
 
-One reader in the shell serves every badge, once per tick, and only while the tab is visible; a hidden tab holds no timer,
-and becoming visible (or focused) reads once and re-arms. Panels ask for that read after a receipt rather than editing a
-number locally.
+One reader in the shell serves every badge. The [worker-owned event stream](../docs/workspace-events.md) tells the
+visible tab when to re-read counts; the tab uses bounded polling only when the stream is unavailable. Panels ask for a
+read after a receipt rather than editing a number locally.
 
 The Inbox renders **Questions** (this owner's Chat questions and the questions a Task asked) and **Reports** (a Task's open
 reports) as two card lists, newest first, each card a native `<details>` disclosure:
@@ -145,8 +145,7 @@ the workspace used to keep an authenticated-looking shell while every read and s
   back.
 
 `web/lib/workspace-api.test.mjs` covers this against a modelled gateway (`fixtures/workspace-gateway.mjs`); the relay's half
-— `401` JSON and never a redirect on an API path — is asserted against the real relay in `test/next-workspace.test.mjs`. The
-legacy shell at `/` (`src/web/app.js`) still sends `redirect: "error"` and still reacts only to a `401`; it is unchanged.
+— `401` JSON and never a redirect on an API path — is asserted against the real relay in `test/next-workspace.test.mjs`.
 
 ## Content-Security-Policy
 

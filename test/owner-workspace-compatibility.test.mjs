@@ -8,16 +8,17 @@ import {
   openWorkspaceSelection, signWorkspaceManifest, workspaceBackend, workspaceBackendOnDisk,
   WORKSPACE_BACKEND_CONTRACT, WORKSPACE_BACKEND_DELEGATED,
 } from '../src/workspace-artifact.mjs';
-import {
-  approveNextWorkspace, approveWorkspace, nextWorkspaceBundle, workspaceBundle, WORKSPACE_FILES,
-  WORKSPACE_NEXT_FORMAT,
-} from '../src/workspace-release.mjs';
+import { approveNextWorkspace, nextWorkspaceBundle, WORKSPACE_NEXT_FORMAT } from '../src/workspace-release.mjs';
 
 // One narrow compatibility slice: the backend fingerprint still covers the relay/worker wire, the runtime and the
 // dependency manifests exactly as it always did, plus the versioned route contract of the one delegated read module.
 // Only the *implementation* of that module is outside the hash. So an implementation-only change keeps a signed UI
 // artifact compatible, while a changed contract, a new route module, a new store migration, an entrypoint or a
 // dependency still moves the fingerprint and still forces the UI to match the worker.
+//
+// There is one UI now - a signed Next build - and it never lived under `src/`, so the fingerprint has no UI exemption to
+// carry. The old six shell assets stay in the reference algorithm below, because that is the hash already in every signed
+// manifest: the point of this file is that those bytes did not change meaning.
 
 const app = resolve(import.meta.dirname, '..');
 const REVISION = 'a'.repeat(40);
@@ -33,7 +34,6 @@ const tree = (overrides = {}) => ({
   'src/worker.mjs': Buffer.from("import './protocol.mjs';"),
   'src/protocol.mjs': Buffer.from('export const PROTOCOL_VERSION = 1;'),
   'src/task-store.mjs': Buffer.from('CREATE TABLE IF NOT EXISTS task_ledger (id TEXT PRIMARY KEY);'),
-  'src/web/app.js': Buffer.from('self.app = 1;'),
   [WORKSPACE_BACKEND_CONTRACT]: Buffer.from('export const OWNER_WORKSPACE_VERSION = 1;'),
   [WORKSPACE_BACKEND_DELEGATED]: Buffer.from('export const readOwnerWorkspace = () => ({ turns: 0 });'),
   ...overrides,
@@ -43,10 +43,11 @@ const without = (files, ...names) =>
   Object.fromEntries(Object.entries(files).filter(([name]) => !names.includes(name)));
 const backend = files => workspaceBackend(Object.keys(files), path => files[path]);
 
-// The pre-change algorithm, verbatim: the two dependency manifests plus every file under `src/` except the six UI
-// assets. Kept here so "the hash is unchanged" is measured against the code that produced the old fingerprints, not
-// against the current implementation restating itself.
-const assetPaths = new Set(Object.keys(WORKSPACE_FILES).map(name => `src/web/${name}`));
+// The pre-change algorithm, verbatim: the two dependency manifests plus every file under `src/` except the six shipped
+// shell assets. The names are written out rather than read from the current source, because they are exactly what the old
+// fingerprints excluded - importing them would make the reference implementation follow the change it is pinning.
+const assetPaths = new Set(['index.html', 'style.css', 'theme.js', 'app.js', 'markdown.mjs', 'pending-turn.mjs']
+  .map(name => `src/web/${name}`));
 function legacyBackend(files, exempt = new Set()) {
   const hash = createHash('sha256');
   const paths = ['package.json', 'package-lock.json', ...Object.keys(files)
@@ -75,13 +76,6 @@ function selection(t, runningBackend, publicKey) {
   return openWorkspaceSelection(dir, runningBackend, publicKey);
 }
 
-// The legacy v1 artifact exactly as the artifact tool prints it: manifest, assets, detached approval and signature.
-function legacyArtifact(backendHash, privateKey) {
-  const { id, assets } = workspaceBundle();
-  const manifest = { revision: REVISION, backend: backendHash, bundleId: id };
-  return { manifest, assets, approval: approveWorkspace(id, privateKey), signature: signWorkspaceManifest(manifest, privateKey) };
-}
-
 // The next-v2 artifact: the wire bundle plus its manifest and manifest signature.
 function nextArtifact(backendHash, privateKey, files = { 'index.html': Buffer.from('<!doctype html><p>workspace</p>') }) {
   const bundle = nextWorkspaceBundle(REVISION, files);
@@ -99,9 +93,7 @@ test('the fingerprint is byte for byte the pre-change one, minus only the delega
   // And on a tree from before the module existed, it is the untouched old hash: no rewrite, no extra salt.
   const before = without(files, WORKSPACE_BACKEND_DELEGATED, WORKSPACE_BACKEND_CONTRACT);
   assert.equal(backend(before), legacyBackend(before));
-  // The same equality holds for the real checkout, so no already-signed manifest changes meaning for it either.
   assert.equal(workspaceBackendOnDisk(app), legacyBackend(diskTree(app), new Set([WORKSPACE_BACKEND_DELEGATED])));
-  assert.match(workspaceBackendOnDisk(app), SHA256);
 });
 
 test('an implementation-only change in the one delegated module keeps the fingerprint', () => {
@@ -115,8 +107,8 @@ test('an implementation-only change in the one delegated module keeps the finger
   for (const source of implementations) {
     assert.equal(backend(tree({ [WORKSPACE_BACKEND_DELEGATED]: Buffer.from(source) })), pinned, source);
   }
-  // UI bytes were never part of the backend fingerprint, before or after this slice: the signed bundle covers those.
-  assert.equal(backend(tree({ 'src/web/app.js': Buffer.from('self.app = 2;') })), pinned);
+  // The retired shell's six paths are no longer exempt. Only the delegated implementation is.
+  assert.notEqual(backend(tree({ 'src/web/app.js': Buffer.from('export const x = 1;') })), pinned);
 });
 
 test('a contract, route, migration, entrypoint, wire or dependency change still moves the fingerprint', () => {
@@ -157,21 +149,19 @@ test('the delegated module without its contract gets no fingerprint at all', () 
   assert.match(backend(without(tree(), WORKSPACE_BACKEND_DELEGATED)), SHA256);
 });
 
-test('the signed v1 and v2 preimages are unchanged', () => {
+test('the signed preimage is unchanged, and it is the only one', () => {
   const { privateKey } = generateKeyPairSync('ed25519');
   const manifest = { revision: REVISION, backend: 'e'.repeat(64), bundleId: 'f'.repeat(64) };
-  const v1 = signWorkspaceManifest(manifest, privateKey);
-  assert.equal(v1, sign(null, Buffer.from(
-    `manolo-workspace-artifact-v1\n${manifest.revision}\n${manifest.backend}\n${manifest.bundleId}\n`
-  ), privateKey).toString('base64url'));
   const v2 = signWorkspaceManifest({ format: WORKSPACE_NEXT_FORMAT, ...manifest }, privateKey);
   assert.equal(v2, sign(null, Buffer.from(
     `manolo-workspace-artifact-v2\n${WORKSPACE_NEXT_FORMAT}\n${manifest.revision}\n${manifest.backend}\n${manifest.bundleId}\n`
   ), privateKey).toString('base64url'));
-  assert.notEqual(v1, v2);
+  // The v1 preimage is not signable: a formatless manifest is refused, so no manifest signed in the old domain can be
+  // produced by this tool any more.
+  assert.throws(() => signWorkspaceManifest(manifest, privateKey), /Invalid workspace artifact manifest/);
 });
 
-test('a signed artifact for the old equivalent implementation activates on the new one, in both formats', t => {
+test('a signed artifact for the old equivalent implementation still activates on the new one', t => {
   const { privateKey, publicKey } = generateKeyPairSync('ed25519');
   const oldBackend = backend(tree());
   const implementationOnly = tier => backend(tree({ [WORKSPACE_BACKEND_DELEGATED]: Buffer.from(`export const read = () => ${tier};`) }));
@@ -182,27 +172,20 @@ test('a signed artifact for the old equivalent implementation activates on the n
   assert.equal(implementationOnly(2), oldBackend);
   assert.notEqual(movedContract, oldBackend);
 
-  const legacy = legacyArtifact(oldBackend, privateKey);
   const next = nextArtifact(oldBackend, privateKey);
-  assert.deepEqual(Object.keys(legacy).sort(), ['approval', 'assets', 'manifest', 'signature']);
   assert.deepEqual(Object.keys(next).sort(), ['approval', 'assets', 'format', 'manifest', 'revision', 'signature']);
 
-  // The worker after the implementation-only change reports the same fingerprint, so both formats activate unchanged.
+  // The worker after the implementation-only change reports the same fingerprint, so the artifact activates unchanged.
   const after = selection(t, implementationOnly(2), publicKey);
   assert.deepEqual(after.status(), { active: 'bundled', previous: 'bundled' });
-  assert.deepEqual(after.activate(legacy, REVISION).active, { revision: REVISION, backend: oldBackend, bundleId: legacy.manifest.bundleId });
-  assert.deepEqual(Object.keys(after.serve()).sort(), ['approval', 'assets']);
   const switched = after.activate(next, REVISION);
   assert.deepEqual(switched.active, { format: WORKSPACE_NEXT_FORMAT, revision: REVISION, backend: oldBackend, bundleId: next.manifest.bundleId });
   assert.deepEqual(Object.keys(after.serve()).sort(), ['approval', 'assets', 'format', 'revision']);
 
-  // A worker that runs a changed contract no longer accepts the same signed bytes, in either format.
+  // A worker that runs a changed contract no longer accepts the same signed bytes.
   const moved = selection(t, movedContract, publicKey);
-  assert.throws(() => moved.activate(legacy, REVISION), /does not match the running backend/);
   assert.throws(() => moved.activate(next, REVISION), /does not match the running backend/);
   // And a UI built for the new contract is refused by the older worker: the match is exact in both directions.
-  assert.throws(() => selection(t, oldBackend, publicKey).activate(legacyArtifact(movedContract, privateKey), REVISION),
-    /does not match the running backend/);
   assert.throws(() => selection(t, oldBackend, publicKey).activate(nextArtifact(movedContract, privateKey), REVISION),
     /does not match the running backend/);
 });

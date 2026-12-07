@@ -13,6 +13,8 @@ messaging account.
 ```sh
 mise install
 mise exec -- npm ci
+mise exec -- npm --prefix web ci
+NEXT_TELEMETRY_DISABLED=1 mise exec -- npm --prefix web run build
 mise exec -- npm run demo
 ```
 

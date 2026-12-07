@@ -8,7 +8,7 @@ import {
   MAX_PREVIEW_TASK_ASSETS, MAX_PREVIEW_TASK_BYTES, PREVIEW_ASSET_SWEEP_MS, PREVIEW_ASSET_TTL_MS,
   PREVIEW_ASSET_UNATTACHED_TTL_MS, normalisePreviewAsset, validPreviewAssetId,
 } from './preview-image.mjs';
-import { INBOX_TOPIC, TASKS_TOPIC } from './workspace-events-contract.mjs';
+import { INBOX_TOPIC, TASKS_TOPIC, WORKER_WORKSPACE_TOPICS } from './worker-workspace-topics.mjs';
 import { bindRevisionPublisher, openRevisions } from './workspace-revisions.mjs';
 import { createChildWaits } from './task-wait.mjs';
 import {
@@ -148,7 +148,7 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
   // The freshness feed's durable half: one revision row per owner and topic, committed in the same transaction as the
   // change it describes (`src/workspace-revisions.mjs`). A ledger opened without a `feed` - every direct-store test, and
   // the fixture harness - still records revisions; it just has no listener to tell.
-  const revisions = openRevisions(db);
+  const revisions = openRevisions(db, { topics: WORKER_WORKSPACE_TOPICS });
   // Design §11 D6: one busy timeout, set by whoever opens the ledger. `PRAGMA busy_timeout` is per connection, so this
   // has to run on the handle the store is opening with, before the first write - the migration below is itself a write.
   db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);

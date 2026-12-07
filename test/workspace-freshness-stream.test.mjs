@@ -15,6 +15,7 @@ import {
 import { createStreamHub, readEventStream } from '../src/workspace-events-stream.mjs';
 import { createWorkerEvents } from '../src/workspace-events-worker.mjs';
 import { createRevisionFeed, openRevisions } from '../src/workspace-revisions.mjs';
+import { WORKER_WORKSPACE_TOPICS } from '../src/worker-workspace-topics.mjs';
 
 // The worker's internal stream, driven as the real thing: a loopback HTTP server, the real ledger and question store, a
 // real fetch reading Server-Sent Events, and a fake clock only where a timer has to be short.
@@ -30,6 +31,9 @@ import { createRevisionFeed, openRevisions } from '../src/workspace-revisions.mj
 const T0 = 1_700_000_000_000;
 const TOKEN = 't'.repeat(40);
 const OWNER = 'owner';
+// The private worker's keyset, and the vector it reports for a scope that has never changed: every topic it projects, at
+// zero. `notes` is not in it - that revision is the relay's, and the relay merges it into the frames it emits.
+const WORKER_VECTOR = Object.fromEntries(WORKER_WORKSPACE_TOPICS.map(topic => [topic, 0]));
 
 // A queue over the generator, so a test can await "the next frame" with a deadline instead of sleeping.
 function framesOf(response) {
@@ -95,10 +99,13 @@ function framesOf(response) {
 async function startWorker(t, { heartbeatMs = 60, rotateMs = 1_200, dirtyWindowMs = 20 } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'manolo-worker-stream-'));
   const db = new DatabaseSync(join(dir, 'harness.sqlite'));
-  const feed = createRevisionFeed({ epoch: mintEpoch() });
+  // The feed, the revision table and the stream are configured with the registry's topics, exactly as `src/worker.mjs` wires
+  // them: the private worker does not carry the relay's `notes`, so a fixture that defaulted to every contract constant
+  // would assert a keyset no worker serves.
+  const feed = createRevisionFeed({ epoch: mintEpoch(), topics: WORKER_WORKSPACE_TOPICS });
   const ledger = openTaskStore(db, { feed });
   const inbox = openInboxStore(db, { feed });
-  const revisions = openRevisions(db);
+  const revisions = openRevisions(db, { topics: WORKER_WORKSPACE_TOPICS });
   const events = createWorkerEvents({ feed, revisions, heartbeatMs, rotateMs, dirtyWindowMs });
   const requests = [];
   const server = createServer((req, res) => {
@@ -154,7 +161,7 @@ test('the worker stream sends ready, one dirty frame per committed change, and n
   assert.equal(response.headers.get('cache-control'), 'no-store');
   const ready = await frames.nextState();
   assert.equal(ready.type, 'ready');
-  assert.deepEqual(ready.revisions, { tasks: 0, inbox: 0, questions: 0, notes: 0 });
+  assert.deepEqual(ready.revisions, WORKER_VECTOR);
   assert.equal(ready.epoch, worker.feed.epoch);
 
   // A visible change: one create, one dirty frame, carrying the topic that moved and the new vector.
@@ -252,8 +259,8 @@ test('two owners are two scopes: one is never told about the other', async t => 
   const theirs = await openStream(worker, 'other');
   const mineReady = await mine.frames.nextState();
   const theirReady = await theirs.frames.nextState();
-  assert.deepEqual(mineReady.revisions, { tasks: 0, inbox: 0, questions: 0, notes: 0 });
-  assert.deepEqual(theirReady.revisions, { tasks: 0, inbox: 0, questions: 0, notes: 0 });
+  assert.deepEqual(mineReady.revisions, WORKER_VECTOR);
+  assert.deepEqual(theirReady.revisions, WORKER_VECTOR);
 
   worker.ledger.create({ ...scopeOf, originTaskId: undefined, originTurnId: 'turn', title: 'Mine', input: 'x', key: 'c-owner', now: T0 });
   const mineFrame = await mine.frames.nextState();
@@ -317,6 +324,16 @@ function fakeResponse(t, { writableLength = 0 } = {}) {
   return { res, written, state };
 }
 
+// A hub whose timers never outlive the test: `t.after` closes it even when an assertion fails. Without that, a leaked stream
+// keeps its rotation timer armed and the file does not fail, it *hangs* for the rotation window - which is how a real
+// failure in this file used to look like a stuck test run. `rotateMs` is shortened for the same reason: a regression costs
+// seconds, not a minute.
+function hubFor(t, { rotateMs = 5_000, ...options } = {}) {
+  const hub = createStreamHub({ rotateMs, ...options });
+  t.after(() => hub.closeAll('drain'));
+  return hub;
+}
+
 test('the dirty window is the design\'s four frames a second per scope, and no burst can beat it', async t => {
   // The design approves **at most four dirty frames a second per scope**. A 100 ms window permitted ten, which is what the
   // review caught; the window is the enforcement, so it is asserted here as a number and then measured on the hub itself.
@@ -344,7 +361,7 @@ test('the dirty window is the design\'s four frames a second per scope, and no b
     }
     now = target;
   };
-  const hub = createStreamHub({ maxPerScope: 4, maxTotal: 8, timers });
+  const hub = hubFor(t, { maxPerScope: 4, maxTotal: 8, timers });
   const { res, written } = fakeResponse(t);
   const attached = hub.attach({ res, scope: OWNER, cursor: () => ({ tasks: 1, inbox: 0, questions: 0, notes: 0 }), epoch: 'epoch-rate-00001' });
   assert.equal(attached.ok, true);
@@ -401,7 +418,7 @@ test('the four-dirty-frames-a-second budget is a wire budget: four tabs share it
       }
       now = target;
     };
-    const hub = createStreamHub({ maxPerScope: 4, maxTotal: 8, timers });
+    const hub = hubFor(t, { maxPerScope: 4, maxTotal: 8, timers });
     const tabs = [];
     for (let index = 0; index < width; index++) {
       const { res, written } = fakeResponse(t);
@@ -440,7 +457,7 @@ test('the four-dirty-frames-a-second budget is a wire budget: four tabs share it
 });
 
 test('a slow reader is retired with one reset, not buffered and not a stack overflow', async t => {
-  const hub = createStreamHub({ maxPerScope: 2, maxTotal: 4, maxPendingBytes: 1_000, dirtyWindowMs: 1 });
+  const hub = hubFor(t, { maxPerScope: 2, maxTotal: 4, maxPendingBytes: 1_000, dirtyWindowMs: 1 });
   const { res, written, state } = fakeResponse(t);
   const attached = hub.attach({ res, scope: OWNER, cursor: () => ({ tasks: 1, inbox: 0, questions: 0, notes: 0 }), epoch: 'epoch-slow-0001' });
   assert.equal(attached.ok, true);
@@ -459,9 +476,9 @@ test('a slow reader is retired with one reset, not buffered and not a stack over
   assert.equal(hub.registry.sizeOf(OWNER), 0);
 });
 
-test('the process-wide cap is the design number, per scope and in total', () => {
+test('the process-wide cap is the design number, per scope and in total', t => {
   // Four per owner+agent and thirty-two per relay: the two numbers the design proposes, asserted where they are enforced.
-  const hub = createStreamHub({ maxPerScope: 4, maxTotal: 8 });
+  const hub = hubFor(t, { maxPerScope: 4, maxTotal: 8 });
   const attached = [];
   for (let index = 0; index < 8; index++) {
     const { res } = fakeResponse();
@@ -505,8 +522,121 @@ test('a cancellation that closes an owner item names the Inbox in the frame, so 
   worker.ledger.cancel('scope', task.id, T0);
   const frame = await frames.nextState();
   assert.equal(frame.type, 'dirty');
-  assert.deepEqual(frame.topics, ['tasks', 'inbox'],
-    'the tombstone closed the item, so the frame names both topics and the browser re-reads the Inbox');
+  assert.deepEqual(frame.topics, ['inbox', 'tasks'],
+    'the tombstone closed the item, so the frame names both topics and the browser re-reads the Inbox (in the contract\'s sorted order)');
   assert.equal(worker.ledger.get('scope', task.id).items.find(entry => entry.id === parked.itemId).status, 'cancelled');
   await frames.close();
+});
+
+// --- the generic hub: topics are names, not a vocabulary ---------------------------------------------------------------
+//
+// These four drive `createStreamHub` directly, with a response whose bytes the test can read. The worker and the relay both
+// use this hub, so what is asserted here is the part neither of them can test alone: a topic this build has never shipped
+// is carried like any other, a stream is never told about a topic its own cursor does not hold, and nothing is written
+// before the handshake.
+
+test('a topic this build never shipped is carried like any other, and one a cursor lacks is filtered out', async t => {
+  const hub = hubFor(t, { maxPerScope: 4, maxTotal: 8, dirtyWindowMs: 1 });
+  const { res, written } = fakeResponse(t);
+  // A store that projects its own set: `tasks` plus `builds`, which the contract does not know by name.
+  const attached = hub.attach({
+    res, scope: OWNER, cursor: () => ({ builds: 0, tasks: 2 }), epoch: 'epoch-builds-001',
+  });
+  assert.equal(attached.ok, true);
+  assert.match(written[0], /"type":"ready"/);
+  // The handshake carries the store's own keys, and the contract did not rename, drop or zero-fill anything.
+  assert.match(written[0], /"revisions":\{"builds":0,"tasks":2\}/);
+
+  // A commit on the extension topic is an invalidation like any other.
+  hub.publish(OWNER, ['builds']);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const frames = written.filter(text => text.includes('"type":"dirty"'));
+  assert.equal(frames.length, 1);
+  assert.match(frames[0], /"topics":\["builds"\]/);
+  assert.match(frames[0], /"revisions":\{"builds":0,"tasks":2\}/);
+
+  // A topic this stream's cursor does not hold is not an invalidation it can compare: it is filtered out of the frame, and
+  // a flush that named only topics it lacks writes nothing at all (never a dirty frame that names nothing).
+  const before = written.length;
+  hub.publish(OWNER, ['telemetry']);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(written.length, before, 'no frame for a topic the cursor does not carry');
+  hub.publish(OWNER, ['telemetry', 'tasks']);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const after = written.filter(text => text.includes('"type":"dirty"'));
+  assert.equal(after.length, 2);
+  assert.match(after[1], /"topics":\["tasks"\]/, 'only the topic the vector carries is named');
+  hub.closeAll('drain');
+});
+
+test('a stream is told nothing before its ready, and the ready carries the newest vector', async t => {
+  const hub = hubFor(t, { maxPerScope: 4, maxTotal: 8, dirtyWindowMs: 1 });
+  const { res, written } = fakeResponse(t);
+  let vector = { tasks: 1 };
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  // A relay-style handshake: the first frame waits for the upstream (a `ready`), exactly as the browser-facing hop does.
+  const attached = hub.attach({
+    res, scope: OWNER, cursor: () => ({ ...vector }), epoch: 'epoch-late-00001', initial: () => gate.then(() => true),
+  });
+  assert.equal(attached.ok, true);
+  // A commit lands while the handshake is still waiting: it is coalesced, not written as a dirty frame before the ready.
+  hub.publish(OWNER, ['tasks']);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(written, [], 'nothing is written before the handshake');
+
+  vector = { tasks: 2 };
+  release();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(written.length, 1, 'the handshake is the first frame');
+  assert.match(written[0], /"type":"ready"/);
+  assert.match(written[0], /"revisions":\{"tasks":2\}/, 'and it carries the vector as of the write, not a stale one');
+
+  // After the ready, a commit is announced as usual.
+  vector = { tasks: 3 };
+  hub.publish(OWNER, ['tasks']);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(written.length, 2);
+  assert.match(written[1], /"type":"dirty"/);
+  assert.match(written[1], /"revisions":\{"tasks":3\}/);
+  hub.closeAll('drain');
+});
+
+test('a declared topic set narrows what one stream is told, without disturbing its siblings', async t => {
+  const hub = hubFor(t, { maxPerScope: 4, maxTotal: 8, dirtyWindowMs: 1 });
+  const narrow = fakeResponse(t);
+  const wide = fakeResponse(t);
+  const vector = () => ({ builds: 1, tasks: 1 });
+  // One endpoint declares that it carries `tasks` only; the other carries its whole cursor.
+  hub.attach({ res: narrow.res, scope: OWNER, cursor: vector, epoch: 'epoch-narrow-0001', topics: ['tasks'] });
+  hub.attach({ res: wide.res, scope: OWNER, cursor: vector, epoch: 'epoch-wide-000001' });
+  hub.publish(OWNER, ['builds']);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(narrow.written.filter(text => text.includes('"type":"dirty"')).length, 0,
+    'the narrowed stream is not told about a topic it does not declare');
+  assert.equal(wide.written.filter(text => text.includes('"type":"dirty"')).length, 1);
+  hub.publish(OWNER, ['builds', 'tasks']);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.match(narrow.written.filter(text => text.includes('"type":"dirty"'))[0], /"topics":\["tasks"\]/);
+  hub.closeAll('drain');
+});
+
+test('a cursor that is not a revision map ends one stream as invalid and never throws out of the hub', async t => {
+  const hub = hubFor(t, { maxPerScope: 4, maxTotal: 8, dirtyWindowMs: 1 });
+  const bad = fakeResponse(t);
+  const good = fakeResponse(t);
+  // A cursor keyed by a row ID rather than a topic is the caller's bug: 32 hex characters is past the name bound, so it can
+  // never be a topic. It must not kill the process from inside a timer, and it must not take the scope's other stream with it.
+  const taskId = 'a1b2c3d4'.repeat(4);
+  hub.attach({ res: bad.res, scope: OWNER, cursor: () => ({ [taskId]: 1 }), epoch: 'epoch-bad-000001' });
+  assert.equal(bad.state.ended, true, 'the handshake was refused, not half-written');
+  assert.match(bad.written.at(-1), /"type":"reset"/);
+  assert.match(bad.written.at(-1), /"reason":"invalid"/);
+
+  hub.attach({ res: good.res, scope: OWNER, cursor: () => ({ tasks: 1 }), epoch: 'epoch-good-00001' });
+  assert.equal(good.written.length, 1, 'the healthy stream handshook normally');
+  assert.doesNotThrow(() => hub.publish(OWNER, ['tasks']));
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(good.written.filter(text => text.includes('"type":"dirty"')).length, 1);
+  hub.closeAll('drain');
 });

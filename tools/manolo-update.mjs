@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 import { fork } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, readFileSync, rmSync } from 'node:fs';
 import { createConnection, createServer } from 'node:net';
 import { join, resolve } from 'node:path';
 import { PROTOCOL_VERSION } from '../src/protocol.mjs';
-import { approvedWorkspace, workspaceBundle, workspacePublicKey } from '../src/workspace-release.mjs';
+import { workspacePublicKey } from '../src/workspace-release.mjs';
 import { COMMIT, IMAGE, openReleases, stageRelease } from './worker-releases.mjs';
 import { WORKSPACE_ARTIFACT_LIMIT, openWorkspaceSelection, workspaceBackendOnDisk } from '../src/workspace-artifact.mjs';
 
@@ -67,30 +67,9 @@ function messageFrom(child, accept, timeout, send) {
 
 export async function supervise(store, { drainMs = 45_000, bootMs = 8_000 } = {}) {
   if (process.env.MANOLO_RUNTIME_AGENT) throw new Error('In-place updates are not supported on the paired runtime worker.');
+  // The key authorises signed Next artifacts. A worker code switch carries no UI approval any more: the browser UI comes
+  // from the image's bundled Next workspace or from the selected next-v2 artifact, never from the staged tree.
   const uiKey = workspacePublicKey(process.env.MANOLO_WORKSPACE_PUBLIC_KEY);
-  const bundleId = release => workspaceBundle(name => readFileSync(join(store.checkout(release), 'src', 'web', name))).id;
-  const bakedWorkspace = uiKey ? bundleId(IMAGE) : undefined;
-  function checkWorkspace(release, approval) {
-    if (!uiKey) {
-      if (approval !== undefined) throw new Error('Workspace signing is not configured for this worker.');
-      return;
-    }
-    const id = bundleId(release);
-    const file = join(store.releases, `workspace-${id}.sig`);
-    if (approval !== undefined) {
-      if (!approvedWorkspace(id, approval, uiKey)) throw new Error('Workspace approval does not match this release.');
-      const temp = `${file}-${randomUUID()}`;
-      try {
-        writeFileSync(temp, approval, { flag: 'wx', mode: 0o600 });
-        renameSync(temp, file);
-      } finally { rmSync(temp, { force: true }); }
-    }
-    if (id === bakedWorkspace) return;
-    let signature;
-    try { signature = readFileSync(file, 'utf8'); }
-    catch (error) { if (error.code !== 'ENOENT') throw error; }
-    if (!approvedWorkspace(id, signature, uiKey)) throw new Error('This release needs a workspace approval before activation.');
-  }
 
   let child;
   let backend;
@@ -118,12 +97,11 @@ export async function supervise(store, { drainMs = 45_000, bootMs = 8_000 } = {}
   async function launch(revision) {
     if (stopping) throw new Error('Launcher is stopping.');
     if (!store.available(revision)) throw new Error('Staged revision is missing.');
-    checkWorkspace(revision);
     const checkout = store.checkout(revision);
     const nextBackend = uiKey ? workspaceBackendOnDisk(checkout, store.app) : '';
     const worker = fork(join(checkout, 'src/worker.mjs'), [], {
       cwd: store.app, execArgv: [], env: {
-        ...process.env, MANOLO_WORKER_SUPERVISED: '1', MANOLO_WORKSPACE_APPROVAL_DIR: uiKey ? store.releases : '',
+        ...process.env, MANOLO_WORKER_SUPERVISED: '1', MANOLO_WORKSPACE_SELECTION_DIR: uiKey ? store.releases : '',
         MANOLO_WORKSPACE_PREVIEW_BACKEND: nextBackend,
       },
     });
@@ -162,6 +140,11 @@ export async function supervise(store, { drainMs = 45_000, bootMs = 8_000 } = {}
 
   const status = () => ({ active, previous, imageRevision: store.base, pid: child?.pid, port, busy });
   async function control({ action, revision, uiApproval, artifact }) {
+    // A worker-code switch no longer consumes a detached workspace approval. Refusing the field keeps an operator from
+    // believing one was checked, and the command that sends it is rejected for the same reason.
+    if (uiApproval !== undefined) {
+      throw new Error('The legacy workspace approval is retired; this worker accepts signed next-v2 artifacts only.');
+    }
     if (action === 'status') return status();
     if (['ui-status', 'ui-activate', 'ui-rollback'].includes(action)) {
       if (!uiKey) throw new Error('Workspace signing is not configured for this worker.');
@@ -177,7 +160,6 @@ export async function supervise(store, { drainMs = 45_000, bootMs = 8_000 } = {}
     const next = action === 'rollback' ? (revision === IMAGE ? IMAGE : previous) : revision;
     if (action === 'activate' && (typeof next !== 'string' || !COMMIT.test(next))) throw new Error('activate needs a full staged commit SHA.');
     if (!store.available(next)) throw new Error('Revision has not been staged for this image.');
-    checkWorkspace(next, uiApproval);
     if (next === active) return status();
     busy = true;
     const old = active;
@@ -263,9 +245,15 @@ export async function supervise(store, { drainMs = 45_000, bootMs = 8_000 } = {}
 }
 
 async function main([action, revision, ...rest]) {
-  const usage = 'Usage: manolo-update status | stage <commit> | activate <commit> [--ui-approval-stdin] | rollback [image]\n' +
-    '       manolo-update ui status | ui activate <commit> (artifact on stdin) | ui rollback';
+  const usage = 'Usage: manolo-update status | stage <commit> | activate <commit> | rollback [image]\n' +
+    '       manolo-update ui status | ui activate <commit> (signed next-v2 artifact on stdin) | ui rollback';
   if (action === '--help' || action === '-h') { console.log(usage); return; }
+  // The legacy detached approval for a staged worker's legacy UI is retired. The old invocation is still recognised so an
+  // operator holding it is told why, instead of a usage error that reads like a typo.
+  if (action === 'activate' && rest.includes('--ui-approval-stdin')) {
+    throw new Error('The legacy workspace approval is retired: activate a UI with `manolo-update ui activate <commit>`, ' +
+      'and a worker code change with `manolo-update activate <commit>`.');
+  }
   if (action === 'ui') {
     const [sha] = rest;
     if (revision === 'activate' ? rest.length !== 1 || !COMMIT.test(sha) : !['status', 'rollback'].includes(revision) || rest.length) {
@@ -278,8 +266,8 @@ async function main([action, revision, ...rest]) {
       process.stdin.setEncoding('utf8');
       for await (const chunk of process.stdin) {
         size += Buffer.byteLength(chunk);
-        // One byte of slack for the trailing newline a generated artifact carries; the artifact itself is bounded here
-        // by the larger of the two format limits, and again against its own format's limit by the supervisor.
+        // One byte of slack for the trailing newline a generated artifact carries. This is the same cap the supervisor
+        // applies to the parsed artifact.
         if (size > WORKSPACE_ARTIFACT_LIMIT + 1) throw new Error('Workspace artifact is too large.');
         input += chunk;
       }
@@ -289,8 +277,7 @@ async function main([action, revision, ...rest]) {
     console.log(JSON.stringify(await request(socket, { action: `ui-${revision}`, revision: sha, artifact }), null, 2));
     return;
   }
-  const readApproval = action === 'activate' && rest.length === 1 && rest[0] === '--ui-approval-stdin';
-  if ((rest.length && !readApproval) || !['status', 'stage', 'activate', 'rollback', 'supervise'].includes(action) ||
+  if (rest.length || !['status', 'stage', 'activate', 'rollback', 'supervise'].includes(action) ||
       (['status', 'supervise'].includes(action) && revision !== undefined) ||
       (action === 'rollback' && revision !== undefined && revision !== IMAGE) ||
       (['stage', 'activate'].includes(action) && !COMMIT.test(revision ?? ''))) throw new Error(usage);
@@ -309,17 +296,7 @@ async function main([action, revision, ...rest]) {
     console.log(`Staged ${revision}. It is not running yet.`);
     return;
   }
-  let uiApproval;
-  if (readApproval) {
-    let input = '';
-    for await (const chunk of process.stdin) {
-      input += chunk;
-      if (input.length > 128) throw new Error('Invalid workspace approval.');
-    }
-    uiApproval = input.trim();
-    if (!/^[A-Za-z0-9_-]{86}$/.test(uiApproval)) throw new Error('Invalid workspace approval.');
-  }
-  console.log(JSON.stringify(await request(store.socket, { action, revision, uiApproval }), null, 2));
+  console.log(JSON.stringify(await request(store.socket, { action, revision }), null, 2));
 }
 
 if (import.meta.main) main(process.argv.slice(2)).catch(error => {

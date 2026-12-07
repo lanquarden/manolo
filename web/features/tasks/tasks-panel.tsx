@@ -3,8 +3,7 @@
 // Tasks: the durable queue, grouped by state and blueprint, with a separately filtered and paged History and a detail view
 // that can answer the Task's inbox item or cancel the Task.
 //
-// The shape is the legacy workspace's (`src/web/app.js`, the Tasks section), over the same routes and with the same
-// receipts. Two properties are load-bearing and are why Active and History are read together but stored apart:
+// Active and History are read together but stored apart to preserve two properties:
 //   - terminal traffic can never crowd active work out of the view, because the ledger filters and pages History itself;
 //   - a background poll must never replace the History pages the owner already loaded. A poll merges the fresh first page
 //     in front of the loaded rows and keeps the cursor at the end of them, so "Load more" still appends what it should.
