@@ -1508,6 +1508,11 @@ test('the Inbox is a queue with a reading pane, and a report is commented on whe
   await wait(`Boolean(${reader}.querySelector('canvas'))`, 'the report’s picture did not paint');
   // The body is still inert, and the rail is outside it: one control per commentable block, never a control inside the HTML.
   assert.equal(await run(`Boolean(${reader}.querySelector('[data-inbox-body] a, [data-inbox-body] img, [data-inbox-body] button, [data-inbox-body] textarea, [data-inbox-body] input'))`), false);
+  // Nothing to send is not a decision: Submit is disabled before a single comment exists, so an empty review can never be
+  // posted (and can never be posted as a decline).
+  assert.equal(await run(`[...document.querySelectorAll('#inbox-panel [data-decision-bar] button')]
+    .find(button => button.textContent.trim() === 'Submit review').disabled`), true,
+  'Submit review is disabled with nothing to send');
   assert.equal(await run(`${adds}.length`),
     await run(`document.querySelectorAll('#inbox-panel [data-reader-item] [data-review-block]').length`),
     'one rail control per commentable block');
