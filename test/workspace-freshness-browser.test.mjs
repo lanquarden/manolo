@@ -1,17 +1,16 @@
-import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
-import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { setTimeout as sleep } from 'node:timers/promises';
-import test from 'node:test';
-import { fileURLToPath } from 'node:url';
-import { RELAY_ENV, workerEnv } from '../fixtures/admission.mjs';
-import { workspaceChromium } from '../fixtures/workspace-chromium.mjs';
-import { openTaskStore } from '../src/task-store.mjs';
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { setTimeout as sleep } from "node:timers/promises";
+import test from "node:test";
+import { workspaceChromium } from "../fixtures/workspace-chromium.mjs";
+import {
+  AGENT, basic, builtDir, classify, countClasses, launchWorker, percentile, scopeOf, startRelay, until,
+} from "../fixtures/workspace-freshness.mjs";
+import { openTaskStore } from "../src/task-store.mjs";
 
 // The built workspace, a real relay and a real worker, in one browser: the freshness slice's acceptance gates, measured
 // rather than argued.
@@ -32,19 +31,6 @@ import { openTaskStore } from '../src/task-store.mjs';
 //
 // Opt-in, like the other built-export tests: `MANOLO_NEXT_WORKSPACE_DIR=web/out`.
 
-const app = fileURLToPath(new URL('../', import.meta.url));
-const workerPath = fileURLToPath(new URL('../src/worker.mjs', import.meta.url));
-const relayPath = fileURLToPath(new URL('../src/relay.mjs', import.meta.url));
-const builtDir = process.env.MANOLO_NEXT_WORKSPACE_DIR;
-const agentId = 'primary';
-const PASSWORD = 'p'.repeat(32);
-const PRIMARY_TOKEN = 't'.repeat(32);
-const basic = { authorization: `Basic ${Buffer.from(`owner:${PASSWORD}`).toString('base64')}` };
-const id = () => randomBytes(16).toString('hex');
-const scopeOf = owner => createHash('sha256').update(JSON.stringify(['web-session', owner, agentId])).digest('hex');
-
-// How many external mutations each surface is measured over. The design asks for many samples rather than one, and the
-// pooled set below is deliberately larger than 20 so a p95 means something.
 const TASK_SAMPLES = 10;
 const INBOX_ANSWERS = 7;
 const INBOX_CANCELS = 7;
@@ -53,57 +39,20 @@ const DETAIL_SAMPLES = 2;
 // the steady state rather than a planned close.
 const IDLE_WINDOW_MS = 60_000;
 
-// What each assertion counts. Every entry is a route class, never a URL with an id in it: the numbers below are the whole
-// record this test keeps.
-const ROUTE_CLASSES = [
-  ['taskList', path => path === '/api/tasks' || path === '/api/agent-workspace/v2/tasks'],
-  ['taskDetail', path => /^\/api\/tasks\/[0-9a-f]{32}$/.test(path)],
-  ['counts', path => path === '/api/workspace/counts' || path === '/api/agent-workspace/v2/counts'],
-  ['inbox', path => path === '/api/inbox'],
-  ['events', path => path === '/api/workspace/events'],
-  ['respond', path => /^\/api\/(tasks\/[0-9a-f]{32}\/inbox\/[0-9a-f]{32}\/respond|inbox\/questions\/[0-9a-f]{32}\/respond)$/.test(path)],
-  ['cancel', path => /^\/api\/tasks\/[0-9a-f]{32}\/cancel$/.test(path)],
-];
-const classify = url => {
-  const path = new URL(url).pathname;
-  const found = ROUTE_CLASSES.find(([, match]) => match(path));
-  return found ? found[0] : undefined;
-};
-const countClasses = urls => {
-  const counts = { taskList: 0, taskDetail: 0, counts: 0, inbox: 0, events: 0, respond: 0, cancel: 0, other: 0 };
-  for (const url of urls) counts[classify(url) ?? 'other'] += 1;
-  return counts;
-};
-const percentile = (values, fraction) => {
-  const sorted = [...values].sort((a, b) => a - b);
-  const at = Math.min(sorted.length - 1, Math.max(0, Math.ceil(fraction * sorted.length) - 1));
-  return sorted[at];
-};
-
-async function until(check, label, timeout = 30_000) {
-  const deadline = Date.now() + timeout;
-  while (Date.now() < deadline) {
-    const value = await check();
-    if (value) return value;
-    await sleep(25);
-  }
-  assert.fail(`Timed out: ${label}`);
-}
-
 // One running Task (claimed, admitted, never parked) and one waiting Task holding the owner's open item. Every sample below
 // is one of these two kinds, because those are the transitions the feed exists for: a Task reaching a terminal state from
 // outside the page, and an Inbox card the owner is looking at while somebody else resolves it.
 function seedWorker(dir) {
-  const store = openTaskStore(new DatabaseSync(join(dir, 'harness.sqlite')));
-  const scope = scopeOf('owner');
+  const store = openTaskStore(new DatabaseSync(join(dir, "harness.sqlite")));
+  const scope = scopeOf("owner");
   const base = {
-    owner: 'owner', agent: agentId, scope, originTurnId: 'turn-origin', input: 'Synthetic work',
+    owner: "owner", agent: AGENT, scope, originTurnId: "turn-origin", input: "Synthetic work",
     finishRequired: false, now: 1_700_000_000_000,
   };
   const running = (title, key) => {
     const task = store.create({ ...base, title, key });
     const claimed = store.claim(Date.now());
-    assert.equal(claimed.id, task.id, 'the seed claims the row it just created');
+    assert.equal(claimed.id, task.id, "the seed claims the row it just created");
     const submissionId = `submission-${task.id}`;
     store.recordAdmission({ taskId: task.id, executionId: claimed.execution_id, submissionId, now: Date.now() });
     return { taskId: task.id, executionId: claimed.execution_id, submissionId };
@@ -119,103 +68,31 @@ function seedWorker(dir) {
 
   // The Tasks-list samples: a running Task each, so cancelling it from outside the page removes a rendered row.
   const runningSamples = Array.from({ length: TASK_SAMPLES }, (_, index) =>
-    running(`Running sample ${String(index + 1).padStart(2, '0')}`, `running-sample-${index}`));
+    running(`Running sample ${String(index + 1).padStart(2, "0")}`, `running-sample-${index}`));
   // The selected-detail samples: two more, one of which is left on screen.
   const detailSamples = Array.from({ length: DETAIL_SAMPLES }, (_, index) =>
     running(`Detail sample ${index + 1}`, `detail-sample-${index}`));
   // The Inbox samples: open items of both kinds, one per answer and one per cancel.
   const answerSamples = Array.from({ length: INBOX_ANSWERS }, (_, index) =>
-    parked(`Answer me ${index + 1}`, `answer-sample-${index}`, 'question'));
+    parked(`Answer me ${index + 1}`, `answer-sample-${index}`, "question"));
   const cancelSamples = Array.from({ length: INBOX_CANCELS }, (_, index) =>
-    parked(`Cancel me ${index + 1}`, `cancel-sample-${index}`, 'report'));
+    parked(`Cancel me ${index + 1}`, `cancel-sample-${index}`, "report"));
   // The receipt: the page answers this one itself, so the timing is the page's own POST and not a request this test made.
-  const receipt = parked('Hose or bucket?', 'seed-receipt', 'question');
+  const receipt = parked("Hose or bucket?", "seed-receipt", "question");
   // Two more gestures, so "one POST per receipt" is a rule and not one lucky click: a decline from the Inbox, and an answer
   // typed into the **Tasks detail's** own form (the second surface that answers the same item route).
-  const declineProbe = parked('Which night is the recycling?', 'seed-decline', 'question');
-  const detailProbe = parked('Answer from the detail', 'seed-detail-answer', 'question');
+  const declineProbe = parked("Which night is the recycling?", "seed-decline", "question");
+  const detailProbe = parked("Answer from the detail", "seed-detail-answer", "question");
   // One more, for the retained-panel probe: a card the owner is not looking at when it closes.
-  const hiddenProbe = parked('Behind another tab', 'seed-hidden', 'question');
+  const hiddenProbe = parked("Behind another tab", "seed-hidden", "question");
   // A queued Task (a list row that is not active work) and a scheduled one (a count-neutral row nobody may be told about).
-  store.create({ ...base, title: 'Sort the recycling', key: 'seed-queued' });
-  store.create({ ...base, title: 'Plan the spring planting', key: 'seed-scheduled', notBefore: 1_900_000_000_000 });
+  store.create({ ...base, title: "Sort the recycling", key: "seed-queued" });
+  store.create({ ...base, title: "Plan the spring planting", key: "seed-scheduled", notBefore: 1_900_000_000_000 });
   store.db.close();
   return {
     runningSamples, detailSamples, answerSamples, cancelSamples, receipt, declineProbe, detailProbe, hiddenProbe,
-    queuedTitle: 'Sort the recycling', taskId: runningSamples[0].taskId,
+    queuedTitle: "Sort the recycling", taskId: runningSamples[0].taskId,
   };
-}
-
-function launchWorker(t, dir) {
-  const child = spawn(process.execPath, [workerPath], {
-    env: {
-      MANOLO_DATA_DIR: dir, MANOLO_MODE: 'fixture', MANOLO_AGENT_ID: agentId, MANOLO_AGENT_TOKEN: PRIMARY_TOKEN,
-      MANOLO_CODING_TOOLS: '0', PORT: '0',
-      // No scheduler tick and no Inbox drain: this fixture's state changes only because the test changes it, so every
-      // visible change in the run below is one the test made.
-      MANOLO_INBOX_DRAIN_MS: '0', MANOLO_TASK_TICK_MS: '0',
-      MANOLO_EVENTS_HEARTBEAT_MS: '500',
-      // The worker's own rotation is the relay's too: 180 s, far outside the 60 s idle window, so the window measures the
-      // steady state and not a planned close. The cost of one rotation is asserted deterministically in the coordinator and
-      // relay tests, where a fake clock owns the millisecond.
-      MANOLO_EVENTS_ROTATE_MS: '180000',
-      ...workerEnv(['owner']),
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  let log = '';
-  child.stdout.setEncoding('utf8').on('data', chunk => { log += chunk; });
-  child.stderr.setEncoding('utf8').on('data', chunk => { log += chunk; });
-  t.after(() => { if (child.exitCode === null) child.kill('SIGKILL'); });
-  return {
-    logs: () => log,
-    child,
-    async url() {
-      const port = await until(() => {
-        assert.equal(child.exitCode, null, log);
-        return /Manolo worker listening on (\d+)/.exec(log)?.[1];
-      }, 'worker listener', 40_000);
-      return `http://127.0.0.1:${port}`;
-    },
-  };
-}
-
-async function startRelay(t, workerUrl) {
-  const dataDir = await mkdtemp(join(tmpdir(), 'manolo-freshness-browser-data-'));
-  t.after(() => rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
-  const config = join(dataDir, 'relay.json');
-  await writeFile(config, JSON.stringify({
-    agents: { primary: { url: workerUrl, tokenEnv: 'PRIMARY_TOKEN' } },
-    owners: { owner: { agent: 'primary', passwordEnv: 'OWNER_PASSWORD' } },
-    routes: [], inbox: [],
-  }));
-  const child = spawn(process.execPath, [relayPath], {
-    cwd: app, stdio: ['ignore', 'pipe', 'pipe'],
-    env: {
-      PATH: process.env.PATH, ...RELAY_ENV, MANOLO_RELAY_CONFIG: config, MANOLO_DATA_DIR: dataDir,
-      MANOLO_DEMO: '1', MANOLO_COOKIE_SECURE: '0', MANOLO_WORK_SESSION_AGENT: 'primary',
-      MANOLO_NEXT_WORKSPACE_DIR: builtDir,
-      // A rotation is a baseline read by design, so a measurement window has to stay inside one: 180 s here, far longer than
-      // the 60 s idle window. Rotation and reconnect are proven deterministically in the stream and relay tests and in the
-      // coordinator's own unit test with an injected clock; this fixture measures the steady state.
-      MANOLO_EVENTS_HEARTBEAT_MS: '500', MANOLO_EVENTS_ROTATE_MS: '180000',
-      PRIMARY_TOKEN, OWNER_PASSWORD: PASSWORD, PORT: '0', MANOLO_INTERNAL_PORT: '0',
-    },
-  });
-  let logs = '';
-  child.stdout.setEncoding('utf8').on('data', chunk => { logs += chunk; });
-  child.stderr.setEncoding('utf8').on('data', chunk => { logs += chunk; });
-  const base = await until(() => {
-    assert.equal(child.exitCode, null, logs);
-    const port = /web listening on .*:(\d+)/.exec(logs)?.[1];
-    return port && `http://127.0.0.1:${port}`;
-  }, 'the relay listener', 40_000);
-  // Registered here rather than only at the drain below: a run that fails before it reaches the drain must still take this
-  // process down, or the pipe it shares with the test holds the test file open and a failure looks like a hang.
-  t.after(() => {
-    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-  });
-  return { base, logs: () => logs, child };
 }
 
 test('the built workspace is stream-driven, measured at every target, and degrades without it', {
@@ -227,7 +104,7 @@ test('the built workspace is stream-driven, measured at every target, and degrad
   const seeded = seedWorker(dir);
   const worker = launchWorker(t, dir);
   const workerUrl = await worker.url();
-  const relay = await startRelay(t, workerUrl);
+  const relay = await startRelay(t, { workerUrl });
   const { base } = relay;
 
   const { command, run, requests, security, openTab, requestsOf, sessionId } = await workspaceChromium(t);

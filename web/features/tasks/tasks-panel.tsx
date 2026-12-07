@@ -35,6 +35,7 @@ import {
   type TranscriptEntry,
 } from "@/features/tasks/model";
 import { DEGRADED_TASKS_POLL_MS, type WorkspaceEventFeed } from "@/features/workspace/events";
+import { documentVisible, useDocumentVisible } from "@/features/workspace/visibility";
 import { isSignInExpired, workspaceRequest } from "@/lib/workspace-api";
 import { failure, requestStatus } from "@/features/tasks/failure";
 
@@ -164,8 +165,16 @@ export function TasksPanel({
   const selectedIdRef = useRef<string | undefined>(undefined);
   const headingRef = useRef<HTMLHeadingElement | null>(null);
   const refreshRef = useRef<HTMLButtonElement | null>(null);
-  // Whether this pane is the one the owner is looking at, readable from a promise continuation that started while it was.
-  const visibleRef = useRef(visible);
+  // Whether this pane is the one the owner is looking at **and** the document is on screen, readable from a promise
+  // continuation that started while both were true. A pane is not a page: the owner's tab selection survives a switch to
+  // another tab, so a panel that asked only about its own pane still ran its fallback tick behind a hidden document - the
+  // hidden Tasks GET the reviews reproduced.
+  const documentShown = useDocumentVisible();
+  const shown = visible && documentShown;
+  const shownRef = useRef(shown);
+  // The owner's own tab selection, apart from the document's visibility: a stream invalidation that arrives while this pane
+  // is behind another tab is *marked*, and only the pane decides that.
+  const paneRef = useRef(visible);
   // The controller of the reads this pane has in flight. Hiding the pane aborts them, so a hidden Tasks panel cannot finish a
   // read and fan out the detail read behind it (the hidden GET the review found).
   const readAbort = useRef<AbortController | null>(null);
@@ -179,16 +188,20 @@ export function TasksPanel({
 
   // Hiding the pane cancels what it had in flight and marks it: a panel nobody is looking at issues no read, and its next
   // entry reads once rather than trusting a list it stopped keeping current. Nothing is left armed behind it.
+  //
+  // A hidden *document* cancels the same reads and leaves nothing armed, but does not mark: the coordinator's foreground
+  // catch-up is the one read this tab takes on the way back, and marking as well would make that two.
   useEffect(() => {
-    visibleRef.current = visible;
-    if (!visible) {
+    shownRef.current = shown;
+    paneRef.current = visible;
+    if (!shown) {
       readAbort.current?.abort();
       readAbort.current = null;
-      markedDirty.current = true;
+      if (!visible) markedDirty.current = true;
       return;
     }
     readAbort.current ??= new AbortController();
-  }, [visible]);
+  }, [shown, visible]);
 
   // Applies one detail read. Like `applyList` it never calls `workspaceRequest` itself, so an effect can hand it to a
   // promise continuation. A status the owner needs to see (a cancellation receipt, a response receipt) is never cleared
@@ -220,16 +233,17 @@ export function TasksPanel({
 
   const loadDetail = useCallback(
     async (id: string, signal?: AbortSignal): Promise<boolean> => {
-      // The detail belongs to the pane on screen: a hidden panel reads neither its list nor its selection.
-      if (signal?.aborted || !visibleRef.current) return false;
+      // The detail belongs to the pane on screen: a hidden panel reads neither its list nor its selection, and neither does
+      // a page nobody is looking at.
+      if (signal?.aborted || !shownRef.current) return false;
       const seq = ++detailSeq.current;
       try {
         const payload = await workspaceRequest<unknown>(`${TASKS_PATH}/${encodeURIComponent(id)}?live=1`, { signal });
-        if (detailSeq.current !== seq || signal?.aborted || !visibleRef.current) return false;
+        if (detailSeq.current !== seq || signal?.aborted || !shownRef.current) return false;
         applyDetail(id, { payload });
         return true;
       } catch (error) {
-        if (detailSeq.current !== seq || signal?.aborted || !visibleRef.current) return false;
+        if (detailSeq.current !== seq || signal?.aborted || !shownRef.current) return false;
         applyDetail(id, { error });
         return false;
       }
@@ -245,13 +259,16 @@ export function TasksPanel({
     return () => controller.abort();
   }, [loadDetail, selectedId, visible]);
 
-  const watchTools = visible && selectedId !== undefined && detail?.status === "running";
+  const watchTools = shown && selectedId !== undefined && detail?.status === "running";
   useEffect(() => {
     if (!watchTools || !selectedId) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     function schedule(id: string) {
       timer = setTimeout(async () => {
+        // The 1 s running-detail read belongs to a page on screen like every other read here: the timer is cleared when
+        // the document hides, and this is the second line of the same defence for a tick that fires as it does.
+        if (!shownRef.current) return;
         await loadDetail(id, controller.signal);
         if (!controller.signal.aborted) schedule(id);
       }, RUNNING_DETAIL_POLL_MS);
@@ -336,19 +353,21 @@ export function TasksPanel({
   // records a vector as covered only when every reader says it landed, so a refused or aborted read is read again.
   const loadTasks = useCallback(
     async ({ append = false, background = false }: { append?: boolean; background?: boolean } = {}): Promise<boolean> => {
-      // A pane the owner is not looking at issues nothing.
-      if (!visibleRef.current) return false;
+      // A pane the owner is not looking at issues nothing, and neither does a document nobody is looking at. This is the
+      // one gate every list read passes: the filter effect, the fallback tick, a stream invalidation and the reads a
+      // receipt triggers.
+      if (!shownRef.current) return false;
       const signal = readAbort.current?.signal;
       const seq = ++listSeq.current;
       const mode: ListMode = { append, paging: !append && background && paged.current };
       const cursor = append ? cursorRef.current : undefined;
       try {
         const list = await requestTaskList(queryFor(cursor), { signal });
-        if (listSeq.current !== seq || signal?.aborted || !visibleRef.current) return false;
+        if (listSeq.current !== seq || signal?.aborted || !shownRef.current) return false;
         applyList({ list }, mode);
         return true;
       } catch (error) {
-        if (listSeq.current !== seq || signal?.aborted || !visibleRef.current) return false;
+        if (listSeq.current !== seq || signal?.aborted || !shownRef.current) return false;
         applyList({ error }, mode);
         // A failed read is not coverage: the next handshake reads it again rather than believing a dispatch.
         return false;
@@ -359,15 +378,18 @@ export function TasksPanel({
 
   // One read on mount and one per filter change. Appends and background polls call `loadTasks` directly instead.
   useEffect(() => {
+    // A document nobody is looking at dispatches nothing here either: the coordinator reads once when it is shown again,
+    // with whatever filter is applied by then.
+    if (!documentVisible()) return;
     const controller = new AbortController();
     const seq = ++listSeq.current;
     requestTaskList(queryFor(), { signal: controller.signal })
       .then((list) => {
-        if (listSeq.current !== seq) return;
+        if (listSeq.current !== seq || controller.signal.aborted || !shownRef.current) return;
         applyList({ list }, { append: false, paging: false });
       })
       .catch((error: unknown) => {
-        if (listSeq.current !== seq || controller.signal.aborted) return;
+        if (listSeq.current !== seq || controller.signal.aborted || !shownRef.current) return;
         applyList({ error }, { append: false, paging: false });
       });
     return () => controller.abort();
@@ -389,9 +411,10 @@ export function TasksPanel({
     if (!events) return;
     return events.subscribe((topics) => {
       if (!topics.includes("tasks")) return true;
-      if (!visibleRef.current) {
-        markedDirty.current = true;
-        // Deferred, not applied: the entry read will take it, so the coordinator may treat this vector as handled.
+      if (!shownRef.current) {
+        // Deferred, not applied. A pane behind another tab is marked and its entry read takes it; a document nobody is
+        // looking at is not, because the coordinator's foreground catch-up is the read that takes it on return.
+        if (!paneRef.current) markedDirty.current = true;
         return true;
       }
       // **One** reader for the selected detail: the list read below re-reads it in `applyList` when it answers, so asking for
@@ -421,14 +444,16 @@ export function TasksPanel({
   // has active work is no exception. Without a stream - missing, refused, disconnected - the panel falls back to the
   // design's bounded cadence, whether or not any pane currently has a row.
   useEffect(() => {
-    if (!visible || live) return;
+    // `shown` is the pane **and** the page: a hidden document clears this timer when it hides and re-arms it when the
+    // document is shown again (the coordinator's foreground catch-up supplies the read in between).
+    if (!shown || live) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     function schedule() {
       timer = setTimeout(async () => {
         // The tick belongs to the pane on screen: a timer that outlived a hide (or one that fires just as the owner leaves)
-        // issues nothing, and `loadTasks` refuses a hidden pane anyway.
-        if (stopped || !visibleRef.current) return;
+        // issues nothing, and `loadTasks` refuses a hidden pane or a hidden document anyway.
+        if (stopped || !shownRef.current) return;
         await loadTasks({ background: true });
         if (!stopped) schedule();
       }, DEGRADED_TASKS_POLL_MS);
@@ -438,7 +463,7 @@ export function TasksPanel({
       stopped = true;
       clearTimeout(timer);
     };
-  }, [live, loadTasks, visible]);
+  }, [live, loadTasks, shown]);
 
   const openTask = useCallback((id: string) => {
     if (!TASK_ID.test(id)) return;

@@ -55,6 +55,7 @@ import { TaskItemForm } from "@/features/tasks/task-item-form";
 import { bodyTargets, InboxBodyView, useInboxBody } from "@/features/inbox/inbox-body";
 import { ReportReview, REVIEW_DECLINE_BLOCKED } from "@/features/inbox/report-review";
 import { DEGRADED_INBOX_POLL_MS, type WorkspaceEventFeed } from "@/features/workspace/events";
+import { useDocumentVisible } from "@/features/workspace/visibility";
 import { isSignInExpired, SIGN_IN_EXPIRED, workspaceRequest } from "@/lib/workspace-api";
 import { failure, requestStatus } from "@/features/tasks/failure";
 
@@ -381,21 +382,29 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
   // ...and so is the in-flight guard: `pending` is for the form's disabled control, `pendingRef` is what actually refuses a
   // second POST of the same receipt when both clicks land in one tick.
   const pendingRef = useRef(false);
-  // Whether this panel is the tab the owner is looking at, readable from a promise continuation, plus the controller of the
-  // reads it has in flight: hiding the pane aborts them, so a hidden Inbox issues no read at all.
-  const visibleRef = useRef(visible);
+  // Whether this card list is on screen: its own tab is the shown one **and** the document is visible. A pane is not a
+  // page - the owner's tab selection survives a switch away - so both are asked everywhere a read is about to happen.
+  const documentShown = useDocumentVisible();
+  const shown = visible && documentShown;
+  const visibleRef = useRef(shown);
+  // The owner's own tab selection, apart from the document's visibility: a refresh decides whether it is worth a request by
+  // the first, and whether it is worth *marking* by the first alone.
+  const paneRef = useRef(visible);
   const readAbort = useRef<AbortController | null>(null);
   const markedDirty = useRef(false);
   useEffect(() => {
-    visibleRef.current = visible;
-    if (!visible) {
+    paneRef.current = visible;
+    visibleRef.current = shown;
+    if (!shown) {
       readAbort.current?.abort();
       readAbort.current = null;
-      markedDirty.current = true;
+      // A pane behind another tab is marked, so its next entry reads once. A hidden document is not marked: the
+      // coordinator's foreground catch-up is the one read this tab takes on the way back.
+      if (!visible) markedDirty.current = true;
       return;
     }
     readAbort.current ??= new AbortController();
-  }, [visible]);
+  }, [shown, visible]);
   const questionsHeadingId = useId();
   const reportsHeadingId = useId();
   const notesHeadingId = useId();
@@ -452,9 +461,10 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
 
   const load = useCallback(async ({ silent = false, background = false }: { silent?: boolean; background?: boolean } = {}): Promise<boolean> => {
     // A pane the owner is not looking at issues nothing: the fallback tick, a stream invalidation and the re-read after a
-    // mutation all belong to the panel on screen. Hiding it marks it, so its next entry reads once.
+    // mutation all belong to the panel on screen. Hiding the pane marks it, so its next entry reads once; hiding the
+    // *document* does not, because the coordinator's foreground catch-up is the read this tab takes on the way back.
     if (!visibleRef.current) {
-      markedDirty.current = true;
+      if (!paneRef.current) markedDirty.current = true;
       return false;
     }
     const signal = readAbort.current?.signal;
@@ -511,13 +521,13 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
   // tab is not something the owner is looking at, so it issues no read; and while the stream is healthy there is no timer
   // at all.
   useEffect(() => {
-    if (live || !visible) return;
+    if (live || !shown) return;
     const timer = setInterval(() => {
-      if (document.visibilityState !== "visible" || !visibleRef.current) return;
+      if (!visibleRef.current) return;
       void load({ silent: true, background: true });
     }, DEGRADED_INBOX_POLL_MS);
     return () => clearInterval(timer);
-  }, [live, load, visible]);
+  }, [live, load, shown]);
 
   // The mount read, wired the same way the list effect in `TasksPanel` is: the effect starts the request, and state is
   // applied in its continuation, never synchronously in the effect body.
@@ -551,6 +561,12 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
         if (!receipt || receipt.id !== question.id || receipt.status !== (decline ? "declined" : "answered")) {
           throw new Error("Unexpected question receipt");
         }
+        // **This receipt is newer than any read that was already in flight.** A GET dispatched before the answer carries the
+        // snapshot from before it, so applying that one after the receipt would put the question back on screen as open,
+        // with its form enabled, until some later read closed it again - the reopen the review reproduced. Advancing the
+        // sequence here makes every read already dispatched unable to apply; the confirmation read below replaces it with
+        // the authority's own answer, as the newest read of all.
+        sequence.current += 1;
         setQuestions((current) => applyQuestionReceipt(current, receipt));
         // The receipt is the record, so the words are the receipt's: recorded, not "sent" and not a Task. A Chat answer
         // continues the Conversation it was asked in; it never queues a Task and never says it did.
@@ -560,6 +576,9 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
             ? "Answer recorded. Chat continues in that conversation."
             : "Answer recorded.");
         onCountsChanged?.();
+        // One confirmation read, not a replay: the POST is the mutation and has already been made, so what is owed is the
+        // item's own state. It is silent and background, so it cannot overwrite the receipt's words or disable the controls.
+        void load({ silent: true, background: true });
       } catch (error) {
         const code = requestStatus(error);
         // A lost response or a conflict may mean the question is already resolved; so may a timeout or a 5xx. Only a
@@ -582,7 +601,7 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
         setPending(false);
       }
     },
-    [loading, onCountsChanged]
+    [load, loading, onCountsChanged]
   );
 
   const setDraft = useCallback((key: string, text: string) => {
@@ -623,6 +642,11 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
         onResponded={(declined) => {
           // A Task's item leaves the list when its receipt lands, because that list is open items only. The next read
           // confirms it and nothing re-sends the response; the wording is the receipt's own.
+          //
+          // A read that was already in flight when this receipt landed carries the snapshot from before the response, and
+          // applying it would put the closed item back on screen with its form enabled - the reopen the review reproduced.
+          // Advancing the sequence refuses those, and the confirmation read below takes the authority's answer instead.
+          sequence.current += 1;
           setTaskItems((current) => removeTaskItem(current, card.id));
           // The response is recorded, so the draft it was composed from is forgotten here rather than left to the next
           // item: no text of this review can be shown, or sent, against another item.
@@ -633,6 +657,8 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
               : "Answer recorded. The Task is queued to resume."
           );
           onCountsChanged?.();
+          // One confirmation read, not a replay: the POST is the mutation and has already been made.
+          void load({ silent: true, background: true });
         }}
         onReview={(change) => {
           if (reviewKey) reviewDrafts.update(reviewKey, change);
