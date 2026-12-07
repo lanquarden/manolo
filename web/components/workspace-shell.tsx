@@ -129,13 +129,18 @@ export function WorkspaceShell() {
   const [freshness, setFreshness] = useState<FreshnessState>("idle");
   const freshnessRef = useRef<WorkspaceFreshness | null>(null);
   const healthyRef = useRef(false);
-  const eventListeners = useRef(new Set<(topics: readonly EventTopic[]) => void>());
-  const subscribeEvents = useCallback((listener: (topics: readonly EventTopic[]) => void) => {
-    eventListeners.current.add(listener);
-    return () => {
-      eventListeners.current.delete(listener);
-    };
-  }, []);
+  const eventListeners = useRef(
+    new Set<(topics: readonly EventTopic[]) => void | boolean | Promise<void | boolean>>()
+  );
+  const subscribeEvents = useCallback(
+    (listener: (topics: readonly EventTopic[]) => void | boolean | Promise<void | boolean>) => {
+      eventListeners.current.add(listener);
+      return () => {
+        eventListeners.current.delete(listener);
+      };
+    },
+    []
+  );
   const eventFeed = useMemo<WorkspaceEventFeed>(
     () => ({ healthy: freshness === "live", subscribe: subscribeEvents }),
     [freshness, subscribeEvents]
@@ -205,23 +210,29 @@ export function WorkspaceShell() {
         if (!response.ok) throw new WorkspaceRequestError(response.status);
         await readEventStream(response.body, onFrame, signal);
       },
-      onBaseline: () => {
-        // The handshake, a reset, a reconnect, a foreground or an online event: read what this tab shows once, now.
+      onBaseline: async () => {
+        // The handshake, a reset, a reconnect, a foreground or an online event: read what this tab shows once, now. The
+        // readers answer whether their read was applied, and only then does the coordinator count this vector as covered -
+        // a read that failed must not be remembered as the state the tab holds.
         void countsReader.current?.refresh();
-        for (const listener of [...listeners]) listener(EVENT_TOPICS);
+        const results = await Promise.all(
+          [...listeners].map(listener => Promise.resolve(listener(EVENT_TOPICS)))
+        );
+        return results.every(result => result !== false);
       },
       onDirty: (topics) => {
         void countsReader.current?.refresh();
-        for (const listener of [...listeners]) listener(topics);
+        for (const listener of [...listeners]) void listener(topics);
       },
-      onStateChange: (state) => {
+      onStateChange: (state, detail) => {
         const wasHealthy = healthyRef.current;
         healthyRef.current = state === "live";
         setFreshness(state);
         // Losing a healthy stream re-arms the counts loop immediately with one read, so the fallback starts from the truth
         // rather than from the last number the stream delivered. A tab that *starts* degraded does not: its mount read is
-        // already that read, and re-reading on every retry would be a poll under another name.
-        if (wasHealthy && state !== "live") void countsReader.current?.refresh();
+        // already that read, and re-reading on every retry would be a poll under another name. A **planned close** (a
+        // rotation) is not a loss either: the vector is durable and the reattach compares it, so it reads nothing here.
+        if (wasHealthy && state !== "live" && !detail.plannedClose) void countsReader.current?.refresh();
       },
       isVisible: () => document.visibilityState === "visible",
       watchVisibility: (listener) => {

@@ -15,7 +15,7 @@
 //   - a 409 is the ledger refusing a different judgement of an item it has already closed. The same rule applies: re-read,
 //     do not retry blindly. 400 is the relay refusing a malformed body, and there a corrected retry is the right move.
 
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -73,6 +73,9 @@ export function TaskItemForm({
 }: TaskItemFormProps) {
   const [ownNote, setOwnNote] = useState("");
   const [busy, setBusy] = useState(false);
+  // The guard a click reads is this ref, not `busy` state: two clicks can arrive in the same tick, before React has rendered
+  // the disabled control, and the second one must not become a second POST of the same receipt.
+  const busyRef = useRef(false);
   const inputId = useId();
   const isQuestion = item.kind === "question";
   const inactive = disabled || busy;
@@ -87,6 +90,8 @@ export function TaskItemForm({
   };
 
   const respond = async (decline: boolean) => {
+    if (busyRef.current || disabled) return;
+    busyRef.current = true;
     setBusy(true);
     onSendingChange?.(true);
     onNotice(decline ? "Declining…" : "Sending…");
@@ -115,6 +120,7 @@ export function TaskItemForm({
       onNotice(`${failure(error)} Refresh to check the Task before retrying.`);
       // The caller re-reads so a resolved item is not offered again; this control is re-enabled in case it is still open.
       onFailed();
+      busyRef.current = false;
       setBusy(false);
     } finally {
       // The request is over either way. The form's own disabled state on success is the receipt's business, not this guard's.
@@ -124,7 +130,7 @@ export function TaskItemForm({
 
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (inactive) return;
+    if (inactive || busyRef.current) return;
     const text = responseText;
     // A question needs an answer. A report's note is optional: the same route's `{decline:true}` is what an empty review
     // means, exactly as the legacy workspace sends it.
@@ -167,7 +173,7 @@ export function TaskItemForm({
         <Button
           disabled={inactive}
           onClick={() => {
-            if (inactive) return;
+            if (inactive || busyRef.current) return;
             // Declining is the owner's explicit "nothing to send". A numbered note is text this route would discard, so it
             // is named instead of being thrown away with the decline.
             if (declineBlocked) {

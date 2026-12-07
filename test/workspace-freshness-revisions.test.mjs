@@ -258,6 +258,56 @@ test('every visible Task mutation moves its topic exactly once, and bookkeeping 
   assert.equal(heard.filter(entry => entry.topics.includes(INBOX_TOPIC)).length, inbox, 'and one per Inbox change');
 });
 
+test('a settle replay announces a delivery only when it actually stamps one', async t => {
+  // The replay of a settle is a no-op *by receipt* - it repeats no outward effect and is answered by what the first attempt
+  // recorded. But its evidence is still written: a delivery item that is not yet stamped is stamped by the replay, and that
+  // is a visible change (the Task detail stops saying "delivery not confirmed"). So the rule is the durable one - announce
+  // when a row moved, announce nothing when it did not - and this asserts both halves of it, because "bump on replay" would
+  // be a spurious frame and "never bump on replay" was a missed one.
+  const { feed, heard } = recordingFeed();
+  const harness = await createTaskLedgerHarness(t, { feed });
+  const store = harness.store;
+  const scope = harness.scope;
+  const revisions = () => openRevisions(store.db).read(OWNER);
+
+  const taskId = harness.createTask({ key: 'create-replay-settle' });
+  const claimed = harness.claim();
+  const executionId = claimed.execution_id;
+  assert.equal(store.recordAdmission({ taskId, executionId, submissionId: 'submission-1', now: T0 }), true);
+  const item = store.park({
+    taskId, executionId, kind: 'question', title: 'Which bin?', body: 'Which bin?',
+    key: 'i-replay', submissionId: 'submission-1', now: T0,
+  });
+  assert.equal(store.respond(scope, item.itemId, 'The green one', T0).status, 'answered');
+  assert.equal(harness.items(taskId)[0].delivered_at, null, 'the answer is queued and nothing has proved a delivery');
+
+  // The resume and the settlement. The settle names no delivered item, so it moves the list only.
+  assert.equal(harness.claim().execution_id, executionId);
+  assert.equal(store.recordAdmission({ taskId, executionId, submissionId: 'submission-2', now: T0 }), true);
+  const settled = store.settle({ taskId, executionId, outcome: 'failed', summary: 'stopped', key: 's-1', submissionId: 'submission-2', now: T0 });
+  assert.equal(settled.status, 'failed');
+  const before = { ...revisions() };
+  const heardBefore = heard.length;
+
+  // A replay that carries the delivery: it stamps the still-undelivered item, so it moves `tasks` and `inbox` in this commit.
+  // Before the fix this wrote the row and announced nothing, so the open tab kept saying "delivery not confirmed" until its
+  // next fallback tick.
+  assert.deepEqual(
+    store.settle({ taskId, executionId, outcome: 'failed', summary: 'stopped', key: 's-1', submissionId: 'submission-2', deliveredItems: [item.itemId], now: T0 + 1 }),
+    settled,
+  );
+  assert.notEqual(harness.items(taskId)[0].delivered_at, null, 'the replay recorded the delivery it carried');
+  assert.deepEqual(revisions(), { ...before, tasks: before.tasks + 1, inbox: before.inbox + 1 });
+  assert.deepEqual(heard.at(-1), { scope: OWNER, topics: [TASKS_TOPIC, INBOX_TOPIC] });
+  assert.equal(heard.length, heardBefore + 1, 'exactly one announcement for the row the replay moved');
+
+  // And a replay that stamps nothing changed nothing: no revision, no frame. This is the half that keeps a retried settle
+  // from being traffic.
+  store.settle({ taskId, executionId, outcome: 'failed', summary: 'stopped', key: 's-1', submissionId: 'submission-2', deliveredItems: [item.itemId], now: T0 + 2 });
+  assert.deepEqual(revisions(), { ...before, tasks: before.tasks + 1, inbox: before.inbox + 1 });
+  assert.equal(heard.length, heardBefore + 1, 'a replay that stamped nothing announced nothing');
+});
+
 test('excluded bookkeeping and reads move nothing at all', async t => {
   const { feed, heard } = recordingFeed();
   const harness = await createTaskLedgerHarness(t, { feed });

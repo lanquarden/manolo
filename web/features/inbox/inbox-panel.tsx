@@ -378,6 +378,24 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
   const sequence = useRef(0);
   // State is for rendering; the guard a handler reads is the ref, because two clicks can arrive before a re-render.
   const verifyRef = useRef(false);
+  // ...and so is the in-flight guard: `pending` is for the form's disabled control, `pendingRef` is what actually refuses a
+  // second POST of the same receipt when both clicks land in one tick.
+  const pendingRef = useRef(false);
+  // Whether this panel is the tab the owner is looking at, readable from a promise continuation, plus the controller of the
+  // reads it has in flight: hiding the pane aborts them, so a hidden Inbox issues no read at all.
+  const visibleRef = useRef(visible);
+  const readAbort = useRef<AbortController | null>(null);
+  const markedDirty = useRef(false);
+  useEffect(() => {
+    visibleRef.current = visible;
+    if (!visible) {
+      readAbort.current?.abort();
+      readAbort.current = null;
+      markedDirty.current = true;
+      return;
+    }
+    readAbort.current ??= new AbortController();
+  }, [visible]);
   const questionsHeadingId = useId();
   const reportsHeadingId = useId();
   const notesHeadingId = useId();
@@ -432,38 +450,54 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
     setLoading(false);
   }, []);
 
-  const load = useCallback(async ({ silent = false, background = false }: { silent?: boolean; background?: boolean } = {}) => {
+  const load = useCallback(async ({ silent = false, background = false }: { silent?: boolean; background?: boolean } = {}): Promise<boolean> => {
+    // A pane the owner is not looking at issues nothing: the fallback tick, a stream invalidation and the re-read after a
+    // mutation all belong to the panel on screen. Hiding it marks it, so its next entry reads once.
+    if (!visibleRef.current) {
+      markedDirty.current = true;
+      return false;
+    }
+    const signal = readAbort.current?.signal;
     const seq = ++sequence.current;
     // A background re-read (a stream invalidation, a fallback tick) changes no control state: the owner may be typing into a
     // draft, and a read that disabled the form every ten seconds would be worse than no read at all.
     if (!background) setLoading(true);
     if (!silent && !background) setStatus("Loading inbox…");
     try {
-      const payload = await workspaceRequest<unknown>(INBOX_PATH);
-      if (sequence.current !== seq) return;
+      const payload = await workspaceRequest<unknown>(INBOX_PATH, { signal });
+      if (sequence.current !== seq || signal?.aborted || !visibleRef.current) return false;
       applyInbox(parseInbox(payload), silent || background);
+      return true;
     } catch (error) {
-      if (sequence.current !== seq) return;
+      if (sequence.current !== seq || signal?.aborted || !visibleRef.current) return false;
       applyInboxError(error);
+      // A failed read is not coverage: the coordinator must read it again on the next handshake.
+      return false;
     }
   }, [applyInbox, applyInboxError]);
 
   // The stream's invalidations: a committed Task item, question or note is the whole reason to re-read, and nothing else is.
   const live = events?.healthy === true;
-  // A retained panel behind another tab is *marked*, not read, and reads once on entry: the coordinator reads what the owner
-  // is looking at, so a hidden Inbox cannot issue a GET per commit.
-  const markedDirty = useRef(false);
   useEffect(() => {
     if (!events) return;
     return events.subscribe((topics) => {
-      if (!topics.some((topic) => topic === "inbox" || topic === "questions" || topic === "notes" || topic === "tasks")) return;
-      if (!visible) {
+      if (!topics.some((topic) => topic === "inbox" || topic === "questions" || topic === "notes" || topic === "tasks")) return true;
+      if (!visibleRef.current) {
         markedDirty.current = true;
-        return;
+        // Deferred, not applied: the entry read takes it, so the coordinator may count this vector as handled.
+        return true;
       }
-      void load({ silent: true, background: true });
+      return load({ silent: true, background: true });
     });
-  }, [events, load, visible]);
+  }, [events, load]);
+
+  // A stream that is lost leaves the panel to a fallback that only polls the tab on screen: a retained panel is marked, so
+  // its next entry re-reads instead of trusting a list nobody is keeping current.
+  const wasLive = useRef(live);
+  useEffect(() => {
+    if (wasLive.current && !live) markedDirty.current = true;
+    wasLive.current = live;
+  }, [live]);
 
   // Entry/re-entry, and the shell's foreground catch-up: a panel that was marked reads once, so it never shows a card the
   // feed already said had moved.
@@ -479,7 +513,7 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
   useEffect(() => {
     if (live || !visible) return;
     const timer = setInterval(() => {
-      if (document.visibilityState !== "visible") return;
+      if (document.visibilityState !== "visible" || !visibleRef.current) return;
       void load({ silent: true, background: true });
     }, DEGRADED_INBOX_POLL_MS);
     return () => clearInterval(timer);
@@ -504,8 +538,9 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
 
   const respondQuestion = useCallback(
     async (question: Question, body: { answer: string } | { decline: true }) => {
-      if (loading || pending || verifyRef.current) return;
+      if (loading || pendingRef.current || verifyRef.current) return;
       const decline = "decline" in body;
+      pendingRef.current = true;
       setPending(true);
       setStatus(decline ? "Declining question…" : "Sending answer…");
       try {
@@ -543,10 +578,11 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
               : `${failure(error)} Review your response and try again.`
         );
       } finally {
+        pendingRef.current = false;
         setPending(false);
       }
     },
-    [loading, pending, onCountsChanged]
+    [loading, onCountsChanged]
   );
 
   const setDraft = useCallback((key: string, text: string) => {

@@ -9,7 +9,8 @@ import test from 'node:test';
 import { openInboxStore } from '../src/inbox-store.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
 import {
-  MAX_STREAMS_PER_SCOPE, MAX_WORKER_STREAMS_PER_SCOPE, WORKER_EVENTS_PATH, mintEpoch,
+  MAX_STREAMS_PER_SCOPE, MAX_WORKER_STREAMS_PER_SCOPE, STREAM_DIRTY_FRAMES_PER_SECOND, STREAM_DIRTY_WINDOW_MS,
+  WORKER_EVENTS_PATH, mintEpoch,
 } from '../src/workspace-events-contract.mjs';
 import { createStreamHub, readEventStream } from '../src/workspace-events-stream.mjs';
 import { createWorkerEvents } from '../src/workspace-events-worker.mjs';
@@ -315,6 +316,59 @@ function fakeResponse(t, { writableLength = 0 } = {}) {
   };
   return { res, written, state };
 }
+
+test('the dirty window is the design\'s four frames a second per scope, and no burst can beat it', async t => {
+  // The design approves **at most four dirty frames a second per scope**. A 100 ms window permitted ten, which is what the
+  // review caught; the window is the enforcement, so it is asserted here as a number and then measured on the hub itself.
+  assert.equal(STREAM_DIRTY_WINDOW_MS, 250);
+  assert.equal(STREAM_DIRTY_FRAMES_PER_SECOND, 4);
+
+  // A clock the test drives: the publisher's own window, not the machine's, decides how often a frame is written.
+  let now = 0;
+  let nextId = 1;
+  const pending = new Map();
+  const timers = {
+    now: () => now,
+    setTimeout(fn, ms) { const id = nextId++; pending.set(id, { at: now + ms, fn }); return id; },
+    clearTimeout(id) { pending.delete(id); },
+  };
+  const advance = ms => {
+    const target = now + ms;
+    for (;;) {
+      const due = [...pending.entries()].filter(([, entry]) => entry.at <= target).sort((a, b) => a[1].at - b[1].at);
+      if (due.length === 0) break;
+      const [id, entry] = due[0];
+      pending.delete(id);
+      now = entry.at;
+      entry.fn();
+    }
+    now = target;
+  };
+  const hub = createStreamHub({ maxPerScope: 4, maxTotal: 8, timers });
+  const { res, written } = fakeResponse(t);
+  const attached = hub.attach({ res, scope: OWNER, cursor: () => ({ tasks: 1, inbox: 0, questions: 0, notes: 0 }), epoch: 'epoch-rate-00001' });
+  assert.equal(attached.ok, true);
+  assert.equal(written.length, 1, 'the handshake');
+
+  // Twenty commits in one second: every one of them publishes, and the window turns the burst into at most four frames.
+  for (let step = 0; step < 20; step++) {
+    hub.publish(OWNER, ['tasks']);
+    advance(50);
+  }
+  const frames = written.filter(text => text.includes('"type":"dirty"'));
+  assert.ok(frames.length >= 1, 'the burst was announced');
+  assert.ok(frames.length <= STREAM_DIRTY_FRAMES_PER_SECOND,
+    `one second of commits is at most four dirty frames (${frames.length})`);
+  // And over a longer window the rate stays the design's: three seconds cannot carry more than twelve.
+  for (let step = 0; step < 60; step++) {
+    hub.publish(OWNER, ['tasks']);
+    advance(50);
+  }
+  const total = written.filter(text => text.includes('"type":"dirty"')).length;
+  assert.ok(total <= STREAM_DIRTY_FRAMES_PER_SECOND * 4,
+    `four seconds of commits is at most sixteen dirty frames (${total})`);
+  hub.closeAll('drain');
+});
 
 test('a slow reader is retired with one reset, not buffered and not a stack overflow', async t => {
   const hub = createStreamHub({ maxPerScope: 2, maxTotal: 4, maxPendingBytes: 1_000, dirtyWindowMs: 1 });

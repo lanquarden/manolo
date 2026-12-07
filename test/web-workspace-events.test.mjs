@@ -50,7 +50,7 @@ function fakeClock() {
   };
 }
 
-function harness({ visible = true, expired = false, connect } = {}) {
+function harness({ visible = true, expired = false, connect, handshakeTimeoutMs, idleTimeoutMs } = {}) {
   const clock = fakeClock();
   const baselines = [];
   const dirty = [];
@@ -59,6 +59,7 @@ function harness({ visible = true, expired = false, connect } = {}) {
   const online = new Set();
   let attempts = 0;
   const streams = [];
+  const details = [];
   const coordinator = createWorkspaceFreshness({
     connect: (signal, onFrame) => {
       attempts += 1;
@@ -79,12 +80,16 @@ function harness({ visible = true, expired = false, connect } = {}) {
           reset: reason => onFrame({ type: 'reset', reason }),
           end: () => resolve(),
         };
+        // A real `fetch` body ends when its request is aborted, so a stream that ignored the signal would let a hidden tab
+        // keep a read (and a watchdog) armed that the browser would have dropped.
+        signal.addEventListener('abort', () => resolve(), { once: true });
         streams.push(stream);
       });
     },
-    onBaseline: reason => baselines.push(reason),
+    // The readers answer that they applied what they read, which is what makes a vector count as covered.
+    onBaseline: reason => { baselines.push(reason); return true; },
     onDirty: topics => dirty.push([...topics]),
-    onStateChange: state => states.push(state),
+    onStateChange: (state, detail) => { states.push(state); details.push({ state, ...detail }); },
     isVisible: () => visible,
     watchVisibility: listener => { visibility.add(listener); return () => visibility.delete(listener); },
     watchOnline: listener => { online.add(listener); return () => online.delete(listener); },
@@ -93,10 +98,12 @@ function harness({ visible = true, expired = false, connect } = {}) {
     dirtyWindowMs: DIRTY_WINDOW_MS,
     initialBackoffMs: 1_000,
     maxBackoffMs: 60_000,
+    ...(handshakeTimeoutMs !== undefined && { handshakeTimeoutMs }),
+    ...(idleTimeoutMs !== undefined && { idleTimeoutMs }),
     timers: clock,
   });
   return {
-    coordinator, clock, baselines, dirty, states, streams, attempts: () => attempts,
+    coordinator, clock, baselines, dirty, states, details, streams, attempts: () => attempts,
     show() { visible = true; for (const listener of [...visibility]) listener(); },
     hide() { visible = false; for (const listener of [...visibility]) listener(); },
     // Browsers fire `online` when connectivity returns; the shell passes it through unchanged.
@@ -189,7 +196,7 @@ test('a healthy stream: one baseline, coalesced dirty batches, one trailing batc
   assert.equal(run.attempts(), 1, 'no reconnect while the stream is open');
 });
 
-test('a rotation costs one batch, not three, and the handshake that follows reads nothing', async () => {
+test('an unchanged rotation costs no read at all, and the handshake that follows adds none', async () => {
   const run = harness();
   run.coordinator.start();
   await run.clock.advance(0);
@@ -197,15 +204,18 @@ test('a rotation costs one batch, not three, and the handshake that follows read
   await run.clock.advance(0);
   assert.deepEqual(run.baselines, ['ready']);
 
-  // The server's planned close: a reset that names the rotation, then the socket ending. A reset is not itself a read any
-  // more - the catch-up read happens once, when the stream is known to have ended.
+  // The server's planned close: a reset that names the rotation, then the socket ending. Neither is a read: the vector is
+  // durable and the epoch is unchanged, so the handshake that follows is what decides whether the tab is behind. Reading at
+  // the close is what the review measured as two counts reads and two detail GETs for one rotation that changed nothing.
   run.streams[0].reset('rotate');
   await run.clock.advance(0);
   assert.deepEqual(run.baselines, ['ready'], 'a reset reads nothing by itself');
   run.streams[0].end();
   await run.clock.advance(0);
-  assert.deepEqual(run.baselines, ['ready', 'reconnect'], 'exactly one catch-up read for the closed stream');
+  assert.deepEqual(run.baselines, ['ready'], 'and a planned close reads nothing either');
   assert.equal(run.states.at(-1), 'degraded');
+  assert.deepEqual(run.details.at(-1), { state: 'degraded', plannedClose: true },
+    'and it says the close was planned, so the shell re-arms nothing');
 
   // The tab reattaches at once, because a rotation is a planned close rather than a failure.
   await run.clock.advance(60);
@@ -213,8 +223,9 @@ test('a rotation costs one batch, not three, and the handshake that follows read
   run.streams[1].ready({ tasks: 1 });
   await run.clock.advance(0);
   assert.equal(run.coordinator.healthy(), true);
-  // The handshake reports the vector this tab has just read, in the same epoch: nothing committed, so nothing is re-read.
-  assert.deepEqual(run.baselines, ['ready', 'reconnect'], 'the handshake adds no second read after a rotation');
+  // The handshake reports the vector this tab already has, in the same epoch: nothing committed, so nothing is read. An
+  // unchanged rotation therefore costs **zero** reads - not one, and not three.
+  assert.deepEqual(run.baselines, ['ready'], 'an unchanged rotation reads nothing at all');
 });
 
 test('a handshake over a changed vector reads once, and a new epoch always does', async () => {
@@ -224,14 +235,15 @@ test('a handshake over a changed vector reads once, and a new epoch always does'
   run.streams[0].ready({ tasks: 1 });
   await run.clock.advance(0);
 
-  // A commit landed while the stream was closing, so the vector the tab read against is behind the one the handshake reports.
+  // A commit landed while the stream was closing, so the vector the tab holds is behind the one the handshake reports: the
+  // handshake reads it once, and the planned close itself still read nothing.
   run.streams[0].reset('rotate');
   run.streams[0].end();
   await run.clock.advance(0);
   await run.clock.advance(60);
   run.streams[1].ready({ tasks: 2 });
   await run.clock.advance(0);
-  assert.deepEqual(run.baselines, ['ready', 'reconnect', 'ready'], 'a missed commit is read once on the handshake');
+  assert.deepEqual(run.baselines, ['ready', 'ready'], 'a missed commit is read once, by the handshake');
 
   // A restart discards the cursor: the read belongs to the handshake that knows the new epoch's vector, and there is one.
   const fresh = harness();
@@ -248,6 +260,68 @@ test('a handshake over a changed vector reads once, and a new epoch always does'
   fresh.streams[1].ready({ tasks: 1 });
   await fresh.clock.advance(0);
   assert.deepEqual(fresh.baselines, ['ready', 'reset'], 'a new epoch is a fresh baseline, once');
+});
+
+test('coverage is a read that was applied, not one that was dispatched', async () => {
+  // A read that failed leaves this tab without that state. If the coordinator remembered the dispatch, the next rotation
+  // would compare equal and skip the read - and the tab would sit on a baseline it never received.
+  const clock = fakeClock();
+  const baselines = [];
+  let applied = false;
+  const streams = [];
+  const coordinator = createWorkspaceFreshness({
+    connect: (signal, onFrame) => new Promise(resolve => {
+      const stream = {
+        epoch: 'epoch-abc12345',
+        ready(revisions = { tasks: 1 }) { onFrame({ type: 'ready', epoch: this.epoch, revisions }); },
+        reset: reason => onFrame({ type: 'reset', reason }),
+        end: resolve,
+      };
+      signal.addEventListener('abort', () => resolve(), { once: true });
+      streams.push(stream);
+    }),
+    // The read is dispatched and fails: `false` says this tab does not hold that vector.
+    onBaseline: reason => { baselines.push(reason); return applied; },
+    onDirty: () => {},
+    isVisible: () => true,
+    random: () => 0.5,
+    timers: clock,
+  });
+  coordinator.start();
+  await clock.advance(0);
+  streams[0].ready({ tasks: 1 });
+  await clock.advance(0);
+  assert.deepEqual(baselines, ['ready'], 'the handshake read once');
+
+  // The rotation reports the same vector, but the tab never applied the earlier read - so it reads again.
+  streams[0].reset('rotate');
+  streams[0].end();
+  await clock.advance(0);
+  await clock.advance(60);
+  streams[1].ready({ tasks: 1 });
+  await clock.advance(0);
+  assert.deepEqual(baselines, ['ready', 'ready'], 'a read that failed is not coverage');
+
+  // The read that failed did not cover the vector, so this handshake reads again - and this time it lands.
+  applied = true;
+  streams[1].reset('rotate');
+  streams[1].end();
+  await clock.advance(0);
+  await clock.advance(60);
+  streams[2].ready({ tasks: 1 });
+  await clock.advance(0);
+  assert.deepEqual(baselines, ['ready', 'ready', 'ready'], 'a handshake after a failed read reads');
+
+  // Now that read was applied, so the next rotation over the same vector reads nothing - the saving a dispatch-based record
+  // only pretended to make.
+  streams[2].reset('rotate');
+  streams[2].end();
+  await clock.advance(0);
+  await clock.advance(60);
+  streams[3].ready({ tasks: 1 });
+  await clock.advance(0);
+  assert.deepEqual(baselines, ['ready', 'ready', 'ready'], 'a read that was applied covers its vector');
+  coordinator.stop();
 });
 
 test('a failed attach degrades, backoff grows and jitters, and a tab that was never live does not re-read', async () => {
@@ -291,7 +365,7 @@ test('a live stream that ends reads once, then falls back', async () => {
   assert.equal(run.attempts(), 2);
 });
 
-test('visibility: hidden closes the stream and keeps no loop; foreground reads once and reattaches', async () => {
+test('visibility: hidden closes the stream, drops its pending batch and keeps no loop; foreground reads once', async () => {
   const run = harness();
   run.coordinator.start();
   await run.clock.advance(0);
@@ -299,11 +373,16 @@ test('visibility: hidden closes the stream and keeps no loop; foreground reads o
   await run.clock.advance(0);
   assert.equal(run.coordinator.state(), 'live');
 
+  // A batch that was coalesced just before the tab was hidden is dropped rather than delivered: hiding is not a moment to
+  // read, and the foreground catch-up takes what mattered. Nothing is left armed behind a hidden tab.
+  run.streams[0].dirty(['tasks']);
   run.hide();
   await run.clock.advance(0);
   assert.equal(run.coordinator.state(), 'idle');
   assert.equal(run.streams[0].signal.aborted, true, 'the hidden tab closed its stream');
   assert.equal(run.clock.pendingCount(), 0, 'and holds no timer');
+  await run.clock.advance(5_000);
+  assert.deepEqual(run.dirty, [], 'the pending batch was dropped, not delivered to a tab nobody is looking at');
 
   // Nothing reconnects while it is hidden, however long that is.
   await run.clock.advance(120_000);
@@ -330,9 +409,61 @@ test('an ended sign-in stops the loop for good', async () => {
   assert.equal(run.clock.pendingCount(), 0);
 });
 
+test('a stream that never hands over a handshake degrades the tab instead of reporting it live', async () => {
+  // The relay writes `ready` as soon as its worker's own ready arrives. A response that never says anything is a proxy
+  // buffering it or a socket nobody is writing to - not a live stream - so the watchdog ends the attempt and the bounded
+  // fallback takes over.
+  const run = harness({
+    handshakeTimeoutMs: 8_000,
+    // A connect that opens and then says nothing at all.
+    connect: ({ signal }) => new Promise(resolve => { signal.addEventListener('abort', () => resolve(), { once: true }); }),
+  });
+  run.coordinator.start();
+  await run.clock.advance(0);
+  assert.equal(run.coordinator.state(), 'connecting');
+  await run.clock.advance(7_999);
+  assert.equal(run.coordinator.state(), 'connecting', 'the tab waits for the handshake it was promised');
+  await run.clock.advance(1);
+  assert.equal(run.coordinator.state(), 'degraded', 'and degrades when it never arrives');
+  assert.equal(run.coordinator.healthy(), false);
+  assert.deepEqual(run.baselines, [], 'a tab that never reached live reads nothing on the failure itself');
+  assert.deepEqual(run.details.at(-1), { state: 'degraded', plannedClose: false },
+    'and the close was not planned, so the shell re-arms its fallback');
+  // It climbs the ordinary ladder rather than the rotation's immediate reattach.
+  await run.clock.advance(1_000);
+  assert.equal(run.attempts(), 2);
+  run.coordinator.stop();
+});
+
+test('a stream that goes silent after its handshake degrades the tab, and a heartbeat keeps it live', async () => {
+  const run = harness({ idleTimeoutMs: 40_000 });
+  run.coordinator.start();
+  await run.clock.advance(0);
+  run.streams[0].ready();
+  await run.clock.advance(0);
+  assert.equal(run.coordinator.healthy(), true);
+
+  // Heartbeats are not changes, but they are proof the connection is being written to: a live stream that keeps pinging
+  // stays live however long the tab sits there.
+  for (let beat = 0; beat < 12; beat++) {
+    await run.clock.advance(10_000);
+    run.streams[0].onFrame({ type: 'ping' });
+  }
+  assert.equal(run.coordinator.healthy(), true, 'a heartbeat is enough to keep the stream live');
+  assert.deepEqual(run.dirty, [], 'and it is never a read');
+
+  // Then the frames stop: the socket is half-open, the pod froze, a proxy swallowed it. Silence for the idle limit ends the
+  // attempt, so the tab's fallback is what keeps it current.
+  await run.clock.advance(40_000);
+  assert.equal(run.coordinator.healthy(), false);
+  assert.equal(run.states.at(-1), 'degraded');
+  assert.deepEqual(run.details.at(-1), { state: 'degraded', plannedClose: false });
+  assert.equal(run.streams[0].signal.aborted, true, 'the silent attempt was aborted rather than held open');
+  run.coordinator.stop();
+});
+
 test('the degraded cadences are the design ones', () => {
-  assert.equal(DEGRADED_TASKS_POLL_MS, 5_000);
-  assert.equal(DEGRADED_INBOX_POLL_MS, 10_000);
+  assert.equal(DEGRADED_TASKS_POLL_MS, 5_000);  assert.equal(DEGRADED_INBOX_POLL_MS, 10_000);
   assert.equal(DEGRADED_COUNTS_POLL_MS, 10_000);
   // A minute of each, per visible tab: 12 Tasks reads, 6 Inbox, 6 counts.
   assert.equal(60_000 / DEGRADED_TASKS_POLL_MS, 12);

@@ -9,7 +9,8 @@
  *
  * The limits are the design's, in `workspace-events-contract.mjs`:
  *
- *  - one pending coalesced vector per subscriber, at most one dirty frame per window (a burst of commits is one frame);
+ *  - one pending coalesced vector per subscriber, at most one dirty frame per window (a burst of commits is one frame,
+ *    and the window is the design's four frames a second);
  *  - a heartbeat well inside any plausible intermediary idle window;
  *  - a rotation that ends the stream, so a long-lived tab re-authenticates instead of trusting a cookie nobody can
  *    re-check on an open request;
@@ -149,7 +150,10 @@ export function createStreamHub({
       stream.rotate = timers.setTimeout(() => end(stream, 'rotate'), rotateMs);
     };
     if (initial === undefined) begin();
-    else Promise.resolve().then(initial).then(begin, begin);
+    // A caller whose handshake cannot be built (the relay has no upstream vector to report) resolves `false`, and the
+    // stream is not given a `ready` at all: its readers end it with a `reset` instead, which is what makes a silent
+    // upstream a degraded tab rather than a live-looking one.
+    else Promise.resolve().then(initial).then(beginWhen => { if (beginWhen !== false) begin(); }, begin);
     const close = () => detach(stream);
     req?.once?.('close', close);
     res.once?.('close', close);

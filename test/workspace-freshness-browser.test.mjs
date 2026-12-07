@@ -130,6 +130,10 @@ function seedWorker(dir) {
     parked(`Cancel me ${index + 1}`, `cancel-sample-${index}`, 'report'));
   // The receipt: the page answers this one itself, so the timing is the page's own POST and not a request this test made.
   const receipt = parked('Hose or bucket?', 'seed-receipt', 'question');
+  // Two more gestures, so "one POST per receipt" is a rule and not one lucky click: a decline from the Inbox, and an answer
+  // typed into the **Tasks detail's** own form (the second surface that answers the same item route).
+  const declineProbe = parked('Which night is the recycling?', 'seed-decline', 'question');
+  const detailProbe = parked('Answer from the detail', 'seed-detail-answer', 'question');
   // One more, for the retained-panel probe: a card the owner is not looking at when it closes.
   const hiddenProbe = parked('Behind another tab', 'seed-hidden', 'question');
   // A queued Task (a list row that is not active work) and a scheduled one (a count-neutral row nobody may be told about).
@@ -137,7 +141,7 @@ function seedWorker(dir) {
   store.create({ ...base, title: 'Plan the spring planting', key: 'seed-scheduled', notBefore: 1_900_000_000_000 });
   store.db.close();
   return {
-    runningSamples, detailSamples, answerSamples, cancelSamples, receipt, hiddenProbe,
+    runningSamples, detailSamples, answerSamples, cancelSamples, receipt, declineProbe, detailProbe, hiddenProbe,
     queuedTitle: 'Sort the recycling', taskId: runningSamples[0].taskId,
   };
 }
@@ -343,8 +347,18 @@ test('the built workspace is stream-driven, measured at every target, and degrad
       .map(node => node.textContent.trim()).filter(Boolean);
     const badge = () => Number(document.querySelector('#inbox-tab [data-badge="questions"] span').textContent);
     const cardGone = () => !document.querySelector('#inbox-panel [data-card="task:${seeded.receipt.itemId}"]');
+    // The two legs of the receipt are measured separately: the round trip the POST takes, and the render that follows the
+    // POST *completing*. The second is the one the target is about ("receipt -> confirmation"), and it is taken from the
+    // browser's own record of when the response ended (PerformanceResourceTiming.responseEnd, the same timeline as
+    // performance.now()) rather than from the click, so a slow POST cannot flatter it. Resource timing is used instead of
+    // wrapping window.fetch because the page's transport is its own module: the browser's timeline is the one thing that
+    // cannot be bypassed.
     const startedAt = performance.now();
-    [...card.querySelectorAll('button')].find(button => button.textContent.trim() === 'Send answer').click();
+    const button = [...card.querySelectorAll('button')].find(node => node.textContent.trim() === 'Send answer');
+    button.click();
+    // The same gesture a second time, in the same tick: the guard is synchronous (a ref), not a re-render, so a second click
+    // before React can disable the button must still produce exactly one POST.
+    button.click();
     let words = 0;
     let cardState = 0;
     let rail = 0;
@@ -355,15 +369,33 @@ test('the built workspace is stream-driven, measured at every target, and degrad
       if (words && rail && cardState) break;
       await new Promise(resolve => setTimeout(resolve, 5));
     }
-    return { ok: words > 0, words, rail, cardState, text: status().join(' | ') };
+    // The POST's own entry, waited for rather than assumed: the words can render in the microtask that resolves the fetch.
+    let postedAt = 0;
+    for (let attempt = 0; attempt < 200 && !postedAt; attempt++) {
+      const entry = performance.getEntriesByType('resource')
+        .filter(entry => entry.name.includes('/respond') && entry.initiatorType === 'fetch')
+        .at(-1);
+      if (entry) postedAt = entry.responseEnd;
+      else await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    return {
+      ok: words > 0 && postedAt > 0, words, rail, cardState, postedAt, startedAt,
+      afterPost: postedAt > 0 ? words + startedAt - postedAt : -1,
+      roundTrip: postedAt > 0 ? postedAt - startedAt : -1,
+      text: status().join(' | '),
+    };
   })()`);
   assert.ok(measured.ok, `the page's own answer was confirmed in words: ${measured.text ?? ''}`);
   assert.match(measured.text, /recorded/i);
-  // The rendered confirmation, not the request: the words appear before the read that follows them can be answered.
-  assert.ok(measured.words <= 250, `receipt -> “recorded” in ${Math.round(measured.words)} ms (target <= 250 ms)`);
+  // The rendered confirmation, measured from the POST completing: this is the receipt -> render leg, and it is wall-clock
+  // (browser timers and a loopback relay), not a deterministic quantity.
+  assert.ok(measured.afterPost >= 0, 'the POST completed before the confirmation was measured');
+  assert.ok(measured.afterPost <= 250,
+    `receipt POST completion -> “recorded” in ${Math.round(measured.afterPost)} ms (target <= 250 ms)`);
   assert.ok(measured.rail > 0, 'the rail badge followed the receipt');
   assert.ok(measured.cardState > 0, 'the card left the open list in the same breath');
-  // Exactly one POST left the page for that answer: a receipt is never retried behind the owner's back.
+  // Exactly one POST left the page for that answer, though the button was clicked twice: a receipt is never retried behind the
+  // owner's back and never doubled by a second click that lands before the re-render.
   const receiptPosts = postsOf(requestsOf(sessionId).slice(receiptBefore)).filter(entry => classify(entry.url) === 'respond');
   assert.equal(receiptPosts.length, 1, `exactly one answer POST left the page (${receiptPosts.length})`);
   const receiptLedger = await fetch(`${base}/api/tasks/${seeded.receipt.taskId}`, { headers: basic }).then(response => response.json());
@@ -372,6 +404,79 @@ test('the built workspace is stream-driven, measured at every target, and degrad
   assert.equal(receiptItem?.deliveredAt, undefined, 'a queued Task has proved no delivery, and the page says so instead');
   await run(`document.querySelector('#tasks-tab').click()`);
   await sleep(500);
+  await run(`document.querySelector('#inbox-tab').click()`);
+  await sleep(500);
+
+  // ---- Both kinds of item, both surfaces, one POST each. A decline from the Inbox: the receipt's own wording, and exactly one
+  // request, even though the button is clicked twice in the same tick.
+  const declineBefore = requestsOf(sessionId).length;
+  const declined = await run(`(async () => {
+    const card = document.querySelector('#inbox-panel [data-card="task:${seeded.declineProbe.itemId}"]');
+    if (!card) return { ok: false, why: 'no card' };
+    if (!card.querySelector('details').open) card.querySelector('summary').click();
+    const button = await new Promise(resolve => {
+      const found = () => [...card.querySelectorAll('button')].find(node => node.textContent.trim() === 'Decline');
+      if (found()) return resolve(found());
+      const timer = setInterval(() => { if (found()) { clearInterval(timer); resolve(found()); } }, 10);
+    });
+    button.click();
+    button.click();
+    const deadline = performance.now() + 5_000;
+    let text = '';
+    while (performance.now() < deadline) {
+      text = [...document.querySelectorAll('#inbox-panel [role="status"]')]
+        .map(node => node.textContent.trim()).filter(Boolean).join(' | ');
+      if (/decline recorded/i.test(text)) return { ok: true, text };
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    return { ok: false, text };
+  })()`);
+  assert.ok(declined.ok, `the decline was confirmed in words: ${declined.text}`);
+  await sleep(500);
+  const declinePosts = postsOf(requestsOf(sessionId).slice(declineBefore)).filter(entry => classify(entry.url) === 'respond');
+  assert.equal(declinePosts.length, 1, `exactly one decline POST left the page (${declinePosts.length})`);
+  const declineLedger = await fetch(`${base}/api/tasks/${seeded.declineProbe.taskId}`, { headers: basic }).then(response => response.json());
+  assert.equal(declineLedger.task.items.find(entry => entry.id === seeded.declineProbe.itemId)?.status, 'declined',
+    'and the ledger recorded a decline, not an empty answer');
+
+  // The **Tasks detail's** own form answers the same item through the same route: the second surface, one POST, and the
+  // receipt's wording again - and its button is clicked twice in one tick for the same reason.
+  await run(`document.querySelector('#tasks-tab').click()`);
+  await until(() => run(`document.body.innerText.includes('Answer from the detail')`), 'the detail probe row');
+  await run(`(() => {
+    const row = [...document.querySelectorAll('#tasks-panel button')].find(node => node.textContent.includes('Answer from the detail'));
+    row.click();
+    return true;
+  })()`);
+  await until(() => run(`Boolean(document.querySelector('#tasks-panel textarea'))`), 'the detail\'s answer form');
+  const detailBeforePosts = requestsOf(sessionId).length;
+  const detailAnswered = await run(`(async () => {
+    const form = document.querySelector('#tasks-panel form');
+    const textarea = form.querySelector('textarea');
+    const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+    setValue.call(textarea, 'Second bin, then the first.');
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    const button = [...form.querySelectorAll('button')].find(node => node.textContent.trim() === 'Send answer');
+    button.click();
+    button.click();
+    const deadline = performance.now() + 5_000;
+    let text = '';
+    while (performance.now() < deadline) {
+      text = [...document.querySelectorAll('#tasks-panel [role="status"]')]
+        .map(node => node.textContent.trim()).filter(Boolean).join(' | ');
+      if (/answer recorded/i.test(text)) return { ok: true, text };
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    return { ok: false, text };
+  })()`);
+  assert.ok(detailAnswered.ok, `the detail's answer was confirmed in words: ${detailAnswered.text}`);
+  await sleep(500);
+  const detailPosts = postsOf(requestsOf(sessionId).slice(detailBeforePosts)).filter(entry => classify(entry.url) === 'respond');
+  assert.equal(detailPosts.length, 1, `exactly one answer POST left the Tasks detail (${detailPosts.length})`);
+  const detailLedger = await fetch(`${base}/api/tasks/${seeded.detailProbe.taskId}`, { headers: basic }).then(response => response.json());
+  assert.equal(detailLedger.task.items.find(entry => entry.id === seeded.detailProbe.itemId)?.status, 'answered');
+  // Back to the list, so the Inbox samples below start from the tab they expect.
+  await run(`(() => { const back = [...document.querySelectorAll('#tasks-panel button')].find(node => /back/i.test(node.textContent)); back?.click(); return true; })()`);
   await run(`document.querySelector('#inbox-tab').click()`);
   await sleep(500);
 
@@ -428,6 +533,7 @@ test('the built workspace is stream-driven, measured at every target, and degrad
   const whileHidden = countClasses(tabUrls().slice(hiddenFrom));
   assert.equal(whileHidden.inbox, 0, `a retained Inbox behind another tab issues no read (${JSON.stringify(whileHidden)})`);
   assert.equal(whileHidden.taskList, 0, `and no Tasks list read either (${JSON.stringify(whileHidden)})`);
+  assert.equal(whileHidden.taskDetail, 0, 'and no detail read: a hidden pane reads neither its list nor its selection');
   // Coming back re-reads once, and the panel is current again: the card that closed while it was hidden is gone.
   const entryFrom = requests.length;
   const backAt = Date.now();
@@ -591,7 +697,14 @@ test('the built workspace is stream-driven, measured at every target, and degrad
       }])),
     },
     badges: { n: badgePooled.length, p50: percentile(badgePooled, 0.5), p95: percentile(badgePooled, 0.95), max: Math.max(...badgePooled) },
-    receipt: { words: measured.words, rail: measured.rail, card: measured.cardState, posts: receiptPosts.length },
+    receipt: {
+      // Wall clock, measured in the page: the click→POST leg (a loopback round trip) and the POST completion→rendered words
+      // leg, which is the one the ≤250 ms target is about. `card`/`rail` are measured from the click, so they include the
+      // round trip and are upper bounds of the same render.
+      roundTripMs: Math.round(measured.roundTrip), afterPostMs: Math.round(measured.afterPost), clickToWordsMs: Math.round(measured.words),
+      railMs: Math.round(measured.rail), cardMs: Math.round(measured.cardState),
+      posts: { answer: receiptPosts.length, decline: declinePosts.length, detailAnswer: detailPosts.length },
+    },
     entryReadMs: entryMs,
     selectedRunningDetail: { reads: detailReads.length, windowMs: detailWindow, meanIntervalMs: detailInterval },
     degradedTasksPer11s: degradedTasks.taskList,

@@ -164,10 +164,31 @@ export function TasksPanel({
   const selectedIdRef = useRef<string | undefined>(undefined);
   const headingRef = useRef<HTMLHeadingElement | null>(null);
   const refreshRef = useRef<HTMLButtonElement | null>(null);
+  // Whether this pane is the one the owner is looking at, readable from a promise continuation that started while it was.
+  const visibleRef = useRef(visible);
+  // The controller of the reads this pane has in flight. Hiding the pane aborts them, so a hidden Tasks panel cannot finish a
+  // read and fan out the detail read behind it (the hidden GET the review found).
+  const readAbort = useRef<AbortController | null>(null);
+  // A retained panel behind another tab is *marked*, not read: one coordinator reads what the owner is looking at, and a
+  // panel that is not shown re-reads once when it is (or when the stream is lost under it - see below).
+  const markedDirty = useRef(false);
 
   useEffect(() => {
     selectedIdRef.current = selectedId;
   }, [selectedId]);
+
+  // Hiding the pane cancels what it had in flight and marks it: a panel nobody is looking at issues no read, and its next
+  // entry reads once rather than trusting a list it stopped keeping current. Nothing is left armed behind it.
+  useEffect(() => {
+    visibleRef.current = visible;
+    if (!visible) {
+      readAbort.current?.abort();
+      readAbort.current = null;
+      markedDirty.current = true;
+      return;
+    }
+    readAbort.current ??= new AbortController();
+  }, [visible]);
 
   // Applies one detail read. Like `applyList` it never calls `workspaceRequest` itself, so an effect can hand it to a
   // promise continuation. A status the owner needs to see (a cancellation receipt, a response receipt) is never cleared
@@ -198,16 +219,19 @@ export function TasksPanel({
   );
 
   const loadDetail = useCallback(
-    async (id: string, signal?: AbortSignal) => {
-      if (signal?.aborted) return;
+    async (id: string, signal?: AbortSignal): Promise<boolean> => {
+      // The detail belongs to the pane on screen: a hidden panel reads neither its list nor its selection.
+      if (signal?.aborted || !visibleRef.current) return false;
       const seq = ++detailSeq.current;
       try {
         const payload = await workspaceRequest<unknown>(`${TASKS_PATH}/${encodeURIComponent(id)}?live=1`, { signal });
-        if (detailSeq.current !== seq || signal?.aborted) return;
+        if (detailSeq.current !== seq || signal?.aborted || !visibleRef.current) return false;
         applyDetail(id, { payload });
+        return true;
       } catch (error) {
-        if (detailSeq.current !== seq || signal?.aborted) return;
+        if (detailSeq.current !== seq || signal?.aborted || !visibleRef.current) return false;
         applyDetail(id, { error });
+        return false;
       }
     },
     [applyDetail]
@@ -308,19 +332,26 @@ export function TasksPanel({
   );
 
   // A read started by a click or a poll. It sets no state before its first `await`, and the effect below starts its own
-  // read the same way, so neither renders again synchronously.
+  // read the same way, so neither renders again synchronously. It answers whether the read was **applied**: the coordinator
+  // records a vector as covered only when every reader says it landed, so a refused or aborted read is read again.
   const loadTasks = useCallback(
-    async ({ append = false, background = false }: { append?: boolean; background?: boolean } = {}) => {
+    async ({ append = false, background = false }: { append?: boolean; background?: boolean } = {}): Promise<boolean> => {
+      // A pane the owner is not looking at issues nothing.
+      if (!visibleRef.current) return false;
+      const signal = readAbort.current?.signal;
       const seq = ++listSeq.current;
       const mode: ListMode = { append, paging: !append && background && paged.current };
       const cursor = append ? cursorRef.current : undefined;
       try {
-        const list = await requestTaskList(queryFor(cursor));
-        if (listSeq.current !== seq) return;
+        const list = await requestTaskList(queryFor(cursor), { signal });
+        if (listSeq.current !== seq || signal?.aborted || !visibleRef.current) return false;
         applyList({ list }, mode);
+        return true;
       } catch (error) {
-        if (listSeq.current !== seq) return;
+        if (listSeq.current !== seq || signal?.aborted || !visibleRef.current) return false;
         applyList({ error }, mode);
+        // A failed read is not coverage: the next handshake reads it again rather than believing a dispatch.
+        return false;
       }
     },
     [applyList, queryFor]
@@ -354,23 +385,29 @@ export function TasksPanel({
   // re-reads the first page it shows. The 4 s active-work poll that used to run here is gone with it - the reason it
   // existed (a list that could not hear about a child's claim) is the reason the stream exists.
   const live = events?.healthy === true;
-  // A retained panel behind another tab is *marked*, not read: one coordinator reads what the owner is looking at, and a
-  // panel that is not shown re-reads once when it is. That keeps a hidden Tasks panel from issuing a list GET per commit.
-  const markedDirty = useRef(false);
   useEffect(() => {
     if (!events) return;
     return events.subscribe((topics) => {
-      if (!topics.includes("tasks")) return;
-      if (!visible) {
+      if (!topics.includes("tasks")) return true;
+      if (!visibleRef.current) {
         markedDirty.current = true;
-        return;
+        // Deferred, not applied: the entry read will take it, so the coordinator may treat this vector as handled.
+        return true;
       }
-      void loadTasks({ background: true });
-      // Only the selected detail is re-read about a Task topic, and only while it is on screen: the stream carries no IDs.
-      const selected = selectedIdRef.current;
-      if (selected) void loadDetail(selected);
+      // **One** reader for the selected detail: the list read below re-reads it in `applyList` when it answers, so asking for
+      // the detail here too would be two GETs of the same Task for one batch (the duplicate the review measured).
+      return loadTasks({ background: true });
     });
-  }, [events, loadDetail, loadTasks, visible]);
+  }, [events, loadTasks]);
+
+  // A stream that is lost leaves this panel to a fallback that only polls the panel on screen, so a retained one would
+  // otherwise sit on a list nobody was keeping current. Marking it here is what "refresh a retained panel that was never
+  // explicitly marked" means in practice: it reads once on entry, and never while hidden.
+  const wasLive = useRef(live);
+  useEffect(() => {
+    if (wasLive.current && !live) markedDirty.current = true;
+    wasLive.current = live;
+  }, [live]);
 
   // Entry/re-entry, and the foreground catch-up the shell fans out as a whole-vector invalidation: a panel that was marked
   // reads once, so it never shows a list it was already told had moved.
@@ -378,9 +415,7 @@ export function TasksPanel({
     if (!visible || !markedDirty.current) return;
     markedDirty.current = false;
     void loadTasks({ background: true });
-    const selected = selectedIdRef.current;
-    if (selected) void loadDetail(selected);
-  }, [visible, loadDetail, loadTasks]);
+  }, [visible, loadTasks]);
 
   // One poll, two duties. While the stream is healthy there is none: a visible tab relies on invalidations, and a tab that
   // has active work is no exception. Without a stream - missing, refused, disconnected - the panel falls back to the
@@ -391,6 +426,9 @@ export function TasksPanel({
     let timer: ReturnType<typeof setTimeout>;
     function schedule() {
       timer = setTimeout(async () => {
+        // The tick belongs to the pane on screen: a timer that outlived a hide (or one that fires just as the owner leaves)
+        // issues nothing, and `loadTasks` refuses a hidden pane anyway.
+        if (stopped || !visibleRef.current) return;
         await loadTasks({ background: true });
         if (!stopped) schedule();
       }, DEGRADED_TASKS_POLL_MS);

@@ -12,12 +12,12 @@
  * holding an open request for a credential it can no longer check.
  */
 import {
-  MAX_WORKER_STREAMS, MAX_WORKER_STREAMS_PER_SCOPE, STREAM_DIRTY_WINDOW_MS, STREAM_HEARTBEAT_MS, STREAM_ROTATE_MS,
+  MAX_WORKER_STREAMS, MAX_WORKER_STREAMS_PER_SCOPE, STREAM_HEARTBEAT_MS, STREAM_ROTATE_MS, WORKER_DIRTY_WINDOW_MS,
 } from './workspace-events-contract.mjs';
 import { createStreamHub } from './workspace-events-stream.mjs';
 
 export function createWorkerEvents({
-  feed, revisions, heartbeatMs = STREAM_HEARTBEAT_MS, rotateMs = STREAM_ROTATE_MS, dirtyWindowMs = STREAM_DIRTY_WINDOW_MS,
+  feed, revisions, heartbeatMs = STREAM_HEARTBEAT_MS, rotateMs = STREAM_ROTATE_MS, dirtyWindowMs = WORKER_DIRTY_WINDOW_MS,
   timers,
 }) {
   const hub = createStreamHub({

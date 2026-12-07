@@ -62,10 +62,21 @@ Frames are Server-Sent Events with one `data:` line of JSON, and the whole schem
 - **Planned close.** About one heartbeat every 10 s, and a rotation that ends the stream within 55 s so a cookie that was
   revoked while the request was open is re-checked (the relay also re-reads its session on every heartbeat). The tab
   re-authenticates by reconnecting; nothing trusts an open request forever.
-- **Bounded.** One pending coalesced vector per subscriber (at most one dirty frame per 100 ms per scope), frames under
-  2 KiB, and a reader that falls behind is retired with `reset` instead of buffered - the retirement frame is written even
-  though the socket is already over its bound, so a slow consumer can never make the writer recurse. Every dirty frame
-  carries the whole vector, so a tab that missed one still converges.
+- **An upstream has to prove it is alive.** Two watchdogs on the relay, both ending the same way (`reset(upstream)`, then the
+  browser's own backoff): a worker that has not written its `ready` inside 1.5 s is *stalled*, and a worker that has written
+  nothing - no frame, no heartbeat - for three heartbeats is *silent*. Neither becomes a `ready` for the tab. This is the
+  difference between a degraded tab and an empty one: a handshake over a worker that never answered would have carried a
+  zero vector, told every tab "nothing has ever changed", and switched the bounded fallback off.
+  The browser holds the same line from its own side: a handshake that has not arrived in 8 s and a stream that has said
+  nothing for 40 s both end the attempt and degrade the tab. `ready` therefore always means a worker said so, and `live`
+  always means something is still arriving.
+- **Bounded.** One pending coalesced vector per subscriber, frames under 2 KiB, a reader that falls behind retired with
+  `reset` instead of buffered (the retirement frame is written even though the socket is already over its bound, so a slow
+  consumer can never make the writer recurse), and **at most four dirty frames a second per scope** on the browser-facing
+  stream: the relay's coalescing window is `250 ms`, and the worker's internal hop coalesces per tick rather than adding a
+  second window of its own. That split is deliberate - two 250 ms windows in front of the browser's 500 ms batch is a full
+  second of budget before a read leaves - and it is why the measured commit-to-render p95 below is 781 ms rather than
+  something a target cannot hold. Every dirty frame carries the whole vector, so a tab that missed one still converges.
 - **Refusals.** Capacity is `429` with `retry-after`, never a 5xx (which reads as an outage) and never a 401 (which reads
   as a sign-in problem). A relay without the route answers `404`, a skewed worker `503`: all three are degradation.
 
@@ -77,19 +88,26 @@ One coordinator per tab, in `web/features/workspace/events.ts`, created by the s
   scheduled: a commit produces a frame, and the frame produces at most one batch of reads per **500 ms** (with one trailing
   batch). The shell exposes the coordinator's state as `data-freshness` on the workspace root, which is what the browser
   fixture asserts against.
-- **The revision vector decides, not the calendar.** The tab remembers the epoch and the vector its data corresponds to. A
-  rotation (a planned close) costs **one** catch-up batch, not three: the reset itself reads nothing, the close reads once,
-  and the handshake that follows reports the same vector in the same epoch, so it asks for nothing. A reset that is *not* a
-  planned close - a restart, an overflow, a retired slow reader, a frame this build does not speak - discards the cursor,
-  and the next handshake reads exactly once. A vector that moved while the stream was closed is read once.
+- **The revision vector decides, not the calendar.** The tab remembers the epoch and the vector its data corresponds to,
+  and it records that vector only when the readers report their read was **applied** - a failed read is not coverage. A
+  rotation (a planned close) therefore costs **no read at all**: the reset reads nothing, the close reads nothing, and the
+  handshake that follows reports the same vector in the same epoch, so it asks for nothing. A vector that moved while the
+  stream was closed is read once, by that handshake; a reset that is *not* a planned close - a restart, an overflow, a
+  retired slow reader, a frame this build does not speak - discards the cursor and the next handshake reads once.
 - `dirty` topics go to the readers that render them: the sidebar counts, the Tasks list and its selected detail, and the
-  Inbox panel. A **retained panel that is not the shown tab is marked, not read**: it issues nothing on a commit and reads
-  once when the owner comes back. The rail is always on screen, so its counts still follow the commit.
+  Inbox panel. The selected detail has exactly **one** reader per batch: the list read re-reads it when it answers, so a
+  commit is one list GET and one detail GET, never two of either. A **retained panel that is not the shown tab is marked,
+  not read**: it issues nothing on a commit and reads once when the owner comes back. A panel that was never marked and
+  loses the stream under it is marked at that moment, because the fallback only polls the panel on screen. Hiding a pane
+  cancels what that pane had in flight, and a hidden pane issues no read at all - neither its list, nor its detail, nor the
+  counts, and not the batch that was already coalesced when the tab was hidden.
+- The rail is always on screen, so its counts still follow the commit - and it reads nothing while the document is hidden.
 - `reset`, a reconnect, a foreground or an `online` event is **one** catch-up read of what the tab shows, then a reattach.
   A stream that ends without ever having been live (a relay in front of a stopped worker answers `200` and a `reset`) reads
-  **nothing** on any of its attempts and climbs the retry ladder: the attempt counter advances on every stream that was not
-  a planned rotation, so twenty seconds of an unreachable worker is a handful of attempts and zero reads, not twenty of
-  each.
+  **nothing** on any of its attempts and climbs the retry ladder: twenty simulated seconds of a stopped worker is exactly
+  **five** attempts (t = 0, 1, 3, 7 and 15 s, doubling from 1 s with no jitter), each one a `200` carrying one `reset`, and
+  **zero** baseline reads. That number is asserted against the browser's own parser in
+  `test/workspace-freshness-relay.test.mjs`, which is what makes it a measurement rather than an inference.
 - Without a stream - missing, refused, disconnected - the tab degrades to the bounded fallback: **5 s** Tasks, **10 s**
   Inbox and counts while it is visible, **nothing** while it is hidden, with an attempt ladder that starts at 1 s and backs
   off (with jitter) to 60 s. A tab that has never been live does not re-read on each failed attempt; the fallback cadence is
@@ -108,27 +126,54 @@ replayed, and a Chat-origin answer never says a Task was queued.
 `test/workspace-freshness-browser.test.mjs` drives the built Next export against a real relay and a real worker in headless
 Chrome, with one owner, one agent and a ledger the test seeds. It is opt-in
 (`MANOLO_NEXT_WORKSPACE_DIR=web/out`) and synthetic throughout: no owner data, no deployment, no credential that is not
-generated in the test. The last measured run on this branch:
+generated in the test. It prints the whole sample set as a diagnostic, so these numbers can be checked rather than believed.
 
-| Target (from the design) | Measured |
-| --- | --- |
-| Receipt → rendered confirmation **≤ 250 ms** | **39 ms** for the words, the rail badge and the card to all follow one answer; exactly **1** answer POST |
-| Committed external change → rendered UI **≤ 1 s p95, ≤ 2 s max** | **25 samples**: p50 719 ms, **p95 725 ms**, max 727 ms, across the Tasks list (10), the Inbox card for an answer (7) and for a cancel (7), and the selected detail (1) |
-| Badge (rail counts) **≤ 1 s p95** | **17 samples**: p50 712 ms, p95 718 ms, max 718 ms |
-| Idle steady state: **zero** routine list/count/Inbox GETs | **60 s** with `data-freshness=live` at both ends: 0 list, 0 detail, 0 counts, 0 Inbox, 0 stream GETs |
-| Selected running detail **≤ 1 s** (this slice keeps the poll) | 6 reads in 6.0 s, i.e. the 1 s poll and its 60/min cap |
-| Entry/re-entry of a retained panel **≤ 1 s** | a commit while the panel was hidden issued **0** reads; switching back re-read once in **4 ms** |
-| Degraded **≤ 6 s** Tasks, **≤ 12 s** Inbox/badges | 2 Tasks reads and 1 counts read per 11 s; 1 Inbox read per 11 s while that panel is shown; 0 list and 0 Inbox reads while neither is |
-| Fallback stops after recovery | 0 list, 0 counts, 0 Inbox reads in the 11 s after the stream came back |
-| Drain | the tab kept its last data and its DOM without a reload, and retried the stream |
+What each number **covers**, because the difference matters:
 
-What the numbers depend on: a loopback worker and relay on one machine (every GET well inside 250 ms), a 500 ms batch
-window, the relay's 100 ms dirty window, and a rotation kept out of the measurement windows (180 s in the fixture). The
-25-sample p95 is a p95 of *this* fixture, not a promise about a phone on a slow network; the design's numbers are the
-targets, and these are what one honest run of the fixture measured.
+- *committed external change → rendered DOM* is measured from the moment the mutating `POST` **completed** to the moment the
+  rendered element the owner would see actually held the new state. The commit happens inside that POST, so this is an upper
+  bound of commit-to-render, and it includes the relay's coalescing window, the browser's batch window, the JSON read and the
+  render. It is **wall clock** on a loopback fixture: repeatable in shape, not a deterministic quantity.
+- *receipt → confirmation* is measured twice, separately: the page's own `POST` round trip (click → response end, from the
+  browser's `PerformanceResourceTiming`), and then response end → the rendered words "recorded". The second is the leg the
+  ≤250 ms target is about. Also wall clock.
+- *idle*, *degraded* and *read counts* are counts of requests the browser actually made, classified by route. Those are
+  deterministic properties of the code, not timings.
+- The rotation cost, the retry ladder, the four-frames-a-second cap, the watchdogs and every store-level rule are asserted
+  **deterministically** (fake clocks, injected streams, direct stores) in `test/web-workspace-events.test.mjs`,
+  `test/workspace-freshness-relay.test.mjs`, `test/workspace-freshness-stream.test.mjs` and
+  `test/workspace-freshness-revisions.test.mjs` - no browser, no sleep, no wall clock.
+
+The last measured run on this branch (loopback worker and relay on one machine, every GET well inside 250 ms):
+
+| Target (from the design) | Measured | What the number covers |
+| --- | --- | --- |
+| Receipt → rendered confirmation **≤ 250 ms** | **32 ms** from the answer `POST` completing to the words "Answer recorded"; the round trip itself was **13 ms**; the rail badge followed in **51 ms** and the card left in **45 ms** (both measured from the click, so they include the round trip) | wall clock, response end → rendered words |
+| Committed external change → rendered UI **≤ 1 s p95, ≤ 2 s max** | **25 samples**: p50 **771 ms**, **p95 781 ms**, max **784 ms** - Tasks list (10), Inbox card for an answer (7) and for a cancel (7), selected detail (1) | wall clock, POST completion → rendered DOM |
+| Badge (rail counts) **≤ 1 s p95** | **17 samples**: p50 766 ms, p95 **773 ms**, max 773 ms | wall clock, POST completion → rendered badge |
+| Idle steady state: **zero** routine list/count/Inbox GETs | **60 s** with `data-freshness=live` at both ends: 0 list, 0 detail, 0 counts, 0 Inbox, 0 stream GETs | counted requests |
+| Selected running detail **≤ 1 s** (this slice keeps the poll) | 11 reads in 12.0 s: a mean interval of **1 091 ms**, inside the design's 60/min cap | counted requests over a window |
+| Entry/re-entry of a retained panel **≤ 1 s** | a commit while the panel was hidden issued **0** reads; switching back re-read once in **3 ms** | counted requests; wall clock for the entry |
+| Degraded **≤ 6 s** Tasks, **≤ 12 s** Inbox/badges | 2 Tasks reads, 1 counts read and 1 Inbox read per 11 s while those panels are shown; 0 list and 0 Inbox reads while neither is, with the rail's counts at 1 per 11 s | counted requests |
+| Fallback stops after recovery | 0 list, 0 counts, 0 Inbox reads in the 15 s after the stream came back (one reattach attempt) | counted requests |
+| Drain | the tab kept its last data and its DOM without a reload, degraded, and reattached | counted requests |
+| One POST per receipt, both item kinds, both surfaces | **1** answer POST from the Inbox, **1** decline POST from the Inbox, **1** answer POST from the Tasks detail's own form - each button clicked **twice in the same tick** | counted requests; the ledger's item status is asserted beside it |
 
 Two costs are deliberately *not* in the table: a worker restart or an overflow reads one fresh baseline (rare, and
-correct), and the selected running Task's 1 s detail read is the poll this slice keeps on purpose.
+correct), and the selected running Task's 1 s detail read is the poll this slice keeps on purpose. A rotation costs nothing
+when the vector did not move and one batch when it did - both proven deterministically, and neither is inside the 60 s idle
+window (the fixture's rotation is 180 s).
+
+### What this run does *not* cover
+
+- **One machine, loopback, synthetic.** The fixture's relay and worker are in-process neighbours; a phone on a slow network
+  adds the round trip to every number above. The design's numbers are the targets; these are what one honest run of the
+  fixture measured.
+- **No gateway.** Nothing here went through Envoy, an OIDC policy or any intermediary that could buffer or time out the
+  stream. The watchdogs are what a buffering proxy now produces (a degraded tab, not a silent one); they are not a
+  substitute for the staging checks below.
+- **No owner data, no deployment, no live browser session.** The Chrome is headless, the ledger is seeded by the test, and
+  every credential in it is generated by the test.
 
 ## Fallback and compatibility
 
@@ -154,7 +199,11 @@ therefore cannot be staged in place:
    process.
 
 A partial rollout of this slice is safe but not useful: the browser on the previous UI has no stream client, and the new UI
-against an old relay degrades to its polling fallback.
+against an old relay degrades to its polling fallback. **Matched rollout is required, and not only for the UI**: the
+revision publishers live in `src/task-store.mjs`, `src/task-wait.mjs`, `src/inbox-store.mjs` and `src/relay-store.mjs`, the
+routes in `src/worker.mjs` and `src/relay.mjs`, and the contract module - all of them inside the backend fingerprint - so the
+relay, the worker and the bundled workspace must ship as **one image**, and a signed UI-only activation is *not* available
+for this change. Nothing here has been rolled out, staged or activated.
 
 ### Before any deployment: gateway checks (not run in this Task)
 
@@ -162,12 +211,16 @@ The relay sits behind an Envoy HTTPRoute with an OIDC SecurityPolicy. Git and CI
 long-lived response, so a deployment should first verify, against a loopback or an authorized staging gateway:
 
 - **flush** - response headers and the first `ready` frame reach the client promptly, and a `dirty` frame arrives without
-  buffering;
+  buffering (a gateway that buffers shows up as the browser's 8 s handshake watchdog firing: a degraded tab, not a silent
+  one);
 - **idle** - a heartbeat every 10 s keeps the connection alive for longer than any configured idle timeout;
 - **disconnect** - closing the browser aborts the relay's upstream request (the worker sees its subscription end);
 - **auth at reconnect** - the rotation's reconnect is re-authenticated, and a revoked cookie ends the stream instead of
   continuing to deliver frames;
-- **drain** - a relay restart or worker update closes streams with `reset`/`503` rather than holding the listener open.
+- **drain** - a relay restart or worker update closes streams with `reset`/`503` rather than holding the listener open;
+- **fallback** - a stream the gateway refuses (a challenge page, a 502, a buffered 200) leaves the workspace on its bounded
+  polling cadence with its data intact, rather than on an empty view.
 
-None of that was run for this change: this Task used loopback fixtures and a local headless browser only, and made no
-change to home-ops, staging or any deployment.
+**None of that was run for this change.** This Task used loopback fixtures and a local headless browser only: no staging
+gateway, no deployment, no activation, and no live owner session. The checks above are the ones a deployment still needs,
+written down here so that "it works on loopback" is not mistaken for "the gateway carries it".

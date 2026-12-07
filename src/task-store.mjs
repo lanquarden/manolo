@@ -672,13 +672,16 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
     // Delivery is recorded only from the child's own durable receipt for that item. A settle can land while the answer is
     // still queued, so the settle alone proves nothing about delivery; the outcome is recorded either way, and the two
     // facts never collapse into one. The accepted finish may already have cleared the resume slot, so the receipt is
-    // matched against this Task's items, not only the current resume slot.
+    // matched against this Task's items, not only the current resume slot. It answers how many rows it actually stamped: a
+    // call that moved nothing changed nothing, and the feed is told about rows that moved, never about a call that was made.
     const stampDeliveries = () => {
-      if (!task || task.execution_id !== executionId) return;
+      if (!task || task.execution_id !== executionId) return 0;
+      let stamped = 0;
       for (const itemId of deliveredItems) {
-        db.prepare(`UPDATE task_inbox_items SET delivered_at=? WHERE id=? AND task_id=? AND delivered_at IS NULL`)
-          .run(iso(now), itemId, taskId);
+        stamped += db.prepare(`UPDATE task_inbox_items SET delivered_at=? WHERE id=? AND task_id=? AND delivered_at IS NULL`)
+          .run(iso(now), itemId, taskId).changes ?? 0;
       }
+      return stamped;
     };
     const previous = receipt(key, taskId, 'settle');
     if (previous) {
@@ -693,7 +696,13 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
         throw bad(409, 'This settlement does not name the submission that produced its receipt');
       }
       // Evidence that arrives with a retried settle is still recorded, but only for the submission the receipt says settled.
-      if (deliveredItems.length > 0) stampDeliveries();
+      // A stamp here is a *visible* change even though the settle is a replay - the detail stops saying "delivery not
+      // confirmed" and the item's delivery moves - so it moves `tasks` and `inbox` in this same commit. A replay that
+      // stamps nothing (the usual case: the item was already delivered) announces nothing, which is what keeps a no-op
+      // replay a no-op on the feed too.
+      if (deliveredItems.length > 0 && stampDeliveries() > 0) {
+        publisher.bump(task.owner, [TASKS_TOPIC, INBOX_TOPIC]);
+      }
       return previous;
     }
     const fencedTask = fenced(taskId, executionId, { allowQueued: true });

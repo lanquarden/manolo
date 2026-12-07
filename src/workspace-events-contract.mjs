@@ -66,10 +66,22 @@ export const STREAM_ROTATE_MS = 55_000;
 // The idle heartbeat: about six a minute, so an intermediary sees traffic well inside its own idle deadline and a dead
 // connection is noticed in seconds rather than at the next rotation.
 export const STREAM_HEARTBEAT_MS = 10_000;
-// One pending coalesced vector per subscriber, emitted at most this often. A burst of commits is one dirty frame; ten a
-// second is still a tenth of the invalidations a commit-per-frame feed would send, and it keeps the whole chain
-// (worker -> relay -> browser debounce -> read) inside the design's one-second target.
-export const STREAM_DIRTY_WINDOW_MS = 100;
+// One pending coalesced vector per subscriber, emitted at most this often. This is the design's **four dirty frames a
+// second per scope**, enforced by the window itself rather than hoped for: a burst of commits is one frame, and no window
+// can deliver more than `1000 / STREAM_DIRTY_WINDOW_MS` frames.
+//
+// It is the **browser-facing** emitter's window (the relay's), because that is where the rate the design bounds is actually
+// emitted. The worker's internal hop is deliberately *not* a second window of the same size: two 250 ms coalescers plus the
+// browser's own 500 ms batch is a whole second of budget before a single byte of the read leaves, which is exactly how a
+// 250 + 250 + 500 chain misses the design's one-second target. The worker coalesces per tick and the relay is the one that
+// turns a burst into at most four frames a second.
+export const STREAM_DIRTY_WINDOW_MS = 250;
+// The most dirty frames one stream (and therefore one scope) may see in a second. Asserted against the window above in the
+// stream test, so the two numbers cannot drift apart.
+export const STREAM_DIRTY_FRAMES_PER_SECOND = 1000 / STREAM_DIRTY_WINDOW_MS;
+// The worker's own coalescing, on the hop from the store to the relay. A commit already publishes once per transaction, so
+// this only folds the publishes of one tick into one frame; the relay's window above is the rate limit that reaches a tab.
+export const WORKER_DIRTY_WINDOW_MS = 0;
 // A reader that has not drained this much is not keeping up with an invalidation feed, and is retired rather than
 // buffered: the migration path is a fresh baseline, which is exactly what a reconnect does.
 export const STREAM_MAX_PENDING_BYTES = 64 * 1024;

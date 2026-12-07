@@ -101,6 +101,10 @@ export function createCountsReader({
 
   async function refresh(): Promise<void> {
     if (disposed) return;
+    // A hidden tab reads nothing, whoever asked: a stream invalidation, a failed-then-retried connection and a mutation's
+    // own refresh all arrive at once on a hidden page, and none of them is a reason to spend a request. Showing the tab
+    // again reads once (`show`), which is the moment the number is worth having.
+    if (!isVisible()) return;
     if (inFlight) {
       // Two callers asking at once are one read; the answer that lands is the newest state either of them wanted.
       queued = true;

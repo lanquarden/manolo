@@ -10,9 +10,9 @@ import {
   MAX_STREAMS_PER_SCOPE, WORKER_EVENTS_PATH, WORKSPACE_EVENTS_PATH, mintEpoch,
 } from '../src/workspace-events-contract.mjs';
 import { createRelayEvents } from '../src/workspace-events-relay.mjs';
-import { frameText, readyFrame, dirtyFrame } from '../src/workspace-events-contract.mjs';
+import { frameText, readyFrame, dirtyFrame, pingFrame } from '../src/workspace-events-contract.mjs';
 import { readEventStream } from '../src/workspace-events-stream.mjs';
-import { createWorkspaceFreshness } from '../web/features/workspace/events.ts';
+import { createWorkspaceFreshness, readEventStream as readBrowserEventStream } from '../web/features/workspace/events.ts';
 import { createRevisionFeed } from '../src/workspace-revisions.mjs';
 
 // The relay's freshness stream, against a *real* upstream: a loopback pod that speaks the worker's frame schema, a real
@@ -82,8 +82,10 @@ function framesOf(response) {
   };
 }
 
-// The upstream pod: it records every subscription (and its abort), and a test pushes frames through it.
-async function startPod(t, { epoch = 'epoch-pod-000001', vector = { tasks: 1, inbox: 2, questions: 3, notes: 0 } } = {}) {
+// The upstream pod: it records every subscription (and its abort), a test pushes frames through it, and it beats like a real
+// worker does. The heartbeat matters to more than realism: the relay ends an upstream that has said nothing for three
+// heartbeats, so a fake worker that never pings would be a stalled worker as far as the relay is concerned.
+async function startPod(t, { epoch = 'epoch-pod-000001', vector = { tasks: 1, inbox: 2, questions: 3, notes: 0 }, ready = true, beatMs = 20 } = {}) {
   const subscribers = new Set();
   const seen = [];
   const server = createServer((req, res) => {
@@ -102,11 +104,17 @@ async function startPod(t, { epoch = 'epoch-pod-000001', vector = { tasks: 1, in
     const subscriber = { res };
     subscribers.add(subscriber);
     res.once('close', () => subscribers.delete(subscriber));
-    res.write(frameText(readyFrame({ epoch, revisions: vector })));
+    if (ready) res.write(frameText(readyFrame({ epoch, revisions: vector })));
   });
+  // A worker that says nothing at all (no ready, no ping) is a stalled upstream; `beatMs: 0` models it.
+  const beat = beatMs > 0
+    ? setInterval(() => { for (const subscriber of subscribers) subscriber.res.write(frameText(pingFrame())); }, beatMs)
+    : undefined;
+  beat?.unref?.();
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => {
+    if (beat) clearInterval(beat);
     for (const subscriber of subscribers) subscriber.res.destroy();
     server.closeAllConnections();
     server.close();
@@ -370,10 +378,16 @@ test('a worker that hangs up cleanly never leaves a tab looking live: every stre
   await again.frames.close();
 });
 
-test('a relay in front of a stopped worker costs a handful of attempts and no read in 20 s', async t => {
+test('a relay in front of a stopped worker costs five attempts and no read in 20 s', async t => {
   // The worker is not there: the relay answers 200, writes `reset(upstream)` and closes, exactly as it does when the pod is
   // down. The browser's coordinator must treat that as a failure that climbs its ladder - not as a rotation it reattaches
   // from at once, and not as a reason to read a baseline on every attempt.
+  //
+  // This drives the **browser's own parser** (`web/features/workspace/events.ts`), not the node generator: the earlier
+  // version of this test handed the callback parser a generator, so the `connect` it measured resolved at once and the
+  // whole case exercised end-of-stream rather than a stream that delivered a `reset` first. Every attempt below is recorded
+  // with the status the relay answered and the frames it actually carried, so the count is a count of attempts that parsed
+  // a real frame.
   const relay = await startRelayStream(t, { pod: { url: 'http://127.0.0.1:1' }, rotateMs: 5_000 });
   const clock = fakeClock();
   const attempts = [];
@@ -381,13 +395,18 @@ test('a relay in front of a stopped worker costs a handful of attempts and no re
   const states = [];
   const coordinator = createWorkspaceFreshness({
     connect: async (signal, onFrame) => {
-      attempts.push(clock.now());
+      const attempt = { at: clock.now(), status: 0, frames: [] };
+      attempts.push(attempt);
       const response = await fetch(`${relay.url}${WORKSPACE_EVENTS_PATH}`, {
         headers: { accept: 'text/event-stream', cookie: `manolo_session=${SESSION}` },
         redirect: 'manual', signal,
       });
+      attempt.status = response.status;
       if (!response.ok) throw new Error(`stream answered ${response.status}`);
-      await readEventStream(response.body, onFrame, signal);
+      await readBrowserEventStream(response.body, frame => {
+        attempt.frames.push(frame === undefined ? 'invalid' : frame.type);
+        onFrame(frame);
+      }, signal);
     },
     onBaseline: reason => baselines.push(reason),
     onDirty: () => {},
@@ -400,20 +419,30 @@ test('a relay in front of a stopped worker costs a handful of attempts and no re
     timers: clock,
   });
   coordinator.start();
-  // Every step is a simulated second; the small real wait lets the loopback round trip that the timer started finish before
-  // the next step, so the counting is about the coordinator's ladder and never about the machine.
-  for (let second = 0; second < 20; second++) {
-    await clock.advance(1_000);
-    await new Promise(resolve => setTimeout(resolve, 25));
+  // Every step is a tenth of a simulated second; the small real wait lets the loopback round trip that the timer started
+  // finish before the next step, so the counting is about the coordinator's ladder and never about the machine.
+  for (let step = 0; step < 200; step++) {
+    await clock.advance(100);
+    await new Promise(resolve => setTimeout(resolve, 10));
   }
-  assert.ok(attempts.length >= 3, `the tab kept trying (${attempts.length})`);
-  assert.ok(attempts.length <= 6, `20 s of a stopped worker is a handful of attempts, not twenty (${attempts.length})`);
+  // 1 s, 2 s, 4 s, 8 s of backoff after attempts at t ≈ 0, 1, 3, 7 and 15 s: five attempts inside twenty seconds, and the
+  // sixth would not come until t ≈ 31 s. The count is asserted exactly - the ladder is deterministic and `random` is pinned to
+  // no jitter - while each gap is asserted against the interval it is meant to be, because a loopback round trip adds a few
+  // hundred milliseconds of simulated clock to an attempt that started before it finished.
+  assert.equal(attempts.length, 5, `20 s of a stopped worker is five attempts (${attempts.map(a => a.at).join(', ')})`);
+  const gaps = attempts.slice(1).map((attempt, index) => attempt.at - attempts[index].at);
+  [1_000, 2_000, 4_000, 8_000].forEach((nominal, index) => {
+    assert.ok(gaps[index] >= nominal && gaps[index] <= nominal + 500,
+      `retry ${index + 1} waited about ${nominal} ms (${JSON.stringify(gaps)})`);
+  });
+  for (const attempt of attempts) {
+    assert.equal(attempt.status, 200, 'every attempt was a stream the relay accepted');
+    // The relay answers 200 and then says `reset`: the browser must have parsed that frame, not just read an empty body.
+    assert.deepEqual(attempt.frames, ['reset'], `attempt at ${attempt.at} carried ${JSON.stringify(attempt.frames)}`);
+  }
   assert.deepEqual(baselines, [], 'and not one of them read the workspace');
   assert.equal(coordinator.healthy(), false);
   assert.equal(states.at(-1), 'degraded');
-  // The ladder is a ladder: the gap between attempts grows.
-  const gaps = attempts.slice(1).map((at, index) => at - attempts[index]);
-  assert.ok(gaps.at(-1) > gaps[0], `the retry interval grows (${JSON.stringify(gaps)})`);
   coordinator.stop();
   await clock.advance(0);
   const settled = attempts.length;
@@ -454,6 +483,56 @@ function fakeClock() {
     pendingCount: () => pending.size,
   };
 }
+
+test('a silent worker never becomes a ready: the relay resets instead of reporting a zero vector', async t => {
+  // The worker accepts the subscription and then says nothing: no `ready`, no frame, no heartbeat. A relay that answered the
+  // browser's handshake with its own zero vector would tell every tab "nothing has ever changed" and switch the degraded
+  // fallback off, so the tab would sit on an empty workspace that never updates. The deadline is what prevents that.
+  const pod = await startPod(t, { ready: false, beatMs: 0 });
+  const relay = await startRelayStream(t, { pod, rotateMs: 5_000 });
+  const tab = await relay.open();
+  assert.equal(tab.response.status, 200);
+  const started = Date.now();
+  const seen = [];
+  for (;;) {
+    const frame = await tab.frames.next(4_000).catch(() => undefined);
+    if (frame === undefined) break;
+    if (frame.type !== 'ping') seen.push(frame);
+    if (frame.type === 'reset') break;
+  }
+  const waited = Date.now() - started;
+  assert.deepEqual(seen.map(frame => frame.type), ['reset'], `no ready ever reaches the tab (${JSON.stringify(seen)})`);
+  assert.equal(seen[0].reason, 'upstream', 'and the stream is ended as a failure, not as a rotation');
+  assert.ok(waited < 3_000, `the deadline is bounded (${waited} ms)`);
+  tab.controller.abort();
+  await tab.frames.close();
+});
+
+test('an upstream that goes silent after its handshake is ended with reset, not held open', async t => {
+  // Headers, a `ready`, and then nothing at all: no frames and no heartbeats. The relay forwards no frame for a ping, so the
+  // only proof an upstream is alive is that something keeps arriving - and a tab behind a silent upstream must be told to
+  // re-read rather than left looking live.
+  const pod = await startPod(t, { beatMs: 0 });
+  const relay = await startRelayStream(t, { pod, heartbeatMs: 60, rotateMs: 30_000 });
+  const tab = await relay.open();
+  const ready = await tab.frames.next(2_000);
+  assert.equal(ready.type, 'ready');
+  const started = Date.now();
+  const seen = [];
+  for (;;) {
+    const frame = await tab.frames.next(4_000).catch(() => undefined);
+    if (frame === undefined) break;
+    if (frame.type !== 'ping') seen.push(frame);
+    if (frame.type === 'reset') break;
+  }
+  const waited = Date.now() - started;
+  assert.deepEqual(seen.map(frame => frame.type), ['reset'], `the silent upstream ends the stream (${JSON.stringify(seen)})`);
+  assert.equal(seen[0].reason, 'upstream');
+  // Three heartbeats of 60 ms, with the one-second floor the relay applies: bounded, and well before the 30 s rotation.
+  assert.ok(waited < 3_000, `the idle watchdog is bounded (${waited} ms)`);
+  tab.controller.abort();
+  await tab.frames.close();
+});
 
 test('a drain closes the attached streams with reset and aborts every upstream', async t => {
   const pod = await startPod(t);

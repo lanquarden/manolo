@@ -133,15 +133,29 @@ export const DIRTY_WINDOW_MS = 500;
 
 export type BaselineReason = "ready" | "reset" | "reconnect" | "foreground" | "online" | "degraded";
 
+// Two watchdogs make "live" a claim this tab checked rather than one it was handed.
+//
+// The relay writes `ready` as soon as its worker's own ready arrives (bounded at 1.5 s). A handshake that has not arrived in
+// this long is a proxy sitting on the response, not a slow worker: the attempt is ended and the tab degrades to its fallback
+// instead of showing a live stream that has not said one word.
+export const HANDSHAKE_TIMEOUT_MS = 8_000;
+// A live stream delivers something at least every heartbeat (10 s by default) and a rotation ends it long before this. Silence
+// for this long is a connection nobody is writing to - a buffering proxy, a half-open socket, a worker that stopped - so the
+// attempt is ended and the fallback takes over. Forty seconds is four heartbeats, and still inside a 55 s rotation.
+export const STREAM_IDLE_TIMEOUT_MS = 40_000;
+
 export type FreshnessOptions = {
   // Opens one stream and resolves when it ends. A rejection is a failure; a resolution is a stream that closed (a rotation,
   // a drain, a proxy that ended it). Injected so a test drives both without a browser.
   connect: (signal: AbortSignal, onFrame: (frame: EventFrame | undefined) => void) => Promise<void>;
   // The authoritative reads this coordinator asks for. It never performs them itself, so a panel's own ordering guard
-  // still decides which answer wins.
-  onBaseline: (reason: BaselineReason) => void;
+  // still decides which answer wins. It may answer whether the reads it dispatched were **applied**: `false` (or a
+  // rejection) means this tab does not hold that state, so the next handshake reads again rather than trusting the dispatch.
+  onBaseline: (reason: BaselineReason) => void | boolean | Promise<void | boolean>;
   onDirty: (topics: readonly EventTopic[]) => void;
-  onStateChange?: (state: FreshnessState) => void;
+  // `plannedClose` distinguishes a rotation - the server asking to be re-authenticated - from a stream that failed. The
+  // shell re-arms a read on a failure and does not on a planned close, which is what makes an unchanged rotation free.
+  onStateChange?: (state: FreshnessState, detail: { plannedClose: boolean }) => void;
   isVisible?: () => boolean;
   // Visibility and connectivity are the browser's, but a test passes its own.
   watchVisibility?: (listener: () => void) => () => void;
@@ -152,6 +166,9 @@ export type FreshnessOptions = {
   timers?: { setTimeout: (fn: () => void, ms: number) => unknown; clearTimeout: (handle: unknown) => void };
   // A batch of dirty topics is delivered at most once per window, with one trailing batch: a burst of commits is one read.
   dirtyWindowMs?: number;
+  // How long the tab waits for a handshake, and how long it tolerates silence from a stream it is holding open.
+  handshakeTimeoutMs?: number;
+  idleTimeoutMs?: number;
   initialBackoffMs?: number;
   maxBackoffMs?: number;
 };
@@ -166,6 +183,7 @@ export function createWorkspaceFreshness({
   // inside the one-second target after the two hops before this one. This is the design's own number ("at most one batch
   // per ~500 ms plus a trailing batch"); see `docs/workspace-events.md` for the measured latency it leaves.
   dirtyWindowMs = DIRTY_WINDOW_MS, initialBackoffMs = 1_000, maxBackoffMs = 60_000,
+  handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS, idleTimeoutMs = STREAM_IDLE_TIMEOUT_MS,
 }: FreshnessOptions) {
   let state: FreshnessState = "idle";
   let controller: AbortController | undefined;
@@ -198,11 +216,11 @@ export function createWorkspaceFreshness({
     cursorEpoch = undefined;
   }
 
-  function publish(next: FreshnessState) {
+  function publish(next: FreshnessState, plannedClose = false) {
     if (state === next) return;
     state = next;
     for (const listener of [...stateListeners]) listener(next);
-    onStateChange?.(next);
+    onStateChange?.(next, { plannedClose });
   }
 
   function flushDirty() {
@@ -224,13 +242,22 @@ export function createWorkspaceFreshness({
     controller = undefined;
   }
 
-  // One catch-up read, recorded as the state this tab now holds. Every caller is a moment at which the tab may have missed a
-  // commit, so the reason travels for a test and for an operator, and the vector it read against is the last one a frame
-  // reported.
-  function catchUp(reason: BaselineReason) {
-    onBaseline(reason);
-    covered = cursor === undefined ? undefined : { ...cursor };
-    coveredEpoch = cursorEpoch;
+  // One catch-up read. The reason travels for a test and for an operator, and the vector it read *against* is the cursor at
+  // the moment it was dispatched. Coverage is recorded only when the readers say they applied it: a read that failed (an
+  // ended sign-in, a 5xx, an aborted request) leaves this tab without that state, so the next handshake reads again instead
+  // of believing a dispatch it never completed.
+  async function catchUp(reason: BaselineReason) {
+    const vector = cursor === undefined ? undefined : { ...cursor };
+    const epoch = cursorEpoch;
+    let applied: unknown = true;
+    try { applied = await onBaseline(reason); } catch { applied = false; }
+    if (applied === false) {
+      covered = undefined;
+      coveredEpoch = undefined;
+      return;
+    }
+    covered = vector;
+    coveredEpoch = epoch;
   }
 
   function sameVector(a: EventRevisions | undefined, b: EventRevisions): boolean {
@@ -269,10 +296,37 @@ export function createWorkspaceFreshness({
     let sawReady = false;
     // The stream was ended by this tab (an unparsable frame), so its own abort is not a disconnect somebody else caused.
     let endedByUs = false;
+    // ...and this is the third case: the stream never proved it was alive (no handshake, or it went silent), so this tab
+    // ended it and the attempt counts as a failure - it degrades and climbs the ladder, exactly like a refused connection.
+    let watchdogFired = false;
+    let handshake: unknown;
+    let idle: unknown;
+    const clearWatchdogs = () => {
+      timers.clearTimeout(handshake);
+      timers.clearTimeout(idle);
+      handshake = undefined;
+      idle = undefined;
+    };
+    // A stream that says nothing is not a stream this tab may rely on. Both watchdogs end the same attempt, which is what
+    // stops a buffering proxy or a dead socket from being reported as `live` forever.
+    const failAttempt = () => {
+      if (own.signal.aborted) return;
+      watchdogFired = true;
+      own.abort();
+    };
+    const alive = () => {
+      timers.clearTimeout(idle);
+      idle = timers.setTimeout(failAttempt, idleTimeoutMs);
+    };
+    handshake = timers.setTimeout(() => {
+      if (!sawReady) failAttempt();
+    }, handshakeTimeoutMs);
     const established = () => wasLive || sawReady;
     try {
       await connect(own.signal, frame => {
         if (own.signal.aborted) return;
+        // Every frame - the idle heartbeat included - is proof the connection is being written to.
+        alive();
         if (frame === undefined) {
           // Not this contract: the cursor cannot be trusted, so it is discarded and the stream ends. The reattach waits on the
           // same ladder every other failure uses - a peer that keeps answering garbage must not become a 20 Hz reconnect loop.
@@ -293,10 +347,12 @@ export function createWorkspaceFreshness({
         if (frame.type === "ready") {
           if (sawReady) return;
           sawReady = true;
+          timers.clearTimeout(handshake);
+          handshake = undefined;
           attempt = 0;
           publish("live");
           // The one baseline this tab needs is the one that fills it: a handshake that reports the state this tab already read
-          // (the same epoch, the same vector) asks for nothing, which is what leaves a rotation with a single catch-up read.
+          // (the same epoch, the same vector) asks for nothing, which is what makes an unchanged rotation free.
           if (!discarded && coveredEpoch === frame.epoch && sameVector(covered, frame.revisions)) {
             cursor = { ...frame.revisions };
             cursorEpoch = frame.epoch;
@@ -304,7 +360,7 @@ export function createWorkspaceFreshness({
           }
           cursor = { ...frame.revisions };
           cursorEpoch = frame.epoch;
-          catchUp(pendingReason);
+          void catchUp(pendingReason);
           discarded = false;
           pendingReason = "ready";
           return;
@@ -321,32 +377,38 @@ export function createWorkspaceFreshness({
       if (stopped) return;
       // An abort this tab did not ask for is a visibility change, a stop or an `online` recheck: that path already owns what
       // happens next, and re-scheduling here would give a hidden tab a timer.
-      if (own.signal.aborted && !endedByUs) return;
-      publish("degraded");
-      // A stream that was live and ended is the one case a reconnect catch-up is for: anything that changed while it was
-      // closing is not going to be announced. An attempt that never reached `live` reads nothing here - the fallback's own
-      // cadence is what keeps that tab current, and re-reading on every failed attempt would be a poll under another name.
-      // When the cursor was discarded the read belongs to the next handshake (which knows the new epoch and vector), so it is
-      // not taken twice.
-      if (established() && !discarded) catchUp("reconnect");
+      if (own.signal.aborted && !endedByUs && !watchdogFired) return;
+      publish("degraded", rotated);
+      // A **planned close** (a rotation) is not a gap: the vector is durable and the epoch is unchanged, so the handshake
+      // that follows decides by comparison whether anything needs reading. Reading here would be the second read of the same
+      // rotation, and it is the one the reviewer measured: an unchanged rotation read the counts twice and the selected
+      // detail twice for nothing.
+      //
+      // Anything else is read once: a stream that was live and ended may have missed a commit while it was closing. An
+      // attempt that never reached `live` reads nothing - the fallback's own cadence keeps that tab current, and re-reading on
+      // every failed attempt would be a poll under another name. When the cursor was discarded the read belongs to the next
+      // handshake (which knows the new epoch and vector), so it is not taken twice.
+      if (!rotated && established() && !discarded) void catchUp("reconnect");
       const delay = jitter(attempt);
-      // Only a planned close reattaches at once. Everything else - a drain, a 200 that only carried a reset, a peer that is not
-      // speaking this contract - climbs the ladder, so a relay with no worker behind it costs a handful of attempts a minute
-      // rather than one a second (and no read on any of them).
+      // Only a planned close reattaches at once. Everything else - a drain, a 200 that only carried a reset, a watchdog that
+      // ended a silent stream, a peer that is not speaking this contract - climbs the ladder, so a relay with no worker
+      // behind it costs a handful of attempts a minute rather than one a second (and no read on any of them).
       if (!rotated) attempt += 1;
       scheduleReconnect(rotated, rotated ? undefined : delay);
     } catch {
       if (controller === own) controller = undefined;
       if (stopped) return;
-      if (own.signal.aborted && !endedByUs) return;
+      if (own.signal.aborted && !endedByUs && !watchdogFired) return;
       publish("degraded");
       // Only a tab that was live has something to catch up on (see above).
-      if (established() && !discarded) catchUp("degraded");
+      if (established() && !discarded) void catchUp("degraded");
       // The first retry waits the initial interval, then it doubles: the attempt counter is the number of failures already
       // behind this one.
       const delay = jitter(attempt);
       attempt += 1;
       scheduleReconnect(false, delay);
+    } finally {
+      clearWatchdogs();
     }
   }
 
@@ -358,13 +420,18 @@ export function createWorkspaceFreshness({
       drop();
       timers.clearTimeout(reconnect);
       reconnect = undefined;
+      // A batch that was already coalesced is dropped, not delivered to a tab nobody is looking at: hiding is not a moment to
+      // read, and the foreground catch-up re-reads whatever mattered. Nothing is left armed behind a hidden tab.
+      timers.clearTimeout(dirtyTimer);
+      dirtyTimer = undefined;
+      pending.clear();
       publish("idle");
       return;
     }
     if (expired()) return;
     // Becoming visible is a recheck, not a resume: one baseline read, then attach (and the handshake reads nothing more when
     // it reports the vector that read already covered).
-    catchUp("foreground");
+    void catchUp("foreground");
     void open();
   }
 
@@ -388,7 +455,7 @@ export function createWorkspaceFreshness({
       started = true;
       unsubscribers = [watchVisibility(onVisibility), watchOnline(() => {
         if (!isVisible() || expired()) return;
-        catchUp("online");
+        void catchUp("online");
         drop();
         timers.clearTimeout(reconnect);
         reconnect = undefined;
@@ -427,8 +494,10 @@ export const DEGRADED_COUNTS_POLL_MS = 10_000;
 export const RUNNING_DETAIL_POLL_MS = 1_000;
 
 // What a panel receives from the shell: the one coordinator's state, and a subscription to its invalidations. A panel never
-// opens a stream of its own (one per visible tab), and it never polls while `healthy` is true.
+// opens a stream of its own (one per visible tab), and it never polls while `healthy` is true. A listener answers whether the
+// reads it dispatched were applied (`false` when they were not), which is how the coordinator knows a vector is really covered
+// and a handshake may skip it - or may not.
 export type WorkspaceEventFeed = {
   healthy: boolean;
-  subscribe: (listener: (topics: readonly EventTopic[]) => void) => () => void;
+  subscribe: (listener: (topics: readonly EventTopic[]) => void | boolean | Promise<void | boolean>) => () => void;
 };
