@@ -84,9 +84,13 @@ export function createCountsReader({
 }: CountsReaderOptions) {
   let snapshot: CountsSnapshot = INITIAL_COUNTS;
   let inFlight: AbortController | undefined;
-  let queued = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let disposed = false;
+  // One read in flight, and at most one read queued behind it. The queued one is shared: every caller that arrives while a
+  // read is already on the wire wants an answer taken **after** its own request, so it waits for the read in flight and then
+  // shares the single read that follows it - one read for the whole window, and every one of those callers is answered by it.
+  let current: Promise<boolean> | undefined;
+  let following: Promise<boolean> | undefined;
 
   function schedule(delay: number) {
     clearTimeout(timer);
@@ -99,37 +103,62 @@ export function createCountsReader({
     }, delay);
   }
 
-  async function refresh(): Promise<void> {
-    if (disposed) return;
+  // One authoritative read of the aggregate, and nothing else: no coalescing, no timer. It answers whether it published an
+  // answer, which is what a caller records as coverage. `token` is what lets it clear the slot it owns: the slot is set by the
+  // caller before this body runs, and cleared here - inside the read's own settlement, before any waiting caller's
+  // continuation - so a poll that lands right after a read finds an empty slot rather than a promise that has already
+  // answered.
+  async function readOnce(token: number): Promise<boolean> {
+    const controller = new AbortController();
+    inFlight = controller;
+    try {
+      const outcome = await read(controller.signal);
+      if (inFlight === controller) inFlight = undefined;
+      if (disposed || controller.signal.aborted) return false;
+      if ("counts" in outcome) {
+        snapshot = { counts: outcome.counts, error: "" };
+      } else {
+        snapshot = { counts: snapshot.counts, error: outcome.error };
+      }
+      publish(snapshot);
+      schedule(snapshot.error ? retryMs : pollMs);
+      return "counts" in outcome;
+    } finally {
+      if (readToken === token) current = undefined;
+    }
+  }
+
+  let readToken = 0;
+  function beginRead(): Promise<boolean> {
+    const token = ++readToken;
+    const run = readOnce(token);
+    current = run;
+    return run;
+  }
+
+  // The read behind every badge. It answers whether the counts this tab holds were **brought up to date**: `true` only when
+  // an answer it can call its own was published. A hidden tab and a failed read answer `false`, because neither is a reason
+  // for the freshness coordinator to record a vector as covered - a handshake that was told "covered" while the badge behind
+  // it never landed would skip the read that fixes it.
+  function refresh(): Promise<boolean> {
+    if (disposed) return Promise.resolve(false);
     // A hidden tab reads nothing, whoever asked: a stream invalidation, a failed-then-retried connection and a mutation's
     // own refresh all arrive at once on a hidden page, and none of them is a reason to spend a request. Showing the tab
     // again reads once (`show`), which is the moment the number is worth having.
-    if (!isVisible()) return;
-    if (inFlight) {
-      // Two callers asking at once are one read; the answer that lands is the newest state either of them wanted.
-      queued = true;
-      return;
-    }
+    if (!isVisible()) return Promise.resolve(false);
     clearTimeout(timer);
     timer = undefined;
-    const controller = new AbortController();
-    inFlight = controller;
-    const outcome = await read(controller.signal);
-    // Only this read's own slot is cleared: a hide/show in between may already have started the next one.
-    if (inFlight === controller) inFlight = undefined;
-    if (disposed || controller.signal.aborted) return;
-    if ("counts" in outcome) {
-      snapshot = { counts: outcome.counts, error: "" };
-    } else {
-      snapshot = { counts: snapshot.counts, error: outcome.error };
+    if (!current) return beginRead();
+    // Coalesced: share the one trailing read. It is taken after the read already on the wire, so its answer is newer than the
+    // caller's request - which is what makes it an answer this caller can record as coverage.
+    if (!following) {
+      following = current.catch(() => false).then(() => {
+        following = undefined;
+        if (disposed || !isVisible() || current) return false;
+        return beginRead();
+      });
     }
-    publish(snapshot);
-    if (queued) {
-      queued = false;
-      void refresh();
-      return;
-    }
-    schedule(snapshot.error ? retryMs : pollMs);
+    return following;
   }
 
   return {
@@ -144,7 +173,6 @@ export function createCountsReader({
     hide() {
       clearTimeout(timer);
       timer = undefined;
-      queued = false;
       inFlight?.abort();
       inFlight = undefined;
     },

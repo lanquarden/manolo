@@ -331,9 +331,117 @@ test("a hidden but running page issues nothing, and showing it again catches up 
     "the page was never reloaded");
 });
 
-// ---- A read that was already in flight when the receipt landed cannot reopen the card, and cannot replay the POST -----
+// ---- An expanded Details pane on a hidden but running document reads nothing ------------------------------------------
+//
+// The defect the review found in the third place a panel can keep a timer: `TaskExecutionDetails` polled the detailed
+// transcript every 4 s while the Task ran, gated on "my tab is the shown one". The owner's tab selection survives a switch
+// away from the window, so an expanded Details panel kept reading behind a hidden document.
+//
+// The test proves the tick exists first (a visible window with reads in it), so "zero while hidden" is about the gating and
+// not about a timer that was never armed - and it proves the page was running while hidden, the same way the first test does.
 
-test("a stale Inbox GET overtaken by a receipt never reopens the card, and a second click is not a second POST", {
+test("an expanded Details pane on a hidden but running document reads nothing, and reads again when shown", {
+  timeout: 180_000,
+  skip: !builtDir && "opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export",
+}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), "manolo-freshness-details-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = storeFor(dir);
+  // A Task that is **running** and has no inbox item: the state the 4 s transcript read and the 1 s live read both belong to.
+  const running = seedPair(store, { title: "Running with details", key: "details-running", kind: null });
+  store.db.close();
+  const worker = launchWorker(t, dir);
+  const relay = await startRelay(t, { workerUrl: await worker.url() });
+  const { base } = relay;
+
+  const { command, run, sessionId, requestsOf } = await workspaceChromium(t);
+  await command("Network.setExtraHTTPHeaders", { headers: basic });
+  await command("Page.navigate", { url: `${base}/next-workspace/` });
+  await until(() => run(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`), "the workspace loaded");
+  await run(`document.querySelector('#tasks-tab').click()`);
+  await until(() => run(`document.body.innerText.includes('Running with details')`), "the running Task row");
+  await run(`(() => {
+    const row = [...document.querySelectorAll('#tasks-panel button')]
+      .find(node => node.textContent.trim() === 'Running with details');
+    row.click();
+    return true;
+  })()`);
+  await until(() => run(`Boolean([...document.querySelectorAll('#tasks-panel button')]
+    .find(node => node.textContent.trim() === 'Details'))`), "the Details control");
+  await run(`[...document.querySelectorAll('#tasks-panel button')]
+    .find(node => node.textContent.trim() === 'Details').click()`);
+  // The transcript is read when it is expanded, and then on its own cadence.
+  await until(() => run(`document.querySelector('#tasks-panel [role="status"]')?.textContent.includes('Loading detailed transcript') === false`),
+    "the transcript answered", 15_000);
+  await until(() => run(`document.querySelector('.workspace-shell')?.dataset.freshness === 'live'`), "live");
+
+  // The visible window: the tick is real. Both the 4 s transcript read and the 1 s live read are `?details=1` / `?live=1`
+  // reads of the same route, and this is what they look like when the page is on screen.
+  const visibleFrom = requestsOf(sessionId).length;
+  await sleep(6_000);
+  const whileVisible = countClasses(requestsOf(sessionId).slice(visibleFrom).map(entry => entry.url));
+  t.diagnostic("checkpoint details-visible " + JSON.stringify({ whileVisible }));
+  assert.ok(whileVisible.taskDetail >= 1,
+    `the expanded Details pane really polls while it is on screen (${JSON.stringify(whileVisible)})`);
+
+  // Freeze, then activate: Chrome reports the document `hidden` and the page runs again - a backgrounded tab, not a frozen one.
+  await run(`window.__ticks = 0; window.__tickTimer = setInterval(() => { window.__ticks += 1; }, 100); true`);
+  await command("Page.setWebLifecycleState", { state: "frozen" });
+  await sleep(250);
+  await command("Page.setWebLifecycleState", { state: "active" });
+  await until(() => run(`document.visibilityState === 'hidden'`), "the document is hidden", 8_000);
+  await until(() => run(`document.querySelector('.workspace-shell')?.dataset.freshness === 'idle'`),
+    "the hidden tab's coordinator says idle", 5_000);
+
+  const hiddenFrom = requestsOf(sessionId).length;
+  const hiddenFromAt = Date.now();
+  // Longer than two transcript ticks (4 s) and thirteen live ones (1 s): a timer left armed would be visible here.
+  await sleep(13_000);
+  const hiddenWindow = Date.now() - hiddenFromAt;
+  const whileHidden = countClasses(requestsOf(sessionId).slice(hiddenFrom).map(entry => entry.url));
+  const ticks = await run(`window.__ticks`);
+  t.diagnostic("checkpoint details-hidden " + JSON.stringify({ whileHidden, hiddenWindow, ticks }));
+  assert.ok(ticks > 5, `the hidden page kept running (${ticks} ticks in ${hiddenWindow} ms)`);
+  for (const [name, count] of Object.entries(whileHidden)) {
+    assert.equal(count, 0, `an expanded Details pane behind a hidden page issued no ${name} request (${JSON.stringify(whileHidden)})`);
+  }
+  // The disclosure is still open and still holds what it read, so hiding lost nothing: the pane kept its state and dropped
+  // only its timer.
+  assert.equal(await run(`(() => {
+    const button = [...document.querySelectorAll('#tasks-panel button')].find(node => node.textContent.trim() === 'Hide details');
+    return Boolean(button) && button.getAttribute('aria-expanded') === 'true';
+  })()`), true, "the Details pane is still expanded, with what it read");
+
+  // Showing the document again re-arms it: the read that was disarmed is taken again, without a reload.
+  const showFrom = requestsOf(sessionId).length;
+  await command("Emulation.setFocusEmulationEnabled", { enabled: true });
+  await until(() => run(`document.visibilityState === 'visible'`), "the page is on screen again", 5_000);
+  await until(() => countClasses(requestsOf(sessionId).slice(showFrom).map(entry => entry.url)).taskDetail >= 1,
+    "the expanded transcript is read again on show", 10_000);
+  const onShow = countClasses(requestsOf(sessionId).slice(showFrom).map(entry => entry.url));
+  t.diagnostic("checkpoint details-reshow " + JSON.stringify({ onShow }));
+  assert.equal(await run(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`), true,
+    "the page was never reloaded");
+  await run(`clearInterval(window.__tickTimer); true`);
+});
+
+// ---- A read that was already in flight when the receipt landed cannot reopen the card, and cannot replay the POST -----
+//
+// The race is a snapshot, not a timing: the server answers `GET /api/inbox` from before the answer is recorded, the page has
+// not applied it yet, the answer is then recorded, and that older snapshot lands. Applying it would put a closed card back on
+// screen with its form enabled.
+//
+// This test is built so that the only thing that can keep the card away is the page's own ordering guard:
+//
+//   - the held response's **body** is read out of the browser and asserted to be the pre-answer snapshot, so "this answer
+//     would have reopened the card" is a fact about the bytes rather than an inference about the fixture;
+//   - **every** newer Inbox read is held too (`hold` covers the whole window), so no later answer can mask the stale one -
+//     which is what an earlier version of this test got wrong: it released the stale body, let one fresh read through, and
+//     waited a fixed 1.5 s, so either a fast newer read or a slow older one could decide the result;
+//   - the panel is watched **continuously** for the whole window (a MutationObserver plus a 25 ms sample), so a card that
+//     appeared and vanished again between two checks is still counted.
+
+test("a stale Inbox GET overtaken by a receipt cannot reopen the card, proven against the stale body itself", {
   timeout: 180_000,
   skip: !builtDir && "opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export",
 }, async t => {
@@ -352,18 +460,37 @@ test("a stale Inbox GET overtaken by a receipt never reopens the card, and a sec
   await until(() => run(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`), "the workspace loaded");
   await run(`document.querySelector('#inbox-tab').click()`);
   const card = CARD_OF(`task:${target.itemId}`);
+  const cardSelector = `#inbox-panel [data-card="task:${target.itemId}"]`;
   await until(() => run(`Boolean(${card})`), "the card is on screen");
   await until(() => run(`document.querySelector('.workspace-shell')?.dataset.freshness === 'live'`), "live");
   await sleep(1_000);
 
-  // Hold the Inbox read's **response**: the server has already answered with the snapshot from before the answer, and the
-  // page has not applied it yet. That is the race the review reproduced.
-  const tap = await intercept(sessionId, command, { urlPattern: "*/api/inbox", stage: "Response", hold: 1 });
+  // Hold the Inbox read's response **and every read after it**: the server has already answered with the snapshot from before
+  // the answer, the page has not applied it, and nothing newer may land while the window is open.
+  const tap = await intercept(sessionId, command, { urlPattern: "*/api/inbox", stage: "Response", hold: 8 });
   const postsBefore = requestsOf(sessionId).filter(entry => classify(entry.url) === "respond").length;
   // A commit the tab hears about starts that read.
   await relayCall(base, `/api/tasks/${decoy.taskId}/inbox/${decoy.itemId}/respond`, { answer: "Decoy." });
   const stale = await tap.next(10_000);
   assert.ok(stale, "the Inbox read was captured in flight");
+
+  // The body the page is about to be handed: it is the pre-answer snapshot, and it still lists the item this test answers -
+  // the list is open items only, so a body that lists it renders the card. Applying exactly this text is what would reopen
+  // it, which is what makes the assertion below about this text rather than about a hypothesis.
+  const staleBody = JSON.parse(await tap.body(stale));
+  const staleItem = (staleBody.taskItems ?? []).find(item => item.id === target.itemId);
+  assert.ok(staleItem, "the held snapshot still lists the item, so it would render the card");
+
+  // Watch the panel continuously for the whole window, before anything is released.
+  await run(`(() => {
+    window.__reopen = 0;
+    const panel = document.querySelector('#inbox-panel');
+    const check = () => { if (document.querySelector('${cardSelector}')) window.__reopen += 1; };
+    window.__reopenObserver = new MutationObserver(check);
+    window.__reopenObserver.observe(panel, { childList: true, subtree: true, attributes: true, characterData: true });
+    window.__reopenTimer = setInterval(check, 25);
+    return true;
+  })()`);
 
   // Answer while that read is still in flight; the button is clicked twice in the same tick.
   await run(`(async () => {
@@ -384,17 +511,37 @@ test("a stale Inbox GET overtaken by a receipt never reopens the card, and a sec
   })()`);
   await until(() => run(`/recorded/i.test(${INBOX_WORDS})`), "the receipt's words", 8_000);
   const firstRead = await run(`Boolean(${card})`);
-
-  // Now let the stale snapshot land. It says the question is still open; the receipt says it is not. The receipt is newer.
-  await tap.release(stale);
-  await sleep(1_500);
-  const reopened = await run(`Boolean(${card})`);
-  const control = await run(`document.querySelector('#inbox-panel [data-card="task:${target.itemId}"] textarea')?.disabled ?? null`);
-  await tap.stop();
-  const posts = requestsOf(sessionId).filter(entry => classify(entry.url) === "respond").slice(postsBefore);
   assert.equal(firstRead, false, "the receipt closed the card at once");
-  assert.equal(reopened, false, "and the stale snapshot did not put it back");
+
+  // Now let the stale snapshot land. It says the question is still open; the receipt says it is not, and the receipt is newer.
+  // Nothing newer is allowed to follow it for the whole observation window, so what the panel shows is decided by this body.
+  // The counter is reset here, after the receipt closed the card: what it counts is the card coming *back*.
+  await run(`window.__reopen = 0; true`);
+  await tap.release(stale);
+  const releasedAt = Date.now();
+  await sleep(4_000);
+  const reopenTicks = await run(`window.__reopen`);
+  const stillGone = await run(`Boolean(${card})`);
+  const authority = await fetch(`${base}/api/inbox`, { headers: basic }).then(response => response.json());
+  const listedAfter = (authority.taskItems ?? []).some(item => item.id === target.itemId);
+  const control = await run(`document.querySelector('#inbox-panel [data-card="task:${target.itemId}"] textarea')?.disabled ?? null`);
+  const heldStill = tap.paused.length;
+  t.diagnostic("checkpoint stale " + JSON.stringify({
+    staleListed: Boolean(staleItem), listedAfter, reopenTicks, stillGone, heldStill, observedMs: Date.now() - releasedAt,
+  }));
+  assert.equal(listedAfter, false, "the authority's own list no longer holds the item, so the held body is genuinely stale");
+  assert.equal(reopenTicks, 0, `the stale body never rendered the card, not even for one sample (${reopenTicks} samples saw it)`);
+  assert.equal(stillGone, false, "and the card is not on screen at the end of the window");
   assert.equal(control, null, "and its form did not come back");
+  assert.ok(heldStill >= 1, "a newer Inbox read was held for the whole window, so nothing but the stale body could be applied");
+
+  // Releasing the newer reads at last still shows the closed item: the authority agrees with the receipt.
+  await tap.stop();
+  await sleep(1_000);
+  await run(`clearInterval(window.__reopenTimer); window.__reopenObserver.disconnect(); true`);
+  const reopenAfter = await run(`window.__reopen`);
+  const posts = requestsOf(sessionId).filter(entry => classify(entry.url) === "respond").slice(postsBefore);
+  assert.equal(reopenAfter, 0, "and a later, newer read did not reopen it either");
   assert.equal(posts.length, 1, `exactly one answer POST left the page (${posts.length})`);
   const held = await readTask(base, target.taskId);
   const item = held.task.items.find(entry => entry.id === target.itemId);

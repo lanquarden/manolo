@@ -6,11 +6,12 @@ import {
   cardExpanded,
   nextExpansion,
   oldestOpenKey,
+  closedCardKeys,
   openCardKeys,
   openCountLabel,
   parseInbox,
   removeTaskItem,
-  retainByKey,
+  retainUnlessClosed,
 } from './model.ts';
 
 // The Inbox's own logic, proved without a browser: which rows each list holds, the order they are read in, which card opens
@@ -114,15 +115,18 @@ test('a re-read keeps drafts and choices for open cards and retires them for ans
     [`chat:${CHAT_ANSWERED}`]: 'stale draft',
   };
   const choices = { [`chat:${CHAT_OLD}`]: false, [`chat:${CHAT_ANSWERED}`]: true };
-  const openKeys = openCardKeys(buildInboxCards(inbox()).questions).concat(openCardKeys(buildInboxCards(inbox()).reports));
-  assert.deepEqual(retainByKey(drafts, openKeys), {
+  const built = buildInboxCards(inbox());
+  const closedKeys = closedCardKeys(built.questions).concat(closedCardKeys(built.reports));
+  assert.deepEqual(retainUnlessClosed(drafts, closedKeys), {
     [`chat:${CHAT_OLD}`]: 'Tuesday',
     [`task:${TASK_QUESTION}`]: 'In the hall',
   });
-  // A disclosure may belong to a listed row that is closed: reading an answered question is not a draft.
-  const listedKeys = buildInboxCards(inbox()).questions.map(card => card.key);
-  assert.deepEqual(retainByKey(choices, listedKeys), { [`chat:${CHAT_OLD}`]: false, [`chat:${CHAT_ANSWERED}`]: true });
-  assert.deepEqual(retainByKey(drafts, []), {});
+  // A card the listing reports as closed loses its disclosure choice with its draft - an answered question cannot be
+  // reopened into a form - while a card the listing does not mention at all keeps everything it has: `/api/inbox` clips its
+  // item list, so omission is not evidence that an item closed. That second half is the case the earlier
+  // `retainByKey(drafts, openKeys)` helper got wrong, and it is asserted here as the rule.
+  assert.deepEqual(retainUnlessClosed(choices, closedKeys), { [`chat:${CHAT_OLD}`]: false });
+  assert.deepEqual(retainUnlessClosed(drafts, []), drafts, 'a bounded answer that mentions no card retires nothing');
 });
 
 test('answering the oldest card moves the default to the next oldest and leaves every other draft alone', () => {
@@ -146,9 +150,12 @@ test('answering the oldest card moves the default to the next oldest and leaves 
   const closed = after.questions.find(card => card.id === CHAT_NEW);
   assert.equal(closed.status, 'answered');
   assert.equal(closed.continuationTurnId, `inbox-answer-${CHAT_NEW}`);
-  // The other card's draft is untouched, and only the answered card's draft is retired.
-  const openKeys = openCardKeys(after.questions).concat(openCardKeys(after.reports));
-  assert.deepEqual(retainByKey(drafts, openKeys), { [`chat:${CHAT_OLD}`]: 'Tuesday', [`task:${TASK_QUESTION}`]: 'In the hall' });
+  // The other card's draft is untouched, and only the answered card's draft is retired - which the receipt already did by
+  // forgetting that one key; a listing that no longer mentions it is not what retires it.
+  const closedKeys = closedCardKeys(after.questions).concat(closedCardKeys(after.reports));
+  assert.ok(closedKeys.includes(`chat:${CHAT_NEW}`), 'the answered card is the one the listing reports closed');
+  assert.deepEqual(retainUnlessClosed({ ...drafts, [`chat:${CHAT_NEW}`]: 'sent' }, closedKeys),
+    { [`chat:${CHAT_OLD}`]: 'Tuesday', [`task:${TASK_QUESTION}`]: 'In the hall' });
   // A receipt for another question changes nothing.
   assert.deepEqual(applyQuestionReceipt(questions, { id: 'f'.repeat(64), status: 'declined' }), questions);
   assert.equal(applyQuestionReceipt(undefined, { id: CHAT_NEW, status: 'answered' }), undefined);

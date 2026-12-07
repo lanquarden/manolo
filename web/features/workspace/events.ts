@@ -131,6 +131,12 @@ export type FreshnessState = "idle" | "connecting" | "live" | "degraded";
 // leaves against the 1 s p95 target.
 export const DIRTY_WINDOW_MS = 500;
 
+// A batch whose read did not land is owed. It is re-dispatched on a bounded ladder - one read of the same topics, never a
+// replay of the mutation - and it backs off to the degraded panel's own Inbox cadence, so a route that keeps failing costs
+// no more than the fallback this tab would be on without a stream. Nothing here retries a POST: what is owed is a GET.
+export const OWED_RETRY_MS = 1_000;
+export const OWED_RETRY_MAX_MS = 10_000;
+
 export type BaselineReason = "ready" | "reset" | "reconnect" | "foreground" | "online" | "degraded";
 
 // Two watchdogs make "live" a claim this tab checked rather than one it was handed.
@@ -152,7 +158,9 @@ export type FreshnessOptions = {
   // still decides which answer wins. It may answer whether the reads it dispatched were **applied**: `false` (or a
   // rejection) means this tab does not hold that state, so the next handshake reads again rather than trusting the dispatch.
   onBaseline: (reason: BaselineReason) => void | boolean | Promise<void | boolean>;
-  onDirty: (topics: readonly EventTopic[]) => void;
+  // The reads one batch names. It answers the same question `onBaseline` does - did the read *land* - and an answer of
+  // `false` is what makes the batch owed: a read that was dispatched is not a read the tab holds.
+  onDirty: (topics: readonly EventTopic[]) => void | boolean | Promise<void | boolean>;
   // `plannedClose` distinguishes a rotation - the server asking to be re-authenticated - from a stream that failed. The
   // shell re-arms a read on a failure and does not on a planned close, which is what makes an unchanged rotation free.
   onStateChange?: (state: FreshnessState, detail: { plannedClose: boolean }) => void;
@@ -166,6 +174,9 @@ export type FreshnessOptions = {
   timers?: { setTimeout: (fn: () => void, ms: number) => unknown; clearTimeout: (handle: unknown) => void };
   // A batch of dirty topics is delivered at most once per window, with one trailing batch: a burst of commits is one read.
   dirtyWindowMs?: number;
+  // How long the tab waits before re-dispatching a batch whose read did not land, and the ceiling it backs off to.
+  owedRetryMs?: number;
+  owedRetryMaxMs?: number;
   // How long the tab waits for a handshake, and how long it tolerates silence from a stream it is holding open.
   handshakeTimeoutMs?: number;
   idleTimeoutMs?: number;
@@ -179,6 +190,7 @@ export function createWorkspaceFreshness({
   connect, onBaseline, onDirty, onStateChange, isVisible = () => true,
   watchVisibility = noopWatch, watchOnline = noopWatch, expired = () => false, random = Math.random,
   timers = { setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: handle => clearTimeout(handle as ReturnType<typeof setTimeout>) },
+  owedRetryMs = OWED_RETRY_MS, owedRetryMaxMs = OWED_RETRY_MAX_MS,
   // A batch at most every half second, with one trailing batch: a burst of commits is one read, and the read still lands
   // inside the one-second target after the two hops before this one. This is the design's own number ("at most one batch
   // per ~500 ms plus a trailing batch"); see `docs/workspace-events.md` for the measured latency it leaves.
@@ -193,12 +205,23 @@ export function createWorkspaceFreshness({
   let started = false;
   let stopped = false;
   const pending = new Set<EventTopic>();
+  // Topics whose read was dispatched and did not land. They are re-dispatched on a bounded ladder: a batch the tab never
+  // applied is a tab showing a list, a card or a count the stream already told it had moved, and the cursor has moved past
+  // that change, so nothing else would ever ask again.
+  const owed = new Set<EventTopic>();
+  let owedTimer: unknown;
+  let owedRound = 0;
   const stateListeners = new Set<(state: FreshnessState) => void>();
   let unsubscribers: Array<() => void> = [];
   // The revision vector, and the epoch it belongs to, that the data this tab has asked for corresponds to. It is what lets
   // a rotation cost one read instead of three: the handshake that follows a rotation reports the same vector, so the tab
   // already has that state and re-reading it would be a read nobody asked for. The vector is durable and the epoch changes
   // when the process that minted it restarts, so "same epoch, same vector" means "nothing committed since that read".
+  //
+  // The epoch the relay reports covers **both** generations a frame is minted from: the worker's feed (which owns the Task,
+  // Inbox and question revisions) and the relay's own note feed (which owns `notes`). A relay that restarts with the same
+  // worker, or a second relay replica with its own note table, therefore reports a different epoch even when its numbers
+  // happen to coincide - which is the only thing that keeps "same vector" from being a claim about two different stores.
   let cursor: EventRevisions | undefined;
   let cursorEpoch: string | undefined;
   let covered: EventRevisions | undefined;
@@ -228,13 +251,51 @@ export function createWorkspaceFreshness({
     if (pending.size === 0) return;
     const topics = EVENT_TOPICS.filter(topic => pending.has(topic));
     pending.clear();
-    onDirty(topics);
+    void deliver(topics);
   }
 
   function noteDirty(topics: readonly EventTopic[]) {
     for (const topic of topics) pending.add(topic);
     // One batch per window and one trailing batch: a change that arrives while a batch is pending is in the next one.
     if (dirtyTimer === undefined) dirtyTimer = timers.setTimeout(flushDirty, dirtyWindowMs);
+  }
+
+  // One batch, and what it cost if it did not land. The readers answer whether their read was applied; a `false` (or a
+  // rejection) puts the topics back on the owed list instead of leaving the tab with a cursor it never caught up with.
+  async function deliver(topics: readonly EventTopic[]) {
+    let applied: unknown = true;
+    try { applied = await onDirty(topics); } catch { applied = false; }
+    if (stopped) return;
+    if (applied === false) {
+      for (const topic of topics) owed.add(topic);
+      scheduleOwed();
+      return;
+    }
+    // A batch that landed says nothing about an earlier one that did not, so the ladder only resets when nothing is owed.
+    if (owed.size === 0) owedRound = 0;
+  }
+
+  // Re-dispatch what is owed, once, after a backoff that grows to the fallback's own Inbox cadence. It stops with the tab
+  // (hidden, stopped, session over), and an applied baseline is what clears the list - that read covers every topic.
+  function scheduleOwed() {
+    if (owedTimer !== undefined) return;
+    if (stopped || !isVisible() || expired()) return;
+    const delay = Math.min(owedRetryMaxMs, owedRetryMs * 2 ** Math.min(owedRound, 8));
+    owedRound += 1;
+    owedTimer = timers.setTimeout(() => {
+      owedTimer = undefined;
+      if (stopped || !isVisible() || expired() || owed.size === 0) return;
+      const topics = EVENT_TOPICS.filter(topic => owed.has(topic));
+      owed.clear();
+      void deliver(topics);
+    }, delay);
+  }
+
+  function clearOwed() {
+    owed.clear();
+    owedRound = 0;
+    timers.clearTimeout(owedTimer);
+    owedTimer = undefined;
   }
 
   function drop() {
@@ -258,10 +319,36 @@ export function createWorkspaceFreshness({
     }
     covered = vector;
     coveredEpoch = epoch;
+    // A baseline is the authoritative read of every topic, so nothing that was owed survives it.
+    clearOwed();
   }
 
   function sameVector(a: EventRevisions | undefined, b: EventRevisions): boolean {
     return a !== undefined && EVENT_TOPICS.every(topic => a[topic] === b[topic]);
+  }
+
+  // One committed change, as the reader sees it: the vector the frame carries and the topics the sender flagged. The
+  // vector decides which topics moved, because the flags are a *hint* from the process that coalesced the commit and a
+  // missing flag would fold a change into the cursor unread - lost for the life of the page. The union is what is
+  // delivered, so a sender that under-names a topic costs one extra read and can never cost a missed change.
+  //
+  // A vector that is not an extension of the one this tab holds - a number went backwards - is a discontinuity: the
+  // difference means nothing, so every topic is read and the cursor is discarded for the handshake that follows.
+  function noteCommit(frameRevisions: EventRevisions, flags: readonly EventTopic[]) {
+    const previous = cursor;
+    const regressed = previous !== undefined && EVENT_TOPICS.some(topic => frameRevisions[topic] < previous[topic]);
+    const moved = previous === undefined ? [] : EVENT_TOPICS.filter(topic => frameRevisions[topic] !== previous[topic]);
+    cursor = { ...frameRevisions };
+    if (regressed) {
+      discardCursor();
+      // ...but the frame's vector is still the one to compare against: the next commit is measured from here, and the read
+      // this asks for is dispatched now. Nothing else would ask again if the cursor stayed undefined.
+      cursor = { ...frameRevisions };
+      noteDirty(EVENT_TOPICS);
+      return;
+    }
+    const changed = EVENT_TOPICS.filter(topic => moved.includes(topic) || flags.includes(topic));
+    if (changed.length > 0) noteDirty(changed);
   }
 
   function scheduleReconnect(fast: boolean, delayMs?: number) {
@@ -356,6 +443,9 @@ export function createWorkspaceFreshness({
           if (!discarded && coveredEpoch === frame.epoch && sameVector(covered, frame.revisions)) {
             cursor = { ...frame.revisions };
             cursorEpoch = frame.epoch;
+            // The handshake reports exactly the state this tab applied, so nothing can still be owed: whatever was waiting on
+            // a retry is inside that vector.
+            clearOwed();
             return;
           }
           cursor = { ...frame.revisions };
@@ -365,10 +455,9 @@ export function createWorkspaceFreshness({
           pendingReason = "ready";
           return;
         }
-        // A `dirty` frame restates the whole vector, so the cursor always describes this stream - including when it is used
-        // for the comparison above.
-        cursor = { ...frame.revisions };
-        noteDirty(frame.topics);
+        // A `dirty` frame restates the whole vector. What it *names* is a hint; what moved is the difference, and that is
+        // what is delivered (see `noteCommit`).
+        noteCommit(frame.revisions, frame.topics);
       });
       // The stream ended by itself (rotation, drain, a proxy that closed it). That is not an outage, but the tab is not live
       // until it reattaches - and it reads once now, because anything that changed while the stream was closing is not
@@ -426,6 +515,8 @@ export function createWorkspaceFreshness({
       timers.clearTimeout(dirtyTimer);
       dirtyTimer = undefined;
       pending.clear();
+      // A hidden tab owes nothing: the foreground catch-up is the read that takes whatever it missed.
+      clearOwed();
       publish("idle");
       return;
     }
@@ -445,6 +536,7 @@ export function createWorkspaceFreshness({
     reconnect = undefined;
     dirtyTimer = undefined;
     pending.clear();
+    clearOwed();
     for (const unsubscribe of unsubscribers) unsubscribe();
     unsubscribers = [];
     publish("idle");
@@ -498,7 +590,12 @@ export const RUNNING_DETAIL_POLL_MS = 1_000;
 // opens a stream of its own (one per visible tab), and it never polls while `healthy` is true. A listener answers whether the
 // reads it dispatched were applied (`false` when they were not), which is how the coordinator knows a vector is really covered
 // and a handshake may skip it - or may not.
+//
+// `ended` is the third fact: this tab may no longer read at all (the sign-in is over, or the relay refused the stream). A
+// panel that sees it clears what it shows and stops its loops, because the scoped data belongs to a session that is gone
+// and no retry brings it back.
 export type WorkspaceEventFeed = {
   healthy: boolean;
+  ended: boolean;
   subscribe: (listener: (topics: readonly EventTopic[]) => void | boolean | Promise<void | boolean>) => () => void;
 };

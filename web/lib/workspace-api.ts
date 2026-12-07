@@ -86,6 +86,30 @@ function noteSignInExpired(): void {
 // request to replay: a document navigation is not a retry of the request that failed.
 let leavingWorkspace = false;
 
+// A second, narrower latch: the freshness **stream** was refused by the relay itself (403 - the owner credential or the work
+// grant was not accepted). That is not capacity (429), not an old relay (404) and not an outage (503); retrying it is not
+// recovery but a loop that never succeeds, and leaving the scoped lists on screen would show data behind a refusal. It is
+// one-way for the life of the page, like the sign-in latch, because the only way out is a reload that re-authenticates.
+let streamRefused = false;
+const streamListeners = new Set<() => void>();
+
+export function streamDenied(): boolean {
+  return streamRefused;
+}
+
+export function subscribeStreamDenied(listener: () => void): () => void {
+  streamListeners.add(listener);
+  return () => {
+    streamListeners.delete(listener);
+  };
+}
+
+function noteStreamDenied(): void {
+  if (streamRefused) return;
+  streamRefused = true;
+  for (const listener of [...streamListeners]) listener();
+}
+
 export function renewSignIn() {
   if (leavingWorkspace) return;
   leavingWorkspace = true;
@@ -145,10 +169,15 @@ export async function workspaceFetch(path: string, options: WorkspaceRequestOpti
  * session is over or when the page goes away; a rotation ends the response from the server side and the caller reconnects.
  *
  * A challenge and the relay's own 401 are the same two facts a JSON read reports, and they latch the same way: the
- * workspace must not keep retrying a stream behind a sign-in that ended.
+ * workspace must not keep retrying a stream behind a sign-in that ended. A **403** is the third fact: the relay answered and
+ * refused this session the stream, so the retry ladder is not recovery. It latches too (`streamDenied`), and the workspace
+ * stops asking until the page is loaded again.
  */
 export async function workspaceEventStream(signal: AbortSignal): Promise<Response> {
   if (signedOut) throw new SignInExpiredError();
+  // A refusal already latched is not asked again: the answer cannot change without a reload, and a retry would only be the
+  // loop this latch exists to stop.
+  if (streamRefused) throw new WorkspaceRequestError(403);
   const response = await fetch(WORKSPACE_EVENTS_PATH, {
     method: "GET",
     headers: { Accept: "text/event-stream" },
@@ -164,6 +193,7 @@ export async function workspaceEventStream(signal: AbortSignal): Promise<Respons
     throw new SignInExpiredError();
   }
   if (response.status === 401) noteSignInExpired();
+  if (response.status === 403) noteStreamDenied();
   return response;
 }
 

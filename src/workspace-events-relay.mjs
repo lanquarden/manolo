@@ -27,7 +27,8 @@
 import { OWNER_HEADER } from './authority.mjs';
 import {
   MAX_STREAMS_PER_RELAY, MAX_STREAMS_PER_SCOPE, NOTES_TOPIC, STREAM_DIRTY_WINDOW_MS, STREAM_HEARTBEAT_MS,
-  STREAM_REFUSED_RETRY_AFTER, STREAM_REFUSED_STATUS, STREAM_ROTATE_MS, WORKER_EVENTS_PATH, isEventTopic, revisionVector,
+  STREAM_REFUSED_RETRY_AFTER, STREAM_REFUSED_STATUS, STREAM_ROTATE_MS, WORKER_EVENTS_PATH, isEventTopic, relayEpoch,
+  revisionVector,
 } from './workspace-events-contract.mjs';
 import { createStreamHub, readEventStream } from './workspace-events-stream.mjs';
 
@@ -146,7 +147,9 @@ export function createRelayEvents({
       if (frame.type === 'ping') continue;
       if (frame.type === 'ready') {
         upstream.vector = { ...frame.revisions };
-        upstream.epoch = frame.epoch;
+        // The worker's own generation. It is **one half** of the epoch this relay reports (see `relayEpoch`): the other half
+        // is this process's note feed, whose revision is merged into the same vector.
+        upstream.workerEpoch = frame.epoch;
         settleReady();
         continue;
       }
@@ -179,7 +182,7 @@ export function createRelayEvents({
       return existing;
     }
     const upstream = {
-      agent: owner.agent, subscribers: 1, vector: {}, epoch: noteFeed.epoch, controller: new AbortController(),
+      agent: owner.agent, subscribers: 1, vector: {}, workerEpoch: undefined, controller: new AbortController(),
       readySeen: false, waiters: [], idle: undefined,
     };
     upstreams.set(key, upstream);
@@ -233,7 +236,11 @@ export function createRelayEvents({
       const result = hub.attach({
         req, res, scope: key,
         cursor: cursorFor(owner.agent, () => upstream.vector),
-        epoch: () => upstream.epoch ?? noteFeed.epoch,
+        // The epoch a tab compares covers **both** generations a frame here is minted from: the worker's feed (Task, Inbox and
+        // question revisions) and this relay's own note feed (`notes`). A relay that restarts onto the same worker, or a
+        // second replica with its own note table, therefore reports a different epoch - and a tab that covered the old one
+        // reads again instead of trusting numbers that came from a different store.
+        epoch: () => relayEpoch(upstream.workerEpoch, noteFeed.epoch),
         // The handshake waits for the worker's own ready (bounded), so the first frame carries the committed vector.
         initial: () => readyOrDeadline(key, upstream),
         // A cookie session can be revoked while its request is open. It is re-checked on every heartbeat, and the stream

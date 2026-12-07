@@ -59,8 +59,14 @@ export function createStreamRegistry({ maxPerScope, maxTotal }) {
 }
 
 /**
- * One process's open streams. `cursor(scope)` is read at `ready` and at every dirty flush, so what a frame carries is the
- * committed vector at the moment it was written - never a value cached from before a commit.
+ * One process's open streams. `cursor(scope)` is read at every dirty flush, so what a frame carries is the committed vector
+ * at the moment it was written - never a value cached from before a commit.
+ *
+ * The coalescing window is **per scope**, not per subscriber. One committed change is one flush of that scope's pending
+ * topics, written to every stream attached to it: five tabs of one owner therefore receive at most four dirty frames a
+ * second **between them**, which is what the design's "at most 4 dirty frames/s per scope" means. A window per subscriber
+ * would have been four frames a second each - twenty for five tabs - and would have multiplied both the rate the relay
+ * emits and the reads it provokes by the number of tabs the owner happens to have open.
  */
 export function createStreamHub({
   maxPerScope, maxTotal, heartbeatMs = STREAM_HEARTBEAT_MS, rotateMs = STREAM_ROTATE_MS,
@@ -68,6 +74,23 @@ export function createStreamHub({
 }) {
   const registry = createStreamRegistry({ maxPerScope, maxTotal });
   const streams = new Set();
+  // One pending topic set and one window timer per scope: the unit the rate limit is about.
+  const scopes = new Map();
+
+  function scopeState(scope) {
+    const existing = scopes.get(scope);
+    if (existing) return existing;
+    const created = { pending: new Set(), flush: undefined, armedAt: undefined };
+    scopes.set(scope, created);
+    return created;
+  }
+
+  function disarmScope(scope) {
+    const state = scopes.get(scope);
+    if (!state) return;
+    timers.clearTimeout(state.flush);
+    scopes.delete(scope);
+  }
 
   function write(stream, frame, { final = false } = {}) {
     if (stream.closed) return;
@@ -91,9 +114,10 @@ export function createStreamHub({
     stream.closed = true;
     timers.clearTimeout(stream.heartbeat);
     timers.clearTimeout(stream.rotate);
-    timers.clearTimeout(stream.flush);
     streams.delete(stream);
     registry.release(stream.scope);
+    // A scope nobody is attached to holds no window open: the next tab to attach starts from its own `ready`.
+    if (![...streams].some(other => other.scope === stream.scope)) disarmScope(stream.scope);
     try { stream.res.end(); } catch { /* The socket is already gone. */ }
     try { stream.onClose?.(); } catch { /* A caller's cleanup is not the stream's. */ }
   }
@@ -105,13 +129,23 @@ export function createStreamHub({
     detach(stream);
   }
 
-  function flush(stream) {
-    stream.flush = undefined;
-    if (stream.closed) return;
-    const topics = [...stream.pending];
-    stream.pending.clear();
-    if (topics.length === 0) return;
-    write(stream, dirtyFrame({ topics, revisions: stream.cursor() }));
+  // One flush of one scope: the topics every stream of it is told about, each written against that stream's own cursor (a
+  // stream that attached mid-window carries its handshake vector, so it is told once and reads once).
+  function flushScope(scope) {
+    const state = scopes.get(scope);
+    if (!state) return;
+    state.flush = undefined;
+    state.armedAt = undefined;
+    const topics = [...state.pending];
+    state.pending.clear();
+    if (topics.length === 0) { scopes.delete(scope); return; }
+    for (const stream of streams) {
+      if (stream.scope !== scope || stream.closed) continue;
+      write(stream, dirtyFrame({ topics, revisions: stream.cursor() }));
+    }
+    // A scope whose every stream was retired by the write above keeps nothing armed.
+    if ([...streams].some(other => other.scope === scope)) return;
+    disarmScope(scope);
   }
 
   function attach({ req, res, scope, cursor, epoch, alive, initial, onClose }) {
@@ -128,8 +162,8 @@ export function createStreamHub({
     });
     res.flushHeaders?.();
     const stream = {
-      res, scope, cursor, alive, pending: new Set(), closed: false, onClose,
-      heartbeat: undefined, rotate: undefined, flush: undefined,
+      res, scope, cursor, alive, closed: false, onClose,
+      heartbeat: undefined, rotate: undefined,
     };
     streams.add(stream);
     // A relay that has not yet heard its worker's own `ready` waits for it (or for a short deadline) before writing the
@@ -163,17 +197,18 @@ export function createStreamHub({
   return {
     registry,
     attach,
-    /** Publish committed topics for one scope to every stream attached to it. */
+    /** Publish committed topics for one scope: one coalesced flush, written to every stream attached to that scope. */
     publish(scope, topics) {
       const listed = [...new Set(topics)];
       if (listed.length === 0) return 0;
+      const state = scopeState(scope);
+      for (const topic of listed) state.pending.add(topic);
+      if (state.flush === undefined) {
+        state.flush = timers.setTimeout(() => flushScope(scope), dirtyWindowMs);
+      }
       let written = 0;
       for (const stream of streams) {
         if (stream.scope !== scope || stream.closed) continue;
-        for (const topic of listed) stream.pending.add(topic);
-        if (stream.flush === undefined) {
-          stream.flush = timers.setTimeout(() => flush(stream), dirtyWindowMs);
-        }
         written += 1;
       }
       return written;
@@ -184,10 +219,12 @@ export function createStreamHub({
      */
     closeFor(scope, reason = 'upstream') {
       for (const stream of [...streams]) if (stream.scope === scope) end(stream, reason);
+      disarmScope(scope);
     },
     /** A drain or a shutdown closes streams instead of waiting for them to idle. */
     closeAll(reason = 'drain') {
       for (const stream of [...streams]) end(stream, reason);
+      for (const scope of [...scopes.keys()]) disarmScope(scope);
     },
     size() {
       return streams.size;

@@ -137,6 +137,13 @@ export async function workspaceChromium(t) {
         }
         return paused.at(-1);
       },
+      // The bytes the server actually wrote for a paused response. A test that claims "this answer was stale" can then read
+      // the evidence rather than infer it: the body is the snapshot from before the mutation, and the assertion about what
+      // the page must not render is an assertion about *this* text.
+      async body(params) {
+        const { body: text, base64Encoded } = await sessionCommand('Fetch.getResponseBody', { requestId: params.requestId });
+        return base64Encoded ? Buffer.from(text, 'base64').toString('utf8') : text;
+      },
       async release(params, { fail, errorReason = 'ConnectionReset' } = {}) {
         const at = paused.indexOf(params);
         if (at !== -1) paused.splice(at, 1);

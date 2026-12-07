@@ -53,7 +53,14 @@ Frames are Server-Sent Events with one `data:` line of JSON, and the whole schem
 - **Path.** The browser route is outside `/api/agent-workspace/v2`: that prefix forwards bounded JSON GETs (1 MiB, 8 s) and
   cannot stream. The worker route is internal; only the relay calls it, with its own credential and the owner it asserted.
 - **Epoch.** Minted when the process that owns the revisions starts. A cursor from another epoch is a `reset`, which makes
-  a restart or a scope change a fresh baseline rather than a silent gap.
+  a restart or a scope change a fresh baseline rather than a silent gap. The epoch a **relay** reports covers both
+  generations a frame there is minted from: `relayEpoch(workerEpoch, noteEpoch)` in the contract module hashes the worker's
+  feed epoch together with the relay's own note-feed epoch (64 hex characters, opaque to the browser, compared only). The
+  vector a relay writes is the worker's revisions merged with *its own* `notes` revision, and the two live in different
+  databases, so a relay that restarted onto the same worker - or a second replica with its own note table - would otherwise
+  report the epoch and the numbers a tab already covered while the notes behind them are different notes. It is asserted in
+  `test/workspace-freshness-relay.test.mjs` with two relays over one worker and the same note count: the numbers are equal,
+  the epoch is not.
 - **Fan-out.** The relay keeps **one upstream per owner+agent** and fans out to at most **4** browser subscribers for it
   (**32** per relay; the worker caps itself at 4 per owner and 32 in total). The last subscriber leaving aborts the
   upstream, so a disconnected browser frees the worker socket. An upstream that ends **cleanly** - the pod hung up, a proxy
@@ -70,15 +77,25 @@ Frames are Server-Sent Events with one `data:` line of JSON, and the whole schem
   The browser holds the same line from its own side: a handshake that has not arrived in 8 s and a stream that has said
   nothing for 40 s both end the attempt and degrade the tab. `ready` therefore always means a worker said so, and `live`
   always means something is still arriving.
-- **Bounded.** One pending coalesced vector per subscriber, frames under 2 KiB, a reader that falls behind retired with
+- **Bounded.** One pending coalesced vector per **scope**, frames under 2 KiB, a reader that falls behind retired with
   `reset` instead of buffered (the retirement frame is written even though the socket is already over its bound, so a slow
   consumer can never make the writer recurse), and **at most four dirty frames a second per scope** on the browser-facing
-  stream: the relay's coalescing window is `250 ms`, and the worker's internal hop coalesces per tick rather than adding a
-  second window of its own. That split is deliberate - two 250 ms windows in front of the browser's 500 ms batch is a full
-  second of budget before a read leaves - and it is why the measured commit-to-render p95 below is 781 ms rather than
-  something a target cannot hold. Every dirty frame carries the whole vector, so a tab that missed one still converges.
+  stream. That number is enforced where the design puts it - per scope, not per subscriber: `src/workspace-events-stream.mjs`
+  keeps one pending topic set and one `250 ms` window per scope, and a flush writes the same frame to every stream attached
+  to it. Four tabs of one owner therefore see four frames a second **between them**; a window per subscriber would have been
+  four a second each (sixteen for four tabs) and would have multiplied both what the relay emits and the batch of reads it
+  provokes by the number of tabs the owner happens to have open. The worker's internal hop coalesces per tick rather than
+  adding a second window of its own - two 250 ms windows in front of the browser's 500 ms batch would be a full second of
+  budget before a read leaves - and it is why the measured commit-to-render p95 below is 782 ms rather than something a
+  target cannot hold. Every dirty frame carries the whole vector, so a tab that missed one still converges.
 - **Refusals.** Capacity is `429` with `retry-after`, never a 5xx (which reads as an outage) and never a 401 (which reads
-  as a sign-in problem). A relay without the route answers `404`, a skewed worker `503`: all three are degradation.
+  as a sign-in problem). A relay without the route answers `404`, a skewed worker `503`: all three are degradation - the tab
+  keeps its data and polls. A **`403`** is different: the relay answered and refused *this session* the stream, which no
+  retry fixes. It is latched in `web/lib/workspace-api.ts` for the life of the page (`streamDenied`), the coordinator stops
+  asking (the latch is one of the two things its `expired` check reads), and the scoped views are **cleared** rather than
+  left on screen behind a refusal: the panels render as nothing read yet, the badges render as unknown, and the workspace
+  shows the sign-in prompt. An ended sign-in clears the same way - `data-freshness` is what a test asserts, and neither
+  latch is ever un-latched without a reload.
 
 ## The browser
 
@@ -94,6 +111,21 @@ One coordinator per tab, in `web/features/workspace/events.ts`, created by the s
   handshake that follows reports the same vector in the same epoch, so it asks for nothing. A vector that moved while the
   stream was closed is read once, by that handshake; a reset that is *not* a planned close - a restart, an overflow, a
   retired slow reader, a frame this build does not speak - discards the cursor and the next handshake reads once.
+- **What moved is the difference, not the flags.** A `dirty` frame names topics, but the sender's flags are a *hint* from the
+  process that coalesced the commit: a publisher that bumped `tasks` and announced `inbox` (a shape a local probe produced)
+  would, if the reader trusted the flags, fold the new `tasks` revision into its cursor unread and never ask again for the
+  life of the page. So the reader diffs the frame's vector against the one it holds and delivers **the union** of that
+  difference and the flags: a sender that under-names a topic costs one extra read and can never cost a missed change. A
+  vector that is not an extension of the one the tab holds - any number went **backwards**, which is a relay that lost its
+  note table, a scope renumbered, or a copy of the database from before - is a **discontinuity**: the difference means
+  nothing, so every topic is read and the cursor is discarded for the handshake that follows. Both cases are asserted in
+  `test/web-workspace-events.test.mjs`.
+- **A read that did not land is owed.** The cursor moves when the frame arrives, but a *read* is what covers it, and the
+  readers answer whether their read was applied. A batch whose readers say no (a 5xx, an aborted request, a tab that could
+  not reach the pod) is re-dispatched on a bounded ladder - 1 s, 2 s, 4 s, doubling to the degraded Inbox cadence of 10 s -
+  because no later frame will mention a change the cursor has already passed. A batch that landed is never retried; an
+  applied baseline covers every topic and clears what was owed; hiding the tab drops it, because the foreground catch-up is
+  the read that takes it. Nothing here retries a POST: what is owed is a GET. Asserted with a fake clock.
 - `dirty` topics go to the readers that render them: the sidebar counts, the Tasks list and its selected detail, and the
   Inbox panel. The selected detail has exactly **one** reader per batch: the list read re-reads it when it answers, so a
   commit is one list GET and one detail GET, never two of either. A **retained panel that is not the shown tab is marked,
@@ -101,7 +133,23 @@ One coordinator per tab, in `web/features/workspace/events.ts`, created by the s
   loses the stream under it is marked at that moment, because the fallback only polls the panel on screen. Hiding a pane
   cancels what that pane had in flight, and a hidden pane issues no read at all - neither its list, nor its detail, nor the
   counts, and not the batch that was already coalesced when the tab was hidden.
+- **A pane is not a page, and the page is asked too.** The owner's tab selection survives a switch away from the window, so
+  every routine read asks the document as well: the Tasks list and its detail, the retained Inbox panel, the sidebar's
+  counts, and the expanded **Details** transcript - which kept its own 4 s read gated on the pane alone, and is the third
+  place a review found reading behind a hidden document. Hiding either one aborts what is in flight and disarms the timer;
+  showing the document again is the coordinator's foreground catch-up (plus the transcript's own read, because it is the one
+  reader that is not part of the vector). The Inbox panel's **mount** read is gated the same way and runs once, when it is
+  first actually on screen.
+- **The counts are a reader like any other, and a receipt is a record.** `refresh()` on the sidebar's count reader answers
+  whether it published an answer, and the coordinator records a vector as covered only when it did - a badge that never
+  updated is a count the vector does not cover. A caller that arrives while a read is on the wire waits for it and shares
+  the **one** read taken after it, so the answer it records is newer than its own request and two tabs of the same owner
+  still cost one request.
 - The rail is always on screen, so its counts still follow the commit - and it reads nothing while the document is hidden.
+- **An omission is not a closure.** `/api/inbox` clips its item list, so an authoritative answer can legitimately leave out an
+  open item. A re-read therefore retires a draft, a disclosure choice or a review note only for a card the answer itself
+  reports closed (or for the item a receipt just resolved) - never for one it simply did not mention. The draft is keyed by
+  the item it belongs to, so one that survives an omission can never be shown against another item.
 - `reset`, a reconnect, a foreground or an `online` event is **one** catch-up read of what the tab shows, then a reattach.
   A stream that ends without ever having been live (a relay in front of a stopped worker answers `200` and a `reset`) reads
   **nothing** on any of its attempts and climbs the retry ladder: twenty simulated seconds of a stopped worker is exactly
@@ -114,6 +162,12 @@ One coordinator per tab, in `web/features/workspace/events.ts`, created by the s
   what keeps it current. A verified healthy stream stops the fallback again.
 - The selected **running** Task's live tool output is still the 1 s `?live=1` read. It is not part of this slice: the Pi
   activity bridge that would replace it needs its own measured adapter.
+
+A response's **lock** spans its verification. `TaskItemForm` keeps its own guard and the caller's shared per-item
+`pending` flag set until the authoritative read that follows the POST has landed, not until the POST returns: an outcome
+nobody could confirm re-enables nothing before that read, so a second submit cannot race the GET that decides whether the
+item is still open. That one read is the verification and the confirmation (there is no second one), and it is the same
+read the form's four-state story is told from.
 
 Receipts keep three records apart. A POST receipt says the answer, review or decline was **recorded** (and, for a Task,
 that its transaction queued the continuation). **Queued** is that receipt's effect or the latest authoritative state, never
@@ -146,19 +200,22 @@ What each number **covers**, because the difference matters:
 
 The last measured run on this branch's head (loopback worker and relay on one machine, every GET well inside 250 ms,
 headless Chrome against the built export). Two files produce it: the measurement test for what each number covers and the
-evidence test for what exactly happened.
+evidence test for what exactly happened. Everything below was re-run at this head after the round-4 fixes (the vector diff,
+the owed-read ladder, the per-scope flush, the 403 latch, the verification lock and the visibility gates): the numbers that
+moved are marked in the row, and every read count in the table is a count of requests the browser really made at this head.
 
 | Target (from the design) | Measured | What the number covers |
 | --- | --- | --- |
-| Receipt → rendered confirmation **≤ 250 ms** | **34 ms** from the answer `POST` completing to the words "Answer recorded"; the round trip itself was **12 ms**; the rail badge and the card both followed in **45 ms** (measured from the click, so they include the round trip) | wall clock, response end → rendered words |
-| Committed external change → rendered UI **≤ 1 s p95, ≤ 2 s max** | **25 samples**: p50 **770 ms**, **p95 774 ms**, max **777 ms** - Tasks list (10: p50 771, max 777), Inbox card for an answer (7: p50 769, max 770) and for a cancel (7: p50 771, max 774), selected detail (1: 30 ms) | wall clock, POST completion → rendered DOM |
-| Badge (rail counts) **≤ 1 s p95** | **17 samples**: p50 764 ms, p95 **769 ms**, max 769 ms | wall clock, POST completion → rendered badge |
+| Receipt → rendered confirmation **≤ 250 ms** | **28 ms** from the answer `POST` completing to the words "Answer recorded"; the round trip itself was **12 ms**; the rail badge and the card both followed in **40 ms** and **28 ms** (measured from the click, so they include the round trip) | wall clock, response end → rendered words |
+| Committed external change → rendered UI **≤ 1 s p95, ≤ 2 s max** | **25 samples**: p50 **772 ms**, **p95 782 ms**, max **782 ms** - Tasks list (10: p50 774, max 782), Inbox card for an answer (7: p50 769, max 773) and for a cancel (7: p50 770, max 782), selected detail (1: 26 ms) | wall clock, POST completion → rendered DOM |
+| Badge (rail counts) **≤ 1 s p95** | **17 samples**: p50 766 ms, p95 **777 ms**, max 777 ms | wall clock, POST completion → rendered badge |
 | Idle steady state: **zero** routine list/count/Inbox GETs | **60 s** with `data-freshness=live` asserted at both ends: 0 list, 0 detail, 0 counts, 0 Inbox, 0 stream GETs | counted requests |
-| A **hidden but running** page issues **nothing of any class** | **12 s** window (the evidence file measures 15 s): 0 list, 0 detail, 0 counts, 0 Inbox, 0 stream, 0 unclassified - and an interval counter proving the page was still running (12 ticks in 12 s) | counted requests, plus a page-side timer |
-| Showing it again re-arms | the stream reattached (**1** stream GET) and **2** catch-up reads; `live` again and the change it could not hear about rendered **≤ 30 ms** after the visible transition (24 ms and 25 ms in the evidence run) | counted requests; wall clock |
+| A **hidden but running** page issues **nothing of any class** | **12 s** window in the measurement file (15.08 s in the evidence file): 0 list, 0 detail, 0 counts, 0 Inbox, 0 stream, 0 unclassified - and an interval counter proving the page was still running (12 ticks in 12 s; 15 in 15 s) | counted requests, plus a page-side timer |
+| An **expanded Details pane** on a hidden but running page issues **nothing** | visible: **6** transcript reads in 6 s (the 4 s tick is real); hidden for **13.0 s**: 0 of every class, 13 ticks; shown again: **1** transcript read | counted requests, plus a page-side timer |
+| Showing it again re-arms | the stream reattached (**1** stream GET), **1** Tasks list read and 2-3 counts reads of the catch-up; `live` again **35 ms** after the visible transition and the change it could not hear about rendered **34 ms** after it | counted requests; wall clock |
 | Selected running detail **≤ 1 s** (this slice keeps the poll) | 11 reads in 12.0 s: a mean interval of **1 091 ms**, inside the design's 60/min cap | counted requests over a window |
-| Entry/re-entry of a retained panel **≤ 1 s** | a commit while the panel was hidden issued **0** reads; switching back re-read once in **10 ms** | counted requests; wall clock for the entry |
-| Degraded **≤ 6 s** Tasks, **≤ 12 s** Inbox/badges | 2 Tasks reads, 1 counts read and 1 Inbox read per 11 s while those panels are shown; 0 list and 0 Inbox reads while neither is, with the rail's counts at 1 per 11 s - and the same cadence on an **empty** workspace (2 / 1 / 1 per 11 s, hidden 0) | counted requests |
+| Entry/re-entry of a retained panel **≤ 1 s** | a commit while the panel was hidden issued **0** reads; switching back re-read once in **2-5 ms** | counted requests; wall clock for the entry |
+| Degraded **≤ 6 s** Tasks, **≤ 12 s** Inbox/badges | 2 Tasks reads, 1 counts read and 1 Inbox read per 11 s while those panels are shown; 0 list and 0 Inbox reads while neither is, with the rail's counts at 1 per 11 s - and the same cadence on an **empty** workspace (2 / 1 / 1 per 11 s, panes hidden: 0 list, 0 Inbox, 1 counts) | counted requests |
 | Fallback stops after recovery | 0 list, 0 counts, 0 Inbox reads in the 12-15 s after the stream came back (one reattach attempt) | counted requests |
 | Drain | the tab kept its last data and its DOM without a reload, degraded, and reattached | counted requests |
 | One POST per receipt, both item kinds, both surfaces | **1** answer POST from the Inbox, **1** decline POST from the Inbox, **1** answer POST from the Tasks detail's own form - each button clicked **twice in the same tick** | counted requests; the ledger's item status is asserted beside it |
@@ -177,7 +234,8 @@ level, because a timing can be right for the wrong reason:
 | Claim | How it is proven |
 | --- | --- |
 | A **hidden but running** page reads nothing, and re-arms on show | The headless shell cannot switch tabs, and `frozen` alone would prove nothing (a frozen page cannot run a timer). The test freezes and then activates the page - Chrome then reports `document.visibilityState === 'hidden'` while the page runs, which a live interval counter proves - counts **every** request class over 15 s, then shows the page with the browser's own visible transition and asserts one catch-up read, a reattached stream and the missed change rendered |
-| A read in flight when a receipt lands cannot reopen the card | The Inbox read is paused at the **response** stage (the server has already answered with the pre-answer snapshot), the page answers while it is held, and the snapshot is then released. The card does not come back, its form does not re-enable, and **one** POST left the page though the button was clicked twice |
+| A read in flight when a receipt lands cannot reopen the card | The Inbox read is paused at the **response** stage and its body is read out of the browser first: the test asserts that body still lists the item (the list is open items only, so that body would render the card), and that the authority's own list no longer holds it after the answer. Then the page answers while it is held - with **every** newer Inbox read held too, so no later answer can mask the stale one - and the snapshot is released. The panel is watched **continuously** for 4 s (a `MutationObserver` plus a 25 ms sample) and the card is on screen for **0** of those samples (it was 163 when the guard was removed - see below). One POST left the page though the button was clicked twice |
+| The two hidden-read tests fail without their gates | Both were checked against the pre-fix code at this head, locally: with the Details pane gated on its pane alone, the hidden-window count is **2** transcript reads and the test fails; with the receipt's ordering guard and its following read removed, the reopen test fails with the card on screen in **163** samples of the window. Restored, both pass with **0** |
 | Chat questions and Task reports, both directions | A Chat question answered ("Answer recorded. Chat continues in that conversation.") and declined ("Decline recorded."), a Task report answered ("Answer recorded. The Task is queued to resume.") and declined ("Decline recorded. The Task is queued to continue.") - each one POST, each confirmed against the authority's own record (a Chat answer owes a continuation; a decline owes none) |
 | The receipt's words are not the ledger's stage | The same run reads the Task's detail after the receipt: **"Queued to resume once a worker claims it."**, and the ledger has stamped no `deliveredAt`. The two later rungs (claimed without delivery, and the `deliveredAt` stamp) need a live child this fixture does not have; they are asserted deterministically against `deliveryCue` in `test/web-workspace-records.test.mjs` |
 | A **lost receipt** mutates once and is never replayed | The POST reaches the worker and is applied, then its **response** is failed. The page says the outcome is unknown and names the check, then takes a GET; exactly **one** POST left the page, the ledger holds one answer with the typed text, and the verifying read closed the card. A Chat question's unknown outcome holds its controls shut the same way |
@@ -199,20 +257,17 @@ level, because a timing can be right for the wrong reason:
 - **A freeze, then an activate, is how this browser reports a hidden page.** A real tab switch is the same state to the page
   (`document.visibilityState` plus `visibilitychange`), but a suspended tab - Chrome's own battery saver freezing a
   background tab - stops timers altogether, and that case is not measured here.
+- **Two of the three hidden-read gates are measured in a browser, the third is not separately.** The whole page is hidden in
+  one test and every request class is counted, which covers the Tasks list, the retained Inbox panel and the sidebar counts
+  together; the expanded Details pane has its own test because it is the one reader with a timer of its own. The Inbox
+  panel's **mount** read is covered by the same all-classes count (the panel is mounted again behind a hidden document in
+  the fixture's reload paths) rather than by a test of its own.
+- **The browser tests in this Task ran on one pod without a system Chrome.** This checkout's head was measured with
+  `chrome-headless-shell` plus Debian's runtime libraries unpacked into a private directory (no system install, no root):
+  the same binary CI installs through `mise`, on the same fixture. CI remains the authority for the matrix.
 - **The claimed and delivered rungs of the delivery ladder are unit-level.** A fixture has no Pi child to claim a queued
   Task or to be delivered an answer to, and a resume row written into a running pod's ledger is reconciled away by the pod's
   own recovery, so the browser cannot render those two stages honestly.
-
-### What this run does *not* cover
-
-- **One machine, loopback, synthetic.** The fixture's relay and worker are in-process neighbours; a phone on a slow network
-  adds the round trip to every number above. The design's numbers are the targets; these are what one honest run of the
-  fixture measured.
-- **No gateway.** Nothing here went through Envoy, an OIDC policy or any intermediary that could buffer or time out the
-  stream. The watchdogs are what a buffering proxy now produces (a degraded tab, not a silent one); they are not a
-  substitute for the staging checks below.
-- **No owner data, no deployment, no live browser session.** The Chrome is headless, the ledger is seeded by the test, and
-  every credential in it is generated by the test.
 
 ## Fallback and compatibility
 

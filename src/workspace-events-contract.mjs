@@ -25,6 +25,8 @@
  *    intermediate change, and a gap is always answered by "read a fresh baseline".
  */
 
+import { createHash } from 'node:crypto';
+
 export const WORKSPACE_EVENTS_VERSION = 1;
 // The browser-facing stream. It is deliberately *outside* `/api/agent-workspace/v2`: that prefix forwards bounded JSON
 // GETs (1 MiB, 8 s) and cannot stream. This is the same-origin, owner-authenticated route the relay answers itself.
@@ -203,4 +205,22 @@ export function mintEpoch(random) {
     return globalThis.crypto.randomUUID();
   });
   return bytes().replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64).padEnd(8, '0');
+}
+
+/**
+ * The epoch a **relay** reports, which is a digest over both generations one of its frames is minted from.
+ *
+ * A relay frame carries the worker's revisions (Task ledger, Task Inbox, Chat questions) merged with this process's own note
+ * revision (`relay_inbox` commits in the relay's SQLite, on its own connection). The two are different databases with
+ * different lifetimes, so one opaque string has to answer for both: it changes when the worker's feed restarts **and** when
+ * the relay's note feed does. Without the second half, a relay that restarted onto the same worker - or a second relay
+ * replica, which has its own note table and its own feed - could report the epoch and the numbers a tab already covered while
+ * the notes behind them are different notes, and the tab would skip the read that would have shown them.
+ *
+ * The result is 64 hex characters, inside the epoch's own bound, and it is opaque to the reader: a browser compares it, it
+ * never parses it. (Two different processes minting the same digest is a sha256 collision, which is not a case any
+ * comparison here has to survive.)
+ */
+export function relayEpoch(workerEpoch, noteEpoch) {
+  return createHash('sha256').update(`${workerEpoch ?? ''}\u0000${noteEpoch ?? ''}`).digest('hex');
 }

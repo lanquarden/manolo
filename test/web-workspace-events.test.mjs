@@ -470,3 +470,184 @@ test('the degraded cadences are the design ones', () => {
   assert.equal(60_000 / DEGRADED_INBOX_POLL_MS, 6);
   assert.equal(60_000 / DEGRADED_COUNTS_POLL_MS, 6);
 });
+
+// ---- The vector decides, not the frame's own flags; and a read that did not land is owed ---------------------------
+
+test('what moved is the difference, not the topics a frame names', async () => {
+  // The relay forwards a worker's coalesced flags, and the worker computes them beside the commit it published. If a flag is
+  // missing - a publisher that bumped `tasks` and announced `inbox`, which a local probe reproduced - a reader that trusted
+  // the flags would fold the new `tasks` revision into its cursor unread and never ask again for the life of the page. The
+  // numbers cannot lie in that way: the vector moved, so the topic moved.
+  const run = harness();
+  run.coordinator.start();
+  await run.clock.advance(0);
+  run.streams[0].ready({ tasks: 1 });
+  await run.clock.advance(0);
+  assert.deepEqual(run.baselines, ['ready']);
+
+  // A frame that names only `inbox` while `tasks` moved from 1 to 2.
+  run.streams[0].dirty(['inbox'], { tasks: 2, inbox: 1 });
+  await run.clock.advance(DIRTY_WINDOW_MS);
+  assert.deepEqual(run.dirty.at(-1), ['tasks', 'inbox'],
+    'a topic the vector moved is read even when the frame did not name it');
+
+  // And the union never loses the flag either: a frame that names a topic whose number it did not change is still a change
+  // (the sender may know something the numbers cannot show, such as a commit that moved and settled between two frames).
+  run.streams[0].dirty(['questions'], { tasks: 2, inbox: 1, questions: 1 });
+  await run.clock.advance(DIRTY_WINDOW_MS);
+  assert.deepEqual(run.dirty.at(-1), ['questions'], 'a named topic is always read');
+});
+
+test('a vector that goes backwards is a discontinuity: every topic is read and the cursor is discarded', async () => {
+  const run = harness();
+  run.coordinator.start();
+  await run.clock.advance(0);
+  run.streams[0].ready({ tasks: 5, inbox: 2 });
+  await run.clock.advance(0);
+  assert.deepEqual(run.baselines, ['ready']);
+
+  // A relay that lost its note table, a scope renumbered, a copy of the database from before: the difference between the two
+  // vectors means nothing any more, so guessing which topic moved would be guessing.
+  run.streams[0].dirty(['notes'], { tasks: 1, inbox: 0, notes: 0 });
+  await run.clock.advance(DIRTY_WINDOW_MS);
+  assert.deepEqual(run.dirty.at(-1), ['tasks', 'inbox', 'questions', 'notes'], 'every topic is read, not the named one');
+
+  // The cursor was discarded with it, so the handshake that follows takes a fresh baseline rather than comparing.
+  run.streams[0].reset('rotate');
+  run.streams[0].end();
+  await run.clock.advance(0);
+  await run.clock.advance(60);
+  run.streams[1].ready({ tasks: 1, inbox: 0, notes: 0 });
+  await run.clock.advance(0);
+  assert.deepEqual(run.baselines, ['ready', 'reset'], 'a discontinuous vector reads a fresh baseline');
+  run.coordinator.stop();
+});
+
+test('a batch whose read did not land is re-dispatched, while a landed one is not', async () => {
+  // The cursor moves when the frame arrives; the *coverage* is the read. A read that failed - a 5xx, an aborted request, a
+  // tab that could not reach the pod - would otherwise leave the list, the detail or the badge behind a revision nothing asks
+  // about again, because no later frame mentions a change the cursor already passed.
+  const clock = fakeClock();
+  const batches = [];
+  const baselines = [];
+  const streams = [];
+  let landNext = false;
+  const coordinator = createWorkspaceFreshness({
+    connect: (signal, onFrame) => new Promise(resolve => {
+      const stream = {
+        onFrame,
+        epoch: 'epoch-owed-000001',
+        ready(revisions = { tasks: 1 }) { onFrame({ type: 'ready', epoch: this.epoch, revisions }); },
+        dirty(topics, revisions) { onFrame({ type: 'dirty', topics, revisions }); },
+        reset: reason => onFrame({ type: 'reset', reason }),
+        end: resolve,
+      };
+      signal.addEventListener('abort', () => resolve(), { once: true });
+      streams.push(stream);
+    }),
+    onBaseline: reason => { baselines.push(reason); return true; },
+    onDirty: topics => { batches.push([...topics]); return landNext; },
+    isVisible: () => true,
+    random: () => 0.5,
+    timers: clock,
+    owedRetryMs: 1_000,
+    owedRetryMaxMs: 10_000,
+  });
+  coordinator.start();
+  await clock.advance(0);
+  streams[0].ready({ tasks: 1 });
+  await clock.advance(0);
+  assert.deepEqual(batches, [], 'the handshake is a baseline, not a batch');
+
+  // A batch whose readers say the read did not land.
+  streams[0].dirty(['tasks'], { tasks: 2 });
+  await clock.advance(DIRTY_WINDOW_MS);
+  assert.deepEqual(batches, [['tasks']], 'the batch was dispatched');
+  // ...and it is dispatched again after the first rung of the ladder, with no newer frame to prompt it.
+  await clock.advance(1_000);
+  assert.deepEqual(batches, [['tasks'], ['tasks']], 'a read that did not land is owed and retried');
+  // The ladder backs off: the next attempt is 2 s later, not 1.
+  await clock.advance(1_500);
+  assert.equal(batches.length, 2, 'no attempt before the backoff elapses');
+  await clock.advance(500);
+  assert.deepEqual(batches, [['tasks'], ['tasks'], ['tasks']], 'and then it tries again');
+
+  // The next attempt lands, and the ladder stops.
+  landNext = true;
+  await clock.advance(4_000);
+  assert.equal(batches.length, 4);
+  // The stream keeps beating so the idle watchdog is not what ends this attempt: what is asserted here is the ladder, not
+  // the watchdog (a live stream writes a heartbeat every 10 s, and 30 s of it is proof no retry was armed underneath).
+  for (let beat = 0; beat < 3; beat++) {
+    await clock.advance(10_000);
+    streams[0].onFrame({ type: 'ping' });
+  }
+  assert.equal(batches.length, 4, 'a batch that landed is not retried');
+
+  // A baseline covers every topic, so it clears whatever was owed.
+  landNext = false;
+  streams[0].dirty(['inbox'], { tasks: 2, inbox: 1 });
+  await clock.advance(DIRTY_WINDOW_MS);
+  assert.deepEqual(batches.at(-1), ['inbox']);
+  streams[0].reset('rotate');
+  streams[0].end();
+  await clock.advance(0);
+  await clock.advance(60);
+  streams[1].ready({ tasks: 2, inbox: 1 });
+  landNext = true;
+  await clock.advance(0);
+  assert.deepEqual(baselines, ['ready', 'ready']);
+  const after = batches.length;
+  for (let beat = 0; beat < 3; beat++) {
+    await clock.advance(10_000);
+    streams[1].onFrame({ type: 'ping' });
+  }
+  assert.equal(batches.length, after, 'an applied baseline leaves nothing owed');
+  coordinator.stop();
+});
+
+test('hiding the tab drops what is owed: the foreground catch-up is the read', async () => {
+  const clock = fakeClock();
+  const batches = [];
+  const baselines = [];
+  let visible = true;
+  const visibility = new Set();
+  const streams = [];
+  const coordinator = createWorkspaceFreshness({
+    connect: (signal, onFrame) => new Promise(resolve => {
+      const stream = {
+        onFrame,
+        epoch: 'epoch-owed-000002',
+        ready(revisions = { tasks: 1 }) { onFrame({ type: 'ready', epoch: this.epoch, revisions }); },
+        dirty(topics, revisions) { onFrame({ type: 'dirty', topics, revisions }); },
+        end: resolve,
+      };
+      signal.addEventListener('abort', () => resolve(), { once: true });
+      streams.push(stream);
+    }),
+    onBaseline: reason => { baselines.push(reason); return true; },
+    onDirty: topics => { batches.push([...topics]); return false; },
+    isVisible: () => visible,
+    watchVisibility: listener => { visibility.add(listener); return () => visibility.delete(listener); },
+    random: () => 0.5,
+    timers: clock,
+  });
+  coordinator.start();
+  await clock.advance(0);
+  streams[0].ready({ tasks: 1 });
+  await clock.advance(0);
+  streams[0].dirty(['tasks'], { tasks: 2 });
+  await clock.advance(DIRTY_WINDOW_MS);
+  assert.equal(batches.length, 1, 'the batch was dispatched and did not land');
+  visible = false;
+  for (const listener of [...visibility]) listener();
+  await clock.advance(0);
+  assert.equal(clock.pendingCount(), 0, 'a hidden tab keeps no retry armed');
+  await clock.advance(60_000);
+  assert.equal(batches.length, 1, 'and issues no retry while it is hidden');
+  visible = true;
+  for (const listener of [...visibility]) listener();
+  await clock.advance(0);
+  assert.deepEqual(baselines, ['ready', 'foreground'], 'showing it again is the one read that takes what was owed');
+  coordinator.stop();
+});

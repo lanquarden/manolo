@@ -274,11 +274,26 @@ export function nextExpansion(
   return { ...chosen, [key]: open };
 }
 
-// Drafts and disclosure choices are keyed by card, so a re-read keeps them: only entries for rows that are no longer open
-// are dropped, which is what retires the text of an item that has just been answered.
-export function retainByKey<T>(current: Readonly<Record<string, T>>, keys: Iterable<string>): Record<string, T> {
-  const keep = new Set(keys);
-  return Object.fromEntries(Object.entries(current).filter(([key]) => keep.has(key)));
+// Drafts and disclosure choices are keyed by card, so a re-read keeps them: only entries for rows the server now reports as
+// closed are dropped, which is what retires the text of an item that has just been answered somewhere else.
+//
+// Omission is deliberately **not** evidence. The list a relay returns is bounded (`/api/inbox` clips its item list), so an
+// open item can be missing from a perfectly authoritative answer; keeping its draft costs a few characters of memory and
+// costs the owner nothing, while dropping it costs the text of a review they were still writing. Only a listed status that
+// is no longer `open` closes an entry, plus the keys the caller names (a receipt, which says so itself).
+export function retainUnlessClosed<T>(
+  current: Readonly<Record<string, T>>,
+  closed: Iterable<string>,
+): Record<string, T> {
+  const drop = new Set(closed);
+  const kept = Object.entries(current).filter(([key]) => !drop.has(key));
+  if (kept.length === Object.keys(current).length) return current as Record<string, T>;
+  return Object.fromEntries(kept);
+}
+
+// The cards a listing reports as no longer open: the only fenced rows a re-read may retire.
+export function closedCardKeys(cards: readonly InboxCard[]): string[] {
+  return cards.filter(card => !isOpen(card)).map(card => card.key);
 }
 
 export function openCardKeys(cards: readonly InboxCard[]): string[] {

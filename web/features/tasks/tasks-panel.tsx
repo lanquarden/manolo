@@ -36,7 +36,7 @@ import {
 } from "@/features/tasks/model";
 import { DEGRADED_TASKS_POLL_MS, type WorkspaceEventFeed } from "@/features/workspace/events";
 import { documentVisible, useDocumentVisible } from "@/features/workspace/visibility";
-import { isSignInExpired, workspaceRequest } from "@/lib/workspace-api";
+import { isSignInExpired, SIGN_IN_EXPIRED, workspaceRequest } from "@/lib/workspace-api";
 import { failure, requestStatus } from "@/features/tasks/failure";
 
 const TASKS_PATH = "/api/tasks";
@@ -181,6 +181,10 @@ export function TasksPanel({
   // A retained panel behind another tab is *marked*, not read: one coordinator reads what the owner is looking at, and a
   // panel that is not shown re-reads once when it is (or when the stream is lost under it - see below).
   const markedDirty = useRef(false);
+  // The session is over (`events.ended`): this panel reads nothing more and shows nothing it read before that. The flag is a
+  // prop, so the reads below ask it directly and the render empties what it used to show - nothing is cleared by a state
+  // write in an effect, which would be a second render for a fact this one already has.
+  const ended = events?.ended === true;
 
   useEffect(() => {
     selectedIdRef.current = selectedId;
@@ -235,7 +239,7 @@ export function TasksPanel({
     async (id: string, signal?: AbortSignal): Promise<boolean> => {
       // The detail belongs to the pane on screen: a hidden panel reads neither its list nor its selection, and neither does
       // a page nobody is looking at.
-      if (signal?.aborted || !shownRef.current) return false;
+      if (signal?.aborted || !shownRef.current || ended) return false;
       const seq = ++detailSeq.current;
       try {
         const payload = await workspaceRequest<unknown>(`${TASKS_PATH}/${encodeURIComponent(id)}?live=1`, { signal });
@@ -248,7 +252,7 @@ export function TasksPanel({
         return false;
       }
     },
-    [applyDetail]
+    [applyDetail, ended]
   );
 
   // Only watch tool output on the visible, selected Task. Refresh a queued/waiting Task from the list poll until it runs.
@@ -280,9 +284,12 @@ export function TasksPanel({
     };
   }, [loadDetail, selectedId, watchTools]);
 
-  // Applies one read - never calls `workspaceRequest` itself, so it is safe to hand to a promise continuation.
+  // Applies one read - never calls `workspaceRequest` itself, so it is safe to hand to a promise continuation. It answers
+  // whether what it applied is the whole read: when a Task is selected, that includes the detail read the list answers with,
+  // because a list that landed beside a detail that did not is not a covered vector. The one reader for the selected detail
+  // lives here (`applyList`), so the coordinator's batch and the panel's selection ask for exactly one detail GET.
   const applyList = useCallback(
-    (outcome: ListOutcome, mode: ListMode) => {
+    (outcome: ListOutcome, mode: ListMode): boolean | Promise<boolean> => {
       if ("error" in outcome) {
         const status = requestStatus(outcome.error);
         const unavailable = status === 404 || status === 405 || status === 501;
@@ -308,7 +315,7 @@ export function TasksPanel({
             setDetailStatus(message);
           }
         }
-        return;
+        return false;
       }
       const list = outcome.list;
       setActive(list.active);
@@ -332,7 +339,10 @@ export function TasksPanel({
       );
       setListError("");
       const selected = selectedIdRef.current;
-      if (selected) void loadDetail(selected);
+      // The selected detail is part of this read. Returning its promise keeps the answer honest: `true` means the list *and*
+      // the detail this pane shows are the state the batch named.
+      if (!selected) return true;
+      return loadDetail(selected);
     },
     [loadDetail]
   );
@@ -355,8 +365,8 @@ export function TasksPanel({
     async ({ append = false, background = false }: { append?: boolean; background?: boolean } = {}): Promise<boolean> => {
       // A pane the owner is not looking at issues nothing, and neither does a document nobody is looking at. This is the
       // one gate every list read passes: the filter effect, the fallback tick, a stream invalidation and the reads a
-      // receipt triggers.
-      if (!shownRef.current) return false;
+      // receipt triggers. A session that is over passes it no more.
+      if (!shownRef.current || ended) return false;
       const signal = readAbort.current?.signal;
       const seq = ++listSeq.current;
       const mode: ListMode = { append, paging: !append && background && paged.current };
@@ -364,8 +374,7 @@ export function TasksPanel({
       try {
         const list = await requestTaskList(queryFor(cursor), { signal });
         if (listSeq.current !== seq || signal?.aborted || !shownRef.current) return false;
-        applyList({ list }, mode);
-        return true;
+        return (await applyList({ list }, mode)) !== false;
       } catch (error) {
         if (listSeq.current !== seq || signal?.aborted || !shownRef.current) return false;
         applyList({ error }, mode);
@@ -373,7 +382,7 @@ export function TasksPanel({
         return false;
       }
     },
-    [applyList, queryFor]
+    [applyList, ended, queryFor]
   );
 
   // One read on mount and one per filter change. Appends and background polls call `loadTasks` directly instead.
@@ -411,6 +420,7 @@ export function TasksPanel({
     if (!events) return;
     return events.subscribe((topics) => {
       if (!topics.includes("tasks")) return true;
+      if (ended) return true;
       if (!shownRef.current) {
         // Deferred, not applied. A pane behind another tab is marked and its entry read takes it; a document nobody is
         // looking at is not, because the coordinator's foreground catch-up is the read that takes it on return.
@@ -421,7 +431,7 @@ export function TasksPanel({
       // the detail here too would be two GETs of the same Task for one batch (the duplicate the review measured).
       return loadTasks({ background: true });
     });
-  }, [events, loadTasks]);
+  }, [ended, events, loadTasks]);
 
   // A stream that is lost leaves this panel to a fallback that only polls the panel on screen, so a retained one would
   // otherwise sit on a list nobody was keeping current. Marking it here is what "refresh a retained panel that was never
@@ -446,7 +456,7 @@ export function TasksPanel({
   useEffect(() => {
     // `shown` is the pane **and** the page: a hidden document clears this timer when it hides and re-arms it when the
     // document is shown again (the coordinator's foreground catch-up supplies the read in between).
-    if (!shown || live) return;
+    if (!shown || live || ended) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     function schedule() {
@@ -463,7 +473,19 @@ export function TasksPanel({
       stopped = true;
       clearTimeout(timer);
     };
-  }, [live, loadTasks, shown]);
+  }, [ended, live, loadTasks, shown]);
+
+  // A session that is over is not a pane that was hidden: the reads in flight are aborted and the sequence counters are
+  // advanced, so nothing a continuation was about to write can land on the view this render empties.
+  useEffect(() => {
+    if (!ended) return;
+    readAbort.current?.abort();
+    readAbort.current = null;
+    listSeq.current += 1;
+    detailSeq.current += 1;
+    paged.current = false;
+    cursorRef.current = undefined;
+  }, [ended]);
 
   const openTask = useCallback((id: string) => {
     if (!TASK_ID.test(id)) return;
@@ -519,11 +541,19 @@ export function TasksPanel({
     }
   }, [canceling, loadDetail, loadTasks, selectedId]);
 
+  // What this pane may *show*. A session that is over renders as nothing read yet, with the reason in the status line: the
+  // rows, the pages and the selected detail belonged to a session this tab can no longer read with.
+  const activeShown = ended ? undefined : active;
+  const historyShown = ended ? undefined : history;
+  const historyCursorShown = ended ? undefined : historyCursor;
+  const detailShown = ended ? undefined : detail;
+  const transcriptShown = ended ? [] : transcript;
+
   const groups = useMemo(() => {
     const byGroup = new Map<TaskGroup, Map<string, TaskSummary[]>>(
       ACTIVE_GROUPS.map((group) => [group, new Map<string, TaskSummary[]>()])
     );
-    for (const task of active ?? []) {
+    for (const task of activeShown ?? []) {
       const group = taskGroup(task);
       if (!group) continue;
       const byBlueprint = byGroup.get(group);
@@ -534,7 +564,7 @@ export function TasksPanel({
       else byBlueprint.set(label, [task]);
     }
     return byGroup;
-  }, [active]);
+  }, [activeShown]);
 
   const groupSections = ACTIVE_GROUPS.flatMap((group) => {
     const byBlueprint = groups.get(group);
@@ -544,7 +574,9 @@ export function TasksPanel({
     return [{ group, entries, count }];
   });
 
-  const statusText = listError || (active === undefined ? "Loading tasks…" : "");
+  const statusText = ended
+    ? SIGN_IN_EXPIRED
+    : listError || (activeShown === undefined ? "Loading tasks…" : "");
 
   return (
     <section className="flex min-h-0 flex-1 flex-col gap-3">
@@ -574,12 +606,13 @@ export function TasksPanel({
           }}
           onNotice={setDetailStatus}
           onSettled={() => {
-            void loadTasks();
-            void loadDetail(selectedId);
+            // The form holds its lock until this resolves: the read that decides whether the item is still open is what
+            // re-enables anything, not the end of the POST.
+            return Promise.all([loadTasks(), loadDetail(selectedId)]);
           }}
-          status={detailStatus || detailReadError}
-          task={detail}
-          transcript={transcript}
+          status={ended ? SIGN_IN_EXPIRED : detailStatus || detailReadError}
+          task={detailShown}
+          transcript={transcriptShown}
           visible={visible}
         />
       ) : (
@@ -592,7 +625,7 @@ export function TasksPanel({
             {statusText}
           </p>
           <div aria-label="Active tasks" className="flex flex-col gap-4" role="group">
-            {active !== undefined && groupSections.length === 0 ? (
+            {activeShown !== undefined && groupSections.length === 0 ? (
               <p className="text-xs text-muted-foreground">No active tasks.</p>
             ) : (
               groupSections.map(({ group, entries, count }) => (
@@ -671,15 +704,15 @@ export function TasksPanel({
               These filters narrow History only. A new Task&apos;s Blueprints and model profiles are
               listed in Capabilities.
             </p>
-            {history !== undefined && history.length === 0 ? (
+            {historyShown !== undefined && historyShown.length === 0 ? (
               <p className="text-xs text-muted-foreground">No tasks match these filters.</p>
             ) : null}
             <ul aria-label="Task history" className="flex flex-col gap-1">
-              {(history ?? []).map((task) => (
+              {(historyShown ?? []).map((task) => (
                 <HistoryRow key={task.id} onOpen={openTask} task={task} />
               ))}
             </ul>
-            {historyCursor ? (
+            {historyCursorShown ? (
               <div>
                 <Button
                   disabled={loadingMore}

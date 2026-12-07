@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { openRelayStore } from '../src/relay-store.mjs';
 import {
-  MAX_STREAMS_PER_SCOPE, WORKER_EVENTS_PATH, WORKSPACE_EVENTS_PATH, mintEpoch,
+  MAX_STREAMS_PER_SCOPE, WORKER_EVENTS_PATH, WORKSPACE_EVENTS_PATH, mintEpoch, relayEpoch,
 } from '../src/workspace-events-contract.mjs';
 import { createRelayEvents } from '../src/workspace-events-relay.mjs';
 import { frameText, readyFrame, dirtyFrame, pingFrame } from '../src/workspace-events-contract.mjs';
@@ -183,7 +183,11 @@ test('the relay merges its note revision, fans out one upstream, and re-emits on
   assert.equal(ready.type, 'ready');
   // The pod's vector, with the relay's own note revision merged in and the pod's own `notes` (zero) overridden.
   assert.deepEqual(ready.revisions, { tasks: 1, inbox: 2, questions: 3, notes: 2 });
-  assert.equal(ready.epoch, 'epoch-pod-000001');
+  // The epoch is **both** generations a frame here is minted from: the worker's feed and this relay's own note feed. It is
+  // opaque to the browser (a digest), so what is asserted is that it is a valid epoch and that it is not merely the pod's own.
+  assert.match(ready.epoch, /^[A-Za-z0-9_-]{8,64}$/);
+  assert.equal(ready.epoch, relayEpoch('epoch-pod-000001', relay.feed.epoch));
+  assert.notEqual(ready.epoch, 'epoch-pod-000001');
   // The upstream is the relay's: its agent credential, the asserted owner, and no browser header of any kind.
   assert.equal(pod.seen.length, 1);
   assert.equal(pod.seen[0].owner, 'owner');
@@ -224,8 +228,38 @@ test('the relay merges its note revision, fans out one upstream, and re-emits on
   await second.frames.close();
 });
 
-test('one upstream serves every tab, the last tab aborts it, and capacity is a 429', async t => {
+test('the relay epoch covers its own note feed too, so a restarted or second relay is never mistaken for a covered one', async t => {
+  // The vector a relay writes is the worker's revisions merged with **this** process's note revision. Those are two stores
+  // with two lifetimes, so "the same epoch and the same vector" may only mean "the state that tab applied" when both halves
+  // are the same processes. `relayEpoch` is that claim: a digest over the worker's feed epoch and the relay's own.
   const pod = await startPod(t);
+  const first = await startRelayStream(t, { pod, note: 1 });
+  const second = await startRelayStream(t, { pod, note: 1 });
+
+  // Two tabs of one relay: the same epoch, because nothing restarted between them.
+  const tabA = await first.open();
+  const tabB = await first.open();
+  const readyA = await tabA.frames.next();
+  const readyB = await tabB.frames.next();
+  assert.deepEqual(readyA.revisions, readyB.revisions, 'both tabs read the same merged vector');
+  assert.equal(readyA.epoch, readyB.epoch, 'and the same epoch, because it is the same two processes');
+  tabA.controller.abort();
+  tabB.controller.abort();
+  await tabA.frames.close();
+  await tabB.frames.close();
+
+  // A second relay (a second replica, or the same one after a restart) over the same worker, with the same note count: the
+  // worker's epoch is unchanged and the numbers coincide, and only the relay half of the digest tells them apart.
+  const replicate = await second.open();
+  const replicateReady = await replicate.frames.next();
+  assert.deepEqual(replicateReady.revisions, readyA.revisions, 'the numbers a reader compares are identical');
+  assert.notEqual(replicateReady.epoch, readyA.epoch, 'and the epoch is not, so the tab reads instead of trusting them');
+  assert.equal(replicateReady.epoch, relayEpoch('epoch-pod-000001', second.feed.epoch));
+  replicate.controller.abort();
+  await replicate.frames.close();
+});
+
+test('one upstream serves every tab, the last tab aborts it, and capacity is a 429', async t => {  const pod = await startPod(t);
   const relay = await startRelayStream(t, { pod, rotateMs: 5_000 });
   const tabs = [];
   for (let index = 0; index < MAX_STREAMS_PER_SCOPE; index++) {

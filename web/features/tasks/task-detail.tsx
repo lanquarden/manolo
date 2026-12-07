@@ -12,6 +12,7 @@ import { bodyTargets, InboxBodyView, useInboxBody } from "@/features/inbox/inbox
 import { ReportReview, REVIEW_DECLINE_BLOCKED } from "@/features/inbox/report-review";
 import { composeReview, EMPTY_REVIEW, reviewDraftKey, setGeneralNote } from "@/features/inbox/review";
 import { useReviewDrafts } from "@/features/inbox/review-drafts";
+import { useDocumentVisible } from "@/features/workspace/visibility";
 import { TaskItemForm } from "@/features/tasks/task-item-form";
 import { TaskMeta } from "@/features/tasks/task-meta";
 import {
@@ -32,7 +33,9 @@ export type TaskDetailViewProps = {
   onBack: () => void;
   onCancel: () => void;
   onNotice: (message: string) => void;
-  onSettled: () => void;
+  // The authoritative re-read after a response. It is awaited by the form, which holds its own lock and the shared
+  // per-item one until this read lands - see `TaskItemForm`.
+  onSettled: () => void | Promise<unknown>;
 };
 
 export function TaskDetailView({
@@ -60,11 +63,14 @@ export function TaskDetailView({
   const report = active?.kind === "report";
   const reviewPending = activeKey ? reviewDrafts.pending(activeKey) : false;
   // The same body the Inbox card draws, read for this item only while the detail is on screen: a Task that is left, a tab
-  // that is switched away or an item that is replaced aborts the read and takes its pictures with it.
+  // that is switched away or an item that is replaced aborts the read and takes its pictures with it. "On screen" is the
+  // pane **and** the page here - the pane's own selection survives a switch away, and a body read belongs to a document
+  // somebody is looking at.
+  const documentShown = useDocumentVisible();
   const body = useInboxBody({
     taskId: task?.id ?? "",
     itemId: active?.id ?? "",
-    enabled: visible && Boolean(task && active),
+    enabled: visible && documentShown && Boolean(task && active),
   });
   const targets = bodyTargets(body);
   const bodyView = task && active ? <InboxBodyView itemId={active.id} state={body} taskId={task.id} /> : null;
@@ -130,19 +136,16 @@ export function TaskDetailView({
               disabled={canceling || TASK_TERMINAL.has(task.status) || reviewPending}
               item={active}
               key={active.id}
-              onFailed={() => {
-                onSettled();
-              }}
               onNotice={onNotice}
               onResponded={() => {
                 // The response is recorded, so this item's draft is forgotten rather than shown against the item the Task
-                // opens next.
+                // opens next. The re-read is `verify` below, awaited before the form opens again - one read, not two.
                 if (activeKey) reviewDrafts.forget(activeKey);
-                onSettled();
               }}
               onSendingChange={(sending) => {
                 if (activeKey) reviewDrafts.setPending(activeKey, sending);
               }}
+              verify={onSettled}
               onValueChange={
                 report
                   ? (text) => {

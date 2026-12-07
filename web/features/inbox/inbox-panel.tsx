@@ -33,14 +33,14 @@ import {
   applyQuestionReceipt,
   buildInboxCards,
   cardExpanded,
+  closedCardKeys,
   isOpen,
   nextExpansion,
   oldestOpenKey,
-  openCardKeys,
   openCountLabel,
   parseInbox,
   removeTaskItem,
-  retainByKey,
+  retainUnlessClosed,
   type AgentNote,
   type InboxCard,
   type InboxData,
@@ -199,6 +199,7 @@ function InboxCardItem({
   notice,
   review,
   reviewPending,
+  onVerify,
   onDraft,
   onReview,
   onReviewPending,
@@ -206,7 +207,6 @@ function InboxCardItem({
   onNotice,
   onAnswer,
   onResponded,
-  onFailed,
   onOpenTask,
   onOpenChat,
 }: {
@@ -222,6 +222,8 @@ function InboxCardItem({
   review: ReviewDraft;
   // A POST for this item is in flight, from this card or from the Task detail. Both hold their controls shut.
   reviewPending: boolean;
+  // The authoritative read after a response, which the form holds its lock for.
+  onVerify: () => Promise<unknown> | void;
   onDraft: (text: string) => void;
   onReview: (change: (current: ReviewDraft) => ReviewDraft) => void;
   onReviewPending: (sending: boolean) => void;
@@ -231,7 +233,6 @@ function InboxCardItem({
   onAnswer: (body: { answer: string } | { decline: true }) => void;
   // A Task item's response is recorded by its own route inside the form; the panel only reacts to the receipt.
   onResponded: (declined: boolean) => void;
-  onFailed: () => void;
   onOpenTask?: (taskId: string) => void;
   onOpenChat?: () => void;
 }) {
@@ -330,7 +331,6 @@ function InboxCardItem({
               declineBlocked={report && composed.notes > 0 ? REVIEW_DECLINE_BLOCKED : undefined}
               disabled={disabled || reviewPending}
               item={{ id: card.id, kind: card.kind, title: card.title }}
-              onFailed={onFailed}
               onNotice={onNotice}
               onResponded={onResponded}
               onSendingChange={onReviewPending}
@@ -341,6 +341,7 @@ function InboxCardItem({
               }
               taskId={card.taskId ?? ""}
               value={report ? review.general : draft}
+              verify={onVerify}
             />
           ) : null}
           {!open && card.continuationTurnId && onOpenChat ? (
@@ -362,8 +363,8 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
   // this card show the same notes, and a re-read, a closed card or a tab switch does not lose them.
   const reviewDrafts = useReviewDrafts();
   // The same function object for the life of the provider, so the read below can depend on it without re-reading the Inbox
-  // every time a draft is typed.
-  const pruneReviewDrafts = reviewDrafts.prune;
+  // every time a draft is typed. `forget` retires exactly one draft, which is the only retirement a bounded listing earns.
+  const pruneReviewDraft = reviewDrafts.forget;
   const [notes, setNotes] = useState<AgentNote[]>([]);
   const [questions, setQuestions] = useState<Question[] | undefined>(undefined);
   const [taskItems, setTaskItems] = useState<TaskInboxItem[] | undefined>(undefined);
@@ -392,6 +393,9 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
   const paneRef = useRef(visible);
   const readAbort = useRef<AbortController | null>(null);
   const markedDirty = useRef(false);
+  // The session is over (`events.ended`): this panel reads nothing more and shows nothing it read before that. A prop
+  // rather than a ref, so the reads below ask it directly and the render below empties what it used to show.
+  const ended = events?.ended === true;
   useEffect(() => {
     paneRef.current = visible;
     visibleRef.current = shown;
@@ -417,6 +421,17 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
     [questions]
   );
 
+  // What this panel may *show*. A session that is over renders as nothing read yet, with the reason in the status line: the
+  // cards, the drafts and the notes belonged to a session this tab can no longer read with, and a list left standing behind
+  // a refusal is the shape of the bug this clears.
+  const questionsShown = ended ? undefined : questions;
+  const taskItemsShown = ended ? undefined : taskItems;
+  const notesShown = ended ? [] : notes;
+  const cardsShown = useMemo(
+    () => (ended ? buildInboxCards({ questions: undefined, taskItems: undefined }) : cards),
+    [cards, ended]
+  );
+
   // Applies one read. `silent` keeps a quiet re-read from overwriting the sentence that explains why it happened.
   const applyInbox = useCallback((inbox: InboxData, silent: boolean) => {
     setNotes(inbox.notes);
@@ -430,17 +445,23 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
       return Object.fromEntries(Object.entries(current).filter(([id]) => visible.has(id)));
     });
     // A disclosure is kept for every card still on screen, so "I opened that answered question" survives a re-read; a draft
-    // is kept only for a card that is still open, because an answered item's text has been recorded.
+    // is retired only when the listing says its item is no longer open - or when a receipt says so (`reviewDrafts.forget`),
+    // which is a record and not an inference. A bounded listing that omits an open item says nothing about that item.
     const listed = buildInboxCards(inbox);
-    const listedKeys = [...listed.questions, ...listed.reports].map((card) => card.key);
-    const openKeys = [...openCardKeys(listed.questions), ...openCardKeys(listed.reports)];
-    setDrafts((current) => retainByKey(current, openKeys));
-    setExpanded((current) => retainByKey(current, listedKeys));
-    // A review draft belongs to an item that is still open. The Inbox lists exactly those, so a draft whose item has closed
-    // - answered, declined or cancelled here or anywhere else - is dropped rather than offered against the next item. A pod
-    // that does not send the list at all says nothing about any item, so nothing is dropped on its word.
+    const closedKeys = [...closedCardKeys(listed.questions), ...closedCardKeys(listed.reports)];
+    setDrafts((current) => retainUnlessClosed(current, closedKeys));
+    setExpanded((current) => retainUnlessClosed(current, closedKeys));
+    // A review draft belongs to an item that is still open. The Inbox lists the open ones, so a listed status that is no
+    // longer `open` means the item closed somewhere else and its notes must not be offered against the next item. A pod that
+    // does not send the list at all says nothing about any item, so nothing is dropped on its word; and neither is anything
+    // dropped for an item the bounded listing simply did not reach.
     if (inbox.taskItems !== undefined) {
-      pruneReviewDrafts(new Set(inbox.taskItems.map((item) => reviewDraftKey(item.taskId, item.id))));
+      const closed = inbox.taskItems
+        .filter((item) => item.status !== "open")
+        .map((item) => reviewDraftKey(item.taskId, item.id));
+      // The list is open items only, so an item it does not mention is one this read cannot speak for either way: pruning by
+      // the listed keys would forget it (and its text), so what is retired here is exactly what the answer reports closed.
+      for (const key of closed) pruneReviewDraft(key);
     }
     if (verifyRef.current) {
       verifyRef.current = false;
@@ -451,7 +472,7 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
     }
     setLoading(false);
     onCountsChanged?.();
-  }, [onCountsChanged, pruneReviewDrafts]);
+  }, [onCountsChanged, pruneReviewDraft]);
 
   const applyInboxError = useCallback((error: unknown) => {
     // An ended sign-in is not something a refresh can fix, so it is named once instead of being wrapped in a retry hint.
@@ -462,8 +483,9 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
   const load = useCallback(async ({ silent = false, background = false }: { silent?: boolean; background?: boolean } = {}): Promise<boolean> => {
     // A pane the owner is not looking at issues nothing: the fallback tick, a stream invalidation and the re-read after a
     // mutation all belong to the panel on screen. Hiding the pane marks it, so its next entry reads once; hiding the
-    // *document* does not, because the coordinator's foreground catch-up is the read this tab takes on the way back.
-    if (!visibleRef.current) {
+    // *document* does not, because the coordinator's foreground catch-up is the read this tab takes on the way back. A
+    // session that is over reads nothing at all.
+    if (!visibleRef.current || ended) {
       if (!paneRef.current) markedDirty.current = true;
       return false;
     }
@@ -484,14 +506,14 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
       // A failed read is not coverage: the coordinator must read it again on the next handshake.
       return false;
     }
-  }, [applyInbox, applyInboxError]);
-
+  }, [applyInbox, applyInboxError, ended]);
   // The stream's invalidations: a committed Task item, question or note is the whole reason to re-read, and nothing else is.
   const live = events?.healthy === true;
   useEffect(() => {
     if (!events) return;
     return events.subscribe((topics) => {
       if (!topics.some((topic) => topic === "inbox" || topic === "questions" || topic === "notes" || topic === "tasks")) return true;
+      if (ended) return true;
       if (!visibleRef.current) {
         markedDirty.current = true;
         // Deferred, not applied: the entry read takes it, so the coordinator may count this vector as handled.
@@ -499,7 +521,7 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
       }
       return load({ silent: true, background: true });
     });
-  }, [events, load]);
+  }, [ended, events, load]);
 
   // A stream that is lost leaves the panel to a fallback that only polls the tab on screen: a retained panel is marked, so
   // its next entry re-reads instead of trusting a list nobody is keeping current.
@@ -521,30 +543,47 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
   // tab is not something the owner is looking at, so it issues no read; and while the stream is healthy there is no timer
   // at all.
   useEffect(() => {
-    if (live || !shown) return;
+    if (live || !shown || ended) return;
     const timer = setInterval(() => {
       if (!visibleRef.current) return;
       void load({ silent: true, background: true });
     }, DEGRADED_INBOX_POLL_MS);
     return () => clearInterval(timer);
-  }, [live, load, shown]);
+  }, [ended, live, load, shown]);
+
+  // A session that is over is not a pane that was hidden: the read in flight is aborted and the sequence counter advanced,
+  // so nothing a continuation was about to write can land on the view this render empties.
+  useEffect(() => {
+    if (!ended) return;
+    readAbort.current?.abort();
+    readAbort.current = null;
+    sequence.current += 1;
+    pendingRef.current = false;
+    verifyRef.current = false;
+  }, [ended]);
 
   // The mount read, wired the same way the list effect in `TasksPanel` is: the effect starts the request, and state is
-  // applied in its continuation, never synchronously in the effect body.
+  // applied in its continuation, never synchronously in the effect body. It asks the page as well as the pane before it
+  // spends a request - a panel that mounts behind a hidden document (the owner's tab was switched away, or the workspace
+  // was reloaded in a background tab) reads nothing until it is actually on screen - and a hide aborts it like any other
+  // read. Showing the document again is the coordinator's foreground catch-up, so this effect runs **once**.
+  const firstRead = useRef(false);
   useEffect(() => {
+    if (firstRead.current || !shown || ended) return;
+    firstRead.current = true;
     const controller = new AbortController();
     const seq = ++sequence.current;
     workspaceRequest<unknown>(INBOX_PATH, { signal: controller.signal })
       .then((payload) => {
-        if (sequence.current !== seq) return;
+        if (sequence.current !== seq || controller.signal.aborted || !visibleRef.current) return;
         applyInbox(parseInbox(payload), false);
       })
       .catch((error: unknown) => {
-        if (sequence.current !== seq || controller.signal.aborted) return;
+        if (sequence.current !== seq || controller.signal.aborted || !visibleRef.current) return;
         applyInboxError(error);
       });
     return () => controller.abort();
-  }, [applyInbox, applyInboxError]);
+  }, [applyInbox, applyInboxError, ended, shown]);
 
   const respondQuestion = useCallback(
     async (question: Question, body: { answer: string } | { decline: true }) => {
@@ -613,14 +652,25 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
     setExpanded((current) => nextExpansion(key, open, defaultOpenKey, current) ?? current);
   }, []);
 
-  const controlsDisabled = loading || pending || verify;
+  const controlsDisabled = loading || pending || verify;  // The shared per-item lock: a POST for this item is in flight, from this card or from the Task detail, and it stays set
+  // through the verification read. Keyed by item id so one card's send never disables another's.
+  const [posting, setPosting] = useState<Record<string, boolean>>({});
+  const setItemPosting = useCallback((id: string, sending: boolean) => {
+    setPosting((current) => {
+      if (sending) return current[id] ? current : { ...current, [id]: true };
+      if (!current[id]) return current;
+      const next = { ...current };
+      delete next[id];
+      return next;
+    });
+  }, []);
 
   const renderCard = (card: InboxCard, defaultOpenKey: string | undefined) => {
     const reviewKey = card.source === "task" && card.taskId ? reviewDraftKey(card.taskId, card.id) : undefined;
     return (
       <InboxCardItem
         card={card}
-        disabled={controlsDisabled}
+        disabled={controlsDisabled || posting[card.id] === true}
         draft={drafts[card.key] ?? ""}
         expanded={cardExpanded(card.key, defaultOpenKey, expanded)}
         key={card.key}
@@ -630,10 +680,6 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
           if (question) void respondQuestion(question, body);
         }}
         onDraft={(text) => setDraft(card.key, text)}
-        onFailed={() => {
-          // The ledger may already hold this response: re-read so a resolved item is not offered again.
-          void load({ silent: true });
-        }}
         onNotice={(message) => {
           setItemNotices((current) => ({ ...current, [card.id]: message }));
         }}
@@ -648,6 +694,7 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
           // Advancing the sequence refuses those, and the confirmation read below takes the authority's answer instead.
           sequence.current += 1;
           setTaskItems((current) => removeTaskItem(current, card.id));
+          setItemPosting(card.id, false);
           // The response is recorded, so the draft it was composed from is forgotten here rather than left to the next
           // item: no text of this review can be shown, or sent, against another item.
           if (reviewKey) reviewDrafts.forget(reviewKey);
@@ -657,16 +704,18 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
               : "Answer recorded. The Task is queued to resume."
           );
           onCountsChanged?.();
-          // One confirmation read, not a replay: the POST is the mutation and has already been made.
-          void load({ silent: true, background: true });
+          // One confirmation read, not a replay: the POST is the mutation and has already been made. It is the form's own
+          // `verify` (which is awaited before its lock opens), so this receipt does not dispatch a second one.
         }}
         onReview={(change) => {
           if (reviewKey) reviewDrafts.update(reviewKey, change);
         }}
         onReviewPending={(sending) => {
           if (reviewKey) reviewDrafts.setPending(reviewKey, sending);
+          setItemPosting(card.id, sending);
         }}
         onToggle={(open) => toggleCard(card.key, open, defaultOpenKey)}
+        onVerify={() => load({ silent: true, background: true })}
         question={card.source === "chat" ? questionsById.get(card.id) : undefined}
         review={reviewKey ? reviewDrafts.draft(reviewKey) : EMPTY_REVIEW}
         reviewPending={reviewKey ? reviewDrafts.pending(reviewKey) : false}
@@ -694,46 +743,46 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
       </header>
       <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto">
         <p className="min-h-4 text-xs text-muted-foreground" role="status">
-          {status}
+          {ended ? SIGN_IN_EXPIRED : status}
         </p>
-        {questions !== undefined || taskItems !== undefined ? (
+        {questionsShown !== undefined || taskItemsShown !== undefined ? (
           <section className="flex flex-col gap-2" aria-labelledby={questionsHeadingId}>
             <h2 className="flex items-center gap-2 text-sm font-semibold" id={questionsHeadingId}>
               <span>Questions</span>
               <span className="rounded-full bg-secondary px-2 py-0.5 text-xs font-medium text-secondary-foreground">
-                {openCountLabel(cards.questions)}
+                {openCountLabel(cardsShown.questions)}
               </span>
             </h2>
             <p className="text-xs text-muted-foreground">
               Answers are sent as text. They don’t change permissions. The oldest open question is expanded, and a card
               keeps what you type until you send it.
             </p>
-            {cards.questions.length === 0 ? (
+            {cardsShown.questions.length === 0 ? (
               <p className="text-xs text-muted-foreground">Nothing is waiting for an answer.</p>
             ) : (
               <ul className="flex flex-col gap-2" data-list="questions">
-                {cards.questions.map((card) => renderCard(card, defaultQuestion))}
+                {cardsShown.questions.map((card) => renderCard(card, defaultQuestion))}
               </ul>
             )}
           </section>
         ) : null}
-        {taskItems !== undefined ? (
+        {taskItemsShown !== undefined ? (
           <section className="flex flex-col gap-2" aria-labelledby={reportsHeadingId}>
             <h2 className="flex items-center gap-2 text-sm font-semibold" id={reportsHeadingId}>
               <span>Reports</span>
               <span className="rounded-full bg-secondary px-2 py-0.5 text-xs font-medium text-secondary-foreground">
-                {openCountLabel(cards.reports)}
+                {openCountLabel(cardsShown.reports)}
               </span>
             </h2>
             <p className="text-xs text-muted-foreground">
               A Task is paused until you review its report or answer its question. Quote a passage to add a numbered note
               about it; sending no text at all declines the report.
             </p>
-            {cards.reports.length === 0 ? (
+            {cardsShown.reports.length === 0 ? (
               <p className="text-xs text-muted-foreground">No reports to review.</p>
             ) : (
               <ul className="flex flex-col gap-2" data-list="reports">
-                {cards.reports.map((card) => renderCard(card, defaultReport))}
+                {cardsShown.reports.map((card) => renderCard(card, defaultReport))}
               </ul>
             )}
           </section>
@@ -745,11 +794,11 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
           <p className="text-xs text-muted-foreground">
             Notes from other agents. Reading a note won’t start a conversation or run a tool.
           </p>
-          {notes.length === 0 ? (
+          {notesShown.length === 0 ? (
             <p className="text-xs text-muted-foreground">No messages yet.</p>
           ) : (
             <ul className="flex flex-col gap-3">
-              {notes.map((note, index) => (
+              {notesShown.map((note, index) => (
                 <li className="flex flex-col gap-0.5" key={`${index}-${note.createdAt ?? ""}`}>
                   <p className="flex flex-wrap items-baseline gap-2">
                     <strong className="text-sm font-medium">{note.from}</strong>
