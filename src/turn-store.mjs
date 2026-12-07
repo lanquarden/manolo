@@ -122,10 +122,27 @@ const toolList = row => {
     return {};
   }
 };
+// A turn's token aggregate is two counters or it is not a total: a missing counter is not a zero, and a partial pair is a
+// number the model never reported. `turns.usage` holds the compact pair once the turn settled, or `NO_USAGE` for the
+// decision that it reported none. An empty column means nobody has asked Pi yet.
+const NO_USAGE = 'none';
+const compactUsage = value => isObject(value) && Number.isSafeInteger(value.input) && value.input >= 0 &&
+  Number.isSafeInteger(value.output) && value.output >= 0 ? { input: value.input, output: value.output } : undefined;
+const recordedUsage = row => {
+  if (typeof row.usage !== 'string' || row.usage === '' || row.usage === NO_USAGE) return {};
+  try {
+    const usage = compactUsage(JSON.parse(row.usage));
+    return usage ? { usage } : {};
+  } catch {
+    return {};
+  }
+};
 const activity = row => row.state === 'submit' ? 'queued' : 'running';
 const turnStatus = (row, includeActivity) => {
-  if (row.state === 'done') return { status: 'done', text: row.output, ...toolList(row) };
-  if (row.state === 'failed') return { status: 'failed', text: 'This turn could not be completed.' };
+  if (row.state === 'done') return { status: 'done', text: row.output, ...toolList(row), ...recordedUsage(row) };
+  if (row.state === 'failed') {
+    return { status: 'failed', text: 'This turn could not be completed.', ...recordedUsage(row) };
+  }
   return { status: 'pending', ...(includeActivity && { activity: activity(row) }) };
 };
 const visibleClientId = row => typeof row.client_id === 'string' && NAME.test(row.client_id) ? row.client_id : undefined;
@@ -134,7 +151,7 @@ const historyRow = row => ({
   id: row.client_id, text: row.input, createdAt: row.created_at,
   status: turnStatus(row).status,
   ...(PENDING.includes(row.state) && { activity: activity(row) }),
-  ...(row.state === 'done' && { reply: row.output }), ...promptList(row), ...toolList(row),
+  ...(row.state === 'done' && { reply: row.output }), ...promptList(row), ...toolList(row), ...recordedUsage(row),
 });
 // The prompt's images are blobs in `turn_images`; the row keeps references only (`{mimeType, index}`), so the history the
 // browser loads stays small and no base64 of an attachment is ever part of it.
@@ -172,7 +189,8 @@ export function openTurnStore(path) {
       next_at INTEGER NOT NULL DEFAULT 0,
       attempts INTEGER NOT NULL DEFAULT 0,
       pi_turn TEXT NOT NULL DEFAULT '',
-      images TEXT
+      images TEXT,
+      usage TEXT
     );
     CREATE INDEX IF NOT EXISTS turns_scope ON turns(owner, agent, created_at);
     CREATE INDEX IF NOT EXISTS turns_session ON turns(session_id);
@@ -198,6 +216,9 @@ export function openTurnStore(path) {
   // Which indices of `turn_images` are the prompt's. A row written before pasted images existed has none, and answers a
   // history without them rather than guessing.
   if (!columns.has('images')) db.exec('ALTER TABLE turns ADD COLUMN images TEXT');
+  // `usage` holds the settled token aggregate (`{"input":N,"output":N}`) or `NO_USAGE`. A row written before it existed
+  // leaves it empty, which is how a later read knows the ledger has not been asked for this turn yet.
+  if (!columns.has('usage')) db.exec('ALTER TABLE turns ADD COLUMN usage TEXT');
 
   const insert = db.prepare(`INSERT INTO turns(id,client_id,owner,agent,session_id,input,created_at,state,pi_turn)
     VALUES(?,?,?,?,?,?,?,'submit',?) ON CONFLICT(id) DO NOTHING`);
@@ -210,6 +231,7 @@ export function openTurnStore(path) {
   const addImage = db.prepare('INSERT OR REPLACE INTO turn_images(turn_seq,idx,mime,data) VALUES(?,?,?,?)');
   const readImage = db.prepare('SELECT mime, data FROM turn_images WHERE turn_seq=? AND idx=?');
   const setPromptImages = db.prepare('UPDATE turns SET images=? WHERE id=?');
+  const setUsage = db.prepare('UPDATE turns SET usage=? WHERE id=?');
   // The relay's admission token for a turn lives in its own table, not on the turn row. A projection, a history entry and
   // the raw row the worker assembles notices from are all shapes that could one day carry an extra column to a client; a
   // separate table with one statement reading it cannot. It is inserted once, on admission, and never replaced.
@@ -378,6 +400,23 @@ export function openTurnStore(path) {
       agentName(agent);
       const row = byKey.get(turnKey(ownerName, agent, clientId(id)));
       return row && historyRow(row);
+    },
+    // The settled token aggregate of one turn, written once and read with every projection of that turn. It is kept on
+    // the row because the history is read as a list: thirty turns must not become thirty ledger reads on the worker, let
+    // alone on the browser. `usage === undefined` records the decision that the turn reported none, so a turn without a
+    // ledger is asked about once rather than on every load. A pair that is not two counters is refused here, at the writer,
+    // rather than served later as a total.
+    recordUsage({ owner: ownerName, agent, id, usage } = {}) {
+      owner(ownerName);
+      agentName(agent);
+      const key = turnKey(ownerName, agent, clientId(id));
+      let value = NO_USAGE;
+      if (usage !== undefined) {
+        const compact = compactUsage(usage);
+        if (!compact) throw bad(400, 'Invalid turn usage');
+        value = JSON.stringify(compact);
+      }
+      if (setUsage.run(value, key).changes !== 1) throw bad(404, 'Unknown turn');
     },
     // `id` is the stored turn key unless both `owner` and `agent` are given, in which case it is the client ID.
     advance({ id, owner: ownerName, agent, state, output = null, tools = null, next = 0, attempts = 0, now } = {}) {

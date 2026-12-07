@@ -2,7 +2,7 @@
 // network, so the merge rules below read as the rules they are: history is authoritative about settled turns, a snapshot
 // never demotes a reply this page already read, and an in-page turn the relay has not projected yet keeps its place.
 
-import type { HistoryTurn, Live, Tool, TurnReply, TurnUsage } from "@/features/chat/api";
+import type { HistoryTurn, Live, Tool, TurnReply, TurnTokens } from "@/features/chat/api";
 import { HISTORY_LIMIT } from "@/features/chat/api";
 import type { PromptImage } from "@/features/chat/attachments";
 import { nextPriorTools } from "@/features/chat/activity";
@@ -24,9 +24,9 @@ export type Turn = {
   // round would vanish the moment the model starts again; keeping them here is what lets the Chat status line list every
   // call of the turn in one flat list, in start order.
   priorTools?: Tool[];
-  // The turn's token ledger, once this screen has read it. The status line shows a token count only from here: it is the
-  // relay's own number, never an estimate.
-  usage?: TurnUsage;
+  // The turn's own settled token aggregate, as its worker recorded it: input and output, both or neither. The status line
+  // shows these totals and nothing else - it never estimates one, and a turn that reported none carries no number here.
+  tokens?: TurnTokens;
   // A local-only sentence about this screen's own uncertainty (an unconfirmed submit, a reply it could not read). Cleared
   // as soon as the relay answers for the turn.
   note?: string;
@@ -45,6 +45,7 @@ export function fromHistory(row: HistoryTurn): Turn {
     ...(typeof row.reply === "string" && { reply: row.reply }),
     ...(row.tools !== undefined && { tools: row.tools }),
     ...(row.live !== undefined && { live: row.live }),
+    ...(row.usage !== undefined && { tokens: row.usage }),
     ...(row.images !== undefined && {
       images: row.images.map(({ mimeType, index }) => ({ mimeType, index })),
     }),
@@ -59,6 +60,9 @@ export function replyPatch(turn: Turn, result: TurnReply): TurnPatch {
       status: "done",
       reply: result.text ?? "",
       tools: result.tools,
+      // The worker's own settled aggregate for this turn. An answer that carries none leaves whatever the screen already
+      // holds rather than replacing a reported total with a guess.
+      ...(result.usage !== undefined && { tokens: result.usage }),
       activity: undefined,
       live: undefined,
       // The settled reply carries the turn's whole transcript, so the retained rounds are no longer needed.
@@ -71,6 +75,7 @@ export function replyPatch(turn: Turn, result: TurnReply): TurnPatch {
       status: "failed",
       reply: result.text,
       tools: result.tools,
+      ...(result.usage !== undefined && { tokens: result.usage }),
       activity: undefined,
       live: undefined,
       priorTools: undefined,
