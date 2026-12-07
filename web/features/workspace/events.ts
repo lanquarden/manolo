@@ -269,7 +269,7 @@ export function createWorkspaceFreshness({
     reconnect = undefined;
     if (stopped || expired() || !isVisible()) return;
     // A rotation is a planned close: reattach at once, because the server only wants a fresh authentication. A failure
-    // waits, backs off and jitters, so a broken route costs a handful of requests a minute rather than a storm.
+    // waits, backs off and jitters, so a broken route settles at the 60 s cap rather than turning into a storm.
     const delay = fast ? 50 : delayMs ?? jitter(attempt);
     reconnect = timers.setTimeout(() => {
       reconnect = undefined;
@@ -391,8 +391,9 @@ export function createWorkspaceFreshness({
       if (!rotated && established() && !discarded) void catchUp("reconnect");
       const delay = jitter(attempt);
       // Only a planned close reattaches at once. Everything else - a drain, a 200 that only carried a reset, a watchdog that
-      // ended a silent stream, a peer that is not speaking this contract - climbs the ladder, so a relay with no worker
-      // behind it costs a handful of attempts a minute rather than one a second (and no read on any of them).
+      // ended a silent stream, a peer that is not speaking this contract - climbs the ladder: with a stopped worker that is
+      // five attempts in the first twenty seconds (t = 0, 1, 3, 7, 15 s), doubling to the 60 s cap, and not one read on any
+      // of them.
       if (!rotated) attempt += 1;
       scheduleReconnect(rotated, rotated ? undefined : delay);
     } catch {
