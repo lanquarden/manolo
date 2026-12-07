@@ -150,14 +150,14 @@ evidence test for what exactly happened.
 
 | Target (from the design) | Measured | What the number covers |
 | --- | --- | --- |
-| Receipt → rendered confirmation **≤ 250 ms** | **26 ms** from the answer `POST` completing to the words "Answer recorded"; the round trip itself was **11 ms**; the rail badge and the card both followed in **38 ms** (measured from the click, so they include the round trip) | wall clock, response end → rendered words |
-| Committed external change → rendered UI **≤ 1 s p95, ≤ 2 s max** | **25 samples**: p50 **772 ms**, **p95 782 ms**, max **792 ms** - Tasks list (10), Inbox card for an answer (7) and for a cancel (7), selected detail (1) | wall clock, POST completion → rendered DOM |
-| Badge (rail counts) **≤ 1 s p95** | **17 samples**: p50 765 ms, p95 **782 ms**, max 782 ms | wall clock, POST completion → rendered badge |
+| Receipt → rendered confirmation **≤ 250 ms** | **34 ms** from the answer `POST` completing to the words "Answer recorded"; the round trip itself was **12 ms**; the rail badge and the card both followed in **45 ms** (measured from the click, so they include the round trip) | wall clock, response end → rendered words |
+| Committed external change → rendered UI **≤ 1 s p95, ≤ 2 s max** | **25 samples**: p50 **770 ms**, **p95 774 ms**, max **777 ms** - Tasks list (10: p50 771, max 777), Inbox card for an answer (7: p50 769, max 770) and for a cancel (7: p50 771, max 774), selected detail (1: 30 ms) | wall clock, POST completion → rendered DOM |
+| Badge (rail counts) **≤ 1 s p95** | **17 samples**: p50 764 ms, p95 **769 ms**, max 769 ms | wall clock, POST completion → rendered badge |
 | Idle steady state: **zero** routine list/count/Inbox GETs | **60 s** with `data-freshness=live` asserted at both ends: 0 list, 0 detail, 0 counts, 0 Inbox, 0 stream GETs | counted requests |
-| A **hidden but running** page issues **nothing of any class** | **12 s** window (12 s also in the evidence file's 15 s window): 0 list, 0 detail, 0 counts, 0 Inbox, 0 stream, 0 unclassified - and an interval counter proving the page was still running | counted requests, plus a page-side timer |
-| Showing it again re-arms | the stream reattached (**1** stream GET) and **1-2** catch-up reads; `live` again and the change it could not hear about rendered **≤ 30 ms** after the visible transition | counted requests; wall clock |
+| A **hidden but running** page issues **nothing of any class** | **12 s** window (the evidence file measures 15 s): 0 list, 0 detail, 0 counts, 0 Inbox, 0 stream, 0 unclassified - and an interval counter proving the page was still running (12 ticks in 12 s) | counted requests, plus a page-side timer |
+| Showing it again re-arms | the stream reattached (**1** stream GET) and **2** catch-up reads; `live` again and the change it could not hear about rendered **≤ 30 ms** after the visible transition (24 ms and 25 ms in the evidence run) | counted requests; wall clock |
 | Selected running detail **≤ 1 s** (this slice keeps the poll) | 11 reads in 12.0 s: a mean interval of **1 091 ms**, inside the design's 60/min cap | counted requests over a window |
-| Entry/re-entry of a retained panel **≤ 1 s** | a commit while the panel was hidden issued **0** reads; switching back re-read once in **3 ms** | counted requests; wall clock for the entry |
+| Entry/re-entry of a retained panel **≤ 1 s** | a commit while the panel was hidden issued **0** reads; switching back re-read once in **10 ms** | counted requests; wall clock for the entry |
 | Degraded **≤ 6 s** Tasks, **≤ 12 s** Inbox/badges | 2 Tasks reads, 1 counts read and 1 Inbox read per 11 s while those panels are shown; 0 list and 0 Inbox reads while neither is, with the rail's counts at 1 per 11 s - and the same cadence on an **empty** workspace (2 / 1 / 1 per 11 s, hidden 0) | counted requests |
 | Fallback stops after recovery | 0 list, 0 counts, 0 Inbox reads in the 12-15 s after the stream came back (one reattach attempt) | counted requests |
 | Drain | the tab kept its last data and its DOM without a reload, degraded, and reattached | counted requests |
