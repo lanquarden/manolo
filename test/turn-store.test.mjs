@@ -175,6 +175,41 @@ test('history is newest-first bounded, then returned oldest-first with the field
   assert.deepEqual(store.turn({ owner: 'owner', agent: 'primary', id: 't35' }), { status: 'done', text: 'answer 35' });
 });
 
+test('a settled turn keeps its token aggregate, omits an unknown one, and reports a real zero', t => {
+  const { store } = opened(t);
+  const scope = { owner: 'owner', agent: 'primary' };
+  for (const id of ['u1', 'u2', 'u3']) {
+    store.admit({ ...scope, clientId: id, text: `prompt ${id}` });
+    store.advance({ id: turnId('owner', 'primary', id), state: 'done', output: `answer ${id}` });
+  }
+  // Nobody has asked Pi about these rows: no aggregate is served, and a missing total is not a zero.
+  assert.equal(store.turn({ ...scope, id: 'u1' }).usage, undefined);
+  assert.equal(store.history(scope).some(row => 'usage' in row), false);
+  // A recorded pair rides every projection of the turn, so a history load and a settled read cannot disagree.
+  store.recordUsage({ ...scope, id: 'u1', usage: { input: 412, output: 23 } });
+  assert.deepEqual(store.turn({ ...scope, id: 'u1' }), { status: 'done', text: 'answer u1', usage: { input: 412, output: 23 } });
+  assert.deepEqual(store.entry({ ...scope, id: 'u1' }).usage, { input: 412, output: 23 });
+  assert.deepEqual(store.history(scope).find(row => row.id === 'u1').usage, { input: 412, output: 23 });
+  // A real zero keeps its number.
+  store.recordUsage({ ...scope, id: 'u2', usage: { input: 0, output: 0 } });
+  assert.deepEqual(store.turn({ ...scope, id: 'u2' }).usage, { input: 0, output: 0 });
+  // The decision that a turn reported none is kept, so the worker does not ask Pi for that turn on every load.
+  store.recordUsage({ ...scope, id: 'u3', usage: undefined });
+  assert.equal(store.turn({ ...scope, id: 'u3' }).usage, undefined);
+  assert.equal(store.row({ ...scope, id: 'u3' }).usage, 'none');
+  // A pair that is not two counters is refused at the writer, never served later as a total.
+  for (const usage of [{ input: 1 }, { input: -1, output: 2 }, { input: 1.5, output: 2 }, 'totals', null]) {
+    assert.throws(() => store.recordUsage({ ...scope, id: 'u1', usage }), { statusCode: 400 }, JSON.stringify(usage));
+  }
+  // A write is scoped like a read: another owner's ID and a turn that does not exist are the same refusal.
+  assert.throws(() => store.recordUsage({ owner: 'other', agent: 'primary', id: 'u1', usage: { input: 1, output: 2 } }), { statusCode: 404 });
+  assert.throws(() => store.recordUsage({ ...scope, id: 'missing', usage: { input: 1, output: 2 } }), { statusCode: 404 });
+  assert.deepEqual(store.turn({ ...scope, id: 'u1' }).usage, { input: 412, output: 23 }, 'a refused write changed nothing');
+  // A row written before the column existed is read without an aggregate rather than with an invented one.
+  store.db.prepare('UPDATE turns SET usage=NULL WHERE id=?').run(turnId('owner', 'primary', 'u1'));
+  assert.equal(store.turn({ ...scope, id: 'u1' }).usage, undefined);
+});
+
 test('tool images are extracted, indexed and bounded, and a replay keeps them', t => {
   const { store } = opened(t);
   const id = turnId('owner', 'primary', 'img');

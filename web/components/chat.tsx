@@ -25,7 +25,6 @@ import {
   type HistoryTurn,
   type Session,
   type TurnReply,
-  type TurnUsage,
 } from "@/features/chat/api";
 import {
   attachmentRefusal,
@@ -332,18 +331,6 @@ export function Chat({
     [attach]
   );
 
-  // A settled turn's token ledger, read once so its status line can carry the relay's own token count. A relay that keeps
-  // no usage for the turn answers 404, and the line then shows only the call count and time it can see for itself: this is
-  // never an estimate, and a failure here is not a failure of the turn.
-  const readUsage = useCallback(async (turnId: string) => {
-    try {
-      const usage = await request<TurnUsage>(`${TURNS_PATH}/${encodeURIComponent(turnId)}/usage`);
-      setTurns((current) => applyPatch(current, turnId, { usage }));
-    } catch {
-      // No ledger for this turn is information the line already handles by omission.
-    }
-  }, []);
-
   // The relay submits a turn to the worker once, keyed by the browser's own ID. Nothing here re-POSTs: a failed submit is
   // reported as uncertain, and every later attempt is a GET of the ID the relay already has.
   const submit = useCallback(
@@ -419,7 +406,6 @@ export function Chat({
         if (result.status !== "pending") {
           setStatus("");
           void loadSettings();
-          void readUsage(turnId);
           return;
         }
 
@@ -440,7 +426,6 @@ export function Chat({
             setSessionRefresh(value => value + 1);
             setStatus("");
             void loadSettings();
-            void readUsage(turnId);
             return;
           }
         }
@@ -450,7 +435,7 @@ export function Chat({
         setBusy(false);
       }
     },
-    [draft, loadSettings, pending, readUsage, session, setBusy, setHeld]
+    [draft, loadSettings, pending, session, setBusy, setHeld]
   );
 
   // A GET-only resume for a turn that already exists: one read per press, never a second POST. A pending answer keeps the
@@ -466,10 +451,7 @@ export function Chat({
         setTurns((current) => applyReply(current, turnId, result, true));
         setSessionRefresh(value => value + 1);
         setStatus(result.status === "pending" ? "Manolo is still working. Check status to look again." : "");
-        if (result.status !== "pending") {
-          void loadSettings();
-          void readUsage(turnId);
-        }
+        if (result.status !== "pending") void loadSettings();
       } catch (error) {
         // A 404 here is the relay saying it holds no such turn: that is information, and it must not leave a dead pending
         // row holding the composer shut forever.
@@ -493,7 +475,7 @@ export function Chat({
         setBusy(false);
       }
     },
-    [loadSettings, readUsage, setBusy]
+    [loadSettings, setBusy]
   );
 
   const handleKeyDown = useCallback((event: KeyboardEvent<HTMLTextAreaElement>) => {
