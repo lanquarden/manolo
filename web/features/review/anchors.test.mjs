@@ -260,8 +260,11 @@ test('a place is words a person can find, and never a line in a window', () => {
 
 test('a review written before anchors v2 is upgraded by mapping its render position to that block', () => {
   const blocks = blocksOf(SOURCE, textOf);
-  // `body:<n>` names the nth block of the list, which is what it always meant: the nth thing the renderer drew.
-  const upgraded = upgradeLegacyAnchor({ blockId: 'body:3', start: 0, end: 3, quote: 'two' }, blocks);
+  // `body:<n>` names the block the old render numbered n. That numbering counted a tight list item's hidden paragraph, which
+  // drew no element - so the number a real block had is not its index in this list. The second list item is `body:4` here,
+  // and the old `body:3` was the hidden paragraph of the first item, a number no selection could ever have been made on.
+  assert.deepEqual(blocks.filter((block) => block.kind === 'item').map((block) => [block.id, block.drawn]), [['body:2', 2], ['body:3', 4]]);
+  const upgraded = upgradeLegacyAnchor({ blockId: 'body:4', start: 0, end: 3, quote: 'two' }, blocks);
   assert.equal(upgraded.type, 'block');
   assert.deepEqual(upgraded.block.path, [2, 1]);
   assert.equal(upgraded.block.kind, 'item');
@@ -269,6 +272,9 @@ test('a review written before anchors v2 is upgraded by mapping its render posit
   const resolved = resolveAnchor(upgraded, blocks);
   assert.equal(resolved.state, 'exact');
   assert.equal(resolved.label, 'item 2 of the \u201cCheckout review\u201d list');
+  // A number that named a hidden paragraph names no block at all: the note keeps its words as a general one rather than
+  // being re-pointed at whichever block happens to sit at that index.
+  assert.equal(upgradeLegacyAnchor({ blockId: 'body:3', start: 0, end: 3, quote: 'two' }, blocks).type, 'general');
   // A whole picture keeps being a whole picture, and a long quote is bounded on the way in, marked as an excerpt.
   const picture = upgradeLegacyAnchor({ blockId: 'body:image:0', start: 0, end: 5, quote: 'Checkout panel' }, blocks);
   assert.deepEqual(picture, { type: 'target', block: refOf(blocks.find((block) => block.id === 'body:image:0')), label: 'Checkout panel' });
@@ -297,4 +303,69 @@ test('a reference is the versioned tuple, and paths compare by value', () => {
   assert.ok(samePath([1, 2], [1, 2]));
   assert.equal(samePath([1, 2], [1]), false);
   assert.equal(samePath([1, 2], [2, 1]), false);
+});
+
+test('edited words that now sit in several blocks are not anchored to one of them', () => {
+  const paragraphs = (texts) => blocksOf(texts.map((text, at) => `Paragraph ${at + 1}.`).join('\n\n'), (id) => {
+    const at = Number(id.slice('body:'.length));
+    return texts[at] ?? '';
+  });
+  const before = paragraphs(['The after frame comes from the run.', 'Second paragraph.']);
+  const anchor = quoteOf(before[0], 'after');
+  // The block the comment was made on no longer holds the words, and two other blocks hold them now: choosing one would be a
+  // guess about what the owner pointed at, so the comment is detached (and says so) instead of silently re-pointed.
+  const ambiguous = paragraphs(['Nothing about frames here.', 'Another after frame.', 'One more after frame.']);
+  const resolved = resolveAnchor(anchor, ambiguous);
+  assert.equal(resolved.state, 'detached');
+  assert.equal(resolved.attached, false);
+  assert.equal(resolved.quote, 'after');
+  // Exactly one other block holding them is the edited case: the passage is still in the report, once.
+  const single = paragraphs(['Nothing about frames here.', 'Another after frame.']);
+  assert.equal(resolveAnchor(anchor, single).state, 'edited');
+  // And the comment's own block holding them is where the comment is, however many others do too.
+  const own = paragraphs(['The after frame comes from the run.', 'Another after frame.']);
+  const kept = resolveAnchor(anchor, own);
+  assert.equal(kept.state, 'exact');
+  assert.deepEqual(kept.blocks.map((block) => block.id), ['body:0']);
+});
+
+test('a range is verified through its interior, not only at its two ends', () => {
+  const source = ['First line.', '', 'Middle line.', '', 'Last line.'].join('\n');
+  const blocks = blocksOf(source, (id) => ({ 'body:0': 'First line.', 'body:1': 'Middle line.', 'body:2': 'Last line.' })[id] ?? '');
+  const anchor = { type: 'range', from: refOf(blocks[0]), to: refOf(blocks[2]), start: 6, end: 4, quote: 'line. Middle line. Last' };
+  assert.equal(resolveAnchor(anchor, blocks).state, 'exact');
+  // The two ends still say exactly what they said. The words between them were edited, so the passage the owner selected is
+  // not the passage the report holds any more, and the card has to say so.
+  const edited = blocksOf(source, (id) => ({ 'body:0': 'First line.', 'body:1': 'Middle line, revised.', 'body:2': 'Last line.' })[id] ?? '');
+  const changed = resolveAnchor(anchor, edited);
+  assert.equal(changed.state, 'edited');
+  assert.equal(changed.note, 'Passage edited');
+  assert.deepEqual(changed.blocks.map((block) => block.id), ['body:0', 'body:2']);
+  // One end lost detaches the whole range: half a range is not the passage either.
+  const withoutLast = blocks.filter((block) => block.id !== 'body:2');
+  assert.equal(resolveAnchor(anchor, withoutLast).state, 'detached');
+});
+
+test('an old comment after a tight list keeps the block it was made on', () => {
+  // A tight list hides the paragraph inside each item, and the render this upgrade reads numbered those hidden paragraphs
+  // too: the second item is `body:3` and the trailing paragraph is `body:5`, while this build 's own ids count blocks only.
+  // Reading `body:<n>` as the nth block of the list moved every comment after the list onto its neighbour - the old
+  // `body:3` was the second item, and the current `body:3` is the paragraph after the list.
+  const source = ['Intro.', '', '- one', '- two', '', 'Outro.'].join('\n');
+  const blocks = blocksOf(source, (id) => ({ 'body:0': 'Intro.', 'body:1': 'one', 'body:2': 'two', 'body:3': 'Outro.' })[id] ?? '');
+  assert.deepEqual(blocks.map((block) => [block.id, block.drawn]), [['body:0', 0], ['body:1', 1], ['body:2', 3], ['body:3', 5]]);
+  const second = upgradeLegacyAnchor({ blockId: 'body:3', start: 0, end: 3, quote: 'two' }, blocks);
+  assert.equal(second.type, 'block');
+  assert.equal(second.block.kind, 'item');
+  assert.equal(resolveAnchor(second, blocks).label, 'item 2 of the list');
+  assert.equal(resolveAnchor(second, blocks).state, 'exact');
+  const outro = upgradeLegacyAnchor({ blockId: 'body:5', start: 0, end: 5, quote: 'Outro' }, blocks);
+  assert.equal(outro.type, 'block');
+  assert.equal(outro.block.kind, 'paragraph');
+  assert.equal(outro.block.path[0], 2);
+  // The numbers the hidden paragraphs took name nothing that was ever drawn, so they become general notes rather than the
+  // block that happens to sit at that index.
+  for (const blockId of ['body:2', 'body:4']) {
+    assert.equal(upgradeLegacyAnchor({ blockId, start: 0, end: 1, quote: 'x' }, blocks).type, 'general');
+  }
 });

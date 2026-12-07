@@ -8,7 +8,7 @@ import { StatusCue } from "@/components/status-cue";
 import { ToolActivity } from "@/components/tool-activity";
 import { Button } from "@/components/ui/button";
 import { TaskExecutionDetails } from "@/features/tasks/task-execution-details";
-import { bodyBlocks, bodyTargets, bodyToken, InboxBodyView, useInboxBody } from "@/features/inbox/inbox-body";
+import { bodyBlocks, bodyPending, bodyTargets, bodyToken, InboxBodyView, useInboxBody } from "@/features/inbox/inbox-body";
 import { EMPTY_REVIEW, reviewDraftKey } from "@/features/review/model";
 import { ReviewSurface } from "@/features/review/ReviewSurface";
 import { useReviewDrafts } from "@/features/review/drafts";
@@ -116,6 +116,7 @@ export function TaskDetailView({
               blocks={blocks}
               body={bodyView}
               bodyToken={token}
+              loading={bodyPending(body)}
               decision={
                 active.status === "open"
                   ? {

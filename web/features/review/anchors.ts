@@ -47,7 +47,8 @@ export type BlockRef = {
 };
 
 // A block as the surface holds it while the report is on screen: the reference above plus the text the hash was taken of,
-// and the inert id the renderer minted on its element.
+// and the inert id the renderer minted on its element. `drawn` is the number the pre-v2 render gave the same block, kept
+// only so an old `body:<n>` comment can be upgraded to the block it named.
 export type IndexedBlock = {
   id: string;
   path: number[];
@@ -55,6 +56,7 @@ export type IndexedBlock = {
   occurrence: number;
   text: string;
   textHash: string;
+  drawn?: number;
 };
 
 // What a comment points at. A `block` is one block; a `range` is several sibling blocks of one container, from an offset in
@@ -98,6 +100,15 @@ export function textHash(value: string): string {
 
 export function samePath(left: readonly number[], right: readonly number[]): boolean {
   return left.length === right.length && left.every((value, at) => value === right[at]);
+}
+
+// Two paths in reading order: the negative/zero/positive answer `Array.prototype.sort` wants, comparing child indices from the
+// body root down. A block's path is its position in the report's own tree, so this is the document order of two blocks.
+export function pathOrder(left: readonly number[], right: readonly number[]): number {
+  for (let at = 0; at < Math.min(left.length, right.length); at += 1) {
+    if (left[at] !== right[at]) return left[at] - right[at];
+  }
+  return left.length - right.length;
 }
 
 export const pathKey = (path: readonly number[]): string => path.join(".");
@@ -291,17 +302,18 @@ function locate(ref: BlockRef, blocks: readonly IndexedBlock[]): Located | undef
 }
 
 // The block that still holds these words, preferring the reference's own place and then its own kind. This is the "edited"
-// fallback: the report changed around the passage, but the passage is still in it, once.
+// fallback: the report changed around the passage, but the passage is still in it **once**. Several blocks holding the same
+// words are not a match: picking one of them would be a guess about what the owner pointed at, and a silently wrong anchor
+// is worse than a card that says the passage is gone.
 function holds(ref: BlockRef, quote: string, blocks: readonly IndexedBlock[]): IndexedBlock | undefined {
   const wanted = normaliseText(quote);
   if (!wanted) return undefined;
   const sameKind = blocks.filter((block) => block.kind === ref.kind);
   const at = sameKind.find((block) => samePath(block.path, ref.path));
-  const ordered = at ? [at, ...sameKind.filter((block) => block !== at)] : sameKind;
-  for (const block of ordered) {
-    if (normaliseText(block.text).includes(wanted)) return block;
-  }
-  return undefined;
+  // The reference's own place first: if the words are still there, the passage is *that* block, however many others hold them.
+  if (at && normaliseText(at.text).includes(wanted)) return at;
+  const matches = sameKind.filter((block) => normaliseText(block.text).includes(wanted));
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 // One side of an anchor, resolved: the block, how sure the match is, and the offsets the quote now covers inside it.
@@ -332,6 +344,40 @@ function measureIn(block: IndexedBlock, quote: string, start: number, end: numbe
 
 const worst = (states: readonly ResolveState[]): ResolveState =>
   states.reduce<ResolveState>((left, right) => (RANK[right] > RANK[left] ? right : left), "exact");
+
+// The words a range covers now: the tail of its first block, every sibling the range passes through in reading order, and the
+// head of its last. The interior is part of the passage the owner selected, so it is what the quote is checked against - a
+// range verified only at its two ends would call an edit in the middle "exact".
+function rangeSpan(
+  first: { block: IndexedBlock; start: number },
+  last: { block: IndexedBlock; end: number },
+  blocks: readonly IndexedBlock[],
+): string | undefined {
+  const parent = first.block.path.slice(0, -1);
+  if (!samePath(parent, last.block.path.slice(0, -1))) return undefined;
+  const between = blocks.filter(
+    (block) =>
+      samePath(block.path.slice(0, -1), parent) &&
+      pathOrder(block.path, first.block.path) > 0 &&
+      pathOrder(block.path, last.block.path) < 0,
+  );
+  return [
+    first.block.text.slice(first.start).trimEnd(),
+    ...between.map((block) => block.text.trim()),
+    last.block.text.slice(0, last.end).trimStart(),
+  ]
+    .filter((part) => part.length > 0)
+    .join(" ");
+}
+
+// Whether the passage a range names is still the passage it was made on. An excerpt quote carries only its own prefix (the
+// rest was replaced by the ellipsis when the comment was made), so an excerpt is compared as that prefix and nothing more.
+const spanUnchanged = (span: string, anchor: { quote: string; excerpt?: true }): boolean => {
+  const text = normaliseText(span);
+  const quote = normaliseText(anchor.quote);
+  if (!anchor.excerpt) return text === quote;
+  return text.startsWith(quote.slice(0, -1).trimEnd());
+};
 
 // What a comment's anchor names in the report as it is drawn now.
 export function resolveAnchor(anchor: CommentAnchor, blocks: readonly IndexedBlock[]): ResolvedAnchor {
@@ -372,7 +418,13 @@ export function resolveAnchor(anchor: CommentAnchor, blocks: readonly IndexedBlo
   if (!first || !last) {
     return { ...LOST, quote: anchor.quote, label: rangeLabel(stubOf(anchor.from), stubOf(anchor.to), blocks) };
   }
-  const state = worst([first.state, last.state]);
+  const span = rangeSpan(first, last, blocks);
+  if (span === undefined) {
+    return { ...LOST, quote: anchor.quote, label: rangeLabel(stubOf(anchor.from), stubOf(anchor.to), blocks) };
+  }
+  // Both ends and the words between them: an edit anywhere in the range is a changed passage, and the card says so instead of
+  // claiming the range is exactly where it was.
+  const state = spanUnchanged(span, anchor) ? worst([first.state, last.state]) : worst([first.state, last.state, "edited"]);
   return {
     state,
     blocks: [first.block, last.block],
@@ -391,17 +443,18 @@ function stubOf(ref: BlockRef): IndexedBlock {
   return { id: "", path: ref.path, kind: ref.kind, occurrence: ref.occurrence, text: "", textHash: ref.textHash };
 }
 
-// A review draft written before anchors v2 (`features/inbox/review.ts`) quoted a render position: `body:<n>` for the nth
-// block the renderer drew, `body:image:<n>` / `body:diagram:<n>` for a whole picture or diagram. Those ids are still minted,
-// so the upgrade is a lookup: the id names the block, and `body:<n>` also names the nth block of the list. A quote whose
-// block this build cannot find becomes a general note, which is the one honest place left for it.
+// A review draft written before anchors v2 (`features/inbox/review.ts`) quoted a render position: `body:<n>` for a block the
+// renderer numbered, `body:image:<n>` / `body:diagram:<n>` for a whole picture or diagram. Those numbers are still recoverable
+// (`InboxMarkdownBlock.drawn`, `IndexedBlock.drawn`): a `body:<n>` names the block the old render numbered `n`, which is not
+// this list's index - a tight list's hidden paragraph spent a number there without being a block here. A quote whose block
+// this build cannot find becomes a general note, which is the one honest place left for it.
 export type LegacyQuote = { blockId: string; start: number; end: number; quote: string; excerpt?: true };
 
 export function upgradeLegacyAnchor(quote: LegacyQuote, blocks: readonly IndexedBlock[]): CommentAnchor {
   const numbered = /^body:(\d+)$/.exec(quote.blockId);
-  const block =
-    blocks.find((candidate) => candidate.id === quote.blockId) ??
-    (numbered ? blocks[Number(numbered[1])] : undefined);
+  const block = numbered
+    ? blocks.find((candidate) => candidate.drawn === Number(numbered[1]))
+    : blocks.find((candidate) => candidate.id === quote.blockId);
   if (!block) return { type: "general" };
   if (block.kind === "picture" || block.kind === "diagram") {
     return { type: "target", block: refOf(block), label: quote.quote };
@@ -427,6 +480,14 @@ export function anchorSummary(anchor: CommentAnchor, blocks: readonly IndexedBlo
 export function indexedBlocks(declared: readonly InboxMarkdownBlock[], textOf: (id: string) => string): IndexedBlock[] {
   return declared.map((block) => {
     const text = textOf(block.id);
-    return { id: block.id, path: block.path, kind: block.kind, occurrence: block.occurrence, text, textHash: textHash(text) };
+    return {
+      id: block.id,
+      path: block.path,
+      kind: block.kind,
+      occurrence: block.occurrence,
+      text,
+      textHash: textHash(text),
+      drawn: block.drawn,
+    };
   });
 }

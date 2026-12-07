@@ -215,6 +215,16 @@ export function bodyToken(state: InboxBodyState): string {
   return state.rendered ? state.rendered.html : `plain:${state.body.markdown}`;
 }
 
+// Whether the body is still on its way. A read that has not landed, an engine that has not arrived and a body parsed but not
+// yet drawn all draw no blocks, and a review over no blocks would resolve every comment to "no longer in the report" and send
+// that sentence about text nobody has read. `failed` is not pending: the report has said what it is, and a comment on a body
+// that cannot be read is a lost anchor, honestly named.
+export function bodyPending(state: InboxBodyState): boolean {
+  if (state.status === "failed") return false;
+  if (state.status !== "ready") return true;
+  return state.rendered === null;
+}
+
 export function bodyTargets(state: InboxBodyState): InboxBodyTarget[] {
   if (state.status !== "ready" || !state.rendered) return [];
   const { pictures, diagrams } = state.rendered;

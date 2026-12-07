@@ -11,7 +11,9 @@
 // extended, not replaced: before this, only one block at a time could be quoted.
 
 import type { InboxMarkdownBlock } from "@/features/chat/markdown";
-import { indexedBlocks, refOf, samePath, type CommentAnchor, type IndexedBlock } from "@/features/review/anchors";
+// The one relative import in this file, and for the same reason `model.ts` has one: this module is loaded by `node --test`
+// with the type stripping the image provides, where a path alias cannot be resolved.
+import { indexedBlocks, pathOrder, refOf, samePath, type CommentAnchor, type IndexedBlock } from "./anchors.ts";
 
 export const BLOCK_ATTRIBUTE = "data-review-block";
 
@@ -81,27 +83,41 @@ export function measureSelection(region: HTMLElement, blocks: readonly IndexedBl
   const first = trimStart(from.text, Math.max(0, Math.min(start, from.text.length)));
   const last = trimEnd(to.text, 0, Math.max(0, Math.min(end, to.text.length)));
   if (first === undefined || last === undefined) return undefined;
-  // The quote is the covered text of every block between the two ends of the selection, joined in reading order.
-  const between = blocks.filter(
-    (block) =>
-      samePath(block.path.slice(0, -1), from.path.slice(0, -1)) &&
-      block.kind === from.kind &&
-      orderOf(from, block) < 0 &&
-      orderOf(block, to) < 0
-  );
-  const quote = [from.text.slice(first, from.text.length).trimEnd(), ...between.map((block) => block.text.trim()), to.text.slice(0, last).trimStart()]
-    .filter((part) => part.length > 0)
-    .join(" ");
+  const quote = selectionQuote(blocks, from, to, first, last);
   if (!quote) return undefined;
   return { type: "range", from, to, start: first, end: last, quote };
 }
 
-const orderOf = (left: IndexedBlock, right: IndexedBlock): number => {
-  for (let at = 0; at < Math.min(left.path.length, right.path.length); at += 1) {
-    if (left.path[at] !== right.path[at]) return left.path[at] - right.path[at];
-  }
-  return left.path.length - right.path.length;
-};
+// The words a selection from one block to another covers: the tail of the first block, every sibling the selection passes
+// through in reading order, and the head of the last. A sibling between the two ends is part of what the owner dragged over
+// whatever its kind - a code block or a list between two paragraphs is text the selection went through, and dropping it would
+// make the quote a passage the report does not contain.
+export function selectionQuote(
+  blocks: readonly IndexedBlock[],
+  from: IndexedBlock,
+  to: IndexedBlock,
+  start: number,
+  end: number,
+): string | undefined {
+  const parent = from.path.slice(0, -1);
+  if (from.id === to.id || !samePath(parent, to.path.slice(0, -1))) return undefined;
+  const between = blocks.filter(
+    (block) =>
+      block.id !== from.id &&
+      block.id !== to.id &&
+      samePath(block.path.slice(0, -1), parent) &&
+      pathOrder(from.path, block.path) < 0 &&
+      pathOrder(block.path, to.path) < 0,
+  );
+  const quote = [
+    from.text.slice(start).trimEnd(),
+    ...between.map((block) => block.text.trim()),
+    to.text.slice(0, end).trimStart(),
+  ]
+    .filter((part) => part.length > 0)
+    .join(" ");
+  return quote.length > 0 ? quote : undefined;
+}
 
 function trimStart(text: string, start: number): number | undefined {
   let from = start;

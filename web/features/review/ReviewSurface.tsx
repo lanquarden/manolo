@@ -48,6 +48,7 @@ import {
   resolveComments,
   setCommentAnchor,
   setCommentText,
+  upgradeDraft,
   type CommentLine,
   type ReviewDraft,
 } from "@/features/review/model";
@@ -80,6 +81,10 @@ export type ReviewSurfaceProps = {
   // The blocks the renderer declared for this body, and a token that changes whenever the body itself is redrawn.
   blocks: readonly InboxMarkdownBlock[];
   bodyToken: string;
+  // Whether the body is still on its way: the read has not landed, or the engine that draws it has not arrived. A review
+  // drawn over a body that is still loading has no blocks to resolve its comments against, and a comment resolved against an
+  // empty report is not a lost anchor - it is a report nobody has read yet.
+  loading?: boolean;
   // The whole pictures and diagrams of that body, each with the label the Task wrote for it: a comment on one of them quotes
   // that label, which is the thing the owner can actually see.
   targets?: readonly InboxBodyTarget[];
@@ -103,6 +108,7 @@ export function ReviewSurface({
   disabled,
   blocks: declared,
   bodyToken,
+  loading = false,
   targets = [],
   meta,
   body,
@@ -119,6 +125,9 @@ export function ReviewSurface({
   const [draftText, setDraftText] = useState("");
   const [editing, setEditing] = useState<string | null>(null);
   const [editText, setEditText] = useState("");
+  // The control that had the focus when the owner opened an editor, by selector, so closing it puts the focus back there
+  // instead of on the document body. A control that replaced a pressed button must hand the focus back to it.
+  const restoreFocus = useRef<string | null>(null);
   // The last selection this surface can quote. A control's own press collapses the selection before its handler runs, and a
   // collapsed selection keeps what was picked a moment ago rather than retiring it.
   const picked = useRef<MeasuredSelection | undefined>(undefined);
@@ -136,16 +145,26 @@ export function ReviewSurface({
 
   // 2. Where each block sits, for the rail. Measured from the blocks' rectangles relative to the body's own box, so the
   //    overlay follows wrap, resize and a picture painting itself, and never uses a line number.
+  //
+  //    Two blocks can share a vertical band - a picture is drawn *inside* the paragraph that holds it, so their rectangles
+  //    start at the same place - and on a phone, where every control is a 44 px touch target, an overlapping pair means the
+  //    later control sits on top of the earlier one and the earlier one cannot be pressed at all. Controls that would overlap
+  //    are therefore stacked one under the next. A control a line below its block is reachable; a control under another one is
+  //    not there at all.
   const measure = useCallback(() => {
     const box = bodyBox.current;
     if (!box) return;
     const base = box.getBoundingClientRect();
+    const size = railButtonSize(railRef.current);
     const next: Geometry[] = [];
     for (const block of index) {
       const element = box.querySelector(`[data-review-block="${block.id}"]`);
       if (!element) continue;
       const rect = element.getBoundingClientRect();
-      next.push({ id: block.id, top: rect.top - base.top, height: rect.height });
+      const raw = rect.top - base.top;
+      const previous = next[next.length - 1];
+      // `index` is in the report's own reading order, so the only block a control can collide with is the one before it.
+      next.push({ id: block.id, top: previous ? Math.max(raw, previous.top + size) : raw, height: rect.height });
     }
     setGeometry(next);
   }, [index]);
@@ -177,10 +196,31 @@ export function ReviewSurface({
     return () => document.removeEventListener("selectionchange", onSelectionChange);
   }, [index]);
 
-  // Until the body's blocks have been measured, a comment's place is *unknown*, not lost: the cards say so with no chip and
-  // the place the anchor itself names, and the decision waits. Claiming "Anchor lost" for the first render of every report
-  // would be a false alarm on every open.
-  const pending = index.length === 0 && declared.length > 0;
+  // 4. A draft written before anchors v2 is adopted as soon as this body has blocks to read it against: its notes name a
+  //    render position (`body:<n>`), `upgradeDraft` turns each into a block reference, and the upgraded draft is written back
+  //    to the one record every surface shares. It runs on every draw - a current draft comes back as the same object and
+  //    nothing is written - so an old draft is placed where its passage is rather than dropped or read against the wrong
+  //    block. This is the production caller of `upgradeLegacyAnchor`.
+  useEffect(() => {
+    if (index.length === 0) return;
+    const upgraded = upgradeDraft(draft, index);
+    if (upgraded !== draft) onDraft(() => upgraded);
+  }, [draft, index, onDraft]);
+
+  // 5. A control that replaced another one hands the focus back when it closes, so Escape in an editor and the end of an
+  //    edit leave the keyboard where it was rather than on the document body.
+  useEffect(() => {
+    const selector = restoreFocus.current;
+    if (!selector) return;
+    restoreFocus.current = null;
+    document.querySelector<HTMLElement>(selector)?.focus();
+  }, [editing, composing, draft.comments]);
+
+  // Until the body has arrived and its blocks have been measured, a comment's place is *unknown*, not lost: the cards say so
+  // with no chip and the place the anchor itself names, and the decision waits. A loading body has no declared blocks at all,
+  // so the body's own state is the other half of this: a review reopened while its read is in flight used to resolve every
+  // comment to "no longer in the report" and let Submit send that.
+  const pending = loading || (index.length === 0 && declared.length > 0);
   const comments = useMemo(() => resolveComments(draft, index), [draft, index]);
   const composed = useMemo(() => composeReview(draft, (comment) => {
     const found = comments.find((entry) => entry.comment.id === comment.id);
@@ -379,6 +419,7 @@ export function ReviewSurface({
                       {`Comment ${position + 1}`}
                     </label>
                     <Textarea
+                      autoFocus
                       className="max-h-40 min-h-16 resize-none overflow-y-auto"
                       data-comment-edit-text={entry.comment.id}
                       id={`${fieldId}-edit-${entry.comment.id}`}
@@ -386,6 +427,8 @@ export function ReviewSurface({
                       onKeyDown={(event) => {
                         if (event.key === "Escape") {
                           event.stopPropagation();
+                          // A canceled edit is not a lost focus: the control it replaced takes it back.
+                          restoreFocus.current = editControl(entry.comment.id);
                           setEditing(null);
                         }
                       }}
@@ -397,6 +440,7 @@ export function ReviewSurface({
                         data-comment-save={entry.comment.id}
                         onClick={() => {
                           onDraft((current) => setCommentText(current, entry.comment.id, editText));
+                          restoreFocus.current = editControl(entry.comment.id);
                           setEditing(null);
                         }}
                         size="sm"
@@ -404,7 +448,15 @@ export function ReviewSurface({
                       >
                         Save changes
                       </Button>
-                      <Button onClick={() => setEditing(null)} size="sm" type="button" variant="ghost">
+                      <Button
+                        onClick={() => {
+                          restoreFocus.current = editControl(entry.comment.id);
+                          setEditing(null);
+                        }}
+                        size="sm"
+                        type="button"
+                        variant="ghost"
+                      >
                         Cancel
                       </Button>
                       <Button
@@ -527,6 +579,21 @@ function reattached(anchor: CommentAnchor, block: IndexedBlock): CommentAnchor {
   const quote = anchor.type === "general" ? "" : anchor.quote;
   return { type: "block", block: refOf(block), start: 0, end: quote.length, quote };
 }
+
+// The size of one rail control, read from the stylesheet's own custom property so the layout and the buttons cannot disagree:
+// a phone's touch target is 44 px (`app/globals.css`), and stacking controls on the desktop's smaller ones would waste space.
+// The property is declared in `rem` and in `px`, so both spellings are resolved here.
+function railButtonSize(rail: HTMLElement | null): number {
+  const value = rail ? getComputedStyle(rail).getPropertyValue("--comment-rail-button").trim() : "";
+  const amount = Number.parseFloat(value);
+  if (!Number.isFinite(amount) || amount <= 0) return 28;
+  if (!value.endsWith("rem")) return amount;
+  const root = Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
+  return amount * (Number.isFinite(root) && root > 0 ? root : 16);
+}
+
+// The selector of one comment's own control, so the focus can be handed back to it.
+const editControl = (id: string) => `[data-comment-edit="${CSS.escape(id)}"]`;
 
 // A comment card's place, for the surfaces that only need the words.
 export function resolvedPlace(anchor: CommentAnchor, blocks: readonly IndexedBlock[]): string {

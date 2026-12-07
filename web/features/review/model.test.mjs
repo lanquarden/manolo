@@ -20,10 +20,13 @@ import {
   setCommentAnchor,
   setCommentText,
   setGeneralNote,
+  upgradeDraft,
 } from './model.ts';
 
-const block = (id, { path = [0], kind = 'paragraph', text = '', occurrence = 0 } = {}) => ({
-  id, path, kind, occurrence, text, textHash: textHash(text),
+// A block as the surface holds it. \`drawn\` is the number the pre-v2 render gave the same block; here the ids count one per
+// block, which is a report with no tight list in it.
+const block = (id, { path = [0], kind = 'paragraph', text = '', occurrence = 0, drawn = Number(id.slice('body:'.length)) } = {}) => ({
+  id, path, kind, occurrence, text, textHash: textHash(text), drawn,
 });
 
 const PARAGRAPH = block('body:0', { path: [0], text: 'Ship the after frame.' });
@@ -158,4 +161,36 @@ test('the rail counts the comments that sit on one block, ranges included', () =
   assert.equal(commentsOnBlock(resolved, 'body:1'), 1);
   assert.equal(commentsOnBlock(resolved, 'body:2'), 1);
   assert.equal(commentsOnBlock(resolved, 'body:9'), 0);
+});
+
+test('a draft written before anchors v2 is upgraded against the blocks the report draws now', () => {
+  // The old note quoted a render position: `body:<n>` plus offsets into that block's text. It is not this model's shape, and
+  // reading it as one would show an empty review; `upgradeDraft` is what the surface calls on every draw, so the note is
+  // placed where its passage is.
+  const legacy = {
+    general: 'A general remark.',
+    notes: [
+      { id: '1', text: 'Name the frame.', quote: { blockId: 'body:0', start: 9, end: 14, quote: 'after' } },
+      { id: '2', text: 'This one lost its place.', quote: { blockId: 'body:99', start: 0, end: 3, quote: 'gone' } },
+      { id: '3', text: 'No passage at all.' },
+    ],
+  };
+  const upgraded = upgradeDraft(legacy, BLOCKS);
+  assert.equal(upgraded.general, 'A general remark.');
+  assert.deepEqual(upgraded.comments.map((comment) => [comment.id, comment.text]), [
+    ['1', 'Name the frame.'],
+    ['2', 'This one lost its place.'],
+    ['3', 'No passage at all.'],
+  ]);
+  assert.equal(upgraded.comments[0].anchor.type, 'block');
+  assert.deepEqual(upgraded.comments[0].anchor.block.path, [0]);
+  assert.equal(upgraded.comments[0].anchor.quote, 'after');
+  // A place this build cannot find keeps the words as a general note, which is a place the answer can still name honestly.
+  assert.deepEqual(upgraded.comments[1].anchor, { type: 'general' });
+  assert.deepEqual(upgraded.comments[2].anchor, { type: 'general' });
+  // A draft that is already this model's comes back as the same object: a surface that adopts its draft on every draw writes
+  // nothing at all.
+  const current = addComment(EMPTY_REVIEW, onBlock(PARAGRAPH, 'after')).draft;
+  assert.equal(upgradeDraft(current, BLOCKS), current);
+  assert.equal(upgradeDraft(undefined, BLOCKS), EMPTY_REVIEW);
 });

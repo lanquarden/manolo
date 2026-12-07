@@ -96,7 +96,32 @@ export function TaskItemForm({
   const busyRef = useRef(false);
   // A retry loop must not write to a form that is gone (the card closed, the owner left the Task).
   const mounted = useRef(true);
-  useEffect(() => () => { mounted.current = false; }, []);
+  // Whether the one POST itself is still in flight, as opposed to the verification that follows it. Only a request that has
+  // not answered yet may keep the shared per-item lock past this form's life.
+  const requesting = useRef(false);
+  // This form is shut because nothing authoritative answered, waiting for the read that decides. The caller's own answer is
+  // what reopens it: an authoritative read of an item that is still open takes the shared per-item flag off
+  // (`inbox-panel.tsx`), and a form still waiting behind it must not stay shut on a read nobody is making any more.
+  const waiting = useRef(false);
+  const sending = useRef(onSendingChange);
+  useEffect(() => {
+    sending.current = onSendingChange;
+  });
+  useEffect(() => {
+    if (!waiting.current || disabled || requesting.current) return;
+    waiting.current = false;
+    busyRef.current = false;
+    setBusy(false);
+    // `disabled` is the caller's answer, so this runs when that answer changes - not on every render.
+  }, [disabled]);
+  // Leaving this form releases the lock it took. The verification cannot run against a form that is gone (`verified` returns
+  // as soon as it sees that), so a lock left behind here would keep every surface of this item shut for the rest of the
+  // session - which is exactly what a delayed 503 plus a row switch used to do. A POST that has not answered yet is *not*
+  // released: that request is still this item's one write, and the release happens when it settles (below).
+  useEffect(() => () => {
+    mounted.current = false;
+    if (!requesting.current) sending.current?.(false);
+  }, []);
   const inputId = useId();
   const isQuestion = item.kind === "question";
   const inactive = disabled || busy;
@@ -134,6 +159,7 @@ export function TaskItemForm({
     onSendingChange?.(true);
     onNotice(decline ? "Declining…" : "Sending…");
     let recorded: boolean | undefined;
+    requesting.current = true;
     try {
       const body = decline ? { decline: true } : { answer: responseText };
       const receipt = await workspaceRequest<TaskRespondReceipt>(
@@ -160,14 +186,25 @@ export function TaskItemForm({
       // This control is re-enabled only once the verification below has landed - a form that opened before that read
       // answered is exactly how a second submit races it.
     }
+    // The request has answered; from here on what this form owns is only the verification, which a form that is gone
+    // cannot run.
+    requesting.current = false;
     // The lock spans the verification, whichever way the POST went. The verification is the caller's read of this item, and
     // its **answer** is what decides: a read that did not land (see `verified`) is not a reason to hand the controls back,
     // because a form that opened before that read answered is exactly how a second submit races it.
-    const applied = await verified();
+    const applied = mounted.current ? await verified() : false;
+    if (!mounted.current) {
+      // The owner left this row while the request or its verification was in flight. Nothing of this form's is outstanding
+      // any more, so the shared lock is released here instead of being held against an item nobody can answer until the
+      // page is reloaded; what the item *is* is the next read's answer, not this form's guess.
+      sending.current?.(false);
+      return;
+    }
     if (applied) {
       // A recorded response leaves the form shut for good: the caller re-renders the closed item, so there is no control left
       // to unlock. An unconfirmed one unlocks now - after the read that says whether the item is still open - and the shared
       // per-item flag is released at the same moment, so both surfaces open together or not at all.
+      waiting.current = false;
       if (recorded === false) {
         busyRef.current = false;
         setBusy(false);
@@ -176,7 +213,9 @@ export function TaskItemForm({
       return;
     }
     // Nothing authoritative has answered. Both surfaces stay shut - the shared per-item flag included - and the owner is told
-    // what to do rather than being handed a button that would race the read it is waiting for.
+    // what to do rather than being handed a button that would race the read it is waiting for. The shut form is *waiting*,
+    // not wedged: the next read the caller lands that reports the item open reopens it.
+    waiting.current = true;
     onSendingChange?.(true);
     onNotice("This response could not be confirmed and the Task could not be re-read. Use “Refresh”, then check the item before retrying.");
   };

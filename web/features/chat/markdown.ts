@@ -209,14 +209,20 @@ export type InboxMarkdownBlock = {
   path: number[];
   kind: InboxMarkdownBlockKind;
   occurrence: number;
+  // The number the render that minted `body:<n>` gave this block, when it gave one. That render numbered every commentable
+  // opening token it rendered - including the hidden paragraph of a tight list item, whose number went to a token that drew
+  // nothing - so a number here is not necessarily this list's own index. It exists only so a review written before anchors
+  // v2 can be upgraded to the block its number actually named (`features/review/anchors.ts`).
+  drawn?: number;
 };
 
 export type InboxMarkdownRender = {
   html: string;
   pictures: InboxMarkdownPicture[];
   diagrams: InboxMarkdownDiagram[];
-  // Every commentable block the render drew, in the order it drew them - the same order the ids count in, so the legacy
-  // `body:<n>` id is simply this list's `n`th entry.
+  // Every commentable block the render drew, in the order it drew them - the same order the ids count in. `drawn` is the
+  // number the pre-v2 render gave the same block, which is what an old `body:<n>` id named: a tight list's hidden paragraph
+  // spent a number there, so the two numberings differ and only `drawn` can place an old comment.
   blocks: InboxMarkdownBlock[];
 };
 
@@ -246,6 +252,11 @@ const INBOX_BLOCK_RULES = [
   "th_open",
   "td_open",
 ] as const;
+
+// The tokens the pre-v2 render numbered, hidden or not: it spent a `body:<n>` number on every one of these openings and on
+// every fence and code block, whether the element it drew was rendered or hidden. That is the numbering an old review quote
+// was written in, and it is why a block's `drawn` number can differ from its index in the list.
+const INBOX_NUMBERED_TOKENS = new Set<string>(INBOX_BLOCK_RULES);
 
 const cleanText = (value: string, max: number) =>
   value.toWellFormed().replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]|\p{Bidi_Control}/gu, "").slice(0, max);
@@ -309,6 +320,8 @@ function indexInboxBlocks(tokens: readonly MarkdownToken[]): {
   const stack: { path: number[]; next: number }[] = [{ path: [], next: 0 }];
   const top = () => stack[stack.length - 1];
   let textBlocks = 0;
+  // The pre-v2 render's own counter, spent on every token it numbered - a tight list's hidden paragraph included.
+  let drawn = 0;
   let diagrams = 0;
   let pictures = 0;
   // The path of the innermost text block, so a picture written inside a paragraph is that paragraph's child.
@@ -328,6 +341,11 @@ function indexInboxBlocks(tokens: readonly MarkdownToken[]): {
 
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index];
+    // The number this token was given, when it was one the old render numbered. Counted before the hidden check: a tight
+    // list hides its paragraph, and the number it took is exactly what shifted every old comment after it.
+    const numbered = INBOX_NUMBERED_TOKENS.has(token.type) || token.type === "fence" || token.type === "code_block";
+    const drawnAt = numbered ? drawn : -1;
+    if (numbered) drawn += 1;
     // A hidden token draws no element: a tight list hides its paragraphs, so only the items are blocks of the document.
     if (token.hidden) continue;
     const container = top();
@@ -337,7 +355,7 @@ function indexInboxBlocks(tokens: readonly MarkdownToken[]): {
       const path = [...container.path, container.next];
       container.next += 1;
       if (kind) {
-        record(index, { id: inboxBlockId(textBlocks), path, kind });
+        record(index, { id: inboxBlockId(textBlocks), path, kind, drawn: drawnAt });
         textBlocks += 1;
         textPath = path;
       }
@@ -353,7 +371,8 @@ function indexInboxBlocks(tokens: readonly MarkdownToken[]): {
       // own ordinal among the images of the same inline run.
       (token.children ?? []).forEach((child, at) => {
         if (child.type !== "image") return;
-        record(undefined, { id: inboxPictureId(pictures), path: [...textPath, at], kind: "picture" });
+        // A picture had its own `body:image:<n>` namespace, so it never spent a `body:<n>` number either.
+        record(undefined, { id: inboxPictureId(pictures), path: [...textPath, at], kind: "picture", drawn: -1 });
         pictures += 1;
       });
       continue;
@@ -362,10 +381,11 @@ function indexInboxBlocks(tokens: readonly MarkdownToken[]): {
       const path = [...container.path, container.next];
       container.next += 1;
       if (token.type === "fence" && isDiagramFence(token)) {
-        record(undefined, { id: inboxDiagramId(diagrams), path, kind: "diagram" });
+        // A diagram had its own `body:diagram:<n>` namespace, so it never spent a `body:<n>` number.
+        record(undefined, { id: inboxDiagramId(diagrams), path, kind: "diagram", drawn: -1 });
         diagrams += 1;
       } else {
-        record(index, { id: inboxBlockId(textBlocks), path, kind: "code" });
+        record(index, { id: inboxBlockId(textBlocks), path, kind: "code", drawn: drawnAt });
         textBlocks += 1;
       }
       continue;

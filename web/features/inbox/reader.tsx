@@ -61,6 +61,10 @@ export function InboxReader({
   const [selected, setSelected] = useState<string | undefined>(undefined);
   // Narrow only: the owner has come back to the queue on purpose, so nothing is selected until they pick a row again.
   const [returned, setReturned] = useState(false);
+  // The Resolved group's disclosure. It is state rather than the `<details>` element's own, because on a phone the queue is
+  // unmounted while a row is read: a native disclosure would come back closed, and the row the owner returned to would be
+  // hidden inside it - unfocusable, and out of reach of the focus this reader hands back.
+  const [resolvedOpen, setResolvedOpen] = useState(false);
   const pendingReturn = useRef(false);
   const savedScroll = useRef(0);
   const savedRow = useRef<string | undefined>(undefined);
@@ -76,8 +80,13 @@ export function InboxReader({
   const ordered = useMemo(() => orderQueue(cards), [cards]);
   const resolved = useMemo(() => resolvedCards(cards), [cards]);
   const fallback = useMemo(() => defaultQueueKey(cards), [cards]);
-  // A row that left the queue (answered elsewhere) is not a selection any more: the queue's own default takes over.
-  const known = useMemo(() => new Map(ordered.map((card) => [card.key, card])), [ordered]);
+  // Every row the queue can show, open or resolved. A row that left the open list (answered elsewhere) is not a selection any
+  // more - the queue's own default takes over - but a row the owner already resolved is still a row they can open and read:
+  // the Resolved group is collapsed by default, not sealed, and a resolved item's text is the thing a person comes back for.
+  const known = useMemo(
+    () => new Map([...ordered, ...resolved].map((card) => [card.key, card])),
+    [ordered, resolved],
+  );
   const selectedCard = selected ? known.get(selected) : undefined;
   const active = narrow ? (returned ? undefined : selectedCard) : (selectedCard ?? (fallback ? known.get(fallback) : undefined));
   const activeKey = active?.key;
@@ -184,7 +193,12 @@ export function InboxReader({
             </ul>
           )}
           {resolved.length === 0 ? null : (
-            <details className="rounded-md border border-border px-2 py-1.5" data-resolved="">
+            <details
+              className="rounded-md border border-border px-2 py-1.5"
+              data-resolved=""
+              onToggle={(event) => setResolvedOpen(event.currentTarget.open)}
+              open={resolvedOpen}
+            >
               <summary className="cursor-pointer text-xs font-medium">
                 {`Resolved (${resolved.length})`}
               </summary>

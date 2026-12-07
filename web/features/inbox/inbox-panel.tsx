@@ -44,7 +44,7 @@ import {
   type QuestionReceipt,
   type TaskInboxItem,
 } from "@/features/inbox/model";
-import { bodyBlocks, bodyTargets, bodyToken, InboxBodyView, useInboxBody } from "@/features/inbox/inbox-body";
+import { bodyBlocks, bodyPending, bodyTargets, bodyToken, InboxBodyView, useInboxBody } from "@/features/inbox/inbox-body";
 import { CARD_STATE, InboxReader, kindLabel } from "@/features/inbox/reader";
 import { EMPTY_REVIEW, reviewDraftKey, type ReviewDraft } from "@/features/review/model";
 import { ReviewSurface } from "@/features/review/ReviewSurface";
@@ -246,6 +246,7 @@ function ReaderItem({
           blocks={blocks}
           body={bodyView}
           bodyToken={token}
+          loading={bodyPending(body)}
           decision={
             open && (taskId ?? "") !== ""
               ? {
@@ -314,6 +315,9 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
   // The same function object for the life of the provider, so the read below can depend on it without re-reading the Inbox
   // every time a draft is typed. `forget` retires exactly one draft, which is the only retirement a bounded listing earns.
   const pruneReviewDraft = reviewDrafts.forget;
+  // The same is true of the review lock's clear: a stable function, so a read's identity does not change every time a draft
+  // changes.
+  const setReviewPending = reviewDrafts.setPending;
   const [notes, setNotes] = useState<AgentNote[]>([]);
   const [questions, setQuestions] = useState<Question[] | undefined>(undefined);
   const [taskItems, setTaskItems] = useState<TaskInboxItem[] | undefined>(undefined);
@@ -379,6 +383,19 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
     [cards, ended]
   );
 
+  // The shared per-item lock: a POST for this item is in flight, from this reader or from the Task detail, and it stays set
+  // through the verification read. Keyed by item id so one row's send never disables another's.
+  const [posting, setPosting] = useState<Record<string, boolean>>({});
+  const setItemPosting = useCallback((id: string, sending: boolean) => {
+    setPosting((current) => {
+      if (sending) return current[id] ? current : { ...current, [id]: true };
+      if (!current[id]) return current;
+      const next = { ...current };
+      delete next[id];
+      return next;
+    });
+  }, []);
+
   // Applies one read. `silent` keeps a quiet re-read from overwriting the sentence that explains why it happened.
   const applyInbox = useCallback((inbox: InboxData, silent: boolean) => {
     setNotes(inbox.notes);
@@ -404,6 +421,19 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
       // The list is open items only, so an item it does not mention is one this read cannot speak for either way: pruning by
       // the listed keys would forget it (and its text), so what is retired here is exactly what the answer reports closed.
       for (const key of closed) pruneReviewDraft(key);
+      // An authoritative read is also the end of a send nobody could confirm. A row it reports as open has no response, so
+      // the per-item lock cannot belong to a live request any more: the owner switched away from a form whose verification
+      // could not land (`TaskItemForm`), or a lost 503 left it waiting. Without this the row would stay shut for the rest of
+      // the session and only a page reload would open it again. The read clears the *waiting* flag and nothing else: a request
+      // that is still in flight keeps its own form's controls shut (`busy`), so this cannot hand the owner a second send of
+      // an answer the ledger may already hold.
+      const open = inbox.taskItems.filter((item) => item.status === "open");
+      const openIds = new Set(open.map((item) => item.id));
+      setPosting((current) => {
+        const kept = Object.entries(current).filter(([id]) => !openIds.has(id));
+        return kept.length === Object.keys(current).length ? current : Object.fromEntries(kept);
+      });
+      for (const item of open) setReviewPending(reviewDraftKey(item.taskId, item.id), false);
     }
     if (verifyRef.current) {
       verifyRef.current = false;
@@ -424,7 +454,7 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
       countsKey.current = key;
       onCountsChanged?.();
     }
-  }, [onCountsChanged, pruneReviewDraft]);
+  }, [onCountsChanged, pruneReviewDraft, setReviewPending]);
 
   const applyInboxError = useCallback((error: unknown) => {
     // An ended sign-in is not something a refresh can fix, so it is named once instead of being wrapped in a retry hint.
@@ -593,19 +623,6 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
     },
     [load, loading, onCountsChanged]
   );
-
-  // The shared per-item lock: a POST for this item is in flight, from this reader or from the Task detail, and it stays set
-  // through the verification read. Keyed by item id so one row's send never disables another's.
-  const [posting, setPosting] = useState<Record<string, boolean>>({});
-  const setItemPosting = useCallback((id: string, sending: boolean) => {
-    setPosting((current) => {
-      if (sending) return current[id] ? current : { ...current, [id]: true };
-      if (!current[id]) return current;
-      const next = { ...current };
-      delete next[id];
-      return next;
-    });
-  }, []);
 
   const setDraft = useCallback((key: string, text: string) => {
     setDrafts((current) => ({ ...current, [key]: text }));

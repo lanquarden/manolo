@@ -12,8 +12,23 @@
 //
 // One draft belongs to one `(taskId, itemId)` (`reviewDraftKey`), whichever surface shows it: the Inbox reader and the Task
 // detail draw the same record, so the same comments are in both and neither can lose the other's work.
+//
+// **A draft can be older than this model.** Before anchors v2 a draft held `notes`, each quoting a render position
+// (`{ blockId: 'body:<n>', start, end, quote }`). `upgradeDraft` reads that shape and returns this one, upgrading every such
+// note with `upgradeLegacyAnchor` against the blocks the report draws now; it returns the draft it was given, unchanged and
+// the same object, when there is nothing older to read. The review surface calls it on every draw, so an old draft is placed
+// where its passage is instead of being dropped or read as a comment on the wrong block.
 
-import { boundQuote, resolveAnchor, STATE_NOTE, type CommentAnchor, type IndexedBlock, type ResolvedAnchor } from "./anchors.ts";
+import {
+  boundQuote,
+  resolveAnchor,
+  STATE_NOTE,
+  upgradeLegacyAnchor,
+  type CommentAnchor,
+  type IndexedBlock,
+  type LegacyQuote,
+  type ResolvedAnchor,
+} from "./anchors.ts";
 
 // The relay refuses a Task answer longer than 4000 UTF-16 units, and the worker input ceiling is the same.
 export const REVIEW_INPUT_LIMIT = 4000;
@@ -144,4 +159,39 @@ export function resolveComments(
 // How many comments sit on one block, for the rail's numbered badge. A range counts towards both of its ends.
 export function commentsOnBlock(resolved: readonly { resolved: ResolvedAnchor }[], blockId: string): number {
   return resolved.filter((entry) => entry.resolved.blocks.some((block) => block.id === blockId)).length;
+}
+
+// A note as a draft written before anchors v2 held it: the place was a render position, not a block reference.
+export type LegacyNote = { id: string; text: string; quote?: LegacyQuote };
+export type LegacyReviewDraft = { general: string; notes: readonly LegacyNote[] };
+
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const isLegacyQuote = (value: unknown): value is LegacyQuote =>
+  isObject(value) &&
+  typeof value.blockId === "string" &&
+  typeof value.start === "number" &&
+  typeof value.end === "number" &&
+  typeof value.quote === "string";
+
+// This model's draft, read from whatever a caller holds: the current shape comes back as the very same object (so a surface
+// that adopts its draft on every draw writes nothing), and a pre-v2 draft is upgraded note by note. A note whose place this
+// build cannot find keeps its words as an old draft's general note said - a general comment, which is a place the answer can
+// still name honestly.
+export function upgradeDraft(value: unknown, blocks: readonly IndexedBlock[]): ReviewDraft {
+  if (!isObject(value)) return EMPTY_REVIEW;
+  if (Array.isArray(value.comments) && !Array.isArray(value.notes)) return value as unknown as ReviewDraft;
+  if (!Array.isArray(value.notes)) return EMPTY_REVIEW;
+  const comments: ReviewComment[] = [];
+  for (const note of value.notes) {
+    if (!isObject(note)) continue;
+    const id = typeof note.id === "string" ? note.id : String(comments.length + 1);
+    const text = typeof note.text === "string" ? note.text : "";
+    const anchor: CommentAnchor = isLegacyQuote(note.quote)
+      ? upgradeLegacyAnchor(note.quote, blocks)
+      : { type: "general" };
+    comments.push({ id, anchor, text });
+  }
+  return { general: typeof value.general === "string" ? value.general : "", comments };
 }

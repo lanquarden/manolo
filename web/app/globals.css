@@ -234,7 +234,7 @@
  * block it comments on, whatever the wrap, the font size or the width. */
 .comment-surface { position: relative; min-width: 0; }
 .comment-surface-body { padding-left: 2rem; min-width: 0; }
-.comment-rail { position: absolute; inset-block: 0; left: 0; width: 1.75rem; pointer-events: none; }
+.comment-rail { --comment-rail-button: 1.75rem; position: absolute; inset-block: 0; left: 0; width: 1.75rem; pointer-events: none; }
 .comment-rail-button {
   position: absolute; left: 0; display: flex; align-items: center; justify-content: center;
   width: 1.75rem; height: 1.75rem; padding: 0; border: 1px solid var(--border); border-radius: 99rem;
@@ -251,7 +251,7 @@
 /* A touch target is 44 CSS pixels whatever the root font size is, so this one size is written in pixels. */
 @media (max-width: 47rem) {
   .comment-surface-body { padding-left: 3rem; }
-  .comment-rail { width: 44px; }
+  .comment-rail { --comment-rail-button: 44px; width: 44px; }
   .comment-rail-button { width: 44px; height: 44px; }
   .comment-composer { left: 3rem; }
 }
