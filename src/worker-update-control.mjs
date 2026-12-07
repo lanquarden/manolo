@@ -28,6 +28,9 @@ export function connectWorkerUpdate({ maintenance, startWork, startup, taskLoop,
     const timer = setTimeout(() => attempt.abort(), message.timeout);
     try {
       maintenance.paused = true;
+      // A paused worker serves no feed: the streams it was holding are ended now, so no tab sits `live` over a process that
+      // has stopped answering, and the relay's own clients reconnect (into the refusal below) instead of waiting a rotation.
+      maintenance.closeFeeds?.();
       await startup();
       await taskLoop.idle();
       attempt.signal.throwIfAborted();

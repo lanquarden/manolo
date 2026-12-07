@@ -23,6 +23,11 @@ import {
   MAX_TASK_LIST, MAX_TASK_ITEMS, MAX_TASK_PROGRESS,
 } from './view-limits.mjs';
 import { OWNER_WORKSPACE_PREFIX, OWNER_WORKSPACE_VERSION } from './owner-workspace-contract.mjs';
+import {
+  STREAM_HEARTBEAT_MS, STREAM_ROTATE_MS, WORKSPACE_EVENTS_PATH, mintEpoch,
+} from './workspace-events-contract.mjs';
+import { createRelayEvents } from './workspace-events-relay.mjs';
+import { createRevisionFeed } from './workspace-revisions.mjs';
 import { createTelegramTransport } from './telegram.mjs';
 import {
   DOCUMENT_FAILURE_TEXT, DOCUMENT_NO_TOOLS_TEXT, DOCUMENT_REMOTE_WORKSPACE_TEXT, documentName, documentRelativePath,
@@ -156,7 +161,10 @@ process.umask(0o077);
 mkdirSync(dataDir, { recursive: true, mode: 0o700 });
 const writerLock = new DatabaseSync(join(dataDir, 'writer-lock.sqlite'), { timeout: 0 });
 try { writerLock.exec('BEGIN EXCLUSIVE'); } catch { throw new Error('Relay data directory already has a writer or cannot be locked'); }
-const store = openRelayStore(join(dataDir, 'relay.sqlite'));
+// The relay's own feed: its note revision is the only workspace state this process commits, and a restart changes the epoch
+// that tells a stale cursor to take a fresh baseline.
+const relayFeed = createRevisionFeed({ epoch: mintEpoch() });
+const store = openRelayStore(join(dataDir, 'relay.sqlite'), { feed: relayFeed });
 // The relay-scoped turn key: `:id` on the worker's turn route, the turn the admission token binds, and the key of the
 // worker's own row. It is derived here and never rendered to the browser, which keeps the ID it generated instead.
 const webTurnKey = (owner, id) => key('web', owner.name, owner.agent, id);
@@ -230,6 +238,14 @@ const VENDOR = new Map([
 const loginPage = readFileSync(new URL('./relay-web/login.html', import.meta.url), 'utf8');
 const LOGIN_CSP = "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 const sessions = createWebSessions();
+// The freshness stream: `/api/workspace/events` is answered by this process, from one upstream per owner+agent plus this
+// relay's own note revision. It re-uses the session store above, so a revoked cookie ends its stream on the next heartbeat.
+const workspaceEvents = createRelayEvents({
+  agents: config.agents, sessions, noteRevisions: store.revisions, noteFeed: relayFeed,
+  // Fixture/dev knobs only: a stream test drives rotation and heartbeat instead of waiting a minute for either.
+  heartbeatMs: Number(process.env.MANOLO_EVENTS_HEARTBEAT_MS ?? STREAM_HEARTBEAT_MS),
+  rotateMs: Number(process.env.MANOLO_EVENTS_ROTATE_MS ?? STREAM_ROTATE_MS),
+});
 const COOKIE = 'manolo_session';
 const cookieSecure = process.env.MANOLO_COOKIE_SECURE !== '0';
 const proxyHeader = process.env.MANOLO_PROXY_AUTH_HEADER;
@@ -1177,6 +1193,20 @@ async function web(req, res, path, search = '') {
     }
     return respond(res, 401, { error: 'Sign in as an owner' }, { 'www-authenticate': 'Basic realm="Manolo", charset="UTF-8"' });
   }
+  // The workspace freshness stream. It is claimed after the owner check and before every JSON route, because it is the one
+  // response on this surface that is not a JSON document and is not bounded by the JSON client. A relay whose agent hosts
+  // no work sessions has no such state (404, exactly like the counts), and a skewed worker degrades the browser instead of
+  // 404-ing the route; the frame boundary is the relay's own.
+  if (path === WORKSPACE_EVENTS_PATH) {
+    if (req.method !== 'GET') {
+      res.setHeader('allow', 'GET');
+      throw fail(405);
+    }
+    if (!workSessionsEnabled(owner.agent)) throw fail(404);
+    await speaks(owner.agent);
+    workspaceEvents.attach(req, res, owner);
+    return;
+  }
   // The Next experiment answers only `/next-workspace…`, only after the owner check above, and answers every path in that
   // prefix itself - including a 404 - so nothing unresolved can fall through to another surface.
   if (nextWorkspace?.handles(path)) return nextWorkspace.serve(req, res, path, search);
@@ -1764,6 +1794,8 @@ for (const loop of loops) loop.catch(() => { if (!stop.signal.aborted) { console
 for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, async () => {
   if (stop.signal.aborted) return;
   stop.abort();
+  // A draining relay closes its streams and aborts their upstreams rather than waiting for them to idle.
+  workspaceEvents.closeAll('drain');
   const forced = setTimeout(() => process.exit(1), 10000).unref();
   await Promise.allSettled([...loops, ...listeners.map(server => new Promise(resolve => server.close(resolve)))]);
   store.db.close();

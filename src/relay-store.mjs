@@ -5,6 +5,8 @@ import { validDocumentFileId } from './telegram-document.mjs';
 import { key, routeKey, SNOWFLAKE } from './relay-config.mjs';
 import { withImmediateTransaction } from './sqlite.mjs';
 import { admittedRoom, ROOM_BACKLOG_LIMIT } from './telegram-room.mjs';
+import { NOTES_TOPIC } from './workspace-events-contract.mjs';
+import { bindRevisionPublisher, openRevisions } from './workspace-revisions.mjs';
 
 const active = "('submit','wait','send')";
 const notifyConflict = () => Object.assign(new Error('Notification key was already used'), { statusCode: 409 });
@@ -13,7 +15,7 @@ const notifyConflict = () => Object.assign(new Error('Notification key was alrea
 // which agent. The table below is dropped on open, in the same pass as the turn tables, so a stale copy can never be served
 // as a fallback.
 
-export function openRelayStore(path) {
+export function openRelayStore(path, { feed } = {}) {
   const db = new DatabaseSync(path);
   db.exec(`
     PRAGMA journal_mode = WAL;
@@ -100,6 +102,11 @@ export function openRelayStore(path) {
     }
   });
   const cursor = () => db.prepare('SELECT cursor FROM telegram_state WHERE id=1').get().cursor;
+  // The relay's own freshness revision: its note log is the only workspace state this process still owns, and its revision
+  // commits with the note on this connection. The topic is keyed by the recipient agent, which is exactly the audience
+  // `/api/inbox` reads (`store.messages(agent)`): a note to another agent never moves this owner's cursor.
+  const revisions = openRevisions(db);
+  const publisher = bindRevisionPublisher(db, { revisions, feed });
   const queuedAt = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
   const add = db.prepare(`INSERT INTO telegram_jobs
     (update_id,turn_id,session_id,user_id,chat_id,agent,input,voice_file_id,reply_message_id,voice_reply,room_mentioned,image_file_id,image_mime,image_size,document_file_id,document_size,state,created_at)
@@ -227,16 +234,23 @@ export function openRelayStore(path) {
         .run(state, terminal ? null : output, next, attempts, id);
     },
     webSession,
+    // The note log's revision, for the relay's stream: a read, so a frame is never made dirty by being observed.
+    revisions,
     inbox(from, to, text, idempotencyKey) {
       const id = key('inbox', from, idempotencyKey);
       const createdAt = new Date().toISOString();
-      const existing = db.prepare('SELECT recipient,body FROM relay_inbox WHERE id=?').get(id);
-      if (existing) {
-        if (existing.recipient !== to || existing.body !== text) throw Object.assign(new Error('Duplicate inbox key'), { statusCode: 409 });
-      } else {
+      return publisher.transaction(() => {
+        const existing = db.prepare('SELECT recipient,body FROM relay_inbox WHERE id=?').get(id);
+        if (existing) {
+          // A replay of the same note is not a change: it writes nothing and announces nothing. A different note under a
+          // used key is still the 409 it always was.
+          if (existing.recipient !== to || existing.body !== text) throw Object.assign(new Error('Duplicate inbox key'), { statusCode: 409 });
+          return { id };
+        }
         db.prepare('INSERT INTO relay_inbox VALUES (?,?,?,?,?)').run(id, from, to, text, createdAt);
-      }
-      return { id };
+        publisher.bump(to, NOTES_TOPIC);
+        return { id };
+      });
     },
     messages(agent) {
       return db.prepare(`SELECT id, sender AS "from", body AS text, created_at AS createdAt

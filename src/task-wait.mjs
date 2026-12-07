@@ -30,8 +30,14 @@
 // The event API is not part of this slice. `pendingEvent` is an injected lookup - it receives `{ taskId, scope, executionId }`
 // and returns the FIFO head as `{ seq }`, an array of candidates (the lowest positive `seq` wins), or nothing. Tests supply
 // their own; the outbox producer remains the other slice's.
+//
+// **Announcing a visible change.** Two writes here move a Task the owner can read: the wake returns it to `queued`, and the
+// park returns it to `waiting`. Both are announced on the `tasks` topic of the row's own owner, through the ledger's
+// publisher, in the same transaction (so a rollback announces nothing and the notification happens after COMMIT). A wait
+// that is only armed, a replay that answers the recorded wake, and every read announce nothing.
 
 import { withImmediateTransaction } from './sqlite.mjs';
+import { TASKS_TOPIC } from './workspace-events-contract.mjs';
 
 const TERMINAL = new Set(['done', 'failed', 'cancelled']);
 const MAX_SCAN = 32;
@@ -59,7 +65,11 @@ const eventSeq = event => {
   return chosen;
 };
 
-export function createChildWaits({ db, pendingEvent = () => undefined }) {
+export function createChildWaits({ db, pendingEvent = () => undefined, publisher }) {
+  // The ledger's publisher is the only thing that knows how to commit a bump and announce it after COMMIT. Without one (a
+  // direct-store test) the writes still happen and simply record no revision change beyond what the caller does.
+  const transaction = publisher ? publisher.transaction : run => withImmediateTransaction(db, run);
+  const announce = scope => publisher?.bump(scope, TASKS_TOPIC);
   withImmediateTransaction(db, () => {
     db.exec(`
       CREATE TABLE IF NOT EXISTS task_child_waits (
@@ -127,6 +137,7 @@ export function createChildWaits({ db, pendingEvent = () => undefined }) {
   // frozen on the parent. `execution_kind='start'` and `resume_item_id=NULL` are what keep this out of the Inbox path: the
   // next run is a fresh run of the same child, not the delivery of an answer. The resume predicate is part of the write: a
   // row that has since taken an Inbox item is not this wake's to overwrite, even if a caller forgot to refuse it first.
+  // A wake is visible (a waiting Task is queued again), so it announces `tasks` for the row's own owner.
   function wake(task, record, seq, now) {
     const stamp = new Date(now).toISOString();
     const changed = db.prepare(`UPDATE task_ledger SET status='queued', workflow_wake_seq=?, claim_at=NULL, claim_expires=NULL,
@@ -136,6 +147,7 @@ export function createChildWaits({ db, pendingEvent = () => undefined }) {
     if (changed.changes !== 1) throw bad(409, 'Task is no longer eligible to wake');
     db.prepare(`UPDATE task_child_waits SET state='woken', wake_seq=?, updated_at=? WHERE task_id=?`)
       .run(seq, stamp, task.id);
+    announce(task.owner);
   }
 
   return {
@@ -146,7 +158,7 @@ export function createChildWaits({ db, pendingEvent = () => undefined }) {
       if (typeof key !== 'string' || key.length === 0 || key.length > 128) throw bad(400, 'A child wait key is required');
       const lookupEvent = lookup ?? pendingEvent;
       const seqOf = task => eventSeq(lookupEvent({ taskId: task.id, scope: task.scope, executionId: task.execution_id, now }));
-      return withImmediateTransaction(db, () => {
+      return transaction(() => {
         const task = row.get(taskId);
         const admitted = runningExact(task, executionId, submissionId);
         if (pinnedSnapshot(task.blueprint_snapshot)?.orchestrator !== true) {
@@ -185,7 +197,7 @@ export function createChildWaits({ db, pendingEvent = () => undefined }) {
     // named on every call, replays included, and a Task that holds a person's Inbox turn is refused rather than replaced.
     completeChildWait({ taskId, executionId, submissionId, now = Date.now(), pendingEvent: lookup } = {}) {
       const lookupEvent = lookup ?? pendingEvent;
-      return withImmediateTransaction(db, () => {
+      return transaction(() => {
         const task = row.get(taskId);
         if (!task) throw bad(404, 'Task not found');
         const record = wait.get(taskId);
@@ -228,12 +240,14 @@ export function createChildWaits({ db, pendingEvent = () => undefined }) {
         if (record.state === 'armed') {
           // Same status the Inbox uses, with no resume item: a response route cannot resolve this row, and a claim cannot
           // pick it until a pending event wakes it. The predicates repeat the fences above so the park itself can never
-          // land on a row that took an item in the same transaction window.
+          // land on a row that took an item in the same transaction window. The park is a visible waiting state, so it is
+          // announced - but only if the row it names was the row the update moved.
           const stamp = new Date(now).toISOString();
-          db.prepare(`UPDATE task_ledger SET status='waiting', execution_kind='start', resume_item_id=NULL, context=NULL,
+          const parked = db.prepare(`UPDATE task_ledger SET status='waiting', execution_kind='start', resume_item_id=NULL, context=NULL,
             claim_at=NULL, claim_expires=NULL, next_at=0, updated_at=? WHERE id=? AND status='running'`)
             .run(stamp, taskId);
           db.prepare(`UPDATE task_child_waits SET state='waiting', updated_at=? WHERE task_id=?`).run(stamp, taskId);
+          if (parked.changes === 1) announce(task.owner);
         }
         return { state: 'waiting', wakeSeq: null, executionId, taskId };
       });
@@ -246,7 +260,7 @@ export function createChildWaits({ db, pendingEvent = () => undefined }) {
     promoteChildWaits({ now = Date.now(), limit = 8, pendingEvent: lookup } = {}) {
       const lookupEvent = lookup ?? pendingEvent;
       const bounded = Math.min(Math.max(limit, 1), MAX_SCAN);
-      const lap = withImmediateTransaction(db, () => {
+      const lap = transaction(() => {
         const head = scanAfter.all(promotionCursor, bounded);
         // The head runs off the end of the lap, so fill the remaining budget from the top: those rows are strictly below the
         // cursor and cannot repeat a row this call already looked at.

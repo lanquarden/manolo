@@ -86,11 +86,39 @@ function noteSignInExpired(): void {
 // request to replay: a document navigation is not a retry of the request that failed.
 let leavingWorkspace = false;
 
+// A second, narrower latch: the freshness **stream** was refused by the relay itself (403 - the owner credential or the work
+// grant was not accepted). That is not capacity (429), not an old relay (404) and not an outage (503); retrying it is not
+// recovery but a loop that never succeeds, and leaving the scoped lists on screen would show data behind a refusal. It is
+// one-way for the life of the page, like the sign-in latch, because the only way out is a reload that re-authenticates.
+let streamRefused = false;
+const streamListeners = new Set<() => void>();
+
+export function streamDenied(): boolean {
+  return streamRefused;
+}
+
+export function subscribeStreamDenied(listener: () => void): () => void {
+  streamListeners.add(listener);
+  return () => {
+    streamListeners.delete(listener);
+  };
+}
+
+function noteStreamDenied(): void {
+  if (streamRefused) return;
+  streamRefused = true;
+  for (const listener of [...streamListeners]) listener();
+}
+
 export function renewSignIn() {
   if (leavingWorkspace) return;
   leavingWorkspace = true;
   window.location.reload();
 }
+
+// The freshness stream's path. It is deliberately outside `/api/agent-workspace/v2`: that prefix forwards bounded JSON
+// reads and cannot stream. This is the one same-origin, owner-authenticated GET the workspace keeps open.
+export const WORKSPACE_EVENTS_PATH = "/api/workspace/events";
 
 export type WorkspaceRequestOptions = {
   method?: string;
@@ -132,6 +160,40 @@ export async function workspaceFetch(path: string, options: WorkspaceRequestOpti
   // The relay's own refusal of an unauthenticated request. It reaches the caller as the 401 it is, but it is also the same
   // fact about this tab, so the workspace treats it as the end of the session too.
   if (response.status === 401) noteSignInExpired();
+  return response;
+}
+
+/**
+ * The streaming GET: the same origin, the same credentials, the same observable redirect - and no total-duration timeout,
+ * because a stream is meant to outlive one. The caller owns an AbortController and aborts it when the tab hides, when the
+ * session is over or when the page goes away; a rotation ends the response from the server side and the caller reconnects.
+ *
+ * A challenge and the relay's own 401 are the same two facts a JSON read reports, and they latch the same way: the
+ * workspace must not keep retrying a stream behind a sign-in that ended. A **403** is the third fact: the relay answered and
+ * refused this session the stream, so the retry ladder is not recovery. It latches too (`streamDenied`), and the workspace
+ * stops asking until the page is loaded again.
+ */
+export async function workspaceEventStream(signal: AbortSignal): Promise<Response> {
+  if (signedOut) throw new SignInExpiredError();
+  // A refusal already latched is not asked again: the answer cannot change without a reload, and a retry would only be the
+  // loop this latch exists to stop.
+  if (streamRefused) throw new WorkspaceRequestError(403);
+  const response = await fetch(WORKSPACE_EVENTS_PATH, {
+    method: "GET",
+    headers: { Accept: "text/event-stream" },
+    credentials: "same-origin",
+    mode: "same-origin",
+    // See the top of this file: a gateway challenge stays distinguishable from a dead connection.
+    redirect: "manual",
+    cache: "no-store",
+    signal,
+  });
+  if (response.type === "opaqueredirect" || response.status === 0) {
+    noteSignInExpired();
+    throw new SignInExpiredError();
+  }
+  if (response.status === 401) noteSignInExpired();
+  if (response.status === 403) noteStreamDenied();
   return response;
 }
 
