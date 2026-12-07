@@ -234,24 +234,29 @@ What each number **covers**, because the difference matters:
 
 The last measured run on this branch's head (loopback worker and relay on one machine, every GET well inside 250 ms,
 headless Chrome against the built export). Two files produce it: the measurement test for what each number covers and the
-evidence test for what exactly happened. Everything below was re-run at this head after the round-4 fixes (the vector diff,
-the owed-read ladder, the per-scope flush, the 403 latch, the verification lock and the visibility gates): the numbers that
-moved are marked in the row, and every read count in the table is a count of requests the browser really made at this head.
+evidence test for what exactly happened. Everything below was re-run at this head after the round-5 fixes (the wire budget,
+`live` as applied coverage, the baseline retry, the one detail reader, the notes-only counts gate, the body gate, the
+verification lock and the drain refusal): every read count in the table is a count of requests the browser really made at
+this head, and every timing is that run's own sample set.
 
 | Target (from the design) | Measured | What the number covers |
 | --- | --- | --- |
-| Receipt → rendered confirmation **≤ 250 ms** | **28 ms** from the answer `POST` completing to the words "Answer recorded"; the round trip itself was **12 ms**; the rail badge and the card both followed in **40 ms** and **28 ms** (measured from the click, so they include the round trip) | wall clock, response end → rendered words |
-| Committed external change → rendered UI **≤ 1 s p95, ≤ 2 s max** | **25 samples**: p50 **772 ms**, **p95 782 ms**, max **782 ms** - Tasks list (10: p50 774, max 782), Inbox card for an answer (7: p50 769, max 773) and for a cancel (7: p50 770, max 782), selected detail (1: 26 ms) | wall clock, POST completion → rendered DOM |
-| Badge (rail counts) **≤ 1 s p95** | **17 samples**: p50 766 ms, p95 **777 ms**, max 777 ms | wall clock, POST completion → rendered badge |
-| Idle steady state: **zero** routine list/count/Inbox GETs | **60 s** with `data-freshness=live` asserted at both ends: 0 list, 0 detail, 0 counts, 0 Inbox, 0 stream GETs | counted requests |
-| A **hidden but running** page issues **nothing of any class** | **12 s** window in the measurement file (15.08 s in the evidence file): 0 list, 0 detail, 0 counts, 0 Inbox, 0 stream, 0 unclassified - and an interval counter proving the page was still running (12 ticks in 12 s; 15 in 15 s) | counted requests, plus a page-side timer |
-| An **expanded Details pane** on a hidden but running page issues **nothing** | visible: **6** transcript reads in 6 s (the 4 s tick is real); hidden for **13.0 s**: 0 of every class, 13 ticks; shown again: **1** transcript read | counted requests, plus a page-side timer |
-| Showing it again re-arms | the stream reattached (**1** stream GET), **1** Tasks list read and 2-3 counts reads of the catch-up; `live` again **35 ms** after the visible transition and the change it could not hear about rendered **34 ms** after it | counted requests; wall clock |
+| Receipt → rendered confirmation **≤ 250 ms** | **23 ms** from the answer `POST` completing to the words "Answer recorded"; the round trip itself was **13 ms**; the rail badge and the card both followed in **48 ms** and **35 ms** measured from the click (so they include the round trip) | wall clock, response end → rendered words |
+| Committed external change → rendered UI **≤ 1 s p95, ≤ 2 s max** | **25 samples**: p50 **773 ms**, **p95 778 ms**, max **779 ms** - Tasks list (10: p50 774, max 779), Inbox card for an answer (7: p50 771, max 778) and for a cancel (7: p50 772, max 774), selected detail (1: 21 ms) | wall clock, POST completion → rendered DOM, **one tab** (see the four-tab row) |
+| Badge (rail counts) **≤ 1 s p95** | **17 samples**: p50 766 ms, p95 **770 ms**, max 770 ms | wall clock, POST completion → rendered badge |
+| Idle steady state: **zero** routine list/count/Inbox GETs | **60 s** with `data-freshness=live` asserted at both ends: 0 list, 0 detail, 0 counts, 0 Inbox, 0 stream GETs, 0 of any other class | counted requests |
+| **Four tabs on one scope**: at most **4 dirty frames/s on the wire**, shared | **12 dirty frames across four real SSE streams in a 3 s commit window = 4.0/s on the wire**, 3 per tab (150 commits were published); budget for the whole observation, 40 | real relay, real loopback upstream, four real streaming GETs, wall clock; measured in `test/workspace-freshness-relay.test.mjs`, not in a browser |
+| A **hidden but running** page issues **nothing of any class** | **15.1 s** window: 0 list, 0 detail, 0 counts, 0 Inbox, 0 stream, 0 `other` - and an interval counter proving the page was still running (15 ticks) | counted requests, plus a page-side timer |
+| An **expanded Details pane** on a hidden but running page issues **nothing** | visible: **7** transcript reads; hidden for **13.0 s**: 0 of every class, 13 ticks; shown again: **1** transcript read | counted requests, plus a page-side timer |
+| An **expanded Inbox card's body** on a hidden but running page issues **nothing** | the card is left open, the body has been read once while on screen, and **8 s hidden is 0 requests of every class** | counted requests |
+| Showing it again re-arms | the stream reattached (**1** stream GET), **1** Tasks list read and 2 counts reads of the catch-up; `live` again **24 ms** after the visible transition and the change it could not hear about rendered **23 ms** after it | counted requests; wall clock |
+| A **`notes`-only commit** costs no counts GET | a peer agent's real note through the relay's own `/v1/inbox`: **1** Inbox read, **0** counts, 0 of every other class, and the note rendered | counted requests |
+| One **authoritative read per receipt** | the Tasks detail's own form, on a tab whose stream is blocked so no batch can be mistaken for the receipt: **1** list GET and **1** detail GET, **1** POST - it was 2 detail GETs before this round | counted requests |
 | Selected running detail **≤ 1 s** (this slice keeps the poll) | 11 reads in 12.0 s: a mean interval of **1 091 ms**, inside the design's 60/min cap | counted requests over a window |
-| Entry/re-entry of a retained panel **≤ 1 s** | a commit while the panel was hidden issued **0** reads; switching back re-read once in **2-5 ms** | counted requests; wall clock for the entry |
-| Degraded **≤ 6 s** Tasks, **≤ 12 s** Inbox/badges | 2 Tasks reads, 1 counts read and 1 Inbox read per 11 s while those panels are shown; 0 list and 0 Inbox reads while neither is, with the rail's counts at 1 per 11 s - and the same cadence on an **empty** workspace (2 / 1 / 1 per 11 s, panes hidden: 0 list, 0 Inbox, 1 counts) | counted requests |
-| Fallback stops after recovery | 0 list, 0 counts, 0 Inbox reads in the 12-15 s after the stream came back (one reattach attempt) | counted requests |
-| Drain | the tab kept its last data and its DOM without a reload, degraded, and reattached | counted requests |
+| Entry/re-entry of a retained panel **≤ 1 s** | a commit while the panel was hidden issued **0** reads; switching back re-read once in **4 ms** | counted requests; wall clock for the entry |
+| Degraded **≤ 6 s** Tasks, **≤ 12 s** Inbox/badges | 2 Tasks reads, 1 counts read and 1 Inbox read per 11 s while those panels are shown; 0 list and 0 Inbox reads while neither is, with the rail's counts at 1 per 11 s - and the same cadence on an **empty** workspace (2 / 1 / 1 per 11 s; panes hidden: 0 list, 0 Inbox, 1 counts) | counted requests |
+| Fallback stops after recovery | 0 list, 0 counts, 0 Inbox reads in the 15 s after the stream came back (one reattach attempt) | counted requests |
+| Drain | the tab kept its last data and its DOM without a reload, degraded, and reattached; a **supervised worker** drain ends an open feed with `reset('drain')` and refuses new ones with `503` until it resumes | counted requests; a real worker over its own IPC channel |
 | One POST per receipt, both item kinds, both surfaces | **1** answer POST from the Inbox, **1** decline POST from the Inbox, **1** answer POST from the Tasks detail's own form - each button clicked **twice in the same tick** | counted requests; the ledger's item status is asserted beside it |
 
 Two costs are deliberately *not* in the table: a worker restart or an overflow reads one fresh baseline (rare, and
@@ -277,6 +282,8 @@ level, because a timing can be right for the wrong reason:
 | The hub's caps are refusals | Nine real workers, nine owners, thirty-two real SSE streams: the relay serves exactly 32, refuses the 33rd with `429` and a `retry-after`, refuses a fifth tab of one owner, and accepts a new tab in a freed slot |
 | A revoked cookie ends exactly its own stream | A real form sign-in, then `POST /logout` with the session cookie: that stream is ended with `reset('revoked')` and nothing after it; the other agent's stream is not told anything, before or after |
 | Another agent's commits never arrive | Two workers, two owners: a commit in the primary agent's ledger reaches the primary stream as `tasks` and the secondary stream stays silent for the whole window |
+| A **`notes`-only** commit costs one Inbox read and no counts read | A peer agent's note is written through the relay's own `/v1/inbox` on its internal listener, with its own agent credential, so the only revision that moves is `notes`. The note renders, the window contains exactly **1** Inbox GET and **0** counts GETs, and the same window with the card open records **0** requests of any class while the page is hidden |
+| One **detail GET per receipt**, from the Tasks detail's own form | The stream is blocked so no batch can be mistaken for the receipt, and the window opens just after a fallback tick so the next one is a full interval away: **1** POST, **1** list GET, **1** detail GET - two detail GETs before this round, which is the duplicate the review measured |
 
 ### What this run does *not* cover
 
@@ -291,11 +298,23 @@ level, because a timing can be right for the wrong reason:
 - **A freeze, then an activate, is how this browser reports a hidden page.** A real tab switch is the same state to the page
   (`document.visibilityState` plus `visibilitychange`), but a suspended tab - Chrome's own battery saver freezing a
   background tab - stops timers altogether, and that case is not measured here.
-- **Two of the three hidden-read gates are measured in a browser, the third is not separately.** The whole page is hidden in
-  one test and every request class is counted, which covers the Tasks list, the retained Inbox panel and the sidebar counts
-  together; the expanded Details pane has its own test because it is the one reader with a timer of its own. The Inbox
-  panel's **mount** read is covered by the same all-classes count (the panel is mounted again behind a hidden document in
-  the fixture's reload paths) rather than by a test of its own.
+- **Every hidden-read gate is measured in a browser now.** The whole page is hidden in one test and every request class is
+  counted, which covers the Tasks list, its mount and filter read, the retained Inbox panel and the sidebar counts
+  together; the expanded Details pane has its own test because it is the one reader with a timer of its own; and an expanded
+  Inbox card's **body** has one too, because it was gated on the disclosure alone. The Inbox panel's **mount** read is
+  covered by the same all-classes count (the panel is mounted again behind a hidden document in the fixture's reload paths)
+  rather than by a test of its own.
+- **The four-tab number is measured over sockets, not over a browser.** A browser's frames are not observable through the
+  DevTools protocol, so the wire budget is counted on four real SSE responses from a real relay; the browser-facing numbers
+  above are the single-tab ones. What that leaves unmeasured is the *cross-tab* latency: on a four-tab scope each tab is told
+  about a commit up to a second later (the widened window), so the ≤ 1 s p95 in the table is a one-tab claim and a
+  four-tab scope would not meet it. That is the documented trade-off, not a number this run hides.
+- **The latched `403` is asserted at the API level, not as a browser claim.** `test/workspace-freshness-route.test.mjs`
+  proves the relay's refusal; the Tasks pane's mount and filter read now asks the latch before dispatching, and the
+  "no hidden reads" counts cover the same effect, but nothing in this run latches a real 403 and then counts Tasks GETs.
+- **The verification lock's dead end is stated, not measured.** If the caller's authoritative reads never land - the pod is
+  unreachable for the whole retry ladder - the form stays locked and says so; the way out is a reload, and no test drives a
+  page through twenty seconds of failing reads to watch it stay shut.
 - **The browser tests in this Task ran on one pod without a system Chrome.** This checkout's head was measured with
   `chrome-headless-shell` plus Debian's runtime libraries unpacked into a private directory (no system install, no root):
   the same binary CI installs through `mise`, on the same fixture. CI remains the authority for the matrix.
