@@ -297,33 +297,49 @@ const byteLength = value => Buffer.byteLength(JSON.stringify(value));
 // One catalog row per Blueprint, carrying what the owner reviews: id, role, description, the resolved profile, the exact
 // tool names, the repository by name and base, and the instruction files by relative path and byte count. The rendered
 // prompt text and the repository remote (which can be a local absolute path or embed credentials) stay out.
+function blueprintRow(blueprint, profiles, safe, { declaredModel = true } = {}) {
+  const id = clip(blueprint?.id, 64);
+  if (!id) return undefined;
+  const declared = blueprint?.profile && typeof blueprint.profile === 'object' ? blueprint.profile : undefined;
+  const resolved = declared?.id ? profiles?.get?.(declared.id) : undefined;
+  const profileId = clip(declared?.id, 64);
+  // Prefer the model the worker actually resolves. The declared text is only a fallback for a row the worker would not
+  // list anyway; the conversation row can be listed with a profile this worker cannot reach, so it never uses it: an
+  // unreachable profile leaves the model unlisted rather than presenting manifest text as something the worker resolved.
+  const model = resolved?.model
+    ? clip(`${resolved.model.provider}/${resolved.model.modelId}`, 128)
+    : declaredModel ? clip(`${declared?.provider ? `${declared.provider}/` : ''}${declared?.model ?? ''}`, 128) : '';
+  // The same guard for reasoning: an unreachable profile leaves it unlisted rather than resolved.
+  const thinkingLevel = resolved?.thinkingLevel ?? (declaredModel ? declared?.thinkingLevel : undefined);
+  const repository = blueprint?.repository && typeof blueprint.repository === 'object' ? blueprint.repository : undefined;
+  return {
+    id,
+    role: blueprint?.role === 'conversation' ? 'conversation' : 'task',
+    description: clip(safe(blueprint?.description), MAX_SUMMARY),
+    ...(blueprint.globalContext === true && { globalContext: true }),
+    ...(profileId && { profile: { id: profileId, ...(model && { model }), ...(thinkingLevel && { thinkingLevel: clip(thinkingLevel, 16) }) } }),
+    // `null` is the legacy "worker default tool set" value, not an empty list.
+    tools: Array.isArray(blueprint?.tools) ? blueprint.tools.slice(0, MAX_BLUEPRINT_TOOLS).map(tool => clip(tool, 64)) : null,
+    files: (blueprint?.fileBytes ?? []).slice(0, MAX_BLUEPRINT_FILES).map(file => ({
+      path: clip(file.path, 256), bytes: Number.isFinite(file.bytes) ? file.bytes : 0,
+    })),
+    ...(repository && { repository: { name: clip(repository.name, 64), base: clip(repository.base, 128) } }),
+  };
+}
+
 function blueprintRows(blueprints, profiles, safe) {
   return [...(blueprints?.values?.() ?? [])].slice(0, TASK_CATALOG_LIMIT).flatMap(blueprint => {
-    const id = clip(blueprint?.id, 64);
-    if (!id) return [];
-    const declared = blueprint?.profile && typeof blueprint.profile === 'object' ? blueprint.profile : undefined;
-    const resolved = declared?.id ? profiles?.get?.(declared.id) : undefined;
-    const profileId = clip(declared?.id, 64);
-    // Prefer the model the worker actually resolves; the manifest alias is the fallback when no catalog entry exists.
-    const model = resolved?.model
-      ? clip(`${resolved.model.provider}/${resolved.model.modelId}`, 128)
-      : clip(`${declared?.provider ? `${declared.provider}/` : ''}${declared?.model ?? ''}`, 128);
-    const thinkingLevel = resolved?.thinkingLevel ?? declared?.thinkingLevel;
-    const repository = blueprint?.repository && typeof blueprint.repository === 'object' ? blueprint.repository : undefined;
-    return [{
-      id,
-      role: blueprint?.role === 'conversation' ? 'conversation' : 'task',
-      description: clip(safe(blueprint?.description), MAX_SUMMARY),
-      ...(blueprint.globalContext === true && { globalContext: true }),
-      ...(profileId && { profile: { id: profileId, ...(model && { model }), ...(thinkingLevel && { thinkingLevel: clip(thinkingLevel, 16) }) } }),
-      // `null` is the legacy "worker default tool set" value, not an empty list.
-      tools: Array.isArray(blueprint?.tools) ? blueprint.tools.slice(0, MAX_BLUEPRINT_TOOLS).map(tool => clip(tool, 64)) : null,
-      files: (blueprint?.fileBytes ?? []).slice(0, MAX_BLUEPRINT_FILES).map(file => ({
-        path: clip(file.path, 256), bytes: Number.isFinite(file.bytes) ? file.bytes : 0,
-      })),
-      ...(repository && { repository: { name: clip(repository.name, 64), base: clip(repository.base, 128) } }),
-    }];
+    const row = blueprintRow(blueprint, profiles, safe);
+    return row === undefined ? [] : [row];
   });
+}
+
+// The conversation Blueprint is prompt context for Chat, never a Task target, so the worker keeps it out of the catalog
+// `create_task` accepts and reports it as one separate top-level row with the same shape. It is one row, not a section:
+// the panel renders it first in the same list.
+function conversationRow(blueprint, profiles, safe) {
+  if (!blueprint) return undefined;
+  return blueprintRow({ ...blueprint, role: 'conversation' }, profiles, safe, { declaredModel: false });
 }
 
 // Under budget pressure a Blueprint keeps its id, role and description, so it stays listed and selectable, and gives up
@@ -334,6 +350,8 @@ const withoutBlueprintDetail = rows => rows?.map(row => ({
   ...(row.description !== undefined && { description: row.description }),
   ...(row.profile && { profile: { id: row.profile.id } }),
 }));
+
+const withoutRowDetail = row => (row === undefined ? undefined : withoutBlueprintDetail([row])[0]);
 
 // Keep the whole response under the stated cap without dropping the one field the owner explicitly reviews. Informational
 // lists lose their tail entries first, a selectable catalog row keeps its id and loses description text, and the agent
@@ -359,8 +377,15 @@ function fitBudget(result) {
     current = { ...current, [largest]: current[largest].slice(0, -1) };
   }
   // The same rule for the Blueprint rows: a row is selectable by id, so it stays visible while its expanded
-  // configuration gives way. No configured Blueprint or profile is ever dropped from the payload.
-  if (byteLength(current) > MAX_JSON_BYTES) current = { ...current, blueprints: withoutBlueprintDetail(current.blueprints) };
+  // configuration gives way. No configured Blueprint or profile is ever dropped from the payload. The conversation row is
+  // one more catalog row and shrinks the same way, so the 8 KiB budget covers it too.
+  if (byteLength(current) > MAX_JSON_BYTES) {
+    current = {
+      ...current,
+      blueprints: withoutBlueprintDetail(current.blueprints),
+      ...(current.conversation !== undefined && { conversation: withoutRowDetail(current.conversation) }),
+    };
+  }
   // The catalog itself is never truncated: every configured Blueprint and profile stays visible by id, and only its
   // description shrinks to meet the budget. A hidden row would be an omission that is still selectable.
   if (byteLength(current) > MAX_JSON_BYTES) {
@@ -368,6 +393,7 @@ function fitBudget(result) {
       ? list.map(row => ({ ...row, description: clipBytes(row.description ?? '', limit) })) : list;
     const withDescriptions = limit => ({
       ...current, blueprints: rows(current.blueprints, limit), profiles: rows(current.profiles, limit),
+      ...(current.conversation !== undefined && { conversation: rows([current.conversation], limit)[0] }),
     });
     let best = withDescriptions(0);
     if (byteLength(best) <= MAX_JSON_BYTES) {
@@ -403,13 +429,17 @@ function fitBudget(result) {
   return current;
 }
 
-export async function readCapabilities({ workspaceDir, globalRoot, globalAgents, registry, cfg, blueprints, profiles, workSessionRules, redact = text => text }) {
+export async function readCapabilities({ workspaceDir, globalRoot, globalAgents, registry, cfg, blueprints, conversation, profiles, workSessionRules, redact = text => text }) {
   const workspace = resolve(workspaceDir);
   const skills = await discoverSkills(workspace, { globalRoot });
   const safe = text => redact(String(text ?? ''));
+  const chat = conversationRow(conversation, profiles, safe);
   const result = {
     // Instructions are operator text, but a blueprint or an environment reference can still carry a token.
     agent: agentInfo(cfg, workSessionRules, safe),
+    // The conversation Blueprint is not in `blueprints`, which is exactly the catalog `create_task` accepts and every
+    // advertised Task row of which has role `task`. A worker with no conversation Blueprint reports no row at all.
+    ...(chat !== undefined && { conversation: chat }),
     tools: toolList(registry, safe),
     blueprints: blueprintRows(blueprints, profiles, safe),
     profiles: [...(profiles?.values?.() ?? [])].slice(0, TASK_PROFILE_LIMIT).flatMap(profile => {

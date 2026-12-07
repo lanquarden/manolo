@@ -1,0 +1,304 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  DESCRIPTION_CAP, EMPTY, FILE_CAP, LEGEND, LEGEND_TEXT, OMITTED_NOTE, PROVENANCE_EXPLANATION, PROVENANCE_HINT,
+  PROVENANCE_LABEL, TOOL_CAP, UNPROVABLE, WORKER_INTRO, descriptionClipped, detailOmitted, inventoryRows, limitsNote,
+  rowBody, rowSummary, toolState, toolsChip, workerGroups,
+} from "./inventory-view.ts";
+
+const revision = "3f9c2a1b7d4e5c60a1b2c3d4e5f60718293a4b5c6d7e8f9012345678abcdef01";
+
+// Synthetic Blueprints only: an invented agent, an invented bundle, no household data.
+const conversation = {
+  id: "conversation",
+  role: "conversation",
+  description: "The main Chat conversation.",
+  profile: { id: "chat-standard", model: "vendor/harbor-2" },
+  tools: ["read", "write", "bash"],
+  files: [{ path: "IDENTITY.md", bytes: 1842 }],
+};
+const task = {
+  id: "general",
+  role: "task",
+  description: "Generic pod Task.",
+  profile: { id: "standard", model: "vendor/harbor-2", thinkingLevel: "medium" },
+  tools: ["read", "bash", "report_progress", "post_inbox", "finish"],
+  files: [{ path: "IDENTITY.md", bytes: 1842 }, { path: "AGENTS.md", bytes: 2914 }],
+  globalContext: true,
+};
+const repositoryTask = { ...task, id: "repo-maintainer", globalContext: false, repository: { name: "sample-repo", base: "main" } };
+const legacy = { id: "legacy-notes", role: "task", description: "Legacy text Blueprint.", tools: null, files: [] };
+const omitted = { id: "audit-report", role: "task", description: "Long read-only audit." };
+
+const inventory = {
+  agent: { id: "atlas", instructions: "You are Atlas." },
+  conversation,
+  blueprints: [task, repositoryTask, legacy, omitted],
+  profiles: [{ id: "standard", model: "vendor/harbor-2", thinkingLevel: "medium" }],
+  tools: [{ name: "read", source: "builtin" }, { name: "write", source: "builtin" }],
+  skills: [
+    { name: "release-checklist", source: "workspace", path: ".agents/skills/release-checklist/SKILL.md" },
+    { name: "house-style", source: "global", path: ".agents/skills/house-style/SKILL.md", manual: true },
+  ],
+  agentsFiles: [{ path: "AGENTS.md", bytes: 2914 }],
+};
+
+const group = (body, key) => body.groups.find((entry) => entry.key === key);
+
+test("the list renders the conversation Blueprint first, then the Task catalog", () => {
+  const rows = inventoryRows(inventory);
+  assert.equal(rows.conversation.id, "conversation");
+  assert.deepEqual(rows.tasks.map((row) => row.id), ["general", "repo-maintainer", "legacy-notes", "audit-report"]);
+  // A worker that reports no conversation row is not given one.
+  assert.deepEqual(inventoryRows({ ...inventory, conversation: undefined }), {
+    conversation: null, tasks: inventory.blueprints,
+  });
+});
+
+test("a collapsed row is compact identity only", () => {
+  assert.deepEqual(rowSummary(task), {
+    id: "general",
+    role: "Task",
+    profile: "profile standard",
+    tools: "5 tools",
+    repository: null,
+    globalContext: true,
+    description: "Generic pod Task.",
+    descriptionClipped: false,
+  });
+  assert.deepEqual(rowSummary(conversation), {
+    id: "conversation",
+    role: "Conversation",
+    profile: "profile chat-standard",
+    tools: "3 tools",
+    repository: null,
+    globalContext: false,
+    description: "The main Chat conversation.",
+    descriptionClipped: false,
+  });
+  assert.equal(rowSummary(repositoryTask).repository, "repo sample-repo");
+  assert.equal(rowSummary({ id: "no-profile", role: "task" }).profile, null);
+  assert.equal(rowSummary({ id: "blank", description: "   " }).description, null);
+});
+
+test("the three tool states stay apart and neither of the two non-lists is called empty", () => {
+  assert.equal(toolState(task), "declared");
+  assert.equal(toolState(legacy), "worker-default");
+  assert.equal(toolState(omitted), "omitted");
+  assert.equal(detailOmitted(omitted), true);
+  assert.equal(detailOmitted(legacy), false);
+
+  assert.equal(toolsChip(task), "5 tools");
+  assert.equal(toolsChip({ id: "one", tools: ["read"] }), "1 tool");
+  assert.equal(toolsChip({ id: "none", tools: [] }), "no tools declared");
+  assert.equal(toolsChip(legacy), "worker default tools");
+  assert.equal(toolsChip(omitted), "configuration omitted");
+
+  const workerDefault = group(rowBody(legacy), "tools");
+  assert.equal(workerDefault.provenance, "unlisted");
+  assert.match(workerDefault.note, /cannot enumerate it/);
+  assert.doesNotMatch(workerDefault.note, /no tools|not bound|not opted in/i);
+
+  // The omitted detail is one statement for the whole row, not a set of empty groups.
+  assert.equal(rowBody(omitted).omitted, true);
+  assert.deepEqual(rowBody(omitted).groups, []);
+  assert.match(OMITTED_NOTE, /Configuration omitted/);
+});
+
+test("every provenance label has one wording, one hint and one line in the key", () => {
+  assert.deepEqual(LEGEND, ["configured", "resolved", "unlisted", "omitted"]);
+  for (const kind of LEGEND) {
+    assert.ok(PROVENANCE_LABEL[kind], kind);
+    assert.ok(PROVENANCE_HINT[kind], kind);
+    assert.ok(LEGEND_TEXT[kind], kind);
+    assert.ok(PROVENANCE_EXPLANATION.some((entry) => entry.kind === kind), kind);
+  }
+  // The key also states what the whole view cannot prove, including skills and instruction text.
+  assert.ok(UNPROVABLE.some((line) => /Skills are worker-wide/.test(line)));
+  assert.ok(UNPROVABLE.some((line) => /instruction text/.test(line)));
+  assert.ok(UNPROVABLE.some((line) => /installed on this worker/.test(line)));
+});
+
+test("profile facts separate what the bundle configured from what this worker resolved", () => {
+  const body = rowBody(task);
+  const profile = group(body, "profile");
+  assert.equal(profile.provenance, "resolved");
+  assert.deepEqual(profile.facts, [
+    { term: "Profile", value: "standard", provenance: "configured" },
+    { term: "Model", value: "vendor/harbor-2", provenance: "resolved" },
+    { term: "Reasoning", value: "medium", provenance: "resolved" },
+  ]);
+
+  // `profile.model` is the worker-resolved value; absent reasoning is the worker default, and the payload never carries
+  // the worker's own default, so the row says it is not listed.
+  const unresolved = group(rowBody(conversation), "profile");
+  assert.deepEqual(unresolved.facts, [
+    { term: "Profile", value: "chat-standard", provenance: "configured" },
+    { term: "Model", value: "vendor/harbor-2", provenance: "resolved" },
+    { term: "Reasoning", value: "Not listed — the worker default applies", provenance: "unlisted" },
+  ]);
+
+  const noProfile = group(rowBody({ id: "plain", role: "task", tools: ["read"] }), "profile");
+  assert.equal(noProfile.provenance, "unlisted");
+  assert.deepEqual(noProfile.facts, [
+    { term: "Profile", value: "No profile — the worker default applies", provenance: "unlisted" },
+  ]);
+});
+
+test("instruction files are paths and sizes, and a legacy row says its text is not shown", () => {
+  const instructions = group(rowBody(task), "instructions");
+  assert.equal(instructions.provenance, "configured");
+  assert.deepEqual(instructions.files, [{ path: "IDENTITY.md", bytes: 1842 }, { path: "AGENTS.md", bytes: 2914 }]);
+  assert.match(instructions.note, /File names and sizes only/);
+
+  const legacyInstructions = group(rowBody(legacy), "instructions");
+  assert.equal(legacyInstructions.provenance, "unlisted");
+  assert.match(legacyInstructions.note, /carries its instruction text directly/);
+  assert.match(legacyInstructions.note, /not the same as no instructions/);
+
+  const empty = group(rowBody({ id: "empty", role: "conversation", tools: ["read"], files: [] }), "instructions");
+  assert.deepEqual(empty.files, []);
+  assert.match(empty.note, /No instruction files are declared/);
+});
+
+test("Global context is a Task opt-in with the active revision, and never applicable to a conversation", () => {
+  const optedIn = group(rowBody(task, { revision }), "global-context");
+  assert.equal(optedIn.provenance, "configured");
+  assert.deepEqual(optedIn.facts, [{ term: "Opt-in", value: "Opted in", provenance: "configured" }]);
+  assert.match(optedIn.note, new RegExp(`active revision ${revision.slice(0, 8)}`));
+
+  // An opt-in with no saved revision pins nothing: the row does not claim guidance it cannot prove.
+  assert.match(group(rowBody(task, { revision: null }), "global-context").note, /pins no guidance until a Global context revision is saved/);
+
+  const notOptedIn = group(rowBody(repositoryTask), "global-context");
+  assert.deepEqual(notOptedIn.facts, [{ term: "Opt-in", value: "Not opted in", provenance: "configured" }]);
+
+  assert.match(group(rowBody(conversation), "global-context").note, /Not applicable: only Task Blueprints can opt in/);
+  assert.match(group(rowBody(legacy), "global-context").note, /legacy text format cannot opt in/);
+});
+
+test("skills are worker-wide and the copy never claims one applies", () => {
+  const taskSkills = group(rowBody(task, { skillCount: 3 }), "skills");
+  assert.match(taskSkills.note, /worker-wide, not a membership/);
+  assert.match(taskSkills.note, /offered repository skills/);
+  assert.match(taskSkills.note, /opted in to Global context/);
+  assert.match(taskSkills.note, /cannot be proven here/);
+  assert.doesNotMatch(taskSkills.note, /\bapply\b|\bapplies\b|\bapplied\b/);
+
+  // A Task that does not opt in is offered repository skills only.
+  const plain = group(rowBody(repositoryTask, { skillCount: 3 }), "skills");
+  assert.match(plain.note, /global skills are not offered/);
+
+  // No `read` in the resolved tool list means no skill section at all.
+  const noRead = group(rowBody({ id: "no-read", role: "task", tools: ["bash"] }, { skillCount: 3 }), "skills");
+  assert.match(noRead.note, /read is not in this tool list, so no skill section/);
+
+  // A conversation turn always gets repository skills; global skills only with `read`.
+  assert.match(group(rowBody(conversation, { skillCount: 3 }), "skills").note, /always offered repository skills/);
+  const chatNoRead = group(rowBody({ ...conversation, tools: ["bash"] }, { skillCount: 3 }), "skills");
+  assert.match(chatNoRead.note, /global skills are not offered because read is not in this tool list/);
+
+  // The state where the payload cannot prove the tool set: the row says so instead of guessing. An omitted row has no
+  // groups at all, so it cannot claim anything about skills either.
+  const legacySkills = group(rowBody(legacy, { skillCount: 3 }), "skills");
+  assert.equal(legacySkills.provenance, "unlisted");
+  assert.match(legacySkills.note, /cannot be proven here/);
+  assert.deepEqual(rowBody(omitted, { skillCount: 3 }).groups, []);
+
+  // Nothing discovered is an absence, not a claim that no skill would be read.
+  assert.match(group(rowBody(task, { skillCount: 0 }), "skills").note, /No skills found/);
+});
+
+test("repository is a binding by name and base, and never its remote or handoff", () => {
+  const bound = group(rowBody(repositoryTask), "repository");
+  assert.equal(bound.provenance, "configured");
+  assert.deepEqual(bound.facts, [
+    { term: "Repository", value: "sample-repo", provenance: "configured" },
+    { term: "Base", value: "main", provenance: "configured" },
+  ]);
+  assert.match(bound.note, /remote and handoff URL are never part/);
+
+  const emptyBase = group(rowBody({ ...repositoryTask, repository: { name: "sample-repo", base: "" } }), "repository");
+  assert.deepEqual(emptyBase.facts[1], { term: "Base", value: "Not listed", provenance: "unlisted" });
+
+  assert.match(group(rowBody(task), "repository").note, /Not bound — the Task runs in the pod workspace/);
+  assert.match(group(rowBody(conversation), "repository").note, /Not bound — the conversation runs in the pod workspace/);
+
+  // No group carries a remote, a handoff, an absolute path, a revision value or instruction text: only names and sizes do.
+  const facts = [rowBody(task), rowBody(conversation), rowBody(repositoryTask)]
+    .flatMap((body) => body.groups.flatMap((entry) => [...(entry.facts ?? []), ...(entry.files ?? [])]));
+  const values = JSON.stringify(facts);
+  assert.doesNotMatch(values, /\/srv\/|git@|\.git|revision|[0-9a-f]{40}/);
+});
+
+test("truncation is stated, never rendered as a complete value", () => {
+  const tools = Array.from({ length: TOOL_CAP }, (_, index) => `tool-${index}`);
+  const files = Array.from({ length: FILE_CAP }, (_, index) => ({ path: `part-${index}.md`, bytes: 1024 }));
+  const capped = { ...task, tools, files };
+  assert.match(group(rowBody(capped), "tools").note, new RegExp(`${TOOL_CAP} names — the payload caps`));
+  assert.match(group(rowBody(capped), "instructions").note, new RegExp(`${FILE_CAP} files shown`));
+  assert.match(limitsNote(capped), /complete tool list and the complete instruction-file list/);
+
+  const long = { ...task, description: "d".repeat(DESCRIPTION_CAP) };
+  assert.equal(descriptionClipped(long), true);
+  assert.equal(descriptionClipped({ ...task, description: "d".repeat(DESCRIPTION_CAP - 1) }), false);
+  assert.equal(rowSummary(long).descriptionClipped, true);
+
+  // Under the caps there is no cap note, so a complete list is not hedged.
+  assert.doesNotMatch(group(rowBody(task), "tools").note, /caps a Blueprint's tool list/);
+});
+
+test("an omitted row is one statement and does not claim any field is empty", () => {
+  const body = rowBody(omitted);
+  assert.equal(body.omitted, true);
+  assert.deepEqual(body.groups, []);
+  assert.match(body.limits, /Not shown for this Blueprint/);
+  assert.doesNotMatch(JSON.stringify(body), /not bound|not opted in|no tools/i);
+});
+
+test("a row body always ends with what this payload cannot show", () => {
+  for (const row of [conversation, task, repositoryTask, legacy]) {
+    const body = rowBody(row);
+    assert.equal(body.omitted, false);
+    assert.deepEqual(body.groups.map((entry) => entry.key), [
+      "profile", "tools", "instructions", "global-context", "skills", "repository",
+    ]);
+    assert.match(body.limits, /revision, memory namespace, orchestrator grant, instruction text/);
+  }
+  assert.match(limitsNote(legacy), /effective tool set, and the model it will use/);
+  assert.doesNotMatch(limitsNote(task), /effective tool set/);
+});
+
+test("the worker-wide inventory is one group per list, labelled as worker-wide", () => {
+  assert.match(WORKER_INTRO, /No Blueprint row above owns them/);
+  const groups = workerGroups(inventory);
+  assert.deepEqual(groups.map((entry) => entry.key), ["tools", "profiles", "skills", "agentsFiles", "instructions"]);
+  assert.deepEqual(groups.map((entry) => entry.tag), [
+    "installed on this worker", "reachable here", "discovered", "workspace + repository root", "worker configuration",
+  ]);
+  assert.deepEqual(groups[0].items, [
+    { primary: "read", tags: ["builtin"] },
+    { primary: "write", tags: ["builtin"] },
+  ]);
+  assert.deepEqual(groups[2].items[1], {
+    primary: "house-style", tags: ["global", "/skill:house-style"], detail: ".agents/skills/house-style/SKILL.md",
+  });
+  assert.equal(groups[4].text, "You are Atlas.");
+  assert.match(groups[4].note, /not a Blueprint's text/);
+});
+
+test("every worker-wide group has an empty state in its own words", () => {
+  const empty = workerGroups({
+    ...inventory, tools: [], profiles: [], skills: [], agentsFiles: [], agent: { id: "atlas", instructions: "" },
+  });
+  for (const key of ["tools", "profiles", "skills", "agentsFiles"]) {
+    const entry = empty.find((group) => group.key === key);
+    assert.deepEqual(entry.items, [], key);
+    assert.ok(EMPTY[key], key);
+  }
+  // Empty instructions are rendered as "(none)" by the panel, and the count is honest about it.
+  assert.equal(empty[4].count, "0 characters");
+  assert.equal(EMPTY.instructions.length > 0, true);
+  assert.equal(EMPTY.conversation.length > 0, true);
+  assert.equal(EMPTY.tasks.length > 0, true);
+});

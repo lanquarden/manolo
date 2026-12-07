@@ -489,7 +489,9 @@ test('the built Next export signs in and completes a fixture chat turn through t
   await run(`document.querySelector('[data-testid="dashboard-draft-editor"]').select()`);
   await send('Input.insertText', { text: 'Unsaved dashboard changes' });
   await run(`document.querySelector('#capabilities-tab').click()`);
-  await waitFor(`Boolean(document.querySelector('[data-testid="capability-tools"]'))`, 'capabilities inventory did not load');
+  // The inventory is one list of Blueprint rows now. The demo worker may configure none, so the section that always renders
+  // once the payload arrives is what proves it reached the page - empty and absent states included.
+  await waitFor(`Boolean(document.querySelector('[data-testid="capability-blueprints"]'))`, 'capabilities inventory did not load');
   await run(`document.querySelector('#dashboard-tab').click()`);
   assert.equal(await run(`document.querySelector('[data-testid="dashboard-draft-editor"]').value`), 'Unsaved dashboard changes');
   await run(`document.querySelector('#chat-tab').click()`);

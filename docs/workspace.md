@@ -81,7 +81,16 @@ If an agent has [Chromium enabled](worker-tools.md#shared-chromium), open
 
 ## Capabilities
 
-Open **Capabilities** to inspect the agent's instructions, installed tools
-and their extensions, work Blueprints, `AGENTS.md` files, and discovered skills.
-Use [Global context](global-context.md) to edit the pod-wide `AGENTS.md` and
-skills for this agent; changes apply to the next new private turn.
+Open **Capabilities** for one list of Blueprints: the conversation Blueprint first, then the Task
+catalog `create_task` can pin. Open a row - with a pointer, or with Enter or Space on its summary - for
+everything that goes into that Blueprint: its profile and the model this worker resolved for it, the
+exact tool names, its instruction files, the Global context opt-in and any repository binding. Every
+value carries a provenance label: **configured** in the bundle, **resolved here** by the worker, **not
+listed** in this payload, or **omitted** to fit the response budget. A field the payload cannot prove
+is stated as missing rather than drawn as empty, and skills are worker-wide: they are listed under
+**Worker-wide**, never inside a Blueprint row.
+
+Use [Global context](global-context.md) to edit the pod-wide `AGENTS.md` and skills for this agent;
+changes apply to the next new private turn. It stays a separate surface on the same screen, below the
+inventory: the inventory only reads a Blueprint's opt-in flag and the active revision, and never writes
+the bundle.

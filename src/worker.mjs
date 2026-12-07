@@ -1969,7 +1969,8 @@ async function main() {
       const revision = globalContext.activeRevision();
       const snapshot = revision ? globalContext.read(revision) : undefined;
       return readCapabilities({ workspaceDir: cfg.workspaceDir, globalRoot: snapshot?.dir, globalAgents: snapshot?.agents,
-        registry, cfg, blueprints: taskBlueprints, profiles, workSessionRules: WORK_PARENT_RULES, redact: capabilityRedact });
+        registry, cfg, blueprints: taskBlueprints, conversation: bundles.conversation, profiles,
+        workSessionRules: WORK_PARENT_RULES, redact: capabilityRedact });
     },
     {
       store: turnStore, ledger, dashboard, globalContext, admission: cfg.admission, owners: cfg.owners, agentId: cfg.agentId,
