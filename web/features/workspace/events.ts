@@ -9,8 +9,13 @@
 //
 //   idle        no stream: the tab is hidden, the session is over, or this has not started yet
 //   connecting  a stream is open and its `ready` has not arrived
-//   live        the stream is healthy: no routine list, count or Inbox GET is scheduled
+//   live        the stream is healthy **and the tab is current**: every revision it reported has been applied
 //   degraded    the stream is missing, refused, failed or disconnected: bounded polling is what keeps the tab current
+//
+// The one thing `live` is not: "a handshake arrived". A `ready` frame says what the tab is *owed*, and a baseline read that
+// was dispatched is not a read that landed, so a tab reports live only once its own applied coverage equals the vector the
+// stream last reported (see `current`). A tab whose baseline failed is therefore degraded - still current within one
+// fallback interval - and its baseline is retried instead of waiting for the stream's next rotation.
 //
 // Every failure mode is *degradation*, never "empty": a 404 (a relay that predates the route), a 429 (capacity), a 503 (an
 // unreachable pod), a gateway challenge (the sign-in latch handles it) and a transport failure all land in `degraded`,
@@ -185,6 +190,7 @@ export type FreshnessOptions = {
 };
 
 const noopWatch = () => () => {};
+const ZERO_VECTOR: EventRevisions = { tasks: 0, inbox: 0, questions: 0, notes: 0 };
 
 export function createWorkspaceFreshness({
   connect, onBaseline, onDirty, onStateChange, isVisible = () => true,
@@ -205,12 +211,17 @@ export function createWorkspaceFreshness({
   let started = false;
   let stopped = false;
   const pending = new Set<EventTopic>();
-  // Topics whose read was dispatched and did not land. They are re-dispatched on a bounded ladder: a batch the tab never
-  // applied is a tab showing a list, a card or a count the stream already told it had moved, and the cursor has moved past
-  // that change, so nothing else would ever ask again.
-  const owed = new Set<EventTopic>();
+  // Topics whose read was dispatched and did not land, each carrying the revision it was dispatched against. They are
+  // re-dispatched on a bounded ladder: a batch the tab never applied is a tab showing a list, a card or a count the stream
+  // already told it had moved, and the cursor has moved past that change, so nothing else would ever ask again. The number
+  // is what makes the debt precise rather than a flag: an applied read at vector V settles every entry up to V and leaves a
+  // newer one alone, so a read that lands late can never swallow a change that arrived after it was dispatched.
+  const owed = new Map<EventTopic, number>();
   let owedTimer: unknown;
   let owedRound = 0;
+  // A handshake whose own baseline read did not land. It is the same debt as an owed batch, but the read that settles it is
+  // the catch-up read, so it is retried as one.
+  let baselineOwed = false;
   const stateListeners = new Set<(state: FreshnessState) => void>();
   let unsubscribers: Array<() => void> = [];
   // The revision vector, and the epoch it belongs to, that the data this tab has asked for corresponds to. It is what lets
@@ -224,8 +235,14 @@ export function createWorkspaceFreshness({
   // happen to coincide - which is the only thing that keeps "same vector" from being a claim about two different stores.
   let cursor: EventRevisions | undefined;
   let cursorEpoch: string | undefined;
+  // What this tab has actually applied, per topic, in the epoch it applied it in. It is **monotone**: a later read can only
+  // raise a topic's covered revision, and a read that belongs to another epoch records nothing at all. That is what stops
+  // a slow baseline from erasing the coverage a newer batch earned, and what stops an older success from erasing newer debt.
   let covered: EventRevisions | undefined;
   let coveredEpoch: string | undefined;
+  // Whether the attempt that is open right now has produced its handshake. `live` is never published on the strength of a
+  // `ready` alone (see the top of this file).
+  let readySeen = false;
   // Whether the cursor is still usable. A reset that is not a planned close (a restart, an overflow, a slow reader, a frame
   // this build does not speak) discards it, so the next handshake reads rather than compares - and the read reports the reset
   // as its reason.
@@ -239,11 +256,44 @@ export function createWorkspaceFreshness({
     cursorEpoch = undefined;
   }
 
+  function cursorOf(): EventRevisions | undefined {
+    return cursor === undefined ? undefined : { ...cursor };
+  }
+
+  // One applied read, recorded against the epoch it was dispatched in. A read from an epoch this tab has left covers
+  // nothing: the numbers are not comparable, so it may not raise (or lower) anything in the current generation.
+  function recordCovered(epoch: string | undefined, vector: EventRevisions, topics: readonly EventTopic[]) {
+    if (epoch === undefined || epoch !== cursorEpoch) return;
+    if (covered === undefined || coveredEpoch !== epoch) {
+      covered = { ...ZERO_VECTOR };
+      coveredEpoch = epoch;
+    }
+    for (const topic of topics) covered[topic] = Math.max(covered[topic], vector[topic]);
+  }
+
+  // Whether what this tab holds **is** what the stream last reported, in the generation it reported it in. This is the whole
+  // of `live`: a handshake and a covered vector. A topic the tab has not covered is a topic it is still owed.
+  function current(): boolean {
+    if (cursor === undefined || covered === undefined || coveredEpoch !== cursorEpoch) return false;
+    const held = covered;
+    const want = cursor;
+    return EVENT_TOPICS.every(topic => held[topic] >= want[topic]);
+  }
+
   function publish(next: FreshnessState, plannedClose = false) {
     if (state === next) return;
     state = next;
     for (const listener of [...stateListeners]) listener(next);
     onStateChange?.(next, { plannedClose });
+  }
+
+  // Only a tab that is still on screen, still signed in and still holding a stream may become live. Nothing else has a
+  // handshake to be current against, and publishing `live` behind a hidden pane is the one state the shell never wants.
+  function maybeLive() {
+    if (stopped || state === "live" || !isVisible()) return;
+    if (!readySeen || !current()) return;
+    baselineOwed = false;
+    publish("live");
   }
 
   function flushDirty() {
@@ -263,15 +313,31 @@ export function createWorkspaceFreshness({
   // One batch, and what it cost if it did not land. The readers answer whether their read was applied; a `false` (or a
   // rejection) puts the topics back on the owed list instead of leaving the tab with a cursor it never caught up with.
   async function deliver(topics: readonly EventTopic[]) {
+    // The vector the reads are dispatched against. A read that starts now reflects at least this revision of every topic it
+    // names, which is what makes "applied" a statement about a vector rather than about a dispatch.
+    const epoch = cursorEpoch;
+    const at = cursorOf();
     let applied: unknown = true;
     try { applied = await onDirty(topics); } catch { applied = false; }
     if (stopped) return;
     if (applied === false) {
-      for (const topic of topics) owed.add(topic);
+      for (const topic of topics) owed.set(topic, Math.max(owed.get(topic) ?? 0, at?.[topic] ?? 0));
       scheduleOwed();
       return;
     }
-    // A batch that landed says nothing about an earlier one that did not, so the ladder only resets when nothing is owed.
+    if (at) recordCovered(epoch, at, topics);
+    // A batch that landed settles exactly the debt it covers, and an entry a newer commit raised stays owed.
+    settleOwed();
+    // A batch can be what makes the tab current: a baseline that did not land, and then a commit that did, is a covered tab.
+    maybeLive();
+  }
+
+  // Everything the applied coverage has caught up with is no longer owed. Coverage is per epoch, so an epoch change settles
+  // nothing: the debt belongs to the generation it was incurred in.
+  function settleOwed() {
+    if (covered !== undefined && coveredEpoch === cursorEpoch) {
+      for (const [topic, revision] of [...owed]) if (covered[topic] >= revision) owed.delete(topic);
+    }
     if (owed.size === 0) owedRound = 0;
   }
 
@@ -280,19 +346,37 @@ export function createWorkspaceFreshness({
   function scheduleOwed() {
     if (owedTimer !== undefined) return;
     if (stopped || !isVisible() || expired()) return;
+    if (owed.size === 0 && !baselineOwed) return;
     const delay = Math.min(owedRetryMaxMs, owedRetryMs * 2 ** Math.min(owedRound, 8));
     owedRound += 1;
     owedTimer = timers.setTimeout(() => {
       owedTimer = undefined;
-      if (stopped || !isVisible() || expired() || owed.size === 0) return;
+      if (stopped || !isVisible() || expired()) return;
+      // A baseline that did not land is retried as a baseline. Without this the tab would wait for the stream's rotation -
+      // up to a minute of showing state the stream already told it had moved - because nothing else asks for that read.
+      if (baselineOwed) {
+        if (cursor === undefined || !readySeen) { baselineOwed = false; return; }
+        void readBaseline("degraded").then(applied => {
+          if (stopped) return;
+          if (applied) {
+            baselineOwed = false;
+            maybeLive();
+            return;
+          }
+          publish("degraded");
+          scheduleOwed();
+        });
+        return;
+      }
+      if (owed.size === 0) return;
       const topics = EVENT_TOPICS.filter(topic => owed.has(topic));
-      owed.clear();
       void deliver(topics);
     }, delay);
   }
 
   function clearOwed() {
     owed.clear();
+    baselineOwed = false;
     owedRound = 0;
     timers.clearTimeout(owedTimer);
     owedTimer = undefined;
@@ -307,24 +391,38 @@ export function createWorkspaceFreshness({
   // the moment it was dispatched. Coverage is recorded only when the readers say they applied it: a read that failed (an
   // ended sign-in, a 5xx, an aborted request) leaves this tab without that state, so the next handshake reads again instead
   // of believing a dispatch it never completed.
-  async function catchUp(reason: BaselineReason) {
-    const vector = cursor === undefined ? undefined : { ...cursor };
+  async function readBaseline(reason: BaselineReason): Promise<boolean> {
+    // The vector this read is dispatched against, and the generation it belongs to. Coverage is recorded against those, not
+    // against whatever the cursor says by the time the answer lands: that is the difference between "this tab applied the
+    // state it was owed" and "this tab dispatched a read at some point".
     const epoch = cursorEpoch;
+    const at = cursorOf();
     let applied: unknown = true;
     try { applied = await onBaseline(reason); } catch { applied = false; }
     if (applied === false) {
-      covered = undefined;
-      coveredEpoch = undefined;
-      return;
+      // A failed read earns nothing. It does not *lower* what an earlier read covered either - that state is still on
+      // screen, and a rotation over the same vector must still cost nothing - but it settles no debt.
+      return false;
     }
-    covered = vector;
-    coveredEpoch = epoch;
-    // A baseline is the authoritative read of every topic, so nothing that was owed survives it.
-    clearOwed();
+    if (at) recordCovered(epoch, at, EVENT_TOPICS);
+    // A baseline is the authoritative read of every topic, so it settles every entry up to the vector it covered and leaves
+    // anything a later commit raised alone.
+    settleOwed();
+    return true;
+  }
+
+  // A frame reports the whole vector, and a topic it does not name is zero rather than absent - the same rule the wire
+  // parser applies. Normalising here means a coordinate this tab compared cannot depend on which parser filled it.
+  function vectorOf(revisions: EventRevisions): EventRevisions {
+    const vector = { ...ZERO_VECTOR };
+    for (const topic of EVENT_TOPICS) if (isRevision(revisions[topic])) vector[topic] = revisions[topic];
+    return vector;
   }
 
   function sameVector(a: EventRevisions | undefined, b: EventRevisions): boolean {
-    return a !== undefined && EVENT_TOPICS.every(topic => a[topic] === b[topic]);
+    if (a === undefined) return false;
+    const want = vectorOf(b);
+    return EVENT_TOPICS.every(topic => a[topic] === want[topic]);
   }
 
   // One committed change, as the reader sees it: the vector the frame carries and the topics the sender flagged. The
@@ -335,15 +433,16 @@ export function createWorkspaceFreshness({
   // A vector that is not an extension of the one this tab holds - a number went backwards - is a discontinuity: the
   // difference means nothing, so every topic is read and the cursor is discarded for the handshake that follows.
   function noteCommit(frameRevisions: EventRevisions, flags: readonly EventTopic[]) {
+    const frame = vectorOf(frameRevisions);
     const previous = cursor;
-    const regressed = previous !== undefined && EVENT_TOPICS.some(topic => frameRevisions[topic] < previous[topic]);
-    const moved = previous === undefined ? [] : EVENT_TOPICS.filter(topic => frameRevisions[topic] !== previous[topic]);
-    cursor = { ...frameRevisions };
+    const regressed = previous !== undefined && EVENT_TOPICS.some(topic => frame[topic] < previous[topic]);
+    const moved = previous === undefined ? [] : EVENT_TOPICS.filter(topic => frame[topic] !== previous[topic]);
+    cursor = { ...frame };
     if (regressed) {
       discardCursor();
       // ...but the frame's vector is still the one to compare against: the next commit is measured from here, and the read
       // this asks for is dispatched now. Nothing else would ask again if the cursor stayed undefined.
-      cursor = { ...frameRevisions };
+      cursor = { ...frame };
       noteDirty(EVENT_TOPICS);
       return;
     }
@@ -378,6 +477,7 @@ export function createWorkspaceFreshness({
     // stream was closing. A tab that has never been live has nothing to catch up on.
     const wasLive = state === "live";
     controller = own;
+    readySeen = false;
     publish("connecting");
     let rotated = false;
     let sawReady = false;
@@ -434,25 +534,44 @@ export function createWorkspaceFreshness({
         if (frame.type === "ready") {
           if (sawReady) return;
           sawReady = true;
+          readySeen = true;
           timers.clearTimeout(handshake);
           handshake = undefined;
           attempt = 0;
-          publish("live");
-          // The one baseline this tab needs is the one that fills it: a handshake that reports the state this tab already read
-          // (the same epoch, the same vector) asks for nothing, which is what makes an unchanged rotation free.
-          if (!discarded && coveredEpoch === frame.epoch && sameVector(covered, frame.revisions)) {
-            cursor = { ...frame.revisions };
-            cursorEpoch = frame.epoch;
-            // The handshake reports exactly the state this tab applied, so nothing can still be owed: whatever was waiting on
-            // a retry is inside that vector.
-            clearOwed();
-            return;
-          }
-          cursor = { ...frame.revisions };
+          // The one baseline this tab needs is the one that fills it: a handshake that reports the state this tab already
+          // *applied* (the same epoch, the same vector) asks for nothing, which is what makes an unchanged rotation free.
+          // The comparison is against coverage, never against a dispatch - see `coverage is a read that was applied`.
+          const skipped = !discarded && covered !== undefined && coveredEpoch === frame.epoch &&
+            sameVector(covered, frame.revisions);
+          // A new generation makes the old numbers incomparable: what this tab covered belongs to an epoch it has left.
+          if (coveredEpoch !== frame.epoch) { covered = undefined; coveredEpoch = undefined; }
+          const reason = pendingReason;
+          cursor = vectorOf(frame.revisions);
           cursorEpoch = frame.epoch;
-          void catchUp(pendingReason);
           discarded = false;
           pendingReason = "ready";
+          if (skipped) {
+            // The handshake reports exactly the state this tab applied, so nothing can still be owed: whatever was waiting
+            // on a retry is inside that vector.
+            owed.clear();
+            baselineOwed = false;
+            owedRound = 0;
+            maybeLive();
+            return;
+          }
+          // **Not live yet.** The vector is what this tab is *owed*; a dispatch is not an answer. `live` is published when
+          // the baseline lands (or when a later batch covers it), so a failed read leaves the tab degraded - current within
+          // one fallback interval - rather than live-looking with nothing behind it.
+          void readBaseline(reason).then(applied => {
+            if (stopped || own.signal.aborted) return;
+            if (applied) { maybeLive(); return; }
+            // The read did not land. The tab falls back to its bounded cadence and the baseline joins the owed ladder, so
+            // the read is retried now rather than at the stream's next rotation.
+            publish("degraded");
+            baselineOwed = true;
+            for (const topic of EVENT_TOPICS) owed.set(topic, Math.max(owed.get(topic) ?? 0, cursor?.[topic] ?? 0));
+            scheduleOwed();
+          });
           return;
         }
         // A `dirty` frame restates the whole vector. What it *names* is a hint; what moved is the difference, and that is
@@ -477,7 +596,7 @@ export function createWorkspaceFreshness({
       // attempt that never reached `live` reads nothing - the fallback's own cadence keeps that tab current, and re-reading on
       // every failed attempt would be a poll under another name. When the cursor was discarded the read belongs to the next
       // handshake (which knows the new epoch and vector), so it is not taken twice.
-      if (!rotated && established() && !discarded) void catchUp("reconnect");
+      if (!rotated && established() && !discarded) void readBaseline("reconnect");
       const delay = jitter(attempt);
       // Only a planned close reattaches at once. Everything else - a drain, a 200 that only carried a reset, a watchdog that
       // ended a silent stream, a peer that is not speaking this contract - climbs the ladder: with a stopped worker that is
@@ -491,7 +610,7 @@ export function createWorkspaceFreshness({
       if (own.signal.aborted && !endedByUs && !watchdogFired) return;
       publish("degraded");
       // Only a tab that was live has something to catch up on (see above).
-      if (established() && !discarded) void catchUp("degraded");
+      if (established() && !discarded) void readBaseline("degraded");
       // The first retry waits the initial interval, then it doubles: the attempt counter is the number of failures already
       // behind this one.
       const delay = jitter(attempt);
@@ -499,6 +618,8 @@ export function createWorkspaceFreshness({
       scheduleReconnect(false, delay);
     } finally {
       clearWatchdogs();
+      // An attempt that is over is not an attempt this tab can be live on. The next one proves itself again.
+      if (controller === undefined || controller === own) readySeen = false;
     }
   }
 
@@ -523,7 +644,7 @@ export function createWorkspaceFreshness({
     if (expired()) return;
     // Becoming visible is a recheck, not a resume: one baseline read, then attach (and the handshake reads nothing more when
     // it reports the vector that read already covered).
-    void catchUp("foreground");
+    void readBaseline("foreground");
     void open();
   }
 
@@ -548,7 +669,7 @@ export function createWorkspaceFreshness({
       started = true;
       unsubscribers = [watchVisibility(onVisibility), watchOnline(() => {
         if (!isVisible() || expired()) return;
-        void catchUp("online");
+        void readBaseline("online");
         drop();
         timers.clearTimeout(reconnect);
         reconnect = undefined;

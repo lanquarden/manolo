@@ -281,3 +281,105 @@ test('the real worker answers its stream only to the relay, and rotates it', { t
   });
   assert.equal(wrongPath.status, 404);
 });
+
+// A supervised worker is *paused* while it drains, and the drain is not a shutdown: the process stays up and its listener
+// keeps answering. A feed left attached over it would hold a tab `live` on a process that has stopped serving, so the drain
+// ends every open feed and the route refuses new ones until it is resumed. This needs the worker's own IPC channel, which is
+// what the launcher a supervised deployment runs gives it - the test plays the launcher, and nothing else.
+test('a supervised drain closes the feed and refuses new ones until it resumes', { timeout: 120_000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'manolo-events-drain-'));
+  const child = spawn(process.execPath, ['src/worker.mjs'], {
+    cwd: root,
+    env: {
+      PATH: process.env.PATH, ...workerEnv(),
+      MANOLO_AGENT_ID: 'primary', MANOLO_AGENT_TOKEN: TOKEN, MANOLO_DATA_DIR: dir,
+      MANOLO_MODE: 'fixture', MANOLO_FIXTURE_TOOLS: '1', MANOLO_OWNERS: 'owner',
+      MANOLO_WORKER_SUPERVISED: '1', MANOLO_EVENTS_HEARTBEAT_MS: '120', MANOLO_EVENTS_ROTATE_MS: '60000', PORT: '0',
+    },
+    // The worker only treats itself as supervised over an IPC channel, which is exactly what this supplies.
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+  });
+  let log = '';
+  child.stdout.on('data', chunk => { log += chunk; });
+  child.stderr.on('data', chunk => { log += chunk; });
+  const messages = [];
+  child.on('message', message => messages.push(message));
+  const exited = once(child, 'exit');
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await exited;
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+  const worker = {
+    async port(re) {
+      for (let attempt = 0; attempt < 800; attempt++) {
+        assert.equal(child.exitCode, null, log);
+        const found = Number(re.exec(log)?.[1]);
+        if (found) return found;
+        await sleep(25);
+      }
+      assert.fail(`no listener in logs: ${log}`);
+    },
+  };
+  const base = `http://127.0.0.1:${await worker.port(/Manolo worker listening on (\d+)/)}`;
+  const open = async () => {
+    const controller = new AbortController();
+    const response = await fetch(`${base}${WORKER_EVENTS_PATH}`, {
+      headers: { authorization: `Bearer ${TOKEN}`, 'x-manolo-owner': 'owner', accept: 'text/event-stream' },
+      redirect: 'manual', signal: controller.signal,
+    });
+    return { controller, response };
+  };
+
+  // A supervised worker starts paused: it serves no feed before it is enabled, and says so the way every other paused
+  // route does, so the relay degrades instead of reading a `ready` over a process that is not serving.
+  const paused = await open();
+  assert.equal(paused.response.status, 503);
+  assert.equal(paused.response.headers.get('retry-after'), '5');
+  assert.equal(paused.response.headers.get('connection'), 'close');
+  assert.equal((await paused.response.json()).error, 'worker_updating');
+  paused.controller.abort();
+
+  child.send({ type: 'enable' });
+  for (let attempt = 0; attempt < 400 && !messages.some(message => message.type === 'enabled'); attempt++) await sleep(25);
+  assert.ok(messages.some(message => message.type === 'enabled'), `the launcher enabled the worker (${JSON.stringify(messages)})`);
+
+  const live = await open();
+  assert.equal(live.response.status, 200);
+  const frames = await framesOf(live.response.body);
+  assert.equal((await frames.next()).type, 'ready');
+
+  // The drain. The open feed is ended with `reset('drain')` rather than held while the process stops serving.
+  child.send({ type: 'drain', id: 'drain-1', timeout: 10_000 });
+  const rest = [];
+  for (;;) {
+    const frame = await frames.next(5_000);
+    if (frame === undefined) break;
+    rest.push(frame);
+    if (frame.type === 'reset') break;
+  }
+  assert.ok(rest.some(frame => frame.type === 'reset' && frame.reason === 'drain'), JSON.stringify(rest));
+  live.controller.abort();
+  for (let attempt = 0; attempt < 400 && !messages.some(message => message.type === 'drained'); attempt++) await sleep(25);
+  assert.ok(messages.some(message => message.type === 'drained'), `the drain completed (${JSON.stringify(messages)})`);
+
+  // While it is drained the route answers capacity-shaped unavailability, not a stream and not a 404.
+  const refused = await open();
+  assert.equal(refused.response.status, 503);
+  assert.equal(refused.response.headers.get('retry-after'), '5');
+  refused.controller.abort();
+
+  // Letting the drain go reopens it.
+  child.send({ type: 'resume' });
+  let reopened;
+  for (let attempt = 0; attempt < 200; attempt++) {
+    reopened = await open();
+    if (reopened.response.status === 200) break;
+    reopened.controller.abort();
+    await sleep(25);
+  }
+  assert.equal(reopened.response.status, 200, `the feed is served again after the drain (${reopened.response.status})`);
+  const after = await framesOf(reopened.response.body);
+  assert.equal((await after.next()).type, 'ready');
+  reopened.controller.abort();
+});

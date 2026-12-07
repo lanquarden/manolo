@@ -850,6 +850,10 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
   });
   // A draining process closes its streams instead of holding the listener open until they idle.
   signal?.addEventListener?.('abort', () => events.dispose(), { once: true });
+  // ...and a **supervised drain** is not a shutdown: the process stays up and is paused (`maintenance.paused`), so a stream
+  // left attached would keep a tab `live` on a worker that is not serving anything. The drain closes every open feed and the
+  // route refuses new ones (see the stream branch below), so a tab degrades and reconnects when the drain lets go.
+  if (maintenance) maintenance.closeFeeds = () => events.closeAll('drain');
   // A store refusal is the caller's answer, not this process's fault: the status the store chose is the status the relay
   // (and so the browser) sees, and an unexpected failure stays a 500 whose body says nothing.
   function inboxAnswer(run) {
@@ -1112,6 +1116,14 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         if (req.method !== 'GET') {
           res.setHeader('allow', 'GET');
           throw new RequestError(405, 'method not allowed');
+        }
+        // A paused worker is draining, not serving. A feed over it would hold a tab on a process that is about to stop, and
+        // its revisions are about to be read by a pod that is not running this one, so it is refused like any other write
+        // during an update - which the relay turns into a degraded tab, never a silent one.
+        if (maintenance?.paused) {
+          res.setHeader('connection', 'close');
+          res.setHeader('retry-after', '5');
+          return reply(res, 503, { error: 'worker_updating' });
         }
         // Both halves of the worker's principal model, exactly as the delegated owner API applies them: the bearer token
         // above, and an asserted owner that is a browser owner. The scope is that owner, and neither the request nor the

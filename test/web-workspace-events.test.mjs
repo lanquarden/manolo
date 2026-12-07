@@ -651,3 +651,147 @@ test('hiding the tab drops what is owed: the foreground catch-up is the read', a
   assert.deepEqual(baselines, ['ready', 'foreground'], 'showing it again is the one read that takes what was owed');
   coordinator.stop();
 });
+
+// ---- Round-5 blockers: `live` is a fact about applied coverage, and debt is per generation and vector.
+
+// One stream, injected, with the frame verbs each case below needs.
+function streamFactory(streams, epoch = 'epoch-live-000001') {
+  return (signal, onFrame) => new Promise(resolve => {
+    const stream = {
+      onFrame,
+      epoch,
+      ready(revisions = { tasks: 1 }) { onFrame({ type: 'ready', epoch: this.epoch, revisions }); },
+      dirty(topics, revisions) { onFrame({ type: 'dirty', topics, revisions }); },
+      reset: reason => onFrame({ type: 'reset', reason }),
+      end: resolve,
+    };
+    signal.addEventListener('abort', () => resolve(), { once: true });
+    streams.push(stream);
+  });
+}
+
+test('a handshake whose baseline did not land is not live, and that baseline is retried', async () => {
+  // The review's first blocker: `live` was published on the `ready` frame, before the baseline it asks for had landed. A
+  // baseline that failed then left the tab live-looking - no fallback, no retry - until the stream's next rotation, a minute
+  // of showing state the stream already said had moved.
+  const clock = fakeClock();
+  const baselines = [];
+  const states = [];
+  let land = false;
+  const streams = [];
+  const coordinator = createWorkspaceFreshness({
+    connect: streamFactory(streams),
+    onBaseline: reason => { baselines.push(reason); return land; },
+    onDirty: () => true,
+    onStateChange: state => states.push(state),
+    isVisible: () => true,
+    random: () => 0.5,
+    owedRetryMs: 1_000,
+    owedRetryMaxMs: 10_000,
+    timers: clock,
+  });
+  coordinator.start();
+  await clock.advance(0);
+  streams[0].ready({ tasks: 1 });
+  await clock.advance(0);
+  assert.deepEqual(baselines, ['ready'], 'the handshake dispatched one baseline');
+  assert.equal(coordinator.healthy(), false, 'a dispatched baseline is not a covered one');
+  assert.equal(states.at(-1), 'degraded', 'so the tab is on its bounded fallback, not live');
+
+  // The retry is the owed ladder's own first rung (1 s), and it is the *baseline* read, not a batch of topics.
+  await clock.advance(1_000);
+  assert.deepEqual(baselines, ['ready', 'degraded'], 'the failed baseline is retried instead of waiting for a rotation');
+  land = true;
+  await clock.advance(2_000);
+  assert.deepEqual(baselines, ['ready', 'degraded', 'degraded'], 'the second rung backs off to 2 s');
+  assert.equal(coordinator.healthy(), true, 'and the tab is live once a baseline really landed');
+  await clock.advance(30_000);
+  assert.equal(baselines.length, 3, 'a covered vector stops the ladder');
+  coordinator.stop();
+});
+
+test('a baseline that lands late cannot erase debt a newer commit created', async () => {
+  // The review's second blocker: an older baseline success cleared the owed list, so a commit that arrived *while* that read
+  // was in flight was folded into the cursor unread - for the life of the page.
+  const clock = fakeClock();
+  const baselines = [];
+  const batches = [];
+  let landBaseline;
+  let landBatch = false;
+  const streams = [];
+  const coordinator = createWorkspaceFreshness({
+    connect: streamFactory(streams, 'epoch-debt-000001'),
+    onBaseline: reason => {
+      baselines.push(reason);
+      return new Promise(resolve => { landBaseline = () => resolve(true); });
+    },
+    onDirty: topics => { batches.push([...topics]); return landBatch; },
+    isVisible: () => true,
+    random: () => 0.5,
+    owedRetryMs: 1_000,
+    owedRetryMaxMs: 10_000,
+    timers: clock,
+  });
+  coordinator.start();
+  await clock.advance(0);
+  streams[0].ready({ tasks: 1 });
+  await clock.advance(0);
+  assert.deepEqual(baselines, ['ready'], 'the baseline is still in flight');
+
+  // A newer commit arrives while that read is in flight, and its own batch read fails: this is debt created *after* the
+  // baseline was dispatched, at a revision above the one the baseline covers.
+  streams[0].dirty(['tasks'], { tasks: 2 });
+  await clock.advance(DIRTY_WINDOW_MS);
+  assert.deepEqual(batches, [['tasks']], 'the newer change was read and did not land');
+
+  // Now the older read lands. It covers `tasks: 1`, which is below the cursor: the tab is not current, and the debt stands.
+  landBaseline();
+  await clock.advance(0);
+  assert.equal(coordinator.healthy(), false, 'coverage at tasks:1 while the cursor says 2 is not a current tab');
+  assert.equal(batches.length, 1, 'and nothing was retried yet: the ladder is armed, not fired');
+
+  landBatch = true;
+  await clock.advance(1_000);
+  assert.deepEqual(batches, [['tasks'], ['tasks']], 'the newer change is still owed after the older read landed');
+  assert.equal(coordinator.healthy(), true, 'and applying it is what makes the tab live');
+  coordinator.stop();
+});
+
+test('an applied batch covers its vector, so the rotation that follows costs no read', async () => {
+  // The review's fourth blocker: coverage was only ever recorded by a baseline, so a rotation after a batch that *had* been
+  // applied re-read everything for nothing.
+  const clock = fakeClock();
+  const baselines = [];
+  const batches = [];
+  const streams = [];
+  const coordinator = createWorkspaceFreshness({
+    connect: streamFactory(streams, 'epoch-cover-000001'),
+    onBaseline: reason => { baselines.push(reason); return true; },
+    onDirty: topics => { batches.push([...topics]); return true; },
+    isVisible: () => true,
+    random: () => 0.5,
+    timers: clock,
+  });
+  coordinator.start();
+  await clock.advance(0);
+  streams[0].ready({ tasks: 1 });
+  await clock.advance(0);
+  assert.deepEqual(baselines, ['ready']);
+  assert.equal(coordinator.healthy(), true);
+
+  streams[0].dirty(['tasks'], { tasks: 2 });
+  await clock.advance(DIRTY_WINDOW_MS);
+  assert.deepEqual(batches, [['tasks']], 'the commit was read once');
+  assert.equal(coordinator.healthy(), true);
+
+  // The planned close and the handshake that follows report the vector the batch already applied: no read.
+  streams[0].reset('rotate');
+  streams[0].end();
+  await clock.advance(0);
+  await clock.advance(60);
+  streams[1].ready({ tasks: 2 });
+  await clock.advance(0);
+  assert.deepEqual(baselines, ['ready'], 'a covered vector costs nothing at the rotation');
+  assert.equal(coordinator.healthy(), true, 'and the tab is live again at once');
+  coordinator.stop();
+});

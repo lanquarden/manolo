@@ -210,9 +210,13 @@ export function TasksPanel({
   // Applies one detail read. Like `applyList` it never calls `workspaceRequest` itself, so an effect can hand it to a
   // promise continuation. A status the owner needs to see (a cancellation receipt, a response receipt) is never cleared
   // here: this only replaces a previous read failure when the read succeeds.
+  //
+  // It answers whether the detail this pane shows **is** what was read. A payload this build cannot parse is a failed read,
+  // not an applied one: reporting it as applied is how a tab tells the coordinator it holds a detail it never rendered, and
+  // then never asks again.
   const applyDetail = useCallback(
-    (id: string, outcome: { payload: unknown } | { error: unknown }) => {
-      if (selectedIdRef.current !== id) return;
+    (id: string, outcome: { payload: unknown } | { error: unknown }): boolean => {
+      if (selectedIdRef.current !== id) return false;
       if ("error" in outcome) {
         setDetailReadError(
           requestStatus(outcome.error) === 404
@@ -221,15 +225,17 @@ export function TasksPanel({
               ? failure(outcome.error)
               : `${failure(outcome.error)} Use “Refresh” to try again.`
         );
-        return;
+        return false;
       }
       try {
         const parsed = parseTaskDetail(outcome.payload);
         setDetail(parsed.task);
         setTranscript(parsed.transcript);
         setDetailReadError("");
+        return true;
       } catch (error) {
         setDetailReadError(`${failure(error)} Use “Refresh” to try again.`);
+        return false;
       }
     },
     []
@@ -244,8 +250,7 @@ export function TasksPanel({
       try {
         const payload = await workspaceRequest<unknown>(`${TASKS_PATH}/${encodeURIComponent(id)}?live=1`, { signal });
         if (detailSeq.current !== seq || signal?.aborted || !shownRef.current) return false;
-        applyDetail(id, { payload });
-        return true;
+        return applyDetail(id, { payload });
       } catch (error) {
         if (detailSeq.current !== seq || signal?.aborted || !shownRef.current) return false;
         applyDetail(id, { error });
@@ -388,8 +393,9 @@ export function TasksPanel({
   // One read on mount and one per filter change. Appends and background polls call `loadTasks` directly instead.
   useEffect(() => {
     // A document nobody is looking at dispatches nothing here either: the coordinator reads once when it is shown again,
-    // with whatever filter is applied by then.
-    if (!documentVisible()) return;
+    // with whatever filter is applied by then. Neither does a pane behind another tab (its entry read takes it) or a tab
+    // whose session is over: a read dispatched behind a latched 403 is exactly the Tasks GET the review found.
+    if (ended || !shownRef.current || !documentVisible()) return;
     const controller = new AbortController();
     const seq = ++listSeq.current;
     requestTaskList(queryFor(), { signal: controller.signal })
@@ -402,7 +408,7 @@ export function TasksPanel({
         applyList({ error }, { append: false, paging: false });
       });
     return () => controller.abort();
-  }, [applyList, queryFor]);
+  }, [applyList, ended, queryFor]);
 
   // Server-side text filtering, debounced so typing does not issue a request per keystroke.
   useEffect(() => {
@@ -526,20 +532,21 @@ export function TasksPanel({
           ? "Task cancelled. The worker stop is not confirmed yet; it is retried and shown in the Task."
           : "Task cancelled."
       );
-      // The tombstone is the answer; show it before the two reads land so the button cannot be pressed again.
+      // The tombstone is the answer; show it before the read lands so the button cannot be pressed again.
       setDetail((current) =>
         current && current.id === id
           ? { ...current, status: "cancelled", abortPending: owed || current.abortPending }
           : current
       );
+      // **One** reader for the list and the selected detail: `loadTasks` re-reads the detail through `applyList` when its
+      // list answers, so asking for the detail here as well was two GETs of the same Task for one receipt.
       void loadTasks();
-      void loadDetail(id);
     } catch (error) {
       setDetailStatus(`${failure(error)} Use “Refresh” to check the current state.`);
     } finally {
       setCanceling(false);
     }
-  }, [canceling, loadDetail, loadTasks, selectedId]);
+  }, [canceling, loadTasks, selectedId]);
 
   // What this pane may *show*. A session that is over renders as nothing read yet, with the reason in the status line: the
   // rows, the pages and the selected detail belonged to a session this tab can no longer read with.
@@ -607,8 +614,10 @@ export function TasksPanel({
           onNotice={setDetailStatus}
           onSettled={() => {
             // The form holds its lock until this resolves: the read that decides whether the item is still open is what
-            // re-enables anything, not the end of the POST.
-            return Promise.all([loadTasks(), loadDetail(selectedId)]);
+            // re-enables anything, not the end of the POST. It answers whether that read **landed**, which is what the form
+            // waits on - and it is one read: `loadTasks` re-reads the selected detail through `applyList`, so asking for the
+            // detail here as well would be two GETs of the same Task for one receipt.
+            return Promise.resolve(loadTasks());
           }}
           status={ended ? SIGN_IN_EXPIRED : detailStatus || detailReadError}
           task={detailShown}

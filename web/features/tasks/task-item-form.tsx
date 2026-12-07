@@ -16,7 +16,7 @@
 //   - a 409 is the ledger refusing a different judgement of an item it has already closed. The same rule applies: re-read,
 //     do not retry blindly. 400 is the relay refusing a malformed body, and there a corrected retry is the right move.
 
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -26,6 +26,14 @@ import type { TaskItemKind, TaskRespondReceipt } from "@/features/tasks/model";
 
 // The relay refuses a Task answer longer than 4000 UTF-16 units, and the worker input ceiling is the same.
 const TASK_INPUT_LIMIT = 4000;
+// How the form waits for its one authoritative read. The first attempt is the read itself; a read that was **not applied** -
+// it failed, it was skipped because the pane is behind another tab, or a newer read overtook it - says nothing about whether
+// this item is still open, so the lock is kept and the read is tried again on a bounded backoff (0.5 s, 1 s, 2 s, then 4 s)
+// for about twenty seconds. The caller's own read refuses to issue anything behind a hidden pane or an ended session, so a
+// retry costs no request there.
+const VERIFY_RETRY_MS = 500;
+const VERIFY_RETRY_CAP_MS = 4_000;
+const VERIFY_ATTEMPTS = 8;
 
 export type TaskItemTarget = {
   id: string;
@@ -82,6 +90,9 @@ export function TaskItemForm({
   // The guard a click reads is this ref, not `busy` state: two clicks can arrive in the same tick, before React has rendered
   // the disabled control, and the second one must not become a second POST of the same receipt.
   const busyRef = useRef(false);
+  // A retry loop must not write to a form that is gone (the card closed, the owner left the Task).
+  const mounted = useRef(true);
+  useEffect(() => () => { mounted.current = false; }, []);
   const inputId = useId();
   const isQuestion = item.kind === "question";
   const inactive = disabled || busy;
@@ -94,6 +105,23 @@ export function TaskItemForm({
     if (!controlled) setOwnNote(next);
     onValueChange?.(next);
   };
+
+  // The one authoritative read after this response, waited for until it actually **lands**. `undefined` (no read to make) and
+  // any answer other than `false` mean the tab now holds the item's state; `false` - a failed read, a read the pane refused
+  // because it is not on screen, a read a newer one overtook, a payload nobody could parse - means it does not, and the lock
+  // has to stay until one does. This is the difference between "the GET was dispatched" and "the form may open again".
+  async function verified(): Promise<boolean> {
+    if (!verify) return true;
+    for (let attempt = 0; attempt < VERIFY_ATTEMPTS; attempt++) {
+      if (!mounted.current) return false;
+      let applied: unknown = true;
+      try { applied = await verify(); } catch { applied = false; }
+      if (applied !== false) return true;
+      if (attempt === VERIFY_ATTEMPTS - 1) return false;
+      await new Promise(resolve => setTimeout(resolve, Math.min(VERIFY_RETRY_CAP_MS, VERIFY_RETRY_MS * 2 ** attempt)));
+    }
+    return false;
+  }
 
   const respond = async (decline: boolean) => {
     if (busyRef.current || disabled) return;
@@ -128,19 +156,25 @@ export function TaskItemForm({
       // This control is re-enabled only once the verification below has landed - a form that opened before that read
       // answered is exactly how a second submit races it.
     }
-    // The lock spans the verification, whichever way the POST went. The verification is the caller's read of this item; a
-    // throw there is the caller's to report, and it must not leave this form unlocked either.
-    try {
-      await verify?.();
-    } catch { /* The caller's read reports its own failure. */ }
-    // A recorded response leaves the form shut for good: the caller re-renders the closed item, so there is no control left
-    // to unlock. An unconfirmed one unlocks now - after the read that says whether the item is still open - and the shared
-    // per-item flag is released at the same moment, so both surfaces open together or not at all.
-    if (recorded === false) {
-      busyRef.current = false;
-      setBusy(false);
+    // The lock spans the verification, whichever way the POST went. The verification is the caller's read of this item, and
+    // its **answer** is what decides: a read that did not land (see `verified`) is not a reason to hand the controls back,
+    // because a form that opened before that read answered is exactly how a second submit races it.
+    const applied = await verified();
+    if (applied) {
+      // A recorded response leaves the form shut for good: the caller re-renders the closed item, so there is no control left
+      // to unlock. An unconfirmed one unlocks now - after the read that says whether the item is still open - and the shared
+      // per-item flag is released at the same moment, so both surfaces open together or not at all.
+      if (recorded === false) {
+        busyRef.current = false;
+        setBusy(false);
+      }
+      onSendingChange?.(false);
+      return;
     }
-    onSendingChange?.(false);
+    // Nothing authoritative has answered. Both surfaces stay shut - the shared per-item flag included - and the owner is told
+    // what to do rather than being handed a button that would race the read it is waiting for.
+    onSendingChange?.(true);
+    onNotice("This response could not be confirmed and the Task could not be re-read. Use “Refresh”, then check the item before retrying.");
   };
 
   const submit = (event: FormEvent<HTMLFormElement>) => {

@@ -370,61 +370,73 @@ test('the dirty window is the design\'s four frames a second per scope, and no b
   hub.closeAll('drain');
 });
 
-test('the rate is per scope, not per subscriber: four tabs share one four-a-second flush', async t => {
-  // "At most 4 dirty frames a second per **scope**" is the design's number. A window per subscriber would have been four a
-  // second *each* - sixteen for four tabs - so the number is asserted across the whole scope here, not on one stream: the
-  // unit the limit is about is the pending vector the relay coalesces, and every tab of that owner reads the same frame.
+test('the four-dirty-frames-a-second budget is a wire budget: four tabs share it, they do not each get one', async t => {
+  // The design's number is "at most 4 dirty frames/s per scope", and the review's blocker was that the implementation read it
+  // as "4 per tab": four tabs were handed sixteen frames a second on the wire. A flush writes one frame to *every* stream of
+  // the scope, so the window is the design's 250 ms times the number of readers - 1 tab flushes every 250 ms, 2 every 500 ms,
+  // 4 every second - and the frames that reach the wire in a second stay four between them whatever the fan-out is.
+  //
+  // The trade-off is real and is asserted here rather than glossed: with four tabs on one scope each tab hears about a commit
+  // up to a second later than a single tab would. That is what sharing a fixed budget means, and it is the owner's decision.
   assert.equal(STREAM_DIRTY_WINDOW_MS, 250);
-  let now = 0;
-  let nextId = 1;
-  const pending = new Map();
-  const timers = {
-    now: () => now,
-    setTimeout(fn, ms) { const id = nextId++; pending.set(id, { at: now + ms, fn }); return id; },
-    clearTimeout(id) { pending.delete(id); },
-  };
-  const advance = ms => {
-    const target = now + ms;
-    for (;;) {
-      const due = [...pending.entries()].filter(([, entry]) => entry.at <= target).sort((a, b) => a[1].at - b[1].at);
-      if (due.length === 0) break;
-      const [id, entry] = due[0];
-      pending.delete(id);
-      now = entry.at;
-      entry.fn();
+  assert.equal(STREAM_DIRTY_FRAMES_PER_SECOND, 4);
+  for (const width of [1, 2, 4]) {
+    let now = 0;
+    let nextId = 1;
+    const pending = new Map();
+    const timers = {
+      now: () => now,
+      setTimeout(fn, ms) { const id = nextId++; pending.set(id, { at: now + ms, fn }); return id; },
+      clearTimeout(id) { pending.delete(id); },
+    };
+    const advance = ms => {
+      const target = now + ms;
+      for (;;) {
+        const due = [...pending.entries()].filter(([, entry]) => entry.at <= target).sort((a, b) => a[1].at - b[1].at);
+        if (due.length === 0) break;
+        const [id, entry] = due[0];
+        pending.delete(id);
+        now = entry.at;
+        entry.fn();
+      }
+      now = target;
+    };
+    const hub = createStreamHub({ maxPerScope: 4, maxTotal: 8, timers });
+    const tabs = [];
+    for (let index = 0; index < width; index++) {
+      const { res, written } = fakeResponse(t);
+      const attached = hub.attach({ req: undefined, res, scope: OWNER, cursor: () => ({ tasks: index, inbox: 0, questions: 0, notes: 0 }), epoch: 'epoch-shared-0001' });
+      assert.equal(attached.ok, true);
+      tabs.push(written);
     }
-    now = target;
-  };
-  const hub = createStreamHub({ maxPerScope: 4, maxTotal: 8, timers });
-  const tabs = [];
-  for (let index = 0; index < 4; index++) {
-    const { res, written } = fakeResponse(t);
-    const attached = hub.attach({ res, scope: OWNER, cursor: () => ({ tasks: index, inbox: 0, questions: 0, notes: 0 }), epoch: 'epoch-shared-0001' });
-    assert.equal(attached.ok, true);
-    tabs.push(written);
+    const dirty = written => written.filter(text => text.includes('"type":"dirty"'));
+    // Twenty commits in one second, published while every tab of the scope is attached.
+    for (let step = 0; step < 20; step++) {
+      hub.publish(OWNER, ['tasks']);
+      advance(50);
+    }
+    const frames = tabs.flatMap(dirty);
+    // The whole scope wrote exactly the design's four frames in that second - not four per tab.
+    assert.equal(frames.length, STREAM_DIRTY_FRAMES_PER_SECOND,
+      `${width} tab(s): one second of commits is four dirty frames on the wire (${frames.length})`);
+    assert.equal(frames.length, width * (STREAM_DIRTY_FRAMES_PER_SECOND / width),
+      `${width} tab(s): and they are the same flushes, so each tab is told ${STREAM_DIRTY_FRAMES_PER_SECOND / width} time(s)`);
+    // Each tab saw its own vector, not the first one's: the frame is per stream, the budget is per scope.
+    for (const [index, written] of tabs.entries()) {
+      const own = dirty(written);
+      assert.ok(own.length >= 1, `${width} tab(s): tab ${index} was told`);
+      assert.match(own[0], new RegExp(`"tasks":${index}`), `${width} tab(s): tab ${index} carries its own cursor`);
+    }
+    // A second second is another four, so the budget is a rate and not a single flush.
+    for (let step = 0; step < 20; step++) {
+      hub.publish(OWNER, ['tasks']);
+      advance(50);
+    }
+    assert.equal(tabs.flatMap(dirty).length, STREAM_DIRTY_FRAMES_PER_SECOND * 2,
+      `${width} tab(s): two seconds of commits is eight frames on the wire`);
+    hub.closeAll('drain');
+    assert.equal(pending.size, 0, `${width} tab(s): a closed scope leaves no window behind`);
   }
-  const framesOf1 = () => tabs.flat().filter(text => text.includes('"type":"dirty"'));
-
-  // Twenty commits in one second, published while all four tabs are attached.
-  for (let step = 0; step < 20; step++) {
-    hub.publish(OWNER, ['tasks']);
-    advance(50);
-  }
-  const frames = framesOf1();
-  assert.ok(frames.length > 0, 'the burst was announced');
-  // Four tabs, and one second is at most four flushes: sixteen frames at the very most, not sixteen *flushes* per tab.
-  assert.ok(frames.length <= STREAM_DIRTY_FRAMES_PER_SECOND * tabs.length,
-    `one second of commits is at most four flushed frames per tab (${frames.length} for ${tabs.length} tabs)`);
-  // And each tab saw its own vector, not the first one's: the frame is per stream, the rate is per scope.
-  for (const [index, written] of tabs.entries()) {
-    const own = written.filter(text => text.includes('"type":"dirty"'));
-    assert.ok(own.length >= 1, `tab ${index} was told`);
-    assert.match(own[0], new RegExp(`"tasks":${index}`), `tab ${index} carries its own cursor`);
-    assert.ok(own.length <= STREAM_DIRTY_FRAMES_PER_SECOND, `and at most four dirty frames each (${own.length})`);
-  }
-  // One scope, one armed window: the whole burst is one set of flushes, and nothing is left armed once the tabs leave.
-  hub.closeAll('drain');
-  assert.equal(pending.size, 0, 'a closed scope leaves no window behind');
 });
 
 test('a slow reader is retired with one reset, not buffered and not a stack overflow', async t => {

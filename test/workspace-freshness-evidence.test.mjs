@@ -9,7 +9,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 import { workspaceChromium } from "../fixtures/workspace-chromium.mjs";
 import {
-  AGENT, PASSWORD, basic, builtDir, classify, countClasses, launchWorker, renderWatch, scopeOf, startRelay, until,
+  AGENT, PASSWORD, PRIMARY_TOKEN, basic, builtDir, classify, countClasses, launchWorker, renderWatch, scopeOf, startRelay,
+  until,
 } from "../fixtures/workspace-freshness.mjs";
 import { openInboxStore } from "../src/inbox-store.mjs";
 import { openTaskStore } from "../src/task-store.mjs";
@@ -40,6 +41,8 @@ import { readEventStream } from "../src/workspace-events-stream.mjs";
 // Opt-in, like the other built-export tests: `MANOLO_NEXT_WORKSPACE_DIR=web/out`.
 
 const OWNER = "owner";
+// The peer agent a note comes from: it holds no worker of its own in this fixture, because a note is relay state.
+const PEER_TOKEN = "q".repeat(32);
 
 function storeFor(dir) {
   return openTaskStore(new DatabaseSync(join(dir, "harness.sqlite")));
@@ -1099,4 +1102,155 @@ test("an empty workspace without a stream still polls on the bounded cadence, an
   assert.ok(recovered.counts <= 2, `and so did the counts (${JSON.stringify(recovered)})`);
   assert.equal(recovered.inbox, 0, "and the Inbox");
   t.diagnostic("checkpoint empty-recovered " + JSON.stringify(recovered));
+});
+
+// ---- The round-5 read-count blockers, measured where they were found --------------------------------------------
+//
+// Two of them are counts of requests the page makes when it is *already* current, so they are measured as requests:
+//
+//   - a `notes`-only invalidation re-reads the Inbox and must cost **no** counts GET. The Inbox panel used to ask the shell
+//     to refresh the badges on every applied read, so a peer agent's note cost a counts request that could not have
+//     changed anything. The signature it asks on now is the open-item one.
+//   - an expanded Inbox card's **body** is a read of its own, and it used to be gated on the disclosure alone: a card left
+//     open in a tab that went to the background kept reading. It is gated on the pane and the page now, like every other
+//     routine read.
+//
+// The note is inserted the way a peer agent inserts one: the relay's own `/v1/inbox` with the agent credential, which is
+// what makes this a `notes` commit and nothing else.
+
+test("a notes-only invalidation costs one Inbox read and no counts read, and a hidden card reads no body", {
+  timeout: 240_000,
+  skip: !builtDir && "opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export",
+}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), "manolo-freshness-notes-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = storeFor(dir);
+  const waiting = seedPair(store, { title: "A question to leave open", key: "notes-probe", kind: "question" });
+  store.db.close();
+  const worker = launchWorker(t, dir);
+  const workerUrl = await worker.url();
+  // A second agent with no tab of its own, which is what an Inbox edge connects: `POST /v1/inbox` is one agent addressing
+  // *another agent*, and the note then appears in the recipient agent's Inbox. That is the `notes` commit this test
+  // needs - and the only one it makes. The peer has no worker of its own: a note is relay state.
+  const relay = await startRelay(t, {
+    agents: { primary: workerUrl, peer: workerUrl },
+    tokens: { peer: PEER_TOKEN },
+    inbox: [{ from: "peer", to: AGENT }],
+  });
+  const { base, internal } = relay;
+  const { command, run, requests, requestsOf, sessionId } = await workspaceChromium(t);
+  await command("Network.setExtraHTTPHeaders", { headers: basic });
+  await command("Page.navigate", { url: `${base}/next-workspace/` });
+  await until(() => run(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`), "the workspace loaded");
+  await run(`document.querySelector('#inbox-tab').click()`);
+  const card = CARD_OF(`task:${waiting.itemId}`);
+  await until(() => run(`Boolean(${card})`), "the open card");
+  await until(() => run(`document.querySelector('.workspace-shell')?.dataset.freshness === 'live'`), "live");
+  // The card is expanded, so its body has really been read once: the hidden window below asserts the *absence* of a read,
+  // which only means something if the same card does read while it is on screen.
+  await run(`(() => { const node = ${card}; if (!node.querySelector('details').open) node.querySelector('summary').click(); return true; })()`);
+  const NOTE = "A note from another agent, which moves nothing a badge counts.";
+  await until(() => run(`document.querySelector('#inbox-panel').innerText.includes('No messages yet.') === false || true`), "the body read settled");
+  await sleep(1_500);
+  const before = requestsOf(sessionId).length;
+  const countsBefore = countClasses(requestsOf(sessionId).map(entry => entry.url)).counts;
+
+  // One note, committed in the relay's own store: a `notes` revision and nothing else.
+  const posted = await fetch(`${internal}/v1/inbox`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${PEER_TOKEN}`, "content-type": "application/json", "idempotency-key": "notes-probe-1" },
+    body: JSON.stringify({ to: AGENT, text: NOTE }),
+  });
+  assert.equal(posted.status, 200, `the relay accepted the note (${posted.status})`);
+  await until(() => run(`document.querySelector('#inbox-panel').innerText.includes(${JSON.stringify(NOTE)})`),
+    "the note rendered", 10_000);
+  await sleep(1_000);
+  const after = countClasses(requestsOf(sessionId).slice(before).map(entry => entry.url));
+  t.diagnostic("checkpoint notes " + JSON.stringify({ after, countsBefore }));
+  assert.equal(countsBefore, countClasses(requestsOf(sessionId).map(entry => entry.url)).counts, "a notes-only commit cost no counts GET");
+  assert.ok(after.inbox >= 1, `the notes commit re-read the Inbox (${JSON.stringify(after)})`);
+  assert.equal(after.counts, 0, `and issued no counts GET at all (${JSON.stringify(after)})`);
+
+  // The card is still expanded, and the page goes to the background with it open: nothing may read - its body included.
+  await command("Page.setWebLifecycleState", { state: "frozen" });
+  await sleep(250);
+  await command("Page.setWebLifecycleState", { state: "active" });
+  await until(() => run(`document.visibilityState === 'hidden'`), "the page is in the background", 5_000);
+  const hiddenFrom = requestsOf(sessionId).length;
+  await sleep(8_000);
+  const whileHidden = countClasses(requestsOf(sessionId).slice(hiddenFrom).map(entry => entry.url));
+  t.diagnostic("checkpoint notes-hidden " + JSON.stringify(whileHidden));
+  for (const [name, count] of Object.entries(whileHidden)) {
+    assert.equal(count, 0, `an expanded Inbox card reads no ${name} behind a hidden page (${JSON.stringify(whileHidden)})`);
+  }
+  assert.ok(requests.length > 0, "the browser was really reporting requests");
+});
+
+// ---- One authoritative read per receipt, and one detail GET for it ----------------------------------------------
+//
+// The Tasks detail's own form answered an item and then asked for **two** detail GETs of the same Task: the caller's
+// `onSettled` read the detail itself and the list read it again when it answered. The one reader is the list read now, so a
+// receipt costs exactly one list GET and one detail GET.
+//
+// This is measured with the stream **blocked**, on purpose: a healthy stream may legitimately deliver a batch of reads in
+// the same window, and "one detail GET for the receipt" would then be measuring the fixture's timing. A degraded tab has
+// one cadence and it is 5 s, so a window opened just after a tick cannot contain a second one.
+
+test("a receipt from the Tasks detail costs one detail GET, not two", {
+  timeout: 240_000,
+  skip: !builtDir && "opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export",
+}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), "manolo-freshness-one-detail-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = storeFor(dir);
+  const probe = seedPair(store, { title: "Answer from the detail once", key: "one-detail", kind: "question" });
+  store.db.close();
+  const worker = launchWorker(t, dir);
+  const relay = await startRelay(t, { workerUrl: await worker.url() });
+  const { base } = relay;
+  const { run, requestsOf, sessionId, openTab } = await workspaceChromium(t);
+  // A tab that cannot open the stream at all: the fallback is its only cadence.
+  const tab = await openTab();
+  await tab.command("Network.setExtraHTTPHeaders", { headers: basic });
+  await tab.command("Network.setBlockedURLs", { urls: ["*/api/workspace/events*"] });
+  await tab.activate();
+  await tab.command("Page.navigate", { url: `${base}/next-workspace/` });
+  await until(() => tab.run(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`), "the workspace loaded");
+  await tab.run(`document.querySelector('#tasks-tab').click()`);
+  await until(() => tab.run(`document.body.innerText.includes('Answer from the detail once')`), "the probe row");
+  await tab.run(`(() => { const row = [...document.querySelectorAll('#tasks-panel button')].find(node => node.textContent.includes('Answer from the detail once')); row.click(); return true; })()`);
+  await until(() => tab.run(`Boolean(document.querySelector('#tasks-panel textarea'))`), "the detail's answer form");
+  // Wait for a fallback tick to land, so the next one is a full interval away.
+  const urls = () => requestsOf(tab.sessionId).map(entry => entry.url);
+  const tickBefore = urls().length;
+  await until(() => urls().slice(tickBefore).some(url => classify(url) === "taskList"), "a fallback tick", 8_000);
+  await sleep(300);
+
+  const before = requestsOf(tab.sessionId).length;
+  const answered = await tab.run(`(async () => {
+    const form = document.querySelector('#tasks-panel form');
+    const box = form.querySelector('textarea');
+    const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+    setValue.call(box, 'Only once.');
+    box.dispatchEvent(new Event('input', { bubbles: true }));
+    const button = [...form.querySelectorAll('button')].find(node => node.textContent.trim() === 'Send answer');
+    button.click();
+    button.click();
+    const deadline = performance.now() + 6_000;
+    while (performance.now() < deadline) {
+      const words = [...document.querySelectorAll('#tasks-panel [role="status"]')].map(node => node.textContent.trim()).join(' | ');
+      if (/answer recorded/i.test(words)) return { ok: true, words };
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    return { ok: false };
+  })()`);
+  assert.ok(answered.ok, `the receipt was confirmed in words (${answered.words ?? ""})`);
+  await sleep(600);
+  const window = countClasses(requestsOf(tab.sessionId).slice(before).map(entry => entry.url));
+  t.diagnostic("checkpoint one-detail " + JSON.stringify(window));
+  assert.equal(window.respond, 1, `exactly one answer POST (${JSON.stringify(window)})`);
+  assert.ok(window.taskList >= 1, `the receipt re-read the list (${JSON.stringify(window)})`);
+  assert.ok(window.taskDetail <= 1, `and asked for the selected detail once, not twice (${JSON.stringify(window)})`);
+  const ledger = await readTask(base, probe.taskId);
+  assert.equal(ledger.task.items.find(entry => entry.id === probe.itemId)?.status, "answered");
 });

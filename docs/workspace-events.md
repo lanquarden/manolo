@@ -79,15 +79,22 @@ Frames are Server-Sent Events with one `data:` line of JSON, and the whole schem
   always means something is still arriving.
 - **Bounded.** One pending coalesced vector per **scope**, frames under 2 KiB, a reader that falls behind retired with
   `reset` instead of buffered (the retirement frame is written even though the socket is already over its bound, so a slow
-  consumer can never make the writer recurse), and **at most four dirty frames a second per scope** on the browser-facing
-  stream. That number is enforced where the design puts it - per scope, not per subscriber: `src/workspace-events-stream.mjs`
-  keeps one pending topic set and one `250 ms` window per scope, and a flush writes the same frame to every stream attached
-  to it. Four tabs of one owner therefore see four frames a second **between them**; a window per subscriber would have been
-  four a second each (sixteen for four tabs) and would have multiplied both what the relay emits and the batch of reads it
-  provokes by the number of tabs the owner happens to have open. The worker's internal hop coalesces per tick rather than
-  adding a second window of its own - two 250 ms windows in front of the browser's 500 ms batch would be a full second of
-  budget before a read leaves - and it is why the measured commit-to-render p95 below is 782 ms rather than something a
-  target cannot hold. Every dirty frame carries the whole vector, so a tab that missed one still converges.
+  consumer can never make the writer recurse), and **at most four dirty frames a second per scope measured on the wire**.
+  That last number is a *wire* budget and it is shared: `src/workspace-events-stream.mjs` keeps one pending topic set and
+  one window per scope, a flush writes the same frame to every stream attached to it, and the window is the design's
+  `250 ms` **times the number of subscribers** - so one tab flushes four times a second, two tabs twice a second, four tabs
+  once a second, and the frames that reach the wire in a second stay four between them whatever the fan-out is. A window
+  per subscriber would have been four a second *each*: sixteen frames a second on the wire for four tabs, and the same
+  multiplication of the reads those frames provoke.
+  The trade-off is real and deliberate: **more tabs on one scope means each tab hears about a commit later** - up to one
+  widened window - because a fixed four frames a second now has to be shared between them. One tab (the case the ≤ 1 s
+  target is measured against) flushes every 250 ms; four tabs flush every second, so a commit on a four-tab scope can reach
+  a tab about 750 ms later than it would on a single-tab one, on top of the browser's own 500 ms batch. The owner chose the
+  wire budget over per-tab freshness; this paragraph is what that choice costs.
+  The worker's internal hop coalesces per tick rather than adding a second window of its own - two 250 ms windows in front
+  of the browser's 500 ms batch would be a full second of budget before a read leaves - and it is why the measured
+  commit-to-render p95 below is in the hundreds of milliseconds rather than something a target cannot hold. Every dirty
+  frame carries the whole vector, so a tab that missed one still converges.
 - **Refusals.** Capacity is `429` with `retry-after`, never a 5xx (which reads as an outage) and never a 401 (which reads
   as a sign-in problem). A relay without the route answers `404`, a skewed worker `503`: all three are degradation - the tab
   keeps its data and polls. A **`403`** is different: the relay answered and refused *this session* the stream, which no
@@ -96,21 +103,33 @@ Frames are Server-Sent Events with one `data:` line of JSON, and the whole schem
   left on screen behind a refusal: the panels render as nothing read yet, the badges render as unknown, and the workspace
   shows the sign-in prompt. An ended sign-in clears the same way - `data-freshness` is what a test asserts, and neither
   latch is ever un-latched without a reload.
+- **A drain is not a shutdown.** A supervised worker stays up while it drains, so a feed left attached would keep a tab
+  `live` over a process that has stopped serving. Entering the drain therefore ends every open feed with `reset('drain')`
+  and the route refuses new subscriptions with `503` + `retry-after: 5` (`worker_updating`) until the drain lets go - the
+  same shape every other paused write already answers, which the relay turns into a degraded tab and a reconnect. Asserted
+  end to end against a real supervised worker in `test/workspace-freshness-route.test.mjs`.
 
 ## The browser
 
 One coordinator per tab, in `web/features/workspace/events.ts`, created by the shell:
 
-- `connecting → live` on the first `ready`. While `live`, **no** routine Tasks list, Task detail, Inbox or counts read is
-  scheduled: a commit produces a frame, and the frame produces at most one batch of reads per **500 ms** (with one trailing
-  batch). The shell exposes the coordinator's state as `data-freshness` on the workspace root, which is what the browser
-  fixture asserts against.
-- **The revision vector decides, not the calendar.** The tab remembers the epoch and the vector its data corresponds to,
-  and it records that vector only when the readers report their read was **applied** - a failed read is not coverage. A
-  rotation (a planned close) therefore costs **no read at all**: the reset reads nothing, the close reads nothing, and the
-  handshake that follows reports the same vector in the same epoch, so it asks for nothing. A vector that moved while the
-  stream was closed is read once, by that handshake; a reset that is *not* a planned close - a restart, an overflow, a
-  retired slow reader, a frame this build does not speak - discards the cursor and the next handshake reads once.
+- `connecting → live` once the handshake **and** the read it asks for have both been applied. A `ready` frame says what the
+  tab is *owed*, not what it holds, so `live` is published only when the tab's own applied coverage equals the vector the
+  stream just reported (see `current()` in `events.ts`). A handshake whose baseline read failed leaves the tab **degraded** -
+  current within one fallback interval - and the baseline itself joins the owed ladder, so it is retried in a second rather
+  than waiting up to a minute for the stream's next rotation. While `live`, **no** routine Tasks list, Task detail, Inbox or
+  counts read is scheduled: a commit produces a frame, and the frame produces at most one batch of reads per **500 ms** (with
+  one trailing batch). The shell exposes the coordinator's state as `data-freshness` on the workspace root, which is what
+  the browser fixture asserts against.
+- **The revision vector decides, not the calendar.** The tab remembers the epoch and the vector its data *applied*, and it
+  records that vector only when the readers report their read was **applied** - a failed read is not coverage. Coverage is
+  kept **per topic, per epoch, and monotone**: a read raised no topic's covered revision in an epoch this tab has left, a
+  late read can never erase what a newer one earned, and an applied *batch* covers the vector it was dispatched against just
+  as a baseline does. So a rotation (a planned close) costs **no read at all** - the reset reads nothing, the close reads
+  nothing, and the handshake that follows reports the same vector in the same epoch - and neither does the rotation after a
+  batch that has been applied. A vector that moved while the stream was closed is read once, by that handshake; a reset that
+  is *not* a planned close - a restart, an overflow, a retired slow reader, a frame this build does not speak - discards the
+  cursor and the next handshake reads once.
 - **What moved is the difference, not the flags.** A `dirty` frame names topics, but the sender's flags are a *hint* from the
   process that coalesced the commit: a publisher that bumped `tasks` and announced `inbox` (a shape a local probe produced)
   would, if the reader trusted the flags, fold the new `tasks` revision into its cursor unread and never ask again for the
@@ -120,31 +139,42 @@ One coordinator per tab, in `web/features/workspace/events.ts`, created by the s
   note table, a scope renumbered, or a copy of the database from before - is a **discontinuity**: the difference means
   nothing, so every topic is read and the cursor is discarded for the handshake that follows. Both cases are asserted in
   `test/web-workspace-events.test.mjs`.
-- **A read that did not land is owed.** The cursor moves when the frame arrives, but a *read* is what covers it, and the
-  readers answer whether their read was applied. A batch whose readers say no (a 5xx, an aborted request, a tab that could
-  not reach the pod) is re-dispatched on a bounded ladder - 1 s, 2 s, 4 s, doubling to the degraded Inbox cadence of 10 s -
-  because no later frame will mention a change the cursor has already passed. A batch that landed is never retried; an
-  applied baseline covers every topic and clears what was owed; hiding the tab drops it, because the foreground catch-up is
-  the read that takes it. Nothing here retries a POST: what is owed is a GET. Asserted with a fake clock.
+- **A read that did not land is owed, per topic and per revision.** The cursor moves when the frame arrives, but a *read* is
+  what covers it, and the readers answer whether their read was applied. A batch whose readers say no (a 5xx, an aborted
+  request, a tab that could not reach the pod) is re-dispatched on a bounded ladder - 1 s, 2 s, 4 s, doubling to the
+  degraded Inbox cadence of 10 s - because no later frame will mention a change the cursor has already passed. The debt is
+  the **revision** the read was dispatched against, so an applied read settles exactly what it covers: a baseline that lands
+  after a newer commit arrived settles the older part and leaves the newer one owed, and a batch that landed is never
+  retried. Hiding the tab drops what is owed, because the foreground catch-up is the read that takes it. Nothing here
+  retries a POST: what is owed is a GET. Asserted with a fake clock, including the late-baseline and covered-batch cases.
 - `dirty` topics go to the readers that render them: the sidebar counts, the Tasks list and its selected detail, and the
-  Inbox panel. The selected detail has exactly **one** reader per batch: the list read re-reads it when it answers, so a
-  commit is one list GET and one detail GET, never two of either. A **retained panel that is not the shown tab is marked,
-  not read**: it issues nothing on a commit and reads once when the owner comes back. A panel that was never marked and
-  loses the stream under it is marked at that moment, because the fallback only polls the panel on screen. Hiding a pane
-  cancels what that pane had in flight, and a hidden pane issues no read at all - neither its list, nor its detail, nor the
-  counts, and not the batch that was already coalesced when the tab was hidden.
+  Inbox panel. The selected detail has exactly **one** reader: the list read re-reads it when it answers, so a commit, a
+  receipt and a cancellation are each one list GET and one detail GET, never two of either - the Tasks detail's own
+  `onSettled` and the cancel path both go through the list read for the same reason. A detail payload this build cannot
+  **parse** is a failed read, not an applied one: it is what `applyDetail` returns `false` for, so the coordinator does not
+  record a detail it never rendered as covered. A **retained panel that is not the shown tab is marked, not read**: it
+  issues nothing on a commit and reads once when the owner comes back. A panel that was never marked and loses the stream
+  under it is marked at that moment, because the fallback only polls the panel on screen. Hiding a pane cancels what that
+  pane had in flight, and a hidden pane issues no read at all - neither its list, nor its detail, nor an expanded Inbox
+  card's **body**, nor the counts, and not the batch that was already coalesced when the tab was hidden.
 - **A pane is not a page, and the page is asked too.** The owner's tab selection survives a switch away from the window, so
   every routine read asks the document as well: the Tasks list and its detail, the retained Inbox panel, the sidebar's
-  counts, and the expanded **Details** transcript - which kept its own 4 s read gated on the pane alone, and is the third
-  place a review found reading behind a hidden document. Hiding either one aborts what is in flight and disarms the timer;
-  showing the document again is the coordinator's foreground catch-up (plus the transcript's own read, because it is the one
-  reader that is not part of the vector). The Inbox panel's **mount** read is gated the same way and runs once, when it is
-  first actually on screen.
+  counts, an expanded Inbox card's body, and the expanded **Details** transcript - which kept its own 4 s read gated on the
+  pane alone, and is the third place a review found reading behind a hidden document. Hiding either one aborts what is in
+  flight and disarms the timer; showing the document again is the coordinator's foreground catch-up (plus the transcript's
+  own read, because it is the one reader that is not part of the vector). The Inbox panel's **mount** read and the Tasks
+  pane's **mount and filter** read are gated the same way: a panel that mounts behind another tab or behind a hidden
+  document dispatches nothing, and its entry read is the one that takes it.
+- **A session that is over reads nothing.** The Tasks pane's mount and filter read asks the sign-in latch and the stream's
+  `403` latch before it dispatches, so a latched refusal never becomes a Tasks GET behind the empty view the shell renders:
+  the effect that re-runs when `ended` flips is the one that used to issue it.
 - **The counts are a reader like any other, and a receipt is a record.** `refresh()` on the sidebar's count reader answers
   whether it published an answer, and the coordinator records a vector as covered only when it did - a badge that never
   updated is a count the vector does not cover. A caller that arrives while a read is on the wire waits for it and shares
   the **one** read taken after it, so the answer it records is newer than its own request and two tabs of the same owner
-  still cost one request.
+  still cost one request. The Inbox panel asks for a counts read only when its **open-item signature** changed (open
+  questions, open reports, and whether the pod reports each list at all): a `notes`-only invalidation re-reads the Inbox and
+  costs no counts GET, where it used to cost one on every read.
 - The rail is always on screen, so its counts still follow the commit - and it reads nothing while the document is hidden.
 - **An omission is not a closure.** `/api/inbox` clips its item list, so an authoritative answer can legitimately leave out an
   open item. A re-read therefore retires a draft, a disclosure choice or a review note only for a card the answer itself
@@ -164,10 +194,14 @@ One coordinator per tab, in `web/features/workspace/events.ts`, created by the s
   activity bridge that would replace it needs its own measured adapter.
 
 A response's **lock** spans its verification. `TaskItemForm` keeps its own guard and the caller's shared per-item
-`pending` flag set until the authoritative read that follows the POST has landed, not until the POST returns: an outcome
-nobody could confirm re-enables nothing before that read, so a second submit cannot race the GET that decides whether the
-item is still open. That one read is the verification and the confirmation (there is no second one), and it is the same
-read the form's four-state story is told from.
+`pending` flag set until an authoritative read has **landed**, not until the POST returns and not merely until a GET was
+dispatched: the caller's verification answers whether its read was applied, and a read that failed, that the pane refused
+because it is not on screen, or that a newer read overtook says nothing about whether the item is still open. On that
+answer the form keeps the lock and retries the read on a bounded backoff (0.5 s, 1 s, 2 s, then 4 s, about twenty seconds)
+while the form is mounted; every retry is the caller's own read, which issues nothing behind a hidden pane or an ended
+session. A locked form whose reads never landed stays locked and says so, because a second submit racing the GET that
+decides the item is the failure this lock exists to prevent. That one read is the verification and the confirmation (there
+is no second one), and it is the same read the form's four-state story is told from.
 
 Receipts keep three records apart. A POST receipt says the answer, review or decline was **recorded** (and, for a Task,
 that its transaction queued the continuation). **Queued** is that receipt's effect or the latest authoritative state, never

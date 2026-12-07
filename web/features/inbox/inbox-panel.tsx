@@ -195,6 +195,7 @@ function InboxCardItem({
   question,
   expanded,
   disabled,
+  readable,
   draft,
   notice,
   review,
@@ -215,6 +216,9 @@ function InboxCardItem({
   question?: Question;
   expanded: boolean;
   disabled: boolean;
+  // Whether this card is allowed to read at all: the panel on screen, the page visible, the session alive. Its body is the
+  // third read a review found behind a hidden tab - it was gated on the disclosure alone.
+  readable: boolean;
   // The answer a Chat question or a Task question is typed into. A Task report's text lives in the review instead.
   draft: string;
   notice: string;
@@ -249,10 +253,11 @@ function InboxCardItem({
   // question's text is its body.
   const report = card.source === "task" && card.kind === "report";
   const composed = composeReview(review);
-  // The item's body is read lazily, only while this card is expanded: a closed card costs nothing. A row from before bodies
+  // The item's body is read lazily, only while this card is expanded and this card is on screen: a closed card costs
+  // nothing, and an expanded one in a tab nobody is looking at costs nothing either. A row from before bodies
   // existed answers with none, and says so in bounded words instead of drawing a blank. Its pictures and diagrams are the
   // note targets the review offers outside the body.
-  const body = useInboxBody({ taskId: taskId ?? "", itemId: card.id, enabled: expanded });
+  const body = useInboxBody({ taskId: taskId ?? "", itemId: card.id, enabled: expanded && readable });
   const targets = bodyTargets(body);
   const bodyView = taskId ? <InboxBodyView itemId={card.id} state={body} taskId={taskId} /> : null;
   const meta = (
@@ -376,6 +381,9 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
   // Keyed by card, so a re-read keeps both: the text the owner typed and the disclosures they opened or closed themselves.
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  // The open-item signature of the last Inbox read. A badge is a count, so a read that changed the notes but not one open
+  // question or report must not cost a counts GET: the review measured exactly that on a notes-only invalidation.
+  const countsKey = useRef<string | undefined>(undefined);
 
   const sequence = useRef(0);
   // State is for rendering; the guard a handler reads is the ref, because two clicks can arrive before a re-render.
@@ -471,7 +479,17 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
       setStatus("");
     }
     setLoading(false);
-    onCountsChanged?.();
+    // The sidebar's badges are an aggregate of open items: a read that moved nothing they count (a note, a re-read of the
+    // same cards) asks for no counts GET. The signature covers both lists *and* whether the pod reports them at all, so a
+    // relay that stops answering for items is still a reason to re-read the count.
+    const key = [
+      inbox.questions === undefined ? "-" : listed.questions.filter((card) => isOpen(card)).length,
+      inbox.taskItems === undefined ? "-" : listed.reports.filter((card) => isOpen(card)).length,
+    ].join(":");
+    if (countsKey.current !== key) {
+      countsKey.current = key;
+      onCountsChanged?.();
+    }
   }, [onCountsChanged, pruneReviewDraft]);
 
   const applyInboxError = useCallback((error: unknown) => {
@@ -717,6 +735,7 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
         onToggle={(open) => toggleCard(card.key, open, defaultOpenKey)}
         onVerify={() => load({ silent: true, background: true })}
         question={card.source === "chat" ? questionsById.get(card.id) : undefined}
+        readable={shown && !ended}
         review={reviewKey ? reviewDrafts.draft(reviewKey) : EMPTY_REVIEW}
         reviewPending={reviewKey ? reviewDrafts.pending(reviewKey) : false}
       />

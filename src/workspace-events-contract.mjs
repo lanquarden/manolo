@@ -68,9 +68,11 @@ export const STREAM_ROTATE_MS = 55_000;
 // The idle heartbeat: about six a minute, so an intermediary sees traffic well inside its own idle deadline and a dead
 // connection is noticed in seconds rather than at the next rotation.
 export const STREAM_HEARTBEAT_MS = 10_000;
-// One pending coalesced vector per subscriber, emitted at most this often. This is the design's **four dirty frames a
-// second per scope**, enforced by the window itself rather than hoped for: a burst of commits is one frame, and no window
-// can deliver more than `1000 / STREAM_DIRTY_WINDOW_MS` frames.
+// One pending coalesced vector per subscriber, emitted at most this often **per subscriber**. This is the design's **four
+// dirty frames a second per scope**, enforced by the window itself rather than hoped for, and the enforcement is a *wire*
+// budget: the stream hub multiplies this window by the number of subscribers of the scope, because a flush writes one frame
+// to every one of them. One tab therefore sees four dirty frames a second, two tabs two each, four tabs one each - four
+// frames a second between them, never four each. See `createStreamHub` in `workspace-events-stream.mjs` for why.
 //
 // It is the **browser-facing** emitter's window (the relay's), because that is where the rate the design bounds is actually
 // emitted. The worker's internal hop is deliberately *not* a second window of the same size: two 250 ms coalescers plus the
@@ -78,8 +80,8 @@ export const STREAM_HEARTBEAT_MS = 10_000;
 // 250 + 250 + 500 chain misses the design's one-second target. The worker coalesces per tick and the relay is the one that
 // turns a burst into at most four frames a second.
 export const STREAM_DIRTY_WINDOW_MS = 250;
-// The most dirty frames one stream (and therefore one scope) may see in a second. Asserted against the window above in the
-// stream test, so the two numbers cannot drift apart.
+// The most dirty frames one **scope** may write to the wire in a second, however many streams it is writing them to.
+// Asserted against the window above in the stream test at one, two and four tabs, so the two numbers cannot drift apart.
 export const STREAM_DIRTY_FRAMES_PER_SECOND = 1000 / STREAM_DIRTY_WINDOW_MS;
 // The worker's own coalescing, on the hop from the store to the relay. A commit already publishes once per transaction, so
 // this only folds the publishes of one tick into one frame; the relay's window above is the rate limit that reaches a tab.

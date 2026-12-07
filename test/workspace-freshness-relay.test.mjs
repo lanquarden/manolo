@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { openRelayStore } from '../src/relay-store.mjs';
 import {
-  MAX_STREAMS_PER_SCOPE, WORKER_EVENTS_PATH, WORKSPACE_EVENTS_PATH, mintEpoch, relayEpoch,
+  MAX_STREAMS_PER_SCOPE, STREAM_DIRTY_FRAMES_PER_SECOND, WORKER_EVENTS_PATH, WORKSPACE_EVENTS_PATH, mintEpoch,
+  relayEpoch,
 } from '../src/workspace-events-contract.mjs';
 import { createRelayEvents } from '../src/workspace-events-relay.mjs';
 import { frameText, readyFrame, dirtyFrame, pingFrame } from '../src/workspace-events-contract.mjs';
@@ -659,3 +660,63 @@ test('two agents are two upstreams, and one agent\'s note never reaches the othe
   tabA.controller.abort(); tabB.controller.abort();
   await tabA.frames.close(); await tabB.frames.close();
 });
+
+test('four real tabs on one relay share the design\'s four dirty frames a second, measured on the wire', {
+  timeout: 60_000,
+}, async t => {
+  // The budget is a *wire* budget: four frames a second per scope, shared by every tab of it. The hub is asserted
+  // deterministically with a fake clock in `test/workspace-freshness-stream.test.mjs`; this is the same number measured over
+  // real sockets - a real relay, a real loopback upstream and four real streaming GETs - with the frames counted as they
+  // arrive and the wall clock measured beside them. A shared runner can stretch a timer, which can only lower the count.
+  const pod = await startPod(t);
+  const relay = await startRelayStream(t, { pod, heartbeatMs: 5_000, rotateMs: 60_000 });
+  const tabs = [];
+  for (let index = 0; index < MAX_STREAMS_PER_SCOPE; index++) {
+    const tab = await relay.open();
+    assert.equal(tab.response.status, 200);
+    assert.equal((await tab.frames.next()).type, 'ready');
+    tabs.push(tab);
+  }
+  assert.equal(pod.subscriptions(), 1, 'four tabs are one upstream');
+
+  // Fifty commits a second for three seconds: forty times the budget the relay is allowed to write.
+  const PUBLISH_WINDOW_MS = 3_000;
+  const startedAt = Date.now();
+  const publisher = setInterval(() => pod.dirty(['tasks'], { tasks: 2, inbox: 2, questions: 3, notes: 0 }), 20);
+  await new Promise(resolve => setTimeout(resolve, PUBLISH_WINDOW_MS));
+  clearInterval(publisher);
+
+  // Drain every tab until it has been quiet for longer than one window, counting the frames that really crossed the wire.
+  const counted = [];
+  for (const tab of tabs) {
+    let dirty = 0;
+    for (;;) {
+      const frame = await tab.frames.next(1_400).catch(() => undefined);
+      if (frame === undefined) break;
+      if (frame.type === 'dirty') dirty += 1;
+      if (frame.type === 'reset') break;
+    }
+    counted.push(dirty);
+  }
+  const elapsedMs = Date.now() - startedAt;
+  const total = counted.reduce((sum, value) => sum + value, 0);
+  const budget = Math.ceil(elapsedMs / 1_000) * STREAM_DIRTY_FRAMES_PER_SECOND;
+  t.diagnostic(JSON.stringify({
+    tabs: countsOf(counted), publishWindowMs: PUBLISH_WINDOW_MS, elapsedMs, framesOnTheWire: total, budget,
+    perSecondOnTheWire: Number((total / (PUBLISH_WINDOW_MS / 1_000)).toFixed(2)),
+  }));
+  assert.ok(total >= 1, `the commits were announced at all (${JSON.stringify(counted)})`);
+  assert.ok(total <= budget,
+    `${total} dirty frames on the wire across ${counted.length} tabs in ${elapsedMs} ms (budget ${budget})`);
+  // And they are shared, not granted per tab: no single tab may exceed the whole scope's budget.
+  for (const [index, dirty] of counted.entries()) {
+    assert.ok(dirty <= Math.ceil(elapsedMs / 1_000) * STREAM_DIRTY_FRAMES_PER_SECOND,
+      `tab ${index} saw ${dirty} frames, inside the scope's own budget`);
+  }
+  for (const tab of tabs) tab.controller.abort();
+  for (const tab of tabs) await tab.frames.close();
+});
+
+function countsOf(values) {
+  return values.map((value, index) => ({ tab: index, frames: value }));
+}

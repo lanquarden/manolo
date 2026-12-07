@@ -153,7 +153,7 @@ export async function startRelay(t, options = {}) {
   const config = join(dataDir, 'relay.json');
   await writeFile(config, JSON.stringify({
     agents: Object.fromEntries(Object.entries(agents).map(([name, url]) => [name, { url, tokenEnv: tokenEnvOf(name) }])),
-    owners, routes: [], inbox: [],
+    owners, routes: [], inbox: options.inbox ?? [],
   }));
   const child = spawn(process.execPath, [relayPath], {
     cwd: app, stdio: ['ignore', 'pipe', 'pipe'],
@@ -177,11 +177,18 @@ export async function startRelay(t, options = {}) {
     assert.equal(child.exitCode, null, logs);
     const port = /web listening on .*:(\d+)/.exec(logs)?.[1];
     return port && `http://127.0.0.1:${port}`;
-  }, 'the relay listener', 40_000);
+  }, "the relay listener", 40_000);
+  // The relay own agent-facing listener is a second server on its own port: `/v1/*` (a peer agent note, a notification)
+  // is answered there and never on the browser own port. A test that plays a peer agent needs it.
+  const internal = await until(() => {
+    assert.equal(child.exitCode, null, logs);
+    const port = /internal listening on .*:(\d+)/.exec(logs)?.[1];
+    return port && `http://127.0.0.1:${port}`;
+  }, "the relay internal listener", 40_000);
   // Registered here rather than only at a test's own drain: a run that fails before it reaches the drain must still take this
   // process down, or the pipe it shares with the test holds the test file open and a failure looks like a hang.
   t.after(() => {
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
   });
-  return { base, logs: () => logs, child };
+  return { base, internal, logs: () => logs, child };
 }

@@ -10,7 +10,7 @@
  * The limits are the design's, in `workspace-events-contract.mjs`:
  *
  *  - one pending coalesced vector per subscriber, at most one dirty frame per window (a burst of commits is one frame,
- *    and the window is the design's four frames a second);
+ *    and the window is the design's four dirty frames a second **on the wire**);
  *  - a heartbeat well inside any plausible intermediary idle window;
  *  - a rotation that ends the stream, so a long-lived tab re-authenticates instead of trusting a cookie nobody can
  *    re-check on an open request;
@@ -62,11 +62,17 @@ export function createStreamRegistry({ maxPerScope, maxTotal }) {
  * One process's open streams. `cursor(scope)` is read at every dirty flush, so what a frame carries is the committed vector
  * at the moment it was written - never a value cached from before a commit.
  *
- * The coalescing window is **per scope**, not per subscriber. One committed change is one flush of that scope's pending
- * topics, written to every stream attached to it: five tabs of one owner therefore receive at most four dirty frames a
- * second **between them**, which is what the design's "at most 4 dirty frames/s per scope" means. A window per subscriber
- * would have been four frames a second each - twenty for five tabs - and would have multiplied both the rate the relay
- * emits and the reads it provokes by the number of tabs the owner happens to have open.
+ * The budget is **four dirty frames a second on the wire, per scope**, and it is shared by every stream attached to that
+ * scope rather than granted to each of them. One committed change is one flush of that scope's pending topics, and a flush
+ * writes to every stream attached to it; so the window is widened by the number of subscribers: one tab flushes every
+ * 250 ms (four frames a second on the wire), two tabs every 500 ms (two flushes, four frames), four tabs every second (one
+ * flush, four frames). A per-subscriber window would have been four frames a second *each* - sixteen on the wire for four
+ * tabs - and would have multiplied both the rate the relay emits and the reads it provokes by the number of tabs the owner
+ * happens to have open.
+ *
+ * The trade-off is deliberate and is the design's own budget read literally: more tabs on one scope means each tab hears
+ * about a commit later (up to one widened window), because the same four frames a second now have to be shared. One tab is
+ * the case the 1 s commit-to-render target is measured against; `docs/workspace-events.md` records both numbers.
  */
 export function createStreamHub({
   maxPerScope, maxTotal, heartbeatMs = STREAM_HEARTBEAT_MS, rotateMs = STREAM_ROTATE_MS,
@@ -80,9 +86,30 @@ export function createStreamHub({
   function scopeState(scope) {
     const existing = scopes.get(scope);
     if (existing) return existing;
-    const created = { pending: new Set(), flush: undefined, armedAt: undefined };
+    const created = { pending: new Set(), flush: undefined };
     scopes.set(scope, created);
     return created;
+  }
+
+  // How many streams one scope has to share its four frames a second with right now.
+  function subscribersOf(scope) {
+    let held = 0;
+    for (const stream of streams) if (stream.scope === scope && !stream.closed) held += 1;
+    return held;
+  }
+
+  // The window one flush of this scope is worth: the design's 250 ms times the number of frames that flush writes, so the
+  // frames that reach the wire in a second stay at four however many tabs are attached.
+  function windowFor(scope) {
+    return dirtyWindowMs * Math.max(1, subscribersOf(scope));
+  }
+
+  // One armed flush per scope, for the window the scope's current fan-out is worth. Re-arming is what keeps a tab that
+  // attaches mid-window from being handed a frame budget that was sized for fewer readers.
+  function armScope(scope) {
+    const state = scopeState(scope);
+    timers.clearTimeout(state.flush);
+    state.flush = timers.setTimeout(() => flushScope(scope), windowFor(scope));
   }
 
   function disarmScope(scope) {
@@ -135,7 +162,6 @@ export function createStreamHub({
     const state = scopes.get(scope);
     if (!state) return;
     state.flush = undefined;
-    state.armedAt = undefined;
     const topics = [...state.pending];
     state.pending.clear();
     if (topics.length === 0) { scopes.delete(scope); return; }
@@ -166,6 +192,9 @@ export function createStreamHub({
       heartbeat: undefined, rotate: undefined,
     };
     streams.add(stream);
+    // A scope that already has a frame armed is worth more now: the window is re-sized for the readers it has, so the four
+    // frames a second this scope may write stay four between the old tabs and this one.
+    if (scopes.get(scope)?.flush !== undefined) armScope(scope);
     // A relay that has not yet heard its worker's own `ready` waits for it (or for a short deadline) before writing the
     // handshake, so the first frame a browser sees carries the committed vector rather than a placeholder. A worker
     // stream passes no `initial` and writes at once.
@@ -203,9 +232,7 @@ export function createStreamHub({
       if (listed.length === 0) return 0;
       const state = scopeState(scope);
       for (const topic of listed) state.pending.add(topic);
-      if (state.flush === undefined) {
-        state.flush = timers.setTimeout(() => flushScope(scope), dirtyWindowMs);
-      }
+      if (state.flush === undefined) armScope(scope);
       let written = 0;
       for (const stream of streams) {
         if (stream.scope !== scope || stream.closed) continue;
