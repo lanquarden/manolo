@@ -963,9 +963,21 @@ test('the Next Conversations browser and optional desktop use the real relay rou
   assert.ok(await run(`document.querySelector('#chat-panel [role="log"]').innerText.includes(${JSON.stringify(notice.text)})`));
   await run(`${viewTask}.click()`);
   assert.equal(await run(`document.querySelector('#tasks-tab').getAttribute('aria-selected')`), 'true');
+  // The detail has one disclosure, not a second Details control. Closed, its summary carries the running operation and the
+  // tail of its recorded output; opening it is what reads the retained transcript and shows the live tool rows in full.
+  const executionDetails = `document.querySelector('#tasks-panel details[data-execution]')`;
+  await wait(`Boolean(${executionDetails})`, 'the detail has no Execution disclosure');
+  assert.equal(await run(`[...document.querySelectorAll('#tasks-panel button')].some(el => el.textContent.trim() === 'Details')`), false,
+    'the detail still carries a separate Details control');
+  const executionSummary = `${executionDetails}.querySelector(':scope > summary')`;
+  await wait(`${executionSummary}.innerText.includes('newest task line')`,
+    'the closed Execution summary did not show the running call output');
+  assert.equal(await run(`${executionDetails}.open`), false);
+  await run(`${executionSummary}.click()`);
+  await wait(`${executionDetails}.open`, 'the Execution disclosure did not open');
   const liveGroup = `document.querySelector('#tasks-panel details.tool-activity')`;
   const liveSummary = `${liveGroup}?.querySelector(':scope > summary')`;
-  await wait(`${liveSummary}?.innerText.includes('newest task line')`, 'running Task tool output did not load');
+  await wait(`Boolean(${liveSummary})`, 'running Task tool output did not load');
   assert.equal(await run(`${liveGroup}.open`), false);
   await wait(`/running · (?:[1-9]\\d*s|\\d+m)/.test(${liveSummary}.innerText)`, 'Task timer did not use the reported tool start time');
   taskOutput += '\nsecond task update';
@@ -979,8 +991,6 @@ test('the Next Conversations browser and optional desktop use the real relay rou
   await wait(`${liveGroup}?.querySelector('[aria-label="Tool output"]')?.innerText.includes('third task update')`, 'open tool details stopped refreshing');
   assert.equal(await run(`${liveTool}.parentElement.open`), true);
 
-  const executionDetails = `[...document.querySelectorAll('#tasks-panel button')].find(el => el.textContent.trim() === 'Details')`;
-  await run(`${executionDetails}.click()`);
   await wait(`document.querySelector('#tasks-panel').innerText.includes('Working on the report')`, 'expanded live execution transcript did not load');
   assert.equal(await run(`document.querySelector('[aria-label="Detailed execution transcript"] .tool-card')`), null,
     'the execution log must not duplicate the live slot as a queued tool');
@@ -1114,11 +1124,15 @@ function tasksFixture({ delegated = false } = {}) {
         const task = [...state.active, ...state.history].find(row => row.id === id);
         if (task && url.searchParams.get('details') === '1') {
           reads.details.push(id);
-          payload = { entries: [{ entryId: 1, role: 'assistant', text: 'Checked the dates.', tools: state.transcript }] };
+          payload = { entries: [{ entryId: 1, role: 'assistant', text: 'Checked the dates.', tools: state.transcript }], ...(state.execution ?? {}) };
         } else if (task) {
           if (url.searchParams.get('live') === '1') reads.live.push(id);
           payload = {
-            task: { ...task, input: 'Do the work.', items: [], progress: [] },
+            task: {
+              ...task, input: 'Do the work.', items: [],
+              progress: state.progress?.[id] ?? [],
+              ...(state.items?.[id] ? { items: state.items[id], activeItem: state.items[id].find(item => item.status === 'open') } : {}),
+            },
             transcript: [{ role: 'user', text: 'Do the work.' }],
             ...(task.status === 'running' && url.searchParams.get('live') === '1' && { live: state.live }),
           };
@@ -1131,11 +1145,19 @@ function tasksFixture({ delegated = false } = {}) {
   return { state, reads, handler };
 }
 
-const historyRows = `document.querySelectorAll('#tasks-panel [aria-label="Task history"] details.task-row')`;
-const cueIn = selector => `${selector}.querySelector(':scope > summary [role="img"]')`;
+const scopeButton = (name) =>
+  `[...document.querySelectorAll('#tasks-panel [aria-label="Task scope"] button')].find(button => button.textContent.trim() === ${JSON.stringify(name)})`;
+const listRows = (scope) =>
+  `document.querySelectorAll('#tasks-panel [aria-label=${JSON.stringify(scope)}] [data-task-id]')`;
+const activeRows = listRows('Active tasks');
+const historyRows = listRows('Task history');
+const rowState = (row) => `(${row}.querySelector('[data-task-state]')?.textContent.trim() ?? '')`;
+const quickSummary = (row) => `${row}.querySelector('details[data-quick-view] > summary')`;
+const rowTitle = (row) => `${row}.querySelector('button')`;
+const cueIn = (row) => `${row}.querySelector('[role="img"]')`;
 const rgb = `(node => { const [r, g, b] = getComputedStyle(node).color.match(/\\d+/g).map(Number); return { r, g, b }; })`;
 
-test('Next Tasks History is one compact line per Task behind a native disclosure that keeps filters, paging, focus and navigation', {
+test('Next Tasks keeps compact Quick-view rows, real filters and paging, and a detail beside or instead of the list', {
   timeout: 90_000,
   skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
 }, async t => {
@@ -1143,10 +1165,10 @@ test('Next Tasks History is one compact line per Task behind a native disclosure
   const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
   const { command, run, security } = await workspaceChromium(t);
   await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
-  await command('Emulation.setDeviceMetricsOverride', { width: 1200, height: 900, deviceScaleFactor: 1, mobile: false });
+  await command('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
   await command('Page.navigate', { url: `${base}/` });
   const wait = async (js, label) => {
-    for (let attempt = 0; attempt < 200; attempt++) {
+    for (let attempt = 0; attempt < 240; attempt++) {
       if (await run(js)) return;
       await sleep(50);
     }
@@ -1154,104 +1176,126 @@ test('Next Tasks History is one compact line per Task behind a native disclosure
   };
   await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'workspace did not load');
   await run(`document.querySelector('#tasks-tab').click()`);
-  await wait(`${historyRows}.length === 2`, 'the first History page did not load');
+  await wait(`${activeRows}.length === 1`, 'the first Active page did not load');
   await wait(`document.querySelector('#tasks-tab [data-badge="running"]')?.textContent.trim() === '1'`,
     'the sidebar did not render the counts only available on the delegated API');
   assert.deepEqual([...new Set(fixture.reads.listPaths)], ['/v2/owner-workspace/tasks']);
 
-  // 1. One line per Task, collapsed, with the recorded state on a cue and the title first.
-  assert.deepEqual(await run(`[...${historyRows}].map(row => row.open)`), [false, false]);
-  assert.deepEqual(await run(`[...${historyRows}].map(row => ${cueIn('row')}.getAttribute('aria-label'))`), ['Done', 'Failed']);
-  assert.deepEqual(await run(`[...${historyRows}].map(row => ${cueIn('row')}.dataset.status)`), ['success', 'failure']);
-  assert.ok(await run(`[...${historyRows}].every(row => row.querySelector(':scope > summary').clientHeight <= 32)`),
-    'a History summary must stay a single line');
-  assert.match(await run(`${historyRows}[0].querySelector(':scope > summary').innerText`), /Old report[\s\S]*Done[\s\S]*review · 2026-01-02/);
-  // A worker-authored title is a text node: the row renders the characters, never the markup.
-  assert.equal(await run(`${historyRows}[1].querySelector(':scope > summary span.truncate').textContent`), 'Lease <b>draft</b>');
-  assert.equal(await run(`Boolean(${historyRows}[1].querySelector(':scope > summary b'))`), false);
-  // Nothing is fetched for a row that has not been opened: only the list read so far.
+  // 1. The Active row is compact: title, ledger state badge, Blueprint and one activity line, with Quick view closed and no
+  //    detail read for it. History is a scope, not a second read: the same document already carries it.
+  assert.equal(await run(`[...${activeRows}].map(row => row.querySelector('details[data-quick-view]').open).join()`), 'false');
+  assert.match(await run(rowState(`${activeRows}[0]`)), /Running/);
+  assert.match(await run(`${activeRows}[0].innerText`), /review[\s\S]*Latest progress: Read three of five pages/);
   assert.deepEqual(fixture.reads.details, []);
+  assert.deepEqual(fixture.reads.live, []);
 
-  // 2. The summary is the disclosure's own control: Enter opens it, Space closes it, and the details are the ledger's meta.
-  const firstSummary = `${historyRows}[0].querySelector(':scope > summary')`;
-  await run(`${firstSummary}.focus()`);
-  assert.equal(await run(`document.activeElement === ${firstSummary}`), true);
+  // 2. Quick view is the native, read-free disclosure: Enter expands facts the row already carries, Space folds it again.
   const key = async (type, name, code, virtualKeyCode) => command('Input.dispatchKeyEvent', {
     type, key: name, code, windowsVirtualKeyCode: virtualKeyCode, nativeVirtualKeyCode: virtualKeyCode,
     ...(type === 'keyDown' && { text: name.length === 1 ? name : '\r' }),
   });
+  const activeQuick = `${activeRows}[0].querySelector('details[data-quick-view]')`;
+  await run(`${quickSummary(`${activeRows}[0]`)}.focus()`);
   await key('keyDown', 'Enter', 'Enter', 13);
   await key('keyUp', 'Enter', 'Enter', 13);
-  await wait(`${historyRows}[0].open`, 'Enter on the summary did not open the row');
-  const firstBody = await run(`${historyRows}[0].innerText`);
-  for (const line of ['Status: Done', 'Blueprint: review', 'Outcome: Sent the summary.', 'View task']) {
-    assert.ok(firstBody.includes(line), `the open row is missing ${line}: ${firstBody}`);
+  await wait(`${activeQuick}.open`, 'Enter on Quick view did not open it');
+  const quickText = await run(`${activeQuick}.innerText`);
+  for (const line of ['Latest progress:', 'Read three of five pages', 'Blueprint: review', 'Open task']) {
+    assert.ok(quickText.includes(line), `the open Quick view is missing ${line}: ${quickText}`);
   }
+  // Reading the facts made no request: no detail, no live read, no extra list read.
+  assert.deepEqual(fixture.reads.details, []);
+  assert.deepEqual(fixture.reads.live, []);
   await key('keyDown', ' ', 'Space', 32);
   await key('keyUp', ' ', 'Space', 32);
-  await wait(`!${historyRows}[0].open`, 'Space on the summary did not close the row');
-  // Reaching the details read nothing: the transcript still needs its own explicit request.
+  await wait(`!${activeQuick}.open`, 'Space on Quick view did not close it');
+
+  // 3. History is its own scope, with the ledger's own filter and paging.
+  await run(`${scopeButton('History')}.click()`);
+  await wait(`${historyRows}.length === 2`, 'the first History page did not load');
+  assert.deepEqual(await run(`[...${historyRows}].map(row => ${rowState('row')})`), ['Done', 'Failed']);
+  assert.match(await run(`${historyRows}[0].innerText`), /Old report[\s\S]*review[\s\S]*Outcome: Sent the summary/);
+  // A worker-authored title is a text node: the row renders the characters, never the markup.
+  assert.equal(await run(`${historyRows}[1].querySelectorAll('button')[0].textContent`), 'Lease <b>draft</b>');
+  assert.equal(await run(`Boolean(${historyRows}[1].querySelector('b'))`), false);
   assert.deepEqual(fixture.reads.details, []);
 
-  // 3. The relay still filters and pages History; the disclosure does not turn the list into a client-side view.
-  const statusSelect = `document.querySelectorAll('#tasks-panel select')[0]`;
-  await run(`${statusSelect}.value = 'failed'; ${statusSelect}.dispatchEvent(new Event('change', { bubbles: true }))`);
+  const filterSelect = (name) =>
+    `[...document.querySelectorAll('#tasks-panel [aria-label="Task filters"] select')].find(select => select.closest('label').textContent.includes(${JSON.stringify(name)}))`;
+  await run(`(() => { const select = ${filterSelect('Status')}; select.value = 'failed'; select.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
   await wait(`${historyRows}.length === 1`, 'the failed filter did not narrow History');
   assert.equal(fixture.reads.lists.at(-1).status, 'failed');
-  assert.equal(await run(`${historyRows}[0].innerText.includes('The model request failed.')`), false, 'a collapsed row does not show the failure text');
-  assert.equal(await run(`${cueIn(`${historyRows}[0]`)}.dataset.status`), 'failure');
-  await run(`${statusSelect}.value = 'history'; ${statusSelect}.dispatchEvent(new Event('change', { bubbles: true }))`);
+  assert.equal(await run(rowState(`${historyRows}[0]`)), 'Failed');
+  await run(`(() => { const select = ${filterSelect('Status')}; select.value = 'history'; select.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
   await wait(`${historyRows}.length === 2`, 'clearing the filter did not restore the first page');
-  const loadMore = `[...document.querySelectorAll('#tasks-panel button')].find(button => button.textContent.trim() === 'Load more')`;
+  await run(`(() => { const select = ${filterSelect('Blueprint')}; select.value = 'review'; select.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+  let blueprintApplied = false;
+  for (let attempt = 0; attempt < 120 && !blueprintApplied; attempt++) {
+    blueprintApplied = fixture.reads.lists.at(-1)?.blueprint === 'review';
+    if (!blueprintApplied) await sleep(50);
+  }
+  assert.equal(blueprintApplied, true, 'the Blueprint filter did not reach the ledger');
+  await run(`(() => { const select = ${filterSelect('Blueprint')}; select.value = ''; select.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+  await wait(`${historyRows}.length === 2`, 'clearing the Blueprint filter did not restore the first page');
+  const loadMore = `[...document.querySelectorAll('#tasks-panel button')].find(button => button.textContent.trim() === 'Load more history')`;
   await run(`${loadMore}.click()`);
-  await wait(`${historyRows}.length === 4`, 'Load more did not append the next History page');
+  await wait(`${historyRows}.length === 4`, 'Load more history did not append the next page');
+  await wait(`document.querySelectorAll('#tasks-panel [aria-label="Task history"] [data-task-id]').length === 4`, 'the appended rows settled');
   assert.equal(fixture.reads.lists.at(-1).cursor, '2');
-  assert.equal(await run(`${loadMore} === undefined`), true, 'the last page keeps no Load more button');
-  assert.deepEqual(await run(`[...${historyRows}].map(row => ${cueIn('row')}.dataset.status)`),
-    ['success', 'failure', 'cancelled', 'success']);
+  assert.equal(await run(`${loadMore} === undefined`), true, 'the last page keeps no Load more control');
 
-  // 4. A narrow viewport keeps the row to one line and a long title truncates instead of widening the panel.
+  // 4. A narrow viewport keeps the panel inside the viewport: a long title wraps, the activity line truncates, and no
+  //    horizontal scrollbar appears.
   await command('Emulation.setDeviceMetricsOverride', { width: 360, height: 720, deviceScaleFactor: 1, mobile: true });
-  const longTitle = `${historyRows}[3].querySelector(':scope > summary span.truncate')`;
+  const longTitle = `${historyRows}[3].querySelectorAll('button')[0]`;
   assert.ok(await run(`document.documentElement.scrollWidth <= innerWidth`), 'a long title made the phone layout overflow');
-  assert.equal(await run(`getComputedStyle(${longTitle}).textOverflow`), 'ellipsis');
-  assert.ok(await run(`${longTitle}.scrollWidth > ${longTitle}.clientWidth`), 'the long title was not truncated');
-  assert.equal(await run(`${historyRows}[3].querySelector(':scope > summary').innerText.includes('review')`), false,
-    'the Blueprint yields to the title on a phone');
-  assert.ok(await run(`${historyRows}[3].querySelector(':scope > summary').innerText.includes('Done')`),
-    'the state word stays on a phone');
-  await command('Emulation.setDeviceMetricsOverride', { width: 1200, height: 900, deviceScaleFactor: 1, mobile: false });
+  assert.notEqual(await run(`getComputedStyle(${longTitle}).whiteSpace`), 'nowrap', 'a long title must wrap, not widen the row');
+  assert.equal(await run(`getComputedStyle(${rowTitle(`${historyRows}[3]`)}).textOverflow`), 'clip');
+  const activityLine = `${historyRows}[3].querySelector('[title]')`;
+  assert.equal(await run(`getComputedStyle(${activityLine}).textOverflow`), 'ellipsis');
+  await command('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
 
-  // 5. A background poll refreshes the row that changed and leaves an open, focused row exactly where it was.
-  await run(`${historyRows}[2].querySelector(':scope > summary').click()`);
-  await run(`${historyRows}[2].querySelector(':scope > summary').focus()`);
+  // 5. A background read refreshes a changed row and leaves an open, focused Quick view exactly where it was.
+  await run(`${quickSummary(`${historyRows}[2]`)}.click()`);
+  await run(`${quickSummary(`${historyRows}[2]`)}.focus()`);
   await run(`window.focusedRow = ${historyRows}[2]; true`);
-  assert.equal(await run(`window.focusedRow.open`), true);
+  assert.equal(await run(`window.focusedRow.querySelector('details[data-quick-view]').open`), true);
   const readsBeforePoll = fixture.reads.lists.length;
   fixture.state.history[0].title = 'Old report, renamed';
   await wait(`document.querySelector('#tasks-panel [aria-label="Task history"]').innerText.includes('Old report, renamed')`,
-    'the background poll did not pick up the changed row');
+    'the background read did not pick up the changed row');
   assert.ok(fixture.reads.lists.length > readsBeforePoll, 'the refresh has to be a real list read');
-  assert.equal(await run(`${historyRows}[2] === window.focusedRow`), true, 'the focused row was rebuilt by the poll');
-  assert.equal(await run(`window.focusedRow.open`), true, 'the poll closed the row the owner opened');
-  assert.equal(await run(`document.activeElement === window.focusedRow.querySelector(':scope > summary')`), true,
-    'the poll moved focus away from the row');
+  assert.equal(await run(`${historyRows}[2] === window.focusedRow`), true, 'the read rebuilt the focused row');
+  assert.equal(await run(`window.focusedRow.querySelector('details[data-quick-view]').open`), true, 'the read closed the Quick view the owner opened');
+  assert.equal(await run(`document.activeElement === ${quickSummary('window.focusedRow')}`), true,
+    'the read moved focus away from the row');
   assert.deepEqual(fixture.reads.details, []);
 
-  // 6. A collapsed row still leads into its Task, and Back returns to the same list.
-  await run(`[...${historyRows}[2].querySelectorAll('button')].find(button => button.textContent.trim() === 'View task').click()`);
-  await wait(`document.querySelector('#tasks-panel h2')?.textContent === 'Moving date'`, 'View task did not open the Task');
-  assert.equal(await run(`document.querySelector('#tasks-panel h2 [role="img"]').getAttribute('aria-label')`), 'Cancelled');
+  // 6. A row leads into its Task; Back returns to the same list and puts focus back on the row that was open.
+  await run(`[...${historyRows}[2].querySelectorAll('button')].find(button => button.textContent.trim() === 'Open task').click()`);
+  await wait(`document.querySelector('#tasks-panel [data-task-heading]')?.textContent === 'Moving date'`,
+    'Open task did not open the Task');
+  assert.match(await run(`document.querySelector('#tasks-panel [data-detail-state]').textContent`), /Cancelled/);
+  assert.ok(await run(`document.querySelector('#tasks-panel [aria-label="Recorded activity"]').innerText.includes('Task created')`),
+    'the detail did not show recorded activity');
+  assert.equal(await run(`Boolean(document.querySelector('#tasks-panel details[data-execution]'))`), true,
+    'the detail has no single Execution disclosure');
+  assert.equal(await run(`document.querySelectorAll('#tasks-panel details[data-execution]').length`), 1,
+    'the detail must show exactly one Execution disclosure');
+  const cancelButton = `[...document.querySelectorAll('#tasks-panel button')].find(button => button.textContent.trim() === 'Cancel task')`;
+  assert.equal(await run(`${cancelButton} === undefined`), true, 'a terminal Task offers no Cancel control');
   await run(`[...document.querySelectorAll('#tasks-panel button')].find(button => button.textContent.trim() === 'Back to tasks').click()`);
   await wait(`Boolean(document.querySelector('#tasks-panel [aria-label="Task history"]'))`, 'Back did not return to the list');
+  await wait(`document.activeElement === ${quickSummary(`${historyRows}[2]`)} || document.activeElement === ${rowTitle(`${historyRows}[2]`)}`,
+    'Back did not restore focus to the row that was open');
 
-  // 7. The existing deep link still works: a recorded notice opens its Task even when its row is collapsed off the page.
+  // 7. The existing deep link still works: a recorded notice opens its Task even when its row is off the page.
   await run(`document.querySelector('#chat-tab').click()`);
   const noticeButton = `[...document.querySelectorAll('#chat-panel button')].find(button => button.textContent.trim() === 'View task')`;
   await wait(`Boolean(${noticeButton})`, 'the worker Task notice never reached Chat');
   await run(`${noticeButton}.click()`);
   assert.equal(await run(`document.querySelector('#tasks-tab').getAttribute('aria-selected')`), 'true');
-  await wait(`document.querySelector('#tasks-panel h2')?.textContent === 'Moving date'`, 'the notice did not open its Task');
+  await wait(`document.querySelector('#tasks-panel [data-task-heading]')?.textContent === 'Moving date'`, 'the notice did not open its Task');
   assert.deepEqual(security, []);
 });
 
@@ -1265,7 +1309,7 @@ test('Task rows and tool summaries share one status cue with accessible labels a
   await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
   await command('Page.navigate', { url: `${base}/` });
   const wait = async (js, label) => {
-    for (let attempt = 0; attempt < 200; attempt++) {
+    for (let attempt = 0; attempt < 240; attempt++) {
       if (await run(js)) return;
       await sleep(50);
     }
@@ -1273,25 +1317,37 @@ test('Task rows and tool summaries share one status cue with accessible labels a
   };
   await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'workspace did not load');
   await run(`document.querySelector('#tasks-tab').click()`);
+  await run(`${scopeButton('History')}.click()`);
   await wait(`${historyRows}.length === 2`, 'History did not fall back on the legacy worker');
   assert.deepEqual([...new Set(fixture.reads.listPaths)], ['/v1/tasks']);
 
-  // 1. Task rows: a green check for a recorded success and a red cross for a failure, each with its own label.
-  const doneCue = `${historyRows}[0].querySelector(':scope > summary [role="img"]')`;
-  const failedCue = `${historyRows}[1].querySelector(':scope > summary [role="img"]')`;
+  // 1. Task rows: a green check for a recorded success and a red cross for a failure, each with its own label and the same
+  //    visible state word.
+  const doneCue = cueIn(`${historyRows}[0]`);
+  const failedCue = cueIn(`${historyRows}[1]`);
   const doneColour = await run(`${rgb}(${doneCue}.querySelector('svg'))`);
   assert.ok(doneColour.g > doneColour.r && doneColour.g > doneColour.b, `success is not green: ${JSON.stringify(doneColour)}`);
   const failedColour = await run(`${rgb}(${failedCue}.querySelector('svg'))`);
   assert.ok(failedColour.r > failedColour.g && failedColour.r > failedColour.b, `failure is not red: ${JSON.stringify(failedColour)}`);
   assert.equal(await run(`${doneCue}.getAttribute('aria-label')`), 'Done');
   assert.equal(await run(`${failedCue}.getAttribute('aria-label')`), 'Failed');
+  assert.equal(await run(rowState(`${historyRows}[0]`)), 'Done');
+  assert.equal(await run(rowState(`${historyRows}[1]`)), 'Failed');
 
-  // 2. The running Task's live round: a pulsing orange hollow circle while a call is in flight, and queued/waiting kept apart.
+  // 2. The running Task's live round inside the one Execution disclosure: a pulsing orange hollow circle while a call is in
+  //    flight, and queued/waiting kept apart.
+  await run(`${scopeButton('Active')}.click()`);
+  await wait(`${activeRows}.length === 1`, 'the Active row did not come back');
   await run(`[...document.querySelectorAll('#tasks-panel button')].find(button => button.textContent.trim() === 'Summarize the lease').click()`);
+  const execution = `document.querySelector('#tasks-panel details[data-execution]')`;
+  await wait(`Boolean(${execution})`, 'the running Task never showed its Execution disclosure');
+  assert.equal(await run(`${execution}.open`), false);
+  // Opening the disclosure is the only read: the detailed transcript, and with it the retained tool rows.
+  await run(`${execution}.querySelector(':scope > summary').click()`);
+  await wait(`${execution}.open`, 'the Execution disclosure did not open');
   const liveGroup = `document.querySelector('#tasks-panel details.tool-activity')`;
   await wait(`Boolean(${liveGroup})`, 'the running Task never showed its live tool round');
-  const headingCue = `document.querySelector('#tasks-panel h2 [role="img"]')`;
-  assert.equal(await run(`${headingCue}.getAttribute('aria-label')`), 'Running');
+  assert.match(await run(`document.querySelector('#tasks-panel [data-detail-state]').textContent`), /Running/);
   assert.equal(await run(`${liveGroup}.querySelector(':scope > summary [role="img"]').dataset.status`), 'running');
   const liveCards = `${liveGroup}.querySelectorAll('details.tool-card')`;
   assert.deepEqual(await run(`[...${liveCards}].map(card => card.querySelector('summary [role="img"]').dataset.status)`),
@@ -1316,10 +1372,11 @@ test('Task rows and tool summaries share one status cue with accessible labels a
     'reduced motion must keep the mark, only stop the animation');
   await command('Emulation.setEmulatedMedia', { features: [] });
 
-  // 4. The settled transcript uses the same cue: a succeeded and a failed card behind one round mark.
-  await run(`[...document.querySelectorAll('#tasks-panel button')].find(button => button.textContent.trim() === 'Details').click()`);
+  // 4. The settled transcript uses the same cue, inside the same disclosure: a succeeded and a failed card behind one round
+  //    mark. There is no second Details control.
+  await wait(`Boolean(document.querySelector('[aria-label="Detailed execution transcript"] details.tool-activity'))`,
+    'opening Execution did not load the detailed transcript');
   const transcript = `document.querySelector('[aria-label="Detailed execution transcript"] details.tool-activity')`;
-  await wait(`Boolean(${transcript})`, 'expanding Details did not load the detailed transcript');
   assert.deepEqual(fixture.reads.details, ['5'.repeat(32)]);
   assert.deepEqual(await run(`[...${transcript}.querySelectorAll('details.tool-card summary [role="img"]')].map(cue => cue.dataset.status)`),
     ['success', 'failure']);
@@ -1327,6 +1384,199 @@ test('Task rows and tool summaries share one status cue with accessible labels a
     ['Succeeded', 'Failed']);
   assert.equal(await run(`${transcript}.querySelector(':scope > summary [role="img"]').dataset.status`), 'failure');
   assert.equal(await run(`${transcript}.querySelector(':scope > summary [role="img"]').getAttribute('aria-label')`), 'Tool round: Failed');
+  assert.equal(await run(`[...document.querySelectorAll('#tasks-panel button')].some(button => button.textContent.trim() === 'Details')`), false,
+    'the detail still carries a second Details control');
+  assert.deepEqual(security, []);
+});
+
+// The redesign's interaction details the two checks above do not cover: the one-activity vocabulary on rows, the real
+// Timeline and its "Show more", the compact recorded metrics inside the one Execution disclosure, and the phone drill-in
+// (list hidden, filters out of the tab order, Back restoring the list's focus and position).
+test('Next Tasks names real states, shows recorded activity once, and drills in on a phone without horizontal scroll', {
+  timeout: 90_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  const fixture = tasksFixture({ delegated: true });
+  const running = fixture.state.active[0];
+  const waiting = {
+    id: '6'.repeat(32), title: 'Prepare the sample export', status: 'waiting', scheduled: false,
+    blueprint: { id: 'release' }, createdAt: '2026-01-07T08:00:00.000Z',
+    inboxItem: { id: 'a'.repeat(32), kind: 'question', title: 'Which locale should be the default?', status: 'open' },
+  };
+  const blocked = {
+    id: '7'.repeat(32), title: 'Verify workspace recovery', status: 'running', scheduled: false,
+    blueprint: { id: 'verification' }, createdAt: '2026-01-07T09:00:00.000Z',
+    blocked: 'The task worktree is missing. Restore it before checks can continue.',
+  };
+  const scheduled = {
+    id: '8'.repeat(32), title: 'Record the next baseline', status: 'queued', scheduled: true,
+    notBefore: '2026-12-31T16:00:00.000Z', blueprint: { id: 'verification' }, createdAt: '2026-01-07T10:00:00.000Z',
+  };
+  fixture.state.active.push(waiting, blocked, scheduled);
+  fixture.state.progress = {
+    [running.id]: Array.from({ length: 14 }, (_, index) => ({
+      note: `Recorded note ${index + 1}`,
+      at: new Date(Date.UTC(2026, 0, 1, 12, 0) - index * 60_000).toISOString(),
+    })),
+  };
+  fixture.state.items = {
+    [running.id]: [{
+      id: 'b'.repeat(32), kind: 'question', title: 'Which day?', status: 'answered',
+      createdAt: '2026-01-01T09:00:00.000Z', respondedAt: '2026-01-01T10:00:00.000Z',
+      deliveredAt: '2026-01-01T10:05:00.000Z',
+    }],
+  };
+  fixture.state.execution = {
+    usage: { input: 18_600, output: 1_800, cacheRead: 5_200, cacheWrite: 800 },
+    context: { tokens: 195_000, window: 500_000 },
+  };
+  const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
+  const { command, run, security } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  await command('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+  await command('Page.navigate', { url: `${base}/` });
+  const wait = async (js, label) => {
+    for (let attempt = 0; attempt < 240; attempt++) {
+      if (await run(js)) return;
+      await sleep(50);
+    }
+    assert.fail(label);
+  };
+  const rowOf = (id) => `document.querySelector('#tasks-panel [aria-label="Active tasks"] [data-task-id="${id}"]')`;
+  const badgeOf = (row) => `${row}.querySelector('[data-task-state]').textContent.trim()`;
+  const filterSelect = (name) =>
+    `[...document.querySelectorAll('#tasks-panel [aria-label="Task filters"] select')].find(select => select.closest('label').textContent.includes(${JSON.stringify(name)}))`;
+  const setFilter = (name, value) =>
+    `(() => { const select = ${filterSelect(name)}; select.value = ${JSON.stringify(value)}; select.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`;
+  const key = async (type, name, code, virtualKeyCode) => command('Input.dispatchKeyEvent', {
+    type, key: name, code, windowsVirtualKeyCode: virtualKeyCode, nativeVirtualKeyCode: virtualKeyCode,
+    ...(type === 'keyDown' && { text: name.length === 1 ? name : '\r' }),
+  });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'workspace did not load');
+  await run(`document.querySelector('#tasks-tab').click()`);
+  await wait(`${activeRows}.length === 4`, 'the first Active page did not load');
+
+  // 1. The badge is the ledger's word: scheduled is not queued, a blocked Task is still running, and a waiting Task only
+  //    claims "Waiting for input" because an open owner question is on the row.
+  assert.equal(await run(badgeOf(rowOf(waiting.id))), 'Waiting for input');
+  assert.match(await run(badgeOf(rowOf(blocked.id))), /Running\s*Blocked/);
+  assert.equal(await run(badgeOf(rowOf(scheduled.id))), 'Scheduled');
+  assert.equal(await run(badgeOf(rowOf(running.id))), 'Running');
+  // One activity line by precedence, with the owner question winning over the row's other fields.
+  assert.match(await run(`${rowOf(waiting.id)}.innerText`), /Owner question: Which locale should be the default\?/);
+  assert.match(await run(`${rowOf(blocked.id)}.innerText`), /Blocker: The task worktree is missing/);
+  assert.match(await run(`${rowOf(scheduled.id)}.innerText`), /Scheduled: Scheduled for /);
+  assert.match(await run(`${rowOf(running.id)}.innerText`), /Latest progress: Read three of five pages/);
+
+  // 2. Active narrows the loaded rows locally: Running includes the blocked Task, Scheduled excludes plain queued work, and
+  //    no filter keystroke or change starts a list read.
+  const readsBeforeFilters = fixture.reads.lists.length;
+  await run(setFilter('Status', 'running'));
+  await wait(`${activeRows}.length === 2`, 'the Running filter did not include the blocked Task');
+  await run(setFilter('Status', 'scheduled'));
+  await wait(`${activeRows}.length === 1`, 'the Scheduled filter did not narrow to scheduled work');
+  assert.equal(fixture.reads.lists.length, readsBeforeFilters, 'an Active filter narrowed loaded rows without a read');
+  await run(setFilter('Status', 'all'));
+  await wait(`${activeRows}.length === 4`, 'All active did not restore the rows');
+  await run(`(() => {
+    const input = document.querySelector('#tasks-panel input[type="search"]');
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setValue.call(input, 'baseline');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`);
+  await wait(`${activeRows}.length === 1`, 'the loaded-title search did not narrow the rows');
+  assert.equal(fixture.reads.lists.length, readsBeforeFilters, 'searching loaded Active titles is local');
+  await run(`(() => {
+    const input = document.querySelector('#tasks-panel input[type="search"]');
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setValue.call(input, '');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`);
+  await wait(`${activeRows}.length === 4`, 'clearing the search did not restore the rows');
+  assert.deepEqual(fixture.reads.details, []);
+
+  // 3. Quick view is read-free on the waiting row too: the owner question and the facts, and no detail read.
+  await run(`${quickSummary(rowOf(waiting.id))}.click()`);
+  await wait(`${rowOf(waiting.id)}.querySelector('details[data-quick-view]').open`, 'the Quick view did not open');
+  const quickText = await run(`${rowOf(waiting.id)}.innerText`);
+  assert.match(quickText, /Owner question: Which locale should be the default\?/);
+  assert.match(quickText, /Blueprint: release/);
+  assert.deepEqual(fixture.reads.details, []);
+
+  // 4. Finished work is its own scope, reached from the Active header.
+  await run(`[...document.querySelectorAll('#tasks-panel button')].find(button => button.textContent.trim() === 'Search finished tasks').click()`);
+  await wait(`${historyRows}.length === 2`, 'Search finished tasks did not open History');
+  assert.equal(await run(`document.querySelector('#tasks-panel [aria-label="Task scope"] [aria-current="page"]').textContent.trim()`), 'History');
+  await run(`${scopeButton('Active')}.click()`);
+  await wait(`${activeRows}.length === 4`, 'the Active list did not come back after History');
+
+  // 5. The detail: Timeline is recorded activity with a 12-row first view and Show more without a read; Execution is the one
+  //    disclosure, with the compact metrics; Cancel comes after it.
+  await run(`[...${activeRows}[0].querySelectorAll('button')].find(button => button.textContent.trim() === 'Summarize the lease').click()`);
+  await wait(`document.querySelector('#tasks-panel [data-task-heading]')?.textContent === 'Summarize the lease'`, 'the Task did not open');
+  assert.notEqual(await run(`getComputedStyle(document.querySelector('#tasks-panel [data-task-list-pane]')).display`), 'none',
+    'at 1280 the list stays beside the selected detail');
+  assert.equal(await run(`document.querySelectorAll('#tasks-panel [aria-label="Recorded activity"] li').length`), 12,
+    'the first Timeline view is 12 recorded rows');
+  const detailReadsBeforeMore = fixture.reads.details.length;
+  await run(`[...document.querySelectorAll('#tasks-panel button')].find(button => button.textContent.trim() === 'Show more recorded activity').click()`);
+  await wait(`document.querySelectorAll('#tasks-panel [aria-label="Recorded activity"] li').length === 18`,
+    'Show more did not reveal every recorded row already in the projection');
+  assert.equal(fixture.reads.details.length, detailReadsBeforeMore, 'Show more fetched nothing');
+  const timelineText = await run(`document.querySelector('#tasks-panel [aria-label="Recorded activity"]').innerText`);
+  for (const line of ['Task created', 'Question opened', 'Question answered', 'Answer delivered', 'Recorded note 1']) {
+    assert.ok(timelineText.includes(line), `the Timeline is missing ${line}: ${timelineText}`);
+  }
+  assert.ok(timelineText.indexOf('Recorded note 1') < timelineText.indexOf('Recorded note 14'),
+    'the Timeline is newest first');
+  const execution = `document.querySelector('#tasks-panel details[data-execution]')`;
+  await wait(`Boolean(${execution})`, 'the Execution disclosure is missing');
+  assert.equal(await run(`document.querySelectorAll('#tasks-panel details[data-execution]').length`), 1,
+    'exactly one Execution disclosure');
+  assert.equal(await run(`[...document.querySelectorAll('#tasks-panel button')].some(button => button.textContent.trim() === 'Details')`), false,
+    'there is no separate Details control');
+  await run(`${execution}.querySelector(':scope > summary').focus()`);
+  await key('keyDown', 'Enter', 'Enter', 13);
+  await key('keyUp', 'Enter', 'Enter', 13);
+  await wait(`${execution}.open`, 'Enter did not open the Execution disclosure');
+  await wait(`document.querySelector('#tasks-panel [aria-label="Detailed execution transcript"]')?.innerText.includes('Checked the dates.')`,
+    'the retained transcript did not load');
+  const executionText = await run(`${execution}.querySelector(':scope > summary').innerText`);
+  for (const metric of ['↑24.6k', '↓1.8k', '39%/500k']) {
+    assert.ok(executionText.includes(metric), `the Execution summary is missing ${metric}: ${executionText}`);
+  }
+  assert.equal(await run(`Boolean(document.querySelector('#tasks-panel details[data-execution] [aria-label="Detailed execution transcript"] [aria-label="Total input 24600 tokens"]'))`), false,
+    'the open body must not repeat the compact metrics');
+  const cancelAfterExecution = await run(`(() => {
+    const button = [...document.querySelectorAll('#tasks-panel button')].find(node => node.textContent.trim() === 'Cancel task');
+    return Boolean(button) && Boolean(${execution}.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING);
+  })()`);
+  assert.equal(cancelAfterExecution, true, 'Cancel must come after Execution');
+
+  // 6. The phone is a drill-in: the list and its filters leave the surface, nothing scrolls sideways, and Back restores the
+  //    list's focus and position with 44px controls.
+  await command('Emulation.setDeviceMetricsOverride', { width: 420, height: 900, deviceScaleFactor: 1, mobile: true });
+  assert.ok(await run(`document.documentElement.scrollWidth <= innerWidth`), 'the phone detail overflows horizontally');
+  assert.equal(await run(`document.querySelector('#tasks-panel [aria-label="Task filters"]').offsetParent === null`), true,
+    'the list filters stay in the detail tab order on a phone');
+  assert.equal(await run(`getComputedStyle(document.querySelector('#tasks-panel [data-task-list-pane]')).display`), 'none',
+    'the list stays on screen beside the phone detail');
+  await run(`[...document.querySelectorAll('#tasks-panel button')].find(button => button.textContent.trim() === 'Back to tasks').click()`);
+  await wait(`${activeRows}.length === 4`, 'Back did not return to the list');
+  await wait(`document.activeElement?.textContent.trim() === 'Summarize the lease'`, 'Back did not restore focus to the row');
+  assert.equal(await run(`document.querySelector('#tasks-panel [aria-label="Task filters"]').offsetParent !== null`), true,
+    'the filters are back with the list');
+  assert.ok(await run(`document.documentElement.scrollWidth <= innerWidth`), 'the phone list overflows horizontally');
+  for (const control of ['#tasks-panel [aria-label="Task filters"] select', '#tasks-panel [aria-label="Task filters"] input[type="search"]']) {
+    const height = await run(`document.querySelector(${JSON.stringify(control)}).getBoundingClientRect().height`);
+    assert.ok(height >= 44, `a phone filter control is shorter than 44px: ${control} (${height}px)`);
+  }
+  assert.ok(await run(`[...document.querySelectorAll('#tasks-panel [aria-label="Task scope"] button')].every(button => button.getBoundingClientRect().height >= 44)`),
+    'a phone scope control is shorter than 44px');
+  assert.ok(await run(`${quickSummary(`${activeRows}[0]`)}.getBoundingClientRect().height >= 24`),
+    'a row Quick view target is smaller than 24px');
   assert.deepEqual(security, []);
 });
 

@@ -16,7 +16,7 @@ export type TaskStatus = (typeof TASK_STATUSES)[number];
 export const TASK_STATUS_LABEL: Record<TaskStatus, string> = {
   queued: "Queued",
   running: "Running",
-  waiting: "Waiting for input",
+  waiting: "Waiting",
   done: "Done",
   failed: "Failed",
   cancelled: "Cancelled",
@@ -415,15 +415,6 @@ export async function readTaskExecution(
   if (!signal.aborted) settle(result);
 }
 
-// The legacy groups: a scheduled Task is a queued row whose not-before is still ahead, not a second state.
-export type TaskGroup = "scheduled" | "queued" | "running" | "waiting";
-
-export function taskGroup(task: TaskSummary): TaskGroup | undefined {
-  if (task.status === "queued") return task.scheduled ? "scheduled" : "queued";
-  if (task.status === "running" || task.status === "waiting") return task.status;
-  return undefined;
-}
-
 export function blueprintLabel(task: { blueprint?: TaskBlueprint }): string {
   return task.blueprint?.id ?? "No blueprint";
 }
@@ -438,14 +429,227 @@ export function formatTime(value: string | undefined): string {
   return Number.isNaN(date.getTime()) ? "" : date.toLocaleString();
 }
 
-// The metadata a compact History row shows after its status word: which Blueprint, and the date it last changed. The state
-// is on the row's own cue, so it is not repeated here; absent fields are skipped rather than rendered as placeholders. The
-// date is the ledger's own ISO timestamp, so this does not depend on the browser's locale.
-export function taskSummaryMeta(task: TaskSummary): string {
-  const changed = task.updatedAt ?? task.createdAt;
-  return [blueprintLabel(task), changed ? changed.slice(0, 10) : ""]
-    .filter((part) => part.length > 0)
-    .join(" · ");
+// The word and mark a Task row shows. The ledger's exact state controls it: a scheduled Task is still a queued row, a
+// blocked Task is still running, and only an open owner item is evidence that a waiting Task wants the owner. A waiting
+// Task with no such evidence says "Waiting" rather than overstating the reason.
+//
+// The projection carries no `waitReason` (design API change A1), so "Waiting for children" cannot be shown from a list row.
+// An open item is the one owner-wait fact the list has: it is the newest item only, which is proof of an owner item, not
+// proof that no other one exists.
+export type TaskStateInfo = { label: string; status: string; blocked: boolean };
+
+export function taskState(
+  task: Pick<TaskSummary, "status" | "scheduled" | "blocked" | "inboxItem">
+): TaskStateInfo {
+  if (task.status === "queued") {
+    return { label: task.scheduled ? "Scheduled" : "Queued", status: "queued", blocked: false };
+  }
+  if (task.status === "running") {
+    return { label: "Running", status: "running", blocked: Boolean(task.blocked) };
+  }
+  if (task.status === "waiting") {
+    const owner = task.inboxItem?.status === "open";
+    return { label: owner ? "Waiting for input" : "Waiting", status: "waiting", blocked: false };
+  }
+  return { label: TASK_STATUS_LABEL[task.status] ?? "Unknown", status: task.status, blocked: false };
+}
+
+// The one activity a Quick view shows, in the design's precedence. Reading it touches no network: every source is a field
+// the list already carries, which is why opening the disclosure costs no read.
+export type TaskActivitySource =
+  | "outcome"
+  | "failure"
+  | "cancellation"
+  | "blocker"
+  | "owner"
+  | "schedule"
+  | "progress"
+  | "absence";
+export type TaskActivity = { source: TaskActivitySource; label: string; text: string };
+
+function absentActivity(text: string): TaskActivity {
+  return { source: "absence", label: "Current activity", text };
+}
+
+function absentActivityFor(task: TaskMetaTask): TaskActivity {
+  if (task.status === "queued") return absentActivity("Waiting for a worker");
+  if (task.status === "running") return absentActivity("No progress reported yet");
+  if (task.status === "waiting") return absentActivity("Waiting reason not available.");
+  return absentActivity("No outcome text recorded");
+}
+
+export function taskQuickActivity(task: TaskMetaTask): TaskActivity {
+  // A terminal outcome, a failure and cancellation stop evidence come first: they are what the Task finally did.
+  if (task.status === "done") {
+    const text = task.outcome ?? task.failure;
+    return text ? { source: "outcome", label: "Outcome", text } : absentActivity("No outcome text recorded");
+  }
+  if (task.status === "failed") {
+    const text = task.failure ?? task.outcome;
+    return text ? { source: "failure", label: "Failure", text } : absentActivity("No failure text recorded");
+  }
+  if (task.status === "cancelled") {
+    if (task.abortPending) {
+      return { source: "cancellation", label: "Cancellation", text: "Worker stop not confirmed yet" };
+    }
+    if (task.stopConfirmedAt) {
+      return { source: "cancellation", label: "Cancellation", text: `Worker stopped ${formatTime(task.stopConfirmedAt)}` };
+    }
+    return { source: "cancellation", label: "Cancellation", text: "Cancelled before dispatch" };
+  }
+  // A recoverable blocker is not a failed Task: the row still says Running, and the reason is what it needs.
+  if (task.blocked) return { source: "blocker", label: "Blocker", text: task.blocked };
+  if (task.inboxItem?.status === "open") {
+    return {
+      source: "owner",
+      label: task.inboxItem.kind === "report" ? "Owner report" : "Owner question",
+      text: task.inboxItem.title,
+    };
+  }
+  if (task.scheduled && task.notBefore) {
+    return { source: "schedule", label: "Scheduled", text: `Scheduled for ${formatTime(task.notBefore)}` };
+  }
+  const progress = typeof task.progress === "string" ? task.progress : task.progress?.[0]?.note;
+  if (progress) return { source: "progress", label: "Latest progress", text: progress };
+  return absentActivityFor(task);
+}
+
+// The collapsed half of the row: one line, with the label only when there is a source worth naming.
+export function taskActivityLine(task: TaskMetaTask): string {
+  const activity = taskQuickActivity(task);
+  return activity.source === "absence" ? activity.text : `${activity.label}: ${activity.text}`;
+}
+
+export type ActiveTaskStatus = "all" | "queued" | "scheduled" | "running" | "waiting";
+
+// The Active status filter, on the ledger's exact values. Queued excludes scheduled because the dedicated Scheduled option
+// is present; Running includes a blocked running Task; Waiting covers both wait reasons, whatever they are.
+export function matchesActiveStatus(task: TaskSummary, status: ActiveTaskStatus): boolean {
+  if (status === "all") return !TASK_TERMINAL.has(task.status);
+  if (status === "queued") return task.status === "queued" && !task.scheduled;
+  if (status === "scheduled") return task.status === "queued" && task.scheduled;
+  return task.status === status;
+}
+
+// The documented fallback for Active: the ledger sends the first 100 active rows unfiltered and offers no active cursor, so
+// status and Blueprint narrow the loaded rows and text matches the loaded titles. It never claims to search task input or
+// work that is not loaded; History keeps the server's own filter and paging.
+export function filterActiveTasks(
+  tasks: readonly TaskSummary[],
+  filters: { status: ActiveTaskStatus; blueprint: string; text: string }
+): TaskSummary[] {
+  const needle = filters.text.trim().toLocaleLowerCase();
+  return tasks.filter((task) =>
+    matchesActiveStatus(task, filters.status) &&
+    (!filters.blueprint || task.blueprint?.id === filters.blueprint) &&
+    (!needle || task.title.toLocaleLowerCase().includes(needle))
+  );
+}
+
+// Recorded activity only: creation, progress notes, and the item stages the projection actually stamps. No transition is
+// inferred from `updatedAt`, an event stream, a paint or an estimate, and a row without a valid timestamp is skipped.
+export type TaskTimelineSource = "event" | "delivery" | "response" | "item" | "progress" | "created";
+export type TaskTimelineEntry = {
+  key: string;
+  at: string;
+  source: TaskTimelineSource;
+  label: string;
+  text?: string;
+};
+
+const TIMELINE_SOURCE_RANK: Record<TaskTimelineSource, number> = {
+  event: 0,
+  delivery: 1,
+  response: 2,
+  item: 3,
+  progress: 4,
+  created: 5,
+};
+
+export const TIMELINE_INITIAL_ROWS = 12;
+
+export function taskTimeline(task: TaskDetail): TaskTimelineEntry[] {
+  const rows: (TaskTimelineEntry & { order: number })[] = [];
+  const valid = (value: string | undefined): string | undefined =>
+    value && !Number.isNaN(Date.parse(value)) ? value : undefined;
+  const created = valid(task.createdAt);
+  if (created) rows.push({ key: "created", at: created, source: "created", label: "Task created", order: 0 });
+  task.progress.forEach((note, index) => {
+    const at = valid(note.at);
+    if (at && note.note) {
+      rows.push({ key: `progress-${index}`, at, source: "progress", label: "Progress", text: note.note, order: index });
+    }
+  });
+  task.items.forEach((item, index) => {
+    const kind = item.kind === "question" ? "Question" : "Report";
+    const opened = valid(item.createdAt);
+    if (opened) {
+      rows.push({ key: `item-${item.id}-opened`, at: opened, source: "item", label: `${kind} opened`, text: item.title, order: index });
+    }
+    const responded = valid(item.respondedAt);
+    if (responded) {
+      rows.push({
+        key: `item-${item.id}-response`,
+        at: responded,
+        source: "response",
+        label: `${kind} ${item.status === "declined" ? "declined" : "answered"}`,
+        text: item.title,
+        order: index,
+      });
+    }
+    const delivered = valid(item.deliveredAt);
+    if (delivered) {
+      rows.push({ key: `item-${item.id}-delivery`, at: delivered, source: "delivery", label: "Answer delivered", text: item.title, order: index });
+    }
+  });
+  // Newest first; an equal time uses the fixed source order, and within a source the projection's own order (index 0 is newest).
+  rows.sort((left, right) =>
+    Date.parse(right.at) - Date.parse(left.at) ||
+    TIMELINE_SOURCE_RANK[left.source] - TIMELINE_SOURCE_RANK[right.source] ||
+    left.order - right.order
+  );
+  return rows.map((row) => ({
+    key: row.key,
+    at: row.at,
+    source: row.source,
+    label: row.label,
+    ...(row.text === undefined ? {} : { text: row.text }),
+  }));
+}
+
+// The compact metric notation the owner approved: `↑` is this conversation's total input including cache, `↓` is its
+// output, and `39%/500k` is estimated context occupancy, never completion. Recorded zeros are valid and no value is
+// invented. The claim-time clock needs API change A4, so no elapsed figure is rendered here.
+export type TaskMetricPart = { text: string; label: string; title?: string };
+
+export function compactCount(value: number): string {
+  const scale = value >= 1e9 ? 1e9 : value >= 1e6 ? 1e6 : value >= 1e3 ? 1e3 : 1;
+  if (scale === 1) return String(value);
+  const amount = value / scale;
+  // One decimal while the number is small enough for it to matter (`24.6k`, `1.8k`), and a whole number otherwise
+  // (`500k`). A whole `12.0k` is written `12k`.
+  const fixed = amount < 100 ? amount.toFixed(1) : amount.toFixed(0);
+  return `${fixed.endsWith(".0") ? fixed.slice(0, -2) : fixed}${scale === 1e3 ? "k" : scale === 1e6 ? "M" : "B"}`;
+}
+
+export function taskMetrics(usage?: TokenUsage, context?: ContextWindow): TaskMetricPart[] | undefined {
+  const parts: TaskMetricPart[] = [];
+  if (usage && [usage.input, usage.output, usage.cacheRead, usage.cacheWrite].every(isCount)) {
+    const inputTotal = usage.input + usage.cacheRead + usage.cacheWrite;
+    parts.push({ text: `↑${compactCount(inputTotal)}`, label: `Total input ${inputTotal} tokens` });
+    parts.push({ text: `↓${compactCount(usage.output)}`, label: `Total output ${usage.output} tokens` });
+  }
+  if (context && isCount(context.tokens)) {
+    const tokens = context.tokens;
+    if (isCount(context.window) && context.window > 0) {
+      const percent = Math.round((100 * tokens) / context.window);
+      const label = `Estimated context: ${percent}% of ${context.window} tokens`;
+      parts.push({ text: `${percent}%/${compactCount(context.window)}`, label, title: label });
+    } else {
+      parts.push({ text: `Context ≈${compactCount(tokens)}`, label: `Estimated context: ${tokens} tokens` });
+    }
+  }
+  return parts.length > 0 ? parts : undefined;
 }
 
 // Whether two list reads describe the same Task row. A background poll rebuilds every row object, so a row may skip
@@ -470,8 +674,34 @@ export type TaskMetaTask = Omit<TaskSummary, "progress"> & {
   progress?: string | ProgressNote[];
 };
 
-export function taskMetaLines(task: TaskMetaTask): string[] {
-  const lines = [`Status: ${TASK_STATUS_LABEL[task.status] ?? "Unknown"}`];
+// The fact lines a row's expanded Quick view and a detail share. Status, activity, outcome and failure are not repeated
+// here: the badge and the activity summary own those words.
+export function taskFactLines(task: TaskMetaTask): string[] {
+  const lines = [`Blueprint: ${blueprintLabel(task)}`];
+  if (task.profile) lines.push(`Profile: ${task.profile.id} · ${profileLabel(task.profile)}`);
+  if (task.scheduled && task.notBefore) lines.push(`Scheduled for ${formatTime(task.notBefore)}`);
+  if (task.createdAt) {
+    const created = formatTime(task.createdAt);
+    if (created) lines.push(`Created ${created}`);
+  }
+  if (task.updatedAt) {
+    const changed = formatTime(task.updatedAt);
+    if (changed) lines.push(`Last changed ${changed}`);
+  }
+  if (task.status === "cancelled") {
+    lines.push(
+      task.abortPending
+        ? "Worker stop not confirmed yet"
+        : task.stopConfirmedAt
+          ? `Worker stopped ${formatTime(task.stopConfirmedAt)}`
+          : "Cancelled before dispatch"
+    );
+  }
+  return lines;
+}
+
+export function taskMetaLines(task: TaskMetaTask, { status = true }: { status?: boolean } = {}): string[] {
+  const lines = status ? [`Status: ${TASK_STATUS_LABEL[task.status] ?? "Unknown"}`] : [];
   lines.push(`Blueprint: ${blueprintLabel(task)}`);
   if (task.profile) lines.push(`Profile: ${task.profile.id} · ${profileLabel(task.profile)}`);
   if (task.scheduled && task.notBefore) lines.push(`Scheduled for ${formatTime(task.notBefore)}`);

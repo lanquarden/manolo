@@ -194,12 +194,12 @@ async function freePort() {
   return port;
 }
 
-// The browser's own view of a Tasks list read, so a filter/selection/scroll assertion is about rendered state.
-// The scroll container is the workspace's own view: the list is not a scroller of its own at this size.
+// The browser's own view of a Tasks list read, so a filter/selection/scroll assertion is about rendered state. The list is
+// its own scroll pane: the detail beside it (or the phone drill-in) never moves the list the owner was reading.
 const TASKS_STATE = `(() => {
-  const scroller = document.querySelector('.workspace-view');
+  const scroller = document.querySelector('#tasks-panel [data-task-list-pane]');
   return {
-    heading: document.querySelector('#tasks-panel h2')?.innerText ?? null,
+    heading: document.querySelector('#tasks-panel [data-task-heading]')?.innerText ?? null,
     filter: document.querySelector('#tasks-panel input[type="search"]')?.value ?? null,
     scrollTop: scroller?.scrollTop ?? null,
   };
@@ -309,15 +309,15 @@ test("a hidden but running page issues nothing, and showing it again catches up 
   const shownAt = Date.now();
   await command("Emulation.setFocusEmulationEnabled", { enabled: true });
   await until(() => run(`document.visibilityState === 'visible'`), "the page is on screen again", 5_000);
-  const movedToHistory = title => `(() => {
+  // One scope is shown at a time: a cancelled Task's rendered change in its Active list is that its row is gone.
+  const leftActive = title => `(() => {
     const active = document.querySelector('[aria-label="Active tasks"]');
-    const history = document.querySelector('[aria-label="Task history"]');
-    if (!active || !history) return false;
-    return !active.innerText.includes(${JSON.stringify(title)}) && history.innerText.includes(${JSON.stringify(title)});
+    if (!active) return false;
+    return !active.innerText.includes(${JSON.stringify(title)});
   })()`;
   const watchRender = watch(run);
-  const firstRow = watchRender(movedToHistory("Hidden sample 1"), "Hidden sample 1 moved to History", 10_000);
-  const secondRow = watchRender(movedToHistory("Hidden sample 2"), "Hidden sample 2 moved to History", 10_000);
+  const firstRow = watchRender(leftActive("Hidden sample 1"), "Hidden sample 1 left the Active list", 10_000);
+  const secondRow = watchRender(leftActive("Hidden sample 2"), "Hidden sample 2 left the Active list", 10_000);
   const rendered = await firstRow;
   await secondRow;
   const renderedAfterMs = rendered.matchedAt - shownAt;
@@ -369,10 +369,8 @@ test("an expanded Details pane on a hidden but running document reads nothing, a
     row.click();
     return true;
   })()`);
-  await until(() => run(`Boolean([...document.querySelectorAll('#tasks-panel button')]
-    .find(node => node.textContent.trim() === 'Details'))`), "the Details control");
-  await run(`[...document.querySelectorAll('#tasks-panel button')]
-    .find(node => node.textContent.trim() === 'Details').click()`);
+  await until(() => run(`Boolean(document.querySelector('#tasks-panel details[data-execution]'))`), "the Execution disclosure");
+  await run(`document.querySelector('#tasks-panel details[data-execution]').querySelector(':scope > summary').click()`);
   // The transcript is read when it is expanded, and then on its own cadence.
   await until(() => run(`document.querySelector('#tasks-panel [role="status"]')?.textContent.includes('Loading detailed transcript') === false`),
     "the transcript answered", 15_000);
@@ -410,10 +408,8 @@ test("an expanded Details pane on a hidden but running document reads nothing, a
   }
   // The disclosure is still open and still holds what it read, so hiding lost nothing: the pane kept its state and dropped
   // only its timer.
-  assert.equal(await run(`(() => {
-    const button = [...document.querySelectorAll('#tasks-panel button')].find(node => node.textContent.trim() === 'Hide details');
-    return Boolean(button) && button.getAttribute('aria-expanded') === 'true';
-  })()`), true, "the Details pane is still expanded, with what it read");
+  assert.equal(await run(`document.querySelector('#tasks-panel details[data-execution]').open`), true,
+    "the Execution disclosure is still expanded, with what it read");
 
   // Showing the document again re-arms it: the read that was disarmed is taken again, without a reload.
   const showFrom = requestsOf(sessionId).length;
@@ -673,7 +669,7 @@ test("an answer is recorded, and the Task it queues says queued - not running an
   })()`);
   await until(() => run(`Boolean(document.querySelector('#tasks-panel [data-delivery-cue]'))`), "the delivery cue");
   const cue = await run(`document.querySelector('#tasks-panel [data-delivery-cue]').textContent.trim()`);
-  const heading = await run(`document.querySelector('#tasks-panel h2')?.innerText.trim()`);
+  const heading = await run(`document.querySelector('#tasks-panel [data-task-heading]')?.innerText.trim()`);
   t.diagnostic("checkpoint stage " + JSON.stringify({ receipt, cue, heading }));
   assert.equal(cue, "Queued to resume once a worker claims it.",
     "the detail says the answer is queued to resume, not that the Task is running again");
@@ -851,7 +847,7 @@ test("drafts, focus, filter, selection and scroll survive a dirty refresh and a 
   })()`);
   await sleep(800);
   const scrolledTo = await run(`(() => {
-    const scroller = document.querySelector('.workspace-view');
+    const scroller = document.querySelector('#tasks-panel [data-task-list-pane]');
     scroller.scrollTop = 160;
     return scroller.scrollTop;
   })()`);
@@ -865,17 +861,18 @@ test("drafts, focus, filter, selection and scroll survive a dirty refresh and a 
     `the list's position survived it (${listAfterDirty.scrollTop} vs ${scrolledTo})`);
 
   // A selected detail, with a commit under it.
+  // The Active search narrows Active itself now, so the row opened next is one the applied filter still shows.
   await run(`(() => {
-    const row = [...document.querySelectorAll('#tasks-panel button')].find(node => node.textContent.includes('Selected detail sample'));
+    const row = [...document.querySelectorAll('#tasks-panel button')].find(node => node.textContent.trim() === 'Sample row 1');
     row.click();
     return true;
   })()`);
-  await until(() => run(`document.querySelector('#tasks-panel h2')?.innerText.includes('Selected detail sample')`),
+  await until(() => run(`document.querySelector('#tasks-panel [data-task-heading]')?.innerText.includes('Sample row 1')`),
     "the selected detail");
   await relayCall(base, `/api/tasks/${decoys[2].taskId}/cancel`);
   await sleep(1_500);
   const detailAfterDirty = await run(TASKS_STATE);
-  assert.match(detailAfterDirty.heading, /Selected detail sample/, "the detail stayed selected across a dirty refresh");
+  assert.match(detailAfterDirty.heading, /Sample row 1/, "the detail stayed selected across a dirty refresh");
 
   // The epoch reset: the worker restarts on the same port and data directory. Its revision epoch is minted per process, so
   // this is a reset, not a rotation - the tab must discard its cursor and read one fresh baseline, keeping what the owner
@@ -907,7 +904,7 @@ test("drafts, focus, filter, selection and scroll survive a dirty refresh and a 
   const detailAfterRestart = await run(TASKS_STATE);
   const draftAfterRestart = await readDraft();
   t.diagnostic("checkpoint restart " + JSON.stringify({ recoverMs, detailAfterRestart, draftAfterRestart, reads }));
-  assert.match(detailAfterRestart.heading, /Selected detail sample/, "the selection survived the epoch reset");
+  assert.match(detailAfterRestart.heading, /Sample row 1/, "the selection survived the epoch reset");
   assert.equal(draftAfterRestart.value, "A draft that must survive every re-read.", "the draft survived the epoch reset");
   // The filter is still the owner's when they come back to the list.
   await run(`(() => { const back = [...document.querySelectorAll('#tasks-panel button')].find(node => /back/i.test(node.textContent)); back?.click(); return true; })()`);
