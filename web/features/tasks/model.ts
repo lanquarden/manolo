@@ -438,8 +438,18 @@ export function formatTime(value: string | undefined): string {
 // proof that no other one exists.
 export type TaskStateInfo = { label: string; status: string; blocked: boolean };
 
+// The one owner item worth naming. A detail's `activeItem` is the ledger's own pick - the newest **open** item, and only
+// otherwise the newest item - so it decides there; a list row carries only its newest item's summary. Either way only an
+// open item is evidence that the Task wants the owner: the state badge and the activity line may not claim it otherwise.
+function ownerItem(
+  task: { activeItem?: TaskItem; inboxItem?: TaskInboxSummary }
+): { kind: string; title: string } | undefined {
+  if (task.activeItem) return task.activeItem.status === "open" ? task.activeItem : undefined;
+  return task.inboxItem?.status === "open" ? task.inboxItem : undefined;
+}
+
 export function taskState(
-  task: Pick<TaskSummary, "status" | "scheduled" | "blocked" | "inboxItem">
+  task: Pick<TaskSummary, "status" | "scheduled" | "blocked" | "inboxItem"> & { activeItem?: TaskItem }
 ): TaskStateInfo {
   if (task.status === "queued") {
     return { label: task.scheduled ? "Scheduled" : "Queued", status: "queued", blocked: false };
@@ -448,8 +458,7 @@ export function taskState(
     return { label: "Running", status: "running", blocked: Boolean(task.blocked) };
   }
   if (task.status === "waiting") {
-    const owner = task.inboxItem?.status === "open";
-    return { label: owner ? "Waiting for input" : "Waiting", status: "waiting", blocked: false };
+    return { label: ownerItem(task) ? "Waiting for input" : "Waiting", status: "waiting", blocked: false };
   }
   return { label: TASK_STATUS_LABEL[task.status] ?? "Unknown", status: task.status, blocked: false };
 }
@@ -463,6 +472,7 @@ export type TaskActivitySource =
   | "blocker"
   | "owner"
   | "schedule"
+  | "delivery"
   | "progress"
   | "absence";
 export type TaskActivity = { source: TaskActivitySource; label: string; text: string };
@@ -476,6 +486,15 @@ function absentActivityFor(task: TaskMetaTask): TaskActivity {
   if (task.status === "running") return absentActivity("No progress reported yet");
   if (task.status === "waiting") return absentActivity("Waiting reason not available.");
   return absentActivity("No outcome text recorded");
+}
+
+// The newest answer the ledger stamped as delivered. A detail carries its items; a list row does not, so this is a fact only
+// the detail's activity line can show.
+function deliveredAnswer(task: TaskMetaTask): TaskItem | undefined {
+  if (task.status !== "running") return undefined;
+  return task.items?.find(
+    (item) => (item.status === "answered" || item.status === "declined") && item.deliveredAt
+  );
 }
 
 export function taskQuickActivity(task: TaskMetaTask): TaskActivity {
@@ -499,15 +518,22 @@ export function taskQuickActivity(task: TaskMetaTask): TaskActivity {
   }
   // A recoverable blocker is not a failed Task: the row still says Running, and the reason is what it needs.
   if (task.blocked) return { source: "blocker", label: "Blocker", text: task.blocked };
-  if (task.inboxItem?.status === "open") {
+  const owner = ownerItem(task);
+  if (owner) {
     return {
       source: "owner",
-      label: task.inboxItem.kind === "report" ? "Owner report" : "Owner question",
-      text: task.inboxItem.title,
+      label: owner.kind === "report" ? "Owner report" : "Owner question",
+      text: owner.title,
     };
   }
   if (task.scheduled && task.notBefore) {
     return { source: "schedule", label: "Scheduled", text: `Scheduled for ${formatTime(task.notBefore)}` };
+  }
+  // A delivered answer is what a running Task resumed on, so it is newer news than the progress note it came back to. Only
+  // the ledger's own `deliveredAt` stamp says it: a claim is not a delivery.
+  const delivered = deliveredAnswer(task);
+  if (delivered) {
+    return { source: "delivery", label: "Resumed", text: "The answer was delivered to the running Task." };
   }
   const progress = typeof task.progress === "string" ? task.progress : task.progress?.[0]?.note;
   if (progress) return { source: "progress", label: "Latest progress", text: progress };
@@ -568,6 +594,18 @@ const TIMELINE_SOURCE_RANK: Record<TaskTimelineSource, number> = {
 
 export const TIMELINE_INITIAL_ROWS = 12;
 
+// The word a closed item's stage carries. The ledger's status decides it: a cancelled Task closes its open item as
+// `cancelled` (it is not an answer the owner gave), and "set aside" is the vocabulary the Inbox already uses for `fenced`.
+const ITEM_CLOSURE_LABEL: Record<Exclude<TaskItemStatus, "open">, string> = {
+  answered: "answered",
+  declined: "declined",
+  cancelled: "cancelled",
+  fenced: "set aside",
+};
+
+const itemClosureLabel = (status: TaskItemStatus): string =>
+  status === "open" ? ITEM_CLOSURE_LABEL.answered : ITEM_CLOSURE_LABEL[status];
+
 export function taskTimeline(task: TaskDetail): TaskTimelineEntry[] {
   const rows: (TaskTimelineEntry & { order: number })[] = [];
   const valid = (value: string | undefined): string | undefined =>
@@ -592,7 +630,7 @@ export function taskTimeline(task: TaskDetail): TaskTimelineEntry[] {
         key: `item-${item.id}-response`,
         at: responded,
         source: "response",
-        label: `${kind} ${item.status === "declined" ? "declined" : "answered"}`,
+        label: `${kind} ${itemClosureLabel(item.status)}`,
         text: item.title,
         order: index,
       });
@@ -672,6 +710,9 @@ export function sameTaskRow(left: TaskSummary, right: TaskSummary): boolean {
 // array and gets its own list, which is why this reads the field as a string and nothing else.
 export type TaskMetaTask = Omit<TaskSummary, "progress"> & {
   progress?: string | ProgressNote[];
+  // Detail only: the ledger's own pick of the item the Task is on, and every item it recorded. A list row carries neither.
+  activeItem?: TaskItem;
+  items?: TaskItem[];
 };
 
 // The fact lines a row's expanded Quick view and a detail share. Status, activity, outcome and failure are not repeated
@@ -707,8 +748,9 @@ export function taskMetaLines(task: TaskMetaTask, { status = true }: { status?: 
   if (task.scheduled && task.notBefore) lines.push(`Scheduled for ${formatTime(task.notBefore)}`);
   if (task.blocked) lines.push(`Blocked: ${task.blocked}`);
   if (typeof task.progress === "string" && task.progress) lines.push(`Latest: ${task.progress}`);
-  if (task.status === "waiting" && task.inboxItem?.status === "open") {
-    lines.push(task.inboxItem.kind === "question" ? "Waiting for your answer" : "Waiting for your review");
+  const waitingFor = task.status === "waiting" ? ownerItem(task) : undefined;
+  if (waitingFor) {
+    lines.push(waitingFor.kind === "question" ? "Waiting for your answer" : "Waiting for your review");
   }
   if (task.status === "cancelled") {
     lines.push(

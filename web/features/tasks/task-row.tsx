@@ -44,8 +44,10 @@ export function TaskStateBadge({ task, className }: { task: TaskMetaTask; classN
   );
 }
 
+// The row's two controls keep a 44px target on a phone, where the row is the whole list: the title opener and the Quick view
+// disclosure are pressed with a thumb, so the desktop heights are the exception rather than the rule.
 const TITLE_CLASS =
-  "min-w-0 flex-1 basis-40 break-words rounded-sm text-left text-sm font-semibold outline-none underline-offset-4 hover:underline focus-visible:ring-[3px] focus-visible:ring-ring/50";
+  "min-w-0 flex-1 basis-40 break-words rounded-sm text-left text-sm font-semibold outline-none underline-offset-4 hover:underline focus-visible:ring-[3px] focus-visible:ring-ring/50 max-[47rem]:flex max-[47rem]:min-h-[44px] max-[47rem]:items-center";
 
 export const TaskRow = memo(
   function TaskRow({
@@ -92,7 +94,7 @@ export const TaskRow = memo(
             </span>
           </p>
           <details className="group/quick mt-1 min-w-0" data-quick-view="true">
-            <summary className="flex min-h-[24px] w-fit cursor-pointer list-none items-center gap-1 rounded-sm text-xs font-medium text-primary outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden">
+            <summary className="flex min-h-[24px] w-fit cursor-pointer list-none items-center gap-1 rounded-sm text-xs font-medium text-primary outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 max-[47rem]:min-h-[44px] [&::-webkit-details-marker]:hidden">
               <ChevronRight
                 aria-hidden="true"
                 className="size-3 shrink-0 text-muted-foreground transition-transform group-open/quick:rotate-90"

@@ -3,6 +3,7 @@ import { test } from "node:test";
 import {
   filterActiveTasks,
   parseTask,
+  parseTaskDetail,
   parseTaskItem,
   sameTaskRow,
   taskActivityLine,
@@ -175,4 +176,85 @@ test('a Task item keeps its title and never carries a body', () => {
   assert.equal(parseTaskItem({ id: TASK, kind: 'report', prompt: 'Compare.', status: 'open' }), undefined);
   assert.equal(parseTaskItem({ id: TASK, kind: 'report', title: '   ', status: 'open' }), undefined);
   assert.equal(parseTaskItem({ id: TASK, kind: 'report', title: 'Later.', status: 'open', hasBody: true }).title, 'Later.');
+});
+
+const OPEN_ID = "c".repeat(32);
+const detail = (task) => parseTaskDetail({ task, transcript: [] }).task;
+
+// A detail carries the ledger's own pick of the item the Task is on: `activeItem` is the newest **open** item, and only when
+// nothing is open the newest item. The row's `inboxItem` is merely the newest item, so it may name one the owner has already
+// closed - or, on a stale row, one that is open while the ledger's pick is not. The badge and the activity line read the
+// authoritative field where it exists, and the row's summary only where it does not.
+test("a detail's badge and activity read the authoritative item, not the row's newest summary", () => {
+  const answered = {
+    id: "b".repeat(32), kind: "question", title: "Which day?", status: "answered",
+    createdAt: "2026-01-01T09:00:00.000Z", respondedAt: "2026-01-01T10:00:00.000Z",
+  };
+  const open = {
+    id: OPEN_ID, kind: "report", title: "Review the draft", status: "open",
+    createdAt: "2026-01-01T11:00:00.000Z",
+  };
+  // The newest item is answered, an older one is still open: `activeItem` names the open one, and that is what the Task is on.
+  const waiting = detail({
+    id: TASK, title: "Prepare the preview", status: "waiting", scheduled: false, input: "",
+    items: [answered, open], activeItem: open, progress: [{ note: "Drafted it", at: "2026-01-01T09:30:00.000Z" }],
+  });
+  assert.equal(taskState(waiting).label, "Waiting for input");
+  assert.deepEqual(taskQuickActivity(waiting), { source: "owner", label: "Owner report", text: "Review the draft" });
+
+  // The other direction matters too: a stale row summary that still says "open" is overruled by an answered `activeItem`, so
+  // the detail never claims an owner item the ledger has closed.
+  const settled = detail({
+    id: TASK, title: "Prepare the preview", status: "running", scheduled: false, input: "",
+    inboxItem: { id: OPEN_ID, kind: "question", title: "Which day?", status: "open" },
+    items: [answered], activeItem: answered, progress: [{ note: "Read one page", at: "2026-01-01T09:30:00.000Z" }],
+  });
+  assert.equal(taskState(settled).label, "Running");
+  assert.deepEqual(taskQuickActivity(settled), { source: "progress", label: "Latest progress", text: "Read one page" });
+
+  // A list row has no `activeItem`, so its newest-item summary is still the one owner fact it carries.
+  assert.equal(taskState(row({
+    status: "waiting",
+    inboxItem: { id: "b".repeat(32), kind: "question", title: "Which day?", status: "open" },
+  })).label, "Waiting for input");
+});
+
+// A delivered answer is what the running Task resumed on, so it is newer news than the progress note it came back to. Only
+// the ledger's own `deliveredAt` stamp proves it: an answer that was merely claimed ranks where it did before.
+test("a recorded delivery leads the activity line ahead of the progress it resumed into", () => {
+  const answered = {
+    id: "b".repeat(32), kind: "question", title: "Which day?", status: "answered",
+    createdAt: "2026-01-01T09:00:00.000Z", respondedAt: "2026-01-01T10:00:00.000Z",
+  };
+  const delivered = detail({
+    id: TASK, title: "Prepare the preview", status: "running", scheduled: false, input: "",
+    items: [{ ...answered, deliveredAt: "2026-01-01T10:05:00.000Z" }], progress: [{ note: "Read one page", at: "2026-01-01T11:00:00.000Z" }],
+  });
+  assert.deepEqual(taskQuickActivity(delivered),
+    { source: "delivery", label: "Resumed", text: "The answer was delivered to the running Task." });
+  assert.equal(taskActivityLine(delivered), "Resumed: The answer was delivered to the running Task.");
+
+  // A claim is not a delivery: without the stamp the progress note still leads.
+  const claimed = detail({
+    id: TASK, title: "Prepare the preview", status: "running", scheduled: false, input: "",
+    items: [answered], progress: [{ note: "Read one page", at: "2026-01-01T11:00:00.000Z" }],
+  });
+  assert.deepEqual(taskQuickActivity(claimed), { source: "progress", label: "Latest progress", text: "Read one page" });
+
+  // A newer open item is the state that matters, and a block is what the owner has to read: both still win.
+  assert.equal(taskQuickActivity(detail({
+    id: TASK, title: "Prepare the preview", status: "running", scheduled: false, input: "",
+    items: [{ ...answered, deliveredAt: "2026-01-01T10:05:00.000Z" }],
+    activeItem: { id: OPEN_ID, kind: "report", title: "Review the draft", status: "open" },
+  })).source, "owner");
+  assert.equal(taskQuickActivity(detail({
+    id: TASK, title: "Prepare the preview", status: "running", scheduled: false, input: "",
+    blocked: "The task worktree is missing.",
+    items: [{ ...answered, deliveredAt: "2026-01-01T10:05:00.000Z" }],
+  })).source, "blocker");
+  // A Task that is not running has nothing to resume: its own state is the answer.
+  assert.equal(taskQuickActivity(detail({
+    id: TASK, title: "Prepare the preview", status: "queued", scheduled: false, input: "",
+    items: [{ ...answered, deliveredAt: "2026-01-01T10:05:00.000Z" }],
+  })).text, "Waiting for a worker");
 });

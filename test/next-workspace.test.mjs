@@ -1109,7 +1109,10 @@ function tasksFixture({ delegated = false } = {}) {
         reads.lists.push(query);
         reads.listPaths.push(path);
         const status = query.status ?? 'history';
-        const matching = state.history.filter(row => status === 'history' || row.status === status);
+        // The ledger's own search: a case-insensitive match over the row's text, applied to the same keyset page below.
+        const needle = (query.text ?? '').toLowerCase();
+        const matching = state.history.filter(row => (status === 'history' || row.status === status) &&
+          (!needle || [row.title, row.outcome, row.failure].filter(Boolean).join(' ').toLowerCase().includes(needle)));
         const offset = Number(query.cursor ?? 0);
         const page = matching.slice(offset, offset + pageSize);
         const next = offset + page.length;
@@ -1238,6 +1241,27 @@ test('Next Tasks keeps compact Quick-view rows, real filters and paging, and a d
   await run(`(() => { const select = ${filterSelect('Blueprint')}; select.value = ''; select.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
   await wait(`${historyRows}.length === 2`, 'clearing the Blueprint filter did not restore the first page');
   const loadMore = `[...document.querySelectorAll('#tasks-panel button')].find(button => button.textContent.trim() === 'Load more history')`;
+  // The History search is the ledger's own filter, over its own keyset page: the query carries the text, the rows come from
+  // the ledger's match, and a query that changed asks for its **first** page rather than the cursor of the query before it.
+  await run(`(() => {
+    const input = document.querySelector('#tasks-panel input[type="search"]');
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setValue.call(input, 'lease');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`);
+  await wait(`${historyRows}.length === 1`, 'the History search did not narrow to the ledger’s own match');
+  assert.equal(fixture.reads.lists.at(-1).text, 'lease', 'the History search has to reach the ledger');
+  assert.equal(fixture.reads.lists.at(-1).cursor, undefined, 'a changed query asks its first page without the old cursor');
+  assert.equal(await run(`${loadMore} === undefined`), true, 'a query with one page offers no Load more control');
+  await run(`(() => {
+    const input = document.querySelector('#tasks-panel input[type="search"]');
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setValue.call(input, '');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`);
+  await wait(`${historyRows}.length === 2`, 'clearing the History search did not restore the first page');
   await run(`${loadMore}.click()`);
   await wait(`${historyRows}.length === 4`, 'Load more history did not append the next page');
   await wait(`document.querySelectorAll('#tasks-panel [aria-label="Task history"] [data-task-id]').length === 4`, 'the appended rows settled');
@@ -1386,6 +1410,23 @@ test('Task rows and tool summaries share one status cue with accessible labels a
   assert.equal(await run(`${transcript}.querySelector(':scope > summary [role="img"]').getAttribute('aria-label')`), 'Tool round: Failed');
   assert.equal(await run(`[...document.querySelectorAll('#tasks-panel button')].some(button => button.textContent.trim() === 'Details')`), false,
     'the detail still carries a second Details control');
+
+  // 5. A row that disappears under the keyboard - a read dropped it because the ledger no longer lists it here - hands focus
+  //    to the list's own Refresh rather than to the document body, exactly as Back does when the row it names is gone.
+  await run(`[...document.querySelectorAll('#tasks-panel button')].find(button => button.textContent.trim() === 'Back to tasks').click()`);
+  await wait(`${historyRows}.length === 0 || Boolean(document.querySelector('#tasks-panel [aria-label="Task history"]'))`,
+    'the list did not come back for the removal check');
+  await run(`${scopeButton('History')}.click()`);
+  await wait(`${historyRows}.length === 2`, 'History did not come back for the removal check');
+  const removed = fixture.state.history[1].id;
+  await run(`${rowTitle(`${historyRows}[1]`)}.focus()`);
+  assert.equal(await run(`document.activeElement === ${rowTitle(`${historyRows}[1]`)}`), true,
+    'the row title could not take focus');
+  fixture.state.history.splice(1, 1);
+  await wait(`Boolean(document.querySelector('#tasks-panel [aria-label="Task history"] [data-task-id="${removed}"]')) === false`,
+    'the background read did not drop the removed row');
+  await wait(`document.activeElement === document.querySelector('#tasks-panel button[aria-label="Refresh tasks"]')`,
+    'focus fell to the document body when its row was removed');
   assert.deepEqual(security, []);
 });
 
@@ -1426,9 +1467,21 @@ test('Next Tasks names real states, shows recorded activity once, and drills in 
       deliveredAt: '2026-01-01T10:05:00.000Z',
     }],
   };
+  // The retained transcript's last round is a **mixed** one: results that already ran beside the call the live slots are
+  // showing. The detail withholds only that pending call, so the results stay readable.
   fixture.state.execution = {
     usage: { input: 18_600, output: 1_800, cacheRead: 5_200, cacheWrite: 800 },
     context: { tokens: 195_000, window: 500_000 },
+    entries: [
+      { entryId: 1, role: 'assistant', text: 'Checked the dates.', tools: [
+        { name: 'bash', status: 'ok', output: 'Tuesday', durationMs: 12 },
+        { name: 'read', status: 'error', output: 'No such file' },
+      ] },
+      { entryId: 2, role: 'assistant', text: 'Second round.', tools: [
+        { name: 'grep', status: 'ok', output: 'two matches', durationMs: 8 },
+        { name: 'bash', status: 'pending' },
+      ] },
+    ],
   };
   const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
   const { command, run, security } = await workspaceChromium(t);
@@ -1518,13 +1571,31 @@ test('Next Tasks names real states, shows recorded activity once, and drills in 
   await wait(`document.querySelector('#tasks-panel [data-task-heading]')?.textContent === 'Summarize the lease'`, 'the Task did not open');
   assert.notEqual(await run(`getComputedStyle(document.querySelector('#tasks-panel [data-task-list-pane]')).display`), 'none',
     'at 1280 the list stays beside the selected detail');
+  // Clicking the row that is already open keeps the detail it shows. Clearing it would blank the pane with no read behind it:
+  // the selection did not change, so nothing re-reads it.
+  await run(`${rowTitle(`${activeRows}[0]`)}.click()`);
+  await sleep(250);
+  assert.deepEqual(await run(`(() => ({
+    heading: document.querySelector('#tasks-panel [data-task-heading]')?.textContent,
+    activity: Boolean(document.querySelector('#tasks-panel [data-activity-summary]')),
+    rows: document.querySelectorAll('#tasks-panel [aria-label="Recorded activity"] li').length,
+  }))()`), { heading: 'Summarize the lease', activity: true, rows: 12 },
+  're-selecting the already-open row blanked the detail it was showing');
   assert.equal(await run(`document.querySelectorAll('#tasks-panel [aria-label="Recorded activity"] li').length`), 12,
     'the first Timeline view is 12 recorded rows');
+  // The running Task's newest answer was delivered, so the one activity names that delivery ahead of the progress note it
+  // resumed into - and the separate cue does not repeat the same sentence underneath it.
+  assert.equal(await run(`document.querySelector('#tasks-panel [data-activity-summary] strong').textContent.trim()`), 'Resumed');
+  assert.equal(await run(`Boolean(document.querySelector('#tasks-panel [data-delivery-cue]'))`), false,
+    'the detail repeats the delivery its activity line already names');
   const detailReadsBeforeMore = fixture.reads.details.length;
   await run(`[...document.querySelectorAll('#tasks-panel button')].find(button => button.textContent.trim() === 'Show more recorded activity').click()`);
   await wait(`document.querySelectorAll('#tasks-panel [aria-label="Recorded activity"] li').length === 18`,
     'Show more did not reveal every recorded row already in the projection');
   assert.equal(fixture.reads.details.length, detailReadsBeforeMore, 'Show more fetched nothing');
+  // The control removed itself, so the keyboard continues in the rows it revealed rather than on the document body.
+  assert.equal(await run(`document.activeElement?.getAttribute('aria-label')`), 'Recorded activity',
+    'Show more dropped focus to the document body');
   const timelineText = await run(`document.querySelector('#tasks-panel [aria-label="Recorded activity"]').innerText`);
   for (const line of ['Task created', 'Question opened', 'Question answered', 'Answer delivered', 'Recorded note 1']) {
     assert.ok(timelineText.includes(line), `the Timeline is missing ${line}: ${timelineText}`);
@@ -1549,6 +1620,9 @@ test('Next Tasks names real states, shows recorded activity once, and drills in 
   }
   assert.equal(await run(`Boolean(document.querySelector('#tasks-panel details[data-execution] [aria-label="Detailed execution transcript"] [aria-label="Total input 24600 tokens"]'))`), false,
     'the open body must not repeat the compact metrics');
+  // The mixed round keeps what already ran: only its pending call is left to the live activity above it.
+  assert.deepEqual(await run(`[...document.querySelectorAll('#tasks-panel [aria-label="Detailed execution transcript"] details.tool-card summary [role="img"]')].map(cue => cue.dataset.status)`),
+    ['success', 'failure', 'success'], 'a mixed pending/result round dropped the tool results that had already run');
   const cancelAfterExecution = await run(`(() => {
     const button = [...document.querySelectorAll('#tasks-panel button')].find(node => node.textContent.trim() === 'Cancel task');
     return Boolean(button) && Boolean(${execution}.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING);
@@ -1575,8 +1649,26 @@ test('Next Tasks names real states, shows recorded activity once, and drills in 
   }
   assert.ok(await run(`[...document.querySelectorAll('#tasks-panel [aria-label="Task scope"] button')].every(button => button.getBoundingClientRect().height >= 44)`),
     'a phone scope control is shorter than 44px');
-  assert.ok(await run(`${quickSummary(`${activeRows}[0]`)}.getBoundingClientRect().height >= 24`),
-    'a row Quick view target is smaller than 24px');
+  for (const [label, target] of [['Quick view', quickSummary(`${activeRows}[0]`)], ['title', rowTitle(`${activeRows}[0]`)]]) {
+    const height = await run(`${target}.getBoundingClientRect().height`);
+    assert.ok(height >= 44, `a phone row ${label} target is shorter than 44px (${height}px)`);
+  }
+
+  // 7. Cancel leaves with the state change it reported: the keyboard lands on the detail's heading, where its tab order starts,
+  //    not on the document body.
+  await run(`${rowTitle(`${activeRows}[0]`)}.click()`);
+  await wait(`document.querySelector('#tasks-panel [data-task-heading]')?.textContent === 'Summarize the lease'`,
+    'the phone list did not reopen the Task');
+  const cancelTask = `[...document.querySelectorAll('#tasks-panel button')].find(button => button.textContent.trim() === 'Cancel task')`;
+  await run(`${cancelTask}.focus()`);
+  assert.equal(await run(`document.activeElement === ${cancelTask}`), true, 'Cancel could not take focus');
+  fixture.state.active[0].status = 'done';
+  fixture.state.active[0].outcome = 'Sent the summary.';
+  await wait(`document.querySelector('#tasks-panel [data-detail-state]')?.textContent.trim() === 'Done'`,
+    'the finished Task never reached the detail');
+  await wait(`${cancelTask} === undefined`, 'a finished Task still offers Cancel');
+  assert.equal(await run(`document.activeElement?.dataset?.taskHeading === 'true'`), true,
+    'focus fell to the document body when Cancel left');
   assert.deepEqual(security, []);
 });
 

@@ -159,12 +159,13 @@ export function TaskExecution({
                   {entry.role === "assistant" ? "Manolo" : entry.role === "event" ? "Execution event" : "Task"}
                 </strong>
                 <ToolActivity
-                  // The current round is already shown as live activity above. Its results will appear here.
+                  // The current round is already shown as live activity above, so only its pending calls are withheld here.
+                  // An entry that also holds committed results keeps them: a mixed row is not a pending one.
                   renderImages={(tool) => tool.images.map((image, imageIndex) => {
                     const src = taskExecutionImagePath(task.id, image);
                     return src ? <ExecutionImage key={`${src}-${imageIndex}`} src={src} /> : null;
                   })}
-                  tools={entry === liveEntry ? [] : entry.tools}
+                  tools={entry === liveEntry ? entry.tools.filter((tool) => tool.status !== "pending") : entry.tools}
                 />
                 {entry.text ? <p className="whitespace-pre-wrap wrap-anywhere">{entry.text}</p> : null}
                 {entry.step ? <p className="text-xs text-muted-foreground">{stepText(entry.step)}</p> : null}

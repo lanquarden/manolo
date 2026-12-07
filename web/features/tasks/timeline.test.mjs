@@ -113,3 +113,23 @@ test("a failed tool stays a tool error", () => {
   assert.equal(task.status, "done");
   assert.equal(task.failure, undefined);
 });
+
+// A cancelled Task closes its open item with `status: cancelled` and `respondedAt` stamped by the ledger (task-store's
+// cancel path), so the stage's word has to come from the item's own status. Calling that "answered" would report an answer
+// the owner never gave.
+test("a closed item's stage is named by its own status, never assumed to be an answer", () => {
+  const closures = (status) => detail({
+    items: [{
+      id: ITEM, kind: "question", title: "Which day?", status,
+      createdAt: "2026-01-01T09:00:00.000Z", respondedAt: "2026-01-01T10:00:00.000Z",
+    }],
+  });
+  const stage = (status) => taskTimeline(closures(status)).find((entry) => entry.source === "response");
+  assert.equal(stage("answered").label, "Question answered");
+  assert.equal(stage("declined").label, "Question declined");
+  assert.equal(stage("cancelled").label, "Question cancelled");
+  // `fenced` is the Inbox's "set aside", not an answer either.
+  assert.equal(stage("fenced").label, "Question set aside");
+  assert.deepEqual(taskTimeline(closures("cancelled")).filter((entry) => entry.source === "response" || entry.source === "item")
+    .map((entry) => entry.label), ["Question cancelled", "Question opened"]);
+});

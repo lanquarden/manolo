@@ -119,6 +119,11 @@ export function TasksPanel({
   const titleRefs = useRef(new Map<string, HTMLButtonElement>());
   const returnFocusId = useRef<string | undefined>(undefined);
   const returnFocusPending = useRef(false);
+  // Set when a row holding focus is removed from the list, so the removal can hand focus on rather than lose it.
+  const rowFocusLost = useRef(false);
+  // The row whose own control last held focus inside the list. React detaches a removed row's ref once its element is out of
+  // the document, so the removal is recognised by this id rather than by asking the browser where focus went.
+  const focusedRow = useRef<string | undefined>(undefined);
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const savedScroll = useRef(0);
   // Whether this pane is the one the owner is looking at **and** the document is on screen, readable from a promise
@@ -357,6 +362,11 @@ export function TasksPanel({
     if (ended || !shownRef.current || !documentVisible()) return;
     const controller = new AbortController();
     const seq = ++listSeq.current;
+    // A page read answers the query it was asked with. The cursor of the previous query cannot be reused, so the control that
+    // would ask with it goes until this query's own first page answers.
+    paged.current = false;
+    cursorRef.current = undefined;
+    setHistoryCursor(undefined);
     requestTaskList(queryFor(), { signal: controller.signal })
       .then((list) => {
         if (listSeq.current !== seq || controller.signal.aborted || !shownRef.current) return;
@@ -459,12 +469,30 @@ export function TasksPanel({
   }, [ended]);
 
   const registerTitle = useCallback((id: string, element: HTMLButtonElement | null) => {
-    if (element) titleRefs.current.set(id, element);
-    else titleRefs.current.delete(id);
+    if (element) {
+      titleRefs.current.set(id, element);
+      return;
+    }
+    const removed = titleRefs.current.get(id);
+    titleRefs.current.delete(id);
+    // A row that disappears while it holds focus (a read made it terminal, or a filter removed it) would otherwise drop the
+    // keyboard onto the document body with nothing to continue from.
+    if (removed && focusedRow.current === id) rowFocusLost.current = true;
   }, []);
+
+  // The list's own Refresh is where Back goes when the row it names is gone, so it is where a vanished row leaves the
+  // keyboard too - and only when the removal really left focus on the body, so a rebuild never takes focus the owner kept.
+  useEffect(() => {
+    if (!rowFocusLost.current) return;
+    rowFocusLost.current = false;
+    if (document.activeElement === document.body) refreshRef.current?.focus();
+  }, [active, history]);
 
   const openTask = useCallback((id: string) => {
     if (!TASK_ID.test(id)) return;
+    // Clicking the row that is already open keeps the detail it shows. Clearing it here would blank the pane and no read
+    // would follow: the selection did not change, so nothing re-reads it.
+    if (selectedIdRef.current === id) return;
     savedScroll.current = listScrollRef.current?.scrollTop ?? 0;
     returnFocusId.current = id;
     selectedIdRef.current = id;
@@ -693,6 +721,11 @@ export function TasksPanel({
             selectedId !== undefined && "hidden min-[72rem]:block"
           )}
           data-task-list-pane="true"
+          onFocusCapture={(event) => {
+            // Which row the keyboard is in, so a removal can hand focus on instead of losing it with the element.
+            const row = event.target instanceof Element ? event.target.closest("[data-task-id]") : null;
+            focusedRow.current = row?.getAttribute("data-task-id") ?? undefined;
+          }}
           ref={listScrollRef}
         >
           {scope === "active" ? (
@@ -740,6 +773,7 @@ export function TasksPanel({
               {historyCursorShown ? (
                 <div>
                   <Button
+                    className="max-[47rem]:h-[44px]"
                     disabled={loadingMore}
                     onClick={() => {
                       setLoadingMore(true);

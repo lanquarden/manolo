@@ -11,7 +11,7 @@
 // No parent breadcrumb is invented: the projection carries no parent Task ID (design API change A1), so there is no verified
 // parent to name and no placeholder claiming one exists.
 
-import { useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { ReactNode, RefObject } from "react";
 import { Button } from "@/components/ui/button";
 import { TaskExecution } from "@/features/tasks/task-execution";
@@ -102,6 +102,12 @@ export function TaskDetailView({
   const timelineHeadingId = useId();
   const executionHeadingId = useId();
   const [showAllTimeline, setShowAllTimeline] = useState(false);
+  const timelineListRef = useRef<HTMLOListElement | null>(null);
+  // Focus bookkeeping for the two controls this view removes while the keyboard may be on them: "Show more" disappears when
+  // it is pressed, and Cancel disappears when the Task turns out to be terminal.
+  const returnToTimeline = useRef(false);
+  const cancelHeldFocus = useRef(false);
+  const terminal = task ? TASK_TERMINAL.has(task.status) : false;
   const active = task?.activeItem;
   // The same review the Inbox card holds, from the workspace's one record: this item's general note and numbered notes are
   // the ones typed in either place, and neither view loses them when the other re-reads.
@@ -124,8 +130,25 @@ export function TaskDetailView({
   const targets = bodyTargets(body);
   const bodyView = task && active ? <InboxBodyView itemId={active.id} state={body} taskId={task.id} /> : null;
   const activity = task ? taskQuickActivity(task) : undefined;
+  // The cue names the stages between a recorded answer and the child having it. When the one activity line already carries the
+  // delivery, the cue would only repeat it.
+  const cue = task ? deliveryCue(task) : undefined;
   const timeline = task ? taskTimeline(task) : [];
   const timelineShown = showAllTimeline ? timeline : timeline.slice(0, TIMELINE_INITIAL_ROWS);
+
+  // A control that unmounts under the keyboard would leave focus on the document body. Focus follows the content instead: the
+  // rows "Show more" just revealed, and otherwise the heading the detail's tab order starts from.
+  useEffect(() => {
+    if (!returnToTimeline.current) return;
+    returnToTimeline.current = false;
+    timelineListRef.current?.focus();
+  }, [showAllTimeline]);
+
+  useEffect(() => {
+    if (!terminal || !cancelHeldFocus.current) return;
+    cancelHeldFocus.current = false;
+    headingRef.current?.focus();
+  }, [headingRef, terminal]);
 
   return (
     <div className="flex min-h-0 flex-col gap-3">
@@ -170,8 +193,8 @@ export function TaskDetailView({
         </section>
       ) : null}
       {/* Three records, named apart: the answer was recorded, the Task is queued, the child has (or has not) received it. */}
-      {task && deliveryCue(task) ? (
-        <p className="text-xs text-muted-foreground" data-delivery-cue="true">{deliveryCue(task)}</p>
+      {task && cue && activity?.source !== "delivery" ? (
+        <p className="text-xs text-muted-foreground" data-delivery-cue="true">{cue}</p>
       ) : null}
       {task && active ? (
         <section className="flex flex-col gap-2" aria-labelledby={inboxHeadingId}>
@@ -251,7 +274,12 @@ export function TaskDetailView({
           {timelineShown.length === 0 ? (
             <p className="text-sm text-muted-foreground">No recorded activity yet.</p>
           ) : (
-            <ol aria-label="Recorded activity" className="flex flex-col gap-1.5">
+            <ol
+              aria-label="Recorded activity"
+              className="flex flex-col gap-1.5 rounded-sm outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
+              ref={timelineListRef}
+              tabIndex={-1}
+            >
               {timelineShown.map((entry) => (
                 <TimelineRow entry={entry} key={entry.key} />
               ))}
@@ -259,7 +287,16 @@ export function TaskDetailView({
           )}
           {timeline.length > TIMELINE_INITIAL_ROWS && !showAllTimeline ? (
             <div>
-              <Button onClick={() => setShowAllTimeline(true)} size="sm" type="button" variant="outline">
+              <Button
+                onClick={() => {
+                  // The button removes itself: the rows it reveals are where the keyboard continues.
+                  returnToTimeline.current = true;
+                  setShowAllTimeline(true);
+                }}
+                size="sm"
+                type="button"
+                variant="outline"
+              >
                 Show more recorded activity
               </Button>
             </div>
@@ -277,7 +314,20 @@ export function TaskDetailView({
       {task && !TASK_TERMINAL.has(task.status) ? (
         <div className="flex flex-col items-start gap-1 border-t pt-3">
           {/* No modal: the button is the confirmation, and the note says what cancellation does not settle. */}
-          <Button className="max-[47rem]:h-[44px]" disabled={canceling} onClick={onCancel} size="sm" type="button" variant="outline">
+          <Button
+            className="max-[47rem]:h-[44px]"
+            disabled={canceling}
+            onBlur={() => {
+              cancelHeldFocus.current = false;
+            }}
+            onClick={onCancel}
+            onFocus={() => {
+              cancelHeldFocus.current = true;
+            }}
+            size="sm"
+            type="button"
+            variant="outline"
+          >
             Cancel task
           </Button>
           <p className="text-xs text-muted-foreground">The worker stop is confirmed separately.</p>
