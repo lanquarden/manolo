@@ -1,13 +1,20 @@
 "use client";
 
-// The Task detail keeps the short execution transcript from `GET /api/tasks/{id}` visible when Details is opened.
+// The Task detail: Back, the Task's identity and state, its current activity, the owner item it is waiting on, then recorded
+// activity (Timeline), the one Execution disclosure, and Cancel last.
+//
+// Two rules drive this file:
+//   - the summary says what the Task is doing now, while the Timeline says only what the ledger recorded and when;
+//   - the owner item keeps its existing Inbox body, review and form unchanged. This view owns where they sit and how they are
+//     reached, never what they render or post.
+//
+// No parent breadcrumb is invented: the projection carries no parent Task ID (design API change A1), so there is no verified
+// parent to name and no placeholder claiming one exists.
 
-import { useId } from "react";
-import type { RefObject } from "react";
-import { StatusCue } from "@/components/status-cue";
-import { ToolActivity } from "@/components/tool-activity";
+import { useId, useState } from "react";
+import type { ReactNode, RefObject } from "react";
 import { Button } from "@/components/ui/button";
-import { TaskExecutionDetails } from "@/features/tasks/task-execution-details";
+import { TaskExecution } from "@/features/tasks/task-execution";
 import { bodyTargets, InboxBodyView, useInboxBody } from "@/features/inbox/inbox-body";
 import { ReportReview, REVIEW_DECLINE_BLOCKED } from "@/features/inbox/report-review";
 import { composeReview, EMPTY_REVIEW, reviewDraftKey, setGeneralNote } from "@/features/inbox/review";
@@ -15,11 +22,16 @@ import { useReviewDrafts } from "@/features/inbox/review-drafts";
 import { useDocumentVisible } from "@/features/workspace/visibility";
 import { TaskItemForm } from "@/features/tasks/task-item-form";
 import { TaskMeta } from "@/features/tasks/task-meta";
+import { TaskStateBadge } from "@/features/tasks/task-row";
 import {
   deliveryCue,
   formatTime,
   TASK_TERMINAL,
+  taskQuickActivity,
+  taskTimeline,
+  TIMELINE_INITIAL_ROWS,
   type TaskDetail,
+  type TaskTimelineEntry,
   type TranscriptEntry,
 } from "@/features/tasks/model";
 
@@ -29,6 +41,8 @@ export type TaskDetailViewProps = {
   status: string;
   visible: boolean;
   canceling: boolean;
+  /** Whether the selected Task is still one of the rows the current list shows. */
+  outsideResults?: boolean;
   headingRef: RefObject<HTMLHeadingElement | null>;
   onBack: () => void;
   onCancel: () => void;
@@ -38,12 +52,46 @@ export type TaskDetailViewProps = {
   onSettled: () => void | Promise<unknown>;
 };
 
+// An in-page jump: scrolling is the browser's, and focus follows so the heading is where the keyboard continues. It is a
+// plain link, not a tab: nothing is hidden until selected.
+function JumpLink({ target, children }: { target: string; children: ReactNode }) {
+  return (
+    <a
+      className="inline-flex min-h-9 items-center rounded-sm text-xs font-medium text-primary underline-offset-4 outline-none hover:underline focus-visible:ring-[3px] focus-visible:ring-ring/50"
+      href={`#${target}`}
+      onClick={(event) => {
+        event.preventDefault();
+        const node = document.getElementById(target);
+        node?.scrollIntoView({ block: "start" });
+        node?.focus({ preventScroll: true });
+      }}
+    >
+      {children}
+    </a>
+  );
+}
+
+function TimelineRow({ entry }: { entry: TaskTimelineEntry }) {
+  return (
+    <li className="flex min-w-0 flex-col gap-0.5 sm:flex-row sm:gap-2">
+      <time className="shrink-0 text-xs text-muted-foreground tabular-nums" dateTime={entry.at}>
+        {formatTime(entry.at)}
+      </time>
+      <p className="min-w-0 whitespace-pre-wrap break-words text-sm">
+        <span className="font-medium">{entry.label}</span>
+        {entry.text ? <span className="text-muted-foreground">{` · ${entry.text}`}</span> : null}
+      </p>
+    </li>
+  );
+}
+
 export function TaskDetailView({
   task,
   transcript,
   status,
   visible,
   canceling,
+  outsideResults = false,
   headingRef,
   onBack,
   onCancel,
@@ -51,8 +99,9 @@ export function TaskDetailView({
   onSettled,
 }: TaskDetailViewProps) {
   const inboxHeadingId = useId();
-  const progressHeadingId = useId();
-  const transcriptHeadingId = useId();
+  const timelineHeadingId = useId();
+  const executionHeadingId = useId();
+  const [showAllTimeline, setShowAllTimeline] = useState(false);
   const active = task?.activeItem;
   // The same review the Inbox card holds, from the workspace's one record: this item's general note and numbered notes are
   // the ones typed in either place, and neither view loses them when the other re-reads.
@@ -74,27 +123,52 @@ export function TaskDetailView({
   });
   const targets = bodyTargets(body);
   const bodyView = task && active ? <InboxBodyView itemId={active.id} state={body} taskId={task.id} /> : null;
+  const activity = task ? taskQuickActivity(task) : undefined;
+  const timeline = task ? taskTimeline(task) : [];
+  const timelineShown = showAllTimeline ? timeline : timeline.slice(0, TIMELINE_INITIAL_ROWS);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto">
+    <div className="flex min-h-0 flex-col gap-3">
       <div>
-        <Button onClick={onBack} size="sm" type="button" variant="ghost">
+        <Button className="min-h-9 max-[47rem]:min-h-[44px]" onClick={onBack} size="sm" type="button" variant="ghost">
           Back to tasks
         </Button>
       </div>
-      <h2
-        className="flex min-w-0 items-center gap-2 text-base font-semibold tracking-tight outline-none"
-        ref={headingRef}
-        tabIndex={-1}
-      >
-        {task ? <StatusCue status={task.status} /> : null}
-        <span className="min-w-0 break-words">{task?.title ?? "Task"}</span>
-      </h2>
+      <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
+        <h2
+          className="flex min-w-0 flex-1 basis-48 items-center gap-2 break-words text-base font-semibold tracking-tight outline-none"
+          data-task-heading="true"
+          ref={headingRef}
+          tabIndex={-1}
+        >
+          <span className="min-w-0 break-words">{task?.title ?? "Task"}</span>
+        </h2>
+        {task ? (
+          <span data-detail-state="true">
+            <TaskStateBadge task={task} />
+          </span>
+        ) : null}
+      </div>
       <p className="min-h-4 text-xs text-muted-foreground" role="status">
         {/* A status the owner is waiting on (a receipt, a refusal) wins; otherwise an absent Task is a read in flight. */}
         {status || (task === undefined ? "Loading task…" : "")}
       </p>
-      {task ? <TaskMeta task={task} /> : null}
+      {outsideResults ? (
+        <p className="text-xs text-muted-foreground">Outside current results.</p>
+      ) : null}
+      {task ? <TaskMeta task={task} variant="facts" /> : null}
+      {task && activity ? (
+        <section
+          aria-label="Current activity"
+          className="rounded-lg border bg-background px-2.5 py-2 text-sm"
+          data-activity-summary="true"
+        >
+          <strong className="block text-xs font-semibold text-muted-foreground uppercase tracking-wide">
+            {activity.label}
+          </strong>
+          <p className="whitespace-pre-wrap break-words">{activity.text}</p>
+        </section>
+      ) : null}
       {/* Three records, named apart: the answer was recorded, the Task is queued, the child has (or has not) received it. */}
       {task && deliveryCue(task) ? (
         <p className="text-xs text-muted-foreground" data-delivery-cue="true">{deliveryCue(task)}</p>
@@ -164,61 +238,49 @@ export function TaskDetailView({
         </section>
       ) : null}
       {task ? (
-        <section className="flex flex-col gap-1" aria-labelledby={progressHeadingId}>
-          <h3 className="text-sm font-semibold" id={progressHeadingId}>
-            Progress
+        <nav aria-label="Jump within task" className="flex flex-wrap gap-x-4 border-t pt-2">
+          <JumpLink target={timelineHeadingId}>Timeline</JumpLink>
+          <JumpLink target={executionHeadingId}>Execution</JumpLink>
+        </nav>
+      ) : null}
+      {task ? (
+        <section aria-labelledby={timelineHeadingId} className="flex flex-col gap-1.5 border-t pt-2">
+          <h3 className="text-sm font-semibold outline-none" id={timelineHeadingId} tabIndex={-1}>
+            Timeline
           </h3>
-          <ol className="flex flex-col gap-1 text-sm">
-            {task.progress.length === 0 ? (
-              <li className="text-muted-foreground">No progress notes yet.</li>
-            ) : (
-              task.progress.map((note, index) => (
-                <li className="flex flex-wrap gap-x-2" key={`${index}-${note.at}`}>
-                  <time className="text-xs text-muted-foreground" dateTime={note.at}>
-                    {formatTime(note.at)}
-                  </time>
-                  <span className="whitespace-pre-wrap break-words">{note.note}</span>
-                </li>
-              ))
-            )}
-          </ol>
+          {timelineShown.length === 0 ? (
+            <p className="text-sm text-muted-foreground">No recorded activity yet.</p>
+          ) : (
+            <ol aria-label="Recorded activity" className="flex flex-col gap-1.5">
+              {timelineShown.map((entry) => (
+                <TimelineRow entry={entry} key={entry.key} />
+              ))}
+            </ol>
+          )}
+          {timeline.length > TIMELINE_INITIAL_ROWS && !showAllTimeline ? (
+            <div>
+              <Button onClick={() => setShowAllTimeline(true)} size="sm" type="button" variant="outline">
+                Show more recorded activity
+              </Button>
+            </div>
+          ) : null}
         </section>
       ) : null}
-      <section className="flex flex-col gap-1" aria-labelledby={transcriptHeadingId}>
-        <h3 className="text-sm font-semibold" id={transcriptHeadingId}>
-          Execution
-        </h3>
-        <ol className="flex flex-col gap-1.5 text-sm">
-          {transcript.length === 0 ? (
-            <li className="text-muted-foreground">No execution transcript yet.</li>
-          ) : (
-            transcript.map((entry, index) => (
-              <li className="flex flex-col gap-0.5" key={`${index}-${entry.role}`}>
-                <strong className="text-xs text-muted-foreground">
-                  {entry.role === "assistant" ? "Manolo" : "Task"}
-                </strong>
-                <div className="whitespace-pre-wrap break-words">{entry.text}</div>
-              </li>
-            ))
-          )}
-        </ol>
-        {task?.live?.tools?.length ? <ToolActivity tools={task.live.tools} liveRound={task.live} /> : null}
-        {task ? (
-          <TaskExecutionDetails
-            key={task.id} taskId={task.id} running={task.status === "running"}
-            liveTools={Boolean(task.live?.tools?.length)} visible={visible}
-          />
-        ) : null}
-      </section>
-      {task && (task.outcome || task.failure) ? (
-        <p className="whitespace-pre-wrap break-words text-sm">{task.outcome ?? task.failure}</p>
+      {task ? (
+        <section aria-labelledby={executionHeadingId} className="flex flex-col gap-1.5 border-t pt-2">
+          <h3 className="text-sm font-semibold outline-none" id={executionHeadingId} tabIndex={-1}>
+            Execution
+          </h3>
+          <TaskExecution shortTranscript={transcript} task={task} visible={visible} />
+        </section>
       ) : null}
       {task && !TASK_TERMINAL.has(task.status) ? (
-        <div>
-          {/* No modal: the button is the confirmation, and the status line says what cancellation does not undo. */}
-          <Button disabled={canceling} onClick={onCancel} size="sm" type="button" variant="outline">
+        <div className="flex flex-col items-start gap-1 border-t pt-3">
+          {/* No modal: the button is the confirmation, and the note says what cancellation does not settle. */}
+          <Button className="max-[47rem]:h-[44px]" disabled={canceling} onClick={onCancel} size="sm" type="button" variant="outline">
             Cancel task
           </Button>
+          <p className="text-xs text-muted-foreground">The worker stop is confirmed separately.</p>
         </div>
       ) : null}
     </div>
