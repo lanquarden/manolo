@@ -54,14 +54,15 @@ const isLoopback = host => host === '127.0.0.1' || host === '::1' || host === 'l
 const loopbackOnly = [webHost, internalHost, deviceHost].every(isLoopback);
 if (demo && !loopbackOnly && !demoNetwork) throw new Error('MANOLO_DEMO requires loopback listeners or MANOLO_DEMO_ALLOW_NETWORK=1');
 if (demo && !loopbackOnly) console.warn('WARNING: weak demo passwords on a non-loopback listener; use only for an isolated smoke test');
-// Experimental: a locally built Next static export served at /next-workspace/ instead of only through the signed workspace
-// release. It is opt-in by directory, refuses to exist outside the demo posture, and is separate from the image bundle
-// served at `/`. The constructor reads and validates the export once, so a bad build fails startup, not a page.
+// The Next page is the relay's only UI. In a loopback demo it may come from a locally built static export named by
+// MANOLO_NEXT_WORKSPACE_DIR: opt-in by directory, refused outside the demo posture, and separate from the signed release
+// and the image bundle served at the same `/`. The constructor reads and validates the export once, so a bad build fails
+// startup, not a page.
 const nextWorkspace = process.env.MANOLO_NEXT_WORKSPACE_DIR !== undefined && process.env.MANOLO_NEXT_WORKSPACE_DIR !== ''
   ? createNextWorkspace({ dir: process.env.MANOLO_NEXT_WORKSPACE_DIR, demo, loopback: isLoopback(webHost) })
   : undefined;
 if (nextWorkspace) {
-  console.log(`next-workspace serving ${nextWorkspace.assetCount} assets from ${nextWorkspace.root} (unsigned local build, demo only)`);
+  console.log(`next-workspace serving / and ${nextWorkspace.assetCount} assets from ${nextWorkspace.root} (unsigned local build, demo only)`);
 }
 // The owner grammar is shared (`src/principal.mjs`) and it is not the bare identifier grammar: a paired device is admitted
 // as `device:<subject>` and a messaging turn as `telegram:<userId>`/`discord:<userId>`, so anything that reaches a worker
@@ -226,7 +227,7 @@ const runtimes = runtimeAgent ? createRuntimeIngress({
 // shape it returns; each shape still applies its own, stricter bounds after parsing.
 const workspace = createRelayWorkspace(process.env.MANOLO_WORKSPACE_PUBLIC_KEY, owner =>
   workerApi(owner.agent, WORKSPACE_PATH, { owner: owner.name, maxBytes: WORKSPACE_NEXT_WIRE_LIMIT, timeout: 5000 }),
-  loadBundledNextWorkspace());
+  loadBundledNextWorkspace(), nextWorkspace);
 // Markdown and Mermaid rendering run in the browser with the same pinned packages the worker uses. Serving them from the
 // image keeps the page's CSP at `script-src 'self'`: no CDN, no inline script.
 const VENDOR = new Map([
@@ -1177,8 +1178,8 @@ async function web(req, res, path, search = '') {
     if (owner.token !== undefined) sessions.revoke(owner.token);
     return respond(res, 200, { ok: true }, { 'set-cookie': clearedCookie() });
   }
-  // The public sign-in assets always come from the relay image, not from a worker.
-  if (req.method === 'GET' && (path === '/style.css' || path === '/theme.js')) return workspace.loginAsset(res, path);
+  // The sign-in page's stylesheet always comes from the relay image, not from a worker.
+  if (req.method === 'GET' && path === '/style.css') return workspace.loginAsset(res, path);
   if (req.method === 'GET' && VENDOR.has(path)) {
     const { type, body } = VENDOR.get(path);
     res.writeHead(200, { 'content-type': type, 'cache-control': 'public, max-age=86400, immutable', 'x-content-type-options': 'nosniff' });
@@ -1207,9 +1208,6 @@ async function web(req, res, path, search = '') {
     workspaceEvents.attach(req, res, owner);
     return;
   }
-  // The Next experiment answers only `/next-workspace…`, only after the owner check above, and answers every path in that
-  // prefix itself - including a 404 - so nothing unresolved can fall through to another surface.
-  if (nextWorkspace?.handles(path)) return nextWorkspace.serve(req, res, path, search);
   // The delegated owner-workspace surface, reserved under `/api/agent-workspace`: it is claimed before any other API route so
   // nothing below can answer a path in it, and the browser comes through the owner check above like every other API read.
   if (reservedAgentWorkspace(path)) return agentWorkspace(req, res, path, search, owner);
@@ -1309,9 +1307,9 @@ async function web(req, res, path, search = '') {
       return page(502, 'The agent could not complete the sign-in. Try again from the workspace.');
     }
   }
-  // Next owns the page and its reserved asset namespace after owner auth, including its own HEAD and 405 handling.
+  // The Next page owns `/` and its two asset namespaces after owner auth, including its own HEAD and 405 handling. Every
+  // path it claims is answered here - including a 404 - so nothing unresolved can fall through to another surface.
   if (workspace.nextPath(path)) return workspace.serve(res, path, owner, req.method);
-  if (req.method === 'GET' && !path.startsWith('/api/') && await workspace.serve(res, path, owner)) return;
   if (runtimes && owner.agent === runtimeAgent && /^\/api\/runtimes(?:\/|$)/.test(path)) {
     if (req.method !== 'GET' && req.headers['x-manolo-request'] !== '1') throw fail(403);
     // The worker answers the inventory, mints the pairing code and applies the revocation; the relay supplies the owner

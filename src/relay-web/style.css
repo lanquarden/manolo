@@ -1,0 +1,113 @@
+/* The sign-in page's only stylesheet. It is served from the relay image (`src/relay-web/`) before authentication and
+   styles nothing else, so it carries just the palette and the card: no workspace chrome, no vendored UI, and no
+   `@import` (which `style-src 'self'` would allow but which would add a second request to the one page outside the
+   workspace). */
+:root {
+  color-scheme: dark;
+  --canvas: #17171b;
+  --rail: #131317;
+  --surface: #1e1e24;
+  --line: #32323c;
+  --ink: #eeeef3;
+  --muted: #aaa9b6;
+  --violet: #c4acff;
+  --violet-wash: #2d263d;
+  --focus: #b59af7;
+  --on-accent: #211936;
+  --accent-hover: #d5c5ff;
+  --brand-line: #51436c;
+  --glow: #241f31;
+  --shadow: #00000055;
+  --error-line: #6b3b46;
+  --error-ink: #ffd9e0;
+  --error-bg: #2e1f24;
+  font: 14px/1.55 Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+body {
+  margin: 0;
+  color: var(--ink);
+  background: var(--canvas);
+}
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+h1 { margin: 0; line-height: 1.25; }
+p { margin: 0; }
+.icon { width: 1.2rem; height: 1.2rem; flex: none; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round; }
+
+button, input { font: inherit; }
+button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .5rem;
+  min-block-size: 2.5rem;
+  padding: .35rem .75rem;
+  border: 1px solid var(--line);
+  border-radius: .5rem;
+  color: var(--ink);
+  background: var(--surface);
+  font-size: .9rem;
+  font-weight: 550;
+}
+button:not(:disabled) { cursor: pointer; }
+.primary-button { border-color: transparent; color: var(--on-accent); background: var(--violet); }
+.primary-button:not(:disabled):hover { background: var(--accent-hover); }
+
+.brand { display: flex; gap: .75rem; align-items: center; }
+.brand strong { display: block; font-size: 1.05rem; letter-spacing: -.02em; }
+.brand-caption { display: block; color: var(--muted); font-size: .78rem; }
+.brand-mark { display: inline-grid; place-items: center; flex: none; width: 2.25rem; height: 2.25rem; border: 1px solid var(--brand-line); border-radius: .67rem; color: var(--violet); background: var(--violet-wash); }
+.brand-mark .icon { width: 1.35rem; height: 1.35rem; }
+
+/* Sign-in page: the same rail/canvas palette, centred, with no workspace chrome behind it. */
+body.login-page {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  place-items: center;
+  min-block-size: 100vh;
+  min-block-size: 100dvh;
+  padding: clamp(1.25rem, 6vw, 3rem);
+  background:
+    radial-gradient(circle at 50% 0%, var(--glow) 0%, transparent 60%),
+    var(--canvas);
+}
+.login-card {
+  display: grid;
+  gap: 1rem;
+  inline-size: min(24rem, 100%);
+  padding: clamp(1.5rem, 4vw, 2.25rem);
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  background: var(--surface);
+  box-shadow: 0 1.5rem 3.5rem var(--shadow);
+}
+.login-card .brand { gap: .65rem; padding: 0 0 .35rem; }
+.login-card .brand strong { font-size: 1.05rem; }
+.login-card h1 { font-size: 1.5rem; letter-spacing: -.01em; }
+.login-help, .login-note { color: var(--muted); font-size: .85rem; }
+.login-card form { display: grid; gap: .45rem; }
+.login-card label { color: var(--muted); font-size: .78rem; font-weight: 650; letter-spacing: .06em; text-transform: uppercase; }
+.login-card input {
+  min-block-size: 2.6rem;
+  padding: .55rem .75rem;
+  border: 1px solid var(--line);
+  border-radius: .6rem;
+  color: var(--ink);
+  background: var(--rail);
+  font: inherit;
+}
+.login-card input:focus-visible { border-color: var(--focus); }
+.login-card button.primary-button { justify-content: center; min-block-size: 2.7rem; margin-block-start: .5rem; }
+.login-error {
+  padding: .6rem .75rem;
+  border: 1px solid var(--error-line);
+  border-radius: .6rem;
+  color: var(--error-ink);
+  background: var(--error-bg);
+  font-size: .85rem;
+}
+@media (max-width: 30rem) {
+  body.login-page { padding: 1rem; }
+  .login-card { padding: 1.25rem; }
+}

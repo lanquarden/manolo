@@ -1,19 +1,19 @@
 /**
- * Experimental relay surface for one locally built Next static export (`web/out` from `next build` with
- * `output: 'export'` and `basePath: '/next-workspace'`).
+ * The Next workspace page: one locally built static export (`web/out` from `next build` with `output: 'export'` and
+ * `basePath: '/next-workspace'`) and the naming of a signed packaged build.
  *
- * This is deliberately not the workspace release path. The legacy shell at `/` is signed by the workspace key and
- * fetched from the owner's worker; this handler serves bytes from a directory on the relay's own disk and has no
- * signature to check, so it exists only to answer "does the Next page render from the real relay, behind real owner
- * auth, under a CSP the legacy shell would accept". Three things keep that honest:
+ * There is no legacy shell any more, so this module serves the relay's only page. The demo export is a directory on
+ * the relay's own disk with no signature to check, so it exists only in the demo posture; two things keep it honest:
  *
  *  - The directory is fixed at startup by `MANOLO_NEXT_WORKSPACE_DIR`, read once, and walked against an allowlist of
  *    `index.html` plus `_next/static/**` with typed extensions. A request never touches the filesystem: the manifest
  *    maps a request path to bytes already loaded, so an unknown, unlisted or traversing path is a 404 and nothing else.
- *  - The page is served under the legacy shell's own directives, with `script-src` extended only by the exact
- *    `'sha256-...'` hashes of this page's inline bootstrap scripts. No `'unsafe-inline'`, no `'unsafe-eval'`.
  *  - It refuses to start unless the relay is in explicit demo/test mode on a loopback web listener, so a production
  *    owner origin can never serve an unsigned local build.
+ *
+ * The page is served at `/`, the relay's only UI route. The export's `basePath` (`/next-workspace`) is kept exactly as
+ * the build wrote it and addresses only its assets (`/next-workspace/_next/static/...`), so nothing is rewritten after
+ * the build and no second page route exists.
  *
  * The same file also owns the presentation half of a signed packaged build (`next-v2`): `createNextWorkspacePage`
  * takes a bundle the caller has already verified and turns its versioned file names into the request paths a browser
@@ -34,16 +34,17 @@ const INDEX = 'index.html';
 
 // --- Signed packaged build (next-v2) naming ----------------------------------------------------------------
 //
-// A packaged build has no route of its own: the page is fixed at `/next-workspace/`, and every static file is addressed
-// by the commit it was built from. `next-v2` names files relative to the export (`index.html`, `_next/static/...`), so
-// the mapping below is the only place a revision becomes a URL and it is never applied to the file bytes.
-export const NEXT_WORKSPACE_PAGE = NEXT_PREFIX;
+// A packaged build has no route of its own: the page is the relay's `/`, and every static file is addressed by the
+// commit it was built from. `next-v2` names files relative to the export (`index.html`, `_next/static/...`), so the
+// mapping below is the only place a revision becomes a URL and it is never applied to the file bytes.
+export const NEXT_WORKSPACE_PAGE = '/';
+// The demo export's own basePath, kept for its assets; it is not a page route and no alias serves the page there.
 export const NEXT_WORKSPACE_ROOT = NEXT_ROOT;
 export const NEXT_WORKSPACE_ASSETS = '/workspace-next/';
 export const nextWorkspacePrefix = revision => `/workspace-next/${revision}`;
 export const nextWorkspacePath = (revision, name) => `${nextWorkspacePrefix(revision)}/${name}`;
 export function isNextWorkspacePath(path) {
-  return path === NEXT_ROOT || path.startsWith(NEXT_PREFIX) ||
+  return path === NEXT_WORKSPACE_PAGE || path === NEXT_ROOT || path.startsWith(NEXT_PREFIX) ||
     path === NEXT_WORKSPACE_ASSETS.slice(0, -1) || path.startsWith(NEXT_WORKSPACE_ASSETS);
 }
 
@@ -72,8 +73,7 @@ const MIME = Object.freeze({
   ico: 'image/x-icon',
 });
 
-// How the legacy shell spends its directives (`src/relay.mjs` `limits`). Only `script-src` differs here, and only by
-// exact hashes of this page's inline bootstrap.
+// The page's directives. Only `script-src` is widened, and only by exact hashes of this page's inline bootstrap.
 const BASE_CSP = Object.freeze({
   'default-src': "'none'",
   'style-src': "'self'",
@@ -399,7 +399,7 @@ export function createNextWorkspace({ dir, demo, loopback } = {}) {
   const inline = inlineScriptHashes(text);
   assertReferences(text, new Set(assets.keys()));
   // The page is the only HTML: there is no directory listing, no 404.html, and no catch-all rewrite to fall back to.
-  assets.set(NEXT_PREFIX, { type: MIME.html, body: html });
+  const page = { type: MIME.html, body: html };
 
   const csp = pageCsp(inline);
 
@@ -415,20 +415,20 @@ export function createNextWorkspace({ dir, demo, loopback } = {}) {
     root,
     csp,
     inlineScripts: inline.length,
-    assetCount: assets.size - 1,
-    // Only these paths are the experiment's; `/login`, `/api`, `/desktop` and the OAuth callback are matched by `web()`
-    // before this handler is consulted, and nothing here can widen into them.
+    assetCount: assets.size,
+    // The page and its assets in the shape `createRelayWorkspace` serves a baseline from: `page` is the HTML body and
+    // `assets` maps a full request path (`/next-workspace/_next/static/...`) to `{ type, body }`.
+    page: html,
+    assets,
+    // `/login`, `/style.css`, `/api`, `/desktop` and the OAuth callback are matched by `web()` before this handler is
+    // consulted, and nothing here can widen into them.
     handles(path) {
-      return path === NEXT_ROOT || path.startsWith(NEXT_PREFIX);
+      return path === NEXT_WORKSPACE_PAGE || path.startsWith(NEXT_PREFIX);
     },
-    serve(req, res, path, search = '') {
-      if (path === NEXT_ROOT) {
-        res.writeHead(308, { location: `${NEXT_PREFIX}${search}`, 'cache-control': 'no-store' });
-        return res.end();
-      }
-      const key = path === NEXT_PREFIX ? path : assetKey(path);
-      const file = key === undefined ? undefined : assets.get(key);
-      // An unresolved file is the whole answer: no index fallback, no extension guessing, no walk up the tree.
+    serve(req, res, path) {
+      const file = path === NEXT_WORKSPACE_PAGE ? page : assetKey(path) === undefined ? undefined : assets.get(path);
+      // An unresolved file is the whole answer: no index fallback, no extension guessing, no walk up the tree, and no
+      // page at the export's basePath.
       if (!file) return notFound(res);
       if (!methodAllowed(req.method)) return methodNotAllowed(res);
       return send(res, req.method, file);

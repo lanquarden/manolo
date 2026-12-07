@@ -130,7 +130,7 @@ test('the built workspace is stream-driven, measured at every target, and degrad
   };
 
   // ---- The healthy tab: the stream, and nothing else.
-  await command('Page.navigate', { url: `${base}/next-workspace/` });
+  await command('Page.navigate', { url: `${base}/` });
   await until(() => run(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`), 'the workspace loaded');
   await run(`document.querySelector('#tasks-tab').click()`);
   await until(() => run(`document.body.innerText.includes(${JSON.stringify(seeded.queuedTitle)})`), 'the queued Task row');
@@ -462,7 +462,7 @@ test('the built workspace is stream-driven, measured at every target, and degrad
   const second = await openTab();
   await second.command('Network.setExtraHTTPHeaders', { headers: basic });
   const secondFrom = requestsOf(second.sessionId).length;
-  await second.command('Page.navigate', { url: `${base}/next-workspace/` });
+  await second.command('Page.navigate', { url: `${base}/` });
   await second.activate();
   await until(() => second.run(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`), 'the second tab loaded');
   // The second tab shows the Tasks list too, so the drain below can assert that it still renders the last authoritative data.
@@ -519,7 +519,7 @@ test('the built workspace is stream-driven, measured at every target, and degrad
   await blocked.command('Network.setExtraHTTPHeaders', { headers: basic });
   await blocked.command('Network.setBlockedURLs', { urls: ['*/api/workspace/events*'] });
   await blocked.activate();
-  await blocked.command('Page.navigate', { url: `${base}/next-workspace/` });
+  await blocked.command('Page.navigate', { url: `${base}/` });
   await until(() => blocked.run(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`), 'the degraded tab loaded');
   const blockedUrls = () => requestsOf(blocked.sessionId).map(entry => entry.url);
   await blocked.run(`document.querySelector('#tasks-tab').click()`);

@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { test } from 'node:test';
 import { RELAY_ENV, workerEnv } from '../fixtures/admission.mjs';
+import { nextExport } from '../fixtures/next-workspace.mjs';
 
 const cwd = new URL('../', import.meta.url);
 const secret = () => randomBytes(24).toString('hex');
@@ -58,6 +59,10 @@ function start(t, filename, env) {
 async function relay(t, { proxyHeader, secureCookie = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'manolo-login-'));
   t.after(() => rm(root, { recursive: true, force: true }));
+  // `/` is the Next page and there is no other renderer, so a fixture that asserts anything about the signed-in document
+  // has to give the relay one. The demo export is the posture a source checkout uses; the passwords below satisfy the
+  // production minimum as well, so nothing else about this fixture changes.
+  const ui = await nextExport(t);
   const env = { PRIMARY_TOKEN: secret(), CANARY_TOKEN: secret(), OWNER_PASSWORD: secret(), TESTER_PASSWORD: secret() };
   const config = join(root, 'relay.json');
   await writeFile(config, JSON.stringify({
@@ -69,6 +74,7 @@ async function relay(t, { proxyHeader, secureCookie = false } = {}) {
     ...env, MANOLO_RELAY_CONFIG: config, MANOLO_DATA_DIR: join(root, 'data'),
     ...(secureCookie ? {} : { MANOLO_COOKIE_SECURE: '0' }),
     ...(proxyHeader && { MANOLO_PROXY_AUTH_HEADER: proxyHeader }),
+    MANOLO_DEMO: '1', MANOLO_NEXT_WORKSPACE_DIR: ui,
     PORT: '0', MANOLO_INTERNAL_PORT: '0',
   });
   const web = addr(await child.port(/web listening on .*:(\d+)/));

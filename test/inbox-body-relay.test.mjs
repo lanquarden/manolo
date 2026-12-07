@@ -94,7 +94,7 @@ function launchWorker(t, dir) {
   };
 }
 
-// This checkout's relay, configured for one agent and one browser owner, serving the built export under `/next-workspace/`
+// This checkout's relay, configured for one agent and one browser owner, serving the built export at `/`
 // behind the same owner check and the same CSP a deployment uses.
 async function startRelay(t, workerUrl) {
   const dataDir = await mkdtemp(join(tmpdir(), 'manolo-body-relay-data-'));
@@ -151,7 +151,7 @@ test('the built workspace reads a Task’s Markdown body through the relay and r
 
   const { command, run, security, requests } = await workspaceChromium(t);
   await command('Network.setExtraHTTPHeaders', { headers: basic });
-  await command('Page.navigate', { url: `${base}/next-workspace/` });
+  await command('Page.navigate', { url: `${base}/` });
   await until(() => run(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`), 'the workspace loaded');
   await run(`document.querySelector('#inbox-tab').click()`);
   const card = `document.querySelector('#inbox-panel [data-card="task:${seeded.itemId}"]')`;

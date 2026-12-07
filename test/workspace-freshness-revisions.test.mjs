@@ -8,8 +8,9 @@ import { openInboxStore } from '../src/inbox-store.mjs';
 import { openRelayStore } from '../src/relay-store.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
 import {
-  ALL_TOPICS, INBOX_TOPIC, MAX_FRAME_BYTES, NOTES_TOPIC, QUESTIONS_TOPIC, TASKS_TOPIC, WORKER_TOPICS,
-  changedTopics, dirtyFrame, frameText, mintEpoch, parseEventFrame, pingFrame, readyFrame, resetFrame, revisionVector,
+  ALL_TOPICS, INBOX_TOPIC, MAX_EVENT_TOPICS, MAX_FRAME_BYTES, MAX_PENDING_TOPICS, MAX_WORKER_EVENT_TOPICS, NOTES_TOPIC,
+  QUESTIONS_TOPIC, TASKS_TOPIC, dirtyFrame, eventRevisions, frameText, isEventTopic, mintEpoch, parseEventFrame, pingFrame,
+  readyFrame, resetFrame,
 } from '../src/workspace-events-contract.mjs';
 import { bindRevisionPublisher, createRevisionFeed, openRevisions } from '../src/workspace-revisions.mjs';
 import { createTaskLedgerHarness } from '../fixtures/task-ledger-harness.mjs';
@@ -22,6 +23,11 @@ import { createTaskLedgerHarness } from '../fixtures/task-ledger-harness.mjs';
 
 const T0 = 1_700_000_000_000;
 const OWNER = 'owner';
+// The vector a store configured with the deployment's default topic set reports for a scope that has never changed: every
+// topic it projects, at zero. It is the store's shape, not a wire vocabulary.
+const EMPTY_VECTOR = { tasks: 0, inbox: 0, questions: 0, notes: 0 };
+// A full topic name: 24 characters, the bound the contract enforces.
+const longestTopic = at => `topic-${String(at).padEnd(18, 'x')}`;
 
 function recordingFeed(epoch = 'epoch-000000001') {
   const heard = [];
@@ -31,48 +37,111 @@ function recordingFeed(epoch = 'epoch-000000001') {
 }
 
 test('the frame contract is small, strict and content-free', () => {
-  // A vector names every topic, in the vocabulary's order, and an unknown one is zero rather than absent.
-  assert.deepEqual(revisionVector({ tasks: 3 }), { tasks: 3, inbox: 0, questions: 0, notes: 0 });
-  assert.deepEqual(Object.keys(revisionVector()).sort(), [...ALL_TOPICS].sort());
-  assert.deepEqual(WORKER_TOPICS, [TASKS_TOPIC, INBOX_TOPIC, QUESTIONS_TOPIC]);
-  assert.deepEqual(changedTopics({ tasks: 2, inbox: 1 }, { tasks: 1, inbox: 1 }), ['tasks']);
-  assert.deepEqual(changedTopics({ tasks: 1 }, { tasks: 1 }), []);
+  // A topic is a **shape**, not a name this build happens to know: the four names the deployment ships and any other short
+  // lower-case slug a process owns travel the same way. A capital, a space, an underscore, a leading digit, a name past the
+  // bound, and the three names that are object plumbing rather than data are all not topics.
+  for (const name of ['tasks', 'inbox', 'questions', 'notes', 'builds', 'work-sessions', 'a', 'topic-2']) {
+    assert.equal(isEventTopic(name), true, name);
+  }
+  for (const refused of [
+    '', 'Tasks', 'tasks ', ' tasks', '-tasks', '1tasks', 'work_sessions', 'a'.repeat(25), 'constructor', 'prototype', '__proto__',
+  ]) {
+    assert.equal(isEventTopic(refused), false, JSON.stringify(refused));
+  }
+  // The map's bound, and the worker's: one slot inside it is left for the relay's own `notes`.
+  assert.equal(MAX_EVENT_TOPICS, 16);
+  assert.equal(MAX_WORKER_EVENT_TOPICS, MAX_EVENT_TOPICS - 1);
+  assert.equal(MAX_PENDING_TOPICS, MAX_EVENT_TOPICS);
+  assert.deepEqual(ALL_TOPICS, [TASKS_TOPIC, INBOX_TOPIC, QUESTIONS_TOPIC, NOTES_TOPIC]);
+  const fullNames = Array.from({ length: MAX_EVENT_TOPICS }, (_, at) => longestTopic(at));
+  const fullRevisions = Object.fromEntries(fullNames.map(name => [name, Number.MAX_SAFE_INTEGER]));
 
-  const ready = readyFrame({ epoch: 'epoch-abc12345', revisions: { tasks: 1, notes: 2 } });
-  assert.deepEqual(parseEventFrame(frameText(ready).split('data: ')[1].trim()), ready);
+  // A revision map is validated and canonical: sorted, so the same vector is always the same bytes, and carrying exactly
+  // the topics it was given (nothing is filled in - a missing topic is the reader's zero).
+  assert.deepEqual(Object.keys(eventRevisions({ inbox: 1, builds: 2, tasks: 3 })), ['builds', 'inbox', 'tasks']);
+  assert.deepEqual(eventRevisions({ builds: 0 }), { builds: 0 });
+  assert.deepEqual(eventRevisions({}), {});
+  // The writer's side is strict: an invalid name, a counter that is not a revision, or a map past the bound throws here
+  // rather than travelling as a frame a peer must refuse.
+  for (const [values, why] of [
+    [{ Tasks: 1 }, 'a capital is not a topic'],
+    [{ tasks: -1 }, 'a negative revision'],
+    [{ tasks: 1.5 }, 'a fractional revision'],
+    [{ tasks: '1' }, 'a string revision'],
+    [{ ['a'.repeat(25)]: 1 }, 'a topic past the bound'],
+  ]) assert.throws(() => eventRevisions(values), TypeError, why);
+  assert.equal(Object.keys(eventRevisions(fullRevisions)).length, MAX_EVENT_TOPICS);
+  assert.throws(() => eventRevisions({ ...fullRevisions, extra: 1 }), TypeError, 'a map past the bound throws');
+
+  const ready = readyFrame({ epoch: 'epoch-abc12345', revisions: { builds: 4, tasks: 1, notes: 2 } });
+  assert.deepEqual(ready, { v: 1, type: 'ready', epoch: 'epoch-abc12345', revisions: { builds: 4, notes: 2, tasks: 1 } });
   // The wire is one `event:` line and one `data:` line: an intermediary only has to forward bytes.
   const text = frameText(ready);
   assert.match(text, /^event: ready\ndata: \{.*\}\n\n$/);
+  assert.deepEqual(parseEventFrame(text.split('data: ')[1].trim()), ready);
   assert.deepEqual(parseEventFrame(ready), ready);
   assert.deepEqual(parseEventFrame(pingFrame()), { v: 1, type: 'ping' });
   assert.deepEqual(parseEventFrame(resetFrame('rotate')), { v: 1, type: 'reset', reason: 'rotate' });
   assert.deepEqual(parseEventFrame(resetFrame('nonsense')), { v: 1, type: 'reset', reason: 'invalid' });
 
-  // A dirty frame lists the topics that moved, in vocabulary order, whatever order the writer used.
-  const dirty = dirtyFrame({ topics: ['inbox', 'tasks'], revisions: { tasks: 4, inbox: 2 } });
-  assert.deepEqual(dirty.topics, ['tasks', 'inbox']);
+  // A dirty frame names the topics that moved, in the canonical order, whatever order the writer used - and every name is
+  // in the vector the frame carries.
+  const dirty = dirtyFrame({ topics: ['inbox', 'builds', 'tasks'], revisions: { tasks: 4, builds: 1, inbox: 2 } });
+  assert.deepEqual(dirty.topics, ['builds', 'inbox', 'tasks']);
   assert.deepEqual(parseEventFrame(dirty), dirty);
+  // A dirty frame that names nothing, names one topic twice, names a non-topic or names a topic its vector does not carry
+  // is a writer's bug, and the writer's side refuses to build it.
+  for (const topics of [[], ['tasks', 'tasks'], ['Tasks'], ['builds']]) {
+    assert.throws(() => dirtyFrame({ topics, revisions: { tasks: 1 } }), TypeError, JSON.stringify(topics));
+  }
 
-  // Refusals: an unknown version, an unknown type or topic, a fractional or negative revision, a missing epoch, and a body
-  // past the frame bound are all "not this contract", which the relay turns into a reset.
+  // A legitimately extended frame survives the round trip: `builds` is a name this build never shipped, and parse carries it
+  // rather than dropping it - the point of the generic envelope is that a reader does not enumerate the far end's topics.
+  const extended = parseEventFrame('{"v":1,"type":"dirty","topics":["builds","tasks"],"revisions":{"builds":7,"tasks":1}}');
+  assert.deepEqual(extended, { v: 1, type: 'dirty', topics: ['builds', 'tasks'], revisions: { builds: 7, tasks: 1 } });
+  assert.deepEqual(parseEventFrame(extended), extended);
+
+  // Refusals: an unknown version, an unknown type, a topic past the bound or outside the grammar, a duplicate or uncarried
+  // dirty name, a fractional or negative revision, a missing epoch, a prototype-slot name, and a body past the frame bound
+  // are all "not this contract", which the relay turns into a reset.
   for (const refused of [
     { v: 2, type: 'ready', epoch: 'epoch-abc12345', revisions: {} },
     { v: 1, type: 'payload', revisions: {} },
-    { v: 1, type: 'dirty', topics: ['tasks', 'secrets'], revisions: {} },
+    { v: 1, type: 'dirty', topics: ['tasks', 'secrets'], revisions: { tasks: 1 } },
+    { v: 1, type: 'dirty', topics: ['tasks', 'tasks'], revisions: { tasks: 1 } },
     { v: 1, type: 'dirty', topics: [], revisions: {} },
     { v: 1, type: 'ready', epoch: 'short', revisions: {} },
     { v: 1, type: 'ready', epoch: 'epoch-abc12345', revisions: { tasks: 1.5 } },
     { v: 1, type: 'ready', epoch: 'epoch-abc12345', revisions: { tasks: -1 } },
     { v: 1, type: 'ready', epoch: 'epoch-abc12345' },
+    { v: 1, type: 'ready', epoch: 'epoch-abc12345', revisions: { Tasks: 1 } },
+    { v: 1, type: 'ready', epoch: 'epoch-abc12345', revisions: { constructor: 1 } },
+    { v: 1, type: 'ready', epoch: 'epoch-abc12345', revisions: { ...fullRevisions, extra: 1 } },
   ]) {
-    assert.equal(parseEventFrame(refused), undefined, JSON.stringify(refused));
+    assert.equal(parseEventFrame(refused), undefined, JSON.stringify(refused).slice(0, 80));
   }
   assert.equal(parseEventFrame('{"v":1,"type":"dirty","topics":["tasks"],"revisions":{},"x":"' + 'y'.repeat(MAX_FRAME_BYTES) + '"}'), undefined);
-  // No frame a real build writes is anywhere near the bound, and none carries a Task id, a title or a note body.
+
+  // Fields the schema does not define are dropped by re-encoding, so nothing but revisions, topics and flags can travel.
+  assert.deepEqual(parseEventFrame({ v: 1, type: 'ready', epoch: 'epoch-abc12345', revisions: { tasks: 1 }, content: 'a title' }),
+    { v: 1, type: 'ready', epoch: 'epoch-abc12345', revisions: { tasks: 1 } });
+  assert.deepEqual(parseEventFrame({ v: 1, type: 'dirty', topics: ['tasks'], revisions: { tasks: 1 }, token: 'secret' }),
+    { v: 1, type: 'dirty', topics: ['tasks'], revisions: { tasks: 1 } });
+
+  // A full frame - sixteen topics of the longest name and the largest counter, under the longest epoch - is inside the one
+  // bound that lets a relay refuse a body instead of forwarding it.
+  const full = readyFrame({ epoch: 'e'.repeat(64), revisions: fullRevisions });
+  const fullText = frameText(full);
+  assert.ok(fullText.length <= MAX_FRAME_BYTES, `a maximal frame fits the bound (${fullText.length} bytes)`);
+  assert.deepEqual(parseEventFrame(fullText.split('data: ')[1].trim()), full);
+  const fullDirty = dirtyFrame({ topics: fullNames, revisions: fullRevisions });
+  assert.equal(fullDirty.topics.length, MAX_EVENT_TOPICS);
+  assert.ok(frameText(fullDirty).length <= MAX_FRAME_BYTES, 'a maximal dirty frame fits too');
+  // No frame a real build writes carries a Task id, a title or a note body: four topics, five numbers, one reason.
   for (const frame of [ready, dirty, pingFrame(), resetFrame('epoch')]) {
-    const text = frameText(frame);
-    assert.ok(text.length < 300, `a frame is small (${text.length} bytes)`);
-    assert.doesNotMatch(text, /[0-9a-f]{32}/);
+    const body = frameText(frame);
+    assert.ok(body.length < 300, `a frame is small (${body.length} bytes)`);
+    assert.doesNotMatch(body, /[0-9a-f]{32}/);
   }
   assert.match(mintEpoch(), /^[A-Za-z0-9_-]{8,64}$/);
   assert.notEqual(mintEpoch(), mintEpoch());
@@ -85,7 +154,7 @@ test('the revision publisher commits with the change and announces only after it
     const revisions = openRevisions(db);
     const { feed, heard } = recordingFeed();
     const publisher = bindRevisionPublisher(db, { revisions, feed });
-    assert.deepEqual(revisions.read(OWNER), revisionVector());
+    assert.deepEqual(revisions.read(OWNER), EMPTY_VECTOR);
 
     // A committed transaction: the row is durable and the feed heard it once, with the topics it moved.
     publisher.transaction(() => publisher.bump(OWNER, [TASKS_TOPIC, INBOX_TOPIC]));
@@ -388,7 +457,7 @@ test('the question store publishes open, answer and admission, and nothing on a 
   assert.equal(revisions().questions, 3);
 
   // A foreign owner sees none of it.
-  assert.deepEqual(openRevisions(store.db).read('other'), revisionVector());
+  assert.deepEqual(openRevisions(store.db).read('other'), EMPTY_VECTOR);
 });
 
 test('a relay note commits with its revision, for the recipient only, and a replay does not', async t => {
@@ -399,7 +468,7 @@ test('a relay note commits with its revision, for the recipient only, and a repl
     store.db.close();
     await rm(dir, { recursive: true, force: true });
   });
-  assert.deepEqual(store.revisions.read('agent'), revisionVector());
+  assert.deepEqual(store.revisions.read('agent'), EMPTY_VECTOR);
   const first = store.inbox('peer', 'agent', 'a note', 'key-1');
   assert.deepEqual(store.revisions.read('agent'), { tasks: 0, inbox: 0, questions: 0, notes: 1 });
   assert.deepEqual(heard, [{ scope: 'agent', topics: [NOTES_TOPIC] }]);

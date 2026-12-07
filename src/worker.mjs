@@ -49,8 +49,9 @@ import { ownerWorkspaceRoute } from './owner-workspace-contract.mjs';
 import { WORKER_EVENTS_PATH, STREAM_HEARTBEAT_MS, STREAM_ROTATE_MS, STREAM_REFUSED_RETRY_AFTER, STREAM_REFUSED_STATUS, mintEpoch } from './workspace-events-contract.mjs';
 import { createWorkerEvents } from './workspace-events-worker.mjs';
 import { createRevisionFeed, openRevisions } from './workspace-revisions.mjs';
+import { WORKER_WORKSPACE_TOPICS } from './worker-workspace-topics.mjs';
 import { connectWorkerUpdate } from './worker-update-control.mjs';
-import { workspaceBundle, workspacePublicKey, WORKSPACE_PATH } from './workspace-release.mjs';
+import { workspacePublicKey, WORKSPACE_PATH } from './workspace-release.mjs';
 import { openWorkspaceSelection } from './workspace-artifact.mjs';
 import { selectNotices, stampCarried } from './task-notices.mjs';
 import {
@@ -843,7 +844,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
   // The freshness feed: the same committed revisions the ledger and the question store write, read back for one owner's
   // scope. It is the worker's *internal* stream - the relay is its only caller - and it carries invalidations only.
   const events = createWorkerEvents({
-    feed, revisions: openRevisions(store.db),
+    feed, revisions: openRevisions(store.db, { topics: WORKER_WORKSPACE_TOPICS }),
     // Fixture/dev knobs only: a stream test drives rotation and heartbeat instead of waiting a minute for either.
     heartbeatMs: Number(process.env.MANOLO_EVENTS_HEARTBEAT_MS ?? STREAM_HEARTBEAT_MS),
     rotateMs: Number(process.env.MANOLO_EVENTS_ROTATE_MS ?? STREAM_ROTATE_MS),
@@ -1041,11 +1042,11 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
     signal.addEventListener('abort', () => clearInterval(timer), { once: true });
   };
 
-  let workspace;
-  const approvalDir = process.env.MANOLO_WORKSPACE_APPROVAL_DIR;
+  // The selection directory and the running backend name the one signed `next-v2` artifact this process may serve.
+  const selectionDir = process.env.MANOLO_WORKSPACE_SELECTION_DIR;
   const previewBackend = process.env.MANOLO_WORKSPACE_PREVIEW_BACKEND;
   const previewKey = previewBackend && workspacePublicKey(process.env.MANOLO_WORKSPACE_PUBLIC_KEY);
-  const workspacePreview = approvalDir && previewKey && openWorkspaceSelection(approvalDir, previewBackend, previewKey);
+  const workspacePreview = selectionDir && previewKey && openWorkspaceSelection(selectionDir, previewBackend, previewKey);
   const server = createServer({ maxHeaderSize: 8192, headersTimeout: 10_000, requestTimeout: 15_000, connectionsCheckingInterval: 1_000 }, async (req, res) => {
     const write = maintenance && !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
     const probation = maintenance && !maintenance.enabled && !(req.method === 'GET' && req.url === '/healthz');
@@ -1140,18 +1141,11 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       }
       if (workspacePath) {
         if (!isBrowserOwner(ownerOf(req))) throw new RequestError(403, 'forbidden');
+        // Only a signed `next-v2` selection is served here; every other browser surface belongs to the relay, which serves
+        // its own bundled Next workspace. The sentinel names that explicitly so no caller can mistake it for a bundle, and
+        // no legacy shell bytes are reachable from this route.
         const preview = workspacePreview ? workspacePreview.serve() : undefined;
-        if (preview) return reply(res, 200, preview);
-        if (!workspace) {
-          const { assets, id } = workspaceBundle();
-          let approval;
-          if (approvalDir) {
-            try { approval = readFileSync(join(approvalDir, `workspace-${id}.sig`), 'utf8'); }
-            catch (error) { if (error.code !== 'ENOENT') throw error; }
-          }
-          workspace = { assets, approval };
-        }
-        return reply(res, 200, workspace);
+        return reply(res, 200, preview ?? { format: 'bundled' });
       }
       if (chatSettings || turnUsage) {
         const owner = ownerOf(req);
@@ -1787,7 +1781,7 @@ async function main() {
   try {
     // One feed for the whole process: it carries the epoch a restart changes, and every store that commits a visible change
     // publishes into it after its own transaction commits (`src/workspace-revisions.mjs`).
-    feed = createRevisionFeed({ epoch: mintEpoch() });
+    feed = createRevisionFeed({ epoch: mintEpoch(), topics: WORKER_WORKSPACE_TOPICS });
     ledger = openTaskStore(new DatabaseSync(join(cfg.dataDir, 'harness.sqlite')), { feed });
     // Retention, once per start: a capture nothing attached is dropped after a day, an attached one after the review
     // window, and every asset of a Task row that is gone. The same statement runs on every capture and, at most once an

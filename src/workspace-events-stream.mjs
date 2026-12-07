@@ -20,7 +20,7 @@
  */
 import {
   MAX_FRAME_BYTES, STREAM_DIRTY_WINDOW_MS, STREAM_HEARTBEAT_MS, STREAM_MAX_PENDING_BYTES, STREAM_ROTATE_MS,
-  dirtyFrame, frameText, pingFrame, parseEventFrame, readyFrame, resetFrame,
+  dirtyFrame, frameText, isEventTopic, parseEventFrame, pingFrame, readyFrame, resetFrame,
 } from './workspace-events-contract.mjs';
 
 const defaultTimers = {
@@ -158,6 +158,13 @@ export function createStreamHub({
 
   // One flush of one scope: the topics every stream of it is told about, each written against that stream's own cursor (a
   // stream that attached mid-window carries its handshake vector, so it is told once and reads once).
+  //
+  // The filter is per **stream**, not per scope. A topic with no number in this stream's vector is not an invalidation it
+  // can compare, so a frame naming it would be a frame the reader cannot act on; the topics written are the pending ones
+  // its own cursor carries (and, when the endpoint declared a set, the ones that set allows). A stream whose every pending
+  // topic was filtered out is not written at all, because a `dirty` frame that names nothing is not a frame this contract
+  // has. That is what keeps a reader that has not seen a topic yet - a store configured with a narrower set, or a vector
+  // built before the topic had a row - from being handed a name it cannot check.
   function flushScope(scope) {
     const state = scopes.get(scope);
     if (!state) return;
@@ -167,14 +174,28 @@ export function createStreamHub({
     if (topics.length === 0) { scopes.delete(scope); return; }
     for (const stream of streams) {
       if (stream.scope !== scope || stream.closed) continue;
-      write(stream, dirtyFrame({ topics, revisions: stream.cursor() }));
+      // Before the handshake there is nothing to invalidate: `ready` carries the whole vector, so a flush that happens while
+      // this stream is still waiting for its cursor is already represented in the vector it is about to be given.
+      if (!stream.ready) continue;
+      try {
+        const revisions = stream.cursor();
+        const carried = revisions !== null && typeof revisions === 'object' ? revisions : {};
+        const listed = topics.filter(topic => (stream.topics === undefined || stream.topics.has(topic))
+          && Object.hasOwn(carried, topic));
+        if (listed.length === 0) continue;
+        write(stream, dirtyFrame({ topics: listed, revisions: carried }));
+      } catch {
+        // A cursor that is not a revision map is the caller's bug, and it ends this one stream as `invalid` rather than
+        // throwing out of a timer and taking the process with it.
+        end(stream, 'invalid');
+      }
     }
     // A scope whose every stream was retired by the write above keeps nothing armed.
     if ([...streams].some(other => other.scope === scope)) return;
     disarmScope(scope);
   }
 
-  function attach({ req, res, scope, cursor, epoch, alive, initial, onClose }) {
+  function attach({ req, res, scope, cursor, epoch, alive, initial, topics, onClose }) {
     const admitted = registry.admit(scope);
     if (!admitted.ok) return admitted;
     res.writeHead(200, {
@@ -189,6 +210,9 @@ export function createStreamHub({
     res.flushHeaders?.();
     const stream = {
       res, scope, cursor, alive, closed: false, onClose,
+      // The optional set of names this endpoint carries (`attach({ topics })`), and whether the handshake has been written.
+      // Both are per stream: a scope's flush is shared, what one reader can be told is not.
+      topics: topics === undefined ? undefined : new Set(topics), ready: false,
       heartbeat: undefined, rotate: undefined,
     };
     streams.add(stream);
@@ -200,8 +224,15 @@ export function createStreamHub({
     // stream passes no `initial` and writes at once.
     const begin = () => {
       if (stream.closed) return;
-      write(stream, readyFrame({ epoch: typeof epoch === 'function' ? epoch() : epoch, revisions: cursor() }));
+      try {
+        write(stream, readyFrame({ epoch: typeof epoch === 'function' ? epoch() : epoch, revisions: cursor() }));
+      } catch {
+        // A cursor or an epoch this contract cannot carry is not a stream this hub can write: it ends as `invalid` rather
+        // than with a half-written handshake, and never with an exception out of whoever called `attach`.
+        return end(stream, 'invalid');
+      }
       if (stream.closed) return;
+      stream.ready = true;
       stream.heartbeat = timers.setTimeout(function beat() {
         if (stream.closed) return;
         // A credential that ended while this request was open is not honoured a moment longer than the next heartbeat: the
@@ -228,7 +259,8 @@ export function createStreamHub({
     attach,
     /** Publish committed topics for one scope: one coalesced flush, written to every stream attached to that scope. */
     publish(scope, topics) {
-      const listed = [...new Set(topics)];
+      // Only topic names: a store's typo is not an invalidation, and it must never become a frame that a peer refuses.
+      const listed = [...new Set(topics)].filter(isEventTopic);
       if (listed.length === 0) return 0;
       const state = scopeState(scope);
       for (const topic of listed) state.pending.add(topic);

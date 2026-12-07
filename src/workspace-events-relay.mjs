@@ -11,6 +11,12 @@
  *    "my note revision plus the worker's vector" into one `ready`, which is all a reader needs.
  *  - **the frame boundary.** Everything the worker sends is re-validated against the small schema before it is re-emitted;
  *    a body outside it becomes `reset`, never a forwarded payload.
+ *  - **the wire, in both directions.** The relay always opens its upstream on the generic envelope and it always re-emits
+ *    the worker's whole vector merged with its own note revision: every topic the worker declared, whatever it is called.
+ *    There is no negotiation and no second vocabulary - the frames are the envelopes, and the topics inside them are the
+ *    worker's. The worker's keyset is bounded and frozen at its handshake, so "any topic" is at most
+ *    `MAX_WORKER_EVENT_TOPICS` names for the life of that epoch, and `notes` is reserved in transit: the relay's note store
+ *    is the relay's, and a number a worker sends for it is ignored rather than merged or announced.
  *
  * The transport shapes the rest:
  *
@@ -26,9 +32,9 @@
  */
 import { OWNER_HEADER } from './authority.mjs';
 import {
-  MAX_STREAMS_PER_RELAY, MAX_STREAMS_PER_SCOPE, NOTES_TOPIC, STREAM_DIRTY_WINDOW_MS, STREAM_HEARTBEAT_MS,
-  STREAM_REFUSED_RETRY_AFTER, STREAM_REFUSED_STATUS, STREAM_ROTATE_MS, WORKER_EVENTS_PATH, isEventTopic, relayEpoch,
-  revisionVector,
+  MAX_STREAMS_PER_RELAY, MAX_STREAMS_PER_SCOPE, MAX_WORKER_EVENT_TOPICS, NOTES_TOPIC, STREAM_DIRTY_WINDOW_MS,
+  STREAM_HEARTBEAT_MS, STREAM_REFUSED_RETRY_AFTER, STREAM_REFUSED_STATUS, STREAM_ROTATE_MS, WORKER_EVENTS_PATH,
+  isEventStreamContentType, isEventTopic, relayEpoch,
 } from './workspace-events-contract.mjs';
 import { createStreamHub, readEventStream } from './workspace-events-stream.mjs';
 
@@ -53,14 +59,18 @@ export function createRelayEvents({
     maxPerScope: MAX_STREAMS_PER_SCOPE, maxTotal: MAX_STREAMS_PER_RELAY,
     heartbeatMs, rotateMs, dirtyWindowMs, ...(timers && { timers }),
   });
-  // One upstream per owner+agent. `vector` is the worker's last reported revision vector, so a relay frame always carries a
-  // whole vector even when the worker only named the topics that moved.
+  // One upstream per owner+agent. `vector` is the worker's last reported vector - **its** topics only, never `notes` - so a
+  // relay frame always carries a whole vector even when the worker only named the topics that moved. `keyset` is frozen at
+  // the worker's handshake: the bounded set of topics this epoch may ever name.
   const upstreams = new Map();
 
-  const notesOf = agent => revisionVector({ [NOTES_TOPIC]: noteRevisions.read(agent)[NOTES_TOPIC] })[NOTES_TOPIC];
+  const notesOf = agent => noteRevisions.read(agent)[NOTES_TOPIC];
 
+  // A frame's cursor is the worker's vector plus the relay's own note revision, which is always this process's and never the
+  // worker's. Every attachment of one scope reads the same vector, whichever headers its request carried: the wire has one
+  // vocabulary - the worker's - and the relay does not negotiate a narrower one per caller.
   function cursorFor(agent, vectorOf) {
-    return () => revisionVector({ ...vectorOf(), [NOTES_TOPIC]: notesOf(agent) });
+    return () => ({ ...vectorOf(), [NOTES_TOPIC]: notesOf(agent) });
   }
 
   function release(key) {
@@ -119,9 +129,19 @@ export function createRelayEvents({
       upstream.readySeen = true;
       for (const resolve of upstream.waiters.splice(0)) resolve(true);
     };
+    // A stream that will not become live is ended, never left looking live: no `ready` is written for it (the waiters are
+    // answered `false`), and every attached tab is reset so it reconnects or degrades.
+    const refuse = (error, reason = 'invalid') => {
+      upstream.error = error;
+      for (const resolve of upstream.waiters.splice(0)) resolve(false);
+      hub.closeFor(key, reason);
+    };
     const response = await fetchFn(`${entry.url}${WORKER_EVENTS_PATH}`, {
       method: 'GET',
       redirect: 'error',
+      // The upstream request is the relay's own: the owner this process authenticated, the agent credential from config, and
+      // the stream's accept. There is no selector, no caller header and no second vocabulary on it - a browser cannot
+      // choose what the relay asks the worker for.
       headers: {
         authorization: `Bearer ${entry.token}`,
         [OWNER_HEADER]: owner.name,
@@ -135,6 +155,14 @@ export function createRelayEvents({
       hub.closeFor(key, 'upstream');
       return;
     }
+    // A `200` is not a stream. A worker that answered with a JSON body (a proxy's error page, a route that was never the
+    // feed) has opened nothing, so this is a dead upstream and not an empty one - a substring test would have read
+    // `text/event-streaming` as consent and then sat on a body that never yields a frame.
+    if (!isEventStreamContentType(response.headers.get('content-type'))) {
+      refuse('worker content-type', 'upstream');
+      try { upstream.controller.abort(); } catch { /* Already ended. */ }
+      return;
+    }
     // A worker that answered the request and then says nothing is stalled, not quiet: the watchdog starts now, before the
     // first frame, and every frame re-arms it.
     touchUpstream(key, upstream);
@@ -143,13 +171,15 @@ export function createRelayEvents({
       touchUpstream(key, upstream);
       // `undefined` is a frame that is not this contract's schema. It is not forwarded and not guessed at: the reader's
       // cursor may be wrong, so it takes a fresh baseline.
-      if (frame === undefined) { upstream.error = 'unparsable frame'; settleReady(); hub.closeFor(key, 'invalid'); return; }
+      if (frame === undefined) return refuse('unparsable frame');
       if (frame.type === 'ping') continue;
       if (frame.type === 'ready') {
-        upstream.vector = { ...frame.revisions };
-        // The worker's own generation. It is **one half** of the epoch this relay reports (see `relayEpoch`): the other half
-        // is this process's note feed, whose revision is merged into the same vector.
-        upstream.workerEpoch = frame.epoch;
+        // The handshake is accepted **once**, and it is what freezes this upstream's keyset. A second `ready` on the same
+        // stream is a worker that cannot say what it serves (a duplicate, or a change of epoch mid-stream), and a stream
+        // whose vocabulary is ambiguous is not one this relay will report as live.
+        if (upstream.readySeen) return refuse('duplicate handshake');
+        const accepted = acceptHandshake(upstream, frame);
+        if (accepted !== undefined) return refuse(accepted);
         settleReady();
         continue;
       }
@@ -158,11 +188,24 @@ export function createRelayEvents({
         hub.closeFor(key, frame.reason === 'rotate' ? 'rotate' : frame.reason === 'drain' ? 'drain' : 'restart');
         return;
       }
-      // `dirty`: the worker's own coalesced frame. The relay does not trust its vector as a whole, but it does trust a
-      // schema-validated frame to say which topics moved; every subscriber re-reads them on its own schedule.
-      if (!frame.topics.every(isEventTopic)) { upstream.error = 'unknown topic'; hub.closeFor(key, 'invalid'); return; }
-      upstream.vector = { ...frame.revisions };
-      hub.publish(key, frame.topics);
+      // `dirty`: the worker's own coalesced frame. A worker that names a topic before it has said what it serves has no
+      // keyset to be held to, so this is not a stream that proved itself: it is a failure, never a `ready`.
+      if (!upstream.readySeen) return refuse('dirty before ready');
+      const outside = Object.keys(frame.revisions).find(topic => topic !== NOTES_TOPIC && !upstream.keyset.includes(topic));
+      if (outside !== undefined) return refuse('worker keyset changed');
+      // `notes` is reserved in transit. The relay's note log commits in **its** SQLite, so a worker's number for it is not
+      // merged, not announced and not compared: a topic a worker could move on its own cannot make a tab re-read notes it
+      // has already applied, and a worker that spoofs the number cannot move a note cursor at all.
+      const topics = new Set(frame.topics.filter(topic => topic !== NOTES_TOPIC));
+      // Keep the last value for coordinates absent from the frame. Include changed coordinates even when the flag list
+      // omits them, so removing a reserved flag cannot suppress a real worker invalidation.
+      for (const topic of upstream.keyset) {
+        const value = frame.revisions[topic];
+        if (value === undefined) continue;
+        if (value !== upstream.vector[topic]) topics.add(topic);
+        upstream.vector[topic] = value;
+      }
+      if (topics.size > 0) hub.publish(key, [...topics]);
     }
     // A **clean** end of the worker's body, with no reset to explain it: the pod hung up (a drain that closed its listener, a
     // proxy that ended the response, a socket that went away between two frames). The loop above simply finished, so there is
@@ -175,6 +218,23 @@ export function createRelayEvents({
     hub.closeFor(key, 'upstream');
   }
 
+  // The handshake, and the only place a worker's topic vocabulary enters this process: whatever names its `ready` declares
+  // become the keyset this epoch is held to. It is validated - shape, and the count bound that keeps a merged relay frame
+  // inside `MAX_EVENT_TOPICS` - and `notes` is dropped before the keyset is frozen, because that name is the relay's.
+  // Returns `undefined` when the handshake is accepted and a reason when it is not.
+  function acceptHandshake(upstream, frame) {
+    const named = Object.keys(frame.revisions).filter(topic => topic !== NOTES_TOPIC);
+    if (!named.every(isEventTopic)) return 'worker topic';
+    if (named.length > MAX_WORKER_EVENT_TOPICS) return 'worker keyset too large';
+    upstream.keyset = named;
+    upstream.vector = {};
+    for (const topic of named) upstream.vector[topic] = frame.revisions[topic];
+    // The worker's own generation. It is **one half** of the epoch this relay reports (see `relayEpoch`): the other half is
+    // this process's note feed, whose revision is merged into the same vector.
+    upstream.workerEpoch = frame.epoch;
+    return undefined;
+  }
+
   function ensureUpstream(key, owner) {
     const existing = upstreams.get(key);
     if (existing) {
@@ -182,7 +242,7 @@ export function createRelayEvents({
       return existing;
     }
     const upstream = {
-      agent: owner.agent, subscribers: 1, vector: {}, workerEpoch: undefined, controller: new AbortController(),
+      agent: owner.agent, subscribers: 1, vector: {}, keyset: [], workerEpoch: undefined, controller: new AbortController(),
       readySeen: false, waiters: [], idle: undefined,
     };
     upstreams.set(key, upstream);

@@ -16,11 +16,11 @@ import { workspaceChromium } from '../fixtures/workspace-chromium.mjs';
 import { createNextWorkspace } from '../src/relay-next-workspace.mjs';
 import { openRelayStore } from '../src/relay-store.mjs';
 
-// The experimental Next surface is a locally built export (`next build` with `output: 'export'` and
-// `basePath: '/next-workspace'`) served from the relay's own disk behind the existing owner auth. These tests split in
-// three: the directory and route contract, which runs everywhere against a synthetic export; the real relay's routing
-// and headers around that export, which also runs everywhere; and one browser check against an actual built export,
-// which is opt-in on MANOLO_NEXT_WORKSPACE_DIR because building it needs the Next toolchain.
+// The Next surface is the workspace: an unsigned local export (`next build` with `output: 'export'` and
+// `basePath: '/next-workspace'`) served from the relay's own disk at `/`, behind the existing owner auth. These tests split
+// in three: the directory and route contract, which runs everywhere against a synthetic export; the real relay's routing
+// and headers around that export, which also runs everywhere; and browser checks against an actual built export, which are
+// opt-in on MANOLO_NEXT_WORKSPACE_DIR because building one needs the Next toolchain.
 
 const relayPath = fileURLToPath(new URL('../src/relay.mjs', import.meta.url));
 const chromium = process.env.CHROMIUM_BIN ?? 'chromium';
@@ -96,15 +96,15 @@ test('the export manifest is the allowlist: index.html plus typed _next/static a
   const dir = await exportDir(t, { files: { '_next/static/chunks/main-fixture.js.map': '{}', 'notes.txt': 'local' } });
   const workspace = createNextWorkspace({ dir, demo: true, loopback: true });
   assert.equal(workspace.assetCount, 2);
-  assert.equal(get(workspace, '/next-workspace/').status, 200);
+  assert.equal(get(workspace, '/').status, 200);
   assert.equal(get(workspace, '/next-workspace/_next/static/chunks/main-fixture.js').status, 200);
   assert.equal(get(workspace, '/next-workspace/_next/static/css/app.css').status, 200);
   assert.equal(get(workspace, '/next-workspace/_next/static/chunks/main-fixture.js.map').status, 404);
   assert.equal(get(workspace, '/next-workspace/notes.txt').status, 404);
-  // `/next-workspace` is the directory route, so it redirects rather than answering with the page twice.
-  const redirect = get(workspace, '/next-workspace');
-  assert.equal(redirect.status, 308);
-  assert.equal(redirect.headers.location, '/next-workspace/');
+  // The demo page alias is retired. Only the static namespace the export was built against is still a namespace, because
+  // those are the URLs its own page references.
+  assert.equal(get(workspace, '/next-workspace/').status, 404);
+  assert.equal(get(workspace, '/next-workspace').status, 404);
 });
 
 test('an export that does not match the basePath contract fails at startup', async t => {
@@ -174,10 +174,10 @@ test('route keys never resolve outside the manifest', async t => {
     assert.ok(!String(reply.body).includes('document.documentElement'), `${path} must not return asset bytes`);
   }
   // A method the page never needs is refused on every route it could have reached.
-  assert.equal(get(workspace, '/next-workspace/', 'POST').status, 405);
+  assert.equal(get(workspace, '/', 'POST').status, 405);
   assert.equal(get(workspace, '/next-workspace/_next/static/chunks/main-fixture.js', 'PUT').status, 405);
-  assert.equal(get(workspace, '/next-workspace/', 'HEAD').status, 200);
-  assert.equal(get(workspace, '/next-workspace/', 'HEAD').body, undefined);
+  assert.equal(get(workspace, '/', 'HEAD').status, 200);
+  assert.equal(get(workspace, '/', 'HEAD').body, undefined);
 });
 
 test('a symlinked or oversized build artifact is refused', async t => {
@@ -282,7 +282,7 @@ function rawGet(base, path, headers = {}) {
   });
 }
 
-test('the real relay serves the experiment only after owner auth and only under /next-workspace/', { timeout: 30_000 }, async t => {
+test('the real relay serves the workspace at / only after owner auth, and retires the demo page alias', { timeout: 30_000 }, async t => {
   const dir = await exportDir(t);
   const { base } = await startRelay(t, { dir });
   // `auth: null` is an anonymous request; an omitted key is the signed-in owner, so the default cannot swallow it.
@@ -291,8 +291,8 @@ test('the real relay serves the experiment only after owner auth and only under 
   });
 
   // Unchanged: an unauthenticated navigation still gets the sign-in page, and the API shape is the machine-readable 401.
-  assert.equal((await on('/next-workspace/', { auth: null })).status, 401);
-  const login = await on('/next-workspace/', { accept: 'text/html', auth: null });
+  assert.equal((await on('/', { auth: null })).status, 401);
+  const login = await on('/', { accept: 'text/html', auth: null });
   assert.equal(login.status, 303);
   assert.equal(login.headers.get('location'), '/login');
 
@@ -315,7 +315,7 @@ test('the real relay serves the experiment only after owner auth and only under 
   }
 
   // The page: 200 HTML with the legacy directives plus this page's exact hash, and no inline or eval relaxation.
-  const html = await on('/next-workspace/');
+  const html = await on('/');
   assert.equal(html.status, 200);
   assert.equal(html.headers.get('content-type'), 'text/html; charset=utf-8');
   assert.equal(html.headers.get('x-content-type-options'), 'nosniff');
@@ -337,9 +337,10 @@ test('the real relay serves the experiment only after owner auth and only under 
   assert.equal(style.status, 200);
   assert.equal(style.headers.get('content-type'), 'text/css; charset=utf-8');
 
-  // Nothing else in the prefix resolves, and none of it falls through to a legacy surface: the handler answers its own
-  // plain-text 404, so `/next-workspace/api/session` is not the session API and `/next-workspace/login` is not the form.
+  // Nothing else resolves, and none of it falls through to a legacy surface: the handler answers its own plain-text 404,
+  // so `/next-workspace/api/session` is not the session API and `/next-workspace/login` is not the form.
   for (const path of [
+    '/next-workspace/', '/next-workspace',
     '/next-workspace/login', '/next-workspace/api/session', '/next-workspace/desktop/', '/next-workspace/mcp/oauth/callback',
     '/next-workspace/next.html', '/next-workspace/_next/static/chunks/missing.js',
     '/next-workspace/_next/static/chunks/%6dain-fixture.js',
@@ -350,26 +351,35 @@ test('the real relay serves the experiment only after owner auth and only under 
     assert.equal(await reply.text(), 'Not found', path);
   }
   // A literal `..` segment is collapsed by the relay's own URL parse before any handler sees it, so the request leaves the
-  // prefix entirely and has to land on the legacy 404 rather than on an asset. Sent raw, because a URL client normalizes.
+  // namespace entirely and has to land on the relay's 404 rather than on an asset. Sent raw, because a URL client
+  // normalizes.
   for (const path of [
     '/next-workspace/_next/static/chunks/../../../../index.html',
     '/next-workspace/_next/static/../../../../src/relay.mjs',
     '/next-workspace/../src/relay.mjs',
   ]) {
     const reply = await rawGet(base, path, { authorization });
-    assert.equal(reply.status, 404, `${path} normalized to a legacy 404, never to an asset`);
+    assert.equal(reply.status, 404, `${path} normalized to a 404, never to an asset`);
     assert.doesNotMatch(reply.body, /id="root"|dataset\.fixture|createServer/, path);
   }
-  assert.equal((await on('/next-workspace/', { method: 'POST' })).status, 405);
-  assert.equal((await on('/next-workspace', { method: 'GET' })).status, 308);
-  assert.equal((await on('/next-workspace', { method: 'GET' })).headers.get('location'), '/next-workspace/');
+  assert.equal((await on('/', { method: 'POST' })).status, 405);
+  assert.equal((await on('/', { method: 'HEAD' })).status, 200);
+  assert.equal(await (await on('/', { method: 'HEAD' })).text(), '');
 
-  // Legacy behaviour is untouched: the signed shell still answers `/`, and sign-in and the session API are unchanged.
-  const legacy = await on('/');
-  assert.equal(legacy.status, 200);
-  assert.match(await legacy.text(), /Manolo/);
-  assert.notEqual(legacy.headers.get('content-security-policy'), csp);
+  // The retired namespaces stay retired on the real relay: no v1 signed shell, no second renderer to fall back to, and
+  // nothing of either reachable through a guessed path.
+  for (const path of [
+    '/app.js', '/markdown.mjs', '/pending-turn.mjs', '/index.html',
+    `/workspace/${'e'.repeat(64)}/app.js`, `/workspace/${'e'.repeat(64)}/style.css`,
+  ]) {
+    const reply = await on(path);
+    assert.equal(reply.status, 404, path);
+    assert.doesNotMatch(await reply.text(), /id="root"|legacy shell|dataset\.fixture/, path);
+  }
+
+  // Sign-in and the session API are untouched.
   assert.equal((await on('/login')).status, 200);
+  assert.equal((await on('/style.css', { auth: null })).status, 200);
   const session = await on('/api/session');
   assert.equal(session.status, 200);
   assert.equal((await session.json()).user, 'owner');
@@ -415,7 +425,7 @@ test('the built Next export signs in and completes a fixture chat turn through t
   assert.equal((await send('Network.setCookie', {
     url: base, name: cookie[1], value: cookie[2], httpOnly: true, sameSite: 'Strict',
   })).success, true);
-  await send('Page.navigate', { url: `${base}/next-workspace/` });
+  await send('Page.navigate', { url: `${base}/` });
 
   const pageState = () => run(`JSON.stringify({
     marker: document.querySelector('[data-testid="next-workspace-ready"]') !== null,
@@ -436,14 +446,9 @@ test('the built Next export signs in and completes a fixture chat turn through t
   // Next's basePath assets were fetched from this relay, and the page's inline bootstrap ran under the hash-only policy.
   assert.ok(seen.scripts.some(src => src.startsWith(`${base}/next-workspace/_next/static/`)),
     `no basePath asset scripts on the page: ${JSON.stringify(seen.scripts)}`);
-  // Compare the rendered navigation with the actual legacy shell, rather than maintaining a second tab inventory.
-  const legacyView = await fetch(`${base}/`, { headers: { Cookie: `${cookie[1]}=${cookie[2]}` } });
-  assert.equal(legacyView.status, 200);
-  const legacyHtml = await legacyView.text();
-  const legacyTabs = [...legacyHtml.matchAll(/<button id="([a-z]+)-tab"[^>]*role="tab"[^>]*>/g)]
-    .map(match => match[1]).filter(key => key !== 'browser');
-  // Next replaced the legacy Sessions list with Conversations; every other tab keeps the legacy name, order and panel.
-  const nextTabs = legacyTabs.map(key => key === 'sessions' ? 'conversations' : key);
+  // The rail is the Next shell's own inventory and order. There is no second renderer left to compare against, so the
+  // list is pinned here; Browser is absent only because this fixture has no agent browser.
+  const nextTabs = ['chat', 'conversations', 'tasks', 'dashboard', 'inbox', 'capabilities'];
   assert.deepEqual(await run(`[...document.querySelectorAll('[role="tab"]')].map(tab => tab.id.replace(/-tab$/, ''))`), nextTabs);
   assert.equal(await run(`getComputedStyle(document.querySelector('.workspace-shell')).gridTemplateColumns.split(' ').length`), 2);
   assert.equal(await run(`document.querySelector('#browser-tab') === null`), true, 'the fixture has no agent browser');
@@ -721,7 +726,7 @@ test('Next Chat keeps one status line for a turn and opens its calls, one row ea
   const { command, run, security } = await workspaceChromium(t);
   await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
   await command('Emulation.setDeviceMetricsOverride', { width: 360, height: 600, deviceScaleFactor: 1, mobile: true });
-  await command('Page.navigate', { url: `${base}/next-workspace/` });
+  await command('Page.navigate', { url: `${base}/` });
   const wait = async (js, label) => {
     for (let attempt = 0; attempt < 160; attempt++) {
       if (await run(js)) return;
@@ -908,7 +913,7 @@ test('the Next Conversations browser and optional desktop use the real relay rou
   });
   const { command, run, security } = await workspaceChromium(t);
   await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
-  await command('Page.navigate', { url: `${base}/next-workspace/` });
+  await command('Page.navigate', { url: `${base}/` });
   const wait = async (js, label) => {
     for (let attempt = 0; attempt < 160; attempt++) {
       if (await run(js)) return;
@@ -1103,7 +1108,7 @@ test('Next Tasks History is one compact line per Task behind a native disclosure
   const { command, run, security } = await workspaceChromium(t);
   await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
   await command('Emulation.setDeviceMetricsOverride', { width: 1200, height: 900, deviceScaleFactor: 1, mobile: false });
-  await command('Page.navigate', { url: `${base}/next-workspace/` });
+  await command('Page.navigate', { url: `${base}/` });
   const wait = async (js, label) => {
     for (let attempt = 0; attempt < 200; attempt++) {
       if (await run(js)) return;
@@ -1222,7 +1227,7 @@ test('Task rows and tool summaries share one status cue with accessible labels a
   const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
   const { command, run, security } = await workspaceChromium(t);
   await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
-  await command('Page.navigate', { url: `${base}/next-workspace/` });
+  await command('Page.navigate', { url: `${base}/` });
   const wait = async (js, label) => {
     for (let attempt = 0; attempt < 200; attempt++) {
       if (await run(js)) return;
@@ -1394,7 +1399,7 @@ test('an Inbox item’s rich body is read on demand, drawn inertly, and reviewed
   const { command, run, security, requests } = await workspaceChromium(t);
   await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
   await command('Emulation.setDeviceMetricsOverride', { width: 1000, height: 1400, deviceScaleFactor: 1, mobile: false });
-  await command('Page.navigate', { url: `${base}/next-workspace/` });
+  await command('Page.navigate', { url: `${base}/` });
   const wait = async (js, label) => {
     for (let attempt = 0; attempt < 200; attempt++) {
       if (await run(js)) return;

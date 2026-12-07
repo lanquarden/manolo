@@ -37,7 +37,7 @@
 // that is only armed, a replay that answers the recorded wake, and every read announce nothing.
 
 import { withImmediateTransaction } from './sqlite.mjs';
-import { TASKS_TOPIC } from './workspace-events-contract.mjs';
+import { TASKS_TOPIC } from './worker-workspace-topics.mjs';
 
 const TERMINAL = new Set(['done', 'failed', 'cancelled']);
 const MAX_SCAN = 32;

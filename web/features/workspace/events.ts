@@ -21,10 +21,22 @@
 // unreachable pod), a gateway challenge (the sign-in latch handles it) and a transport failure all land in `degraded`,
 // whose only job is to read what the tab shows on a bounded cadence. Reconnect is backoff with jitter, one attempt at a
 // time, and it stops for good once the session is known to be over.
+//
+// The wire's vocabulary is generic; this module's is not. A frame's revision map names its own topics, so a process that
+// owns a projection family this build has never heard of can carry its revision beside the ones the workspace renders -
+// **additive extensibility**, without a second wire version, a negotiation or a header. The browser owns its local consumers:
+// `EVENT_TOPICS` is the whole set it renders, an unknown topic is validated and then ignored, and every known revision in the
+// same frame is compared, owed and read exactly as before. A frame that names *only* unknown topics is still a valid frame
+// whose topic list this build filters to `topics: []` - "something else moved, not you" - and it is neither a loss (the vector
+// is diffed, so a known revision the sender did not flag is still caught) nor a degradation (nothing about the stream is
+// unknown). A frame carrying only the four known names is the same shape and parses identically, which is why there is no
+// second path through this reader.
 
 export const WORKSPACE_EVENTS_PATH = "/api/workspace/events";
 
 export type EventTopic = "tasks" | "inbox" | "questions" | "notes";
+// This build's whole vocabulary: what the workspace renders, and therefore the only names this reader keeps. A frame may
+// carry more (see the module comment); nothing here learns a topic from the wire.
 export const EVENT_TOPICS: readonly EventTopic[] = ["tasks", "inbox", "questions", "notes"];
 
 export type EventRevisions = Record<EventTopic, number>;
@@ -40,23 +52,56 @@ const isRevision = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= REVISIONS_LIMIT;
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
-const isTopic = (value: unknown): value is EventTopic =>
-  typeof value === "string" && (EVENT_TOPICS as readonly string[]).includes(value);
+
+/**
+ * The wire's name for one topic: a lower-case ASCII slug of at most 24 characters, starting with a letter. It is a bounded
+ * shape rather than a list of names, because a vocabulary a reader cannot bound is not a vocabulary: a name is a property
+ * key and (for a future consumer) could become a route segment or a DOM id, so nothing outside this shape crosses the stream.
+ */
+export const EVENT_TOPIC_NAME = /^[a-z][a-z0-9-]{0,23}$/;
+
+/**
+ * The most topics one frame may carry. Four are this build's; the rest is room for a projection family added later without
+ * a new wire version. A frame over the bound is not speaking this contract.
+ */
+export const MAX_EVENT_TOPICS = 16;
+
+// Names that pass the shape above and are still not usable as coordinates: `constructor` and `prototype` reach an object's
+// prototype chain instead of defining a key, and a name that did could make one frame's vector inherit another's numbers.
+// (`__proto__` is already excluded by the shape, and every camelCase member of `Object.prototype` is excluded by its case;
+// both are spelled out here so the rule does not silently depend on either fact.)
+const UNSAFE_EVENT_TOPICS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
+
+const isEventTopicName = (value: unknown): value is string =>
+  typeof value === "string" && EVENT_TOPIC_NAME.test(value) && !UNSAFE_EVENT_TOPICS.has(value);
 
 // The client's own bound: a frame is small, so a peer that sends a huge one is not speaking this contract and is dropped
 // rather than accumulated. (The relay enforces the same 2 KiB on its own side; this is the reader's.)
 export const MAX_EVENT_BYTES = 2048;
 
+/**
+ * The revision vector this build renders, from a frame's revision map. Every name is a coordinate of that map, known or
+ * unknown, so every value is checked - a malformed number under a name this build does not render still makes the frame one
+ * it cannot reason about - and only the names in `EVENT_TOPICS` survive into the vector. A known topic the map omits is zero
+ * rather than absent: a reader compares numbers and never has to tell "no change" from "no such topic".
+ */
 function revisions(raw: Record<string, unknown>): EventRevisions | undefined {
   const vector = {} as EventRevisions;
-  for (const topic of EVENT_TOPICS) {
-    const value = raw[topic];
-    // A missing topic is zero: a reader compares numbers, and never has to tell "no change" from "no such topic".
-    if (value === undefined) { vector[topic] = 0; continue; }
+  for (const topic of EVENT_TOPICS) vector[topic] = 0;
+  for (const [name, value] of Object.entries(raw)) {
     if (!isRevision(value)) return undefined;
-    vector[topic] = value;
+    if ((EVENT_TOPICS as readonly string[]).includes(name)) vector[name as EventTopic] = value;
   }
   return vector;
+}
+
+/** A frame's revision map: its names validated and bounded, its numbers read. `undefined` is a map this build does not speak. */
+function revisionMap(value: unknown): { raw: Record<string, unknown>; vector: EventRevisions } | undefined {
+  if (!isObject(value)) return undefined;
+  const names = Object.keys(value);
+  if (names.length > MAX_EVENT_TOPICS || !names.every(isEventTopicName)) return undefined;
+  const vector = revisions(value);
+  return vector === undefined ? undefined : { raw: value, vector };
 }
 
 /** One `data:` payload, validated. `undefined` is a frame this build does not speak, which the caller treats as a reset. */
@@ -69,17 +114,28 @@ export function parseEventFrame(data: string): EventFrame | undefined {
   if (value.type === "reset") {
     return { type: "reset", reason: typeof value.reason === "string" ? value.reason.slice(0, 32) : "invalid" };
   }
-  if (!isObject(value.revisions)) return undefined;
-  const vector = revisions(value.revisions);
-  if (!vector) return undefined;
+  const map = revisionMap(value.revisions);
+  if (!map) return undefined;
   if (value.type === "ready") {
     if (typeof value.epoch !== "string" || !/^[A-Za-z0-9_-]{8,64}$/.test(value.epoch)) return undefined;
-    return { type: "ready", epoch: value.epoch, revisions: vector };
+    return { type: "ready", epoch: value.epoch, revisions: map.vector };
   }
   if (value.type !== "dirty" || !Array.isArray(value.topics) || value.topics.length === 0) return undefined;
   const listed: unknown[] = value.topics;
-  if (!listed.every(isTopic)) return undefined;
-  return { type: "dirty", topics: EVENT_TOPICS.filter(topic => listed.includes(topic)), revisions: vector };
+  if (listed.length > MAX_EVENT_TOPICS) return undefined;
+  const named = new Set<string>();
+  for (const name of listed) {
+    if (!isEventTopicName(name)) return undefined;
+    // A dirty frame names topics the vector it carries knows: a name with no revision in the same frame has nothing to be
+    // compared against, so it is malformed rather than empty - and a frame that names one topic twice is not a topic list.
+    if (!Object.prototype.hasOwnProperty.call(map.raw, name) || named.has(name)) return undefined;
+    named.add(name);
+  }
+  // Only the names this build renders survive. A topic with no consumer here is a change this build cannot act on: it is
+  // dropped at the reader, so the coordinator never compares, owes or reads a name it cannot render. A frame whose every name
+  // is unknown to this build is still a valid frame with `topics: []`, and the vector it carries is compared like any other -
+  // what moved is the difference, so a known revision the sender did not flag is still delivered.
+  return { type: "dirty", topics: EVENT_TOPICS.filter(topic => named.has(topic)), revisions: map.vector };
 }
 
 /**

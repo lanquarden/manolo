@@ -1,15 +1,34 @@
+/**
+ * The relay's whole UI surface: one Next page at `/`, and its assets.
+ *
+ * There is no legacy shell and no compatibility renderer left. The page comes from exactly one of three trusted sources:
+ *
+ *  - a signed `next-v2` release the owner's agent selected, verified on every request before a byte is cached or served;
+ *  - the Next export baked into the relay image (`workspace/bundled-next.json`);
+ *  - the loopback demo export named by `MANOLO_NEXT_WORKSPACE_DIR`, which keeps the export's own `basePath` asset
+ *    prefix (`/next-workspace/_next/static/...`) while the page itself is served at `/`.
+ *
+ * A signed release only ever replaces the page. It never reuses the bundled or demo asset namespace: its chunks live at
+ * `/workspace-next/<revision>/...` and are reachable only from the verified per-owner cache that page load created.
+ * With none of the three available (or with a signed selection that fails verification) `/` is a 503, never a
+ * different UI.
+ */
 import { readFileSync } from 'node:fs';
+import { WORKSPACE_NEXT_FORMAT, verifyNextWorkspace, workspacePublicKey } from './workspace-release.mjs';
 import {
-  WORKSPACE_NEXT_FORMAT, verifyNextWorkspace, verifyWorkspace, workspaceBundle, workspaceHtml,
-  workspacePublicKey, WORKSPACE_FILES,
-} from './workspace-release.mjs';
-import {
-  createNextWorkspacePage, isNextWorkspacePath, NEXT_WORKSPACE_PAGE, NEXT_WORKSPACE_ROOT,
+  createNextWorkspacePage, isNextWorkspacePath, NEXT_WORKSPACE_PAGE,
 } from './relay-next-workspace.mjs';
 
-const ASSET = /^\/workspace\/([0-9a-f]{64})\/([a-z.-]+)$/;
+// A signed page addresses every file by the commit it was built from.
 const NEXT_ASSET = /^\/workspace-next\/([0-9a-f]{40})\//;
-const MAX_BUNDLES = 8;
+// The old v1 namespace (`/workspace/<bundle id>/<name>`). It is claimed only to answer it with a 404 after owner auth,
+// so no case of it can be mistaken for a file of the Next page.
+const LEGACY_ASSET = /^\/workspace(?:\/|$)/;
+// The sign-in form is the one page outside the workspace, and its stylesheet is read from the relay image's own
+// `src/relay-web/`, never from a worker and never from the (removed) legacy shell.
+const LOGIN_ASSETS = new Map([
+  ['style.css', { type: 'text/css; charset=utf-8', body: readFileSync(new URL('./relay-web/style.css', import.meta.url)) }],
+]);
 
 // A browser tab keeps the old build's page and asks for its chunks while it finishes loading, including across a worker
 // switch or a rollback. Those bytes therefore outlive the selection they came from, but only inside a bound: three
@@ -21,8 +40,8 @@ const MAX_NEXT_OWNERS = 8;
 
 const UNAVAILABLE = 'Manolo workspace is unavailable. Refresh in a moment.';
 
-// Trust only the bundle delivered with the relay image. There is deliberately no runtime path setting for this
-// unsigned baseline. Source checkouts without that image file still support the legacy and loopback preview paths.
+// Trust only the bundle delivered with the relay image. There is deliberately no runtime path setting for this unsigned
+// baseline: a source checkout without that image file still supports the loopback demo export and signed releases.
 export function loadBundledNextWorkspace() {
   let encoded;
   try {
@@ -36,26 +55,18 @@ export function loadBundledNextWorkspace() {
   return { ...createNextWorkspacePage(release), id: release.id, revision: release.revision };
 }
 
-export function createRelayWorkspace(publicKey, load, bundledNext) {
+/**
+ * `load` is `owner => selection wire` (the owner's worker). `bundledNext` is the image bundle and `demoNext` the local
+ * export provider from `createNextWorkspace`; either may be absent, and `demoNext` takes precedence as the page when
+ * both exist because the operator named it explicitly in demo posture.
+ */
+export function createRelayWorkspace(publicKey, load, bundledNext, demoNext) {
   const key = workspacePublicKey(publicKey);
-  const baked = workspaceBundle();
-  const local = verifyWorkspace(baked, baked.id).files;
-  // Store verified legacy bytes only. Old tabs can finish loading their own module graph across a worker switch.
-  const bundles = new Map();
+  const baseline = demoNext ?? bundledNext;
   // Next releases are scoped by both the agent and the owner: an asset path another owner loaded is not a capability
   // this owner has, and the same revision must never be shared across a cache boundary.
   const owners = new Map();
 
-  const remember = (id, files) => {
-    bundles.delete(id);
-    bundles.set(id, files);
-    if (bundles.size > MAX_BUNDLES) bundles.delete(bundles.keys().next().value);
-  };
-
-  const send = (res, name, body) => {
-    res.writeHead(200, { 'content-type': WORKSPACE_FILES[name], 'cache-control': 'no-store' });
-    res.end(body);
-  };
   const unavailable = res => {
     res.writeHead(503, {
       'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'retry-after': '5',
@@ -133,18 +144,17 @@ export function createRelayWorkspace(publicKey, load, bundledNext) {
   };
 
   async function serveNextPage(res, owner, method) {
-    const baseline = () => bundledNext ? sendHtml(res, method, bundledNext) : notFound(res);
-    if (!key) return baseline();
+    if (!key) return baseline ? sendHtml(res, method, baseline) : unavailable(res);
     let wire;
     try {
       wire = await load(owner);
     } catch {
-      // The image page is independent of the worker; it can still load while the worker starts or is unavailable.
-      return bundledNext ? baseline() : unavailable(res);
+      // The image or demo page is independent of the worker; it can still load while the worker starts or is down.
+      return baseline ? sendHtml(res, method, baseline) : unavailable(res);
     }
-    // Bundled and legacy selections cannot replace a production Next baseline. Without an image bundle, a legacy
-    // selection still means the signed Next preview is off.
-    if (wire?.format !== WORKSPACE_NEXT_FORMAT) return baseline();
+    // Nothing legacy can stand in for the page: a selection that is not a signed next-v2 build leaves the baseline in
+    // place, and a baseline-less relay is an outage rather than a second renderer.
+    if (wire?.format !== WORKSPACE_NEXT_FORMAT) return baseline ? sendHtml(res, method, baseline) : unavailable(res);
     let release;
     let page;
     try {
@@ -152,14 +162,14 @@ export function createRelayWorkspace(publicKey, load, bundledNext) {
       release = verifyNextWorkspace(wire, key);
       page = createNextWorkspacePage(release);
     } catch (error) {
-      // A selection that names Next but cannot produce one validated build is an outage. Falling back to the legacy
-      // shell would show a different UI than the owner selected and hide a bad artifact or a tampered worker answer.
+      // A selection that names Next but cannot produce one validated build is an outage. Falling back to another page
+      // would show a different UI than the owner selected and hide a bad artifact or a tampered worker answer.
       console.error(`Next workspace release refused: ${error.message}`);
       return unavailable(res);
     }
-    if (release.revision === bundledNext?.revision) {
-      if (release.id === bundledNext.id) return baseline();
-      console.error(`Next workspace revision ${release.revision} collides with the image bundle; refusing`);
+    if (baseline?.revision !== undefined && release.revision === baseline.revision) {
+      if (release.id === baseline.id) return sendHtml(res, method, baseline);
+      console.error(`Next workspace revision ${release.revision} collides with the ${demoNext ? 'demo' : 'image'} bundle; refusing`);
       return unavailable(res);
     }
     const state = ownerState(owner);
@@ -179,16 +189,12 @@ export function createRelayWorkspace(publicKey, load, bundledNext) {
   }
 
   async function serveNext(res, path, owner, method) {
-    if (path === NEXT_WORKSPACE_ROOT) {
-      if (method !== 'GET' && method !== 'HEAD') return methodNotAllowed(res);
-      res.writeHead(308, { location: NEXT_WORKSPACE_PAGE, 'cache-control': 'no-store' });
-      return res.end();
-    }
-    if (path === '/' || path === NEXT_WORKSPACE_PAGE) {
+    if (path === NEXT_WORKSPACE_PAGE) {
       if (method !== 'GET' && method !== 'HEAD') return methodNotAllowed(res);
       return serveNextPage(res, owner, method);
     }
-    const bundledAsset = bundledNext?.assets.get(path);
+    // The image and demo bundles are trusted bytes, so their own asset namespace is answered without an owner cache.
+    const bundledAsset = baseline?.assets.get(path);
     if (bundledAsset) {
       if (method !== 'GET' && method !== 'HEAD') return methodNotAllowed(res);
       return sendAsset(res, method, bundledAsset);
@@ -200,6 +206,8 @@ export function createRelayWorkspace(publicKey, load, bundledNext) {
     const state = owners.get(id);
     const build = match && state?.builds.get(match[1]);
     const file = build?.assets.get(path);
+    // This also closes the old v1 namespace and the dropped `/next-workspace/` page alias: a path this relay does not
+    // recognise is a 404 here, never a fall-through to another surface.
     if (!file) return notFound(res);
     if (method !== 'GET' && method !== 'HEAD') return methodNotAllowed(res);
     touchOwner(id, state);
@@ -208,69 +216,25 @@ export function createRelayWorkspace(publicKey, load, bundledNext) {
     return sendAsset(res, method, file);
   }
 
-  // The legacy selection path is unchanged: verify the v1 bundle (or fall back to the baked one), remember its bytes and
-  // rewrite its three asset references to that bundle's static namespace.
-  function serveLegacy(res, wire) {
-    const bundle = verifyWorkspace(wire, baked.id, key);
-    remember(bundle.id, bundle.files);
-    send(res, 'index.html', workspaceHtml(bundle.files['index.html'], bundle.id));
-  }
-
-  // An image bundle owns `/` directly. Keep the old preview URL as an alias for links and staged gateway rollouts.
-  const nextPath = path => (bundledNext !== undefined && path === '/') ||
-    ((key !== undefined || bundledNext !== undefined) && isNextWorkspacePath(path));
+  // Everything the workspace answers. `/` is the page; the two Next asset namespaces and the retired v1 one are claimed
+  // so they are answered (or refused) here and can never resolve against an API route.
+  const nextPath = path => isNextWorkspacePath(path) || LEGACY_ASSET.test(path);
 
   return {
-    loginAsset(res, path) { send(res, path.slice(1), local[path.slice(1)]); },
+    // The sign-in stylesheet is served before authentication and comes from this image only.
+    loginAsset(res, path) {
+      const asset = LOGIN_ASSETS.get(path.slice(1));
+      if (!asset) return notFound(res);
+      res.writeHead(200, {
+        'content-type': asset.type, 'content-length': String(asset.body.length), 'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer',
+      });
+      res.end(asset.body);
+    },
     nextPath,
     async serve(res, path, owner, method = res.req?.method ?? 'GET') {
-      if (nextPath(path)) {
-        await serveNext(res, path, owner, method);
-        return true;
-      }
-      if (!key) {
-        const name = path === '/' ? 'index.html' : path.slice(1);
-        if (!Object.hasOwn(local, name) || (name === 'index.html' && path !== '/')) return false;
-        send(res, name, local[name]);
-        return true;
-      }
-      if (method !== 'GET') return false;
-      if (path === '/') {
-        let wire;
-        try {
-          wire = await load(owner);
-        } catch {
-          unavailable(res);
-          return true;
-        }
-        if (wire?.format === WORKSPACE_NEXT_FORMAT) {
-          try {
-            // The selection is validated even though `/` keeps the baked shell, so an unsigned or corrupt "next-v2"
-            // answer is never mistaken for a healthy Next selection.
-            verifyNextWorkspace(wire, key);
-          } catch (error) {
-            console.error(`Next workspace selection refused: ${error.message}`);
-            unavailable(res);
-            return true;
-          }
-          // Selecting Next must not move the default screen: `/` stays the relay image's own legacy shell, with its
-          // assets in the same static namespace it has always used.
-          remember(baked.id, local);
-          send(res, 'index.html', workspaceHtml(local['index.html'], baked.id));
-          return true;
-        }
-        try {
-          serveLegacy(res, wire);
-        } catch {
-          unavailable(res);
-        }
-        return true;
-      }
-      const match = ASSET.exec(path);
-      if (!match || match[2] === 'index.html') return false;
-      const files = bundles.get(match[1]);
-      if (!files || !Object.hasOwn(files, match[2])) return false;
-      send(res, match[2], files[match[2]]);
+      if (!nextPath(path)) return false;
+      await serveNext(res, path, owner, method);
       return true;
     },
   };
