@@ -57,6 +57,9 @@ export type TaskItemFormProps = {
   answerText?: string;
   // Why this route's decline is not available right now, when declining would discard a number of notes the owner wrote.
   declineBlocked?: string;
+  // Why Submit is not available right now, when the text is complete but the review is not ready to be composed (a report whose
+  // blocks are still being measured has no places to name). The field stays usable: only the send waits.
+  submitBlocked?: boolean;
   onNotice: (message: string) => void;
   // The response is recorded; the caller re-reads the Task. A decline is reported too, because the Task is queued to
   // continue either way and the row that showed the item is about to disappear.
@@ -80,6 +83,7 @@ export function TaskItemForm({
   onValueChange,
   answerText,
   declineBlocked,
+  submitBlocked = false,
   onNotice,
   onResponded,
   verify,
@@ -220,7 +224,7 @@ export function TaskItemForm({
         {/* Nothing to send is not a response. A question keeps the control it always had - it refuses in words, so the
             owner is told why - while a report's Submit is disabled until there is a comment or a note, because an empty report
             review used to be posted as a decline nobody chose. */}
-        <Button disabled={inactive || overBy > 0 || (!isQuestion && responseText.length === 0)} size="sm" type="submit">
+        <Button disabled={inactive || overBy > 0 || (!isQuestion && (responseText.length === 0 || submitBlocked))} size="sm" type="submit">
           {isQuestion ? "Send answer" : "Submit review"}
         </Button>
         <Button

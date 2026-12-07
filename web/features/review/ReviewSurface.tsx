@@ -483,14 +483,16 @@ export function ReviewSurface({
           <TaskItemForm
             answerText={composed.text}
             declineBlocked={composed.comments > 0 ? REVIEW_DECLINE_BLOCKED : undefined}
-            // Nothing is sent while the report's blocks are still being measured: a comment's place in the answer would be
-            // "no longer in the report", which is a false thing to send.
-            disabled={disabled || pending}
+            // Nothing is sent while the report's blocks are still being measured - a comment's place in the answer would be
+            // "no longer in the report", which is a false thing to send - but the note field stays usable, so a half-typed
+            // sentence is never disabled out from under the owner.
+            disabled={disabled}
             item={decision.item}
             onNotice={onNotice}
             onResponded={decision.onResponded}
             onSendingChange={decision.onSendingChange}
             onValueChange={(text) => onDraft((current) => (current.general === text ? current : { ...current, general: text }))}
+            submitBlocked={pending}
             taskId={decision.taskId}
             value={draft.general}
             verify={decision.verify}
