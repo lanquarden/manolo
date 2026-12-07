@@ -3,9 +3,10 @@ import { test } from 'node:test';
 import {
   applyQuestionReceipt,
   buildInboxCards,
-  cardExpanded,
-  nextExpansion,
-  oldestOpenKey,
+  ageLabel,
+  defaultQueueKey,
+  orderQueue,
+  resolvedCards,
   closedCardKeys,
   openCardKeys,
   openCountLabel,
@@ -81,31 +82,31 @@ test('the open headings count only open rows, and a Chat question keeps its stat
   assert.equal(openCountLabel([]), '0 open');
 });
 
-test('the oldest open card of each list opens itself, and an owner can close it or open another', () => {
+test('the queue is one list, unanswered first and oldest first, with the resolved rows kept apart', () => {
   const cards = buildInboxCards(inbox());
-  const oldestQuestion = oldestOpenKey(cards.questions);
-  const oldestReport = oldestOpenKey(cards.reports);
-  // The oldest open row is the last open one in a newest-first list; the answered question below it is not a candidate.
-  assert.equal(oldestQuestion, `chat:${CHAT_NEW}`);
-  assert.equal(oldestReport, `task:${TASK_REPORT}`);
+  // Waiting time is the reason to act, so the oldest unanswered row is the first one. A row with no timestamp at all - a pod
+  // that predates the column - is never given a guessed date: it sorts after the dated rows of its group, which is why the
+  // undated Chat question sits behind the two dated reports.
+  assert.deepEqual(orderQueue(cards).map(card => card.key), [
+    `chat:${CHAT_OLD}`, `task:${TASK_QUESTION}`, `task:${TASK_REPORT}`, `task:${TASK_REPORT_NEW}`, `chat:${CHAT_NEW}`,
+  ]);
+  // The oldest unanswered row is what the queue selects on its own, and a list with nothing open selects nothing.
+  assert.equal(defaultQueueKey(cards), `chat:${CHAT_OLD}`);
+  assert.equal(defaultQueueKey(buildInboxCards({ questions: [chatQuestion({ id: CHAT_ANSWERED, status: 'answered' })] })), undefined);
+  // The resolved group holds the rows that are no longer open - a Chat question the store answered or declined - newest first.
+  assert.deepEqual(resolvedCards(cards).map(card => card.key), [`chat:${CHAT_ANSWERED}`]);
+  assert.deepEqual(resolvedCards(buildInboxCards({ questions: [chatQuestion({ id: CHAT_OLD })] })), []);
+});
 
-  // Nothing chosen yet: only the default is open, and the newest card is not.
-  assert.equal(cardExpanded(oldestQuestion, oldestQuestion, {}), true);
-  assert.equal(cardExpanded(`chat:${CHAT_OLD}`, oldestQuestion, {}), false);
-  // No open row at all means no default, and then nothing opens itself.
-  assert.equal(oldestOpenKey([]), undefined);
-  assert.equal(cardExpanded('chat:x', undefined, {}), false);
-
-  // The owner closes the default: that is a real choice and it is recorded, so a re-read keeps it closed.
-  const collapsed = nextExpansion(oldestQuestion, false, oldestQuestion, {});
-  assert.deepEqual(collapsed, { [oldestQuestion]: false });
-  assert.equal(cardExpanded(oldestQuestion, oldestQuestion, collapsed), false);
-  // Closing a card that is already closed by default is the list's own state, so nothing is recorded.
-  assert.equal(nextExpansion(`chat:${CHAT_OLD}`, false, oldestQuestion, {}), undefined);
-  // Re-opening the default clears the choice again: the default is what it would have done anyway.
-  assert.deepEqual(nextExpansion(oldestQuestion, true, oldestQuestion, collapsed), {});
-  // Deliberately opening another card is recorded too, and does not disturb the default.
-  assert.deepEqual(nextExpansion(`chat:${CHAT_OLD}`, true, oldestQuestion, {}), { [`chat:${CHAT_OLD}`]: true });
+test('a row says how long it has waited, and an undated row says nothing rather than guessing', () => {
+  const now = Date.parse('2026-01-10T12:00:00.000Z');
+  assert.equal(ageLabel(undefined, now), '');
+  assert.equal(ageLabel('not a date', now), '');
+  assert.equal(ageLabel('2026-01-10T11:59:30.000Z', now), 'just now');
+  assert.equal(ageLabel('2026-01-10T11:55:00.000Z', now), '5m');
+  assert.equal(ageLabel('2026-01-10T09:00:00.000Z', now), '3h');
+  assert.equal(ageLabel('2026-01-05T12:00:00.000Z', now), '5d');
+  assert.equal(ageLabel('2025-10-10T12:00:00.000Z', now), '3mo');
 });
 
 test('a re-read keeps drafts and choices for open cards and retires them for answered ones', () => {
@@ -131,7 +132,7 @@ test('a re-read keeps drafts and choices for open cards and retires them for ans
 
 test('answering the oldest card moves the default to the next oldest and leaves every other draft alone', () => {
   const cards = buildInboxCards(inbox());
-  const answered = oldestOpenKey(cards.questions);
+  const answered = cards.questions.find(card => card.id === CHAT_NEW).key;
   const drafts = {
     [`chat:${CHAT_OLD}`]: 'Tuesday',
     [`task:${TASK_QUESTION}`]: 'In the hall',
@@ -141,11 +142,9 @@ test('answering the oldest card moves the default to the next oldest and leaves 
     id: CHAT_NEW, status: 'answered', continuationTurnId: `inbox-answer-${CHAT_NEW}`,
   });
   const after = buildInboxCards({ questions, taskItems: inbox().taskItems });
-  const next = oldestOpenKey(after.questions);
+  const next = defaultQueueKey(after);
   assert.equal(answered, `chat:${CHAT_NEW}`);
   assert.equal(next, `chat:${CHAT_OLD}`);
-  // The next oldest now opens itself without anybody asking, and no expansion choice was recorded to make it happen.
-  assert.equal(cardExpanded(next, next, {}), true);
   // The answered card's own status is the receipt's, and its continuation is where the receipt said.
   const closed = after.questions.find(card => card.id === CHAT_NEW);
   assert.equal(closed.status, 'answered');

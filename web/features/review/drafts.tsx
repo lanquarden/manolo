@@ -8,7 +8,7 @@
 //
 // What it is deliberately not: persistent. It lives in the page, keyed by `(taskId, itemId)` (`reviewDraftKey`), so a
 // re-read of the Inbox, a closed disclosure, a tab switch or a collapsed list keep a draft, and a hard reload does not.
-// Nothing is written to storage, and nothing is sent until the owner presses Send review.
+// Nothing is written to storage, and nothing is sent until the owner presses Submit review.
 //
 // Two rules the panels rely on:
 //   - a draft belongs to an *open* item: `prune` is called with the keys the Inbox still lists as open, so an item closed
@@ -18,7 +18,7 @@
 
 import { createContext, useCallback, useContext, useMemo, useState } from "react";
 import type { ReactNode } from "react";
-import { EMPTY_REVIEW, type ReviewDraft } from "@/features/inbox/review";
+import { EMPTY_REVIEW, type ReviewDraft } from "@/features/review/model";
 
 export type ReviewDraftStore = {
   // The draft for an item, or the empty review. A render-time read: it re-renders when the draft changes.

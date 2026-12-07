@@ -1,0 +1,534 @@
+// The report review surface: the one place a report is read, commented on and decided, used by the Inbox reader and the Task
+// detail alike.
+//
+// What is drawn inside the inert body's own element is exactly what the Markdown profile produced. Nothing here is put into
+// it: every control this file draws is a sibling - the `+` per block sits in an overlay rail beside the body, positioned from
+// the blocks' measured rectangles, and the composer is a card in that same overlay. The body therefore stays what the
+// sanitiser made it: no handlers, no focusable nodes, no link, no image.
+//
+// A comment is created from the rail, and what it covers is the browser's own selection when the owner made one in that
+// block (or across sibling blocks), and the whole block otherwise. That is what makes the rail work from the keyboard: Tab
+// reaches it, Arrow keys move between blocks, Enter opens the composer - no text selection is needed to comment on a
+// paragraph, only to comment on part of one.
+//
+// The draft lifecycle never posts anything. `idle -> composing -> draft <-> editing`, `delete` back to idle, and one
+// "Submit review" at the end moves the whole review to the ledger. The composer's Save adds a draft; nothing leaves this
+// page until the decision bar's submit, which is the existing `TaskItemForm` - the same route, the same receipt, the same
+// 4000-unit refusal, the same shared in-flight lock as before.
+//
+// The panel beside the body is the review itself: one numbered card per comment, each with the place it resolved to, the
+// passage it quotes, the owner's sentence, and its state (a passage that moved or was edited says so; one whose anchor is
+// gone is an amber card that is still sent, as a note saying the passage is no longer in the report).
+
+"use client";
+
+import { Plus } from "lucide-react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import type { KeyboardEvent, ReactNode } from "react";
+import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/textarea";
+import type { InboxMarkdownBlock } from "@/features/chat/markdown";
+import type { InboxBodyTarget } from "@/features/inbox/inbox-body";
+import {
+  anchorBlock,
+  anchorQuote,
+  blockLabel,
+  refOf,
+  resolveAnchor,
+  samePath,
+  type CommentAnchor,
+  type IndexedBlock,
+  type ResolvedAnchor,
+} from "@/features/review/anchors";
+import {
+  addComment,
+  composeReview,
+  commentsOnBlock,
+  removeComment,
+  resolveComments,
+  setCommentAnchor,
+  setCommentText,
+  type CommentLine,
+  type ReviewDraft,
+} from "@/features/review/model";
+import { anchorOfSelection, measureSelection, readBlocks, wholeBlockAnchor, type MeasuredSelection } from "@/features/review/blocks";
+import { TaskItemForm } from "@/features/tasks/task-item-form";
+import type { TaskItemKind } from "@/features/tasks/model";
+
+// Declining is the owner's explicit "nothing to send". A comment is text the same route would discard, so the Decline
+// control names it instead of taking the comments down with the decline.
+export const REVIEW_DECLINE_BLOCKED =
+  "This report has comments. Submit them as the review, or remove them, before declining.";
+
+export type ReviewDecision = {
+  taskId: string;
+  item: { id: string; kind: TaskItemKind; title: string };
+  onResponded: (declined: boolean) => void;
+  onSendingChange: (sending: boolean) => void;
+  verify: () => Promise<unknown> | void;
+};
+
+export type ReviewSurfaceProps = {
+  // The `(taskId, itemId)` this review belongs to. A different item is a different review: a selection made about the
+  // previous one is dropped rather than offered against this one.
+  identity: string;
+  variant: "pane" | "detail";
+  draft: ReviewDraft;
+  onDraft: (change: (current: ReviewDraft) => ReviewDraft) => void;
+  onNotice: (message: string) => void;
+  disabled: boolean;
+  // The blocks the renderer declared for this body, and a token that changes whenever the body itself is redrawn.
+  blocks: readonly InboxMarkdownBlock[];
+  bodyToken: string;
+  // The whole pictures and diagrams of that body, each with the label the Task wrote for it: a comment on one of them quotes
+  // that label, which is the thing the owner can actually see.
+  targets?: readonly InboxBodyTarget[];
+  // The item's heading and state, drawn above the body.
+  meta?: ReactNode;
+  // The body itself, already rendered (or its own statement that there is none).
+  body?: ReactNode;
+  // The decision for an open report. Absent when the item is closed: then `response` is what was sent.
+  decision?: ReviewDecision;
+  response?: string;
+};
+
+type Geometry = { id: string; top: number; height: number };
+
+export function ReviewSurface({
+  identity,
+  variant,
+  draft,
+  onDraft,
+  onNotice,
+  disabled,
+  blocks: declared,
+  bodyToken,
+  targets = [],
+  meta,
+  body,
+  decision,
+  response,
+}: ReviewSurfaceProps) {
+  const region = useRef<HTMLDivElement | null>(null);
+  const bodyBox = useRef<HTMLDivElement | null>(null);
+  const railRef = useRef<HTMLDivElement | null>(null);
+  const fieldId = useId();
+  const [index, setIndex] = useState<IndexedBlock[]>([]);
+  const [geometry, setGeometry] = useState<Geometry[]>([]);
+  const [composing, setComposing] = useState<{ blockId: string; anchor: CommentAnchor; fromSelection: boolean } | null>(null);
+  const [draftText, setDraftText] = useState("");
+  const [editing, setEditing] = useState<string | null>(null);
+  const [editText, setEditText] = useState("");
+  // The last selection this surface can quote. A control's own press collapses the selection before its handler runs, and a
+  // collapsed selection keeps what was picked a moment ago rather than retiring it.
+  const picked = useRef<MeasuredSelection | undefined>(undefined);
+
+  // 1. The blocks of the body as it is drawn now: the renderer's own tree, plus the text the browser holds for each block.
+  //    Re-read whenever the body is redrawn, so a picture that painted or a body that arrived is measured as it is.
+  useEffect(() => {
+    const node = bodyBox.current;
+    if (!node) {
+      setIndex([]);
+      return;
+    }
+    setIndex(readBlocks(node, declared));
+  }, [bodyToken, declared]);
+
+  // 2. Where each block sits, for the rail. Measured from the blocks' rectangles relative to the body's own box, so the
+  //    overlay follows wrap, resize and a picture painting itself, and never uses a line number.
+  const measure = useCallback(() => {
+    const box = bodyBox.current;
+    if (!box) return;
+    const base = box.getBoundingClientRect();
+    const next: Geometry[] = [];
+    for (const block of index) {
+      const element = box.querySelector(`[data-review-block="${block.id}"]`);
+      if (!element) continue;
+      const rect = element.getBoundingClientRect();
+      next.push({ id: block.id, top: rect.top - base.top, height: rect.height });
+    }
+    setGeometry(next);
+  }, [index]);
+
+  useEffect(() => {
+    measure();
+    const box = bodyBox.current;
+    if (!box || typeof ResizeObserver === "undefined") return undefined;
+    // A drawn body changes size while it is being read: a picture paints, a diagram is inserted, the pane is resized.
+    const observer = new ResizeObserver(() => measure());
+    observer.observe(box);
+    for (const element of box.querySelectorAll("[data-review-block]")) observer.observe(element);
+    window.addEventListener("resize", measure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [measure, bodyToken]);
+
+  // 3. The selection, kept through the press that collapses it.
+  useEffect(() => {
+    const onSelectionChange = () => {
+      const selection = window.getSelection();
+      if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return;
+      const box = bodyBox.current;
+      picked.current = box ? measureSelection(box, index) : undefined;
+    };
+    document.addEventListener("selectionchange", onSelectionChange);
+    return () => document.removeEventListener("selectionchange", onSelectionChange);
+  }, [index]);
+
+  // Until the body's blocks have been measured, a comment's place is *unknown*, not lost: the cards say so with no chip and
+  // the place the anchor itself names, and the decision waits. Claiming "Anchor lost" for the first render of every report
+  // would be a false alarm on every open.
+  const pending = index.length === 0 && declared.length > 0;
+  const comments = useMemo(() => resolveComments(draft, index), [draft, index]);
+  const composed = useMemo(() => composeReview(draft, (comment) => {
+    const found = comments.find((entry) => entry.comment.id === comment.id);
+    return found?.line ?? { place: "", quote: "", attached: false, note: "" };
+  }), [comments, draft]);
+
+  const captionOf = (block: IndexedBlock): string =>
+    targets.find((target) => target.blockId === block.id)?.label ?? block.text.trim();
+
+  // The anchor a press on one block's `+` creates: the owner's selection when it belongs to that block or starts/ends in it,
+  // and the whole block when there is none. A selection that spans containers is never used - the rail will not turn it into
+  // a place it does not have.
+  const anchorFor = (block: IndexedBlock): { anchor: CommentAnchor; fromSelection: boolean } => {
+    const selection = picked.current;
+    if (selection) {
+      const both = selection.type === "block" ? [selection.block.id] : [selection.from.id, selection.to.id];
+      if (both.includes(block.id)) {
+        const narrowed = selection.type === "range" || selection.quote.trim() !== block.text.trim();
+        return { anchor: anchorOfSelection(selection), fromSelection: narrowed };
+      }
+    }
+    return { anchor: wholeBlockAnchor(block, captionOf(block)), fromSelection: false };
+  };
+
+  const open = (block: IndexedBlock) => {
+    const { anchor, fromSelection } = anchorFor(block);
+    setComposing({ blockId: block.id, anchor, fromSelection });
+    setDraftText("");
+    setEditing(null);
+  };
+
+  const closeComposer = (focusBack = true) => {
+    const blockId = composing?.blockId;
+    setComposing(null);
+    setDraftText("");
+    picked.current = undefined;
+    window.getSelection()?.removeAllRanges();
+    if (focusBack && blockId) {
+      railRef.current?.querySelector<HTMLButtonElement>(`[data-comment-add="${blockId}"]`)?.focus();
+    }
+  };
+
+  const saveDraft = () => {
+    if (!composing) return;
+    const text = draftText.trim();
+    if (!text && !composing.fromSelection) {
+      onNotice("Write what you want changed, or select the passage you mean and comment on that.");
+      return;
+    }
+    // The comment is the place plus the owner's sentence: the text typed here is what the comment says, so it is written
+    // into the entry the same change creates.
+    onDraft((current) => {
+      const created = addComment(current, composing.anchor);
+      return setCommentText(created.draft, created.id, text);
+    });
+    onNotice(
+      composing.anchor.type === "target"
+        ? `Added a comment on the ${composing.anchor.block.kind}.`
+        : `Added a comment. Nothing is sent until you submit the review.`
+    );
+    closeComposer();
+  };
+
+  // The rail's own keyboard model: Tab reaches it, Arrow keys walk the blocks, Home and End jump, Enter and Space press the
+  // button the browser already knows how to press.
+  const railKeys = (event: KeyboardEvent<HTMLDivElement>) => {
+    const buttons = [...(railRef.current?.querySelectorAll<HTMLButtonElement>("[data-comment-add]") ?? [])];
+    const at = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    if (at === -1) return;
+    const step = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
+    const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 : step ? at + step : -1;
+    if (next < 0 || next >= buttons.length) return;
+    event.preventDefault();
+    buttons[next].focus();
+  };
+
+  const rail = geometry.map((entry) => {
+    const block = index.find((candidate) => candidate.id === entry.id);
+    if (!block) return null;
+    const count = commentsOnBlock(comments, block.id);
+    const label = `${blockLabel(block, index, block.text.trim())}`;
+    return (
+      <button
+        aria-label={count === 0 ? `Comment on ${label}` : `Comment on ${label}, ${count} comment${count === 1 ? "" : "s"}`}
+        className="comment-rail-button"
+        data-comment-add={block.id}
+        data-commented={count > 0 ? "true" : undefined}
+        key={block.id}
+        onClick={() => open(block)}
+        style={{ top: entry.top }}
+        type="button"
+      >
+        {count > 0 ? <span data-comment-count={count}>{count}</span> : <Plus aria-hidden="true" className="size-3.5" />}
+      </button>
+    );
+  });
+
+  const composerTop = composing ? (geometry.find((entry) => entry.id === composing.blockId) ?? { top: 0, height: 0 }) : undefined;
+
+  return (
+    // One item is one surface: a different item remounts this component (its callers key it by the item), so no selection,
+    // composer or editor of the previous review can survive the switch.
+    <div className="flex flex-col gap-2" data-review-identity={identity} data-review-surface={variant}>
+      {meta}
+      <div className="comment-surface" data-review-region="" ref={region}>
+        <div className="comment-surface-body" ref={bodyBox}>
+          {body}
+        </div>
+        {/* The rail: one control per commentable block, positioned from that block's own rectangle. Outside the body's HTML,
+            so the body keeps nothing that can be focused, followed or run. */}
+        <div aria-label="Comment on a block of the report" className="comment-rail" data-comment-rail={geometry.length} onKeyDown={railKeys} ref={railRef} role="toolbar">
+          {rail}
+        </div>
+        {composing && composerTop ? (
+          <div className="comment-composer" data-composer={composing.blockId} style={{ top: composerTop.top + composerTop.height }}>
+            <p className="flex flex-wrap items-baseline gap-x-1 text-xs">
+              <span className="font-medium">{composing.anchor.type === "target" ? "On" : "Quoting"}</span>
+              <span className="min-w-0 break-words">{`\u201c${anchorQuote(composing.anchor)}\u201d`}</span>
+              <span className="text-muted-foreground">{`(${resolveAnchor(composing.anchor, index).label})`}</span>
+            </p>
+            <label className="sr-only" htmlFor={`${fieldId}-composer`}>
+              Your comment
+            </label>
+            <Textarea
+              autoFocus
+              className="max-h-40 min-h-16 resize-none overflow-y-auto"
+              data-composer-text=""
+              id={`${fieldId}-composer`}
+              onChange={(event) => setDraftText(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Escape") {
+                  event.stopPropagation();
+                  closeComposer();
+                }
+                if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+                  event.preventDefault();
+                  saveDraft();
+                }
+              }}
+              rows={2}
+              value={draftText}
+            />
+            <div className="flex flex-wrap items-center gap-2">
+              <Button data-composer-save="" disabled={draftText.trim().length === 0 && !composing.fromSelection} onClick={saveDraft} size="sm" type="button">
+                Save comment
+              </Button>
+              <Button data-composer-cancel="" onClick={() => closeComposer()} size="sm" type="button" variant="ghost">
+                Cancel
+              </Button>
+            </div>
+          </div>
+        ) : null}
+      </div>
+      <section aria-label="Review comments" className="flex flex-col gap-1.5" data-review-panel="">
+        <div className="flex flex-wrap items-center gap-2">
+          <h4 className="text-xs font-semibold" data-review-count={comments.length}>
+            {comments.length === 0 ? "No comments yet" : `${comments.length} comment${comments.length === 1 ? "" : "s"}`}
+          </h4>
+          <p className="text-xs text-muted-foreground">
+            Select a passage and press its <span aria-hidden="true">+</span>, or press <span aria-hidden="true">+</span> beside
+            a block to comment on all of it.
+          </p>
+        </div>
+        {draft.comments.length === 0 ? null : (
+          <ol className="flex flex-col gap-2" data-comments={draft.comments.length}>
+            {comments.map((entry, position) => (
+              <li
+                className={
+                  !pending && entry.resolved.state === "detached"
+                    ? "flex flex-col gap-1 rounded-md border border-amber-600/60 bg-amber-500/10 px-2 py-1.5"
+                    : "flex flex-col gap-1 rounded-md border border-border px-2 py-1.5"
+                }
+                data-comment={entry.comment.id}
+                data-comment-state={pending ? "pending" : entry.resolved.state}
+                key={entry.comment.id}
+              >
+                <p className="flex flex-wrap items-baseline gap-x-1 text-xs" data-comment-place="">
+                  <span className="font-medium">{`${position + 1}.`}</span>
+                  {entry.resolved.quote ? (
+                    <span className="break-words">{`\u201c${entry.resolved.quote}\u201d`}</span>
+                  ) : null}
+                  {pending || entry.resolved.label ? (
+                    <span className="text-muted-foreground">
+                      {`(${pending ? resolveAnchor(entry.comment.anchor, []).label : entry.resolved.label})`}
+                    </span>
+                  ) : null}
+                  {!pending && entry.resolved.note ? (
+                    <span className="rounded-full border border-current px-1.5 text-[0.7rem]" data-comment-note="">
+                      {entry.resolved.note}
+                    </span>
+                  ) : null}
+                </p>
+                {editing === entry.comment.id ? (
+                  <>
+                    <label className="sr-only" htmlFor={`${fieldId}-edit-${entry.comment.id}`}>
+                      {`Comment ${position + 1}`}
+                    </label>
+                    <Textarea
+                      className="max-h-40 min-h-16 resize-none overflow-y-auto"
+                      data-comment-edit-text={entry.comment.id}
+                      id={`${fieldId}-edit-${entry.comment.id}`}
+                      onChange={(event) => setEditText(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Escape") {
+                          event.stopPropagation();
+                          setEditing(null);
+                        }
+                      }}
+                      rows={2}
+                      value={editText}
+                    />
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        data-comment-save={entry.comment.id}
+                        onClick={() => {
+                          onDraft((current) => setCommentText(current, entry.comment.id, editText));
+                          setEditing(null);
+                        }}
+                        size="sm"
+                        type="button"
+                      >
+                        Save changes
+                      </Button>
+                      <Button onClick={() => setEditing(null)} size="sm" type="button" variant="ghost">
+                        Cancel
+                      </Button>
+                      <Button
+                        data-comment-delete={entry.comment.id}
+                        onClick={() => {
+                          onDraft((current) => removeComment(current, entry.comment.id));
+                          setEditing(null);
+                        }}
+                        size="sm"
+                        type="button"
+                        variant="ghost"
+                      >
+                        Delete
+                      </Button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <p className="whitespace-pre-wrap break-words text-sm" data-comment-text={entry.comment.id}>
+                      {entry.comment.text.trim() || <span className="text-muted-foreground">No note yet</span>}
+                    </p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        data-comment-edit={entry.comment.id}
+                        onClick={() => {
+                          setEditing(entry.comment.id);
+                          setEditText(entry.comment.text);
+                          setComposing(null);
+                        }}
+                        size="sm"
+                        type="button"
+                        variant="ghost"
+                      >
+                        Edit
+                      </Button>
+                      {entry.resolved.state === "detached" && reattachTarget(entry.comment.anchor, index) ? (
+                        <Button
+                          data-comment-reattach={entry.comment.id}
+                          onClick={() => {
+                            const target = reattachTarget(entry.comment.anchor, index);
+                            if (!target) return;
+                            onDraft((current) => setCommentAnchor(current, entry.comment.id, reattached(entry.comment.anchor, target)));
+                            onNotice(`Re-attached the comment to ${blockLabel(target, index, target.text.trim())}.`);
+                          }}
+                          size="sm"
+                          type="button"
+                          variant="ghost"
+                        >
+                          Re-attach
+                        </Button>
+                      ) : null}
+                      <Button
+                        data-comment-delete={entry.comment.id}
+                        onClick={() => onDraft((current) => removeComment(current, entry.comment.id))}
+                        size="sm"
+                        type="button"
+                        variant="ghost"
+                      >
+                        Delete
+                      </Button>
+                    </div>
+                  </>
+                )}
+              </li>
+            ))}
+          </ol>
+        )}
+      </section>
+      {decision ? (
+        <div className="sticky bottom-0 z-10 flex flex-col gap-2 border-t border-border bg-card px-1 py-2" data-decision-bar="">
+          <p className="text-xs text-muted-foreground">
+            {composed.comments === 0
+              ? "Nothing to send yet: comment on a passage, or write a general note."
+              : `${composed.comments} comment${composed.comments === 1 ? "" : "s"} in this review.`}
+          </p>
+          <TaskItemForm
+            answerText={composed.text}
+            declineBlocked={composed.comments > 0 ? REVIEW_DECLINE_BLOCKED : undefined}
+            // Nothing is sent while the report's blocks are still being measured: a comment's place in the answer would be
+            // "no longer in the report", which is a false thing to send.
+            disabled={disabled || pending}
+            item={decision.item}
+            onNotice={onNotice}
+            onResponded={decision.onResponded}
+            onSendingChange={decision.onSendingChange}
+            onValueChange={(text) => onDraft((current) => (current.general === text ? current : { ...current, general: text }))}
+            taskId={decision.taskId}
+            value={draft.general}
+            verify={decision.verify}
+          />
+        </div>
+      ) : null}
+      {!decision && typeof response === "string" ? (
+        <div className="flex flex-col gap-1 rounded-md border border-border px-2 py-1.5" data-review-sent="">
+          <p className="flex items-center gap-2 text-xs text-muted-foreground">
+            <span className="rounded-full border border-border px-1.5" data-sent-chip="">
+              Sent
+            </span>
+            This review is recorded.
+          </p>
+          <p className="whitespace-pre-wrap break-words text-sm">{response}</p>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+// The block a lost comment can be re-attached to, if the report still has a block at that place with that kind: the owner
+// gets the place back, and the comment keeps its own words. Nothing is re-pointed silently - this is a control.
+function reattachTarget(anchor: CommentAnchor, blocks: readonly IndexedBlock[]): IndexedBlock | undefined {
+  const ref = anchorBlock(anchor);
+  if (!ref) return undefined;
+  return blocks.find((block) => block.kind === ref.kind && samePath(block.path, ref.path) && block.textHash !== ref.textHash);
+}
+
+function reattached(anchor: CommentAnchor, block: IndexedBlock): CommentAnchor {
+  if (anchor.type === "target") return { type: "target", block: refOf(block), label: anchor.label };
+  const quote = anchor.type === "general" ? "" : anchor.quote;
+  return { type: "block", block: refOf(block), start: 0, end: quote.length, quote };
+}
+
+// A comment card's place, for the surfaces that only need the words.
+export function resolvedPlace(anchor: CommentAnchor, blocks: readonly IndexedBlock[]): string {
+  return resolveAnchor(anchor, blocks).label;
+}
+
+export type { CommentLine, ResolvedAnchor };

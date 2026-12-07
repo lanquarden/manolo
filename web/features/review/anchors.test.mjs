@@ -1,0 +1,300 @@
+// The anchor model without a browser: what a place in a report is, what a quote is measured against, and what happens to a
+// comment when the report is drawn again.
+//
+// The block trees come from the real pinned markdown-it build, through the same Inbox profile the page draws with, so the
+// paths, kinds and ids here are the ones a report really has.
+
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { test } from 'node:test';
+import { createInboxMarkdownEngine } from '../chat/markdown.ts';
+import {
+  blockLabel,
+  collapseWithMap,
+  normaliseText,
+  quoteOffsets,
+  rangeLabel,
+  refOf,
+  resolveAnchor,
+  samePath,
+  textHash,
+  upgradeLegacyAnchor,
+} from './anchors.ts';
+
+const require = createRequire(import.meta.url);
+const markdownIt = require('../../../node_modules/markdown-it');
+const engine = createInboxMarkdownEngine(markdownIt);
+
+// A body with one of every commentable shape: a heading, a paragraph, a list of two items, a blockquote, a fenced code block,
+// a picture, and a table.
+const SOURCE = [
+  '# Checkout review',
+  '',
+  'The **after** frame comes from the run.',
+  '',
+  '- one',
+  '- two',
+  '',
+  '> quoted line',
+  '',
+  '```js',
+  'const a = 1;',
+  '```',
+  '',
+  '![Checkout panel](captures/checkout.png)',
+  '',
+  '| stage | note |',
+  '| --- | --- |',
+  '| after | ok |',
+].join('\n');
+
+// The blocks of a rendered body, with the text each element would hold. The DOM's `textContent` is what the browser measures,
+// and these strings are the same text for the same body, so the resolution rules can be proved without a browser.
+function blocksOf(source = SOURCE, textFor = () => '') {
+  const rendered = render(source);
+  return rendered.declared.map((block) => {
+    const text = textFor(block.id, rendered);
+    return { ...block, text, textHash: textHash(text) };
+  });
+}
+
+function render(source = SOURCE) {
+  const out = engine.render(source, [{ source: 'captures/checkout.png', asset: '9'.repeat(32) }]);
+  return { ...out, declared: out.blocks };
+}
+
+// The text the browser holds for each block of `SOURCE`. Written out rather than scraped: these are the strings the real DOM
+// reports, and a test that recomputed them from the HTML would prove nothing about the anchors.
+const TEXTS = {
+  'body:0': 'Checkout review',
+  'body:1': 'The after frame comes from the run.',
+  'body:2': 'one',
+  'body:3': 'two',
+  'body:4': 'quoted line',
+  // The blockquote and the paragraph inside it hold the same words: two blocks, two anchors, one passage.
+  'body:5': 'quoted line',
+  'body:6': 'const a = 1;',
+  // A picture on its own line is a paragraph that holds it.
+  'body:7': 'Checkout panel',
+  'body:image:0': 'Checkout panel',
+  'body:8': 'stage',
+  'body:9': 'note',
+  'body:10': 'after',
+  'body:11': 'ok',
+};
+
+const textOf = (id) => TEXTS[id] ?? '';
+
+test('the block tree comes from the token stream: place, kind, occurrence, and the id the HTML carries', () => {
+  const out = render();
+  assert.deepEqual(out.declared.map((block) => [block.id, block.path, block.kind, block.occurrence]), [
+    ['body:0', [0], 'heading', 0],
+    ['body:1', [1], 'paragraph', 0],
+    ['body:2', [2, 0], 'item', 0],
+    ['body:3', [2, 1], 'item', 1],
+    ['body:4', [3], 'quote', 0],
+    // The quote holds its own paragraph: the same words are two anchors, and the innermost one is what a selection lands in.
+    ['body:5', [3, 0], 'paragraph', 0],
+    ['body:6', [4], 'code', 0],
+    ['body:7', [5], 'paragraph', 1],
+    ['body:image:0', [5, 0], 'picture', 0],
+    ['body:8', [6, 0, 0, 0], 'cell', 0],
+    ['body:9', [6, 0, 0, 1], 'cell', 1],
+    ['body:10', [6, 1, 0, 0], 'cell', 0],
+    ['body:11', [6, 1, 0, 1], 'cell', 1],
+  ]);
+  // The ids the render actually wrote are the ids the list declares, in the same order: that is what makes a legacy
+  // `body:<n>` id the nth entry of this list.
+  const written = [...out.html.matchAll(/data-review-block="([^"]+)"/g)].map((match) => match[1]);
+  assert.deepEqual(written, out.declared.map((block) => block.id));
+});
+
+test('two identical list items are told apart by their occurrence, not by their text', () => {
+  const out = render(['- same', '- same', '- other'].join('\n'));
+  const items = out.declared.filter((block) => block.kind === 'item');
+  assert.deepEqual(items.map((block) => [block.path, block.occurrence]), [[[0, 0], 0], [[0, 1], 1], [[0, 2], 2]]);
+});
+
+test('the normal form is what makes a re-wrapped paragraph the same paragraph', () => {
+  assert.equal(normaliseText('  The   after\nframe  '), 'The after frame');
+  // NFC: an e with a combining accent and the precomposed letter are the same text, so they hash the same.
+  assert.equal(textHash('cafe\u0301'), textHash('caf\u00e9'));
+  assert.notEqual(textHash('the after frame'), textHash('the before frame'));
+  // The hash is eight hex digits of a 32-bit value, and deterministic across calls.
+  assert.match(textHash('anything'), /^[0-9a-f]{8}$/);
+  assert.equal(textHash('anything'), textHash('anything'));
+});
+
+test('the offset map sends a collapsed match back to the raw characters it came from', () => {
+  const raw = '  one\n  two   three ';
+  const collapsed = collapseWithMap(raw);
+  assert.equal(collapsed.text, 'one two three');
+  assert.equal(collapsed.map[0], 2);
+  // The collapsed space stands for the whole run of whitespace, and reports the first character of that run.
+  assert.equal(collapsed.text[3], ' ');
+  assert.equal(collapsed.map[3], 5);
+  assert.equal(collapsed.map[4], 8);
+  // A quote found under collapsing reports raw offsets, so a re-wrapped passage keeps working.
+  assert.deepEqual(quoteOffsets(raw, 'one two'), { start: 2, end: 11 });
+  assert.deepEqual(quoteOffsets('plain text', 'text'), { start: 6, end: 10 });
+  assert.equal(quoteOffsets('plain text', 'absent'), undefined);
+  assert.equal(quoteOffsets('plain text', '   '), undefined);
+});
+
+const quoteOf = (block, quote) => {
+  const at = block.text.indexOf(quote);
+  assert.notEqual(at, -1, `"${quote}" is not in "${block.text}"`);
+  return { type: 'block', block: refOf(block), start: at, end: at + quote.length, quote };
+};
+
+test('an unchanged report resolves a comment exactly, at the range it was made on', () => {
+  const blocks = blocksOf(SOURCE, textOf);
+  const anchor = quoteOf(blocks[1], 'after');
+  const resolved = resolveAnchor(anchor, blocks);
+  assert.equal(resolved.state, 'exact');
+  assert.equal(resolved.attached, true);
+  assert.deepEqual(resolved.blocks.map((block) => block.id), ['body:1']);
+  assert.equal(resolved.start, 4);
+  assert.equal(resolved.end, 9);
+  assert.equal(resolved.label, '\u00b6 1');
+  assert.equal(resolved.note, '');
+});
+
+test('a passage that moved is followed by its kind and its text, not by a line number', () => {
+  const before = blocksOf(SOURCE, textOf);
+  const anchor = quoteOf(before[1], 'after');
+  // A paragraph inserted above pushes every later block down its own tree: the path changes and the words do not.
+  const after = blocksOf(['# Checkout review', '', 'An inserted paragraph.', '', 'The **after** frame comes from the run.'].join('\n'),
+    (id) => (id === 'body:2' ? 'The after frame comes from the run.' : id === 'body:1' ? 'An inserted paragraph.' : 'Checkout review'));
+  const resolved = resolveAnchor(anchor, after);
+  assert.equal(resolved.state, 'moved');
+  assert.deepEqual(resolved.blocks.map((block) => block.id), ['body:2']);
+  assert.equal(resolved.note, 'Passage moved');
+  assert.equal(resolved.quote, 'after');
+});
+
+test('several blocks with the same kind and text are separated by their occurrence', () => {
+  const blocks = blocksOf('- same\n- same', () => 'same');
+  const first = blocks[0];
+  const anchor = quoteOf(first, 'same');
+  const resolved = resolveAnchor(anchor, blocks);
+  assert.equal(resolved.state, 'exact');
+  // A reference whose own place is gone but whose words exist twice is the duplicate case: the occurrence picks the row.
+  const moved = { ...anchor, block: { ...anchor.block, path: [9, 1] } };
+  const duplicate = resolveAnchor(moved, blocks);
+  assert.equal(duplicate.state, 'duplicate');
+  assert.equal(duplicate.note, 'Passage moved');
+  // The reference's own occurrence decides which of the identical rows it means.
+  assert.deepEqual(duplicate.blocks.map((block) => block.path), [[0, 0]]);
+  const second = resolveAnchor({ ...moved, block: { ...moved.block, occurrence: 1 } }, blocks);
+  assert.deepEqual(second.blocks.map((block) => block.path), [[0, 1]]);
+});
+
+test('a passage whose block was edited is re-measured inside it, and says so', () => {
+  const before = blocksOf(SOURCE, textOf);
+  const anchor = quoteOf(before[1], 'after');
+  const after = blocksOf(SOURCE, (id) => (id === 'body:1' ? 'The revised after frame comes from the run, twice over.' : textOf(id)));
+  const resolved = resolveAnchor(anchor, after);
+  assert.equal(resolved.state, 'edited');
+  assert.equal(resolved.note, 'Passage edited');
+  assert.equal(after[1].text.slice(resolved.start, resolved.end), 'after');
+  assert.equal(resolved.label, '\u00b6 1');
+});
+
+test('a passage that is gone keeps its words and is sent as a note that says it is gone', () => {
+  const before = blocksOf(SOURCE, textOf);
+  const anchor = quoteOf(before[1], 'after');
+  const after = blocksOf(SOURCE, (id) => (id === 'body:1' ? 'Nothing about frames here.' : textOf(id)));
+  const resolved = resolveAnchor(anchor, after);
+  assert.equal(resolved.state, 'detached');
+  assert.equal(resolved.attached, false);
+  assert.equal(resolved.note, 'Anchor lost');
+  assert.equal(resolved.quote, 'after');
+  // The place it used to be is still described, so the card is not anonymous.
+  assert.equal(resolved.label, '\u00b6 1');
+});
+
+test('a whole picture or diagram is one target, quoted by the label the owner saw', () => {
+  const blocks = blocksOf(SOURCE, textOf);
+  const picture = blocks.find((block) => block.kind === 'picture');
+  const anchor = { type: 'target', block: refOf(picture), label: 'Checkout panel' };
+  const resolved = resolveAnchor(anchor, blocks);
+  assert.equal(resolved.state, 'exact');
+  assert.equal(resolved.label, 'the picture \u201cCheckout panel\u201d');
+  assert.equal(resolved.quote, 'Checkout panel');
+  // Removed from the report, the target is lost and still says what it was about.
+  const without = blocks.filter((block) => block.kind !== 'picture');
+  const lost = resolveAnchor(anchor, without);
+  assert.equal(lost.state, 'detached');
+  assert.equal(lost.label, 'the picture \u201cCheckout panel\u201d');
+});
+
+test('a range of sibling blocks is one place, named by the list it is in', () => {
+  const source = ['## What changed', '', '- one', '- two', '- three'].join('\n');
+  const blocks = blocksOf(source, (id) =>
+    ({ 'body:0': 'What changed', 'body:1': 'one', 'body:2': 'two', 'body:3': 'three' })[id] ?? ''
+  );
+  const anchor = {
+    type: 'range', from: refOf(blocks[1]), to: refOf(blocks[3]), start: 0, end: 5, quote: 'one two three',
+  };
+  const resolved = resolveAnchor(anchor, blocks);
+  assert.equal(resolved.state, 'exact');
+  assert.equal(resolved.label, 'items 1\u20133 of the \u201cWhat changed\u201d list');
+  assert.deepEqual(resolved.blocks.map((block) => block.id), ['body:1', 'body:3']);
+  // One end lost detaches the whole range rather than pretending the other end is the comment.
+  const withoutThree = blocks.filter((block) => block.id !== 'body:3');
+  assert.equal(resolveAnchor(anchor, withoutThree).state, 'detached');
+  assert.equal(rangeLabel(blocks[1], blocks[3], blocks), 'items 1\u20133 of the \u201cWhat changed\u201d list');
+});
+
+test('a place is words a person can find, and never a line in a window', () => {
+  const blocks = blocksOf(SOURCE, textOf);
+  assert.equal(blockLabel(blocks[0], blocks), 'the \u201cCheckout review\u201d heading');
+  assert.equal(blockLabel(blocks[1], blocks), '\u00b6 1');
+  assert.equal(blockLabel(blocks[2], blocks), 'item 1 of the \u201cCheckout review\u201d list');
+  assert.equal(blockLabel(blocks[4], blocks), 'quotation 1');
+  assert.equal(blockLabel(blocks[5], blocks), '¶ 1');
+  assert.equal(blockLabel(blocks[6], blocks), 'code block 1');
+  assert.equal(blockLabel(blocks[9], blocks, 'stage'), 'table cell 1');
+});
+
+test('a review written before anchors v2 is upgraded by mapping its render position to that block', () => {
+  const blocks = blocksOf(SOURCE, textOf);
+  // `body:<n>` names the nth block of the list, which is what it always meant: the nth thing the renderer drew.
+  const upgraded = upgradeLegacyAnchor({ blockId: 'body:3', start: 0, end: 3, quote: 'two' }, blocks);
+  assert.equal(upgraded.type, 'block');
+  assert.deepEqual(upgraded.block.path, [2, 1]);
+  assert.equal(upgraded.block.kind, 'item');
+  assert.equal(upgraded.quote, 'two');
+  const resolved = resolveAnchor(upgraded, blocks);
+  assert.equal(resolved.state, 'exact');
+  assert.equal(resolved.label, 'item 2 of the \u201cCheckout review\u201d list');
+  // A whole picture keeps being a whole picture, and a long quote is bounded on the way in, marked as an excerpt.
+  const picture = upgradeLegacyAnchor({ blockId: 'body:image:0', start: 0, end: 5, quote: 'Checkout panel' }, blocks);
+  assert.deepEqual(picture, { type: 'target', block: refOf(blocks.find((block) => block.id === 'body:image:0')), label: 'Checkout panel' });
+  const long = upgradeLegacyAnchor({ blockId: 'body:1', start: 0, end: 40, quote: 'x'.repeat(600) }, blocks);
+  assert.equal(long.type, 'block');
+  assert.equal(long.excerpt, true);
+  assert.equal(long.quote.length, 500);
+  // An id this build cannot find becomes a general note: the one honest place left for text about a place that is not here.
+  assert.deepEqual(upgradeLegacyAnchor({ blockId: 'body:99', start: 0, end: 1, quote: 'x' }, blocks), { type: 'general' });
+  assert.deepEqual(upgradeLegacyAnchor({ blockId: 'a quoted passage', start: 0, end: 1, quote: 'x' }, blocks), { type: 'general' });
+});
+
+test('a general note resolves to nothing at all, and still composes', () => {
+  const blocks = blocksOf(SOURCE, textOf);
+  const resolved = resolveAnchor({ type: 'general' }, blocks);
+  assert.equal(resolved.state, 'exact');
+  assert.deepEqual(resolved.blocks, []);
+  assert.equal(resolved.attached, false);
+});
+
+test('a reference is the versioned tuple, and paths compare by value', () => {
+  const blocks = blocksOf(SOURCE, textOf);
+  const ref = refOf(blocks[2]);
+  assert.deepEqual(Object.keys(ref).sort(), ['kind', 'occurrence', 'path', 'textHash', 'v']);
+  assert.equal(ref.v, 2);
+  assert.ok(samePath([1, 2], [1, 2]));
+  assert.equal(samePath([1, 2], [1]), false);
+  assert.equal(samePath([1, 2], [2, 1]), false);
+});

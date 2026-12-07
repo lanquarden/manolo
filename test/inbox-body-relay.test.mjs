@@ -154,28 +154,48 @@ test('the built workspace reads a Task’s Markdown body through the relay and r
   await command('Page.navigate', { url: `${base}/` });
   await until(() => run(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`), 'the workspace loaded');
   await run(`document.querySelector('#inbox-tab').click()`);
-  const card = `document.querySelector('#inbox-panel [data-card="task:${seeded.itemId}"]')`;
-  await until(() => run(`Boolean(${card})`), 'the report card');
-  await run(`if (!${card}.querySelector('details').open) ${card}.querySelector('summary').click()`);
-  await until(() => run(`Boolean(${card}.querySelector('strong'))`), 'the Markdown body rendered');
-  await until(() => run(`Boolean(${card}.querySelector('canvas[width="5"][height="4"]'))`), 'the body image snapshot drew');
+  const row = `document.querySelector('#inbox-panel [data-card="task:${seeded.itemId}"]')`;
+  const reader = `document.querySelector('#inbox-panel [data-reader-item]')`;
+  await until(() => run(`Boolean(${row})`), 'the report row');
+  await run(`${row}.click()`);
+  await until(() => run(`Boolean(${reader}?.querySelector('strong'))`), 'the Markdown body rendered');
+  await until(() => run(`Boolean(${reader}.querySelector('canvas[width="5"][height="4"]'))`), 'the body image snapshot drew');
+
+  // A selection inside one block becomes a comment on it: the rail control of the block the selection is in is what opens the
+  // composer, and the composer quotes exactly what was selected.
   await run(`(() => {
-    const range = document.createRange(); range.selectNodeContents(${card}.querySelector('strong'));
+    const block = ${reader}.querySelector('strong').closest('[data-review-block]');
+    const range = document.createRange(); range.selectNodeContents(${reader}.querySelector('strong'));
     const selection = window.getSelection(); selection.removeAllRanges(); selection.addRange(range);
-    [...${card}.querySelectorAll('button')].find(button => button.textContent.trim() === 'Quote selection').click();
+    document.dispatchEvent(new Event('selectionchange'));
+    document.querySelector('#inbox-panel [data-comment-add="' + block.getAttribute('data-review-block') + '"]').click();
+    return true;
   })()`);
-  await until(() => run(`Boolean(${card}.querySelector('[data-review-note-text]'))`), 'the quote became a note');
-  await run(`[...${card}.querySelectorAll('button')].find(button => button.textContent.trim() === 'Note the image: Latency chart').click()`);
-  await until(() => run(`${card}.querySelectorAll('[data-review-note-text]').length === 2`), 'the image became a note target');
-  await run(`(() => {
-    const comments = ['Show one more sample.', 'Label the vertical axis.'];
+  await until(() => run(`Boolean(document.querySelector('#inbox-panel [data-composer] textarea'))`), 'the composer opened');
+  const typeInto = (selector, text) => `(() => {
+    const field = document.querySelector(${JSON.stringify(selector)});
     const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
-    ${card}.querySelectorAll('[data-review-note-text]').forEach((editor, index) => {
-      setValue.call(editor, comments[index]);
-      editor.dispatchEvent(new Event('input', { bubbles: true }));
-    });
-  })()`);
-  await run(`[...${card}.querySelectorAll('button')].find(button => button.textContent.trim() === 'Send review').click()`);
+    setValue.call(field, ${JSON.stringify(text)});
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+    return field.value;
+  })()`;
+  await run(typeInto('#inbox-panel [data-composer] textarea', 'Show one more sample.'));
+  await run(`document.querySelector('#inbox-panel [data-composer-save]').click()`);
+  await until(() => run(`document.querySelectorAll('#inbox-panel [data-comment]').length === 1`), 'the quote became a comment');
+  assert.match(await run(`document.querySelector('#inbox-panel [data-comment] [data-comment-place]').textContent`),
+    /\u201cp95 latency\u201d/);
+
+  // A whole picture is one control of its own, outside the body, quoting the alt text the owner can see. A comment with
+  // nothing written about it is not saved, so the picture's comment is written and saved like any other.
+  await run(`document.querySelector('#inbox-panel [data-comment-add^="body:image:"]').click()`);
+  await until(() => run(`Boolean(document.querySelector('#inbox-panel [data-composer^="body:image:"] textarea'))`), 'the picture composer');
+  await run(typeInto('#inbox-panel [data-composer^="body:image:"] textarea', 'Label the vertical axis.'));
+  await run(`document.querySelector('#inbox-panel [data-composer-save]').click()`);
+  await until(() => run(`document.querySelectorAll('#inbox-panel [data-comment]').length === 2`), 'the image became a comment');
+  assert.match(await run(`document.querySelector('#inbox-panel [data-comment="2"] [data-comment-place]').textContent`),
+    /the picture \u201cLatency chart\u201d/);
+  await run(`[...document.querySelectorAll('#inbox-panel [data-decision-bar] button')].find(button => button.textContent.trim() === 'Submit review').click()`);
+
   const detail = async () => {
     const response = await fetch(`${base}/api/tasks/${seeded.taskId}`, { headers: basic });
     assert.equal(response.status, 200);

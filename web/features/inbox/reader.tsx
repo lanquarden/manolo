@@ -1,0 +1,230 @@
+"use client";
+
+// The Inbox as a queue and a reading pane.
+//
+// Desktop (48rem and wider) is two panes: a compact queue of everything waiting - one list, unanswered first and oldest first,
+// with the row's kind as a chip and the rows the owner already resolved in a collapsed group at the bottom - and the selected
+// item in a reading pane.
+//
+// Narrower than that it is two screens of the *same* component: the full-width queue, and the reader with a leading "← Queue"
+// as its first focusable control. Going back restores the queue's scroll position and the row's focus, which is why this is
+// state and not a route: the static export has no router, and a person who came back wants the row they left.
+//
+// Selecting a row issues no read: the panel reads because a commit said so (`features/workspace/events.ts`), never because the
+// owner looked at something else.
+
+import { ArrowLeft, FileText, MessageCircleQuestion } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { KeyboardEvent, ReactNode } from "react";
+import { Button } from "@/components/ui/button";
+import { ageLabel, defaultQueueKey, isOpen, orderQueue, resolvedCards, type InboxCard, type InboxCards } from "@/features/inbox/model";
+import type { TaskItemStatus } from "@/features/tasks/model";
+
+// The state a row reports once it is no longer open. A Task item the ledger closed leaves the list instead, so only a Chat
+// question ever shows one of these from the server's own status.
+export const CARD_STATE: Record<TaskItemStatus, string> = {
+  open: "Awaiting a response",
+  answered: "Answered",
+  declined: "Declined",
+  cancelled: "Cancelled",
+  fenced: "Set aside",
+};
+
+export const kindLabel = (card: InboxCard): string =>
+  card.source === "chat" ? "Chat question" : card.kind === "question" ? "Task question" : "Task report";
+
+const ROW_CLASS =
+  "flex w-full flex-col gap-0.5 rounded-md border border-transparent px-2 py-1.5 text-left text-sm outline-none " +
+  "hover:border-border focus-visible:ring-[3px] focus-visible:ring-ring/50";
+const ROW_ACTIVE_CLASS = "border-border bg-secondary";
+
+// Match the app's breakpoint (`app/globals.css`): below it the Inbox is two screens, not two panes.
+const narrowQuery = "(max-width: 47rem)";
+
+export function InboxReader({
+  cards,
+  notes,
+  renderItem,
+  empty,
+}: {
+  cards: InboxCards;
+  // The agent notes, drawn under the queue: they are a list, not a queue item, and they never open a reader.
+  notes?: ReactNode;
+  // The reading pane for one row. Drawn only for the selected item, which is what keeps a body read tied to one item.
+  renderItem: (card: InboxCard) => ReactNode;
+  empty?: ReactNode;
+}) {
+  const [narrow, setNarrow] = useState(false);
+  const queue = useRef<HTMLElement | null>(null);
+  const rows = useRef(new Map<string, HTMLButtonElement | null>());
+  const backButton = useRef<HTMLButtonElement | null>(null);
+  const [selected, setSelected] = useState<string | undefined>(undefined);
+  // Narrow only: the owner has come back to the queue on purpose, so nothing is selected until they pick a row again.
+  const [returned, setReturned] = useState(false);
+  const pendingReturn = useRef(false);
+  const savedScroll = useRef(0);
+  const savedRow = useRef<string | undefined>(undefined);
+
+  useEffect(() => {
+    const media = window.matchMedia(narrowQuery);
+    const update = () => setNarrow(media.matches);
+    update();
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
+
+  const ordered = useMemo(() => orderQueue(cards), [cards]);
+  const resolved = useMemo(() => resolvedCards(cards), [cards]);
+  const fallback = useMemo(() => defaultQueueKey(cards), [cards]);
+  // A row that left the queue (answered elsewhere) is not a selection any more: the queue's own default takes over.
+  const known = useMemo(() => new Map(ordered.map((card) => [card.key, card])), [ordered]);
+  const selectedCard = selected ? known.get(selected) : undefined;
+  const active = narrow ? (returned ? undefined : selectedCard) : (selectedCard ?? (fallback ? known.get(fallback) : undefined));
+  const activeKey = active?.key;
+
+  const select = useCallback((key: string | undefined) => {
+    if (key === undefined) {
+      // Going back: the queue is not on screen, so what to return to is what was recorded when the row was pressed.
+      pendingReturn.current = true;
+      setReturned(true);
+      setSelected(undefined);
+      return;
+    }
+    savedScroll.current = queue.current?.scrollTop ?? savedScroll.current;
+    savedRow.current = key;
+    setReturned(false);
+    setSelected(key);
+  }, []);
+
+  // Coming back to the queue restores what the owner left: the scroll position they were at and the row they pressed. The
+  // selected row is the one to return to, and it is looked up rather than remembered as a node.
+  useEffect(() => {
+    if (activeKey !== undefined || !pendingReturn.current) return;
+    pendingReturn.current = false;
+    const node = queue.current;
+    // The focus comes first and does not scroll: focusing a row scrolls it to the nearest edge, which would move the queue
+    // away from the position the owner left. The position is restored after it, so both are exactly what they were.
+    const row = savedRow.current ? rows.current.get(savedRow.current) : undefined;
+    row?.focus({ preventScroll: true });
+    if (node) node.scrollTop = savedScroll.current;
+  }, [activeKey]);
+
+  // Opening a row on a phone is a screen change: the reader's first control is where the focus belongs, and it is also the
+  // way back. Desktop keeps the focus where the owner put it, on the row or in the reader.
+  useEffect(() => {
+    if (!narrow || activeKey === undefined) return;
+    backButton.current?.focus();
+  }, [activeKey, narrow]);
+
+  const rowKeys = (event: KeyboardEvent<HTMLElement>) => {
+    const buttons = [...(queue.current?.querySelectorAll<HTMLButtonElement>("[data-queue-row]") ?? [])];
+    const at = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    if (at === -1) return;
+    const step = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
+    const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 : step ? at + step : -1;
+    if (next < 0 || next >= buttons.length) return;
+    event.preventDefault();
+    buttons[next].focus();
+  };
+
+  const row = (card: InboxCard) => {
+    const current = card.key === activeKey;
+    const Icon = card.source === "chat" || card.kind === "question" ? MessageCircleQuestion : FileText;
+    const age = ageLabel(card.createdAt);
+    return (
+      <li key={card.key}>
+        <button
+          aria-current={current ? "true" : undefined}
+          className={`${ROW_CLASS} ${current ? ROW_ACTIVE_CLASS : ""}`}
+          data-card={card.key}
+          data-kind={card.kind}
+          data-queue-row={card.key}
+          data-source={card.source}
+          onClick={() => select(card.key)}
+          ref={(element) => {
+            rows.current.set(card.key, element);
+          }}
+          type="button"
+        >
+          <span className="flex min-w-0 items-center gap-1.5">
+            <Icon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+            <span className="min-w-0 flex-1 truncate font-medium">{card.title}</span>
+            {age ? <span className="shrink-0 text-xs text-muted-foreground">{age}</span> : null}
+          </span>
+          <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+            <span className="rounded-full border border-border px-1.5" data-kind-chip="">
+              {kindLabel(card)}
+            </span>
+            <span className="min-w-0 truncate">
+              {[card.source === "task" ? card.taskTitle ?? "Task" : "Asked in Chat", isOpen(card) ? "" : CARD_STATE[card.status]]
+                .filter(Boolean)
+                .join(" · ")}
+            </span>
+          </span>
+        </button>
+      </li>
+    );
+  };
+
+  return (
+    <div className="flex min-h-0 flex-1 gap-3" data-inbox-reader="" data-layout={narrow ? "narrow" : "wide"}>
+      {!narrow || activeKey === undefined ? (
+        <nav
+          aria-label="Inbox queue"
+          className={`flex min-h-0 flex-col gap-2 overflow-y-auto ${narrow ? "w-full" : "w-[340px] shrink-0 border-r border-border pr-2"}`}
+          data-inbox-queue=""
+          onKeyDown={rowKeys}
+          ref={queue}
+        >
+          {ordered.length === 0 ? (
+            <p className="text-xs text-muted-foreground">{empty ?? "Nothing is waiting for a response."}</p>
+          ) : (
+            <ul className="flex flex-col gap-1" data-queue="">
+              {ordered.map(row)}
+            </ul>
+          )}
+          {resolved.length === 0 ? null : (
+            <details className="rounded-md border border-border px-2 py-1.5" data-resolved="">
+              <summary className="cursor-pointer text-xs font-medium">
+                {`Resolved (${resolved.length})`}
+              </summary>
+              <ul className="mt-1 flex flex-col gap-1">{resolved.map(row)}</ul>
+            </details>
+          )}
+          {notes}
+        </nav>
+      ) : null}
+      {narrow && activeKey === undefined ? null : (
+        <div
+          className="flex min-w-0 flex-1 flex-col gap-2 overflow-y-auto"
+          data-reader-pane=""
+          onKeyDown={(event) => {
+            // Escape leaves the reader only when nothing inside it is being written: a composer or an editor handles Escape
+            // itself and stops it there.
+            if (event.key !== "Escape" || !narrow) return;
+            event.preventDefault();
+            select(undefined);
+          }}
+        >
+          {narrow ? (
+            <div>
+              <Button data-queue-back="" onClick={() => select(undefined)} ref={backButton} size="sm" type="button" variant="ghost">
+                <ArrowLeft aria-hidden="true" />
+                <span>Queue</span>
+              </Button>
+            </div>
+          ) : null}
+          {active ? renderItem(active) : <p className="text-sm text-muted-foreground">Select a row to read it.</p>}
+          {narrow && active ? (
+            <div>
+              <Button onClick={() => select(undefined)} size="sm" type="button" variant="outline">
+                <ArrowLeft aria-hidden="true" />
+                <span>Queue</span>
+              </Button>
+            </div>
+          ) : null}
+        </div>
+      )}
+    </div>
+  );
+}

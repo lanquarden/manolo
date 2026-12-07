@@ -181,10 +181,11 @@ export function TaskItemForm({
     event.preventDefault();
     if (inactive || busyRef.current) return;
     const text = responseText;
-    // A question needs an answer. A report's note is optional: the same route's `{decline:true}` is what an empty review
-    // means, exactly as the legacy workspace sends it.
-    if (!text && isQuestion) {
-      onNotice("Enter an answer before sending.");
+    // Nothing to send is not a response. A question needs an answer, and a report needs a comment or a general note: an empty
+    // review used to be sent as this route's `{decline:true}`, which is a decision the owner never made. Submit is disabled
+    // with nothing to send, and Decline is the only decline.
+    if (!text) {
+      onNotice(isQuestion ? "Enter an answer before sending." : "Write what you want changed, or decline the report.");
       return;
     }
     if (text.length > TASK_INPUT_LIMIT) {
@@ -195,7 +196,7 @@ export function TaskItemForm({
       );
       return;
     }
-    void respond(!text);
+    void respond(false);
   };
 
   return (
@@ -216,8 +217,11 @@ export function TaskItemForm({
         />
       </div>
       <div className="flex flex-wrap items-center gap-2">
-        <Button disabled={inactive || overBy > 0} size="sm" type="submit">
-          {isQuestion ? "Send answer" : "Send review"}
+        {/* Nothing to send is not a response. A question keeps the control it always had - it refuses in words, so the
+            owner is told why - while a report's Submit is disabled until there is a comment or a note, because an empty report
+            review used to be posted as a decline nobody chose. */}
+        <Button disabled={inactive || overBy > 0 || (!isQuestion && responseText.length === 0)} size="sm" type="submit">
+          {isQuestion ? "Send answer" : "Submit review"}
         </Button>
         <Button
           disabled={inactive}
