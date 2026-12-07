@@ -28,20 +28,20 @@ import {
   taskSummaryMeta,
   TASK_ID,
   TASK_STATUS_LABEL,
-  TASK_TERMINAL,
   type TaskDetail,
   type TaskGroup,
   type TaskList,
   type TaskSummary,
   type TranscriptEntry,
 } from "@/features/tasks/model";
-import { isSignInExpired, workspaceRequest } from "@/lib/workspace-api";
+import { DEGRADED_TASKS_POLL_MS, type WorkspaceEventFeed } from "@/features/workspace/events";
+import { documentVisible, useDocumentVisible } from "@/features/workspace/visibility";
+import { isSignInExpired, SIGN_IN_EXPIRED, workspaceRequest } from "@/lib/workspace-api";
 import { failure, requestStatus } from "@/features/tasks/failure";
 
 const TASKS_PATH = "/api/tasks";
 // The list itself prefers the Next workspace's own Tasks route (`features/tasks/task-list.ts`); a Task's detail, its
 // mutations and the notice stream stay on the retained routes they already use.
-const POLL_INTERVAL_MS = 4000;
 const RUNNING_DETAIL_POLL_MS = 1000;
 const TEXT_FILTER_DEBOUNCE_MS = 250;
 
@@ -133,7 +133,9 @@ const HistoryRow = memo(
 type ListMode = { append: boolean; paging: boolean };
 type ListOutcome = { list: TaskList } | { error: unknown };
 
-export function TasksPanel({ initialTaskId, visible = true }: { initialTaskId?: string; visible?: boolean } = {}) {
+export function TasksPanel({
+  initialTaskId, visible = true, events,
+}: { initialTaskId?: string; visible?: boolean; events?: WorkspaceEventFeed } = {}) {
   const [active, setActive] = useState<TaskSummary[] | undefined>(undefined);
   const [history, setHistory] = useState<TaskSummary[] | undefined>(undefined);
   const [historyCursor, setHistoryCursor] = useState<string | undefined>(undefined);
@@ -163,17 +165,58 @@ export function TasksPanel({ initialTaskId, visible = true }: { initialTaskId?: 
   const selectedIdRef = useRef<string | undefined>(undefined);
   const headingRef = useRef<HTMLHeadingElement | null>(null);
   const refreshRef = useRef<HTMLButtonElement | null>(null);
+  // Whether this pane is the one the owner is looking at **and** the document is on screen, readable from a promise
+  // continuation that started while both were true. A pane is not a page: the owner's tab selection survives a switch to
+  // another tab, so a panel that asked only about its own pane still ran its fallback tick behind a hidden document - the
+  // hidden Tasks GET the reviews reproduced.
+  const documentShown = useDocumentVisible();
+  const shown = visible && documentShown;
+  const shownRef = useRef(shown);
+  // The owner's own tab selection, apart from the document's visibility: a stream invalidation that arrives while this pane
+  // is behind another tab is *marked*, and only the pane decides that.
+  const paneRef = useRef(visible);
+  // The controller of the reads this pane has in flight. Hiding the pane aborts them, so a hidden Tasks panel cannot finish a
+  // read and fan out the detail read behind it (the hidden GET the review found).
+  const readAbort = useRef<AbortController | null>(null);
+  // A retained panel behind another tab is *marked*, not read: one coordinator reads what the owner is looking at, and a
+  // panel that is not shown re-reads once when it is (or when the stream is lost under it - see below).
+  const markedDirty = useRef(false);
+  // The session is over (`events.ended`): this panel reads nothing more and shows nothing it read before that. The flag is a
+  // prop, so the reads below ask it directly and the render empties what it used to show - nothing is cleared by a state
+  // write in an effect, which would be a second render for a fact this one already has.
+  const ended = events?.ended === true;
 
   useEffect(() => {
     selectedIdRef.current = selectedId;
   }, [selectedId]);
 
+  // Hiding the pane cancels what it had in flight and marks it: a panel nobody is looking at issues no read, and its next
+  // entry reads once rather than trusting a list it stopped keeping current. Nothing is left armed behind it.
+  //
+  // A hidden *document* cancels the same reads and leaves nothing armed, but does not mark: the coordinator's foreground
+  // catch-up is the one read this tab takes on the way back, and marking as well would make that two.
+  useEffect(() => {
+    shownRef.current = shown;
+    paneRef.current = visible;
+    if (!shown) {
+      readAbort.current?.abort();
+      readAbort.current = null;
+      if (!visible) markedDirty.current = true;
+      return;
+    }
+    readAbort.current ??= new AbortController();
+  }, [shown, visible]);
+
   // Applies one detail read. Like `applyList` it never calls `workspaceRequest` itself, so an effect can hand it to a
   // promise continuation. A status the owner needs to see (a cancellation receipt, a response receipt) is never cleared
   // here: this only replaces a previous read failure when the read succeeds.
+  //
+  // It answers whether the detail this pane shows **is** what was read. A payload this build cannot parse is a failed read,
+  // not an applied one: reporting it as applied is how a tab tells the coordinator it holds a detail it never rendered, and
+  // then never asks again.
   const applyDetail = useCallback(
-    (id: string, outcome: { payload: unknown } | { error: unknown }) => {
-      if (selectedIdRef.current !== id) return;
+    (id: string, outcome: { payload: unknown } | { error: unknown }): boolean => {
+      if (selectedIdRef.current !== id) return false;
       if ("error" in outcome) {
         setDetailReadError(
           requestStatus(outcome.error) === 404
@@ -182,34 +225,39 @@ export function TasksPanel({ initialTaskId, visible = true }: { initialTaskId?: 
               ? failure(outcome.error)
               : `${failure(outcome.error)} Use “Refresh” to try again.`
         );
-        return;
+        return false;
       }
       try {
         const parsed = parseTaskDetail(outcome.payload);
         setDetail(parsed.task);
         setTranscript(parsed.transcript);
         setDetailReadError("");
+        return true;
       } catch (error) {
         setDetailReadError(`${failure(error)} Use “Refresh” to try again.`);
+        return false;
       }
     },
     []
   );
 
   const loadDetail = useCallback(
-    async (id: string, signal?: AbortSignal) => {
-      if (signal?.aborted) return;
+    async (id: string, signal?: AbortSignal): Promise<boolean> => {
+      // The detail belongs to the pane on screen: a hidden panel reads neither its list nor its selection, and neither does
+      // a page nobody is looking at.
+      if (signal?.aborted || !shownRef.current || ended) return false;
       const seq = ++detailSeq.current;
       try {
         const payload = await workspaceRequest<unknown>(`${TASKS_PATH}/${encodeURIComponent(id)}?live=1`, { signal });
-        if (detailSeq.current !== seq || signal?.aborted) return;
-        applyDetail(id, { payload });
+        if (detailSeq.current !== seq || signal?.aborted || !shownRef.current) return false;
+        return applyDetail(id, { payload });
       } catch (error) {
-        if (detailSeq.current !== seq || signal?.aborted) return;
+        if (detailSeq.current !== seq || signal?.aborted || !shownRef.current) return false;
         applyDetail(id, { error });
+        return false;
       }
     },
-    [applyDetail]
+    [applyDetail, ended]
   );
 
   // Only watch tool output on the visible, selected Task. Refresh a queued/waiting Task from the list poll until it runs.
@@ -220,13 +268,16 @@ export function TasksPanel({ initialTaskId, visible = true }: { initialTaskId?: 
     return () => controller.abort();
   }, [loadDetail, selectedId, visible]);
 
-  const watchTools = visible && selectedId !== undefined && detail?.status === "running";
+  const watchTools = shown && selectedId !== undefined && detail?.status === "running";
   useEffect(() => {
     if (!watchTools || !selectedId) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     function schedule(id: string) {
       timer = setTimeout(async () => {
+        // The 1 s running-detail read belongs to a page on screen like every other read here: the timer is cleared when
+        // the document hides, and this is the second line of the same defence for a tick that fires as it does.
+        if (!shownRef.current) return;
         await loadDetail(id, controller.signal);
         if (!controller.signal.aborted) schedule(id);
       }, RUNNING_DETAIL_POLL_MS);
@@ -238,9 +289,12 @@ export function TasksPanel({ initialTaskId, visible = true }: { initialTaskId?: 
     };
   }, [loadDetail, selectedId, watchTools]);
 
-  // Applies one read - never calls `workspaceRequest` itself, so it is safe to hand to a promise continuation.
+  // Applies one read - never calls `workspaceRequest` itself, so it is safe to hand to a promise continuation. It answers
+  // whether what it applied is the whole read: when a Task is selected, that includes the detail read the list answers with,
+  // because a list that landed beside a detail that did not is not a covered vector. The one reader for the selected detail
+  // lives here (`applyList`), so the coordinator's batch and the panel's selection ask for exactly one detail GET.
   const applyList = useCallback(
-    (outcome: ListOutcome, mode: ListMode) => {
+    (outcome: ListOutcome, mode: ListMode): boolean | Promise<boolean> => {
       if ("error" in outcome) {
         const status = requestStatus(outcome.error);
         const unavailable = status === 404 || status === 405 || status === 501;
@@ -266,7 +320,7 @@ export function TasksPanel({ initialTaskId, visible = true }: { initialTaskId?: 
             setDetailStatus(message);
           }
         }
-        return;
+        return false;
       }
       const list = outcome.list;
       setActive(list.active);
@@ -290,7 +344,10 @@ export function TasksPanel({ initialTaskId, visible = true }: { initialTaskId?: 
       );
       setListError("");
       const selected = selectedIdRef.current;
-      if (selected) void loadDetail(selected);
+      // The selected detail is part of this read. Returning its promise keeps the answer honest: `true` means the list *and*
+      // the detail this pane shows are the state the batch named.
+      if (!selected) return true;
+      return loadDetail(selected);
     },
     [loadDetail]
   );
@@ -307,39 +364,51 @@ export function TasksPanel({ initialTaskId, visible = true }: { initialTaskId?: 
   );
 
   // A read started by a click or a poll. It sets no state before its first `await`, and the effect below starts its own
-  // read the same way, so neither renders again synchronously.
+  // read the same way, so neither renders again synchronously. It answers whether the read was **applied**: the coordinator
+  // records a vector as covered only when every reader says it landed, so a refused or aborted read is read again.
   const loadTasks = useCallback(
-    async ({ append = false, background = false }: { append?: boolean; background?: boolean } = {}) => {
+    async ({ append = false, background = false }: { append?: boolean; background?: boolean } = {}): Promise<boolean> => {
+      // A pane the owner is not looking at issues nothing, and neither does a document nobody is looking at. This is the
+      // one gate every list read passes: the filter effect, the fallback tick, a stream invalidation and the reads a
+      // receipt triggers. A session that is over passes it no more.
+      if (!shownRef.current || ended) return false;
+      const signal = readAbort.current?.signal;
       const seq = ++listSeq.current;
       const mode: ListMode = { append, paging: !append && background && paged.current };
       const cursor = append ? cursorRef.current : undefined;
       try {
-        const list = await requestTaskList(queryFor(cursor));
-        if (listSeq.current !== seq) return;
-        applyList({ list }, mode);
+        const list = await requestTaskList(queryFor(cursor), { signal });
+        if (listSeq.current !== seq || signal?.aborted || !shownRef.current) return false;
+        return (await applyList({ list }, mode)) !== false;
       } catch (error) {
-        if (listSeq.current !== seq) return;
+        if (listSeq.current !== seq || signal?.aborted || !shownRef.current) return false;
         applyList({ error }, mode);
+        // A failed read is not coverage: the next handshake reads it again rather than believing a dispatch.
+        return false;
       }
     },
-    [applyList, queryFor]
+    [applyList, ended, queryFor]
   );
 
   // One read on mount and one per filter change. Appends and background polls call `loadTasks` directly instead.
   useEffect(() => {
+    // A document nobody is looking at dispatches nothing here either: the coordinator reads once when it is shown again,
+    // with whatever filter is applied by then. Neither does a pane behind another tab (its entry read takes it) or a tab
+    // whose session is over: a read dispatched behind a latched 403 is exactly the Tasks GET the review found.
+    if (ended || !shownRef.current || !documentVisible()) return;
     const controller = new AbortController();
     const seq = ++listSeq.current;
     requestTaskList(queryFor(), { signal: controller.signal })
       .then((list) => {
-        if (listSeq.current !== seq) return;
+        if (listSeq.current !== seq || controller.signal.aborted || !shownRef.current) return;
         applyList({ list }, { append: false, paging: false });
       })
       .catch((error: unknown) => {
-        if (listSeq.current !== seq || controller.signal.aborted) return;
+        if (listSeq.current !== seq || controller.signal.aborted || !shownRef.current) return;
         applyList({ error }, { append: false, paging: false });
       });
     return () => controller.abort();
-  }, [applyList, queryFor]);
+  }, [applyList, ended, queryFor]);
 
   // Server-side text filtering, debounced so typing does not issue a request per keystroke.
   useEffect(() => {
@@ -349,23 +418,80 @@ export function TasksPanel({ initialTaskId, visible = true }: { initialTaskId?: 
     return () => clearTimeout(timer);
   }, [textFilter]);
 
-  const hasActiveWork = (visible ? active ?? [] : []).some((task) => !TASK_TERMINAL.has(task.status));
+  // The stream is the list's cadence while it is healthy: a committed change arrives as an invalidation and this panel
+  // re-reads the first page it shows. The 4 s active-work poll that used to run here is gone with it - the reason it
+  // existed (a list that could not hear about a child's claim) is the reason the stream exists.
+  const live = events?.healthy === true;
   useEffect(() => {
-    if (!hasActiveWork) return;
+    if (!events) return;
+    return events.subscribe((topics) => {
+      if (!topics.includes("tasks")) return true;
+      if (ended) return true;
+      if (!shownRef.current) {
+        // Deferred, not applied. A pane behind another tab is marked and its entry read takes it; a document nobody is
+        // looking at is not, because the coordinator's foreground catch-up is the read that takes it on return.
+        if (!paneRef.current) markedDirty.current = true;
+        return true;
+      }
+      // **One** reader for the selected detail: the list read below re-reads it in `applyList` when it answers, so asking for
+      // the detail here too would be two GETs of the same Task for one batch (the duplicate the review measured).
+      return loadTasks({ background: true });
+    });
+  }, [ended, events, loadTasks]);
+
+  // A stream that is lost leaves this panel to a fallback that only polls the panel on screen, so a retained one would
+  // otherwise sit on a list nobody was keeping current. Marking it here is what "refresh a retained panel that was never
+  // explicitly marked" means in practice: it reads once on entry, and never while hidden.
+  const wasLive = useRef(live);
+  useEffect(() => {
+    if (wasLive.current && !live) markedDirty.current = true;
+    wasLive.current = live;
+  }, [live]);
+
+  // Entry/re-entry, and the foreground catch-up the shell fans out as a whole-vector invalidation: a panel that was marked
+  // reads once, so it never shows a list it was already told had moved.
+  useEffect(() => {
+    if (!visible || !markedDirty.current) return;
+    markedDirty.current = false;
+    void loadTasks({ background: true });
+  }, [visible, loadTasks]);
+
+  // One poll, two duties. While the stream is healthy there is none: a visible tab relies on invalidations, and a tab that
+  // has active work is no exception. Without a stream - missing, refused, disconnected - the panel falls back to the
+  // design's bounded cadence, whether or not any pane currently has a row.
+  useEffect(() => {
+    // `shown` is the pane **and** the page: a hidden document clears this timer when it hides and re-arms it when the
+    // document is shown again (the coordinator's foreground catch-up supplies the read in between).
+    if (!shown || live || ended) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     function schedule() {
       timer = setTimeout(async () => {
+        // The tick belongs to the pane on screen: a timer that outlived a hide (or one that fires just as the owner leaves)
+        // issues nothing, and `loadTasks` refuses a hidden pane or a hidden document anyway.
+        if (stopped || !shownRef.current) return;
         await loadTasks({ background: true });
         if (!stopped) schedule();
-      }, POLL_INTERVAL_MS);
+      }, DEGRADED_TASKS_POLL_MS);
     }
     schedule();
     return () => {
       stopped = true;
       clearTimeout(timer);
     };
-  }, [hasActiveWork, loadTasks]);
+  }, [ended, live, loadTasks, shown]);
+
+  // A session that is over is not a pane that was hidden: the reads in flight are aborted and the sequence counters are
+  // advanced, so nothing a continuation was about to write can land on the view this render empties.
+  useEffect(() => {
+    if (!ended) return;
+    readAbort.current?.abort();
+    readAbort.current = null;
+    listSeq.current += 1;
+    detailSeq.current += 1;
+    paged.current = false;
+    cursorRef.current = undefined;
+  }, [ended]);
 
   const openTask = useCallback((id: string) => {
     if (!TASK_ID.test(id)) return;
@@ -406,26 +532,35 @@ export function TasksPanel({ initialTaskId, visible = true }: { initialTaskId?: 
           ? "Task cancelled. The worker stop is not confirmed yet; it is retried and shown in the Task."
           : "Task cancelled."
       );
-      // The tombstone is the answer; show it before the two reads land so the button cannot be pressed again.
+      // The tombstone is the answer; show it before the read lands so the button cannot be pressed again.
       setDetail((current) =>
         current && current.id === id
           ? { ...current, status: "cancelled", abortPending: owed || current.abortPending }
           : current
       );
+      // **One** reader for the list and the selected detail: `loadTasks` re-reads the detail through `applyList` when its
+      // list answers, so asking for the detail here as well was two GETs of the same Task for one receipt.
       void loadTasks();
-      void loadDetail(id);
     } catch (error) {
       setDetailStatus(`${failure(error)} Use “Refresh” to check the current state.`);
     } finally {
       setCanceling(false);
     }
-  }, [canceling, loadDetail, loadTasks, selectedId]);
+  }, [canceling, loadTasks, selectedId]);
+
+  // What this pane may *show*. A session that is over renders as nothing read yet, with the reason in the status line: the
+  // rows, the pages and the selected detail belonged to a session this tab can no longer read with.
+  const activeShown = ended ? undefined : active;
+  const historyShown = ended ? undefined : history;
+  const historyCursorShown = ended ? undefined : historyCursor;
+  const detailShown = ended ? undefined : detail;
+  const transcriptShown = ended ? [] : transcript;
 
   const groups = useMemo(() => {
     const byGroup = new Map<TaskGroup, Map<string, TaskSummary[]>>(
       ACTIVE_GROUPS.map((group) => [group, new Map<string, TaskSummary[]>()])
     );
-    for (const task of active ?? []) {
+    for (const task of activeShown ?? []) {
       const group = taskGroup(task);
       if (!group) continue;
       const byBlueprint = byGroup.get(group);
@@ -436,7 +571,7 @@ export function TasksPanel({ initialTaskId, visible = true }: { initialTaskId?: 
       else byBlueprint.set(label, [task]);
     }
     return byGroup;
-  }, [active]);
+  }, [activeShown]);
 
   const groupSections = ACTIVE_GROUPS.flatMap((group) => {
     const byBlueprint = groups.get(group);
@@ -446,7 +581,9 @@ export function TasksPanel({ initialTaskId, visible = true }: { initialTaskId?: 
     return [{ group, entries, count }];
   });
 
-  const statusText = listError || (active === undefined ? "Loading tasks…" : "");
+  const statusText = ended
+    ? SIGN_IN_EXPIRED
+    : listError || (activeShown === undefined ? "Loading tasks…" : "");
 
   return (
     <section className="flex min-h-0 flex-1 flex-col gap-3">
@@ -476,12 +613,15 @@ export function TasksPanel({ initialTaskId, visible = true }: { initialTaskId?: 
           }}
           onNotice={setDetailStatus}
           onSettled={() => {
-            void loadTasks();
-            void loadDetail(selectedId);
+            // The form holds its lock until this resolves: the read that decides whether the item is still open is what
+            // re-enables anything, not the end of the POST. It answers whether that read **landed**, which is what the form
+            // waits on - and it is one read: `loadTasks` re-reads the selected detail through `applyList`, so asking for the
+            // detail here as well would be two GETs of the same Task for one receipt.
+            return Promise.resolve(loadTasks());
           }}
-          status={detailStatus || detailReadError}
-          task={detail}
-          transcript={transcript}
+          status={ended ? SIGN_IN_EXPIRED : detailStatus || detailReadError}
+          task={detailShown}
+          transcript={transcriptShown}
           visible={visible}
         />
       ) : (
@@ -494,7 +634,7 @@ export function TasksPanel({ initialTaskId, visible = true }: { initialTaskId?: 
             {statusText}
           </p>
           <div aria-label="Active tasks" className="flex flex-col gap-4" role="group">
-            {active !== undefined && groupSections.length === 0 ? (
+            {activeShown !== undefined && groupSections.length === 0 ? (
               <p className="text-xs text-muted-foreground">No active tasks.</p>
             ) : (
               groupSections.map(({ group, entries, count }) => (
@@ -573,15 +713,15 @@ export function TasksPanel({ initialTaskId, visible = true }: { initialTaskId?: 
               These filters narrow History only. A new Task&apos;s Blueprints and model profiles are
               listed in Capabilities.
             </p>
-            {history !== undefined && history.length === 0 ? (
+            {historyShown !== undefined && historyShown.length === 0 ? (
               <p className="text-xs text-muted-foreground">No tasks match these filters.</p>
             ) : null}
             <ul aria-label="Task history" className="flex flex-col gap-1">
-              {(history ?? []).map((task) => (
+              {(historyShown ?? []).map((task) => (
                 <HistoryRow key={task.id} onOpen={openTask} task={task} />
               ))}
             </ul>
-            {historyCursor ? (
+            {historyCursorShown ? (
               <div>
                 <Button
                   disabled={loadingMore}

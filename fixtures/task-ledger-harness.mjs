@@ -35,7 +35,7 @@ export const LEDGER_T0 = 1_700_000_000_000;
 // reclaim path may distinguish, so a fake that answered anything else would let a test prove a rule the design lacks.
 export const ABORT_ANSWERS = ['already_placed', 'aborted', 'settled'];
 
-export async function createTaskLedgerHarness(t, { now = LEDGER_T0, scope = 'scope' } = {}) {
+export async function createTaskLedgerHarness(t, { now = LEDGER_T0, scope = 'scope', feed } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'manolo-ledger-crash-'));
   const path = join(dir, 'tasks.sqlite');
   let store;
@@ -87,7 +87,7 @@ export async function createTaskLedgerHarness(t, { now = LEDGER_T0, scope = 'sco
   };
 
   function open() {
-    store = openTaskStore(new DatabaseSync(path));
+    store = openTaskStore(new DatabaseSync(path), { feed });
     closed = false;
   }
 

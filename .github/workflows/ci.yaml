@@ -71,6 +71,16 @@ jobs:
           MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test --test-timeout=120000 test/next-workspace.test.mjs
           # The built workspace opens a Markdown report from the real worker through the relay and records an anchored review.
           MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test --test-timeout=180000 test/inbox-body-relay.test.mjs
+          # The built workspace is driven by the freshness stream: zero routine list/count/Inbox reads while it is healthy,
+          # a committed external change visible inside a second, a receipt confirmed inside a quarter of one, and the bounded
+          # fallback (with no hidden-tab reads) when the stream is missing. Long by design - it measures cadences - so it gets
+          # its own timeout.
+          MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test --test-timeout=300000 test/workspace-freshness-browser.test.mjs
+          # The browser-level evidence: a hidden-but-running page issues nothing of any class and re-arms on show, a stale
+          # read overtaken by a receipt cannot reopen a card, Chat questions and Task reports answer and decline, a lost
+          # receipt is verified rather than replayed, owner state survives a dirty refresh and an epoch reset, the relay's
+          # caps are refusals, and a revoked cookie ends exactly its own stream.
+          MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test --test-timeout=300000 test/workspace-freshness-evidence.test.mjs
 
       # A packaged build, not the demo one: the assets are named by this commit. `npm run build` also runs
       # `scripts/check-static-export.mjs`, which fails the build if the page addresses anything outside

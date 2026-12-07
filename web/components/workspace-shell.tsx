@@ -23,12 +23,24 @@ import { requestSessions } from "@/features/sessions/sessions-api";
 import { TasksPanel } from "@/features/tasks/tasks-panel";
 import { createCountsReader, INITIAL_COUNTS, type CountsSnapshot } from "@/features/workspace/counts";
 import { requestWorkspaceCounts } from "@/features/workspace/counts-api";
+import {
+  createWorkspaceFreshness,
+  EVENT_TOPICS,
+  readEventStream,
+  type EventTopic,
+  type FreshnessState,
+  type WorkspaceEventFeed,
+  type WorkspaceFreshness,
+} from "@/features/workspace/events";
 import { sidebarBadges } from "@/features/workspace/sidebar-badges";
 import {
   isSignInExpired,
   renewSignIn,
   signInExpired,
+  streamDenied,
   subscribeSignInExpired,
+  subscribeStreamDenied,
+  workspaceEventStream,
   workspaceRequest,
   WorkspaceRequestError,
   type WorkspaceSession,
@@ -106,13 +118,41 @@ export function WorkspaceShell() {
   const [retained, setRetained] = useState<Partial<Record<View, boolean>>>({});
   const [chatRefresh, setChatRefresh] = useState(0);
   const expired = useSyncExternalStore(subscribeSignInExpired, signInExpired, notExpired);
+  // The stream's own refusal, apart from the sign-in: a 403 on the stream is the relay answering and refusing this session,
+  // which no retry fixes. It latches like the sign-in does, and the scoped views are cleared the same way.
+  const denied = useSyncExternalStore(subscribeStreamDenied, streamDenied, notExpired);
+  // "This tab may no longer read": an ended sign-in or a refused stream. Both stop the loop and both take the scoped data
+  // off the screen - a ledger that looks live behind a refusal is the shape of the bug this prompt exists to end.
+  const ended = expired || denied;
   const [session, setSession] = useState<WorkspaceSession | null>(null);
   const [sessionStatus, setSessionStatus] = useState("");
   const [signingOut, setSigningOut] = useState(false);
   // The sidebar's counts live here rather than in a panel: the rail is visible before any panel has been opened, so one
-  // reader in the shell answers for every badge. It is the only loop that reads them.
+  // reader in the shell answers for every badge. It is the only loop that reads them - and while the freshness stream is
+  // healthy it is not a loop at all, because the stream says when to read.
   const [counts, setCounts] = useState<CountsSnapshot>(INITIAL_COUNTS);
   const countsReader = useRef<ReturnType<typeof createCountsReader> | null>(null);
+  // The freshness feed: one stream for this tab, one coordinator for every panel in it. A panel subscribes to the topics it
+  // renders; it never opens a stream of its own and never polls while this is healthy.
+  const [freshness, setFreshness] = useState<FreshnessState>("idle");
+  const freshnessRef = useRef<WorkspaceFreshness | null>(null);
+  const healthyRef = useRef(false);
+  const eventListeners = useRef(
+    new Set<(topics: readonly EventTopic[]) => void | boolean | Promise<void | boolean>>()
+  );
+  const subscribeEvents = useCallback(
+    (listener: (topics: readonly EventTopic[]) => void | boolean | Promise<void | boolean>) => {
+      eventListeners.current.add(listener);
+      return () => {
+        eventListeners.current.delete(listener);
+      };
+    },
+    []
+  );
+  const eventFeed = useMemo<WorkspaceEventFeed>(
+    () => ({ healthy: freshness === "live", ended, subscribe: subscribeEvents }),
+    [ended, freshness, subscribeEvents]
+  );
   const tabs = useRef<Partial<Record<View, HTMLButtonElement | null>>>({});
   const menu = useRef<HTMLDialogElement>(null);
   const menuButton = useRef<HTMLButtonElement>(null);
@@ -135,6 +175,10 @@ export function WorkspaceShell() {
       read: requestWorkspaceCounts,
       publish: setCounts,
       isVisible: () => document.visibilityState === "visible",
+      // The stream replaces the tick while it is healthy: a count changes because a commit said so, not because ten
+      // seconds passed. The reader still owns the read (one in flight, coalesced, visibility aware), so the fallback and
+      // the push path cannot disagree.
+      isPolling: () => !healthyRef.current,
     });
     countsReader.current = reader;
     // A hidden tab keeps no loop; showing it again reads once and re-arms. Focus is the same signal for a window that was
@@ -159,6 +203,83 @@ export function WorkspaceShell() {
   const refreshCounts = useCallback(() => {
     void countsReader.current?.refresh();
   }, []);
+
+  // One stream, one coordinator, for the life of the page. It is created after the counts reader so a baseline can ask for
+  // a count read, and it never performs a read itself: onBaseline and onDirty fan out to the readers and panels that do,
+  // which is what keeps every panel's own ordering guard in charge of what it shows.
+  useEffect(() => {
+    const listeners = eventListeners.current;
+    const coordinator = createWorkspaceFreshness({
+      connect: async (signal, onFrame) => {
+        const response = await workspaceEventStream(signal);
+        // A relay that does not have this route (404), is at capacity (429), or cannot reach the pod (503) is degradation,
+        // never an empty workspace and never a sign-in problem: workspaceEventStream has already latched the one failure
+        // that is a sign-in.
+        if (!response.ok) throw new WorkspaceRequestError(response.status);
+        await readEventStream(response.body, onFrame, signal);
+      },
+      onBaseline: async () => {
+        // The handshake, a reset, a reconnect, a foreground or an online event: read what this tab shows once, now. The
+        // readers answer whether their read was applied, and only then does the coordinator count this vector as covered -
+        // a read that failed must not be remembered as the state the tab holds. The **counts** are one of those readers: a
+        // badge that never updated is a count the vector does not cover, so it is awaited and counted like the rest.
+        const countsApplied = countsReader.current?.refresh() ?? Promise.resolve(true);
+        const results = await Promise.all([
+          countsApplied.then(applied => applied !== false),
+          ...[...listeners].map(listener => Promise.resolve(listener(EVENT_TOPICS))),
+        ]);
+        return results.every(result => result !== false);
+      },
+      onDirty: async (topics) => {
+        // The same rule for a batch: it is covered only when every read it named landed. A `notes` commit moves no badge.
+        const counts = topics.some(topic => topic !== "notes") ? countsReader.current?.refresh() : undefined;
+        const results = await Promise.all([
+          counts === undefined ? true : counts.then(applied => applied !== false),
+          ...[...listeners].map(listener => Promise.resolve(listener(topics))),
+        ]);
+        return results.every(result => result !== false);
+      },
+      onStateChange: (state, detail) => {
+        const wasHealthy = healthyRef.current;
+        healthyRef.current = state === "live";
+        setFreshness(state);
+        // Losing a healthy stream re-arms the counts loop immediately with one read, so the fallback starts from the truth
+        // rather than from the last number the stream delivered. A tab that *starts* degraded does not: its mount read is
+        // already that read, and re-reading on every retry would be a poll under another name. A **planned close** (a
+        // rotation) is not a loss either: the vector is durable and the reattach compares it, so it reads nothing here.
+        if (wasHealthy && state !== "live" && !detail.plannedClose) void countsReader.current?.refresh();
+      },
+      isVisible: () => document.visibilityState === "visible",
+      watchVisibility: (listener) => {
+        document.addEventListener("visibilitychange", listener);
+        return () => document.removeEventListener("visibilitychange", listener);
+      },
+      watchOnline: (listener) => {
+        window.addEventListener("online", listener);
+        return () => window.removeEventListener("online", listener);
+      },
+      // The one-way latch the rest of the workspace reads: a stream never retries behind a sign-in that ended, and never
+      // retries one the relay refused outright.
+      expired: () => signInExpired() || streamDenied(),
+    });
+    freshnessRef.current = coordinator;
+    coordinator.start();
+    return () => {
+      freshnessRef.current = null;
+      healthyRef.current = false;
+      coordinator.stop();
+    };
+  }, []);
+
+  // Once the sign-in is known to be over - or the relay refused the stream outright - the stream stops for good instead of
+  // retrying behind a challenge or a refusal. The counts loop is disposed with it, and the badges render as *unknown* while
+  // `ended` holds: no number read in a session that ended is shown as if it were still true.
+  useEffect(() => {
+    if (!ended) return;
+    freshnessRef.current?.expire();
+    countsReader.current?.dispose();
+  }, [ended]);
+  const countsShown = ended ? INITIAL_COUNTS : counts;
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -256,7 +377,7 @@ export function WorkspaceShell() {
           // The badges are decorative and the description is what a screen reader hears: the tab's own name then spells out
           // the counts and the state each one counts, and claims nothing at all while the counts are unknown.
           const { badges, description } = key === "tasks" || key === "inbox"
-            ? sidebarBadges(key, counts.counts)
+            ? sidebarBadges(key, countsShown.counts)
             : { badges: [], description: "" };
           return <button key={key} type="button" role="tab"
             id={`${key}-tab`} aria-controls={`${key}-panel`} aria-selected={view === key} tabIndex={view === key ? 0 : -1}
@@ -296,7 +417,7 @@ export function WorkspaceShell() {
     </aside>
   );
 
-  return <div className="workspace-shell">
+  return <div className="workspace-shell" data-freshness={freshness}>
     <header className="workspace-mobile-header">
       <Button ref={menuButton} className="size-11" variant="ghost" size="icon-lg" type="button"
         aria-label="Open workspace menu" aria-haspopup="dialog" aria-controls="workspace-menu" aria-expanded={mobile && menuOpen}
@@ -326,6 +447,13 @@ export function WorkspaceShell() {
           again; a message Manolo could not confirm is kept for a status check, never resent.</p>
         <Button type="button" onClick={() => renewSignIn()}>Sign in again</Button>
       </div>}
+      {/* The same prompt for the other cause: the relay answered the stream and refused it. It is not capacity and not an
+          outage, so nothing retries it and nothing keeps showing what was read before it. */}
+      {denied && !expired && <div className="workspace-expired" role="alert" data-stream="denied">
+        <p><strong>This session may not use the workspace feed.</strong> The workspace has stopped refreshing and cleared
+          what it was showing; sign in again to start a fresh one.</p>
+        <Button type="button" onClick={() => renewSignIn()}>Sign in again</Button>
+      </div>}
       {/* The one owner of the review drafts of the owner's open Task items: the Inbox and the Tasks detail both show the same
           item, so the notes typed about it live above both panels rather than in either one. */}
       <ReviewDraftProvider>
@@ -338,9 +466,9 @@ export function WorkspaceShell() {
             <div className="workspace-view" data-view={key}>
               {key === "conversations" ? <ConversationsPanel active={view === "conversations"} selected={selectedConversation}
                 onOpen={chooseConversation} onBack={() => setSelectedConversation(null)} />
-                : key === "tasks" ? <TasksPanel key={linkedTask ?? "list"} visible={view === "tasks"} initialTaskId={linkedTask} />
+                : key === "tasks" ? <TasksPanel key={linkedTask ?? "list"} visible={view === "tasks"} events={eventFeed} initialTaskId={linkedTask} />
                   : key === "dashboard" ? <DashboardPanel active={view === "dashboard"} /> : key === "browser" ? <BrowserPanel />
-                    : key === "inbox" ? <InboxPanel onOpenTask={openTask} onOpenChat={openChat} onCountsChanged={refreshCounts} /> : <CapabilitiesPanel />}
+                    : key === "inbox" ? <InboxPanel events={eventFeed} visible={view === "inbox"} onOpenTask={openTask} onOpenChat={openChat} onCountsChanged={refreshCounts} /> : <CapabilitiesPanel />}
             </div>
           </> : null}
         </section>)}

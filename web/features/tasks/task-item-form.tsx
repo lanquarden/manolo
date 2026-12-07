@@ -11,11 +11,12 @@
 //
 // Two unhappy paths matter here and are not guessed at:
 //   - a transport failure, a timeout or a 5xx says nothing about whether the response was recorded, so the message says the
-//     ledger may already have it and asks for a refresh/re-read before a retry; the form does not replay the POST itself.
+//     ledger may already have it and the one read that follows (`verify`) is what decides whether the item is still open.
+//     The form does not replay the POST itself, and it does not open again before that read lands.
 //   - a 409 is the ledger refusing a different judgement of an item it has already closed. The same rule applies: re-read,
 //     do not retry blindly. 400 is the relay refusing a malformed body, and there a corrected retry is the right move.
 
-import { useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -25,6 +26,14 @@ import type { TaskItemKind, TaskRespondReceipt } from "@/features/tasks/model";
 
 // The relay refuses a Task answer longer than 4000 UTF-16 units, and the worker input ceiling is the same.
 const TASK_INPUT_LIMIT = 4000;
+// How the form waits for its one authoritative read. The first attempt is the read itself; a read that was **not applied** -
+// it failed, it was skipped because the pane is behind another tab, or a newer read overtook it - says nothing about whether
+// this item is still open, so the lock is kept and the read is tried again on a bounded backoff (0.5 s, 1 s, 2 s, then 4 s)
+// for about twenty seconds. The caller's own read refuses to issue anything behind a hidden pane or an ended session, so a
+// retry costs no request there.
+const VERIFY_RETRY_MS = 500;
+const VERIFY_RETRY_CAP_MS = 4_000;
+const VERIFY_ATTEMPTS = 8;
 
 export type TaskItemTarget = {
   id: string;
@@ -52,9 +61,14 @@ export type TaskItemFormProps = {
   // The response is recorded; the caller re-reads the Task. A decline is reported too, because the Task is queued to
   // continue either way and the row that showed the item is about to disappear.
   onResponded: (declined: boolean) => void;
-  // The response may or may not be recorded; the caller re-reads before offering another attempt.
-  onFailed: () => void;
-  // The moment the one POST is in flight, so every surface showing this item holds its controls shut while it is real.
+  // The caller's verification read. It is the one re-read after a response - on a recorded receipt and on an unconfirmed one
+  // alike - and it is awaited **before** this form gives up its lock, which is the difference between "the button is
+  // disabled while the POST is in flight" and "the item decides". An outcome nobody could confirm re-enables nothing until
+  // the authoritative read has landed; the shared per-item `pending` flag the caller keeps is held for the same window, so
+  // the other surface showing this item stays shut too.
+  verify?: () => Promise<unknown> | void;
+  // The moment the one POST is in flight, so every surface showing this item holds its controls shut while it is real - and
+  // it stays `true` through the verification above, not just through the request.
   onSendingChange?: (sending: boolean) => void;
 };
 
@@ -68,11 +82,17 @@ export function TaskItemForm({
   declineBlocked,
   onNotice,
   onResponded,
-  onFailed,
+  verify,
   onSendingChange,
 }: TaskItemFormProps) {
   const [ownNote, setOwnNote] = useState("");
   const [busy, setBusy] = useState(false);
+  // The guard a click reads is this ref, not `busy` state: two clicks can arrive in the same tick, before React has rendered
+  // the disabled control, and the second one must not become a second POST of the same receipt.
+  const busyRef = useRef(false);
+  // A retry loop must not write to a form that is gone (the card closed, the owner left the Task).
+  const mounted = useRef(true);
+  useEffect(() => () => { mounted.current = false; }, []);
   const inputId = useId();
   const isQuestion = item.kind === "question";
   const inactive = disabled || busy;
@@ -86,10 +106,30 @@ export function TaskItemForm({
     onValueChange?.(next);
   };
 
+  // The one authoritative read after this response, waited for until it actually **lands**. `undefined` (no read to make) and
+  // any answer other than `false` mean the tab now holds the item's state; `false` - a failed read, a read the pane refused
+  // because it is not on screen, a read a newer one overtook, a payload nobody could parse - means it does not, and the lock
+  // has to stay until one does. This is the difference between "the GET was dispatched" and "the form may open again".
+  async function verified(): Promise<boolean> {
+    if (!verify) return true;
+    for (let attempt = 0; attempt < VERIFY_ATTEMPTS; attempt++) {
+      if (!mounted.current) return false;
+      let applied: unknown = true;
+      try { applied = await verify(); } catch { applied = false; }
+      if (applied !== false) return true;
+      if (attempt === VERIFY_ATTEMPTS - 1) return false;
+      await new Promise(resolve => setTimeout(resolve, Math.min(VERIFY_RETRY_CAP_MS, VERIFY_RETRY_MS * 2 ** attempt)));
+    }
+    return false;
+  }
+
   const respond = async (decline: boolean) => {
+    if (busyRef.current || disabled) return;
+    busyRef.current = true;
     setBusy(true);
     onSendingChange?.(true);
     onNotice(decline ? "Declining…" : "Sending…");
+    let recorded: boolean | undefined;
     try {
       const body = decline ? { decline: true } : { answer: responseText };
       const receipt = await workspaceRequest<TaskRespondReceipt>(
@@ -103,26 +143,43 @@ export function TaskItemForm({
       ) {
         throw new Error("Unexpected task receipt");
       }
+      recorded = true;
       onNotice(
-        decline ? "Declined. The Task is queued to continue." : "Answer sent. The Task is queued to resume."
+        // The receipt is the record: the answer/review is stored, and the Task is queued to resume. Nothing here claims the
+        // child has run, and nothing here claims delivery - that is the ledger's `deliveredAt`, shown in the detail.
+        decline ? "Decline recorded. The Task is queued to continue." : "Answer recorded. The Task is queued to resume."
       );
-      // The form stays disabled from here: the caller re-reads the Task and renders the closed item, so no second click can
-      // race the receipt. There is deliberately no `finally` that re-enables it.
       onResponded(decline);
     } catch (error) {
+      recorded = false;
       onNotice(`${failure(error)} Refresh to check the Task before retrying.`);
-      // The caller re-reads so a resolved item is not offered again; this control is re-enabled in case it is still open.
-      onFailed();
-      setBusy(false);
-    } finally {
-      // The request is over either way. The form's own disabled state on success is the receipt's business, not this guard's.
-      onSendingChange?.(false);
+      // This control is re-enabled only once the verification below has landed - a form that opened before that read
+      // answered is exactly how a second submit races it.
     }
+    // The lock spans the verification, whichever way the POST went. The verification is the caller's read of this item, and
+    // its **answer** is what decides: a read that did not land (see `verified`) is not a reason to hand the controls back,
+    // because a form that opened before that read answered is exactly how a second submit races it.
+    const applied = await verified();
+    if (applied) {
+      // A recorded response leaves the form shut for good: the caller re-renders the closed item, so there is no control left
+      // to unlock. An unconfirmed one unlocks now - after the read that says whether the item is still open - and the shared
+      // per-item flag is released at the same moment, so both surfaces open together or not at all.
+      if (recorded === false) {
+        busyRef.current = false;
+        setBusy(false);
+      }
+      onSendingChange?.(false);
+      return;
+    }
+    // Nothing authoritative has answered. Both surfaces stay shut - the shared per-item flag included - and the owner is told
+    // what to do rather than being handed a button that would race the read it is waiting for.
+    onSendingChange?.(true);
+    onNotice("This response could not be confirmed and the Task could not be re-read. Use “Refresh”, then check the item before retrying.");
   };
 
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (inactive) return;
+    if (inactive || busyRef.current) return;
     const text = responseText;
     // A question needs an answer. A report's note is optional: the same route's `{decline:true}` is what an empty review
     // means, exactly as the legacy workspace sends it.
@@ -165,7 +222,7 @@ export function TaskItemForm({
         <Button
           disabled={inactive}
           onClick={() => {
-            if (inactive) return;
+            if (inactive || busyRef.current) return;
             // Declining is the owner's explicit "nothing to send". A numbered note is text this route would discard, so it
             // is named instead of being thrown away with the decline.
             if (declineBlocked) {

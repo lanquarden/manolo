@@ -8,7 +8,10 @@ import { sidebarBadges } from './sidebar-badges.ts';
 // hidden.
 
 const counts = (tasks = { running: 2, paused: 1 }, inbox = { questions: 3, reports: 1 }) => ({ tasks, inbox });
-const flush = () => Promise.resolve();
+// Let every promise chain of one read settle. `setImmediate` drains the microtask queue without advancing the mocked
+// clock, so a read that needs a couple of hops (the aggregate, then the one read queued behind it) is finished when this
+// resolves, while a poll timer still only fires on an explicit `t.mock.timers.tick`.
+const flush = () => new Promise(resolve => setImmediate(resolve));
 
 test('counts are only read from four whole, non-negative numbers', () => {
   assert.deepEqual(parseWorkspaceCounts({ tasks: { running: 0, paused: 4 }, inbox: { questions: 1, reports: 0 } }), {
@@ -166,4 +169,41 @@ test('a disposed reader publishes nothing, even from a read that was already in 
   t.mock.timers.tick(COUNT_POLL_MS * 2);
   await flush();
   assert.deepEqual(snapshots, []);
+});
+
+test('a read answers whether it applied: hidden no, failed no, landed yes - and a coalesced caller shares the one that did', async t => {
+  // The freshness coordinator records a revision vector as covered only when the readers say their read landed. The badges are
+  // one of those readers, so this answer is load-bearing: a `true` for a read that never happened would let a handshake skip
+  // the read that fixes the badge.
+  let outcome = { counts: counts() };
+  const { reader, calls, setVisible } = setup(t, async () => outcome);
+
+  setVisible(false);
+  assert.equal(await reader.refresh(), false, 'a hidden tab reads nothing, so it applied nothing');
+  assert.equal(calls.length, 0);
+
+  setVisible(true);
+  assert.equal(await reader.refresh(), true, 'a read that published is a read that applied');
+
+  outcome = { error: 'Manolo is unreachable right now.' };
+  assert.equal(await reader.refresh(), false, 'a failed read is not coverage');
+
+  // One read in flight, a second caller during it: the follower is answered by the read taken after it, so it is covered.
+  const pending = [];
+  const queued = [];
+  const reader2 = createCountsReader({
+    read: () => new Promise(resolve => pending.push(resolve)),
+    publish: () => { queued.push(1); },
+  });
+  t.after(() => reader2.dispose());
+  const first = reader2.refresh();
+  const second = reader2.refresh();
+  await flush();
+  assert.equal(pending.length, 1, 'one read is on the wire');
+  pending.shift()({ counts: counts() });
+  await flush();
+  assert.equal(pending.length, 1, 'the coalesced caller is answered by one trailing read');
+  assert.equal(await first, true);
+  pending.shift()({ counts: counts({ running: 1, paused: 0 }) });
+  assert.equal(await second, true, 'and that trailing read applied');
 });

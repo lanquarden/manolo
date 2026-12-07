@@ -6,6 +6,7 @@
 
 - [Local demo and tests](local-development.md) — run Manolo offline with fixture workers.
 - [Web workspace](workspace.md) — sign in, chat, follow tool output, and manage the dashboard.
+- [Workspace freshness](workspace-events.md) — how Task, Inbox and counts updates reach a tab: one invalidation stream, and the bounded fallback when it is gone.
 - [Tasks](tasks/README.md#use-tasks) — queue durable work and answer questions or review reports in the Inbox.
 - [Work sessions](work-sessions.md) — delegate from chat and follow the child transcript.
 

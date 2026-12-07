@@ -65,6 +65,9 @@ export type TaskItem = {
   status: TaskItemStatus;
   response?: string;
   respondedAt?: string;
+  // When the ledger's own admission stamped this answer as delivered to the running child. It is the only field that proves
+  // a resume actually happened: a claim is not a delivery, and the detail says so until this is present.
+  deliveredAt?: string;
   createdAt?: string;
 };
 
@@ -177,6 +180,7 @@ export function parseTaskItem(raw: unknown): TaskItem | undefined {
     status,
     response: historicalText(raw.response),
     respondedAt: historicalText(raw.respondedAt),
+    deliveredAt: historicalText(raw.deliveredAt),
     createdAt: historicalText(raw.createdAt),
   };
 }
@@ -488,4 +492,28 @@ export function taskMetaLines(task: TaskMetaTask): string[] {
   if (task.outcome) lines.push(`Outcome: ${task.outcome}`);
   if (task.failure) lines.push(`Failed: ${task.failure}`);
   return lines;
+}
+
+// One sentence for the gap between "your answer was recorded" and "the child actually has it".
+//
+// The receipt is one record (`status: answered`, the Task queued), the claim is another (the Task is running again) and the
+// delivery is a third (`deliveredAt` on the item, stamped by the admission that carried it). Collapsing them is what makes a
+// Task look resumed while its answer is still waiting, so the detail names the stage it is really at:
+//
+//   answered + queued            → queued, not started
+//   answered + running, no stamp → "Resuming — delivery not confirmed."
+//   answered + running, stamped  → resumed
+//   anything newer               → nothing: the newer authoritative state is already on screen
+export function deliveryCue(task: TaskDetail): string | undefined {
+  const answered = task.items.find((item) => item.status === "answered" || item.status === "declined");
+  // A newer open item is the state that matters; an older answer's delivery is history.
+  if (!answered || task.activeItem?.status === "open") return undefined;
+  // A block the owner has to read is the state on screen; a resume line beside it would only compete.
+  if (task.blocked) return undefined;
+  if (TASK_TERMINAL.has(task.status)) return undefined;
+  if (task.status === "queued") return "Queued to resume once a worker claims it.";
+  if (task.status !== "running") return undefined;
+  return answered.deliveredAt
+    ? "Resumed: the answer was delivered to the running Task."
+    : "Resuming — delivery not confirmed.";
 }

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isPrincipal } from './principal.mjs';
-import { withImmediateTransaction } from './sqlite.mjs';
+import { QUESTIONS_TOPIC } from './workspace-events-contract.mjs';
+import { bindRevisionPublisher, openRevisions } from './workspace-revisions.mjs';
 
 // Inbox questions belong to the agent's pod (design §2, §9/S1). This replaces `relay_inbox_questions`: the question's
 // parent turn lives here, so the row no longer needs an owner copied in from another table and the relay keeps no row at
@@ -61,7 +62,7 @@ const stamp = now => {
  * owner of that turn is what scopes the question, and the continuation intent is admitted through the same turn service -
  * one file, one writer, and one transaction where the question and its intent must commit together.
  */
-export function openInboxStore(db) {
+export function openInboxStore(db, { feed } = {}) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS inbox_questions (
       seq INTEGER PRIMARY KEY,
@@ -109,6 +110,9 @@ export function openInboxStore(db) {
   const dueIntents = db.prepare(`SELECT * FROM inbox_continuations WHERE state='pending' AND next_at<=?
     ORDER BY rowid LIMIT ?`);
   const markAdmitted = db.prepare(`UPDATE inbox_continuations SET state='admitted' WHERE id=? AND state='pending'`);
+  // The question store's revisions commit with the question they describe: one topic, `questions`, keyed by the owner the
+  // question is scoped to. It is the same table the Task ledger writes, on this connection, so one reader sees both.
+  const publisher = bindRevisionPublisher(db, { revisions: openRevisions(db), feed });
   const retryIntent = db.prepare(`UPDATE inbox_continuations SET attempts=?, next_at=? WHERE id=? AND state='pending'`);
   const intentOf = db.prepare('SELECT * FROM inbox_continuations WHERE id=?');
 
@@ -137,7 +141,7 @@ export function openInboxStore(db) {
       if (typeof idempotencyKey !== 'string' || !KEY.test(idempotencyKey) || idempotencyKey.length > MAX_IDEMPOTENCY_KEY) throw bad(400);
       const id = questionIdOf(agent, idempotencyKey);
       const quoted = JSON.stringify(prompt);
-      return withImmediateTransaction(db, () => {
+      return publisher.transaction(() => {
         // An agent-scoped key cannot be reused for another prompt or parent, and a new key cannot open a second question
         // for the same original turn - not even after the first one was answered. Both are still `409`, as they were when
         // the relay held the row.
@@ -149,6 +153,9 @@ export function openInboxStore(db) {
         if (byParent.get(parentTurn)) throw bad(409);
         if (openCount.get(owner, agent).count >= MAX_OPEN_QUESTIONS) throw bad(429);
         insertQuestion.run(id, agent, owner, parentTurn, parentClientId, quoted, stamp(now));
+        // A newly open question is an Inbox item and an open-question count in the same breath. A replayed idempotency key
+        // returned above and a refused one threw, so neither reaches this line.
+        publisher.bump(owner, QUESTIONS_TOPIC);
         return { id, status: 'open' };
       });
     },
@@ -188,7 +195,7 @@ export function openInboxStore(db) {
       const input = stamp(now);
       const answerJson = answer === null ? null : JSON.stringify(answer);
       const status = answer === null ? 'declined' : 'answered';
-      return withImmediateTransaction(db, () => {
+      return publisher.transaction(() => {
         const question = owned.get(owner, agent, id);
         // A foreign question and a missing one are the same answer, so an ID cannot be probed across owners.
         if (!question) throw bad(404);
@@ -210,6 +217,9 @@ export function openInboxStore(db) {
           insertContinuation.run(continuation, id, owner, agent, piTurn, text, input);
         }
         if (closeQuestion.run(status, answerJson, continuation ?? null, input, id).changes !== 1) throw bad(409);
+        // The receipt is the visible change: the item is no longer open and the badge count moved. The continuation intent
+        // is durable bookkeeping of the same transaction, and its admission publishes separately, when it happens.
+        publisher.bump(owner, QUESTIONS_TOPIC);
         return receipt(byId.get(id));
       });
     },
@@ -230,7 +240,14 @@ export function openInboxStore(db) {
     },
     /** The continuation was admitted: the obligation is discharged for good. Returns whether this call discharged it. */
     admitted(id) {
-      return markAdmitted.run(id).changes === 1;
+      return publisher.transaction(() => {
+        const intent = intentOf.get(id);
+        if (markAdmitted.run(id).changes !== 1) return false;
+        // The admission is the visible half of an answer: the Inbox item's continuation is now a running turn, which is what
+        // the question's own row reports. A second call changes no row and bumps nothing.
+        if (intent) publisher.bump(intent.owner, QUESTIONS_TOPIC);
+        return true;
+      });
     },
     /**
      * The admission did not happen. The intent stays pending with an attempt count and a local retry deadline: a transient

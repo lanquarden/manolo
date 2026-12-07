@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { contextText, profileLabel, stepText, usageText } from "@/features/chat/format";
 import { failure, requestStatus } from "@/features/tasks/failure";
 import { readTaskExecution, taskExecutionImagePath, type TaskExecutionResult } from "@/features/tasks/model";
+import { useDocumentVisible } from "@/features/workspace/visibility";
 import { workspaceRequest } from "@/lib/workspace-api";
 
 type ExecutionState = { status: "closed" | "loading" } | TaskExecutionResult;
@@ -19,16 +20,24 @@ export function TaskExecutionDetails({ taskId, running, liveTools, visible }: {
   const panelId = useId();
   const [state, setState] = useState<ExecutionState>({ status: "closed" });
   const expanded = state.status !== "closed";
+  // A pane is not a page. The owner's tab selection survives a switch away, so an expanded Details panel asked only about its
+  // own pane kept its 4 s transcript read running behind a hidden document - a read nobody was looking at. Both are asked,
+  // and hiding either aborts the read that is in flight and disarms the tick.
+  const documentShown = useDocumentVisible();
+  const shown = visible && documentShown;
 
   useEffect(() => {
-    if (!expanded || !visible) return;
+    if (!expanded || !shown) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     async function read() {
+      if (controller.signal.aborted) return;
       await readTaskExecution(taskId, controller.signal, workspaceRequest, (result) => {
         // Keep a useful transcript on a transient background failure.
         setState((current) => result.status === "ready" || current.status !== "ready" ? result : current);
       });
+      // The tick belongs to a page on screen like every other read here: the effect's cleanup aborts and clears it when the
+      // document or the pane hides, and this is the second line of the same defence for a tick that fires as it does.
       if (running && !controller.signal.aborted) timer = setTimeout(() => void read(), 4000);
     }
     // When the Task settles, read once more to pick up the last committed result.
@@ -37,7 +46,7 @@ export function TaskExecutionDetails({ taskId, running, liveTools, visible }: {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [expanded, running, taskId, visible]);
+  }, [expanded, running, shown, taskId]);
 
   function toggle() {
     setState({ status: expanded ? "closed" : "loading" });

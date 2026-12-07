@@ -46,6 +46,9 @@ import { openTaskStore } from './task-store.mjs';
 import { createTaskLoop } from './task-loop.mjs';
 import { createOwnerWorkspace, parseTaskListQuery } from './owner-workspace.mjs';
 import { ownerWorkspaceRoute } from './owner-workspace-contract.mjs';
+import { WORKER_EVENTS_PATH, STREAM_HEARTBEAT_MS, STREAM_ROTATE_MS, STREAM_REFUSED_RETRY_AFTER, STREAM_REFUSED_STATUS, mintEpoch } from './workspace-events-contract.mjs';
+import { createWorkerEvents } from './workspace-events-worker.mjs';
+import { createRevisionFeed, openRevisions } from './workspace-revisions.mjs';
 import { connectWorkerUpdate } from './worker-update-control.mjs';
 import { workspaceBundle, workspacePublicKey, WORKSPACE_PATH } from './workspace-release.mjs';
 import { openWorkspaceSelection } from './workspace-artifact.mjs';
@@ -831,12 +834,26 @@ async function readJsonBody(req, maxBytes = 32 * 1024) {
 }
 
 function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
-  store, ledger, dashboard, globalContext, admission, owners, agentId, device, runtimeAgent, signal, runtimeHost, inboxDrainMs = 1000, execEnabled = false, maintenance,
+  store, ledger, dashboard, globalContext, admission, owners, agentId, device, runtimeAgent, signal, runtimeHost, inboxDrainMs = 1000, execEnabled = false, maintenance, feed,
 }) {
   const expected = digest(token);
   // Inbox questions are pod state, opened on the turn store's own connection: a question is scoped to a turn this pod
   // holds, and the continuation it owes is admitted through this pod's own turn service (design §2, §9/S1).
-  const inbox = openInboxStore(store.db);
+  const inbox = openInboxStore(store.db, { feed });
+  // The freshness feed: the same committed revisions the ledger and the question store write, read back for one owner's
+  // scope. It is the worker's *internal* stream - the relay is its only caller - and it carries invalidations only.
+  const events = createWorkerEvents({
+    feed, revisions: openRevisions(store.db),
+    // Fixture/dev knobs only: a stream test drives rotation and heartbeat instead of waiting a minute for either.
+    heartbeatMs: Number(process.env.MANOLO_EVENTS_HEARTBEAT_MS ?? STREAM_HEARTBEAT_MS),
+    rotateMs: Number(process.env.MANOLO_EVENTS_ROTATE_MS ?? STREAM_ROTATE_MS),
+  });
+  // A draining process closes its streams instead of holding the listener open until they idle.
+  signal?.addEventListener?.('abort', () => events.dispose(), { once: true });
+  // ...and a **supervised drain** is not a shutdown: the process stays up and is paused (`maintenance.paused`), so a stream
+  // left attached would keep a tab `live` on a worker that is not serving anything. The drain closes every open feed and the
+  // route refuses new ones (see the stream branch below), so a tab degrades and reconnects when the drain lets go.
+  if (maintenance) maintenance.closeFeeds = () => events.closeAll('drain');
   // A store refusal is the caller's answer, not this process's fault: the status the store chose is the status the relay
   // (and so the browser) sees, and an unexpected failure stays a 500 whose body says nothing.
   function inboxAnswer(run) {
@@ -1072,6 +1089,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       const dashboardPath = /^\/v1\/dashboard(?:\/(draft|publish|rollback))?$/.exec(path);
       const globalPath = path === '/v1/global-context' || path === '/v1/global-context/rollback';
       const inboxPath = path === INBOX_PATH;
+      const eventsPath = path === WORKER_EVENTS_PATH;
       const inboxAsk = path === INBOX_ASK_PATH;
       const inboxRespond = INBOX_RESPOND_PATH.exec(path);
       const countsPath = path === COUNTS_PATH;
@@ -1086,13 +1104,39 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         /^\/api\/runtimes\/[0-9a-f-]{36}\/revoke$/.test(path) || /^\/api\/runtimes\/pending\/[0-9a-f-]{36}\/deny$/.test(path));
       if (!match && !live && !turnUsage && !chatSettings && !image && !scope && !conversationsPath && !turnEntriesPath && !sessionsPath && !sessionPath && !work && !anyTaskPath &&
           !mcpMatch && !capabilitiesPath && !workspacePath && !dashboardPath && !globalPath && !executePath && !ownerRuntimes &&
-          !inboxPath && !inboxAsk && !inboxRespond && !countsPath && !ownerWorkspace) {
+          !inboxPath && !inboxAsk && !inboxRespond && !countsPath && !ownerWorkspace && !eventsPath) {
         throw new RequestError(404, 'not found');
       }
       const bearer = /^Bearer ([!-~]+)$/i.exec(req.headers.authorization ?? '');
       if (!bearer || !timingSafeEqual(digest(bearer[1]), expected)) {
         res.setHeader('www-authenticate', 'Bearer');
         throw new RequestError(401, 'unauthorized');
+      }
+      if (eventsPath) {
+        if (req.method !== 'GET') {
+          res.setHeader('allow', 'GET');
+          throw new RequestError(405, 'method not allowed');
+        }
+        // A paused worker is draining, not serving. A feed over it would hold a tab on a process that is about to stop, and
+        // its revisions are about to be read by a pod that is not running this one, so it is refused like any other write
+        // during an update - which the relay turns into a degraded tab, never a silent one.
+        if (maintenance?.paused) {
+          res.setHeader('connection', 'close');
+          res.setHeader('retry-after', '5');
+          return reply(res, 503, { error: 'worker_updating' });
+        }
+        // Both halves of the worker's principal model, exactly as the delegated owner API applies them: the bearer token
+        // above, and an asserted owner that is a browser owner. The scope is that owner, and neither the request nor the
+        // relay can name another one.
+        const owner = ownerOf(req);
+        if (!isBrowserOwner(owner)) throw new RequestError(403, 'forbidden');
+        const attached = events.attach({ req, res, scope: owner });
+        if (!attached.ok) {
+          // Capacity, not an outage: the relay degrades to bounded polling and never latches a sign-in from this.
+          res.setHeader('retry-after', String(STREAM_REFUSED_RETRY_AFTER));
+          return reply(res, STREAM_REFUSED_STATUS, { error: 'stream capacity', reason: attached.reason });
+        }
+        return;
       }
       if (workspacePath) {
         if (!isBrowserOwner(ownerOf(req))) throw new RequestError(403, 'forbidden');
@@ -1739,8 +1783,12 @@ async function main() {
   // tools exist, so `create_task` writes a row in this process and the scheduler reads it without any transport in between.
   // Its own handle, with its own busy timeout (design §11 D6); one volume, one writer.
   let ledger;
+  let feed;
   try {
-    ledger = openTaskStore(new DatabaseSync(join(cfg.dataDir, 'harness.sqlite')));
+    // One feed for the whole process: it carries the epoch a restart changes, and every store that commits a visible change
+    // publishes into it after its own transaction commits (`src/workspace-revisions.mjs`).
+    feed = createRevisionFeed({ epoch: mintEpoch() });
+    ledger = openTaskStore(new DatabaseSync(join(cfg.dataDir, 'harness.sqlite')), { feed });
     // Retention, once per start: a capture nothing attached is dropped after a day, an attached one after the review
     // window, and every asset of a Task row that is gone. The same statement runs on every capture and, at most once an
     // hour, on a picture read, so a crash between them cannot leave the volume growing and an idle pod still shrinks. A
@@ -1932,7 +1980,7 @@ async function main() {
     {
       store: turnStore, ledger, dashboard, globalContext, admission: cfg.admission, owners: cfg.owners, agentId: cfg.agentId,
       device: cfg.device, runtimeAgent: cfg.runtimeAgent, signal: runtimeStop.signal, runtimeHost,
-      inboxDrainMs: cfg.inboxDrainMs, execEnabled: cfg.runtimeExec, maintenance,
+      inboxDrainMs: cfg.inboxDrainMs, execEnabled: cfg.runtimeExec, maintenance, feed,
     },
   );
   mcp.watch();

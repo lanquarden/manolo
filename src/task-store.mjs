@@ -8,7 +8,8 @@ import {
   MAX_PREVIEW_TASK_ASSETS, MAX_PREVIEW_TASK_BYTES, PREVIEW_ASSET_SWEEP_MS, PREVIEW_ASSET_TTL_MS,
   PREVIEW_ASSET_UNATTACHED_TTL_MS, normalisePreviewAsset, validPreviewAssetId,
 } from './preview-image.mjs';
-import { withImmediateTransaction } from './sqlite.mjs';
+import { INBOX_TOPIC, TASKS_TOPIC } from './workspace-events-contract.mjs';
+import { bindRevisionPublisher, openRevisions } from './workspace-revisions.mjs';
 import { createChildWaits } from './task-wait.mjs';
 import {
   TASK_STATUSES, MAX_TASK_TITLE as MAX_TITLE, MAX_TASK_INPUT as MAX_INPUT,
@@ -143,7 +144,11 @@ function detailView(row, items, progress, now) {
   };
 }
 
-export function openTaskStore(db, { pendingEvent } = {}) {
+export function openTaskStore(db, { pendingEvent, feed } = {}) {
+  // The freshness feed's durable half: one revision row per owner and topic, committed in the same transaction as the
+  // change it describes (`src/workspace-revisions.mjs`). A ledger opened without a `feed` - every direct-store test, and
+  // the fixture harness - still records revisions; it just has no listener to tell.
+  const revisions = openRevisions(db);
   // Design §11 D6: one busy timeout, set by whoever opens the ledger. `PRAGMA busy_timeout` is per connection, so this
   // has to run on the handle the store is opening with, before the first write - the migration below is itself a write.
   db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
@@ -313,7 +318,10 @@ export function openTaskStore(db, { pendingEvent } = {}) {
   // nullable for such a ledger: a row written before bodies were mandatory keeps its title and reads as an item with no
   // body, which is exactly what the workspace shows for it. Nothing is dropped and no Task row is touched.
   const itemColumns = new Set(db.prepare('PRAGMA table_info(task_inbox_items)').all().map(column => column.name));
-  const transaction = run => withImmediateTransaction(db, run);
+  const publisher = bindRevisionPublisher(db, { revisions, feed });
+  // Every visible mutation below runs inside this wrapper, so a bump is collected while the transaction is open and
+  // announced only after it committed. A rollback, a refusal or a no-op replay announces nothing.
+  const transaction = publisher.transaction;
   transaction(() => {
     for (const [name, definition] of [
       ['blueprint_snapshot', 'TEXT'],
@@ -664,13 +672,16 @@ export function openTaskStore(db, { pendingEvent } = {}) {
     // Delivery is recorded only from the child's own durable receipt for that item. A settle can land while the answer is
     // still queued, so the settle alone proves nothing about delivery; the outcome is recorded either way, and the two
     // facts never collapse into one. The accepted finish may already have cleared the resume slot, so the receipt is
-    // matched against this Task's items, not only the current resume slot.
+    // matched against this Task's items, not only the current resume slot. It answers how many rows it actually stamped: a
+    // call that moved nothing changed nothing, and the feed is told about rows that moved, never about a call that was made.
     const stampDeliveries = () => {
-      if (!task || task.execution_id !== executionId) return;
+      if (!task || task.execution_id !== executionId) return 0;
+      let stamped = 0;
       for (const itemId of deliveredItems) {
-        db.prepare(`UPDATE task_inbox_items SET delivered_at=? WHERE id=? AND task_id=? AND delivered_at IS NULL`)
-          .run(iso(now), itemId, taskId);
+        stamped += db.prepare(`UPDATE task_inbox_items SET delivered_at=? WHERE id=? AND task_id=? AND delivered_at IS NULL`)
+          .run(iso(now), itemId, taskId).changes ?? 0;
       }
+      return stamped;
     };
     const previous = receipt(key, taskId, 'settle');
     if (previous) {
@@ -685,7 +696,13 @@ export function openTaskStore(db, { pendingEvent } = {}) {
         throw bad(409, 'This settlement does not name the submission that produced its receipt');
       }
       // Evidence that arrives with a retried settle is still recorded, but only for the submission the receipt says settled.
-      if (deliveredItems.length > 0) stampDeliveries();
+      // A stamp here is a *visible* change even though the settle is a replay - the detail stops saying "delivery not
+      // confirmed" and the item's delivery moves - so it moves `tasks` and `inbox` in this same commit. A replay that
+      // stamps nothing (the usual case: the item was already delivered) announces nothing, which is what keeps a no-op
+      // replay a no-op on the feed too.
+      if (deliveredItems.length > 0 && stampDeliveries() > 0) {
+        publisher.bump(task.owner, [TASKS_TOPIC, INBOX_TOPIC]);
+      }
       return previous;
     }
     const fencedTask = fenced(taskId, executionId, { allowQueued: true });
@@ -714,6 +731,9 @@ export function openTaskStore(db, { pendingEvent } = {}) {
         outcome === 'failed' ? plain(summary, MAX_SUMMARY) : null, iso(now), taskId);
     addEvent.run(taskId, fencedTask.scope, 'outcome',
       outcome === 'done' ? `Task “${fencedTask.title}” finished.` : `Task “${fencedTask.title}” failed.`, iso(now));
+    // The terminal outcome moves the Task from Active to History and the counts with it; an item this settle proved was
+    // delivered moves the Inbox too. A replayed settle returned its receipt above, so it never reaches this line.
+    publisher.bump(fencedTask.owner, deliveredItems.length > 0 ? [TASKS_TOPIC, INBOX_TOPIC] : TASKS_TOPIC);
     return remember(key, taskId, 'settle', { status: outcome, submissionId: settledSubmission, ...(settledBy && { settledBy }) }, now);
   }
 
@@ -737,7 +757,8 @@ export function openTaskStore(db, { pendingEvent } = {}) {
 
   // The tombstone one row earns, which the single cancellation and the lineage cascade share. A Task that never had an
   // execution owes no abort; one that has an execution leaves the debt and names no lease, because the claim it recorded
-  // is the claim the tombstone ended.
+  // is the claim the tombstone ended. A row that held an open Inbox item closes it here, so the caller has to announce the
+  // Inbox too: the card leaves the Inbox in the same commit that empties its badge, never one topic behind it.
   function cancelRow(task, now) {
     const open = openItem.get(task.id);
     if (open) db.prepare(`UPDATE task_inbox_items SET status='cancelled', responded_at=? WHERE id=?`).run(iso(now), open.id);
@@ -745,7 +766,7 @@ export function openTaskStore(db, { pendingEvent } = {}) {
     db.prepare(`UPDATE task_ledger SET status='cancelled', execution_kind='start', resume_item_id=NULL, context=NULL,
       admission_pending=0, claim_at=NULL, claim_expires=NULL, next_at=0, blocked_reason=NULL,
       abort_pending=?, updated_at=? WHERE id=?`).run(owed, iso(now), task.id);
-    return owed;
+    return { owed, closedItem: open !== undefined };
   }
 
   // Cancelling a parent cancels the work it started, in the same transaction that writes its own tombstone: a child left
@@ -757,6 +778,7 @@ export function openTaskStore(db, { pendingEvent } = {}) {
     const cancelled = [];
     const seen = new Set([task.id]);
     const queue = [task];
+    let closedItem = false;
     while (queue.length > 0) {
       const current = queue.shift();
       const session = sessionIdentity(current.task_session_id);
@@ -765,14 +787,15 @@ export function openTaskStore(db, { pendingEvent } = {}) {
         if (seen.has(child.id)) continue;
         seen.add(child.id);
         if (TERMINAL.has(child.status)) continue;
-        cancelRow(child, now);
+        // A descendant can hold the owner's Inbox turn just as the cancelled Task can: its item closes with the tombstone.
+        if (cancelRow(child, now).closedItem) closedItem = true;
         addEvent.run(child.id, child.scope, 'outcome',
           `Task “${child.title}” was cancelled with its parent Task.`, iso(now));
         cancelled.push(child.id);
         queue.push(child);
       }
     }
-    return cancelled;
+    return { cancelled, closedItem };
   }
 
   // The parent-outcome boundary: the child terminal an Orchestrator yields for, read through the ledger's own lineage and
@@ -865,7 +888,7 @@ export function openTaskStore(db, { pendingEvent } = {}) {
   // The child-wait boundary beside the ledger (the Orchestrator's yield on work it started). It shares this handle and its
   // writes are immediate transactions on the same file; the event lookup is injected because the parent-event API is a
   // separate slice.
-  const waits = createChildWaits({ db, pendingEvent });
+  const waits = createChildWaits({ db, pendingEvent, publisher });
 
   return {
     db,
@@ -1023,6 +1046,10 @@ export function openTaskStore(db, { pendingEvent } = {}) {
             review === undefined ? null : JSON.stringify(review), requiresPr ? 1 : 0,
             finishRequired ? 1 : 0, notBefore, createdAt, createdAt);
         const view = taskView(row.get(id), now);
+        // A new Task is a visible change of the owner's list and counts, whether it is a root or a child. `create` is the
+        // only place a row appears, so it is the only place this topic moves on creation - a replayed operation key returned
+        // above and bumps nothing.
+        publisher.bump(owner, TASKS_TOPIC);
         if (key) remember(key, id, 'create', view, now);
         return view;
       });
@@ -1162,6 +1189,9 @@ export function openTaskStore(db, { pendingEvent } = {}) {
           WHERE id=? AND status='queued' AND not_before<=?`)
           .run(executionId, now, now + CLAIM_LEASE_MS, fresh ? 0 : (next.attempts ?? 0), iso(now), next.id, now);
         if (changed.changes !== 1) return undefined;
+        // Queued -> running is what the Active list and the running count show, and it is the row's own recorded owner whose
+        // topic moves: the scheduler runs for every owner in this pod.
+        publisher.bump(next.owner, TASKS_TOPIC);
         return row.get(next.id);
       });
     },
@@ -1258,6 +1288,9 @@ export function openTaskStore(db, { pendingEvent } = {}) {
           db.prepare(`UPDATE task_ledger SET resume_item_id=NULL, execution_kind='start' WHERE id=? AND resume_item_id=?`)
             .run(taskId, itemId);
         }
+        // The admission is visible twice: the Task's own detail moves (a block cleared, an admission recorded) and, when it
+        // delivered an Inbox answer, that item's `deliveredAt` is stamped and the Inbox list changes with it.
+        publisher.bump(task.owner, itemId ? [TASKS_TOPIC, INBOX_TOPIC] : TASKS_TOPIC);
         return true;
       });
     },
@@ -1306,6 +1339,7 @@ export function openTaskStore(db, { pendingEvent } = {}) {
           admission_pending=0, context=NULL, claim_at=NULL, claim_expires=NULL, next_at=0, blocked_reason=NULL, updated_at=? WHERE id=?`)
           .run(plain(reason, MAX_NOTE), iso(now), taskId);
         addEvent.run(taskId, task.scope, 'outcome', `Task “${task.title}” failed: ${plain(reason, MAX_NOTE)}`, iso(now));
+        publisher.bump(task.owner, TASKS_TOPIC);
         return true;
       });
     },
@@ -1340,6 +1374,9 @@ export function openTaskStore(db, { pendingEvent } = {}) {
           .run(plain(reason, MAX_NOTE), withdraw ? 1 : 0, now + backoff, withdraw ? 1 : 0, withdraw ? 1 : 0, withdraw ? 1 : 0,
             withdraw ? 1 : 0, iso(now), taskId);
         if (first) addEvent.run(taskId, task.scope, 'blocked', `Task “${task.title}” is blocked: ${plain(reason, MAX_NOTE)}`, iso(now));
+        // A block the owner can read is a visible change; repeating the same reason only moves a local retry horizon (the
+        // scheduler's own bookkeeping) and is not announced, so a retrying block cannot become a per-tick frame.
+        if (first || withdraw) publisher.bump(task.owner, TASKS_TOPIC);
         return true;
       });
     },
@@ -1412,6 +1449,9 @@ export function openTaskStore(db, { pendingEvent } = {}) {
           ? `Task “${task.title}” is waiting for input: ${storedTitle.slice(0, MAX_NOTE)}`
           : `Task “${task.title}” submitted a report for review: ${storedTitle.slice(0, MAX_NOTE)}`;
         addEvent.run(taskId, task.scope, 'inbox', text, iso(now));
+        // One parked item is two visible things: the Task left the running list for "waiting for input", and the Inbox gained
+        // an open item with a badge count.
+        publisher.bump(task.owner, [TASKS_TOPIC, INBOX_TOPIC]);
         return remember(key, taskId, 'inbox', { itemId: id, status: 'open' }, now);
       });
     },
@@ -1433,6 +1473,9 @@ export function openTaskStore(db, { pendingEvent } = {}) {
         // site and the only one that runs when the child says nothing.
         db.prepare('UPDATE task_ledger SET claim_expires=?, updated_at=? WHERE id=? AND status=\'running\'')
           .run(now + CLAIM_LEASE_MS, iso(now), taskId);
+        // A progress note is part of the Task's detail; the lease renewal above is not. The owner does see the note, so
+        // this is a visible change.
+        publisher.bump(task.owner, TASKS_TOPIC);
         return remember(key, taskId, 'progress', { ok: true }, now);
       });
     },
@@ -1485,6 +1528,8 @@ export function openTaskStore(db, { pendingEvent } = {}) {
         db.prepare(`UPDATE task_ledger SET finish_accepted_at=?, finish_summary=?, handoff_evidence=?, blocked_reason=NULL,
           next_at=0, execution_kind='start', resume_item_id=NULL, updated_at=? WHERE id=?`)
           .run(iso(now), plain(summary, MAX_SUMMARY), evidence === undefined ? null : JSON.stringify(evidence), iso(now), taskId);
+        // The accepted finish is a visible boundary of the Task's own state (a replay returned above, and bumps nothing).
+        publisher.bump(task.owner, TASKS_TOPIC);
         return remember(key, taskId, 'finish', { accepted: true, ...(evidence && { evidence }) }, now);
       });
     },
@@ -1523,6 +1568,9 @@ export function openTaskStore(db, { pendingEvent } = {}) {
           updated_at=? WHERE id=?`).run(itemId, plain(context, MAX_CONTEXT), iso(now), task.id);
         addEvent.run(task.id, task.scope, 'response',
           `Task “${task.title}” received your ${status === 'declined' ? 'decline' : 'answer'} and is queued to resume.`, iso(now));
+        // The item closed (Inbox) and the Task is queued to resume on the same execution (Tasks). Both are visible, and a
+        // conflicting or repeated response returned above without reaching this line.
+        publisher.bump(task.owner, [TASKS_TOPIC, INBOX_TOPIC]);
         return receiptFor();
       });
     },
@@ -1541,6 +1589,7 @@ export function openTaskStore(db, { pendingEvent } = {}) {
         addEvent.run(taskId, task.scope, 'outcome',
           `Task “${task.title}” failed: its execution is no longer available.` +
           (record && record.response !== null ? ' Your response is saved in the Task.' : ''), iso(now));
+        publisher.bump(task.owner, TASKS_TOPIC);
         return true;
       });
     },
@@ -1561,14 +1610,18 @@ export function openTaskStore(db, { pendingEvent } = {}) {
         // A Task that never had an execution has nothing to abort, so it owes no debt. (The legacy `stop_pending` column is
         // not written again: `abort_pending` is the one fact this cancels, and nothing reads the other.) The claim lease
         // goes with the claim the cancellation ended: nothing may reclaim a row the owner has already stopped.
-        const owed = cancelRow(task, now);
+        const tombstone = cancelRow(task, now);
         addEvent.run(id, task.scope, 'outcome', `Task “${task.title}” was cancelled.`, iso(now));
         // The descendants commit with the parent's tombstone, so a child can never be started by a claim that reads a row
         // its parent has already stopped in the same file.
         const descendants = cancelDescendants(task, now);
+        // The tombstone is the visible terminal state of this Task and of every descendant it stopped; an Inbox item that
+        // closed with a tombstone is the Inbox's own change. Both topics move in this commit or the card outlives its badge.
+        publisher.bump(task.owner,
+          tombstone.closedItem || descendants.closedItem ? [TASKS_TOPIC, INBOX_TOPIC] : TASKS_TOPIC);
         return {
-          task: taskView(row.get(id), now), executionId: task.execution_id ?? null, abortPending: owed === 1,
-          ...(descendants.length > 0 && { descendants }),
+          task: taskView(row.get(id), now), executionId: task.execution_id ?? null, abortPending: tombstone.owed === 1,
+          ...(descendants.cancelled.length > 0 && { descendants: descendants.cancelled }),
         };
       });
     },
@@ -1584,10 +1637,18 @@ export function openTaskStore(db, { pendingEvent } = {}) {
     // `no_execution` are the definitive ones that can never be met again; anything else stays owed and is retried with a
     // local backoff. A definitive not-found is only ever recorded from Pi's own answer, never inferred from a caught error.
     dischargeAbort({ taskId, reason, now = Date.now() }) {
-      const changed = db.prepare(`UPDATE task_ledger SET abort_pending=0, stop_confirmed_at=?, abort_reason=?,
-        updated_at=? WHERE id=? AND status='cancelled' AND abort_pending=1`)
-        .run(iso(now), plain(reason, MAX_NOTE), iso(now), taskId);
-      return changed.changes === 1;
+      return transaction(() => {
+        const changed = db.prepare(`UPDATE task_ledger SET abort_pending=0, stop_confirmed_at=?, abort_reason=?,
+          updated_at=? WHERE id=? AND status='cancelled' AND abort_pending=1`)
+          .run(iso(now), plain(reason, MAX_NOTE), iso(now), taskId);
+        // Nothing was owed (a replay, or a row somebody else's discharge already confirmed): no write, no announcement.
+        if (changed.changes !== 1) return false;
+        // The detail the owner reads carries `abortPending` and `stopConfirmedAt`, so confirming the stop is a visible change
+        // of that detail even though the Task's status does not move.
+        const task = row.get(taskId);
+        if (task) publisher.bump(task.owner, TASKS_TOPIC);
+        return true;
+      });
     },
 
     // An abort that could not be completed yet stays owed; the retry is behind a local backoff so a dead conversation is
