@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isPrincipal } from './principal.mjs';
-import { QUESTIONS_TOPIC } from './workspace-events-contract.mjs';
+import { QUESTIONS_TOPIC, WORKER_WORKSPACE_TOPICS } from './worker-workspace-topics.mjs';
 import { bindRevisionPublisher, openRevisions } from './workspace-revisions.mjs';
 
 // Inbox questions belong to the agent's pod (design §2, §9/S1). This replaces `relay_inbox_questions`: the question's
@@ -112,7 +112,7 @@ export function openInboxStore(db, { feed } = {}) {
   const markAdmitted = db.prepare(`UPDATE inbox_continuations SET state='admitted' WHERE id=? AND state='pending'`);
   // The question store's revisions commit with the question they describe: one topic, `questions`, keyed by the owner the
   // question is scoped to. It is the same table the Task ledger writes, on this connection, so one reader sees both.
-  const publisher = bindRevisionPublisher(db, { revisions: openRevisions(db), feed });
+  const publisher = bindRevisionPublisher(db, { revisions: openRevisions(db, { topics: WORKER_WORKSPACE_TOPICS }), feed });
   const retryIntent = db.prepare(`UPDATE inbox_continuations SET attempts=?, next_at=? WHERE id=? AND state='pending'`);
   const intentOf = db.prepare('SELECT * FROM inbox_continuations WHERE id=?');
 

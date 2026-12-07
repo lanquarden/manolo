@@ -264,7 +264,7 @@ test("a hidden but running page issues nothing, and showing it again catches up 
 
   const { command, run, sessionId, requestsOf } = await workspaceChromium(t);
   await command("Network.setExtraHTTPHeaders", { headers: basic });
-  await command("Page.navigate", { url: `${base}/next-workspace/` });
+  await command("Page.navigate", { url: `${base}/` });
   await until(() => run(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`), "the workspace loaded");
   await run(`document.querySelector('#tasks-tab').click()`);
   await until(() => run(`document.body.innerText.includes('Hidden sample 1')`), "the seeded list");
@@ -359,7 +359,7 @@ test("an expanded Details pane on a hidden but running document reads nothing, a
 
   const { command, run, sessionId, requestsOf } = await workspaceChromium(t);
   await command("Network.setExtraHTTPHeaders", { headers: basic });
-  await command("Page.navigate", { url: `${base}/next-workspace/` });
+  await command("Page.navigate", { url: `${base}/` });
   await until(() => run(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`), "the workspace loaded");
   await run(`document.querySelector('#tasks-tab').click()`);
   await until(() => run(`document.body.innerText.includes('Running with details')`), "the running Task row");
@@ -459,7 +459,7 @@ test("a stale Inbox GET overtaken by a receipt cannot reopen the card, proven ag
   const { base } = relay;
   const { command, run, requestsOf, sessionId, intercept } = await workspaceChromium(t);
   await command("Network.setExtraHTTPHeaders", { headers: basic });
-  await command("Page.navigate", { url: `${base}/next-workspace/` });
+  await command("Page.navigate", { url: `${base}/` });
   await until(() => run(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`), "the workspace loaded");
   await run(`document.querySelector('#inbox-tab').click()`);
   const card = CARD_OF(`task:${target.itemId}`);
@@ -574,7 +574,7 @@ test("Chat questions and Task reports answer and decline, and a Chat receipt nev
   const { base } = relay;
   const { command, run, requestsOf, sessionId } = await workspaceChromium(t);
   await command("Network.setExtraHTTPHeaders", { headers: basic });
-  await command("Page.navigate", { url: `${base}/next-workspace/` });
+  await command("Page.navigate", { url: `${base}/` });
   await until(() => run(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`), "the workspace loaded");
   await run(`document.querySelector('#inbox-tab').click()`);
   await until(() => run(`Boolean(${CARD_OF(`chat:${chatAnswer.id}`)})`), "a Chat card");
@@ -651,7 +651,7 @@ test("an answer is recorded, and the Task it queues says queued - not running an
   const { base } = relay;
   const { command, run } = await workspaceChromium(t);
   await command("Network.setExtraHTTPHeaders", { headers: basic });
-  await command("Page.navigate", { url: `${base}/next-workspace/` });
+  await command("Page.navigate", { url: `${base}/` });
   await until(() => run(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`), "the workspace loaded");
   await run(`document.querySelector('#inbox-tab').click()`);
   const card = CARD_OF(`task:${waiting.itemId}`);
@@ -702,7 +702,7 @@ test("a lost receipt is verified rather than replayed, and mutates exactly once"
   const { base } = relay;
   const { command, run, requestsOf, sessionId, intercept } = await workspaceChromium(t);
   await command("Network.setExtraHTTPHeaders", { headers: basic });
-  await command("Page.navigate", { url: `${base}/next-workspace/` });
+  await command("Page.navigate", { url: `${base}/` });
   await until(() => run(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`), "the workspace loaded");
   await run(`document.querySelector('#inbox-tab').click()`);
   const card = CARD_OF(`task:${target.itemId}`);
@@ -803,7 +803,7 @@ test("drafts, focus, filter, selection and scroll survive a dirty refresh and a 
   await command("Network.setExtraHTTPHeaders", { headers: basic });
   // A viewport short enough that the list really overflows: a scroll position that cannot move proves nothing.
   await command("Emulation.setDeviceMetricsOverride", { width: 900, height: 420, deviceScaleFactor: 1, mobile: false });
-  await command("Page.navigate", { url: `${base}/next-workspace/` });
+  await command("Page.navigate", { url: `${base}/` });
   await until(() => run(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`), "the workspace loaded");
   await until(() => run(`document.querySelector('.workspace-shell')?.dataset.freshness === 'live'`), "live");
 
@@ -1055,7 +1055,7 @@ test("an empty workspace without a stream still polls on the bounded cadence, an
   const { command, run, sessionId, requestsOf } = await workspaceChromium(t);
   await command("Network.setExtraHTTPHeaders", { headers: basic });
   await command("Network.setBlockedURLs", { urls: ["*/api/workspace/events*"] });
-  await command("Page.navigate", { url: `${base}/next-workspace/` });
+  await command("Page.navigate", { url: `${base}/` });
   await until(() => run(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`), "the workspace loaded");
   const urls = () => requestsOf(sessionId).map(entry => entry.url);
   await run(`document.querySelector('#tasks-tab').click()`);
@@ -1140,7 +1140,7 @@ test("a notes-only invalidation costs one Inbox read and no counts read, and a h
   const { base, internal } = relay;
   const { command, run, requests, requestsOf, sessionId } = await workspaceChromium(t);
   await command("Network.setExtraHTTPHeaders", { headers: basic });
-  await command("Page.navigate", { url: `${base}/next-workspace/` });
+  await command("Page.navigate", { url: `${base}/` });
   await until(() => run(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`), "the workspace loaded");
   await run(`document.querySelector('#inbox-tab').click()`);
   const card = CARD_OF(`task:${waiting.itemId}`);
@@ -1214,7 +1214,7 @@ test("a receipt from the Tasks detail costs one detail GET, not two", {
   await tab.command("Network.setExtraHTTPHeaders", { headers: basic });
   await tab.command("Network.setBlockedURLs", { urls: ["*/api/workspace/events*"] });
   await tab.activate();
-  await tab.command("Page.navigate", { url: `${base}/next-workspace/` });
+  await tab.command("Page.navigate", { url: `${base}/` });
   await until(() => tab.run(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`), "the workspace loaded");
   await tab.run(`document.querySelector('#tasks-tab').click()`);
   await until(() => tab.run(`document.body.innerText.includes('Answer from the detail once')`), "the probe row");

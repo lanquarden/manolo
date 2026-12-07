@@ -44,12 +44,15 @@ function repository(t) {
 function upstream(t, workspace = false) {
   const { repo, git, commit, base } = repository(t);
   if (workspace) {
-    const style = join(repo, 'src/web/style.css');
-    writeFileSync(style, `${readFileSync(style, 'utf8')}\n/* approved UI-only release */\n`);
-    const ui = commit('UI-only change');
+    // A worker-releasable change: nothing the update control owns (the relay, the controls, the release tooling) moved,
+    // so this commit can be staged and activated in place. The UI is no longer a file under `src/` at all - it is a signed
+    // Next build - so this fixture no longer has to touch one to be releasable.
+    const runtime = join(repo, 'src/worker-runtime.mjs');
+    writeFileSync(runtime, `${readFileSync(runtime, 'utf8')}\n// release-shaped change\n`);
+    const release = commit('Worker-releasable change');
     const login = join(repo, 'src/relay-web/login.html');
     writeFileSync(login, `${readFileSync(login, 'utf8')}\n<!-- needs a relay deployment -->\n`);
-    return { repo, base, ui, relayChange: commit('Relay-owned login change') };
+    return { repo, base, release, relayChange: commit('Relay-owned login change') };
   }
   const workerRuntime = join(repo, 'src/worker-runtime.mjs');
   const before = readFileSync(workerRuntime, 'utf8');
@@ -225,14 +228,11 @@ test('in-place activation drains a real worker, preserves the turn, persists the
   assert.equal(await answer(rolled.port, 'rolled'), 'Fixture: image again');
 });
 
-test('a signed UI-only release switches and rolls back on the same relay and worker listener', { timeout: 35_000 }, async t => {
-  const { repo, base, ui, relayChange } = upstream(t, true);
+test('a signed Next release switches and rolls back at / on the same relay and worker listener', { timeout: 35_000 }, async t => {
+  const { repo, base, release, relayChange } = upstream(t, true);
   const { privateKey, publicKey } = generateKeyPairSync('ed25519');
   const uiKey = publicKey.export({ format: 'jwk' }).x;
   const root = temp(t);
-  const pem = join(root, 'signing.pem');
-  writeFileSync(pem, privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
-  const approve = revision => execFileSync(process.execPath, [join(app, 'tools/sign-workspace.mjs'), revision, pem], { cwd: repo, encoding: 'utf8' }).trim();
   const reservation = createServer().listen(0, '127.0.0.1');
   await once(reservation, 'listening');
   const { port } = reservation.address();
@@ -242,48 +242,72 @@ test('a signed UI-only release switches and rolls back on the same relay and wor
   const workerUrl = `http://127.0.0.1:${port}`;
   const password = 'test-workspace-password-is-long-enough';
   const { relay, url, authorization, get, logs } = await serve(t, { root, port, uiKey, password });
-  const stylePath = async () => {
-    const page = await get('/');
-    assert.equal(page.status, 200);
-    assert.match(page.headers.get('content-security-policy'), /script-src 'self'/);
-    const html = await page.text();
-    assert.match(html, /src="\/workspace\/[0-9a-f]{64}\/app\.js"/);
-    return /href="(\/workspace\/[0-9a-f]{64}\/style\.css)"/.exec(html)[1];
-  };
-  const oldPath = await stylePath();
-  assert.equal((await get(oldPath, false)).status, 401);
-  assert.equal((await fetch(`${workerUrl}/v1/workspace`)).status, 401);
-  assert.equal((await get('/v1/workspace')).status, 404);
 
-  const build = (revision, signed = true) => execFileSync(process.execPath,
-    [join(app, 'tools/workspace-artifact.mjs'), 'build', revision, ...(signed ? [pem] : [])], { cwd: repo, encoding: 'utf8' });
-  const signed = build(ui);
-  const incompatible = build(relayChange);
-  const activate = (revision, artifact) => request(store.socket, { action: 'ui-activate', revision, artifact });
-  await assert.rejects(activate(ui, JSON.parse(build(ui, false))), /manifest is not signed/);
-  await assert.rejects(activate(base, JSON.parse(signed)), /different commit/);
-  await assert.rejects(activate(relayChange, JSON.parse(incompatible)), /does not match the running backend/);
-  const tampered = JSON.parse(signed);
-  tampered.assets['style.css'] = Buffer.from('tampered').toString('base64');
-  await assert.rejects(activate(ui, tampered), /not approved/);
-  assert.equal(await stylePath(), oldPath);
+  // A source checkout with no image bundle and no selection has no page: `/` says so, on every read, and never falls back
+  // to a renderer that no longer exists.
+  const closedRoot = () => {
+    const page = get('/');
+    return page;
+  };
+  assert.equal((await closedRoot()).status, 503);
+  assert.equal(await (await closedRoot()).text(), 'Manolo workspace is unavailable. Refresh in a moment.');
+  // Sign-in and the API do not depend on there being a page.
+  assert.equal((await get('/login', false)).status, 200);
+  assert.equal((await get('/style.css', false)).status, 200);
+  assert.equal((await get('/api/session')).status, 200);
+
+  // The signed release itself: a next-v2 artifact whose backend is the one this checkout reports, signed by the key the
+  // relay and the worker both hold the public half of.
+  const { approveNextWorkspace, nextWorkspaceBundle } = await import('../src/workspace-release.mjs');
+  const { signWorkspaceManifest, workspaceBackendOnDisk } = await import('../src/workspace-artifact.mjs');
+  const revision = 'a'.repeat(40);
+  const page = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Manolo</title></head><body>` +
+    '<div id="root"></div><script src="/workspace-next/' + revision + '/_next/static/chunks/app.js"></script></body></html>';
+  const { id, ...bundle } = nextWorkspaceBundle(revision, {
+    'index.html': Buffer.from(page),
+    '_next/static/chunks/app.js': Buffer.from('self.release="approved";'),
+  });
+  const manifest = { format: bundle.format, revision, backend: workspaceBackendOnDisk(app), bundleId: id };
+  const artifact = {
+    ...bundle, manifest, approval: approveNextWorkspace(id, privateKey), signature: signWorkspaceManifest(manifest, privateKey),
+  };
+  const assetPath = `/workspace-next/${revision}/_next/static/chunks/app.js`;
+
+  // A release that changes the relay's own sign-in page is not something this control may stage, and an unsigned or
+  // foreign artifact is refused before it can reach an owner.
+  assert.throws(() => stageRelease(store, relayChange, repo), /normal deployment.*relay-web\/login.html/);
+  await assert.rejects(request(store.socket, { action: 'ui-activate', revision, artifact: { ...artifact, signature: undefined } }),
+    /Invalid Next workspace artifact shape/);
+  await assert.rejects(request(store.socket, { action: 'ui-activate', revision, artifact: { ...artifact, approval: approveNextWorkspace(id, generateKeyPairSync('ed25519').privateKey) } }),
+    /is not approved/);
+  assert.equal((await closedRoot()).status, 503, 'a refused activation did not change what `/` serves');
+  assert.equal((await control('status')).pid, initial.pid, 'refusals must not interrupt the worker');
 
   assert.equal((await turn(port, 'before-ui-switch', 'keep working')).code, 202);
-  const hot = execFileSync(process.execPath, [join(app, 'tools/manolo-update.mjs'), 'ui', 'activate', ui], {
-    env: { ...process.env, MANOLO_DATA_DIR: root }, input: signed, encoding: 'utf8',
-  });
-  assert.equal(JSON.parse(hot).active.revision, ui);
-  assert.equal((await control('status')).pid, initial.pid, 'UI switch must not restart the worker');
-  assert.equal((await control('status')).active, 'image', 'worker code must not switch with the UI');
+  const activated = await request(store.socket, { action: 'ui-activate', revision, artifact });
+  assert.equal(activated.active?.revision, revision);
+  assert.equal((await control('status')).pid, initial.pid, 'a UI switch must not restart the worker');
   assert.equal((await turn(port, 'before-ui-switch')).body.status, 'pending');
-  assert.equal((await turn(port, 'after-ui-switch', 'still accepting')).code, 202);
-  const previewPath = await stylePath();
-  assert.notEqual(previewPath, oldPath);
-  assert.match(await (await get(previewPath)).text(), /approved UI-only release/);
+
+  // The browser's own path now answers the release: the page at `/`, its chunk under the revision namespace, and the
+  // chunk still behind owner auth.
+  const live = await get('/');
+  assert.equal(live.status, 200, logs());
+  assert.match(live.headers.get('content-security-policy'), /script-src 'self'/);
+  assert.equal(await live.text(), page);
+  assert.equal((await get(assetPath, false)).status, 401);
+  assert.equal(await (await get(assetPath)).text(), 'self.release="approved";');
+  // The retired namespace is not revived by a release that used to be published there.
+  assert.equal((await get('/workspace/' + 'e'.repeat(64) + '/app.js')).status, 404);
+  assert.equal((await get('/app.js', false)).status, 401, 'the shell assets are gone with the shell');
+
   assert.equal((await control('ui-rollback')).active, 'bundled');
-  assert.equal(await stylePath(), oldPath);
+  assert.equal((await closedRoot()).status, 503, 'rollback returns to the image page, which this checkout does not have');
+  assert.equal((await get(assetPath)).status, 200, 'an already-open page can finish loading its release');
+  assert.equal(relay.exitCode, null, 'the original relay process is still serving requests');
   assert.equal((await control('status')).pid, initial.pid);
   assert.equal(await answer(port, 'before-ui-switch'), 'Fixture: keep working');
+  assert.equal(url.startsWith('http://127.0.0.1:'), true);
 
   const nextDir = process.env.MANOLO_SIGNED_NEXT_WORKSPACE_DIR;
   const nextRevision = process.env.MANOLO_SIGNED_NEXT_WORKSPACE_REVISION;
@@ -305,13 +329,13 @@ test('a signed UI-only release switches and rolls back on the same relay and wor
         ...(verb === 'activate' && { input: JSON.stringify(artifact) }),
       }));
 
-    assert.equal((await get('/next-workspace/')).status, 404);
+    assert.equal((await get('/')).status, 503, 'this checkout has no image bundle, and no release is selected yet');
     const longTurn = 'during-next-hotswitch';
     assert.equal((await turn(port, longTurn, 'keep this turn running')).code, 202);
     assert.equal(cli('activate', nextRevision).active.bundleId, id);
     assert.equal((await control('status')).pid, initial.pid);
     assert.equal((await turn(port, longTurn)).body.status, 'pending');
-    const page = await get('/next-workspace/');
+    const page = await get('/');
     assert.equal(page.status, 200, logs());
     assert.match(page.headers.get('content-security-policy'), /'sha256-/);
     assert.doesNotMatch(page.headers.get('content-security-policy'), /unsafe-inline|unsafe-eval/);
@@ -321,41 +345,35 @@ test('a signed UI-only release switches and rolls back on the same relay and wor
     assert.ok(asset, 'the built HTML uses this release’s versioned asset path');
     assert.equal((await get(asset)).status, 200);
     assert.equal((await get(asset, false)).status, 401);
-    assert.equal(await stylePath(), oldPath, 'Next must not replace the default legacy page');
 
     const { command, run, security } = await workspaceChromium(nextTest);
     await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
-    await command('Page.navigate', { url: `${url}/next-workspace/` });
+    await command('Page.navigate', { url: `${url}/` });
     const ready = await until(() => run(`document.querySelector('[data-testid="next-workspace-ready"]')?.innerText`),
       'the signed production export to hydrate and read the authenticated session');
     assert.match(ready, /Signed in as owner.*agent dev/);
     assert.deepEqual(security, [], 'the signed page must hydrate under the relay CSP');
 
     assert.equal(cli('rollback').active, 'bundled');
-    assert.equal((await get('/next-workspace/')).status, 404);
+    assert.equal((await get('/')).status, 503, 'rolling back to the image leaves a checkout with no page');
     assert.equal((await get(asset)).status, 200, 'an already-open page can finish loading its release');
-    assert.equal(await stylePath(), oldPath);
     assert.equal(relay.exitCode, null, 'the original relay process is still serving requests');
     assert.equal((await control('status')).pid, initial.pid);
     assert.equal(await answer(port, longTurn), 'Fixture: keep this turn running');
   });
 
+  // The worker release half of this control is unchanged: a relay-owned change still needs a deployment, and a
+  // release-shaped one still stages, activates in place and rolls back to the image.
   assert.throws(() => stageRelease(store, relayChange, repo), /normal deployment.*relay-web\/login.html/);
-  stageRelease(store, ui, repo);
-  await assert.rejects(control('activate', ui), /needs a workspace approval/);
-  await assert.rejects(control('activate', ui, approve(base)), /approval does not match/);
-  assert.equal((await control('status')).pid, initial.pid, 'refusals must not interrupt the worker');
-  const active = await control('activate', ui, approve(ui));
-  assert.equal(active.active, ui);
+  stageRelease(store, release, repo);
+  assert.equal((await control('status')).pid, initial.pid, 'staging alone does not restart the worker');
+  const active = await control('activate', release);
+  assert.equal(active.active, release);
   assert.equal(active.port, port);
-  const newPath = await stylePath();
-  assert.notEqual(newPath, oldPath);
-  assert.match(await (await get(newPath)).text(), /approved UI-only release/);
-  assert.doesNotMatch(await (await get(oldPath)).text(), /approved UI-only release/);
-  assert.doesNotMatch(await (await get('/style.css', false)).text(), /approved UI-only release/, 'login assets remain on the relay');
+  // A worker switch never restarts the relay, and it never changes what `/` is: the page is the UI selection's, not the
+  // worker's.
+  assert.equal(relay.exitCode, null);
   assert.equal((await control('rollback', 'image')).active, 'image');
-  assert.equal(await stylePath(), oldPath, 'the existing relay serves the baked UI after rollback');
-  assert.equal((await control('activate', ui)).active, ui, 'approval follows the asset bytes and survives rollback');
 });
 
 // The delegated workspace read is what lets the pod change in place: the browser asks this relay, this relay asks the
@@ -410,10 +428,20 @@ test('an in-place switch of the delegated workspace implementation keeps one rel
   // An implementation-only change is exactly what the compatibility fingerprint leaves out, so a UI signed for the image
   // is still this worker's UI and still activates without a new approval.
   assert.equal((await control('ui-status')).backend, fingerprint);
-  const pem = join(root, 'delegated-signing.pem');
-  writeFileSync(pem, privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
-  const signed = JSON.parse(execFileSync(process.execPath,
-    [join(app, 'tools/workspace-artifact.mjs'), 'build', base, pem], { cwd: repo, encoding: 'utf8' }));
+  // A signed Next release for a revision on this worker: the manifest names this worker's backend, which an
+  // implementation-only change leaves alone, so the release activates without a redeploy.
+  const { approveNextWorkspace, nextWorkspaceBundle } = await import('../src/workspace-release.mjs');
+  const { signWorkspaceManifest } = await import('../src/workspace-artifact.mjs');
+  const page = `<!doctype html><html><body><div id="root"></div>` +
+    `<script src="/workspace-next/${base}/_next/static/chunks/app.js"></script></body></html>`;
+  const { id, ...bundle } = nextWorkspaceBundle(base, {
+    'index.html': Buffer.from(page),
+    '_next/static/chunks/app.js': Buffer.from('void 0;'),
+  });
+  const manifest = { format: bundle.format, revision: base, backend: fingerprint, bundleId: id };
+  const signed = {
+    ...bundle, manifest, approval: approveNextWorkspace(id, privateKey), signature: signWorkspaceManifest(manifest, privateKey),
+  };
   const activated = await request(store.socket, { action: 'ui-activate', revision: base, artifact: signed });
   assert.equal(activated.backend, fingerprint);
   assert.equal(activated.active?.revision, base, 'a UI signed for the image is compatible with the switched worker');

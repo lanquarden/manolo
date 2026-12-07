@@ -1,22 +1,18 @@
 #!/usr/bin/env node
-// Packages the workspace UI for the signed artifact path: either the six legacy shell files from the git revision, or a
-// built Next.js static export (`NEXT_WORKSPACE_REVISION=<sha> npm --prefix web run build`) named by `--next`.
+// Packages the workspace UI for the signed artifact path: a built Next.js static export
+// (`NEXT_WORKSPACE_REVISION=<sha> npm --prefix web run build`) named by `--next`.
 //
-// The legacy output is unchanged, byte for byte, because a deployed worker still verifies the v1 bundle and its approval.
-// The Next output is a v2 artifact: the bundle names its own format and revision, its assets are keyed by export-relative
-// path (`index.html`, `_next/static/chunks/<chunk>.js`), and the page inside addresses them at
-// `/workspace-next/<revision>/...`, so a bundle can never be served under another revision's URLs.
+// The output is a v2 artifact: the bundle names its own format and revision, its assets are keyed by export-relative path
+// (`index.html`, `_next/static/chunks/<chunk>.js`), and the page inside addresses them at `/workspace-next/<revision>/...`,
+// so a bundle can never be served under another revision's URLs. There is no other format to build.
 import { execFileSync } from 'node:child_process';
 import { createPrivateKey } from 'node:crypto';
 import { lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import {
-  WORKSPACE_LEGACY_ARTIFACT_LIMIT, WORKSPACE_NEXT_ARTIFACT_LIMIT, WORKSPACE_REVISION, signWorkspaceManifest,
-  workspaceBackend,
+  WORKSPACE_NEXT_ARTIFACT_LIMIT, WORKSPACE_REVISION, signWorkspaceManifest, workspaceBackend,
 } from '../src/workspace-artifact.mjs';
-import {
-  NEXT_WORKSPACE_LIMITS, approveNextWorkspace, approveWorkspace, nextWorkspaceBundle, workspaceBundle,
-} from '../src/workspace-release.mjs';
+import { NEXT_WORKSPACE_LIMITS, approveNextWorkspace, nextWorkspaceBundle } from '../src/workspace-release.mjs';
 
 const NEXT_ASSET_NAMESPACE = '/workspace-next';
 const NEXT_ASSET_DIR = '_next/static/';
@@ -26,7 +22,7 @@ const SCRIPT = /<script\b([^>]*)>/gi;
 const TAG = /<(script|link)\b([^>]*)>/gi;
 const attribute = (name, attributes) => new RegExp(`\\b${name}\\s*=\\s*["']([^"']*)["']`, "i").exec(attributes)?.[1];
 
-const USAGE = 'Usage: node tools/workspace-artifact.mjs build <full-commit-sha> [private-key-file] [--next <export-dir>]';
+const USAGE = 'Usage: node tools/workspace-artifact.mjs build <full-commit-sha> [private-key-file] --next <export-dir>';
 
 const escape = (value) => value.replace(/[/\\^$*+?.()|[\]{}]/g, '\\$&');
 // Every absolute path into one namespace. Built per call: a shared `/g` regex carries `lastIndex` between uses.
@@ -48,6 +44,9 @@ function parseArgs(argv) {
     options.next = value;
     index += 1;
   }
+  // A Next static export is the only input this tool packages, so the directory is named every time rather than defaulted
+  // to a path a caller might not have rebuilt.
+  if (options.next === undefined) throw new Error(`--next is required\n${USAGE}`);
   return options;
 }
 
@@ -191,7 +190,7 @@ function nextArtifact(revision, files, backend, key) {
   const artifact = { ...bundle, manifest };
   if (key === undefined) return artifact;
   // `signWorkspaceManifest` signs the v2 message for a `format: 'next-v2'` manifest, and `approveNextWorkspace` uses its
-  // own domain, so a v2 approval cannot be replayed as a v1 one or the other way round.
+  // own domain over the bundle id, so the two signatures cannot be swapped for one another.
   artifact.approval = approveNextWorkspace(id, key);
   artifact.signature = signWorkspaceManifest(manifest, key);
   return artifact;
@@ -207,26 +206,9 @@ function main(argv = process.argv.slice(2)) {
   const paths = git('ls-tree', '-r', '-z', '--name-only', revision, '--', 'src').toString('utf8').split('\0');
   const key = keyFile === undefined ? undefined : createPrivateKey(readFileSync(keyFile));
 
-  let output;
-  if (options.next === undefined) {
-    // The legacy shell bundle, unchanged: same six files, same v1 manifest and approval.
-    const { id, assets } = workspaceBundle(name => read(`src/web/${name}`));
-    const manifest = { revision, backend: workspaceBackend(paths, read), bundleId: id };
-    const artifact = { manifest, assets };
-    if (key !== undefined) {
-      artifact.approval = approveWorkspace(id, key);
-      artifact.signature = signWorkspaceManifest(manifest, key);
-    }
-    output = `${JSON.stringify(artifact)}\n`;
-  } else {
-    const files = readNextExport(options.next, revision);
-    output = `${JSON.stringify(nextArtifact(revision, files, workspaceBackend(paths, read), key))}\n`;
-  }
-
-  // Each format keeps its own cap: a legacy artifact is still bounded by the 512 KiB bundle it always had, so a rollout
-  // in front of an image that predates v2 cannot be handed something it would reject for the wrong reason.
-  const limit = options.next === undefined ? WORKSPACE_LEGACY_ARTIFACT_LIMIT : WORKSPACE_NEXT_ARTIFACT_LIMIT;
-  if (Buffer.byteLength(output) > limit) throw new Error('Workspace artifact is too large.');
+  const files = readNextExport(options.next, revision);
+  const output = `${JSON.stringify(nextArtifact(revision, files, workspaceBackend(paths, read), key))}\n`;
+  if (Buffer.byteLength(output) > WORKSPACE_NEXT_ARTIFACT_LIMIT) throw new Error('Workspace artifact is too large.');
   process.stdout.write(output);
 }
 

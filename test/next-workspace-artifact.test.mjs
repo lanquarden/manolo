@@ -5,18 +5,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
-  openWorkspaceSelection, signWorkspaceManifest, WORKSPACE_ARTIFACT_LIMIT, WORKSPACE_LEGACY_ARTIFACT_LIMIT,
-  WORKSPACE_NEXT_ARTIFACT_LIMIT, WORKSPACE_REVISION,
+  openWorkspaceSelection, signWorkspaceManifest, WORKSPACE_ARTIFACT_LIMIT, WORKSPACE_NEXT_ARTIFACT_LIMIT,
+  WORKSPACE_REVISION,
 } from '../src/workspace-artifact.mjs';
 import {
-  approveNextWorkspace, approvedNextWorkspace, approveWorkspace, approvedWorkspace, WORKSPACE_NEXT_LIMITS,
-  nextWorkspaceBundle, nextWorkspaceType, verifyNextWorkspace, verifyWorkspace, workspaceBundle,
-  WORKSPACE_NEXT_FORMAT, WORKSPACE_NEXT_WIRE_LIMIT, WORKSPACE_WIRE_LIMIT,
+  approveNextWorkspace, approvedNextWorkspace, WORKSPACE_NEXT_LIMITS,
+  nextWorkspaceBundle, nextWorkspaceType, verifyNextWorkspace,
+  WORKSPACE_NEXT_FORMAT, WORKSPACE_NEXT_WIRE_LIMIT,
 } from '../src/workspace-release.mjs';
 
-// These tests pin the signed Next workspace format as a strict superset of the legacy one: the same key, the same
-// detached-approval idea and the same selection file, with a format string that separates the two everywhere it
-// matters - the wire shape, the bundle id preimage, the approval domain and the artifact manifest signature.
+// These tests pin the one signed workspace format there is. The v1 shell bundle - six fixed names, a formatless manifest and
+// a `manolo-workspace-v1` approval - was removed with the legacy renderer, so the negative cases below are the whole v1
+// story: nothing formatless is an artifact, a selection or a page.
 
 const REVISION = 'a'.repeat(40);
 const OTHER_REVISION = 'b'.repeat(40);
@@ -29,16 +29,6 @@ const nextFiles = (overrides = {}) => ({
     '<script src="/_next/static/chunks/main.js"></script>'),
   '_next/static/chunks/main.js': Buffer.from('self.__next_f=self.__next_f||[];'),
   '_next/static/css/app.css': Buffer.from('body{color:#eee}'),
-  ...overrides,
-});
-
-const legacyFiles = (overrides = {}) => ({
-  'index.html': Buffer.from('<script src="/app.js"></script>'),
-  'style.css': Buffer.from('body{}'),
-  'theme.js': Buffer.from('theme'),
-  'app.js': Buffer.from('app'),
-  'markdown.mjs': Buffer.from('markdown'),
-  'pending-turn.mjs': Buffer.from('pending'),
   ...overrides,
 });
 
@@ -58,38 +48,22 @@ const nextArtifact = (revision, files, backend, privateKey) => {
   };
 };
 
-const legacyArtifact = (revision, backend, privateKey, files = legacyFiles()) => {
-  const { id, assets } = workspaceBundle(name => files[name]);
-  const manifest = { revision, backend, bundleId: id };
-  return { manifest, assets, approval: approveWorkspace(id, privateKey), signature: signWorkspaceManifest(manifest, privateKey) };
-};
-
 async function openSelection(t, publicKey, backend = BACKEND) {
   const dir = await mkdtemp(join(tmpdir(), 'manolo-workspace-selection-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   return { dir, selection: openWorkspaceSelection(dir, backend, publicKey) };
 }
 
-test('the legacy bundle, approval and verification are unchanged byte for byte', () => {
-  const { privateKey, publicKey } = keypair();
-  const baked = workspaceBundle();
-  assert.equal(Object.keys(baked.assets).length, 6);
-  const { id, files } = verifyWorkspace(baked, baked.id);
-  assert.equal(id, baked.id);
-  assert.deepEqual(Object.keys(files).sort(), Object.keys(baked.assets).sort());
-
-  const approval = approveWorkspace(baked.id, privateKey);
-  assert.equal(approval.length, 86);
-  assert.equal(approvedWorkspace(baked.id, approval, publicKey), true);
-  assert.equal(approvedWorkspace(REVISION, approval, publicKey), false);
-  // A v1 manifest still signs the formatless preimage, and a v2 manifest with the same triple signs different bytes.
+test('a formatless artifact is not an artifact: the v1 shape has no way in', () => {
+  const { privateKey } = keypair();
+  // The v1 manifest signed the formatless preimage, and its approval lived in the `manolo-workspace-v1` domain. Both are
+  // gone: a manifest without a format is no longer signable, so no v1 artifact can be produced at all.
   const manifest = { revision: REVISION, backend: BACKEND, bundleId: 'e'.repeat(64) };
-  const v1 = signWorkspaceManifest(manifest, privateKey);
-  const v2 = signWorkspaceManifest({ format: WORKSPACE_NEXT_FORMAT, ...manifest }, privateKey);
-  assert.notEqual(v1, v2);
-  assert.equal(v1.length, 86);
-  assert.equal(v2.length, 86);
-  assert.throws(() => signWorkspaceManifest({ format: 'next-v1', ...manifest }, privateKey), /Unsupported workspace artifact format/);
+  assert.throws(() => signWorkspaceManifest(manifest, privateKey), /Invalid workspace artifact manifest/);
+  assert.throws(() => signWorkspaceManifest({ format: 'legacy-v1', ...manifest }, privateKey), /Unsupported workspace artifact format/);
+  // And a Next manifest signs exactly the v2 message, which is a different preimage from anything v1 ever signed.
+  const signed = signWorkspaceManifest({ format: WORKSPACE_NEXT_FORMAT, ...manifest }, privateKey);
+  assert.equal(signed.length, 86);
 });
 
 test('a Next bundle round-trips through its id and its detached approval', () => {
@@ -156,17 +130,20 @@ test('the id binds the bytes, the revision and the format, so none can be swappe
   assert.throws(() => verifyNextWorkspace({ ...wire, revision: REVISION.toUpperCase() }, publicKey), /not for a full commit SHA/);
 });
 
-test('a legacy approval is not a Next approval and the reverse also fails', () => {
+test('a v1-shaped selection is refused rather than read as a page', () => {
   const { privateKey, publicKey } = keypair();
   const bundle = nextWorkspaceBundle(REVISION, nextFiles());
   const wire = nextWire(bundle, privateKey);
-  // The legacy signature domain is `manolo-workspace-v1`; reusing its bytes on the Next wire must not verify.
-  assert.equal(approvedNextWorkspace(bundle.id, approveWorkspace(bundle.id, privateKey), publicKey), false);
-  assert.throws(() => verifyNextWorkspace({ ...wire, approval: approveWorkspace(bundle.id, privateKey) }, publicKey), /is not approved/);
-  // And a Next approval is not a legacy approval for the same legacy bundle id.
-  const legacy = workspaceBundle();
-  const nextApproval = approveNextWorkspace(legacy.id, privateKey);
-  assert.throws(() => verifyWorkspace({ assets: legacy.assets, approval: nextApproval }, undefined, publicKey), /not approved/);
+  // A format string the contract does not define is refused, not treated as the old format.
+  assert.throws(() => verifyNextWorkspace({ ...wire, format: 'legacy-v1' }, publicKey), /Unsupported Next workspace bundle format/);
+  // A body with no format at all is not a Next wire either: the shape check runs first, so a v1 `{assets, approval}` pair
+  // can never be handed to a Next verifier and accepted for lack of a field.
+  assert.throws(() => verifyNextWorkspace({ assets: bundle.assets, approval: wire.approval }, publicKey),
+    /Invalid Next workspace bundle shape/);
+  // The approval domain is the bundle id, so an approval minted for anything else does not verify here.
+  assert.equal(approvedNextWorkspace(bundle.id, approveNextWorkspace(bundle.id, privateKey), publicKey), true);
+  assert.throws(() => verifyNextWorkspace({ ...wire, approval: approveNextWorkspace('f'.repeat(64), privateKey) }, publicKey),
+    /is not approved/);
 });
 
 test('asset paths and types are the export allowlist, not whatever a bundle names', () => {
@@ -210,7 +187,6 @@ test('asset paths and types are the export allowlist, not whatever a bundle name
 
 test('the file count, per-file, total and wire budgets are finite and enforced before decoding', () => {
   assert.deepEqual(WORKSPACE_NEXT_LIMITS, { files: 128, fileBytes: 1024 * 1024, totalBytes: 3 * 1024 * 1024 });
-  assert.ok(WORKSPACE_NEXT_WIRE_LIMIT > WORKSPACE_WIRE_LIMIT);
   const many = Object.fromEntries(Array.from({ length: 127 }, (_, index) => [`_next/static/chunks/${index}.js`, Buffer.from('x')]));
   assert.equal(Object.keys(nextWorkspaceBundle(REVISION, { 'index.html': Buffer.from('x'), ...many }).assets).length, 128);
   assert.throws(() => nextWorkspaceBundle(REVISION, nextFiles({
@@ -246,35 +222,28 @@ test('the file count, per-file, total and wire budgets are finite and enforced b
     /does not match the expected id|is not approved/);
 });
 
-test('the legacy 512 KiB limit still holds while the Next format accepts a larger bundle', () => {
+test('the Next format accepts a bundle far larger than the retired shell could carry', () => {
   const { privateKey, publicKey } = keypair();
   const large = Buffer.alloc(600 * 1024, 0x61);
-  assert.throws(() => workspaceBundle(name => name === 'index.html' ? large : legacyFiles()[name]), /too large/);
   const bundle = nextWorkspaceBundle(REVISION, nextFiles({ '_next/static/chunks/main.js': large }));
   assert.equal(verifyNextWorkspace(nextWire(bundle, privateKey), publicKey).files['_next/static/chunks/main.js'].length, large.length);
-  assert.ok(Buffer.byteLength(JSON.stringify(bundle.assets)) > WORKSPACE_WIRE_LIMIT);
   assert.ok(Buffer.byteLength(JSON.stringify(bundle.assets)) < WORKSPACE_NEXT_WIRE_LIMIT);
-  // The artifact caps follow the formats: the legacy cap is unchanged and the control channel is sized by the larger.
-  assert.equal(WORKSPACE_LEGACY_ARTIFACT_LIMIT, WORKSPACE_WIRE_LIMIT + 2048);
+  // The control channel is sized by that wire, and the artifact cap sits above it: one cap, one format.
   assert.equal(WORKSPACE_ARTIFACT_LIMIT, WORKSPACE_NEXT_ARTIFACT_LIMIT);
   assert.ok(WORKSPACE_ARTIFACT_LIMIT > WORKSPACE_NEXT_WIRE_LIMIT);
   assert.ok(WORKSPACE_REVISION.test(REVISION));
 });
 
-test('a formatless artifact still activates and serves exactly its old two-field body', async t => {
+test('a formatless artifact cannot be activated at all', async t => {
   const { privateKey, publicKey } = keypair();
   const { selection } = await openSelection(t, publicKey);
-  const artifact = legacyArtifact(REVISION, BACKEND, privateKey);
+  const bundle = nextWorkspaceBundle(REVISION, nextFiles());
+  // The old two-field envelope the v1 control channel forwarded. Without a format there is nothing to check it against, so
+  // the selection refuses it instead of guessing it is the retired format.
+  assert.throws(() => selection.activate({ assets: bundle.assets, approval: approveNextWorkspace(bundle.id, privateKey) }, REVISION),
+    /Legacy workspace artifacts are retired/);
   assert.deepEqual(selection.status(), { active: 'bundled', previous: 'bundled' });
   assert.equal(selection.serve(), undefined);
-  const status = selection.activate(artifact, REVISION);
-  assert.deepEqual(status.active, { revision: REVISION, backend: BACKEND, bundleId: artifact.manifest.bundleId });
-  const served = selection.serve();
-  assert.deepEqual(Object.keys(served).sort(), ['approval', 'assets']);
-  assert.equal(served.format, undefined);
-  assert.equal(served.revision, undefined);
-  assert.deepEqual(served.assets, artifact.assets);
-  assert.equal(served.approval, artifact.approval);
 });
 
 test('a Next artifact activates and serve forwards format, revision, bytes and approval', async t => {
@@ -296,39 +265,41 @@ test('a Next artifact activates and serve forwards format, revision, bytes and a
   for (const [name, body] of Object.entries(files)) assert.deepEqual(decoded[name], body);
 });
 
-test('activate and rollback keep a formatless and a Next artifact for one revision distinct', async t => {
+test('activate and rollback keep one revision distinct, and the selection survives a restart', async t => {
   const { privateKey, publicKey } = keypair();
   const { dir, selection } = await openSelection(t, publicKey);
-  const legacy = legacyArtifact(REVISION, BACKEND, privateKey);
-  const next = nextArtifact(REVISION, nextFiles(), BACKEND, privateKey);
-  assert.notEqual(legacy.manifest.bundleId, next.manifest.bundleId, 'the same revision must have distinct bundle ids');
+  const first = nextArtifact(REVISION, nextFiles({ '_next/static/css/app.css': Buffer.from('body{color:red}') }), BACKEND, privateKey);
+  const second = nextArtifact(OTHER_REVISION, nextFiles(), BACKEND, privateKey);
+  assert.notEqual(first.manifest.bundleId, second.manifest.bundleId);
 
-  assert.equal(selection.activate(legacy, REVISION).active.bundleId, legacy.manifest.bundleId);
-  // Same revision, different format: the Next artifact replaces the formatless one and becomes rollback's target.
-  const switched = selection.activate(next, REVISION);
-  assert.equal(switched.active.format, WORKSPACE_NEXT_FORMAT);
-  assert.equal(switched.active.bundleId, next.manifest.bundleId);
-  assert.deepEqual(switched.previous, { revision: REVISION, backend: BACKEND, bundleId: legacy.manifest.bundleId });
-  assert.equal(selection.serve().format, WORKSPACE_NEXT_FORMAT);
+  assert.deepEqual(selection.activate(first, REVISION).active, {
+    format: WORKSPACE_NEXT_FORMAT, revision: REVISION, backend: BACKEND, bundleId: first.manifest.bundleId,
+  });
+  const switched = selection.activate(second, OTHER_REVISION);
+  assert.deepEqual(switched.previous, { format: WORKSPACE_NEXT_FORMAT, revision: REVISION, backend: BACKEND, bundleId: first.manifest.bundleId });
+  assert.equal(selection.serve().assets['_next/static/css/app.css'], second.assets['_next/static/css/app.css']);
   // Re-activating the identical artifact is a no-op: the rollback target does not change.
-  assert.deepEqual(selection.activate(next, REVISION).previous, switched.previous);
+  assert.deepEqual(selection.activate(second, OTHER_REVISION).previous, switched.previous);
 
   const back = selection.rollback();
-  assert.deepEqual(back.active, { revision: REVISION, backend: BACKEND, bundleId: legacy.manifest.bundleId });
-  assert.equal(back.previous.format, WORKSPACE_NEXT_FORMAT);
-  const served = selection.serve();
-  assert.deepEqual(Object.keys(served).sort(), ['approval', 'assets']);
-  assert.deepEqual(served.assets, legacy.assets);
+  assert.deepEqual(back.active, { format: WORKSPACE_NEXT_FORMAT, revision: REVISION, backend: BACKEND, bundleId: first.manifest.bundleId });
+  assert.equal(back.previous.revision, OTHER_REVISION);
+  assert.deepEqual(selection.serve().assets, first.assets);
 
   const forward = selection.rollback();
-  assert.equal(forward.active.format, WORKSPACE_NEXT_FORMAT);
-  assert.deepEqual(forward.active.bundleId, next.manifest.bundleId);
+  assert.equal(forward.active.revision, OTHER_REVISION);
   assert.equal(selection.serve().format, WORKSPACE_NEXT_FORMAT);
 
   // The selection file is the only state, and it survives a restart of the reader.
   const reopened = openWorkspaceSelection(dir, BACKEND, publicKey);
-  assert.equal(reopened.status().active.format, WORKSPACE_NEXT_FORMAT);
-  assert.deepEqual(reopened.serve().assets, next.assets);
+  assert.equal(reopened.status().active.revision, OTHER_REVISION);
+  assert.deepEqual(reopened.serve().assets, second.assets);
+
+  // A formatless entry in the persisted file is not a selection either: the reader drops it rather than serving it.
+  const path = join(dir, `workspace-preview-${BACKEND}.json`);
+  const stored = JSON.parse(await readFile(path, 'utf8'));
+  await writeFile(path, JSON.stringify({ active: { ...stored.active, format: undefined }, previous: stored.previous }));
+  assert.equal(openWorkspaceSelection(dir, BACKEND, publicKey).serve(), undefined);
 });
 
 test('a v2 artifact must be signed, for this commit, for this backend and for these exact bytes', async t => {
@@ -349,9 +320,12 @@ test('a v2 artifact must be signed, for this commit, for this backend and for th
   assert.throws(() => openWorkspaceSelection(dir, BACKEND, otherPublic).activate(artifact, REVISION),
     /not signed by the configured key/);
 
-  // A v2 manifest signed over the formatless preimage is not a v2 manifest signature.
-  const crossSigned = { ...artifact, signature: signWorkspaceManifest({ revision: REVISION, backend: BACKEND, bundleId: artifact.manifest.bundleId }, privateKey) };
-  assert.throws(() => selection.activate(crossSigned, REVISION), /not signed by the configured key/);
+  // A v1 preimage cannot be signed at all any more, so there is no cross-domain signature an artifact could carry: the
+  // manifest must name the one format the control channel has, and every other name is refused at signing time.
+  assert.throws(() => signWorkspaceManifest(
+    { revision: REVISION, backend: BACKEND, bundleId: artifact.manifest.bundleId }, privateKey), /Invalid workspace artifact manifest/);
+  assert.throws(() => signWorkspaceManifest({ format: 'legacy-v1', revision: REVISION, backend: BACKEND,
+    bundleId: artifact.manifest.bundleId }, privateKey), /Unsupported workspace artifact format/);
 
   // Altered bytes keep the signature but break the id, so the manifest no longer describes the artifact.
   const tampered = { ...artifact, assets: { ...artifact.assets, '_next/static/chunks/main.js': Buffer.from('evil()').toString('base64') } };
@@ -377,13 +351,9 @@ test('a v2 artifact must be signed, for this commit, for this backend and for th
   const { signature, ...unsigned } = artifact;
   assert.throws(() => selection.activate(unsigned, REVISION), /Invalid Next workspace artifact shape/);
   assert.throws(() => selection.activate({ ...artifact, revision: OTHER_REVISION }, REVISION), /different commit/);
-  // A formatless artifact may not smuggle a format into its manifest: that preimage would be ambiguous.
-  const smuggled = legacyArtifact(REVISION, BACKEND, privateKey);
-  assert.throws(() => selection.activate({ ...smuggled, manifest: { ...smuggled.manifest, format: WORKSPACE_NEXT_FORMAT } }, REVISION),
-    /Invalid workspace artifact shape/);
-  // The legacy artifact itself is still refused without its signature, with its original message.
-  assert.throws(() => selection.activate({ manifest: smuggled.manifest, assets: smuggled.assets }, REVISION),
-    /not signed by the configured key/);
+  // A v1-shaped envelope - assets and an approval, no format - is not this artifact, whatever it carries.
+  assert.throws(() => selection.activate({ manifest: { revision: REVISION, backend: BACKEND, bundleId: artifact.manifest.bundleId },
+    assets: artifact.assets }, REVISION), /Legacy workspace artifacts are retired/);
 
   // None of the refusals changed the active selection.
   assert.deepEqual(selection.status(), { active: 'bundled', previous: 'bundled' });

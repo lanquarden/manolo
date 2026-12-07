@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   DEGRADED_COUNTS_POLL_MS, DEGRADED_INBOX_POLL_MS, DEGRADED_TASKS_POLL_MS, DIRTY_WINDOW_MS, EVENT_TOPICS,
-  MAX_EVENT_BYTES, createWorkspaceFreshness, parseEventFrame, readEventStream,
+  EVENT_TOPIC_NAME, MAX_EVENT_BYTES, MAX_EVENT_TOPICS, createWorkspaceFreshness, parseEventFrame, readEventStream,
 } from '../web/features/workspace/events.ts';
 
 // The browser's freshness state machine, driven without a browser: an injected clock, an injected stream and an injected
@@ -118,11 +118,15 @@ test('frames are small, typed and validated; anything else is undefined', () => 
   assert.deepEqual(parseEventFrame('{"v":1,"type":"reset","reason":"rotate"}'), { type: 'reset', reason: 'rotate' });
   assert.deepEqual(parseEventFrame('{"v":1,"type":"ready","epoch":"epoch-abc12345","revisions":{"tasks":3}}'),
     { type: 'ready', epoch: 'epoch-abc12345', revisions: { tasks: 3, inbox: 0, questions: 0, notes: 0 } });
-  assert.deepEqual(parseEventFrame('{"v":1,"type":"dirty","topics":["notes","tasks"],"revisions":{"tasks":4}}'),
+  // A dirty frame may only name topics its own vector carries, so the four-topic shape is spelled out here in full.
+  assert.deepEqual(
+    parseEventFrame('{"v":1,"type":"dirty","topics":["notes","tasks"],"revisions":{"tasks":4,"inbox":0,"questions":0,"notes":0}}'),
     { type: 'dirty', topics: ['tasks', 'notes'], revisions: { tasks: 4, inbox: 0, questions: 0, notes: 0 } });
   for (const refused of [
     '', '{}', '{"v":2,"type":"ready","epoch":"epoch-abc12345","revisions":{}}',
     '{"v":1,"type":"payload"}', '{"v":1,"type":"dirty","topics":[],"revisions":{}}',
+    // A topic the frame's vector does not carry has no revision to compare, so the frame is refused rather than read.
+    '{"v":1,"type":"dirty","topics":["notes","tasks"],"revisions":{"tasks":4}}',
     '{"v":1,"type":"dirty","topics":["secrets"],"revisions":{}}',
     '{"v":1,"type":"ready","epoch":"short","revisions":{}}',
     '{"v":1,"type":"ready","epoch":"epoch-abc12345","revisions":{"tasks":-1}}',
@@ -133,12 +137,79 @@ test('frames are small, typed and validated; anything else is undefined', () => 
   assert.deepEqual(EVENT_TOPICS, ['tasks', 'inbox', 'questions', 'notes']);
 });
 
+test('the wire vocabulary is generic: unknown topics are validated and then ignored by a build that does not render them', () => {
+  // Any process may carry a valid topic name beside this build's four; the reader keeps the coordinates it renders and drops
+  // the rest, so nothing downstream ever names a topic it has no consumer for. No header, no negotiation, no second parser.
+  assert.deepEqual(
+    parseEventFrame('{"v":1,"type":"ready","epoch":"epoch-abc12345","revisions":{"tasks":3,"runtimes":2,"notes":1}}'),
+    { type: 'ready', epoch: 'epoch-abc12345', revisions: { tasks: 3, inbox: 0, questions: 0, notes: 1 } });
+
+  // A dirty frame whose every name is unknown to this build is a *valid* frame - "something else moved, not you" - with an
+  // empty topic list for this build. It is not a frame the reader does not speak, so it neither resets nor degrades the tab.
+  assert.deepEqual(
+    parseEventFrame('{"v":1,"type":"dirty","topics":["runtimes"],"revisions":{"tasks":3,"runtimes":2}}'),
+    { type: 'dirty', topics: [], revisions: { tasks: 3, inbox: 0, questions: 0, notes: 0 } });
+
+  // Mixed: the known names survive in vocabulary order, the unknown one does not.
+  assert.deepEqual(
+    parseEventFrame('{"v":1,"type":"dirty","topics":["runtimes","inbox","tasks"],"revisions":{"tasks":4,"inbox":1,"runtimes":2}}'),
+    { type: 'dirty', topics: ['tasks', 'inbox'], revisions: { tasks: 4, inbox: 1, questions: 0, notes: 0 } });
+
+  // The vector is read for *every* name: a vector of unknown topics still reports the known topics it carries, so a known
+  // revision the sender did not flag is one the coordinator's own diff catches.
+  assert.deepEqual(
+    parseEventFrame('{"v":1,"type":"dirty","topics":["runtimes"],"revisions":{"runtimes":7}}').revisions,
+    { tasks: 0, inbox: 0, questions: 0, notes: 0 });
+
+  // The envelope's bound is sixteen names, and a frame at the bound is still a frame.
+  const names = Array.from({ length: MAX_EVENT_TOPICS }, (_, at) => `topic-${at}`);
+  const atBound = parseEventFrame(JSON.stringify({
+    v: 1, type: 'dirty', topics: names.slice(0, 3),
+    revisions: Object.fromEntries(names.map((name, at) => [name, at])),
+  }));
+  assert.equal(atBound.type, 'dirty', 'sixteen names is the bound, not over it');
+  assert.deepEqual(atBound.topics, [], 'and none of them is a topic this build renders');
+  assert.equal(MAX_EVENT_TOPICS, 16);
+  assert.equal(EVENT_TOPIC_NAME.test('a'.repeat(24)), true, 'the longest name the shape allows');
+  assert.equal(EVENT_TOPIC_NAME.test('a'.repeat(25)), false);
+});
+
+test('the generic envelope still refuses a malformed name, number, count, duplicate or unlisted dirty topic', () => {
+  const refused = [
+    // A name the wire shape does not allow: capitalised, a leading digit, an underscore, empty, or over 24 characters.
+    '{"v":1,"type":"ready","epoch":"epoch-abc12345","revisions":{"Tasks":1}}',
+    '{"v":1,"type":"ready","epoch":"epoch-abc12345","revisions":{"1tasks":1}}',
+    '{"v":1,"type":"ready","epoch":"epoch-abc12345","revisions":{"_tasks":1}}',
+    '{"v":1,"type":"ready","epoch":"epoch-abc12345","revisions":{"":1}}',
+    `{"v":1,"type":"ready","epoch":"epoch-abc12345","revisions":{"${'a'.repeat(25)}":1}}`,
+    // Names that are JavaScript prototype hazards rather than coordinates.
+    '{"v":1,"type":"ready","epoch":"epoch-abc12345","revisions":{"constructor":1}}',
+    '{"v":1,"type":"ready","epoch":"epoch-abc12345","revisions":{"prototype":1}}',
+    // A value that is not a revision: fractional, negative, a string, a null - under a known name and an unknown one alike.
+    '{"v":1,"type":"ready","epoch":"epoch-abc12345","revisions":{"runtimes":1.5}}',
+    '{"v":1,"type":"ready","epoch":"epoch-abc12345","revisions":{"runtimes":-1}}',
+    '{"v":1,"type":"ready","epoch":"epoch-abc12345","revisions":{"runtimes":"2"}}',
+    '{"v":1,"type":"ready","epoch":"epoch-abc12345","revisions":{"runtimes":null}}',
+    '{"v":1,"type":"dirty","topics":["tasks"],"revisions":{"tasks":1,"runtimes":1.5}}',
+    // More names than the envelope may carry.
+    JSON.stringify({
+      v: 1, type: 'ready', epoch: 'epoch-abc12345',
+      revisions: Object.fromEntries(Array.from({ length: MAX_EVENT_TOPICS + 1 }, (_, at) => [`topic-${at}`, 1])),
+    }),
+    // A dirty name the same frame's vector does not carry, a duplicate name, and a list element that is not a string.
+    '{"v":1,"type":"dirty","topics":["runtimes"],"revisions":{"tasks":3}}',
+    '{"v":1,"type":"dirty","topics":["runtimes","runtimes"],"revisions":{"runtimes":2}}',
+    '{"v":1,"type":"dirty","topics":[1],"revisions":{"tasks":2}}',
+  ];
+  for (const frame of refused) assert.equal(parseEventFrame(frame), undefined, frame.slice(0, 48));
+});
+
 test('the SSE reader yields frames and drops an unparsable event as undefined', async () => {
   const stream = new ReadableStream({
     start(controller) {
       const encoder = new TextEncoder();
       controller.enqueue(encoder.encode('event: ready\ndata: {"v":1,"type":"ready","epoch":"epoch-abc12345","revisions":{"tasks":2}}\n\n'));
-      controller.enqueue(encoder.encode(': a comment is not a frame\nevent: dirty\ndata: {"v":1,"type":"dirty","topics":["inbox"],"revisions":{}}\n\n'));
+      controller.enqueue(encoder.encode(': a comment is not a frame\nevent: dirty\ndata: {"v":1,"type":"dirty","topics":["inbox"],"revisions":{"inbox":1}}\n\n'));
       controller.close();
     },
   });
@@ -146,7 +217,7 @@ test('the SSE reader yields frames and drops an unparsable event as undefined', 
   await readEventStream(stream, frame => seen.push(frame));
   assert.equal(seen.length, 2);
   assert.equal(seen[0].type, 'ready');
-  assert.deepEqual(seen[1], { type: 'dirty', topics: ['inbox'], revisions: { tasks: 0, inbox: 0, questions: 0, notes: 0 } });
+  assert.deepEqual(seen[1], { type: 'dirty', topics: ['inbox'], revisions: { tasks: 0, inbox: 1, questions: 0, notes: 0 } });
   // An unparsable event is a frame the reader does not speak, and the caller degrades on it.
   await readEventStream(new ReadableStream({
     start(controller) {
@@ -840,4 +911,111 @@ test('a retry rung defers to a batch that is already armed, so one window costs 
   assert.equal(coordinator.healthy(), true, 'an applied batch covers the vector, so the tab is live');
   assert.deepEqual(baselines, ['ready'], 'and no baseline was ever read twice for the same handshake');
   coordinator.stop();
+});
+
+// ---- Slice D: the wire's vocabulary is generic; this build's vocabulary is not.
+
+test('an unknown-topic-only dirty frame is not a read, a loss or a degradation, and the heartbeat keeps the tab live', async () => {
+  const run = harness();
+  // These frames go through the real parser, so what is asserted is both halves: what the wire may carry, and what a tab does
+  // with the part of it that it kept.
+  const feed = (text, at = 0) => {
+    const parsed = parseEventFrame(text);
+    assert.notEqual(parsed, undefined, `the frame under test parses: ${text.slice(0, 48)}`);
+    run.streams[at].onFrame(parsed);
+  };
+  run.coordinator.start();
+  await run.clock.advance(0);
+  feed('{"v":1,"type":"ready","epoch":"epoch-abc12345","revisions":{"tasks":1,"runtimes":3}}');
+  await run.clock.advance(0);
+  assert.equal(run.coordinator.healthy(), true);
+  assert.deepEqual(run.baselines, ['ready'], 'the handshake reads the four topics it renders');
+
+  // A change to a topic this build has no consumer for: a valid frame, and no read, no baseline, no debt, no degradation. The
+  // tab is not behind on anything it renders.
+  feed('{"v":1,"type":"dirty","topics":["runtimes"],"revisions":{"tasks":1,"runtimes":4}}');
+  await run.clock.advance(DIRTY_WINDOW_MS);
+  assert.deepEqual(run.dirty, [], 'a topic with no consumer here costs no read');
+  assert.deepEqual(run.baselines, ['ready'], 'and it is not the reset a baseline would answer');
+  assert.equal(run.coordinator.state(), 'live', 'and it is not a degradation');
+  assert.equal(run.attempts(), 1, 'and the stream it arrived on is the same one');
+
+  // The heartbeat keeps arriving, and the tab stays live with nothing owed behind it.
+  for (let beat = 0; beat < 3; beat += 1) {
+    await run.clock.advance(10_000);
+    feed('{"v":1,"type":"ping"}');
+  }
+  assert.equal(run.coordinator.healthy(), true, 'unknown-topic frames did not end the stream, and the heartbeat keeps it live');
+  assert.deepEqual(run.dirty, []);
+  assert.deepEqual(run.baselines, ['ready']);
+
+  // Mixed: the unknown name is still ignored, and the known revision beside it is read - once, and only that topic.
+  feed('{"v":1,"type":"dirty","topics":["runtimes","inbox"],"revisions":{"tasks":1,"inbox":1,"runtimes":5}}');
+  await run.clock.advance(DIRTY_WINDOW_MS);
+  assert.deepEqual(run.dirty, [['inbox']], 'the known topic is read, the unknown one is not guessed at');
+
+  // A known revision the frame did not name is still caught, because what moved is the difference and not the flags: an
+  // unknown-only frame that carries a moved `tasks` cannot fold it into the cursor unread.
+  feed('{"v":1,"type":"dirty","topics":["runtimes"],"revisions":{"tasks":2,"inbox":1,"runtimes":6}}');
+  await run.clock.advance(DIRTY_WINDOW_MS);
+  assert.deepEqual(run.dirty.at(-1), ['tasks'], 'a known change is read even when the frame named only an unknown topic');
+
+  // An unknown topic's own number going backwards is not this build's discontinuity: it has no coordinate here, so the vector
+  // this tab renders is unchanged. Nothing is read, nothing is discarded, and the tab stays live.
+  feed('{"v":1,"type":"dirty","topics":["runtimes"],"revisions":{"tasks":2,"inbox":1,"runtimes":0}}');
+  await run.clock.advance(DIRTY_WINDOW_MS);
+  assert.equal(run.dirty.length, 2, 'an unknown topic that went back to zero costs nothing');
+  assert.equal(run.coordinator.healthy(), true);
+
+  // The cursor is intact, so the rotation that follows still reports the vector this tab applied and costs no read at all.
+  run.streams[0].reset('rotate');
+  run.streams[0].end();
+  await run.clock.advance(0);
+  await run.clock.advance(60);
+  assert.equal(run.attempts(), 2, 'a planned close reattaches at once');
+  feed('{"v":1,"type":"ready","epoch":"epoch-abc12345","revisions":{"tasks":2,"inbox":1,"runtimes":9}}', 1);
+  await run.clock.advance(0);
+  assert.deepEqual(run.baselines, ['ready'], 'an unchanged rotation after unknown-topic frames still costs no read');
+  assert.equal(run.coordinator.healthy(), true);
+
+  // A known revision going backwards is caught whatever the frame named: the difference is computed on the vector this tab
+  // renders, so "the sender did not mention it" cannot hide a discontinuity either.
+  feed('{"v":1,"type":"dirty","topics":["runtimes"],"revisions":{"tasks":1,"inbox":1,"runtimes":10}}', 1);
+  await run.clock.advance(DIRTY_WINDOW_MS);
+  assert.deepEqual(run.dirty.at(-1), ['tasks', 'inbox', 'questions', 'notes'],
+    'a known revision that regressed is read as a discontinuity, not as an unknown-topic frame');
+  run.coordinator.stop();
+});
+
+test('a frame the generic envelope cannot validate is a reset, not an empty frame', async () => {
+  const run = harness();
+  run.coordinator.start();
+  await run.clock.advance(0);
+  run.streams[0].ready({ tasks: 1 });
+  await run.clock.advance(0);
+  assert.equal(run.coordinator.healthy(), true);
+
+  // The parser refuses each of these, so what reaches the coordinator is `undefined`: "not a frame I speak". None of them may
+  // be read as "nothing moved" - that is the failure this guards.
+  for (const text of [
+    '{"v":1,"type":"dirty","topics":["runtimes","runtimes"],"revisions":{"runtimes":2}}',
+    '{"v":1,"type":"dirty","topics":["Runtimes"],"revisions":{"Runtimes":2}}',
+    '{"v":1,"type":"dirty","topics":["runtimes"],"revisions":{"runtimes":1.5}}',
+    '{"v":1,"type":"dirty","topics":["secrets"],"revisions":{"tasks":1}}',
+  ]) {
+    assert.equal(parseEventFrame(text), undefined, text.slice(0, 48));
+  }
+  run.streams[0].onFrame(parseEventFrame('{"v":1,"type":"dirty","topics":["secrets"],"revisions":{"tasks":1}}'));
+  await run.clock.advance(0);
+  assert.equal(run.states.at(-1), 'degraded', 'a frame this build does not speak degrades the tab');
+  assert.deepEqual(run.dirty, [], 'and it reads no topic: a refused frame is not a diff');
+  assert.deepEqual(run.baselines, ['ready'], 'the cursor was discarded, so the read belongs to the next handshake');
+  assert.equal(run.streams[0].signal.aborted, true, 'and the attempt was ended');
+  await run.clock.advance(1_000);
+  assert.equal(run.attempts(), 2, 'it reattaches on the failure ladder, not at a rotation');
+  run.streams[1].ready({ tasks: 1 });
+  await run.clock.advance(0);
+  assert.deepEqual(run.baselines, ['ready', 'reset'], 'and the handshake after a discarded cursor reads once');
+  assert.equal(run.coordinator.healthy(), true);
+  run.coordinator.stop();
 });

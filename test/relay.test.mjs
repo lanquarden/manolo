@@ -10,6 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { test } from 'node:test';
 import { openRelayStore } from '../src/relay-store.mjs';
+import { nextExport } from '../fixtures/next-workspace.mjs';
 import { RELAY_ENV, workerEnv } from '../fixtures/admission.mjs';
 
 const cwd = new URL('../', import.meta.url);
@@ -306,8 +307,12 @@ test('real relay and Pi worker processes: message recovery, private routing, web
       assert.deepEqual(sent, []);
     } finally { await stranger.stop(); }
   }
+  // `/` is the Next page and nothing else: a relay with no image bundle and no signed selection has no page at all, so
+  // this fixture supplies the demo export the source checkout uses. Nothing else about the relay's posture changes.
+  const ui = await nextExport(t);
   const launchRelay = (port = 0, firstRun = false) => start(t, 'relay', {
     ...env, MANOLO_RELAY_CONFIG: configPath, MANOLO_DATA_DIR: join(root, 'relay'),
+    MANOLO_DEMO: '1', MANOLO_NEXT_WORKSPACE_DIR: ui,
     ...(xmppService ? {
       ...xmppEnv, MANOLO_TELEGRAM_MODE: 'xmpp', MANOLO_XMPP_JID: 'manolo@localhost/relay',
       MANOLO_XMPP_PEER: 'telegram@localhost/bridge', MANOLO_XMPP_PASSWORD: 'fixture-relay-password',
