@@ -1,34 +1,33 @@
 "use client";
 
-// Tasks: the durable queue, grouped by state and blueprint, with a separately filtered and paged History and a detail view
-// that can answer the Task's inbox item or cancel the Task.
+// Tasks: one scope at a time (Active or History), a compact filter bar, the compact Quick-view rows, and the selected Task
+// beside the list at wide widths / drilled in on a phone.
 //
-// Active and History are read together but stored apart to preserve two properties:
-//   - terminal traffic can never crowd active work out of the view, because the ledger filters and pages History itself;
-//   - a background poll must never replace the History pages the owner already loaded. A poll merges the fresh first page
-//     in front of the loaded rows and keeps the cursor at the end of them, so "Load more" still appends what it should.
+// What this file owns: selection, the list and detail reads, paging and the freshness machinery. It does not own row or
+// detail presentation (`task-row.tsx`, `task-detail.tsx`) or the projections' parsing (`model.ts`).
 //
-// No modal confirms a cancellation and none is invented here: the button is the confirmation, and the status line says what
-// the ledger did (including a worker stop that is still owed). A notice or a link into a Task is the shell's concern; this
-// panel owns its list and detail only.
+// Freshness is unchanged from main: the workspace's event stream is the cadence while it is healthy, a hidden pane or
+// document reads nothing, and only a degraded stream falls back to the bounded 5 s poll. Selecting a running Task keeps the
+// existing 1 s lean detail read, and the Execution disclosure keeps its own 4 s transcript read only while it is open. No
+// new polling, no per-row reader and no read on opening a Quick view.
+//
+// Active filtering is the documented fallback: the ledger sends the first 100 active rows unfiltered and has no active
+// cursor, so Status and Blueprint narrow those loaded rows and text matches the loaded titles (the input names that
+// honestly). History keeps the server's own filter and paging. The hierarchy, Kind, Parent and child counts need the
+// design's API changes A1-A3 and are not invented here.
 
-import { ChevronRight, RefreshCwIcon } from "lucide-react";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { StatusCue } from "@/components/status-cue";
+import { RefreshCwIcon } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { TaskDetailView } from "@/features/tasks/task-detail";
-import { TaskMeta } from "@/features/tasks/task-meta";
+import { TaskRow } from "@/features/tasks/task-row";
 import { requestTaskList } from "@/features/tasks/task-list";
 import {
-  blueprintLabel,
+  filterActiveTasks,
   parseTaskDetail,
-  sameTaskRow,
-  taskGroup,
-  taskSummaryMeta,
   TASK_ID,
-  TASK_STATUS_LABEL,
+  type ActiveTaskStatus,
   type TaskDetail,
-  type TaskGroup,
   type TaskList,
   type TaskSummary,
   type TranscriptEntry,
@@ -39,6 +38,7 @@ import { DEGRADED_TASKS_POLL_MS, type WorkspaceEventFeed } from "@/features/work
 import { documentVisible, useDocumentVisible } from "@/features/workspace/visibility";
 import { isSignInExpired, SIGN_IN_EXPIRED, workspaceRequest } from "@/lib/workspace-api";
 import { failure, requestStatus } from "@/features/tasks/failure";
+import { cn } from "@/lib/utils";
 
 const TASKS_PATH = "/api/tasks";
 // The list itself prefers the Next workspace's own Tasks route (`features/tasks/task-list.ts`); a Task's detail, its
@@ -46,126 +46,130 @@ const TASKS_PATH = "/api/tasks";
 const RUNNING_DETAIL_POLL_MS = 1000;
 const TEXT_FILTER_DEBOUNCE_MS = 250;
 
+type Scope = "active" | "history";
+type HistoryStatus = "history" | "done" | "failed" | "cancelled";
+
 // The ledger's own History filters, in its order. "Finished" is every terminal Task.
-const HISTORY_STATUSES = [
+const HISTORY_STATUSES: readonly { value: HistoryStatus; label: string }[] = [
   { value: "history", label: "Finished" },
   { value: "done", label: "Done" },
   { value: "failed", label: "Failed" },
   { value: "cancelled", label: "Cancelled" },
-] as const;
-type HistoryStatus = (typeof HISTORY_STATUSES)[number]["value"];
+];
 
-const ACTIVE_GROUPS: readonly TaskGroup[] = ["scheduled", "queued", "running", "waiting"];
+// Active narrows the loaded rows. Queued excludes scheduled because Scheduled is its own option here, Running includes a
+// blocked running Task, and Waiting covers both wait reasons.
+const ACTIVE_STATUSES: readonly { value: ActiveTaskStatus; label: string }[] = [
+  { value: "all", label: "All active" },
+  { value: "queued", label: "Queued" },
+  { value: "scheduled", label: "Scheduled" },
+  { value: "running", label: "Running" },
+  { value: "waiting", label: "Waiting" },
+];
 
-const GROUP_LABEL: Record<TaskGroup, string> = {
-  scheduled: "Scheduled",
-  queued: "Queued",
-  running: "Running",
-  waiting: "Waiting for input",
-};
+const CONTROL_CLASS =
+  "h-9 min-w-0 rounded-md border border-input bg-transparent px-2 text-sm text-foreground outline-none placeholder:text-muted-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50 max-[47rem]:h-[44px] dark:bg-input/30";
+const SCOPE_BUTTON_CLASS =
+  "min-h-9 min-w-16 border-b-2 px-2 text-sm font-medium outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 max-[47rem]:min-h-[44px]";
+const LINK_BUTTON_CLASS =
+  "rounded-sm text-left text-xs font-medium text-primary underline-offset-4 outline-none hover:underline focus-visible:ring-[3px] focus-visible:ring-ring/50";
 
-const SELECT_CLASS =
-  "h-8 rounded-md border border-input bg-transparent px-2 text-sm text-foreground outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30";
-const INPUT_CLASS =
-  "h-8 w-44 rounded-md border border-input bg-transparent px-2 text-sm text-foreground outline-none placeholder:text-muted-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30";
-const ROW_LINK_CLASS =
-  "w-fit rounded-sm text-left text-sm font-medium underline-offset-4 outline-none hover:underline focus-visible:ring-[3px] focus-visible:ring-ring/50";
-// The summary line of a compact row: one line, so a long title truncates instead of wrapping the list.
-const ROW_SUMMARY_CLASS =
-  "flex min-w-0 cursor-pointer list-none items-center gap-1.5 rounded px-1.5 py-1 text-sm outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden";
-
-// An active Task keeps the shape it had - a title button that opens it, then the ledger's meta lines - and gains the status
-// mark every other row shows.
-const TaskRow = memo(
-  function TaskRow({ task, onOpen }: { task: TaskSummary; onOpen: (id: string) => void }) {
-    return (
-      <li className="flex min-w-0 flex-col gap-1">
-        <span className="flex min-w-0 items-center gap-1.5">
-          <StatusCue status={task.status} />
-          <button className={ROW_LINK_CLASS} onClick={() => onOpen(task.id)} type="button">
-            {task.title}
-          </button>
-        </span>
-        <TaskMeta task={task} />
-      </li>
-    );
-  },
-  (previous, next) => previous.onOpen === next.onOpen && sameTaskRow(previous.task, next.task)
-);
-
-// One History Task: a single summary line by default, with the ledger's meta lines and the way into the Task behind the
-// native disclosure. `<details>` is the keyboard-accessible control the browser already implements, so there is no second
-// toggle to keep in sync. Opening it reads nothing: the detailed transcript still needs its own click in the detail view.
-const HistoryRow = memo(
-  function HistoryRow({ task, onOpen }: { task: TaskSummary; onOpen: (id: string) => void }) {
-    const meta = taskSummaryMeta(task);
-    return (
-      <li className="min-w-0">
-        <details className="task-row group/row min-w-0 rounded border" data-task-id={task.id}>
-          <summary className={ROW_SUMMARY_CLASS}>
-            <ChevronRight
-              aria-hidden="true"
-              className="size-3 shrink-0 text-muted-foreground group-open/row:rotate-90"
-            />
-            <StatusCue status={task.status} />
-            <span className="min-w-0 flex-1 truncate font-medium">{task.title}</span>
-            {/* The state word survives a phone; the Blueprint and the date yield to the title there. */}
-            <span className="shrink-0 text-xs text-muted-foreground">{TASK_STATUS_LABEL[task.status] ?? "Unknown"}</span>
-            {meta ? (
-              <span className="hidden shrink-0 text-xs text-muted-foreground sm:inline">{`· ${meta}`}</span>
-            ) : null}
-          </summary>
-          <div className="flex min-w-0 flex-col gap-1.5 px-2 pb-2">
-            <TaskMeta task={task} />
-            <div>
-              <Button onClick={() => onOpen(task.id)} size="xs" type="button" variant="outline">
-                View task
-              </Button>
-            </div>
-          </div>
-        </details>
-      </li>
-    );
-  },
-  (previous, next) => previous.onOpen === next.onOpen && sameTaskRow(previous.task, next.task)
-);
-
-// How one read is applied. `paging` is a background poll extending pages the owner already loaded.
-type ListMode = { append: boolean; paging: boolean };
+// How one read is applied. `paging` is a background poll extending pages the owner already loaded, and `query` is the
+// query string that read answers: applied pages remember which query they belong to, so a poll can only extend pages that
+// answer the query on screen. `generation` is the query *transition* that read answers, so pages also remember which time
+// the owner asked for their query: A -> B -> A is one query string twice and two different answers.
+type ListMode = { append: boolean; paging: boolean; query: string; generation: number };
 type ListOutcome = { list: TaskList } | { error: unknown };
+
+// One append, and the transition it was offered for. "Loading…" is what the pane shows while the append belonging to the
+// transition *on screen* is unanswered: an append asked for before a query change is aborted by that change, and a
+// completion can only ever clear the record it owns (the same compare-and-swap the review attempts use in
+// `features/review/drafts.tsx`).
+type AppendRequest = { query: string; generation: number; attempt: number };
+
+// One cancellation, and the Task it belongs to. The owner can select another Task - or cancel in it - while a POST is in
+// flight, so the pending state, the notice and the focus the ending brings are all bound to the attempt that started them
+// and never to "the detail this pane happens to show".
+type CancelAttempt = { taskId: string; attempt: number };
 
 export function TasksPanel({
   initialTaskId, visible = true, events,
 }: { initialTaskId?: string; visible?: boolean; events?: WorkspaceEventFeed } = {}) {
   const [active, setActive] = useState<TaskSummary[] | undefined>(undefined);
   const [history, setHistory] = useState<TaskSummary[] | undefined>(undefined);
-  const [historyCursor, setHistoryCursor] = useState<string | undefined>(undefined);
+  // The History cursor, and the query it was read with. A cursor answers exactly one query: while the query on screen is
+  // not its own, the control that would ask with it is not offered - so a query that changed while this pane was hidden
+  // needs no effect to clear anything, and no read may reuse the old cursor. It also answers exactly one *transition* of
+  // that query (`generation` below): pages loaded before the owner asked for something else belong to the query they were
+  // read for, however the string comes back.
+  const [historyPage, setHistoryPage] = useState<{ query: string; generation: number; cursor?: string } | undefined>(undefined);
   const [blueprints, setBlueprints] = useState<string[]>([]);
   const [listError, setListError] = useState("");
-  const [statusFilter, setStatusFilter] = useState<HistoryStatus>("history");
-  const [blueprintFilter, setBlueprintFilter] = useState("");
-  const [textFilter, setTextFilter] = useState("");
-  const [appliedText, setAppliedText] = useState("");
-  const [loadingMore, setLoadingMore] = useState(false);
+  // The append in flight, if any. What the Load more control shows is derived from this record *and* the transition on
+  // screen, so a query change stops offering the previous append's progress without waiting for it to answer.
+  const [appendRequest, setAppendRequest] = useState<AppendRequest | undefined>(undefined);
+
+  // The two scopes keep their own filter snapshots, so switching scope never silently changes the other one's query.
+  const [scope, setScope] = useState<Scope>("active");
+  const [activeStatus, setActiveStatus] = useState<ActiveTaskStatus>("all");
+  const [activeBlueprint, setActiveBlueprint] = useState("");
+  const [activeText, setActiveText] = useState("");
+  const [appliedActiveText, setAppliedActiveText] = useState("");
+  const [historyStatus, setHistoryStatus] = useState<HistoryStatus>("history");
+  const [historyBlueprint, setHistoryBlueprint] = useState("");
+  const [historyText, setHistoryText] = useState("");
+  const [appliedHistoryText, setAppliedHistoryText] = useState("");
 
   const [selectedId, setSelectedId] = useState<string | undefined>(initialTaskId);
   const [detail, setDetail] = useState<TaskDetail | undefined>(undefined);
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
   const [detailStatus, setDetailStatus] = useState("");
   const [detailReadError, setDetailReadError] = useState("");
-  const [canceling, setCanceling] = useState(false);
+  // Cancellation state, per Task: the attempt in flight and the notice each Task's last attempt left. A receipt or a
+  // refusal is read on the Task it was pressed on and on no other one.
+  const [cancelPending, setCancelPending] = useState<CancelAttempt | undefined>(undefined);
+  const [cancelNotices, setCancelNotices] = useState<Record<string, string>>({});
 
   // Request ordering: the newest read wins, so a slow page cannot overwrite a newer filter or a background poll.
   const listSeq = useRef(0);
   const detailSeq = useRef(0);
   // Whether History holds appended pages, which a background poll must extend rather than replace.
   const paged = useRef(false);
+  // The query the pages in History were read with. A poll may only extend pages that answer the query on screen; pages from
+  // an older query are replaced, never merged, and their cursor is never reused.
+  const pagesQuery = useRef<string | undefined>(undefined);
+  // The append in flight, and its own controller: the query transition ends the append it was offered for, so the read that
+  // answers a query nobody is showing is not left to settle (or to time out) behind the control it holds.
+  const appendRequestRef = useRef<AppendRequest | undefined>(undefined);
+  const appendSeq = useRef(0);
+  const appendAbort = useRef<AbortController | null>(null);
+  const cancelPendingRef = useRef<CancelAttempt | undefined>(undefined);
+  const cancelSeq = useRef(0);
+  // Which transition of the query on screen this pane is on. A cursor is a position in one answer to one query, so it is
+  // only offered - and an append only issued - while the pages holding it were read for this transition. Without it,
+  // A -> B -> A with both first pages still in flight hands back the cursor A had before B, and its append outranks the
+  // fresh page. The count is state because the render decides what to offer; the ref is the same number for the reads
+  // dispatched from a handler or an effect, which must not change `loadTasks`' identity.
+  const [queryGeneration, setQueryGeneration] = useState(0);
+  const queryGenerationRef = useRef(0);
+  const pagesGeneration = useRef<number | undefined>(undefined);
   // The cursor the next page is asked from. It is a ref so appending does not change `loadTasks`' identity and re-trigger
   // the filter effect, which would replace the pages the owner just loaded.
   const cursorRef = useRef<string | undefined>(undefined);
   const selectedIdRef = useRef<string | undefined>(undefined);
   const headingRef = useRef<HTMLHeadingElement | null>(null);
   const refreshRef = useRef<HTMLButtonElement | null>(null);
+  // Returning from the detail puts focus back on the row's title opener when it is still shown, and falls back to Refresh.
+  const titleRefs = useRef(new Map<string, HTMLButtonElement>());
+  const returnFocusId = useRef<string | undefined>(undefined);
+  const returnFocusPending = useRef(false);
+  // Set when a row holding focus is removed from the list, so the removal can hand focus on rather than lose it.
+  const rowFocusLost = useRef(false);
+  // The row whose own control last held focus inside the list. React detaches a removed row's ref once its element is out of
+  // the document, so the removal is recognised by this id rather than by asking the browser where focus went.
+  const focusedRow = useRef<string | undefined>(undefined);
+  const listScrollRef = useRef<HTMLDivElement | null>(null);
+  const savedScroll = useRef(0);
   // Whether this pane is the one the owner is looking at **and** the document is on screen, readable from a promise
   // continuation that started while both were true. A pane is not a page: the owner's tab selection survives a switch to
   // another tab, so a panel that asked only about its own pane still ran its fallback tick behind a hidden document - the
@@ -273,7 +277,7 @@ export function TasksPanel({
         return false;
       }
     },
-    [applyDetail, beginReviewRead, endReviewRead, ended]
+    [applyDetail, beginReviewRead, ended, endReviewRead]
   );
 
   // Only watch tool output on the visible, selected Task. Refresh a queued/waiting Task from the list poll until it runs.
@@ -328,7 +332,8 @@ export function TasksPanel({
           setHistory(undefined);
           paged.current = false;
           cursorRef.current = undefined;
-          setHistoryCursor(undefined);
+          pagesQuery.current = undefined;
+          setHistoryPage(undefined);
           // The detail has nothing left to read either. The pane stays open with the reason, as the legacy workspace does.
           if (selectedIdRef.current) {
             setDetail(undefined);
@@ -350,14 +355,15 @@ export function TasksPanel({
       if (!mode.paging) {
         // A merged poll keeps the cursor at the end of the loaded pages; its tail did not change.
         cursorRef.current = list.cursor;
-        setHistoryCursor(list.cursor);
+        setHistoryPage({ query: mode.query, generation: mode.generation, cursor: list.cursor });
         paged.current = mode.append;
+        pagesQuery.current = mode.query;
+        pagesGeneration.current = mode.generation;
       }
       setBlueprints(list.blueprints);
       // A blueprint that no longer exists would otherwise filter the ledger to nothing with no visible reason.
-      setBlueprintFilter((current) =>
-        current && !list.blueprints.includes(current) ? "" : current
-      );
+      setActiveBlueprint((current) => (current && !list.blueprints.includes(current) ? "" : current));
+      setHistoryBlueprint((current) => (current && !list.blueprints.includes(current) ? "" : current));
       setListError("");
       const selected = selectedIdRef.current;
       // The selected detail is part of this read. Returning its promise keeps the answer honest: `true` means the list *and*
@@ -368,45 +374,114 @@ export function TasksPanel({
     [loadDetail]
   );
 
+  // The History query is the only one the server sees, and it does not change with the visible scope: Active narrows the
+  // loaded rows locally. That keeps the pages the owner loaded in History across a scope switch, and it means changing an
+  // Active filter issues no read at all.
   const queryFor = useCallback(
     (cursor?: string) => {
-      const params = new URLSearchParams({ status: statusFilter });
-      if (blueprintFilter) params.set("blueprint", blueprintFilter);
-      if (appliedText) params.set("text", appliedText);
+      const params = new URLSearchParams({ status: historyStatus });
+      if (historyBlueprint) params.set("blueprint", historyBlueprint);
+      if (appliedHistoryText) params.set("text", appliedHistoryText);
       if (cursor) params.set("cursor", cursor);
       return params.toString();
     },
-    [appliedText, blueprintFilter, statusFilter]
+    [appliedHistoryText, historyBlueprint, historyStatus]
   );
+  // The query that is on screen *now*, readable from a call that a handler or a promise continuation made in an earlier
+  // render: a receipt resolves the query at dispatch, so it asks the one the owner is looking at. A response is then only
+  // applied while the query and transition it answers are still the ones on screen - sequence ordering alone cannot tell a
+  // read of the previous query from a read of this one.
+  const queryForRef = useRef(queryFor);
+  useLayoutEffect(() => {
+    queryForRef.current = queryFor;
+  }, [queryFor]);
 
   // A read started by a click or a poll. It sets no state before its first `await`, and the effect below starts its own
   // read the same way, so neither renders again synchronously. It answers whether the read was **applied**: the coordinator
   // records a vector as covered only when every reader says it landed, so a refused or aborted read is read again.
+  //
+  // Everything about *which* answer it is asking for is resolved here, at dispatch, and never captured from the render that
+  // created this callback: a receipt that lands after the owner changed the query must ask the query on screen. And a
+  // response is applied only while the query and the transition it answers are still the ones on screen - the newest
+  // sequence is not the same question as the right one.
   const loadTasks = useCallback(
     async ({ append = false, background = false, attempt }: { append?: boolean; background?: boolean; attempt?: ReviewAttemptToken } = {}): Promise<boolean> => {
       // A pane the owner is not looking at issues nothing, and neither does a document nobody is looking at. This is the
       // one gate every list read passes: the filter effect, the fallback tick, a stream invalidation and the reads a
       // receipt triggers. A session that is over passes it no more.
       if (!shownRef.current || ended) return false;
-      const signal = readAbort.current?.signal;
+      const query = queryForRef.current();
+      // An append extends the pages it was offered for, and asks with their cursor. A query that changed under the control
+      // - or came back to what it was after an intervening one - leaves nothing to extend: the read is refused rather than
+      // issued with a cursor the query on screen never carried in this transition.
+      const generation = queryGenerationRef.current;
+      if (append && (pagesQuery.current !== query || pagesGeneration.current !== generation)) return false;
       const seq = ++listSeq.current;
-      const mode: ListMode = { append, paging: !append && background && paged.current };
+      const mode: ListMode = {
+        append, query, generation,
+        // A poll extends the loaded pages only while they answer the query on screen, in its current transition. A query
+        // that changed while this pane was hidden leaves older pages behind: this read replaces them, never merges into them.
+        paging: !append && background && paged.current && pagesQuery.current === query &&
+          pagesGeneration.current === generation,
+      };
       const cursor = append ? cursorRef.current : undefined;
+      const target = append && cursor ? queryForRef.current(cursor) : query;
+      // An append owns a record and a controller of its own: the transition it was offered for can end while its answer is
+      // still on its way, and then it is aborted rather than left to hold the control.
+      let request: AppendRequest | undefined;
+      let appendController: AbortController | undefined;
+      if (append) {
+        request = { query, generation, attempt: ++appendSeq.current };
+        appendAbort.current?.abort();
+        appendController = new AbortController();
+        appendAbort.current = appendController;
+        appendRequestRef.current = request;
+        setAppendRequest(request);
+      }
+      const pane = readAbort.current?.signal;
+      const signal = appendController
+        ? (pane ? AbortSignal.any([pane, appendController.signal]) : appendController.signal)
+        : pane;
+      // Whether the answer that arrived still answers what this pane shows.
+      const superseded = () => queryForRef.current() !== mode.query || queryGenerationRef.current !== mode.generation;
       try {
-        const list = await requestTaskList(queryFor(cursor), { signal });
-        if (listSeq.current !== seq || signal?.aborted || !shownRef.current) return false;
+        const list = await requestTaskList(target, { signal });
+        if (listSeq.current !== seq || signal?.aborted || !shownRef.current || superseded()) return false;
         return (await applyList({ list }, mode, attempt)) !== false;
       } catch (error) {
-        if (listSeq.current !== seq || signal?.aborted || !shownRef.current) return false;
+        if (listSeq.current !== seq || signal?.aborted || !shownRef.current || superseded()) return false;
         applyList({ error }, mode);
         // A failed read is not coverage: the next handshake reads it again rather than believing a dispatch.
         return false;
+      } finally {
+        // Compare-and-swap on the record: a completion of one append clears that append's own "Loading…", never the one a
+        // later transition's append put up in the meantime.
+        if (request && appendRequestRef.current === request) {
+          appendRequestRef.current = undefined;
+          appendAbort.current = null;
+          setAppendRequest(undefined);
+        }
       }
     },
-    [applyList, ended, queryFor]
+    [applyList, ended]
   );
 
-  // One read on mount and one per filter change. Appends and background polls call `loadTasks` directly instead.
+  // One bump per transition of the query on screen, whether its read is issued here or on the pane's next entry. A layout
+  // effect, so the render that follows already knows the previous generation's cursor is not this transition's - and before
+  // the read effect below, so a read dispatched in the same commit answers the transition it is on. It reads nothing: a
+  // hidden pane still stops offering a cursor for a query it is not showing.
+  //
+  // The transition also ends any append offered for the one before it: that read answers a query nobody is showing, so it is
+  // aborted here instead of holding "Loading…" over the page that replaces it.
+  const listQuery = queryFor();
+  useLayoutEffect(() => {
+    queryGenerationRef.current += 1;
+    setQueryGeneration(queryGenerationRef.current);
+    appendAbort.current?.abort();
+  }, [listQuery]);
+
+  // One read on mount and one per History query change. Appends and background polls call `loadTasks` directly instead.
+  // An Active filter change is not a History query change, so it never starts a read.
   useEffect(() => {
     // A document nobody is looking at dispatches nothing here either: the coordinator reads once when it is shown again,
     // with whatever filter is applied by then. Neither does a pane behind another tab (its entry read takes it) or a tab
@@ -414,29 +489,39 @@ export function TasksPanel({
     if (ended || !shownRef.current || !documentVisible()) return;
     const controller = new AbortController();
     const seq = ++listSeq.current;
-    requestTaskList(queryFor(), { signal: controller.signal })
+    const query = queryFor();
+    // The transition this read answers, recorded at the moment it leaves: the pages it brings are this query's, as asked
+    // for now, and a later transition supersedes them without a second read having to land first.
+    const generation = queryGenerationRef.current;
+    requestTaskList(query, { signal: controller.signal })
       .then((list) => {
         if (listSeq.current !== seq || controller.signal.aborted || !shownRef.current) return;
-        applyList({ list }, { append: false, paging: false });
+        applyList({ list }, { append: false, paging: false, query, generation });
       })
       .catch((error: unknown) => {
         if (listSeq.current !== seq || controller.signal.aborted || !shownRef.current) return;
-        applyList({ error }, { append: false, paging: false });
+        applyList({ error }, { append: false, paging: false, query, generation });
       });
     return () => controller.abort();
   }, [applyList, ended, queryFor]);
 
-  // Server-side text filtering, debounced so typing does not issue a request per keystroke.
+  // Server-side text filtering is debounced so typing does not issue a request per keystroke. Active's own text filter is
+  // local, so it is debounced the same way to keep the list from re-filtering on every keypress.
   useEffect(() => {
     const timer = setTimeout(() => {
-      setAppliedText(textFilter.trim());
+      setAppliedActiveText(activeText.trim());
     }, TEXT_FILTER_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [textFilter]);
+  }, [activeText]);
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setAppliedHistoryText(historyText.trim());
+    }, TEXT_FILTER_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [historyText]);
 
   // The stream is the list's cadence while it is healthy: a committed change arrives as an invalidation and this panel
-  // re-reads the first page it shows. The 4 s active-work poll that used to run here is gone with it - the reason it
-  // existed (a list that could not hear about a child's claim) is the reason the stream exists.
+  // re-reads the first page it shows.
   const live = events?.healthy === true;
   useEffect(() => {
     if (!events) return;
@@ -507,16 +592,45 @@ export function TasksPanel({
     detailSeq.current += 1;
     paged.current = false;
     cursorRef.current = undefined;
+    appendAbort.current?.abort();
+    appendAbort.current = null;
+    // Nothing to clear in state: the render already reads an ended session as nothing read yet, so no append is shown.
+    appendRequestRef.current = undefined;
   }, [ended]);
+
+  const registerTitle = useCallback((id: string, element: HTMLButtonElement | null) => {
+    if (element) {
+      titleRefs.current.set(id, element);
+      return;
+    }
+    const removed = titleRefs.current.get(id);
+    titleRefs.current.delete(id);
+    // A row that disappears while it holds focus (a read made it terminal, or a filter removed it) would otherwise drop the
+    // keyboard onto the document body with nothing to continue from.
+    if (removed && focusedRow.current === id) rowFocusLost.current = true;
+  }, []);
 
   const openTask = useCallback((id: string) => {
     if (!TASK_ID.test(id)) return;
+    // Clicking the row that is already open keeps the detail it shows. Clearing it here would blank the pane and no read
+    // would follow: the selection did not change, so nothing re-reads it.
+    if (selectedIdRef.current === id) return;
+    savedScroll.current = listScrollRef.current?.scrollTop ?? 0;
+    returnFocusId.current = id;
     selectedIdRef.current = id;
     setSelectedId(id);
     setDetail(undefined);
     setTranscript([]);
     setDetailStatus("");
     setDetailReadError("");
+    // The detail this is about to draw is a new one: the notice another Task's attempt left is not read on it, and a notice
+    // this Task was left with belongs to the reading it was made in.
+    setCancelNotices((current) => {
+      if (!(id in current)) return current;
+      const next = { ...current };
+      delete next[id];
+      return next;
+    });
   }, []);
 
   useEffect(() => {
@@ -524,26 +638,45 @@ export function TasksPanel({
   }, [selectedId]);
 
   const backToList = useCallback(() => {
+    returnFocusPending.current = true;
     selectedIdRef.current = undefined;
     setSelectedId(undefined);
     setDetail(undefined);
     setTranscript([]);
     setDetailStatus("");
-    refreshRef.current?.focus();
   }, []);
 
+  // Back restores the list's own scroll position and moves focus to the row that was open. If that row is no longer shown
+  // (a filter removed it, or a background read made it terminal), Refresh is the nearest stable control.
+  useEffect(() => {
+    if (selectedId !== undefined || !returnFocusPending.current) return;
+    returnFocusPending.current = false;
+    if (listScrollRef.current) listScrollRef.current.scrollTop = savedScroll.current;
+    const id = returnFocusId.current;
+    const target = id ? titleRefs.current.get(id) : undefined;
+    (target ?? refreshRef.current)?.focus();
+  }, [selectedId]);
+
   const cancelTask = useCallback(async () => {
-    const id = selectedId;
-    if (!id || canceling) return;
-    setCanceling(true);
-    setDetailStatus("Cancelling…");
+    // The Task that pressed it, and one press at a time for that Task: a second press while its own POST is in flight is
+    // not a second attempt.
+    const id = selectedIdRef.current;
+    if (!id || cancelPendingRef.current?.taskId === id) return;
+    const attempt: CancelAttempt = { taskId: id, attempt: ++cancelSeq.current };
+    cancelPendingRef.current = attempt;
+    setCancelPending(attempt);
+    // Every notice this attempt leaves is filed under the Task it belongs to: the owner can have moved to another detail
+    // before the answer arrives, and a receipt is not a fact about the Task they are reading.
+    const note = (message: string) => {
+      setCancelNotices((current) => (current[id] === message ? current : { ...current, [id]: message }));
+    };
     try {
       const tombstone = await workspaceRequest<{ abortPending?: boolean }>(
         `${TASKS_PATH}/${encodeURIComponent(id)}/cancel`,
         { method: "POST", body: {} }
       );
       const owed = tombstone?.abortPending === true;
-      setDetailStatus(
+      note(
         owed
           ? "Task cancelled. The worker stop is not confirmed yet; it is retried and shown in the Task."
           : "Task cancelled."
@@ -555,58 +688,102 @@ export function TasksPanel({
           : current
       );
       // **One** reader for the list and the selected detail: `loadTasks` re-reads the detail through `applyList` when its
-      // list answers, so asking for the detail here as well was two GETs of the same Task for one receipt.
+      // list answers, so asking for the detail here as well was two GETs of the same Task for one receipt. It resolves the
+      // query on screen when it leaves, which is the one thing a receipt may re-read.
       void loadTasks();
     } catch (error) {
-      setDetailStatus(`${failure(error)} Use “Refresh” to check the current state.`);
+      note(`${failure(error)} Use “Refresh” to check the current state.`);
     } finally {
-      setCanceling(false);
+      if (cancelPendingRef.current === attempt) {
+        cancelPendingRef.current = undefined;
+        setCancelPending(undefined);
+      }
     }
-  }, [canceling, loadTasks, selectedId]);
+  }, [loadTasks]);
+
+  const searchFinished = useCallback(() => {
+    // "Search finished tasks" carries the visible Blueprint and Search into History and resets Status to Finished.
+    setHistoryStatus("history");
+    setHistoryBlueprint(activeBlueprint);
+    setHistoryText(activeText);
+    setAppliedHistoryText(activeText.trim());
+    setScope("history");
+  }, [activeBlueprint, activeText]);
 
   // What this pane may *show*. A session that is over renders as nothing read yet, with the reason in the status line: the
   // rows, the pages and the selected detail belonged to a session this tab can no longer read with.
   const activeShown = ended ? undefined : active;
   const historyShown = ended ? undefined : history;
-  const historyCursorShown = ended ? undefined : historyCursor;
+  // The cursor on screen answers the query on screen, in the transition it was asked for. A query that changed - even while
+  // this pane was hidden, and even back to what it was - has no cursor to offer until its own first page answers, and a
+  // background poll may not merge into the pages of another query.
+  const historyCursorShown = ended || !historyPage || historyPage.query !== listQuery ||
+    historyPage.generation !== queryGeneration
+    ? undefined
+    : historyPage.cursor;
   const detailShown = ended ? undefined : detail;
   const transcriptShown = ended ? [] : transcript;
+  // Whether *this* Task's Cancel is on its way, and what this Task's own attempt last said. Both are read from the record
+  // that names the Task, never from "the detail this pane shows": the owner can move while a POST is in flight, and the
+  // detail they moved to is not waiting on anything.
+  const canceling = selectedId !== undefined && cancelPending?.taskId === selectedId;
+  const cancelStatus = canceling
+    ? "Cancelling…"
+    : (selectedId !== undefined ? cancelNotices[selectedId] : undefined) ?? "";
+  // The append on screen: Load more is "Loading…" only while the append offered for the query and transition now shown is
+  // unanswered. An append for a transition that has ended is aborted, so this can never be held by a read nobody wants.
+  const appendShown = appendRequest !== undefined && !ended && appendRequest.query === listQuery &&
+    appendRequest.generation === queryGeneration;
 
-  const groups = useMemo(() => {
-    const byGroup = new Map<TaskGroup, Map<string, TaskSummary[]>>(
-      ACTIVE_GROUPS.map((group) => [group, new Map<string, TaskSummary[]>()])
-    );
-    for (const task of activeShown ?? []) {
-      const group = taskGroup(task);
-      if (!group) continue;
-      const byBlueprint = byGroup.get(group);
-      if (!byBlueprint) continue;
-      const label = blueprintLabel(task);
-      const rows = byBlueprint.get(label);
-      if (rows) rows.push(task);
-      else byBlueprint.set(label, [task]);
+  const activeRows = useMemo(
+    () => filterActiveTasks(activeShown ?? [], {
+      status: activeStatus,
+      blueprint: activeBlueprint,
+      text: appliedActiveText,
+    }),
+    [activeBlueprint, activeShown, activeStatus, appliedActiveText]
+  );
+
+  // The list's own Refresh is where Back goes when the row it names is gone, so it is where a vanished row leaves the
+  // keyboard too - and only when the removal really left focus nowhere deliberate, so a rebuild never takes focus the owner
+  // kept. It reads the rendered rows, not only the reads: a debounced Active filter drops a row without any list read, and
+  // the body (or a node that has left the document) is where that removal puts the keyboard.
+  useEffect(() => {
+    if (!rowFocusLost.current) return;
+    rowFocusLost.current = false;
+    const current = document.activeElement;
+    if (current === null || current === document.body || current === document.documentElement || !current.isConnected) {
+      refreshRef.current?.focus();
     }
-    return byGroup;
-  }, [activeShown]);
+  }, [activeRows, history]);
 
-  const groupSections = ACTIVE_GROUPS.flatMap((group) => {
-    const byBlueprint = groups.get(group);
-    if (!byBlueprint || byBlueprint.size === 0) return [];
-    const entries = [...byBlueprint].sort(([left], [right]) => left.localeCompare(right));
-    const count = entries.reduce((total, [, rows]) => total + rows.length, 0);
-    return [{ group, entries, count }];
-  });
+  // Whether the loaded result set still contains the selected row. The label waits for a list: "outside" before a page has
+  // answered would be a claim about a read that has not happened.
+  const resultsLoaded = (scope === "active" ? activeShown : historyShown) !== undefined;
+  const selectedInResults = selectedId !== undefined &&
+    (scope === "active"
+      ? activeRows.some((task) => task.id === selectedId)
+      : (historyShown ?? []).some((task) => task.id === selectedId));
 
   const statusText = ended
     ? SIGN_IN_EXPIRED
-    : listError || (activeShown === undefined ? "Loading tasks…" : "");
+    : listError ||
+      ((scope === "active" ? activeShown : historyShown) === undefined ? "Loading tasks…" : "");
+
+  const scopeStatus = scope === "active" ? activeStatus : historyStatus;
+  const scopeBlueprints = scope === "active" ? activeBlueprint : historyBlueprint;
+  const scopeText = scope === "active" ? activeText : historyText;
 
   return (
-    <section className="flex min-h-0 flex-1 flex-col gap-3">
-      <header className="flex items-center justify-between gap-3">
-        <h1 className="text-base font-semibold tracking-tight">Tasks</h1>
+    <section className="flex h-full min-h-0 flex-col gap-3">
+      <header className="flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0">
+          <h1 className="text-base font-semibold tracking-tight">Tasks</h1>
+          <p className="text-xs text-muted-foreground">Follow active work and find finished tasks.</p>
+        </div>
         <Button
           aria-label="Refresh tasks"
+          className="max-[47rem]:h-[44px]"
           onClick={() => {
             void loadTasks();
           }}
@@ -619,146 +796,204 @@ export function TasksPanel({
           <span>Refresh</span>
         </Button>
       </header>
-      {selectedId ? (
-        <TaskDetailView
-          canceling={canceling}
-          headingRef={headingRef}
-          onBack={backToList}
-          onCancel={() => {
-            void cancelTask();
-          }}
-          onNotice={setDetailStatus}
-          onSettled={(token) => {
-            // The form holds its lock until this resolves: the read that decides whether the item is still open is what
-            // re-enables anything, not the end of the POST. It answers whether that read **landed**, which is what the form
-            // waits on - and it is one read: `loadTasks` re-reads the selected detail through `applyList`, so asking for the
-            // detail here as well would be two GETs of the same Task for one receipt. The attempt that wrote is carried into
-            // that read, so the answer it gives opens that attempt and never a retry that began while it was in flight.
-            return Promise.resolve(loadTasks({ attempt: token }));
-          }}
-          status={ended ? SIGN_IN_EXPIRED : detailStatus || detailReadError}
-          task={detailShown}
-          transcript={transcriptShown}
-          visible={visible}
-        />
-      ) : (
-        <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto">
-          <p className="text-sm text-muted-foreground">
-            Work Manolo queued or is running, grouped by blueprint. A Task keeps its identity while it
-            waits for your input.
-          </p>
-          <p className="min-h-4 text-xs text-muted-foreground" role="status">
-            {statusText}
-          </p>
-          <div aria-label="Active tasks" className="flex flex-col gap-4" role="group">
-            {activeShown !== undefined && groupSections.length === 0 ? (
-              <p className="text-xs text-muted-foreground">No active tasks.</p>
-            ) : (
-              groupSections.map(({ group, entries, count }) => (
-                <section className="flex flex-col gap-2" key={group}>
-                  <h2 className="flex items-center gap-2 text-sm font-semibold">
-                    <span>{GROUP_LABEL[group]}</span>
-                    <span className="rounded-full bg-secondary px-2 py-0.5 text-xs font-medium text-secondary-foreground">
-                      {count}
-                    </span>
-                  </h2>
-                  {entries.map(([blueprint, rows]) => (
-                    <div className="flex flex-col gap-1" key={`${group}-${blueprint}`}>
-                      <h3 className="text-xs font-medium text-muted-foreground">{blueprint}</h3>
-                      <ul className="flex flex-col gap-2">
-                        {rows.map((task) => (
-                          <TaskRow key={task.id} onOpen={openTask} task={task} />
-                        ))}
-                      </ul>
-                    </div>
-                  ))}
-                </section>
-              ))
-            )}
-          </div>
-          <section className="flex flex-col gap-2">
-            <h2 className="text-sm font-semibold">History</h2>
-            <div className="flex flex-wrap items-end gap-3">
-              <label className="flex flex-col gap-1 text-xs text-muted-foreground">
-                Status
-                <select
-                  className={SELECT_CLASS}
-                  onChange={(event) => {
-                    setStatusFilter(event.target.value as HistoryStatus);
-                  }}
-                  value={statusFilter}
-                >
-                  {HISTORY_STATUSES.map((option) => (
-                    <option key={option.value} value={option.value}>
-                      {option.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="flex flex-col gap-1 text-xs text-muted-foreground">
-                Blueprint
-                <select
-                  className={SELECT_CLASS}
-                  onChange={(event) => {
-                    setBlueprintFilter(event.target.value);
-                  }}
-                  value={blueprintFilter}
-                >
-                  <option value="">All</option>
-                  {blueprints.map((name) => (
-                    <option key={name} value={name}>
-                      {name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="flex flex-col gap-1 text-xs text-muted-foreground">
-                Text
-                <input
-                  className={INPUT_CLASS}
-                  maxLength={120}
-                  onChange={(event) => {
-                    setTextFilter(event.target.value);
-                  }}
-                  placeholder="Title or task text"
-                  type="search"
-                  value={textFilter}
-                />
-              </label>
-            </div>
-            <p className="text-xs text-muted-foreground">
-              These filters narrow History only. A new Task&apos;s Blueprints and model profiles are
-              listed in Capabilities.
-            </p>
-            {historyShown !== undefined && historyShown.length === 0 ? (
-              <p className="text-xs text-muted-foreground">No tasks match these filters.</p>
-            ) : null}
-            <ul aria-label="Task history" className="flex flex-col gap-1">
-              {(historyShown ?? []).map((task) => (
-                <HistoryRow key={task.id} onOpen={openTask} task={task} />
+      <div
+        className={cn(
+          "flex flex-col gap-2",
+          // On a phone the detail is the whole Tasks surface: the list and its filters leave the tab order with it.
+          selectedId !== undefined && "hidden min-[72rem]:flex"
+        )}
+      >
+        <nav aria-label="Task scope" className="flex gap-1 border-b">
+          <button
+            aria-current={scope === "active" ? "page" : undefined}
+            className={cn(SCOPE_BUTTON_CLASS, scope === "active"
+              ? "border-primary text-foreground"
+              : "border-transparent text-muted-foreground")}
+            onClick={() => setScope("active")}
+            type="button"
+          >
+            Active
+          </button>
+          <button
+            aria-current={scope === "history" ? "page" : undefined}
+            className={cn(SCOPE_BUTTON_CLASS, scope === "history"
+              ? "border-primary text-foreground"
+              : "border-transparent text-muted-foreground")}
+            onClick={() => setScope("history")}
+            type="button"
+          >
+            History
+          </button>
+        </nav>
+        <div aria-label="Task filters" className="grid grid-cols-2 gap-2 sm:grid-cols-4" role="group">
+          <label className="flex min-w-0 flex-col gap-1 text-xs text-muted-foreground">
+            Status
+            <select
+              className={CONTROL_CLASS}
+              onChange={(event) => {
+                const value = event.target.value;
+                if (scope === "active") setActiveStatus(value as ActiveTaskStatus);
+                else setHistoryStatus(value as HistoryStatus);
+              }}
+              value={scopeStatus}
+            >
+              {(scope === "active" ? ACTIVE_STATUSES : HISTORY_STATUSES).map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
               ))}
-            </ul>
-            {historyCursorShown ? (
-              <div>
-                <Button
-                  disabled={loadingMore}
-                  onClick={() => {
-                    setLoadingMore(true);
-                    void loadTasks({ append: true }).finally(() => {
-                      setLoadingMore(false);
-                    });
-                  }}
-                  size="sm"
-                  type="button"
-                  variant="outline"
-                >
-                  {loadingMore ? "Loading…" : "Load more"}
-                </Button>
-              </div>
-            ) : null}
-          </section>
+            </select>
+          </label>
+          <label className="flex min-w-0 flex-col gap-1 text-xs text-muted-foreground">
+            Blueprint
+            <select
+              className={CONTROL_CLASS}
+              onChange={(event) => {
+                if (scope === "active") setActiveBlueprint(event.target.value);
+                else setHistoryBlueprint(event.target.value);
+              }}
+              value={scopeBlueprints}
+            >
+              <option value="">All blueprints</option>
+              {blueprints.map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="col-span-2 flex min-w-0 flex-col gap-1 text-xs text-muted-foreground">
+            Search
+            <input
+              className={CONTROL_CLASS}
+              maxLength={120}
+              onChange={(event) => {
+                if (scope === "active") setActiveText(event.target.value);
+                else setHistoryText(event.target.value);
+              }}
+              placeholder={scope === "active" ? "Search loaded active titles" : "Title or task text"}
+              type="search"
+              value={scopeText}
+            />
+          </label>
         </div>
-      )}
+      </div>
+      <p className="min-h-4 text-xs text-muted-foreground" role="status">
+        {statusText}
+      </p>
+      <div
+        className={cn(
+          "grid min-h-0 flex-1 gap-4",
+          selectedId !== undefined && "min-[72rem]:grid-cols-[minmax(0,0.92fr)_minmax(0,1.08fr)]"
+        )}
+      >
+        <div
+          className={cn(
+            "min-h-0 min-w-0 overflow-y-auto pe-1",
+            selectedId !== undefined && "hidden min-[72rem]:block"
+          )}
+          data-task-list-pane="true"
+          onFocusCapture={(event) => {
+            // Which row the keyboard is in, so a removal can hand focus on instead of losing it with the element.
+            const row = event.target instanceof Element ? event.target.closest("[data-task-id]") : null;
+            focusedRow.current = row?.getAttribute("data-task-id") ?? undefined;
+          }}
+          ref={listScrollRef}
+        >
+          {scope === "active" ? (
+            <div aria-label="Active tasks" className="flex flex-col gap-2" role="group">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold">Active tasks</h2>
+                <button className={LINK_BUTTON_CLASS} onClick={searchFinished} type="button">
+                  Search finished tasks
+                </button>
+              </div>
+              {activeShown !== undefined && activeRows.length === 0 ? (
+                <p className="text-xs text-muted-foreground">
+                  {activeShown.length === 0 ? "No active tasks." : "No active tasks match these filters."}
+                </p>
+              ) : null}
+              <ul className="flex flex-col gap-1.5">
+                {activeRows.map((task) => (
+                  <TaskRow
+                    key={task.id}
+                    onOpen={openTask}
+                    registerTitle={registerTitle}
+                    selected={selectedId === task.id}
+                    task={task}
+                  />
+                ))}
+              </ul>
+            </div>
+          ) : (
+            <div aria-label="Task history" className="flex flex-col gap-2" role="group">
+              <h2 className="text-sm font-semibold">History</h2>
+              {historyShown !== undefined && historyShown.length === 0 ? (
+                <p className="text-xs text-muted-foreground">No tasks match these filters.</p>
+              ) : null}
+              <ul className="flex flex-col gap-1.5">
+                {(historyShown ?? []).map((task) => (
+                  <TaskRow
+                    key={task.id}
+                    onOpen={openTask}
+                    registerTitle={registerTitle}
+                    selected={selectedId === task.id}
+                    task={task}
+                  />
+                ))}
+              </ul>
+              {historyCursorShown ? (
+                <div>
+                  <Button
+                    className="max-[47rem]:h-[44px]"
+                    disabled={appendShown}
+                    onClick={() => {
+                      void loadTasks({ append: true });
+                    }}
+                    size="sm"
+                    type="button"
+                    variant="outline"
+                  >
+                    {appendShown ? "Loading…" : "Load more history"}
+                  </Button>
+                </div>
+              ) : null}
+            </div>
+          )}
+        </div>
+        {selectedId !== undefined ? (
+          <div className="min-h-0 min-w-0 overflow-y-auto pe-1">
+            <TaskDetailView
+              canceling={canceling}
+              headingRef={headingRef}
+              // One detail per Task. The view keeps the records a Task's own controls leave behind - the focus a disabled
+              // Cancel holds, the control a refusal hands back, the timeline's "show all" - and none of them may survive
+              // into another Task's detail: a new selection mounts a new one.
+              key={selectedId}
+              onBack={backToList}
+              onCancel={() => {
+                void cancelTask();
+              }}
+              onNotice={setDetailStatus}
+              onSettled={(attempt) => {
+                // The form holds its lock until this resolves: the read that decides whether the item is still open is what
+                // re-enables anything, not the end of the POST. It answers whether that read **landed**, which is what the form
+                // waits on - and it is one read: `loadTasks` re-reads the selected detail through `applyList`, so asking for the
+                // detail here as well would be two GETs of the same Task for one receipt. The attempt that wrote is carried into
+                // that read, so the answer it gives opens that attempt and never a retry that began while it was in flight.
+                return Promise.resolve(loadTasks({ attempt }));
+              }}
+              outsideResults={resultsLoaded && !selectedInResults}
+              // A notice belongs to the Task that produced it: this Task's own cancellation attempt, then this detail's own
+              // read and form notices.
+              status={ended ? SIGN_IN_EXPIRED : cancelStatus || detailStatus || detailReadError}
+              task={detailShown}
+              transcript={transcriptShown}
+              visible={visible}
+            />
+          </div>
+        ) : null}
+      </div>
     </section>
   );
 }
