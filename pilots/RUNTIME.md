@@ -19,6 +19,8 @@ node "$HOME/.local/lib/manolo/runtime-companion.mjs" pair https://devices.manolo
 
 Paste the code at the hidden prompt. The companion stores its credential at `~/.local/state/manolo-runtime/pairing.json` (0600). Never copy this file between machines or share it in a transcript. To start at boot, create `~/.local/share/systemd/user/manolo-runtime.service` from [`deploy/systemd/manolo-runtime.service`](../deploy/systemd/manolo-runtime.service) and replace `/usr/bin/node` with the absolute path from `command -v node`. Enable the unit with `systemctl --user daemon-reload && systemctl --user enable --now manolo-runtime`. Check `loginctl show-user "$USER" -p Linger`; a user manager needs lingering enabled to start before login. Keep the unit's stop action available even if Manolo is unreachable: `systemctl --user stop manolo-runtime`.
 
+A command runs with `HOME` and a filtered environment: `PATH`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TERM`, `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`. The last two come from the user unit, so `systemctl --user`, `notify-send` and other session tools find the bus; run the service under the user manager rather than from a login shell to get them. Nothing else is inherited - no agent socket, no provider token, no launcher hook - and a `systemctl --user` or notification call does not widen that: filtering is not isolation, so every job still has the companion user's filesystem access.
+
 ## Verify and revoke
 
 - Refresh **Paired runtimes**; Beast should be online. In Manolo chat, ask it to use `bash` and `runtime_exec` to run `hostname` in the pod and on Beast. Inspect the two tool cards; the remote one identifies Beast and shows the actual command output.
