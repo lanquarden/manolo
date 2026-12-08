@@ -26,6 +26,11 @@ export type CapabilityBlueprint = {
 };
 export type CapabilityInventory = {
   agent: { id: string; instructions: string; workSessionRules?: string };
+  /**
+   * The conversation Blueprint: prompt context for Chat, never a Task target, so it is reported on its own field and never
+   * inside `blueprints` (which is exactly the catalog `create_task` accepts). Absent when the worker reports none.
+   */
+  conversation?: CapabilityBlueprint;
   tools: CapabilityTool[];
   blueprints: CapabilityBlueprint[];
   profiles: CapabilityProfile[];
@@ -135,14 +140,20 @@ export function readInventory(value: unknown): CapabilityInventory {
   if (text(agent.id, 128) === undefined || typeof agent.instructions !== "string") {
     throw new Error("Unexpected capabilities response.");
   }
+  // A worker that predates the conversation row, or reports none, sends no field: the panel says so rather than inventing a
+  // row. When it is present it is the same shape as a catalog row, with the conversation role.
+  const conversation = isRecord(value.conversation) ? readBlueprint(value.conversation) : undefined;
   return {
     agent: {
       id: agent.id as string,
       instructions: agent.instructions.slice(0, 4_000),
       ...(typeof agent.workSessionRules === "string" && { workSessionRules: agent.workSessionRules.slice(0, 4_000) }),
     },
+    ...(conversation && { conversation: { ...conversation, role: "conversation" as const } }),
     tools: list(value.tools, readTool),
-    blueprints: list(value.blueprints, readBlueprint),
+    // `blueprints` is the catalog `create_task` accepts: every row it advertises is a Task, and the conversation row is not
+    // among them. A row carrying any other role is dropped rather than rendered as a Task.
+    blueprints: list(value.blueprints, readBlueprint).filter((blueprint) => blueprint.role !== "conversation"),
     profiles: list(value.profiles, readProfile),
     agentsFiles: list(value.agentsFiles, readFile),
     skills: list(value.skills, readSkill),

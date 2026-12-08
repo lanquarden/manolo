@@ -4,8 +4,9 @@ import { capabilitiesMessage, profileLabel, readInventory } from "./capabilities
 
 const base = {
   agent: { id: "manolo", instructions: "Be useful." },
+  conversation: { id: "chat", role: "conversation", description: "The main Chat conversation." },
   tools: [{ name: "read", description: "Read a file", source: "builtin" }],
-  blueprints: [{ id: "chat", role: "conversation" }],
+  blueprints: [{ id: "task-general", role: "task" }],
   profiles: [{ id: "fast", model: "small", thinkingLevel: "low" }],
   agentsFiles: [{ path: "AGENTS.md", bytes: 12 }],
   skills: [{ name: "alpha", description: "Summarise.", path: ".agents/skills/alpha/SKILL.md", source: "workspace" }],
@@ -15,7 +16,9 @@ test("readInventory keeps the bounded inventory the relay projects", () => {
   const inventory = readInventory(base);
   assert.deepEqual(inventory.agent, { id: "manolo", instructions: "Be useful." });
   assert.deepEqual(inventory.tools, [{ name: "read", description: "Read a file", source: "builtin" }]);
-  assert.deepEqual(inventory.blueprints, [{ id: "chat", role: "conversation" }]);
+  // The conversation Blueprint is one top-level row, never a member of the catalog `create_task` accepts.
+  assert.deepEqual(inventory.conversation, { id: "chat", role: "conversation", description: "The main Chat conversation." });
+  assert.deepEqual(inventory.blueprints, [{ id: "task-general", role: "task" }]);
   assert.deepEqual(inventory.profiles, [{ id: "fast", model: "small", thinkingLevel: "low" }]);
   assert.deepEqual(inventory.agentsFiles, [{ path: "AGENTS.md", bytes: 12 }]);
   assert.deepEqual(inventory.skills, [{
@@ -28,6 +31,8 @@ test("readInventory accepts a worker that predates the optional sections", () =>
   assert.deepEqual(inventory, {
     agent: base.agent, tools: [], blueprints: [], profiles: [], agentsFiles: [], skills: [],
   });
+  // No conversation row is reported as no conversation row, never as an empty one.
+  assert.equal("conversation" in inventory, false);
 });
 
 test("readInventory refuses a response without an agent and its instructions", () => {
@@ -35,6 +40,19 @@ test("readInventory refuses a response without an agent and its instructions", (
   assert.throws(() => readInventory({}), /Unexpected capabilities response/);
   assert.throws(() => readInventory({ agent: { id: "x" } }), /Unexpected capabilities response/);
   assert.throws(() => readInventory({ agent: { instructions: "x" } }), /Unexpected capabilities response/);
+});
+
+test("readInventory keeps a conversation row out of the Task catalog it is projected beside", () => {
+  const inventory = readInventory({
+    agent: base.agent,
+    conversation: { id: "chat", role: "conversation", tools: ["read"], files: [{ path: "CHAT.md", bytes: 10 }] },
+    // A row that reached the catalog with the conversation role is dropped rather than offered as a Task.
+    blueprints: [{ id: "task-general", role: "task" }, { id: "chat", role: "conversation" }],
+  });
+  assert.deepEqual(inventory.blueprints.map((row) => row.id), ["task-general"]);
+  assert.deepEqual(inventory.conversation, {
+    id: "chat", role: "conversation", tools: ["read"], files: [{ path: "CHAT.md", bytes: 10 }],
+  });
 });
 
 test("readInventory preserves the three Blueprint tool states and the pinned configuration", () => {
@@ -60,6 +78,7 @@ test("readInventory preserves the three Blueprint tool states and the pinned con
 test("readInventory drops nameless rows instead of rendering empty ones", () => {
   const inventory = readInventory({
     agent: base.agent,
+    conversation: { role: "conversation" },
     tools: [{ description: "no name" }],
     profiles: [{}],
     skills: [{ name: "" }],
@@ -71,6 +90,7 @@ test("readInventory drops nameless rows instead of rendering empty ones", () => 
   assert.deepEqual(inventory.skills, []);
   assert.deepEqual(inventory.agentsFiles, []);
   assert.deepEqual(inventory.blueprints, []);
+  assert.equal("conversation" in inventory, false);
 });
 
 test("profileLabel matches the chat model picker", () => {
