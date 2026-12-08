@@ -109,7 +109,7 @@
 {{- if not (and (kindIs "map" .) (kindIs "string" .agent) (hasKey $entries .agent)) -}}
 {{- fail "Each relayConfig.rooms entry must reference a configured agent" -}}
 {{- end -}}
-{{- if eq .agent $runtimeAgent -}}{{ fail "runtimeAgent must be web-only: relayConfig.rooms must not target it" }}{{- end -}}
+{{- if eq .agent $runtimeAgent -}}{{ fail (printf "runtimeAgent %q must not serve a Telegram room: a room has many senders and no single accountable one" $runtimeAgent) }}{{- end -}}
 {{- if not (and (kindIs "string" .chatId) (regexMatch "^-[1-9][0-9]{0,15}$" .chatId)) -}}
 {{- fail "relayConfig.rooms requires a negative chatId string" -}}
 {{- end -}}
@@ -128,9 +128,8 @@
 {{- if not (kindIs "slice" .) -}}{{ fail "relayConfig.routes must be a list" }}{{- end -}}
 {{- range . -}}
 {{- if not (kindIs "map" .) -}}{{ fail "relayConfig.routes entries must be mappings" }}{{- end -}}
-{{- if and (kindIs "string" .agent) (eq .agent $runtimeAgent) -}}
-{{- fail (printf "runtimeAgent %q must be web-only: relayConfig.routes must not target it" $runtimeAgent) -}}
-{{- end -}}
+{{- /* A direct route does not disqualify the runtime agent: one pinned transport identity whose turns this deployment
+       already trusts with the pod may execute on the paired host. Only rooms are refused, above. */ -}}
 {{- end -}}
 {{- end -}}
 {{- if not (and (kindIs "slice" .Values.runtimeIngressFrom) .Values.runtimeIngressFrom) -}}
