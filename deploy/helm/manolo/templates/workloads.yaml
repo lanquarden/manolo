@@ -403,7 +403,7 @@ spec:
             # This worker hosts the paired machines: the runtime registry, the companion's routes and `runtime_exec` live
             # here, and the relay forwards its runtime surface to this agent.
             - {name: MANOLO_RUNTIME_AGENT, value: {{ $w.agentId | quote }}}
-            # The gate on command execution alone (docs/relay-split.md §13.16). Off by default: enrolment, polling, the
+            # The gate on command execution alone (docs/relay-split.md §13.16 docs-links-ignore). Off by default: enrolment, polling, the
             # inventory and revocation keep working, and an execution is refused with `runtime_exec_disabled` instead of
             # dispatching. It is rendered either way so the refusal is visible in the manifest.
             - {name: MANOLO_RUNTIME_EXEC, value: {{ $runtimeExec | quote }}}
