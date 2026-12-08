@@ -91,7 +91,9 @@ function seedWorker(dir) {
   store.db.close();
   return {
     runningSamples, detailSamples, answerSamples, cancelSamples, receipt, declineProbe, detailProbe, hiddenProbe,
-    queuedTitle: "Sort the recycling", taskId: runningSamples[0].taskId,
+    // A row the Active scope is sure to hold for the whole run. (The standalone queued row above may be claimed by
+    // the fixture worker at startup; the Tasks panel no longer renders History on the same screen to catch it there.)
+    activeTitle: "Plan the spring planting", taskId: runningSamples[0].taskId,
   };
 }
 
@@ -133,7 +135,7 @@ test('the built workspace is stream-driven, measured at every target, and degrad
   await command('Page.navigate', { url: `${base}/` });
   await until(() => run(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`), 'the workspace loaded');
   await run(`document.querySelector('#tasks-tab').click()`);
-  await until(() => run(`document.body.innerText.includes(${JSON.stringify(seeded.queuedTitle)})`), 'the queued Task row');
+  await until(() => run(`document.body.innerText.includes(${JSON.stringify(seeded.activeTitle)})`), 'the scheduled Task row');
   // The Inbox is opened once so its panel is retained for the rest of the run: the panel the trace found stale was one the
   // owner had already looked at.
   await run(`document.querySelector('#inbox-tab').click()`);
@@ -177,16 +179,17 @@ test('the built workspace is stream-driven, measured at every target, and degrad
   const latencies = [];
   const badgeLatencies = [];
   const runningBadge = `document.querySelector('#tasks-tab [data-badge=\"running\"] span').textContent`;
-  const movedToHistory = title => `(() => {
+  // The Tasks panel shows one scope at a time. A cancelled Task's rendered change in the Active scope is that its row is
+  // gone; the History scope is checked once below after switching, not inside the latency window.
+  const leftActive = title => `(() => {
     const active = document.querySelector('[aria-label=\"Active tasks\"]');
-    const history = document.querySelector('[aria-label=\"Task history\"]');
-    if (!active || !history) return false;
-    return !active.innerText.includes(${JSON.stringify(title)}) && history.innerText.includes(${JSON.stringify(title)});
+    if (!active) return false;
+    return !active.innerText.includes(${JSON.stringify(title)});
   })()`;
   for (const [index, sample] of seeded.runningSamples.entries()) {
     const title = `Running sample ${String(index + 1).padStart(2, '0')}`;
     const badgeBefore = Number(await run(runningBadge));
-    const listWatch = renderWatch(movedToHistory(title), `the row “${title}” moved to History`);
+    const listWatch = renderWatch(leftActive(title), `the row “${title}” left Active`);
     const badgeWatch = renderWatch(`Number(${runningBadge}) === ${badgeBefore - 1}`, 'the running badge fell');
     const cancelled = await fetch(`${base}/api/tasks/${sample.taskId}/cancel`, {
       method: 'POST', headers: { ...basic, 'content-type': 'application/json', 'x-manolo-request': '1' }, body: '{}',
@@ -459,7 +462,7 @@ test('the built workspace is stream-driven, measured at every target, and degrad
     row.click();
     return true;
   })()`);
-  await until(() => run(`document.querySelector('#tasks-panel [role="img"]')?.getAttribute('aria-label') === 'Running'`),
+  await until(() => run(`document.querySelector('#tasks-panel [data-detail-state]')?.textContent.includes('Running')`),
     'the selected detail says Running');
   const detailFrom = requests.length;
   const detailWindowStart = Date.now();
@@ -476,7 +479,7 @@ test('the built workspace is stream-driven, measured at every target, and degrad
   assert.ok(detailReads.length <= 14,
     `and no faster than the design's 1 s (${detailReads.length} in ${detailWindow} ms, cap 60/min)`);
   const detailWatch = renderWatch(
-    `document.querySelector('#tasks-panel [role="img"]')?.getAttribute('aria-label') === 'Cancelled'`,
+    `document.querySelector('#tasks-panel [data-detail-state]')?.textContent.includes('Cancelled')`,
     'the selected detail rendered Cancelled');
   const detailCancel = await fetch(`${base}/api/tasks/${selected.taskId}/cancel`, {
     method: 'POST', headers: { ...basic, 'content-type': 'application/json', 'x-manolo-request': '1' }, body: '{}',
@@ -495,7 +498,7 @@ test('the built workspace is stream-driven, measured at every target, and degrad
   await until(() => second.run(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`), 'the second tab loaded');
   // The second tab shows the Tasks list too, so the drain below can assert that it still renders the last authoritative data.
   await second.run(`document.querySelector('#tasks-tab').click()`);
-  await until(() => second.run(`document.body.innerText.includes(${JSON.stringify(seeded.queuedTitle)})`), 'the second tab\'s list');
+  await until(() => second.run(`document.body.innerText.includes(${JSON.stringify(seeded.activeTitle)})`), 'the second tab\'s list');
   await until(() => countClasses(requestsOf(second.sessionId).map(entry => entry.url)).events >= 1,
     'the second tab opened its own stream', 8_000);
   await sleep(2_000);
@@ -660,7 +663,7 @@ test('the built workspace is stream-driven, measured at every target, and degrad
   // The page is still rendered: no reload, no empty workspace, and the stream state says it noticed.
   assert.equal(await second.run(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`), true,
     'the tab survived the drain without reloading');
-  assert.equal(await second.run(`document.body.innerText.includes('Sort the recycling')`), true,
+  assert.equal(await second.run(`document.body.innerText.includes(${JSON.stringify(seeded.activeTitle)})`), true,
     'and still shows the last authoritative data');
   await until(() => second.run(`${freshnessState} === 'degraded'`), 'the tab noticed the drain', 10_000);
   await until(() => requestsOf(second.sessionId).slice(drainFrom).some(entry => classify(entry.url) === 'events'),

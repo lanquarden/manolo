@@ -1,0 +1,203 @@
+"use client";
+
+// The Task detail's one Execution disclosure: recorded state and metrics on the shared-style summary line, then live tool
+// activity, then the retained execution transcript. There is no second "Details" control and no separate transcript route.
+//
+// What it reads: nothing until the disclosure is opened. While it is open and the Task is running, it keeps the design's
+// existing 4 s transcript cadence and takes one final read when the Task settles. Hiding the pane or the document, or closing
+// the disclosure, aborts the read and disarms the timer - it owns no other timer and reads nothing per row.
+//
+// What it shows: the short Task/Manolo transcript from the detail is an immediate fallback while the retained history loads
+// or fails. When the retained history arrives it replaces that fallback rather than repeating it. The summary carries the
+// compact `↑ · ↓ · context` facts; the body deliberately does not repeat them.
+
+import { ChevronRight } from "lucide-react";
+import { useEffect, useState } from "react";
+import { ToolActivity } from "@/components/tool-activity";
+import { stepText } from "@/features/chat/format";
+import { failure, requestStatus } from "@/features/tasks/failure";
+import {
+  readTaskExecution,
+  taskExecutionImagePath,
+  taskMetrics,
+  type TaskDetail,
+  type TaskExecutionResult,
+  type TranscriptEntry,
+} from "@/features/tasks/model";
+import { TaskStateBadge } from "@/features/tasks/task-row";
+import { useDocumentVisible } from "@/features/workspace/visibility";
+import { workspaceRequest } from "@/lib/workspace-api";
+
+type ExecutionState = { status: "closed" | "loading" } | TaskExecutionResult;
+
+// The last two recorded output lines of the running call, for the closed summary. Same rule as the shared tool summary: the
+// newest lines, never the oldest.
+function outputTail(output: string | undefined): string | undefined {
+  if (!output) return undefined;
+  const lines = output.split("\n").filter((line) => line.trim().length > 0).slice(-2);
+  return lines.length > 0 ? lines.join("\n") : undefined;
+}
+
+export function TaskExecution({
+  task,
+  shortTranscript,
+  visible,
+}: {
+  task: TaskDetail;
+  shortTranscript: TranscriptEntry[];
+  visible: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const [state, setState] = useState<ExecutionState>({ status: "closed" });
+  const running = task.status === "running";
+  // A pane is not a page: the owner's tab selection survives a switch away, so the read asks about both. Hiding either
+  // aborts the read in flight and disarms the tick.
+  const documentShown = useDocumentVisible();
+  const shown = visible && documentShown;
+
+  useEffect(() => {
+    if (!open || !shown) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    async function read() {
+      if (controller.signal.aborted) return;
+      await readTaskExecution(task.id, controller.signal, workspaceRequest, (result) => {
+        // Keep a useful transcript on a transient background failure.
+        setState((current) => (result.status === "ready" || current.status !== "ready" ? result : current));
+      });
+      // The tick belongs to a page on screen: the effect's cleanup aborts and clears it when the document or pane hides,
+      // and this is the second line of the same defence for a tick that fires as it does.
+      if (running && !controller.signal.aborted) timer = setTimeout(() => void read(), 4000);
+    }
+    void read();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [open, running, shown, task.id]);
+
+  const liveTools = task.live?.tools ?? [];
+  const transcript = state.status === "ready" ? state.transcript : undefined;
+  const metrics = transcript ? taskMetrics(transcript.usage, transcript.context) : undefined;
+  const current = liveTools.find((tool) => tool.status === "running") ?? liveTools.find((tool) => tool.status === "pending");
+  const tail = outputTail(current?.output);
+  const liveEntry = liveTools.length > 0
+    ? transcript?.entries.findLast((entry) => entry.tools.some((tool) => tool.status === "pending"))
+    : undefined;
+
+  let status = "";
+  if (open && state.status === "loading") {
+    status = "Loading detailed transcript…";
+  } else if (open && state.status === "error") {
+    const message = requestStatus(state.error) === 404
+      ? "Detailed execution history is unavailable for this task."
+      : failure(state.error);
+    status = `${message} Reopen Execution to try again.`;
+  } else if (open && transcript) {
+    status = transcript.truncated
+      ? "This transcript is limited to recent execution history."
+      : transcript.entries.length === 0 ? "No detailed transcript yet." : "";
+  }
+
+  // The retained history replaces the short fallback when it has content; while it loads, fails or is empty, the short
+  // transcript is what the owner can still read.
+  const showShort = shortTranscript.length > 0 && (!transcript || transcript.entries.length === 0);
+
+  return (
+    <details
+      className="group/execution min-w-0 rounded-lg border bg-background"
+      data-execution="true"
+      onToggle={(event) => {
+        const next = event.currentTarget.open;
+        setOpen(next);
+        if (next) setState((current) => (current.status === "closed" ? { status: "loading" } : current));
+      }}
+      open={open}
+    >
+      <summary className="flex min-h-8 cursor-pointer list-none flex-wrap items-center gap-x-2 gap-y-0.5 rounded-lg px-2 py-1.5 text-xs outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden">
+        <ChevronRight
+          aria-hidden="true"
+          className="size-3 shrink-0 text-muted-foreground transition-transform group-open/execution:rotate-90"
+        />
+        <TaskStateBadge task={task} />
+        {current ? (
+          <>
+            <span aria-hidden="true" className="shrink-0 text-muted-foreground">
+              ·
+            </span>
+            <span className="min-w-0 truncate font-mono font-medium">{current.name}</span>
+          </>
+        ) : null}
+        {metrics ? (
+          <span className="ms-auto flex flex-wrap items-baseline gap-x-1.5 text-muted-foreground tabular-nums">
+            {metrics.map((part) => (
+              <span aria-label={part.label} key={part.text} title={part.title}>
+                {part.text}
+              </span>
+            ))}
+          </span>
+        ) : transcript ? (
+          <span className="ms-auto shrink-0 text-muted-foreground">Usage not reported</span>
+        ) : null}
+        {tail ? (
+          <span className="mt-1 block w-full truncate whitespace-pre-wrap break-words ps-5 text-muted-foreground group-open/execution:hidden">
+            {tail}
+          </span>
+        ) : null}
+      </summary>
+      <div className="flex min-w-0 flex-col gap-1.5 border-t px-2 py-1.5">
+        <p className="min-h-4 text-xs text-muted-foreground" role="status">
+          {status}
+        </p>
+        {/* Live activity first: the current round is what is happening now. */}
+        {liveTools.length > 0 ? <ToolActivity liveRound={task.live} tools={liveTools} /> : null}
+        {transcript && transcript.entries.length > 0 ? (
+          <ol aria-label="Detailed execution transcript" className="flex min-w-0 flex-col gap-2 text-sm">
+            {transcript.entries.map((entry, index) => (
+              <li className="flex min-w-0 flex-col gap-1" key={entry.entryId ?? `row-${index}`}>
+                <strong className="text-xs text-muted-foreground">
+                  {entry.role === "assistant" ? "Manolo" : entry.role === "event" ? "Execution event" : "Task"}
+                </strong>
+                <ToolActivity
+                  // The current round is already shown as live activity above, so only its pending calls are withheld here.
+                  // An entry that also holds committed results keeps them: a mixed row is not a pending one.
+                  renderImages={(tool) => tool.images.map((image, imageIndex) => {
+                    const src = taskExecutionImagePath(task.id, image);
+                    return src ? <ExecutionImage key={`${src}-${imageIndex}`} src={src} /> : null;
+                  })}
+                  tools={entry === liveEntry ? entry.tools.filter((tool) => tool.status !== "pending") : entry.tools}
+                />
+                {entry.text ? <p className="whitespace-pre-wrap wrap-anywhere">{entry.text}</p> : null}
+                {entry.step ? <p className="text-xs text-muted-foreground">{stepText(entry.step)}</p> : null}
+              </li>
+            ))}
+          </ol>
+        ) : showShort ? (
+          <ol aria-label="Task transcript" className="flex min-w-0 flex-col gap-1.5 text-sm">
+            {shortTranscript.map((entry, index) => (
+              <li className="flex min-w-0 flex-col gap-0.5" key={`${index}-${entry.role}`}>
+                <strong className="text-xs text-muted-foreground">{entry.role === "assistant" ? "Manolo" : "Task"}</strong>
+                <p className="whitespace-pre-wrap break-words">{entry.text}</p>
+              </li>
+            ))}
+          </ol>
+        ) : null}
+      </div>
+    </details>
+  );
+}
+
+function ExecutionImage({ src }: { src: string }) {
+  const [failed, setFailed] = useState(false);
+  if (failed) return <p className="text-muted-foreground">Tool image unavailable.</p>;
+  return (
+    // eslint-disable-next-line @next/next/no-img-element -- load the owner-authenticated relay image directly from the static export
+    <img
+      alt="Image returned by a tool"
+      className="max-h-64 w-fit max-w-full rounded border object-contain"
+      loading="lazy"
+      onError={() => setFailed(true)}
+      src={src}
+    />
+  );
+}
