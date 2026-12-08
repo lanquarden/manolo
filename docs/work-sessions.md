@@ -23,7 +23,10 @@ The chat agent can use `delegate_work`, `get_work_result`, and
 `delegate_work` waits up to 90 seconds; check a pending result with
 `get_work_result`. A child can use the worker's installed tools, including
 the default file and shell tools if `codingTools` is enabled. It cannot
-delegate again or inherit the parent's paired-device authority.
+delegate again or inherit the parent's paired-device authority: a paired
+runtime is attached to the agent's own admitted conversations, never to a
+delegated work session, so an agent may host work sessions and a paired
+machine at the same time.
 
 ## Add a text blueprint
 

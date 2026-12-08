@@ -222,6 +222,21 @@ test('the chart refuses private key material, unpublished kids and malformed pri
   }
 });
 
+test('a runtime agent may serve a direct route but not a Telegram room', {
+  skip: missingHelm && 'helm unavailable', timeout: 60_000,
+}, async t => {
+  // A direct route is one pinned transport identity already trusted with the worker's shell, so pairing the machine it
+  // reaches is allowed; a room has many senders and none is accountable, so it still fails closed at render.
+  const runtime = { runtimeAgent: 'primary', runtimeIngressFrom: [{ podSelector: { matchLabels: { app: 'companion' } } }] };
+  const direct = await render(t, { ...base, ...runtime, relayConfig: { owners: {}, rooms: [], inbox: [],
+    routes: [{ transport: 'telegram', userId: '123', chatId: '123', agent: 'primary' }] } });
+  assert.equal(direct.status, 0, direct.stderr);
+  const room = await render(t, { ...base, ...runtime, relayConfig: { owners: {}, routes: [], inbox: [],
+    rooms: [{ transport: 'telegram', chatId: '-1001234567890', agent: 'primary', wake: 'all', members: ['123'] }] } });
+  assert.notEqual(room.status, 0);
+  assert.match(room.stderr, /must not serve a Telegram room/);
+});
+
 test('every Service is rendered once, including manolo-runtimes', {
   skip: missingHelm && 'helm unavailable', timeout: 60_000,
 }, async t => {

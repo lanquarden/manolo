@@ -18,8 +18,10 @@ webProxyAuthHeader: ''
 # Optional Ed25519 public JWK x value: enable worker-hosted signed-in workspace assets and verify staged UI approvals.
 # The private key stays off cluster. See docs/worker-updates.md.
 workspacePublicKey: ''
-# Optional cluster-internal runtime companion listener. The agent must be web-only
-# (not targeted by relayConfig.routes or relayConfig.rooms), and relayDemoCredentials must be disabled.
+# Optional cluster-internal runtime companion listener. The named agent may be reached by relayConfig.routes - a direct
+# route is one pinned transport identity whose turns this deployment already trusts with the pod - but not by
+# relayConfig.rooms, where many participants post and none is accountable for a turn. relayDemoCredentials must be
+# disabled. See pilots/RUNTIME.md for what a paired machine lets a permitted path do.
 runtimeAgent: ''
 # Required when runtimeAgent is set. Supply restricted Kubernetes NetworkPolicy peers.
 runtimeIngressFrom: []

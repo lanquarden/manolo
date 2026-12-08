@@ -61,10 +61,10 @@ function relayEnvironment(dir, config) {
     PRIMARY: token, CANARY: other, OWNER: password, TESTER: testerPassword, PORT: '0', MANOLO_INTERNAL_PORT: '0', MANOLO_RUNTIME_PORT: '0' };
 }
 
-const relayConfig = (url, routes = []) => ({
+const relayConfig = (url, routes = [], rooms = []) => ({
   agents: { primary: { url, tokenEnv: 'PRIMARY' }, canary: { url, tokenEnv: 'CANARY' } },
   owners: { owner: { agent: 'primary', passwordEnv: 'OWNER' }, tester: { agent: 'canary', passwordEnv: 'TESTER' } },
-  routes, inbox: [],
+  routes, rooms, inbox: [],
 });
 
 async function tempDir(t) {
@@ -201,18 +201,34 @@ test('authenticated web turn executes on a paired machine, reconnects and revoke
   await relay.proc.stop();
 });
 
-test('relay refuses unattended runtime with demo credentials or a chat-routed agent', async t => {
+test('relay allows a direct-routed runtime agent and still refuses a demo or room-targeted one', async t => {
   const dir = await tempDir(t);
   const config = join(dir, 'unsafe.json');
   await writeFile(config, JSON.stringify(relayConfig('http://127.0.0.1:4321')));
   const env = relayEnvironment(dir, config);
+  // Demo credentials cannot hold execution authority: every visitor would know the password.
   const demo = launch(t, 'src/relay.mjs', { ...env, MANOLO_DEMO: '1' });
   assert.deepEqual(await demo.exited, [1, null]);
-  assert.match(demo.logs(), /non-demo authentication and must be web-only/);
+  assert.match(demo.logs(), /non-demo authentication, a browser owner, and no room routes/);
+  // A room still may not: many participants post there and none is accountable for the turn.
+  await writeFile(config, JSON.stringify(relayConfig('http://127.0.0.1:4321', [], [
+    { transport: 'telegram', chatId: '-1001234567890', agent: 'primary', wake: 'all', members: ['123'] },
+  ])));
+  const room = launch(t, 'src/relay.mjs', { ...env, MANOLO_TELEGRAM_BOT_USERNAME: 'Room_Bot' });
+  assert.deepEqual(await room.exited, [1, null]);
+  assert.match(room.logs(), /no room routes/);
+  // A direct route is one pinned transport identity, already trusted with the pod's own shell, so the runtime listener
+  // starts for it rather than refusing the pairing outright. The XMPP bridge is unreachable here and retries in the
+  // background: what is under test is that startup no longer refuses the route, not the bridge.
   await writeFile(config, JSON.stringify(relayConfig('http://127.0.0.1:4321', [
     { transport: 'telegram', userId: '123', chatId: '123', agent: 'primary' },
   ])));
-  const chat = launch(t, 'src/relay.mjs', env);
-  assert.deepEqual(await chat.exited, [1, null]);
-  assert.match(chat.logs(), /non-demo authentication and must be web-only/);
+  const direct = launch(t, 'src/relay.mjs', { ...env, MANOLO_TELEGRAM_MODE: 'xmpp', MANOLO_TELEGRAM_BOT_ID: '123456',
+    MANOLO_XMPP_JID: 'manolo@localhost/relay', MANOLO_XMPP_PEER: 'telegram@localhost/bridge',
+    MANOLO_XMPP_PASSWORD: 'fixture-relay-password', MANOLO_XMPP_SERVICE: 'xmpps://127.0.0.1:1' });
+  const device = `http://127.0.0.1:${await direct.port(/device listening on .*:(\d+)/)}`;
+  assert.doesNotMatch(direct.logs(), /no room routes/);
+  // No worker is listening here, so the listener's own answer is "upstream unavailable" - the point is that it is serving
+  // the runtime route at all, instead of having exited over the agent's route.
+  assert.equal((await post(`${device}/v1/runtime/poll`, '', {})).status, 503);
 });
