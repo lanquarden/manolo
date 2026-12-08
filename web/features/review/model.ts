@@ -23,6 +23,7 @@ import {
   boundQuote,
   resolveAnchor,
   STATE_NOTE,
+  textHash,
   upgradeLegacyAnchor,
   type CommentAnchor,
   type IndexedBlock,
@@ -71,13 +72,21 @@ export function findComment(draft: ReviewDraft, id: string): ReviewComment | und
 }
 
 // A comment about a place. The quote is bounded here rather than at send time, so the card the owner reads is the line the
-// Task will read.
+// Task will read. What is bounded is the *quote*; a range also keeps a hash of the whole passage it was selected on, because
+// a prefix cannot be the check for the passage, and without it an edit past the prefix would still read as exact.
+function boundedAnchor(anchor: CommentAnchor): CommentAnchor {
+  if (anchor.type === "block") return { ...anchor, ...boundQuote({ quote: anchor.quote }) };
+  if (anchor.type === "range") {
+    return { ...anchor, ...boundQuote({ quote: anchor.quote }), spanHash: textHash(anchor.quote) };
+  }
+  return anchor;
+}
+
+// A comment about a place. The anchor is bounded before it is stored, so the card the owner reads is the line the Task will
+// read and the range keeps the whole-span hash it will later be checked against.
 export function addComment(draft: ReviewDraft, anchor: CommentAnchor): { draft: ReviewDraft; id: string } {
   const id = nextCommentId(draft.comments);
-  const bounded: CommentAnchor =
-    anchor.type === "block" || anchor.type === "range"
-      ? { ...anchor, ...boundQuote({ quote: anchor.quote }) }
-      : anchor;
+  const bounded = boundedAnchor(anchor);
   return { draft: { ...draft, comments: [...draft.comments, { id, anchor: bounded, text: "" }] }, id };
 }
 
@@ -117,8 +126,16 @@ export function composeReview(
       const quote = line.quote.trim();
       const note = comment.text.trim();
       if (!quote) return `${index + 1}. ${note}`;
-      const place = line.attached ? line.place : "this passage is no longer in the report";
-      const head = `${index + 1}. \u201c${quote}\u201d${line.excerpt ? " (an excerpt)" : ""} (${place})`;
+      // The place the answer names is the place *as the report holds it now*, so the warning that goes with a moved or edited
+      // passage goes with it: a line that said "(¶ 1)" for a paragraph whose passage moved left the Task reading a place the
+      // owner never saw, with nothing in the answer to say so. A detached line says the passage is gone, which is the same
+      // warning taken as far as it goes.
+      const where = line.attached
+        ? line.note
+          ? `${line.place}; ${line.note.toLowerCase()}`
+          : line.place
+        : "this passage is no longer in the report";
+      const head = `${index + 1}. \u201c${quote}\u201d${line.excerpt ? " (an excerpt)" : ""} (${where})`;
       return note.length > 0 ? `${head}\n   ${note}` : head;
     });
   const parts: string[] = [];

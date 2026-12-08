@@ -34,7 +34,7 @@ import {
   type TranscriptEntry,
 } from "@/features/tasks/model";
 import { reviewDraftKey } from "@/features/review/model";
-import { useReviewDrafts } from "@/features/review/drafts";
+import { useReviewDrafts, type ReviewAttemptToken } from "@/features/review/drafts";
 import { DEGRADED_TASKS_POLL_MS, type WorkspaceEventFeed } from "@/features/workspace/events";
 import { documentVisible, useDocumentVisible } from "@/features/workspace/visibility";
 import { isSignInExpired, SIGN_IN_EXPIRED, workspaceRequest } from "@/lib/workspace-api";
@@ -248,14 +248,14 @@ export function TasksPanel({
   );
 
   const loadDetail = useCallback(
-    async (id: string, signal?: AbortSignal): Promise<boolean> => {
+    async (id: string, signal?: AbortSignal, attempt?: ReviewAttemptToken): Promise<boolean> => {
       // The detail belongs to the pane on screen: a hidden panel reads neither its list nor its selection, and neither does
       // a page nobody is looking at.
       if (signal?.aborted || !shownRef.current || ended) return false;
       const seq = ++detailSeq.current;
       // What the review lock for this Task's item is *now*, before the request leaves: the answer may open an attempt whose
       // POST has already answered, and may not open a POST that is still in flight (or one this read is older than).
-      const before = beginReviewRead();
+      const before = beginReviewRead(attempt);
       try {
         const payload = await workspaceRequest<unknown>(`${TASKS_PATH}/${encodeURIComponent(id)}?live=1`, { signal });
         if (detailSeq.current !== seq || signal?.aborted || !shownRef.current) return false;
@@ -310,7 +310,7 @@ export function TasksPanel({
   // because a list that landed beside a detail that did not is not a covered vector. The one reader for the selected detail
   // lives here (`applyList`), so the coordinator's batch and the panel's selection ask for exactly one detail GET.
   const applyList = useCallback(
-    (outcome: ListOutcome, mode: ListMode): boolean | Promise<boolean> => {
+    (outcome: ListOutcome, mode: ListMode, attempt?: ReviewAttemptToken): boolean | Promise<boolean> => {
       if ("error" in outcome) {
         const status = requestStatus(outcome.error);
         const unavailable = status === 404 || status === 405 || status === 501;
@@ -363,7 +363,7 @@ export function TasksPanel({
       // The selected detail is part of this read. Returning its promise keeps the answer honest: `true` means the list *and*
       // the detail this pane shows are the state the batch named.
       if (!selected) return true;
-      return loadDetail(selected);
+      return loadDetail(selected, undefined, attempt);
     },
     [loadDetail]
   );
@@ -383,7 +383,7 @@ export function TasksPanel({
   // read the same way, so neither renders again synchronously. It answers whether the read was **applied**: the coordinator
   // records a vector as covered only when every reader says it landed, so a refused or aborted read is read again.
   const loadTasks = useCallback(
-    async ({ append = false, background = false }: { append?: boolean; background?: boolean } = {}): Promise<boolean> => {
+    async ({ append = false, background = false, attempt }: { append?: boolean; background?: boolean; attempt?: ReviewAttemptToken } = {}): Promise<boolean> => {
       // A pane the owner is not looking at issues nothing, and neither does a document nobody is looking at. This is the
       // one gate every list read passes: the filter effect, the fallback tick, a stream invalidation and the reads a
       // receipt triggers. A session that is over passes it no more.
@@ -395,7 +395,7 @@ export function TasksPanel({
       try {
         const list = await requestTaskList(queryFor(cursor), { signal });
         if (listSeq.current !== seq || signal?.aborted || !shownRef.current) return false;
-        return (await applyList({ list }, mode)) !== false;
+        return (await applyList({ list }, mode, attempt)) !== false;
       } catch (error) {
         if (listSeq.current !== seq || signal?.aborted || !shownRef.current) return false;
         applyList({ error }, mode);
@@ -628,12 +628,13 @@ export function TasksPanel({
             void cancelTask();
           }}
           onNotice={setDetailStatus}
-          onSettled={() => {
+          onSettled={(token) => {
             // The form holds its lock until this resolves: the read that decides whether the item is still open is what
             // re-enables anything, not the end of the POST. It answers whether that read **landed**, which is what the form
             // waits on - and it is one read: `loadTasks` re-reads the selected detail through `applyList`, so asking for the
-            // detail here as well would be two GETs of the same Task for one receipt.
-            return Promise.resolve(loadTasks());
+            // detail here as well would be two GETs of the same Task for one receipt. The attempt that wrote is carried into
+            // that read, so the answer it gives opens that attempt and never a retry that began while it was in flight.
+            return Promise.resolve(loadTasks({ attempt: token }));
           }}
           status={ended ? SIGN_IN_EXPIRED : detailStatus || detailReadError}
           task={detailShown}

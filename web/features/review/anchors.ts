@@ -62,9 +62,13 @@ export type IndexedBlock = {
 // What a comment points at. A `block` is one block; a `range` is several sibling blocks of one container, from an offset in
 // the first to an offset in the last; a `target` is a whole picture or diagram, quoted by its label; `general` is the
 // owner's note about the review rather than about a passage.
+//
+// A `range` also carries `spanHash`: the hash of the **whole** passage the owner selected, taken before the quote was bounded
+// to an excerpt. The quote alone cannot verify a long range - an excerpt is a prefix, and an edit past it read as exact -
+// so the range is checked against the whole span it was made on, and a range whose whole span cannot be checked detaches.
 export type CommentAnchor =
   | { type: "block"; block: BlockRef; start: number; end: number; quote: string; excerpt?: true }
-  | { type: "range"; from: BlockRef; to: BlockRef; start: number; end: number; quote: string; excerpt?: true }
+  | { type: "range"; from: BlockRef; to: BlockRef; start: number; end: number; quote: string; excerpt?: true; spanHash?: string }
   | { type: "target"; block: BlockRef; label: string }
   | { type: "general" };
 
@@ -128,6 +132,13 @@ export function anchorQuote(anchor: CommentAnchor): string {
   if (anchor.type === "target") return anchor.label;
   if (anchor.type === "general") return "";
   return anchor.quote;
+}
+
+// The words an anchor's quote can be looked for now. An excerpt carries only its own prefix - the rest of the passage was
+// replaced by the ellipsis when the comment was made - so an excerpt is checked as the prefix it is, and never as the entire
+// passage it once named.
+export function quotePrefix(quote: string): string {
+  return quote.endsWith("\u2026") ? quote.slice(0, -1).trimEnd() : quote;
 }
 
 // The bounded form of one quote: at most `MAX_QUOTE` UTF-16 units, marked as an excerpt when anything was left out. The
@@ -215,6 +226,15 @@ export type ResolvedAnchor = {
 const LOST: ResolvedAnchor = {
   state: "detached", blocks: [], start: 0, end: 0, quote: "", label: "", note: STATE_NOTE.detached, attached: false,
 };
+
+// A lost anchor, as the card and the answer read it: the words the owner pointed at, the place it used to be (so the card is
+// not anonymous), and whether what they see of it is an excerpt. Nothing is named as attached.
+const lost = (quote: string, label: string, excerpt?: true): ResolvedAnchor => ({
+  ...LOST,
+  quote,
+  label,
+  ...(excerpt && { excerpt: true as const }),
+});
 
 const short = (text: string): string => {
   const value = normaliseText(text);
@@ -317,29 +337,40 @@ function holds(ref: BlockRef, quote: string, blocks: readonly IndexedBlock[]): I
 }
 
 // One side of an anchor, resolved: the block, how sure the match is, and the offsets the quote now covers inside it.
+//
+// `wholeQuote` says the quote is the words of *this* block. A single-block anchor's quote is, so a block that no longer holds
+// it is not the place. A range's quote is the words of the whole passage, so neither end holds all of it: a range's two ends
+// are checked by the passage between them (`rangeSpan`), which covers both ends and the interior.
 function resolveSide(
   ref: BlockRef,
   quote: string,
   start: number,
   end: number,
-  blocks: readonly IndexedBlock[]
+  blocks: readonly IndexedBlock[],
+  wholeQuote = true
 ): { block: IndexedBlock; state: ResolveState; start: number; end: number } | undefined {
   const found = locate(ref, blocks);
-  if (found) {
+  const wanted = quotePrefix(quote);
+  // A place is only a place while its words are there. The reference can name the right block and still not quote it - an old
+  // `body:<n>` number that now names unrelated text, a quote repaired into another build - and reporting that "exact" would
+  // point the owner's sentence at a passage they never read. An empty quote names the block itself, which is a place.
+  const present = !wholeQuote || wanted.trim().length === 0 || quoteOffsets(found?.block.text ?? "", wanted) !== undefined;
+  if (found && present) {
     const offsets = measureIn(found.block, quote, start, end);
     return { block: found.block, state: found.state, ...offsets };
   }
-  const edited = holds(ref, quote, blocks);
-  if (edited) return { block: edited, state: "edited", ...(quoteOffsets(edited.text, quote) ?? measureIn(edited, quote, start, end)) };
+  const edited = holds(ref, wanted, blocks);
+  if (edited) return { block: edited, state: "edited", ...(quoteOffsets(edited.text, wanted) ?? measureIn(edited, quote, start, end)) };
   return undefined;
 }
 
 // The offsets a quote covers inside a block: the stored ones when they still name those characters, the quote's own position
-// when they do not, and the stored ones bounded to the block when the quote is not in it at all (a picture's label).
+// when they do not, and the stored ones bounded to the block when the quote is not in it at all (a picture's label). An
+// excerpt is measured as its own prefix for the same reason it is verified as one.
 function measureIn(block: IndexedBlock, quote: string, start: number, end: number): { start: number; end: number } {
   const bounded = { start: Math.max(0, Math.min(start, block.text.length)), end: Math.max(0, Math.min(end, block.text.length)) };
   if (bounded.end > bounded.start && block.text.slice(bounded.start, bounded.end) === quote) return bounded;
-  return quoteOffsets(block.text, quote) ?? bounded;
+  return quoteOffsets(block.text, quote) ?? quoteOffsets(block.text, quotePrefix(quote)) ?? bounded;
 }
 
 const worst = (states: readonly ResolveState[]): ResolveState =>
@@ -403,14 +434,21 @@ export function rangeSpan(
     .join(" ");
 }
 
-// Whether the passage a range names is still the passage it was made on. An excerpt quote carries only its own prefix (the
-// rest was replaced by the ellipsis when the comment was made), so an excerpt is compared as that prefix and nothing more.
-const spanUnchanged = (span: string, anchor: { quote: string; excerpt?: true }): boolean => {
-  const text = normaliseText(span);
-  const quote = normaliseText(anchor.quote);
-  if (!anchor.excerpt) return text === quote;
-  return text.startsWith(quote.slice(0, -1).trimEnd());
+// Whether the passage a range names is still the passage it was made on. A *short* quote carries the whole passage, so normal
+// equality is the check. An excerpt carries only its own prefix (the rest was replaced by the ellipsis when the comment was
+// made), and a prefix cannot see an edit past itself - so a range made by this build is checked against the hash of the whole
+// span it was selected on. A range that carries only a prefix and no whole-span hash cannot be verified, and it is not called
+// exact on the strength of the part it happens to keep: it detaches.
+const spanUnchanged = (span: string, anchor: { quote: string; excerpt?: true; spanHash?: string }): boolean => {
+  if (!anchor.excerpt) return normaliseText(span) === normaliseText(anchor.quote);
+  return anchor.spanHash !== undefined && textHash(span) === anchor.spanHash;
 };
+
+// A range has a direction: its first end is before its second in the report's own reading order, and the two are not the same
+// block. A stored range that runs backwards (a selection dragged from bottom to top and kept that way) or that names one
+// place twice measures to a passage nobody selected - the "span" is the wrong way round - so it detaches rather than being
+// re-pointed or reported exact.
+const rangeReversed = (from: BlockRef, to: BlockRef): boolean => pathOrder(from.path, to.path) >= 0;
 
 // What a comment's anchor names in the report as it is drawn now.
 export function resolveAnchor(anchor: CommentAnchor, blocks: readonly IndexedBlock[]): ResolvedAnchor {
@@ -419,7 +457,11 @@ export function resolveAnchor(anchor: CommentAnchor, blocks: readonly IndexedBlo
   }
   if (anchor.type === "target") {
     const found = locate(anchor.block, blocks);
-    if (!found) return { ...LOST, quote: anchor.label, label: blockLabel(stubOf(anchor.block), blocks, anchor.label) };
+    // A whole picture is a place by its label as well as by its tree position: the same node now showing another picture is
+    // not the picture the comment was made on.
+    const label = normaliseText(anchor.label);
+    const labelHolds = found && (label.length === 0 || normaliseText(found.block.text).includes(label));
+    if (!found || !labelHolds) return lost(anchor.label, blockLabel(stubOf(anchor.block), blocks, anchor.label));
     return {
       state: found.state,
       blocks: [found.block],
@@ -431,9 +473,16 @@ export function resolveAnchor(anchor: CommentAnchor, blocks: readonly IndexedBlo
       attached: true,
     };
   }
-  const first = resolveSide(anchor.type === "block" ? anchor.block : anchor.from, anchor.quote, anchor.start, anchor.end, blocks);
+  const first = resolveSide(
+    anchor.type === "block" ? anchor.block : anchor.from,
+    anchor.quote,
+    anchor.start,
+    anchor.end,
+    blocks,
+    anchor.type === "block"
+  );
   if (anchor.type === "block") {
-    if (!first) return { ...LOST, quote: anchor.quote, label: blockLabel(stubOf(anchor.block), blocks) };
+    if (!first) return lost(anchor.quote, blockLabel(stubOf(anchor.block), blocks), anchor.excerpt);
     const state: ResolveState = first.state;
     return {
       state,
@@ -447,17 +496,27 @@ export function resolveAnchor(anchor: CommentAnchor, blocks: readonly IndexedBlo
       attached: true,
     };
   }
-  const last = resolveSide(anchor.to, anchor.quote, anchor.start, anchor.end, blocks);
-  if (!first || !last) {
-    return { ...LOST, quote: anchor.quote, label: rangeLabel(stubOf(anchor.from), stubOf(anchor.to), blocks) };
-  }
+  const last = resolveSide(anchor.to, anchor.quote, anchor.start, anchor.end, blocks, false);
+  const lostRange = () => lost(anchor.quote, rangeLabel(stubOf(anchor.from), stubOf(anchor.to), blocks), anchor.excerpt);
+  if (!first || !last) return lostRange();
+  // A range is only a range when its two ends are in reading order and are two different places. A reversed selection, and a
+  // "range" over one block, is not measurable: the card says the anchor is lost rather than inventing a passage from it.
+  if (rangeReversed(anchor.from, anchor.to)) return lostRange();
+  // Both ends still say what they said, but several identical blocks hold the words of one end: which of them the owner
+  // dragged over is a guess, and a guess is not a place. (A single block's `duplicate` is a place picked by its own
+  // occurrence; a range has no such ordinal at its ends, because a range is not a block.)
+  if (first.state === "duplicate" || last.state === "duplicate") return lostRange();
   const span = rangeSpan(first, last, blocks);
-  if (span === undefined) {
-    return { ...LOST, quote: anchor.quote, label: rangeLabel(stubOf(anchor.from), stubOf(anchor.to), blocks) };
-  }
-  // Both ends and the words between them: an edit anywhere in the range is a changed passage, and the card says so instead of
-  // claiming the range is exactly where it was.
-  const state = spanUnchanged(span, anchor) ? worst([first.state, last.state]) : worst([first.state, last.state, "edited"]);
+  if (span === undefined) return lostRange();
+  // Both ends and the words between them: an edit anywhere in the range means the passage the owner selected is not the
+  // passage the report holds any more. A changed range is **not** re-measured and attached as "edited": half a passage, or a
+  // passage with different words in the middle, is not the place the comment was written about, and an amber detached card
+  // that keeps the quote and the note is the honest answer. The comment is still sent, as a note about a passage that is no
+  // longer there.
+  if (!spanUnchanged(span, anchor)) return lostRange();
+  // The two ends resolved, and the words between them are the words the comment was made on: the range is where it was, or it
+  // is the same passage somewhere else. Either way it is attached, and it says which.
+  const state = worst([first.state, last.state]);
   return {
     state,
     blocks: [first.block, last.block],
@@ -490,14 +549,22 @@ export function upgradeLegacyAnchor(quote: LegacyQuote, blocks: readonly Indexed
     : blocks.find((candidate) => candidate.id === quote.blockId);
   if (!block) return { type: "general" };
   if (block.kind === "picture" || block.kind === "diagram") {
+    // A whole picture is quoted by its label, and the label is what the place is checked against (`resolveAnchor`): a
+    // `body:image:<n>` that now belongs to another picture keeps the words and detaches.
     return { type: "target", block: refOf(block), label: quote.quote };
   }
   const bounded = boundQuote({ quote: quote.quote });
+  // **The saved quote is the other half of the place.** The old draft stored a render position and the words that were at it;
+  // a number that now names unrelated text is not a place for those words, and attaching it would report the comment exact
+  // over a passage the owner never read. The words are measured here, and the measured offsets - not the stored ones - are
+  // what the anchor carries; when the words are not in the block, the anchor keeps them and the place it *was*, and
+  // resolution reports it detached (an amber card with the quote and the owner's sentence intact) instead of exact.
+  const measured = quoteOffsets(block.text, quotePrefix(bounded.quote));
   return {
     type: "block",
     block: refOf(block),
-    start: quote.start,
-    end: quote.end,
+    start: measured?.start ?? 0,
+    end: measured?.end ?? 0,
     quote: bounded.quote,
     ...(bounded.excerpt && { excerpt: true as const }),
   };

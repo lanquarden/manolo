@@ -331,16 +331,21 @@ test('edited words that now sit in several blocks are not anchored to one of the
 
 test('a range is verified through its interior, not only at its two ends', () => {
   const source = ['First line.', '', 'Middle line.', '', 'Last line.'].join('\n');
-  const blocks = blocksOf(source, (id) => ({ 'body:0': 'First line.', 'body:1': 'Middle line.', 'body:2': 'Last line.' })[id] ?? '');
+  const texts = { 'body:0': 'First line.', 'body:1': 'Middle line.', 'body:2': 'Last line.' };
+  const blocks = blocksOf(source, (id) => texts[id] ?? '');
   const anchor = { type: 'range', from: refOf(blocks[0]), to: refOf(blocks[2]), start: 6, end: 4, quote: 'line. Middle line. Last' };
   assert.equal(resolveAnchor(anchor, blocks).state, 'exact');
   // The two ends still say exactly what they said. The words between them were edited, so the passage the owner selected is
-  // not the passage the report holds any more, and the card has to say so.
-  const edited = blocksOf(source, (id) => ({ 'body:0': 'First line.', 'body:1': 'Middle line, revised.', 'body:2': 'Last line.' })[id] ?? '');
+  // not the passage the report holds any more: a range that no longer measures to its own words is **detached**, not
+  // re-measured and attached as "edited" - half a passage is not the place the comment was written about. The card keeps the
+  // quote and the owner's note and says the anchor is lost.
+  const edited = blocksOf(source, (id) => ({ ...texts, 'body:1': 'Middle line, revised.' }[id] ?? ''));
   const changed = resolveAnchor(anchor, edited);
-  assert.equal(changed.state, 'edited');
-  assert.equal(changed.note, 'Passage edited');
-  assert.deepEqual(changed.blocks.map((block) => block.id), ['body:0', 'body:2']);
+  assert.equal(changed.state, 'detached');
+  assert.equal(changed.attached, false);
+  assert.equal(changed.note, 'Anchor lost');
+  assert.equal(changed.quote, 'line. Middle line. Last');
+  assert.deepEqual(changed.blocks, []);
   // One end lost detaches the whole range: half a range is not the passage either.
   const withoutLast = blocks.filter((block) => block.id !== 'body:2');
   assert.equal(resolveAnchor(anchor, withoutLast).state, 'detached');
@@ -394,7 +399,106 @@ test('a range across a list resolves only on the words it really covers', () => 
     type: 'range', from: refOf(blocks[0]), to: refOf(blocks[3]), start: 0, end: 6, quote: 'Before. one two After.',
   };
   assert.equal(resolveAnchor(anchor, blocks).state, 'exact');
-  // The same ends with the items' words changed is an edited passage, not an exact one: the interior is verified too.
+  // The same ends with the items' words changed is not the passage the owner selected: the interior is verified too, and a
+  // range whose words no longer match detaches instead of being re-measured at its two ends.
   const edited = blocksOf(source, (id) => (id === 'body:1' ? 'uno' : texts[id] ?? ''));
-  assert.equal(resolveAnchor(anchor, edited).state, 'edited');
+  assert.equal(resolveAnchor(anchor, edited).state, 'detached');
+  assert.equal(resolveAnchor(anchor, edited).attached, false);
+  // The two ends on their own would still resolve; it is the passage that is gone, and that is what the card says.
+  assert.equal(resolveAnchor(anchor, edited).quote, 'Before. one two After.');
+});
+
+// The three shapes a range had to stop claiming: a selection stored backwards, one that names two identical blocks, and one
+// whose passage no longer matches. All three used to resolve *attached* - the first two because nothing checked the order or
+// the ambiguity, the third because a near-miss was worded "Passage edited" and re-measured at the ends. A detached card keeps
+// the quote and the owner's note and is still sent.
+test('a reversed selection detaches instead of measuring a passage backwards', () => {
+  const source = ['First line.', '', 'Last line.'].join('\n');
+  const blocks = blocksOf(source, (id) => ({ 'body:0': 'First line.', 'body:1': 'Last line.' })[id] ?? '');
+  // A person dragging from bottom to top leaves the two ends the other way round; the stored offsets belong to each end, so
+  // reading the span in that order measures "Last line. First" - a passage nobody selected.
+  const reversed = {
+    type: 'range', from: refOf(blocks[1]), to: refOf(blocks[0]), start: 0, end: 6, quote: 'Last line. First',
+  };
+  const resolved = resolveAnchor(reversed, blocks);
+  assert.equal(resolved.state, 'detached');
+  assert.equal(resolved.attached, false);
+  assert.equal(resolved.quote, 'Last line. First', 'the words the owner wrote are kept');
+  assert.deepEqual(resolved.blocks, []);
+  // The same two ends in reading order are the passage itself and stay attached: the rule is the direction, not the blocks.
+  const forwards = { ...reversed, from: refOf(blocks[0]), to: refOf(blocks[1]), end: 4, quote: 'First line. Last' };
+  assert.equal(resolveAnchor(forwards, blocks).state, 'exact');
+});
+
+test('a range whose end is one of several identical blocks detaches: which row was dragged over is a guess', () => {
+  // Two identical items: the second end's `occurrence` picks one of them, and a range has no ordinal of its own to say which
+  // row the owner's sentence is about. An attachment there is a guess about what the owner pointed at.
+  const blocks = blocksOf(['- same', '- same', '- tail'].join('\n'), (id) =>
+    ({ 'body:0': 'same', 'body:1': 'same', 'body:2': 'tail' })[id] ?? '');
+  const ambiguous = {
+    type: 'range', from: refOf(blocks[0]), to: refOf({ ...blocks[1], path: [9, 4] }), start: 0, end: 4, quote: 'same same',
+  };
+  const resolved = resolveAnchor(ambiguous, blocks);
+  assert.equal(resolved.state, 'detached');
+  assert.equal(resolved.attached, false);
+  assert.equal(resolved.quote, 'same same');
+  // A block comment on one of them is *not* ambiguous: the reference carries the occurrence that says which row it means.
+  assert.equal(resolveAnchor({ type: 'block', block: refOf(blocks[0]), start: 0, end: 4, quote: 'same' }, blocks).state, 'exact');
+});
+
+test('an edit past an excerpt is not exact: the whole selected range is what a range is verified against', () => {
+  // A selection longer than the 500-unit quote: the comment stores the first 499 characters and an ellipsis, and the hash of
+  // the whole passage it was selected on. The prefix alone cannot see an edit after it, and used to report the range exact.
+  const long = `${'A'.repeat(300)} ${'B'.repeat(300)}`;
+  const blocks = blocksOf(['x', '', 'y'].join('\n'), (id) => ({ 'body:0': long, 'body:1': 'second.' })[id] ?? '');
+  const quote = `${long} second.`;
+  const bounded = { quote: `${quote.slice(0, 499).trimEnd()}\u2026`, excerpt: true, spanHash: textHash(quote) };
+  const anchor = {
+    type: 'range', from: refOf(blocks[0]), to: refOf(blocks[1]), start: 0, end: 7, ...bounded,
+  };
+  assert.equal(resolveAnchor(anchor, blocks).state, 'exact');
+  // The edit is at character 400 of the first block - inside the stored excerpt; a second one is past it, at 520.
+
+  const inside = blocksOf(['x', '', 'y'].join('\n'), (id) =>
+    ({ 'body:0': `${'A'.repeat(300)} ${'B'.repeat(300)}`.replace('B', 'C'), 'body:1': 'second.' })[id] ?? '');
+  assert.equal(resolveAnchor(anchor, inside).state, 'detached', 'an edit inside the excerpt is a changed passage');
+  const past = blocksOf(['x', '', 'y'].join('\n'), (id) =>
+    ({ 'body:0': long.slice(0, 520) + 'Z' + long.slice(521), 'body:1': 'second.' })[id] ?? '');
+  const beyond = resolveAnchor(anchor, past);
+  assert.equal(beyond.state, 'detached', 'an edit past the 499-character prefix read as exact');
+  assert.equal(beyond.attached, false);
+  assert.equal(beyond.excerpt, true, 'the card still says the quote is an excerpt');
+  // An excerpted range stored by a build that did not keep the whole-span hash cannot be verified past its prefix, so it is
+  // never called exact on the strength of the part it keeps.
+  const unverifiable = { ...anchor, spanHash: undefined };
+  assert.equal(resolveAnchor(unverifiable, blocks).state, 'detached');
+  assert.equal(resolveAnchor(unverifiable, blocks).quote, anchor.quote);
+});
+
+test('a v1 draft whose saved quote no longer matches detaches instead of reporting unrelated text exact', () => {
+  const source = ['Intro.', '', '- one', '- two', '', 'Outro.'].join('\n');
+  const texts = { 'body:0': 'Intro.', 'body:1': 'one', 'body:2': 'two', 'body:3': 'Outro.' };
+  const blocks = blocksOf(source, (id) => texts[id] ?? '');
+  // `body:3` was the second list item in the old render, and `body:5` the trailing paragraph. A draft saved against `body:5`
+  // whose words are not there any more names a number that now holds unrelated text: attaching it would report the owner's
+  // sentence exact over "Outro.", which they never read.
+  const stale = upgradeLegacyAnchor({ blockId: 'body:5', start: 0, end: 7, quote: 'Gone words' }, blocks);
+  assert.equal(stale.type, 'block', 'the place it was is still described');
+  assert.equal(stale.quote, 'Gone words', 'the saved quote is kept');
+  const resolved = resolveAnchor(stale, blocks);
+  assert.equal(resolved.state, 'detached');
+  assert.equal(resolved.attached, false);
+  assert.equal(resolved.note, 'Anchor lost');
+  assert.equal(resolved.quote, 'Gone words');
+  // A number whose words *are* there attaches at the measured offsets, not at whatever offsets the old draft stored.
+  const kept = upgradeLegacyAnchor({ blockId: 'body:5', start: 40, end: 60, quote: 'Outro' }, blocks);
+  assert.equal(kept.type, 'block');
+  assert.equal(kept.start, 0);
+  assert.equal(kept.end, 5);
+  assert.equal(resolveAnchor(kept, blocks).state, 'exact');
+  // A whole picture numbered to another picture keeps its label and detaches: the label is what the place is checked against.
+  const pictures = blocksOf(['![Checkout panel](captures/checkout.png)'].join('\n'), (id) =>
+    (id === 'body:image:0' ? 'Checkout panel' : id === 'body:0' ? 'Checkout panel' : ''));
+  const movedPicture = upgradeLegacyAnchor({ blockId: 'body:image:0', start: 0, end: 14, quote: 'The flow diagram' }, pictures);
+  assert.equal(resolveAnchor(movedPicture, pictures).state, 'detached');
 });

@@ -48,7 +48,12 @@ import { bodyBlocks, bodyPending, bodyTargets, bodyToken, InboxBodyView, useInbo
 import { CARD_STATE, InboxReader, kindLabel } from "@/features/inbox/reader";
 import { EMPTY_REVIEW, reviewDraftKey, type ReviewDraft } from "@/features/review/model";
 import { ReviewSurface } from "@/features/review/ReviewSurface";
-import { useReviewDrafts, type ReviewReadStamp } from "@/features/review/drafts";
+import {
+  useReviewDrafts,
+  type ReviewAttemptClaim,
+  type ReviewAttemptToken,
+  type ReviewReadStamp,
+} from "@/features/review/drafts";
 import { formatTime } from "@/features/tasks/model";
 import { TaskItemForm } from "@/features/tasks/task-item-form";
 import { DEGRADED_INBOX_POLL_MS, type WorkspaceEventFeed } from "@/features/workspace/events";
@@ -168,8 +173,9 @@ function ReaderItem({
   readable,
   onAnswerDraft,
   onReview,
-  onReviewPending,
+  onReviewStart,
   onReviewSettled,
+  onReviewEnd,
   onNotice,
   onRespond,
   onResponded,
@@ -187,13 +193,15 @@ function ReaderItem({
   readable: boolean;
   onAnswerDraft: (text: string) => void;
   onReview: (change: (current: ReviewDraft) => ReviewDraft) => void;
-  onReviewPending: (sending: boolean) => void;
-  // The one POST answered; the shared per-item lock records that only a read dispatched from now on may open the item.
-  onReviewSettled: () => void;
+  // The three steps of this item's one send, each named by the attempt it belongs to (see `features/review/drafts.tsx`).
+  onReviewStart: () => ReviewAttemptClaim | undefined;
+  onReviewSettled: (token: ReviewAttemptToken) => void;
+  onReviewEnd: (token: ReviewAttemptToken) => void;
   onNotice: (message: string) => void;
   onRespond: (body: { answer: string } | { decline: true }) => void;
   onResponded: (declined: boolean) => void;
-  onVerify: () => Promise<unknown> | void;
+  // The verification read, dispatched for the attempt that made the write: the read speaks for that attempt and no newer one.
+  onVerify: (token?: ReviewAttemptToken) => Promise<unknown> | void;
   onOpenTask?: (taskId: string) => void;
   onOpenChat?: () => void;
 }) {
@@ -254,9 +262,10 @@ function ReaderItem({
             open && (taskId ?? "") !== ""
               ? {
                   item: { id: card.id, kind: card.kind, title: card.title },
+                  onAttemptEnd: onReviewEnd,
                   onAttemptSettled: onReviewSettled,
+                  onAttemptStart: onReviewStart,
                   onResponded,
-                  onSendingChange: onReviewPending,
                   taskId: taskId ?? "",
                   verify: onVerify,
                 }
@@ -289,10 +298,11 @@ function ReaderItem({
             <TaskItemForm
               disabled={disabled}
               item={{ id: card.id, kind: card.kind, title: card.title }}
+              onAttemptEnd={onReviewEnd}
               onAttemptSettled={onReviewSettled}
+              onAttemptStart={onReviewStart}
               onNotice={onNotice}
               onResponded={onResponded}
-              onSendingChange={onReviewPending}
               onValueChange={onAnswerDraft}
               taskId={taskId ?? ""}
               value={answer}
@@ -322,7 +332,8 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
   const pruneReviewDraft = reviewDrafts.forget;
   // The same is true of the review lock: stable functions, so a read's identity does not change every time a draft changes.
   // `beginRead` stamps the attempt state a read is dispatched under, and `endRead` opens exactly the attempts that had
-  // settled by then: a held POST keeps its lock, and an unconfirmed one is opened by the read that decides.
+  // settled by then and are still the ones that own their item: a held POST keeps its lock, an unconfirmed one is opened by
+  // the read that decides, and a retry is never opened by the read of the attempt it replaced.
   const beginReviewSending = reviewDrafts.beginSending;
   const settleReviewSending = reviewDrafts.settleSending;
   const endReviewSending = reviewDrafts.endSending;
@@ -454,7 +465,7 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
     setLoading(false);
   }, []);
 
-  const load = useCallback(async ({ silent = false, background = false }: { silent?: boolean; background?: boolean } = {}): Promise<boolean> => {
+  const load = useCallback(async ({ silent = false, background = false, attempt }: { silent?: boolean; background?: boolean; attempt?: ReviewAttemptToken } = {}): Promise<boolean> => {
     // A pane the owner is not looking at issues nothing: the fallback tick, a stream invalidation and the re-read after a
     // mutation all belong to the panel on screen. Hiding the pane marks it, so its next entry reads once; hiding the
     // *document* does not, because the coordinator's foreground catch-up is the read this tab takes on the way back. A
@@ -467,7 +478,7 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
     const seq = ++sequence.current;
     // What the review locks are *now*, before this read is dispatched: the answer may not open an attempt that a POST still
     // holds, or one that begins after this request left.
-    const before = beginReviewRead();
+    const before = beginReviewRead(attempt);
     // A background re-read (a stream invalidation, a fallback tick) changes no control state: the owner may be typing into a
     // draft, and a read that disabled the form every ten seconds would be worse than no read at all.
     if (!background) setLoading(true);
@@ -667,15 +678,10 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
         onReview={(change) => {
           if (reviewKey) reviewDrafts.update(reviewKey, change);
         }}
-        onReviewPending={(sending) => {
-          if (!reviewKey) return;
-          if (sending) beginReviewSending(reviewKey);
-          else endReviewSending(reviewKey);
-        }}
-        onReviewSettled={() => {
-          if (reviewKey) settleReviewSending(reviewKey);
-        }}
-        onVerify={() => load({ silent: true, background: true })}
+        onReviewEnd={(token) => endReviewSending(token)}
+        onReviewSettled={(token) => settleReviewSending(token)}
+        onReviewStart={() => (reviewKey ? beginReviewSending(reviewKey) : undefined)}
+        onVerify={(token) => load({ silent: true, background: true, attempt: token })}
         question={card.source === "chat" ? questionsById.get(card.id) : undefined}
         readable={shown && !ended}
         review={reviewKey ? reviewDrafts.draft(reviewKey) : EMPTY_REVIEW}

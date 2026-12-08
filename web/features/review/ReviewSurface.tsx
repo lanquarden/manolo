@@ -53,6 +53,7 @@ import {
   type ReviewDraft,
 } from "@/features/review/model";
 import { anchorOfSelection, measureSelection, readBlocks, wholeBlockAnchor, type MeasuredSelection } from "@/features/review/blocks";
+import type { ReviewAttemptClaim, ReviewAttemptToken } from "@/features/review/drafts";
 import { TaskItemForm } from "@/features/tasks/task-item-form";
 import type { TaskItemKind } from "@/features/tasks/model";
 
@@ -65,11 +66,14 @@ export type ReviewDecision = {
   taskId: string;
   item: { id: string; kind: TaskItemKind; title: string };
   onResponded: (declined: boolean) => void;
-  onSendingChange: (sending: boolean) => void;
-  // The one POST answered (recorded or not). The shared per-item lock uses it to tell a read issued *after* the write from
-  // one that was already in flight when it left.
-  onAttemptSettled?: () => void;
-  verify: () => Promise<unknown> | void;
+  // The item's one send, in three token-named steps (see `features/review/drafts.tsx`): the acquire is atomic, and the
+  // settle and the release act on the attempt they name and on no other.
+  onAttemptStart: () => ReviewAttemptClaim | undefined;
+  onAttemptSettled?: (token: ReviewAttemptToken) => void;
+  onAttemptEnd?: (token: ReviewAttemptToken) => void;
+  // The verification read, made for the attempt that wrote: a read that answered for an attempt cannot open the retry that
+  // replaced it.
+  verify: (token?: ReviewAttemptToken) => Promise<unknown> | void;
 };
 
 export type ReviewSurfaceProps = {
@@ -567,10 +571,11 @@ export function ReviewSurface({
             // sentence is never disabled out from under the owner.
             disabled={disabled}
             item={decision.item}
+            onAttemptEnd={decision.onAttemptEnd}
             onAttemptSettled={decision.onAttemptSettled}
+            onAttemptStart={decision.onAttemptStart}
             onNotice={onNotice}
             onResponded={decision.onResponded}
-            onSendingChange={decision.onSendingChange}
             onValueChange={(text) => onDraft((current) => (current.general === text ? current : { ...current, general: text }))}
             submitBlocked={pending}
             taskId={decision.taskId}

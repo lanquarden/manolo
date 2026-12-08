@@ -194,3 +194,62 @@ test('a draft written before anchors v2 is upgraded against the blocks the repor
   assert.equal(upgradeDraft(current, BLOCKS), current);
   assert.equal(upgradeDraft(undefined, BLOCKS), EMPTY_REVIEW);
 });
+
+test('the submitted answer says a passage moved or was edited, not just where it now is', () => {
+  // A comment survives a re-render, and the line the Task reads has to say what happened to the passage: naming only the
+  // place told the Task the comment was written on text the owner had not read, with nothing in the payload to say so.
+  // A paragraph inserted above pushes the commented paragraph down its own tree: the words are the same, the place is not.
+  const moved = { ...PARAGRAPH, path: [1] };
+  const draft = setCommentText(addComment(EMPTY_REVIEW, onBlock(PARAGRAPH, 'after frame')).draft, '1', 'Say which frame.');
+  // The comment's own block lost the words; exactly one other block holds them, which is the edited case.
+  const editedBlocks = [block('body:0', { path: [0], text: 'The revised after frame comes from the run, twice over.' }), ITEM_ONE, ITEM_TWO];
+  const edited = compose(draft, editedBlocks);
+  assert.match(edited.text, /1\. \u201cafter frame\u201d \(\u00b6 1; passage edited\)/, 'the answer names the edit');
+  assert.match(edited.text, /Say which frame\./);
+  // The moved case: the place changed and the words did not, and the line says which.
+  const relocated = compose(draft, [block('body:9', { path: [0], text: 'Something else entirely.' }), moved, ITEM_ONE, ITEM_TWO]);
+  assert.match(relocated.text, /1\. \u201cafter frame\u201d \(\u00b6 2; passage moved\)/);
+  // The unchanged case is not shouted about: no warning where nothing moved.
+  assert.equal(compose(draft).text, 'Notes on this report:\n1. \u201cafter frame\u201d (\u00b6 1)\n   Say which frame.');
+  // A detached passage keeps its words and its note, and the line says it is gone.
+  const gone = compose(draft, [ITEM_ONE, ITEM_TWO]);
+  assert.match(gone.text, /1\. \u201cafter frame\u201d \(this passage is no longer in the report\)\n   Say which frame\./);
+});
+
+test('a v1 draft whose saved quote no longer matches detaches with the note preserved', () => {
+  const legacy = {
+    general: '',
+    notes: [{ id: '1', text: 'This paragraph needs a number.', quote: { blockId: 'body:0', start: 0, end: 9, quote: 'Gone words' } }],
+  };
+  const upgraded = upgradeDraft(legacy, BLOCKS);
+  assert.equal(upgraded.comments[0].anchor.type, 'block');
+  const resolved = resolveComments(upgraded, BLOCKS)[0];
+  assert.equal(resolved.resolved.state, 'detached');
+  assert.equal(resolved.resolved.attached, false);
+  assert.equal(resolved.comment.text, 'This paragraph needs a number.');
+  assert.equal(resolved.resolved.quote, 'Gone words');
+  // It is still one thing to send: a note about a passage that is not there, not a comment on whatever sits at that number.
+  const composed = composeReview(upgraded, () => resolved.line);
+  assert.match(composed.text, /1\. \u201cGone words\u201d \(this passage is no longer in the report\)\n   This paragraph needs a number\./);
+  assert.equal(composed.content, true);
+});
+
+test('a range comment keeps a hash of the whole passage it was selected on', () => {
+  const long = `${'A'.repeat(300)} ${'B'.repeat(300)}`;
+  const range = {
+    type: 'range', from: refOf(PARAGRAPH), to: refOf(ITEM_TWO), start: 0, end: 9, quote: long,
+  };
+  const created = addComment(EMPTY_REVIEW, range);
+  const anchor = created.draft.comments[0].anchor;
+  assert.equal(anchor.quote.length, 500);
+  assert.equal(anchor.excerpt, true);
+  // The stored hash is of the selection, not of the excerpt: that is what lets an edit past the prefix be seen.
+  assert.equal(anchor.spanHash, textHash(long));
+  assert.notEqual(anchor.spanHash, textHash(anchor.quote));
+  // A short range is not an excerpt and still keeps the hash, so the anchor is the same shape either way.
+  const short = addComment(EMPTY_REVIEW, { type: 'range', from: refOf(ITEM_ONE), to: refOf(ITEM_TWO), start: 0, end: 3, quote: 'one two' });
+  assert.equal(short.draft.comments[0].anchor.excerpt, undefined);
+  assert.equal(short.draft.comments[0].anchor.spanHash, textHash('one two'));
+  // A block comment's place is already verified by its block's own text hash; it carries no span hash.
+  assert.equal(addComment(EMPTY_REVIEW, onBlock(PARAGRAPH, 'after')).draft.comments[0].anchor.spanHash, undefined);
+});

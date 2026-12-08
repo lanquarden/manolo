@@ -11,7 +11,7 @@ import { TaskExecutionDetails } from "@/features/tasks/task-execution-details";
 import { bodyBlocks, bodyPending, bodyTargets, bodyToken, InboxBodyView, useInboxBody } from "@/features/inbox/inbox-body";
 import { EMPTY_REVIEW, reviewDraftKey } from "@/features/review/model";
 import { ReviewSurface } from "@/features/review/ReviewSurface";
-import { useReviewDrafts } from "@/features/review/drafts";
+import { useReviewDrafts, type ReviewAttemptToken } from "@/features/review/drafts";
 import { useDocumentVisible } from "@/features/workspace/visibility";
 import { TaskItemForm } from "@/features/tasks/task-item-form";
 import { TaskMeta } from "@/features/tasks/task-meta";
@@ -34,8 +34,9 @@ export type TaskDetailViewProps = {
   onCancel: () => void;
   onNotice: (message: string) => void;
   // The authoritative re-read after a response. It is awaited by the form, which holds its own lock and the shared
-  // per-item one until this read lands - see `TaskItemForm`.
-  onSettled: () => void | Promise<unknown>;
+  // per-item one until this read lands - see `TaskItemForm`. It is handed the attempt that wrote, so this read can open
+  // that attempt and never the retry that replaced it.
+  onSettled: (token?: ReviewAttemptToken) => void | Promise<unknown>;
 };
 
 export function TaskDetailView({
@@ -126,14 +127,9 @@ export function TaskDetailView({
                         // Task opens next. The re-read is `verify` below, awaited before the form opens again - one read.
                         if (activeKey) reviewDrafts.forget(activeKey);
                       },
-                      onAttemptSettled: () => {
-                        if (activeKey) reviewDrafts.settleSending(activeKey);
-                      },
-                      onSendingChange: (sending) => {
-                        if (!activeKey) return;
-                        if (sending) reviewDrafts.beginSending(activeKey);
-                        else reviewDrafts.endSending(activeKey);
-                      },
+                      onAttemptEnd: (token) => reviewDrafts.endSending(token),
+                      onAttemptSettled: (token) => reviewDrafts.settleSending(token),
+                      onAttemptStart: () => (activeKey ? reviewDrafts.beginSending(activeKey) : undefined),
                       taskId: task.id,
                       verify: onSettled,
                     }
@@ -164,14 +160,9 @@ export function TaskDetailView({
                   onResponded={() => {
                     if (activeKey) reviewDrafts.forget(activeKey);
                   }}
-                  onAttemptSettled={() => {
-                    if (activeKey) reviewDrafts.settleSending(activeKey);
-                  }}
-                  onSendingChange={(sending) => {
-                    if (!activeKey) return;
-                    if (sending) reviewDrafts.beginSending(activeKey);
-                    else reviewDrafts.endSending(activeKey);
-                  }}
+                  onAttemptEnd={(token) => reviewDrafts.endSending(token)}
+                  onAttemptSettled={(token) => reviewDrafts.settleSending(token)}
+                  onAttemptStart={() => (activeKey ? reviewDrafts.beginSending(activeKey) : undefined)}
                   verify={onSettled}
                   taskId={task.id}
                 />
