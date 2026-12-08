@@ -345,25 +345,58 @@ function measureIn(block: IndexedBlock, quote: string, start: number, end: numbe
 const worst = (states: readonly ResolveState[]): ResolveState =>
   states.reduce<ResolveState>((left, right) => (RANK[right] > RANK[left] ? right : left), "exact");
 
-// The words a range covers now: the tail of its first block, every sibling the range passes through in reading order, and the
+// Whether `path` sits inside `ancestor` in the block tree: a picture inside a paragraph, an item inside a list.
+function isWithin(ancestor: readonly number[], path: readonly number[]): boolean {
+  return ancestor.length < path.length && ancestor.every((value, at) => value === path[at]);
+}
+
+// The blocks a range passes *through*, in reading order: everything strictly between its two ends in the body's own tree.
+//
+// "Between" is not "the sibling blocks of one container". A list or a blockquote between two paragraphs is a container, not a
+// block, and its items are one level down: a selection dragged from the paragraph above a list to the paragraph below it
+// covers those items, and the browser's own selection says so ("Before. one two After."). The quote used to skip them and
+// claim the owner had selected "Before. After.".
+//
+// Two blocks may hold the same words - a blockquote and the paragraph inside it, a loose list's item and its paragraph - so a
+// block whose ancestor is already part of the span is dropped: the ancestor's own text is its textContent, which already
+// contains it.
+export function blocksBetween(
+  blocks: readonly IndexedBlock[],
+  from: IndexedBlock,
+  to: IndexedBlock,
+): IndexedBlock[] {
+  const ends = [from.path, to.path];
+  const inside = blocks
+    .filter(
+      (block) =>
+        block.id !== from.id &&
+        block.id !== to.id &&
+        pathOrder(from.path, block.path) < 0 &&
+        pathOrder(block.path, to.path) < 0 &&
+        !ends.some((end) => isWithin(end, block.path)),
+    )
+    .sort((left, right) => pathOrder(left.path, right.path));
+  const kept: IndexedBlock[] = [];
+  for (const block of inside) {
+    if (kept.some((included) => isWithin(included.path, block.path))) continue;
+    kept.push(block);
+  }
+  return kept;
+}
+
+// The words a range covers now: the tail of its first block, every block the range passes through in reading order, and the
 // head of its last. The interior is part of the passage the owner selected, so it is what the quote is checked against - a
 // range verified only at its two ends would call an edit in the middle "exact".
-function rangeSpan(
+export function rangeSpan(
   first: { block: IndexedBlock; start: number },
   last: { block: IndexedBlock; end: number },
   blocks: readonly IndexedBlock[],
 ): string | undefined {
   const parent = first.block.path.slice(0, -1);
   if (!samePath(parent, last.block.path.slice(0, -1))) return undefined;
-  const between = blocks.filter(
-    (block) =>
-      samePath(block.path.slice(0, -1), parent) &&
-      pathOrder(block.path, first.block.path) > 0 &&
-      pathOrder(block.path, last.block.path) < 0,
-  );
   return [
     first.block.text.slice(first.start).trimEnd(),
-    ...between.map((block) => block.text.trim()),
+    ...blocksBetween(blocks, first.block, last.block).map((block) => block.text.trim()),
     last.block.text.slice(0, last.end).trimStart(),
   ]
     .filter((part) => part.length > 0)

@@ -73,6 +73,10 @@ export type TaskItemFormProps = {
   // The moment the one POST is in flight, so every surface showing this item holds its controls shut while it is real - and
   // it stays `true` through the verification above, not just through the request.
   onSendingChange?: (sending: boolean) => void;
+  // The moment that one POST *answered*, before the verification read is dispatched. The shared per-item lock records it so
+  // that only a read issued from this point on can open the item again: a read that was already in flight carries the
+  // server's state from before the write and must not release a request that may have been recorded.
+  onAttemptSettled?: () => void;
 };
 
 export function TaskItemForm({
@@ -88,6 +92,7 @@ export function TaskItemForm({
   onResponded,
   verify,
   onSendingChange,
+  onAttemptSettled,
 }: TaskItemFormProps) {
   const [ownNote, setOwnNote] = useState("");
   const [busy, setBusy] = useState(false);
@@ -104,8 +109,10 @@ export function TaskItemForm({
   // (`inbox-panel.tsx`), and a form still waiting behind it must not stay shut on a read nobody is making any more.
   const waiting = useRef(false);
   const sending = useRef(onSendingChange);
+  const settled = useRef(onAttemptSettled);
   useEffect(() => {
     sending.current = onSendingChange;
+    settled.current = onAttemptSettled;
   });
   useEffect(() => {
     if (!waiting.current || disabled || requesting.current) return;
@@ -114,13 +121,12 @@ export function TaskItemForm({
     setBusy(false);
     // `disabled` is the caller's answer, so this runs when that answer changes - not on every render.
   }, [disabled]);
-  // Leaving this form releases the lock it took. The verification cannot run against a form that is gone (`verified` returns
-  // as soon as it sees that), so a lock left behind here would keep every surface of this item shut for the rest of the
-  // session - which is exactly what a delayed 503 plus a row switch used to do. A POST that has not answered yet is *not*
-  // released: that request is still this item's one write, and the release happens when it settles (below).
+  // Leaving this form does not release the lock it took. The verification cannot run against a form that is gone (`verified`
+  // returns as soon as it sees that), so the item stays shut until an authoritative read decides - the owner was told to
+  // refresh. The lock is *settled* by then (below), so that read opens it; releasing it here instead is how a review whose
+  // 503 the ledger may already hold became a second POST of the same answer.
   useEffect(() => () => {
     mounted.current = false;
-    if (!requesting.current) sending.current?.(false);
   }, []);
   const inputId = useId();
   const isQuestion = item.kind === "question";
@@ -187,17 +193,19 @@ export function TaskItemForm({
       // answered is exactly how a second submit races it.
     }
     // The request has answered; from here on what this form owns is only the verification, which a form that is gone
-    // cannot run.
+    // cannot run. The shared lock learns that the write has settled before the read below is dispatched: only a read issued
+    // from here on can open the item, and this one is.
     requesting.current = false;
+    settled.current?.();
     // The lock spans the verification, whichever way the POST went. The verification is the caller's read of this item, and
     // its **answer** is what decides: a read that did not land (see `verified`) is not a reason to hand the controls back,
     // because a form that opened before that read answered is exactly how a second submit races it.
     const applied = mounted.current ? await verified() : false;
     if (!mounted.current) {
-      // The owner left this row while the request or its verification was in flight. Nothing of this form's is outstanding
-      // any more, so the shared lock is released here instead of being held against an item nobody can answer until the
-      // page is reloaded; what the item *is* is the next read's answer, not this form's guess.
-      sending.current?.(false);
+      // The owner left this row while the request was in flight. The POST has now answered, so the shared lock is settled
+      // and the next authoritative read of the item opens it - including a read the other surface makes. It is not released
+      // here: nobody has asked the ledger whether that write was recorded, and a re-opened form would post the same review
+      // a second time.
       return;
     }
     if (applied) {

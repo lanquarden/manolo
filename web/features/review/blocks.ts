@@ -13,7 +13,7 @@
 import type { InboxMarkdownBlock } from "@/features/chat/markdown";
 // The one relative import in this file, and for the same reason `model.ts` has one: this module is loaded by `node --test`
 // with the type stripping the image provides, where a path alias cannot be resolved.
-import { indexedBlocks, pathOrder, refOf, samePath, type CommentAnchor, type IndexedBlock } from "./anchors.ts";
+import { blocksBetween, indexedBlocks, refOf, samePath, type CommentAnchor, type IndexedBlock } from "./anchors.ts";
 
 export const BLOCK_ATTRIBUTE = "data-review-block";
 
@@ -88,10 +88,12 @@ export function measureSelection(region: HTMLElement, blocks: readonly IndexedBl
   return { type: "range", from, to, start: first, end: last, quote };
 }
 
-// The words a selection from one block to another covers: the tail of the first block, every sibling the selection passes
-// through in reading order, and the head of the last. A sibling between the two ends is part of what the owner dragged over
-// whatever its kind - a code block or a list between two paragraphs is text the selection went through, and dropping it would
-// make the quote a passage the report does not contain.
+// The words a selection from one block to another covers: the tail of the first block, every block the selection passes
+// through in reading order, and the head of the last. What is between the ends is part of what the owner dragged over
+// whatever its kind and wherever it sits in the tree - a list between two paragraphs contributes the items it was dragged
+// across, which is exactly the text the browser's own selection reports. Dropping the descendants of a container made the
+// quote a passage the report does not contain. `blocksBetween` is shared with the resolver, so the quote a comment is
+// made with and the passage it is later checked against are the same rule.
 export function selectionQuote(
   blocks: readonly IndexedBlock[],
   from: IndexedBlock,
@@ -101,17 +103,9 @@ export function selectionQuote(
 ): string | undefined {
   const parent = from.path.slice(0, -1);
   if (from.id === to.id || !samePath(parent, to.path.slice(0, -1))) return undefined;
-  const between = blocks.filter(
-    (block) =>
-      block.id !== from.id &&
-      block.id !== to.id &&
-      samePath(block.path.slice(0, -1), parent) &&
-      pathOrder(from.path, block.path) < 0 &&
-      pathOrder(block.path, to.path) < 0,
-  );
   const quote = [
     from.text.slice(start).trimEnd(),
-    ...between.map((block) => block.text.trim()),
+    ...blocksBetween(blocks, from, to).map((block) => block.text.trim()),
     to.text.slice(0, end).trimStart(),
   ]
     .filter((part) => part.length > 0)

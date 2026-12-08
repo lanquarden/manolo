@@ -66,6 +66,9 @@ export type ReviewDecision = {
   item: { id: string; kind: TaskItemKind; title: string };
   onResponded: (declined: boolean) => void;
   onSendingChange: (sending: boolean) => void;
+  // The one POST answered (recorded or not). The shared per-item lock uses it to tell a read issued *after* the write from
+  // one that was already in flight when it left.
+  onAttemptSettled?: () => void;
   verify: () => Promise<unknown> | void;
 };
 
@@ -116,11 +119,17 @@ export function ReviewSurface({
   response,
 }: ReviewSurfaceProps) {
   const region = useRef<HTMLDivElement | null>(null);
+  const surface = useRef<HTMLDivElement | null>(null);
   const bodyBox = useRef<HTMLDivElement | null>(null);
   const railRef = useRef<HTMLDivElement | null>(null);
   const fieldId = useId();
   const [index, setIndex] = useState<IndexedBlock[]>([]);
   const [geometry, setGeometry] = useState<Geometry[]>([]);
+  // How far the stacked rail reaches past the body's own box, in pixels. A phone's 44 px control for every block of a long
+  // report adds up to more than the text does, and an overlay does not size the box that holds it: the surface reserves this
+  // much room below the body, so the pane can scroll to the last control instead of ending - unreachable - under the sticky
+  // decision bar.
+  const [reserve, setReserve] = useState(0);
   const [composing, setComposing] = useState<{ blockId: string; anchor: CommentAnchor; fromSelection: boolean } | null>(null);
   const [draftText, setDraftText] = useState("");
   const [editing, setEditing] = useState<string | null>(null);
@@ -167,6 +176,8 @@ export function ReviewSurface({
       next.push({ id: block.id, top: previous ? Math.max(raw, previous.top + size) : raw, height: rect.height });
     }
     setGeometry(next);
+    const last = next[next.length - 1];
+    setReserve(last ? Math.max(0, Math.ceil(last.top + size - base.height)) : 0);
   }, [index]);
 
   useEffect(() => {
@@ -208,12 +219,14 @@ export function ReviewSurface({
   }, [draft, index, onDraft]);
 
   // 5. A control that replaced another one hands the focus back when it closes, so Escape in an editor and the end of an
-  //    edit leave the keyboard where it was rather than on the document body.
+  //    edit leave the keyboard where it was rather than on the document body. The lookup is scoped to *this* surface: the
+  //    Inbox and the Task detail both draw the same review, and a page-wide query found the other pane's (hidden) control and
+  //    put the focus there.
   useEffect(() => {
     const selector = restoreFocus.current;
     if (!selector) return;
     restoreFocus.current = null;
-    document.querySelector<HTMLElement>(selector)?.focus();
+    surface.current?.querySelector<HTMLElement>(selector)?.focus();
   }, [editing, composing, draft.comments]);
 
   // Until the body has arrived and its blocks have been measured, a comment's place is *unknown*, not lost: the cards say so
@@ -221,11 +234,15 @@ export function ReviewSurface({
   // so the body's own state is the other half of this: a review reopened while its read is in flight used to resolve every
   // comment to "no longer in the report" and let Submit send that.
   const pending = loading || (index.length === 0 && declared.length > 0);
-  const comments = useMemo(() => resolveComments(draft, index), [draft, index]);
-  const composed = useMemo(() => composeReview(draft, (comment) => {
+  // The draft as this build can draw it. A draft written before anchors v2 holds `notes`, not `comments`; it is normalized
+  // before anything reads it, because the migration below runs in an effect - *after* the render that would have iterated
+  // the old shape and crashed the whole surface. The effect still writes the migrated draft back to the shared record.
+  const review = useMemo(() => upgradeDraft(draft, index), [draft, index]);
+  const comments = useMemo(() => resolveComments(review, index), [review, index]);
+  const composed = useMemo(() => composeReview(review, (comment) => {
     const found = comments.find((entry) => entry.comment.id === comment.id);
     return found?.line ?? { place: "", quote: "", attached: false, note: "" };
-  }), [comments, draft]);
+  }), [comments, review]);
 
   const captionOf = (block: IndexedBlock): string =>
     targets.find((target) => target.blockId === block.id)?.label ?? block.text.trim();
@@ -244,6 +261,12 @@ export function ReviewSurface({
     }
     return { anchor: wholeBlockAnchor(block, captionOf(block)), fromSelection: false };
   };
+
+  // Every change to the draft goes through this: the model's functions iterate `comments`, and the store can still hold a
+  // draft written before anchors v2 (`notes`) for a page that was open across the upgrade. Normalizing here means no control
+  // can reach a shape the model cannot read.
+  const changeDraft = (change: (current: ReviewDraft) => ReviewDraft) =>
+    onDraft((current) => change(upgradeDraft(current, index)));
 
   const open = (block: IndexedBlock) => {
     const { anchor, fromSelection } = anchorFor(block);
@@ -272,7 +295,7 @@ export function ReviewSurface({
     }
     // The comment is the place plus the owner's sentence: the text typed here is what the comment says, so it is written
     // into the entry the same change creates.
-    onDraft((current) => {
+    changeDraft((current) => {
       const created = addComment(current, composing.anchor);
       return setCommentText(created.draft, created.id, text);
     });
@@ -323,12 +346,16 @@ export function ReviewSurface({
   return (
     // One item is one surface: a different item remounts this component (its callers key it by the item), so no selection,
     // composer or editor of the previous review can survive the switch.
-    <div className="flex flex-col gap-2" data-review-identity={identity} data-review-surface={variant}>
+    <div className="flex flex-col gap-2" data-review-identity={identity} data-review-surface={variant} ref={surface}>
       {meta}
       <div className="comment-surface" data-review-region="" ref={region}>
         <div className="comment-surface-body" ref={bodyBox}>
           {body}
         </div>
+        {/* The room the stacked rail needs beyond the body, so the pane grows with its controls (see `reserve`). */}
+        {reserve > 0 ? (
+          <div aria-hidden="true" className="comment-rail-reserve" data-rail-reserve={reserve} style={{ height: reserve }} />
+        ) : null}
         {/* The rail: one control per commentable block, positioned from that block's own rectangle. Outside the body's HTML,
             so the body keeps nothing that can be focused, followed or run. */}
         <div aria-label="Comment on a block of the report" className="comment-rail" data-comment-rail={geometry.length} onKeyDown={railKeys} ref={railRef} role="toolbar">
@@ -384,8 +411,8 @@ export function ReviewSurface({
             a block to comment on all of it.
           </p>
         </div>
-        {draft.comments.length === 0 ? null : (
-          <ol className="flex flex-col gap-2" data-comments={draft.comments.length}>
+        {review.comments.length === 0 ? null : (
+          <ol className="flex flex-col gap-2" data-comments={review.comments.length}>
             {comments.map((entry, position) => (
               <li
                 className={
@@ -439,7 +466,7 @@ export function ReviewSurface({
                       <Button
                         data-comment-save={entry.comment.id}
                         onClick={() => {
-                          onDraft((current) => setCommentText(current, entry.comment.id, editText));
+                          changeDraft((current) => setCommentText(current, entry.comment.id, editText));
                           restoreFocus.current = editControl(entry.comment.id);
                           setEditing(null);
                         }}
@@ -462,7 +489,7 @@ export function ReviewSurface({
                       <Button
                         data-comment-delete={entry.comment.id}
                         onClick={() => {
-                          onDraft((current) => removeComment(current, entry.comment.id));
+                          changeDraft((current) => removeComment(current, entry.comment.id));
                           setEditing(null);
                         }}
                         size="sm"
@@ -498,7 +525,7 @@ export function ReviewSurface({
                           onClick={() => {
                             const target = reattachTarget(entry.comment.anchor, index);
                             if (!target) return;
-                            onDraft((current) => setCommentAnchor(current, entry.comment.id, reattached(entry.comment.anchor, target)));
+                            changeDraft((current) => setCommentAnchor(current, entry.comment.id, reattached(entry.comment.anchor, target)));
                             onNotice(`Re-attached the comment to ${blockLabel(target, index, target.text.trim())}.`);
                           }}
                           size="sm"
@@ -510,7 +537,7 @@ export function ReviewSurface({
                       ) : null}
                       <Button
                         data-comment-delete={entry.comment.id}
-                        onClick={() => onDraft((current) => removeComment(current, entry.comment.id))}
+                        onClick={() => changeDraft((current) => removeComment(current, entry.comment.id))}
                         size="sm"
                         type="button"
                         variant="ghost"
@@ -540,6 +567,7 @@ export function ReviewSurface({
             // sentence is never disabled out from under the owner.
             disabled={disabled}
             item={decision.item}
+            onAttemptSettled={decision.onAttemptSettled}
             onNotice={onNotice}
             onResponded={decision.onResponded}
             onSendingChange={decision.onSendingChange}

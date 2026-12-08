@@ -369,3 +369,32 @@ test('an old comment after a tight list keeps the block it was made on', () => {
     assert.equal(upgradeLegacyAnchor({ blockId, start: 0, end: 1, quote: 'x' }, blocks).type, 'general');
   }
 });
+
+test('a diagram fence spends no legacy body number, so the paragraph after it keeps its own', () => {
+  // A tight list spends a number on each hidden paragraph, and the Mermaid fence draws an image under its own
+  // `body:diagram:<n>` id. Counting the fence as a numbered block shifted every old `body:<n>` after a diagram by one.
+  const source = ['- one', '- two', '', '```mermaid Flow', 'flowchart LR', '  A --> B', '```', '', 'After the diagram.'].join('\n');
+  const blocks = blocksOf(source, (id) =>
+    ({ 'body:0': 'one', 'body:1': 'two', 'body:2': 'After the diagram.' })[id] ?? '');
+  const paragraph = blocks.find((block) => block.kind === 'paragraph');
+  assert.deepEqual([paragraph.id, paragraph.drawn], ['body:2', 4]);
+  const upgraded = upgradeLegacyAnchor({ blockId: 'body:4', start: 0, end: 17, quote: 'After the diagram' }, blocks);
+  assert.equal(upgraded.type, 'block');
+  assert.deepEqual(upgraded.block.path, paragraph.path);
+  assert.equal(resolveAnchor(upgraded, blocks).state, 'exact');
+  // Nothing was ever numbered 5 in this body: the number stays unresolvable rather than pointing at the next block.
+  assert.deepEqual(upgradeLegacyAnchor({ blockId: 'body:5', start: 0, end: 3, quote: 'two' }, blocks), { type: 'general' });
+});
+
+test('a range across a list resolves only on the words it really covers', () => {
+  const source = ['Before.', '', '- one', '- two', '', 'After.'].join('\n');
+  const texts = { 'body:0': 'Before.', 'body:1': 'one', 'body:2': 'two', 'body:3': 'After.' };
+  const blocks = blocksOf(source, (id) => texts[id] ?? '');
+  const anchor = {
+    type: 'range', from: refOf(blocks[0]), to: refOf(blocks[3]), start: 0, end: 6, quote: 'Before. one two After.',
+  };
+  assert.equal(resolveAnchor(anchor, blocks).state, 'exact');
+  // The same ends with the items' words changed is an edited passage, not an exact one: the interior is verified too.
+  const edited = blocksOf(source, (id) => (id === 'body:1' ? 'uno' : texts[id] ?? ''));
+  assert.equal(resolveAnchor(anchor, edited).state, 'edited');
+});

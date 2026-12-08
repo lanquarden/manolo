@@ -1298,7 +1298,32 @@ test('Task rows and tool summaries share one status cue with accessible labels a
 // at all (the shape every item had before bodies existed), a Chat question waiting in the same queue, a resolved Chat
 // question, and enough older questions that the queue scrolls on a small phone. Every body read, picture read, respond and
 // detail read is recorded, so "nothing is read until it is opened" and "exactly one POST" are assertions rather than promises.
-function inboxReviewFixture() {
+// The report every review fixture serves unless a test passes its own: the body the round's blockers are reproduced on.
+const REVIEW_MARKDOWN = [
+  '# Checkout review',
+  '',
+  'The **after** frame comes from the run.',
+  '',
+  '- one',
+  '- two',
+  '- three',
+  '',
+  '```js',
+  'const a = 1;',
+  '```',
+  '',
+  '```mermaid Flow',
+  'flowchart LR',
+  '  A --> B',
+  '```',
+  '',
+  '![Checkout panel](captures/checkout.png)',
+].join('\n');
+
+// `markdown` overrides the rich report's body (a different tree, a long list, a diagram's neighbours); everything else about
+// the fixture - the rows, the routes, the receipts - is the same, so a test can reproduce one shape without disturbing the
+// queue every other test pins.
+function inboxReviewFixture({ markdown: body = REVIEW_MARKDOWN } = {}) {
   const TASK = 'e'.repeat(32);
   const ids = { rich: '4'.repeat(32), old: '5'.repeat(32), ask: '7'.repeat(32) };
   const PICTURE = '9'.repeat(32);
@@ -1307,27 +1332,8 @@ function inboxReviewFixture() {
   const extra = Array.from({ length: 8 }, (_, at) => `c${at}`.padEnd(64, '0'));
   const source = 'captures/checkout.png';
   const bytes = pngBytes(4, 3, [40, 120, 60]);
-  const markdown = [
-    '# Checkout review',
-    '',
-    'The **after** frame comes from the run.',
-    '',
-    '- one',
-    '- two',
-    '- three',
-    '',
-    '```js',
-    'const a = 1;',
-    '```',
-    '',
-    '```mermaid Flow',
-    'flowchart LR',
-    '  A --> B',
-    '```',
-    '',
-    `![Checkout panel](${source})`,
-  ].join('\n');
-  const reads = { bodies: [], assets: [], responds: [], details: [], lists: [] };
+  const markdown = body;
+  const reads = { bodies: [], assets: [], responds: [], details: [], lists: [], inbox: 0 };
   const responded = [];
   // A test may make the respond route refuse, after a delay, without the ledger recording anything: the shape of a request
   // that may or may not have been applied, which is what the form has to survive. One refusal, then the route is normal.
@@ -1368,7 +1374,10 @@ function inboxReviewFixture() {
     if (req.headers['x-manolo-owner'] !== 'owner') return send({ error: 'not_found' }, 404);
     if (path === '/v1/conversations') return send({ turns: [] });
     if (path === '/v1/tasks/events') return send({ events: [] });
-    if (path === '/v1/inbox') return send({ questions: questions() });
+    if (path === '/v1/inbox') {
+      reads.inbox += 1;
+      return send({ questions: questions() });
+    }
     if (path === '/v1/tasks/inbox') return send({ items: taskItems() });
     if (path === '/v1/workspace/counts' || path === '/v2/owner-workspace/counts') {
       const open = taskItems();
@@ -1433,11 +1442,14 @@ function inboxReviewFixture() {
 // What one line of a comment card says: its numbered place and the passage it quotes.
 const commentLines = `[...document.querySelectorAll('#inbox-panel [data-comment] [data-comment-place]')].map(node => node.textContent)`;
 
-async function inboxBrowser(t, fixture, viewport = { width: 1200, height: 1000 }) {
+async function inboxBrowser(t, fixture, viewport = { width: 1200, height: 1000 }, { failRenderer = false } = {}) {
   const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
   const { command, run, security, requests, intercept, sessionId } = await workspaceChromium(t);
   await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
   await command('Emulation.setDeviceMetricsOverride', { ...viewport, deviceScaleFactor: 1, mobile: false });
+  // A page whose Markdown renderer never arrives: the vendor script is intercepted *before* the first panel can ask for it,
+  // and failed once it does. Everything else about the fixture is unchanged.
+  const rendererTap = failRenderer ? await intercept(sessionId, command, { urlPattern: '*markdown-it.min.js*', hold: 1 }) : undefined;
   await command('Page.navigate', { url: `${base}/` });
   const wait = async (js, label) => {
     for (let attempt = 0; attempt < 200; attempt++) {
@@ -1479,6 +1491,11 @@ async function inboxBrowser(t, fixture, viewport = { width: 1200, height: 1000 }
   };
   await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'workspace did not load');
   await run(`document.querySelector('#inbox-tab').click()`);
+  if (rendererTap) {
+    const requested = await rendererTap.next();
+    await rendererTap.release(requested, { fail: true });
+    await rendererTap.stop();
+  }
   await wait(`Boolean(document.querySelector('#inbox-panel [data-queue-row]'))`, 'the Inbox queue did not load');
   return { base, command, run, security, requests, wait, press, type, select, key, intercept, sessionId };
 }
@@ -1987,19 +2004,26 @@ test('a row switched away from during a delayed refusal opens again, and nothing
   await sleep(900);
   assert.equal(fixture.reads.responds.length, 1, 'the refusal was not retried by itself');
 
-  // 2. Back on the row: the item is still open (the refusal recorded nothing), and its controls are open with it. A lock the
-  //    form took and could not release would keep this row shut for the rest of the session.
+  // 2. Back on the row: the refusal recorded nothing, but nobody has *read* that yet. The lock is settled and stays held - a
+  //    form that reopened here would post the same review again against a write the ledger may already hold - so the row is
+  //    shut until an authoritative read decides.
   await run(`document.querySelector('[data-queue-row="task:${fixture.ids.rich}"]').click()`);
   await wait(`document.querySelector('#inbox-panel [data-comment]')?.dataset.commentState === 'exact'`, 'the report did not reopen');
-  assert.equal(await run(`Boolean(${submitButton}?.disabled)`), false, 'the row is answerable again after an unconfirmed refusal');
+  assert.equal(await run(`Boolean(${submitButton}?.disabled)`), true, 'an unconfirmed refusal waits for a read');
   assert.match(await run(`document.querySelector('#inbox-panel [data-decision-bar] textarea').value`), /^$/,
     'the note the owner did not send is still theirs to edit');
+  // Pressing it anyway posts nothing: the control is disabled, and a second POST is exactly what must not happen.
+  await run(`(${submitButton}).click()`);
+  await sleep(300);
+  assert.equal(fixture.reads.responds.length, 1, 'a shut row posted nothing when it was pressed');
 
-  // 3. An authoritative read changes nothing about that: the row is open, so the read leaves it open, and it posts nothing.
+  // 3. One authoritative read, and the row is answerable again: the read was issued after that POST answered, and the item it
+  //    reports is the one still open, so the attempt the read owns is over. No second response is sent by the read itself.
   await run(`document.querySelector('#inbox-panel button[aria-label="Refresh inbox"]').click()`);
-  await sleep(600);
+  await wait(`!(${submitButton}?.disabled)`, 'an authoritative read did not unlock the row');
+  await sleep(400);
   assert.equal(fixture.reads.responds.length, 1, 'a refresh never sends a response');
-  assert.equal(await run(`Boolean(${submitButton}?.disabled)`), false, 'the refreshed row is still answerable');
+  assert.equal(await run(`Boolean(${submitButton}?.disabled)`), false, 'the refreshed row is answerable');
 });
 
 test('a refusal nobody could confirm is unlocked by the next authoritative read', {
@@ -2045,4 +2069,351 @@ test('a refusal nobody could confirm is unlocked by the next authoritative read'
     'the comment is exact again after the read');
   await sleep(400);
   assert.equal(fixture.reads.responds.length, 1, 'the unlocked row posted nothing by itself');
+});
+
+// A draft written before anchors v2 (`{ general, notes }`) as it would be held for a page that was open across the upgrade.
+const LEGACY_DRAFT = (quote) => ({
+  general: 'A general note.',
+  notes: [{ id: '1', text: 'Keep this.', quote }],
+});
+
+// Writes a draft into the page's own shared store, through the provider's state hook: the store is where a draft enters the
+// review surface, so this is the injection that reaches the real surface (there is no test-only seam in the app). It answers
+// whether it found the store, so a test can tell a failure to inject from a surface that refused to draw.
+const injectDraft = (run, key, draft) => run(`(() => {
+  const from = document.querySelector('#inbox-panel') ?? document.body;
+  const fiberKey = Object.keys(from).find((name) => name.startsWith('__reactFiber$'));
+  if (!fiberKey) return 'no fiber';
+  for (let fiber = from[fiberKey]; fiber; fiber = fiber.return) {
+    for (let hook = fiber.memoizedState; hook && typeof hook === 'object'; hook = hook.next) {
+      const value = hook.memoizedState;
+      if (value && typeof value === 'object' && value.drafts && value.attempts && hook.queue && hook.queue.dispatch) {
+        hook.queue.dispatch((current) => ({
+          ...current,
+          drafts: { ...current.drafts, [${JSON.stringify(key)}]: ${JSON.stringify(draft)} },
+        }));
+        return 'injected';
+      }
+    }
+  }
+  return 'no store';
+})()`);
+
+test('a POST still in flight is not unlocked by a read, so one review is never posted twice', {
+  timeout: 150_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async (t) => {
+  const fixture = inboxReviewFixture();
+  const { command, run, wait, type, intercept, sessionId } = await inboxBrowser(t, fixture);
+  const reader = `document.querySelector('#inbox-panel [data-reader-item]')`;
+  const comments = `document.querySelectorAll('#inbox-panel [data-comment]')`;
+  const detailSubmit = `[...document.querySelectorAll('#tasks-panel [data-decision-bar] button')]
+    .find(button => button.textContent.trim() === 'Submit review')`;
+  // Both panes are kept mounted, which is how the same review can be submitted from either of them.
+  await run(`document.querySelector('#tasks-tab').click()`);
+  await run(`document.querySelector('#inbox-tab').click()`);
+  await commentedReport({ run, wait, type }, fixture, reader, comments);
+
+  // 1. The Task detail hosts the same review; the owner goes back to the Inbox and submits there. The one POST is held inside
+  //    the browser: it has left the page and has not reached the server, which is the moment no read can speak about yet.
+  await run(`document.querySelector('#inbox-panel [data-open-task="${fixture.TASK}"]').click()`);
+  await wait(`Boolean(document.querySelector('#tasks-panel [data-comment-add="body:1"]'))`, 'the detail rail was not measured');
+  await run(`document.querySelector('#inbox-tab').click()`);
+  await wait(`!document.querySelector('#inbox-panel').hidden`, 'the Inbox tab did not come back');
+  const respondTap = await intercept(sessionId, command, { urlPattern: '*/respond', method: 'POST', hold: 1 });
+  await run(`(${submitButton}).click()`);
+  const held = await respondTap.next();
+  await sleep(200);
+
+  // 2. The owner switches rows, then presses Refresh in the Inbox. The ledger still has the item open - the write has not
+  //    been applied - so the read reports exactly that about a review that is already on its way.
+  await run(`document.querySelector('[data-queue-row="task:${fixture.ids.old}"]').click()`);
+  await wait(`${reader}?.dataset.readerItem === 'task:${fixture.ids.old}'`, 'the other row did not open');
+  const readsBefore = fixture.reads.inbox;
+  await run(`document.querySelector('#inbox-panel button[aria-label="Refresh inbox"]').click()`);
+  for (let attempt = 0; attempt < 100 && fixture.reads.inbox === readsBefore; attempt += 1) await sleep(50);
+  assert.ok(fixture.reads.inbox > readsBefore, 'the refresh was not a real read');
+  await sleep(400);
+
+  // 3. Back on the row in the Inbox, and then in the Task detail - the pane whose only lock is the shared one - the held POST
+  //    is still open: the read was dispatched while that write was in flight, so it cannot open an attempt it never saw
+  //    settle. Pressing Submit in either place posts nothing.
+  await run(`document.querySelector('[data-queue-row="task:${fixture.ids.rich}"]').click()`);
+  await wait(`${reader}?.dataset.readerItem === 'task:${fixture.ids.rich}'`, 'the report did not reopen');
+  assert.equal(await run(`Boolean(${submitButton}?.disabled)`), true, 'a read taken during a held POST unlocked the row');
+  await run(`document.querySelector('#tasks-tab').click()`);
+  await wait(`!document.querySelector('#tasks-panel').hidden`, 'the Tasks tab did not come back');
+  assert.equal(await run(`Boolean(${detailSubmit}?.disabled)`), true, 'a read taken during a held POST unlocked the detail');
+  await run(`(${detailSubmit}).click()`);
+  await sleep(300);
+  assert.equal(fixture.reads.responds.length, 0, 'the shut detail posted while the first POST was still in flight');
+
+  // 4. The POST lands, once: one review, one write.
+  await respondTap.release(held);
+  for (let attempt = 0; attempt < 200 && fixture.reads.responds.length === 0; attempt += 1) await sleep(25);
+  await sleep(600);
+  assert.equal(fixture.reads.responds.length, 1, 'one review was posted twice');
+  await respondTap.stop();
+});
+
+test('an unconfirmed refusal is opened by the Task detail’s own read, not only by the Inbox', {
+  timeout: 150_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async (t) => {
+  const fixture = inboxReviewFixture();
+  const { command, run, wait, type, intercept, sessionId } = await inboxBrowser(t, fixture);
+  const detail = `document.querySelector('#tasks-panel')`;
+  const detailSubmit = `[...document.querySelectorAll('#tasks-panel [data-decision-bar] button')]
+    .find(button => button.textContent.trim() === 'Submit review')`;
+
+  // 1. The item is reviewed where the Task detail hosts it: one comment through the same rail, then the one Submit.
+  await run(`document.querySelector('[data-queue-row="task:${fixture.ids.rich}"]').click()`);
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-inbox-body]'))`, 'the report did not open');
+  await run(`document.querySelector('#inbox-panel [data-open-task="${fixture.TASK}"]').click()`);
+  await wait(`Boolean(document.querySelector('#tasks-panel [data-review-surface="detail"]'))`, 'the detail did not host the review');
+  await wait(`Boolean(document.querySelector('#tasks-panel [data-comment-add="body:1"]'))`, 'the detail rail was not measured');
+  await run(`document.querySelector('#tasks-panel [data-comment-add="body:1"]').click()`);
+  await wait(`Boolean(document.querySelector('#tasks-panel [data-composer="body:1"] textarea'))`, 'the detail composer did not open');
+  await run(type(`document.querySelector('#tasks-panel [data-composer="body:1"] textarea')`, 'Name the frame.'));
+  await run(`document.querySelector('#tasks-panel [data-composer-save]').click()`);
+  await wait(`document.querySelectorAll('#tasks-panel [data-comment]').length === 1`, 'the comment was not added');
+
+  // 2. The POST is refused, and every read the detail makes to find out whether it landed fails too - a 503 with the relay's
+  //    own reads stalling behind it.
+  fixture.fail.respond = { status: 503, delayMs: 100 };
+  // Every Tasks read - the list and the selected detail - is failed: the form's verification cannot land.
+  const readTap = await intercept(sessionId, command, { urlPattern: '*tasks*', method: 'GET', hold: 1000 });
+  await run(`(${detailSubmit}).click()`);
+  let failedReads = 0;
+  let gaveUp = false;
+  const deadline = Date.now() + 60_000;
+  while (Date.now() < deadline) {
+    for (const paused of readTap.paused.slice()) {
+      await readTap.release(paused, { fail: true });
+      failedReads += 1;
+    }
+    gaveUp = await run(`[...${detail}.querySelectorAll('[role="status"]')]
+      .some(node => /could not be confirmed/.test(node.textContent))`);
+    if (gaveUp) break;
+    await sleep(100);
+  }
+  assert.equal(gaveUp, true, 'the detail never reported that it could not confirm the response');
+  assert.ok(failedReads >= 2, `the detail gave up after ${failedReads} failed reads, which is not a verification`);
+  assert.equal(fixture.reads.responds.length, 1, 'one POST, never replayed');
+  assert.equal(await run(`Boolean(${detailSubmit}?.disabled)`), true, 'an unconfirmed response keeps the detail shut');
+  await readTap.stop();
+
+  // 3. The Tasks pane's own Refresh is an authoritative read of that item. It reports the item open, so the attempt the
+  //    detail was waiting on is over and its Submit opens again - the Inbox's read is not the only one that can say so.
+  await run(`document.querySelector('#tasks-panel button[aria-label="Refresh tasks"]').click()`);
+  await wait(`!(${detailSubmit}?.disabled)`, 'a detail read did not unlock the detail');
+  await sleep(400);
+  assert.equal(fixture.reads.responds.length, 1, 'the unlocked detail posted nothing by itself');
+});
+
+test('a renderer that never arrives leaves a report readable and a general note sendable', {
+  timeout: 150_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async (t) => {
+  const fixture = inboxReviewFixture();
+  // The Markdown vendor script is failed before the page can load it: the body is read and its source is drawn, but the
+  // renderer never exists. That is a terminal failure, not a body that is still loading.
+  const { run, wait, type } = await inboxBrowser(t, fixture, { width: 1200, height: 1000 }, { failRenderer: true });
+
+  await run(`document.querySelector('[data-queue-row="task:${fixture.ids.rich}"]').click()`);
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-inbox-body-plain]'))`, 'the unrendered body was not shown as text');
+  // The Task detail is the surface the review could not send from: its body is read, its renderer is gone, and the fallback
+  // source is what the owner reads.
+  await run(`document.querySelector('#inbox-panel [data-open-task="${fixture.TASK}"]').click()`);
+  await wait(`Boolean(document.querySelector('#tasks-panel [data-review-surface="detail"]'))`, 'the detail did not open');
+  await wait(`Boolean(document.querySelector('#tasks-panel [data-inbox-body-plain]'))`, 'the detail drew no fallback body');
+  assert.equal(await run(`document.querySelector('#tasks-panel [data-decision-bar] textarea').disabled`), false,
+    'the note field is shut while the body is not loading');
+  const submit = `[...document.querySelectorAll('#tasks-panel [data-decision-bar] button')]
+    .find(button => button.textContent.trim() === 'Submit review')`;
+  assert.equal(await run(`Boolean(${submit}?.disabled)`), true, 'nothing is sendable before there is a note');
+  await run(type(`document.querySelector('#tasks-panel [data-decision-bar] textarea')`, 'The diagram needs a caption.'));
+  await wait(`!(${submit}?.disabled)`, 'a general note was not sendable when the renderer failed');
+  await run(`(${submit}).click()`);
+  for (let attempt = 0; attempt < 200 && fixture.reads.responds.length === 0; attempt += 1) await sleep(25);
+  assert.equal(fixture.reads.responds.length, 1, 'the general note was never posted');
+  assert.deepEqual(fixture.reads.responds[0].body, { answer: 'The diagram needs a caption.' });
+});
+
+test('a selection across a list quotes every word it went through', {
+  timeout: 150_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async (t) => {
+  const fixture = inboxReviewFixture({
+    markdown: ['# Before and after', '', 'Before.', '', '- one', '- two', '', 'After.'].join('\n'),
+  });
+  const { run, wait, type } = await inboxBrowser(t, fixture);
+  const paragraphBefore = `document.querySelector('#inbox-panel [data-review-block="body:1"]')`;
+  const paragraphAfter = `document.querySelector('#inbox-panel [data-review-block="body:4"]')`;
+
+  await run(`document.querySelector('[data-queue-row="task:${fixture.ids.rich}"]').click()`);
+  await wait(`Boolean(${paragraphBefore}) && Boolean(${paragraphAfter})`, 'the report did not draw its paragraphs');
+
+  // A drag from the paragraph above the list to the paragraph below it: the browser's own selection is the whole passage, and
+  // its two ends are siblings of one container.
+  const selected = await run(`(() => {
+    const range = document.createRange();
+    range.setStart(${paragraphBefore}.firstChild, 0);
+    range.setEnd(${paragraphAfter}.firstChild, 6);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    document.dispatchEvent(new Event('selectionchange'));
+    return selection.toString();
+  })()`);
+  assert.match(selected, /Before\.[\s\S]*one[\s\S]*two[\s\S]*After\./, 'the browser selection covers the list');
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-comment-add="body:1"]'))`, 'the rail was not measured');
+  await run(`document.querySelector('#inbox-panel [data-comment-add="body:1"]').click()`);
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-composer="body:1"]'))`, 'the composer did not open');
+  // The composer quotes what was dragged over, not just the two ends: the list items were part of the selection.
+  assert.match(await run(`document.querySelector('#inbox-panel [data-composer="body:1"]').innerText`),
+    /\u201cBefore\. one two After\.\u201d/, 'the quote skipped the list the selection went through');
+  await run(type(`document.querySelector('#inbox-panel [data-composer="body:1"] textarea')`, 'Rewrite this passage.'));
+  await run(`document.querySelector('#inbox-panel [data-composer-save]').click()`);
+  await wait(`document.querySelectorAll('#inbox-panel [data-comment]').length === 1`, 'the comment was not added');
+  assert.match(await run(commentLines + '[0]'), /\u201cBefore\. one two After\.\u201d/);
+  assert.equal(await run(`document.querySelector('#inbox-panel [data-comment]').dataset.commentState`), 'exact');
+});
+
+test('a draft written before anchors v2 is migrated before the surface draws it', {
+  timeout: 150_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async (t) => {
+  const fixture = inboxReviewFixture();
+  const { run, wait } = await inboxBrowser(t, fixture);
+
+  // The page holds a draft in the v1 shape (a render position, not a block reference). The surface has to normalize it
+  // *before* its first render: iterating `notes` as `comments` used to throw and take the whole workspace down with it.
+  assert.equal(await injectDraft(run, `${fixture.TASK}:${fixture.ids.rich}`, LEGACY_DRAFT({
+    blockId: 'body:1', start: 0, end: 9, quote: 'The after',
+  })), 'injected', 'the draft store was not reachable');
+  await run(`document.querySelector('[data-queue-row="task:${fixture.ids.rich}"]').click()`);
+  await wait(`document.querySelector('#inbox-panel [data-comment]')?.dataset.commentState === 'exact'`,
+    'the surface did not draw the v1 draft at its place');
+  assert.equal(await run(`document.querySelector('#inbox-panel [data-comment-text]').textContent.trim()`), 'Keep this.');
+  assert.equal(await run(`document.querySelector('#inbox-panel [data-comment]').dataset.commentState`), 'exact',
+    'the migrated note did not keep its passage');
+  assert.match(await run(commentLines + '[0]'), /\u201cThe after\u201d\(\u00b6 1\)/);
+  assert.equal(await run(`document.querySelector('#inbox-panel [data-decision-bar] textarea').value`), 'A general note.',
+    'the old draft’s general note was lost in the upgrade');
+});
+
+test('an old body number after a list and a diagram still names the paragraph it was written on', {
+  timeout: 150_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async (t) => {
+  const fixture = inboxReviewFixture({
+    markdown: [
+      '- one', '- two', '', '```mermaid Flow', 'flowchart LR', '  A --> B', '```', '', 'After the diagram.',
+    ].join('\n'),
+  });
+  const { run, wait } = await inboxBrowser(t, fixture);
+
+  // The pre-v2 render numbered the blocks it drew. A tight list's hidden paragraph spent a number without drawing anything, so
+  // the trailing paragraph is the fourth *number* even though it is the third block here - and the diagram in between had its
+  // own `body:diagram:<n>` id and spent no `body:<n>` at all. Counting the fence shifted every number after it, and this old
+  // comment resolved to nothing.
+  assert.equal(await injectDraft(run, `${fixture.TASK}:${fixture.ids.rich}`, LEGACY_DRAFT({
+    blockId: 'body:4', start: 0, end: 17, quote: 'After the diagram',
+  })), 'injected', 'the draft store was not reachable');
+  await run(`document.querySelector('[data-queue-row="task:${fixture.ids.rich}"]').click()`);
+  await wait(`document.querySelector('#inbox-panel [data-comment]')?.dataset.commentState === 'exact'`,
+    'the surface did not draw the draft at its place');
+  assert.equal(await run(`document.querySelector('#inbox-panel [data-comment]').dataset.commentState`), 'exact',
+    'the old number lost the paragraph the diagram followed');
+  assert.match(await run(commentLines + '[0]'), /\u201cAfter the diagram\u201d\(\u00b6 1\)/);
+  assert.equal(/Anchor lost/.test(await run(`document.querySelector('#inbox-panel [data-review-panel]').innerText`)), false);
+});
+
+test('every rail control can be pressed on a phone, however far down a long report it is', {
+  timeout: 150_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async (t) => {
+  // Sixty items, one 44 px control each: the stacked rail is far taller than the text, and an overlay does not size the box
+  // that holds it. The surface has to reserve that height, or the last controls sit under the sticky decision bar with
+  // nothing left to scroll.
+  const fixture = inboxReviewFixture({
+    markdown: ['# Steps', '', ...Array.from({ length: 60 }, (_, at) => `- step ${at + 1}`)].join('\n'),
+  });
+  const { run, wait } = await inboxBrowser(t, fixture, { width: 390, height: 560 });
+  await run(`document.querySelector('[data-queue-row="task:${fixture.ids.rich}"]').click()`);
+  await wait(`document.querySelectorAll('#inbox-panel [data-comment-add]').length >= 60`, 'the rail was not measured');
+
+  const survey = await run(`(() => {
+    const buttons = [...document.querySelectorAll('#inbox-panel [data-comment-add]')];
+    const misses = [];
+    for (const button of buttons) {
+      button.scrollIntoView({ block: 'center' });
+      const box = button.getBoundingClientRect();
+      const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+      if (!(hit === button || button.contains(hit))) misses.push(button.dataset.commentAdd);
+    }
+    return {
+      count: buttons.length,
+      misses,
+      reserve: document.querySelector('#inbox-panel [data-rail-reserve]')?.dataset.railReserve ?? '0',
+    };
+  })()`);
+  assert.equal(survey.count, 61, 'one control per block of the report');
+  assert.deepEqual(survey.misses, [], 'a rail control could not be pressed at 390 px');
+  assert.ok(Number(survey.reserve) > 0, 'the surface did not reserve the room the stacked rail needed');
+  // The block the review named: deep in the report, and reachable now.
+  const deep = await run(`(() => {
+    const button = document.querySelector('#inbox-panel [data-comment-add="body:35"]');
+    if (!button) return { found: false };
+    button.scrollIntoView({ block: 'center' });
+    const box = button.getBoundingClientRect();
+    const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+    return { found: true, own: hit === button || button.contains(hit) };
+  })()`);
+  assert.deepEqual(deep, { found: true, own: true }, 'body:35 was not pressable at 390 px');
+});
+
+test('closing an editor puts the focus back in the pane it was opened in, with both panes retained', {
+  timeout: 150_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async (t) => {
+  const fixture = inboxReviewFixture();
+  const { run, wait, type, key } = await inboxBrowser(t, fixture);
+  const reader = `document.querySelector('#inbox-panel [data-reader-item]')`;
+  const comments = `document.querySelectorAll('#inbox-panel [data-comment]')`;
+  // Both panes are kept mounted, as they are for an owner who has visited each tab: the same review is drawn twice, and only
+  // one copy is on screen.
+  await run(`document.querySelector('#tasks-tab').click()`);
+  await run(`document.querySelector('#inbox-tab').click()`);
+  await commentedReport({ run, wait, type }, fixture, reader, comments);
+
+  // 1. The same review is opened in the Task detail, so both surfaces are mounted and only one of them is on screen.
+  await run(`document.querySelector('#inbox-panel [data-open-task="${fixture.TASK}"]').click()`);
+  await wait(`document.querySelectorAll('#tasks-panel [data-comment]').length === 1`, 'the detail did not show the comment');
+  assert.equal(await run(`document.querySelector('#inbox-panel [data-comment]').dataset.comment === '1'`), true,
+    'the Inbox pane is retained while the detail is read');
+
+  // 2. Back in the Inbox, Edit is opened from the keyboard and Escape closes it. The control that comes back must be *this*
+  //    pane's: a page-wide lookup found the other surface's hidden control and left the keyboard outside the pane.
+  await run(`document.querySelector('#inbox-tab').click()`);
+  await wait(`!document.querySelector('#inbox-panel').hidden`, 'the Inbox tab did not come back');
+  await run(`document.querySelector('#inbox-panel [data-comment-edit="1"]').focus()`);
+  await key('Enter');
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-comment-edit-text="1"]'))`, 'Enter did not open the editor');
+  assert.equal(await run(`document.querySelector('#inbox-panel').contains(document.activeElement)`), true);
+  await key('Escape');
+  await wait(`document.querySelector('#inbox-panel [data-comment-edit-text]') === null`, 'Escape did not close the editor');
+  assert.equal(await run(`document.activeElement.dataset.commentEdit`), '1', 'Escape lost the focus');
+  assert.equal(await run(`document.querySelector('#inbox-panel').contains(document.activeElement)`), true,
+    'the focus went to the other, hidden surface');
+
+  // 3. Saving an edit hands the focus back the same way.
+  await run(`document.querySelector('#inbox-panel [data-comment-edit="1"]').click()`);
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-comment-save="1"]'))`, 'the editor did not reopen');
+  await run(`document.querySelector('#inbox-panel [data-comment-save="1"]').click()`);
+  await wait(`document.querySelector('#inbox-panel [data-comment-edit-text]') === null`, 'the edit did not save');
+  assert.equal(await run(`document.activeElement.dataset.commentEdit`), '1', 'saving lost the focus');
+  assert.equal(await run(`document.querySelector('#inbox-panel').contains(document.activeElement)`), true,
+    'saving put the focus in the other, hidden surface');
 });

@@ -342,8 +342,11 @@ function indexInboxBlocks(tokens: readonly MarkdownToken[]): {
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index];
     // The number this token was given, when it was one the old render numbered. Counted before the hidden check: a tight
-    // list hides its paragraph, and the number it took is exactly what shifted every old comment after it.
-    const numbered = INBOX_NUMBERED_TOKENS.has(token.type) || token.type === "fence" || token.type === "code_block";
+    // list hides its paragraph, and the number it took is exactly what shifted every old comment after it. A diagram fence
+    // is *not* one of them: it is drawn as an image under its own `body:diagram:<n>` id, so it never spent a `body:<n>`, and
+    // counting it here made every old comment after a diagram name the block before the one it was written on.
+    const numbered = INBOX_NUMBERED_TOKENS.has(token.type) || token.type === "code_block" ||
+      (token.type === "fence" && !isDiagramFence(token));
     const drawnAt = numbered ? drawn : -1;
     if (numbered) drawn += 1;
     // A hidden token draws no element: a tight list hides its paragraphs, so only the items are blocks of the document.

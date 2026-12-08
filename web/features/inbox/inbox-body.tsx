@@ -75,11 +75,15 @@ export type InboxBodyLoad =
   | { status: "failed"; message: string }
   | { status: "ready"; body: InboxBody };
 
+// Whether the one vendor script is on its way, has been drawn, or can never arrive. A body that parsed but whose renderer
+// failed is *not* still loading: what there is to read is the source, and a review of it can be sent like any other.
+export type InboxRenderStatus = "loading" | "ready" | "failed";
+
 export type InboxBodyState =
   | { status: "idle" }
   | { status: "loading" }
   | { status: "failed"; message: string }
-  | { status: "ready"; body: InboxBody; rendered: InboxMarkdownRender | null };
+  | { status: "ready"; body: InboxBody; rendered: InboxMarkdownRender | null; render: InboxRenderStatus };
 
 const IDLE: InboxBodyLoad = { status: "idle" };
 
@@ -104,12 +108,18 @@ export function useInboxBody({
   // The engine only exists on the client; the first render is the plain source so the static export's prerender and the first
   // client render agree.
   const [engine, setEngine] = useState<InboxMarkdownEngine | null>(existingInboxMarkdownEngine);
+  // A load that resolved null is terminal (the pinned bundle is broken or gone), so it is remembered as a failure rather than
+  // left looking like a load that is still in flight. The surface used to treat that null as "not here yet" forever, and a
+  // report with a perfectly readable source stayed unsendable because its renderer never arrived.
+  const [engineFailed, setEngineFailed] = useState(false);
 
   useEffect(() => {
     if (engine) return undefined;
     let live = true;
     void loadInboxMarkdownEngine().then((found) => {
-      if (live && found) setEngine(found);
+      if (!live) return;
+      if (found) setEngine(found);
+      else setEngineFailed(true);
     });
     return () => {
       live = false;
@@ -181,7 +191,9 @@ export function useInboxBody({
     if (state.status !== "ready" || !engine) return null;
     return engine.render(state.body.markdown, state.body.images);
   }, [state, engine]);
-  if (state.status === "ready") return { status: "ready", body: state.body, rendered };
+  if (state.status === "ready") {
+    return { status: "ready", body: state.body, rendered, render: engine ? "ready" : engineFailed ? "failed" : "loading" };
+  }
   return state;
 }
 
@@ -222,7 +234,9 @@ export function bodyToken(state: InboxBodyState): string {
 export function bodyPending(state: InboxBodyState): boolean {
   if (state.status === "failed") return false;
   if (state.status !== "ready") return true;
-  return state.rendered === null;
+  // A renderer that failed is not a body that is still arriving: the source below is the fallback the owner can read, and
+  // the review over it must be able to send a general note.
+  return state.rendered === null && state.render !== "failed";
 }
 
 export function bodyTargets(state: InboxBodyState): InboxBodyTarget[] {

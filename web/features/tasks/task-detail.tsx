@@ -126,8 +126,13 @@ export function TaskDetailView({
                         // Task opens next. The re-read is `verify` below, awaited before the form opens again - one read.
                         if (activeKey) reviewDrafts.forget(activeKey);
                       },
+                      onAttemptSettled: () => {
+                        if (activeKey) reviewDrafts.settleSending(activeKey);
+                      },
                       onSendingChange: (sending) => {
-                        if (activeKey) reviewDrafts.setPending(activeKey, sending);
+                        if (!activeKey) return;
+                        if (sending) reviewDrafts.beginSending(activeKey);
+                        else reviewDrafts.endSending(activeKey);
                       },
                       taskId: task.id,
                       verify: onSettled,
@@ -159,8 +164,13 @@ export function TaskDetailView({
                   onResponded={() => {
                     if (activeKey) reviewDrafts.forget(activeKey);
                   }}
+                  onAttemptSettled={() => {
+                    if (activeKey) reviewDrafts.settleSending(activeKey);
+                  }}
                   onSendingChange={(sending) => {
-                    if (activeKey) reviewDrafts.setPending(activeKey, sending);
+                    if (!activeKey) return;
+                    if (sending) reviewDrafts.beginSending(activeKey);
+                    else reviewDrafts.endSending(activeKey);
                   }}
                   verify={onSettled}
                   taskId={task.id}

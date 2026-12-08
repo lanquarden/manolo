@@ -33,6 +33,8 @@ import {
   type TaskSummary,
   type TranscriptEntry,
 } from "@/features/tasks/model";
+import { reviewDraftKey } from "@/features/review/model";
+import { useReviewDrafts } from "@/features/review/drafts";
 import { DEGRADED_TASKS_POLL_MS, type WorkspaceEventFeed } from "@/features/workspace/events";
 import { documentVisible, useDocumentVisible } from "@/features/workspace/visibility";
 import { isSignInExpired, SIGN_IN_EXPIRED, workspaceRequest } from "@/lib/workspace-api";
@@ -184,6 +186,11 @@ export function TasksPanel({
   // prop, so the reads below ask it directly and the render empties what it used to show - nothing is cleared by a state
   // write in an effect, which would be a second render for a fact this one already has.
   const ended = events?.ended === true;
+  // The workspace's one record of review attempts: a read dispatched here may open a send only if that attempt had already
+  // answered when the read left (`features/review/drafts.tsx`).
+  const reviewDrafts = useReviewDrafts();
+  const beginReviewRead = reviewDrafts.beginRead;
+  const endReviewRead = reviewDrafts.endRead;
 
   useEffect(() => {
     selectedIdRef.current = selectedId;
@@ -214,8 +221,8 @@ export function TasksPanel({
   // not an applied one: reporting it as applied is how a tab tells the coordinator it holds a detail it never rendered, and
   // then never asks again.
   const applyDetail = useCallback(
-    (id: string, outcome: { payload: unknown } | { error: unknown }): boolean => {
-      if (selectedIdRef.current !== id) return false;
+    (id: string, outcome: { payload: unknown } | { error: unknown }): TaskDetail | undefined => {
+      if (selectedIdRef.current !== id) return undefined;
       if ("error" in outcome) {
         setDetailReadError(
           requestStatus(outcome.error) === 404
@@ -224,17 +231,17 @@ export function TasksPanel({
               ? failure(outcome.error)
               : `${failure(outcome.error)} Use “Refresh” to try again.`
         );
-        return false;
+        return undefined;
       }
       try {
         const parsed = parseTaskDetail(outcome.payload);
         setDetail(parsed.task);
         setTranscript(parsed.transcript);
         setDetailReadError("");
-        return true;
+        return parsed.task;
       } catch (error) {
         setDetailReadError(`${failure(error)} Use “Refresh” to try again.`);
-        return false;
+        return undefined;
       }
     },
     []
@@ -246,17 +253,27 @@ export function TasksPanel({
       // a page nobody is looking at.
       if (signal?.aborted || !shownRef.current || ended) return false;
       const seq = ++detailSeq.current;
+      // What the review lock for this Task's item is *now*, before the request leaves: the answer may open an attempt whose
+      // POST has already answered, and may not open a POST that is still in flight (or one this read is older than).
+      const before = beginReviewRead();
       try {
         const payload = await workspaceRequest<unknown>(`${TASKS_PATH}/${encodeURIComponent(id)}?live=1`, { signal });
         if (detailSeq.current !== seq || signal?.aborted || !shownRef.current) return false;
-        return applyDetail(id, { payload });
+        const task = applyDetail(id, { payload });
+        if (!task) return false;
+        // This read is the authoritative answer for the item this detail now shows: an item it reports open has no recorded
+        // response, so a send whose verification could not land is over. Without it, "Refresh" left Submit disabled for the
+        // rest of the session - the Inbox's own read only ever opened the Inbox's lock.
+        const active = task.activeItem;
+        if (active && active.status === "open") endReviewRead(before, [reviewDraftKey(task.id, active.id)]);
+        return true;
       } catch (error) {
         if (detailSeq.current !== seq || signal?.aborted || !shownRef.current) return false;
         applyDetail(id, { error });
         return false;
       }
     },
-    [applyDetail, ended]
+    [applyDetail, beginReviewRead, endReviewRead, ended]
   );
 
   // Only watch tool output on the visible, selected Task. Refresh a queued/waiting Task from the list poll until it runs.

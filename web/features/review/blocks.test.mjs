@@ -46,3 +46,27 @@ test('reading order is the report’s own tree, not the order the list happens t
   const shuffled = [LAST, CODE, FIRST];
   assert.equal(selectionQuote(shuffled, FIRST, LAST, 7, 5), 'the command. npm run build After');
 });
+
+// A body whose middle is a list: the shape the browser reported ("Before. one two After.") and the composer skipped.
+const BEFORE = block('body:0', { path: [0], text: 'Before.' });
+const ITEM_ONE = block('body:1', { path: [1, 0], kind: 'item', text: 'one' });
+const ITEM_TWO = block('body:2', { path: [1, 1], kind: 'item', text: 'two' });
+const AFTER = block('body:3', { path: [2], text: 'After.' });
+
+test('a selection across a list quotes the items it went through, not just its two ends', () => {
+  const quote = selectionQuote([BEFORE, ITEM_ONE, ITEM_TWO, AFTER], BEFORE, AFTER, 0, 6);
+  assert.equal(quote, 'Before. one two After.');
+  // A list of one item, and a loose list whose items hold paragraphs: the item is the block the selection passes through.
+  assert.equal(selectionQuote([BEFORE, ITEM_ONE, AFTER], BEFORE, AFTER, 0, 6), 'Before. one After.');
+  const looseOne = block('body:1', { path: [1, 0], kind: 'item', text: 'one' });
+  const looseParagraph = block('body:9', { path: [1, 0, 0], text: 'one' });
+  assert.equal(selectionQuote([BEFORE, looseOne, looseParagraph, AFTER], BEFORE, AFTER, 0, 6), 'Before. one After.',
+    'the item and the paragraph inside it are one passage, not two');
+  // A container that is itself a block carries its paragraph's text: it is quoted once.
+  const quotation = block('body:1', { path: [1], kind: 'quote', text: 'quoted line' });
+  const quotedParagraph = block('body:2', { path: [1, 0], text: 'quoted line' });
+  assert.equal(selectionQuote([BEFORE, quotation, quotedParagraph, AFTER], BEFORE, AFTER, 0, 6), 'Before. quoted line After.');
+  // A picture inside the first paragraph is part of that paragraph's own text, never a second copy of it.
+  const picture = block('body:picture', { path: [0, 0], kind: 'picture', text: 'Checkout panel' });
+  assert.equal(selectionQuote([BEFORE, picture, AFTER], BEFORE, AFTER, 0, 6), 'Before. After.');
+});
