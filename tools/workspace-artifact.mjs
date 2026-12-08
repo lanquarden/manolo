@@ -16,7 +16,9 @@ import { NEXT_WORKSPACE_LIMITS, approveNextWorkspace, nextWorkspaceBundle } from
 
 const NEXT_ASSET_NAMESPACE = '/workspace-next';
 const NEXT_ASSET_DIR = '_next/static/';
-const NEXT_TYPES = new Set(['.js', '.css']);
+// Mirrors the typed table in `src/workspace-release.mjs`: the chunks and stylesheets, plus the raster formats the page's
+// own icon is emitted in. SVG stays out on both sides for the reason given there.
+const NEXT_TYPES = new Set(['.js', '.css', '.png', '.jpg', '.jpeg', '.webp', '.gif', '.ico']);
 const NEXT_MAX_FILES = NEXT_WORKSPACE_LIMITS.files;
 const SCRIPT = /<script\b([^>]*)>/gi;
 const TAG = /<(script|link)\b([^>]*)>/gi;
@@ -154,7 +156,7 @@ export function readNextExport(exportDir, revision) {
   }
   for (const name of [...referenced].sort()) {
     if (known.has(name) || name === '' || name === '_next/' || name === '_next/static/') continue;
-    throw new Error(`index.html refers to ${name}, which is not a packaged ${[...NEXT_TYPES].join('/')} asset under ${NEXT_ASSET_DIR}`);
+    throw new Error(`index.html refers to ${name}, which is not a packaged asset under ${NEXT_ASSET_DIR} (allowed: ${[...NEXT_TYPES].join(' ')})`);
   }
   const scripts = [...text.matchAll(SCRIPT)].map(([, attributes]) => attribute('src', attributes))
     .filter((source) => source !== undefined && source.startsWith(`${namespace}${NEXT_ASSET_DIR}`) && source.endsWith('.js'));

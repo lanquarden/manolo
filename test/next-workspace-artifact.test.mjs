@@ -166,6 +166,8 @@ test('asset paths and types are the export allowlist, not whatever a bundle name
     '_next/static/chunks/main.js\0',
     '_next/static/chunks/.js',
     '_next/static/media/font.woff2',
+    // An image that can carry script stays out of the artifact even though the relay has a MIME entry for it.
+    '_next/static/media/icon.svg',
     '_next/static/chunks/main.js.map',
     '_next/static/chunks/main.ts',
     '_next/static/chunks/main',
@@ -181,6 +183,10 @@ test('asset paths and types are the export allowlist, not whatever a bundle name
   assert.equal(nextWorkspaceType('index.html'), 'text/html; charset=utf-8');
   assert.equal(nextWorkspaceType('_next/static/chunks/main.js'), 'text/javascript; charset=utf-8');
   assert.equal(nextWorkspaceType('_next/static/css/app.css'), 'text/css; charset=utf-8');
+  // The page's own icon travels inside the artifact, so the raster formats are typed and SVG is not.
+  assert.equal(nextWorkspaceType('_next/static/media/icon.png'), 'image/png');
+  assert.equal(nextWorkspaceType('_next/static/media/icon.woff2'), undefined);
+  assert.equal(nextWorkspaceType('_next/static/media/icon.svg'), undefined);
   assert.equal(nextWorkspaceType('_next/static/media/font.woff2'), undefined);
   assert.equal(nextWorkspaceType('style.css'), undefined);
 });

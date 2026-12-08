@@ -6,3 +6,6 @@ node_modules/
 *.sqlite-shm
 *.sqlite-wal
 coverage/
+
+# The codegraph index is built per checkout and regenerated on demand.
+.codegraph/
