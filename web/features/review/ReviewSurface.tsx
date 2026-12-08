@@ -255,7 +255,15 @@ export function ReviewSurface({
   // and the whole block when there is none. A selection that spans containers is never used - the rail will not turn it into
   // a place it does not have.
   const anchorFor = (block: IndexedBlock): { anchor: CommentAnchor; fromSelection: boolean } => {
-    const selection = picked.current;
+    // The live selection is the truth at the press; `picked` is what `selectionchange` recorded and is what a press that
+    // collapses the selection leaves behind. A selection can arrive before its event does (and a redrawn body re-subscribes
+    // the listener), so a recorded pick must not outrank the words still selected on screen. A live selection this surface
+    // cannot quote - a caret, or one that spans containers - is no selection at all: the press means the whole block.
+    const live = window.getSelection();
+    const box = bodyBox.current;
+    const selection = live && live.rangeCount > 0 && !live.isCollapsed
+      ? (box ? measureSelection(box, index) : undefined)
+      : picked.current;
     if (selection) {
       const both = selection.type === "block" ? [selection.block.id] : [selection.from.id, selection.to.id];
       if (both.includes(block.id)) {
