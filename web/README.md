@@ -58,7 +58,7 @@ Two notes for anyone editing this package:
 | Shell | Sidebar tabs, signed-in account, sign-out, and the legacy Dark and Solarized theme preferences. |
 | Chat | History and refresh, Ctrl/⌘+Enter, pasted images, live output and tool details, Markdown, model profile and usage, and durable Task notices that open their Task. Status checks read the original turn without submitting it again. |
 | Conversations | Every retained conversation of the signed-in owner's agent: Telegram and Discord DMs, shared rooms it took part in, and peer notes with other agents - newest first, one read-only transcript per selection. No composer, no attachments. A Chat turn's related work session opens its transcript here too, but work sessions are never listed. |
-| Tasks and Inbox | Active Tasks, a compact and searchable History, progress and cancellation, notes, questions and reports. Inbox items can open their Task. The rail carries running/paused and open question/report counts, and the Inbox lists questions and reports as cards, newest first, oldest open one expanded. |
+| Tasks and Inbox | Active Tasks, a compact and searchable History, progress and cancellation, notes, questions and reports. Inbox items can open their Task. The rail carries running/paused and open question/report counts, and the Inbox is a queue beside a reading pane: one list of what is waiting, oldest first, the selected item read in full, and the rows already resolved collapsed below it. |
 | Dashboard | Draft editing, explicit publish/restore confirmation, revision history, MCP configuration, and the paired-runtimes panel when the worker offers one. |
 | Capabilities | Tool, model, Blueprint and skill inventory; Global context editing. |
 | Browser | The same owner-scoped desktop when enabled for the agent. |
@@ -88,7 +88,7 @@ missing or unrecognized status renders the unknown mark, never a success. Each m
 screen readers instead of leaving the state to colour alone, and the pulse lives inside `prefers-reduced-motion:
 no-preference`, so a reader who asked for reduced motion keeps the ring and loses only the animation.
 
-### Sidebar counts and the Inbox cards
+### Sidebar counts and the Inbox queue
 
 The rail's Tasks tab shows how many Tasks are running and how many are paused, and the Inbox tab shows how many questions
 and reports are open. Three rules shape that:
@@ -107,21 +107,33 @@ One reader in the shell serves every badge. The [worker-owned event stream](../d
 visible tab when to re-read counts; the tab uses bounded polling only when the stream is unavailable. Panels ask for a
 read after a receipt rather than editing a number locally.
 
-The Inbox renders **Questions** (this owner's Chat questions and the questions a Task asked) and **Reports** (a Task's open
-reports) as two card lists, newest first, each card a native `<details>` disclosure:
+The Inbox is a **queue** and a **reading pane** (`features/inbox/reader.tsx`). The queue is one list - this owner's Chat
+questions mixed with the questions and reports a Task opened - ordered oldest first, because waiting time is the reason to
+act; the row's kind is a chip, and the rows already resolved (a Chat question the question store answered or declined) sit
+in a group that starts collapsed:
 
-- the oldest open card of each list starts expanded, which is the one the owner can act on; answering it closes it and the
-  next oldest opens by itself, with no focus moved and no other draft touched;
-- a draft and an explicit open/closed choice are held by the panel, keyed by card, so a re-read keeps both; a draft of an
-  answered card is retired with it;
+- the oldest waiting row is what the queue selects on its own, and `aria-current` marks the selection;
+- selecting a row reads exactly that item's body, and nothing else; selecting a row issues no list read at all;
+- narrower than 48rem the Inbox is two screens of the same component: the full-width queue, and the reader with a leading
+  **← Queue** that restores the queue's scroll position and the row's focus;
+- a draft is held by the panel, keyed by row, so a re-read keeps it; the draft of an answered row is retired with it;
 - ordering uses the timestamp the pod records (a Chat question now projects `createdAt` too, `src/inbox-store.mjs`). A row
-  from a pod that predates it sorts after the dated rows and shows no date at all – the panel never invents one.
+  from a pod that predates it sorts after the dated rows and shows no date at all - the panel never invents one.
+
+A report's reading pane is the report itself (`features/review/ReviewSurface.tsx`, shared with the Task detail): a `+`
+control per commentable block sits in a rail beside the inert body, positioned from the blocks' own rectangles and never
+inside the rendered HTML. A comment covers the selected passage (or the whole block, or several sibling blocks of one list)
+and is anchored to the block's place in the report's own block tree plus a hash of its text - never to a line on screen, so
+wrapping, resizing and a phone viewport cannot move it. Comments are drafts: **Submit review** sends them as the one
+`{ answer }` the item route already carries, as numbered `Notes on this report:` lines; an empty review is not sendable and
+**Decline** is the only decline.
 
 A Task item shows a short title. Opening it reads its plain-text or Markdown body from
 `GET /api/agent-workspace/v2/inbox/{taskId}/body?item={itemId}`. The workspace renders Mermaid and draws each local image
 snapshot from `…/assets/{assetId}?item={itemId}` onto a canvas. It never follows links or loads Task-supplied URLs.
-Report drafts can include a general note, quotes from the body, and notes on whole pictures or diagrams. Inbox and Task
-Detail share the draft; **Send review** returns one answer. See [Write an Inbox item](../docs/tasks/tools.md#write-an-inbox-item).
+Report drafts can include a general note and comments on passages, whole list items and whole pictures or diagrams. Inbox
+and Task Detail share both the surface and the draft; **Submit review** returns one answer. See
+[Write an Inbox item](../docs/tasks/tools.md#write-an-inbox-item).
 
 ## Sign-in expiry
 

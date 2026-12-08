@@ -1332,48 +1332,78 @@ test('Task rows and tool summaries share one status cue with accessible labels a
   assert.deepEqual(security, []);
 });
 
-// The worker fixture the Inbox mockup check drives: an open report with a two-frame mockup, one report with no preview at
-// all (the shape every item had before this feature), and one whose preview read fails. Every preview read is recorded, so
-// "nothing is read until it is opened" is an assertion and not a promise.
-function richBodyFixture() {
+// The worker fixture the Inbox review checks drive: one report with a body of every commentable shape, one report with no body
+// at all (the shape every item had before bodies existed), a Chat question waiting in the same queue, a resolved Chat
+// question, and enough older questions that the queue scrolls on a small phone. Every body read, picture read, respond and
+// detail read is recorded, so "nothing is read until it is opened" and "exactly one POST" are assertions rather than promises.
+// The report every review fixture serves unless a test passes its own: the body the round's blockers are reproduced on.
+const REVIEW_MARKDOWN = [
+  '# Checkout review',
+  '',
+  'The **after** frame comes from the run.',
+  '',
+  '- one',
+  '- two',
+  '- three',
+  '',
+  '```js',
+  'const a = 1;',
+  '```',
+  '',
+  '```mermaid Flow',
+  'flowchart LR',
+  '  A --> B',
+  '```',
+  '',
+  '![Checkout panel](captures/checkout.png)',
+].join('\n');
+
+// `markdown` overrides the rich report's body (a different tree, a long list, a diagram's neighbours); everything else about
+// the fixture - the rows, the routes, the receipts - is the same, so a test can reproduce one shape without disturbing the
+// queue every other test pins.
+function inboxReviewFixture({ markdown: body = REVIEW_MARKDOWN } = {}) {
   const TASK = 'e'.repeat(32);
-  const ids = { rich: '4'.repeat(32), old: '5'.repeat(32) };
+  const ids = { rich: '4'.repeat(32), old: '5'.repeat(32), ask: '7'.repeat(32) };
   const PICTURE = '9'.repeat(32);
-  // One declared picture the pod cannot serve: the first image the body writes, so it is inside the picture bound and its
-  // failure is a picture's own - the caption and the notice stay, and the pictures after it still paint.
-  const BROKEN = '8'.repeat(32);
-  const broken = 'captures/missing.png';
+  const CHAT_OPEN = 'a'.repeat(64);
+  const CHAT_RESOLVED = 'b'.repeat(64);
+  const extra = Array.from({ length: 8 }, (_, at) => `c${at}`.padEnd(64, '0'));
   const source = 'captures/checkout.png';
   const bytes = pngBytes(4, 3, [40, 120, 60]);
-  const markdown = [
-    '# Checkout review',
-    '',
-    'The **after** frame comes from `captures/checkout.png`.',
-    '',
-    '- one',
-    '- two',
-    '',
-    '[the run log](https://example.test/run)',
-    '',
-    '<script>alert(1)</script>',
-    '',
-    '```Mermaid Flow',
-    'flowchart LR',
-    '  A[Start] --> B[End]',
-    '```',
-    '',
-    `![Broken capture](${broken})`,
-    '',
-    ...Array.from({ length: 8 }, () => `![Checkout panel](${source})`),
-  ].join('\n');
-  const reads = { bodies: [], assets: [], responds: [] };
-  const items = [
-    { id: ids.rich, taskId: TASK, taskTitle: 'Checkout review', kind: 'report',
-      title: 'Checkout comparison', createdAt: '2026-01-01T09:00:00.000Z' },
-    { id: ids.old, taskId: TASK, taskTitle: 'Old report', kind: 'report',
-      title: 'Old item without a body', createdAt: '2025-12-01T09:00:00.000Z' },
+  // The body is what the pod answers with *now*: a test that edits the report between two reads calls `setBody`, which is
+  // the one thing that makes "the report was edited after the comment was made" a real sequence instead of a guess.
+  let markdown = body;
+  const reads = { bodies: [], assets: [], responds: [], details: [], lists: [], inbox: 0 };
+  const responded = [];
+  // A test may make the respond route refuse, after a delay, without the ledger recording anything: the shape of a request
+  // that may or may not have been applied, which is what the form has to survive. One refusal, then the route is normal.
+  const fail = { respond: undefined };
+  const openItem = (id) => !responded.some((entry) => entry.itemId === id);
+  // The open Task items: the report with a body (newest) and one without. The list the pod hands the Inbox is open items only.
+  const taskItems = () => [
+    { id: ids.ask, taskId: TASK, taskTitle: 'Checkout review', kind: 'question', title: 'Which bin does the parcel go in?',
+      createdAt: '2026-01-02T12:00:00.000Z', status: openItem(ids.ask) ? 'open' : 'answered' },
+    { id: ids.rich, taskId: TASK, taskTitle: 'Checkout review', kind: 'report', title: 'Checkout comparison',
+      createdAt: '2026-01-03T09:00:00.000Z', status: openItem(ids.rich) ? 'open' : 'answered' },
+    { id: ids.old, taskId: TASK, taskTitle: 'Old report', kind: 'report', title: 'Old item without a body',
+      createdAt: '2025-12-01T09:00:00.000Z', status: openItem(ids.old) ? 'open' : 'answered' },
+  ].filter((item) => item.status === 'open');
+  const questions = () => [
+    { id: CHAT_RESOLVED, parentTurnId: 'turn-0', prompt: 'Already answered.', status: 'answered',
+      createdAt: '2026-01-01T08:00:00.000Z', continuationTurnId: `inbox-answer-${'d'.repeat(64)}` },
+    { id: CHAT_OPEN, parentTurnId: 'turn-1', prompt: 'Which room is the parcel in?', status: 'open',
+      createdAt: '2026-01-02T09:00:00.000Z' },
+    ...extra.map((id, at) => ({
+      id, parentTurnId: `turn-${at + 2}`, prompt: `Question ${at + 1}`, status: 'open',
+      createdAt: `2026-01-${String(at + 4).padStart(2, '0')}T09:00:00.000Z`,
+    })),
   ];
-  const open = () => items.filter(item => !reads.responds.some(seen => seen.itemId === item.id));
+  // A Task that is waiting on a person: the state an open Inbox item belongs to, and one the ledger's own status set has.
+  const task = (status = 'waiting') => ({
+    id: TASK, title: 'Checkout review', status, scheduled: false, blueprint: { id: 'review' },
+    createdAt: '2026-01-01T07:00:00.000Z', updatedAt: '2026-01-03T09:00:00.000Z',
+  });
+  const item = (id, kind, title) => ({ id, taskId: TASK, kind, title, status: openItem(id) ? 'open' : 'answered' });
   function handler(req, res) {
     const url = new URL(req.url, 'http://127.0.0.1');
     const path = url.pathname;
@@ -1384,59 +1414,87 @@ function richBodyFixture() {
     if (req.headers['x-manolo-owner'] !== 'owner') return send({ error: 'not_found' }, 404);
     if (path === '/v1/conversations') return send({ turns: [] });
     if (path === '/v1/tasks/events') return send({ events: [] });
-    if (path === '/v1/inbox') return send({ questions: [] });
-    if (path === '/v1/tasks/inbox') {
-      return send({ items: open() });
+    if (path === '/v1/inbox') {
+      reads.inbox += 1;
+      return send({ questions: questions() });
     }
-    if (path === '/v1/workspace/counts') {
-      return send({ tasks: { running: 0, paused: open().length }, inbox: { questions: 0, reports: open().length } });
+    if (path === '/v1/tasks/inbox') return send({ items: taskItems() });
+    if (path === '/v1/workspace/counts' || path === '/v2/owner-workspace/counts') {
+      const open = taskItems();
+      return send({ tasks: { running: 0, paused: 1 }, inbox: { questions: questions().filter((entry) => entry.status === 'open').length, reports: open.length } });
     }
-    if (path === '/v1/tasks') return send({ active: [], history: [], blueprints: [] });
+    if (path === '/v1/tasks' || path === '/v2/owner-workspace/tasks') {
+      reads.lists.push(path);
+      return send({ active: [task()], history: [], blueprints: ['review'] });
+    }
+    // The detail read is the delegated route when this relay has one, and the plain one otherwise.
+    const detail = /^\/v[12]\/(?:owner-workspace\/)?tasks\/([0-9a-f]{32})$/.exec(path);
+    if (detail) {
+      reads.details.push(detail[1]);
+      if (detail[1] !== TASK) return send({ error: 'not_found' }, 404);
+      const active = openItem(ids.rich) ? item(ids.rich, 'report', 'Checkout comparison') : undefined;
+      return send({
+        task: { ...task(), input: 'Compare the two frames.', items: [item(ids.rich, 'report', 'Checkout comparison')],
+          ...(active && { activeItem: active }), progress: [{ note: 'Read both frames.', at: '2026-01-03T09:00:00.000Z' }] },
+        transcript: [{ role: 'assistant', text: 'I compared the frames.' }],
+      });
+    }
     // The rich body is a read of its own, under the delegated prefix: the Task is a segment and the item is the query.
     const body = /^\/v2\/owner-workspace\/inbox\/([0-9a-f]{32})\/body$/.exec(path);
     if (body) {
-      const item = url.searchParams.get('item');
-      reads.bodies.push(item);
+      const wanted = url.searchParams.get('item');
+      reads.bodies.push(wanted);
       if (req.method !== 'GET') return send({ error: 'method_not_allowed' }, 405);
-      if (body[1] !== TASK || item !== ids.rich) return send({ error: 'not_found' }, 404);
-      return send({ body: { version: 1, markdown, images: [{ source: broken, asset: BROKEN }, { source, asset: PICTURE }] } });
+      if (body[1] !== TASK || wanted !== ids.rich) return send({ error: 'not_found' }, 404);
+      return send({ body: { version: 1, markdown, images: [{ source, asset: PICTURE }] } });
     }
-    // One picture of it: the same bounded JSON envelope the mockup preview uses, from the asset id alone. The first-declared
-    // picture is the pod's own 404, so one picture fails while the others paint.
     const asset = /^\/v2\/owner-workspace\/inbox\/([0-9a-f]{32})\/assets\/([0-9a-f]{32})$/.exec(path);
     if (asset) {
       reads.assets.push(asset[2]);
-      if (asset[1] !== TASK || url.searchParams.get('item') !== ids.rich || asset[2] === BROKEN) {
+      if (asset[1] !== TASK || url.searchParams.get('item') !== ids.rich || asset[2] !== PICTURE) {
         return send({ error: 'not_found' }, 404);
       }
-      if (asset[2] !== PICTURE) return send({ error: 'not_found' }, 404);
       return send({ asset: { mime: 'image/png', width: 4, height: 3, bytes: bytes.length, data: bytes.toString('base64') } });
     }
     const respond = /^\/v1\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/respond$/.exec(path);
     if (respond && req.method === 'POST') {
       const chunks = [];
-      req.on('data', chunk => chunks.push(chunk));
+      req.on('data', (chunk) => chunks.push(chunk));
       req.on('end', () => {
         const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-        reads.responds.push({ itemId: respond[2], body: payload });
+        reads.responds.push({ itemId: respond[2], body: payload, at: Date.now() });
+        const refusal = fail.respond;
+        if (refusal) {
+          fail.respond = undefined;
+          setTimeout(() => send({ error: 'unavailable' }, refusal.status ?? 503), refusal.delayMs ?? 0);
+          return;
+        }
+        responded.push({ itemId: respond[2] });
         send({ itemId: respond[2], taskId: respond[1], status: payload.decline === true ? 'declined' : 'answered', taskStatus: 'queued' });
       });
       return undefined;
     }
     return send({ error: 'not_found' }, 404);
   }
-  return { TASK, ids, PICTURE, BROKEN, source, broken, reads, handler };
+  return {
+    TASK, ids, PICTURE, source, reads, handler, questions, taskItems, responded, fail,
+    setBody: (next) => {
+      markdown = next;
+    },
+  };
 }
 
-test('an Inbox item’s rich body is read on demand, drawn inertly, and reviewed as one answer', {
-  timeout: 120_000,
-  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
-}, async t => {
-  const fixture = richBodyFixture();
+// What one line of a comment card says: its numbered place and the passage it quotes.
+const commentLines = `[...document.querySelectorAll('#inbox-panel [data-comment] [data-comment-place]')].map(node => node.textContent)`;
+
+async function inboxBrowser(t, fixture, viewport = { width: 1200, height: 1000 }, { failRenderer = false } = {}) {
   const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
-  const { command, run, security, requests } = await workspaceChromium(t);
+  const { command, run, security, requests, intercept, sessionId } = await workspaceChromium(t);
   await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
-  await command('Emulation.setDeviceMetricsOverride', { width: 1000, height: 1400, deviceScaleFactor: 1, mobile: false });
+  await command('Emulation.setDeviceMetricsOverride', { ...viewport, deviceScaleFactor: 1, mobile: false });
+  // A page whose Markdown renderer never arrives: the vendor script is intercepted *before* the first panel can ask for it,
+  // and failed once it does. Everything else about the fixture is unchanged.
+  const rendererTap = failRenderer ? await intercept(sessionId, command, { urlPattern: '*markdown-it.min.js*', hold: 1 }) : undefined;
   await command('Page.navigate', { url: `${base}/` });
   const wait = async (js, label) => {
     for (let attempt = 0; attempt < 200; attempt++) {
@@ -1447,6 +1505,14 @@ test('an Inbox item’s rich body is read on demand, drawn inertly, and reviewed
   };
   const press = (scope, label) =>
     `[...${scope}.querySelectorAll('button')].find(button => button.textContent.trim() === ${JSON.stringify(label)}).click()`;
+  const type = (selector, text) => `(() => {
+    const field = ${selector};
+    const setValue = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+    setValue.call(field, ${JSON.stringify(text)});
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+    return field.value;
+  })()`;
+  // A selection inside one block, from its own text node: what a person's drag produces, in the unit an anchor measures.
   const select = (element, from, to) => `(() => {
     const node = ${element};
     const range = document.createRange();
@@ -1458,123 +1524,1101 @@ test('an Inbox item’s rich body is read on demand, drawn inertly, and reviewed
     document.dispatchEvent(new Event('selectionchange'));
     return selection.toString();
   })()`;
-  const type = (selector, text) => `(() => {
-    const field = ${selector};
-    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set.call(field, ${JSON.stringify(text)});
-    field.dispatchEvent(new Event('input', { bubbles: true }));
-    return field.value;
-  })()`;
-
+  // A real key, dispatched by the browser to whatever has the focus: the platform's own Enter, Tab, arrows and Escape.
+  const key = async (name) => {
+    const codes = { Enter: 13, Tab: 9, Escape: 27, ArrowDown: 40, ArrowUp: 38 };
+    const base = { key: name, code: name, windowsVirtualKeyCode: codes[name], nativeVirtualKeyCode: codes[name] };
+    // Tab is the browser's own focus traversal, not a key the page handles: it has to reach the browser as a raw key press,
+    // which is what a person's Tab is. A synthesised `keyDown` with a text payload never moves the focus.
+    const type = name === 'Tab' ? 'rawKeyDown' : 'keyDown';
+    await command('Input.dispatchKeyEvent', { type, ...base, ...(name === 'Enter' && { text: '\r' }) });
+    await command('Input.dispatchKeyEvent', { type: 'keyUp', ...base });
+  };
   await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'workspace did not load');
   await run(`document.querySelector('#inbox-tab').click()`);
-  await wait(`document.querySelectorAll('#inbox-panel [data-list="reports"] > li').length === 2`, 'the report cards did not load');
+  if (rendererTap) {
+    const requested = await rendererTap.next();
+    await rendererTap.release(requested, { fail: true });
+    await rendererTap.stop();
+  }
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-queue-row]'))`, 'the Inbox queue did not load');
+  return { base, command, run, security, requests, wait, press, type, select, key, intercept, sessionId };
+}
 
-  const card = id => `document.querySelector('#inbox-panel [data-card="task:${id}"]')`;
-  const rich = card(fixture.ids.rich);
-  const old = card(fixture.ids.old);
-  const disclosure = `${rich}.querySelector(':scope > details')`;
-  const body = `${rich}.querySelector('[data-inbox-body]')`;
-  // The oldest card opens by default. A historical item may have no body, and the closed card does not read ahead.
-  await wait(`Boolean(${old}.querySelector('[data-inbox-body-failed]'))`, 'the old item showed no missing-body notice');
-  assert.equal(await run(`(${old}.innerText || '').includes('Old item without a body')`), true);
-  assert.equal(await run(`Boolean(${old}.querySelector('[data-inbox-body]'))`), false);
-  assert.deepEqual(fixture.reads.bodies, [fixture.ids.old], 'only the expanded card reads its body');
+test('the Inbox is a queue with a reading pane, and a report is commented on where it is read', {
+  timeout: 150_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async (t) => {
+  const fixture = inboxReviewFixture();
+  const { command, run, security, requests, wait, press, type, select, key } = await inboxBrowser(t, fixture);
+  const rows = `[...document.querySelectorAll('#inbox-panel [data-queue-row]')]`;
+  const reader = `document.querySelector('#inbox-panel [data-reader-item]')`;
+  const adds = `[...document.querySelectorAll('#inbox-panel [data-comment-add]')]`;
+  const comments = `document.querySelectorAll('#inbox-panel [data-comment]')`;
 
-  // 2. Opening the card reads the body exactly once, under the delegated prefix with the item in the query.
-  await run(`${disclosure}.querySelector(':scope > summary').click()`);
-  await wait(`${disclosure}.open && Boolean(${body})`, 'opening the card did not draw its rich body');
-  assert.deepEqual(fixture.reads.bodies, [fixture.ids.old, fixture.ids.rich], 'opening the card reads its own body once');
-  assert.ok(await run(`(${body}.innerText || '').includes('The after frame comes from captures/checkout.png.')`));
+  // 1. One queue: unanswered rows first and oldest first, the kind as a chip, the selected row marked, the resolved rows in a
+  //    group that starts collapsed. The oldest unanswered row is what the queue selects on its own.
+  assert.deepEqual(await run(`${rows}.slice(0, 4).map(row => row.dataset.queueRow)`),
+    [`task:${fixture.ids.old}`, `chat:${fixture.questions()[1].id}`, `task:${fixture.ids.ask}`, `task:${fixture.ids.rich}`]);
+  assert.equal(await run(`${rows}.length`), 13, 'twelve open rows and the one resolved row in its group');
+  assert.deepEqual(await run(`${rows}.slice(0, 4).map(row => row.querySelector('[data-kind-chip]').textContent)`),
+    ['Task report', 'Chat question', 'Task question', 'Task report']);
+  assert.deepEqual(await run(`${rows}.map(row => row.getAttribute('aria-current')).filter(Boolean)`), ['true'],
+    'exactly one row is current');
+  assert.equal(await run(`${rows}[0].getAttribute('aria-current')`), 'true', 'and it is the oldest unanswered row');
+  assert.equal(await run(`document.querySelector('#inbox-panel [data-resolved] summary').textContent.trim()`), 'Resolved (1)');
+  assert.equal(await run(`document.querySelector('#inbox-panel [data-resolved]').open`), false);
+  // Only the selected row costs a body read, and the item without a body says so rather than drawing a blank.
+  assert.deepEqual(fixture.reads.bodies, [fixture.ids.old]);
+  await wait(`Boolean(${reader}.querySelector('[data-inbox-body-failed]'))`, 'the old item showed no missing-body notice');
 
-  // 3. The Markdown is drawn inertly: a real heading and inline formatting, escaped raw HTML, a link with no destination, and
-  //    no element that can load, navigate, submit or run anything.
-  assert.ok(await run(`Boolean(${body}.querySelector('h1[data-review-block]'))`), 'a heading is a heading, and an anchored block');
-  assert.ok(await run(`Boolean(${body}.querySelector('strong')) && Boolean(${body}.querySelector('ul li'))`), 'inline and list formatting is drawn');
-  assert.ok(await run(`(${body}.innerText || '').includes('<script>alert(1)</script>')`), 'raw HTML is characters, not markup');
-  assert.ok(await run(`(${body}.innerText || '').includes('the run log')`), 'a link keeps its label');
-  assert.deepEqual(await run(`[...${body}.querySelectorAll('*')].flatMap(element =>
-    [...element.attributes].map(attribute => attribute.name)).filter(name => /^(href|src|srcset|action|formaction|style|sandbox|srcdoc|target|on)/.test(name))`), [],
-  'the body carries no attribute that could load, navigate, style or run something');
-  assert.equal(await run(`Boolean(${body}.querySelector('a, img, iframe, form, input, button, script, object, embed'))`), false,
-    'the body draws no active element');
-
-  // 4. One allowed Mermaid fence is drawn by the workspace's own renderer - same origin, no external load.
-  await wait(`Boolean(${body}.querySelector('svg[role="img"]'))`, 'the body’s diagram did not render');
-  assert.ok(await run(`(${body}.innerText || '').includes('Mermaid source')`), 'the diagram keeps its source as text');
-
-  // 5. Nine image occurrences: the first is a declared picture the pod cannot serve, and the rest write the same named
-  //    source. Only the first eight occurrences are paint targets - each one is its own decoded bitmap - so the ninth stays
-  //    the inert caption it was given. The failed picture keeps its caption next to a bounded notice and no canvas; the ones
-  //    after it still paint.
-  await wait(`(() => {
-    const pictures = [...${body}.querySelectorAll('canvas')];
-    return pictures.length === 7 && pictures.every(canvas => !canvas.hidden && canvas.width === 4 && canvas.height === 3 &&
-      [...canvas.getContext('2d').getImageData(1, 1, 1, 1).data].some(channel => channel > 0));
-  })()`, 'the body’s pictures did not paint');
-  assert.deepEqual(await run(`[...${body}.querySelectorAll('canvas')].map(canvas => canvas.getAttribute('aria-label'))`),
-    Array.from({ length: 7 }, () => 'Checkout panel'));
-  // The failed picture: no canvas, its alt text still there, and the notice says what happened without echoing the pod.
-  const failed = `${body}.querySelector('[data-inbox-picture="0"]')`;
-  assert.equal(await run(`Boolean(${failed}.querySelector('canvas'))`), false, 'a failed picture must draw no canvas');
-  assert.ok(await run(`(${failed}.innerText || '').includes('Broken capture')`), 'a failed picture keeps its caption');
-  assert.ok(await run(`(${failed}.innerText || '').includes('could not be loaded')`), 'a failed picture says so in bounded words');
-  assert.equal(await run(`Boolean(${body}.querySelector('[data-inbox-picture="8"] canvas'))`), false,
-    'the ninth occurrence must not be painted');
-  assert.ok(await run(`(${body}.querySelector('[data-inbox-picture="8"]').innerText || '').includes('Checkout panel')`),
-    'the ninth occurrence keeps its alt text');
-  // Eight pictures are read, and no more: the failed one, then seven of the eight occurrences of the healthy one.
-  assert.deepEqual(fixture.reads.assets, [fixture.BROKEN, ...Array.from({ length: 7 }, () => fixture.PICTURE)],
-    'eight pictures are read, and no more');
-  const picturePaths = requests
-    .filter(entry => entry.url.includes('/assets/'))
-    .map(entry => new URL(entry.url).pathname);
-  assert.deepEqual(picturePaths, [
-    `/api/agent-workspace/v2/inbox/${fixture.TASK}/assets/${fixture.BROKEN}`,
-    ...Array.from({ length: 7 }, () => `/api/agent-workspace/v2/inbox/${fixture.TASK}/assets/${fixture.PICTURE}`),
-  ], 'each picture is the scoped asset read, built from the validated id alone');
-  assert.deepEqual(requests.filter(entry => !entry.url.startsWith(base)), [], 'the body loads nothing outside this origin');
+  // 2. Selecting the report reads its own body, once, and draws it with its picture and its diagram.
+  await run(`document.querySelector('[data-queue-row="task:${fixture.ids.rich}"]').click()`);
+  await wait(`${reader}.dataset.readerItem === 'task:${fixture.ids.rich}' && Boolean(${reader}.querySelector('[data-inbox-body]'))`,
+    'the report did not open in the reading pane');
+  assert.deepEqual(fixture.reads.bodies, [fixture.ids.old, fixture.ids.rich]);
+  assert.equal(await run(`document.querySelector('[data-queue-row="task:${fixture.ids.rich}"]').getAttribute('aria-current')`), 'true');
+  await wait(`Boolean(${reader}.querySelector('svg[role="img"]'))`, 'the report’s diagram did not render');
+  await wait(`Boolean(${reader}.querySelector('canvas'))`, 'the report’s picture did not paint');
+  // The body is still inert, and the rail is outside it: one control per commentable block, never a control inside the HTML.
+  assert.equal(await run(`Boolean(${reader}.querySelector('[data-inbox-body] a, [data-inbox-body] img, [data-inbox-body] button, [data-inbox-body] textarea, [data-inbox-body] input'))`), false);
+  // Nothing to send is not a decision: Submit is disabled before a single comment exists, so an empty review can never be
+  // posted (and can never be posted as a decline).
+  assert.equal(await run(`[...document.querySelectorAll('#inbox-panel [data-decision-bar] button')]
+    .find(button => button.textContent.trim() === 'Submit review').disabled`), true,
+  'Submit review is disabled with nothing to send');
+  assert.equal(await run(`${adds}.length`),
+    await run(`document.querySelectorAll('#inbox-panel [data-reader-item] [data-review-block]').length`),
+    'one rail control per commentable block');
+  assert.equal(await run(`document.querySelector('#inbox-panel [data-inbox-body] [data-comment-add]') === null`), true);
   assert.deepEqual(security, []);
 
-  // 6. A selection inside one owned block becomes an anchored note; a whole diagram is its own target, chosen outside the body.
-  const paragraph = `[...${body}.querySelectorAll('[data-review-block^="body:"]')].find(element => element.textContent.includes('after frame comes from'))`;
-  const strong = `${paragraph}.querySelector('strong')`;
-  assert.equal(await run(select(strong, 0, 5)), 'after');
-  await run(`(() => {
-    const range = document.createRange();
-    range.setStart(${body}.querySelector('h1').firstChild, 0); range.setEnd(${strong}.firstChild, 5);
-    const selection = window.getSelection(); selection.removeAllRanges(); selection.addRange(range);
-    document.dispatchEvent(new Event('selectionchange'));
-  })()`);
-  await run(press(rich, 'Quote selection'));
-  assert.equal(await run(`${rich}.querySelectorAll('[data-review-note]').length`), 0,
-    'an unsupported cross-block selection must not resurrect the previous quote');
-  assert.equal(await run(select(strong, 0, 5)), 'after');
-  await run(press(rich, 'Quote selection'));
-  await wait(`${rich}.querySelectorAll('[data-review-note]').length === 1`, 'the anchored note was not added');
-  assert.match(await run(`${rich}.querySelector('[data-review-note="1"]').innerText`), /“after”\s*\(the report body, block \d+\)/);
-  await run(press(rich, 'Note the diagram: Flow'));
-  await wait(`${rich}.querySelectorAll('[data-review-note]').length === 2`, 'the whole-diagram target did not add a note');
-  assert.match(await run(`${rich}.querySelector('[data-review-note="2"]').innerText`), /“Flow”\s*\(the report diagram 1\)/);
-  assert.deepEqual(fixture.reads.responds, [], 'drafting notes posts nothing');
-  const toggle = `${disclosure}.querySelector(':scope > summary').click()`;
-  await run(toggle);
-  await wait(`!${disclosure}.open`, 'the report did not collapse');
-  await run(toggle);
-  await wait(`${disclosure}.open && Boolean(${body})`, 'the report did not reopen');
-  assert.equal(await run(`${rich}.querySelectorAll('[data-review-note]').length`), 2,
-    'closing the body does not clear the review draft');
+  // 3. The rail is reachable from the keyboard and the composer opens at the block: Tab from the row's own controls lands on
+  //    the first rail control, arrows walk the blocks, Enter opens, Escape cancels and puts the focus back on the control it
+  //    came from. Nothing posts while a comment is being written.
+  await run(`document.querySelector('#inbox-panel [data-open-task]').focus()`);
+  assert.equal(await run(`document.activeElement.hasAttribute('data-open-task')`), true, 'the Task name is where Tab starts');
+  // Tab walks the reader's own controls to the rail: the report's diagram keeps a focusable source disclosure inside the
+  // body, so the rail is reached by Tab rather than being the very next stop - and it is reached, in block order.
+  const stops = [];
+  for (let attempt = 0; attempt < 12 && stops.at(-1) !== 'body:0'; attempt += 1) {
+    await key('Tab');
+    stops.push(await run(`document.activeElement.dataset.commentAdd ?? document.activeElement.tagName`));
+  }
+  assert.equal(stops.at(-1), 'body:0', `Tab did not reach the first rail control (stopped at ${stops.join(' > ')})`);
+  assert.ok(stops.length > 1, 'the rail is reached after the reader\u2019s own controls, not before them');
+  await run(`document.querySelector('#inbox-panel [data-comment-add="body:0"]').focus()`);
+  await key('ArrowDown');
+  const second = await run(`document.activeElement.dataset.commentAdd`);
+  assert.equal(second, 'body:1', 'the arrow keys walk the rail one block at a time');
+  await key('Enter');
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-composer="body:1"]'))`, 'Enter did not open the composer');
+  assert.equal(await run(`Boolean(${reader}.querySelector('[data-inbox-body] textarea'))`), false, 'the composer is outside the body');
+  assert.equal(await run(`document.activeElement.tagName`), 'TEXTAREA', 'the composer starts in its own field');
+  await key('Escape');
+  await wait(`document.querySelector('#inbox-panel [data-composer]') === null`, 'Escape did not close the composer');
+  assert.equal(await run(`document.activeElement.dataset.commentAdd`), 'body:1', 'Escape put the focus back on the rail control');
+  await run(`document.querySelector('#inbox-panel [data-comment-add="body:1"]').click()`);
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-composer="body:1"] textarea'))`, 'the composer did not open');
+  assert.equal(await run(`document.querySelector('#inbox-panel [data-composer-save]').disabled`), true,
+    'a whole-block comment with nothing written is not a comment');
+  await run(type(`document.querySelector('#inbox-panel [data-composer="body:1"] textarea')`, 'Say which frame.'));
+  await command('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, modifiers: 2 });
+  await command('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, modifiers: 2 });
+  await wait(`${comments}.length === 1`, 'the comment was not saved with the keyboard');
+  assert.match(await run(commentLines + '[0]'), /\u00b6 1/);
+  assert.deepEqual(fixture.reads.responds, [], 'writing a comment posts nothing');
 
-  // 7. Sending is still the one existing answer for this item, and the card leaves the open list.
-  assert.equal(await run(type(`${rich}.querySelector('form textarea')`, 'Please check the after frame.')), 'Please check the after frame.');
-  await run(press(rich, 'Send review'));
-  for (let attempt = 0; attempt < 100 && fixture.reads.responds.length === 0; attempt++) await sleep(25);
-  assert.equal(fixture.reads.responds.length, 1, 'Send review must post exactly once');
+  // 4. A selected passage is what the comment quotes: the rail control of the block it was made in turns the selection into an
+  //    anchored comment, and the card says which paragraph it is on.
+  const paragraph = `${reader}.querySelector('[data-review-block="body:1"]')`;
+  assert.equal(await run(select(`${paragraph}.querySelector('strong')`, 0, 5)), 'after');
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-comment-add="body:1"]'))`, 'the rail control for the paragraph');
+  await run(`document.querySelector('#inbox-panel [data-comment-add="body:1"]').click()`);
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-composer="body:1"]'))`, 'the composer did not open for the selection');
+  assert.match(await run(`document.querySelector('#inbox-panel [data-composer="body:1"]').innerText`), /\u201cafter\u201d/);
+  await run(type(`document.querySelector('#inbox-panel [data-composer="body:1"] textarea')`, 'Which frame is this?'));
+  await run(`document.querySelector('#inbox-panel [data-composer-save]').click()`);
+  await wait(`${comments}.length === 2`, 'the selection comment was not added');
+  assert.match(await run(commentLines + '[1]'), /\u201cafter\u201d\s*\(\u00b6 1\)/);
+
+  // 5. A selection over several sibling list items is one place, not several: the rail control of the first item comments on
+  //    the three lines together, and the composed place names the list.
+  const items = `${reader}.querySelectorAll('[data-review-block="body:2"], [data-review-block="body:3"], [data-review-block="body:4"]')`;
+  assert.match(await run(`(() => {
+    const items = ${items};
+    const range = document.createRange();
+    range.setStart(items[0].firstChild, 0);
+    range.setEnd(items[2].firstChild, 5);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    document.dispatchEvent(new Event('selectionchange'));
+    return selection.toString();
+  })()`), /one[\s\S]*three/, 'the selection covers the three items');
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-comment-add="body:2"]'))`, 'the rail control for the list');
+  await run(`document.querySelector('#inbox-panel [data-comment-add="body:2"]').click()`);
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-composer="body:2"]'))`, 'the range composer did not open');
+  await run(type(`document.querySelector('#inbox-panel [data-composer="body:2"] textarea')`, 'Merge these three.'));
+  await run(`document.querySelector('#inbox-panel [data-composer-save]').click()`);
+  await wait(`${comments}.length === 3`, 'the range comment was not added');
+  assert.match(await run(commentLines + '[2]'), /items 1\u20133 of the \u201cCheckout review\u201d list/);
+  assert.deepEqual(await run(`[...${comments}].map(card => card.dataset.commentState)`), ['exact', 'exact', 'exact']);
+  assert.deepEqual(fixture.reads.responds, [], 'three comments, still nothing posted');
+
+  // 6. A whole picture is one control of its own, quoting the label the owner can see.
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-comment-add="body:image:0"]'))`, 'the rail control for the picture');
+  await run(`document.querySelector('#inbox-panel [data-comment-add="body:image:0"]').click()`);
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-composer="body:image:0"]'))`, 'the picture composer did not open');
+  assert.match(await run(`document.querySelector('#inbox-panel [data-composer="body:image:0"]').innerText`), /Checkout panel/);
+  await run(type(`document.querySelector('#inbox-panel [data-composer="body:image:0"] textarea')`, 'Crop this to the panel.'));
+  await run(`document.querySelector('#inbox-panel [data-composer-save]').click()`);
+  await wait(`${comments}.length === 4`, 'the picture comment was not added');
+  assert.match(await run(commentLines + '[3]'), /the picture \u201cCheckout panel\u201d/);
+
+  // 7. Editing and deleting are part of the draft, not of a request: the same comment keeps its id while it is rewritten, and
+  //    deleting one leaves the others alone. Both are recorded in the shared draft, so the count is still four minus one.
+  await run(`document.querySelector('[data-comment-edit="2"]').click()`);
+  await wait(`Boolean(document.querySelector('[data-comment-edit-text="2"]'))`, 'editing did not open in place');
+  // The editor is where the keyboard goes, and Escape hands it back to the control the editor replaced: a control that
+  // vanishes under a press must not leave the focus on the document body.
+  assert.equal(await run(`document.activeElement.dataset.commentEditText`), '2', 'the edit field takes the focus');
+  await key('Escape');
+  await wait(`!document.querySelector('[data-comment-edit-text="2"]')`, 'Escape did not close the editor');
+  assert.equal(await run(`document.activeElement.dataset.commentEdit`), '2', 'Escape put the focus back on Edit');
+  await run(`document.querySelector('[data-comment-edit="2"]').click()`);
+  await wait(`Boolean(document.querySelector('[data-comment-edit-text="2"]'))`, 'editing did not reopen in place');
+  await run(type(`document.querySelector('[data-comment-edit-text="2"]')`, 'Which of the two frames?'));
+  await run(`document.querySelector('[data-comment-save="2"]').click()`);
+  await wait(`${comments}.length === 4 && !document.querySelector('[data-comment-edit-text="2"]')`, 'the edit did not save');
+  assert.equal(await run(`document.querySelector('[data-comment-text="2"]').textContent.trim()`), 'Which of the two frames?');
+  await run(`document.querySelector('[data-comment-delete="1"]').click()`);
+  await wait(`${comments}.length === 3`, 'the delete did not remove exactly one comment');
+  assert.deepEqual(await run(`[...${comments}].map(card => card.dataset.comment)`), ['2', '3', '4']);
+  assert.deepEqual(fixture.reads.responds, [], 'editing and deleting post nothing');
+
+  // 8. A comment is a place in the report's own tree, not a position on screen: at a phone width, and after a resize back, the
+  //    same cards are still exact and still name the same places.
+  const before = await run(commentLines);
+  await command('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });
+  await sleep(300);
+  assert.deepEqual(await run(commentLines), before, 'the places moved with the viewport');
+  assert.deepEqual(await run(`[...${comments}].map(card => card.dataset.commentState)`), ['exact', 'exact', 'exact']);
+  assert.deepEqual(await run(`${adds}.map(button => Math.round(button.getBoundingClientRect().width)).filter(width => width < 44)`), [],
+    'every rail control is at least 44 px wide on a phone');
+  // No control may sit under another: a picture is drawn inside the paragraph that holds it, so the two rectangles start at
+  // the same place, and before the rail stacked its controls the picture's 44 px button covered its paragraph's and the
+  // paragraph could not be commented on at all. Every control owns its own band, and its centre hits itself.
+  assert.deepEqual(await run(`(() => {
+    const boxes = ${adds}.map(button => button.getBoundingClientRect());
+    return boxes.filter((box, at) => at > 0 && box.top < boxes[at - 1].bottom - 0.5).length;
+  })()`), 0, 'two rail controls overlap at 390 px');
+  assert.deepEqual(await run(`(() => {
+    const pairs = [...${adds}].map(button => {
+      button.scrollIntoView({ block: 'center' });
+      const box = button.getBoundingClientRect();
+      const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+      return { id: button.dataset.commentAdd, own: hit === button || button.contains(hit) };
+    });
+    return pairs.filter(pair => !pair.own).map(pair => pair.id);
+  })()`), [], 'a rail control is covered by another element at 390 px');
+  // The one pair the review named: the standalone picture and the paragraph that holds it.
+  const pictureHit = await run(`(() => {
+    const picture = document.querySelector('#inbox-panel [data-review-block^="body:image:"]');
+    const paragraph = picture.parentElement.closest('[data-review-block]');
+    const add = id => document.querySelector(\`#inbox-panel [data-comment-add="\${id}"]\`);
+    const pictureButton = add(picture.dataset.reviewBlock);
+    const paragraphButton = add(paragraph.dataset.reviewBlock);
+    paragraphButton.scrollIntoView({ block: 'center' });
+    const own = button => {
+      const box = button.getBoundingClientRect();
+      const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+      return hit === button || button.contains(hit);
+    };
+    return {
+      picture: own(pictureButton), paragraph: own(paragraphButton),
+      gap: Math.round(pictureButton.getBoundingClientRect().top - paragraphButton.getBoundingClientRect().top),
+    };
+  })()`);
+  assert.deepEqual(pictureHit, { picture: true, paragraph: true, gap: 44 },
+    'the picture\u2019s control and its paragraph\u2019s control are both pressable, one under the other');
+  await run(`document.querySelector('#inbox-panel [data-reader-pane]').scrollTop = 0`);
+  assert.equal(await run(`document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1`), true,
+    'the review does not scroll sideways on a phone');
+  await command('Emulation.setDeviceMetricsOverride', { width: 1200, height: 1000, deviceScaleFactor: 1, mobile: false });
+  await sleep(300);
+  assert.deepEqual(await run(commentLines), before, 'the places moved with the resize');
+
+  // 9. Decline with comments is refused, and Submit is the one way to send: clicked twice in the same tick it still leaves
+  //    exactly one POST, carrying one `{ answer }` and no note objects.
+  await run(press(`document.querySelector('#inbox-panel [data-decision-bar]')`, 'Decline'));
+  await wait(`[...document.querySelectorAll('#inbox-panel [role="status"]')].some(node => /comments/i.test(node.textContent))`,
+    'declining with comments was not refused in words');
+  assert.deepEqual(fixture.reads.responds, []);
+  await run(`(() => {
+    const submit = [...document.querySelectorAll('#inbox-panel [data-decision-bar] button')]
+      .find(button => button.textContent.trim() === 'Submit review');
+    submit.click();
+    submit.click();
+    return true;
+  })()`);
+  for (let attempt = 0; attempt < 200 && fixture.reads.responds.length === 0; attempt += 1) await sleep(25);
+  await sleep(300);
+  assert.equal(fixture.reads.responds.length, 1, 'Submit review must post exactly once');
   const sent = fixture.reads.responds[0];
   assert.equal(sent.itemId, fixture.ids.rich);
-  assert.deepEqual(Object.keys(sent.body), ['answer'], 'the route carries one answer and no note objects');
-  assert.match(sent.body.answer, /Please check the after frame\./);
-  assert.match(sent.body.answer, /1\. “after” \(the report body, block \d+\)/);
-  assert.ok(sent.body.answer.includes('2. “Flow” (the report diagram 1)'), 'the whole-diagram note is composed too');
-  await wait(`document.querySelector('#inbox-panel [data-card="task:${fixture.ids.rich}"]') === null`, 'the answered card did not leave the list');
+  assert.deepEqual(Object.keys(sent.body), ['answer'], 'the route carries one answer and no comment objects');
+  assert.match(sent.body.answer, /Notes on this report:/);
+  assert.match(sent.body.answer, /1\. \u201cafter\u201d \(\u00b6 1\)\n   Which of the two frames\?/);
+  assert.match(sent.body.answer, /2\. \u201cone two three\u201d \(items 1\u20133 of the \u201cCheckout review\u201d list\)/);
+  assert.match(sent.body.answer, /3\. \u201cCheckout panel\u201d \(the picture \u201cCheckout panel\u201d\)/);
+  await wait(`document.querySelector('[data-queue-row="task:${fixture.ids.rich}"]') === null`, 'the answered row did not leave the queue');
   assert.deepEqual(security, []);
+  // A recorded response is not sent again: the row is gone and no second POST was made by any later render.
+  await sleep(500);
+  assert.equal(fixture.reads.responds.length, 1);
+  assert.deepEqual(requests.filter((entry) => entry.method === 'POST' && entry.url.includes('/respond')).length, 1);
+});
+
+test('the narrow Inbox is two screens: a full-width queue, and a reader whose way back restores the row', {
+  timeout: 120_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async (t) => {
+  const fixture = inboxReviewFixture();
+  const { run, wait } = await inboxBrowser(t, fixture, { width: 390, height: 560 });
+  const queue = `document.querySelector('#inbox-panel [data-inbox-queue]')`;
+  const readerPane = `document.querySelector('#inbox-panel [data-reader-pane]')`;
+
+  // 1. A phone opens on the queue alone: no reading pane, no selection, the full width.
+  assert.equal(await run(`document.querySelector('#inbox-panel [data-inbox-reader]').dataset.layout`), 'narrow');
+  assert.equal(await run(`${readerPane} === null`), true);
+  assert.equal(await run(`${queue}.getBoundingClientRect().width >= document.documentElement.clientWidth - 40`), true,
+    'the queue is full width on a phone');
+  assert.equal(await run(`document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1`), true);
+  // The queue scrolls: enough rows to need it, and a position lost and found again.
+  const scrollable = await run(`${queue}.scrollHeight > ${queue}.clientHeight + 20`);
+  assert.equal(scrollable, true, 'the fixture queue is long enough to scroll on this viewport');
+  await run(`${queue}.scrollTop = 120`);
+  const savedScroll = await run(`${queue}.scrollTop`);
+  assert.ok(savedScroll > 0);
+
+  // 2. Opening a row is a screen change: the reader takes over, its first focusable control is the way back, and selecting
+  //    costs no read of the list.
+  const inboxReads = fixture.reads.bodies.length;
+  await run(`document.querySelector('[data-queue-row="task:${fixture.ids.rich}"]').click()`);
+  await wait(`Boolean(${readerPane}) && Boolean(document.querySelector('#inbox-panel [data-queue-back]'))`, 'the reader did not take over');
+  assert.equal(await run(`${queue} === null`), true, 'the queue is replaced by the reader on a phone');
+  assert.equal(await run(`document.activeElement.hasAttribute('data-queue-back')`), true, 'the focus is on “Queue”');
+  assert.equal(await run(`document.querySelectorAll('#inbox-panel [data-reader-item]').length`), 1);
+  assert.equal(fixture.reads.bodies.length, inboxReads + 1, 'only the selected item’s body is read');
+
+  // 3. The composer fits a phone: it opens under its block, with the rail control at a touch size.
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-comment-add="body:2"]'))`, 'the rail was not measured');
+  await run(`document.querySelector('#inbox-panel [data-comment-add="body:2"]').click()`);
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-composer="body:2"]'))`, 'the composer did not open on a phone');
+  assert.equal(await run(`document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1`), true,
+    'the composer does not make the page scroll sideways');
+  const composerBox = await run(`(() => {
+    const box = document.querySelector('#inbox-panel [data-composer="body:2"]').getBoundingClientRect();
+    return { left: box.left, right: box.right, width: window.innerWidth };
+  })()`);
+  assert.ok(composerBox.left >= 0 && composerBox.right <= composerBox.width + 1, 'the composer is inside the viewport');
+  await run(`document.querySelector('#inbox-panel [data-composer-cancel]').click()`);
+  await wait(`document.querySelector('#inbox-panel [data-composer]') === null`, 'Cancel did not close the composer');
+
+  // 4. Coming back restores the queue where it was left: the same scroll position and the focus on the row that was pressed.
+  await run(`document.querySelector('#inbox-panel [data-queue-back]').click()`);
+  await wait(`Boolean(${queue})`, 'the queue did not come back');
+  assert.equal(await run(`${queue}.scrollTop`), savedScroll, 'the queue scroll position was not restored');
+  assert.equal(await run(`document.activeElement.dataset.queueRow`), `task:${fixture.ids.rich}`, 'the focus did not return to the row');
+  // A row opens again with one press, and Escape is the same way back when nothing is being written.
+  await run(`document.querySelector('[data-queue-row="task:${fixture.ids.old}"]').click()`);
+  await wait(`Boolean(${readerPane})`, 'the second row did not open');
+  await run(`document.activeElement.blur()`);
+  await run(`${readerPane}.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+  await wait(`Boolean(${queue})`, 'Escape did not return to the queue');
+
+  // 5. A resolved row is collapsed, not sealed: the group starts closed, and a row inside it opens in the same reader. An
+  //    item the owner already answered is exactly the text a person comes back for.
+  const resolvedKey = `chat:${fixture.questions()[0].id}`;
+  assert.equal(await run(`document.querySelector('#inbox-panel [data-resolved]').open`), false, 'the resolved group starts collapsed');
+  await run(`document.querySelector('#inbox-panel [data-resolved] summary').click()`);
+  await wait(`document.querySelector('#inbox-panel [data-resolved]').open`, 'the resolved group did not open');
+  assert.equal(await run(`Boolean(document.querySelector('[data-queue-row="${resolvedKey}"]'))`), true, 'the resolved row is in its group');
+  await run(`document.querySelector('[data-queue-row="${resolvedKey}"]').click()`);
+  await wait(`${readerPane}?.querySelector('[data-reader-item]')?.dataset.readerItem === '${resolvedKey}'`,
+    'a resolved row did not open in the reader');
+  assert.equal(await run(`document.querySelector('#inbox-panel [data-reader-item] h2').textContent`), 'Already answered.');
+  assert.match(await run(`document.querySelector('#inbox-panel [data-reader-item]').innerText`), /Answered/,
+    'the resolved row says how it was resolved');
+  assert.equal(await run(`Boolean(document.querySelector('#inbox-panel [data-reader-item] form'))`), false,
+    'a resolved row offers no answer form');
+  assert.equal(await run(`document.activeElement.hasAttribute('data-queue-back')`), true, 'the reader still opens on its way back');
+  // Back to the queue, and the group is where the owner left it.
+  await run(`document.querySelector('#inbox-panel [data-queue-back]').click()`);
+  await wait(`Boolean(${queue})`, 'the queue did not come back from a resolved row');
+  assert.equal(await run(`document.activeElement.dataset.queueRow`), resolvedKey, 'the focus returned to the resolved row');
+  assert.equal(await run(`document.querySelector('#inbox-panel [data-resolved]').open`), true, 'the group stays open');
+});
+
+test('the Task detail hosts the same review surface, and one submit closes it in both places', {
+  timeout: 150_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async (t) => {
+  const fixture = inboxReviewFixture();
+  const { run, wait, press, type, select } = await inboxBrowser(t, fixture);
+  const comments = `document.querySelectorAll('#inbox-panel [data-comment]')`;
+
+  // 1. A comment written in the Inbox is the same comment in the Task detail: one draft, keyed by the item.
+  await run(`document.querySelector('[data-queue-row="task:${fixture.ids.rich}"]').click()`);
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-reader-item] [data-inbox-body]'))`, 'the report did not open');
+  await run(select(`document.querySelector('#inbox-panel [data-review-block="body:1"]').querySelector('strong')`, 0, 5));
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-comment-add="body:1"]'))`, 'the rail control for the paragraph');
+  await run(`document.querySelector('#inbox-panel [data-comment-add="body:1"]').click()`);
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-composer="body:1"]'))`, 'the composer did not open');
+  await run(type(`document.querySelector('#inbox-panel [data-composer="body:1"] textarea')`, 'Name the frame.'));
+  await run(`document.querySelector('#inbox-panel [data-composer-save]').click()`);
+  await wait(`${comments}.length === 1`, 'the comment was not added');
+  await wait(`document.querySelector('#inbox-panel [data-comment]').dataset.commentState === 'exact'`, 'the comment never anchored');
+  const composedInInbox = await run(`document.querySelector('#inbox-panel [data-comment] [data-comment-place]').textContent`);
+
+  // 2. Opening the Task from the reader shows the same surface in its detail variant: the same comment, the same place, and
+  //    the same rail outside the same inert body.
+  await run(`document.querySelector('#inbox-panel [data-open-task="${fixture.TASK}"]').click()`);
+  await wait(`Boolean(document.querySelector('#tasks-panel [data-review-surface="detail"]'))`, 'the Task detail did not host the review');
+  // The detail reads the same body for itself, so its comment is exact once its own blocks are measured - and its place is the
+  // place the Inbox showed, because a place is a position in the report and not a position in a window.
+  await wait(`document.querySelector('#tasks-panel [data-comment]')?.dataset.commentState === 'exact'`,
+    'the detail never anchored the shared comment');
+  assert.equal(await run(`document.querySelector('#tasks-panel [data-comment] [data-comment-place]').textContent`), composedInInbox);
+  assert.equal(await run(`document.querySelectorAll('#tasks-panel [data-comment]').length`), 1);
+  assert.equal(await run(`document.querySelector('#tasks-panel [data-decision-bar] textarea').value`), '');
+  // The detail's own parts are untouched: the title, the progress notes and the transcript.
+  assert.match(await run(`document.querySelector('#tasks-panel h2').textContent`), /Checkout review/);
+  assert.match(await run(`document.querySelector('#tasks-panel').innerText`), /Progress/);
+  assert.match(await run(`document.querySelector('#tasks-panel').innerText`), /I compared the frames\./);
+
+  // 3. One more comment, written in the detail, joins the same review: the Inbox would show two.
+  await wait(`Boolean(document.querySelector('#tasks-panel [data-comment-add="body:2"]'))`, 'the detail rail control for the list');
+  await run(`document.querySelector('#tasks-panel [data-comment-add="body:2"]').click()`);
+  await wait(`Boolean(document.querySelector('#tasks-panel [data-composer="body:2"]'))`, 'the detail composer did not open');
+  await run(type(`document.querySelector('#tasks-panel [data-composer="body:2"] textarea')`, 'Merge these.'));
+  await run(`document.querySelector('#tasks-panel [data-composer-save]').click()`);
+  await wait(`document.querySelectorAll('#tasks-panel [data-comment]').length === 2`, 'the second comment was not added');
+
+  // 4. Submitting from the detail posts once and closes the item in both surfaces.
+  assert.equal(await run(`(() => {
+    const submit = [...document.querySelectorAll('#tasks-panel [data-decision-bar] button')]
+      .find(button => button.textContent.trim() === 'Submit review');
+    submit.click();
+    submit.click();
+    return true;
+  })()`), true);
+  for (let attempt = 0; attempt < 200 && fixture.reads.responds.length === 0; attempt += 1) await sleep(25);
+  await sleep(500);
+  assert.equal(fixture.reads.responds.length, 1, 'exactly one POST from the detail');
+  assert.match(fixture.reads.responds[0].body.answer, /Notes on this report:/);
+  assert.match(fixture.reads.responds[0].body.answer, /1\. \u201cafter\u201d \(\u00b6 1\)/);
+  assert.match(fixture.reads.responds[0].body.answer, /2\. \u201cone\u201d \(item 1 of the \u201cCheckout review\u201d list\)/);
+  // The item is closed, so the detail has no decision left to offer and the shared surface is gone with it.
+  await wait(`document.querySelector('#tasks-panel [data-review-surface]') === null`, 'the detail still offered the closed review');
+  // The Inbox now lists the item as closed: it is not a queue row any more, and its draft was forgotten with it.
+  await run(`document.querySelector('#inbox-tab').click()`);
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-queue-row]'))`, 'the Inbox did not come back');
+  // The retained panel reads on demand: one press of Refresh is the read that takes the closed item out of the queue.
+  await run(`document.querySelector('#inbox-panel button[aria-label="Refresh inbox"]').click()`);
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (await run(`document.querySelector('[data-queue-row="task:${fixture.ids.rich}"]') === null`)) break;
+    await sleep(50);
+  }
+  assert.equal(await run(`document.querySelector('[data-queue-row="task:${fixture.ids.rich}"]') === null`), true,
+    'the answered item is no longer an open row');
+  assert.equal(await run(`document.querySelector('#inbox-panel [data-comment]') === null`), true,
+    'a recorded review is not offered as a draft against the next item');
+  assert.equal(fixture.reads.responds.length, 1, 'nothing posted a second time');
+});
+
+test('a Task question in the reader is answered through the same item route, once', {
+  timeout: 120_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async (t) => {
+  const fixture = inboxReviewFixture();
+  const { run, wait, type } = await inboxBrowser(t, fixture);
+
+  // The row is a Task question: opening it shows the item's own form in the reading pane, not a review.
+  await run(`document.querySelector('[data-queue-row="task:${fixture.ids.ask}"]').click()`);
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-reader-item] textarea'))`, 'the question did not open with its form');
+  assert.equal(await run(`document.querySelector('#inbox-panel [data-comment-add]') === null`), true,
+    'a question is not a report: there is nothing to comment on');
+  assert.equal(await run(`[...document.querySelectorAll('#inbox-panel [data-reader-item] form button')]
+    .some(button => button.textContent.trim() === 'Send answer')`), true);
+  await run(type(`document.querySelector('#inbox-panel [data-reader-item] textarea')`, 'The green one.'));
+  await run(`(() => {
+    const send = [...document.querySelectorAll('#inbox-panel [data-reader-item] form button')]
+      .find(button => button.textContent.trim() === 'Send answer');
+    send.click();
+    send.click();
+    return true;
+  })()`);
+  for (let attempt = 0; attempt < 200 && fixture.reads.responds.length === 0; attempt += 1) await sleep(25);
+  await sleep(300);
+  assert.equal(fixture.reads.responds.length, 1, 'exactly one answer POST, though the button was pressed twice');
+  assert.equal(fixture.reads.responds[0].itemId, fixture.ids.ask);
+  assert.deepEqual(fixture.reads.responds[0].body, { answer: 'The green one.' });
+  await wait(`document.querySelector('[data-queue-row="task:${fixture.ids.ask}"]') === null`, 'the answered row did not leave the queue');
+  assert.match(await run(`[...document.querySelectorAll('#inbox-panel [role="status"]')].map(node => node.textContent).join(' | ')`),
+    /Answer recorded/);
+});
+
+// The decision bar's own Submit, and whether it is offering to send.
+const submitButton = `[...document.querySelectorAll('#inbox-panel [data-decision-bar] button')]
+  .find(button => button.textContent.trim() === 'Submit review')`;
+
+// A report opened with one comment on it, in a body that has been read: the state every one of these tests starts from.
+async function commentedReport({ run, wait, type }, fixture, reader, comments) {
+  await run(`document.querySelector('[data-queue-row="task:${fixture.ids.rich}"]').click()`);
+  await wait(`${reader}?.dataset.readerItem === 'task:${fixture.ids.rich}' && Boolean(${reader}.querySelector('[data-inbox-body]'))`,
+    'the report did not open');
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-comment-add="body:1"]'))`, 'the rail was not measured');
+  await run(`document.querySelector('#inbox-panel [data-comment-add="body:1"]').click()`);
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-composer="body:1"] textarea'))`, 'the composer did not open');
+  await run(type(`document.querySelector('#inbox-panel [data-composer="body:1"] textarea')`, 'Name the frame.'));
+  await run(`document.querySelector('#inbox-panel [data-composer-save]').click()`);
+  await wait(`${comments}.length === 1`, 'the comment was not added');
+  await wait(`document.querySelector('#inbox-panel [data-comment]').dataset.commentState === 'exact'`, 'the comment never anchored');
+}
+
+test('a draft reopened while its body is still loading is never sent as a lost passage', {
+  timeout: 150_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async (t) => {
+  const fixture = inboxReviewFixture();
+  const { command, run, wait, type, intercept, sessionId } = await inboxBrowser(t, fixture);
+  const reader = `document.querySelector('#inbox-panel [data-reader-item]')`;
+  const comments = `document.querySelectorAll('#inbox-panel [data-comment]')`;
+  await commentedReport({ run, wait, type }, fixture, reader, comments);
+
+  // 1. The owner leaves the row and comes back, and this time the body's own read is held open: the review is drawn over a
+  //    report that has not arrived, which is the state that used to resolve every comment to "no longer in the report".
+  await run(`document.querySelector('[data-queue-row="task:${fixture.ids.old}"]').click()`);
+  await wait(`${reader}?.dataset.readerItem === 'task:${fixture.ids.old}'`, 'the other row did not open');
+  const bodyTap = await intercept(sessionId, command, { urlPattern: '*/body*', hold: 1 });
+  await run(`document.querySelector('[data-queue-row="task:${fixture.ids.rich}"]').click()`);
+  const held = await bodyTap.next();
+  await wait(`${reader}?.dataset.readerItem === 'task:${fixture.ids.rich}'`, 'the report did not reopen');
+  // An unread body is not a lost anchor: the card says its place is still being measured, and Submit waits for the body.
+  assert.equal(await run(`document.querySelector('#inbox-panel [data-comment]').dataset.commentState`), 'pending',
+    'a comment on a body nobody has read yet is pending, not detached');
+  assert.match(await run(`document.querySelector('#inbox-panel [data-reader-item]').innerText`), /Loading the item’s formatted text/);
+  assert.equal(await run(`Boolean(${submitButton}?.disabled)`), true, 'Submit waits for the body it would describe');
+  assert.deepEqual(fixture.reads.responds, [], 'nothing was posted against a loading body');
+
+  // 2. The body arrives, the same comment is exact where it was, and the one answer that is sent names its place - it does
+  //    not claim the passage is gone.
+  await bodyTap.release(held);
+  await wait(`document.querySelector('#inbox-panel [data-comment]')?.dataset.commentState === 'exact'`,
+    'the comment never anchored once the body arrived');
+  assert.equal(await run(`Boolean(${submitButton}?.disabled)`), false, 'Submit is offered once the body is read');
+  await run(`(${submitButton}).click()`);
+  for (let attempt = 0; attempt < 200 && fixture.reads.responds.length === 0; attempt += 1) await sleep(25);
+  assert.equal(fixture.reads.responds.length, 1, 'exactly one review was sent');
+  const answer = fixture.reads.responds[0].body.answer;
+  assert.match(answer, /1\. \u201cThe after frame comes from the run\.\u201d \(\u00b6 1\)/, 'the comment kept its place');
+  assert.equal(/no longer in the report/.test(answer), false, 'an unchanged passage was not reported as gone');
+  await bodyTap.stop();
+});
+
+test('a row switched away from during a delayed refusal opens again, and nothing is posted twice', {
+  timeout: 150_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async (t) => {
+  const fixture = inboxReviewFixture();
+  const { run, wait, type } = await inboxBrowser(t, fixture);
+  const reader = `document.querySelector('#inbox-panel [data-reader-item]')`;
+  const comments = `document.querySelectorAll('#inbox-panel [data-comment]')`;
+  await commentedReport({ run, wait, type }, fixture, reader, comments);
+
+  // 1. Submit, and the answer is refused 700 ms later by a worker that is unavailable. The owner has already moved to the
+  //    next row by then, which unmounts the form and the verification it was waiting on.
+  fixture.fail.respond = { status: 503, delayMs: 700 };
+  await run(`(${submitButton}).click()`);
+  await run(`document.querySelector('[data-queue-row="task:${fixture.ids.old}"]').click()`);
+  await wait(`${reader}?.dataset.readerItem === 'task:${fixture.ids.old}'`, 'the other row did not open');
+  for (let attempt = 0; attempt < 200 && fixture.reads.responds.length === 0; attempt += 1) await sleep(25);
+  assert.equal(fixture.reads.responds.length, 1, 'the one POST was made');
+  await sleep(900);
+  assert.equal(fixture.reads.responds.length, 1, 'the refusal was not retried by itself');
+
+  // 2. Back on the row: the refusal recorded nothing, but nobody has *read* that yet. The lock is settled and stays held - a
+  //    form that reopened here would post the same review again against a write the ledger may already hold - so the row is
+  //    shut until an authoritative read decides.
+  await run(`document.querySelector('[data-queue-row="task:${fixture.ids.rich}"]').click()`);
+  await wait(`document.querySelector('#inbox-panel [data-comment]')?.dataset.commentState === 'exact'`, 'the report did not reopen');
+  assert.equal(await run(`Boolean(${submitButton}?.disabled)`), true, 'an unconfirmed refusal waits for a read');
+  assert.match(await run(`document.querySelector('#inbox-panel [data-decision-bar] textarea').value`), /^$/,
+    'the note the owner did not send is still theirs to edit');
+  // Pressing it anyway posts nothing: the control is disabled, and a second POST is exactly what must not happen.
+  await run(`(${submitButton}).click()`);
+  await sleep(300);
+  assert.equal(fixture.reads.responds.length, 1, 'a shut row posted nothing when it was pressed');
+
+  // 3. One authoritative read, and the row is answerable again: the read was issued after that POST answered, and the item it
+  //    reports is the one still open, so the attempt the read owns is over. No second response is sent by the read itself.
+  await run(`document.querySelector('#inbox-panel button[aria-label="Refresh inbox"]').click()`);
+  await wait(`!(${submitButton}?.disabled)`, 'an authoritative read did not unlock the row');
+  await sleep(400);
+  assert.equal(fixture.reads.responds.length, 1, 'a refresh never sends a response');
+  assert.equal(await run(`Boolean(${submitButton}?.disabled)`), false, 'the refreshed row is answerable');
+});
+
+test('a refusal nobody could confirm is unlocked by the next authoritative read', {
+  timeout: 150_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async (t) => {
+  const fixture = inboxReviewFixture();
+  const { command, run, wait, type, intercept, sessionId } = await inboxBrowser(t, fixture);
+  const reader = `document.querySelector('#inbox-panel [data-reader-item]')`;
+  const comments = `document.querySelectorAll('#inbox-panel [data-comment]')`;
+  await commentedReport({ run, wait, type }, fixture, reader, comments);
+
+  // 1. The answer is refused, and every read the form makes to find out whether it landed fails too - the pane's own read is
+  //    held and failed until the form gives up. This is the shape a stalled relay makes: an uncertain write and no way to ask.
+  fixture.fail.respond = { status: 503, delayMs: 200 };
+  const inboxTap = await intercept(sessionId, command, { urlPattern: '*/api/inbox', hold: 1000 });
+  await run(`(${submitButton}).click()`);
+  let failedReads = 0;
+  const deadline = Date.now() + 60_000;
+  let gaveUp = false;
+  while (Date.now() < deadline) {
+    for (const paused of inboxTap.paused.slice()) {
+      await inboxTap.release(paused, { fail: true });
+      failedReads += 1;
+    }
+    gaveUp = await run(`[...document.querySelectorAll('#inbox-panel [role="status"]')]
+      .some(node => /could not be confirmed/.test(node.textContent))`);
+    if (gaveUp) break;
+    await sleep(100);
+  }
+  assert.equal(gaveUp, true, 'the form never reported that it could not confirm the response');
+  assert.ok(failedReads >= 2, `the form gave up after ${failedReads} failed reads, which is not a verification`);
+  assert.equal(fixture.reads.responds.length, 1, 'one POST, never replayed');
+  // Nothing about the item is known, so the controls stay shut: that is the guarantee, not the bug.
+  assert.equal(await run(`Boolean(${submitButton}?.disabled)`), true, 'an unconfirmed response keeps the controls shut');
+  await inboxTap.stop();
+
+  // 2. One authoritative read, and the row opens again: the item is still open, so the lock cannot belong to a live request.
+  //    Without that, the row was shut for the rest of the session.
+  await run(`document.querySelector('#inbox-panel button[aria-label="Refresh inbox"]').click()`);
+  await wait(`!(${submitButton}?.disabled)`, 'an authoritative refresh did not unlock the row');
+  await wait(`document.querySelector('#inbox-panel [data-comment]')?.dataset.commentState === 'exact'`,
+    'the comment is exact again after the read');
+  await sleep(400);
+  assert.equal(fixture.reads.responds.length, 1, 'the unlocked row posted nothing by itself');
+});
+
+// A draft written before anchors v2 (`{ general, notes }`) as it would be held for a page that was open across the upgrade.
+const LEGACY_DRAFT = (quote) => ({
+  general: 'A general note.',
+  notes: [{ id: '1', text: 'Keep this.', quote }],
+});
+
+// Writes a draft into the page's own shared store, through the provider's state hook: the store is where a draft enters the
+// review surface, so this is the injection that reaches the real surface (there is no test-only seam in the app). It answers
+// whether it found the store, so a test can tell a failure to inject from a surface that refused to draw.
+const injectDraft = (run, key, draft) => run(`(() => {
+  const from = document.querySelector('#inbox-panel') ?? document.body;
+  const fiberKey = Object.keys(from).find((name) => name.startsWith('__reactFiber$'));
+  if (!fiberKey) return 'no fiber';
+  for (let fiber = from[fiberKey]; fiber; fiber = fiber.return) {
+    for (let hook = fiber.memoizedState; hook && typeof hook === 'object'; hook = hook.next) {
+      const value = hook.memoizedState;
+      if (value && typeof value === 'object' && value.drafts && value.attempts && hook.queue && hook.queue.dispatch) {
+        hook.queue.dispatch((current) => ({
+          ...current,
+          drafts: { ...current.drafts, [${JSON.stringify(key)}]: ${JSON.stringify(draft)} },
+        }));
+        return 'injected';
+      }
+    }
+  }
+  return 'no store';
+})()`);
+
+test('a POST still in flight is not unlocked by a read, so one review is never posted twice', {
+  timeout: 150_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async (t) => {
+  const fixture = inboxReviewFixture();
+  const { command, run, wait, type, intercept, sessionId } = await inboxBrowser(t, fixture);
+  const reader = `document.querySelector('#inbox-panel [data-reader-item]')`;
+  const comments = `document.querySelectorAll('#inbox-panel [data-comment]')`;
+  const detailSubmit = `[...document.querySelectorAll('#tasks-panel [data-decision-bar] button')]
+    .find(button => button.textContent.trim() === 'Submit review')`;
+  // Both panes are kept mounted, which is how the same review can be submitted from either of them.
+  await run(`document.querySelector('#tasks-tab').click()`);
+  await run(`document.querySelector('#inbox-tab').click()`);
+  await commentedReport({ run, wait, type }, fixture, reader, comments);
+
+  // 1. The Task detail hosts the same review; the owner goes back to the Inbox and submits there. The one POST is held inside
+  //    the browser: it has left the page and has not reached the server, which is the moment no read can speak about yet.
+  await run(`document.querySelector('#inbox-panel [data-open-task="${fixture.TASK}"]').click()`);
+  await wait(`Boolean(document.querySelector('#tasks-panel [data-comment-add="body:1"]'))`, 'the detail rail was not measured');
+  await run(`document.querySelector('#inbox-tab').click()`);
+  await wait(`!document.querySelector('#inbox-panel').hidden`, 'the Inbox tab did not come back');
+  const respondTap = await intercept(sessionId, command, { urlPattern: '*/respond', method: 'POST', hold: 1 });
+  await run(`(${submitButton}).click()`);
+  const held = await respondTap.next();
+  await sleep(200);
+
+  // 2. The owner switches rows, then presses Refresh in the Inbox. The ledger still has the item open - the write has not
+  //    been applied - so the read reports exactly that about a review that is already on its way.
+  await run(`document.querySelector('[data-queue-row="task:${fixture.ids.old}"]').click()`);
+  await wait(`${reader}?.dataset.readerItem === 'task:${fixture.ids.old}'`, 'the other row did not open');
+  const readsBefore = fixture.reads.inbox;
+  await run(`document.querySelector('#inbox-panel button[aria-label="Refresh inbox"]').click()`);
+  for (let attempt = 0; attempt < 100 && fixture.reads.inbox === readsBefore; attempt += 1) await sleep(50);
+  assert.ok(fixture.reads.inbox > readsBefore, 'the refresh was not a real read');
+  await sleep(400);
+
+  // 3. Back on the row in the Inbox, and then in the Task detail - the pane whose only lock is the shared one - the held POST
+  //    is still open: the read was dispatched while that write was in flight, so it cannot open an attempt it never saw
+  //    settle. Pressing Submit in either place posts nothing.
+  await run(`document.querySelector('[data-queue-row="task:${fixture.ids.rich}"]').click()`);
+  await wait(`${reader}?.dataset.readerItem === 'task:${fixture.ids.rich}'`, 'the report did not reopen');
+  assert.equal(await run(`Boolean(${submitButton}?.disabled)`), true, 'a read taken during a held POST unlocked the row');
+  await run(`document.querySelector('#tasks-tab').click()`);
+  await wait(`!document.querySelector('#tasks-panel').hidden`, 'the Tasks tab did not come back');
+  assert.equal(await run(`Boolean(${detailSubmit}?.disabled)`), true, 'a read taken during a held POST unlocked the detail');
+  await run(`(${detailSubmit}).click()`);
+  await sleep(300);
+  assert.equal(fixture.reads.responds.length, 0, 'the shut detail posted while the first POST was still in flight');
+
+  // 4. The POST lands, once: one review, one write.
+  await respondTap.release(held);
+  for (let attempt = 0; attempt < 200 && fixture.reads.responds.length === 0; attempt += 1) await sleep(25);
+  await sleep(600);
+  assert.equal(fixture.reads.responds.length, 1, 'one review was posted twice');
+  await respondTap.stop();
+});
+
+test('an unconfirmed refusal is opened by the Task detail’s own read, not only by the Inbox', {
+  timeout: 150_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async (t) => {
+  const fixture = inboxReviewFixture();
+  const { command, run, wait, type, intercept, sessionId } = await inboxBrowser(t, fixture);
+  const detail = `document.querySelector('#tasks-panel')`;
+  const detailSubmit = `[...document.querySelectorAll('#tasks-panel [data-decision-bar] button')]
+    .find(button => button.textContent.trim() === 'Submit review')`;
+
+  // 1. The item is reviewed where the Task detail hosts it: one comment through the same rail, then the one Submit.
+  await run(`document.querySelector('[data-queue-row="task:${fixture.ids.rich}"]').click()`);
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-inbox-body]'))`, 'the report did not open');
+  await run(`document.querySelector('#inbox-panel [data-open-task="${fixture.TASK}"]').click()`);
+  await wait(`Boolean(document.querySelector('#tasks-panel [data-review-surface="detail"]'))`, 'the detail did not host the review');
+  await wait(`Boolean(document.querySelector('#tasks-panel [data-comment-add="body:1"]'))`, 'the detail rail was not measured');
+  await run(`document.querySelector('#tasks-panel [data-comment-add="body:1"]').click()`);
+  await wait(`Boolean(document.querySelector('#tasks-panel [data-composer="body:1"] textarea'))`, 'the detail composer did not open');
+  await run(type(`document.querySelector('#tasks-panel [data-composer="body:1"] textarea')`, 'Name the frame.'));
+  await run(`document.querySelector('#tasks-panel [data-composer-save]').click()`);
+  await wait(`document.querySelectorAll('#tasks-panel [data-comment]').length === 1`, 'the comment was not added');
+
+  // 2. The POST is refused, and every read the detail makes to find out whether it landed fails too - a 503 with the relay's
+  //    own reads stalling behind it.
+  fixture.fail.respond = { status: 503, delayMs: 100 };
+  // Every Tasks read - the list and the selected detail - is failed: the form's verification cannot land.
+  const readTap = await intercept(sessionId, command, { urlPattern: '*tasks*', method: 'GET', hold: 1000 });
+  await run(`(${detailSubmit}).click()`);
+  let failedReads = 0;
+  let gaveUp = false;
+  const deadline = Date.now() + 60_000;
+  while (Date.now() < deadline) {
+    for (const paused of readTap.paused.slice()) {
+      await readTap.release(paused, { fail: true });
+      failedReads += 1;
+    }
+    gaveUp = await run(`[...${detail}.querySelectorAll('[role="status"]')]
+      .some(node => /could not be confirmed/.test(node.textContent))`);
+    if (gaveUp) break;
+    await sleep(100);
+  }
+  assert.equal(gaveUp, true, 'the detail never reported that it could not confirm the response');
+  assert.ok(failedReads >= 2, `the detail gave up after ${failedReads} failed reads, which is not a verification`);
+  assert.equal(fixture.reads.responds.length, 1, 'one POST, never replayed');
+  assert.equal(await run(`Boolean(${detailSubmit}?.disabled)`), true, 'an unconfirmed response keeps the detail shut');
+  await readTap.stop();
+
+  // 3. The Tasks pane's own Refresh is an authoritative read of that item. It reports the item open, so the attempt the
+  //    detail was waiting on is over and its Submit opens again - the Inbox's read is not the only one that can say so.
+  await run(`document.querySelector('#tasks-panel button[aria-label="Refresh tasks"]').click()`);
+  await wait(`!(${detailSubmit}?.disabled)`, 'a detail read did not unlock the detail');
+  await sleep(400);
+  assert.equal(fixture.reads.responds.length, 1, 'the unlocked detail posted nothing by itself');
+});
+
+test('a renderer that never arrives leaves a report readable and a general note sendable', {
+  timeout: 150_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async (t) => {
+  const fixture = inboxReviewFixture();
+  // The Markdown vendor script is failed before the page can load it: the body is read and its source is drawn, but the
+  // renderer never exists. That is a terminal failure, not a body that is still loading.
+  const { run, wait, type } = await inboxBrowser(t, fixture, { width: 1200, height: 1000 }, { failRenderer: true });
+
+  await run(`document.querySelector('[data-queue-row="task:${fixture.ids.rich}"]').click()`);
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-inbox-body-plain]'))`, 'the unrendered body was not shown as text');
+  // The Task detail is the surface the review could not send from: its body is read, its renderer is gone, and the fallback
+  // source is what the owner reads.
+  await run(`document.querySelector('#inbox-panel [data-open-task="${fixture.TASK}"]').click()`);
+  await wait(`Boolean(document.querySelector('#tasks-panel [data-review-surface="detail"]'))`, 'the detail did not open');
+  await wait(`Boolean(document.querySelector('#tasks-panel [data-inbox-body-plain]'))`, 'the detail drew no fallback body');
+  assert.equal(await run(`document.querySelector('#tasks-panel [data-decision-bar] textarea').disabled`), false,
+    'the note field is shut while the body is not loading');
+  const submit = `[...document.querySelectorAll('#tasks-panel [data-decision-bar] button')]
+    .find(button => button.textContent.trim() === 'Submit review')`;
+  assert.equal(await run(`Boolean(${submit}?.disabled)`), true, 'nothing is sendable before there is a note');
+  await run(type(`document.querySelector('#tasks-panel [data-decision-bar] textarea')`, 'The diagram needs a caption.'));
+  await wait(`!(${submit}?.disabled)`, 'a general note was not sendable when the renderer failed');
+  await run(`(${submit}).click()`);
+  for (let attempt = 0; attempt < 200 && fixture.reads.responds.length === 0; attempt += 1) await sleep(25);
+  assert.equal(fixture.reads.responds.length, 1, 'the general note was never posted');
+  assert.deepEqual(fixture.reads.responds[0].body, { answer: 'The diagram needs a caption.' });
+});
+
+test('a selection across a list quotes every word it went through', {
+  timeout: 150_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async (t) => {
+  const fixture = inboxReviewFixture({
+    markdown: ['# Before and after', '', 'Before.', '', '- one', '- two', '', 'After.'].join('\n'),
+  });
+  const { run, wait, type } = await inboxBrowser(t, fixture);
+  const paragraphBefore = `document.querySelector('#inbox-panel [data-review-block="body:1"]')`;
+  const paragraphAfter = `document.querySelector('#inbox-panel [data-review-block="body:4"]')`;
+
+  await run(`document.querySelector('[data-queue-row="task:${fixture.ids.rich}"]').click()`);
+  await wait(`Boolean(${paragraphBefore}) && Boolean(${paragraphAfter})`, 'the report did not draw its paragraphs');
+
+  // A drag from the paragraph above the list to the paragraph below it: the browser's own selection is the whole passage, and
+  // its two ends are siblings of one container.
+  const selected = await run(`(() => {
+    const range = document.createRange();
+    range.setStart(${paragraphBefore}.firstChild, 0);
+    range.setEnd(${paragraphAfter}.firstChild, 6);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    document.dispatchEvent(new Event('selectionchange'));
+    return selection.toString();
+  })()`);
+  assert.match(selected, /Before\.[\s\S]*one[\s\S]*two[\s\S]*After\./, 'the browser selection covers the list');
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-comment-add="body:1"]'))`, 'the rail was not measured');
+  await run(`document.querySelector('#inbox-panel [data-comment-add="body:1"]').click()`);
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-composer="body:1"]'))`, 'the composer did not open');
+  // The composer quotes what was dragged over, not just the two ends: the list items were part of the selection.
+  assert.match(await run(`document.querySelector('#inbox-panel [data-composer="body:1"]').innerText`),
+    /\u201cBefore\. one two After\.\u201d/, 'the quote skipped the list the selection went through');
+  await run(type(`document.querySelector('#inbox-panel [data-composer="body:1"] textarea')`, 'Rewrite this passage.'));
+  await run(`document.querySelector('#inbox-panel [data-composer-save]').click()`);
+  await wait(`document.querySelectorAll('#inbox-panel [data-comment]').length === 1`, 'the comment was not added');
+  assert.match(await run(commentLines + '[0]'), /\u201cBefore\. one two After\.\u201d/);
+  assert.equal(await run(`document.querySelector('#inbox-panel [data-comment]').dataset.commentState`), 'exact');
+});
+
+test('a draft written before anchors v2 is migrated before the surface draws it', {
+  timeout: 150_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async (t) => {
+  const fixture = inboxReviewFixture();
+  const { run, wait } = await inboxBrowser(t, fixture);
+
+  // The page holds a draft in the v1 shape (a render position, not a block reference). The surface has to normalize it
+  // *before* its first render: iterating `notes` as `comments` used to throw and take the whole workspace down with it.
+  assert.equal(await injectDraft(run, `${fixture.TASK}:${fixture.ids.rich}`, LEGACY_DRAFT({
+    blockId: 'body:1', start: 0, end: 9, quote: 'The after',
+  })), 'injected', 'the draft store was not reachable');
+  await run(`document.querySelector('[data-queue-row="task:${fixture.ids.rich}"]').click()`);
+  await wait(`document.querySelector('#inbox-panel [data-comment]')?.dataset.commentState === 'exact'`,
+    'the surface did not draw the v1 draft at its place');
+  assert.equal(await run(`document.querySelector('#inbox-panel [data-comment-text]').textContent.trim()`), 'Keep this.');
+  assert.equal(await run(`document.querySelector('#inbox-panel [data-comment]').dataset.commentState`), 'exact',
+    'the migrated note did not keep its passage');
+  assert.match(await run(commentLines + '[0]'), /\u201cThe after\u201d\(\u00b6 1\)/);
+  assert.equal(await run(`document.querySelector('#inbox-panel [data-decision-bar] textarea').value`), 'A general note.',
+    'the old draft’s general note was lost in the upgrade');
+});
+
+test('an old body number after a list and a diagram still names the paragraph it was written on', {
+  timeout: 150_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async (t) => {
+  const fixture = inboxReviewFixture({
+    markdown: [
+      '- one', '- two', '', '```mermaid Flow', 'flowchart LR', '  A --> B', '```', '', 'After the diagram.',
+    ].join('\n'),
+  });
+  const { run, wait } = await inboxBrowser(t, fixture);
+
+  // The pre-v2 render numbered the blocks it drew. A tight list's hidden paragraph spent a number without drawing anything, so
+  // the trailing paragraph is the fourth *number* even though it is the third block here - and the diagram in between had its
+  // own `body:diagram:<n>` id and spent no `body:<n>` at all. Counting the fence shifted every number after it, and this old
+  // comment resolved to nothing.
+  assert.equal(await injectDraft(run, `${fixture.TASK}:${fixture.ids.rich}`, LEGACY_DRAFT({
+    blockId: 'body:4', start: 0, end: 17, quote: 'After the diagram',
+  })), 'injected', 'the draft store was not reachable');
+  await run(`document.querySelector('[data-queue-row="task:${fixture.ids.rich}"]').click()`);
+  await wait(`document.querySelector('#inbox-panel [data-comment]')?.dataset.commentState === 'exact'`,
+    'the surface did not draw the draft at its place');
+  assert.equal(await run(`document.querySelector('#inbox-panel [data-comment]').dataset.commentState`), 'exact',
+    'the old number lost the paragraph the diagram followed');
+  assert.match(await run(commentLines + '[0]'), /\u201cAfter the diagram\u201d\(\u00b6 1\)/);
+  assert.equal(/Anchor lost/.test(await run(`document.querySelector('#inbox-panel [data-review-panel]').innerText`)), false);
+});
+
+test('every rail control can be pressed on a phone, however far down a long report it is', {
+  timeout: 150_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async (t) => {
+  // Sixty items, one 44 px control each: the stacked rail is far taller than the text, and an overlay does not size the box
+  // that holds it. The surface has to reserve that height, or the last controls sit under the sticky decision bar with
+  // nothing left to scroll.
+  const fixture = inboxReviewFixture({
+    markdown: ['# Steps', '', ...Array.from({ length: 60 }, (_, at) => `- step ${at + 1}`)].join('\n'),
+  });
+  const { run, wait } = await inboxBrowser(t, fixture, { width: 390, height: 560 });
+  await run(`document.querySelector('[data-queue-row="task:${fixture.ids.rich}"]').click()`);
+  await wait(`document.querySelectorAll('#inbox-panel [data-comment-add]').length >= 60`, 'the rail was not measured');
+
+  const survey = await run(`(() => {
+    const buttons = [...document.querySelectorAll('#inbox-panel [data-comment-add]')];
+    const misses = [];
+    for (const button of buttons) {
+      button.scrollIntoView({ block: 'center' });
+      const box = button.getBoundingClientRect();
+      const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+      if (!(hit === button || button.contains(hit))) misses.push(button.dataset.commentAdd);
+    }
+    return {
+      count: buttons.length,
+      misses,
+      reserve: document.querySelector('#inbox-panel [data-rail-reserve]')?.dataset.railReserve ?? '0',
+    };
+  })()`);
+  assert.equal(survey.count, 61, 'one control per block of the report');
+  assert.deepEqual(survey.misses, [], 'a rail control could not be pressed at 390 px');
+  assert.ok(Number(survey.reserve) > 0, 'the surface did not reserve the room the stacked rail needed');
+  // The block the review named: deep in the report, and reachable now.
+  const deep = await run(`(() => {
+    const button = document.querySelector('#inbox-panel [data-comment-add="body:35"]');
+    if (!button) return { found: false };
+    button.scrollIntoView({ block: 'center' });
+    const box = button.getBoundingClientRect();
+    const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+    return { found: true, own: hit === button || button.contains(hit) };
+  })()`);
+  assert.deepEqual(deep, { found: true, own: true }, 'body:35 was not pressable at 390 px');
+});
+
+test('closing an editor puts the focus back in the pane it was opened in, with both panes retained', {
+  timeout: 150_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async (t) => {
+  const fixture = inboxReviewFixture();
+  const { run, wait, type, key } = await inboxBrowser(t, fixture);
+  const reader = `document.querySelector('#inbox-panel [data-reader-item]')`;
+  const comments = `document.querySelectorAll('#inbox-panel [data-comment]')`;
+  // Both panes are kept mounted, as they are for an owner who has visited each tab: the same review is drawn twice, and only
+  // one copy is on screen.
+  await run(`document.querySelector('#tasks-tab').click()`);
+  await run(`document.querySelector('#inbox-tab').click()`);
+  await commentedReport({ run, wait, type }, fixture, reader, comments);
+
+  // 1. The same review is opened in the Task detail, so both surfaces are mounted and only one of them is on screen.
+  await run(`document.querySelector('#inbox-panel [data-open-task="${fixture.TASK}"]').click()`);
+  await wait(`document.querySelectorAll('#tasks-panel [data-comment]').length === 1`, 'the detail did not show the comment');
+  assert.equal(await run(`document.querySelector('#inbox-panel [data-comment]').dataset.comment === '1'`), true,
+    'the Inbox pane is retained while the detail is read');
+
+  // 2. Back in the Inbox, Edit is opened from the keyboard and Escape closes it. The control that comes back must be *this*
+  //    pane's: a page-wide lookup found the other surface's hidden control and left the keyboard outside the pane.
+  await run(`document.querySelector('#inbox-tab').click()`);
+  await wait(`!document.querySelector('#inbox-panel').hidden`, 'the Inbox tab did not come back');
+  await run(`document.querySelector('#inbox-panel [data-comment-edit="1"]').focus()`);
+  await key('Enter');
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-comment-edit-text="1"]'))`, 'Enter did not open the editor');
+  assert.equal(await run(`document.querySelector('#inbox-panel').contains(document.activeElement)`), true);
+  await key('Escape');
+  await wait(`document.querySelector('#inbox-panel [data-comment-edit-text]') === null`, 'Escape did not close the editor');
+  assert.equal(await run(`document.activeElement.dataset.commentEdit`), '1', 'Escape lost the focus');
+  assert.equal(await run(`document.querySelector('#inbox-panel').contains(document.activeElement)`), true,
+    'the focus went to the other, hidden surface');
+
+  // 3. Saving an edit hands the focus back the same way.
+  await run(`document.querySelector('#inbox-panel [data-comment-edit="1"]').click()`);
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-comment-save="1"]'))`, 'the editor did not reopen');
+  await run(`document.querySelector('#inbox-panel [data-comment-save="1"]').click()`);
+  await wait(`document.querySelector('#inbox-panel [data-comment-edit-text]') === null`, 'the edit did not save');
+  assert.equal(await run(`document.activeElement.dataset.commentEdit`), '1', 'saving lost the focus');
+  assert.equal(await run(`document.querySelector('#inbox-panel').contains(document.activeElement)`), true,
+    'saving put the focus in the other, hidden surface');
+});
+
+test('a late verification of a refused send never releases the retry that replaced it', {
+  timeout: 180_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async (t) => {
+  const fixture = inboxReviewFixture();
+  const { command, run, wait, type, intercept, sessionId } = await inboxBrowser(t, fixture);
+  const reader = `document.querySelector('#inbox-panel [data-reader-item]')`;
+  const comments = `document.querySelectorAll('#inbox-panel [data-comment]')`;
+  const detailSubmit = `[...document.querySelectorAll('#tasks-panel [data-decision-bar] button')]
+    .find(button => button.textContent.trim() === 'Submit review')`;
+  // Both panes are kept mounted, so the same review can be submitted from either of them - which is the shape that let one
+  // late verification unlock a retry it knew nothing about.
+  await run(`document.querySelector('#tasks-tab').click()`);
+  await run(`document.querySelector('#inbox-tab').click()`);
+  await commentedReport({ run, wait, type }, fixture, reader, comments);
+
+  // 1. Attempt A: the review is submitted from the Inbox and the worker refuses it, 150 ms after it was applied to nothing.
+  //    The owner is already in the Task detail by then, so A's own verification read makes no request at all - the pane it
+  //    would read from is behind another tab - and A stays settled and held.
+  fixture.fail.respond = { status: 503, delayMs: 150 };
+  await run(`(${submitButton}).click()`);
+  await run(`document.querySelector('#inbox-panel [data-open-task="${fixture.TASK}"]').click()`);
+  await wait(`Boolean(document.querySelector('#tasks-panel [data-review-surface="detail"]'))`, 'the Task detail did not open');
+  for (let attempt = 0; attempt < 200 && fixture.reads.responds.length === 0; attempt += 1) await sleep(25);
+  assert.equal(fixture.reads.responds.length, 1, 'attempt A was made once');
+  await wait(`Boolean(${detailSubmit}?.disabled)`, 'the detail was not holding the item shut while A was unconfirmed');
+
+  // 2. The detail's own read of the item is the authority: it reports the item open, and the attempt it names had answered by
+  //    the time that read left, so the lock is released and the retry in the detail is a legitimate new send - attempt B.
+  await run(`document.querySelector('#tasks-panel button[aria-label="Refresh tasks"]').click()`);
+  await wait(`!(${detailSubmit}?.disabled)`, 'the authenticated read did not release the refused attempt');
+  const respondTap = await intercept(sessionId, command, { urlPattern: '*/respond', method: 'POST', hold: 1 });
+  await run(`(${detailSubmit}).click()`);
+  const held = await respondTap.next();
+  assert.equal(fixture.reads.responds.length, 1, 'attempt B is still in flight, on the wire');
+  assert.equal(await run(`Boolean(${detailSubmit}?.disabled)`), true, 'the detail does not post its own review twice');
+
+  // 3. The owner goes back to the Inbox. Attempt A's verification was still retrying the whole time, and it now lands: it
+  //    reports the item open, so A is over. What A must **not** do is release the attempt that replaced it - B is still on
+  //    the wire, and a form that opened here would send the same review a second time.
+  const before = fixture.reads.inbox;
+  await run(`document.querySelector('#inbox-tab').click()`);
+  await wait(`!document.querySelector('#inbox-panel').hidden`, 'the Inbox tab did not come back');
+  // Two reads: the pane's entry read, and A's late verification. Wait for both before asking what A's completion did, and
+  // for the pane to be out of its loading state, so "shut" cannot mean "still reading".
+  for (let attempt = 0; attempt < 600 && fixture.reads.inbox < before + 2; attempt += 1) await sleep(50);
+  await sleep(400);
+  assert.ok(fixture.reads.inbox >= before + 2,
+    `A's late verification never made its read (${fixture.reads.inbox - before} reads)`);
+  const inboxLoading = `[...document.querySelectorAll('#inbox-panel [role="status"]')]
+    .some(node => /Loading inbox/.test(node.textContent))`;
+  for (let attempt = 0; attempt < 100 && await run(inboxLoading); attempt += 1) await sleep(50);
+  assert.equal(await run(inboxLoading), false, 'the Inbox never finished its read, so the control state is not the lock');
+  await sleep(200);
+  assert.equal(await run(`Boolean(${submitButton}?.disabled)`), true,
+    'a late verification of attempt A released the lock of attempt B');
+  // Pressing it posts nothing: B is still the item's one attempt, and the same review must not reach the ledger twice.
+  await run(`(${submitButton}).click()`);
+  await sleep(400);
+  assert.equal(fixture.reads.responds.length, 1, 'a second review was posted while the retry was still in flight');
+
+  // 4. B lands, once. One review reached the ledger, and it is the one the owner wrote.
+  await respondTap.release(held);
+  for (let attempt = 0; attempt < 200 && fixture.reads.responds.length < 2; attempt += 1) await sleep(25);
+  await sleep(600);
+  assert.equal(fixture.reads.responds.length, 2, 'exactly two POSTs: A (refused) and B (the retry)');
+  const accepted = fixture.reads.responds.at(-1);
+  assert.deepEqual(Object.keys(accepted.body), ['answer']);
+  assert.equal((accepted.body.answer.match(/Notes on this report:/g) ?? []).length, 1, 'one review, not two');
+  assert.equal(/Name the frame\./.test(accepted.body.answer), true);
+  // The Inbox never posted between them: its attempt was B's, and B was in flight.
+  assert.equal(fixture.responded.length, 1, 'the ledger recorded one response');
+  await wait(`document.querySelector('[data-queue-row="task:${fixture.ids.rich}"]') === null`, 'the answered row did not leave the queue');
+  assert.equal(fixture.reads.responds.length, 2, 'nothing posted a third time');
+  await respondTap.stop();
+});
+
+test('a v1 draft whose saved quote is not at that number detaches, keeps its note, and is sent as a note', {
+  timeout: 150_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async (t) => {
+  const fixture = inboxReviewFixture();
+  const { run, wait } = await inboxBrowser(t, fixture);
+
+  // The old draft names the report's first paragraph (`body:1`) and quotes words that are not in it. Attaching it would report
+  // the comment exact over "The after frame comes from the run." - words the owner never selected and a place they never read.
+  assert.equal(await injectDraft(run, `${fixture.TASK}:${fixture.ids.rich}`, LEGACY_DRAFT({
+    blockId: 'body:1', start: 0, end: 15, quote: 'The before frame',
+  })), 'injected', 'the draft store was not reachable');
+  await run(`document.querySelector('[data-queue-row="task:${fixture.ids.rich}"]').click()`);
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-comment]'))`, 'the v1 draft was not drawn');
+  await wait(`document.querySelector('#inbox-panel [data-comment]').dataset.commentState !== 'pending'`,
+    'the v1 draft never resolved against the report');
+  assert.equal(await run(`document.querySelector('#inbox-panel [data-comment]').dataset.commentState`), 'detached',
+    'unrelated text at the old number was reported as an attached place');
+  assert.equal(await run(`document.querySelector('#inbox-panel [data-comment]').className.includes('amber')`), true,
+    'the detached card is not the amber one');
+  assert.equal(await run(`document.querySelector('#inbox-panel [data-comment-note]').textContent`), 'Anchor lost');
+  assert.match(await run(commentLines + '[0]'), /\u201cThe before frame\u201d/);
+  assert.equal(await run(`document.querySelector('#inbox-panel [data-comment-text]').textContent.trim()`), 'Keep this.');
+  // And it is still one thing to send: a note about a passage that is no longer in the report, not a comment on the paragraph
+  // that happens to sit at that number.
+  await run(`(${submitButton}).click()`);
+  for (let attempt = 0; attempt < 200 && fixture.reads.responds.length === 0; attempt += 1) await sleep(25);
+  assert.equal(fixture.reads.responds.length, 1, 'the detached comment was dropped instead of sent');
+  assert.deepEqual(Object.keys(fixture.reads.responds[0].body), ['answer']);
+  const answer = fixture.reads.responds[0].body.answer;
+  assert.match(answer, /1\. \u201cThe before frame\u201d \(this passage is no longer in the report\)\n   Keep this\./);
+  assert.equal(/Outro/.test(answer), false, 'the note was pointed at text the owner never read');
+});
+
+test('a range whose passage was edited is shown detached and sent as a note about the passage', {
+  timeout: 150_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async (t) => {
+  // A body whose list is what the owner drags over, and a draft whose stored passage no longer matches what those items say -
+  // the shape of "the report was edited after the comment was made". A range used to be re-measured at its two ends and
+  // attached as "Passage edited"; it must detach instead, and the answer must say so.
+  const fixture = inboxReviewFixture({ markdown: ['# Before and after', '', 'Before.', '', '- one', '- two', '', 'After.'].join('\n') });
+  const { run, wait } = await inboxBrowser(t, fixture);
+  const reader = `document.querySelector('#inbox-panel [data-reader-item]')`;
+  const before = `document.querySelector('#inbox-panel [data-review-block="body:1"]')`;
+  const after = `document.querySelector('#inbox-panel [data-review-block="body:4"]')`;
+  await run(`document.querySelector('[data-queue-row="task:${fixture.ids.rich}"]').click()`);
+  await wait(`Boolean(${before}) && Boolean(${after})`, 'the report did not draw its paragraphs');
+  // The real selection, made by the page itself, so the anchor is the one this build would create.
+  assert.match(await run(`(() => {
+    const range = document.createRange();
+    range.setStart(${before}.firstChild, 0);
+    range.setEnd(${after}.firstChild, 6);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    document.dispatchEvent(new Event('selectionchange'));
+    return selection.toString();
+  })()`), /Before\.[\s\S]*one[\s\S]*two[\s\S]*After\./);
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-comment-add="body:1"]'))`, 'the rail was not measured');
+  await run(`document.querySelector('#inbox-panel [data-comment-add="body:1"]').click()`);
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-composer="body:1"]'))`, 'the composer did not open');
+  await run(`document.querySelector('#inbox-panel [data-composer-save]').click()`);
+  await wait(`document.querySelector('#inbox-panel [data-comment]')?.dataset.commentState === 'exact'`, 'the range never anchored');
+  // The report is edited between two reads - one word of an item the range went through - and the item is read again: the
+  // passage the comment was made on is not the passage the report holds any more.
+  fixture.setBody(['# Before and after', '', 'Before.', '', '- uno', '- two', '', 'After.'].join('\n'));
+  await run(`document.querySelector('[data-queue-row="task:${fixture.ids.old}"]').click()`);
+  await wait(`${reader}?.dataset.readerItem === 'task:${fixture.ids.old}'`, 'the other row did not open');
+  await run(`document.querySelector('[data-queue-row="task:${fixture.ids.rich}"]').click()`);
+  await wait(`${reader}?.dataset.readerItem === 'task:${fixture.ids.rich}' && Boolean(${reader}.querySelector('[data-inbox-body]'))`,
+    'the edited report did not open again');
+  await wait(`document.querySelector('#inbox-panel [data-comment]')?.dataset.commentState === 'detached'`,
+    'an edited range was still claimed as attached');
+  assert.equal(await run(`document.querySelector('#inbox-panel [data-comment]').className.includes('amber')`), true);
+  assert.match(await run(commentLines + '[0]'), /\u201cBefore\. one two After\.\u201d/);
+  await run(`(${submitButton}).click()`);
+  for (let attempt = 0; attempt < 200 && fixture.reads.responds.length === 0; attempt += 1) await sleep(25);
+  assert.equal(fixture.reads.responds.length, 1, 'the detached range was dropped instead of sent');
+  assert.match(fixture.reads.responds[0].body.answer,
+    /1\. \u201cBefore\. one two After\.\u201d \(this passage is no longer in the report\)/);
 });

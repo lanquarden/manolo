@@ -235,43 +235,49 @@ export function buildInboxCards(inbox: { questions?: Question[]; taskItems?: Tas
 
 export const isOpen = (card: InboxCard) => card.status === "open";
 
-// The card a list opens on its own: the oldest open one, which is the last open row of a newest-first list. There is none
-// when nothing is open, and no row is then treated as the default.
-export function oldestOpenKey(cards: readonly InboxCard[]): string | undefined {
-  for (let index = cards.length - 1; index >= 0; index -= 1) {
-    if (isOpen(cards[index])) return cards[index].key;
-  }
-  return undefined;
+// The queue: one list of everything waiting, oldest first. Waiting time is the reason to act, so the row that has waited longest
+// is at the top; kind is a chip on the row, not a section, because a person answers questions and reviews reports the same way.
+// A row the owner already resolved is not in this list - it is the collapsed group below it (`resolvedCards`) - and a row with
+// no timestamp (a pod that predates the column) sorts after the dated ones rather than being given a guessed date. The key
+// breaks ties, so two reads of the same state always produce the same order.
+export function orderQueue(cards: InboxCards): InboxCard[] {
+  return [...cards.questions, ...cards.reports].filter(isOpen).sort((left, right) => {
+    const leftTime = cardTime(left);
+    const rightTime = cardTime(right);
+    if (leftTime !== undefined && rightTime !== undefined && leftTime !== rightTime) return leftTime - rightTime;
+    if (leftTime !== undefined && rightTime === undefined) return -1;
+    if (leftTime === undefined && rightTime !== undefined) return 1;
+    if (left.key === right.key) return 0;
+    return left.key < right.key ? -1 : 1;
+  });
 }
 
-// A disclosure is open when the owner said so; otherwise when it is the list's default. Recording only the owner's own
-// choices is what makes a re-read keep "I collapsed that one" while a new oldest card still opens itself.
-export function cardExpanded(
-  key: string,
-  defaultOpenKey: string | undefined,
-  chosen: Readonly<Record<string, boolean>>,
-): boolean {
-  const choice = chosen[key];
-  return choice ?? key === defaultOpenKey;
+// The rows the owner has already resolved, newest first: a Chat question the question store answered or declined. A Task item's
+// own history is the ledger's, not this list's - the relay hands the Inbox the open items only - so the Resolved group says
+// nothing about a Task item it was never given.
+export function resolvedCards(cards: InboxCards): InboxCard[] {
+  return orderCards([...cards.questions, ...cards.reports].filter((card) => !isOpen(card)));
 }
 
-// The expansion to record when a disclosure changes. A change that matches what the list already decided by default is the
-// list moving on (the answered card closing, the next oldest opening), not the owner choosing, so nothing is recorded and
-// `undefined` means "leave it alone".
-export function nextExpansion(
-  key: string,
-  open: boolean,
-  defaultOpenKey: string | undefined,
-  chosen: Readonly<Record<string, boolean>>,
-): Record<string, boolean> | undefined {
-  const automatic = key === defaultOpenKey;
-  if (open === automatic) {
-    if (!(key in chosen)) return undefined;
-    const rest = { ...chosen };
-    delete rest[key];
-    return rest;
-  }
-  return { ...chosen, [key]: open };
+// The row the queue selects when nothing else is selected: the first unanswered one, which is the one that has waited longest.
+export function defaultQueueKey(cards: InboxCards): string | undefined {
+  return orderQueue(cards).find(isOpen)?.key;
+}
+
+// How long a row has waited, in the smallest unit worth printing. An undated row says nothing rather than guessing.
+export function ageLabel(createdAt: string | undefined, now = Date.now()): string {
+  if (!createdAt) return "";
+  const time = Date.parse(createdAt);
+  if (!Number.isFinite(time)) return "";
+  const seconds = Math.max(0, Math.round((now - time) / 1000));
+  if (seconds < 60) return "just now";
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 24) return `${hours}h`;
+  const days = Math.round(hours / 24);
+  if (days < 30) return `${days}d`;
+  return `${Math.round(days / 30)}mo`;
 }
 
 // Drafts and disclosure choices are keyed by card, so a re-read keeps them: only entries for rows the server now reports as

@@ -211,20 +211,28 @@ const CARD_OF = key => `document.querySelector('#inbox-panel [data-card="${key}"
 // arriving before the re-render, and it must not become a second POST.
 function pressCard(cardSelector, { text, button }) {
   return `(async () => {
-    const card = ${cardSelector};
-    if (!card) return { ok: false, why: 'no card' };
-    if (!card.querySelector('details').open) card.querySelector('summary').click();
+    const row = ${cardSelector};
+    if (!row) return { ok: false, why: 'no row' };
+    // The queue is a list and a row opens the reading pane: the item's own form lives there, so the press is the row's and
+    // everything after it is scoped to the reader that row opened.
+    const want = row.dataset.card;
+    const readerFor = () => document.querySelector('#inbox-panel [data-reader-item="' + want + '"]');
     const box = await new Promise(resolve => {
-      const found = () => card.querySelector('textarea');
-      if (found()) return resolve(found());
-      const timer = setInterval(() => { if (found()) { clearInterval(timer); resolve(found()); } }, 10);
+      const found = () => {
+        const reader = readerFor();
+        if (!reader) row.click();
+        return reader && reader.querySelector('textarea');
+      };
+      const first = found();
+      if (first) return resolve(first);
+      const timer = setInterval(() => { const next = found(); if (next) { clearInterval(timer); resolve(next); } }, 10);
     });
     if (${JSON.stringify(text ?? "")} !== "") {
       const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
       setValue.call(box, ${JSON.stringify(text ?? "")});
       box.dispatchEvent(new Event('input', { bubbles: true }));
     }
-    const target = [...card.querySelectorAll('button')].find(node => node.textContent.trim() === ${JSON.stringify(button)});
+    const target = [...readerFor().querySelectorAll('form button')].find(node => node.textContent.trim() === ${JSON.stringify(button)});
     if (!target) return { ok: false, why: 'no button' };
     target.click();
     target.click();
@@ -497,17 +505,23 @@ test("a stale Inbox GET overtaken by a receipt cannot reopen the card, proven ag
 
   // Answer while that read is still in flight; the button is clicked twice in the same tick.
   await run(`(async () => {
-    const card = ${card};
-    if (!card.querySelector('details').open) card.querySelector('summary').click();
+    const row = ${card};
+    row.click();
+    const readerFor = () => document.querySelector('#inbox-panel [data-reader-item="task:${target.itemId}"]');
     const textarea = await new Promise(resolve => {
-      const found = () => card.querySelector('textarea');
-      if (found()) return resolve(found());
-      const timer = setInterval(() => { if (found()) { clearInterval(timer); resolve(found()); } }, 10);
+      const found = () => {
+        const reader = readerFor();
+        if (!reader) row.click();
+        return reader && reader.querySelector('textarea');
+      };
+      const first = found();
+      if (first) return resolve(first);
+      const timer = setInterval(() => { const next = found(); if (next) { clearInterval(timer); resolve(next); } }, 10);
     });
     const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
     setValue.call(textarea, 'Once, and only once.');
     textarea.dispatchEvent(new Event('input', { bubbles: true }));
-    const button = [...card.querySelectorAll('button')].find(node => node.textContent.trim() === 'Send answer');
+    const button = [...readerFor().querySelectorAll('form button')].find(node => node.textContent.trim() === 'Send answer');
     button.click();
     button.click();
     return true;
@@ -527,7 +541,7 @@ test("a stale Inbox GET overtaken by a receipt cannot reopen the card, proven ag
   const stillGone = await run(`Boolean(${card})`);
   const authority = await fetch(`${base}/api/inbox`, { headers: basic }).then(response => response.json());
   const listedAfter = (authority.taskItems ?? []).some(item => item.id === target.itemId);
-  const control = await run(`document.querySelector('#inbox-panel [data-card="task:${target.itemId}"] textarea')?.disabled ?? null`);
+  const control = await run(`document.querySelector('#inbox-panel [data-reader-item="task:${target.itemId}"] textarea')?.disabled ?? null`);
   const heldStill = tap.paused.length;
   t.diagnostic("checkpoint stale " + JSON.stringify({
     staleListed: Boolean(staleItem), listedAfter, reopenTicks, stillGone, heldStill, observedMs: Date.now() - releasedAt,
@@ -599,7 +613,7 @@ test("Chat questions and Task reports answer and decline, and a Chat receipt nev
     { button: "Decline", expect: "/Decline recorded\\.[^|]*$/" });
   // A Task report is reviewed as a whole; its receipt is the Task's own, and says what the ledger did with the item.
   sentences.reportAnswer = await answerCard(`task:${reportAnswer.itemId}`,
-    { text: "Looks right to me.", button: "Send review", expect: "/Answer recorded\\. The Task is queued to resume\\./" });
+    { text: "Looks right to me.", button: "Submit review", expect: "/Answer recorded\\. The Task is queued to resume\\./" });
   sentences.reportDecline = await answerCard(`task:${reportDecline.itemId}`,
     { button: "Decline", expect: "/Decline recorded\\. The Task is queued to continue\\./" });
   t.diagnostic("checkpoint receipts " + JSON.stringify(sentences));
@@ -771,9 +785,9 @@ test("a lost receipt is verified rather than replayed, and mutates exactly once"
   assert.ok(chatLost, "the Chat answer POST was captured in flight");
   await chatTap.release(chatLost, { fail: true });
   await until(() => run(`(() => {
-    const card = ${chatCard};
     const words = ${INBOX_WORDS};
-    return /Refresh/.test(words) && [...card.querySelectorAll('button')].every(node => node.disabled);
+    return /Refresh/.test(words) &&
+      [...document.querySelectorAll('#inbox-panel [data-reader-item] form button')].every(node => node.disabled);
   })()`), "the Chat card's controls are held shut after an unknown outcome", 8_000);
   await chatTap.stop();
   const inboxAfter = await fetch(`${base}/api/inbox`, { headers: basic }).then(response => response.json());
@@ -812,12 +826,18 @@ test("drafts, focus, filter, selection and scroll survive a dirty refresh and a 
   const draftCard = CARD_OF(`task:${draft.itemId}`);
   await until(() => run(`Boolean(${draftCard})`), "the draft card");
   await run(`(async () => {
-    const card = ${draftCard};
-    if (!card.querySelector('details').open) card.querySelector('summary').click();
+    const row = ${draftCard};
+    row.click();
+    const readerFor = () => document.querySelector('#inbox-panel [data-reader-item="task:${draft.itemId}"]');
     const box = await new Promise(resolve => {
-      const found = () => card.querySelector('textarea');
-      if (found()) return resolve(found());
-      const timer = setInterval(() => { if (found()) { clearInterval(timer); resolve(found()); } }, 10);
+      const found = () => {
+        const reader = readerFor();
+        if (!reader) row.click();
+        return reader && reader.querySelector('textarea');
+      };
+      const first = found();
+      if (first) return resolve(first);
+      const timer = setInterval(() => { const next = found(); if (next) { clearInterval(timer); resolve(next); } }, 10);
     });
     const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
     setValue.call(box, 'A draft that must survive every re-read.');
@@ -825,7 +845,7 @@ test("drafts, focus, filter, selection and scroll survive a dirty refresh and a 
     box.focus();
     return true;
   })()`);
-  const draftSelector = `#inbox-panel [data-card="task:${draft.itemId}"] textarea`;
+  const draftSelector = `#inbox-panel [data-reader-item="task:${draft.itemId}"] textarea`;
   const readDraft = () => run(`(() => {
     const box = document.querySelector(${JSON.stringify(draftSelector)});
     return { value: box?.value ?? null, focused: document.activeElement === box };
@@ -1070,7 +1090,7 @@ test("an empty workspace without a stream still polls on the bounded cadence, an
   assert.ok(degradedTasks.counts <= 3, `and the counts at theirs (${JSON.stringify(degradedTasks)})`);
 
   await run(`document.querySelector('#inbox-tab').click()`);
-  await until(() => run(`document.body.innerText.includes('Nothing is waiting for an answer.')`), "an empty Inbox");
+  await until(() => run(`document.body.innerText.includes('Nothing is waiting for a response.')`), "an empty Inbox");
   await sleep(6_000);
   const inboxFrom = urls().length;
   await sleep(11_000);
@@ -1148,7 +1168,7 @@ test("a notes-only invalidation costs one Inbox read and no counts read, and a h
   await until(() => run(`document.querySelector('.workspace-shell')?.dataset.freshness === 'live'`), "live");
   // The card is expanded, so its body has really been read once: the hidden window below asserts the *absence* of a read,
   // which only means something if the same card does read while it is on screen.
-  await run(`(() => { const node = ${card}; if (!node.querySelector('details').open) node.querySelector('summary').click(); return true; })()`);
+  await run(`(() => { const node = ${card}; node.click(); return true; })()`);
   const NOTE = "A note from another agent, which moves nothing a badge counts.";
   await until(() => run(`document.querySelector('#inbox-panel').innerText.includes('No messages yet.') === false || true`), "the body read settled");
   await sleep(1_500);

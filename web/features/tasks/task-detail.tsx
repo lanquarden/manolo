@@ -8,10 +8,10 @@ import { StatusCue } from "@/components/status-cue";
 import { ToolActivity } from "@/components/tool-activity";
 import { Button } from "@/components/ui/button";
 import { TaskExecutionDetails } from "@/features/tasks/task-execution-details";
-import { bodyTargets, InboxBodyView, useInboxBody } from "@/features/inbox/inbox-body";
-import { ReportReview, REVIEW_DECLINE_BLOCKED } from "@/features/inbox/report-review";
-import { composeReview, EMPTY_REVIEW, reviewDraftKey, setGeneralNote } from "@/features/inbox/review";
-import { useReviewDrafts } from "@/features/inbox/review-drafts";
+import { bodyBlocks, bodyPending, bodyTargets, bodyToken, InboxBodyView, useInboxBody } from "@/features/inbox/inbox-body";
+import { EMPTY_REVIEW, reviewDraftKey } from "@/features/review/model";
+import { ReviewSurface } from "@/features/review/ReviewSurface";
+import { useReviewDrafts, type ReviewAttemptToken } from "@/features/review/drafts";
 import { useDocumentVisible } from "@/features/workspace/visibility";
 import { TaskItemForm } from "@/features/tasks/task-item-form";
 import { TaskMeta } from "@/features/tasks/task-meta";
@@ -34,8 +34,9 @@ export type TaskDetailViewProps = {
   onCancel: () => void;
   onNotice: (message: string) => void;
   // The authoritative re-read after a response. It is awaited by the form, which holds its own lock and the shared
-  // per-item one until this read lands - see `TaskItemForm`.
-  onSettled: () => void | Promise<unknown>;
+  // per-item one until this read lands - see `TaskItemForm`. It is handed the attempt that wrote, so this read can open
+  // that attempt and never the retry that replaced it.
+  onSettled: (token?: ReviewAttemptToken) => void | Promise<unknown>;
 };
 
 export function TaskDetailView({
@@ -59,7 +60,6 @@ export function TaskDetailView({
   const reviewDrafts = useReviewDrafts();
   const activeKey = task && active ? reviewDraftKey(task.id, active.id) : undefined;
   const review = activeKey ? reviewDrafts.draft(activeKey) : EMPTY_REVIEW;
-  const composed = composeReview(review);
   const report = active?.kind === "report";
   const reviewPending = activeKey ? reviewDrafts.pending(activeKey) : false;
   // The same body the Inbox card draws, read for this item only while the detail is on screen: a Task that is left, a tab
@@ -72,6 +72,8 @@ export function TaskDetailView({
     itemId: active?.id ?? "",
     enabled: visible && documentShown && Boolean(task && active),
   });
+  const blocks = bodyBlocks(body);
+  const token = bodyToken(body);
   const targets = bodyTargets(body);
   const bodyView = task && active ? <InboxBodyView itemId={active.id} state={body} taskId={task.id} /> : null;
 
@@ -109,58 +111,68 @@ export function TaskDetailView({
             {`${active.kind === "question" ? "Question" : "Report"} · ${active.status}`}
           </p>
           {report ? (
-            // A report is reviewed as a whole: the body that is the report, and the numbered notes on quoted passages. The
-            // quoting controls are drawn outside the body, and the body itself stays inert.
-            <ReportReview
+            // The one review surface the Inbox uses, hosted here in its detail variant: the body, the rail of `+` controls, the
+            // numbered comments and the decision bar. Reuse is a file rule - there is no second copy of this UI to drift.
+            <ReviewSurface
+              blocks={blocks}
+              body={bodyView}
+              bodyToken={token}
+              loading={bodyPending(body)}
+              decision={
+                active.status === "open"
+                  ? {
+                      item: { id: active.id, kind: active.kind, title: active.title },
+                      onResponded: () => {
+                        // The response is recorded, so this item's draft is forgotten rather than shown against the item the
+                        // Task opens next. The re-read is `verify` below, awaited before the form opens again - one read.
+                        if (activeKey) reviewDrafts.forget(activeKey);
+                      },
+                      onAttemptEnd: (token) => reviewDrafts.endSending(token),
+                      onAttemptSettled: (token) => reviewDrafts.settleSending(token),
+                      onAttemptStart: () => (activeKey ? reviewDrafts.beginSending(activeKey) : undefined),
+                      taskId: task.id,
+                      verify: onSettled,
+                    }
+                  : undefined
+              }
               disabled={canceling || TASK_TERMINAL.has(task.status) || reviewPending}
               draft={review}
               identity={activeKey ?? active.id}
-              // Keyed apart from the form below, which carries the item's own id: two siblings cannot share a key, and this
-              // one also makes a new item a new review rather than the previous item's notes redrawn with new text.
               key={`review:${active.id}`}
+              meta={null}
               onDraft={(change) => {
                 if (activeKey) reviewDrafts.update(activeKey, change);
               }}
               onNotice={onNotice}
+              response={typeof active.response === "string" ? active.response : undefined}
               targets={targets}
-            >
-              {bodyView}
-            </ReportReview>
-          ) : (
-            bodyView
-          )}
-          {active.status === "open" ? (
-            <TaskItemForm
-              answerText={report ? composed.text : undefined}
-              declineBlocked={report && composed.notes > 0 ? REVIEW_DECLINE_BLOCKED : undefined}
-              disabled={canceling || TASK_TERMINAL.has(task.status) || reviewPending}
-              item={active}
-              key={active.id}
-              onNotice={onNotice}
-              onResponded={() => {
-                // The response is recorded, so this item's draft is forgotten rather than shown against the item the Task
-                // opens next. The re-read is `verify` below, awaited before the form opens again - one read, not two.
-                if (activeKey) reviewDrafts.forget(activeKey);
-              }}
-              onSendingChange={(sending) => {
-                if (activeKey) reviewDrafts.setPending(activeKey, sending);
-              }}
-              verify={onSettled}
-              onValueChange={
-                report
-                  ? (text) => {
-                    if (activeKey) reviewDrafts.update(activeKey, (current) => setGeneralNote(current, text));
-                  }
-                  : undefined
-              }
-              taskId={task.id}
-              value={report ? review.general : undefined}
+              variant="detail"
             />
-          ) : typeof active.response === "string" ? (
-            <p className="whitespace-pre-wrap break-words text-sm text-muted-foreground">
-              {`Your response: ${active.response}`}
-            </p>
-          ) : null}
+          ) : (
+            <>
+              {bodyView}
+              {active.status === "open" ? (
+                <TaskItemForm
+                  disabled={canceling || TASK_TERMINAL.has(task.status) || reviewPending}
+                  item={active}
+                  key={active.id}
+                  onNotice={onNotice}
+                  onResponded={() => {
+                    if (activeKey) reviewDrafts.forget(activeKey);
+                  }}
+                  onAttemptEnd={(token) => reviewDrafts.endSending(token)}
+                  onAttemptSettled={(token) => reviewDrafts.settleSending(token)}
+                  onAttemptStart={() => (activeKey ? reviewDrafts.beginSending(activeKey) : undefined)}
+                  verify={onSettled}
+                  taskId={task.id}
+                />
+              ) : typeof active.response === "string" ? (
+                <p className="whitespace-pre-wrap break-words text-sm text-muted-foreground">
+                  {`Your response: ${active.response}`}
+                </p>
+              ) : null}
+            </>
+          )}
         </section>
       ) : null}
       {task ? (
