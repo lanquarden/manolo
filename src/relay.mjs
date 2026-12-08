@@ -111,7 +111,9 @@ for (const name of workSessionAgents) {
   if (!config.agents.has(name) || ![...config.owners.values()].some(owner => owner.agent === name)) {
     throw new Error('Work sessions require a configured agent with a browser owner');
   }
-  if (name === runtimeAgent) throw new Error('A runtime agent cannot host work sessions');
+  // A runtime agent may host work sessions: the paired runtimes are attached per admitted web turn below, to the owner's
+  // own conversation, and a delegated work-session child is created inside the worker without them. The child therefore
+  // never inherits the parent's paired-device authority, which is the property this used to enforce by exclusion.
 }
 const workSessionsEnabled = agentName => workSessionAgents.has(agentName);
 // The finish protocol is the only success path a Task has. The relay-wide `MANOLO_TASK_FINISH=legacy` rollout override died
@@ -137,9 +139,14 @@ if (rooms.length && telegramMode !== undefined && telegramMode !== 'direct') {
 const botUsername = rooms.length
   ? roomBotUsername(process.env.MANOLO_TELEGRAM_BOT_USERNAME, rooms.some(room => room.wake === 'mentions'))
   : undefined;
+// A paired machine executes with the companion user's full OS permissions, so which agent holds it is config, not
+// reachability. It must be non-demo, have a browser owner, and serve no room: a room has many senders and no single
+// accountable one. A direct route is allowed on purpose - it is one pinned transport identity whose turns this deployment
+// already trusts with the pod's shell - so `relayConfig.routes` no longer disqualifies the runtime agent. Device API
+// submissions and work sessions stay excluded, separately below.
 if (runtimeAgent && (demo || !config.agents.has(runtimeAgent) || ![...config.owners.values()].some(owner => owner.agent === runtimeAgent) ||
-    [...config.routes.values()].includes(runtimeAgent) || rooms.some(room => room.agent === runtimeAgent))) {
-  throw new Error('A runtime agent requires non-demo authentication and must be web-only');
+    rooms.some(room => room.agent === runtimeAgent))) {
+  throw new Error('A runtime agent requires non-demo authentication, a browser owner, and no room routes');
 }
 const dataDir = process.env.MANOLO_DATA_DIR;
 if (!dataDir) throw new Error('Set MANOLO_DATA_DIR');

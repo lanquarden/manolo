@@ -67,7 +67,7 @@ test('relay refuses XMPP rooms, missing mention identity, and a runtime-paired r
   for (const [patch, expected] of [
     [{ MANOLO_TELEGRAM_MODE: 'xmpp' }, /require direct Bot API mode; XMPP is not supported/],
     [{}, /Set MANOLO_TELEGRAM_BOT_USERNAME/],
-    [{ MANOLO_TELEGRAM_BOT_USERNAME: 'Room_Bot', MANOLO_RUNTIME_AGENT: 'primary' }, /must be web-only/],
+    [{ MANOLO_TELEGRAM_BOT_USERNAME: 'Room_Bot', MANOLO_RUNTIME_AGENT: 'primary' }, /no room routes/],
   ]) {
     const proc = spawnSync(process.execPath, [relay], { encoding: 'utf8', timeout: 5000, env: {
       ...agentEnv, MANOLO_RELAY_CONFIG: path, MANOLO_DATA_DIR: dir, PORT: '0', MANOLO_INTERNAL_PORT: '0', ...patch,
