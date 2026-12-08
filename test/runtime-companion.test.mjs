@@ -129,7 +129,7 @@ function assertRequest(request, operation, key, body) {
   });
 }
 
-test('pairs on stdin, persists restricted state, and executes authenticated jobs using home and a clean environment', options, async t => {
+test('pairs on stdin, persists restricted state, and executes authenticated jobs using home and a filtered environment', options, async t => {
   const firstCommand = '[[ -z ${EXAMPLE_LAUNCHER_SECRET+x}${BASH_ENV+x}${NODE_OPTIONS+x}${MANOLO_RUNTIME_STATE+x} ]] || exit 90; printf "%s\\n" "$PWD"; printf stderr-marker >&2; exit 7';
   const secondCommand = 'printf "%s\\n" "$PWD"; printf "%s" "$HOME"';
   const absoluteCommand = 'pwd';
@@ -160,8 +160,13 @@ test('pairs on stdin, persists restricted state, and executes authenticated jobs
   assert.equal((await stat(f.state)).mode & 0o777, 0o700);
   assert.equal((await stat(stateFile)).mode & 0o777, 0o600);
   assert.deepEqual(JSON.parse(await readFile(stateFile, 'utf8')), { origin: f.origin, key });
+  const sessionRuntime = '/run/user/1000-fixture';
+  const sessionBus = `unix:path=${sessionRuntime}/bus`;
   const run = await f.cli(['run'], { env: {
     EXAMPLE_LAUNCHER_SECRET: 'launcher-secret-marker', BASH_ENV: '/unexpected-launcher-script', NODE_OPTIONS: '--no-warnings',
+    // The session pointers a user unit already has: without them no command can reach the user bus.
+    XDG_RUNTIME_DIR: sessionRuntime, DBUS_SESSION_BUS_ADDRESS: sessionBus,
+    SSH_AUTH_SOCK: `${sessionRuntime}/ssh-agent-fixture`,
   } }).done;
   assert.equal(run.status, 0, run.stderr);
   assert.match(run.stderr, /HTTP 401.*stopping/i);
@@ -182,6 +187,11 @@ test('pairs on stdin, persists restricted state, and executes authenticated jobs
   assertRequest(results[5], 'result', key, { id: id(6), exitCode: 0, output: environment, timedOut: false });
   assert.equal(environment.split('\n')[0], String(process.getuid()));
   assert.ok(environment.split('\n').includes(`HOME=${f.home}`));
+  // `systemctl --user`, notifications and other session tools resolve the bus from these two; the unit's own environment
+  // supplies them, and the job inherits them unchanged.
+  assert.ok(environment.split('\n').includes(`XDG_RUNTIME_DIR=${sessionRuntime}`));
+  assert.ok(environment.split('\n').includes(`DBUS_SESSION_BUS_ADDRESS=${sessionBus}`));
+  assert.equal(environment.includes('ssh-agent-fixture'), false, 'a forwarded agent socket is not a session pointer');
   assert.equal(environment.includes(key), false, 'the same-account shell must not inherit the actual paired bearer');
   assert.doesNotMatch(environment, /launcher-secret-marker|MANOLO_RUNTIME_STATE|MANOLO_RUNTIME_ALLOW_LOOPBACK_HTTP/);
 });
