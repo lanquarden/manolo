@@ -33,6 +33,14 @@ export type TokenUsage = {
   cacheWrite: number;
 };
 
+// The compact per-turn aggregate the worker recorded when the turn settled: the two counters the Chat status line shows.
+// It is present only when both were reported - a missing counter is not a zero, and a real zero keeps its number. There
+// is no per-turn ledger read behind it: the totals ride the turn's own history row and settled reply.
+export type TurnTokens = {
+  input: number;
+  output: number;
+};
+
 export type ModelDescriptor = {
   model: string;
   thinkingLevel?: string;
@@ -93,9 +101,11 @@ export type Live = {
 };
 
 // The answer to a submit or a status read. `pending` is an answer, not a failure: the relay holds the turn.
+// `usage` is the settled turn's own input/output aggregate, present once the turn has finished and its worker recorded one.
 export type TurnReply = {
   status?: "pending" | "done" | "failed";
   text?: string;
+  usage?: TurnTokens;
   activity?: "queued" | "running";
   live?: Live;
   tools?: Tool[];
@@ -106,7 +116,8 @@ export type PromptImageRef = {
   index: number;
 };
 
-// One row of `GET /api/turns`, already projected by the relay: no base64, bounded text, settled tools only.
+// One row of `GET /api/turns`, already projected by the relay: no base64, bounded text, settled tools only, and the
+// turn's own recorded token aggregate when it has one.
 export type HistoryTurn = {
   id: string;
   text: string;
@@ -117,6 +128,7 @@ export type HistoryTurn = {
   tools?: Tool[];
   live?: Live;
   images?: PromptImageRef[];
+  usage?: TurnTokens;
 };
 
 export type TurnUsageStep = {
@@ -125,7 +137,9 @@ export type TurnUsageStep = {
   status?: "error" | "aborted";
 };
 
-// `GET /api/turns/:id/usage`: the per-step ledger of one settled turn.
+// `GET /api/turns/:id/usage`: the per-step ledger of one settled turn. The Chat status line no longer reads it - the
+// aggregate above rides the history row and the settled reply - but it stays the route's contract, and the Task views keep
+// rendering the same step shape.
 export type TurnUsage = {
   steps?: TurnUsageStep[];
   usage?: TokenUsage;

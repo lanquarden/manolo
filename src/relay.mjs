@@ -464,6 +464,15 @@ function relayPromptImages(value) {
   });
 }
 
+// The compact per-turn token aggregate, as the worker recorded it when the turn settled: two counters, nothing else.
+// A missing counter is not a zero and a partial pair is not a total, so anything that is not both is served without one -
+// the status line then omits the count instead of claiming a number nobody reported.
+function relayTurnTokens(value) {
+  if (!isObject(value)) return undefined;
+  const { input, output } = value;
+  return Number.isSafeInteger(input) && input >= 0 && Number.isSafeInteger(output) && output >= 0 ? { input, output } : undefined;
+}
+
 // What the browser may show while a turn runs: bounded streamed text, reasoning and running tool output.
 function relayLive(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
@@ -506,6 +515,9 @@ function relayHistory(payload) {
     const tools = row.status === 'done' ? relayTools(row.tools) : [];
     const live = row.status === 'pending' ? relayLive(row.live) : undefined;
     const images = relayPromptImages(row.images);
+    // The turn's own settled token aggregate, recorded by the worker that spent it. It rides the history row so a reload
+    // shows the totals without a per-turn ledger read; a row that reports none carries no `usage` at all.
+    const usage = relayTurnTokens(row.usage);
     return [{
       id: row.id, text: row.text.slice(0, MAX_TURN_INPUT), createdAt: row.createdAt.slice(0, 40), status: row.status,
       ...(images.length > 0 && { images }),
@@ -513,6 +525,7 @@ function relayHistory(payload) {
       ...(row.status === 'done' && typeof row.reply === 'string' && { reply: row.reply.slice(0, 16000) }),
       ...(tools.length > 0 && { tools }),
       ...(live !== undefined && { live }),
+      ...(usage && { usage }),
     }];
   });
 }
@@ -822,7 +835,8 @@ async function worker(agent, id, input, owner, clientId = id) {
   if (!['pending', 'done', 'failed'].includes(turn?.status)) throw fail(503);
   if (turn.status === 'done' && typeof turn.text === 'string') {
     const tools = relayTools(turn.tools, 'result');
-    return { status: 'done', text: turn.text.slice(0, 16000), ...(tools.length > 0 && { tools }) };
+    const usage = relayTurnTokens(turn.usage);
+    return { status: 'done', text: turn.text.slice(0, 16000), ...(tools.length > 0 && { tools }), ...(usage && { usage }) };
   }
   if (turn.status === 'pending') {
     const live = relayLive(turn.live);
@@ -833,7 +847,8 @@ async function worker(agent, id, input, owner, clientId = id) {
       ...(live !== undefined && { live }),
     };
   }
-  return { status: 'failed', text: 'This turn could not be completed.' };
+  const usage = relayTurnTokens(turn.usage);
+  return { status: 'failed', text: 'This turn could not be completed.', ...(usage && { usage }) };
 }
 
 const escapeHtml = value => value.replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);

@@ -70,6 +70,11 @@ opens that transcript inside Conversations, where work sessions are shown but ne
 current tool round, then open a tool to inspect its retained details. Finished tool lists start collapsed, including in a
 Task’s **Details** transcript, which also shows tool images and model usage.
 
+A settled Chat turn shows its own input and output tokens on its status line, beside its call count and time: the worker
+reads that aggregate from the turn’s ledger once, when the turn settles, and keeps the pair on the row, so a reload draws
+the same totals from the history it already loads - no per-turn ledger request, and no disclosure to open. A turn whose
+worker recorded no aggregate shows no count rather than a zero, and a reported zero keeps its digits.
+
 Tasks History scans the way the tool list does: one line per Task — the status mark, the title, and the state word with the
 Blueprint and the date it last changed — collapsed by default, with the ledger’s meta lines and a **View task** control
 behind the row’s own `<details>` disclosure. `<summary>` is the disclosure’s control, so Enter and Space work because the

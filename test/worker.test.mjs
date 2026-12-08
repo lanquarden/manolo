@@ -114,11 +114,15 @@ function put(url, id, sessionId, text, fields) {
 function get(url, id) {
   return request(url, `/v1/turns/${id}`, { headers: { ...auth, ...ownerHeaders(owner) } });
 }
+// A settled turn's reply carries its state, text, tools and the input/output aggregate its worker recorded. These
+// assertions are about the first three; the aggregate is covered by its own test below and by the turn-store suite, so it
+// is dropped here rather than compared against a number that depends on a fixture prompt's length.
+const settledTurn = ({ usage, ...rest }) => rest;
 async function settled(url, id) {
   return until(async () => {
     const { code, body } = await get(url, id);
     assert.equal(code, 200, JSON.stringify(body));
-    if (body.status !== 'pending') return body;
+    if (body.status !== 'pending') return settledTurn(body);
   }, `terminal turn ${id}`);
 }
 function rows(dir, sql) {
@@ -1241,6 +1245,26 @@ test('a workspace without skills keeps the admitted prompt byte-identical', { ti
   const url = await launch(t, dir, inspectSetup).start();
   expectPending(await put(url, 'setup', 'plain', setupCommand));
   assert.deepEqual(await settled(url, 'setup'), expectedSetup(''));
+});
+
+test('a settled turn reports the token aggregate its worker recorded, and a running turn claims none', { timeout: 15_000 }, async t => {
+  const dir = await dataDir(t);
+  const url = await launch(t, dir, inspectSetup).start();
+  expectPending(await put(url, 'setup', 'plain', setupCommand));
+  // A turn that is still running has not finished spending, so it reports no total at all.
+  const first = await get(url, 'setup');
+  if (first.body.status === 'pending') assert.equal(first.body.usage, undefined, 'a running turn claimed a token total');
+  const done = await until(async () => {
+    const { body } = await get(url, 'setup');
+    return body.status === 'done' ? body : undefined;
+  }, 'the turn to finish');
+  assert.ok(Number.isSafeInteger(done.usage?.input) && done.usage.input > 0, JSON.stringify(done.usage));
+  assert.ok(Number.isSafeInteger(done.usage?.output) && done.usage.output > 0, JSON.stringify(done.usage));
+  // The aggregate is Pi's own pair, not a number this read invented: the per-step ledger still says the same totals, and
+  // it is where they came from.
+  const ledger = await request(url, '/v1/turns/setup/usage', { headers: { ...auth, ...ownerHeaders(owner) } });
+  assert.equal(ledger.code, 200, JSON.stringify(ledger.body));
+  assert.deepEqual(done.usage, { input: ledger.body.usage.input, output: ledger.body.usage.output });
 });
 
 test('the worker exposes a bounded, read-only capabilities inventory behind its bearer token', { timeout: 20_000 }, async t => {
