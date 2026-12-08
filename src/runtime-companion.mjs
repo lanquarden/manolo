@@ -18,7 +18,11 @@ const APPROVAL_POLL_MS = 2000;
 const DRAIN_MS = 250;
 const OUTPUT_LIMIT = 8_000;
 const STATE_FILE = 'pairing.json';
-const SHELL_ENV = ['PATH', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM'];
+// HOME plus a minimal environment. The two session entries are paths the companion user's own shell could compute, not
+// credentials, and without them `systemctl --user`, desktop notifications and other same-user session tools cannot find
+// the bus. Nothing else is inherited: agent sockets, launcher hooks and provider tokens stay out.
+const SHELL_ENV = ['PATH', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM',
+  'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'];
 
 // Only locally authored, secret-free diagnostics may reach the terminal.
 class CompanionError extends Error {}
