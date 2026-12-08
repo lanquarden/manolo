@@ -3,7 +3,8 @@ import test from "node:test";
 import {
   DESCRIPTION_CAP, EMPTY, FILE_CAP, INSTRUCTION_CAP, LEGEND, LEGEND_TEXT, OMITTED_NOTE, PROVENANCE_EXPLANATION,
   PROVENANCE_HINT, PROVENANCE_LABEL, TOOL_CAP, UNPROVABLE, WORKER_INTRO, descriptionClipped, detailOmitted,
-  instructionClipped, inventoryRows, legacyText, limitsNote, rowBody, rowSummary, toolState, toolsChip, workerGroups,
+  instructionClipped, inventoryRows, legacyText, limitsNote, revisionState, rowBody, rowSummary, taskSkillEligibility,
+  toolState, toolsChip, workerGroups,
 } from "./inventory-view.ts";
 
 const revision = "3f9c2a1b7d4e5c60a1b2c3d4e5f60718293a4b5c6d7e8f9012345678abcdef01";
@@ -236,90 +237,94 @@ test("Global context is a Task opt-in with the active revision, and never applic
   assert.match(group(rowBody(legacy), "global-context").note, /legacy text format cannot opt in/);
 });
 
-test("skills are worker-wide and the copy never claims one applies", () => {
-  // A Task gets a skill section only when its Blueprint opts in to Global context AND a revision is pinned: the worker
-  // calls readGlobalContext only for a pinned `globalContextRevision` (`src/task-tools.mjs`), never for `read` alone.
-  const taskSkills = group(rowBody(task, { skillCount: 3, revision }), "skills");
-  assert.match(taskSkills.note, /worker-wide, not a membership/);
-  assert.match(taskSkills.note, /skill section built from the Task's own checkout/);
-  assert.match(taskSkills.note, /global skills in that revision/);
-  assert.match(taskSkills.note, new RegExp(`revision ${revision.slice(0, 8)}`));
-  assert.match(taskSkills.note, /offered set is not listed/);
-  assert.match(taskSkills.note, /cannot be proven here/);
-  assert.doesNotMatch(taskSkills.note, /\bapply\b|\bapplies\b|\bapplied\b/);
+test("skills are worker-wide and the copy states eligibility, never an output", () => {
+  // The worker checks exactly three inputs for a Task's skill section: `read` in the resolved tool set, the Global
+  // context opt-in, and a pinned revision (`src/worker.mjs` discovers skills only for a `read` prompt, and
+  // `src/task-tools.mjs` calls `readGlobalContext` only for a pinned `globalContextRevision`).
+  const eligible = group(rowBody(task, { skillCount: 3, revision }), "skills");
+  assert.equal(taskSkillEligibility(task, { revision }), "eligible");
+  assert.match(eligible.note, /worker-wide, not a membership/);
+  assert.match(eligible.note, /eligible for a skill section/);
+  assert.match(eligible.note, /read is in its declared tool list/);
+  assert.match(eligible.note, /opts in to Global context/);
+  assert.match(eligible.note, new RegExp(`revision ${revision.slice(0, 8)}`));
+  // Eligibility is the claim; the output is not. No skill, and no section, is promised.
+  assert.match(eligible.note, /no specific skill is promised here/);
+  assert.doesNotMatch(eligible.note, /appends a skill section built|wins a name collision/);
+  assert.match(eligible.note, /offered set is not listed/);
+  assert.match(eligible.note, /cannot be proven here/);
+  assert.doesNotMatch(eligible.note, /\bapply\b|\bapplies\b|\bapplied\b/);
 
-  // `read` alone does not get a Task a skill section. With no pinned revision the row claims nothing.
-  const noRevision = group(rowBody(task, { skillCount: 3, revision: null }), "skills");
-  assert.doesNotMatch(noRevision.note, /skill section built from/);
-  assert.match(noRevision.note, /no skill section/);
-  assert.match(noRevision.note, /opted in, but no Global context revision is saved/);
-  const noContext = group(rowBody(task, { skillCount: 3 }), "skills");
-  assert.doesNotMatch(noContext.note, /skill section built from/);
-  assert.match(noContext.note, /no skill section/);
+  // Without `read` the worker never calls `discoverSkills` for this prompt, so neither source is discovered. The copy
+  // must not claim the Task's own checkout can still supply repository skills: nothing is discovered without read.
+  const noReadRow = { id: "no-read", role: "task", tools: ["bash"], globalContext: true };
+  const noRead = group(rowBody(noReadRow, { skillCount: 3, revision }), "skills");
+  assert.equal(taskSkillEligibility(noReadRow, { revision }), "ineligible");
+  assert.match(noRead.note, /read is not in this declared tool list/);
+  assert.match(noRead.note, /no skill section is appended/);
+  assert.doesNotMatch(noRead.note, /own checkout can still supply/);
 
-  // A Task that does not opt in is offered neither repository nor global skills, whatever its tools.
+  // A read that returned no saved revision is a confirmed absence, and it is ineligible.
+  assert.equal(taskSkillEligibility(task, { revision: null }), "ineligible");
+  const absent = group(rowBody(task, { skillCount: 3, revision: null }), "skills");
+  assert.match(absent.note, /No Global context revision is saved/);
+  assert.doesNotMatch(absent.note, /has not read/);
+
+  // An unread revision is unknown, not absent: the row says it cannot tell instead of reporting "no revision saved".
+  assert.equal(taskSkillEligibility(task, {}), "unknown");
+  const unknownRevision = group(rowBody(task, { skillCount: 3 }), "skills");
+  assert.match(unknownRevision.note, /this screen has not read the active Global context revision/);
+  assert.doesNotMatch(unknownRevision.note, /No Global context revision is saved/);
+  assert.doesNotMatch(unknownRevision.note, /no skill section/);
+
+  // A Task that does not opt in gets no section, whatever its tools or the revision. The legacy text format cannot opt
+  // in at all (`src/work-blueprints.mjs`), so that row is provable too rather than merely unknown.
+  assert.equal(taskSkillEligibility(repositoryTask, { revision }), "ineligible");
   const plain = group(rowBody(repositoryTask, { skillCount: 3, revision }), "skills");
-  assert.doesNotMatch(plain.note, /skill section built from/);
   assert.match(plain.note, /does not opt in to Global context, so a Task from it gets no skill section/);
   assert.match(plain.note, /repository skills included/);
+  assert.equal(taskSkillEligibility(legacy, { revision }), "ineligible");
+  assert.match(group(rowBody(legacy, { skillCount: 3, revision }), "skills").note, /legacy text format cannot opt in/);
 
-  // Without `read` the global skills cannot be offered. The Task's own checkout is a separate source this payload never
-  // lists, so the row states that instead of claiming no section exists.
-  const noRead = group(rowBody({ id: "no-read", role: "task", tools: ["bash"], globalContext: true }, { skillCount: 3, revision }), "skills");
-  assert.match(noRead.note, /global skills in the pinned revision are not offered/);
-  assert.match(noRead.note, /own checkout can still supply repository skills/);
-  assert.doesNotMatch(noRead.note, /so no skill section/);
-
-  // A conversation turn always gets repository skills; global skills only with `read`.
-  assert.match(group(rowBody(conversation, { skillCount: 3 }), "skills").note, /always offered repository skills/);
-  const chatNoRead = group(rowBody({ ...conversation, tools: ["bash"] }, { skillCount: 3 }), "skills");
-  assert.match(chatNoRead.note, /global skills are not offered because read is not in this tool list/);
-  // A conversation with the default tool set cannot prove whether read is in it.
-  assert.match(group(rowBody(sampleConversation, { skillCount: 3 }), "skills").note, /cannot be proven here/);
-
-  // The state where the payload cannot prove the tool set: the row says so instead of guessing. An omitted row has no
-  // groups at all, so it cannot claim anything about skills either.
-  const legacySkills = group(rowBody(legacy, { skillCount: 3 }), "skills");
-  assert.equal(legacySkills.provenance, "unlisted");
-  assert.match(legacySkills.note, /cannot be proven here/);
+  // A private turn discovers repository skills from its own workspace; the global ones only with read.
+  const chat = group(rowBody(conversation, { skillCount: 3, revision }), "skills");
+  assert.match(chat.note, /A private turn discovers its repository skills/);
+  assert.match(chat.note, /global skills of the active revision because read is in this tool list/);
+  const chatNoRead = group(rowBody({ ...conversation, tools: ["bash"] }, { skillCount: 3, revision }), "skills");
+  assert.match(chatNoRead.note, /are not discovered, because read is not in this tool list/);
+  // A conversation with the worker's default tool set cannot prove whether read is in it.
+  assert.match(group(rowBody(sampleConversation, { skillCount: 3 }), "skills").note, /cannot be told here/);
+  // An omitted row has no groups at all, so it cannot claim anything about skills either.
   assert.deepEqual(rowBody(omitted, { skillCount: 3 }).groups, []);
 });
 
-test("an empty returned skill list does not make an eligible Task ineligible", () => {
-  // Regression for the blocker: with read, the Global context opt-in and a pinned revision, the renderer appends a skill
-  // section whatever the worker-wide list carries. An empty returned list is not proof of ineligibility — a Task's own
-  // checkout is another source — so the claim must not depend on the count.
-  const empty = group(rowBody(task, { skillCount: 0, revision }), "skills");
-  assert.match(empty.note, /read is in the tool list and this Blueprint opts in to Global context/);
-  assert.match(empty.note, new RegExp(`revision ${revision.slice(0, 8)}`));
-  assert.match(empty.note, /offered set is not listed/);
-  assert.doesNotMatch(empty.note, /No skill can be offered/);
-  assert.doesNotMatch(empty.note, /no skill section/);
-  // A populated list makes the same claim: the count never changed eligibility either way.
-  const listed = group(rowBody(task, { skillCount: 3, revision }), "skills");
-  assert.match(listed.note, /skill section built from/);
-  assert.doesNotMatch(listed.note, /No skill can be offered/);
-  // The same row with no context passed at all does not fall back to an ineligibility claim either.
-  assert.doesNotMatch(group(rowBody(task), "skills").note, /No skill can be offered/);
-});
-
-test("a budget-omitted skill list reads as omission, not emptiness", () => {
-  // The 8 KiB budget gives up list entries from its end, so an empty list is the extreme of an omission, not proof that
-  // the worker has no skills. Both the row and the worker-wide group say so.
+test("a returned skill list of zero reads as possibly trimmed, never as certainly omitted", () => {
+  // `fitBudget` gives up list entries from their end, so a zero-length list may be one it emptied. The payload carries no
+  // signal that separates "discovery found none" from "the budget removed them all", so only the possibility is stated.
   const row = group(rowBody(task, { skillCount: 0, revision }), "skills");
   assert.match(row.note, /8 KiB budget gives up list entries/);
-  assert.match(row.note, /can be an omission/);
-  assert.match(row.note, /rather than none existing/);
+  assert.match(row.note, /can mean the entries were trimmed/);
+  assert.doesNotMatch(row.note, /is an omission|was omitted|certainly/);
   assert.doesNotMatch(row.note, /no skills exist/i);
-  const conversationRow = group(rowBody(conversation, { skillCount: 0 }), "skills");
-  assert.match(conversationRow.note, /can be a budget omission/);
+
+  const conversationRow = group(rowBody(conversation, { skillCount: 0, revision }), "skills");
+  assert.match(conversationRow.note, /can mean the entries were trimmed/);
+  assert.doesNotMatch(conversationRow.note, /is an omission/);
   assert.doesNotMatch(conversationRow.note, /no skill exists/i);
 
   const skills = workerGroups({ ...inventory, skills: [] }).find((entry) => entry.key === "skills");
   assert.equal(skills.count, "0 listed");
-  assert.match(skills.note, /empty list here is an omission/);
+  assert.match(skills.note, /can mean the 8 KiB budget trimmed the list to fit/);
+  assert.doesNotMatch(skills.note, /is an omission/);
   assert.doesNotMatch(skills.note, /no skills exist/i);
-  assert.match(EMPTY.skills, /can mean those entries were omitted/);
+  assert.match(EMPTY.skills, /can mean the entries were trimmed to fit/);
+  assert.doesNotMatch(EMPTY.skills, /is an omission/);
+
+  // A list that did come back is not hedged about being empty, only about its tail.
+  const listed = workerGroups(inventory).find((entry) => entry.key === "skills");
+  assert.equal(listed.count, "2 listed");
+  assert.doesNotMatch(listed.note, /None came back/);
+  assert.match(listed.note, /can lose its tail to the 8 KiB budget/);
 });
 
 test("an ineligible Task still shows no skill section", () => {
@@ -330,10 +335,35 @@ test("an ineligible Task still shows no skill section", () => {
       const skills = group(rowBody(row, { skillCount, revision }), "skills");
       assert.match(skills.note, /no skill section/);
       assert.doesNotMatch(skills.note, /offered set is not listed/);
-      assert.doesNotMatch(skills.note, /No skill can be offered/);
+      assert.doesNotMatch(skills.note, /eligible for a skill section/);
     }
   }
-  assert.match(group(rowBody(task, { skillCount: 0, revision: null }), "skills").note, /no Global context revision is saved/);
+  assert.match(group(rowBody(task, { skillCount: 0, revision: null }), "skills").note, /No Global context revision is saved/);
+});
+
+test("an unread Global context revision is not rendered as a saved one's absence", () => {
+  assert.equal(revisionState({ revision }), "pinned");
+  assert.equal(revisionState({ revision: null }), "absent");
+  // No answer from the Global context read: still loading, or it failed. That is not "there is none".
+  assert.equal(revisionState({}), "unknown");
+  assert.equal(revisionState({ skillCount: 3 }), "unknown");
+
+  const absent = rowBody(task, { revision: null });
+  const unknown = rowBody(task, {});
+  for (const key of ["global-context", "skills"]) {
+    assert.notEqual(group(absent, key).note, group(unknown, key).note, `${key} renders the two states differently`);
+  }
+  assert.match(group(absent, "global-context").note, /pins no guidance until a Global context revision is saved/);
+  assert.match(group(unknown, "global-context").note, /has not read the active Global context revision/);
+  // Nothing in an unknown row collapses "we cannot tell" into "there is none".
+  const unknownText = unknown.groups.map((entry) => entry.note ?? "").join(" ");
+  assert.doesNotMatch(unknownText, /no Global context revision is saved/);
+  assert.doesNotMatch(unknownText, /no skill section/);
+  assert.doesNotMatch(unknownText, /pins no guidance/);
+  // A pinned revision names itself; an absent one says there is none; neither borrows the other's wording.
+  const pinned = group(rowBody(task, { revision }), "global-context").note;
+  assert.match(pinned, new RegExp(`active revision ${revision.slice(0, 8)}`));
+  assert.doesNotMatch(pinned, /pins no guidance|cannot be told/);
 });
 
 test("repository is a binding by name and base, and never its remote or handoff", () => {
@@ -467,9 +497,9 @@ test("an unreachable Conversation profile never promises a run the worker refuse
   assert.match(profile.note, /refused \(409\)/);
   assert.doesNotMatch(profile.note, /would run|will run|succeeds/);
   // Every group that describes what a private turn does says the turn is refused before it runs.
-  assert.match(group(rowBody({ ...unreachable, tools: null }), "tools").note, /refused before it runs/);
+  assert.match(group(rowBody({ ...unreachable, tools: null }), "tools").note, /refuses it before it runs/);
   assert.match(group(rowBody(unreachable), "global-context").note, /refused before it runs/);
-  assert.match(group(rowBody(unreachable), "skills").note, /refused before it runs/);
+  assert.match(group(rowBody(unreachable), "skills").note, /refuses it before it runs/);
   assert.match(group(rowBody(unreachable), "repository").note, /refused before it runs/);
   // A reachable conversation keeps the plain copy: no refusal is invented.
   assert.doesNotMatch(group(rowBody(conversation), "tools").note, /refused before it runs/);
@@ -479,6 +509,39 @@ test("an unreachable Conversation profile never promises a run the worker refuse
   const profiles = workerGroups(inventory).find((entry) => entry.key === "profiles");
   assert.doesNotMatch(profiles.note, /not listed at all/);
   assert.match(profiles.note, /Conversation row is still listed/);
+});
+
+test("an unreachable Conversation row promises neither its tools nor its skills", () => {
+  // The worker refuses such a turn before it runs (409), so a row that says what a private turn does must say it in the
+  // conditional. These are the unconditional promises the review found, and none of them may survive.
+  const promises = [
+    "a private turn runs with the worker's own default tool set",
+    "is always offered repository skills",
+    "global skills are offered",
+    "appends a skill section",
+    "A private turn discovers",
+    "will run",
+  ];
+  const unreachable = { ...conversation, profile: { id: "chat-standard" } };
+  for (const row of [unreachable, { ...unreachable, tools: null }]) {
+    const body = rowBody(row, { revision, skillCount: 0 });
+    const rendered = [...body.groups.map((entry) => entry.note ?? ""), body.limits].join(" ");
+    assert.match(rendered, /refuses it before it runs \(409/);
+    for (const promise of promises) {
+      assert.equal(rendered.includes(promise), false, `${row.tools === null ? "default tools" : "declared tools"}: ${promise}`);
+    }
+    // The tools copy and the skills copy are each explicitly conditional on admission.
+    for (const key of ["tools", "skills"]) {
+      const note = group(body, key).note;
+      assert.match(note, /refus(ed|es)/, key);
+      assert.match(note, /[Ww]ere such a turn admitted|No turn is admitted here|No private turn is admitted/, key);
+    }
+  }
+  // The same rows without an unreachable profile keep the plain present tense, and invent no refusal.
+  const reachable = rowBody(conversation, { revision, skillCount: 0 });
+  const reachableText = reachable.groups.map((entry) => entry.note ?? "").join(" ");
+  assert.match(reachableText, /A private turn discovers its repository skills/);
+  assert.doesNotMatch(reachableText, /refuses it before it runs|no private turn is admitted/i);
 });
 
 test("every worker-wide group has an empty state in its own words", () => {

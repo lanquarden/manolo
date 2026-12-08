@@ -93,11 +93,17 @@ is stated as missing rather than drawn as empty, and skills are worker-wide: the
 Two states are not the same thing even though the wire carries them the same way. A Conversation
 Blueprint may leave `tools` unset, and that is its documented default - the worker's own tool set - so
 its row says so and still lists its instruction files; only a Task row can be the legacy text format,
-whose instruction text is not in the payload at all. A Task's prompt is offered skills only when its
-Blueprint opts in to Global context *and* a revision is pinned, so a row with `read` alone claims
-nothing; an empty returned skill list is worded as an omission, never as proof that no skill would be
-offered, because a Task's own checkout is a source the inventory never lists. **Worker-wide** shows the
-operator instructions and the runtime's work-session rules, each flagged when it reaches the
+whose instruction text is not in the payload at all. A Conversation Blueprint whose profile this worker
+cannot resolve is refused at admission (409), so its row says the turn never runs instead of promising
+the tools or skills that turn would use.
+
+A Task's prompt is *eligible* for a skill section only when its Blueprint lists `read`, opts in to
+Global context *and* a revision is pinned - the three inputs the worker actually checks - and that
+eligibility is never a promise that a particular skill exists: without `read` the worker discovers
+neither repository nor global skills for that prompt. A zero-length returned skill list is worded as
+possibly trimmed by the response budget, never as proof that no skill exists, and a Global context
+revision this screen has not read is stated as unknown rather than as none being saved. **Worker-wide**
+shows the operator instructions and the runtime's work-session rules, each flagged when it reaches the
 4,000-character wire cap; when the budget drops the rules first, that is said where they would have
 been, together with the clip the same budget can apply below the cap.
 

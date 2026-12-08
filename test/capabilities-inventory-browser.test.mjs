@@ -287,13 +287,23 @@ test('the built inventory lists every Blueprint, expands by keyboard and never o
   // ---- Disclosure open/close through the keyboard, on the same native summary.
   await focusSummary(run, 'general');
   await press(command, 'Enter');
-  let opened = await waitFor(run, (seen) => seen.rows[1].open, 'the general row opened with Enter');
+  // The row's Global context and skills copy depend on the revision this screen has read: wait for that read to have
+  // answered, so the assertions below are about the known-revision state and not a race with the second GET.
+  let opened = await waitFor(
+    run,
+    (seen) => seen.rows[1].open && seen.rows[1].body.includes(revisionAtLoad.slice(0, 8)),
+    'the general row opened with Enter, with the active Global context revision known',
+  );
   assert.match(opened.rows[1].body, /Profile & model/);
   assert.match(opened.rows[1].body, /vendor\/harbor-2/);
   assert.match(opened.rows[1].body, /resolved here/);
   assert.match(opened.rows[1].body, /IDENTITY\.md/);
   assert.match(opened.rows[1].body, /Opted in/);
   assert.match(opened.rows[1].body, /Skills are worker-wide, not a membership of this row/);
+  // Skills copy states eligibility from the three provable inputs, and never promises a built section or a skill.
+  assert.match(opened.rows[1].body, /eligible for a skill section/);
+  assert.match(opened.rows[1].body, /read is in its declared tool list/);
+  assert.doesNotMatch(opened.rows[1].body, /appends a skill section built|wins a name collision/);
   // The returned list is not the Task's offered set, and the row never turns an empty list into ineligibility.
   assert.match(opened.rows[1].body, /offered set is not listed/);
   assert.doesNotMatch(opened.rows[1].body, /No skill can be offered/);

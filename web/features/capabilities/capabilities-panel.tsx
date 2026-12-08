@@ -239,7 +239,7 @@ function WorkerWide({ inventory }: { inventory: CapabilityInventory }) {
   );
 }
 
-function Inventory({ inventory, revision }: { inventory: CapabilityInventory; revision: string | null }) {
+function Inventory({ inventory, revision }: { inventory: CapabilityInventory; revision: string | null | undefined }) {
   const { conversation, tasks } = inventoryRows(inventory);
   const context: RowContext = { revision, skillCount: inventory.skills.length };
   const counts = `${conversation ? "1 conversation" : "no conversation"} · ${tasks.length} Task Blueprint${tasks.length === 1 ? "" : "s"}`;
@@ -515,8 +515,10 @@ export function CapabilitiesPanel() {
         {inventoryStatus || (inventoryLoading && !inventory ? "Loading capabilities…" : "")}
       </p>
 
-      {/* The inventory reads the bundle; it never writes it. A load failure leaves the editor below exactly as it was. */}
-      {inventory ? <Inventory inventory={inventory} revision={saved?.revision ?? null} /> : null}
+      {/* The inventory reads the bundle; it never writes it. A load failure leaves the editor below exactly as it was.
+          `saved` is absent until the Global context read answers, so an unread revision stays `undefined` - unknown to
+          this screen - instead of being passed on as `null`, which would claim no revision is saved. */}
+      {inventory ? <Inventory inventory={inventory} revision={saved?.revision} /> : null}
       {inventory ? <WorkerWide inventory={inventory} /> : null}
 
       <section aria-labelledby="global-context-heading" className="rounded-lg border bg-card p-4" data-testid="global-context">
