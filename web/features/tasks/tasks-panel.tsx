@@ -72,8 +72,10 @@ const SCOPE_BUTTON_CLASS =
 const LINK_BUTTON_CLASS =
   "rounded-sm text-left text-xs font-medium text-primary underline-offset-4 outline-none hover:underline focus-visible:ring-[3px] focus-visible:ring-ring/50";
 
-// How one read is applied. `paging` is a background poll extending pages the owner already loaded.
-type ListMode = { append: boolean; paging: boolean };
+// How one read is applied. `paging` is a background poll extending pages the owner already loaded, and `query` is the
+// query string that read answers: applied pages remember which query they belong to, so a poll can only extend pages that
+// answer the query on screen.
+type ListMode = { append: boolean; paging: boolean; query: string };
 type ListOutcome = { list: TaskList } | { error: unknown };
 
 export function TasksPanel({
@@ -81,7 +83,10 @@ export function TasksPanel({
 }: { initialTaskId?: string; visible?: boolean; events?: WorkspaceEventFeed } = {}) {
   const [active, setActive] = useState<TaskSummary[] | undefined>(undefined);
   const [history, setHistory] = useState<TaskSummary[] | undefined>(undefined);
-  const [historyCursor, setHistoryCursor] = useState<string | undefined>(undefined);
+  // The History cursor, and the query it was read with. A cursor answers exactly one query: while the query on screen is
+  // not its own, the control that would ask with it is not offered - so a query that changed while this pane was hidden
+  // needs no effect to clear anything, and no read may reuse the old cursor.
+  const [historyPage, setHistoryPage] = useState<{ query: string; cursor?: string } | undefined>(undefined);
   const [blueprints, setBlueprints] = useState<string[]>([]);
   const [listError, setListError] = useState("");
   const [loadingMore, setLoadingMore] = useState(false);
@@ -109,6 +114,9 @@ export function TasksPanel({
   const detailSeq = useRef(0);
   // Whether History holds appended pages, which a background poll must extend rather than replace.
   const paged = useRef(false);
+  // The query the pages in History were read with. A poll may only extend pages that answer the query on screen; pages from
+  // an older query are replaced, never merged, and their cursor is never reused.
+  const pagesQuery = useRef<string | undefined>(undefined);
   // The cursor the next page is asked from. It is a ref so appending does not change `loadTasks`' identity and re-trigger
   // the filter effect, which would replace the pages the owner just loaded.
   const cursorRef = useRef<string | undefined>(undefined);
@@ -273,7 +281,8 @@ export function TasksPanel({
           setHistory(undefined);
           paged.current = false;
           cursorRef.current = undefined;
-          setHistoryCursor(undefined);
+          pagesQuery.current = undefined;
+          setHistoryPage(undefined);
           // The detail has nothing left to read either. The pane stays open with the reason, as the legacy workspace does.
           if (selectedIdRef.current) {
             setDetail(undefined);
@@ -295,8 +304,9 @@ export function TasksPanel({
       if (!mode.paging) {
         // A merged poll keeps the cursor at the end of the loaded pages; its tail did not change.
         cursorRef.current = list.cursor;
-        setHistoryCursor(list.cursor);
+        setHistoryPage({ query: mode.query, cursor: list.cursor });
         paged.current = mode.append;
+        pagesQuery.current = mode.query;
       }
       setBlueprints(list.blueprints);
       // A blueprint that no longer exists would otherwise filter the ledger to nothing with no visible reason.
@@ -335,12 +345,21 @@ export function TasksPanel({
       // one gate every list read passes: the filter effect, the fallback tick, a stream invalidation and the reads a
       // receipt triggers. A session that is over passes it no more.
       if (!shownRef.current || ended) return false;
+      const query = queryFor();
+      // An append extends the pages it was offered for, and asks with their cursor. A query that changed under the control
+      // leaves nothing to extend: the read is refused rather than issued with a cursor the new query never had.
+      if (append && pagesQuery.current !== query) return false;
       const signal = readAbort.current?.signal;
       const seq = ++listSeq.current;
-      const mode: ListMode = { append, paging: !append && background && paged.current };
+      const mode: ListMode = {
+        append, query,
+        // A poll extends the loaded pages only while they answer the query on screen. A query that changed while this pane
+        // was hidden leaves older pages behind: this read replaces them instead of merging into them.
+        paging: !append && background && paged.current && pagesQuery.current === query,
+      };
       const cursor = append ? cursorRef.current : undefined;
       try {
-        const list = await requestTaskList(queryFor(cursor), { signal });
+        const list = await requestTaskList(append ? queryFor(cursor) : query, { signal });
         if (listSeq.current !== seq || signal?.aborted || !shownRef.current) return false;
         return (await applyList({ list }, mode)) !== false;
       } catch (error) {
@@ -362,19 +381,15 @@ export function TasksPanel({
     if (ended || !shownRef.current || !documentVisible()) return;
     const controller = new AbortController();
     const seq = ++listSeq.current;
-    // A page read answers the query it was asked with. The cursor of the previous query cannot be reused, so the control that
-    // would ask with it goes until this query's own first page answers.
-    paged.current = false;
-    cursorRef.current = undefined;
-    setHistoryCursor(undefined);
-    requestTaskList(queryFor(), { signal: controller.signal })
+    const query = queryFor();
+    requestTaskList(query, { signal: controller.signal })
       .then((list) => {
         if (listSeq.current !== seq || controller.signal.aborted || !shownRef.current) return;
-        applyList({ list }, { append: false, paging: false });
+        applyList({ list }, { append: false, paging: false, query });
       })
       .catch((error: unknown) => {
         if (listSeq.current !== seq || controller.signal.aborted || !shownRef.current) return;
-        applyList({ error }, { append: false, paging: false });
+        applyList({ error }, { append: false, paging: false, query });
       });
     return () => controller.abort();
   }, [applyList, ended, queryFor]);
@@ -480,14 +495,6 @@ export function TasksPanel({
     if (removed && focusedRow.current === id) rowFocusLost.current = true;
   }, []);
 
-  // The list's own Refresh is where Back goes when the row it names is gone, so it is where a vanished row leaves the
-  // keyboard too - and only when the removal really left focus on the body, so a rebuild never takes focus the owner kept.
-  useEffect(() => {
-    if (!rowFocusLost.current) return;
-    rowFocusLost.current = false;
-    if (document.activeElement === document.body) refreshRef.current?.focus();
-  }, [active, history]);
-
   const openTask = useCallback((id: string) => {
     if (!TASK_ID.test(id)) return;
     // Clicking the row that is already open keeps the detail it shows. Clearing it here would blank the pane and no read
@@ -572,7 +579,10 @@ export function TasksPanel({
   // rows, the pages and the selected detail belonged to a session this tab can no longer read with.
   const activeShown = ended ? undefined : active;
   const historyShown = ended ? undefined : history;
-  const historyCursorShown = ended ? undefined : historyCursor;
+  // The cursor on screen answers the query on screen. A query that changed - even while this pane was hidden - has no
+  // cursor to offer until its own first page answers, and a background poll may not merge into the pages of another query.
+  const listQuery = queryFor();
+  const historyCursorShown = ended ? undefined : historyPage?.query === listQuery ? historyPage.cursor : undefined;
   const detailShown = ended ? undefined : detail;
   const transcriptShown = ended ? [] : transcript;
 
@@ -584,6 +594,19 @@ export function TasksPanel({
     }),
     [activeBlueprint, activeShown, activeStatus, appliedActiveText]
   );
+
+  // The list's own Refresh is where Back goes when the row it names is gone, so it is where a vanished row leaves the
+  // keyboard too - and only when the removal really left focus nowhere deliberate, so a rebuild never takes focus the owner
+  // kept. It reads the rendered rows, not only the reads: a debounced Active filter drops a row without any list read, and
+  // the body (or a node that has left the document) is where that removal puts the keyboard.
+  useEffect(() => {
+    if (!rowFocusLost.current) return;
+    rowFocusLost.current = false;
+    const current = document.activeElement;
+    if (current === null || current === document.body || current === document.documentElement || !current.isConnected) {
+      refreshRef.current?.focus();
+    }
+  }, [activeRows, history]);
 
   // Whether the loaded result set still contains the selected row. The label waits for a list: "outside" before a page has
   // answered would be a claim about a read that has not happened.

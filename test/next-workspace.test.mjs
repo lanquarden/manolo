@@ -1092,7 +1092,7 @@ function tasksFixture({ delegated = false } = {}) {
       { name: 'read', status: 'error', output: 'No such file' },
     ],
   };
-  const reads = { lists: [], listPaths: [], details: [], live: [] };
+  const reads = { lists: [], listPaths: [], details: [], live: [], cancels: [] };
   const pageSize = 2;
   function handler(req, res) {
     const url = new URL(req.url, 'http://127.0.0.1');
@@ -1122,6 +1122,13 @@ function tasksFixture({ delegated = false } = {}) {
           ...(next < matching.length && { historyCursor: String(next) }),
           blueprints: [...new Set(state.history.flatMap(row => row.blueprint?.id ?? []))].sort(),
         };
+      } else if (req.method === 'POST' && /^\/v1\/tasks\/[0-9a-f]{32}\/cancel$/.test(path)) {
+        // The ledger's cancel: the tombstone the relay forwards, and the row it leaves terminal but not yet stopped.
+        const id = path.split('/')[3];
+        reads.cancels.push(id);
+        const task = state.active.find(row => row.id === id) ?? state.history.find(row => row.id === id);
+        if (task) Object.assign(task, { status: 'cancelled', abortPending: true });
+        payload = { taskId: id, abortPending: true };
       } else if (/^\/v1\/tasks\/[0-9a-f]{32}$/.test(path)) {
         const id = path.slice('/v1/tasks/'.length);
         const task = [...state.active, ...state.history].find(row => row.id === id);
@@ -1669,6 +1676,144 @@ test('Next Tasks names real states, shows recorded activity once, and drills in 
   await wait(`${cancelTask} === undefined`, 'a finished Task still offers Cancel');
   assert.equal(await run(`document.activeElement?.dataset?.taskHeading === 'true'`), true,
     'focus fell to the document body when Cancel left');
+  assert.deepEqual(security, []);
+});
+
+// The setup the round-two focus and query checks share: the Tasks fixture behind the real relay, one browser page on the
+// workspace, and the helpers their keyboard and typing steps need.
+async function tasksPage(t, fixture) {
+  const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
+  const { command, run, security } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  await command('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+  await command('Page.navigate', { url: `${base}/` });
+  const wait = async (js, label) => {
+    for (let attempt = 0; attempt < 240; attempt++) {
+      if (await run(js)) return;
+      await sleep(50);
+    }
+    assert.fail(label);
+  };
+  const key = async (type, name, code, virtualKeyCode) => command('Input.dispatchKeyEvent', {
+    type, key: name, code, windowsVirtualKeyCode: virtualKeyCode, nativeVirtualKeyCode: virtualKeyCode,
+    ...(type === 'keyDown' && { text: name.length === 1 ? name : '\r' }),
+  });
+  // Typing into the visible Search field without taking focus: the keyboard stays where the owner left it, which is the
+  // case under test.
+  const typeSearch = (value) => `(() => {
+    const input = document.querySelector('#tasks-panel input[type="search"]');
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setValue.call(input, ${JSON.stringify(value)});
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`;
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'workspace did not load');
+  return { command, run, security, wait, key, typeSearch };
+}
+
+const refreshButton = `document.querySelector('#tasks-panel button[aria-label="Refresh tasks"]')`;
+const activeRowOf = (id) => `document.querySelector('#tasks-panel [aria-label="Active tasks"] [data-task-id="${id}"]')`;
+const loadMoreHistory = `[...document.querySelectorAll('#tasks-panel button')].find(button => button.textContent.trim() === 'Load more history')`;
+
+// Round two of the reviewed detail. A control can leave the document while the keyboard is on it, and a query can change
+// while nobody is looking at the pane that owns it. Neither may end with focus on the document body, and neither may leave
+// the previous query's pages behind.
+test('a Cancel activated by the keyboard hands focus to the detail heading, not the document body', {
+  timeout: 90_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  const fixture = tasksFixture({ delegated: true });
+  const running = fixture.state.active[0];
+  const { run, wait, key, security } = await tasksPage(t, fixture);
+  await run(`document.querySelector('#tasks-tab').click()`);
+  await wait(`${activeRows}.length === 1`, 'the Active row did not load');
+  await run(`[...${activeRows}[0].querySelectorAll('button')].find(button => button.textContent.trim() === 'Summarize the lease').click()`);
+  await wait(`document.querySelector('#tasks-panel [data-task-heading]')?.textContent === 'Summarize the lease'`,
+    'the running Task did not open');
+  const cancelTask = `[...document.querySelectorAll('#tasks-panel button')].find(button => button.textContent.trim() === 'Cancel task')`;
+  await run(`${cancelTask}.focus()`);
+  assert.equal(await run(`document.activeElement === ${cancelTask}`), true, 'Cancel could not take focus');
+  // Enter is what activates the focused button: that click sets the disabled state - which blurs the button - and the
+  // tombstone the read applies then removes it. Neither step may leave the keyboard on the body.
+  await key('keyDown', 'Enter', 'Enter', 13);
+  await key('keyUp', 'Enter', 'Enter', 13);
+  await wait(`${cancelTask} === undefined`, 'the cancelled Task still offers Cancel');
+  assert.deepEqual(fixture.reads.cancels, [running.id], 'the keyboard did not activate Cancel');
+  await wait(`document.activeElement?.dataset?.taskHeading === 'true'`,
+    'focus fell to the document body when Cancel left after its own activation');
+  assert.deepEqual(security, []);
+});
+
+test('a debounced Active filter that removes the focused row hands focus to the list’s own Refresh', {
+  timeout: 90_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  const fixture = tasksFixture({ delegated: true });
+  // Three Active rows, so a title search can remove the row the keyboard is in while leaving rows behind it.
+  fixture.state.active.push(
+    { id: '9'.repeat(32), title: 'Archive the receipts', status: 'running', scheduled: false,
+      blueprint: { id: 'review' }, createdAt: '2026-01-07T08:00:00.000Z', progress: 'Filed two years' },
+    { id: 'd'.repeat(32), title: 'Reconcile the ledger', status: 'running', scheduled: false,
+      blueprint: { id: 'review' }, createdAt: '2026-01-07T09:00:00.000Z', progress: 'Checked the totals' },
+  );
+  const { run, wait, typeSearch, security } = await tasksPage(t, fixture);
+  await run(`document.querySelector('#tasks-tab').click()`);
+  await wait(`${activeRows}.length === 3`, 'the Active rows did not load');
+  const archive = activeRowOf('9'.repeat(32));
+  await run(`${rowTitle(archive)}.focus()`);
+  assert.equal(await run(`document.activeElement === ${rowTitle(archive)}`), true, 'the row title could not take focus');
+  const readsBeforeFilter = fixture.reads.lists.length;
+  // The filter is applied 250 ms after the last keystroke, and the list read itself never changes: only the filter's own
+  // application can notice that the row the keyboard is in has just left.
+  await run(typeSearch('lease'));
+  await wait(`${activeRows}.length === 1`, 'the debounced Active search did not remove the focused row');
+  assert.equal(await run(`${archive} === null`), true, 'the filtered-out row is still rendered');
+  // The hand-off is this filter's own doing. Waiting on the degraded 5 s fallback poll would land a read that rebuilds the
+  // list - and therefore an unrelated effect - so the budget here is one second, and no read may have landed at all.
+  let handedOn = false;
+  for (let attempt = 0; attempt < 20 && !handedOn; attempt++) {
+    handedOn = await run(`document.activeElement === ${refreshButton}`);
+    if (!handedOn) await sleep(50);
+  }
+  assert.equal(handedOn, true, 'focus fell to the document body when a debounced filter removed its row');
+  assert.equal(fixture.reads.lists.length, readsBeforeFilter, 'the hand-off must not depend on a list read');
+  assert.deepEqual(security, []);
+});
+
+test('a History query that changed behind the hidden pane drops the previous pages and cursor', {
+  timeout: 90_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  const fixture = tasksFixture({ delegated: true });
+  // Six History rows, two to a page: two pages are loaded while a third still sits behind a cursor, so "the old pages
+  // survived" and "the old cursor survived" are both observable afterwards.
+  fixture.state.history.push(
+    { id: 'e'.repeat(32), title: 'Draft the inventory list', status: 'done', scheduled: false,
+      createdAt: '2026-01-05T08:00:00.000Z', outcome: 'Drafted it.' },
+    { id: 'f'.repeat(32), title: 'File the tax return', status: 'failed', scheduled: false,
+      createdAt: '2026-01-06T08:00:00.000Z', failure: 'The form was rejected.' },
+  );
+  const { run, wait, typeSearch, security } = await tasksPage(t, fixture);
+  await run(`document.querySelector('#tasks-tab').click()`);
+  await wait(`${activeRows}.length === 1`, 'the Active row did not load');
+  await run(`${scopeButton('History')}.click()`);
+  await wait(`${historyRows}.length === 2`, 'the first History page did not load');
+  await run(`${loadMoreHistory}.click()`);
+  await wait(`${historyRows}.length === 4`, 'Load more history did not append the second page');
+  assert.equal(fixture.reads.lists.at(-1).cursor, '2');
+  const readsBeforeQueryChange = fixture.reads.lists.length;
+  // The owner types, then switches tab before the 250 ms debounce lands: the query changes while this pane is the one
+  // nobody is looking at, so its query effect is the only place that can drop what the previous query loaded.
+  await run(typeSearch('lease'));
+  await run(`document.querySelector('#chat-tab').click()`);
+  await sleep(400);
+  assert.equal(fixture.reads.lists.length, readsBeforeQueryChange, 'a hidden pane read a list after its query changed');
+  await run(`document.querySelector('#tasks-tab').click()`);
+  await wait(`${historyRows}.length === 1`, 'the hidden query change did not land as its own first page');
+  const historyText = await run(`document.querySelector('#tasks-panel [aria-label="Task history"]').innerText`);
+  assert.equal(historyText.includes('Old report'), false, 'the previous query’s pages survived the query change');
+  assert.equal(await run(`${loadMoreHistory} === undefined`), true, 'the previous query’s cursor survived the query change');
+  assert.equal(fixture.reads.lists.at(-1).text, 'lease', 'the read that landed is not the new query');
   assert.deepEqual(security, []);
 });
 

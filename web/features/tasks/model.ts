@@ -488,13 +488,19 @@ function absentActivityFor(task: TaskMetaTask): TaskActivity {
   return absentActivity("No outcome text recorded");
 }
 
-// The newest answer the ledger stamped as delivered. A detail carries its items; a list row does not, so this is a fact only
-// the detail's activity line can show.
+// The newest answer the owner gave. A detail's items are newest first (`taskTimeline` keeps that order), so this is the
+// item the Task is at: an older answer's delivery is history and never stands in for it.
+function newestAnswer(task: TaskMetaTask): TaskItem | undefined {
+  return task.items?.find((item) => item.status === "answered" || item.status === "declined");
+}
+
+// The newest answer, and only while the ledger's own `deliveredAt` stamp says the running Task actually received it. An
+// older delivery does not make the current answer delivered: when the newest answer carries no stamp, the Task is still
+// resuming and the cue names that stage. A list row carries no items, so this is a detail-only fact.
 function deliveredAnswer(task: TaskMetaTask): TaskItem | undefined {
   if (task.status !== "running") return undefined;
-  return task.items?.find(
-    (item) => (item.status === "answered" || item.status === "declined") && item.deliveredAt
-  );
+  const answer = newestAnswer(task);
+  return answer?.deliveredAt ? answer : undefined;
 }
 
 export function taskQuickActivity(task: TaskMetaTask): TaskActivity {
@@ -777,7 +783,7 @@ export function taskMetaLines(task: TaskMetaTask, { status = true }: { status?: 
 //   answered + running, stamped  → resumed
 //   anything newer               → nothing: the newer authoritative state is already on screen
 export function deliveryCue(task: TaskDetail): string | undefined {
-  const answered = task.items.find((item) => item.status === "answered" || item.status === "declined");
+  const answered = newestAnswer(task);
   // A newer open item is the state that matters; an older answer's delivery is history.
   if (!answered || task.activeItem?.status === "open") return undefined;
   // A block the owner has to read is the state on screen; a resume line beside it would only compete.

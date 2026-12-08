@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  deliveryCue,
   filterActiveTasks,
   parseTask,
   parseTaskDetail,
@@ -257,4 +258,36 @@ test("a recorded delivery leads the activity line ahead of the progress it resum
     id: TASK, title: "Prepare the preview", status: "queued", scheduled: false, input: "",
     items: [{ ...answered, deliveredAt: "2026-01-01T10:05:00.000Z" }],
   })).text, "Waiting for a worker");
+});
+
+// The answer the Task is at is its newest one. An older answer's delivery is history: it must not be reported as the
+// current resume while the newest answer is still waiting for the admission's own `deliveredAt` stamp. The precedence is
+// the approved one - blocker > owner item > delivery > schedule > progress - and an older delivery is not this resume.
+test("an older delivered answer never masks the unconfirmed current resume", () => {
+  const older = {
+    id: "b".repeat(32), kind: "question", title: "Which day?", status: "answered",
+    createdAt: "2026-01-01T09:00:00.000Z", respondedAt: "2026-01-01T10:00:00.000Z",
+    deliveredAt: "2026-01-01T10:05:00.000Z",
+  };
+  const current = {
+    id: "d".repeat(32), kind: "question", title: "Which hour?", status: "answered",
+    createdAt: "2026-01-01T12:00:00.000Z", respondedAt: "2026-01-01T12:30:00.000Z",
+  };
+  const task = (items, activeItem) => detail({
+    id: TASK, title: "Prepare the preview", status: "running", scheduled: false, input: "",
+    // Newest first, as the projection orders them: the current answer has no delivery stamp, the older one does.
+    items, activeItem, progress: [{ note: "Read one page", at: "2026-01-01T13:00:00.000Z" }],
+  });
+  const resuming = task([current, older], current);
+  assert.equal(taskQuickActivity(resuming).source, "progress",
+    "an older delivery must not stand in for the current resume");
+  assert.equal(deliveryCue(resuming), "Resuming — delivery not confirmed.",
+    "the unconfirmed current resume is what the cue has to name");
+
+  // Once the current answer carries the stamp, the delivery is the news again - the older item does not decide it either way.
+  const delivered = task([{ ...current, deliveredAt: "2026-01-01T12:35:00.000Z" }, older],
+    { ...current, deliveredAt: "2026-01-01T12:35:00.000Z" });
+  assert.deepEqual(taskQuickActivity(delivered),
+    { source: "delivery", label: "Resumed", text: "The answer was delivered to the running Task." });
+  assert.equal(deliveryCue(delivered), "Resumed: the answer was delivered to the running Task.");
 });

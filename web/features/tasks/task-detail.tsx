@@ -104,7 +104,9 @@ export function TaskDetailView({
   const [showAllTimeline, setShowAllTimeline] = useState(false);
   const timelineListRef = useRef<HTMLOListElement | null>(null);
   // Focus bookkeeping for the two controls this view removes while the keyboard may be on them: "Show more" disappears when
-  // it is pressed, and Cancel disappears when the Task turns out to be terminal.
+  // it is pressed, and Cancel disappears when the Task turns out to be terminal. The flag is set by focusing **or activating**
+  // Cancel and is not cleared by a blur: activating Cancel disables it, and the browser's blur for a disabled control is not
+  // the owner moving on.
   const returnToTimeline = useRef(false);
   const cancelHeldFocus = useRef(false);
   const terminal = task ? TASK_TERMINAL.has(task.status) : false;
@@ -147,7 +149,13 @@ export function TaskDetailView({
   useEffect(() => {
     if (!terminal || !cancelHeldFocus.current) return;
     cancelHeldFocus.current = false;
-    headingRef.current?.focus();
+    // The button, and the block that held it, are already out of the document: focus is on the body, on the root, or on a
+    // node that is no longer connected. Those are the ways this removal loses the keyboard. Focus the owner moved somewhere
+    // that is still on screen is theirs and is left alone.
+    const current = document.activeElement;
+    if (current === null || current === document.body || current === document.documentElement || !current.isConnected) {
+      headingRef.current?.focus();
+    }
   }, [headingRef, terminal]);
 
   return (
@@ -317,10 +325,12 @@ export function TaskDetailView({
           <Button
             className="max-[47rem]:h-[44px]"
             disabled={canceling}
-            onBlur={() => {
-              cancelHeldFocus.current = false;
+            onClick={() => {
+              // The activation itself is what removes this control, so it is what arms the focus hand-off below. `onBlur`
+              // cannot: the disabled state blurs the button on its way out, whether the owner used the keyboard or a mouse.
+              cancelHeldFocus.current = true;
+              onCancel();
             }}
-            onClick={onCancel}
             onFocus={() => {
               cancelHeldFocus.current = true;
             }}
