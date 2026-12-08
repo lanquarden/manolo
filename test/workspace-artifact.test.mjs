@@ -105,8 +105,8 @@ test('the reader refuses an export that would load code from another path', asyn
     ['/next-workspace/_next/static/chunks/x.js', /demo namespace \/next-workspace\//],
     ['/_next/static/chunks/x.js', /bare \/_next\/ path/],
     [`/workspace-next/${OTHER_REVISION}/_next/static/chunks/x.js`, /addresses revision b{40}/],
-    [`${namespace}/_next/static/chunks/missing.js`, /which is not a packaged \.js\/\.css asset/],
-    [`${namespace}/index.txt`, /which is not a packaged \.js\/\.css asset/],
+    [`${namespace}/_next/static/chunks/missing.js`, /which is not a packaged asset under _next\/static/],
+    [`${namespace}/index.txt`, /which is not a packaged asset under _next\/static/],
     ['_next/static/chunks/x.js', /is relative/],
   ];
   for (const [src, expected] of cases) {

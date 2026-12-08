@@ -1,10 +1,16 @@
 import type { Metadata, Viewport } from "next";
 import type { ReactNode } from "react";
+import iconPng from "../assets/manolo-icon.png";
 import "./globals.css";
 
 export const metadata: Metadata = {
   title: "Manolo · Next workspace",
   description: "The Manolo household workspace.",
+  // The tab icon is a bundled asset rather than a file at the export root. A packaged workspace ships only
+  // `index.html` and `_next/static/...`, so an icon outside that namespace is refused by both the export check and
+  // the artifact packager; importing it here lets the bundler emit it under `_next/static/media/`, which the
+  // revision-prefixed URL then reaches in either build.
+  icons: { icon: [{ url: iconPng.src, type: "image/png", sizes: "64x64" }] },
 };
 
 export const viewport: Viewport = {

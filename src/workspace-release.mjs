@@ -33,12 +33,23 @@ export const WORKSPACE_NEXT_LIMITS = Object.freeze({
 export const NEXT_WORKSPACE_LIMITS = WORKSPACE_NEXT_LIMITS;
 
 // Typed by extension, never sniffed: a Next export's chunks are JavaScript and its stylesheets are CSS, and nothing
-// else in a static export has any business being executable or cached on this route.
+// else in a static export has any business being executable or cached on this route. Raster images are the one addition,
+// because the page's own icon has to travel inside the artifact: a packaged workspace ships `index.html` and
+// `_next/static/**` and nothing else, so an icon left at the export root cannot be reached without widening this table.
+// SVG is deliberately absent. It is an image extension that can carry script, and a bundle is loaded by a worker and
+// served with `nosniff`; keeping the table to formats that cannot execute preserves the property that nothing in an
+// artifact is executable except the chunks the page itself loads.
 const NEXT_TYPES = Object.freeze({
   html: 'text/html; charset=utf-8',
   js: 'text/javascript; charset=utf-8',
   mjs: 'text/javascript; charset=utf-8',
   css: 'text/css; charset=utf-8',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  ico: 'image/x-icon',
 });
 const NEXT_ASSET_ROOT = '_next/static/';
 const NEXT_SEGMENT = /^[A-Za-z0-9._-]+$/;
@@ -52,8 +63,8 @@ const nextMessage = id => Buffer.from(`manolo-next-workspace-v2\n${id}\n`);
 const byName = (a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
 
 // `index.html` or `_next/static/` plus at least one path segment, ASCII only, with no empty, `.` or `..` segment and a
-// typed JS/CSS extension. A query string, percent escape, backslash, NUL or non-ASCII byte cannot survive this, so a
-// name is also safe as an object key, a manifest key and a URL path.
+// typed extension from the table above. A query string, percent escape, backslash, NUL or non-ASCII byte cannot survive
+// this, so a name is also safe as an object key, a manifest key and a URL path.
 function nextAssetName(name) {
   if (typeof name !== 'string' || name.length === 0 || Buffer.byteLength(name) > MAX_NAME_BYTES) return false;
   if (name === 'index.html') return true;
