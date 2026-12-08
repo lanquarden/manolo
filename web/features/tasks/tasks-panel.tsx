@@ -17,7 +17,7 @@
 // design's API changes A1-A3 and are not invented here.
 
 import { RefreshCwIcon } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { TaskDetailView } from "@/features/tasks/task-detail";
 import { TaskRow } from "@/features/tasks/task-row";
@@ -76,8 +76,9 @@ const LINK_BUTTON_CLASS =
 
 // How one read is applied. `paging` is a background poll extending pages the owner already loaded, and `query` is the
 // query string that read answers: applied pages remember which query they belong to, so a poll can only extend pages that
-// answer the query on screen.
-type ListMode = { append: boolean; paging: boolean; query: string };
+// answer the query on screen. `generation` is the query *transition* that read answers, so pages also remember which time
+// the owner asked for their query: A -> B -> A is one query string twice and two different answers.
+type ListMode = { append: boolean; paging: boolean; query: string; generation: number };
 type ListOutcome = { list: TaskList } | { error: unknown };
 
 export function TasksPanel({
@@ -87,8 +88,10 @@ export function TasksPanel({
   const [history, setHistory] = useState<TaskSummary[] | undefined>(undefined);
   // The History cursor, and the query it was read with. A cursor answers exactly one query: while the query on screen is
   // not its own, the control that would ask with it is not offered - so a query that changed while this pane was hidden
-  // needs no effect to clear anything, and no read may reuse the old cursor.
-  const [historyPage, setHistoryPage] = useState<{ query: string; cursor?: string } | undefined>(undefined);
+  // needs no effect to clear anything, and no read may reuse the old cursor. It also answers exactly one *transition* of
+  // that query (`generation` below): pages loaded before the owner asked for something else belong to the query they were
+  // read for, however the string comes back.
+  const [historyPage, setHistoryPage] = useState<{ query: string; generation: number; cursor?: string } | undefined>(undefined);
   const [blueprints, setBlueprints] = useState<string[]>([]);
   const [listError, setListError] = useState("");
   const [loadingMore, setLoadingMore] = useState(false);
@@ -119,6 +122,14 @@ export function TasksPanel({
   // The query the pages in History were read with. A poll may only extend pages that answer the query on screen; pages from
   // an older query are replaced, never merged, and their cursor is never reused.
   const pagesQuery = useRef<string | undefined>(undefined);
+  // Which transition of the query on screen this pane is on. A cursor is a position in one answer to one query, so it is
+  // only offered - and an append only issued - while the pages holding it were read for this transition. Without it,
+  // A -> B -> A with both first pages still in flight hands back the cursor A had before B, and its append outranks the
+  // fresh page. The count is state because the render decides what to offer; the ref is the same number for the reads
+  // dispatched from a handler or an effect, which must not change `loadTasks`' identity.
+  const [queryGeneration, setQueryGeneration] = useState(0);
+  const queryGenerationRef = useRef(0);
+  const pagesGeneration = useRef<number | undefined>(undefined);
   // The cursor the next page is asked from. It is a ref so appending does not change `loadTasks`' identity and re-trigger
   // the filter effect, which would replace the pages the owner just loaded.
   const cursorRef = useRef<string | undefined>(undefined);
@@ -321,9 +332,10 @@ export function TasksPanel({
       if (!mode.paging) {
         // A merged poll keeps the cursor at the end of the loaded pages; its tail did not change.
         cursorRef.current = list.cursor;
-        setHistoryPage({ query: mode.query, cursor: list.cursor });
+        setHistoryPage({ query: mode.query, generation: mode.generation, cursor: list.cursor });
         paged.current = mode.append;
         pagesQuery.current = mode.query;
+        pagesGeneration.current = mode.generation;
       }
       setBlueprints(list.blueprints);
       // A blueprint that no longer exists would otherwise filter the ledger to nothing with no visible reason.
@@ -364,15 +376,18 @@ export function TasksPanel({
       if (!shownRef.current || ended) return false;
       const query = queryFor();
       // An append extends the pages it was offered for, and asks with their cursor. A query that changed under the control
-      // leaves nothing to extend: the read is refused rather than issued with a cursor the new query never had.
-      if (append && pagesQuery.current !== query) return false;
+      // - or came back to what it was after an intervening one - leaves nothing to extend: the read is refused rather than
+      // issued with a cursor the query on screen never carried in this transition.
+      const generation = queryGenerationRef.current;
+      if (append && (pagesQuery.current !== query || pagesGeneration.current !== generation)) return false;
       const signal = readAbort.current?.signal;
       const seq = ++listSeq.current;
       const mode: ListMode = {
-        append, query,
-        // A poll extends the loaded pages only while they answer the query on screen. A query that changed while this pane
-        // was hidden leaves older pages behind: this read replaces them instead of merging into them.
-        paging: !append && background && paged.current && pagesQuery.current === query,
+        append, query, generation,
+        // A poll extends the loaded pages only while they answer the query on screen, in its current transition. A query
+        // that changed while this pane was hidden leaves older pages behind: this read replaces them, never merges into them.
+        paging: !append && background && paged.current && pagesQuery.current === query &&
+          pagesGeneration.current === generation,
       };
       const cursor = append ? cursorRef.current : undefined;
       try {
@@ -389,6 +404,16 @@ export function TasksPanel({
     [applyList, ended, queryFor]
   );
 
+  // One bump per transition of the query on screen, whether its read is issued here or on the pane's next entry. A layout
+  // effect, so the render that follows already knows the previous generation's cursor is not this transition's - and before
+  // the read effect below, so a read dispatched in the same commit answers the transition it is on. It reads nothing: a
+  // hidden pane still stops offering a cursor for a query it is not showing.
+  const listQuery = queryFor();
+  useLayoutEffect(() => {
+    queryGenerationRef.current += 1;
+    setQueryGeneration(queryGenerationRef.current);
+  }, [listQuery]);
+
   // One read on mount and one per History query change. Appends and background polls call `loadTasks` directly instead.
   // An Active filter change is not a History query change, so it never starts a read.
   useEffect(() => {
@@ -399,14 +424,17 @@ export function TasksPanel({
     const controller = new AbortController();
     const seq = ++listSeq.current;
     const query = queryFor();
+    // The transition this read answers, recorded at the moment it leaves: the pages it brings are this query's, as asked
+    // for now, and a later transition supersedes them without a second read having to land first.
+    const generation = queryGenerationRef.current;
     requestTaskList(query, { signal: controller.signal })
       .then((list) => {
         if (listSeq.current !== seq || controller.signal.aborted || !shownRef.current) return;
-        applyList({ list }, { append: false, paging: false, query });
+        applyList({ list }, { append: false, paging: false, query, generation });
       })
       .catch((error: unknown) => {
         if (listSeq.current !== seq || controller.signal.aborted || !shownRef.current) return;
-        applyList({ error }, { append: false, paging: false, query });
+        applyList({ error }, { append: false, paging: false, query, generation });
       });
     return () => controller.abort();
   }, [applyList, ended, queryFor]);
@@ -596,10 +624,13 @@ export function TasksPanel({
   // rows, the pages and the selected detail belonged to a session this tab can no longer read with.
   const activeShown = ended ? undefined : active;
   const historyShown = ended ? undefined : history;
-  // The cursor on screen answers the query on screen. A query that changed - even while this pane was hidden - has no
-  // cursor to offer until its own first page answers, and a background poll may not merge into the pages of another query.
-  const listQuery = queryFor();
-  const historyCursorShown = ended ? undefined : historyPage?.query === listQuery ? historyPage.cursor : undefined;
+  // The cursor on screen answers the query on screen, in the transition it was asked for. A query that changed - even while
+  // this pane was hidden, and even back to what it was - has no cursor to offer until its own first page answers, and a
+  // background poll may not merge into the pages of another query.
+  const historyCursorShown = ended || !historyPage || historyPage.query !== listQuery ||
+    historyPage.generation !== queryGeneration
+    ? undefined
+    : historyPage.cursor;
   const detailShown = ended ? undefined : detail;
   const transcriptShown = ended ? [] : transcript;
 

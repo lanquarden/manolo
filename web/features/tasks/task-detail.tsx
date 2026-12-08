@@ -104,12 +104,16 @@ export function TaskDetailView({
   const executionHeadingId = useId();
   const [showAllTimeline, setShowAllTimeline] = useState(false);
   const timelineListRef = useRef<HTMLOListElement | null>(null);
-  // Focus bookkeeping for the two controls this view removes while the keyboard may be on them: "Show more" disappears when
-  // it is pressed, and Cancel disappears when the Task turns out to be terminal. The flag is set by focusing **or activating**
-  // Cancel and is not cleared by a blur: activating Cancel disables it, and the browser's blur for a disabled control is not
-  // the owner moving on.
+  // Focus bookkeeping for the controls this view removes or disables while the keyboard may be on them: "Show more"
+  // disappears when it is pressed, Cancel is disabled while its POST is in flight and disappears when the Task turns out to
+  // be terminal. The flag is set by focusing **or activating** Cancel and is not cleared by a blur: the browser's blur for a
+  // control it disables is not the owner moving on.
   const returnToTimeline = useRef(false);
   const cancelHeldFocus = useRef(false);
+  // Where the keyboard was deliberately put while Cancel was pending, if it had to be put anywhere. Both the disable at the
+  // start of the POST and a refusal that re-enables the same control are answered from this one record.
+  const cancelPendingTarget = useRef<HTMLElement | null>(null);
+  const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
   const terminal = task ? TASK_TERMINAL.has(task.status) : false;
   const active = task?.activeItem;
   // The same review the Inbox card holds, from the workspace's one record: this item's general note and numbered notes are
@@ -147,6 +151,41 @@ export function TaskDetailView({
     returnToTimeline.current = false;
     timelineListRef.current?.focus();
   }, [showAllTimeline]);
+
+  // A Cancel whose POST is pending: the button is disabled, and the browser takes the focus off a control it disables - on
+  // its own schedule, so the blur can land a frame *after* the disable. The keyboard is moved to the heading, where this
+  // detail's tab order starts, and stays there while the POST is in flight; moving it in the same task as the disable is
+  // what keeps the deferred blur from dropping it on the body. Focus the owner has taken somewhere else is theirs: it is
+  // only moved when the disable is what holds or loses it - the disabled button itself, the body, the root, or a node that
+  // has left the document.
+  useEffect(() => {
+    if (!canceling || !cancelHeldFocus.current) return;
+    const current = document.activeElement;
+    const heldByTheDisable = current === null || current === cancelButtonRef.current || current === document.body ||
+      current === document.documentElement || !current.isConnected;
+    if (!heldByTheDisable) {
+      cancelPendingTarget.current = null;
+      cancelHeldFocus.current = false;
+      return;
+    }
+    headingRef.current?.focus();
+    cancelPendingTarget.current = headingRef.current;
+  }, [canceling, headingRef]);
+
+  // The refusal re-enables the very same control without settling anything. The deliberate target is that control: the
+  // keyboard goes back to it once it is usable again, unless the owner has moved it themselves in the meantime.
+  useEffect(() => {
+    if (canceling || cancelPendingTarget.current === null) return;
+    const target = cancelPendingTarget.current;
+    cancelPendingTarget.current = null;
+    cancelHeldFocus.current = false;
+    const current = document.activeElement;
+    const lost = current === null || current === document.body || current === document.documentElement ||
+      !current.isConnected;
+    // `lost` also covers a move the owner made that removed the node they moved to. Either way the one control that came
+    // back is a better place to continue from than the document body.
+    if (current === target || lost) cancelButtonRef.current?.focus();
+  }, [canceling]);
 
   useEffect(() => {
     if (!terminal || !cancelHeldFocus.current) return;
@@ -346,6 +385,7 @@ export function TaskDetailView({
             onFocus={() => {
               cancelHeldFocus.current = true;
             }}
+            ref={cancelButtonRef}
             size="sm"
             type="button"
             variant="outline"

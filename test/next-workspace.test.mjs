@@ -1095,6 +1095,9 @@ function tasksFixture({ delegated = false } = {}) {
     ],
   };
   const reads = { lists: [], listPaths: [], details: [], live: [], cancels: [] };
+  // A cancel the worker refuses after a delay, without the ledger recording anything: the shape the detail has to survive
+  // while the POST is on its way and after it comes back refused. One refusal, then the route is normal again.
+  const fail = { cancel: undefined };
   const pageSize = 2;
   function handler(req, res) {
     const url = new URL(req.url, 'http://127.0.0.1');
@@ -1128,6 +1131,16 @@ function tasksFixture({ delegated = false } = {}) {
         // The ledger's cancel: the tombstone the relay forwards, and the row it leaves terminal but not yet stopped.
         const id = path.split('/')[3];
         reads.cancels.push(id);
+        const refusal = fail.cancel;
+        if (refusal) {
+          fail.cancel = undefined;
+          // Nothing is recorded: the answer is the refusal and the Task is exactly as it was.
+          setTimeout(() => {
+            res.writeHead(refusal.status ?? 409, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: 'conflict', message: 'This task already moved on.' }));
+          }, refusal.delayMs ?? 0);
+          return;
+        }
         const task = state.active.find(row => row.id === id) ?? state.history.find(row => row.id === id);
         if (task) Object.assign(task, { status: 'cancelled', abortPending: true });
         payload = { taskId: id, abortPending: true };
@@ -1154,7 +1167,7 @@ function tasksFixture({ delegated = false } = {}) {
     res.writeHead(payload ? 200 : 404, { 'content-type': 'application/json' });
     res.end(JSON.stringify(payload ?? { error: 'not_found' }));
   }
-  return { state, reads, handler };
+  return { state, reads, fail, handler };
 }
 
 const scopeButton = (name) =>
@@ -1685,7 +1698,7 @@ test('Next Tasks names real states, shows recorded activity once, and drills in 
 // workspace, and the helpers their keyboard and typing steps need.
 async function tasksPage(t, fixture) {
   const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
-  const { command, run, security } = await workspaceChromium(t);
+  const { command, run, security, intercept, sessionId } = await workspaceChromium(t);
   await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
   await command('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
   await command('Page.navigate', { url: `${base}/` });
@@ -1710,7 +1723,7 @@ async function tasksPage(t, fixture) {
     return true;
   })()`;
   await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'workspace did not load');
-  return { command, run, security, wait, key, typeSearch };
+  return { command, run, security, wait, key, typeSearch, intercept, sessionId };
 }
 
 const refreshButton = `document.querySelector('#tasks-panel button[aria-label="Refresh tasks"]')`;
@@ -1816,6 +1829,149 @@ test('a History query that changed behind the hidden pane drops the previous pag
   assert.equal(historyText.includes('Old report'), false, 'the previous query’s pages survived the query change');
   assert.equal(await run(`${loadMoreHistory} === undefined`), true, 'the previous query’s cursor survived the query change');
   assert.equal(fixture.reads.lists.at(-1).text, 'lease', 'the read that landed is not the new query');
+  assert.deepEqual(security, []);
+});
+
+// Round three of the reviewed detail. Two verified blockers: a Cancel whose POST is slow or refused leaves the keyboard on
+// the document body, and a History query that goes A -> B -> A while both first pages are still in flight hands the old
+// cursor back. Both are reproduced with a held/delayed answer, because neither is visible without one.
+test('a slow or refused Cancel keeps the keyboard on a connected control, and never takes focus the owner moved', {
+  timeout: 90_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  const fixture = tasksFixture({ delegated: true });
+  const running = fixture.state.active[0];
+  const { run, wait, key, security } = await tasksPage(t, fixture);
+  await run(`document.querySelector('#tasks-tab').click()`);
+  await wait(`${activeRows}.length === 1`, 'the Active row did not load');
+  await run(`${rowTitle(`${activeRows}[0]`)}.click()`);
+  await wait(`document.querySelector('#tasks-panel [data-task-heading]')?.textContent === 'Summarize the lease'`,
+    'the running Task did not open');
+  const cancelTask = `[...document.querySelectorAll('#tasks-panel button')].find(button => button.textContent.trim() === 'Cancel task')`;
+  const heading = `document.querySelector('#tasks-panel [data-task-heading]')`;
+  const active = `(() => {
+    const node = document.activeElement;
+    if (!node) return 'none';
+    if (node === document.body) return 'body';
+    if (node === document.documentElement) return 'html';
+    return node.dataset.taskHeading === 'true'
+      ? 'heading'
+      : (node.textContent ?? '').trim() || node.getAttribute('aria-label') || node.tagName;
+  })()`;
+
+  // 1. The POST is held for 1.2 s and then refused with a 409. The disable is what blurs the activated button, so the
+  //    keyboard must already be somewhere connected while it is pending - and it must still be there a third of a second
+  //    later, not only at the instant of the blur.
+  fixture.fail.cancel = { status: 409, delayMs: 1200 };
+  await run(`${cancelTask}.focus()`);
+  assert.equal(await run(`document.activeElement === ${cancelTask}`), true, 'Cancel could not take focus');
+  await key('keyDown', 'Enter', 'Enter', 13);
+  await key('keyUp', 'Enter', 'Enter', 13);
+  for (let attempt = 0; attempt < 100 && fixture.reads.cancels.length === 0; attempt++) await sleep(25);
+  assert.deepEqual(fixture.reads.cancels, [running.id], 'the keyboard did not activate Cancel');
+  await wait(`Boolean(${cancelTask}?.disabled)`, 'the pending Cancel is not disabled');
+  assert.equal(await run(active), 'heading',
+    'a pending Cancel left the keyboard on the disabled button or the document body');
+  await sleep(350);
+  assert.equal(await run(active), 'heading', 'the pending Cancel dropped the keyboard while its POST was in flight');
+
+  // 2. The refusal re-enables the same control. The deliberate target is the control the owner was on: it is back, and the
+  //    keyboard goes back to it rather than being left on the heading.
+  await wait(`Boolean(${cancelTask}) && !(${cancelTask}).disabled`, 'the refused Cancel never re-enabled');
+  for (let attempt = 0; attempt < 40 && (await run(`document.activeElement === ${cancelTask}`)) === false; attempt++) {
+    await sleep(25);
+  }
+  assert.equal(await run(`document.activeElement === ${cancelTask}`), true,
+    'a refused Cancel left the keyboard somewhere other than the control that came back');
+
+  // 3. The owner moves while the POST is in flight. Focus they placed themselves is theirs: the refusal must not take it
+  //    back, and nothing may put it on the document body either.
+  fixture.fail.cancel = { status: 409, delayMs: 900 };
+  await run(`${cancelTask}.focus()`);
+  await key('keyDown', 'Enter', 'Enter', 13);
+  await key('keyUp', 'Enter', 'Enter', 13);
+  for (let attempt = 0; attempt < 100 && fixture.reads.cancels.length === 1; attempt++) await sleep(25);
+  assert.equal(fixture.reads.cancels.length, 2, 'the second Cancel was not activated');
+  await wait(`Boolean(${cancelTask}?.disabled)`, 'the second pending Cancel is not disabled');
+  await run(`${refreshButton}.focus()`);
+  assert.equal(await run(`document.activeElement === ${refreshButton}`), true, 'the owner could not move focus to Refresh');
+  await wait(`!(${cancelTask}).disabled`, 'the second refused Cancel never re-enabled');
+  await sleep(200);
+  assert.equal(await run(`document.activeElement === ${refreshButton}`), true,
+    'a refusal took the focus the owner had deliberately moved');
+
+  // 4. A Cancel that is accepted still ends on the heading, where the detail's tab order starts.
+  await run(`document.querySelector('#tasks-tab').scrollIntoView()`);
+  await run(`${cancelTask}.focus()`);
+  await key('keyDown', 'Enter', 'Enter', 13);
+  await key('keyUp', 'Enter', 'Enter', 13);
+  await wait(`${cancelTask} === undefined`, 'the cancelled Task still offers Cancel');
+  assert.deepEqual(fixture.reads.cancels, [running.id, running.id, running.id], 'the third Cancel was not the accepting one');
+  await wait(`document.activeElement?.dataset?.taskHeading === 'true'`,
+    'an accepted Cancel left the keyboard on the document body');
+  assert.deepEqual(security, []);
+});
+
+test('a History query that returns to its own text while both first pages are held does not revive the old cursor', {
+  timeout: 90_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  const fixture = tasksFixture({ delegated: true });
+  // Six History rows, two to a page: two pages are loaded before the query moves, so the cursor the transition invalidates
+  // is a real one that would append a real, stale range.
+  fixture.state.history.push(
+    { id: 'e'.repeat(32), title: 'Draft the inventory list', status: 'done', scheduled: false,
+      createdAt: '2026-01-05T08:00:00.000Z', outcome: 'Drafted it.' },
+    { id: 'f'.repeat(32), title: 'File the tax return', status: 'failed', scheduled: false,
+      createdAt: '2026-01-06T08:00:00.000Z', failure: 'The form was rejected.' },
+  );
+  const { command, run, wait, typeSearch, intercept, sessionId, security } = await tasksPage(t, fixture);
+  await run(`document.querySelector('#tasks-tab').click()`);
+  await wait(`${activeRows}.length === 1`, 'the Active row did not load');
+  await run(`${scopeButton('History')}.click()`);
+  await wait(`${historyRows}.length === 2`, 'the first History page did not load');
+  await run(`${loadMoreHistory}.click()`);
+  await wait(`${historyRows}.length === 4`, 'Load more history did not append the second page');
+  assert.equal(fixture.reads.lists.at(-1).cursor, '2', 'the second page was not asked for from the cursor it extends');
+  const readsBefore = fixture.reads.lists.length;
+
+  // Every list read from here is held: the owner types one query, then clears it back to the query whose pages are loaded,
+  // and neither first page has answered when the second is asked for.
+  const tap = await intercept(sessionId, command, { urlPattern: '*agent-workspace/v2/tasks*', hold: 4 });
+  await run(typeSearch('lease'));
+  for (let attempt = 0; attempt < 100 && tap.paused.length < 1; attempt++) await sleep(25);
+  assert.equal(tap.paused.length, 1, 'the changed query issued no first-page read');
+  await run(typeSearch(''));
+  for (let attempt = 0; attempt < 100 && tap.paused.length < 2; attempt++) await sleep(25);
+  assert.equal(tap.paused.length, 2, 'the query that returned issued no first-page read of its own');
+
+  // The pages on screen belong to the generation before both transitions. Their cursor answers a query this pane no longer
+  // holds, even though the query string is the one it started with, so it is not offered - and no append is issued.
+  assert.equal(await run(`${loadMoreHistory} === undefined`), true,
+    'a transitioned query handed its previous generation’s cursor back to Load more history');
+  assert.equal(fixture.reads.lists.length, readsBefore, 'a held transition issued a read of its own');
+  assert.equal(fixture.reads.lists.filter(query => query.cursor).length, 1,
+    'a stale cursor was used for another page while the new first page was in flight');
+
+  // The fresh first page of the query on screen lands as its own first page: not appended to, and not superseded by, the
+  // two pages the pane was still showing from before the transition.
+  // Only the read for the query on screen is still alive: the one it superseded was aborted by the panel when the query
+  // moved on, which is why releasing it is not part of this step.
+  const fresh = tap.paused.at(-1);
+  assert.equal(new URL(fresh.request.url).searchParams.get('text'), null,
+    'the read still in flight is not the query on screen');
+  await tap.release(fresh);
+  await wait(`${historyRows}.length === 2`, 'the fresh first page did not replace the previous generation’s pages');
+  await wait(`Boolean(${loadMoreHistory})`, 'the fresh first page did not offer its own cursor');
+  // Nothing is held from here: the append below is the owner's ordinary Load more on the query on screen.
+  await tap.stop();
+  // A genuine append from that generation still works, and asks from the cursor the fresh page carried.
+  await run(`${loadMoreHistory}.click()`);
+  await wait(`${historyRows}.length === 4`, 'a current append did not extend the fresh first page');
+  assert.equal(fixture.reads.lists.at(-1).cursor, '2', 'a current append did not use the fresh cursor');
+  assert.equal(fixture.reads.lists.at(-1).text, undefined, 'the append asked a query the pane does not show');
+  const titles = await run(`[...${historyRows}].map(row => row.innerText)`);
+  assert.equal(new Set(titles).size, titles.length, 'an append repeated a row the first page already showed');
   assert.deepEqual(security, []);
 });
 
@@ -2381,9 +2537,15 @@ test('the Task detail hosts the same review surface, and one submit closes it in
   assert.equal(await run(`document.querySelectorAll('#tasks-panel [data-comment]').length`), 1);
   assert.equal(await run(`document.querySelector('#tasks-panel [data-decision-bar] textarea').value`), '');
   // The detail's own parts are untouched: the title, the progress notes and the transcript.
-  assert.match(await run(`document.querySelector('#tasks-panel h2').textContent`), /Checkout review/);
+  // The redesign renders the list before the detail in the same pane, so the detail's own title is named by its heading
+  // attribute rather than by being the pane's first `h2`.
+  assert.match(await run(`document.querySelector('#tasks-panel [data-task-heading]').textContent`), /Checkout review/);
   assert.match(await run(`document.querySelector('#tasks-panel').innerText`), /Progress/);
-  assert.match(await run(`document.querySelector('#tasks-panel').innerText`), /I compared the frames\./);
+  // The redesign keeps the transcript inside the one Execution disclosure (the design's single expandable summary), so the
+  // detail still shows it once that disclosure is opened - and opening it is the one read it takes.
+  await run(`document.querySelector('#tasks-panel details[data-execution] > summary').click()`);
+  await wait(`document.querySelector('#tasks-panel').innerText.includes('I compared the frames.')`,
+    'the detail lost the Task transcript');
 
   // 3. One more comment, written in the detail, joins the same review: the Inbox would show two.
   await wait(`Boolean(document.querySelector('#tasks-panel [data-comment-add="body:2"]'))`, 'the detail rail control for the list');
