@@ -81,6 +81,10 @@ jobs:
           # receipt is verified rather than replayed, owner state survives a dirty refresh and an epoch reset, the relay's
           # caps are refusals, and a revoked cookie ends exactly its own stream.
           MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test --test-timeout=300000 test/workspace-freshness-evidence.test.mjs
+          # The capability inventory as the owner sees it: every Blueprint row, its provenance labels, the native
+          # disclosure opened and closed by real key events, no horizontal overflow at 390 px, and the Global context
+          # editor's save/restore/conflict still behaving exactly as before. Synthetic fixtures only.
+          MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test --test-timeout=180000 test/capabilities-inventory-browser.test.mjs
 
       # A packaged build, not the demo one: the assets are named by this commit. `npm run build` also runs
       # `scripts/check-static-export.mjs`, which fails the build if the page addresses anything outside

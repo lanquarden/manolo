@@ -1038,48 +1038,55 @@ function capabilityInventory(value) {
     const list = value[key];
     return Array.isArray(list) ? list.slice(0, limit).map(project).filter(Boolean) : [];
   };
+  // The catalog for creating work, forwarded as the worker filtered it. The limit is the validated configured maximum
+  // for both Blueprint formats, so this projection can never hide a row that create_task still accepts. `tools` stays
+  // absent when the worker omitted the detail, and stays `null` when the Blueprint uses the worker's default set.
+  //
+  // One row shape serves the catalog and the conversation Blueprint: the conversation row is prompt context for Chat and
+  // is never a Task target, so it is forwarded on its own top-level field and never inside `blueprints`.
+  const blueprintRow = item => {
+    if (typeof item?.id !== 'string') return undefined;
+    const profile = item.profile && typeof item.profile === 'object' && typeof item.profile.id === 'string'
+      ? {
+        id: item.profile.id.slice(0, 64),
+        ...(text(item.profile, 'model', 128) !== undefined && { model: text(item.profile, 'model', 128) }),
+        ...(THINKING_LEVELS.includes(item.profile.thinkingLevel) && { thinkingLevel: item.profile.thinkingLevel }),
+      } : undefined;
+    const repository = item.repository && typeof item.repository === 'object' && typeof item.repository.name === 'string'
+      ? { name: item.repository.name.slice(0, 64), base: text(item.repository, 'base', 128) ?? '' } : undefined;
+    const files = Array.isArray(item.files) ? item.files.slice(0, 8).flatMap(file =>
+      typeof file?.path === 'string'
+        ? [{ path: file.path.slice(0, 256), bytes: Number.isSafeInteger(file.bytes) && file.bytes >= 0 ? file.bytes : 0 }]
+        : []) : undefined;
+    const tools = Array.isArray(item.tools)
+      ? item.tools.slice(0, 64).flatMap(tool => typeof tool === 'string' ? [tool.slice(0, 64)] : []) : item.tools;
+    return {
+      id: item.id.slice(0, 64),
+      ...(item.role === 'task' || item.role === 'conversation' ? { role: item.role } : {}),
+      ...(item.globalContext === true && { globalContext: true }),
+      ...(text(item, 'description', 200) !== undefined && { description: text(item, 'description', 200) }),
+      ...(profile && { profile }),
+      ...(tools === null && { tools: null }),
+      ...(Array.isArray(tools) && { tools }),
+      ...(files !== undefined && { files }),
+      ...(repository && { repository }),
+    };
+  };
+  const conversation = value.conversation && typeof value.conversation === 'object' && !Array.isArray(value.conversation)
+    ? blueprintRow(value.conversation) : undefined;
   return {
     agent: {
       id: agent.id.slice(0, 128),
       instructions: agent.instructions.slice(0, 4000),
       ...(typeof agent.workSessionRules === 'string' && { workSessionRules: agent.workSessionRules.slice(0, 4000) }),
     },
+    ...(conversation && { conversation }),
     tools: rows('tools', item => typeof item?.name === 'string' && {
       name: item.name.slice(0, 64),
       ...(text(item, 'description', 200) !== undefined && { description: text(item, 'description', 200) }),
       ...(text(item, 'source', 64) !== undefined && { source: text(item, 'source', 64) }),
     }, 128),
-    // The catalog for creating work, forwarded as the worker filtered it. The limit is the validated configured maximum
-    // for both Blueprint formats, so this projection can never hide a row that create_task still accepts. `tools` stays
-    // absent when the worker omitted the detail, and stays `null` when the Blueprint uses the worker's default set.
-    blueprints: rows('blueprints', item => {
-      if (typeof item?.id !== 'string') return undefined;
-      const profile = item.profile && typeof item.profile === 'object' && typeof item.profile.id === 'string'
-        ? {
-          id: item.profile.id.slice(0, 64),
-          ...(text(item.profile, 'model', 128) !== undefined && { model: text(item.profile, 'model', 128) }),
-          ...(THINKING_LEVELS.includes(item.profile.thinkingLevel) && { thinkingLevel: item.profile.thinkingLevel }),
-        } : undefined;
-      const repository = item.repository && typeof item.repository === 'object' && typeof item.repository.name === 'string'
-        ? { name: item.repository.name.slice(0, 64), base: text(item.repository, 'base', 128) ?? '' } : undefined;
-      const files = Array.isArray(item.files) ? item.files.slice(0, 8).flatMap(file =>
-        typeof file?.path === 'string'
-          ? [{ path: file.path.slice(0, 256), bytes: Number.isSafeInteger(file.bytes) && file.bytes >= 0 ? file.bytes : 0 }]
-          : []) : undefined;
-      const tools = Array.isArray(item.tools)
-        ? item.tools.slice(0, 64).flatMap(tool => typeof tool === 'string' ? [tool.slice(0, 64)] : []) : item.tools;
-      return {
-        id: item.id.slice(0, 64),
-        ...(item.role === 'task' || item.role === 'conversation' ? { role: item.role } : {}),
-        ...(item.globalContext === true && { globalContext: true }),
-        ...(text(item, 'description', 200) !== undefined && { description: text(item, 'description', 200) }),
-        ...(profile && { profile }),
-        ...(tools === null && { tools: null }),
-        ...(Array.isArray(tools) && { tools }),
-        ...(files !== undefined && { files }),
-        ...(repository && { repository }),
-      };
-    }, TASK_CATALOG_LIMIT),
+    blueprints: rows('blueprints', blueprintRow, TASK_CATALOG_LIMIT),
     profiles: optionalRows('profiles', item => typeof item?.id === 'string' && {
       id: item.id.slice(0, 64),
       ...(text(item, 'description', 200) !== undefined && { description: text(item, 'description', 200) }),

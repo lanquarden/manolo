@@ -209,10 +209,14 @@ test('the relay forwards capabilities for the owner and reports a stopped worker
   const bundles = join(root, 'bundles');
   await mkdir(bundles, { recursive: true });
   await writeFile(join(bundles, 'IDENTITY.md'), 'Task identity.\n');
+  await writeFile(join(bundles, 'CHAT.md'), 'Chat identity.\n');
   await writeFile(join(bundles, 'manifest.json'), JSON.stringify({
     version: 1,
     profiles: { fast: { description: 'Fast alias', model: 'fixture-fast', thinkingLevel: 'low' } },
     blueprints: {
+      chat: {
+        description: 'Main Chat conversation', role: 'conversation', profile: 'fast', files: ['CHAT.md'], tools: ['read'],
+      },
       general: { description: 'Generic Task', role: 'task', profile: 'fast', files: ['IDENTITY.md'], tools: ['report_progress', 'post_inbox', 'finish'] },
     },
   }));
@@ -249,6 +253,12 @@ test('the relay forwards capabilities for the owner and reports a stopped worker
   })).json();
   assert.deepEqual(body.profiles, workerInventory.profiles);
   assert.deepEqual(body.blueprints, workerInventory.blueprints);
+  // The conversation Blueprint is prompt context, not a Task target: it rides on its own field, and every advertised
+  // catalog row is still a Task the worker accepts.
+  assert.deepEqual(body.conversation, workerInventory.conversation);
+  assert.equal(body.conversation.id, 'chat');
+  assert.equal(body.conversation.role, 'conversation');
+  assert.deepEqual(body.blueprints.map(blueprint => blueprint.role), ['task']);
   assert.deepEqual(body.profiles.map(profile => [profile.id, profile.model, profile.thinkingLevel]),
     [['fast', 'manolo-fixture/fixture-fast', 'low']]);
   assert.deepEqual(body.blueprints.map(blueprint => [blueprint.id, blueprint.profile]),
@@ -552,5 +562,127 @@ test('the byte budget keeps every Blueprint id and omits expanded detail instead
   assert.ok(result.blueprints.every(blueprint => blueprint.tools === undefined),
     'omitted detail stays distinguishable from an empty tool list');
   assert.equal(JSON.stringify(result).includes('part-0.md'), false);
+  assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 8192);
+});
+
+test('the conversation Blueprint is one top-level row, never a catalog row and never a Task target', async t => {
+  const root = await temp(t);
+  await mkdir(join(root, '.git'), { recursive: true });
+  const chatText = '# Chat\n\nYou are the Conversation.\n';
+  const taskText = '# Task\n\nYou are the Task.\n';
+  await writeFile(join(root, 'CHAT.md'), chatText);
+  await writeFile(join(root, 'TASK.md'), taskText);
+  await writeFile(join(root, 'manifest.json'), JSON.stringify({
+    version: 1,
+    profiles: {
+      chat: { description: 'Conversation', provider: 'model-proxy', model: 'chat-model' },
+      standard: { description: 'Default', provider: 'model-proxy', model: 'task-model', thinkingLevel: 'medium' },
+      unreachable: { description: 'Not served here', provider: 'model-proxy', model: 'absent-model' },
+    },
+    repositories: { manolo: { remote: '/srv/private/git/manolo.git', base: 'main', handoff: '/srv/private/git/handoff.git' } },
+    blueprints: {
+      conversation: { description: 'Main Chat', role: 'conversation', profile: 'chat', files: ['CHAT.md'], tools: ['read'] },
+      general: {
+        description: 'Generic Task', role: 'task', profile: 'standard', repository: 'manolo',
+        files: ['TASK.md'], tools: ['read', 'report_progress', 'post_inbox', 'finish'],
+      },
+      // A row this worker cannot reach is dropped from the catalog, which is why no advertised Task row ever carries
+      // manifest text in place of a resolved model.
+      ghost: {
+        description: 'Unreachable profile', role: 'task', profile: 'unreachable', files: ['TASK.md'],
+        tools: ['report_progress', 'post_inbox', 'finish'],
+      },
+    },
+  }));
+  const loaded = loadWorkBlueprints(undefined, { dir: root });
+  // The worker resolves profiles against the catalog it can actually reach; `unreachable` is not in it.
+  const profiles = new Map([...loaded.profiles]
+    .filter(([, profile]) => profile.model !== 'absent-model')
+    .map(([id, profile]) => [id, {
+      id, description: profile.description,
+      model: { provider: profile.provider ?? 'model-proxy', modelId: profile.model }, thinkingLevel: profile.thinkingLevel,
+    }]));
+  const taskBlueprints = new Map([...loaded.blueprints].filter(([, blueprint]) =>
+    blueprint.role !== 'conversation' && (!blueprint.profile || profiles.has(blueprint.profile.id))));
+  const result = await readCapabilities({
+    workspaceDir: root, registry: fakeRegistry([]), cfg: { agentId: 'primary', instructions: 'Base prompt' },
+    blueprints: taskBlueprints, conversation: loaded.conversation, profiles,
+  });
+
+  assert.deepEqual(result.conversation, {
+    id: 'conversation',
+    role: 'conversation',
+    description: 'Main Chat',
+    profile: { id: 'chat', model: 'model-proxy/chat-model' },
+    tools: ['read'],
+    files: [{ path: 'CHAT.md', bytes: Buffer.byteLength(chatText) }],
+  });
+  // `blueprints` is exactly the catalog `create_task` accepts: the conversation row is not in it, the reachable Task is,
+  // and every advertised row has role task.
+  assert.deepEqual(result.blueprints.map(row => [row.id, row.role]), [['general', 'task']]);
+  assert.equal(result.blueprints.some(row => row.id === 'conversation'), false);
+  // Nothing in the conversation row is prompt text, a revision, a remote or an absolute path either.
+  const chat = JSON.stringify(result.conversation);
+  assert.doesNotMatch(chat, /You are the Conversation|\/srv\/private/);
+  assert.equal(chat.includes('"revision"'), false);
+  assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 8192);
+});
+
+test('a conversation profile this worker cannot reach stays listed by id with its model unlisted', async t => {
+  const root = await temp(t);
+  const result = await readCapabilities({
+    workspaceDir: root, registry: fakeRegistry([]), cfg: { agentId: 'primary', instructions: 'Base prompt' },
+    conversation: {
+      id: 'conversation', role: 'conversation', description: 'Main Chat',
+      // The manifest text a row the worker would not list could carry: it must never stand in for a resolved model.
+      profile: { id: 'unreachable', provider: 'model-proxy', model: 'absent-model', thinkingLevel: 'high' },
+      tools: null,
+    },
+    profiles: new Map(),
+  });
+  assert.deepEqual(result.conversation, {
+    id: 'conversation', role: 'conversation', description: 'Main Chat', profile: { id: 'unreachable' }, tools: null,
+    files: [],
+  });
+  // Neither the model nor the reasoning level is presented as something this worker resolved.
+  const chat = JSON.stringify(result.conversation);
+  assert.equal(chat.includes('absent-model'), false);
+  assert.equal(chat.includes('high'), false);
+});
+
+test('a worker with no conversation Blueprint reports no conversation row at all', async () => {
+  const result = await readCapabilities({
+    workspaceDir: await mkdtemp(join(tmpdir(), 'manolo-capabilities-no-chat-')),
+    registry: fakeRegistry([]), cfg: { agentId: 'primary', instructions: 'Base prompt' },
+    blueprints: new Map(), profiles: new Map(),
+  });
+  assert.equal('conversation' in result, false, 'an absent row is reported as absent, never as an empty one');
+});
+
+test('the byte budget omits the conversation detail like any other catalog row and keeps it listed', async () => {
+  const ids = Array.from({ length: 36 }, (_, index) => `task-${String(index).padStart(2, '0')}`);
+  const toolNames = Array.from({ length: 64 }, (_, index) => `tool-${String(index).padStart(2, '0')}`);
+  const files = Array.from({ length: 8 }, (_, index) => ({ path: `part-${index}.md`, bytes: 1024 }));
+  const result = await readCapabilities({
+    workspaceDir: await mkdtemp(join(tmpdir(), 'manolo-capabilities-chat-budget-')),
+    registry: fakeRegistry(Array.from({ length: 128 }, (_, index) => ({ name: `tool-${index}`, description: 't'.repeat(160) }))),
+    cfg: { agentId: 'primary', instructions: 'i'.repeat(4000) },
+    blueprints: new Map(ids.map(id => [id, {
+      id, role: 'task', description: 'd'.repeat(160), tools: toolNames, fileBytes: files,
+      profile: { id: 'standard', model: 'm'.repeat(120), thinkingLevel: 'medium' },
+    }])),
+    conversation: {
+      id: 'conversation', role: 'conversation', description: 'c'.repeat(160), tools: toolNames, fileBytes: files,
+      profile: { id: 'standard', model: 'm'.repeat(120), thinkingLevel: 'medium' }, globalContext: true,
+    },
+    profiles: new Map([['standard', {
+      id: 'standard', description: 'p'.repeat(160), model: { provider: 'fixture', modelId: 'm' }, thinkingLevel: 'medium',
+    }]]),
+  });
+  assert.equal(result.conversation.id, 'conversation');
+  assert.equal(result.conversation.role, 'conversation');
+  assert.equal(result.conversation.tools, undefined, 'omitted detail stays distinguishable from the worker default set');
+  assert.equal(JSON.stringify(result).includes('part-0.md'), false);
+  assert.deepEqual(result.blueprints.map(row => row.id), ids);
   assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 8192);
 });

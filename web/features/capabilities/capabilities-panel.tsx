@@ -1,25 +1,30 @@
 "use client";
 
-import { RefreshCwIcon } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { ChevronRightIcon, RefreshCwIcon } from "lucide-react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { workspaceRequest } from "@/lib/workspace-api";
 import {
-  capabilitiesMessage, profileLabel, readInventory, statusOf,
+  capabilitiesMessage, readInventory, statusOf,
   type CapabilityBlueprint, type CapabilityInventory,
 } from "./capabilities-model";
 import {
   acceptableNewPath, bundleBytes, draftDirty, globalMessage, readFileMap, readGlobalState,
   MAX_GLOBAL_AGENTS_MD, type GlobalState,
 } from "./global-context-model";
+import {
+  EMPTY, LEGEND, LEGEND_TEXT, OMITTED_NOTE, PROVENANCE_EXPLANATION, PROVENANCE_HINT, PROVENANCE_LABEL, UNPROVABLE,
+  WORKER_INTRO, inventoryRows, rowBody, rowSummary, workerGroups,
+  type Group, type Provenance, type RowContext, type WorkerGroup,
+} from "./inventory-view";
 
 // Root-relative on purpose: `basePath` moves the page, never the API.
 const CAPABILITIES_PATH = "/api/capabilities";
 const GLOBAL_CONTEXT_PATH = "/api/global-context";
 
-const TAG = "rounded-full border px-2 py-0.5 text-xs text-muted-foreground";
+const TAG = "inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-xs text-muted-foreground";
 const NOTE = "text-xs text-muted-foreground";
 const INPUT = "h-9 min-w-0 flex-1 rounded-md border border-input bg-transparent px-3 text-sm outline-none " +
   "focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50";
@@ -28,75 +33,267 @@ function Tag({ children }: { children: ReactNode }) {
   return <span className={TAG}>{children}</span>;
 }
 
-function Field({ term, children }: { term: string; children: ReactNode }) {
-  return (
-    <>
-      <dt className={NOTE}>{term}</dt>
-      <dd className="text-sm break-words">{children}</dd>
-    </>
-  );
-}
-
 function firstPath(files: Map<string, string>): string {
   return [...files.keys()].sort()[0] ?? "";
 }
 
-function BlueprintRow({ blueprint }: { blueprint: CapabilityBlueprint }) {
-  const { tools } = blueprint;
+/**
+ * The provenance label. It is the only thing in the inventory allowed to make a claim about where a value came from, and a
+ * field the payload does not carry gets "not listed" or "omitted" rather than an empty value.
+ */
+function ProvenanceLabel({ kind }: { kind: Provenance }) {
+  const tone = kind === "resolved"
+    ? "border-primary/50 text-primary"
+    : kind === "omitted" ? "border-dashed border-destructive/60 text-destructive"
+      : kind === "unlisted" ? "border-dashed text-muted-foreground"
+        : "text-muted-foreground";
   return (
-    <details className="rounded-md border p-2">
-      <summary className="flex cursor-pointer flex-wrap items-center gap-2">
-        <span className="text-sm font-medium break-words">{blueprint.id}</span>
-        <Tag>{blueprint.role ?? "task"}</Tag>
-        <Tag>{blueprint.profile?.id ? `profile ${blueprint.profile.id}` : "no profile"}</Tag>
+    <span
+      className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] leading-5 ${tone}`}
+      data-provenance={kind}
+      title={PROVENANCE_HINT[kind]}
+    >
+      <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-current opacity-70" />
+      {PROVENANCE_LABEL[kind]}
+    </span>
+  );
+}
+
+/**
+ * The one disclosure primitive, used for every Blueprint row, the label key and every worker-wide group. It is a native
+ * `<details>`/`<summary>`: one focus stop, Enter and Space toggle it for free, and the browser exposes expanded state, so
+ * there is no key handler here and no second implementation to drift.
+ */
+function Disclosure({ summary, children, testId }: { summary: ReactNode; children: ReactNode; testId: string }) {
+  return (
+    <details className="group rounded-md border bg-card" data-testid={testId}>
+      <summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-2 gap-y-1 rounded-md p-2 outline-none hover:bg-muted/40 focus-visible:ring-[3px] focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden">
+        <ChevronRightIcon
+          aria-hidden="true"
+          className="size-3.5 shrink-0 text-muted-foreground transition-transform group-open:rotate-90"
+        />
+        {summary}
       </summary>
-      {blueprint.description ? (
-        <p className="mt-2 text-sm break-words text-muted-foreground">{blueprint.description}</p>
-      ) : null}
-      {/* The payload drops the expanded detail before it drops a selectable Blueprint id; say so instead of implying empty. */}
-      {tools === undefined ? (
-        <p className={NOTE}>Configuration omitted to keep the panel within its size budget.</p>
-      ) : (
-        <dl className="mt-2 grid gap-x-4 gap-y-1 sm:grid-cols-[9rem_1fr]">
-          <Field term="Role">{blueprint.role ?? "task"}</Field>
-          {blueprint.globalContext ? <Field term="Global context">Pinned when a Task is created</Field> : null}
-          {blueprint.profile ? (
-            <>
-              <Field term="Profile">{blueprint.profile.id}</Field>
-              <Field term="Model">{blueprint.profile.model ?? "Not listed"}</Field>
-              <Field term="Reasoning">{blueprint.profile.thinkingLevel ?? "Profile default"}</Field>
-            </>
-          ) : (
-            <Field term="Profile">None (worker default)</Field>
-          )}
-          <Field term="Tools">
-            {tools === null ? "Worker default tool set" : tools.length === 0 ? "No tools" : (
-              <span className="flex flex-wrap gap-1">{tools.map((tool) => <Tag key={tool}>{tool}</Tag>)}</span>
-            )}
-          </Field>
-          <Field term="Repository">
-            {blueprint.repository ? (
-              <span className="flex flex-wrap items-center gap-2">
-                <span className="break-words">{blueprint.repository.name}</span>
-                <Tag>base {blueprint.repository.base}</Tag>
-              </span>
-            ) : "None (pod workspace)"}
-          </Field>
-          <Field term="Instruction files">
-            {blueprint.files === undefined || blueprint.files.length === 0 ? "No instruction files" : (
-              <span className="flex flex-col gap-1">
-                {blueprint.files.map((file) => (
-                  <span className="flex flex-wrap items-center gap-2" key={file.path}>
-                    <span className="text-xs break-all">{file.path}</span>
-                    <Tag>{file.bytes} B</Tag>
-                  </span>
-                ))}
-              </span>
-            )}
-          </Field>
-        </dl>
-      )}
+      <div className="border-t px-3 pt-3 pb-3">{children}</div>
     </details>
+  );
+}
+
+function GroupBody({ group }: { group: Group }) {
+  return (
+    <div className="mt-4 first:mt-0">
+      <h4 className="flex flex-wrap items-center gap-2 text-[11px] font-semibold text-muted-foreground">
+        <span className="tracking-wide uppercase">{group.title}</span>
+        {group.provenance ? <ProvenanceLabel kind={group.provenance} /> : null}
+      </h4>
+      {group.facts?.length ? (
+        <dl className="mt-1.5 grid gap-x-4 gap-y-1 max-sm:gap-y-0.5 sm:grid-cols-[9rem_1fr]">
+          {group.facts.map((fact) => (
+            <Fragment key={fact.term}>
+              <dt className={`${NOTE} max-sm:mt-2`}>{fact.term}</dt>
+              <dd className="min-w-0 text-sm break-words">
+                {fact.value}
+                {fact.provenance ? (
+                  <span className="ms-1.5 inline-block align-middle"><ProvenanceLabel kind={fact.provenance} /></span>
+                ) : null}
+              </dd>
+            </Fragment>
+          ))}
+        </dl>
+      ) : null}
+      {group.names?.length ? (
+        <div className="mt-1.5 flex flex-wrap gap-1">
+          {group.names.map((name) => (
+            <span className="rounded border bg-muted px-1.5 font-mono text-xs break-all" key={name}>{name}</span>
+          ))}
+        </div>
+      ) : null}
+      {group.files?.length ? (
+        <ul className="mt-1.5 flex flex-col gap-1">
+          {group.files.map((file) => (
+            <li className="flex flex-wrap items-baseline gap-x-2 gap-y-1" key={file.path}>
+              <span className="font-mono text-xs break-all">{file.path}</span>
+              <span className="text-[11.5px] text-muted-foreground tabular-nums">{file.bytes} B</span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {group.note ? <p className={`mt-1.5 ${NOTE} break-words`}>{group.note}</p> : null}
+    </div>
+  );
+}
+
+/**
+ * One Blueprint row. Collapsed it is compact identity only (id, role, profile, tool count, repository, then the description
+ * on one line); expanded it is every group that goes into that Blueprint, each with its provenance label, and the list of
+ * what this payload cannot show.
+ */
+function BlueprintRow({ row, context }: { row: CapabilityBlueprint; context: RowContext }) {
+  const summary = rowSummary(row);
+  const body = rowBody(row, context);
+  return (
+    <Disclosure
+      summary={(
+        <>
+          <span className="min-w-0 flex-1 truncate text-sm font-semibold" title={summary.id}>{summary.id}</span>
+          <Tag>{summary.role}</Tag>
+          <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground max-sm:basis-full max-sm:ps-5 sm:ms-auto">
+            <Tag>{summary.profile ?? "no profile"}</Tag>
+            <span>{summary.tools}</span>
+            {summary.repository ? <Tag>{summary.repository}</Tag> : null}
+            {summary.globalContext ? <Tag>global context</Tag> : null}
+          </span>
+          {summary.description ? (
+            <span className="min-w-0 basis-full ps-5 text-xs break-words text-muted-foreground">
+              {summary.description}
+              {summary.descriptionClipped ? (
+                <span className="ms-2 whitespace-nowrap italic">(at the 160-character cap — possibly clipped)</span>
+              ) : null}
+            </span>
+          ) : null}
+        </>
+      )}
+      testId={`capability-row-${row.id}`}
+    >
+      {body.omitted ? <p className={`${NOTE} break-words`}>{OMITTED_NOTE}</p> : body.groups.map((group) => (
+        <GroupBody group={group} key={group.key} />
+      ))}
+      <p className="mt-4 border-t border-dashed pt-2 text-xs break-words text-muted-foreground">{body.limits}</p>
+    </Disclosure>
+  );
+}
+
+function WorkerGroupBody({ group }: { group: WorkerGroup }) {
+  return (
+    <>
+      <p className={`${NOTE} break-words`}>{group.note}</p>
+      {group.text !== undefined ? (
+        <pre className="mt-2 max-h-60 overflow-auto rounded-md bg-muted p-2 font-mono text-xs break-words whitespace-pre-wrap">
+          {group.text || "(none)"}
+        </pre>
+      ) : null}
+      {/* The runtime's own rules sit beside the operator's text: both are what every turn starts from, and neither is a
+          Blueprint membership. */}
+      {group.rules !== undefined ? (
+        <>
+          <h3 className="mt-3 text-xs font-semibold">Work session rules</h3>
+          <pre className="mt-1.5 max-h-60 overflow-auto rounded-md bg-muted p-2 font-mono text-xs break-words whitespace-pre-wrap">
+            {group.rules || "(none)"}
+          </pre>
+        </>
+      ) : group.rulesUnlisted ? (
+        // The budget drops the rules before it touches the operator's text, so their absence is stated where they would
+        // otherwise simply vanish from a group that promises them.
+        <>
+          <h3 className="mt-3 text-xs font-semibold">Work session rules</h3>
+          <p className={`mt-1.5 ${NOTE} break-words`} data-testid="worker-wide-rules-unlisted">
+            Not listed in this response: this worker reports none, or the 8 KiB budget dropped them. That is not the same as
+            no rules, and the note above says what the same budget can do to the instruction text.
+          </p>
+        </>
+      ) : null}
+      {group.items.length === 0 && group.text === undefined ? (
+        <p className={`mt-2 ${NOTE}`}>{EMPTY[group.key]}</p>
+      ) : (
+        <ul className="mt-2 flex flex-col gap-1.5">
+          {group.items.map((item) => (
+            <li className="flex flex-wrap items-baseline gap-x-2 gap-y-1" key={`${group.key}:${item.primary}`}>
+              <span className="font-mono text-xs break-all">{item.primary}</span>
+              {item.tags.map((tag) => <Tag key={tag}>{tag}</Tag>)}
+              {item.detail ? <span className={`basis-full ${NOTE} break-words`}>{item.detail}</span> : null}
+            </li>
+          ))}
+        </ul>
+      )}
+    </>
+  );
+}
+
+/**
+ * Where the worker-wide inventory lives. These are not memberships: a Blueprint selects a tool or a profile by name and
+ * skills are discovered independently, so they are shown once, here, and never repeated inside a row.
+ */
+function WorkerWide({ inventory }: { inventory: CapabilityInventory }) {
+  return (
+    <section aria-labelledby="capability-worker-wide-heading" className="rounded-lg border bg-card p-4" data-testid="capability-worker-wide">
+      <h2 className="text-base font-semibold" id="capability-worker-wide-heading">Worker-wide</h2>
+      <p className="mt-1 text-sm text-muted-foreground">{WORKER_INTRO}</p>
+      <div className="mt-3 flex flex-col gap-2">
+        {workerGroups(inventory).map((group) => (
+          <Disclosure
+            key={group.key}
+            summary={(
+              <>
+                <span className="min-w-0 flex-1 text-sm font-semibold">{group.title}</span>
+                <Tag>{group.tag}</Tag>
+                <span className="text-xs text-muted-foreground max-sm:basis-full max-sm:ps-5 sm:ms-auto">{group.count}</span>
+              </>
+            )}
+            testId={`worker-wide-${group.key}`}
+          >
+            <WorkerGroupBody group={group} />
+          </Disclosure>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function Inventory({ inventory, revision }: { inventory: CapabilityInventory; revision: string | null | undefined }) {
+  const { conversation, tasks } = inventoryRows(inventory);
+  const context: RowContext = { revision, skillCount: inventory.skills.length };
+  const counts = `${conversation ? "1 conversation" : "no conversation"} · ${tasks.length} Task Blueprint${tasks.length === 1 ? "" : "s"}`;
+  return (
+    <section aria-labelledby="capability-blueprints-heading" className="rounded-lg border bg-card p-4" data-testid="capability-blueprints">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <div>
+          <h2 className="text-base font-semibold" id="capability-blueprints-heading">Blueprint inventory</h2>
+          <p className="mt-1 max-w-prose text-sm text-muted-foreground">
+            One row per Blueprint: the conversation Blueprint first, then the Task catalog{" "}
+            <code className="rounded bg-muted px-1 py-0.5 text-xs">create_task</code> can pin. Open a row for its profile,
+            tools, instruction files, Global context opt-in and repository; the labels say what this worker can prove.
+          </p>
+        </div>
+        <span className="text-xs text-muted-foreground tabular-nums">{counts}</span>
+      </div>
+
+      <div aria-label="Provenance key" className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1.5">
+        {LEGEND.map((kind) => (
+          <span className="inline-flex items-center gap-1.5" key={kind}>
+            <ProvenanceLabel kind={kind} />
+            <span className="text-[11.5px] text-muted-foreground">{LEGEND_TEXT[kind]}</span>
+          </span>
+        ))}
+      </div>
+
+      <div className="mt-3">
+        <Disclosure summary={<span className="min-w-0 flex-1 text-sm font-semibold">What this view can and cannot prove</span>} testId="capability-provenance-key">
+          <ul className="flex list-disc flex-col gap-1.5 ps-4 text-xs text-muted-foreground">
+            {PROVENANCE_EXPLANATION.map((entry) => (
+              <li key={entry.kind}>
+                <span className="font-semibold text-foreground">{PROVENANCE_LABEL[entry.kind]}</span> {entry.text}
+              </li>
+            ))}
+            {UNPROVABLE.map((line) => <li key={line}>{line}</li>)}
+          </ul>
+        </Disclosure>
+      </div>
+
+      <div className="mt-3 flex flex-col gap-2">
+        {conversation ? (
+          <BlueprintRow context={context} row={conversation} />
+        ) : (
+          <p className="rounded-md border border-dashed p-2 text-sm text-muted-foreground" data-testid="capability-conversation-missing">
+            {EMPTY.conversation}
+          </p>
+        )}
+        {tasks.length === 0 ? (
+          <p className="rounded-md border border-dashed p-2 text-sm text-muted-foreground" data-testid="capability-tasks-empty">
+            {EMPTY.tasks}
+          </p>
+        ) : tasks.map((row) => <BlueprintRow context={context} key={row.id} row={row} />)}
+      </div>
+    </section>
   );
 }
 
@@ -293,10 +490,15 @@ export function CapabilitiesPanel() {
   return (
     <div className="flex flex-col gap-4 pb-4" data-testid="capabilities-panel">
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <p className="max-w-prose text-sm text-muted-foreground">
-          Review this agent&apos;s Task Blueprints, instructions and file inventory. Global context is the guidance and
-          skills every new private turn starts from.
-        </p>
+        <div>
+          <p className="max-w-prose text-sm text-muted-foreground">
+            One list of Blueprints: open a row to see everything that goes into it. Global context is edited on this screen
+            too, but as its own surface below.
+          </p>
+          <p className="mt-1 max-w-prose text-sm text-muted-foreground">
+            Labels mark what this worker can prove: configured, resolved here, not listed, or omitted.
+          </p>
+        </div>
         <Button
           data-testid="capabilities-refresh"
           disabled={inventoryLoading || globalControl}
@@ -313,12 +515,23 @@ export function CapabilitiesPanel() {
         {inventoryStatus || (inventoryLoading && !inventory ? "Loading capabilities…" : "")}
       </p>
 
+      {/* The inventory reads the bundle; it never writes it. A load failure leaves the editor below exactly as it was.
+          `saved` is absent until the Global context read answers, so an unread revision stays `undefined` - unknown to
+          this screen - instead of being passed on as `null`, which would claim no revision is saved. */}
+      {inventory ? <Inventory inventory={inventory} revision={saved?.revision} /> : null}
+      {inventory ? <WorkerWide inventory={inventory} /> : null}
+
       <section aria-labelledby="global-context-heading" className="rounded-lg border bg-card p-4" data-testid="global-context">
-        <h2 className="text-base font-semibold" id="global-context-heading">Global context</h2>
-        <p className="mt-1 text-sm text-muted-foreground">
-          Files for this agent&apos;s new private turns. Tasks can opt in through their Blueprint. Shared rooms don&apos;t
-          use these files.
-        </p>
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <div>
+            <h2 className="text-base font-semibold" id="global-context-heading">Global context</h2>
+            <p className="mt-1 text-sm text-muted-foreground">
+              Files for this agent&apos;s new private turns. Tasks can opt in through their Blueprint. Shared rooms don&apos;t
+              use these files.
+            </p>
+          </div>
+          <Tag>separate surface</Tag>
+        </div>
         <p aria-live="polite" className="mt-2 min-h-5 text-sm text-muted-foreground" data-testid="global-context-status" role="status">
           {globalStatus || (globalLoading && !saved ? "Loading Global context…" : "")}
         </p>
@@ -475,147 +688,18 @@ export function CapabilitiesPanel() {
               </div>
             ) : null}
 
-            <p className={NOTE}>
+            {/* A revision is 64 unbroken hex characters: it must wrap, or the workspace's one scroller scrolls sideways. */}
+            <p className={`${NOTE} break-words`}>
               {dirty
                 ? `Unsaved changes · ${draft.size} file(s) · ${bundleBytes(draft)} bytes of text.`
                 : `Revision ${saved.revision ?? "none yet"}${saved.previous ? " · a previous revision can be restored." : ""}`}
             </p>
+            <p className={`${NOTE} break-words`}>
+              The inventory above only reads the opt-in flag and the active revision. It never writes this bundle.
+            </p>
           </div>
         ) : null}
       </section>
-
-      {inventory ? (
-        <>
-          <section aria-labelledby="capability-blueprints-heading" className="rounded-lg border bg-card p-4" data-testid="capability-blueprints">
-            <h2 className="text-base font-semibold" id="capability-blueprints-heading">Task Blueprints</h2>
-            <p className="mt-1 text-sm text-muted-foreground">
-              The catalog <code className="rounded bg-muted px-1 py-0.5 text-xs">create_task</code> can pin. Each Task
-              keeps the revision it was given. Open a row to see its configuration.
-            </p>
-            {inventory.blueprints.length === 0 ? (
-              <p className="mt-3 text-sm text-muted-foreground">No blueprints configured.</p>
-            ) : (
-              <div className="mt-3 flex flex-col gap-2">
-                {inventory.blueprints.map((blueprint) => <BlueprintRow blueprint={blueprint} key={blueprint.id} />)}
-              </div>
-            )}
-          </section>
-
-          <div className="grid gap-4 md:grid-cols-2">
-            <section aria-labelledby="capability-tools-heading" className="rounded-lg border bg-card p-4" data-testid="capability-tools">
-              <h2 className="text-base font-semibold" id="capability-tools-heading">Tools</h2>
-              <p className="mt-1 text-sm text-muted-foreground">Tools this agent can call on its next turn.</p>
-              {inventory.tools.length === 0 ? (
-                <p className="mt-3 text-sm text-muted-foreground">No tools listed.</p>
-              ) : (
-                <ul className="mt-3 flex flex-col gap-2">
-                  {inventory.tools.map((tool) => (
-                    <li className="rounded-md border p-2" key={tool.name}>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-sm font-medium break-words">{tool.name}</span>
-                        {tool.source ? <Tag>{tool.source}</Tag> : null}
-                      </div>
-                      {tool.description ? (
-                        <p className="mt-1 text-xs break-words text-muted-foreground">{tool.description}</p>
-                      ) : null}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </section>
-
-            <section aria-labelledby="capability-profiles-heading" className="rounded-lg border bg-card p-4" data-testid="capability-profiles">
-              <h2 className="text-base font-semibold" id="capability-profiles-heading">Model profiles</h2>
-              <p className="mt-1 text-sm text-muted-foreground">
-                Ask Manolo to use a named profile when creating a Task. Existing Tasks keep their pinned selection.
-              </p>
-              {inventory.profiles.length === 0 ? (
-                <p className="mt-3 text-sm text-muted-foreground">No named model profiles configured.</p>
-              ) : (
-                <ul className="mt-3 flex flex-col gap-2">
-                  {inventory.profiles.map((profile) => (
-                    <li className="rounded-md border p-2" key={profile.id}>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-sm font-medium break-words">{profile.id}</span>
-                        <Tag>{profileLabel(profile)}</Tag>
-                      </div>
-                      {profile.description ? (
-                        <p className="mt-1 text-xs break-words text-muted-foreground">{profile.description}</p>
-                      ) : null}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </section>
-
-            <section aria-labelledby="capability-instructions-heading" className="rounded-lg border bg-card p-4 md:col-span-2" data-testid="capability-instructions">
-              <h2 className="text-base font-semibold" id="capability-instructions-heading">Instructions</h2>
-              <p className="mt-1 text-sm text-muted-foreground">
-                The main agent is itself a blueprint: this is the text every turn starts from.
-              </p>
-              <pre className="mt-3 max-h-80 overflow-auto rounded-md bg-muted p-3 text-xs whitespace-pre-wrap break-words">
-                {inventory.agent.instructions || "(none)"}
-              </pre>
-              {inventory.agent.workSessionRules ? (
-                <>
-                  <h3 className="mt-3 text-sm font-semibold">Work session rules</h3>
-                  <pre className="mt-2 max-h-64 overflow-auto rounded-md bg-muted p-3 text-xs whitespace-pre-wrap break-words">
-                    {inventory.agent.workSessionRules}
-                  </pre>
-                </>
-              ) : null}
-            </section>
-
-            <section aria-labelledby="capability-skills-heading" className="rounded-lg border bg-card p-4" data-testid="capability-skills">
-              <h2 className="text-base font-semibold" id="capability-skills-heading">Skills</h2>
-              <p className="mt-1 text-sm text-muted-foreground">
-                Discovered from <code className="rounded bg-muted px-1 py-0.5 text-xs">.agents/skills</code> in the
-                workspace or Global context.
-              </p>
-              {inventory.skills.length === 0 ? (
-                <p className="mt-3 text-sm text-muted-foreground">No skills found.</p>
-              ) : (
-                <ul className="mt-3 flex flex-col gap-2">
-                  {inventory.skills.map((skill) => (
-                    <li className="rounded-md border p-2" key={skill.name}>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-sm font-medium break-words">{skill.name}</span>
-                        <Tag>SKILL.md</Tag>
-                        {skill.source === "global" ? <Tag>Global context</Tag> : null}
-                        {skill.manual ? <Tag>/skill:{skill.name}</Tag> : null}
-                      </div>
-                      {skill.description ? (
-                        <p className="mt-1 text-xs break-words text-muted-foreground">{skill.description}</p>
-                      ) : null}
-                      {skill.path ? (
-                        <p className="mt-1 text-xs break-all text-muted-foreground">{skill.path}</p>
-                      ) : null}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </section>
-
-            <section aria-labelledby="capability-agents-heading" className="rounded-lg border bg-card p-4" data-testid="capability-agents-files">
-              <h2 className="text-base font-semibold" id="capability-agents-heading">AGENTS.md</h2>
-              <p className="mt-1 text-sm text-muted-foreground">Instruction files this agent reads, with their sizes.</p>
-              {inventory.agentsFiles.length === 0 ? (
-                <p className="mt-3 text-sm text-muted-foreground">No AGENTS.md found.</p>
-              ) : (
-                <ul className="mt-3 flex flex-col gap-2">
-                  {inventory.agentsFiles.map((file) => (
-                    <li className="flex flex-wrap items-center gap-2 rounded-md border p-2" key={file.path}>
-                      <span className="text-xs break-all">{file.path}</span>
-                      <Tag>{file.bytes} B</Tag>
-                      {file.source === "global" ? <Tag>Global context</Tag> : null}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </section>
-          </div>
-        </>
-      ) : null}
     </div>
   );
 }
