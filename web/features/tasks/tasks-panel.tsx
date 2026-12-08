@@ -81,6 +81,17 @@ const LINK_BUTTON_CLASS =
 type ListMode = { append: boolean; paging: boolean; query: string; generation: number };
 type ListOutcome = { list: TaskList } | { error: unknown };
 
+// One append, and the transition it was offered for. "Loading…" is what the pane shows while the append belonging to the
+// transition *on screen* is unanswered: an append asked for before a query change is aborted by that change, and a
+// completion can only ever clear the record it owns (the same compare-and-swap the review attempts use in
+// `features/review/drafts.tsx`).
+type AppendRequest = { query: string; generation: number; attempt: number };
+
+// One cancellation, and the Task it belongs to. The owner can select another Task - or cancel in it - while a POST is in
+// flight, so the pending state, the notice and the focus the ending brings are all bound to the attempt that started them
+// and never to "the detail this pane happens to show".
+type CancelAttempt = { taskId: string; attempt: number };
+
 export function TasksPanel({
   initialTaskId, visible = true, events,
 }: { initialTaskId?: string; visible?: boolean; events?: WorkspaceEventFeed } = {}) {
@@ -94,7 +105,9 @@ export function TasksPanel({
   const [historyPage, setHistoryPage] = useState<{ query: string; generation: number; cursor?: string } | undefined>(undefined);
   const [blueprints, setBlueprints] = useState<string[]>([]);
   const [listError, setListError] = useState("");
-  const [loadingMore, setLoadingMore] = useState(false);
+  // The append in flight, if any. What the Load more control shows is derived from this record *and* the transition on
+  // screen, so a query change stops offering the previous append's progress without waiting for it to answer.
+  const [appendRequest, setAppendRequest] = useState<AppendRequest | undefined>(undefined);
 
   // The two scopes keep their own filter snapshots, so switching scope never silently changes the other one's query.
   const [scope, setScope] = useState<Scope>("active");
@@ -112,7 +125,10 @@ export function TasksPanel({
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
   const [detailStatus, setDetailStatus] = useState("");
   const [detailReadError, setDetailReadError] = useState("");
-  const [canceling, setCanceling] = useState(false);
+  // Cancellation state, per Task: the attempt in flight and the notice each Task's last attempt left. A receipt or a
+  // refusal is read on the Task it was pressed on and on no other one.
+  const [cancelPending, setCancelPending] = useState<CancelAttempt | undefined>(undefined);
+  const [cancelNotices, setCancelNotices] = useState<Record<string, string>>({});
 
   // Request ordering: the newest read wins, so a slow page cannot overwrite a newer filter or a background poll.
   const listSeq = useRef(0);
@@ -122,6 +138,13 @@ export function TasksPanel({
   // The query the pages in History were read with. A poll may only extend pages that answer the query on screen; pages from
   // an older query are replaced, never merged, and their cursor is never reused.
   const pagesQuery = useRef<string | undefined>(undefined);
+  // The append in flight, and its own controller: the query transition ends the append it was offered for, so the read that
+  // answers a query nobody is showing is not left to settle (or to time out) behind the control it holds.
+  const appendRequestRef = useRef<AppendRequest | undefined>(undefined);
+  const appendSeq = useRef(0);
+  const appendAbort = useRef<AbortController | null>(null);
+  const cancelPendingRef = useRef<CancelAttempt | undefined>(undefined);
+  const cancelSeq = useRef(0);
   // Which transition of the query on screen this pane is on. A cursor is a position in one answer to one query, so it is
   // only offered - and an append only issued - while the pages holding it were read for this transition. Without it,
   // A -> B -> A with both first pages still in flight hands back the cursor A had before B, and its append outranks the
@@ -364,23 +387,35 @@ export function TasksPanel({
     },
     [appliedHistoryText, historyBlueprint, historyStatus]
   );
+  // The query that is on screen *now*, readable from a call that a handler or a promise continuation made in an earlier
+  // render: a receipt resolves the query at dispatch, so it asks the one the owner is looking at. A response is then only
+  // applied while the query and transition it answers are still the ones on screen - sequence ordering alone cannot tell a
+  // read of the previous query from a read of this one.
+  const queryForRef = useRef(queryFor);
+  useLayoutEffect(() => {
+    queryForRef.current = queryFor;
+  }, [queryFor]);
 
   // A read started by a click or a poll. It sets no state before its first `await`, and the effect below starts its own
   // read the same way, so neither renders again synchronously. It answers whether the read was **applied**: the coordinator
   // records a vector as covered only when every reader says it landed, so a refused or aborted read is read again.
+  //
+  // Everything about *which* answer it is asking for is resolved here, at dispatch, and never captured from the render that
+  // created this callback: a receipt that lands after the owner changed the query must ask the query on screen. And a
+  // response is applied only while the query and the transition it answers are still the ones on screen - the newest
+  // sequence is not the same question as the right one.
   const loadTasks = useCallback(
     async ({ append = false, background = false, attempt }: { append?: boolean; background?: boolean; attempt?: ReviewAttemptToken } = {}): Promise<boolean> => {
       // A pane the owner is not looking at issues nothing, and neither does a document nobody is looking at. This is the
       // one gate every list read passes: the filter effect, the fallback tick, a stream invalidation and the reads a
       // receipt triggers. A session that is over passes it no more.
       if (!shownRef.current || ended) return false;
-      const query = queryFor();
+      const query = queryForRef.current();
       // An append extends the pages it was offered for, and asks with their cursor. A query that changed under the control
       // - or came back to what it was after an intervening one - leaves nothing to extend: the read is refused rather than
       // issued with a cursor the query on screen never carried in this transition.
       const generation = queryGenerationRef.current;
       if (append && (pagesQuery.current !== query || pagesGeneration.current !== generation)) return false;
-      const signal = readAbort.current?.signal;
       const seq = ++listSeq.current;
       const mode: ListMode = {
         append, query, generation,
@@ -390,28 +425,59 @@ export function TasksPanel({
           pagesGeneration.current === generation,
       };
       const cursor = append ? cursorRef.current : undefined;
+      const target = append && cursor ? queryForRef.current(cursor) : query;
+      // An append owns a record and a controller of its own: the transition it was offered for can end while its answer is
+      // still on its way, and then it is aborted rather than left to hold the control.
+      let request: AppendRequest | undefined;
+      let appendController: AbortController | undefined;
+      if (append) {
+        request = { query, generation, attempt: ++appendSeq.current };
+        appendAbort.current?.abort();
+        appendController = new AbortController();
+        appendAbort.current = appendController;
+        appendRequestRef.current = request;
+        setAppendRequest(request);
+      }
+      const pane = readAbort.current?.signal;
+      const signal = appendController
+        ? (pane ? AbortSignal.any([pane, appendController.signal]) : appendController.signal)
+        : pane;
+      // Whether the answer that arrived still answers what this pane shows.
+      const superseded = () => queryForRef.current() !== mode.query || queryGenerationRef.current !== mode.generation;
       try {
-        const list = await requestTaskList(append ? queryFor(cursor) : query, { signal });
-        if (listSeq.current !== seq || signal?.aborted || !shownRef.current) return false;
+        const list = await requestTaskList(target, { signal });
+        if (listSeq.current !== seq || signal?.aborted || !shownRef.current || superseded()) return false;
         return (await applyList({ list }, mode, attempt)) !== false;
       } catch (error) {
-        if (listSeq.current !== seq || signal?.aborted || !shownRef.current) return false;
+        if (listSeq.current !== seq || signal?.aborted || !shownRef.current || superseded()) return false;
         applyList({ error }, mode);
         // A failed read is not coverage: the next handshake reads it again rather than believing a dispatch.
         return false;
+      } finally {
+        // Compare-and-swap on the record: a completion of one append clears that append's own "Loading…", never the one a
+        // later transition's append put up in the meantime.
+        if (request && appendRequestRef.current === request) {
+          appendRequestRef.current = undefined;
+          appendAbort.current = null;
+          setAppendRequest(undefined);
+        }
       }
     },
-    [applyList, ended, queryFor]
+    [applyList, ended]
   );
 
   // One bump per transition of the query on screen, whether its read is issued here or on the pane's next entry. A layout
   // effect, so the render that follows already knows the previous generation's cursor is not this transition's - and before
   // the read effect below, so a read dispatched in the same commit answers the transition it is on. It reads nothing: a
   // hidden pane still stops offering a cursor for a query it is not showing.
+  //
+  // The transition also ends any append offered for the one before it: that read answers a query nobody is showing, so it is
+  // aborted here instead of holding "Loading…" over the page that replaces it.
   const listQuery = queryFor();
   useLayoutEffect(() => {
     queryGenerationRef.current += 1;
     setQueryGeneration(queryGenerationRef.current);
+    appendAbort.current?.abort();
   }, [listQuery]);
 
   // One read on mount and one per History query change. Appends and background polls call `loadTasks` directly instead.
@@ -526,6 +592,10 @@ export function TasksPanel({
     detailSeq.current += 1;
     paged.current = false;
     cursorRef.current = undefined;
+    appendAbort.current?.abort();
+    appendAbort.current = null;
+    // Nothing to clear in state: the render already reads an ended session as nothing read yet, so no append is shown.
+    appendRequestRef.current = undefined;
   }, [ended]);
 
   const registerTitle = useCallback((id: string, element: HTMLButtonElement | null) => {
@@ -553,6 +623,14 @@ export function TasksPanel({
     setTranscript([]);
     setDetailStatus("");
     setDetailReadError("");
+    // The detail this is about to draw is a new one: the notice another Task's attempt left is not read on it, and a notice
+    // this Task was left with belongs to the reading it was made in.
+    setCancelNotices((current) => {
+      if (!(id in current)) return current;
+      const next = { ...current };
+      delete next[id];
+      return next;
+    });
   }, []);
 
   useEffect(() => {
@@ -580,17 +658,25 @@ export function TasksPanel({
   }, [selectedId]);
 
   const cancelTask = useCallback(async () => {
-    const id = selectedId;
-    if (!id || canceling) return;
-    setCanceling(true);
-    setDetailStatus("Cancelling…");
+    // The Task that pressed it, and one press at a time for that Task: a second press while its own POST is in flight is
+    // not a second attempt.
+    const id = selectedIdRef.current;
+    if (!id || cancelPendingRef.current?.taskId === id) return;
+    const attempt: CancelAttempt = { taskId: id, attempt: ++cancelSeq.current };
+    cancelPendingRef.current = attempt;
+    setCancelPending(attempt);
+    // Every notice this attempt leaves is filed under the Task it belongs to: the owner can have moved to another detail
+    // before the answer arrives, and a receipt is not a fact about the Task they are reading.
+    const note = (message: string) => {
+      setCancelNotices((current) => (current[id] === message ? current : { ...current, [id]: message }));
+    };
     try {
       const tombstone = await workspaceRequest<{ abortPending?: boolean }>(
         `${TASKS_PATH}/${encodeURIComponent(id)}/cancel`,
         { method: "POST", body: {} }
       );
       const owed = tombstone?.abortPending === true;
-      setDetailStatus(
+      note(
         owed
           ? "Task cancelled. The worker stop is not confirmed yet; it is retried and shown in the Task."
           : "Task cancelled."
@@ -602,14 +688,18 @@ export function TasksPanel({
           : current
       );
       // **One** reader for the list and the selected detail: `loadTasks` re-reads the detail through `applyList` when its
-      // list answers, so asking for the detail here as well was two GETs of the same Task for one receipt.
+      // list answers, so asking for the detail here as well was two GETs of the same Task for one receipt. It resolves the
+      // query on screen when it leaves, which is the one thing a receipt may re-read.
       void loadTasks();
     } catch (error) {
-      setDetailStatus(`${failure(error)} Use “Refresh” to check the current state.`);
+      note(`${failure(error)} Use “Refresh” to check the current state.`);
     } finally {
-      setCanceling(false);
+      if (cancelPendingRef.current === attempt) {
+        cancelPendingRef.current = undefined;
+        setCancelPending(undefined);
+      }
     }
-  }, [canceling, loadTasks, selectedId]);
+  }, [loadTasks]);
 
   const searchFinished = useCallback(() => {
     // "Search finished tasks" carries the visible Blueprint and Search into History and resets Status to Finished.
@@ -633,6 +723,17 @@ export function TasksPanel({
     : historyPage.cursor;
   const detailShown = ended ? undefined : detail;
   const transcriptShown = ended ? [] : transcript;
+  // Whether *this* Task's Cancel is on its way, and what this Task's own attempt last said. Both are read from the record
+  // that names the Task, never from "the detail this pane shows": the owner can move while a POST is in flight, and the
+  // detail they moved to is not waiting on anything.
+  const canceling = selectedId !== undefined && cancelPending?.taskId === selectedId;
+  const cancelStatus = canceling
+    ? "Cancelling…"
+    : (selectedId !== undefined ? cancelNotices[selectedId] : undefined) ?? "";
+  // The append on screen: Load more is "Loading…" only while the append offered for the query and transition now shown is
+  // unanswered. An append for a transition that has ended is aborted, so this can never be held by a read nobody wants.
+  const appendShown = appendRequest !== undefined && !ended && appendRequest.query === listQuery &&
+    appendRequest.generation === queryGeneration;
 
   const activeRows = useMemo(
     () => filterActiveTasks(activeShown ?? [], {
@@ -845,18 +946,15 @@ export function TasksPanel({
                 <div>
                   <Button
                     className="max-[47rem]:h-[44px]"
-                    disabled={loadingMore}
+                    disabled={appendShown}
                     onClick={() => {
-                      setLoadingMore(true);
-                      void loadTasks({ append: true }).finally(() => {
-                        setLoadingMore(false);
-                      });
+                      void loadTasks({ append: true });
                     }}
                     size="sm"
                     type="button"
                     variant="outline"
                   >
-                    {loadingMore ? "Loading…" : "Load more history"}
+                    {appendShown ? "Loading…" : "Load more history"}
                   </Button>
                 </div>
               ) : null}
@@ -868,6 +966,10 @@ export function TasksPanel({
             <TaskDetailView
               canceling={canceling}
               headingRef={headingRef}
+              // One detail per Task. The view keeps the records a Task's own controls leave behind - the focus a disabled
+              // Cancel holds, the control a refusal hands back, the timeline's "show all" - and none of them may survive
+              // into another Task's detail: a new selection mounts a new one.
+              key={selectedId}
               onBack={backToList}
               onCancel={() => {
                 void cancelTask();
@@ -882,7 +984,9 @@ export function TasksPanel({
                 return Promise.resolve(loadTasks({ attempt }));
               }}
               outsideResults={resultsLoaded && !selectedInResults}
-              status={ended ? SIGN_IN_EXPIRED : detailStatus || detailReadError}
+              // A notice belongs to the Task that produced it: this Task's own cancellation attempt, then this detail's own
+              // read and form notices.
+              status={ended ? SIGN_IN_EXPIRED : cancelStatus || detailStatus || detailReadError}
               task={detailShown}
               transcript={transcriptShown}
               visible={visible}

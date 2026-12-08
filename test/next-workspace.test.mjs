@@ -1975,6 +1975,201 @@ test('a History query that returns to its own text while both first pages are he
   assert.deepEqual(security, []);
 });
 
+// Round four of the reviewed detail. Three verified blockers, each one visible only while an answer is held: a Cancel in
+// flight on one Task landing on the detail the owner selected next, an append that survives the query it was offered for,
+// and a receipt re-reading the query that was on screen when it was pressed rather than the one on screen now.
+test('a Cancel in flight on one Task lands on nothing the owner selected after it', {
+  timeout: 90_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  const fixture = tasksFixture({ delegated: true });
+  const cancelled = fixture.state.active[0];
+  // A second running Task: the detail the owner moves to while the first one's Cancel is still on its way.
+  fixture.state.active.push({
+    id: 'b'.repeat(32), title: 'File the receipts', status: 'running', scheduled: false,
+    blueprint: { id: 'review' }, createdAt: '2026-01-08T08:00:00.000Z', progress: 'Two of nine filed',
+  });
+  const kept = fixture.state.active[1];
+  const { command, run, wait, key, intercept, sessionId, security } = await tasksPage(t, fixture);
+  await run(`document.querySelector('#tasks-tab').click()`);
+  await wait(`${activeRows}.length === 2`, 'the two Active rows did not load');
+  const headingIs = title => `document.querySelector('#tasks-panel [data-task-heading]')?.textContent === ${JSON.stringify(title)}`;
+  const cancelTask = `[...document.querySelectorAll('#tasks-panel button')].find(button => button.textContent.trim() === 'Cancel task')`;
+  const panelText = `document.querySelector('#tasks-panel').innerText`;
+
+  // Task A is opened and its Cancel is pressed, and the POST is held: nothing about it has answered when the owner moves.
+  await run(`${rowTitle(activeRowOf(cancelled.id))}.click()`);
+  await wait(headingIs(cancelled.title), 'the first running Task did not open');
+  const tap = await intercept(sessionId, command, { urlPattern: '*api/tasks/*/cancel*', method: 'POST', hold: 1 });
+  await run(`${cancelTask}.focus()`);
+  await key('keyDown', 'Enter', 'Enter', 13);
+  await key('keyUp', 'Enter', 'Enter', 13);
+  for (let attempt = 0; attempt < 200 && tap.paused.length === 0; attempt++) await sleep(25);
+  assert.equal(tap.paused.length, 1, 'Cancel did not put a POST on the wire');
+  await wait(`Boolean(${cancelTask}?.disabled)`, 'the pending Cancel is not disabled');
+  await wait(`document.activeElement?.dataset?.taskHeading === 'true'`, 'the pending Cancel left the keyboard off the heading');
+
+  // The owner moves to Task B while A's POST is still held. B is a different Task in a different detail: nothing A is
+  // waiting on may be read on it - not the pending state, and not the notice that arrives later.
+  await run(`${rowTitle(activeRowOf(kept.id))}.click()`);
+  await wait(headingIs(kept.title), 'the second running Task did not open');
+  assert.deepEqual([await run(`Boolean(${cancelTask})`), await run(`Boolean(${cancelTask}?.disabled)`)], [true, false],
+    'the detail the owner moved to inherited the other Task’s pending Cancel');
+  assert.equal((await run(panelText)).includes('Cancelling'), false,
+    'the detail the owner moved to inherited the other Task’s pending notice');
+  assert.equal(await run(`document.activeElement?.dataset?.taskHeading === 'true'`), true,
+    'selecting another Task did not put the keyboard on its heading');
+
+  // The held POST is released and the ledger accepts it: a tombstone, a receipt, and a re-read. A is gone from Active, so
+  // the receipt is what the list shows - and B's detail is exactly where the owner left the keyboard.
+  await tap.release(tap.paused[0]);
+  await tap.stop();
+  await wait(`${activeRows}.length === 1`, 'the accepted Cancel re-read no list');
+  await sleep(400);
+  assert.deepEqual(fixture.reads.cancels, [cancelled.id], 'the held Cancel was not the one POST the owner pressed');
+  assert.equal(await run(`document.activeElement?.textContent?.trim() === 'Cancel task'`), false,
+    'the receipt of another Task’s Cancel took the keyboard to this detail’s own Cancel');
+  assert.equal(await run(`document.activeElement?.dataset?.taskHeading === 'true'`), true,
+    'the receipt of another Task’s Cancel moved the keyboard off the detail the owner is reading');
+  assert.equal((await run(panelText)).includes('Task cancelled.'), false,
+    'the receipt of another Task’s Cancel was written into the detail that replaced it');
+  assert.deepEqual(security, []);
+});
+
+test('a held append stops holding Load more once the History query moves on, and its completion clears nothing', {
+  timeout: 90_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  const fixture = tasksFixture({ delegated: true });
+  // Six History rows, two to a page: the append under test is a real second page of a real query.
+  fixture.state.history.push(
+    { id: 'e'.repeat(32), title: 'Draft the inventory list', status: 'done', scheduled: false,
+      createdAt: '2026-01-05T08:00:00.000Z', outcome: 'Drafted it.' },
+    { id: 'f'.repeat(32), title: 'File the tax return', status: 'failed', scheduled: false,
+      createdAt: '2026-01-06T08:00:00.000Z', failure: 'The form was rejected.' },
+  );
+  const { command, run, wait, intercept, sessionId, security } = await tasksPage(t, fixture);
+  await run(`document.querySelector('#tasks-tab').click()`);
+  await wait(`${activeRows}.length === 1`, 'the Active row did not load');
+  await run(`${scopeButton('History')}.click()`);
+  await wait(`${historyRows}.length === 2`, 'the first History page did not load');
+  const filterSelect = name =>
+    `[...document.querySelectorAll('#tasks-panel [aria-label="Task filters"] select')].find(select => select.closest('label').textContent.includes(${JSON.stringify(name)}))`;
+  const setStatus = value => `(() => {
+    const select = ${filterSelect('Status')};
+    select.value = ${JSON.stringify(value)};
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  })()`;
+  // The control by its two states: the label is what the pane shows while an append is on its way.
+  const loadMoreButton = `[...document.querySelectorAll('#tasks-panel button')].find(button => ['Load more history', 'Loading…'].includes(button.textContent.trim()))`;
+  const loadMoreState = `(() => {
+    const button = ${loadMoreButton};
+    return button === undefined ? 'absent' : (button.disabled ? 'loading' : (button.textContent.trim() === 'Load more history' ? 'offered' : 'unlabelled'));
+  })()`;
+
+  // Every list read is held from here on: the append the owner asks for, and the first page of the query its Status
+  // change asks for.
+  const tap = await intercept(sessionId, command, { urlPattern: '*agent-workspace/v2/tasks*', hold: 2 });
+  await run(`${loadMoreHistory}.click()`);
+  for (let attempt = 0; attempt < 200 && tap.paused.length < 1; attempt++) await sleep(25);
+  assert.equal(tap.paused.length, 1, 'Load more history issued no read');
+  assert.equal(new URL(tap.paused[0].request.url).searchParams.get('cursor'), '2', 'the append did not ask from its cursor');
+  await run(setStatus('done'));
+  for (let attempt = 0; attempt < 200 && tap.paused.length < 2; attempt++) await sleep(25);
+  assert.equal(tap.paused.length, 2, 'the changed Status issued no first-page read of its own');
+
+  // The new query's own first page answers while the append for the previous transition is still unanswered. The control
+  // belongs to the transition on screen: it may not sit disabled as "Loading…" behind a read nobody is waiting for.
+  const stale = tap.paused[0];
+  await tap.release(tap.paused[1]);
+  await wait(`${historyRows}.length === 2 && ${historyRows}[1].innerText.includes('Quarterly revenue')`,
+    'the new Status’ first page did not land');
+  assert.match(await run(`${historyRows}[0].innerText`), /Old report/, 'the new Status’ page is not the one drawn');
+  assert.equal((await run(`document.querySelector('#tasks-panel [aria-label="Task history"]').innerText`)).includes('Lease <b>draft</b>'), false,
+    'the previous Status’ page is still the one drawn');
+  assert.equal(await run(loadMoreState), 'offered',
+    'the previous transition’s append held Load more as "Loading…" after its own query was gone');
+
+  // A completion from an older transition must not clear the pending state of an append the owner asks for now.
+  await run(`${loadMoreHistory}.click()`);
+  for (let attempt = 0; attempt < 200 && tap.paused.length < 2; attempt++) await sleep(25);
+  assert.equal(tap.paused.length, 2, 'the current transition’s append issued no read');
+  // The append this transition's page offers, by the cursor that page carried.
+  const current = tap.paused.find(params => {
+    const query = new URL(params.request.url).searchParams;
+    return query.get('status') === 'done' && query.get('cursor') === '2';
+  });
+  assert.equal(new URL(current.request.url).searchParams.get('status'), 'done',
+    'the current append did not ask the query on screen');
+  assert.equal(await run(loadMoreState), 'loading', 'the current append is not shown as loading');
+  // The obsolete append answers now (where the browser still holds it): it may land nothing, and may not touch the state of
+  // the append that replaced it.
+  await tap.release(stale).catch(() => {});
+  await sleep(400);
+  assert.equal(await run(loadMoreState), 'loading',
+    'an older append’s completion cleared the pending state of the append that replaced it');
+  assert.match(await run(`${historyRows}[0].innerText`), /Old report/, 'an older append replaced the page on screen');
+
+  // The append for the transition on screen still extends it, from the cursor that page carried, with no repeated row and
+  // nothing from a status the pane is not showing.
+  await tap.release(current);
+  await wait(`${historyRows}.length === 3`, 'the current append did not extend the page it was offered for');
+  const titles = await run(`[...${historyRows}].map(row => row.innerText)`);
+  assert.equal(new Set(titles).size, titles.length, 'the append repeated a row the first page already showed');
+  assert.equal((await run(`document.querySelector('#tasks-panel [aria-label="Task history"]').innerText`)).includes('Lease <b>draft</b>'), false,
+    'a read for another Status was drawn into the page on screen');
+  await tap.stop();
+  assert.deepEqual(security, []);
+});
+
+test('a Cancel receipt re-reads the query on screen, not the one that was there when it was pressed', {
+  timeout: 90_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  const fixture = tasksFixture({ delegated: true });
+  const cancelled = fixture.state.active[0];
+  const { command, run, wait, typeSearch, intercept, sessionId, security } = await tasksPage(t, fixture);
+  await run(`document.querySelector('#tasks-tab').click()`);
+  await wait(`${activeRows}.length === 1`, 'the Active row did not load');
+  await run(`${rowTitle(`${activeRows}[0]`)}.click()`);
+  await wait(`document.querySelector('#tasks-panel [data-task-heading]')?.textContent === 'Summarize the lease'`,
+    'the running Task did not open');
+  const cancelTask = `[...document.querySelectorAll('#tasks-panel button')].find(button => button.textContent.trim() === 'Cancel task')`;
+  const historyText = `document.querySelector('#tasks-panel [aria-label="Task history"]').innerText`;
+
+  // The Cancel is pressed and its POST is held: the answer is accepted, and the read it triggers is the receipt.
+  const tap = await intercept(sessionId, command, { urlPattern: '*api/tasks/*/cancel*', method: 'POST', hold: 1 });
+  await run(`${cancelTask}.click()`);
+  for (let attempt = 0; attempt < 200 && tap.paused.length === 0; attempt++) await sleep(25);
+  assert.equal(tap.paused.length, 1, 'Cancel did not put a POST on the wire');
+
+  // While it is held the owner searches History. The rows on screen are the ledger's answer to `lease`, and the query the
+  // receipt must ask is that one - the query *now*, never the one captured when the button was pressed.
+  await run(`${scopeButton('History')}.click()`);
+  await wait(`${historyRows}.length === 2`, 'the first History page did not load');
+  await run(typeSearch('lease'));
+  await wait(`${historyRows}.length === 1`, 'the History search did not narrow the rows to the ledger’s own answer');
+  assert.equal(fixture.reads.lists.at(-1).text, 'lease', 'the search did not reach the ledger');
+  assert.match(await run(`${historyRows}[0].innerText`), /Lease <b>draft<\/b>/, 'the filtered page is not the one drawn');
+
+  // The held POST is released and accepted. Its receipt re-reads the list - and takes the newest sequence, so a read of the
+  // old query is exactly how the filtered rows would disappear.
+  const readsBefore = fixture.reads.lists.length;
+  await tap.release(tap.paused[0]);
+  await tap.stop();
+  for (let attempt = 0; attempt < 200 && fixture.reads.lists.length === readsBefore; attempt++) await sleep(25);
+  assert.ok(fixture.reads.lists.length > readsBefore, 'the receipt issued no read of the list');
+  assert.equal(fixture.reads.lists.at(-1).text, 'lease', 'the receipt re-read the query it was pressed under, not the one on screen');
+  await sleep(400);
+  assert.equal(await run(`${historyRows}.length === 1`), true,
+    'the receipt overwrote the filtered rows with the unfiltered page it captured');
+  assert.equal((await run(historyText)).includes('Old report'), false,
+    'the receipt drew a row the ledger’s own search excludes');
+  assert.deepEqual(fixture.reads.cancels, [cancelled.id], 'the receipt was not the one Cancel that was pressed');
+  assert.deepEqual(security, []);
+});
+
 // The worker fixture the Inbox review checks drive: one report with a body of every commentable shape, one report with no body
 // at all (the shape every item had before bodies existed), a Chat question waiting in the same queue, a resolved Chat
 // question, and enough older questions that the queue scrolls on a small phone. Every body read, picture read, respond and
