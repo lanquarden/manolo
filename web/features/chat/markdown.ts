@@ -34,6 +34,15 @@ export type MarkdownToken = {
   // The fence's info string (the word after the backticks and anything after it), which the Inbox profile reads for a
   // diagram's language and title. Absent on every other token.
   info?: string;
+  // The token's own name (`paragraph_open`, `list_item_close`, `fence`, `inline`, `image`...) and its nesting. The Inbox
+  // profile reads them to derive where each drawn block sits in the body's own tree, which is the position a review anchor
+  // names (`features/review/anchors.ts`) - never a screen position.
+  type: string;
+  nesting: number;
+  // markdown-it marks the paragraph tokens a tight list hides: they are in the stream and draw no element.
+  hidden?: boolean;
+  // An `inline` token's children: the text runs, code spans and image tokens it wraps.
+  children?: MarkdownToken[];
   attrGet: (name: string) => string | null;
   attrSet: (name: string, value: string) => void;
 };
@@ -54,6 +63,9 @@ export type MarkdownInstance = {
   // `env` is the caller's own object, passed to every rule: it is how the Inbox profile carries the pictures a render may
   // draw and collects the pictures and diagrams it actually placed.
   render: (source: string, env?: unknown) => string;
+  // The block tokens of one source. The Inbox profile indexes them to derive each drawn block's place in the body's tree,
+  // which is what a review anchor names; Chat never calls it.
+  parse: (source: string, env?: unknown) => MarkdownToken[];
   renderer: { rules: Record<string, MarkdownRule | undefined> };
   utils: { escapeHtml: (value: string) => string };
   // markdown-it reads this from the instance, not from the option bag.
@@ -174,10 +186,44 @@ export type InboxMarkdownDiagram = { index: number; title?: string; blockId: str
 
 export type InboxMarkdownImage = { source: string; asset: string };
 
+// What a drawn block is, for the review anchor that names it. The words are the workspace's, never the Task's.
+export type InboxMarkdownBlockKind =
+  | "paragraph"
+  | "heading"
+  | "quote"
+  | "item"
+  | "cell"
+  | "code"
+  | "picture"
+  | "diagram";
+
+// One commentable block of a rendered body, as the token pass that drew it saw it.
+//
+// `path` is the block's own position in the body's block tree: child indices from the body root, through the containers
+// that hold it (`[3]` is the fourth top-level node, `[3,1]` the second item of the list that is the fourth). `occurrence`
+// is the ordinal of this block among its parent's blocks of the same kind, so two identical siblings are told apart without
+// reading their text. `id` is the inert `data-review-block` attribute the same pass minted on the element. Nothing here is a
+// screen position: wrap, font size, zoom and resize cannot move a block's place in its own tree.
+export type InboxMarkdownBlock = {
+  id: string;
+  path: number[];
+  kind: InboxMarkdownBlockKind;
+  occurrence: number;
+  // The number the render that minted `body:<n>` gave this block, when it gave one. That render numbered every commentable
+  // opening token it rendered - including the hidden paragraph of a tight list item, whose number went to a token that drew
+  // nothing - so a number here is not necessarily this list's own index. It exists only so a review written before anchors
+  // v2 can be upgraded to the block its number actually named (`features/review/anchors.ts`).
+  drawn?: number;
+};
+
 export type InboxMarkdownRender = {
   html: string;
   pictures: InboxMarkdownPicture[];
   diagrams: InboxMarkdownDiagram[];
+  // Every commentable block the render drew, in the order it drew them - the same order the ids count in. `drawn` is the
+  // number the pre-v2 render gave the same block, which is what an old `body:<n>` id named: a tight list's hidden paragraph
+  // spent a number there, so the two numberings differ and only `drawn` can place an old comment.
+  blocks: InboxMarkdownBlock[];
 };
 
 export type InboxMarkdownEngine = {
@@ -191,6 +237,9 @@ type InboxEnv = {
   blocks: number;
   // How many pictures this render has already named. Bounded by `MAX_INBOX_PICTURES`.
   painted: number;
+  // The block tree the token prepass derived: the block each token drew, by token index, and the whole list it recorded.
+  slots: ReadonlyMap<number, InboxMarkdownBlock>;
+  index: InboxMarkdownBlock[];
 };
 
 // The block-level opens whose rendered element is the one a selection inside it belongs to. Assigning the id on the token is
@@ -204,6 +253,11 @@ const INBOX_BLOCK_RULES = [
   "td_open",
 ] as const;
 
+// The tokens the pre-v2 render numbered, hidden or not: it spent a `body:<n>` number on every one of these openings and on
+// every fence and code block, whether the element it drew was rendered or hidden. That is the numbering an old review quote
+// was written in, and it is why a block's `drawn` number can differ from its index in the list.
+const INBOX_NUMBERED_TOKENS = new Set<string>(INBOX_BLOCK_RULES);
+
 const cleanText = (value: string, max: number) =>
   value.toWellFormed().replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]|\p{Bidi_Control}/gu, "").slice(0, max);
 
@@ -212,6 +266,136 @@ function nextBlockId(env: unknown): string {
   const id = inboxBlockId(state.blocks);
   state.blocks += 1;
   return id;
+}
+
+// The token that opens each commentable text block, and the word the review uses for it.
+// Keyed by the token name without its `_open`/`_close` suffix, which is what makes the same table answer for both ends of a
+// container.
+const INBOX_TEXT_BLOCKS: Record<string, InboxMarkdownBlockKind> = {
+  paragraph: "paragraph",
+  heading: "heading",
+  blockquote: "quote",
+  list_item: "item",
+  th: "cell",
+  td: "cell",
+};
+
+// The tokens that hold other blocks. A list item and a blockquote are themselves commentable *and* containers, which is why a
+// quote of a blockquote's paragraph and a quote of the blockquote are two anchors on the same words.
+const INBOX_CONTAINERS = new Set([
+  "bullet_list",
+  "ordered_list",
+  "list_item",
+  "blockquote",
+  "table",
+  "thead",
+  "tbody",
+  "tr",
+]);
+
+const tokenName = (token: MarkdownToken): string => token.type.replace(/_(open|close)$/, "");
+
+// A drawn node that holds no text and cannot be commented on. It still occupies a position among its siblings, so the paths
+// after it do not shift.
+const INBOX_PLAIN_NODES = new Set(["hr", "html_block"]);
+
+const isDiagramFence = (token: MarkdownToken): boolean => {
+  const info = token.info ? token.info.trim() : "";
+  return (info.split(/\s+/)[0] ?? "").toLowerCase() === "mermaid";
+};
+
+// The block tree of a body, derived from the token stream that draws it.
+//
+// This runs over the same tokens the renderer walks, in the same order, so the ids it mints are the ids the render mints:
+// `body:<n>` for a text or code block, `body:image:<n>` for a picture, `body:diagram:<n>` for a Mermaid fence. The result is
+// what a review anchor names (`features/review/anchors.ts`) - a position in the body's own tree - and it is derived without
+// a DOM, so the rules can be checked in Node against the real engine.
+function indexInboxBlocks(tokens: readonly MarkdownToken[]): {
+  slots: Map<number, InboxMarkdownBlock>;
+  blocks: InboxMarkdownBlock[];
+} {
+  const slots = new Map<number, InboxMarkdownBlock>();
+  const blocks: InboxMarkdownBlock[] = [];
+  // The open containers, each with the number of children it has already numbered. The root is a container of its own.
+  const stack: { path: number[]; next: number }[] = [{ path: [], next: 0 }];
+  const top = () => stack[stack.length - 1];
+  let textBlocks = 0;
+  // The pre-v2 render's own counter, spent on every token it numbered - a tight list's hidden paragraph included.
+  let drawn = 0;
+  let diagrams = 0;
+  let pictures = 0;
+  // The path of the innermost text block, so a picture written inside a paragraph is that paragraph's child.
+  let textPath: number[] = [];
+  const record = (token: number | undefined, block: Omit<InboxMarkdownBlock, "occurrence">): void => {
+    const parent = block.path.slice(0, -1);
+    const occurrence = blocks.filter(
+      (seen) =>
+        seen.kind === block.kind &&
+        seen.path.length - 1 === parent.length &&
+        parent.every((value, at) => seen.path[at] === value)
+    ).length;
+    const entry: InboxMarkdownBlock = { ...block, occurrence };
+    blocks.push(entry);
+    if (token !== undefined) slots.set(token, entry);
+  };
+
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    // The number this token was given, when it was one the old render numbered. Counted before the hidden check: a tight
+    // list hides its paragraph, and the number it took is exactly what shifted every old comment after it. A diagram fence
+    // is *not* one of them: it is drawn as an image under its own `body:diagram:<n>` id, so it never spent a `body:<n>`, and
+    // counting it here made every old comment after a diagram name the block before the one it was written on.
+    const numbered = INBOX_NUMBERED_TOKENS.has(token.type) || token.type === "code_block" ||
+      (token.type === "fence" && !isDiagramFence(token));
+    const drawnAt = numbered ? drawn : -1;
+    if (numbered) drawn += 1;
+    // A hidden token draws no element: a tight list hides its paragraphs, so only the items are blocks of the document.
+    if (token.hidden) continue;
+    const container = top();
+    const name = tokenName(token);
+    const kind = INBOX_TEXT_BLOCKS[name];
+    if (token.nesting === 1) {
+      const path = [...container.path, container.next];
+      container.next += 1;
+      if (kind) {
+        record(index, { id: inboxBlockId(textBlocks), path, kind, drawn: drawnAt });
+        textBlocks += 1;
+        textPath = path;
+      }
+      if (INBOX_CONTAINERS.has(name)) stack.push({ path, next: 0 });
+      continue;
+    }
+    if (token.nesting === -1) {
+      if (INBOX_CONTAINERS.has(name)) stack.pop();
+      continue;
+    }
+    if (token.type === "inline") {
+      // A picture is a block of its own, drawn inside the text block that wrote it: its place is that block's path plus its
+      // own ordinal among the images of the same inline run.
+      (token.children ?? []).forEach((child, at) => {
+        if (child.type !== "image") return;
+        // A picture had its own `body:image:<n>` namespace, so it never spent a `body:<n>` number either.
+        record(undefined, { id: inboxPictureId(pictures), path: [...textPath, at], kind: "picture", drawn: -1 });
+        pictures += 1;
+      });
+      continue;
+    }
+    if (token.type === "fence" || token.type === "code_block") {
+      const path = [...container.path, container.next];
+      container.next += 1;
+      if (token.type === "fence" && isDiagramFence(token)) {
+        // A diagram had its own `body:diagram:<n>` namespace, so it never spent a `body:<n>` number.
+        record(undefined, { id: inboxDiagramId(diagrams), path, kind: "diagram", drawn: -1 });
+        diagrams += 1;
+      } else {
+        record(index, { id: inboxBlockId(textBlocks), path, kind: "code", drawn: drawnAt });
+        textBlocks += 1;
+      }
+      continue;
+    }
+    if (INBOX_PLAIN_NODES.has(token.type)) container.next += 1;
+  }
+  return { slots, blocks };
 }
 
 export function createInboxMarkdownEngine(factory: MarkdownItFactory): InboxMarkdownEngine {
@@ -261,11 +445,17 @@ export function createInboxMarkdownEngine(factory: MarkdownItFactory): InboxMark
       : `${holder}</span>`;
   };
 
+  // The id a drawn block carries is the one the token prepass minted for the same token, so the review's block list and the
+  // document agree by construction. `nextBlockId` stays as the fallback for a token the prepass did not slot (never a
+  // commentable block of a well-formed body): a missing id would cost an anchor, never the text.
+  const blockIdFor = (env: unknown, index: number): string =>
+    (env as InboxEnv).slots.get(index)?.id ?? nextBlockId(env);
+
   for (const name of INBOX_BLOCK_RULES) {
     const base = markdown.renderer.rules[name] ??
       ((tokens, index, options, _env, self) => self.renderToken(tokens, index, options));
     markdown.renderer.rules[name] = (tokens, index, options, env, self) => {
-      tokens[index].attrSet("data-review-block", nextBlockId(env));
+      tokens[index].attrSet("data-review-block", blockIdFor(env, index));
       return base(tokens, index, options, env, self);
     };
   }
@@ -285,7 +475,7 @@ export function createInboxMarkdownEngine(factory: MarkdownItFactory): InboxMark
     const className = emitted ? ` class="language-${escape(emitted)}"` : "";
     const code = `<pre><code${className}>${escape(token.content)}</code></pre>`;
     if (!diagram) {
-      return `<div class="inbox-md-code" data-review-block="${nextBlockId(env)}">${code}</div>\n`;
+      return `<div class="inbox-md-code" data-review-block="${blockIdFor(env, index)}">${code}</div>\n`;
     }
     const state = env as InboxEnv;
     const diagramIndex = state.diagrams.length;
@@ -297,7 +487,7 @@ export function createInboxMarkdownEngine(factory: MarkdownItFactory): InboxMark
   };
 
   markdown.renderer.rules.code_block = (tokens, index, _options, env) =>
-    `<div class="inbox-md-code" data-review-block="${nextBlockId(env)}">` +
+    `<div class="inbox-md-code" data-review-block="${blockIdFor(env, index)}">` +
     `<pre><code>${escape(tokens[index].content)}</code></pre></div>\n`;
 
   return {
@@ -313,9 +503,17 @@ export function createInboxMarkdownEngine(factory: MarkdownItFactory): InboxMark
         diagrams: [],
         blocks: 0,
         painted: 0,
+        slots: new Map(),
+        index: [],
       };
-      const html = markdown.render(normalizeMarkdownSource(source), env);
-      return { html, pictures: env.pictures, diagrams: env.diagrams };
+      const text = normalizeMarkdownSource(source);
+      // The place of each block in the body's own tree comes from the very parse that draws it, so a review anchor can never
+      // be a screen position and the block list is exactly the document's.
+      const indexed = indexInboxBlocks(markdown.parse(text));
+      env.slots = indexed.slots;
+      env.index = indexed.blocks;
+      const html = markdown.render(text, env);
+      return { html, pictures: env.pictures, diagrams: env.diagrams, blocks: env.index };
     },
   };
 }

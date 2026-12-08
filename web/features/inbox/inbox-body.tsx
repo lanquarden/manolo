@@ -24,6 +24,7 @@ import {
   inboxDiagramId,
   inboxPictureId,
   loadInboxMarkdownEngine,
+  type InboxMarkdownBlock,
   type InboxMarkdownEngine,
   type InboxMarkdownRender,
 } from "@/features/chat/markdown";
@@ -74,11 +75,15 @@ export type InboxBodyLoad =
   | { status: "failed"; message: string }
   | { status: "ready"; body: InboxBody };
 
+// Whether the one vendor script is on its way, has been drawn, or can never arrive. A body that parsed but whose renderer
+// failed is *not* still loading: what there is to read is the source, and a review of it can be sent like any other.
+export type InboxRenderStatus = "loading" | "ready" | "failed";
+
 export type InboxBodyState =
   | { status: "idle" }
   | { status: "loading" }
   | { status: "failed"; message: string }
-  | { status: "ready"; body: InboxBody; rendered: InboxMarkdownRender | null };
+  | { status: "ready"; body: InboxBody; rendered: InboxMarkdownRender | null; render: InboxRenderStatus };
 
 const IDLE: InboxBodyLoad = { status: "idle" };
 
@@ -103,12 +108,18 @@ export function useInboxBody({
   // The engine only exists on the client; the first render is the plain source so the static export's prerender and the first
   // client render agree.
   const [engine, setEngine] = useState<InboxMarkdownEngine | null>(existingInboxMarkdownEngine);
+  // A load that resolved null is terminal (the pinned bundle is broken or gone), so it is remembered as a failure rather than
+  // left looking like a load that is still in flight. The surface used to treat that null as "not here yet" forever, and a
+  // report with a perfectly readable source stayed unsendable because its renderer never arrived.
+  const [engineFailed, setEngineFailed] = useState(false);
 
   useEffect(() => {
     if (engine) return undefined;
     let live = true;
     void loadInboxMarkdownEngine().then((found) => {
-      if (live && found) setEngine(found);
+      if (!live) return;
+      if (found) setEngine(found);
+      else setEngineFailed(true);
     });
     return () => {
       live = false;
@@ -180,13 +191,53 @@ export function useInboxBody({
     if (state.status !== "ready" || !engine) return null;
     return engine.render(state.body.markdown, state.body.images);
   }, [state, engine]);
-  if (state.status === "ready") return { status: "ready", body: state.body, rendered };
+  if (state.status === "ready") {
+    return { status: "ready", body: state.body, rendered, render: engine ? "ready" : engineFailed ? "failed" : "loading" };
+  }
   return state;
 }
 
 // A note target outside the body: a whole picture or diagram, with the label the Task wrote for it and the stable id the
 // renderer minted. The review draws one control per target; nothing inside the body is made clickable.
 export type InboxBodyTarget = { blockId: string; label: string; kind: "image" | "diagram" };
+
+// No blocks at all: the body is plain text, absent, or not read yet. One shared value, so a surface that reads it as a render
+// dependency does not re-measure on every render.
+const NO_BLOCKS: readonly InboxMarkdownBlock[] = [];
+// The block list is derived once per render, not once per render pass: a comment surface measures against it, and a fresh array
+// on every keystroke would re-measure the whole body.
+const BLOCK_CACHE = new WeakMap<InboxMarkdownRender, readonly InboxMarkdownBlock[]>();
+
+// Every commentable block of the body as the renderer declared it: its place in the body's own block tree, which is what a
+// review comment anchors to (never a screen position). Empty until the body is drawn.
+export function bodyBlocks(state: InboxBodyState): readonly InboxMarkdownBlock[] {
+  if (state.status !== "ready" || !state.rendered) return NO_BLOCKS;
+  const cached = BLOCK_CACHE.get(state.rendered);
+  if (cached) return cached;
+  const blocks = state.rendered.blocks;
+  BLOCK_CACHE.set(state.rendered, blocks);
+  return blocks;
+}
+
+// What the body looks like right now, as one comparable token: the drawn HTML when there is one, the source when the engine has
+// not arrived. A comment surface re-reads its blocks when this changes, so a body arriving, a picture painting and a plain-text
+// body becoming Markdown all re-anchor the same drafts.
+export function bodyToken(state: InboxBodyState): string {
+  if (state.status !== "ready") return "";
+  return state.rendered ? state.rendered.html : `plain:${state.body.markdown}`;
+}
+
+// Whether the body is still on its way. A read that has not landed, an engine that has not arrived and a body parsed but not
+// yet drawn all draw no blocks, and a review over no blocks would resolve every comment to "no longer in the report" and send
+// that sentence about text nobody has read. `failed` is not pending: the report has said what it is, and a comment on a body
+// that cannot be read is a lost anchor, honestly named.
+export function bodyPending(state: InboxBodyState): boolean {
+  if (state.status === "failed") return false;
+  if (state.status !== "ready") return true;
+  // A renderer that failed is not a body that is still arriving: the source below is the fallback the owner can read, and
+  // the review over it must be able to send a general note.
+  return state.rendered === null && state.render !== "failed";
+}
 
 export function bodyTargets(state: InboxBodyState): InboxBodyTarget[] {
   if (state.status !== "ready" || !state.rendered) return [];

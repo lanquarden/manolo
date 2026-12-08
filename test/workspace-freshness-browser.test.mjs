@@ -209,17 +209,27 @@ test('the built workspace is stream-driven, measured at every target, and degrad
   const questionBadge = `document.querySelector('#inbox-tab [data-badge="questions"] span').textContent`;
   const badgeAtStart = Number(await run(questionBadge));
   const measured = await run(`(async () => {
-    const card = document.querySelector('#inbox-panel [data-card="task:${seeded.receipt.itemId}"]');
-    if (!card) return { ok: false, why: 'no card' };
-    if (!card.querySelector('details').open) card.querySelector('summary').click();
-    const textarea = await new Promise(resolve => {
-      const found = () => card.querySelector('textarea');
-      if (found()) return resolve(found());
-      const timer = setInterval(() => { if (found()) { clearInterval(timer); resolve(found()); } }, 10);
+    const wanted = 'task:${seeded.receipt.itemId}';
+    const readerItem = () => document.querySelector('#inbox-panel [data-reader-item]')?.dataset.readerItem;
+    // The queue re-reads while this test drives it, so the row is looked up again for every press rather than held: a row that
+    // was replaced between the lookup and the click would otherwise be pressed on a node React has already thrown away.
+    const openTheRow = () => document.querySelector('#inbox-panel [data-card="task:${seeded.receipt.itemId}"]')?.click();
+    openTheRow();
+    // The reading pane is the item the row opened: its form is outside the row, because the queue is a list and the reader is
+    // what a row opens. Wait for the reader to *be* this item, pressing the row again if the first press landed on a node the
+    // panel had already replaced.
+    const form = await new Promise(resolve => {
+      const deadline = performance.now() + 5_000;
+      const timer = setInterval(() => {
+        if (readerItem() !== wanted && performance.now() < deadline) { openTheRow(); return; }
+        const found = document.querySelector('#inbox-panel [data-reader-item] textarea');
+        if (found || performance.now() > deadline) { clearInterval(timer); resolve(found); }
+      }, 25);
     });
+    if (!form) return { ok: false, why: 'the reader never showed the item' };
     const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
-    setValue.call(textarea, 'Take it to the green bin.');
-    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    setValue.call(form, 'Take it to the green bin.');
+    form.dispatchEvent(new Event('input', { bubbles: true }));
     const status = () => [...document.querySelectorAll('#inbox-panel [role="status"]')]
       .map(node => node.textContent.trim()).filter(Boolean);
     const badge = () => Number(document.querySelector('#inbox-tab [data-badge="questions"] span').textContent);
@@ -231,7 +241,15 @@ test('the built workspace is stream-driven, measured at every target, and degrad
     // wrapping window.fetch because the page's transport is its own module: the browser's timeline is the one thing that
     // cannot be bypassed.
     const startedAt = performance.now();
-    const button = [...card.querySelectorAll('button')].find(node => node.textContent.trim() === 'Send answer');
+    // One press of the control the page offers once there is something to send: the answer field's own value is what the form
+    // reads, and the button is disabled until it has one, so the click is taken from the live control rather than a snapshot.
+    const send = () => [...document.querySelectorAll('#inbox-panel [data-reader-item] form button')]
+      .find(node => node.textContent.trim() === 'Send answer');
+    for (let attempt = 0; attempt < 100 && send()?.disabled !== false; attempt += 1) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    const button = send();
+    if (!button) return { ok: false, why: 'no send control' };
     button.click();
     // The same gesture a second time, in the same tick: the guard is synchronous (a ref), not a re-render, so a second click
     // before React can disable the button must still produce exactly one POST.
@@ -288,17 +306,27 @@ test('the built workspace is stream-driven, measured at every target, and degrad
   // request, even though the button is clicked twice in the same tick.
   const declineBefore = requestsOf(sessionId).length;
   const declined = await run(`(async () => {
-    const card = document.querySelector('#inbox-panel [data-card="task:${seeded.declineProbe.itemId}"]');
-    if (!card) return { ok: false, why: 'no card' };
-    if (!card.querySelector('details').open) card.querySelector('summary').click();
-    const button = await new Promise(resolve => {
-      const found = () => [...card.querySelectorAll('button')].find(node => node.textContent.trim() === 'Decline');
-      if (found()) return resolve(found());
-      const timer = setInterval(() => { if (found()) { clearInterval(timer); resolve(found()); } }, 10);
-    });
-    button.click();
-    button.click();
+    const wanted = 'task:${seeded.declineProbe.itemId}';
+    const openTheRow = () => document.querySelector('#inbox-panel [data-card="task:${seeded.declineProbe.itemId}"]')?.click();
+    openTheRow();
+    const state = { want: wanted, reader: '', forms: [], disabled: null, posts: [] };
     const deadline = performance.now() + 5_000;
+    // The reader is the item the row opened, and its Decline is pressed once there: a press on a stale row node would leave
+    // the pane on another item, and a press on a control that is still shut would send nothing at all.
+    while (performance.now() < deadline) {
+      state.reader = document.querySelector('#inbox-panel [data-reader-item]')?.dataset.readerItem ?? '';
+      const buttons = [...document.querySelectorAll('#inbox-panel [data-reader-item] form button')];
+      state.forms = buttons.map(node => node.textContent.trim() + ':' + node.disabled);
+      const decline = buttons.find(node => node.textContent.trim() === 'Decline');
+      if (state.reader === wanted && decline && !decline.disabled) {
+        decline.click();
+        decline.click();
+        break;
+      }
+      if (state.reader !== wanted) openTheRow();
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    if (state.reader !== wanted) return { ok: false, text: 'never opened: ' + JSON.stringify(state) };
     let text = '';
     while (performance.now() < deadline) {
       text = [...document.querySelectorAll('#inbox-panel [role="status"]')]
@@ -306,7 +334,7 @@ test('the built workspace is stream-driven, measured at every target, and degrad
       if (/decline recorded/i.test(text)) return { ok: true, text };
       await new Promise(resolve => setTimeout(resolve, 5));
     }
-    return { ok: false, text };
+    return { ok: false, text: text + ' ' + JSON.stringify(state) };
   })()`);
   assert.ok(declined.ok, `the decline was confirmed in words: ${declined.text}`);
   await sleep(500);

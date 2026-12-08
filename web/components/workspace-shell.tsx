@@ -15,7 +15,7 @@ import { DashboardPanel } from "@/features/dashboard/dashboard-panel";
 import { InboxPanel } from "@/features/inbox/inbox-panel";
 // The one owner of Task review drafts: the Inbox and the Tasks detail both show the same open item, so the text typed about
 // it lives above both of them rather than in either panel.
-import { ReviewDraftProvider } from "@/features/inbox/review-drafts";
+import { ReviewDraftProvider } from "@/features/review/drafts";
 import { ConversationsPanel, type ConversationSelection } from "@/features/conversations/conversations-panel";
 import type { ConversationSummary } from "@/features/conversations/model";
 import { createSessionListReader, indexSessions, INITIAL_SESSION_LIST, type SessionSummary } from "@/features/sessions/session-list";
