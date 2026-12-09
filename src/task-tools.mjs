@@ -9,6 +9,10 @@ import { GITHUB_OPERATING_POLICY, githubRepository, validatePullRequestEvidence 
 import { normaliseInboxBody, redactInboxBody } from './inbox-body.mjs';
 import { readTaskWorkspaceImage } from './inbox-image-file.mjs';
 import { submissionIdentity } from './task-store.mjs';
+import {
+  MAX_PENDING_STEERS, MAX_STEER_TEXT, STEER_PRIORITIES, defaultDedupeKey, normaliseSteerText, steerContent, steeredText, taskSteerEntry,
+  taskSteerRequestId, validDedupeKey,
+} from './task-steer.mjs';
 import { generationRetry, toolActivity } from './live-tool-activity.mjs';
 import { conversationTranscript, validToolImage } from './tool-transcript.mjs';
 import { conversationUsage, modelLabel } from './model-usage.mjs';
@@ -29,6 +33,9 @@ const MAX_RESULT = 2500;
 const MAX_TRANSCRIPT = 16_000;
 const MAX_CONTINUATIONS = 5;
 const TASK_SHELL_GUIDANCE = SHELL_GUIDANCE;
+// A Task these tools no longer steer, ask or report for. It is the ledger's terminal set, read here only to refuse early:
+// the ledger itself is the authority that refuses a write to a terminal row.
+const TERMINAL_TASK = new Set(['done', 'failed', 'cancelled']);
 const CONTINUE_TEXT = 'Your Task workspace was unavailable and is available again. Continue this Task in the same execution; call the finish tool when the work is complete and verified.';
 const EXECUTION_ID = /^[0-9a-f]{32}$/;
 const ID = /^[0-9a-f]{32}$/;
@@ -40,7 +47,13 @@ const SETTLE_RETRY_MS = [50, 250];
 const isLocked = error => /SQLITE_BUSY|database is locked/i.test(String(error?.message ?? ''));
 const unsafe = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]|\p{Bidi_Control}/gu;
 
-export const TASK_ORCHESTRATOR_TOOLS = ['create_task', 'list_tasks', 'get_task', 'cancel_task'];
+// The Orchestrator extension: what a Conversation turn selects from `tasks.orchestrator`, and (through
+// ORCHESTRATOR_TASK_TOOLS) the subset an Orchestrator Task may select for itself.
+export const TASK_ORCHESTRATOR_TOOLS = ['create_task', 'list_tasks', 'get_task', 'cancel_task', 'steer_task'];
+// The Orchestrator extension's tools a verified Orchestrator Task may select for itself. Everything else in that extension
+// stays a Conversation tool: a Task reads and steers only what it owns, and never lists, cancels or creates outside its own
+// delegation.
+const ORCHESTRATOR_TASK_TOOLS = ['create_task', 'steer_task'];
 export const TASK_WORKER_TOOLS = ['report_progress', 'post_inbox', 'finish'];
 // The Orchestrator's own yield (the child wait). It is deliberately in neither list: it is not a chat tool, it is not one of
 // the orchestrator extension's tools, and it is never part of the default set. It is installed by its own extension, only
@@ -244,6 +257,60 @@ export function installTasks(registry, {
     return record;
   }
 
+  // --- steering: the queue, and the two boundaries its text may reach a model at ---------------------------------
+
+  // The steers this Task's next turn may carry, read at the moment the submission is composed. A ledger read that failed
+  // is not a steer, so it never injects anything: the turn is prompted with its own text and the rows stay pending for the
+  // next one.
+  function pendingSteers(taskId) {
+    try { return store.steers.pending(taskId); } catch { return []; }
+  }
+
+  // Mark exactly what a submission carried. It is called only after Pi answered with the submission's identity, and the
+  // ledger claims a row only while it is still pending - so a steer superseded or expired in between is not claimed by a
+  // turn that never held it.
+  function claimSteers(taskId, steers, submissionId) {
+    if (!Array.isArray(steers) || steers.length === 0 || submissionId === undefined || submissionId === null) return [];
+    try { return store.steers.claim({ taskId, seqs: steers.map(steer => steer.seq), turn: String(submissionId), now: now() }); }
+    catch { return []; }
+  }
+
+  // A steer reaches a *live* run at Pi's own boundary: an input admitted with `whenBusy: 'steer'` is read after the
+  // in-flight tool round and before the next model request, which is the safe point - never mid-tool-call. Two things keep
+  // that from becoming a wake: the live run is read in the same commit that admits the input (Pi serialises commits, so the
+  // run cannot end in between), and the input carries this pod's own steer entry, which `src/run-inputs.mjs` recognises as an
+  // internal machine input - so the Task's own tool authority is unchanged by the extra input in its run.
+  async function deliverLiveSteer(task, steer) {
+    if (!task || steer?.state !== 'pending') return undefined;
+    let execution;
+    try { execution = await harness.snapshot(TaskExecution, task.id, context); } catch { return undefined; }
+    const conversationId = execution?.conversationId;
+    if (conversationId === undefined || execution.state !== 'running') return undefined;
+    const conversation = await harness.conversation(conversationId, context);
+    if (!conversation) return undefined;
+    const requestId = taskSteerRequestId(steer.seq);
+    try {
+      const admitted = await harness.commit(async tx => {
+        const live = await tx.doc(LiveDoc, conversationId);
+        // No run, no delivery: a steer must never start one. A waiting Task's next run is what an Inbox answer or a child
+        // outcome is allowed to start, and nothing else.
+        if (!live?.run) return undefined;
+        const current = await tx.doc(TaskExecution, task.id, null);
+        if (current.executionId !== execution.executionId || current.state !== 'running') return undefined;
+        return conversation.admit(tx, {
+          type: 'input', content: steerContent(steer.text, { callerKind: steer.callerKind }), requestId,
+          whenBusy: 'steer', onAbort: 'keep', entry: taskSteerEntry(requestId, { taskId: task.id, seq: steer.seq }),
+        });
+      }, context);
+      if (admitted === undefined) return undefined;
+      claimSteers(task.id, [steer], admitted);
+      return admitted;
+    } catch {
+      // A delivery that could not be placed is not a lost steer: the row is still pending and the next turn carries it.
+      return undefined;
+    }
+  }
+
   async function readRun(api, tx) {
     const record = await runDoc(api, tx);
     // Return plain values: a commit's result is data, not a live document handle.
@@ -292,10 +359,11 @@ export function installTasks(registry, {
   // legacy Blueprint (tools: null) keeps the runtime default set.
   function toolsFor(blueprint, { pinned = false } = {}) {
     if (!blueprint || blueprint.tools === null || blueprint.tools === undefined) return undefined;
-    // The orchestrator's own tools are never inherited by a Task child, even if a manifest names them. The one exception is
-    // this slice's delegation: a verified opt-in Orchestrator snapshot may offer create_task, and nothing else of that
-    // extension. An ordinary Task that names create_task therefore reaches the same `unknown_tool` refusal as before, and
-    // a live manifest object that merely says orchestrator is not a pin.
+    // The orchestrator's own tools are never inherited by a Task child, even if a manifest names them. The exceptions are
+    // this slice's delegation and steering: a verified opt-in Orchestrator snapshot may offer create_task (its own children)
+    // and steer_task (a child it already started), and nothing else of that extension. An ordinary Task that names either
+    // therefore reaches the same `unknown_tool` refusal as before, and a live manifest object that merely says orchestrator
+    // is not a pin.
     const orchestrator = pinned && blueprint.orchestrator === true;
     // The wait is a verified pin's alone, and only while a parent-event transport is ready. Naming it from an ordinary Task,
     // a legacy Blueprint, or a pod with no transport reaches the same `unknown_tool` refusal as any tool the assignment may
@@ -303,7 +371,7 @@ export function installTasks(registry, {
     const waiting = orchestrator && parentEventLookup !== undefined;
     const available = new Map(registry.snapshot().tools()
       .filter(entry => entry.extension.name !== 'manolo-task-orchestrator'
-        || (orchestrator && entry.tool.name === 'create_task'))
+        || (orchestrator && ORCHESTRATOR_TASK_TOOLS.includes(entry.tool.name)))
       .filter(entry => entry.extension.name !== TASK_WAIT_EXTENSION || waiting)
       .filter(entry => entry.extension.name !== MEMINI_EXTENSION || (pinned && memini?.enabled && blueprint.memoryNamespace !== undefined))
       .map(entry => [entry.tool.name, entry.tool]));
@@ -483,6 +551,105 @@ export function installTasks(registry, {
       // driven here and, if it cannot complete, left as the visible debt the scheduler retries.
       if (result.abortPending) void abortTask({ ...store.task(id) }).catch(() => {});
       return toolResult(result.task);
+    },
+  });
+
+  // --- steering: redirect a Task that is already assigned ---------------------------------------------------
+
+  // The four arguments, and the one fixed refusal every structurally wrong call is answered with before `execute()` runs.
+  // The payload is a *closed* shape: naming a tool, a repository, a Blueprint, a model, or merge/deploy authority is not an
+  // argument of this tool, and a call that tries is refused with the reason a steer may not do that (`scope`) - never by a
+  // validation message quoting what the caller wrote.
+  const STEER_ARGUMENTS = ['taskId', 'text', 'dedupeKey', 'priority'];
+  const STEER_REFUSALS = {
+    not_found: 'No such task.',
+    terminal: 'That Task is already finished, failed, or cancelled, so it takes no steering.',
+    unauthorized: 'You can steer only a Task this conversation created, or a Task your own Task created directly.',
+    self: 'A Task cannot steer itself.',
+    scope: `A steer changes emphasis, order, or extra checks only: it cannot change tools, repository, Blueprint, model, budget, or merge and deploy authority. steer_task's arguments are ${STEER_ARGUMENTS.join(', ')}.`,
+    rate_limited: 'Too many steers from you in the last minute; this one was not queued. Try again shortly.',
+    queue_full: `That Task already holds ${MAX_PENDING_STEERS} steers it has not read; this one was not queued.`,
+    empty: 'A steer needs non-empty text.',
+  };
+  const refusedSteer = (reason, message = STEER_REFUSALS[reason]) =>
+    Object.assign(new Error(JSON.stringify({ refused: reason, error: message })), { statusCode: 400 });
+
+  // Pure, like `prepareInboxArguments`: it repeats the checks the schema declares (it never replaces them) so a refused call
+  // is answered with a reason and no echoed value. Everything it returns is valid against the schema below.
+  function prepareSteerArguments(args) {
+    if (typeof args !== 'object' || args === null || Array.isArray(args)) {
+      throw refusedSteer('scope', `steer_task arguments must be an object with ${STEER_ARGUMENTS.join(', ')}.`);
+    }
+    for (const key of Object.keys(args)) {
+      if (!STEER_ARGUMENTS.includes(key)) throw refusedSteer('scope');
+    }
+    if (typeof args.taskId !== 'string' || !ID.test(args.taskId)) throw refusedSteer('not_found');
+    if (typeof args.text !== 'string') throw refusedSteer('scope', 'text must be a string.');
+    if (args.text.trim().length === 0) throw refusedSteer('empty');
+    if (args.text.length > MAX_STEER_TEXT) throw refusedSteer('scope', `text must be ${MAX_STEER_TEXT} characters or fewer.`);
+    if (args.dedupeKey !== undefined && !validDedupeKey(args.dedupeKey)) {
+      throw refusedSteer('scope', 'dedupeKey must be 1 to 128 printable characters.');
+    }
+    if (args.priority !== undefined && !STEER_PRIORITIES.includes(args.priority)) {
+      throw refusedSteer('scope', `priority must be one of ${STEER_PRIORITIES.join(', ')}.`);
+    }
+    return args;
+  }
+
+  // The tool the owner's Conversation and an Orchestrator Task both call. The caller is resolved from the pod's own
+  // authority - a placed owner turn, or a Task's own execution - and never from an argument, so the two rules of design
+  // are the only ones it can apply: a Conversation steers a Task it created, and a Task steers only its direct children.
+  const steerTask = defineTool({
+    name: 'steer_task', callers: ['model'], replay: 'safe',
+    description: 'Redirect a non-terminal Task you created: emphasis, order, extra checks. Queues a durable steer the Task reads at its next safe boundary (after its current tool round if it is running, otherwise at its next turn) and returns queued with that boundary, or refused with a reason. It cannot change the Task\'s tools, repository, Blueprint, model, budget, or merge/deploy authority. Use it rarely and precisely - only when the assignment\'s course genuinely must change - never to answer a Task\'s Inbox item and never to undo or repeat work already done.',
+    parameters: schema({
+      taskId: { type: 'string', pattern: ID.source },
+      text: textField(MAX_STEER_TEXT),
+      dedupeKey: { type: 'string', minLength: 1, maxLength: 128 },
+      priority: { enum: [...STEER_PRIORITIES] },
+    }, ['taskId', 'text']),
+    prepareArguments: prepareSteerArguments,
+    async execute({ taskId, text, dedupeKey, priority = 'normal' }, api, ctx) {
+      const body = normaliseSteerText(text, redact);
+      if (!body) return toolResult({ refused: 'empty', error: STEER_REFUSALS.empty }, true);
+      let caller;
+      try { caller = await api.commit(tx => parentAuthority(tx, api), ctx); }
+      catch (error) { return toolResult({ refused: 'unauthorized', error: error.message ?? STEER_REFUSALS.unauthorized }, true); }
+      if (caller.kind === 'task' && caller.taskId === taskId) return toolResult({ refused: 'self', error: STEER_REFUSALS.self }, true);
+      // The ledger row is the target's authority: a Task of another owner or scope is answered exactly as a missing one, so
+      // a caller cannot learn which Tasks exist outside its own scope.
+      const task = store.task(taskId);
+      if (!task || task.scope !== caller.scope || task.owner !== caller.owner) {
+        return toolResult({ refused: 'not_found', error: STEER_REFUSALS.not_found }, true);
+      }
+      // Lineage is the ledger's own column, never a turn or a name the model supplied: a Conversation owns the Tasks it
+      // created (its own Pi conversation is their parent session), and a Task owns only its direct children.
+      const owns = caller.kind === 'conversation'
+        ? sessionIdentity(task.parent_session_id) === sessionIdentity(caller.conversationId)
+        : sessionIdentity(task.parent_session_id) === sessionIdentity(caller.sessionId);
+      if (!owns) return toolResult({ refused: 'unauthorized', error: STEER_REFUSALS.unauthorized }, true);
+      if (TERMINAL_TASK.has(task.status)) return toolResult({ refused: 'terminal', error: STEER_REFUSALS.terminal }, true);
+      const callerId = caller.kind === 'task' ? caller.taskId : caller.conversationId;
+      const key = dedupeKey ?? defaultDedupeKey({ callerKind: caller.kind, callerId, text: body });
+      const queued = store.steers.enqueue({
+        taskId, scope: caller.scope, callerKind: caller.kind,
+        callerTaskId: caller.kind === 'task' ? caller.taskId : undefined,
+        callerSessionId: caller.sessionId, text: body, dedupeKey: key, priority, now: now(),
+      });
+      if (queued.refused) return toolResult({ refused: queued.refused, error: STEER_REFUSALS[queued.refused] }, true);
+      const steer = queued.steer ?? queued.duplicate;
+      // The acknowledgement says where the text will land, and it says it from what actually happened: `post_tool_round`
+      // only when this call placed the input into a run Pi is holding now, `next_turn` otherwise. Applied is a ledger
+      // event, never part of this answer.
+      let boundary = 'next_turn';
+      if (steer.state === 'pending' && (await deliverLiveSteer(store.task(taskId), steer)) !== undefined) {
+        boundary = 'post_tool_round';
+      }
+      return toolResult({
+        status: 'queued', id: steer.id, seq: steer.seq, priority: steer.priority, boundary, state: steer.state,
+        ...(queued.duplicate && { duplicate: true }),
+        ...(queued.superseded?.length > 0 && { superseded: queued.superseded.length }),
+      });
     },
   });
 
@@ -845,7 +1012,7 @@ export function installTasks(registry, {
   });
   const orchestrator = defineExtension({
     name: 'manolo-task-orchestrator',
-    tools: [createTask, listTasks, getTask, cancelTask, ...(subscriptionTool ? [subscriptionTool] : [])],
+    tools: [createTask, listTasks, getTask, cancelTask, steerTask, ...(subscriptionTool ? [subscriptionTool] : [])],
   });
   const worker = defineExtension({
     name: 'manolo-task-worker',
@@ -999,6 +1166,8 @@ export function installTasks(registry, {
     // Pi commits and the new one is recorded after, and the fence refuses every report in between.
     const authorised = store.beginAdmission({ taskId, executionId, now: now() });
     if (!authorised.allowed) return undefined;
+    // The corrective is a fresh submission of the same execution, so it is a steering boundary like any other turn.
+    const steers = pendingSteers(taskId);
     const admitted = await harness.commit(async tx => {
       const execution = await tx.doc(TaskExecution, taskId, null);
       if (!isLiveOwner(execution, executionId, submissionId) || execution.finishAccepted) return undefined;
@@ -1008,7 +1177,7 @@ export function installTasks(registry, {
       if (!store.admissionTarget({ taskId, executionId }).allowed) return undefined;
       const next = (execution.run ?? 1) + 1;
       const id = await conversation.admit(tx, {
-        type: 'input', content: correctiveText(taskId), requestId: `task-${taskId}-${executionId}-corrective-1`, whenBusy: 'reject',
+        type: 'input', content: steeredText(correctiveText(taskId), steers), requestId: `task-${taskId}-${executionId}-corrective-1`, whenBusy: 'reject',
       });
       await configure(tx, before.conversationId, { compaction: null });
       execution.correctives = 1;
@@ -1022,7 +1191,10 @@ export function installTasks(registry, {
     }, context);
     // The admission is durable in Pi before the ledger records it, so a crash in between is reconciled on restart from the
     // execution's own record (see `reattach`) rather than losing the submission the child is actually running under.
-    if (admitted) store.recordAdmission({ taskId, executionId, submissionId: admitted, now: now() });
+    if (admitted) {
+      store.recordAdmission({ taskId, executionId, submissionId: admitted, now: now() });
+      claimSteers(taskId, steers, admitted);
+    }
     return admitted;
   }
 
@@ -1093,6 +1265,8 @@ export function installTasks(registry, {
     // A continuation is a replacement admission for the same execution, so it opens the admission window like any other.
     const authorised = store.beginAdmission({ taskId, executionId, now: now() });
     if (!authorised.allowed) return { ok: false, reason: 'unknown_execution' };
+    // Restoring a blocked workspace is a fresh turn, so the steers pending at composition ride with the continuation.
+    const steers = pendingSteers(taskId);
     const admitted = await harness.commit(async tx => {
       const record = await tx.doc(TaskExecution, taskId, null);
       if (record.executionId !== executionId || record.state !== 'blocked') return undefined;
@@ -1105,7 +1279,7 @@ export function installTasks(registry, {
       // short instruction rather than a replay of the original request (which could repeat destructive steps).
       const submissionId = await conversation.admit(tx, {
         type: 'input', requestId: `task-${taskId}-${executionId}-continue-${next}`, whenBusy: 'reject',
-        content: `${CONTINUE_TEXT}${note ? `\n\n${note}` : ''}`,
+        content: steeredText(`${CONTINUE_TEXT}${note ? `\n\n${note}` : ''}`, steers),
       });
       if (memini?.enabled && itemId && note) await markMeminiTaskInput(tx, submissionId, record.conversationId);
       await configure(tx, record.conversationId, { compaction: null });
@@ -1123,6 +1297,7 @@ export function installTasks(registry, {
     }, context);
     if (!admitted) return { ok: false, reason: 'not_blocked' };
     store.recordAdmission({ taskId, executionId, submissionId: admitted, itemId, clearBlock: true, now: now() });
+    claimSteers(taskId, steers, admitted);
     watch(taskId, executionId, admitted);
     return { ok: true, submissionId: admitted };
   }
@@ -1466,6 +1641,10 @@ export function installTasks(registry, {
       return 'refused';
     }
     const text = executionText({ title: boundedPlain(redact(task.title), MAX_TITLE), input: boundedPlain(redact(task.input), MAX_TASK), context: task.context });
+    // A Task that has never been prompted yet reads its steering now: the steers are part of this submission's own text,
+    // under a fixed advisory header, and they are marked applied only once Pi has answered with the identity of the
+    // submission that carried them. A refused or retried start leaves them pending for the next attempt.
+    const steers = pendingSteers(task.id);
     // The taskId appears only while this Task has restarted: the initial requestId is the one Pi may already hold, and a
     // restart is a genuinely new submission because Pi answered that the first was never placed.
     const restarted = (task.attempts ?? 0) > 0;
@@ -1495,7 +1674,7 @@ export function installTasks(registry, {
       const target = store.admissionTarget({ taskId: task.id, executionId });
       if (!target.allowed) return { refused: target.reason === 'cancelled' ? 'task_cancelled' : 'not_current' };
       // Admit before the commit's first table write, as the harness requires; then record the identity it returns.
-      const admitted = await conversation.admit(tx, { type: 'input', content: text, requestId, whenBusy: 'reject' });
+      const admitted = await conversation.admit(tx, { type: 'input', content: steeredText(text, steers), requestId, whenBusy: 'reject' });
       if (memini?.enabled && blueprint?.memoryNamespace !== undefined) await markMeminiTaskInput(tx, admitted, conversationId);
       await configure(tx, conversationId, { compaction: null });
       delete execution.itemId;
@@ -1521,7 +1700,7 @@ export function installTasks(registry, {
       delete run.yielded;
       delete run.itemId;
       Object.assign(run, { taskId: task.id, executionId, state: 'running' });
-      return { submissionId: admitted };
+      return { submissionId: admitted, placed: true };
     }, context);
     if (admission.refused) {
       // The tombstone already decided; the abort debt the cancellation left is the loop's, not this path's, because the
@@ -1532,6 +1711,8 @@ export function installTasks(registry, {
       return 'failed';
     }
     store.recordAdmission({ taskId: task.id, executionId, submissionId: admission.submissionId, now: now() });
+    // Only a submission this call actually placed carried the steering it composed; a reattached one placed nothing.
+    if (admission.placed) claimSteers(task.id, steers, admission.submissionId);
     watch(task.id, executionId, admission.submissionId);
     return 'admitted';
   }
@@ -1687,7 +1868,10 @@ export function installTasks(registry, {
       return defer();
     }
     if (!event) return defer();
-    const text = wakeText(task, event);
+    // A wake is a fresh turn of an execution that already ran, so it is a steering boundary too: the steers pending at
+    // composition ride with the child outcome this wake delivers.
+    const steers = pendingSteers(taskId);
+    const text = steeredText(wakeText(task, event), steers);
     // The exact existing session of this execution, read fresh: a wake continues the child it already started, and a pod that
     // no longer holds that record has nothing to continue - so the Task stops and the event is left owed, never consumed by
     // a run nobody can deliver.
@@ -1776,6 +1960,7 @@ export function installTasks(registry, {
       return 'failed';
     }
     if (!received) return 'retry';
+    if (!admission.replay) claimSteers(taskId, steers, admission.submissionId);
     watch(taskId, executionId, admission.submissionId);
     return admission.replay ? 'attached' : 'admitted';
   }

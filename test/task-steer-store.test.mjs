@@ -1,0 +1,218 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { openTaskStore } from '../src/task-store.mjs';
+import {
+  MAX_PENDING_STEERS, MAX_STEER_TEXT, MAX_STEERS_PER_MINUTE, STEER_TURN_HEADER, defaultDedupeKey, normaliseSteerText,
+  steerTurnBlock, steeredText,
+} from '../src/task-steer.mjs';
+
+// The durable steer queue on its own: the ledger file is the only state, and every rule the tool leans on is proved here -
+// the sequence, the dedupe, the ordering, the supersede, the bounds, and what a terminal transition does to what is left.
+// No Pi, no tool: this is the store's own contract, and the pod tests above it read the same rows through the tool.
+
+const T0 = 1_700_000_000_000;
+const scope = 'scope';
+
+async function ledger(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'manolo-steer-store-'));
+  const path = join(dir, 'tasks.sqlite');
+  const open = () => openTaskStore(new DatabaseSync(path));
+  const pod = { dir, path, open, store: open() };
+  pod.create = ({ title = 'task', parentSessionId } = {}) => pod.store.create({
+    owner: 'owner', agent: 'agent', scope, originTurnId: 'turn', title, input: 'do the work',
+    finishRequired: true, parentSessionId, key: `key-${title}-${Math.random()}`, now: T0,
+  }).id;
+  pod.steer = (taskId, overrides = {}) => pod.store.steers.enqueue({
+    taskId, scope, callerKind: 'conversation', callerSessionId: 'conversation-1',
+    text: 'check the tests as well', dedupeKey: `key-${Math.random()}`, now: T0, ...overrides,
+  });
+  t.after(async () => { pod.store.db.close(); await rm(dir, { recursive: true, force: true }); });
+  return pod;
+}
+
+test('a queued steer survives a store reopen, with its own monotonic sequence', async t => {
+  const pod = await ledger(t);
+  const taskId = pod.create();
+  const first = pod.steer(taskId, { text: 'prefer the smaller change' });
+  const second = pod.steer(taskId, { text: 'and run the browser test' });
+  assert.deepEqual([first.steer.seq, second.steer.seq], [1, 2]);
+  assert.equal(first.steer.state, 'pending');
+  assert.equal(first.steer.callerKind, 'conversation');
+  assert.equal(first.steer.callerSessionId, 'conversation-1');
+
+  // The restart: a new handle on the same file is the whole recovery path.
+  pod.store.db.close();
+  pod.store = pod.open();
+  const pending = pod.store.steers.pending(taskId);
+  assert.deepEqual(pending.map(steer => [steer.seq, steer.text, steer.state]),
+    [[1, 'prefer the smaller change', 'pending'], [2, 'and run the browser test', 'pending']]);
+
+  // A different Task has its own sequence: the counter is per Task, not global.
+  const other = pod.create({ title: 'other' });
+  assert.equal(pod.steer(other, { text: 'unrelated' }).steer.seq, 1);
+});
+
+test('one boundary application: a steer is applied once, under the submission that carried it', async t => {
+  const pod = await ledger(t);
+  const taskId = pod.create();
+  pod.steer(taskId, { text: 'extra check: the changelog' });
+  pod.steer(taskId, { text: 'and the docs page' });
+
+  const offered = pod.store.steers.pending(taskId);
+  assert.equal(offered.length, 2);
+  const applied = pod.store.steers.claim({ taskId, seqs: offered.map(steer => steer.seq), turn: 'submission-7', now: T0 + 1 });
+  assert.deepEqual(applied.map(steer => [steer.seq, steer.state, steer.appliedTurn]), [[1, 'applied', 'submission-7'], [2, 'applied', 'submission-7']]);
+  assert.deepEqual(pod.store.steers.pending(taskId), []);
+
+  // The same claim again carries nothing: `applied` is a ledger event, and a replay cannot apply it twice.
+  assert.deepEqual(pod.store.steers.claim({ taskId, seqs: [1, 2], turn: 'submission-8', now: T0 + 2 }), []);
+  const rows = pod.store.steers.list(taskId);
+  assert.deepEqual(rows.map(steer => steer.appliedTurn), ['submission-7', 'submission-7']);
+});
+
+test('dedupe returns the row the first call wrote, by identity or by the caller-and-text default', async t => {
+  const pod = await ledger(t);
+  const taskId = pod.create();
+  const key = defaultDedupeKey({ callerKind: 'conversation', callerId: 'conversation-1', text: 'check the tests as well' });
+  const first = pod.store.steers.enqueue({
+    taskId, scope, callerKind: 'conversation', callerSessionId: 'conversation-1', text: 'check the tests as well', dedupeKey: key, now: T0,
+  });
+  const again = pod.store.steers.enqueue({
+    taskId, scope, callerKind: 'conversation', callerSessionId: 'conversation-1', text: 'check the tests as well', dedupeKey: key, now: T0 + 5,
+  });
+  assert.equal(first.steer.id, again.duplicate.id);
+  assert.equal(pod.store.steers.list(taskId).length, 1);
+  // The same text from a different caller is a different steer: the key names who asked.
+  const parentKey = defaultDedupeKey({ callerKind: 'task', callerId: 'f'.repeat(32), text: 'check the tests as well' });
+  assert.notEqual(parentKey, key);
+  const parent = pod.store.steers.enqueue({
+    taskId, scope, callerKind: 'task', callerTaskId: 'f'.repeat(32), callerSessionId: 'conversation-9',
+    text: 'check the tests as well', dedupeKey: parentKey, now: T0,
+  });
+  assert.equal(parent.steer.seq, 2);
+  assert.equal(pod.store.steers.list(taskId).length, 2);
+});
+
+test('the owner outranks the parent, and a later owner steer supersedes a pending parent one without deleting it', async t => {
+  const pod = await ledger(t);
+  const taskId = pod.create();
+  const parentTaskId = 'f'.repeat(32);
+  const parent = (text, extra = {}) => pod.store.steers.enqueue({
+    taskId, scope, callerKind: 'task', callerTaskId: parentTaskId, callerSessionId: 'conversation-9',
+    text, dedupeKey: `parent-${text}`, now: T0, ...extra,
+  });
+  parent('first from the parent', { priority: 'high' });
+  parent('second from the parent');
+  const owner = pod.steer(taskId, { text: 'the owner now wants the other approach' });
+
+  // The owner's steer superseded both pending parent steers, and they are still there to read.
+  assert.deepEqual(owner.superseded.length, 2);
+  const rows = pod.store.steers.list(taskId);
+  assert.deepEqual(rows.map(steer => steer.state), ['superseded', 'superseded', 'pending']);
+  assert.equal(rows[0].reason, 'A later steer from the owner replaced this one.');
+  assert.deepEqual(pod.store.steers.pending(taskId).map(steer => steer.seq), [3]);
+
+  // Ordering when both are pending: the owner's first, then priority, then arrival.
+  const task2 = pod.create({ title: 'second' });
+  // The owner speaks first here, so nothing is superseded: the two authorities wait in one queue.
+  pod.store.steers.enqueue({
+    taskId: task2, scope, callerKind: 'conversation', callerSessionId: 'conversation-1', text: 'owner normal', dedupeKey: 'a', now: T0,
+  });
+  pod.store.steers.enqueue({
+    taskId: task2, scope, callerKind: 'conversation', callerSessionId: 'conversation-1', text: 'owner high', dedupeKey: 'b',
+    priority: 'high', now: T0,
+  });
+  pod.store.steers.enqueue({
+    taskId: task2, scope, callerKind: 'task', callerTaskId: parentTaskId, callerSessionId: 'conversation-9',
+    text: 'parent normal', dedupeKey: 'c', now: T0,
+  });
+  pod.store.steers.enqueue({
+    taskId: task2, scope, callerKind: 'task', callerTaskId: parentTaskId, callerSessionId: 'conversation-9',
+    text: 'parent high', dedupeKey: 'd', priority: 'high', now: T0,
+  });
+  assert.deepEqual(pod.store.steers.pending(task2).map(steer => steer.text),
+    ['owner high', 'owner normal', 'parent high', 'parent normal']);
+});
+
+test('the queue bounds hold: eight pending per Task, ten per caller per minute, and the text bound', async t => {
+  const pod = await ledger(t);
+  const taskId = pod.create();
+  for (let index = 0; index < MAX_PENDING_STEERS; index += 1) {
+    assert.ok(pod.steer(taskId, { text: `steer ${index}` }).steer, `steer ${index} queued`);
+  }
+  assert.equal(pod.steer(taskId, { text: 'one too many' }).refused, 'queue_full');
+  // Applying one frees a slot: the bound is on what the Task has not read.
+  pod.store.steers.claim({ taskId, seqs: [1], turn: 'submission-1', now: T0 });
+  assert.ok(pod.steer(taskId, { text: 'after one was applied' }).steer);
+
+  // The rate is per caller, and it counts what that caller queued in the last minute - on this Task or any other.
+  const caller = { callerKind: 'conversation', callerSessionId: 'conversation-chatty' };
+  const targets = [pod.create({ title: 'rate-a' }), pod.create({ title: 'rate-b' })];
+  const accepted = [];
+  for (let index = 0; index < MAX_STEERS_PER_MINUTE; index += 1) {
+    accepted.push(pod.steer(targets[index % 2], { ...caller, text: `rapid ${index}` }));
+  }
+  assert.equal(accepted.filter(result => result.steer).length, MAX_STEERS_PER_MINUTE);
+  assert.equal(pod.steer(targets[0], { ...caller, text: 'over the rate' }).refused, 'rate_limited');
+  // Another caller is unaffected, and so is the same caller a minute later.
+  assert.ok(pod.steer(targets[0], { text: 'a different caller', callerSessionId: 'conversation-2' }).steer);
+  assert.ok(pod.steer(targets[0], { ...caller, text: 'a minute later', now: T0 + 61_000 }).steer);
+
+  // The text is the ledger's own bound, independent of the tool's schema.
+  const longTask = pod.create({ title: 'long' });
+  const tooLong = 'x'.repeat(MAX_STEER_TEXT + 50);
+  assert.equal(pod.steer(longTask, { text: tooLong }).steer.text.length, MAX_STEER_TEXT);
+});
+
+test('a terminal Task expires what is pending, keeps the rows, and states the count in its outcome', async t => {
+  const pod = await ledger(t);
+  const taskId = pod.create({ title: 'cancelled' });
+  pod.steer(taskId, { text: 'this will never be read' });
+  pod.store.cancel(scope, taskId, T0 + 10);
+  const cancelled = pod.store.steers.list(taskId);
+  assert.deepEqual(cancelled.map(steer => steer.state), ['expired']);
+  assert.equal(cancelled[0].reason, 'The Task ended before a turn carried this steer.');
+  const notes = pod.store.get(scope, taskId, T0 + 10).progress.map(note => note.note);
+  assert.ok(notes.some(note => /1 steer\(s\) were not applied/.test(note)), 'a final note says nothing was applied');
+
+  // The settle path states the same count in the outcome the owner reads.
+  const settled = pod.create({ title: 'settled' });
+  pod.steer(settled, { text: 'one' });
+  pod.steer(settled, { text: 'two' });
+  const claimed = pod.store.claim(T0);
+  pod.store.recordAdmission({ taskId: settled, executionId: claimed.execution_id, submissionId: 'submission-9', now: T0 });
+  pod.store.acceptFinish({ taskId: settled, executionId: claimed.execution_id, summary: 'done', submissionId: 'submission-9', key: 'finish-key', now: T0 });
+  pod.store.settle({ taskId: settled, executionId: claimed.execution_id, outcome: 'done', summary: 'the work is done', submissionId: 'submission-9', key: 'settle-key', now: T0 });
+  const detail = pod.store.get(scope, settled, T0);
+  assert.equal(detail.outcome, 'the work is done\n\n2 steer(s) not applied.');
+  assert.deepEqual(pod.store.steers.list(settled).map(steer => steer.state), ['expired', 'expired']);
+
+  // A Task of another scope is not one this ledger will write a steer for, and it answers as if it did not exist.
+  assert.equal(pod.store.steers.enqueue({
+    taskId, scope: 'other-scope', callerKind: 'conversation', callerSessionId: 'conversation-1', text: 'x', dedupeKey: 'scope-key', now: T0,
+  }).refused, 'not_found');
+});
+
+test('a steer text is bounded and normalised on both sides of the redactor, and the turn block keeps the header', () => {
+  const redact = text => text.replaceAll('secret-token', '[redacted]');
+  assert.equal(normaliseSteerText('  first\r\nsecond  ', redact), 'first\nsecond');
+  // A control character inside a secret must not hide it from the redactor's second pass.
+  // The control character breaks the token for the first pass; normalising joins it, and the second pass redacts it.
+  assert.equal(normaliseSteerText('sec\u0000ret-token', redact), '[redacted]');
+  assert.equal(normaliseSteerText('y'.repeat(MAX_STEER_TEXT + 10)).length, MAX_STEER_TEXT);
+  assert.equal(normaliseSteerText('   '), '');
+  assert.equal(steeredText('assignment text', []), 'assignment text');
+  const block = steeredText('assignment text', [
+    { callerKind: 'conversation', text: 'emphasise the docs' },
+    { callerKind: 'task', text: 'also check the tests' },
+  ]);
+  assert.ok(block.startsWith('assignment text\n\n'));
+  assert.ok(block.includes(STEER_TURN_HEADER));
+  assert.ok(block.includes('1. From the owner: emphasise the docs'));
+  assert.ok(block.includes('2. From the parent Task: also check the tests'));
+  assert.equal(steerTurnBlock(undefined), '');
+});

@@ -11,6 +11,7 @@ import {
 import { INBOX_TOPIC, TASKS_TOPIC, WORKER_WORKSPACE_TOPICS } from './worker-workspace-topics.mjs';
 import { bindRevisionPublisher, openRevisions } from './workspace-revisions.mjs';
 import { createChildWaits } from './task-wait.mjs';
+import { MAX_PENDING_STEERS, MAX_STEER_TEXT, MAX_STEERS_PER_MINUTE } from './task-steer.mjs';
 import {
   TASK_STATUSES, MAX_TASK_TITLE as MAX_TITLE, MAX_TASK_INPUT as MAX_INPUT,
   MAX_TASK_NOTE as MAX_NOTE, MAX_TASK_SUMMARY as MAX_SUMMARY, MAX_TASK_LIST as MAX_LIST,
@@ -253,6 +254,32 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
       receipt TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
+    -- Steering: the durable queue the steer_task tool writes, and the source of truth for it. One row is one redirect of
+    -- one Task, with who asked (a Conversation turn or the Task's direct parent), the text, and what became of it. seq is
+    -- monotonic per Task and is the arrival order; state is the whole lifecycle - pending until a submission carries it,
+    -- applied once a model was prompted with it, superseded when a higher authority replaced it while still pending,
+    -- expired when the Task reached a terminal state without it, and refused when it was never queued at all. A row is
+    -- never deleted and never rewritten except by those transitions, so "what was not applied" is answerable after the
+    -- fact. The dedupe key is unique per Task, which is what makes a retried call one steer rather than two.
+    CREATE TABLE IF NOT EXISTS task_steers (
+      id TEXT PRIMARY KEY NOT NULL,
+      task_id TEXT NOT NULL,
+      caller_kind TEXT NOT NULL CHECK(caller_kind IN ('conversation','task')),
+      caller_task_id TEXT,
+      caller_session_id TEXT,
+      seq INTEGER NOT NULL,
+      text TEXT NOT NULL,
+      dedupe_key TEXT NOT NULL,
+      priority TEXT NOT NULL CHECK(priority IN ('normal','high')),
+      state TEXT NOT NULL CHECK(state IN ('pending','applied','superseded','expired','refused')),
+      reason TEXT,
+      created_at TEXT NOT NULL,
+      applied_at TEXT,
+      applied_turn TEXT
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS task_steers_dedupe ON task_steers(task_id, dedupe_key);
+    CREATE INDEX IF NOT EXISTS task_steers_pending ON task_steers(task_id, state, seq);
+    CREATE INDEX IF NOT EXISTS task_steers_caller ON task_steers(caller_kind, caller_task_id, caller_session_id, created_at);
     CREATE TABLE IF NOT EXISTS task_events (
       seq INTEGER PRIMARY KEY,
       task_id TEXT NOT NULL,
@@ -667,6 +694,44 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
     return admitted;
   }
 
+  // --- steering ------------------------------------------------------------------------------------------------
+
+  // One row, read as the caller sees it: what the tool answers with, and what a test reads back. Nothing here is derived
+  // from the text - who asked is the ledger's own caller columns.
+  const steerView = row => row && {
+    id: row.id, taskId: row.task_id, seq: row.seq, text: row.text, state: row.state,
+    callerKind: row.caller_kind,
+    ...(row.caller_task_id && { callerTaskId: row.caller_task_id }),
+    ...(row.caller_session_id && { callerSessionId: row.caller_session_id }),
+    priority: row.priority, dedupeKey: row.dedupe_key,
+    ...(row.reason && { reason: row.reason }),
+    createdAt: row.created_at,
+    ...(row.applied_at && { appliedAt: row.applied_at }),
+    ...(row.applied_turn && { appliedTurn: row.applied_turn }),
+  };
+
+  // A steer's own progress note. It is not a report from the Task's execution - a steer may arrive for a Task that never
+  // started - so it is not fenced like `progress` is: it carries the row's execution id when there is one, and the empty
+  // string when there is not (the column is NOT NULL and never read). It is the one visible trace of queueing and applying.
+  function steerNote(task, text, now) {
+    db.prepare('INSERT INTO task_progress(task_id,execution_id,note,created_at) VALUES(?,?,?,?)')
+      .run(task.id, sessionIdentity(task.execution_id) ?? '', plain(text, MAX_NOTE), iso(now));
+    publisher.bump(task.owner, TASKS_TOPIC);
+  }
+
+  // Every steer still pending when a Task reaches a terminal state becomes expired with one final note, and the count is
+  // returned so the caller can put "N steer(s) not applied" in the finish record. Nothing is deleted: the rows keep their
+  // text and the reason, which is what makes a steer nobody applied answerable afterwards.
+  function expireSteers(task, now) {
+    const pending = db.prepare("SELECT id, seq FROM task_steers WHERE task_id=? AND state='pending' ORDER BY seq").all(task.id);
+    if (pending.length === 0) return 0;
+    const expire = db.prepare("UPDATE task_steers SET state='expired', reason=? WHERE id=? AND state='pending'");
+    const reason = 'The Task ended before a turn carried this steer.';
+    for (const row of pending) expire.run(reason, row.id);
+    steerNote(task, `${pending.length} steer(s) were not applied: the Task ended before a turn could carry them.`, now);
+    return pending.length;
+  }
+
   function settleIn({ taskId, executionId, outcome, summary, deliveredItems = [], key, submissionId, now, settledBy }) {
     const task = row.get(taskId);
     // Delivery is recorded only from the child's own durable receipt for that item. A settle can land while the answer is
@@ -725,10 +790,14 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
       throw bad(409, 'Finish was accepted; this Task cannot be recorded as failed');
     }
     // A terminal row holds no lease and no fence: the claim it recorded was the claim that just ended.
+    // A steer still pending at that instant can no longer be carried by any turn, so it expires here, in the same
+    // transaction, and the count is stated in the outcome the owner reads: a steer is never dropped silently.
+    const unappliedSteers = expireSteers(fencedTask, now);
+    const finalSummary = unappliedSteers > 0 ? `${summary}\n\n${unappliedSteers} steer(s) not applied.` : summary;
     db.prepare(`UPDATE task_ledger SET status=?, outcome=?, failure=?, execution_kind='start', resume_item_id=NULL, context=NULL,
       admission_pending=0, claim_at=NULL, claim_expires=NULL, next_at=0, blocked_reason=NULL, updated_at=? WHERE id=?`)
-      .run(outcome, outcome === 'done' ? plain(summary, MAX_SUMMARY) : null,
-        outcome === 'failed' ? plain(summary, MAX_SUMMARY) : null, iso(now), taskId);
+      .run(outcome, outcome === 'done' ? plain(finalSummary, MAX_SUMMARY) : null,
+        outcome === 'failed' ? plain(finalSummary, MAX_SUMMARY) : null, iso(now), taskId);
     addEvent.run(taskId, fencedTask.scope, 'outcome',
       outcome === 'done' ? `Task “${fencedTask.title}” finished.` : `Task “${fencedTask.title}” failed.`, iso(now));
     // The terminal outcome moves the Task from Active to History and the counts with it; an item this settle proved was
@@ -763,6 +832,9 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
     const open = openItem.get(task.id);
     if (open) db.prepare(`UPDATE task_inbox_items SET status='cancelled', responded_at=? WHERE id=?`).run(iso(now), open.id);
     const owed = task.execution_id === null || task.execution_id === undefined ? 0 : 1;
+    // A cancelled Task will never take another turn, so every steer still pending for it expires with the tombstone. The
+    // note is written for the row itself, so a parent's cancellation and each descendant each state their own count.
+    expireSteers(task, now);
     db.prepare(`UPDATE task_ledger SET status='cancelled', execution_kind='start', resume_item_id=NULL, context=NULL,
       admission_pending=0, claim_at=NULL, claim_expires=NULL, next_at=0, blocked_reason=NULL,
       abort_pending=?, updated_at=? WHERE id=?`).run(owed, iso(now), task.id);
@@ -1335,6 +1407,7 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
       return transaction(() => {
         const task = row.get(taskId);
         if (!task || task.status !== 'running' || task.execution_id !== executionId || !matchesAdmission(task, expectedSubmissionId)) return false;
+        expireSteers(task, now);
         db.prepare(`UPDATE task_ledger SET status='failed', outcome=NULL, failure=?, execution_kind='start', resume_item_id=NULL,
           admission_pending=0, context=NULL, claim_at=NULL, claim_expires=NULL, next_at=0, blocked_reason=NULL, updated_at=? WHERE id=?`)
           .run(plain(reason, MAX_NOTE), iso(now), taskId);
@@ -1454,6 +1527,104 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
         publisher.bump(task.owner, [TASKS_TOPIC, INBOX_TOPIC]);
         return remember(key, taskId, 'inbox', { itemId: id, status: 'open' }, now);
       });
+    },
+
+    // --- steering ----------------------------------------------------------------------------------------------
+
+    // The durable steer queue for one Task. It is the source of truth for a `steer_task` call: the caller records the
+    // intent here first, a live delivery or a fresh turn is only how the *text* reaches a model, and a row's state says
+    // forever what became of it. Every bound is the ledger's, not the tool's, so a second writer cannot widen one.
+    steers: {
+      // Queue one steer. Returns the row (or the row a previous identical call wrote), or a refusal the tool maps to one
+      // of its reason codes. The insert, the per-Task sequence and the supersede pass are one transaction, so a
+      // concurrent pair can neither share a `seq` nor both win a supersede.
+      enqueue({ taskId, scope, callerKind, callerTaskId, callerSessionId, text, dedupeKey, priority = 'normal', now = Date.now() }) {
+        if (typeof taskId !== 'string' || taskId.length === 0 || typeof text !== 'string' || text.length === 0) {
+          throw bad(400, 'A Task and a steer text are required');
+        }
+        return transaction(() => {
+          const task = row.get(taskId);
+          // A Task of another scope is not one this caller can name: it answers exactly as a missing one, so a caller
+          // cannot learn which Tasks exist outside its own scope.
+          if (!task || task.scope !== scope) return { refused: 'not_found' };
+          if (TERMINAL.has(task.status)) return { refused: 'terminal' };
+          const key = plain(dedupeKey, 128);
+          const previous = db.prepare('SELECT * FROM task_steers WHERE task_id=? AND dedupe_key=?').get(taskId, key);
+          if (previous) return { duplicate: steerView(previous) };
+          const caller = [callerKind, sessionIdentity(callerTaskId) ?? '', sessionIdentity(callerSessionId) ?? ''];
+          const recent = db.prepare(`SELECT count(*) AS count FROM task_steers WHERE caller_kind=?
+            AND COALESCE(caller_task_id,'')=? AND COALESCE(caller_session_id,'')=? AND created_at>?`)
+            .get(caller[0], caller[1], caller[2], iso(now - 60_000));
+          if (Number(recent?.count ?? 0) >= MAX_STEERS_PER_MINUTE) return { refused: 'rate_limited' };
+          const pending = db.prepare("SELECT count(*) AS count FROM task_steers WHERE task_id=? AND state='pending'").get(taskId);
+          if (Number(pending?.count ?? 0) >= MAX_PENDING_STEERS) return { refused: 'queue_full' };
+          const seq = Number(db.prepare('SELECT COALESCE(MAX(seq),0) AS seq FROM task_steers WHERE task_id=?').get(taskId)?.seq ?? 0) + 1;
+          // A later steer from the owner replaces what a *parent* asked for while that is still pending: the owner's
+          // instruction is the newer one and outranks it. The row is kept and reported, never deleted, so the record still
+          // says what the parent asked for and that it did not reach the Task.
+          const superseded = callerKind === 'conversation'
+            ? db.prepare("SELECT id, seq FROM task_steers WHERE task_id=? AND state='pending' AND caller_kind='task' ORDER BY seq").all(taskId)
+            : [];
+          const supersede = db.prepare("UPDATE task_steers SET state='superseded', reason=? WHERE id=? AND state='pending'");
+          for (const row of superseded) supersede.run('A later steer from the owner replaced this one.', row.id);
+          const id = newId();
+          db.prepare(`INSERT INTO task_steers(id,task_id,caller_kind,caller_task_id,caller_session_id,seq,text,dedupe_key,
+            priority,state,created_at) VALUES(?,?,?,?,?,?,?,?,?, 'pending', ?)`)
+            .run(id, taskId, callerKind, sessionIdentity(callerTaskId) ?? null, sessionIdentity(callerSessionId) ?? null,
+              seq, plain(text, MAX_STEER_TEXT), key, priority, iso(now));
+          steerNote(task, `Steering queued from ${callerKind === 'conversation' ? 'the owner' : 'the parent Task'}: ${plain(text, 240)}`, now);
+          if (superseded.length > 0) {
+            steerNote(task, `${superseded.length} pending steer(s) from the parent Task were superseded by this one.`, now);
+          }
+          return { steer: steerView(db.prepare('SELECT * FROM task_steers WHERE id=?').get(id)), superseded: superseded.map(entry => entry.id) };
+        });
+      },
+
+      // What a turn may carry: every pending steer, in the order the model should read them. The owner's steers come first,
+      // then a high-priority one, then arrival - the same ranking a single delivery would give them.
+      pending(taskId) {
+        return db.prepare(`SELECT * FROM task_steers WHERE task_id=? AND state='pending'
+          ORDER BY CASE caller_kind WHEN 'conversation' THEN 0 ELSE 1 END, CASE priority WHEN 'high' THEN 0 ELSE 1 END, seq`)
+          .all(taskId).map(steerView);
+      },
+
+      // Mark exactly the steers a submission actually carried as applied, under that submission's own identity. A steer
+      // that moved out of `pending` between composition and the admission (superseded, or expired by a terminal) is left
+      // as it is: it is not claimed by a turn it was never in.
+      claim({ taskId, seqs, turn, now = Date.now() }) {
+        if (!Array.isArray(seqs) || seqs.length === 0) return [];
+        if (typeof turn !== 'string' || turn.length === 0) return [];
+        return transaction(() => {
+          const task = row.get(taskId);
+          if (!task) return [];
+          const applied = db.prepare(`UPDATE task_steers SET state='applied', applied_at=?, applied_turn=?
+            WHERE task_id=? AND seq=? AND state='pending'`);
+          const claimed = [];
+          for (const seq of seqs) {
+            if (applied.run(iso(now), turn, taskId, seq).changes !== 1) continue;
+            claimed.push(steerView(db.prepare('SELECT * FROM task_steers WHERE task_id=? AND seq=?').get(taskId, seq)));
+          }
+          for (const steer of claimed) {
+            steerNote(task, `Steer applied from ${steer.callerKind === 'conversation' ? 'the owner' : 'the parent Task'}: ${plain(steer.text, 240)}`, now);
+          }
+          return claimed;
+        });
+      },
+
+      // Every steer of one Task, newest last, for a test or a repair read. The detail projection shows the notes, not this.
+      list(taskId, limit = 50) {
+        return db.prepare('SELECT * FROM task_steers WHERE task_id=? ORDER BY seq LIMIT ?')
+          .all(taskId, Math.min(Math.max(limit, 1), 200)).map(steerView);
+      },
+
+      // Expire what a terminal transition left pending. `cancel`, `settle`, `reclaimLost` and `resumeUnavailable` already
+      // call the ledger's own `expireSteers`; this is the same write for a caller that reached a terminal row another way.
+      expire({ taskId, now = Date.now() }) {
+        return transaction(() => {
+          const task = row.get(taskId);
+          return task ? expireSteers(task, now) : 0;
+        });
+      },
     },
 
     // A progress note is a report from one submission, so it is fenced exactly like every other write: an unnamed note is
@@ -1583,6 +1754,7 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
         const task = row.get(taskId);
         if (!task || task.execution_id !== executionId || TERMINAL.has(task.status)) return false;
         const record = item.get(itemId);
+        expireSteers(task, now);
         db.prepare(`UPDATE task_ledger SET status='failed', outcome=NULL, failure=?, execution_kind='start', resume_item_id=NULL,
           context=NULL, admission_pending=0, claim_at=NULL, claim_expires=NULL, next_at=0, blocked_reason=NULL, updated_at=? WHERE id=?`)
           .run(plain(reason, MAX_NOTE), iso(now), taskId);

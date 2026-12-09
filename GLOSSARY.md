@@ -29,6 +29,10 @@ A named provider, model, and reasoning selection that a Blueprint or Task pins. 
 **Task workspace**:
 The directory a Task's file and shell tools use. A repository Task gets its own Git worktree on `task/<task id>`; any other Task gets its own scratch directory. It is not a security boundary.
 
+**Steer**:
+One durable redirect of a Task that is already assigned - emphasis, order, or an extra check - written by the owner's Conversation or by the Task's parent Task, and read by the Task at a safe boundary (after a live tool round, or at the start of its next turn). A steer is not an assignment: it cannot change the Task's tools, repository, Blueprint, model, or budget, and it never grants or removes merge, deploy, or any other authority.
+_Avoid_: Instruction or message, when naming a redirect that outlives the turn it was written in.
+
 **Handoff**:
 The configured remote and scoped Task branch where a repository Task's final commit is verified before `finish`. The verification is read-only, and the evidence (commit, base, branch, remote) stays visible on the Task.
 
