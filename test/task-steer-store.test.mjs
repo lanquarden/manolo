@@ -64,12 +64,14 @@ test('one boundary application: a steer is applied once, under the submission th
 
   const offered = pod.store.steers.pending(taskId);
   assert.equal(offered.length, 2);
-  const applied = pod.store.steers.claim({ taskId, seqs: offered.map(steer => steer.seq), turn: 'submission-7', now: T0 + 1 });
+  const holder = 'task-admission-1';
+  assert.deepEqual(pod.store.steers.reserve({ taskId, seqs: offered.map(steer => steer.seq), holder, now: T0 }).map(steer => steer.seq), [1, 2]);
+  const applied = pod.store.steers.claim({ taskId, turn: 'submission-7', holder, now: T0 + 1 });
   assert.deepEqual(applied.map(steer => [steer.seq, steer.state, steer.appliedTurn]), [[1, 'applied', 'submission-7'], [2, 'applied', 'submission-7']]);
   assert.deepEqual(pod.store.steers.pending(taskId), []);
 
   // The same claim again carries nothing: `applied` is a ledger event, and a replay cannot apply it twice.
-  assert.deepEqual(pod.store.steers.claim({ taskId, seqs: [1, 2], turn: 'submission-8', now: T0 + 2 }), []);
+  assert.deepEqual(pod.store.steers.claim({ taskId, turn: 'submission-8', holder, now: T0 + 2 }), []);
   const rows = pod.store.steers.list(taskId);
   assert.deepEqual(rows.map(steer => steer.appliedTurn), ['submission-7', 'submission-7']);
 });
@@ -146,7 +148,8 @@ test('the queue bounds hold: eight pending per Task, ten per caller per minute, 
   }
   assert.equal(pod.steer(taskId, { text: 'one too many' }).refused, 'queue_full');
   // Applying one frees a slot: the bound is on what the Task has not read.
-  pod.store.steers.claim({ taskId, seqs: [1], turn: 'submission-1', now: T0 });
+  pod.store.steers.reserve({ taskId, seqs: [1], holder: 'bound-holder', now: T0 });
+  pod.store.steers.claim({ taskId, turn: 'submission-1', holder: 'bound-holder', now: T0 });
   assert.ok(pod.steer(taskId, { text: 'after one was applied' }).steer);
 
   // The rate is per caller, and it counts what that caller queued in the last minute - on this Task or any other.
@@ -166,6 +169,37 @@ test('the queue bounds hold: eight pending per Task, ten per caller per minute, 
   const longTask = pod.create({ title: 'long' });
   const tooLong = 'x'.repeat(MAX_STEER_TEXT + 50);
   assert.equal(pod.steer(longTask, { text: tooLong }).steer.text.length, MAX_STEER_TEXT);
+});
+
+test('one steer, one carrier: a row composed into a submission cannot also be delivered live', async t => {
+  const pod = await ledger(t);
+  const taskId = pod.create();
+  const { steer } = pod.steer(taskId, { text: 'also verify the exact commands' });
+
+  // What a fresh turn does: reserve inside the admission it is about to place, then compose its text from what the ledger
+  // gave this holder. The reservation is idempotent for the holder that took it, so a re-drive of the same admission
+  // composes the same text instead of composing nothing.
+  const composed = pod.store.steers.reserve({ taskId, seqs: [steer.seq], holder: 'task-admission-1', now: T0 });
+  assert.deepEqual(composed.map(entry => entry.seq), [1]);
+  assert.deepEqual(pod.store.steers.reserve({ taskId, seqs: [steer.seq], holder: 'task-admission-1', now: T0 }).map(entry => entry.seq), [1]);
+  const content = steeredText('do the work', composed);
+  assert.equal(content.split('also verify the exact commands').length - 1, 1, 'the text appears exactly once in the submission');
+
+  // A live delivery of the same row asks as its own holder - the steer request id - and takes nothing, so the run this
+  // submission starts can never carry the same steer a second time. Neither can a delivery that got as far as a claim.
+  assert.deepEqual(pod.store.steers.reserve({ taskId, seqs: [steer.seq], holder: 'manolo.task-steer:1', now: T0 }), []);
+  assert.deepEqual(pod.store.steers.claim({ taskId, turn: 'submission-live', holder: 'manolo.task-steer:1', now: T0 }), []);
+
+  // The admission that composed it applies it once, under the submission that carried it, and the ledger ends with one row
+  // and one application. A second claim by the same holder carries nothing.
+  const [applied] = pod.store.steers.claim({ taskId, turn: 'submission-1', holder: 'task-admission-1', now: T0 + 1 });
+  assert.deepEqual([applied.seq, applied.state, applied.appliedTurn], [1, 'applied', 'submission-1']);
+  assert.deepEqual(pod.store.steers.claim({ taskId, turn: 'submission-2', holder: 'task-admission-1', now: T0 + 2 }), []);
+  const rows = pod.store.steers.list(taskId);
+  assert.equal(rows.length, 1, 'one steer');
+  assert.deepEqual(pod.store.steers.pending(taskId), []);
+  assert.deepEqual(pod.store.steers.claim({ taskId, turn: 'submission-3', holder: 'task-admission-9', now: T0 + 3 }), [],
+    'a holder that composed nothing applies nothing');
 });
 
 test('a terminal Task expires what is pending, keeps the rows, and states the count in its outcome', async t => {

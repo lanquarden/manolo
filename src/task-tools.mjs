@@ -266,20 +266,40 @@ export function installTasks(registry, {
     try { return store.steers.pending(taskId); } catch { return []; }
   }
 
+  // What this submission's own text carries. The rows are reserved here, inside the same commit that admits the
+  // submission, so a steer is either delivered live into a run or composed into one turn and never both - and the text is
+  // built from what the ledger actually gave this holder, not from an earlier read. `holder` is the exact request id this
+  // admission is made under, so a re-drive of the same admission carries its own rows again.
+  function composeSteers(taskId, holder) {
+    const pending = pendingSteers(taskId);
+    if (pending.length === 0) return [];
+    try { return store.steers.reserve({ taskId, seqs: pending.map(steer => steer.seq), holder, now: now() }); }
+    catch { return []; }
+  }
+
+  // A composition that placed nothing gives its reservation back, so the rows are pending again for the next turn. A
+  // failed release is not a lost steer either: the next admission takes the row under its own holder only while it is
+  // unreleased, and a Task that ends first expires it with the count the owner reads.
+  function releaseSteers(taskId, holder) {
+    try { store.steers.release({ taskId, holder }); } catch { /* left reserved; the next claim or the terminal expiry settles it */ }
+  }
+
   // Mark exactly what a submission carried. It is called only after Pi answered with the submission's identity, and the
-  // ledger claims a row only while it is still pending - so a steer superseded or expired in between is not claimed by a
-  // turn that never held it.
-  function claimSteers(taskId, steers, submissionId) {
-    if (!Array.isArray(steers) || steers.length === 0 || submissionId === undefined || submissionId === null) return [];
-    try { return store.steers.claim({ taskId, seqs: steers.map(steer => steer.seq), turn: String(submissionId), now: now() }); }
+  // ledger applies only the rows this admission reserved - so a steer superseded or expired in between is not claimed by a
+  // turn that never held it, and a re-drive of a submission Pi already holds claims the same rows once.
+  function claimSteers(taskId, submissionId, holder) {
+    if (submissionId === undefined || submissionId === null) return [];
+    try { return store.steers.claim({ taskId, turn: String(submissionId), holder, now: now() }); }
     catch { return []; }
   }
 
   // A steer reaches a *live* run at Pi's own boundary: an input admitted with `whenBusy: 'steer'` is read after the
-  // in-flight tool round and before the next model request, which is the safe point - never mid-tool-call. Two things keep
-  // that from becoming a wake: the live run is read in the same commit that admits the input (Pi serialises commits, so the
-  // run cannot end in between), and the input carries this pod's own steer entry, which `src/run-inputs.mjs` recognises as an
-  // internal machine input - so the Task's own tool authority is unchanged by the extra input in its run.
+  // in-flight tool round and before the next model request, which is the safe point - never mid-tool-call. Three things keep
+  // that from becoming a wake or a duplicate: the live run is read in the same commit that admits the input (Pi serialises
+  // commits, so the run cannot end in between); the input carries this pod's own steer entry, which `src/run-inputs.mjs`
+  // recognises as an internal machine input, so the Task's own tool authority is unchanged by the extra input in its run;
+  // and the row is reserved under this delivery's own request id inside that commit, so a steer a fresh turn is already
+  // carrying cannot be admitted here as well.
   async function deliverLiveSteer(task, steer) {
     if (!task || steer?.state !== 'pending') return undefined;
     let execution;
@@ -289,26 +309,33 @@ export function installTasks(registry, {
     const conversation = await harness.conversation(conversationId, context);
     if (!conversation) return undefined;
     const requestId = taskSteerRequestId(steer.seq);
+    let admitted;
     try {
-      const admitted = await harness.commit(async tx => {
+      admitted = await harness.commit(async tx => {
         const live = await tx.doc(LiveDoc, conversationId);
         // No run, no delivery: a steer must never start one. A waiting Task's next run is what an Inbox answer or a child
         // outcome is allowed to start, and nothing else.
         if (!live?.run) return undefined;
         const current = await tx.doc(TaskExecution, task.id, null);
         if (current.executionId !== execution.executionId || current.state !== 'running') return undefined;
+        const [reserved] = store.steers.reserve({ taskId: task.id, seqs: [steer.seq], holder: requestId, now: now() });
+        if (!reserved) return undefined;
         return conversation.admit(tx, {
           type: 'input', content: steerContent(steer.text, { callerKind: steer.callerKind }), requestId,
           whenBusy: 'steer', onAbort: 'keep', entry: taskSteerEntry(requestId, { taskId: task.id, seq: steer.seq }),
         });
       }, context);
-      if (admitted === undefined) return undefined;
-      claimSteers(task.id, [steer], admitted);
-      return admitted;
     } catch {
-      // A delivery that could not be placed is not a lost steer: the row is still pending and the next turn carries it.
+      // A delivery that could not be placed is not a lost steer: the row is pending again and the next turn carries it.
+      releaseSteers(task.id, requestId);
       return undefined;
     }
+    if (admitted === undefined) {
+      releaseSteers(task.id, requestId);
+      return undefined;
+    }
+    claimSteers(task.id, admitted, requestId);
+    return admitted;
   }
 
   async function readRun(api, tx) {
@@ -1167,35 +1194,47 @@ export function installTasks(registry, {
     const authorised = store.beginAdmission({ taskId, executionId, now: now() });
     if (!authorised.allowed) return undefined;
     // The corrective is a fresh submission of the same execution, so it is a steering boundary like any other turn.
-    const steers = pendingSteers(taskId);
-    const admitted = await harness.commit(async tx => {
-      const execution = await tx.doc(TaskExecution, taskId, null);
-      if (!isLiveOwner(execution, executionId, submissionId) || execution.finishAccepted) return undefined;
-      if ((execution.correctives ?? 0) >= 1) return undefined;
-      const run = await tx.doc(TaskRun, before.conversationId, null);
-      if (run.yielded !== undefined || run.state === 'cancelled') return undefined;
-      if (!store.admissionTarget({ taskId, executionId }).allowed) return undefined;
-      const next = (execution.run ?? 1) + 1;
-      const id = await conversation.admit(tx, {
-        type: 'input', content: steeredText(correctiveText(taskId), steers), requestId: `task-${taskId}-${executionId}-corrective-1`, whenBusy: 'reject',
-      });
-      await configure(tx, before.conversationId, { compaction: null });
-      execution.correctives = 1;
-      execution.submissionId = id;
-      execution.run = next;
-      execution.state = 'running';
-      Object.assign(run, { taskId, executionId, state: 'running' });
-      delete run.yielded;
-      delete run.itemId;
-      return id;
-    }, context);
+    const requestId = `task-${taskId}-${executionId}-corrective-1`;
+    let placed;
+    try {
+      placed = await harness.commit(async tx => {
+        const execution = await tx.doc(TaskExecution, taskId, null);
+        if (!isLiveOwner(execution, executionId, submissionId) || execution.finishAccepted) return undefined;
+        if ((execution.correctives ?? 0) >= 1) return undefined;
+        const run = await tx.doc(TaskRun, before.conversationId, null);
+        if (run.yielded !== undefined || run.state === 'cancelled') return undefined;
+        if (!store.admissionTarget({ taskId, executionId }).allowed) return undefined;
+        // The steers are reserved in this same commit and the text is composed from what it took, so this turn carries each
+        // of them once and no live delivery can carry the same row into the run it starts.
+        const steers = composeSteers(taskId, requestId);
+        const next = (execution.run ?? 1) + 1;
+        const id = await conversation.admit(tx, {
+          type: 'input', content: steeredText(correctiveText(taskId), steers), requestId, whenBusy: 'reject',
+        });
+        await configure(tx, before.conversationId, { compaction: null });
+        execution.correctives = 1;
+        execution.submissionId = id;
+        execution.run = next;
+        execution.state = 'running';
+        Object.assign(run, { taskId, executionId, state: 'running' });
+        delete run.yielded;
+        delete run.itemId;
+        return { submissionId: id };
+      }, context);
+    } catch (error) {
+      releaseSteers(taskId, requestId);
+      throw error;
+    }
+    // A corrective that placed nothing leaves its steers pending for the next turn rather than holding a reservation.
+    if (!placed) {
+      releaseSteers(taskId, requestId);
+      return undefined;
+    }
     // The admission is durable in Pi before the ledger records it, so a crash in between is reconciled on restart from the
     // execution's own record (see `reattach`) rather than losing the submission the child is actually running under.
-    if (admitted) {
-      store.recordAdmission({ taskId, executionId, submissionId: admitted, now: now() });
-      claimSteers(taskId, steers, admitted);
-    }
-    return admitted;
+    store.recordAdmission({ taskId, executionId, submissionId: placed.submissionId, now: now() });
+    claimSteers(taskId, placed.submissionId, requestId);
+    return placed.submissionId;
   }
 
   // A Task workspace that disappeared or was switched while the execution was live is a recoverable block, not a failure
@@ -1265,41 +1304,55 @@ export function installTasks(registry, {
     // A continuation is a replacement admission for the same execution, so it opens the admission window like any other.
     const authorised = store.beginAdmission({ taskId, executionId, now: now() });
     if (!authorised.allowed) return { ok: false, reason: 'unknown_execution' };
-    // Restoring a blocked workspace is a fresh turn, so the steers pending at composition ride with the continuation.
-    const steers = pendingSteers(taskId);
-    const admitted = await harness.commit(async tx => {
-      const record = await tx.doc(TaskExecution, taskId, null);
-      if (record.executionId !== executionId || record.state !== 'blocked') return undefined;
-      const run = await tx.doc(TaskRun, record.conversationId, null);
-      if (run.yielded !== undefined) return undefined;
-      if (!store.admissionTarget({ taskId, executionId }).allowed) return undefined;
-      const next = (record.continuations ?? 0) + 1;
-      const nextRun = (record.run ?? 1) + 1;
-      // The conversation already holds the assignment, the work so far, and the tool receipts, so the continuation is a
-      // short instruction rather than a replay of the original request (which could repeat destructive steps).
-      const submissionId = await conversation.admit(tx, {
-        type: 'input', requestId: `task-${taskId}-${executionId}-continue-${next}`, whenBusy: 'reject',
-        content: steeredText(`${CONTINUE_TEXT}${note ? `\n\n${note}` : ''}`, steers),
-      });
-      if (memini?.enabled && itemId && note) await markMeminiTaskInput(tx, submissionId, record.conversationId);
-      await configure(tx, record.conversationId, { compaction: null });
-      record.continuations = next;
-      record.submissionId = submissionId;
-      record.run = nextRun;
-      record.state = 'running';
-      delete record.blockedReason;
-      delete record.blockIntent;
-      if (itemId) record.resumedItem = itemId;
-      Object.assign(run, { taskId, executionId, state: 'running' });
-      delete run.yielded;
-      delete run.itemId;
-      return submissionId;
-    }, context);
-    if (!admitted) return { ok: false, reason: 'not_blocked' };
-    store.recordAdmission({ taskId, executionId, submissionId: admitted, itemId, clearBlock: true, now: now() });
-    claimSteers(taskId, steers, admitted);
-    watch(taskId, executionId, admitted);
-    return { ok: true, submissionId: admitted };
+    // Restoring a blocked workspace is a fresh turn, so the steers pending at composition ride with the continuation. The
+    // request id is fixed here, from the continuation this call is granting, so it is also the holder the composition
+    // reserves its rows under - and the commit below refuses if the record moved on, rather than admitting a turn Pi
+    // already holds under that id and treating it as fresh.
+    const next = (execution.continuations ?? 0) + 1;
+    const requestId = `task-${taskId}-${executionId}-continue-${next}`;
+    let placed;
+    try {
+      placed = await harness.commit(async tx => {
+        const record = await tx.doc(TaskExecution, taskId, null);
+        if (record.executionId !== executionId || record.state !== 'blocked') return undefined;
+        if ((record.continuations ?? 0) + 1 !== next) return undefined;
+        const run = await tx.doc(TaskRun, record.conversationId, null);
+        if (run.yielded !== undefined) return undefined;
+        if (!store.admissionTarget({ taskId, executionId }).allowed) return undefined;
+        const nextRun = (record.run ?? 1) + 1;
+        const steers = composeSteers(taskId, requestId);
+        // The conversation already holds the assignment, the work so far, and the tool receipts, so the continuation is a
+        // short instruction rather than a replay of the original request (which could repeat destructive steps).
+        const submissionId = await conversation.admit(tx, {
+          type: 'input', requestId, whenBusy: 'reject',
+          content: steeredText(`${CONTINUE_TEXT}${note ? `\n\n${note}` : ''}`, steers),
+        });
+        if (memini?.enabled && itemId && note) await markMeminiTaskInput(tx, submissionId, record.conversationId);
+        await configure(tx, record.conversationId, { compaction: null });
+        record.continuations = next;
+        record.submissionId = submissionId;
+        record.run = nextRun;
+        record.state = 'running';
+        delete record.blockedReason;
+        delete record.blockIntent;
+        if (itemId) record.resumedItem = itemId;
+        Object.assign(run, { taskId, executionId, state: 'running' });
+        delete run.yielded;
+        delete run.itemId;
+        return { submissionId };
+      }, context);
+    } catch (error) {
+      releaseSteers(taskId, requestId);
+      throw error;
+    }
+    if (!placed) {
+      releaseSteers(taskId, requestId);
+      return { ok: false, reason: 'not_blocked' };
+    }
+    store.recordAdmission({ taskId, executionId, submissionId: placed.submissionId, itemId, clearBlock: true, now: now() });
+    claimSteers(taskId, placed.submissionId, requestId);
+    watch(taskId, executionId, placed.submissionId);
+    return { ok: true, submissionId: placed.submissionId };
   }
 
   async function applyTerminal(taskId, executionId, confirmation, submissionId) {
@@ -1641,10 +1694,6 @@ export function installTasks(registry, {
       return 'refused';
     }
     const text = executionText({ title: boundedPlain(redact(task.title), MAX_TITLE), input: boundedPlain(redact(task.input), MAX_TASK), context: task.context });
-    // A Task that has never been prompted yet reads its steering now: the steers are part of this submission's own text,
-    // under a fixed advisory header, and they are marked applied only once Pi has answered with the identity of the
-    // submission that carried them. A refused or retried start leaves them pending for the next attempt.
-    const steers = pendingSteers(task.id);
     // The taskId appears only while this Task has restarted: the initial requestId is the one Pi may already hold, and a
     // restart is a genuinely new submission because Pi answered that the first was never placed.
     const restarted = (task.attempts ?? 0) > 0;
@@ -1673,6 +1722,11 @@ export function installTasks(registry, {
       // Pi mutation runs behind this one and observes the new submission before discharging the debt.
       const target = store.admissionTarget({ taskId: task.id, executionId });
       if (!target.allowed) return { refused: target.reason === 'cancelled' ? 'task_cancelled' : 'not_current' };
+      // A Task that has never been prompted yet reads its steering now: the steers reserved here, in this same commit, are
+      // part of this submission's own text under a fixed advisory header. Reserving inside the admission is what keeps one
+      // steer from both riding this text and being delivered live into the run it starts, and the text is composed from
+      // exactly the rows the ledger gave this request id.
+      const steers = composeSteers(task.id, requestId);
       // Admit before the commit's first table write, as the harness requires; then record the identity it returns.
       const admitted = await conversation.admit(tx, { type: 'input', content: steeredText(text, steers), requestId, whenBusy: 'reject' });
       if (memini?.enabled && blueprint?.memoryNamespace !== undefined) await markMeminiTaskInput(tx, admitted, conversationId);
@@ -1701,8 +1755,14 @@ export function installTasks(registry, {
       delete run.itemId;
       Object.assign(run, { taskId: task.id, executionId, state: 'running' });
       return { submissionId: admitted, placed: true };
-    }, context);
+    }, context).catch(error => {
+      // A commit that threw placed nothing: the reservation it took goes back, and the rows are pending for the next turn.
+      releaseSteers(task.id, requestId);
+      throw error;
+    });
     if (admission.refused) {
+      // Nothing was placed, so the reservation this attempt took is given back before the Task is stopped or retried.
+      releaseSteers(task.id, requestId);
       // The tombstone already decided; the abort debt the cancellation left is the loop's, not this path's, because the
       // submission it names is Pi's to stop and this path admitted nothing to stop.
       if (admission.refused === 'task_cancelled') return 'cancelled';
@@ -1712,7 +1772,7 @@ export function installTasks(registry, {
     }
     store.recordAdmission({ taskId: task.id, executionId, submissionId: admission.submissionId, now: now() });
     // Only a submission this call actually placed carried the steering it composed; a reattached one placed nothing.
-    if (admission.placed) claimSteers(task.id, steers, admission.submissionId);
+    if (admission.placed) claimSteers(task.id, admission.submissionId, requestId);
     watch(task.id, executionId, admission.submissionId);
     return 'admitted';
   }
@@ -1868,10 +1928,6 @@ export function installTasks(registry, {
       return defer();
     }
     if (!event) return defer();
-    // A wake is a fresh turn of an execution that already ran, so it is a steering boundary too: the steers pending at
-    // composition ride with the child outcome this wake delivers.
-    const steers = pendingSteers(taskId);
-    const text = steeredText(wakeText(task, event), steers);
     // The exact existing session of this execution, read fresh: a wake continues the child it already started, and a pod that
     // no longer holds that record has nothing to continue - so the Task stops and the event is left owed, never consumed by
     // a run nobody can deliver.
@@ -1921,7 +1977,11 @@ export function installTasks(registry, {
       if (!target.allowed) return { refused: target.reason === 'cancelled' ? 'task_cancelled' : 'not_current' };
       if (sessionIdentity(target.task.workflow_wake_seq) !== String(seq)) return { refused: 'not_current' };
       if (sessionIdentity(target.task.task_session_id) !== conversationKey) return { refused: 'not_current' };
-      const admitted = await conversation.admit(tx, { type: 'input', content: text, requestId, whenBusy: 'reject' });
+      // A wake is a fresh turn of an execution that already ran, so it is a steering boundary too: the steers reserved here,
+      // in this same commit, ride with the child outcome this wake delivers, and the text is composed from exactly what the
+      // ledger gave this admission - never from a read taken before it.
+      const steers = composeSteers(taskId, requestId);
+      const admitted = await conversation.admit(tx, { type: 'input', content: steeredText(wakeText(task, event), steers), requestId, whenBusy: 'reject' });
       await configure(tx, conversationId, { compaction: null });
       // The run `wakeSeq` and the new submission are committed with Pi's admission, so the two facts a retry needs - "this
       // wake was admitted" and "under this submission" - can never disagree.
@@ -1935,8 +1995,13 @@ export function installTasks(registry, {
       delete run.itemId;
       Object.assign(run, { taskId, executionId, state: 'running' });
       return { submissionId: admitted };
-    }, context);
+    }, context).catch(error => {
+      // A commit that threw placed nothing: the reservation goes back and the rows are pending for the next attempt.
+      releaseSteers(taskId, requestId);
+      throw error;
+    });
     if (admission.refused) {
+      releaseSteers(taskId, requestId);
       if (admission.refused === 'task_cancelled') return 'cancelled';
       if (admission.refused === 'not_current') return 'refused';
       store.reclaimLost({ taskId, executionId, reason: DEFINITIVE_START.get('another_execution_current'), now: now() });
@@ -1959,8 +2024,14 @@ export function installTasks(registry, {
       });
       return 'failed';
     }
-    if (!received) return 'retry';
-    if (!admission.replay) claimSteers(taskId, steers, admission.submissionId);
+    if (!received) {
+      // The wake is owed again, but the submission it placed is live and carries these rows: they stay reserved for this
+      // attempt's own holder, and the re-drive claims them then rather than composing a second text.
+      return 'retry';
+    }
+    // Unconditional, including a replay: a replay means Pi already holds this wake under this exact request id, and whatever
+    // this holder reserved is what that submission carried. Rows already applied are not claimed again.
+    claimSteers(taskId, admission.submissionId, requestId);
     watch(taskId, executionId, admission.submissionId);
     return admission.replay ? 'attached' : 'admitted';
   }

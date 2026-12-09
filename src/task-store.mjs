@@ -275,7 +275,8 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
       reason TEXT,
       created_at TEXT NOT NULL,
       applied_at TEXT,
-      applied_turn TEXT
+      applied_turn TEXT,
+      reserved_turn TEXT
     );
     CREATE UNIQUE INDEX IF NOT EXISTS task_steers_dedupe ON task_steers(task_id, dedupe_key);
     CREATE INDEX IF NOT EXISTS task_steers_pending ON task_steers(task_id, state, seq);
@@ -725,7 +726,7 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
   function expireSteers(task, now) {
     const pending = db.prepare("SELECT id, seq FROM task_steers WHERE task_id=? AND state='pending' ORDER BY seq").all(task.id);
     if (pending.length === 0) return 0;
-    const expire = db.prepare("UPDATE task_steers SET state='expired', reason=? WHERE id=? AND state='pending'");
+    const expire = db.prepare("UPDATE task_steers SET state='expired', reason=?, reserved_turn=NULL WHERE id=? AND state='pending'");
     const reason = 'The Task ended before a turn carried this steer.';
     for (const row of pending) expire.run(reason, row.id);
     steerNote(task, `${pending.length} steer(s) were not applied: the Task ended before a turn could carry them.`, now);
@@ -1588,21 +1589,56 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
           .all(taskId).map(steerView);
       },
 
-      // Mark exactly the steers a submission actually carried as applied, under that submission's own identity. A steer
-      // that moved out of `pending` between composition and the admission (superseded, or expired by a terminal) is left
-      // as it is: it is not claimed by a turn it was never in.
-      claim({ taskId, seqs, turn, now = Date.now() }) {
+      // Reserve the steers one submission is being composed with, in the same commit that admits it. Reservation is what
+      // keeps one row from travelling twice: a live delivery holds the steer's own request id, never this holder, so a row
+      // a turn is carrying is out of its reach. Nothing is applied here - the text is not read until Pi holds the
+      // submission - and a row another holder already took, or one that left `pending` first, is simply not reserved, so a
+      // caller composes its text from what this call actually took rather than from an earlier read.
+      //
+      // The holder is the exact request id the admission is made under, so a re-drive of the same admission takes its own
+      // rows again and a different one takes nothing.
+      reserve({ taskId, seqs, holder, now = Date.now() }) {
         if (!Array.isArray(seqs) || seqs.length === 0) return [];
+        if (typeof holder !== 'string' || holder.length === 0) return [];
+        return transaction(() => {
+          const take = db.prepare(`UPDATE task_steers SET reserved_turn=? WHERE task_id=? AND seq=? AND state='pending'
+            AND (reserved_turn IS NULL OR reserved_turn=?)`);
+          const reserved = [];
+          for (const seq of seqs) {
+            if (take.run(holder, taskId, seq, holder).changes !== 1) continue;
+            reserved.push(steerView(db.prepare('SELECT * FROM task_steers WHERE task_id=? AND seq=?').get(taskId, seq)));
+          }
+          return reserved;
+        });
+      },
+
+      // A reservation belongs to an admission that actually happened. One that placed nothing gives it back, so the rows
+      // are pending again for the next turn instead of waiting for a submission that was never admitted.
+      release({ taskId, holder }) {
+        if (typeof holder !== 'string' || holder.length === 0) return 0;
+        return transaction(() => db.prepare("UPDATE task_steers SET reserved_turn=NULL WHERE task_id=? AND reserved_turn=? AND state='pending'")
+          .run(taskId, holder).changes);
+      },
+
+      // Mark exactly the steers a submission actually carried as applied, under that submission's own identity. What it
+      // carried is what its holder reserved: one holder is one admission, so the rows reserved under it are exactly the
+      // text of that submission and nothing else. A row another path carried, one superseded in between, or one expired by
+      // a terminal was never reserved by this holder and is not claimed - `applied` keeps its one meaning, a request was
+      // prompted with it, and no row is ever applied twice.
+      claim({ taskId, turn, holder, now = Date.now() }) {
         if (typeof turn !== 'string' || turn.length === 0) return [];
+        if (typeof holder !== 'string' || holder.length === 0) return [];
         return transaction(() => {
           const task = row.get(taskId);
           if (!task) return [];
-          const applied = db.prepare(`UPDATE task_steers SET state='applied', applied_at=?, applied_turn=?
-            WHERE task_id=? AND seq=? AND state='pending'`);
+          const held = db.prepare(`SELECT id FROM task_steers WHERE task_id=? AND state='pending' AND reserved_turn=?
+            ORDER BY seq`).all(taskId, holder);
+          const applied = db.prepare(`UPDATE task_steers SET state='applied', applied_at=?, applied_turn=?, reserved_turn=NULL
+            WHERE id=? AND state='pending' AND reserved_turn=?`);
           const claimed = [];
-          for (const seq of seqs) {
-            if (applied.run(iso(now), turn, taskId, seq).changes !== 1) continue;
-            claimed.push(steerView(db.prepare('SELECT * FROM task_steers WHERE task_id=? AND seq=?').get(taskId, seq)));
+          for (const entry of held) {
+            if (applied.run(iso(now), turn, entry.id, holder).changes !== 1) continue;
+            claimed.push(steerView(db.prepare('SELECT * FROM task_steers WHERE id=?').get(entry.id)));
           }
           for (const steer of claimed) {
             steerNote(task, `Steer applied from ${steer.callerKind === 'conversation' ? 'the owner' : 'the parent Task'}: ${plain(steer.text, 240)}`, now);

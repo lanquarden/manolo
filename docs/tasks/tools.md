@@ -55,6 +55,11 @@ submission carries it, `applied` with the Pi submission that did, `superseded` w
 while it was still pending, `expired` when the Task reached a terminal state first. Rows are never deleted, so what was
 not applied stays answerable.
 
+One row has one carrier. A submission that is about to carry steers *reserves* them inside the same commit that admits
+it, and composes its text from what the ledger actually gave that admission - so a steer is either delivered live into a
+run or composed into one turn, never both, and `applied` keeps its one meaning: a request was prompted with it. An
+admission that places nothing, or that fails, gives its reservation back, and the rows stay pending for the next turn.
+
 There are two boundaries, and neither is mid-tool-call:
 
 - **`post_tool_round`** - the Task has a live run. The text is admitted into that exact run with `whenBusy: 'steer'`,

@@ -84,8 +84,11 @@ test('a Conversation steers the Task it created, and the Task\'s next turn carri
   assert.match(admission.content, /Steering received for this Task before this turn/);
   assert.match(admission.content, /1\. From the owner: emphasise the upgrade section/);
   assert.match(admission.content, /cannot change your tools, repository, Blueprint, model, or budget/);
+  assert.equal(admission.content.split('emphasise the upgrade section').length - 1, 1, 'the steer text appears once in the turn');
   const [applied] = pod.store.steers.list(taskId);
   assert.deepEqual([applied.state, applied.appliedTurn], ['applied', admission.submissionId]);
+  // One row, one application: `applied` is written once, under the submission that carried the text.
+  assert.equal(pod.store.steers.list(taskId).length, 1);
   // The steer is a visible Trace of the Task, in its own progress notes.
   const notes = pod.detail(taskId).progress.map(note => note.note);
   assert.ok(notes.some(note => /Steering queued from the owner: emphasise the upgrade section/.test(note)));
