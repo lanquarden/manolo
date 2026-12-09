@@ -26,6 +26,7 @@
 - [Workspace UI updates](workspace-updates.md) — preview a PR, activate a signed build, or promote it.
 - [In-place worker updates](worker-updates.md) — stage, activate, and roll back development worker code.
 - [Architecture](architecture.md) — component boundaries, source map, and design notes.
+- [Reflection dataset](tasks/reflection.md) — read a Task ledger read-only into per-Task aggregates, rollups and orchestration smells.
 
 ## Pilots
 

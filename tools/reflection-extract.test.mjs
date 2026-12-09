@@ -1,0 +1,492 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { openTaskStore } from '../src/task-store.mjs';
+import {
+  assertQueryOnly, classifyFailure, extract, openReadOnly, parseOptions, renderMarkdown,
+} from '../tools/reflection-extract.mjs';
+
+// The extractor reads a Task ledger and writes a dataset. These tests prove the four properties a reader has to be able to
+// rely on before using it on a real ledger: it never modifies the database, it is deterministic, it cannot emit text from
+// a row, and it says what it could not compute instead of guessing. The fixture is built from the repository's own
+// `openTaskStore`, so the columns under test are the columns the worker writes.
+
+const TOOL = new URL('../tools/reflection-extract.mjs', import.meta.url).pathname;
+const T0 = Date.parse('2026-12-01T00:00:00.000Z');
+const at = seconds => new Date(T0 + seconds * 1000).toISOString();
+const OLD = '2026-11-01T00:00:00.000Z';
+
+// Every one of these must be absent from every artifact and from the process output. They stand in for the text a real
+// row carries: a prompt, a finish summary, an Inbox body, a model transcript, a tool payload and a credential.
+const SECRET = 'sk-live-SENTINEL-0f9c8b7a6d5e4c3b2a19';
+const marker = name => `SENTINEL_${name}_9f3a1c`;
+const MARKERS = [
+  'TITLE', 'INPUT', 'SUMMARY', 'OUTCOME', 'FAILURE', 'FAILURE_OTHER', 'BLOCKED', 'ABORT', 'BLUEPRINT', 'PROFILE',
+  'REVIEW', 'HANDOFF', 'CONTEXT', 'PROGRESS', 'INBOX_TITLE', 'INBOX_BODY', 'INBOX_PREVIEW', 'INBOX_RESPONSE',
+  'TURN_INPUT', 'TURN_OUTPUT', 'TURN_PI', 'TURN_TOOLS', 'EVENT_TEXT', 'QUERY',
+].map(marker);
+const LEAKS = [...MARKERS, SECRET, 'prompt in a fixture', 'token=SENTINEL'];
+
+const handoff = (pullRequest, review) => JSON.stringify({
+  commit: 'c0ffee1c0ffee1c0ffee1c0ffee1c0ffee1c0ffe',
+  base: 'fbb387cc652a48f707960d9504f2afa68b7ad341',
+  branch: 'task/fixture',
+  handoff: 'https://example.invalid/example/repository.git',
+  ...(pullRequest === undefined ? {} : { pullRequest: { url: `https://example.invalid/example/repository/pull/${pullRequest}`, number: pullRequest } }),
+  ...(review === undefined ? {} : { review: { sourceTaskId: review } }),
+  note: `${marker('HANDOFF')} https://example.invalid/leak?token=${marker('QUERY')}`,
+});
+const review = source => JSON.stringify({
+  sourceTaskId: source,
+  commit: 'c0ffee1c0ffee1c0ffee1c0ffee1c0ffee1c0ffe',
+  baseSha: 'fbb387cc652a48f707960d9504f2afa68b7ad341',
+  branch: 'task/fixture',
+  handoff: 'https://example.invalid/example/repository.git',
+  note: marker('REVIEW'),
+});
+
+// id, status, created, end, parent, PR requirement, failure text, progress notes, tokens, inbox, waits.
+const TASKS = [
+  {
+    id: '01700000000000000000000000000001', blueprint: 'repository', profile: 'strong-profile', status: 'done',
+    created: at(0), updated: at(600), finished: at(600), requiresPr: true, handoff: handoff(12),
+    notes: [`halfway ${marker('PROGRESS')}`, 'second note'], tokens: { input: 1000, output: 100 },
+    inbox: [{ kind: 'report', status: 'answered', created: at(0), responded: at(300), title: marker('INBOX_TITLE'), body: marker('INBOX_BODY'), preview: marker('INBOX_PREVIEW'), response: marker('INBOX_RESPONSE') }],
+    waits: [{ state: 'woken', wakeSeq: 5, created: at(10), updated: at(130) }],
+    events: ['outcome'],
+  },
+  {
+    id: '01700000000000000000000000000002', blueprint: 'repository', profile: 'strong-profile', status: 'done',
+    created: at(100), updated: at(200), finished: at(200), parentSession: 'session-1',
+    notes: ['child note'], tokens: { input: 2000, output: 200 },
+    inbox: [{ kind: 'question', status: 'answered', created: at(100), responded: at(220), title: marker('INBOX_TITLE'), body: marker('INBOX_BODY'), preview: marker('INBOX_PREVIEW'), response: marker('INBOX_RESPONSE') }],
+    events: ['outcome'],
+  },
+  {
+    id: '01700000000000000000000000000003', blueprint: 'repository', profile: 'strong-profile', status: 'failed',
+    created: at(150), updated: at(250), parentSession: 'session-1', requiresPr: true,
+    failure: `Model request failed: insufficient_quota ${marker('FAILURE')} ${SECRET}`,
+    tokens: { input: 500, output: 50 },
+    waits: [{ state: 'waiting', wakeSeq: null, created: at(160), updated: at(250) }],
+  },
+  {
+    id: '01700000000000000000000000000004', blueprint: 'general', profile: 'review-profile', status: 'failed',
+    created: at(200), updated: at(260), failure: `the run vanished ${marker('FAILURE_OTHER')} prompt in a fixture`,
+    notes: ['one note'], blocked: true, events: ['blocked'],
+  },
+  {
+    id: '01700000000000000000000000000005', blueprint: 'general', profile: 'strong-profile', status: 'cancelled',
+    created: at(250), stopped: at(300), abortPending: true, tokens: { input: 100, output: 10 },
+    inbox: [{ kind: 'report', status: 'declined', created: at(250), responded: at(1000), title: marker('INBOX_TITLE'), body: marker('INBOX_BODY'), preview: marker('INBOX_PREVIEW'), response: marker('INBOX_RESPONSE') }],
+    events: ['outcome'],
+  },
+  {
+    id: '01700000000000000000000000000006', blueprint: 'general', profile: 'strong-profile', status: 'done',
+    created: at(300), updated: at(3300), finished: at(3300), tokens: { input: 90000, output: 500 }, events: ['outcome'],
+  },
+  {
+    id: '01700000000000000000000000000007', blueprint: 'general', profile: 'strong-profile', status: 'done',
+    created: OLD, updated: OLD, finished: OLD, tokens: { input: 700, output: 70 }, notes: ['old note'],
+  },
+  {
+    id: '01700000000000000000000000000008', blueprint: 'review', profile: 'review-profile', status: 'done',
+    created: at(400), updated: at(450), finished: at(450), handoff: handoff(undefined, '01700000000000000000000000000001'),
+    review: review('01700000000000000000000000000001'), tokens: { input: 300, output: 30 }, events: ['outcome'],
+  },
+  {
+    id: '01700000000000000000000000000009', blueprint: 'review', profile: 'review-profile', status: 'failed',
+    created: at(500), updated: at(550), failure: `review found problems and said no-go ${marker('FAILURE')}`,
+    review: review('01700000000000000000000000000001'), tokens: { input: 400, output: 40 },
+  },
+];
+
+const COLUMNS = {
+  scope: 'scope', owner: 'owner-principal', agent: 'agent',
+  title: `Title ${marker('TITLE')}`, input: `Prompt ${marker('INPUT')} prompt in a fixture`,
+  blueprint_revision: 'revision-1', blueprint_snapshot: `Instructions ${marker('BLUEPRINT')}`,
+  finish_summary: `Summary ${marker('SUMMARY')}`, outcome: `outcome ${marker('OUTCOME')}`,
+  context: marker('CONTEXT'), execution_id: 'execution-1', admitted_submission_id: 'submission-1',
+};
+
+// The `turns` table is created by `openTurnStore`, which sets WAL. A WAL database would leave `-wal`/`-shm` sidecars
+// beside the fixture, so the fixture declares the same shape on its own and stays a plain rollback-journal file.
+const TURNS = `CREATE TABLE IF NOT EXISTS turns (
+  id TEXT PRIMARY KEY NOT NULL, client_id TEXT NOT NULL, owner TEXT NOT NULL, agent TEXT NOT NULL,
+  session_id TEXT NOT NULL, input TEXT NOT NULL, created_at TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('submit','wait','done','failed')), output TEXT, tools TEXT,
+  next_at INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, pi_turn TEXT NOT NULL DEFAULT '',
+  images TEXT, usage TEXT)`;
+
+function insertTask(db, task) {
+  const row = {
+    ...COLUMNS,
+    id: task.id,
+    origin_turn_id: `turn-${task.id}`,
+    blueprint_id: task.blueprint ?? null,
+    profile_snapshot: JSON.stringify({ id: task.profile, model: 'vendor/model-x', provider: 'vendor', thinkingLevel: 'high', description: marker('PROFILE') }),
+    status: task.status,
+    created_at: task.created,
+    updated_at: task.updated ?? task.created,
+    finish_accepted_at: task.finished ?? null,
+    stop_confirmed_at: task.stopped ?? null,
+    requires_pr: task.requiresPr ? 1 : 0,
+    abort_pending: task.abortPending ? 1 : 0,
+    abort_reason: task.abortPending ? marker('ABORT') : null,
+    blocked_reason: task.blocked ? marker('BLOCKED') : null,
+    failure: task.failure ?? null,
+    handoff_evidence: task.handoff ?? null,
+    review_snapshot: task.review ?? null,
+    parent_session_id: task.parentSession ?? null,
+    task_session_id: task.session ?? `session-${task.id.slice(-1)}`,
+  };
+  db.prepare(`INSERT INTO task_ledger (${Object.keys(row).join(', ')}) VALUES (${Object.keys(row).map(() => '?').join(', ')})`)
+    .run(...Object.values(row));
+  const turnId = row.origin_turn_id;
+  db.prepare(`INSERT INTO turns (id, client_id, owner, agent, session_id, input, created_at, state, output, tools, pi_turn, images, usage)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(turnId, 'client-1', 'owner-principal', 'agent', row.task_session_id,
+      `turn prompt ${marker('TURN_INPUT')}`, task.created, 'done', `turn output ${marker('TURN_OUTPUT')}`,
+      JSON.stringify([{ name: 'bash', arguments: marker('TURN_TOOLS') }]), `transcript ${marker('TURN_PI')}`, '[]',
+      task.tokens ? JSON.stringify(task.tokens) : null);
+  (task.notes ?? []).forEach((note, index) => db.prepare('INSERT INTO task_progress (task_id, execution_id, note, created_at) VALUES (?, ?, ?, ?)')
+    .run(task.id, 'execution-1', note, at(index)));
+  for (const item of task.inbox ?? []) {
+    db.prepare('INSERT INTO task_inbox_items (id, task_id, kind, title, status, response, responded_at, delivered_at, created_at, body, preview) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(`item-${task.id.slice(-1)}-${item.kind}`, task.id, item.kind, item.title, item.status, item.response,
+        item.responded, item.created, item.created, item.body, item.preview);
+  }
+  for (const wait of task.waits ?? []) {
+    db.prepare('INSERT INTO task_child_waits (task_id, execution_id, submission_id, wait_key, state, wake_seq, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(task.id, 'execution-1', 'submission-1', 'wait-key', wait.state, wait.wakeSeq, wait.created, wait.updated);
+  }
+  for (const kind of task.events ?? []) {
+    db.prepare('INSERT INTO task_events (task_id, scope, kind, text, created_at) VALUES (?, ?, ?, ?, ?)')
+      .run(task.id, 'scope', kind, marker('EVENT_TEXT'), task.created);
+  }
+}
+
+// A fixture ledger with the repository's own schema, one old Task for the window, one parent with two children, one
+// review that was repeated, and a text marker in every column this tool must never emit.
+function buildFixture(directory) {
+  const path = join(directory, 'ledger.sqlite');
+  const store = openTaskStore(new DatabaseSync(path));
+  store.db.exec(TURNS);
+  // The live ledger carries a preview column the repository schema does not declare yet. The fixture adds it so the
+  // privacy assertion covers a column this tool must still exclude.
+  store.db.exec('ALTER TABLE task_inbox_items ADD COLUMN preview TEXT');
+  for (const task of TASKS) insertTask(store.db, task);
+  store.db.close();
+  return path;
+}
+
+const sha256 = path => createHash('sha256').update(readFileSync(path)).digest('hex');
+
+function workspace(t) {
+  const directory = mkdtempSync(join(tmpdir(), 'reflection-extract-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  return directory;
+}
+
+function run(args) {
+  return spawnSync(process.execPath, [TOOL, ...args], { encoding: 'utf8' });
+}
+
+const stripGenerated = text => text.replace(/("generated_at": ")[^"]+(")/g, '$1STAMP$2').replace(/(Generated by `reflection-extract` at `)[^`]+(`)/, '$1STAMP$2');
+const serialized = dataset => `${JSON.stringify(dataset, null, 2)}${renderMarkdown(dataset)}`;
+const byId = dataset => new Map(dataset.tasks.map(task => [task.id, task]));
+
+test('a failure string is reduced to a bounded category, never carried through', () => {
+  assert.equal(classifyFailure('Model request failed: insufficient_quota for this account'), 'quota_exhausted');
+  assert.equal(classifyFailure('a bare 429 arrived from the provider'), 'quota_exhausted');
+  assert.equal(classifyFailure('the execution ended without calling its finish'), 'missing_finish');
+  assert.equal(classifyFailure('permission denied: invalid api key'), 'missing_credential');
+  assert.equal(classifyFailure('the stream timed out after 30 s'), 'timeout');
+  assert.equal(classifyFailure('upstream returned bad gateway'), 'provider_error');
+  assert.equal(classifyFailure('review said no-go on the patch'), 'review_no_go');
+  assert.equal(classifyFailure('the gate was not satisfied'), 'gate_failed');
+  assert.equal(classifyFailure('the request needs clarification before work'), 'ambiguous_scope');
+  // The ported rule for `tool_error` is any tool phrase AND both `error` and `fail`, as its own published rule says.
+  assert.equal(classifyFailure('tool error: the tool call failed'), 'tool_error');
+  // Unknown text and empty text are different: an unknown failure is `other`, no failure is `null`.
+  assert.equal(classifyFailure('the run vanished without a trace'), 'other');
+  assert.equal(classifyFailure(''), null);
+  assert.equal(classifyFailure(null), null);
+});
+
+test('a Task, its children and its evidence are aggregated from columns only', t => {
+  const directory = workspace(t);
+  const db = buildFixture(directory);
+  const dataset = extract({ db, generatedAt: 'fixed' });
+  const tasks = byId(dataset);
+
+  // With no --since there is no window start: every row is inside a window that ends at the newest created_at.
+  assert.deepEqual([dataset.window.since, dataset.window.until], [null, at(500)]);
+  assert.deepEqual([dataset.truncation.truncated, dataset.truncation.tasks_emitted, dataset.truncation.tasks_in_window], [false, 9, 9]);
+  assert.equal(dataset.corpus_totals.tasks_before_window, 0);
+  assert.deepEqual(dataset.corpus_totals.tasks_by_status, { cancelled: 1, done: 5, failed: 3 });
+  assert.deepEqual(dataset.corpus_totals.tasks_by_failure_category, { other: 1, quota_exhausted: 1, review_no_go: 1 });
+
+  const root = tasks.get(TASKS[0].id);
+  assert.deepEqual([root.duration_s, root.duration_basis, root.attempts, root.turn_count], [600, 'finish_accepted_at', 0, 1]);
+  // Lengths only: 32 + 11 characters, and the text itself is asserted absent below.
+  assert.deepEqual(root.progress, { notes: 2, chars_total: 43, chars_median: 21.5, chars_min: 11, chars_max: 32 });
+  assert.deepEqual(root.inbox.by_kind, { report: 1 });
+  assert.deepEqual(root.inbox.response_latency_s, { n: 1, median: 300, min: 300, max: 300 });
+  assert.deepEqual([root.handoff.has_pull_request, root.handoff.pull_request_number, root.pr.opened, root.pr.required], [true, 12, true, true]);
+  assert.deepEqual(root.tokens, { input: 1000, output: 100, total: 1100, basis: 'origin_turn', non_disjoint: true, turn_state: 'done' });
+  assert.deepEqual(root.child_waits, { count: 1, by_state: { woken: 1 }, woken: 1, wake_latency_s: { n: 1, median: 120, max: 120 } });
+
+  const failed = tasks.get(TASKS[2].id);
+  assert.deepEqual([failed.status, failed.failure_category, failed.outcome_class], ['failed', 'quota_exhausted', 'failed:quota_exhausted']);
+  assert.deepEqual([failed.handoff.has_pull_request, failed.pr.required, failed.pr.opened], [false, true, false]);
+  const other = tasks.get(TASKS[3].id);
+  assert.deepEqual([other.failure_category, other.outcome_class], ['other', 'failed:other']);
+  const cancelled = tasks.get(TASKS[4].id);
+  assert.deepEqual([cancelled.aborted, cancelled.duration_basis, cancelled.duration_s], [true, 'stop_confirmed_at', 50]);
+
+  // One level of the tree in each direction.
+  assert.deepEqual(dataset.hierarchy.child_status, { done: 1, failed: 1 });
+  assert.deepEqual([dataset.hierarchy.parent_tasks, dataset.hierarchy.child_tasks, dataset.hierarchy.tasks_with_parent], [1, 2, 2]);
+  assert.deepEqual(dataset.hierarchy.parents[0].child_status, { done: 1, failed: 1 });
+
+  // The smells the columns support, and the ones they cannot.
+  const smell = kind => dataset.smells.find(entry => entry.kind === kind);
+  assert.deepEqual([smell('handoff_gap').window_count, smell('handoff_gap').severity], [1, 'medium']);
+  assert.deepEqual([smell('fanout_failure').window_count, smell('fanout_failure').severity], [1, 'high']);
+  assert.deepEqual([smell('wait_stall').window_count, smell('wait_stall').severity], [1, 'medium']);
+  assert.deepEqual([smell('abort_debt').window_count, smell('abort_debt').severity], [1, 'high']);
+  assert.deepEqual([smell('finish_missing').window_count], [0]);
+  assert.deepEqual([smell('review_pingpong').window_count, smell('review_pingpong').evidence.review_edges], [1, 2]);
+  assert.deepEqual([smell('provider_failure').window_count, smell('provider_failure').severity], [3, 'high']);
+  for (const kind of ['finish_churn', 'tool_loop', 'tool_error', 'duplicate_work', 'handoff_missing', 'duplicate_child', 'context_gap']) {
+    assert.deepEqual([smell(kind).computed, smell(kind).window_count, typeof smell(kind).not_computable], [false, null, 'string'], kind);
+  }
+  assert.equal(dataset.smells.length, 21, 'every kind in the catalogue is emitted exactly once');
+  assert.equal(new Set(dataset.smells.map(entry => entry.kind)).size, dataset.smells.length);
+
+  // The rollups are over the same Tasks.
+  assert.equal(dataset.rollups.by_blueprint.reduce((total, row) => total + row.tasks, 0), 9);
+  assert.deepEqual(dataset.rollups.by_blueprint.map(row => row.key), ['general', 'repository', 'review']);
+  assert.equal(dataset.percentiles.task_duration_s.n, 9);
+  assert.equal(dataset.percentiles.tokens_per_task_input.sum, 1000 + 2000 + 500 + 100 + 90000 + 700 + 300 + 400);
+});
+
+test('two runs over the same bytes produce the same bytes apart from generated_at', t => {
+  const directory = workspace(t);
+  const db = buildFixture(directory);
+  const first = extract({ db, generatedAt: '2026-12-09T00:00:00Z' });
+  const second = extract({ db, generatedAt: '2026-12-09T00:00:00Z' });
+  assert.equal(JSON.stringify(first), JSON.stringify(second));
+  assert.equal(renderMarkdown(first), renderMarkdown(second));
+
+  const left = join(directory, 'left');
+  const right = join(directory, 'right');
+  assert.equal(run(['--db', db, '--out', left]).status, 0);
+  assert.equal(run(['--db', db, '--out', right]).status, 0);
+  for (const file of ['dataset.json', 'summary.md']) {
+    assert.equal(stripGenerated(readFileSync(join(left, file), 'utf8')), stripGenerated(readFileSync(join(right, file), 'utf8')), file);
+  }
+  assert.notEqual(readFileSync(join(left, 'dataset.json'), 'utf8'), readFileSync(join(right, 'dataset.json'), 'utf8'));
+});
+
+test('the database is opened read-only, refused if it is not, and left byte-identical', t => {
+  const directory = workspace(t);
+  const db = buildFixture(directory);
+  const before = sha256(db);
+  const listing = readdirSync(directory).sort();
+
+  const result = run(['--db', db, '--out', join(directory, 'out')]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(sha256(db), before, 'the input file is unchanged');
+  assert.deepEqual(readdirSync(directory).sort(), [...listing, 'out'].sort(), 'no -wal or -shm sidecar was created');
+
+  // A write through the tool's own handle fails, which is the property the run above rests on.
+  const handle = openReadOnly(db);
+  t.after(() => handle.close());
+  assert.throws(() => handle.exec('CREATE TABLE probe (value TEXT)'), /readonly/i);
+  assert.equal(Number(handle.prepare('PRAGMA query_only').get().query_only), 1);
+
+  // A connection that is not pinned is refused rather than used: this is the guard, not the flag it checks.
+  const writable = new DatabaseSync(db);
+  t.after(() => writable.close());
+  assert.throws(() => assertQueryOnly(writable), /not read-only/);
+
+  // A missing database is refused and never created.
+  const absent = join(directory, 'absent.sqlite');
+  assert.throws(() => openReadOnly(absent), /no such database file/);
+  assert.equal(existsSync(absent), false);
+  const refused = run(['--db', absent, '--out', join(directory, 'never')]);
+  assert.equal(refused.status, 2);
+  assert.match(refused.stderr, /no such database file/);
+  assert.equal(existsSync(join(directory, 'never')), false);
+  assert.equal(sha256(db), before);
+});
+
+test('no text from any row reaches an artifact or the output', t => {
+  const directory = workspace(t);
+  const db = buildFixture(directory);
+  const dataset = extract({ db, generatedAt: 'fixed' });
+  const markdown = renderMarkdown(dataset);
+  const json = JSON.stringify(dataset);
+  const stdout = run(['--db', db, '--out', '-', '--format', 'json']);
+  assert.equal(stdout.status, 0, stdout.stderr);
+  const artifacts = [json, markdown, stdout.stdout, stdout.stderr].join('\n');
+  for (const leak of LEAKS) assert.equal(artifacts.includes(leak), false, `leaked ${leak}`);
+
+  // The bounded category survives while its text does not.
+  assert.equal(byId(dataset).get(TASKS[2].id).failure_category, 'quota_exhausted');
+  assert.equal(artifacts.includes('insufficient_quota'), true, 'the rule pattern is published, the row text is not');
+
+  // No identifier that joins to a raw transcript, a session or a principal, and no free-text key.
+  const keys = new Map();
+  const walk = value => {
+    if (Array.isArray(value)) return value.forEach(walk);
+    if (!value || typeof value !== 'object') return undefined;
+    for (const [key, inner] of Object.entries(value)) {
+      keys.set(key, typeof inner);
+      walk(inner);
+    }
+    return undefined;
+  };
+  // `column_inventory` names the excluded columns and `failure_category_rules` publishes the patterns; both are a
+  // closed vocabulary, not row data, so the structural walk skips them.
+  for (const [section, value] of Object.entries(dataset)) {
+    if (section !== 'column_inventory' && section !== 'failure_category_rules') walk(value);
+  }
+  for (const key of ['origin_turn_id', 'parent_session_id', 'task_session_id', 'owner', 'agent', 'title', 'finish_summary', 'response', 'body', 'preview', 'blocked_reason', 'context', 'pi_turn', 'tools', 'receipt']) {
+    assert.equal(keys.has(key), false, `unexpected key ${key}`);
+  }
+  // `input`/`output` are token counts here, never text: a count or a null, nothing else.
+  for (const key of ['input', 'output', 'total']) {
+    assert.equal(dataset.tasks.every(task => task.tokens[key] === null || typeof task.tokens[key] === 'number'), true, key);
+  }
+  assert.equal(typeof dataset.smells.find(entry => !entry.computed).not_computable, 'string');
+});
+
+test('an absent optional table leaves its fields null, an absent required table is refused', t => {
+  const directory = workspace(t);
+  const db = buildFixture(directory);
+  const writable = new DatabaseSync(db);
+  writable.exec('DROP TABLE task_child_waits');
+  writable.close();
+
+  const out = join(directory, 'out');
+  const result = run(['--db', db, '--out', out]);
+  assert.equal(result.status, 0, result.stderr);
+  const dataset = JSON.parse(readFileSync(join(out, 'dataset.json'), 'utf8'));
+  assert.deepEqual(dataset.column_inventory.task_child_waits, { table_present: false, rows: 0, empty_columns: [], constant_columns: [], sparse_columns: [], varying_columns: [], columns_not_emitted: {} });
+  assert.equal(dataset.tasks.every(task => task.child_waits.count === 0), true);
+  const waitStall = dataset.smells.find(entry => entry.kind === 'wait_stall');
+  assert.deepEqual([waitStall.computed, waitStall.window_count, typeof waitStall.not_computable], [false, null, 'string']);
+
+  const required = join(directory, 'no-ledger.sqlite');
+  copyFileSync(db, required);
+  const broken = new DatabaseSync(required);
+  broken.exec('DROP TABLE task_ledger');
+  broken.close();
+  const refused = run(['--db', required, '--out', join(directory, 'never')]);
+  assert.equal(refused.status, 2);
+  assert.match(refused.stderr, /task_ledger is absent/);
+  assert.equal(existsSync(join(directory, 'never')), false);
+});
+
+test('an empty column is reported as empty rather than read as zero', t => {
+  const directory = workspace(t);
+  const db = buildFixture(directory);
+  const writable = new DatabaseSync(db);
+  writable.exec('UPDATE turns SET usage = NULL');
+  writable.close();
+
+  const dataset = extract({ db, generatedAt: 'fixed' });
+  assert.equal(dataset.column_inventory.turns.empty_columns.includes('usage'), true);
+  assert.deepEqual([dataset.corpus_totals.tasks_with_tokens, dataset.percentiles.tokens_per_task_input.n, dataset.percentiles.tokens_per_task_input.p50], [0, 0, null]);
+  assert.equal(dataset.tasks.every(task => task.tokens.total === null), true);
+  assert.equal(dataset.sample_limits.capabilities.turns, true);
+
+  // An empty table is not an absent one: it is present, with zero rows.
+  const empty = new DatabaseSync(db);
+  empty.exec('DELETE FROM task_progress');
+  empty.close();
+  const second = extract({ db, generatedAt: 'fixed' });
+  assert.deepEqual([second.column_inventory.task_progress.table_present, second.column_inventory.task_progress.rows], [true, 0]);
+  assert.deepEqual(second.column_inventory.task_progress.empty_columns, ['seq', 'task_id', 'execution_id', 'note', 'created_at']);
+  assert.equal(second.percentiles.progress_notes_per_task.sum, 0);
+});
+
+test('a cap and a window both report what they left out', t => {
+  const directory = workspace(t);
+  const db = buildFixture(directory);
+
+  const capped = run(['--db', db, '--out', join(directory, 'capped'), '--max-tasks', '3']);
+  assert.equal(capped.status, 0, capped.stderr);
+  const cappedDataset = JSON.parse(readFileSync(join(directory, 'capped', 'dataset.json'), 'utf8'));
+  assert.deepEqual(
+    [cappedDataset.truncation.truncated, cappedDataset.truncation.tasks_emitted, cappedDataset.truncation.tasks_dropped_by_cap, cappedDataset.truncation.tasks_in_window],
+    [true, 3, 6, 9],
+  );
+  // The cap keeps the newest Tasks, and every aggregate is over exactly those.
+  assert.deepEqual(cappedDataset.tasks.map(task => task.created_at), [at(300), at(400), at(500)]);
+  assert.equal(cappedDataset.corpus_totals.tasks_emitted, 3);
+  assert.equal(cappedDataset.rollups.by_blueprint.reduce((total, row) => total + row.tasks, 0), 3);
+
+  const windowed = run(['--db', db, '--out', join(directory, 'windowed'), '--since', '2026-11-15T00:00:00Z']);
+  assert.equal(windowed.status, 0, windowed.stderr);
+  const windowedDataset = JSON.parse(readFileSync(join(directory, 'windowed', 'dataset.json'), 'utf8'));
+  assert.deepEqual([windowedDataset.window.since, windowedDataset.truncation.tasks_before_window, windowedDataset.truncation.tasks_emitted], ['2026-11-15T00:00:00.000Z', 1, 8]);
+  assert.equal(windowedDataset.truncation.truncated, true);
+
+  // A relative window resolves against the ledger's newest created_at, not the wall clock.
+  const days = run(['--db', db, '--out', join(directory, 'days'), '--window-days', '1']);
+  assert.equal(days.status, 0, days.stderr);
+  const daysDataset = JSON.parse(readFileSync(join(directory, 'days', 'dataset.json'), 'utf8'));
+  assert.deepEqual([daysDataset.window.since, daysDataset.window.until, daysDataset.window.window_days], ['2026-11-30T00:08:20.000Z', at(500), 1]);
+  assert.equal(daysDataset.truncation.truncated, true);
+});
+
+test('the CLI refuses a bad request, writes only what it was asked for, and streams JSON on demand', t => {
+  const directory = workspace(t);
+  const db = buildFixture(directory);
+
+  const usage = (args) => {
+    const result = run(args);
+    assert.equal(result.status, 1, `${args.join(' ')}: ${result.stderr}`);
+    assert.match(result.stderr, /^reflection-extract: /);
+    return result;
+  };
+  usage(['--db', db, '--format', 'xml']);
+  usage(['--db', db, '--max-tasks', '0']);
+  usage(['--db', db, '--since', 'yesterday']);
+  usage(['--db', db, '--since', '7', '--window-days', '7']);
+  usage(['--db', db, '--out', '-', '--format', 'both']);
+  usage(['--db', db, '--bogus']);
+  assert.equal(run(['--help']).status, 0);
+
+  const markdown = join(directory, 'markdown');
+  const md = run(['--db', db, '--out', markdown, '--format', 'md']);
+  assert.equal(md.status, 0, md.stderr);
+  assert.deepEqual(readdirSync(markdown), ['summary.md']);
+  assert.match(readFileSync(join(markdown, 'summary.md'), 'utf8'), /# Reflection dataset/);
+
+  const streamed = run(['--db', db, '--out', '-', '--format', 'json']);
+  assert.equal(streamed.status, 0, streamed.stderr);
+  assert.equal(JSON.parse(streamed.stdout).corpus_totals.tasks_emitted, 9);
+
+  // `--out` may never resolve to the database it is reading.
+  const same = run(['--db', db, '--out', db]);
+  assert.equal(same.status, 2);
+  assert.match(same.stderr, /resolves to the database/);
+});
+
+test('the option parser states its own defaults', () => {
+  assert.deepEqual(parseOptions(['--db', 'ledger.sqlite']), {
+    help: false, db: 'ledger.sqlite', out: 'reflection-out', format: 'both', maxTasks: 2000, since: null, windowDays: null,
+  });
+  assert.equal(parseOptions(['--db', 'x', '--since', '3d']).windowDays, 3);
+  assert.equal(parseOptions(['--db', 'x', '--since', '2026-12-01T00:00:00Z']).since, '2026-12-01T00:00:00.000Z');
+  assert.equal(parseOptions(['--help']).help, true);
+});
