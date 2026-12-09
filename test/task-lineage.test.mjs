@@ -18,7 +18,11 @@ const ORCHESTRATOR = { id: 'orchestrator', revision: 'r1', orchestrator: true };
 const WORKER = { id: 'worker', revision: 'r1' };
 
 function fixture() {
-  const store = openTaskStore(new DatabaseSync(':memory:'));
+  // These cases describe lineage and the cancellation cascade, not the fan-out cap, and several of them need more than two
+  // children of one parent alive at once (the cascade stops three, and a lineage case creates three to prove the relation
+  // is the column). The cap is therefore raised for this fixture and tested on its own in
+  // `test/task-fanout-cap.test.mjs`, against a store left at the default.
+  const store = openTaskStore(new DatabaseSync(':memory:'), { maxActiveChildren: 8 });
   const raw = id => store.db.prepare('SELECT * FROM task_ledger WHERE id=?').get(id);
   let keys = 0;
   let sessions = 0;

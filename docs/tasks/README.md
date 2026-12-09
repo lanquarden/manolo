@@ -43,6 +43,12 @@ a model profile, or a repository.
   future not-before time and unresolved dependencies can each keep a Task from being eligible. A dependent Task normally
   requires upstream success; an explicit **any terminal outcome** dependency also accepts failure or cancellation.
   Waiting for input is never a terminal outcome.
+- One parent Task may hold **two** children that are queued or running at once (`MAX_ACTIVE_CHILDREN` in
+  [`src/task-store.mjs`](../../src/task-store.mjs), settable once per store as `openTaskStore(db, { maxActiveChildren })`).
+  The create past the cap is refused with `fan_out_cap`, inside the transaction that would have written the row, and
+  `create_task` answers with the cap and the two legal moves; nothing is queued silently behind a scheduler. A child parked
+  in Inbox is `waiting`, which is not active: one slow question cannot freeze a whole fan-out. A Conversation's own root
+  Tasks are not one Task's fan-out and are never limited.
 - The scheduler claims eligible work. Opening a question or submitting a report for review changes the Task to **waiting
   for input** and releases its scheduler slot. Save the open Inbox item and pending notification durably with the pause.
   Progress updates and completion summaries are non-blocking.
@@ -150,6 +156,45 @@ lease, and then tick. A tick asks Pi about every lease it can no longer vouch fo
 not evidence of death, so only Pi's own abort answer - `already_placed`, `aborted` or `settled` - may authorise a renewal,
 a restart submission or an outcome. A record that is genuinely gone ends the Task with that reason.
 
+### Failure categories, and the children a parent leaves behind
+
+A failure is a sentence and a category. `failure` stays the sentence a reader recognises; `failure_code` is a short token
+beside it, so a failure can be counted and compared without parsing prose. The column is additive and nullable: a row that
+failed before it existed reads `NULL`, which means *before the codes existed*, and every query over it must `COALESCE`.
+The codes this build writes:
+
+| Code | What happened |
+| --- | --- |
+| `missing_finish` | The Task ended, after its one corrective turn, without a `finish` the ledger accepted. |
+| `finish_rejected` | A `finish` was **attempted in this execution and refused** (dirty worktree, unverified commit, missing pull-request evidence, unfinished children), and the Task ended anyway. |
+| `worker_lost` | The execution the row recorded is not this worker's any more: reclaimed, superseded, bound elsewhere, or gone. |
+| `workspace_lost` | The execution kept losing its Task workspace and the same execution was not resumed. |
+| `execution_lost` | An Inbox answer had no execution left to reach. |
+
+The last two are the *execution* problems; `missing_finish` and `finish_rejected` are the two different shapes of *finish
+discipline* and are deliberately not the same row - a Task whose finish was refused and a Task that never called the tool
+take the same failure path, so only the recorded refusal can tell them apart. A model failure records the classifier's own
+kind instead (`quota_exhausted`, `transient`, `permanent`, `unknown` - [`src/model-retry.mjs`](../../src/model-retry.mjs)),
+and a definitive start refusal records its own reason code (`another_execution_current`, `unknown_blueprint`, ...). Nothing
+acts on a code: it records what happened.
+
+A parent that ends `failed` or `cancelled` while it has children writes **exactly one** `rollup` event, in the same
+transaction as its own outcome. The event carries counts and child ids only - never a child's title, summary or failure
+text - and it cancels nothing: a child that is nearly done may still be the deliverable, and stopping it would be a change
+to what cancellation means. For a cancelled parent the roll-up is written before the cascade, so it says what the parent
+had *delivered* rather than a row of cancellations it caused. The event is a ledger record, not a notice: it never enters
+the conversation, and the failure's own `outcome` event is still what that turn carries.
+
+`store.orphans(scope, { now, deadlineMs })` is the read that finds what such a parent left: a child still non-terminal
+under a parent that ended `failed` or `cancelled`, with the parent's failure code and `pastDeadline`
+(`ORPHAN_DEADLINE_MS`, 15 minutes by default). It reports; it does not fail, cancel, re-drive or rewrite anything. A child
+inside the deadline is still an orphan - how long it has been one is the only difference. A parent that ended `done` has
+none, and a cancelled parent's children were stopped with it.
+
+What this deliberately does **not** do: re-drive an orphaned parent (auto follow-up creation stays deferred), cancel a
+failed parent's children, or put a deadline on a Task. The roll-up is the record that was missing; acting on it stays the
+owner's or the Orchestrator's decision.
+
 ### Transient model failures
 
 A model generation can fail in a way a second attempt would answer. Pi Durable already owns that retry: a failed generation
@@ -205,6 +250,10 @@ decision about where an attempt is charged and what the owner is told.
 - Reversal: drop `MANOLO_WORK_SESSION_AGENT` (or the agent from it) and the Task surfaces disappear while existing rows
   stay for a later re-enable. Deleting the six `task*` tables removes the ledger; queued Tasks are then lost, so drain or
   cancel them first.
+- The failure category and the roll-up are additive in the same way: `task_ledger.failure_code` is added in place on the
+  next start, and the one new event kind (`rollup` for a terminal parent's record) is a value in a table that already
+  exists. A previous build reads neither, and a rollback leaves both inert. The codes start at this build; there is no
+  backfill, because inferring one from a sentence is exactly what the column exists to stop.
 - The Tasks view is additive. The legacy Sessions view and `/api/sessions` are unchanged, so old work sessions stay
   readable even though they are not Tasks.
 
@@ -214,7 +263,9 @@ Not implemented in this slice, and not implied by the UI:
 
 - Messaging (Telegram/Discord) notification or delegation of Tasks; messaging replies are not Inbox responses.
 - Recurring schedules and event Triggers, occurrence admission keys, and catch-up/DST policy.
-- Dependencies between Tasks, fork/auto follow-up creation, and the proposed `propose_follow_up` tool.
+- Dependencies between Tasks, fork/auto follow-up creation, and the proposed `propose_follow_up` tool. A failed or
+  cancelled parent records a `rollup` of the children it left (counts and ids) and nothing acts on it: no re-drive, no
+  cancellation, and no watchdog.
 - Multiple concurrent executions of one Task, and graph-wide cycle handling. A lease is not evidence of death: an expired
   lease only asks Pi about the submission the ledger recorded, and Pi's own answer decides between reattaching, a restart
   submission after `aborted`, and settling. There is deliberately no replacement child for Inbox input: a definitively

@@ -8,7 +8,8 @@ import { getSupportedThinkingLevels } from '@earendil-works/pi-ai';
 import { GITHUB_OPERATING_POLICY, githubRepository, validatePullRequestEvidence } from './github-policy.mjs';
 import { normaliseInboxBody, redactInboxBody } from './inbox-body.mjs';
 import { readTaskWorkspaceImage } from './inbox-image-file.mjs';
-import { submissionIdentity } from './task-store.mjs';
+import { submissionIdentity, FAILURE_CODES } from './task-store.mjs';
+import { classifyGenerationFailure } from './model-retry.mjs';
 import {
   MAX_PENDING_STEERS, MAX_STEER_TEXT, STEER_PRIORITIES, defaultDedupeKey, normaliseSteerText, steerContent, steeredText, taskSteerEntry,
   taskSteerRequestId, validDedupeKey,
@@ -476,9 +477,25 @@ export function installTasks(registry, {
     };
   }
 
+  // The one refusal this tool has to translate. A create past the fan-out cap is refused by the ledger inside the
+  // transaction that would have written it; the ledger's own message names the count and the cap (enough for a log line),
+  // and a model needs the two legal moves as well, because one that reads only "refused" starts again at the same place.
+  // Every other refusal is the ledger's own and travels unchanged.
+  function createOrRefuseCap(args) {
+    try {
+      return store.create(args);
+    } catch (error) {
+      if (error?.code !== 'fan_out_cap') throw error;
+      throw Object.assign(
+        new Error(`${error.message}. Wait for one to finish with wait_for_children, or do that work in this Task yourself.`),
+        { statusCode: error.statusCode, code: 'fan_out_cap' },
+      );
+    }
+  }
+
   const createTask = defineTool({
     name: 'create_task', callers: ['model'], replay: 'safe',
-    description: `Queue one durable Task for a separate pod session. Returns its ID and status without waiting for execution. Optionally pin a blueprint and model profile, bind a review of a finished Task's exact handed-off commit with reviewOf, require pull-request evidence, or set notBefore to schedule it later. The Task keeps its identity while it runs, waits for Inbox input, and must call its finish tool to succeed. ${discovery}`,
+    description: `Queue one durable Task for a separate pod session. Returns its ID and status without waiting for execution. Optionally pin a blueprint and model profile, bind a review of a finished Task's exact handed-off commit with reviewOf, require pull-request evidence, or set notBefore to schedule it later. The Task keeps its identity while it runs, waits for Inbox input, and must call its finish tool to succeed. At most ${store.maxActiveChildren} of this Task's children may be queued or running at once: a further create is refused, so wait for one with wait_for_children before starting more. ${discovery}`,
     parameters: schema({
       title: textField(MAX_TITLE), task: textField(MAX_TASK),
       blueprint: { type: 'string', pattern: BLUEPRINT_ID.source },
@@ -536,7 +553,7 @@ export function installTasks(registry, {
       if (snapshot && pinnedProfile) snapshot = sealBlueprintSnapshot({ ...snapshot, profile: pinnedProfile });
       const review = reviewOf === undefined ? undefined : reviewBinding(turn.scope, reviewOf, snapshot,
         turn.kind === 'task' ? { parentSessionId: turn.sessionId } : undefined);
-      const created = store.create({
+      const created = createOrRefuseCap({
         owner: turn.owner, agent: cfg.agentId, scope: turn.scope, originTurnId: turn.kind === 'task' ? turn.originTurnId : turn.id,
         title, input: task, notBefore: when,
         blueprint: snapshot
@@ -961,8 +978,26 @@ export function installTasks(registry, {
           record.finishSummary = value.summary ?? summary;
           if (value.evidence?.commit) record.finishCommit = value.evidence.commit;
           record.finishEvidence = value.evidence;
+          // An accepted finish is the one that stands: an earlier refusal in this execution is no longer what happened.
+          delete record.finishRejected;
         }, ctx);
         return toolResult({ accepted: true, ...(value.replay && { replay: true }) });
+      };
+      // A refused finish is state, not only a reply. The tool result tells the model what to fix, and the execution record
+      // says this execution *did* attempt a finish and was refused - so the end of a run that never got one accepted is
+      // recorded as `finish_rejected` rather than as a Task that never called the tool (`src/task-store.mjs`
+      // `FAILURE_CODES`). Only refusals this execution could act on are recorded: a yielded run, a stale execution and a
+      // cancelled Task are not this run's finish, so they return their result and write nothing.
+      const refuse = async (value) => {
+        await api.commit(async tx => {
+          const record = await tx.doc(TaskExecution, run.taskId, null);
+          if (record.executionId !== run.executionId || record.state === 'cancelled' || record.finishAccepted) return;
+          record.finishRejected = {
+            code: boundedPlain(redact(typeof value.code === 'string' ? value.code : 'finish_refused'), 64),
+            at: new Date(now()).toISOString(),
+          };
+        }, ctx).catch(() => {});
+        return toolResult(value, true);
       };
       if (execution.finishAccepted) return remember({ replay: true, summary: execution.finishSummary ?? summary, evidence: execution.finishEvidence });
       // A finish that is already authoritative is reconciled from the ledger before any Git is sampled again. The accepted
@@ -978,13 +1013,13 @@ export function installTasks(registry, {
         // were part of its evidence still reports them.
         if (taskGit && execution.workspace) check = await taskGit.checkFinish(run.taskId, { review: execution.review });
       } catch (error) {
-        return toolResult({ error: error.message ?? 'The Task workspace could not be checked.', code: error.code ?? 'workspace_check_failed' }, true);
+        return refuse({ error: error.message ?? 'The Task workspace could not be checked.', code: error.code ?? 'workspace_check_failed' });
       }
-      if (!check.ok) return toolResult({ error: check.message, code: check.code }, true);
+      if (!check.ok) return refuse({ error: check.message, code: check.code });
       const commit = check.commit ?? execution.workspace?.expectedHead;
       let pullRequest;
       if (execution.requiresPullRequest) {
-        if (!commit) return toolResult({ error: 'A pull request needs a Task commit; no commit is available.', code: 'pull_request_required' }, true);
+        if (!commit) return refuse({ error: 'A pull request needs a Task commit; no commit is available.', code: 'pull_request_required' });
         try {
           // Structural evidence only: no GitHub request is made. It must name this Task's exact accepted commit and, when
           // the repository has a GitHub destination, that destination - not an unrelated repository's pull request.
@@ -994,10 +1029,10 @@ export function installTasks(registry, {
           });
           pullRequest = { url: redact(evidence.url), commit: evidence.commit };
         } catch (error) {
-          return toolResult({
+          return refuse({
             error: `This Task requires a pull request bound to its handed-off commit. ${error.message} Open it, then call finish again.`,
             code: 'pull_request_required',
-          }, true);
+          });
         }
       }
       const evidence = {
@@ -1026,13 +1061,13 @@ export function installTasks(registry, {
         // A parent with unfinished children is not a stale fence: the ledger refused because the work this Task started is
         // still running, and the yield is the other legal move. Reporting that reason is what lets the model take it.
         if (error?.code === 'children_pending') {
-          return toolResult({
+          return refuse({
             error: `${error.message}. If what remains is that child's outcome, call wait_for_children as the only tool call of this round; finish once the children are done.`,
             code: 'children_pending',
             children: error.children,
-          }, true);
+          });
         }
-        return toolResult({ error: 'This finish was refused; this execution is no longer current or the Task is terminal.' }, true);
+        return refuse({ error: 'This finish was refused; this execution is no longer current or the Task is terminal.' });
       }
       return remember({ summary, evidence });
     },
@@ -1143,8 +1178,9 @@ export function installTasks(registry, {
 
   // Settle returns only an authoritative terminal state. The ledger is in this process, so a rejection is a *decision* -
   // an exact fence refusing a submission that is no longer current - and is never retried; only a momentarily locked
-  // database is. An accepted finish is authoritative even when a failure report races it.
-  async function settleOutcome(taskId, executionId, outcome, summary, { submissionId } = {}) {
+  // database is. An accepted finish is authoritative even when a failure report races it. `failureCode` is the category the
+  // ledger records beside the sentence (`src/task-store.mjs` `FAILURE_CODES`), and every caller that knows it passes it.
+  async function settleOutcome(taskId, executionId, outcome, summary, { submissionId, failureCode } = {}) {
     let desired = outcome;
     let text = summary;
     const deliveredItems = await deliveryEvidence(taskId, executionId).catch(() => []);
@@ -1161,6 +1197,7 @@ export function installTasks(registry, {
       try {
         receipt = store.settle({
           taskId, executionId, outcome: desired, summary: text, deliveredItems, submissionId,
+          ...(desired === 'failed' && failureCode && { failureCode }),
           key: idempotency('settle', taskId, executionId, desired), now: now(),
         });
       } catch (error) {
@@ -1478,8 +1515,12 @@ export function installTasks(registry, {
         if (settled.status !== 'done') {
           const detail = settled.reason === 'model_error' && typeof settled.detail === 'string'
             ? boundedPlain(redact(settled.detail), MAX_RESULT - 24) : '';
+          // The category is the classifier's own kind (`quota_exhausted`, `transient`, `permanent`, `unknown`), recorded
+          // beside the provider's sentence so a failure can be counted without reading it. Nothing here acts on the kind:
+          // it changes no attempt, no profile and no admission.
           const confirmation = await settleOutcome(taskId, executionId, 'failed',
-            detail ? `Model request failed: ${detail}` : 'The Task execution ended without an answer.', { submissionId: current });
+            detail ? `Model request failed: ${detail}` : 'The Task execution ended without an answer.',
+            { submissionId: current, failureCode: classifyGenerationFailure(detail).kind });
           if (confirmation.state) await applyTerminal(taskId, executionId, confirmation, current);
           return;
         }
@@ -1508,7 +1549,13 @@ export function installTasks(registry, {
           return;
         }
         const summary = 'The Task ended without calling its finish tool after one corrective turn.';
-        const confirmation = await settleOutcome(taskId, executionId, 'failed', summary, { submissionId: current });
+        // The sentence stays exactly what it was - it is the `missing_finish` category a reader and the reflection dataset
+        // recognise - and the column carries what the sentence cannot: a Task whose `finish` was attempted and refused in
+        // this execution is a different termination from one that never called it, and it is recorded as such.
+        const confirmation = await settleOutcome(taskId, executionId, 'failed', summary, {
+          submissionId: current,
+          failureCode: latest?.finishRejected ? FAILURE_CODES.finishRejected : FAILURE_CODES.missingFinish,
+        });
         if (confirmation.state) await applyTerminal(taskId, executionId, confirmation, current);
       } catch {
         // A missing submission or a closed Harness leaves the Task running for the scheduler to reattach.
@@ -1859,7 +1906,10 @@ export function installTasks(registry, {
         }
       }
       if (continued.reason === 'continuation_limit') {
-        store.resumeUnavailable({ taskId, executionId, itemId, reason: 'The Task workspace was lost repeatedly; the Task was not resumed.', now: now() });
+        store.resumeUnavailable({
+          taskId, executionId, itemId, reason: 'The Task workspace was lost repeatedly; the Task was not resumed.',
+          failureCode: FAILURE_CODES.workspaceLost, now: now(),
+        });
         return 'failed';
       }
       store.block({ taskId, executionId, reason: continued.message ?? 'The Task execution is blocked; restore its workspace.', withdraw: true, now: now() });
@@ -2124,6 +2174,7 @@ export function installTasks(registry, {
           store.reclaimLost({
             taskId, executionId, now: now(),
             reason: 'The Task workspace was lost repeatedly; the same execution was not resumed. Restore it and start a new Task, or finish it explicitly.',
+            failureCode: FAILURE_CODES.workspaceLost,
           });
           return { outcome: 'failed' };
         }
