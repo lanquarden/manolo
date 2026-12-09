@@ -11,7 +11,7 @@ import {
 import { INBOX_TOPIC, TASKS_TOPIC, WORKER_WORKSPACE_TOPICS } from './worker-workspace-topics.mjs';
 import { bindRevisionPublisher, openRevisions } from './workspace-revisions.mjs';
 import { createChildWaits } from './task-wait.mjs';
-import { MAX_PENDING_STEERS, MAX_STEER_TEXT, MAX_STEERS_PER_MINUTE } from './task-steer.mjs';
+import { MAX_PENDING_STEERS, MAX_STEER_TEXT, MAX_STEERS_PER_MINUTE, steerSource } from './task-steer.mjs';
 import {
   TASK_STATUSES, MAX_TASK_TITLE as MAX_TITLE, MAX_TASK_INPUT as MAX_INPUT,
   MAX_TASK_NOTE as MAX_NOTE, MAX_TASK_SUMMARY as MAX_SUMMARY, MAX_TASK_LIST as MAX_LIST,
@@ -495,10 +495,15 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
     AND ${task}.parent_session_id IS NOT NULL
     AND EXISTS (SELECT 1 FROM task_ledger p WHERE p.task_session_id = ${task}.parent_session_id
       AND p.scope = ${task}.scope AND p.owner = ${task}.owner))`;
-  // The model's selection excludes both shapes; the owner's own read excludes only the descendant's housekeeping. Both are
-  // `NOT (...)` over predicates that are false for an event with no ledger row, so a row whose Task vanished reads as it did.
-  const selectableNotice = (event, task) => `NOT (${descendantHousekeeping(event, task)} OR ${conversationOutcome(event, task)})`;
-  const ownerNotice = (event, task) => `NOT ${descendantHousekeeping(event, task)}`;
+  // Steering's two ledger rows - applied and expired - are the Task's own audit of one steer, beside the progress note that
+  // already states it. Neither is a notice: the Conversation does not prompt a model with "steer applied", and the owner
+  // reads the same fact on the Task. Excluding them here is what keeps appending them from changing any prompt.
+  const steerAudit = event => `${event}.kind IN ('steer_applied','steer_expired')`;
+  // The model's selection excludes both shapes and the steering audit; the owner's own read excludes only the descendant's
+  // housekeeping and the steering audit. All are `NOT (...)` over predicates that are false for an event with no ledger row,
+  // so a row whose Task vanished reads as it did.
+  const selectableNotice = (event, task) => `NOT (${descendantHousekeeping(event, task)} OR ${conversationOutcome(event, task)} OR ${steerAudit(event)})`;
+  const ownerNotice = (event, task) => `NOT (${descendantHousekeeping(event, task)} OR ${steerAudit(event)})`;
 
   // The Conversation-outcome reads. A *root* Task is one the owner asked for directly in a Conversation: its
   // `parent_session_id` names that Conversation, so no ledger row binds the identifier as a Task session. A child names its
@@ -711,6 +716,13 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
     ...(row.applied_turn && { appliedTurn: row.applied_turn }),
   };
 
+  // One steer's own ledger event. The row's state is the source of truth; this is the same fact written where every other
+  // thing that happened to a Task is written, so a steer's life is auditable beside the Task's own. It is audit, not a
+  // notice: the notice partition excludes both kinds, so a Conversation is never prompted with one.
+  function steerEvent(task, kind, text, now) {
+    addEvent.run(task.id, task.scope, kind, plain(text, MAX_NOTE), iso(now));
+  }
+
   // A steer's own progress note. It is not a report from the Task's execution - a steer may arrive for a Task that never
   // started - so it is not fenced like `progress` is: it carries the row's execution id when there is one, and the empty
   // string when there is not (the column is NOT NULL and never read). It is the one visible trace of queueing and applying.
@@ -724,11 +736,14 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
   // returned so the caller can put "N steer(s) not applied" in the finish record. Nothing is deleted: the rows keep their
   // text and the reason, which is what makes a steer nobody applied answerable afterwards.
   function expireSteers(task, now) {
-    const pending = db.prepare("SELECT id, seq FROM task_steers WHERE task_id=? AND state='pending' ORDER BY seq").all(task.id);
+    const pending = db.prepare("SELECT id, seq, text, caller_kind FROM task_steers WHERE task_id=? AND state='pending' ORDER BY seq").all(task.id);
     if (pending.length === 0) return 0;
     const expire = db.prepare("UPDATE task_steers SET state='expired', reason=?, reserved_turn=NULL WHERE id=? AND state='pending'");
     const reason = 'The Task ended before a turn carried this steer.';
-    for (const row of pending) expire.run(reason, row.id);
+    for (const steer of pending) {
+      if (expire.run(reason, steer.id).changes !== 1) continue;
+      steerEvent(task, 'steer_expired', `Steer from ${steerSource(steer.caller_kind)} was not applied: ${steer.text}`, now);
+    }
     steerNote(task, `${pending.length} steer(s) were not applied: the Task ended before a turn could carry them.`, now);
     return pending.length;
   }
@@ -1641,7 +1656,9 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
             claimed.push(steerView(db.prepare('SELECT * FROM task_steers WHERE id=?').get(entry.id)));
           }
           for (const steer of claimed) {
-            steerNote(task, `Steer applied from ${steer.callerKind === 'conversation' ? 'the owner' : 'the parent Task'}: ${plain(steer.text, 240)}`, now);
+            const from = steerSource(steer.callerKind);
+            steerNote(task, `Steer applied from ${from}: ${plain(steer.text, 240)}`, now);
+            steerEvent(task, 'steer_applied', `Steer applied from ${from}: ${steer.text}`, now);
           }
           return claimed;
         });

@@ -87,8 +87,11 @@ test('a Conversation steers the Task it created, and the Task\'s next turn carri
   assert.equal(admission.content.split('emphasise the upgrade section').length - 1, 1, 'the steer text appears once in the turn');
   const [applied] = pod.store.steers.list(taskId);
   assert.deepEqual([applied.state, applied.appliedTurn], ['applied', admission.submissionId]);
-  // One row, one application: `applied` is written once, under the submission that carried the text.
+  // One row, one application: `applied` is written once, under the submission that carried the text, and it is also a
+  // ledger event beside the Task's own progress note.
   assert.equal(pod.store.steers.list(taskId).length, 1);
+  assert.deepEqual(pod.events(taskId).filter(row => row.kind === 'steer_applied').map(row => row.text),
+    ['Steer applied from the owner: emphasise the upgrade section']);
   // The steer is a visible Trace of the Task, in its own progress notes.
   const notes = pod.detail(taskId).progress.map(note => note.note);
   assert.ok(notes.some(note => /Steering queued from the owner: emphasise the upgrade section/.test(note)));
@@ -163,6 +166,7 @@ test('a steer is left pending when the Task\'s finish is already accepted, and t
   });
   assert.deepEqual(pod.store.steers.list(running.taskId).map(steer => steer.state), ['expired']);
   assert.equal(pod.row(running.taskId).outcome, 'the work is done\n\n1 steer(s) not applied.');
+  assert.equal(pod.events(running.taskId).filter(row => row.kind === 'steer_expired').length, 1);
 });
 
 test('the authorization matrix: the Conversation owns the Tasks it created, a Task only its direct children', async t => {

@@ -200,6 +200,13 @@ test('one steer, one carrier: a row composed into a submission cannot also be de
   assert.deepEqual(pod.store.steers.pending(taskId), []);
   assert.deepEqual(pod.store.steers.claim({ taskId, turn: 'submission-3', holder: 'task-admission-9', now: T0 + 3 }), [],
     'a holder that composed nothing applies nothing');
+
+  // Applying is also a ledger event, beside the progress note - and it is audit, never a notice the Conversation carries.
+  const events = pod.store.db.prepare('SELECT kind, text FROM task_events WHERE task_id=? ORDER BY seq').all(taskId);
+  assert.deepEqual(events.map(event => event.kind), ['steer_applied']);
+  assert.match(events[0].text, /Steer applied from the owner: also verify the exact commands/);
+  assert.ok(!pod.store.pendingNotices(scope).some(event => event.kind.startsWith('steer_')), 'an applied steer is not a notice');
+  assert.ok(!pod.store.notices(scope).some(event => event.kind.startsWith('steer_')));
 });
 
 test('a terminal Task expires what is pending, keeps the rows, and states the count in its outcome', async t => {
@@ -212,6 +219,12 @@ test('a terminal Task expires what is pending, keeps the rows, and states the co
   assert.equal(cancelled[0].reason, 'The Task ended before a turn carried this steer.');
   const notes = pod.store.get(scope, taskId, T0 + 10).progress.map(note => note.note);
   assert.ok(notes.some(note => /1 steer\(s\) were not applied/.test(note)), 'a final note says nothing was applied');
+  // Expiring is also a ledger event, beside that note - and it never becomes a notice the Conversation carries.
+  const events = pod.store.db.prepare('SELECT kind, text FROM task_events WHERE task_id=? ORDER BY seq').all(taskId);
+  assert.deepEqual(events.filter(event => event.kind === 'steer_expired').map(event => event.text),
+    ['Steer from the owner was not applied: this will never be read']);
+  assert.ok(!pod.store.pendingNotices(scope).some(event => event.kind.startsWith('steer_')), 'an expired steer is not a notice');
+  assert.ok(!pod.store.notices(scope).some(event => event.kind.startsWith('steer_')));
 
   // The settle path states the same count in the outcome the owner reads.
   const settled = pod.create({ title: 'settled' });
