@@ -107,6 +107,9 @@ export const OWNER_WORKSPACE_TASK_ROW_FIELDS = Object.freeze([
   'id', 'title', 'status', 'scheduled', 'notBefore', 'createdAt', 'updatedAt', 'blueprint', 'profile', 'review',
   'handoff', 'finish', 'blocked', 'requiresPullRequest', 'originTurnId', 'outcome', 'failure', 'executionId',
   'abortPending', 'stopConfirmedAt', 'progress', 'inboxItem',
+  // The hierarchy's additive fields (design A1). They are optional exactly as the flags above are: a row carries one only
+  // when the ledger verified it, so an older worker's row is complete without them and no reader has to guess.
+  'parentTaskId', 'parentTaskTitle', 'isOrchestrator', 'childCount', 'activeChildCount',
 ]);
 
 // One frozen declaration, and a fingerprint derived from it: any edit to the shape changes the fingerprint, which is what

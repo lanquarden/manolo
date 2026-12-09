@@ -411,6 +411,13 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
   const childRows = db.prepare('SELECT * FROM task_ledger WHERE scope=? AND parent_session_id=? ORDER BY created_at, rowid');
   const unfinishedChildren = db.prepare(`SELECT count(*) AS count FROM task_ledger
     WHERE scope=? AND parent_session_id=? AND status IN ('queued','running','waiting')`);
+  // The browser's lineage row: the parent Task a `parent_session_id` resolves to, and the two direct-child aggregates the
+  // list draws. Both are indexed point reads (`task_ledger_task_session` is unique, and `task_ledger_parent_session` covers
+  // the children), so a bounded list pays one lookup per row and never walks the tree.
+  const parentBySession = db.prepare('SELECT id, title, scope FROM task_ledger WHERE task_session_id=?');
+  const childTally = db.prepare(`SELECT count(*) AS total,
+    COALESCE(SUM(status IN ('queued','running','waiting')), 0) AS active
+    FROM task_ledger WHERE scope=? AND parent_session_id=?`);
   const itemList = db.prepare('SELECT *, rowid AS seqrowid FROM task_inbox_items WHERE task_id=? ORDER BY rowid DESC LIMIT ?');
   const lastProgress = db.prepare('SELECT note FROM task_progress WHERE task_id=? ORDER BY seq DESC LIMIT 1');
   const lastItem = db.prepare('SELECT id, kind, title, status FROM task_inbox_items WHERE task_id=? ORDER BY rowid DESC LIMIT 1');
@@ -584,6 +591,32 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
       : { id: 'COALESCE(c.pi_turn, c.turn)', join: '' };
   }
 
+  // What a list row says about its place in the tree, derived from the ledger's own columns and never from a title or a
+  // turn (design A1, bounded to what a page of rows can verify):
+  //
+  //   - `isOrchestrator` is the *pinned* Blueprint snapshot's flag, the same one that decides who may create a child, and it
+  //     is sent only when true - absence means the ordinary Task, exactly like `requiresPullRequest`;
+  //   - `parentTaskId`/`parentTaskTitle` name the parent Task only when this row's `parent_session_id` resolves in the same
+  //     scope and to a different row. An unresolved session id is unknown lineage, not a root, so nothing is sent for it;
+  //   - `childCount`/`activeChildCount` are direct children in this scope (active = queued, running or waiting). A known
+  //     zero travels for a pinned orchestrator; for any other row the fields appear only once a child exists, so a page
+  //     never claims a count it did not measure.
+  //
+  // The ledger's `waitReason` is not part of this: it is a live execution fact (`src/task-wait.mjs`), not a column of the
+  // row, so the list keeps saying "Waiting" rather than naming a reason it cannot prove.
+  const lineage = task => {
+    const orchestrator = pinnedSnapshot(task.blueprint_snapshot)?.orchestrator === true;
+    const parent = task.parent_session_id ? parentBySession.get(task.parent_session_id) : undefined;
+    const verified = parent && parent.id !== task.id && parent.scope === task.scope ? parent : undefined;
+    const tally = task.task_session_id ? childTally.get(task.scope, task.task_session_id) : undefined;
+    const total = Number(tally?.total ?? 0);
+    return {
+      ...(orchestrator && { isOrchestrator: true }),
+      ...(verified && { parentTaskId: verified.id, parentTaskTitle: verified.title }),
+      ...((orchestrator || total > 0) && { childCount: total, activeChildCount: Number(tally?.active ?? 0) }),
+    };
+  };
+
   const summary = (task, now) => {
     const last = lastItem.get(task.id);
     return {
@@ -591,6 +624,7 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
       ...(lastProgress.get(task.id) && { progress: lastProgress.get(task.id).note }),
       // A Task row's own newest item gets the same projection a detail's item does: its title and status, never its body.
       ...(last && { inboxItem: { id: last.id, kind: last.kind, title: last.title, status: last.status } }),
+      ...lineage(task),
     };
   };
 

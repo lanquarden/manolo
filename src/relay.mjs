@@ -632,6 +632,19 @@ function taskRowView(row, detail = false) {
     ...(clipText(row.stopConfirmedAt, 40) !== undefined && { stopConfirmedAt: row.stopConfirmedAt.slice(0, 40) }),
     ...(typeof row.progress === 'string' && { progress: row.progress.slice(0, MAX_TASK_NOTE) }),
     ...(inboxItem && { inboxItem }),
+    // The row's place in the tree, forwarded from the ledger that derived it and bounded like every other field. A parent
+    // is named only by a verified id; a malformed one is dropped instead of half-sent, and the two totals are forwarded
+    // only as real counts (active never above the total it belongs to).
+    ...(isTaskId(row.parentTaskId) && {
+      parentTaskId: row.parentTaskId,
+      ...(typeof row.parentTaskTitle === 'string' && { parentTaskTitle: row.parentTaskTitle.slice(0, MAX_TASK_TITLE) }),
+    }),
+    ...(row.isOrchestrator === true && { isOrchestrator: true }),
+    ...(Number.isSafeInteger(row.childCount) && row.childCount >= 0 && {
+      childCount: row.childCount,
+      ...(Number.isSafeInteger(row.activeChildCount) && row.activeChildCount >= 0 && row.activeChildCount <= row.childCount &&
+        { activeChildCount: row.activeChildCount }),
+    }),
   };
   if (!detail) return summary;
   const items = Array.isArray(row.items) ? row.items.slice(0, MAX_TASK_ITEMS).map(taskItemView).filter(Boolean) : [];
