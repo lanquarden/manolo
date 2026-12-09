@@ -12,18 +12,21 @@ const PROFILE_ID = BLUEPRINT_ID;
 const TOOL_ID = /^[a-z][a-z0-9_]{0,63}$/;
 const REPO_ID = BLUEPRINT_ID;
 const FILE_PATH = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
-const MAX_BLUEPRINTS = 24;
+export const MAX_BLUEPRINTS = 24;
 const MAX_LEGACY_BLUEPRINTS = 12;
 // The Task catalog every surface advertises is both formats combined: a bundle manifest and the legacy text map each keep
 // their own validated limit, and a consumer that merges them must not apply the smaller one to the merged list.
 export const TASK_CATALOG_LIMIT = MAX_BLUEPRINTS + MAX_LEGACY_BLUEPRINTS;
-const MAX_PROFILES = 16;
+export const MAX_PROFILES = 16;
 export const TASK_PROFILE_LIMIT = MAX_PROFILES;
 const MAX_DESCRIPTION = 160;
 const MAX_INSTRUCTIONS = 4000;
 const MAX_BUNDLE_BYTES = 64 * 1024;
 const MAX_FILE_BYTES = 16 * 1024;
 const MAX_FILES = 8;
+// The same per-Blueprint file count, exported for the agent-local bundle store, whose caps are derived from what a
+// manifest this loader accepts can actually name.
+export const MAX_BLUEPRINT_FILES = MAX_FILES;
 const MAX_TOOLS = 64;
 const MAX_MANIFEST_BYTES = 32 * 1024;
 
