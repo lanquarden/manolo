@@ -868,6 +868,7 @@ test('subscription_usage is offered only to orchestrating turns and reads quota 
   const result = await settled(url, 'quota-offered');
   const account = JSON.parse(result.text).subscriptions[0].accounts[0];
   assert.equal(account.windows[0].remainingPercent, 55);
+  assert.equal(account.windows[0].usedPercent, 45);
   assert.equal(account.bankedResets.count, 1);
   assert.equal(queries, 1);
 });

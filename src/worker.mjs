@@ -2005,7 +2005,7 @@ async function main() {
   // route would use - same destination check, same steer admission, same Pi identity - without a relay or a token.
   const turns = turnService(harness, model, thinkingLevel, cfg.instructions, redact, runtimeExec, workSessions.extension, tasks.orchestrator,
     readSkillSection, conversationSelection, models,
-    subscriptionUsage && '\n\nBefore choosing Task profiles for a batch of requested work, check subscription_usage for headroom and reset deadlines.',
+    subscriptionUsage && '\n\nBefore choosing Task profiles for a batch of requested work, check subscription_usage for headroom and reset deadlines. Its percentages are remaining allowance, not consumption: 100 is untouched and 0 is exhausted.',
     // Documents are only useful to an agent whose own file tools can read the workspace. With coding tools off, the
     // attachment is refused before anything is written, and the relay tells the sender why instead of naming a path
     // nobody can open.

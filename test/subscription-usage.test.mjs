@@ -45,8 +45,8 @@ test('reads a fixed query and returns separate quota windows, banked resets, and
   assert.equal(result.subscriptions.length, 2);
   assert.deepEqual(codex.accounts[0], {
     status: 'reported', fetchedAt: '2026-12-01T09:56:00.000Z',
-    windows: [{ window: 'five_hour', remainingPercent: 0, resetsAt: '2026-12-01T11:00:00.000Z' },
-      { window: 'seven_day', remainingPercent: 43.86 }],
+    windows: [{ window: 'five_hour', remainingPercent: 0, usedPercent: 100, resetsAt: '2026-12-01T11:00:00.000Z' },
+      { window: 'seven_day', remainingPercent: 43.86, usedPercent: 56.14 }],
     bankedResets: { count: 2, earliestExpiresAt: '2026-12-01T10:30:00.000Z' },
   });
   assert.deepEqual(agy.accounts[0].windows.map(p => p.window), ['claude-and-gpt-models-5h', 'gemini-models-5h']);

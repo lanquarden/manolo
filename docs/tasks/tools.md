@@ -19,7 +19,7 @@ input; inside a Task they come from the Task's own record. No tool accepts an ow
 | `wait_for_children` | **Shipped** | Orchestrator Task only, only when its Blueprint lists it, and the round's sole tool call. Ends the current Pi run and returns nothing to read; once Pi reports that run settled, the Task parks as `waiting` and releases its lease, or queues the same execution immediately when a child outcome is already owed. The outcome arrives in the next run of the same Task and session. A round that shares it with another call is refused. |
 | `list_tasks` / `get_task` | **Shipped** | List or read this conversation's Tasks, including blueprint, latest progress, the open or answered Inbox item, and the terminal outcome. Filter by state, blueprint, or text. |
 | `cancel_task` | **Shipped** | Cancel a non-terminal Task, close its pending Inbox item, and fence late execution updates. The ledger cancellation and the retried worker stop are reported separately. Does not undo external effects. |
-| `subscription_usage` | **Shipped, opt-in** | Read-only quota snapshots from Prometheus for the worker default and configured Task model profiles. Reports remaining percentages, regular refresh times and Codex banked reset count/earliest expiry when available. No arguments; no reset, purchase, or Task mutation. |
+| `subscription_usage` | **Shipped, opt-in** | Read-only quota snapshots from Prometheus for the worker default and configured Task model profiles. Reports remaining and used percentages, each window's reset time, and Codex banked reset count/earliest expiry when available. No arguments; no reset, purchase, or Task mutation. |
 | `list_blueprints` | **Proposed** | Discovery stays on `inspect_manolo`, which lists task Blueprints and their short descriptions plus resolvable profiles. |
 | `create_trigger` / `list_triggers` / `disable_trigger` | **Proposed** | No trigger engine ships in this slice. |
 
@@ -32,7 +32,10 @@ The worker sends a fixed instant query for Manolo's `cliproxy_quota_*` series. N
 raw Prometheus labels, or account identities enter the tool. Multiple accounts and Antigravity model groups are not summed.
 
 Use the snapshot to choose a suitable subscription profile for flexible new work, or use `create_task.notBefore` for a
-known regular refresh. Keep explicit choices and existing Task pins. Unknown, stale, or unmapped quota is not exhaustion
+known regular refresh. Each window carries `remainingPercent` (100 = untouched, 0 = exhausted), `usedPercent` as its
+complement, and `resetsAt` when the provider reported one; a window whose reported reset has already passed is omitted
+until a new snapshot arrives. Read the direction from those fields rather than assuming a bare percentage is
+consumption. Keep explicit choices and existing Task pins. Unknown, stale, or unmapped quota is not exhaustion
 and does not authorize paid fallback. Antigravity may return cached provider data even when the proxy fetch is recent.
 Before an expiring banked reset, recheck between batches and ask the owner to redeem it if useful for requested work.
 Banked resets are not regular refreshes, and the tool neither redeems them nor sends unattended expiry notifications.
