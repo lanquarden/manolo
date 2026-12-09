@@ -8,8 +8,12 @@
 //   - the owner item keeps its existing Inbox body, review and form unchanged. This view owns where they sit and how they are
 //     reached, never what they render or post.
 //
-// No parent breadcrumb is invented: the projection carries no parent Task ID (design API change A1), so there is no verified
-// parent to name and no placeholder claiming one exists.
+// A report is a card, not its whole body: the title, the kind, its state and when it was opened, and one link to the exact
+// Inbox card for the same item. Reading and reviewing the report stays here, behind an explicit disclosure that keeps the
+// shared drafts - a report is not truncated, it is simply not printed in a pane built for a Task.
+//
+// No parent breadcrumb is invented either: the list carries a verified parent edge, but this view has no parent row to
+// place it against, so it names none.
 
 import { useEffect, useId, useRef, useState } from "react";
 import type { ReactNode, RefObject } from "react";
@@ -26,6 +30,7 @@ import { TaskStateBadge } from "@/features/tasks/task-row";
 import {
   deliveryCue,
   formatTime,
+  inboxItemLink,
   TASK_TERMINAL,
   taskQuickActivity,
   taskTimeline,
@@ -34,6 +39,12 @@ import {
   type TaskTimelineEntry,
   type TranscriptEntry,
 } from "@/features/tasks/model";
+
+// The report card's two controls keep a 44px target on a phone, where the detail is the whole Tasks surface.
+const INBOX_LINK_CLASS =
+  "inline-flex shrink-0 items-center rounded-sm text-xs font-medium text-primary underline-offset-4 outline-none hover:underline focus-visible:ring-[3px] focus-visible:ring-ring/50 max-[47rem]:min-h-[44px]";
+const DISCLOSURE_BUTTON_CLASS =
+  "inline-flex min-h-9 items-center rounded-sm text-xs font-medium text-primary underline-offset-4 outline-none hover:underline focus-visible:ring-[3px] focus-visible:ring-ring/50 max-[47rem]:min-h-[44px]";
 
 export type TaskDetailViewProps = {
   task: TaskDetail | undefined;
@@ -102,7 +113,11 @@ export function TaskDetailView({
   const inboxHeadingId = useId();
   const timelineHeadingId = useId();
   const executionHeadingId = useId();
+  const reportBodyId = useId();
   const [showAllTimeline, setShowAllTimeline] = useState(false);
+  // The report whose text and review are open in this pane, by item id: an item the Task moves on to starts folded, so a
+  // recorded answer never leaves the next item's body open behind it.
+  const [openReportItem, setOpenReportItem] = useState<string | undefined>(undefined);
   const timelineListRef = useRef<HTMLOListElement | null>(null);
   // Focus bookkeeping for the controls this view removes or disables while the keyboard may be on them: "Show more"
   // disappears when it is pressed, Cancel is disabled while its POST is in flight and disappears when the Task turns out to
@@ -122,6 +137,9 @@ export function TaskDetailView({
   const activeKey = task && active ? reviewDraftKey(task.id, active.id) : undefined;
   const review = activeKey ? reviewDrafts.draft(activeKey) : EMPTY_REVIEW;
   const report = active?.kind === "report";
+  // A report is a compact card until the owner asks for its text: the body read (and the review over it) belongs to that
+  // press, and to a document somebody is looking at.
+  const reportReadInline = report && active !== undefined && openReportItem === active.id;
   const reviewPending = activeKey ? reviewDrafts.pending(activeKey) : false;
   // The same body the Inbox card draws, read for this item only while the detail is on screen: a Task that is left, a tab
   // that is switched away or an item that is replaced aborts the read and takes its pictures with it. "On screen" is the
@@ -131,7 +149,7 @@ export function TaskDetailView({
   const body = useInboxBody({
     taskId: task?.id ?? "",
     itemId: active?.id ?? "",
-    enabled: visible && documentShown && Boolean(task && active),
+    enabled: visible && documentShown && Boolean(task && active) && (!report || reportReadInline),
   });
   const blocks = bodyBlocks(body);
   const token = bodyToken(body);
@@ -250,50 +268,89 @@ export function TaskDetailView({
           <h3 className="text-sm font-semibold" id={inboxHeadingId}>
             Inbox item
           </h3>
-          <p className="break-words text-sm font-medium">{active.title}</p>
-          <p className="text-xs text-muted-foreground">
-            {`${active.kind === "question" ? "Question" : "Report"} · ${active.status}`}
-          </p>
           {report ? (
-            // The one review surface the Inbox uses, hosted here in its detail variant: the body, the rail of `+` controls, the
-            // numbered comments and the decision bar. Reuse is a file rule - there is no second copy of this UI to drift.
-            <ReviewSurface
-              blocks={blocks}
-              body={bodyView}
-              bodyToken={token}
-              decision={
-                active.status === "open"
-                  ? {
-                      item: { id: active.id, kind: active.kind, title: active.title },
-                      onResponded: () => {
-                        // The response is recorded, so this item's draft is forgotten rather than shown against the item the
-                        // Task opens next. The re-read is `verify` below, awaited before the form opens again - one read.
-                        if (activeKey) reviewDrafts.forget(activeKey);
-                      },
-                      onAttemptEnd: (attempt) => reviewDrafts.endSending(attempt),
-                      onAttemptSettled: (attempt) => reviewDrafts.settleSending(attempt),
-                      onAttemptStart: () => (activeKey ? reviewDrafts.beginSending(activeKey) : undefined),
-                      taskId: task.id,
-                      verify: onSettled,
+            <div className="flex flex-col gap-2 rounded-lg border bg-background px-2.5 py-2" data-report-card="true">
+              <div className="flex min-w-0 flex-wrap items-start justify-between gap-x-3 gap-y-1">
+                <p className="min-w-0 break-words text-sm font-medium">{active.title}</p>
+                {/* The exact card key the Inbox names the item by: `?inbox=task:<taskId>`. */}
+                <a className={INBOX_LINK_CLASS} data-inbox-link="true" href={inboxItemLink(task.id)}>
+                  Open in Inbox
+                </a>
+              </div>
+              <p className="flex min-w-0 flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">
+                <span>Report</span>
+                <span aria-hidden="true">·</span>
+                <span data-report-state="true">{active.status}</span>
+                {active.createdAt && formatTime(active.createdAt) ? (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      Opened <time dateTime={active.createdAt}>{formatTime(active.createdAt)}</time>
+                    </span>
+                  </>
+                ) : null}
+              </p>
+              {/* The body is not printed in this pane. Reading and reviewing it stays here, one press away, over the one
+                  shared draft store - so nothing typed is lost by folding it. */}
+              <div>
+                <button
+                  aria-controls={reportBodyId}
+                  aria-expanded={reportReadInline}
+                  className={DISCLOSURE_BUTTON_CLASS}
+                  onClick={() => setOpenReportItem(reportReadInline ? undefined : active.id)}
+                  type="button"
+                >
+                  {reportReadInline ? "Hide the report text" : "Read and review it here"}
+                </button>
+              </div>
+              <div hidden={!reportReadInline} id={reportBodyId}>
+                {reportReadInline ? (
+                  // The one review surface the Inbox uses, hosted here in its detail variant: the body, the rail of `+`
+                  // controls, the numbered comments and the decision bar. Reuse is a file rule - there is no second copy of
+                  // this UI to drift.
+                  <ReviewSurface
+                    blocks={blocks}
+                    body={bodyView}
+                    bodyToken={token}
+                    decision={
+                      active.status === "open"
+                        ? {
+                            item: { id: active.id, kind: active.kind, title: active.title },
+                            onResponded: () => {
+                              // The response is recorded, so this item's draft is forgotten rather than shown against the item
+                              // the Task opens next. The re-read is `verify` below, awaited before the form opens again - one
+                              // read.
+                              if (activeKey) reviewDrafts.forget(activeKey);
+                            },
+                            onAttemptEnd: (attempt) => reviewDrafts.endSending(attempt),
+                            onAttemptSettled: (attempt) => reviewDrafts.settleSending(attempt),
+                            onAttemptStart: () => (activeKey ? reviewDrafts.beginSending(activeKey) : undefined),
+                            taskId: task.id,
+                            verify: onSettled,
+                          }
+                        : undefined
                     }
-                  : undefined
-              }
-              disabled={canceling || TASK_TERMINAL.has(task.status) || reviewPending}
-              draft={review}
-              identity={activeKey ?? active.id}
-              key={`review:${active.id}`}
-              loading={bodyPending(body)}
-              meta={null}
-              onDraft={(change) => {
-                if (activeKey) reviewDrafts.update(activeKey, change);
-              }}
-              onNotice={onNotice}
-              response={typeof active.response === "string" ? active.response : undefined}
-              targets={targets}
-              variant="detail"
-            />
+                    disabled={canceling || TASK_TERMINAL.has(task.status) || reviewPending}
+                    draft={review}
+                    identity={activeKey ?? active.id}
+                    key={`review:${active.id}`}
+                    loading={bodyPending(body)}
+                    meta={null}
+                    onDraft={(change) => {
+                      if (activeKey) reviewDrafts.update(activeKey, change);
+                    }}
+                    onNotice={onNotice}
+                    response={typeof active.response === "string" ? active.response : undefined}
+                    targets={targets}
+                    variant="detail"
+                  />
+                ) : null}
+              </div>
+            </div>
           ) : (
             <>
+              <p className="break-words text-sm font-medium">{active.title}</p>
+              <p className="text-xs text-muted-foreground">{`Question · ${active.status}`}</p>
               {bodyView}
               {active.status === "open" ? (
                 <TaskItemForm
