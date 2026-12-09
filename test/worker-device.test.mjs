@@ -145,6 +145,8 @@ async function surface(t, options = {}) {
     },
     // The in-pod tool's entry point: the same module, called in this process, presenting the token it stored at admission.
     execute: args => handler.execute(args),
+    // What a paired machine last reported about its own tooling, by target name. A poll refreshes it; nothing else does.
+    rtk: name => handler.rtk(name),
     // What the turn service says about a submission, distinct from the row the store projects: a turn can be finished in Pi
     // with no read in between, so the row still says `submit`.
     finishInPi(piTurn, state = 'done') { piStates.set(piTurn, state); },
@@ -755,6 +757,32 @@ test('a long poll with nothing to hand over answers an empty job inside its time
   await online(api, 'beast-test');
   assert.equal((await api.send('/v1/runtime/poll', { headers: { authorization: `Bearer ${key}` }, body: {} })).code, 409);
   assert.deepEqual((await first).body, { job: null });
+});
+
+test('a companion reports the RTK it found with each poll, and only a version is accepted', { timeout: 15_000 }, async t => {
+  const api = await surface(t, { pollMs: 60 });
+  const { key, name } = await pair(api);
+  const poll = body => api.send('/v1/runtime/poll', { headers: { authorization: `Bearer ${key}` }, body });
+
+  // A machine without RTK says nothing, and the pod therefore knows nothing to dispatch an RTK command to.
+  assert.deepEqual((await poll({})).body, { job: null });
+  assert.equal(api.rtk(name), undefined);
+
+  assert.deepEqual((await poll({ rtk: '1.3.0' })).body, { job: null });
+  assert.equal(api.rtk(name), '1.3.0');
+
+  // The field is a version this worker can read, and a body it cannot read as a capability is refused before anything is
+  // dispatched - and leaves the last report standing rather than clearing it.
+  for (const body of [{ rtk: 'not a version' }, { rtk: 1 }, { other: '1.3.0' }]) {
+    assert.equal((await poll(body)).code, 400, JSON.stringify(body));
+  }
+  assert.equal(api.rtk(name), '1.3.0');
+
+  // A machine that loses RTK stops advertising by sending a bare poll.
+  assert.deepEqual((await poll({})).body, { job: null });
+  assert.equal(api.rtk(name), undefined);
+  // An unknown target answers nothing at all, exactly as it does for execution.
+  assert.equal(api.rtk('no-such-machine'), undefined);
 });
 
 test('pairing needs the owner approval of the exact fields, is single use, and does not survive a restart', { timeout: 20_000 }, async t => {

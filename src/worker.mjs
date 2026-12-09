@@ -20,6 +20,7 @@ import { RUNTIME_NAME, createWorkerDevice } from './worker-device.mjs';
 import { installWorkSessions, WORK_PARENT_RULES } from './work-sessions.mjs';
 import { installTasks, TASK_PARENT_RULES, TASK_WAIT_EXTENSION, TaskWorkspace } from './task-tools.mjs';
 import { installToolGuard } from './tool-guard.mjs';
+import { SHELL_GUIDANCE, installRtkRewrite } from './rtk-rewrite.mjs';
 import { ConversationContext, installConversationContext } from './conversation-context-extension.mjs';
 import { readConversationContextConfig } from './conversation-context.mjs';
 import { bindMemini, installMemini, MEMINI_EXTENSION } from './memini.mjs';
@@ -1046,6 +1047,9 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
   // The tool's in-process entry point. A worker that is not the runtime agent keeps the refusing stand-in, so an offered
   // turn cannot execute anywhere even if a config hands it a target name.
   if (workerDevice.execute) runtimeHost.execute = workerDevice.execute;
+  // What each paired machine last reported about its own tooling, so the shell rewrite can tell whether an RTK command
+  // may be dispatched to it. The holder is the same one the tool reaches, filled here for the same reason.
+  runtimeHost.rtk = workerDevice.rtk;
 
   // The drainer for committed-but-unadmitted continuations (design §8 "Handoff windows": pause + item + notice). It runs
   // on a timer with no caller to catch anything, so its loop is its own module: nothing a single intent does may escape it
@@ -1782,7 +1786,7 @@ async function main() {
   // The tool inventory is built once, before the listener and the turn store exist, so the `runtime_exec` tool reaches the
   // device module through this holder. It calls that module in this process (design §4), presenting the admission token
   // this worker stored when the relay admitted the turn - never a token of its own and never an HTTP hop to itself.
-  const runtimeHost = { execute: async () => ({ status: 'denied' }) };
+  const runtimeHost = { execute: async () => ({ status: 'denied' }), rtk: () => undefined };
   // A worker that hosts paired machines offers the tool; so does one configured with a relay URL, whose capability
   // inventory an operator and a Task Blueprint pin. A worker with neither has no runtime to offer.
   const runtimeExec = cfg.relay || cfg.runtimeAgent === cfg.agentId
@@ -1791,6 +1795,11 @@ async function main() {
   // Only offered when the operator configured a machine to work on; the pod stays the default environment.
   const remoteTargets = createRemoteTargets({ targets: cfg.remoteTargets });
   if (cfg.remoteTargets.size > 0) installWorkspaceTools(registry, { targets: remoteTargets });
+  // RTK on shell commands (`src/rtk-rewrite.mjs`). Installed before `Harness.open()` and left in the worker's default
+  // selection, so a chat run, a Task child and a `codemode` script are rewritten the same way without touching any
+  // conversation's agent document. The paired-machine probe reads `runtimeHost`, which the HTTP surface fills later: a
+  // `runtime_exec` call cannot arrive before it exists.
+  installRtkRewrite(registry, { deviceRtk: name => runtimeHost.rtk(name), remoteTargets });
   const mcp = await createMcp({
     dataDir: cfg.dataDir, workspaceDir: cfg.workspaceDir, registry, env: process.env, publicUrl: cfg.publicUrl,
     codemode: cfg.codemode,
@@ -2003,7 +2012,10 @@ async function main() {
   // The pod's one turn service, bound here because two callers in this process need it: the HTTP/Inbox surface below, and
   // the scheduler's Conversation-outcome outbox. Neither gets a second instance, so an update lands through exactly the seam a
   // route would use - same destination check, same steer admission, same Pi identity - without a relay or a token.
-  const turns = turnService(harness, model, thinkingLevel, cfg.instructions, redact, runtimeExec, workSessions.extension, tasks.orchestrator,
+  // The shell note belongs only to a worker that offers a shell: a room has no tools at all, and a worker with coding
+  // tools off has no `bash` for RTK to rewrite. Task children get the same text from their own instructions.
+  const conversationInstructions = cfg.codingTools ? `${cfg.instructions}\n\n${SHELL_GUIDANCE}` : cfg.instructions;
+  const turns = turnService(harness, model, thinkingLevel, conversationInstructions, redact, runtimeExec, workSessions.extension, tasks.orchestrator,
     readSkillSection, conversationSelection, models,
     subscriptionUsage && '\n\nBefore choosing Task profiles for a batch of requested work, check subscription_usage for headroom and reset deadlines. Its percentages are remaining allowance, not consumption: 100 is untouched and 0 is exhausted.',
     // Documents are only useful to an agent whose own file tools can read the workspace. With coding tools off, the

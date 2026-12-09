@@ -14,6 +14,7 @@ import { conversationTranscript, validToolImage } from './tool-transcript.mjs';
 import { conversationUsage, modelLabel } from './model-usage.mjs';
 import { placedUserInput } from './run-inputs.mjs';
 import { bindMemini, markMeminiTaskInput, MEMINI_EXTENSION } from './memini.mjs';
+import { SHELL_GUIDANCE } from './rtk-rewrite.mjs';
 import { BLUEPRINT_ID, blueprintSnapshot, sealBlueprintSnapshot, verifyBlueprintSnapshot, verifyProfileSnapshot } from './work-blueprints.mjs';
 
 // Durable Tasks inside the pod. The ledger is this process's own database (design §4/S2): this module owns *what* an
@@ -27,7 +28,7 @@ const MAX_NOTE = 500;
 const MAX_RESULT = 2500;
 const MAX_TRANSCRIPT = 16_000;
 const MAX_CONTINUATIONS = 5;
-const TASK_SHELL_GUIDANCE = 'When RTK is installed, prefer rtk for verbose shell commands (for example rtk git diff, rtk rg, or rtk test). Use the original command when you need exact output or RTK does not support it.';
+const TASK_SHELL_GUIDANCE = SHELL_GUIDANCE;
 const CONTINUE_TEXT = 'Your Task workspace was unavailable and is available again. Continue this Task in the same execution; call the finish tool when the work is complete and verified.';
 const EXECUTION_ID = /^[0-9a-f]{32}$/;
 const ID = /^[0-9a-f]{32}$/;

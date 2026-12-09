@@ -74,8 +74,15 @@ migrating users; worker PVCs hold conversations, credentials, and Task state.
 ## Debugging inside a pod
 
 The [image](../Dockerfile) includes `git`, `curl`, `wget`, `jq`, `yq`,
-`rg`, `mise`, and [RTK](https://github.com/rtk-ai/rtk). Call RTK explicitly
-(e.g. `rtk git diff`); Manolo does not rewrite commands.
+`rg`, `mise`, and [RTK](https://github.com/rtk-ai/rtk). Shell commands are
+rewritten to their RTK equivalents automatically ([rtk-rewrite.mjs](../src/rtk-rewrite.mjs),
+which asks `rtk rewrite`), so the agent writes the plain command rather than
+prefixing `rtk`. That applies wherever RTK is available: the pod itself, a
+configured workspace target, and a paired runtime whose companion reports RTK
+on its poll. Output is compacted as a result; a command that needs byte-exact
+output is run verbatim by escaping the binary (`\git diff`). A machine without
+RTK, a construct `rtk rewrite` does not handle (`$(...)`, a file redirect), and
+an RTK deny rule all leave the command exactly as the agent wrote it.
 
 `/app` is read-only. Keep persistent files under `/data`, including the
 agent workspace at `/data/workspace`. `/home/node` and `/tmp` are writable but

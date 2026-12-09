@@ -62,6 +62,9 @@ const REVOKE_ROUTE = /^\/api\/runtimes\/([0-9a-f-]{36})\/revoke$/;
 // widened by a pattern.
 const DENY_ROUTE = /^\/api\/runtimes\/pending\/([0-9a-f-]{36})\/deny$/;
 const EXECUTE_FIELDS = ['turn', 'target', 'command', 'cwd', 'timeoutMs'];
+// The version a companion reports for the RTK it found. A bound, not a parser: this process only ever asks whether the
+// machine has RTK at all, and a machine that answers something else is not one to dispatch an RTK command to.
+const RTK_VERSION = /^\d{1,3}\.\d{1,3}\.\d{1,3}(?:[-+][0-9A-Za-z.-]{1,32})?$/;
 // A receipt only has to outlive the token that could authorise a replay, and exactly one token can: the one stored at
 // admission. After the longest lifetime plus skew in both directions - an issue time behind this clock and an expiry
 // ahead of it - that token cannot verify at all, so a receipt older than that protects nothing and is dropped instead of
@@ -322,10 +325,22 @@ export function createWorkerDevice({
     };
     const polls = new Map();
     const calls = new Map();
+    // What each device's companion reports about the machine it runs on, from the poll it holds open. RTK is the only entry
+    // today: the version it found on that machine's PATH. It is a hint for `src/rtk-rewrite.mjs` - never an authorisation,
+    // never durable, and refreshed by the next poll, so a machine that installs RTK is followed within one poll interval
+    // and a worker restart costs one poll rather than a migration.
+    const advertised = new Map();
     const list = () => statements.all.all(agent).map(({ id, name }) => ({ id, name, online: polls.has(id) || calls.has(id) }));
+    // The capability of one paired machine, by the name a turn was offered. A name this worker does not hold answers
+    // nothing, exactly as an unknown target does.
+    const rtkOf = name => {
+      const row = statements.all.all(agent).find(entry => entry.name === name);
+      return row === undefined ? undefined : advertised.get(row.id);
+    };
     const closeDevice = id => {
       polls.get(id)?.finish(null);
       calls.get(id)?.finish({ status: 'unknown' });
+      advertised.delete(id);
     };
     const close = () => {
       for (const id of new Set([...polls.keys(), ...calls.keys()])) closeDevice(id);
@@ -422,7 +437,12 @@ export function createWorkerDevice({
         return respond(req, res, 200, { ok: true });
       }
 
-      if (!exact(body)) throw fail(400);
+      // A poll body is empty, or carries what the companion found on its machine: `rtk` is the version on its PATH, and it
+      // is absent on a machine without RTK. The field is optional because a companion older than the field still polls.
+      if (!isObject(body) || !onlyFields(body, ['rtk']) ||
+          (body.rtk !== undefined && (typeof body.rtk !== 'string' || !RTK_VERSION.test(body.rtk)))) throw fail(400);
+      // Re-reported on every poll, so this is the machine's latest word and not a stored claim about it.
+      if (body.rtk === undefined) advertised.delete(row.id); else advertised.set(row.id, body.rtk);
       // One outstanding exchange per device. A companion that reconnects while a command may be in flight is told so
       // instead of being handed work, which is what makes an ambiguous handoff safe to be ambiguous.
       if (polls.has(row.id) || calls.has(row.id)) throw fail(409);
@@ -615,6 +635,9 @@ export function createWorkerDevice({
       // What turn admission offers the model. The list is this worker's own pairing state, so a turn can only be told
       // about a device this process actually holds.
       targets: () => list().filter(device => device.online).map(({ name }) => name),
+      // What a paired machine's companion last reported about it, by target name (see `advertised` above). Read by the
+      // shell rewrite, which may only dispatch an RTK command to a machine that says it has RTK.
+      rtk: rtkOf,
     };
   }
 
@@ -644,6 +667,9 @@ export function createWorkerDevice({
     execute: runtimeSurface ? runtimeSurface.execute : undefined,
     // The online paired runtimes, for the turn admission that offers the tool and lists them in its instructions.
     targets: runtimeSurface ? runtimeSurface.targets : () => [],
+    // What a paired machine reports about its own tooling, by target name. Nothing here is persisted or trusted for more
+    // than the poll it arrived with.
+    rtk: runtimeSurface ? runtimeSurface.rtk : () => undefined,
     // A caller with no worker token: the Device API and the companion's long poll. Anything else is not answered here.
     anonymous: answer(async (req, res, path) => {
       if (deviceHandler && req.url.startsWith('/v1/agents/')) {
