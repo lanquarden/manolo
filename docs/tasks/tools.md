@@ -65,6 +65,8 @@ There are two boundaries, and neither is mid-tool-call:
 - **`post_tool_round`** - the Task has a live run. The text is admitted into that exact run with `whenBusy: 'steer'`,
   so Pi reads it after the in-flight tool round and before the next model request. The admission is decided in the same
   commit that reads the run, so a steer can never start a run of its own; a waiting Task is therefore never woken by one.
+  A Task whose finish is already accepted, or one that has reached a terminal state, takes no live delivery at all: the
+  row stays pending and the terminal path expires it with the count the owner reads.
   The input carries this pod's own `manolo.task-steer` entry, which the run-input resolver treats as an internal machine
   input rather than as the owner speaking - the Task's own tools keep resolving the authority they had.
 - **`next_turn`** - a Task with no live run (queued, parked, blocked, or dead). The steers still pending when the next

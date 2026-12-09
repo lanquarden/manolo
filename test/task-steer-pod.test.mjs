@@ -137,6 +137,34 @@ test('a live run receives the steer at Pi\'s post-tool boundary, and a waiting T
   assert.equal(pod.store.steers.pending(waiting.taskId).length, 1);
 });
 
+test('a steer is left pending when the Task\'s finish is already accepted, and the outcome states it was not applied', async t => {
+  const pod = await createTaskPod(t);
+  const api = rootTurn(pod);
+  const running = await admittedTask(pod, { title: 'Finishing' });
+  // The run Pi holds now, and an accepted finish on the ledger: the Task is still live, but no later request will read a
+  // steer, so the row must stay pending instead of being marked applied into a request that does not exist.
+  pod.docs.set(`pi.live:${running.conversationId}`, { run: { inputs: [running.submissionId] }, tools: [] });
+  pod.store.acceptFinish({
+    taskId: running.taskId, executionId: running.executionId, summary: 'done and verified',
+    submissionId: running.submissionId, key: 'finish-accepted', now: pod.clock.now,
+  });
+
+  const before = pod.pi.admissions.length;
+  const queued = text(await steerTool(pod).execute({ taskId: running.taskId, text: 'also check the changelog' }, api, {}));
+  assert.equal(queued.status, 'queued');
+  assert.equal(queued.boundary, 'next_turn', 'nothing is placed in a run whose Task has already finished');
+  assert.equal(pod.pi.admissions.length, before, 'no steer input was admitted');
+  assert.deepEqual(pod.store.steers.list(running.taskId).map(steer => steer.state), ['pending']);
+
+  // The terminal path is what settles it: the row expires with its note, and the outcome the owner reads states the count.
+  pod.store.settle({
+    taskId: running.taskId, executionId: running.executionId, outcome: 'done', summary: 'the work is done',
+    submissionId: running.submissionId, key: 'settle-finishing', now: pod.clock.now,
+  });
+  assert.deepEqual(pod.store.steers.list(running.taskId).map(steer => steer.state), ['expired']);
+  assert.equal(pod.row(running.taskId).outcome, 'the work is done\n\n1 steer(s) not applied.');
+});
+
 test('the authorization matrix: the Conversation owns the Tasks it created, a Task only its direct children', async t => {
   const pod = await createTaskPod(t);
   const api = rootTurn(pod);

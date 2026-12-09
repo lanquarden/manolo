@@ -318,6 +318,11 @@ export function installTasks(registry, {
         if (!live?.run) return undefined;
         const current = await tx.doc(TaskExecution, task.id, null);
         if (current.executionId !== execution.executionId || current.state !== 'running') return undefined;
+        // Nothing carries this text if no request is left to read it. A Task whose finish is already accepted, or one that
+        // reached a terminal state, keeps the row pending instead: the terminal path expires it with its note and with the
+        // "N steer(s) not applied" count the owner reads, which is truer than marking applied what nobody will read.
+        const ledger = store.task(task.id);
+        if (!ledger || TERMINAL_TASK.has(ledger.status) || ledger.finish_accepted_at || current.finishAccepted) return undefined;
         const [reserved] = store.steers.reserve({ taskId: task.id, seqs: [steer.seq], holder: requestId, now: now() });
         if (!reserved) return undefined;
         return conversation.admit(tx, {
