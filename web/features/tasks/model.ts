@@ -282,8 +282,8 @@ const isCount = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
 function parseTaskLive(raw: unknown): Live | undefined {
-  if (!isObject(raw) || !Array.isArray(raw.tools)) return undefined;
-  const tools = raw.tools.flatMap((slot): Tool[] => {
+  if (!isObject(raw)) return undefined;
+  const tools = Array.isArray(raw.tools) ? raw.tools.flatMap((slot): Tool[] => {
     if (!isObject(slot) || typeof slot.name !== "string" ||
         typeof slot.status !== "string" || !["pending", "running", "sleeping", "waiting", "done", "ok", "error"].includes(slot.status)) return [];
     return [{
@@ -298,12 +298,20 @@ function parseTaskLive(raw: unknown): Live | undefined {
       droppedBytes: isCount(slot.droppedBytes) ? slot.droppedBytes : undefined,
       diagnostics: parseToolDiagnostics(slot.diagnostics),
     }];
-  });
-  return tools.length > 0 ? {
-    tools,
-    turns: isCount(raw.turns) ? raw.turns : undefined,
-    attempt: isCount(raw.attempt) ? raw.attempt : undefined,
-  } : undefined;
+  }) : [];
+  // A live projection is not only a tool round: between generations it can carry the streaming reasoning or text with no
+  // tools at all. Those are the fields that let the Task detail show the same live line the Chat transcript shows.
+  const thinking = nonEmptyText(raw.thinking);
+  const text = nonEmptyText(raw.text);
+  return tools.length > 0 || thinking || text
+    ? {
+        ...(tools.length > 0 && { tools }),
+        ...(thinking && { thinking }),
+        ...(text && { text }),
+        turns: isCount(raw.turns) ? raw.turns : undefined,
+        attempt: isCount(raw.attempt) ? raw.attempt : undefined,
+      }
+    : undefined;
 }
 
 function parseUsage(raw: unknown): TokenUsage | undefined {

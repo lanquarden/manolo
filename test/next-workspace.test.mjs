@@ -977,21 +977,23 @@ test('the Next Conversations browser and optional desktop use the real relay rou
   assert.equal(await run(`${executionDetails}.open`), false);
   await run(`${executionSummary}.click()`);
   await wait(`${executionDetails}.open`, 'the Execution disclosure did not open');
-  const liveGroup = `document.querySelector('#tasks-panel details.tool-activity')`;
+  // The live round is the one shared progress line the Chat transcript draws: the activity word, the running call's key
+  // info and newest output, and its own ticking clock.
+  const liveGroup = `document.querySelector('#tasks-panel [data-activity-line]')`;
   const liveSummary = `${liveGroup}?.querySelector(':scope > summary')`;
   await wait(`Boolean(${liveSummary})`, 'running Task tool output did not load');
   assert.equal(await run(`${liveGroup}.open`), false);
-  await wait(`/running · (?:[1-9]\\d*s|\\d+m)/.test(${liveSummary}.innerText)`, 'Task timer did not use the reported tool start time');
+  await wait(`/·\\s*(?:\\d+m\\s*)?[1-9]\\d*s\\b/.test(${liveSummary}.innerText)`, 'Task timer did not use the reported tool start time');
   taskOutput += '\nsecond task update';
   await wait(`${liveSummary}?.innerText.includes('second task update')`, 'running Task output did not refresh');
   assert.equal(await run(`${liveSummary}.innerText.includes('older task line')`), false);
   await run(`${liveSummary}.click()`);
-  const liveTool = `${liveGroup}.querySelector('.tool-card > summary')`;
-  await run(`${liveTool}.click()`);
+  const liveTool = `${liveGroup}.querySelector('[data-activity-row]')`;
+  await run(`${liveTool}.querySelector('summary').click()`);
   assert.equal(await run(`${liveGroup}.querySelector('[aria-label="Tool output"]').innerText`), taskOutput);
   taskOutput += '\nthird task update';
   await wait(`${liveGroup}?.querySelector('[aria-label="Tool output"]')?.innerText.includes('third task update')`, 'open tool details stopped refreshing');
-  assert.equal(await run(`${liveTool}.parentElement.open`), true);
+  assert.equal(await run(`${liveTool}.open`), true);
 
   await wait(`document.querySelector('#tasks-panel').innerText.includes('Working on the report')`, 'expanded live execution transcript did not load');
   assert.equal(await run(`document.querySelector('[aria-label="Detailed execution transcript"] .tool-card')`), null,
@@ -1391,30 +1393,32 @@ test('Task rows and tool summaries share one status cue with accessible labels a
   // Opening the disclosure is the only read: the detailed transcript, and with it the retained tool rows.
   await run(`${execution}.querySelector(':scope > summary').click()`);
   await wait(`${execution}.open`, 'the Execution disclosure did not open');
-  const liveGroup = `document.querySelector('#tasks-panel details.tool-activity')`;
+  // The live round is the one shared progress line (`features/activity/line.tsx`), which the Chat transcript draws too: a
+  // mark for the activity word and one row per call, each with the same cue the recorded transcript uses.
+  const liveGroup = `document.querySelector('#tasks-panel [data-activity-line]')`;
   await wait(`Boolean(${liveGroup})`, 'the running Task never showed its live tool round');
   assert.match(await run(`document.querySelector('#tasks-panel [data-detail-state]').textContent`), /Running/);
   assert.equal(await run(`${liveGroup}.querySelector(':scope > summary [role="img"]').dataset.status`), 'running');
-  const liveCards = `${liveGroup}.querySelectorAll('details.tool-card')`;
-  assert.deepEqual(await run(`[...${liveCards}].map(card => card.querySelector('summary [role="img"]').dataset.status)`),
+  const liveCards = `${liveGroup}.querySelectorAll('[data-activity-row]')`;
+  assert.deepEqual(await run(`[...${liveCards}].map(card => card.querySelector('[role="img"]').dataset.status)`),
     ['running', 'queued', 'waiting']);
-  assert.deepEqual(await run(`[...${liveCards}].map(card => card.querySelector('summary [role="img"]').getAttribute('aria-label'))`),
+  assert.deepEqual(await run(`[...${liveCards}].map(card => card.querySelector('[role="img"]').getAttribute('aria-label'))`),
     ['Running', 'Queued', 'Paused']);
-  assert.ok(await run(`Boolean(${liveGroup}.querySelector('details.tool-card summary [role="img"] svg'))`),
-    'the running tool card has no mark');
-  const runningColour = await run(`${rgb}(${liveGroup}.querySelector('details.tool-card summary [role="img"] svg'))`);
+  assert.ok(await run(`Boolean(${liveGroup}.querySelector('[data-activity-row] [role="img"] svg'))`),
+    'the running tool row has no mark');
+  const runningColour = await run(`${rgb}(${liveGroup}.querySelector('[data-activity-row] [role="img"] svg'))`);
   assert.ok(runningColour.r > runningColour.g && runningColour.g > runningColour.b,
     `running is not an orange ring: ${JSON.stringify(runningColour)}`);
   // A hollow circle, not a filled dot: the ring shape is what separates running from a status word alone.
-  assert.equal(await run(`${liveGroup}.querySelector('details.tool-card summary [role="img"] svg').getAttribute('fill')`), 'none');
-  assert.equal(await run(`Boolean(${liveGroup}.querySelector('details.tool-card summary [role="img"] svg circle'))`), true);
+  assert.equal(await run(`${liveGroup}.querySelector('[data-activity-row] [role="img"] svg').getAttribute('fill')`), 'none');
+  assert.equal(await run(`Boolean(${liveGroup}.querySelector('[data-activity-row] [role="img"] svg circle'))`), true);
 
   // 3. The running mark pulses, and stops pulsing when the reader asked for reduced motion.
-  const animationName = `${liveGroup}.querySelector('details.tool-card summary [role="img"] svg') && getComputedStyle(${liveGroup}.querySelector('details.tool-card summary [role="img"] svg')).animationName`;
+  const animationName = `${liveGroup}.querySelector('[data-activity-row] [role="img"] svg') && getComputedStyle(${liveGroup}.querySelector('[data-activity-row] [role="img"] svg')).animationName`;
   assert.notEqual(await run(animationName), 'none', 'the running mark does not pulse');
   await command('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
   assert.equal(await run(animationName), 'none', 'the running mark still pulses under prefers-reduced-motion');
-  assert.equal(await run(`Boolean(${liveGroup}.querySelector('details.tool-card summary [role="img"]'))`), true,
+  assert.equal(await run(`Boolean(${liveGroup}.querySelector('[data-activity-row] [role="img"]'))`), true,
     'reduced motion must keep the mark, only stop the animation');
   await command('Emulation.setEmulatedMedia', { features: [] });
 

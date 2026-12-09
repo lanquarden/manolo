@@ -5,7 +5,7 @@
 import type { HistoryTurn, Live, Tool, TurnReply, TurnTokens } from "@/features/chat/api";
 import { HISTORY_LIMIT } from "@/features/chat/api";
 import type { PromptImage } from "@/features/chat/attachments";
-import { nextPriorTools } from "@/features/chat/activity";
+import { nextToolHistory } from "@/features/activity/model";
 
 export type Turn = {
   id: string;
@@ -24,6 +24,10 @@ export type Turn = {
   // round would vanish the moment the model starts again; keeping them here is what lets the Chat status line list every
   // call of the turn in one flat list, in start order.
   priorTools?: Tool[];
+  // The round that finished last, kept alone so the status line can go on saying what it did until the next activity
+  // source (thinking or text) arrives: the moment the relay clears the round's tools is one state, not a fall back to a
+  // bare "Running".
+  lastRound?: Tool[];
   // The turn's own settled token aggregate, as its worker recorded it: input and output, both or neither. The status line
   // shows these totals and nothing else - it never estimates one, and a turn that reported none carries no number here.
   tokens?: TurnTokens;
@@ -67,6 +71,7 @@ export function replyPatch(turn: Turn, result: TurnReply): TurnPatch {
       live: undefined,
       // The settled reply carries the turn's whole transcript, so the retained rounds are no longer needed.
       priorTools: undefined,
+      lastRound: undefined,
       note: undefined,
     };
   }
@@ -79,17 +84,26 @@ export function replyPatch(turn: Turn, result: TurnReply): TurnPatch {
       activity: undefined,
       live: undefined,
       priorTools: undefined,
+      lastRound: undefined,
       note: undefined,
     };
   }
   const live = result.live ?? turn.live;
+  const history = nextToolHistory({
+    ...(turn.priorTools !== undefined && { priorTools: turn.priorTools }),
+    ...(turn.lastRound !== undefined && { lastRound: turn.lastRound }),
+    ...(turn.live !== undefined && { previousLive: turn.live }),
+    ...(live !== undefined && { nextLive: live }),
+  });
   return {
     status: "pending",
     relayConfirmed: true,
     activity: result.activity ?? turn.activity,
     live,
-    // The calls of rounds this screen already watched, kept in start order for the Chat status line's flat list.
-    priorTools: nextPriorTools({ ...(turn.priorTools !== undefined && { priorTools: turn.priorTools }), ...(turn.live !== undefined && { previousLive: turn.live }), ...(live !== undefined && { nextLive: live }) }),
+    // The calls of rounds this screen already watched, kept in start order for the Chat status line's flat list, and the
+    // round that finished last, which the line keeps until the next source arrives.
+    ...(history.priorTools && { priorTools: history.priorTools }),
+    ...(history.lastRound && { lastRound: history.lastRound }),
   };
 }
 

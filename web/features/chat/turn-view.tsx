@@ -8,11 +8,11 @@
 // Every value rendered here came from the relay's bounded projection. React escapes it, and no string is parsed as markup:
 // the legacy workspace renders Markdown in a separate module, which this export does not ship.
 
-import { TurnStatusLine } from "@/components/activity-line";
+import { ActivityLine } from "@/features/activity/line";
 import { Message, MessageContent } from "@/components/ai-elements/message";
 import { Button } from "@/components/ui/button";
 import { TURN_IMAGE_PATH, type ToolImage } from "@/features/chat/api";
-import { foldTurnActivity, type ActivityRow } from "@/features/chat/activity";
+import { foldActivity, type ActivityRow } from "@/features/activity/model";
 import type { PromptImage } from "@/features/chat/attachments";
 import { MarkdownText } from "@/features/chat/markdown-text";
 import type { Turn } from "@/features/chat/turn";
@@ -58,12 +58,13 @@ export function TurnView({ turn, busy, onCheck }: TurnViewProps) {
 // input and output tokens, on the same line as its call count and time, so the totals are readable without opening anything.
 function Answer({ turn }: { turn: Turn }) {
   const live = turn.status === "pending" ? turn.live : undefined;
-  const activity = foldTurnActivity({
+  const activity = foldActivity({
     status: turn.status,
     ...(turn.activity !== undefined && { activity: turn.activity }),
     ...(live !== undefined && { live }),
     ...(turn.tools !== undefined && { tools: turn.tools }),
     ...(turn.priorTools !== undefined && { priorTools: turn.priorTools }),
+    ...(turn.lastRound !== undefined && { lastRound: turn.lastRound }),
     ...(turn.tokens !== undefined && { tokens: turn.tokens }),
   });
   const tools = turn.status === "pending" ? live?.tools : turn.tools;
@@ -72,7 +73,7 @@ function Answer({ turn }: { turn: Turn }) {
   ));
   return (
     <>
-      <TurnStatusLine activity={activity} renderImages={renderImages} />
+      <ActivityLine activity={activity} renderImages={renderImages} />
       {live?.text ? <p className="text-sm whitespace-pre-wrap break-words">{live.text}</p> : null}
       {turn.status === "done" ? <MarkdownText source={turn.reply ?? "(No reply text.)"} /> : null}
       {turn.status === "failed" && turn.reply ? (
