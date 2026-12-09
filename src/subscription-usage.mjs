@@ -54,7 +54,10 @@ function project(rows, providers, now) {
         const resetsAt = timestamp(values.get('reset_timestamp_seconds'));
         // A window whose reported reset has passed may already have new allowance. Wait for a new snapshot.
         if (resetsAt && Date.parse(resetsAt) <= now) return [];
-        return [{ window, remainingPercent: Math.round(remaining * 10_000) / 100, ...(resetsAt && { resetsAt }) }];
+        // Report both directions: a reader must never have to infer whether a percentage is allowance left or spent.
+        const remainingPercent = Math.round(remaining * 10_000) / 100;
+        return [{ window, remainingPercent, usedPercent: Math.round((100 - remainingPercent) * 100) / 100,
+          ...(resetsAt && { resetsAt }) }];
       });
       const count = values.get('reset_credits');
       const expiresAt = timestamp(values.get('reset_credit_expires_timestamp_seconds'));
