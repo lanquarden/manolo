@@ -237,6 +237,13 @@ function pressCard(cardSelector, { text, button }) {
     }
     const target = [...readerFor().querySelectorAll('form button')].find(node => node.textContent.trim() === ${JSON.stringify(button)});
     if (!target) return { ok: false, why: 'no button' };
+    // A disabled control is the form saying it is not ready yet - a report's review button stays disabled until the item's body
+    // has been read and indexed - so a press that lands on it sends nothing, and the assertion after it would be a report about
+    // a press that never happened. Wait for the control the press is about, bounded, and fail loudly if it never comes.
+    for (let attempt = 0; attempt < 600 && (target.disabled || !target.isConnected); attempt += 1) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    if (target.disabled) return { ok: false, why: 'button stayed disabled' };
     target.click();
     target.click();
     return { ok: true };
