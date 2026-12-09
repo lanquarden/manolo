@@ -209,6 +209,31 @@ test('one steer, one carrier: a row composed into a submission cannot also be de
   assert.ok(!pod.store.notices(scope).some(event => event.kind.startsWith('steer_')));
 });
 
+test('two writers can never share a sequence: (task_id, seq) is unique on the ledger file', async t => {
+  const pod = await ledger(t);
+  const taskId = pod.create();
+  // A second handle on the same file is a second writer: every mutation takes the write lock for its own transaction, so the
+  // sequence is allocated against committed state - and the unique index is what makes a shared sequence impossible even
+  // for a writer that computed its number before another committed.
+  const second = pod.open();
+  t.after(() => second.db.close());
+  const fromSecond = text => second.steers.enqueue({
+    taskId, scope, callerKind: 'conversation', callerSessionId: 'conversation-2', text, dedupeKey: `second-${text}`, now: T0,
+  });
+  assert.equal(pod.steer(taskId, { text: 'first' }).steer.seq, 1);
+  assert.equal(fromSecond('second, from the other handle').steer.seq, 2, 'the other writer continues the same sequence');
+  assert.equal(pod.steer(taskId, { text: 'third' }).steer.seq, 3);
+
+  // The guarantee itself: a row that names a sequence this Task already uses is refused by the ledger, not merged into the
+  // row already at that address.
+  assert.throws(() => pod.store.db.prepare(`INSERT INTO task_steers(id,task_id,caller_kind,caller_session_id,seq,text,
+    dedupe_key,priority,state,created_at) VALUES(?,?,?,?,?,?,?,?,'pending',?)`)
+    .run('f'.repeat(32), taskId, 'conversation', 'conversation-1', 2, 'collides', 'collision-key', 'normal', new Date(T0).toISOString()),
+  /UNIQUE/i);
+  assert.deepEqual(pod.store.steers.list(taskId).map(entry => [entry.seq, entry.text]),
+    [[1, 'first'], [2, 'second, from the other handle'], [3, 'third']]);
+});
+
 test('a terminal Task expires what is pending, keeps the rows, and states the count in its outcome', async t => {
   const pod = await ledger(t);
   const taskId = pod.create({ title: 'cancelled' });

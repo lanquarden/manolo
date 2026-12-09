@@ -53,7 +53,8 @@ The ledger row is the source of truth. `task_steers` keeps the caller (the owner
 monotonic per-Task `seq`, the text, the dedupe key, the priority, and the row's whole life: `pending` until a
 submission carries it, `applied` with the Pi submission that did, `superseded` when a later owner steer replaced it
 while it was still pending, `expired` when the Task reached a terminal state first. Rows are never deleted, so what was
-not applied stays answerable.
+not applied stays answerable. `(task_id, seq)` is unique: the sequence is how a row is named by the submission that
+carries it, so two writers can never share one.
 
 One row has one carrier. A submission that is about to carry steers *reserves* them inside the same commit that admits
 it, and composes its text from what the ledger actually gave that admission - so a steer is either delivered live into a

@@ -260,7 +260,8 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
     -- applied once a model was prompted with it, superseded when a higher authority replaced it while still pending,
     -- expired when the Task reached a terminal state without it, and refused when it was never queued at all. A row is
     -- never deleted and never rewritten except by those transitions, so "what was not applied" is answerable after the
-    -- fact. The dedupe key is unique per Task, which is what makes a retried call one steer rather than two.
+    -- fact. The dedupe key is unique per Task, which is what makes a retried call one steer rather than two, and (task_id,
+    -- seq) is unique too: the sequence is the row's address in a claim, so two writers may never share one.
     CREATE TABLE IF NOT EXISTS task_steers (
       id TEXT PRIMARY KEY NOT NULL,
       task_id TEXT NOT NULL,
@@ -279,6 +280,7 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
       reserved_turn TEXT
     );
     CREATE UNIQUE INDEX IF NOT EXISTS task_steers_dedupe ON task_steers(task_id, dedupe_key);
+    CREATE UNIQUE INDEX IF NOT EXISTS task_steers_seq ON task_steers(task_id, seq);
     CREATE INDEX IF NOT EXISTS task_steers_pending ON task_steers(task_id, state, seq);
     CREATE INDEX IF NOT EXISTS task_steers_caller ON task_steers(caller_kind, caller_task_id, caller_session_id, created_at);
     CREATE TABLE IF NOT EXISTS task_events (
