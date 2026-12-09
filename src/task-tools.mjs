@@ -277,11 +277,11 @@ export function installTasks(registry, {
     catch { return []; }
   }
 
-  // A composition that placed nothing gives its reservation back, so the rows are pending again for the next turn. A
-  // failed release is not a lost steer either: the next admission takes the row under its own holder only while it is
-  // unreleased, and a Task that ends first expires it with the count the owner reads.
+  // A composition that placed nothing gives its reservation back, so the rows are pending again for the next turn. A release
+  // that could not be written is not a lost steer either: the row is still pending and still reserved for the holder that
+  // took it, which is that same admission re-driven, or the terminal expiry.
   function releaseSteers(taskId, holder) {
-    try { store.steers.release({ taskId, holder }); } catch { /* left reserved; the next claim or the terminal expiry settles it */ }
+    try { store.steers.release({ taskId, holder }); } catch { /* left reserved for this holder; a re-drive or the terminal expiry settles it */ }
   }
 
   // Mark exactly what a submission carried. It is called only after Pi answered with the submission's identity, and the

@@ -78,9 +78,10 @@ There are two boundaries, and neither is mid-tool-call:
 Ordering: the owner outranks the parent, then `high` before `normal`, then arrival. A later owner steer supersedes the
 parent steers still pending (kept and reported, never deleted). Bounds: 8 pending per Task, 10 steers per caller per
 minute, 1-2000 characters, and a dedupe key that defaults to a hash of the caller and the text - so a retried call is the
-same steer, not a second one. Queueing, applying and expiring each add a progress note to the Task and a `task_events`
-row (`steer_applied`, `steer_expired`) beside it; those rows are the Task's own audit and never a Conversation notice, so
-neither prompts a model. A Task that ends with steers still pending states "N steer(s) not applied" in its outcome.
+same steer, not a second one. Queueing, applying and expiring each add a progress note to the Task; applying and expiring
+also write one `task_events` row (`steer_applied`, `steer_expired`) beside it, and the notice partition keeps both kinds
+out of every prompt - they are the Task's own audit, never a Conversation notice. A Task that ends with steers still
+pending states "N steer(s) not applied" in its outcome.
 Because the default key is the caller and the text, the same sentence twice is one steer: pass a distinct `dedupeKey` to
 steer the same words again later.
 
