@@ -267,7 +267,9 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
     -- the row is pending because no request has read it yet, and it is reserved because exactly one submission may carry it.
     -- A live delivery holds the row under the steer's own request id and a fresh turn under the admission's, so the two can
     -- never take the same row; the reservation is cleared when that admission applies the row, gives it back, or the Task
-    -- ends.
+    -- ends. A reservation cannot outlive the carrier that wrote it: the holders this handle is currently carrying are the
+    -- only ones whose rows are out of reach, so a row left behind by a carrier that died - a crash between the admitting
+    -- commit and the claim, or a claim that could not be written - is taken by the next turn instead of waiting for expiry.
     CREATE TABLE IF NOT EXISTS task_steers (
       id TEXT PRIMARY KEY NOT NULL,
       task_id TEXT NOT NULL,
@@ -986,6 +988,21 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
   // separate slice.
   const waits = createChildWaits({ db, pendingEvent, publisher });
 
+  // The admission holders this handle is carrying right now, per Task. A reservation is a promise to one carrier, so this is
+  // what keeps the promise binding: while this handle carries an admission its rows are out of every other carrier's reach,
+  // and when the carrier ends - it applied its rows, gave them back, or the handle died with it - they are not. It is per
+  // handle on purpose: a reservation left in the file by a process that is gone is stranded by definition, because no carrier
+  // remains to apply it, so a handle reopened on that file starts empty and the next turn takes what the dead one left.
+  const carrying = new Map();
+  const carried = taskId => carrying.get(taskId) ?? new Set();
+  const carry = (taskId, holder) => carrying.set(taskId, new Set([...carried(taskId), holder]));
+  const drop = (taskId, holder) => {
+    const held = carrying.get(taskId);
+    if (!held) return;
+    held.delete(holder);
+    if (held.size === 0) carrying.delete(taskId);
+  };
+
   return {
     db,
     waits,
@@ -1589,7 +1606,7 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
           const superseded = callerKind === 'conversation'
             ? db.prepare("SELECT id, seq FROM task_steers WHERE task_id=? AND state='pending' AND caller_kind='task' ORDER BY seq").all(taskId)
             : [];
-          const supersede = db.prepare("UPDATE task_steers SET state='superseded', reason=? WHERE id=? AND state='pending'");
+          const supersede = db.prepare("UPDATE task_steers SET state='superseded', reason=?, reserved_turn=NULL WHERE id=? AND state='pending'");
           for (const row of superseded) supersede.run('A later steer from the owner replaced this one.', row.id);
           const id = newId();
           db.prepare(`INSERT INTO task_steers(id,task_id,caller_kind,caller_task_id,caller_session_id,seq,text,dedupe_key,
@@ -1620,17 +1637,25 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
       //
       // The holder is the exact request id the admission is made under, so a re-drive of the same admission takes its own
       // rows again and a different one takes nothing.
+      // ...and a row is takeable when no carrier of this handle is holding it. That is the staleness bound: a reservation
+      // belongs to the turn that took it, so a turn that ended without applying its rows - the death between the admitting
+      // commit and the claim, a claim that could not be written - leaves them takeable, and the next turn re-reserves them
+      // rather than letting them wait for the Task to end. The take is one conditional UPDATE per row, in this transaction,
+      // so two carriers racing never both win a row and a row that left `pending` is not reserved at all.
       reserve({ taskId, seqs, holder, now = Date.now() }) {
         if (!Array.isArray(seqs) || seqs.length === 0) return [];
         if (typeof holder !== 'string' || holder.length === 0) return [];
         return transaction(() => {
+          const held = [...carried(taskId)].filter(entry => entry !== holder);
           const take = db.prepare(`UPDATE task_steers SET reserved_turn=? WHERE task_id=? AND seq=? AND state='pending'
-            AND (reserved_turn IS NULL OR reserved_turn=?)`);
+            ${held.length === 0 ? '' : `AND (reserved_turn IS NULL OR reserved_turn=? OR reserved_turn NOT IN (${held.map(() => '?').join(',')}))`}`);
           const reserved = [];
           for (const seq of seqs) {
-            if (take.run(holder, taskId, seq, holder).changes !== 1) continue;
+            const args = held.length === 0 ? [holder, taskId, seq] : [holder, taskId, seq, holder, ...held];
+            if (take.run(...args).changes !== 1) continue;
             reserved.push(steerView(db.prepare('SELECT * FROM task_steers WHERE task_id=? AND seq=?').get(taskId, seq)));
           }
+          if (reserved.length > 0) carry(taskId, holder);
           return reserved;
         });
       },
@@ -1639,8 +1664,11 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
       // are pending again for the next turn instead of waiting for a submission that was never admitted.
       release({ taskId, holder }) {
         if (typeof holder !== 'string' || holder.length === 0) return 0;
-        return transaction(() => db.prepare("UPDATE task_steers SET reserved_turn=NULL WHERE task_id=? AND reserved_turn=? AND state='pending'")
-          .run(taskId, holder).changes);
+        return transaction(() => {
+          drop(taskId, holder);
+          return db.prepare("UPDATE task_steers SET reserved_turn=NULL WHERE task_id=? AND reserved_turn=? AND state='pending'")
+            .run(taskId, holder).changes;
+        });
       },
 
       // Mark exactly the steers a submission actually carried as applied, under that submission's own identity. What it
@@ -1648,28 +1676,40 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
       // text of that submission and nothing else. A row another path carried, one superseded in between, or one expired by
       // a terminal was never reserved by this holder and is not claimed - `applied` keeps its one meaning, a request was
       // prompted with it, and no row is ever applied twice.
-      claim({ taskId, turn, holder, now = Date.now() }) {
+      //
+      // A claim ends its carrier either way. What it applied is applied; what it could not write is no longer in this handle's
+      // hands, so the next turn may take it instead of the row waiting for the Task to expire. `retain` is the live
+      // delivery's answer to exactly that: the input it admitted may already have been read by the run, so a claim it could
+      // not write leaves its rows held out of reach rather than risking a second injection of the same text.
+      claim({ taskId, turn, holder, retain = false, now = Date.now() }) {
         if (typeof turn !== 'string' || turn.length === 0) return [];
         if (typeof holder !== 'string' || holder.length === 0) return [];
-        return transaction(() => {
-          const task = row.get(taskId);
-          if (!task) return [];
-          const held = db.prepare(`SELECT id FROM task_steers WHERE task_id=? AND state='pending' AND reserved_turn=?
-            ORDER BY seq`).all(taskId, holder);
-          const applied = db.prepare(`UPDATE task_steers SET state='applied', applied_at=?, applied_turn=?, reserved_turn=NULL
-            WHERE id=? AND state='pending' AND reserved_turn=?`);
-          const claimed = [];
-          for (const entry of held) {
-            if (applied.run(iso(now), turn, entry.id, holder).changes !== 1) continue;
-            claimed.push(steerView(db.prepare('SELECT * FROM task_steers WHERE id=?').get(entry.id)));
-          }
-          for (const steer of claimed) {
-            const from = steerSource(steer.callerKind);
-            steerNote(task, `Steer applied from ${from}: ${plain(steer.text, 240)}`, now);
-            steerEvent(task, 'steer_applied', `Steer applied from ${from}: ${steer.text}`, now);
-          }
+        try {
+          const claimed = transaction(() => {
+            const task = row.get(taskId);
+            if (!task) return [];
+            const held = db.prepare(`SELECT id FROM task_steers WHERE task_id=? AND state='pending' AND reserved_turn=?
+              ORDER BY seq`).all(taskId, holder);
+            const applied = db.prepare(`UPDATE task_steers SET state='applied', applied_at=?, applied_turn=?, reserved_turn=NULL
+              WHERE id=? AND state='pending' AND reserved_turn=?`);
+            const rows = [];
+            for (const entry of held) {
+              if (applied.run(iso(now), turn, entry.id, holder).changes !== 1) continue;
+              rows.push(steerView(db.prepare('SELECT * FROM task_steers WHERE id=?').get(entry.id)));
+            }
+            for (const steer of rows) {
+              const from = steerSource(steer.callerKind);
+              steerNote(task, `Steer applied from ${from}: ${plain(steer.text, 240)}`, now);
+              steerEvent(task, 'steer_applied', `Steer applied from ${from}: ${steer.text}`, now);
+            }
+            return rows;
+          });
+          drop(taskId, holder);
           return claimed;
-        });
+        } catch (error) {
+          if (!retain) drop(taskId, holder);
+          throw error;
+        }
       },
 
       // Every steer of one Task, newest last, for a test or a repair read. The detail projection shows the notes, not this.

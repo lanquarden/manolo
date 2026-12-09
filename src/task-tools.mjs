@@ -269,7 +269,9 @@ export function installTasks(registry, {
   // What this submission's own text carries. The rows are reserved here, inside the same commit that admits the
   // submission, so a steer is either delivered live into a run or composed into one turn and never both - and the text is
   // built from what the ledger actually gave this holder, not from an earlier read. `holder` is the exact request id this
-  // admission is made under, so a re-drive of the same admission carries its own rows again.
+  // admission is made under, so a re-drive of the same admission carries its own rows again, and the ledger hands over the
+  // rows of a holder that is no longer carrying them: a turn that died between its admitting commit and its claim leaves them
+  // pending for this one instead of holding them until the Task ends.
   function composeSteers(taskId, holder) {
     const pending = pendingSteers(taskId);
     if (pending.length === 0) return [];
@@ -278,18 +280,20 @@ export function installTasks(registry, {
   }
 
   // A composition that placed nothing gives its reservation back, so the rows are pending again for the next turn. A release
-  // that could not be written is not a lost steer either: the row is still pending and still reserved for the holder that
-  // took it, which is that same admission re-driven, or the terminal expiry.
+  // that could not be written is not a lost steer either: the row is still pending, and the ledger frees it as soon as this
+  // holder stops carrying it - the terminal expiry at the latest.
   function releaseSteers(taskId, holder) {
-    try { store.steers.release({ taskId, holder }); } catch { /* left reserved for this holder; a re-drive or the terminal expiry settles it */ }
+    try { store.steers.release({ taskId, holder }); } catch { /* left reserved for this holder; the next turn or the terminal expiry settles it */ }
   }
 
   // Mark exactly what a submission carried. It is called only after Pi answered with the submission's identity, and the
   // ledger applies only the rows this admission reserved - so a steer superseded or expired in between is not claimed by a
-  // turn that never held it, and a re-drive of a submission Pi already holds claims the same rows once.
-  function claimSteers(taskId, submissionId, holder) {
+  // turn that never held it, and a re-drive of a submission Pi already holds claims the same rows once. A turn's claim that
+  // could not be written ends the turn's hold, so the next turn takes the rows; a live delivery's is `retain`ed, because the
+  // input it admitted may already have been read and the same text must not be injected twice.
+  function claimSteers(taskId, submissionId, holder, { retain = false } = {}) {
     if (submissionId === undefined || submissionId === null) return [];
-    try { return store.steers.claim({ taskId, turn: String(submissionId), holder, now: now() }); }
+    try { return store.steers.claim({ taskId, turn: String(submissionId), holder, retain, now: now() }); }
     catch { return []; }
   }
 
@@ -339,7 +343,7 @@ export function installTasks(registry, {
       releaseSteers(task.id, requestId);
       return undefined;
     }
-    claimSteers(task.id, admitted, requestId);
+    claimSteers(task.id, admitted, requestId, { retain: true });
     return admitted;
   }
 
@@ -1719,6 +1723,9 @@ export function installTasks(registry, {
       const execution = await tx.doc(TaskExecution, task.id, null);
       if (execution.state === 'cancelled') return { refused: 'task_cancelled' };
       if (execution.executionId !== undefined && execution.executionId !== executionId) return { refused: 'another_execution_current' };
+      // A competing admission placed this execution while this one was queued. Pi holds it under its own request id, and
+      // whatever this attempt reserved is only ever claimed under that id below, so answering with it is the whole recovery:
+      // nothing is placed again, and the rows this Task is owed stay in one carrier's hands.
       if (execution.executionId === executionId && execution.submissionId) {
         return { submissionId: execution.submissionId };
       }
@@ -1759,7 +1766,7 @@ export function installTasks(registry, {
       delete run.yielded;
       delete run.itemId;
       Object.assign(run, { taskId: task.id, executionId, state: 'running' });
-      return { submissionId: admitted, placed: true };
+      return { submissionId: admitted };
     }, context).catch(error => {
       // A commit that threw placed nothing: the reservation it took goes back, and the rows are pending for the next turn.
       releaseSteers(task.id, requestId);
@@ -1776,8 +1783,10 @@ export function installTasks(registry, {
       return 'failed';
     }
     store.recordAdmission({ taskId: task.id, executionId, submissionId: admission.submissionId, now: now() });
-    // Only a submission this call actually placed carried the steering it composed; a reattached one placed nothing.
-    if (admission.placed) claimSteers(task.id, admission.submissionId, requestId);
+    // Unconditional, including a re-drive: an admission Pi already holds under this request id is the submission this
+    // holder's rows were composed into, so whatever it reserved is what that submission carried. Rows already applied are
+    // not claimed again, and one this attempt never reserved is not its to claim.
+    claimSteers(task.id, admission.submissionId, requestId);
     watch(task.id, executionId, admission.submissionId);
     return 'admitted';
   }
@@ -2101,7 +2110,9 @@ export function installTasks(registry, {
       }
       if (task.execution_kind === 'resume' && task.resume_item_id) return { outcome: await deliverResume(task, executionId) };
       // The execution exists and its submission does too: the ledger lost the stamp, not the child. Reattach instead of
-      // admitting a second submission for the same execution.
+      // admitting a second submission for the same execution. A start that reserved steer rows and died before its claim
+      // leaves them pending here, and the next boundary of this execution carries them: the ledger no longer counts that
+      // holder as carrying them, so nothing waits for a turn that will never come.
       if (current?.submissionId) {
         store.recordAdmission({ taskId, executionId, submissionId: current.submissionId, now: now() });
         watch(taskId, executionId, current.submissionId);

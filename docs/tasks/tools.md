@@ -59,7 +59,13 @@ carries it, so two writers can never share one.
 One row has one carrier. A submission that is about to carry steers *reserves* them inside the same commit that admits
 it, and composes its text from what the ledger actually gave that admission - so a steer is either delivered live into a
 run or composed into one turn, never both, and `applied` keeps its one meaning: a request was prompted with it. An
-admission that places nothing, or that fails, gives its reservation back, and the rows stay pending for the next turn.
+admission that places nothing, or that fails, gives its reservation back, and the rows stay pending for the next turn. A
+reservation cannot outlive the carrier that wrote it: while a handle is carrying an admission its rows are out of every
+other carrier's reach, and when that turn ends without applying them - the process died between its admitting commit and
+the claim, or the claim could not be written - the next turn takes them and applies them once, under its own submission,
+instead of leaving a queue the owner was told was accepted unread until the Task ends. A live delivery whose own claim
+could not be written is the one exception: the input it admitted may already have been read, so its row stays held and the
+terminal expiry reports it rather than risking a second injection of the same text.
 
 There are two boundaries, and neither is mid-tool-call:
 

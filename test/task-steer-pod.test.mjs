@@ -101,6 +101,72 @@ test('a Conversation steers the Task it created, and the Task\'s next turn carri
   assert.deepEqual(pod.store.steers.pending(taskId), []);
 });
 
+test('a steering row a dead holder reserved is carried by the Task\'s next turn, exactly once', async t => {
+  const pod = await createTaskPod(t);
+  const api = rootTurn(pod);
+  const taskId = pod.store.create({
+    owner: 'owner', agent: 'agent', scope: pod.scope, originTurnId: 'request', title: 'Stranded', input: 'do the work',
+    finishRequired: true, parentSessionId: 'conversation-root', key: 'create-stranded', now: pod.clock.now,
+  }).id;
+  const queued = text(await steerTool(pod).execute({ taskId, text: 'record the exact commands' }, api, {}));
+  const claimed = pod.claim();
+  assert.equal(claimed.id, taskId);
+  // The admitting commit of a turn wrote this reservation, and the death took the claim that follows it: the row is pending
+  // under a holder no later turn will reuse, and nothing but the Task's own end would release it.
+  const holder = `task-${taskId}-${claimed.execution_id}-wake-1`;
+  assert.equal(pod.store.steers.reserve({ taskId, seqs: [queued.seq], holder, now: pod.clock.now }).length, 1);
+
+  // The restart: Pi keeps its state, the ledger keeps its rows, and the handle that was carrying the reservation is gone.
+  pod.restart();
+
+  // The next turn composes from what the ledger gives it, so the steer the owner was told was queued rides one submission
+  // and is applied under that submission's own identity.
+  assert.equal((await pod.dispatch(claimed)).outcome, 'admitted');
+  const admission = pod.pi.admissions.at(-1);
+  assert.equal(admission.content.split('record the exact commands').length - 1, 1, 'one turn, one copy of the text');
+  assert.match(admission.content, /Steering received for this Task before this turn/);
+  const [applied] = pod.store.steers.list(taskId);
+  assert.deepEqual([applied.state, applied.appliedTurn], ['applied', admission.submissionId]);
+  assert.deepEqual(pod.store.steers.pending(taskId), []);
+});
+
+test('an admission re-driven into a submission Pi already holds applies the rows its own holder reserved', async t => {
+  const pod = await createTaskPod(t);
+  const api = rootTurn(pod);
+  const taskId = pod.store.create({
+    owner: 'owner', agent: 'agent', scope: pod.scope, originTurnId: 'request', title: 'Replayed', input: 'do the work',
+    finishRequired: true, parentSessionId: 'conversation-root', key: 'create-replayed', now: pod.clock.now,
+  }).id;
+  const queued = text(await steerTool(pod).execute({ taskId, text: 'the changelog still needs an entry' }, api, {}));
+  const claimed = pod.claim();
+  const executionId = claimed.execution_id;
+  // The first attempt's admitting commit reserved the row under this admission's own request id, and the death took the claim
+  // that follows it. The next attempt is the same admission re-driven, so this holder is the one that re-takes it.
+  const holder = `task-${taskId}-${executionId}`;
+  assert.equal(pod.store.steers.reserve({ taskId, seqs: [queued.seq], holder, now: pod.clock.now }).length, 1);
+  // Pi already holds a submission for this execution under that request id - what a competing admission, or a crash after
+  // Pi's own commit, leaves behind. The re-driven admission therefore places nothing and answers with it.
+  const conversation = pod.harness.conversation;
+  pod.harness.conversation = async (id, context) => {
+    const handle = await conversation(id, context);
+    const document = pod.document(taskId);
+    if (document?.executionId === executionId && !document.submissionId) {
+      pod.pi.submissions.set('submission-early', { id: 'submission-early', conversationId: id, state: 'placed' });
+      document.submissionId = 'submission-early';
+    }
+    return handle;
+  };
+  t.after(() => { pod.harness.conversation = conversation; });
+
+  assert.equal((await pod.dispatch(claimed)).outcome, 'admitted');
+  assert.equal(pod.pi.admissions.length, 0, 'nothing was placed a second time');
+  // Whatever this holder reserved is what that submission carried, so the replay marks it applied under that very submission
+  // instead of leaving a steer the owner was told was queued pending under a holder nothing reuses.
+  const applied = pod.store.steers.list(taskId);
+  assert.deepEqual(applied.map(entry => [entry.state, entry.appliedTurn]), [['applied', 'submission-early']]);
+  assert.deepEqual(pod.store.steers.pending(taskId), []);
+});
+
 test('a live run receives the steer at Pi\'s post-tool boundary, and a waiting Task is never woken by one', async t => {
   const pod = await createTaskPod(t);
   const api = rootTurn(pod);

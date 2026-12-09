@@ -209,6 +209,40 @@ test('one steer, one carrier: a row composed into a submission cannot also be de
   assert.ok(!pod.store.notices(scope).some(event => event.kind.startsWith('steer_')));
 });
 
+test('a reservation whose carrier died is taken by the next turn, and applied exactly once', async t => {
+  const pod = await ledger(t);
+  const taskId = pod.create();
+  pod.steer(taskId, { text: 'the changelog still needs an entry' });
+
+  // The admitting turn: the row is reserved inside the commit that placed the submission, and the process dies before the
+  // claim that follows it. While that turn is still carrying the row it is out of every other turn's reach.
+  const dead = 'task-admission-1';
+  assert.deepEqual(pod.store.steers.reserve({ taskId, seqs: [1], holder: dead, now: T0 }).map(entry => entry.seq), [1]);
+  assert.deepEqual(pod.store.steers.reserve({ taskId, seqs: [1], holder: 'task-admission-2', now: T0 + 1 }), [],
+    'a turn that is still carrying its row keeps it');
+
+  // The death: the ledger file outlives the handle that was carrying the reservation, and nothing else does. A row left under
+  // that holder would otherwise stay pending - acknowledged as queued and never applied - until the Task ended.
+  pod.store.db.close();
+  pod.store = pod.open();
+  assert.deepEqual(pod.store.steers.pending(taskId).map(entry => entry.seq), [1]);
+
+  // The next turn takes it, composes its text from what the ledger gave it, and applies it under its own turn id.
+  const composed = pod.store.steers.reserve({ taskId, seqs: [1], holder: 'task-admission-2', now: T0 + 2 });
+  assert.deepEqual(composed.map(entry => entry.seq), [1]);
+  assert.equal(steeredText('do the work', composed).split('the changelog still needs an entry').length - 1, 1,
+    'the text rides one submission, once');
+  const applied = pod.store.steers.claim({ taskId, turn: 'submission-2', holder: 'task-admission-2', now: T0 + 3 });
+  assert.deepEqual(applied.map(entry => [entry.seq, entry.state, entry.appliedTurn]), [[1, 'applied', 'submission-2']]);
+
+  // Applied is applied: the dead holder cannot claim it afterwards, and no later turn is offered it again.
+  assert.deepEqual(pod.store.steers.claim({ taskId, turn: 'submission-1', holder: dead, now: T0 + 4 }), []);
+  assert.deepEqual(pod.store.steers.reserve({ taskId, seqs: [1], holder: 'task-admission-3', now: T0 + 5 }), []);
+  assert.deepEqual(pod.store.steers.pending(taskId), []);
+  assert.deepEqual(pod.store.steers.list(taskId).map(entry => [entry.state, entry.appliedTurn]),
+    [['applied', 'submission-2']]);
+});
+
 test('two writers can never share a sequence: (task_id, seq) is unique on the ledger file', async t => {
   const pod = await ledger(t);
   const taskId = pod.create();
