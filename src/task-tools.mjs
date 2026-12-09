@@ -2316,8 +2316,20 @@ export function installTasks(registry, {
         const state = await tx.doc(LiveDoc, execution.conversationId);
         const activity = await toolActivity(tx, state, redact);
         const retry = generationRetry(state, redact);
-        if (activity) return retry ? { ...activity, retry } : activity;
-        return retry ? { tools: [], retry } : undefined;
+        // The current generation's own stream. Reasoning is never persisted, so this live projection is the only place it
+        // can come from; the text is the partial answer the Chat turn already streams. Both are redacted and bounded the
+        // same way the Chat turn's live projection bounds them.
+        const content = state.generation?.message?.content ?? [];
+        const thinking = content.filter(block => block.type === 'thinking' && !block.redacted)
+          .map(block => block.thinking).join('');
+        const text = content.filter(block => block.type === 'text').map(block => block.text).join('');
+        const stream = {
+          ...(activity ?? {}),
+          ...(retry && { retry }),
+          ...(text.trim() && { text: redact(text).slice(0, 16_000) }),
+          ...(thinking.trim() && { thinking: redact(thinking).slice(0, 16_000) }),
+        };
+        return Object.keys(stream).length > 0 ? stream : undefined;
       }, context)
       : undefined;
     const result = execution.result === undefined ? undefined : boundedPlain(redact(execution.result), MAX_TRANSCRIPT);

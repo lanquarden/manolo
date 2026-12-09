@@ -1,22 +1,29 @@
-// The Chat status line's rules, checked directly: which word a turn shows, which calls the flat list carries and in what
-// order, what a row says about a call, and what the right-aligned usage is allowed to claim.
+// The shared progress line's rules, checked directly: which word a running turn or Task shows, which calls the flat list
+// carries and in what order, what a row says about a call, and what the right-aligned usage is allowed to claim.
 //
 // These are the rules the review asked for, so they are tested as rules rather than through a rendered page: a finished
 // round is never "Done", a settled turn folds to one line, a shell call shows its command and a write call its path, the
-// usage never invents a token count, and a finished round's calls stay listed while the next one runs.
+// usage never invents a token count, and a finished round's calls stay listed while the next one runs. The boundary the
+// two surfaces disagreed about - the last call done, then the gap before thinking or text streams - is its own test here
+// because the same fold answers for both of them.
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  foldTurnActivity,
+  foldActivity,
   formatDuration,
   lastLines,
   nextPriorTools,
+  nextToolHistory,
   rowsFromTools,
+  thinkingTail,
   toolSummary,
   totalDuration,
   usageOf,
-} from './activity.ts';
+  MAX_RETAINED_TOOLS,
+  THINKING_LABEL,
+  THINKING_TEXT_BUDGET,
+} from './model.ts';
 
 const shell = {
   name: 'shell',
@@ -80,21 +87,31 @@ test('usage carries the call count and the settled time, and tokens only when a 
 test('a settled turn carries its recorded input and output totals on the line itself', () => {
   // The totals the worker recorded ride the turn, so they are on the folded line with no disclosure to open and no
   // per-turn ledger read: this is the line a fresh reload draws.
-  const activity = foldTurnActivity({ status: 'done', tokens: { input: 1_250, output: 34 } });
+  const activity = foldActivity({ status: 'done', tokens: { input: 1_250, output: 34 } });
   assert.equal(activity.settled, true);
   assert.deepEqual(activity.usage, { tokens: '↑1.3k ↓34' });
   // With calls beside them, in one right-aligned group.
-  const withCalls = foldTurnActivity({ status: 'done', tools: [{ ...read, durationMs: 5_200 }], tokens: { input: 900, output: 3 } });
+  const withCalls = foldActivity({ status: 'done', tools: [{ ...read, durationMs: 5_200 }], tokens: { input: 900, output: 3 } });
   assert.deepEqual(withCalls.usage, { count: '1 call', tokens: '↑900 ↓3', time: '5.2s' });
   // A real zero is a reported number, so it keeps its digits.
-  assert.deepEqual(foldTurnActivity({ status: 'done', tokens: { input: 0, output: 0 } }).usage, { tokens: '↑0 ↓0' });
+  assert.deepEqual(foldActivity({ status: 'done', tokens: { input: 0, output: 0 } }).usage, { tokens: '↑0 ↓0' });
   // A turn with no aggregate claims nothing: no count, no time, and above all no invented zero.
-  assert.deepEqual(foldTurnActivity({ status: 'done' }).usage, {});
-  assert.equal(foldTurnActivity({ status: 'done' }).usage.tokens, undefined);
+  assert.deepEqual(foldActivity({ status: 'done' }).usage, {});
+  assert.equal(foldActivity({ status: 'done' }).usage.tokens, undefined);
+});
+
+test('a settled Task folds with the ledger’s own word, and a cancelled one is not a failure', () => {
+  // The Task detail passes the ledger's state through: done, failed and cancelled each keep their own label and tone.
+  const cancelled = foldActivity({ status: 'cancelled' });
+  assert.equal(cancelled.label, 'Cancelled');
+  assert.equal(cancelled.tone, 'cancelled');
+  assert.equal(cancelled.settled, true);
+  assert.equal(foldActivity({ status: 'failed' }).label, 'Failed');
+  assert.equal(foldActivity({ status: 'failed' }).tone, 'failure');
 });
 
 test('a queued turn says where it is waiting, and lists nothing', () => {
-  const activity = foldTurnActivity({ status: 'pending', activity: 'queued' });
+  const activity = foldActivity({ status: 'pending', activity: 'queued' });
   assert.equal(activity.label, 'Queued');
   assert.equal(activity.tone, 'queued');
   assert.equal(activity.summary, 'waiting for the worker');
@@ -103,7 +120,7 @@ test('a queued turn says where it is waiting, and lists nothing', () => {
 });
 
 test('a running call is the line, with its command and its last two output lines', () => {
-  const activity = foldTurnActivity({ status: 'pending', activity: 'running', live: { turns: 0, tools: [shell] } });
+  const activity = foldActivity({ status: 'pending', activity: 'running', live: { turns: 0, tools: [shell] } });
   assert.equal(activity.label, 'Running');
   assert.equal(activity.summary, 'shell · npm test -- --test-name-pattern=chat');
   assert.deepEqual(activity.tails, ['# Subtest: chat history', 'ok 1 - chat history']);
@@ -113,7 +130,7 @@ test('a running call is the line, with its command and its last two output lines
 
 test('two calls running in parallel are two rows, in start order, each with its own tails', () => {
   const second = { ...read, status: 'running', startedAt: 4_000, durationMs: undefined };
-  const activity = foldTurnActivity({ status: 'pending', live: { turns: 0, tools: [shell, second] } });
+  const activity = foldActivity({ status: 'pending', live: { turns: 0, tools: [shell, second] } });
   assert.deepEqual(activity.rows.map((row) => row.label), ['shell', 'read']);
   assert.deepEqual(activity.rows[0].tails, ['# Subtest: chat history', 'ok 1 - chat history']);
   assert.equal(activity.rows[1].usage.startedAt, 4_000);
@@ -122,20 +139,63 @@ test('two calls running in parallel are two rows, in start order, each with its 
 
 test('a finished round while the model works again reads as that round, never as a settled turn', () => {
   const done = [{ ...read, durationMs: 5_200 }, read];
-  const activity = foldTurnActivity({ status: 'pending', live: { turns: 0, tools: done } });
+  const activity = foldActivity({ status: 'pending', live: { turns: 0, tools: done } });
   assert.equal(activity.label, 'Succeeded');
-  // Nothing is running any more, so the line carries no second line: the word and the usage say it.
-  assert.equal(activity.summary, undefined);
-  assert.deepEqual(activity.tails, []);
+  // Nothing is running any more, so the line shows the round's own result: the call that finished last, and its newest
+  // output. It does not claim the whole turn is done, and it does not throw that result away either.
+  assert.equal(activity.summary, 'read · docs/local-development.md');
+  assert.deepEqual(activity.tails, ['Line 2: ', 'Line 3: ## Run the offline demo']);
   assert.deepEqual(activity.rows.map((row) => row.label), ['read', 'read']);
   assert.equal(activity.settled, false);
   // A running call outranks a success, so a half-finished round is still "Running".
-  const half = foldTurnActivity({ status: 'pending', live: { turns: 0, tools: [{ ...read, durationMs: 5_200 }, shell] } });
+  const half = foldActivity({ status: 'pending', live: { turns: 0, tools: [{ ...read, durationMs: 5_200 }, shell] } });
   assert.equal(half.label, 'Running');
 });
 
-test('thinking is the same line, with its reasoning as a two-line tail', () => {
-  const activity = foldTurnActivity({
+// The defect both surfaces shared: after the last call finished and before the provider streamed again, the line fell
+// back to a bare "Running". It must instead keep the finished round - exactly the state it was already showing - and
+// hand over to Thinking once, in one state change.
+test('the gap between a finished round and the next source keeps the round, then hands over once', () => {
+  const round = [
+    { ...read, status: 'ok', durationMs: 5_200 },
+    { ...write, status: 'ok', durationMs: 90 },
+  ];
+  const finished = foldActivity({ status: 'pending', activity: 'running', live: { turns: 0, tools: round } });
+  // The relay clears the round's tools when the next generation starts; the calls move to the retained list.
+  const gap = foldActivity({
+    status: 'pending',
+    activity: 'running',
+    live: { turns: 1, attempt: 0 },
+    priorTools: round,
+    lastRound: round,
+  });
+  assert.equal(finished.label, 'Succeeded');
+  assert.deepEqual(
+    { label: gap.label, tone: gap.tone, summary: gap.summary, tails: gap.tails, usage: gap.usage },
+    { label: finished.label, tone: finished.tone, summary: finished.summary, tails: finished.tails, usage: finished.usage },
+  );
+  // The specific regression: a bare "Running" with no call, which read as a step backwards.
+  assert.notEqual(gap.label, 'Running');
+  assert.equal(gap.summary, 'write · notes/today.md');
+  assert.equal(gap.tone, 'success');
+  // The first thinking delta is the one hand-over: the round's word and result give way to the live reasoning.
+  const thinking = foldActivity({
+    status: 'pending',
+    activity: 'running',
+    live: { turns: 1, attempt: 0, thinking: 'The tests passed, so I can write the three bullets now.' },
+    priorTools: round,
+    lastRound: round,
+  });
+  assert.equal(thinking.label, 'Thinking');
+  assert.deepEqual(thinking.tails, []);
+  assert.match(thinking.thinking?.text ?? '', /write the three bullets/);
+  // A turn that has not run anything yet still says what the request itself is doing.
+  assert.equal(foldActivity({ status: 'pending', activity: 'running', live: { turns: 0 } }).label, 'Running');
+  assert.equal(foldActivity({ status: 'pending', activity: 'queued' }).label, 'Queued');
+});
+
+test('thinking is the same line, with a labelled, bounded tail of the live reasoning', () => {
+  const activity = foldActivity({
     status: 'pending',
     activity: 'running',
     live: { thinking: 'The notes are in the working tree, so read the file first.', turns: 0, attempt: 0 },
@@ -143,12 +203,31 @@ test('thinking is the same line, with its reasoning as a two-line tail', () => {
   assert.equal(activity.label, 'Thinking');
   assert.equal(activity.tone, 'running');
   assert.equal(activity.summary, 'round 1');
-  assert.match(activity.tailBlock ?? '', /read the file first/);
+  assert.match(activity.thinking?.text ?? '', /read the file first/);
+  // The provenance is on the trace itself: no Manolo store persists reasoning, so it is live text and nothing more.
+  assert.equal(activity.thinking?.label, THINKING_LABEL);
+  assert.equal(activity.thinking?.live, true);
+  assert.equal(activity.thinking?.truncated, false);
   assert.deepEqual(activity.tails, []);
+
+  // A long stream keeps its newest characters and stays within the fixed budget: no frame-by-frame growth, no unbounded
+  // DOM. The oldest reasoning is the part that is dropped, and the trace says so.
+  const long = `${'old reasoning '.repeat(2_000)}NEWEST-DELTA`;
+  const tail = thinkingTail(long);
+  assert.ok(tail);
+  assert.equal(tail.truncated, true);
+  assert.ok(tail.text.length <= THINKING_TEXT_BUDGET + 1, `the retained thinking is ${tail.text.length} chars`);
+  assert.ok(tail.text.endsWith('NEWEST-DELTA'));
+  assert.equal(tail.text.startsWith('…'), true);
+  assert.equal(tail.label, THINKING_LABEL);
+  // The budget is not a guess: exactly at the budget nothing is dropped, one character over and the oldest goes.
+  assert.equal(thinkingTail('x'.repeat(THINKING_TEXT_BUDGET))?.truncated, false);
+  assert.equal(thinkingTail('x'.repeat(THINKING_TEXT_BUDGET + 1))?.truncated, true);
+  assert.equal(thinkingTail(undefined), undefined);
 });
 
 test('a retry is a waiting line carrying the provider sentence, not a running one', () => {
-  const activity = foldTurnActivity({
+  const activity = foldActivity({
     status: 'pending',
     activity: 'running',
     live: { thinking: 'x', turns: 1, attempt: 1, retry: '429 Too Many Requests: retrying in 2s' },
@@ -156,12 +235,12 @@ test('a retry is a waiting line carrying the provider sentence, not a running on
   assert.equal(activity.label, 'Waiting');
   assert.equal(activity.tone, 'waiting');
   assert.match(activity.summary ?? '', /attempt 2 · 429 Too Many Requests/);
-  assert.equal(foldTurnActivity({ status: 'pending', activity: 'running', live: { text: 'streaming', turns: 1 } }).label, 'Writing');
+  assert.equal(foldActivity({ status: 'pending', activity: 'running', live: { text: 'streaming', turns: 1 } }).label, 'Writing');
 });
 
 test('a settled turn folds to one line: the word and the usage, and no second line at all', () => {
   for (const [status, label, tone] of [["done", "Done", "success"], ["failed", "Failed", "failure"]]) {
-    const activity = foldTurnActivity({ status, tools: [{ ...read, durationMs: 5_200 }, read, write] });
+    const activity = foldActivity({ status, tools: [{ ...read, durationMs: 5_200 }, read, write] });
     assert.equal(activity.label, label);
     assert.equal(activity.tone, tone);
     assert.equal(activity.settled, true);
@@ -175,7 +254,7 @@ test('a settled turn folds to one line: the word and the usage, and no second li
 });
 
 test('the flat list keeps earlier rounds beside the current one, with no round wrapper', () => {
-  const activity = foldTurnActivity({
+  const activity = foldActivity({
     status: 'pending',
     activity: 'running',
     priorTools: [{ ...read, status: 'ok', durationMs: 5_200 }, { ...read, status: 'ok', durationMs: 90 }],
@@ -198,6 +277,30 @@ test('a finished round is retained once when the next one starts, and never dupl
   assert.equal(two?.length, 3);
   // Nothing to retain stays nothing.
   assert.equal(nextPriorTools({ nextLive: { turns: 0 } }), undefined);
+});
+
+// The Task surface polls a whole projection instead of patching a turn: a poll can return no `live` at all between rounds.
+// That vanished round still has to be kept, and "last" has to follow the newest round rather than an older one.
+test('a vanished live projection is a cleared round, and the last round follows the newest one', () => {
+  const first = { ...read, status: 'ok', durationMs: 5_200 };
+  const second = { ...write, status: 'ok', durationMs: 90 };
+  // Round one clears because the next poll projects nothing at all.
+  const cleared = nextToolHistory({ previousLive: { turns: 0, tools: [first] }, nextLive: undefined });
+  assert.deepEqual(cleared.priorTools?.map((tool) => tool.name), ['read']);
+  assert.deepEqual(cleared.lastRound?.map((tool) => tool.name), ['read']);
+  // The next round runs and finishes: the flat list has both, and "last" is the newer one.
+  const clearedAgain = nextToolHistory({ ...cleared, previousLive: { turns: 1, tools: [second] }, nextLive: undefined });
+  assert.deepEqual(clearedAgain.priorTools?.map((tool) => tool.name), ['read', 'write']);
+  assert.deepEqual(clearedAgain.lastRound?.map((tool) => tool.name), ['write']);
+  // A round still streaming adds nothing; a poll with no previous round keeps what is already there.
+  assert.deepEqual(nextToolHistory({ ...clearedAgain, previousLive: { turns: 2 }, nextLive: { turns: 2 } }), clearedAgain);
+  assert.deepEqual(nextToolHistory({ ...clearedAgain }), clearedAgain);
+  // The retained rows have a fixed budget too, so a very long run cannot grow the page without end.
+  const many = Array.from({ length: MAX_RETAINED_TOOLS + 25 }, (_, index) => ({ ...read, status: 'ok', output: `run ${index}` }));
+  const bounded = nextToolHistory({ previousLive: { turns: 0, tools: many }, nextLive: { turns: 1 } });
+  assert.equal(bounded.priorTools?.length, MAX_RETAINED_TOOLS);
+  assert.equal(bounded.lastRound?.length, MAX_RETAINED_TOOLS);
+  assert.equal(bounded.priorTools?.at(-1)?.output, `run ${MAX_RETAINED_TOOLS + 24}`);
 });
 
 test('a row keeps a settled call time and a running call clock, and hides a failure note only where it belongs', () => {

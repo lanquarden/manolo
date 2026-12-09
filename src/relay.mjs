@@ -705,7 +705,10 @@ function relayTaskDetail(payload) {
   if (!task) throw fail(503);
   const transcript = Array.isArray(payload.transcript) ? relayConversation(payload.transcript) : [];
   const live = task.status === 'running' ? relayLive(payload.live) : undefined;
-  return { task, ...(transcript.length > 0 && { transcript }), ...(live?.tools?.length && { live }) };
+  // A live projection can be more than a tool round: between generations it carries the streaming reasoning or text, which
+  // is exactly the gap the Task detail used to show as nothing. Bound to the same fields the Chat route serves.
+  return { task, ...(transcript.length > 0 && { transcript }),
+    ...(live && (live.tools?.length || live.thinking || live.text) && { live }) };
 }
 
 function relayTaskTranscript(payload) {
