@@ -129,6 +129,15 @@ function assertRequest(request, operation, key, body) {
   });
 }
 
+// A companion reports the RTK it found on the machine with every poll, and a machine without one sends nothing. The pod
+// only ever asks whether the field is there, so this pins its shape rather than whatever RTK the machine running the test
+// happens to have.
+function pollBody(request) {
+  if (request.body.rtk === undefined) return {};
+  assert.match(request.body.rtk, /^\d{1,3}\.\d{1,3}\.\d{1,3}(?:[-+][0-9A-Za-z.-]{1,32})?$/);
+  return { rtk: request.body.rtk };
+}
+
 test('pairs on stdin, persists restricted state, and executes authenticated jobs using home and a filtered environment', options, async t => {
   const firstCommand = '[[ -z ${EXAMPLE_LAUNCHER_SECRET+x}${BASH_ENV+x}${NODE_OPTIONS+x}${MANOLO_RUNTIME_STATE+x} ]] || exit 90; printf "%s\\n" "$PWD"; printf stderr-marker >&2; exit 7';
   const secondCommand = 'printf "%s\\n" "$PWD"; printf "%s" "$HOME"';
@@ -173,7 +182,7 @@ test('pairs on stdin, persists restricted state, and executes authenticated jobs
   assertSecretFree(run, key, code, 'launcher-secret-marker', 'stderr-marker', 'tail-marker', secondCommand);
   const polls = f.requests.filter(request => request.path === route('poll'));
   assert.equal(polls.length, jobs.length + 1);
-  for (const poll of polls) assertRequest(poll, 'poll', key, {});
+  for (const poll of polls) assertRequest(poll, 'poll', key, pollBody(poll));
   const results = f.requests.filter(request => request.path === route('result'));
   assert.equal(results.length, jobs.length - 1);
   const combined = results[0].body.output;
@@ -302,7 +311,7 @@ test('SIGTERM cancels an in-flight idle long poll', options, async t => {
   const key = await f.pair();
   const run = f.cli(['run']);
   await until(() => f.requests.length === 2);
-  assertRequest(f.requests[1], 'poll', key, {});
+  assertRequest(f.requests[1], 'poll', key, pollBody(f.requests[1]));
   assert.equal(run.child.kill('SIGTERM'), true);
   const result = await run.done;
   assert.equal(result.status, 0, result.stderr);

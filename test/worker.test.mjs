@@ -16,6 +16,7 @@ import { sealBlueprintSnapshot } from '../src/work-blueprints.mjs';
 import { authority, ownerHeaders, turnHeaders, workerEnv } from '../fixtures/admission.mjs';
 import { APPROVAL_HEADER } from '../src/authority.mjs';
 import { dashboardApprovalDigest, dashboardView } from '../src/dashboard.mjs';
+import { SHELL_GUIDANCE } from '../src/rtk-rewrite.mjs';
 
 const workerPath = fileURLToPath(new URL('../src/worker.mjs', import.meta.url));
 const token = 'fixture-private-bearer-long-enough';
@@ -178,9 +179,12 @@ const setupCommand = 'fixture:setup';
 const codingTools = ['read', 'write', 'edit', 'bash'];
 const workerRules = 'You are Manolo, a private assistant. Use only the offered tools. Do not retry a relay operation reported as interrupted or of unknown outcome without user confirmation.';
 function expectedSetup(operatorText, tools = codingTools) {
-  const instructions = operatorText
+  const base = operatorText
     ? `${workerRules}\n\nFollow the operator instructions below only where they do not conflict with these worker rules.\n\nOperator instructions:\n${operatorText}`
     : workerRules;
+  // The shell note lands only where a shell is offered (src/worker.mjs), so a worker without coding tools is byte-identical
+  // to what it was before RTK rewriting existed.
+  const instructions = tools.includes('bash') ? `${base}\n\n${SHELL_GUIDANCE}` : base;
   const instructionsSha256 = createHash('sha256').update(`<instructions>\n${instructions}\n</instructions>`).digest('hex');
   return { status: 'done', text: JSON.stringify({ instructionsSha256, tools }) };
 }
@@ -1158,7 +1162,7 @@ test('repository skills reach a private prompt but never a room', { timeout: 20_
   const section = 'Repository skills found in the pod workspace. When a task matches one, read its SKILL.md and follow it.\n' +
     '- release-notes: Summarise release notes for the household. (.agents/skills/release-notes/SKILL.md)';
   // The fixture renders the assembled prompt, including the wrapper the provider-facing system message carries.
-  assert.equal(instructions, `<instructions>\n${workerRules}\n\n${section}\n</instructions>`);
+  assert.equal(instructions, `<instructions>\n${workerRules}\n\n${SHELL_GUIDANCE}\n\n${section}\n</instructions>`);
   assert.equal(JSON.parse(setup.text).instructionsSha256, createHash('sha256').update(instructions).digest('hex'));
 
   // A room shares one conversation with several people: the private checkout's skills stay out of its prompt.

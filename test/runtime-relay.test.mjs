@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -73,6 +73,24 @@ async function tempDir(t) {
   return dir;
 }
 
+// A stand-in for the image's RTK, so the shell rewrite can be asserted on a host that has none and cannot drift with the
+// version a developer happens to have installed. It answers the probe and rewrites exactly one command.
+const RTK_STUB = `#!/bin/sh
+[ "$1" = "--version" ] && { echo "rtk 1.2.1"; exit 0; }
+[ "$1" = "rewrite" ] || exit 1
+shift
+case "$*" in
+  hostname) printf 'rtk hostname\\n'; exit 3 ;;
+esac
+exit 1
+`;
+async function rtkStub(dir) {
+  const bin = join(dir, 'bin');
+  await mkdir(bin, { recursive: true });
+  await writeFile(join(bin, 'rtk'), RTK_STUB, { mode: 0o755 });
+  return bin;
+}
+
 test('authenticated web turn executes on a paired machine, reconnects and revokes; pod bash remains local', { timeout: 30_000 }, async t => {
   const dir = await tempDir(t);
   // Reserve the relay's internal port while starting the worker. The worker does not contact it before a remote call.
@@ -85,6 +103,8 @@ test('authenticated web turn executes on a paired machine, reconnects and revoke
   // companion's long poll and the in-pod `runtime_exec` tool, and the relay only proxies to it.
   const worker = launch(t, 'src/worker.mjs', { MANOLO_MODE: 'fixture', MANOLO_FIXTURE_INSPECT_SETUP: '1', MANOLO_FIXTURE_TOOLS: '1',
     MANOLO_DATA_DIR: join(dir, 'worker'), MANOLO_AGENT_ID: 'primary', MANOLO_AGENT_TOKEN: token, MANOLO_RUNTIME_AGENT: 'primary',
+    // The pod's RTK is a stand-in here (see RTK_STUB), so which commands are rewritten is asserted rather than inherited.
+    PATH: `${await rtkStub(dir)}:${process.env.PATH}`,
     // This case exercises command execution, which is gated off by default (design §13.16), so it turns the gate on
     // explicitly. `test/worker-device.test.mjs` asserts the default refusal.
     MANOLO_RUNTIME_EXEC: 'on',
@@ -146,7 +166,7 @@ test('authenticated web turn executes on a paired machine, reconnects and revoke
   })).status, 403);
 
   // Use a protocol client alongside the real worker and relay to control disconnect/revocation timing.
-  const poll = () => post(runtimeUrl('poll'), bearer, {});
+  const poll = (body = {}) => post(runtimeUrl('poll'), bearer, body);
   await relay.proc.stop();
   relay = await startRelay();
   assert.deepEqual(await list(), [{ id, name: 'beast-test', online: false }]);
@@ -161,6 +181,16 @@ test('authenticated web turn executes on a paired machine, reconnects and revoke
   const turn = await remote;
   assert.equal(turn.text, 'Fixture tool succeeded');
   assert.match(turn.tools[0].output, new RegExp(`\\[beast-test\\].*\\n${hostname().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+  // The first dispatch went out as written, because nothing had told the pod this machine has RTK. A companion that reports
+  // it on its poll changes that for the next command - and the pod computes the rewrite itself, so a rewritten command
+  // costs the machine no extra round trip.
+  pending = poll({ rtk: '1.2.1' });
+  await until(async () => (await list())[0].online, 'online with an RTK report');
+  const rewritten = run('rewritten', tool('runtime_exec', { target: 'beast-test', command: 'hostname' }));
+  const { job: rewrittenJob } = await (await pending).json();
+  assert.equal(rewrittenJob.command, 'rtk hostname');
+  assert.equal((await post(runtimeUrl('result'), bearer, { id: rewrittenJob.id, exitCode: 0, output: 'rtk\n', timedOut: false })).status, 200);
+  assert.equal((await rewritten).text, 'Fixture tool succeeded');
   const local = await run('local', tool('bash', { command: 'printf local-bash' }));
   assert.match(local.tools[0].output, /local-bash/);
   pending = poll();

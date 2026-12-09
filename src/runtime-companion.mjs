@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
 import { mkdir, open, rename, rm } from 'node:fs/promises';
@@ -9,6 +9,9 @@ import { Writable } from 'node:stream';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const KEY = /^[A-Za-z0-9_-]{43}$/;
+// The version this machine reports for its RTK, or nothing. A bound on what is sent, and on what a worker will accept.
+const RTK_VERSION = /^\d{1,3}\.\d{1,3}\.\d{1,3}(?:[-+][0-9A-Za-z.-]{1,32})?$/;
+const RTK_PROBE_MS = 2_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const REQUEST_MS = 15_000; // Includes the relay's up-to-8-second long poll.
 // A pairing code lives for ten minutes; the wait for a person is bounded by the same window, checked in this client so an
@@ -187,6 +190,17 @@ async function pair(directory, originInput, name) {
   console.error('Runtime paired.');
 }
 
+// What this machine offers its agent, probed once per process: a machine's PATH does not change under a running
+// companion, and the pod reads the answer on every poll. A probe that fails is simply "no RTK".
+function rtkVersion() {
+  return new Promise(resolve => {
+    execFile('rtk', ['--version'], { timeout: RTK_PROBE_MS }, (error, stdout) => {
+      const version = /^rtk\s+(\S{1,32})\s*$/.exec(String(stdout ?? '').trim())?.[1];
+      resolve(error || version === undefined || !RTK_VERSION.test(version) ? undefined : version);
+    });
+  });
+}
+
 function pollJob(response) {
   const job = response?.job;
   if (job === null) return null;
@@ -275,11 +289,15 @@ async function run(directory, home) {
   process.on('SIGINT', stop);
   try {
     const { key, origin } = await loadState(directory);
+    // Reported with every poll rather than once at enrolment: enrolment is a person approving a device, while this is
+    // what the machine is like now, and a re-polled hint costs one small JSON field.
+    const rtk = await rtkVersion();
+    const body = rtk === undefined ? {} : { rtk };
     let backoff = 0;
     while (!signal.aborted) {
       let job;
       try {
-        job = pollJob(await post(origin, 'poll', {}, { key, signal }));
+        job = pollJob(await post(origin, 'poll', body, { key, signal }));
         backoff = 0;
       } catch (error) {
         if (error instanceof RevokedError) throw error;
