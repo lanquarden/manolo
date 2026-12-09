@@ -74,6 +74,38 @@ export const FAILURE_CODES = Object.freeze({
 });
 // The column's shape - and the shape of every code above and every kind `classifyGenerationFailure` returns.
 const FAILURE_CODE = /^[a-z][a-z0-9_]{0,39}$/;
+// A review's verdict is a closed set, because `review_verdict` exists to be counted rather than read: a reviewer that says
+// "looks fine, ship it" in prose is a sentence nobody can group by. The three values are the only ones this ledger
+// accepts, and the tool that writes one offers exactly them (`src/task-tools.mjs`, `finish`).
+//
+//   * `go`            - the reviewed commit is acceptable as it stands;
+//   * `go_with_nits`  - acceptable, with remarks that need not hold up the merge;
+//   * `no_go`         - not acceptable: something must change before this commit is taken.
+//
+// `unstated` is the fallback and is never asked for: a review that finished before this column existed, a review whose
+// reviewer said nothing, and any value this build does not recognise all read as it. That is what makes the column
+// additive in both directions - a legacy row answers a group-by, and an unknown stored value cannot be mistaken for a
+// verdict somebody gave.
+export const REVIEW_VERDICTS = Object.freeze(['go', 'go_with_nits', 'no_go']);
+export const REVIEW_VERDICT_UNSTATED = 'unstated';
+const reviewVerdict = value => (REVIEW_VERDICTS.includes(value) ? value : REVIEW_VERDICT_UNSTATED);
+// A verdict that arrives from a caller must be one of the three: an unrecognised value is refused rather than stored, so a
+// typo cannot become a fourth category. Absence is not an error - it is recorded as `unstated` for a review.
+const verdictIn = value => {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (!REVIEW_VERDICTS.includes(value)) throw bad(400, `A review verdict must be one of ${REVIEW_VERDICTS.join(', ')}`);
+  return value;
+};
+// The review's identity, keyed on the source Task and the exact commit it handed off. Both halves are recorded on the row
+// when the review is created - before any dispatch, and never re-read from the source afterwards - so a later move of the
+// branch cannot make two reviews of one commit look like reviews of two, and a second request for the same pair can be
+// answered from the ledger instead of becoming a run nobody can tell apart from the first.
+const reviewKey = review => {
+  const sourceTaskId = typeof review?.sourceTaskId === 'string' ? review.sourceTaskId : undefined;
+  const commit = typeof review?.commit === 'string' ? review.commit : undefined;
+  if (sourceTaskId === undefined || !/^[0-9a-f]{40,64}$/.test(commit ?? '')) return undefined;
+  return { sourceTaskId, commit };
+};
 // How many child ids one roll-up row names before it says how many it left out. The row is a bounded record of what a
 // terminal parent left behind, never a copy of its children.
 const ROLLUP_IDS = 12;
@@ -145,6 +177,10 @@ export function taskView(row, now = Date.now()) {
     ...(row.blueprint_id && { blueprint: { id: row.blueprint_id, revision: row.blueprint_revision } }),
     ...(row.profile_snapshot && { profile: (() => { const profile = JSON.parse(row.profile_snapshot); return { id: profile.id, model: profile.model, ...(profile.thinkingLevel && { thinkingLevel: profile.thinkingLevel }) }; })() }),
     ...(row.review_snapshot && { review: JSON.parse(row.review_snapshot) }),
+    // The reviewer's verdict on the reviewed commit. A finished review that stated none reads `unstated`, and so does a
+    // value this build does not recognise: the field is a closed set, and anything outside it is "no verdict", never a
+    // verdict somebody might have given.
+    ...(row.review_verdict && { reviewVerdict: reviewVerdict(row.review_verdict) }),
     ...(row.handoff_evidence && { handoff: JSON.parse(row.handoff_evidence) }),
     ...(row.finish_accepted_at && { finish: { acceptedAt: row.finish_accepted_at, summary: row.finish_summary ?? null } }),
     ...(row.blocked_reason && { blocked: row.blocked_reason }),
@@ -234,6 +270,14 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       handoff_evidence TEXT,
       blocked_reason TEXT,
       review_snapshot TEXT,
+      -- A review Task's identity by value: the source Task it reviews and the commit that source handed off, both frozen
+      -- at creation. Null on every non-review row, and on a review written before this column existed until the open-time
+      -- backfill fills it in from the binding it already stores.
+      review_source_id TEXT,
+      review_commit TEXT,
+      -- The reviewer's verdict, from the closed set above. Null means "no verdict recorded yet"; a finished review that
+      -- said nothing stores unstated, so a read never has to guess between the two.
+      review_verdict TEXT,
       requires_pr INTEGER NOT NULL DEFAULT 0,
       not_before INTEGER NOT NULL DEFAULT 0,
       execution_id TEXT,
@@ -458,6 +502,9 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       // record of state for a chat line. Nullable and additive: every row that is not a rolled-up parent reads NULL.
       ['rollup', 'TEXT'],
       ['review_snapshot', 'TEXT'],
+      ['review_source_id', 'TEXT'],
+      ['review_commit', 'TEXT'],
+      ['review_verdict', 'TEXT'],
       ['requires_pr', 'INTEGER NOT NULL DEFAULT 0'],
       // The FIFO parent event a child wait froze when it woke. Null until a wake selects one; a later wake overwrites it
       // only when a genuinely newer wait wakes, which is what keeps a retry on the same event identity.
@@ -469,6 +516,21 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     // conversation belongs to at most one Task; the partial unique index is what makes a duplicate binding impossible even
     // if two claims raced, and NULLs (legacy rows, Tasks not yet bound) are not in it.
     db.exec('CREATE INDEX IF NOT EXISTS task_ledger_parent_session ON task_ledger(parent_session_id) WHERE parent_session_id IS NOT NULL');
+    // The review identity is read on every review create, so it is indexed, and the index is partial: a row that is not a
+    // review is never in it.
+    db.exec('CREATE INDEX IF NOT EXISTS task_ledger_review_key ON task_ledger(review_source_id, review_commit) WHERE review_source_id IS NOT NULL');
+    // The open-time backfill of the review identity. A review written by an earlier build already stores its binding in
+    // `review_snapshot`; the two key columns are filled from it once, so dedupe covers the reviews that exist before this
+    // build too - otherwise the first duplicate created after an upgrade would look like the first review of that commit.
+    // It only ever fills a NULL column, it never refuses, re-states or removes a row, and a binding that is not valid JSON
+    // (nothing in this tree writes one) is left alone: such a row keeps no key and therefore blocks nothing.
+    db.exec(`UPDATE task_ledger SET
+        review_source_id = json_extract(review_snapshot, '$.sourceTaskId'),
+        review_commit = json_extract(review_snapshot, '$.commit')
+      WHERE review_snapshot IS NOT NULL AND json_valid(review_snapshot)
+        AND json_type(review_snapshot, '$.sourceTaskId') = 'text'
+        AND json_type(review_snapshot, '$.commit') = 'text'
+        AND (review_source_id IS NULL OR review_commit IS NULL)`);
     db.exec('CREATE UNIQUE INDEX IF NOT EXISTS task_ledger_task_session ON task_ledger(task_session_id) WHERE task_session_id IS NOT NULL');
     if (!eventColumns.has('submission_id')) db.exec('ALTER TABLE task_events ADD COLUMN submission_id TEXT');
     // -1 is migration debt, not a delivery decision. Startup backfills these rows from Pi before accepting new turns.
@@ -534,6 +596,10 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
   // The roll-up is written once per parent row, by whichever path reached the terminal state first. The write is
   // conditional on the column still being NULL, so two paths racing in one file cannot produce a second record.
   const writeRollupRow = db.prepare('UPDATE task_ledger SET rollup=? WHERE id=? AND rollup IS NULL');
+  // Every review of one (source Task, commit), oldest first. It reads the two key columns rather than the JSON binding: the
+  // key is what a create compares, and the backfill at open gives every review written by an earlier build those columns.
+  const existingReviews = db.prepare(`SELECT id, status, review_verdict FROM task_ledger
+    WHERE scope=? AND review_source_id=? AND review_commit=? ORDER BY created_at, rowid`);
   // The orphans read: a still-live child of a parent that ended without it. The parent's own outcome event is the anchor
   // for "how long has this child outlived its parent", because a terminal row's `updated_at` keeps moving (a discharged
   // abort stamps it), while the outcome event is written once, in the transaction that ended the parent.
@@ -648,11 +714,16 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
   // A roll-up is deliberately not an event: it is a column on the parent's own row (`task_ledger.rollup`), because a
   // `task_events` row is a chat line to every reader of that table - including a build older than this one, which would
   // show it as a notice after a rollback.
-  // The model's selection excludes both shapes and the steering audit; the owner's own read excludes the descendant's
-  // housekeeping and the steering audit. Both are `NOT (...)` over predicates that are false for an event with no ledger
-  // row, so a row whose Task vanished reads as it did.
-  const selectableNotice = (event, task) => `NOT (${steerAudit(event)} OR ${descendantHousekeeping(event, task)} OR ${conversationOutcome(event, task)})`;
-  const ownerNotice = (event, task) => `NOT (${steerAudit(event)} OR ${descendantHousekeeping(event, task)})`;
+  // A **review record** is an event written to be read as state, not as a chat line: a review refusal, or the fact that a
+  // deliberate re-review superseded one. It is read by the Tasks view and by an aggregate query, like the roll-up, so it is
+  // excluded here and spends no notice line in the conversation whose turn it is; the outcome event of the Task that ended
+  // is still the notice that turn carries.
+  const reviewRecord = event => `${event}.kind = 'review'`;
+  // The model's selection excludes every shape above and the steering audit; the owner's own read excludes the descendant's
+  // housekeeping, the review record and the steering audit. All are `NOT (...)` over predicates that are false for an event
+  // with no ledger row, so a row whose Task vanished reads as it did.
+  const selectableNotice = (event, task) => `NOT (${steerAudit(event)} OR ${reviewRecord(event)} OR ${descendantHousekeeping(event, task)} OR ${conversationOutcome(event, task)})`;
+  const ownerNotice = (event, task) => `NOT (${steerAudit(event)} OR ${reviewRecord(event)} OR ${descendantHousekeeping(event, task)})`;
 
   // The Conversation-outcome reads. A *root* Task is one the owner asked for directly in a Conversation: its
   // `parent_session_id` names that Conversation, so no ledger row binds the identifier as a Task session. A child names its
@@ -990,6 +1061,26 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     // Conditional on the column being NULL: the first path to reach the terminal state writes the record, and a second
     // one in the same transaction leaves it alone.
     return writeRollupRow.run(JSON.stringify(recorded), task.id).changes === 1 ? recorded : undefined;
+  }
+
+  // A refused review leaves no row - a duplicate request must not become a run - so the only place the ledger can show the
+  // decision is a `review` record on the source Task whose commit was refused. It is written after the refusing
+  // transaction rolled back, in its own transaction, and it is best effort: the refusal is already the caller's answer, and
+  // failing to write the record must never turn into a different error than the one the caller earned. The text is one
+  // bounded sentence: the commit, the Task that already holds the key, and the reason - no titles, no review prose.
+  function recordReviewRefusal(decision, now) {
+    try {
+      transaction(() => {
+        const source = scoped.get(decision.sourceTaskId, decision.scope);
+        if (!source) return;
+        const existing = decision.existingVerdict !== undefined && decision.existingVerdict !== REVIEW_VERDICT_UNSTATED
+          ? ` with the verdict ${decision.existingVerdict}` : '';
+        const text = decision.reason === 'in_flight'
+          ? `A second review of ${decision.commit} was refused: Task ${decision.existingTaskId} is ${decision.existingStatus} and already reviews that commit.`
+          : `A second review of ${decision.commit} was refused: Task ${decision.existingTaskId} already reviewed that commit${existing}. A re-review must be asked for explicitly.`;
+        addEvent.run(source.id, decision.scope, 'review', text, iso(now));
+      });
+    } catch { /* the refusal stands whether or not its record could be written */ }
   }
 
   function settleIn({ taskId, executionId, outcome, summary, deliveredItems = [], key, submissionId, now, settledBy, failureCode, cooldown, probe }) {
@@ -1366,77 +1457,138 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     // against the parent row rather than believing it. Everything a child would inherit is then taken from that row.
     create({ owner, agent, scope, originTurnId, title, input, blueprint, blueprintSnapshot, profile, review,
       requiresPr = false, finishRequired = true, notBefore = 0, key, now = Date.now(), parentSessionId, parentExecution }) {
-      return transaction(() => {
-        const parentSession = sessionIdentity(parentSessionId);
-        if (parentSessionId !== undefined && parentSessionId !== null && parentSession === undefined) {
-          throw bad(400, 'A parent session id cannot be empty');
-        }
-        const replayed = createReceipt(key, parentSession, parentExecution);
-        if (replayed) return replayed;
-        if (parentExecution !== undefined) {
-          const parentTaskId = typeof parentExecution === 'object' && parentExecution !== null && typeof parentExecution.taskId === 'string'
-            ? parentExecution.taskId : undefined;
-          if (!parentTaskId) throw bad(400, 'A parent execution requires the parent Task id');
-          if (parentSession === undefined) throw bad(409, 'A child Task requires the session of its parent Task');
-          // The session is the relation; the supplied task id only names the row that relation must already have.
-          const parent = taskBySession.get(parentSession);
-          if (!parent || parent.id !== parentTaskId) throw bad(409, 'The parent Task execution is not current');
-          if (parent.scope !== scope || parent.owner !== owner || parent.agent !== agent) {
-            throw bad(409, 'The parent Task belongs to a different owner or scope');
+      // A refused review is still a decision the ledger should be able to show, and the refusal itself rolls back the
+      // transaction that made it: nothing was written, which is the point - a duplicate must not become a run. The fields
+      // to record are captured here and written by one more transaction in the catch below, so the *rule* and the *record
+      // of the rule firing* both live in this method instead of depending on a caller to remember.
+      let refusal;
+      try {
+        return transaction(() => {
+          const parentSession = sessionIdentity(parentSessionId);
+          if (parentSessionId !== undefined && parentSessionId !== null && parentSession === undefined) {
+            throw bad(400, 'A parent session id cannot be empty');
           }
-          // The exact fence: the named execution must be the running one, it must still be the submission it admitted, and
-          // a finishing or finished parent may not start new work.
-          let fencedParent;
-          try { fencedParent = fenced(parent.id, parentExecution.executionId); }
-          catch { throw bad(409, 'The parent Task execution is not current'); }
-          try { submissionFence(fencedParent, parentExecution.submissionId); }
-          catch { throw bad(409, 'The parent Task execution is not current'); }
-          if (fencedParent.finish_accepted_at) throw bad(409, 'The parent Task has already finished');
-          // Only a Task whose pinned Blueprint is the orchestrator may start another Task, and an orchestrator is never the
-          // child: delegation cannot deepen into a chain nobody asked for.
-          if (pinnedSnapshot(fencedParent.blueprint_snapshot)?.orchestrator !== true) {
-            throw bad(409, 'Only an orchestrator Task can create a child Task');
+          const replayed = createReceipt(key, parentSession, parentExecution);
+          if (replayed) return replayed;
+
+          if (parentExecution !== undefined) {
+            const parentTaskId = typeof parentExecution === 'object' && parentExecution !== null && typeof parentExecution.taskId === 'string'
+              ? parentExecution.taskId : undefined;
+            if (!parentTaskId) throw bad(400, 'A parent execution requires the parent Task id');
+            if (parentSession === undefined) throw bad(409, 'A child Task requires the session of its parent Task');
+            // The session is the relation; the supplied task id only names the row that relation must already have.
+            const parent = taskBySession.get(parentSession);
+            if (!parent || parent.id !== parentTaskId) throw bad(409, 'The parent Task execution is not current');
+            if (parent.scope !== scope || parent.owner !== owner || parent.agent !== agent) {
+              throw bad(409, 'The parent Task belongs to a different owner or scope');
+            }
+            // The exact fence: the named execution must be the running one, it must still be the submission it admitted, and
+            // a finishing or finished parent may not start new work.
+            let fencedParent;
+            try { fencedParent = fenced(parent.id, parentExecution.executionId); }
+            catch { throw bad(409, 'The parent Task execution is not current'); }
+            try { submissionFence(fencedParent, parentExecution.submissionId); }
+            catch { throw bad(409, 'The parent Task execution is not current'); }
+            if (fencedParent.finish_accepted_at) throw bad(409, 'The parent Task has already finished');
+            // Only a Task whose pinned Blueprint is the orchestrator may start another Task, and an orchestrator is never the
+            // child: delegation cannot deepen into a chain nobody asked for.
+            if (pinnedSnapshot(fencedParent.blueprint_snapshot)?.orchestrator !== true) {
+              throw bad(409, 'Only an orchestrator Task can create a child Task');
+            }
+            if (blueprintSnapshot?.orchestrator === true) throw bad(409, 'A Task cannot create another orchestrator Task');
+            // The child's recorded origin is the parent's, not whatever the caller supplied: the origin is a ledger fact.
+            originTurnId = fencedParent.origin_turn_id;
+          } else if (parentSession !== undefined && taskBySession.get(parentSession)) {
+            // A Task's own conversation is not a Conversation: creating from it without its execution identity is exactly the
+            // spoof this refuses.
+            throw bad(409, 'A session that belongs to a Task can only create a child Task with its execution identity');
           }
-          if (blueprintSnapshot?.orchestrator === true) throw bad(409, 'A Task cannot create another orchestrator Task');
-          // The child's recorded origin is the parent's, not whatever the caller supplied: the origin is a ledger fact.
-          originTurnId = fencedParent.origin_turn_id;
-        } else if (parentSession !== undefined && taskBySession.get(parentSession)) {
-          // A Task's own conversation is not a Conversation: creating from it without its execution identity is exactly the
-          // spoof this refuses.
-          throw bad(409, 'A session that belongs to a Task can only create a child Task with its execution identity');
-        }
-        // The fan-out cap, checked inside this transaction so two creates in one turn cannot both pass it: BEGIN IMMEDIATE
-        // is held from before the count to after the insert. It applies to a *child* (a verified parent execution), never to
-        // a root Task of a Conversation - a Conversation's own Tasks are not one Task's fan-out - and it counts only
-        // `queued|running` children, so a child parked on a person's answer does not hold the parent's room.
-        if (parentExecution !== undefined) {
-          const active = Number(activeChildren.get(scope, parentSession)?.count ?? 0);
-          if (active >= maxActiveChildren) {
-            throw Object.assign(
-              bad(409, `This Task already has ${active} child Task${active === 1 ? '' : 's'} queued or running, and the fan-out limit is ${maxActiveChildren}`),
-              { code: 'fan_out_cap', active, limit: maxActiveChildren },
-            );
+          // The fan-out cap, checked inside this transaction so two creates in one turn cannot both pass it: BEGIN IMMEDIATE
+          // is held from before the count to after the insert. It applies to a *child* (a verified parent execution), never to
+          // a root Task of a Conversation - a Conversation's own Tasks are not one Task's fan-out - and it counts only
+          // `queued|running` children, so a child parked on a person's answer does not hold the parent's room.
+          if (parentExecution !== undefined) {
+            const active = Number(activeChildren.get(scope, parentSession)?.count ?? 0);
+            if (active >= maxActiveChildren) {
+              throw Object.assign(
+                bad(409, `This Task already has ${active} child Task${active === 1 ? '' : 's'} queued or running, and the fan-out limit is ${maxActiveChildren}`),
+                { code: 'fan_out_cap', active, limit: maxActiveChildren },
+              );
+            }
           }
-        }
-        const id = newId();
-        const createdAt = iso(now);
-        db.prepare(`INSERT INTO task_ledger(id,scope,owner,agent,origin_turn_id,title,input,parent_session_id,blueprint_id,blueprint_revision,
-          blueprint_snapshot,profile_snapshot,review_snapshot,requires_pr,status,finish_required,not_before,execution_kind,created_at,updated_at)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'queued', ?, ?, 'start', ?, ?)`)
-          .run(id, scope, owner, agent, originTurnId, plain(title, MAX_TITLE), plain(input, MAX_INPUT), parentSession ?? null,
-            blueprint?.id ?? null, blueprint?.revision ?? null,
-            blueprintSnapshot === undefined ? null : JSON.stringify(blueprintSnapshot),
-            profile === undefined ? null : JSON.stringify(profile),
-            review === undefined ? null : JSON.stringify(review), requiresPr ? 1 : 0,
-            finishRequired ? 1 : 0, notBefore, createdAt, createdAt);
-        const view = taskView(row.get(id), now);
-        // A new Task is a visible change of the owner's list and counts, whether it is a root or a child. `create` is the
-        // only place a row appears, so it is the only place this topic moves on creation - a replayed operation key returned
-        // above and bumps nothing.
-        publisher.bump(owner, TASKS_TOPIC);
-        if (key) remember(key, id, 'create', view, now);
-        return view;
-      });
+          // The review's identity, keyed on (source Task, commit), and the dedupe that uses it. It sits here, inside the
+          // transaction that would write the row, and not only in the tool that asks: the ledger is the single writer, so a
+          // rule kept here cannot be bypassed by another caller, and two creates that race are serialised by the immediate
+          // transaction - the second sees the first row and is refused, so one (source, commit) yields one live run.
+          //
+          // Three outcomes, and no fourth: an in-flight review of the key refuses a second request always (the first has
+          // not answered yet, so a second reviewer would duplicate work and report), a finished review refuses it unless
+          // the caller asked for an explicit re-review, which is a distinct and named intent and is stamped on the row with
+          // the review it supersedes, and a key whose earlier reviews all ended `failed` or `cancelled` is free to run
+          // again - a mechanical failure is not an opinion about the commit, and most of the measured re-runs were exactly
+          // that (`PROPOSAL.md` F4).
+          const identity = reviewKey(review);
+          let rereviewOf;
+          if (identity !== undefined) {
+            const existing = existingReviews.all(scope, identity.sourceTaskId, identity.commit);
+            const inFlight = existing.find(row => !TERMINAL.has(row.status));
+            if (inFlight) {
+              refusal = {
+                scope, sourceTaskId: identity.sourceTaskId, commit: identity.commit, decision: 'refused',
+                reason: 'in_flight', existingTaskId: inFlight.id, existingStatus: inFlight.status,
+              };
+              throw Object.assign(
+                bad(409, `Task ${inFlight.id} is already reviewing that commit and has not finished`),
+                { code: 'review_exists', reason: 'in_flight', existing: inFlight.id, existingStatus: inFlight.status },
+              );
+            }
+            const decided = existing.find(row => row.status === 'done');
+            if (decided && review?.rereview !== true) {
+              const verdict = decided.review_verdict ? reviewVerdict(decided.review_verdict) : undefined;
+              refusal = {
+                scope, sourceTaskId: identity.sourceTaskId, commit: identity.commit, decision: 'refused',
+                reason: 'reviewed', existingTaskId: decided.id, existingStatus: decided.status, existingVerdict: verdict,
+              };
+              throw Object.assign(
+                bad(409, `Task ${decided.id} already reviewed that commit${verdict !== undefined && verdict !== REVIEW_VERDICT_UNSTATED ? ` with the verdict ${verdict}` : ''}`),
+                { code: 'review_exists', reason: 'reviewed', existing: decided.id, existingStatus: decided.status, existingVerdict: verdict },
+              );
+            }
+            // An explicit re-review is stamped with the review it supersedes - by the ledger, from the row it found, never
+            // by the caller - so a re-review can never be mistaken for a first review of that commit.
+            if (decided) rereviewOf = decided.id;
+          }
+          const id = newId();
+          const createdAt = iso(now);
+          db.prepare(`INSERT INTO task_ledger(id,scope,owner,agent,origin_turn_id,title,input,parent_session_id,blueprint_id,blueprint_revision,
+            blueprint_snapshot,profile_snapshot,review_snapshot,review_source_id,review_commit,requires_pr,status,finish_required,not_before,execution_kind,created_at,updated_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'queued', ?, ?, 'start', ?, ?)`)
+            .run(id, scope, owner, agent, originTurnId, plain(title, MAX_TITLE), plain(input, MAX_INPUT), parentSession ?? null,
+              blueprint?.id ?? null, blueprint?.revision ?? null,
+              blueprintSnapshot === undefined ? null : JSON.stringify(blueprintSnapshot),
+              profile === undefined ? null : JSON.stringify(profile),
+              review === undefined ? null : JSON.stringify(rereviewOf === undefined ? review : { ...review, rereviewOf }),
+              identity?.sourceTaskId ?? null, identity?.commit ?? null, requiresPr ? 1 : 0,
+              finishRequired ? 1 : 0, notBefore, createdAt, createdAt);
+          // A re-review is a decision about the *source* Task's commit, so it is recorded on the source row, in the same
+          // transaction as the run it authorised: a `review` ledger record, never a notice (see `reviewRecord`). A first
+          // review of a commit needs no such row - the review's own Task row is the record.
+          if (rereviewOf !== undefined) {
+            addEvent.run(identity.sourceTaskId, scope, 'review',
+              `A deliberate re-review of ${identity.commit} was created as Task ${id}, superseding Task ${rereviewOf}.`, createdAt);
+          }
+          const view = taskView(row.get(id), now);
+          // A new Task is a visible change of the owner's list and counts, whether it is a root or a child. `create` is the
+          // only place a row appears, so it is the only place this topic moves on creation - a replayed operation key returned
+          // above and bumps nothing.
+          publisher.bump(owner, TASKS_TOPIC);
+          if (key) remember(key, id, 'create', view, now);
+          return view;
+        });
+      } catch (error) {
+        if (refusal !== undefined) recordReviewRefusal(refusal, now);
+        throw error;
+      }
     },
 
     // The create a replayed tool call already made. A model tool marked `replay: 'safe'` runs again after a restart with the
@@ -2113,7 +2265,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     // The child's explicit finish, recorded before it reports the outcome. Replaying the same finish returns the same
     // receipt; a finish from an older or stale execution is refused. Acceptance does not settle the Task: the child's final
     // turn still has to end, and only `settle` records the terminal outcome.
-    acceptFinish({ taskId, executionId, summary, evidence, key, submissionId, now = Date.now() }) {
+    acceptFinish({ taskId, executionId, summary, evidence, verdict, key, submissionId, now = Date.now() }) {
       return transaction(() => {
         const previous = receipt(key, taskId, 'finish');
         if (previous) return previous;
@@ -2126,6 +2278,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         // different operation key, so a lost acknowledgement is recoverable from authoritative state.
         if (task.finish_accepted_at) {
           return { accepted: true, replay: true, summary: task.finish_summary ?? null,
+            ...(task.review_verdict && { verdict: reviewVerdict(task.review_verdict) }),
             ...(task.handoff_evidence && { evidence: JSON.parse(task.handoff_evidence) }) };
         }
         // A Task is not finished while work it started is still running: the parent's summary would otherwise describe an
@@ -2155,12 +2308,20 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
             throw bad(409, error.message);
           }
         }
-        db.prepare(`UPDATE task_ledger SET finish_accepted_at=?, finish_summary=?, handoff_evidence=?, blocked_reason=NULL,
-          next_at=0, execution_kind='start', resume_item_id=NULL, updated_at=? WHERE id=?`)
-          .run(iso(now), plain(summary, MAX_SUMMARY), evidence === undefined ? null : JSON.stringify(evidence), iso(now), taskId);
+        // The reviewer's verdict, when this Task is a review: recorded from the finish's own evidence, from the closed set
+        // above, and `unstated` when none was stated. A review that finished before this column existed is not retro-
+        // reviewed and not refused: it simply reads `unstated`, which is why the value is a fallback rather than a gate.
+        // Only a row that carries a review binding has a verdict at all - a Task that is not a review leaves the column
+        // NULL whatever its finish said.
+        const reviewed = pinnedSnapshot(task.review_snapshot) !== undefined;
+        const recordedVerdict = reviewed ? (verdictIn(verdict) ?? REVIEW_VERDICT_UNSTATED) : null;
+        db.prepare(`UPDATE task_ledger SET finish_accepted_at=?, finish_summary=?, handoff_evidence=?, review_verdict=COALESCE(?, review_verdict),
+          blocked_reason=NULL, next_at=0, execution_kind='start', resume_item_id=NULL, updated_at=? WHERE id=?`)
+          .run(iso(now), plain(summary, MAX_SUMMARY), evidence === undefined ? null : JSON.stringify(evidence), recordedVerdict, iso(now), taskId);
         // The accepted finish is a visible boundary of the Task's own state (a replay returned above, and bumps nothing).
         publisher.bump(task.owner, TASKS_TOPIC);
-        return remember(key, taskId, 'finish', { accepted: true, ...(evidence && { evidence }) }, now);
+        return remember(key, taskId, 'finish',
+          { accepted: true, ...(recordedVerdict && { verdict: recordedVerdict }), ...(evidence && { evidence }) }, now);
       });
     },
 
