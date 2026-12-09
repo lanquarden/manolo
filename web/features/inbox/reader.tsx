@@ -133,8 +133,9 @@ export function InboxReader({
 
   // A link to a row behind the Resolved group opens that group - it has to, or the row it names is not on the screen it
   // named - but only once, and only as the disclosure's own state: the owner can close the group again, and it stays closed.
-  // The earlier `resolvedExpanded || linkedResolved` made the open a *derivation* of the link, so the `<details>` element was
-  // re-opened on the next render and the toggle the owner pressed was undone - DOM and state drifting apart.
+  // The earlier `resolvedExpanded || linkedResolved` made the open a *derivation* of the link, so it was re-applied whenever the
+  // element remounted - a phone unmounts the queue while a row is read - and a group the owner had already closed came back,
+  // with the DOM and the state drifting apart.
   const forcedResolved = useRef(false);
   useEffect(() => {
     if (forcedResolved.current || !linkedResolved) return;
