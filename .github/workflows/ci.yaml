@@ -69,6 +69,10 @@ jobs:
         run: |
           npm --prefix web run build
           MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test --test-timeout=120000 test/next-workspace.test.mjs
+          # The Tasks hierarchy and the report card: the loaded children nested under the parent the page verifies, a
+          # keyboard-operable disclosure whose choice survives a refresh, the ancestor and "parent not in this view" paths a
+          # filter can leave behind, and the Inbox deep link a report card carries - at 1280 and at 420.
+          MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test --test-timeout=180000 test/tasks-hierarchy-browser.test.mjs
           # The built workspace opens a Markdown report from the real worker through the relay and records an anchored review.
           MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test --test-timeout=180000 test/inbox-body-relay.test.mjs
           # The built workspace is driven by the freshness stream: zero routine list/count/Inbox reads while it is healthy,
