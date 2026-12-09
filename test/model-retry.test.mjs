@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createAssistantMessageEventStream, fauxAssistantMessage, isRetryableAssistantError } from '@earendil-works/pi-ai';
-import { classifyGenerationFailure, GENERATION_RETRY_POLICY, retryableInterruptionMessage, withRetryableInterruptions } from '../src/model-retry.mjs';
+import {
+  classifyGenerationFailure, cooldownUntil, cooldownUntilFrom, coolsProfile, GENERATION_RETRY_POLICY,
+  MAX_QUOTA_COOLDOWN_MS, MIN_QUOTA_COOLDOWN_MS, QUOTA_COOLDOWN_MS, retryableInterruptionMessage, withRetryableInterruptions,
+} from '../src/model-retry.mjs';
 
 // The classification one failed generation gets, and the one thing this worker adds to it: the gateway wording pi-ai's
 // own list cannot know is annotated, so Pi's existing durable retry decides the attempt - and nothing else does. Every
@@ -29,6 +32,20 @@ test('a failure is classified once, by what it says and before what Pi thinks', 
     'GoUsageLimitError: free tier exhausted', 'quota exceeded for this billing period']) {
     assert.equal(classifyGenerationFailure(text).kind, 'quota_exhausted', text);
   }
+  // The provider saying the model itself is in a cooldown is its own kind: the same admission decision as an exhausted
+  // quota (skip the profile), a different remedy (wait, rather than buy). It is matched narrowly, so the two messages that
+  // mean *load* stay transient - they clear inside Pi's backoff, and cooling a profile for them would pause work on a
+  // throttle.
+  for (const text of ['429 model_cooldown: try later', 'the model is in cooldown', 'the upstream is cooling down until 12:00',
+    'cooldown until 2026-12-09T20:00:00Z', 'model-cooldown (40s)']) {
+    assert.equal(classifyGenerationFailure(text).kind, 'capacity_cooldown', text);
+  }
+  for (const text of ['429 Too Many Requests: rate limit exceeded, retry after 1s', '429 Too Many Requests: the model is at capacity']) {
+    assert.equal(classifyGenerationFailure(text).kind, 'transient', text);
+  }
+  // Exactly two kinds are an admission fact, and both of them are.
+  assert.deepEqual(['quota_exhausted', 'capacity_cooldown', 'transient', 'permanent', 'unknown'].filter(coolsProfile),
+    ['quota_exhausted', 'capacity_cooldown']);
   // Neither is a failure repeating cannot change.
   for (const text of ['401 Unauthorized: invalid api key', 'permission denied for this model', 'model_not_found',
     'context window exceeded', '400: content_filter']) {
@@ -42,6 +59,24 @@ test('a failure is classified once, by what it says and before what Pi thinks', 
 
 test('the retry policy is written down, so a dependency default cannot change it quietly', () => {
   assert.deepEqual({ ...GENERATION_RETRY_POLICY }, { enabled: true, maxRetries: 3, baseDelayMs: 2_000, maxAgentDelayMs: 60_000 });
+});
+
+test('a cooldown is the instant the provider named, the standing default when it named none, and never a minute short', () => {
+  const now = 1_700_000_000_000;
+  // What a provider actually says when it says anything: an ISO instant, a reset epoch, or seconds to wait.
+  assert.equal(cooldownUntilFrom('cooling down until 2026-12-09T20:00:00Z', now), Date.parse('2026-12-09T20:00:00Z'));
+  assert.equal(cooldownUntilFrom('reset at 1700003600', now), now + 3_600_000, 'epoch seconds are seconds');
+  assert.equal(cooldownUntilFrom('reset at 1700003600000', now), now + 3_600_000, 'and epoch milliseconds are not');
+  assert.equal(cooldownUntilFrom('retry after 90s', now), now + 90_000);
+  // Nothing usable named: no deadline is invented from an unrelated number.
+  assert.equal(cooldownUntilFrom('model_cooldown', now), undefined);
+  assert.equal(cooldownUntilFrom('', now), undefined);
+  assert.equal(cooldownUntil(undefined, now), now + QUOTA_COOLDOWN_MS);
+  // The floor: a confirmed exhaustion is never shorter than a minute, whatever the text says - the Retry-After on such a
+  // message is throttle wording, not a reset.
+  assert.equal(cooldownUntil('429 insufficient_quota, retry after 1s', now), now + MIN_QUOTA_COOLDOWN_MS);
+  // The ceiling is the ledger's, and it holds whatever the text named.
+  assert.ok(MAX_QUOTA_COOLDOWN_MS >= QUOTA_COOLDOWN_MS);
 });
 
 test('only the gateway sentence pi-ai cannot know is annotated, and doing it twice changes nothing', () => {

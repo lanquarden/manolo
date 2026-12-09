@@ -52,6 +52,11 @@ export async function createTaskPod(t, {
   // The worker's own secret redaction, which every projection in the pod takes as an argument. It is identity here unless a
   // test needs a pod that really redacts something, and it is passed through unchanged so a test cannot drift from it.
   redact = text => text,
+  // The catalog and the named model profiles the pod resolves a pinned assignment against. Empty by default, which is what a
+  // pod that pins nothing needs; a test that dispatches an assignment pinned to a profile supplies the profile and the
+  // `getModel` catalog a real worker would answer with, so the resolution under test is the pod's own and not a stub.
+  models,
+  profiles = new Map(),
 } = {}) {
   const dir = ledger === 'file' ? await mkdtemp(join(tmpdir(), 'manolo-task-pod-')) : undefined;
   const path = dir ? join(dir, 'tasks.sqlite') : ':memory:';
@@ -196,7 +201,7 @@ export async function createTaskPod(t, {
   function open() {
     store = openTaskStore(ledger === 'file' ? new DatabaseSync(path) : new DatabaseSync(':memory:'));
     tasks = installTasks(createRegistry(), {
-      store, cfg: { agentId: 'agent' }, redact, now: () => clock.now, Turns, parentEvents,
+      store, cfg: { agentId: 'agent' }, redact, now: () => clock.now, Turns, parentEvents, models, profiles,
       scopeOfTurn: () => ({ owner: 'owner', scope }),
       scopeOfOwner: owner => ({ owner, scope }),
       taskGit: {
