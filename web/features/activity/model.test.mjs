@@ -204,7 +204,11 @@ test('thinking is the same line, with a labelled, bounded tail of the live reaso
   assert.equal(activity.tone, 'running');
   assert.equal(activity.summary, 'round 1');
   assert.match(activity.thinking?.text ?? '', /read the file first/);
-  // The provenance is on the trace itself: no Manolo store persists reasoning, so it is live text and nothing more.
+  // The provenance is on the trace itself, and it is the claim that is true: the reasoning *is* saved (Pi Durable commits
+  // the generation's partial into the conversation's own document, and the assistant entry keeps it), so the label may not
+  // say otherwise - what it may say is that this transcript, the one the reader can reopen, does not carry it.
+  assert.equal(THINKING_LABEL, 'thinking · live, not in this transcript');
+  assert.doesNotMatch(THINKING_LABEL, /not saved/, 'the reasoning is persisted; the label may not claim it is not');
   assert.equal(activity.thinking?.label, THINKING_LABEL);
   assert.equal(activity.thinking?.live, true);
   assert.equal(activity.thinking?.truncated, false);
@@ -216,7 +220,8 @@ test('thinking is the same line, with a labelled, bounded tail of the live reaso
   const tail = thinkingTail(long);
   assert.ok(tail);
   assert.equal(tail.truncated, true);
-  assert.ok(tail.text.length <= THINKING_TEXT_BUDGET + 1, `the retained thinking is ${tail.text.length} chars`);
+  // The budget is on the rendered text, marker included: 4,000 units, not 4,000 plus an ellipsis.
+  assert.ok(tail.text.length <= THINKING_TEXT_BUDGET, `the retained thinking is ${tail.text.length} chars`);
   assert.ok(tail.text.endsWith('NEWEST-DELTA'));
   assert.equal(tail.text.startsWith('…'), true);
   assert.equal(tail.label, THINKING_LABEL);
@@ -224,6 +229,22 @@ test('thinking is the same line, with a labelled, bounded tail of the live reaso
   assert.equal(thinkingTail('x'.repeat(THINKING_TEXT_BUDGET))?.truncated, false);
   assert.equal(thinkingTail('x'.repeat(THINKING_TEXT_BUDGET + 1))?.truncated, true);
   assert.equal(thinkingTail(undefined), undefined);
+
+  // A tail cut by UTF-16 units may not begin inside a surrogate pair: half an emoji renders as a replacement character, so
+  // the pair is dropped whole and the newest text still arrives intact.
+  const emoji = `${'😀'.repeat(3_000)}NEWEST-DELTA`;
+  const cut = thinkingTail(emoji);
+  assert.ok(cut);
+  assert.ok(cut.text.length <= THINKING_TEXT_BUDGET, `the emoji tail is ${cut.text.length} units`);
+  assert.ok(cut.text.endsWith('NEWEST-DELTA'));
+  assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(cut.text), false, 'a high surrogate was left without its pair');
+  assert.equal(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(cut.text), false, 'a low surrogate was left without its pair');
+
+  // A provider that has streamed nothing but whitespace has not produced reasoning: no trace, and no label claiming one.
+  assert.equal(thinkingTail('   \n\t '), undefined);
+  const blank = foldActivity({ status: 'pending', activity: 'running', live: { turns: 2, attempt: 0, thinking: '  \n ' } });
+  assert.notEqual(blank.label, 'Thinking');
+  assert.equal(blank.thinking, undefined);
 });
 
 test('a retry is a waiting line carrying the provider sentence, not a running one', () => {
@@ -301,6 +322,24 @@ test('a vanished live projection is a cleared round, and the last round follows 
   assert.equal(bounded.priorTools?.length, MAX_RETAINED_TOOLS);
   assert.equal(bounded.lastRound?.length, MAX_RETAINED_TOOLS);
   assert.equal(bounded.priorTools?.at(-1)?.output, `run ${MAX_RETAINED_TOOLS + 24}`);
+});
+
+// The rows budget is a property of the rendered view, not of either list: 200 retained calls plus the current round's 24 is
+// 224 rows, and that is what a page would hold. The newest rows are kept (the current round is the activity), and the list
+// says how many it is not showing instead of quietly starting in the middle of the turn.
+test('the rendered row list is bounded as a whole, keeps the newest rows and says what it dropped', () => {
+  const prior = Array.from({ length: MAX_RETAINED_TOOLS }, (_, index) => ({ ...read, status: 'ok', output: `retained ${index}` }));
+  const current = Array.from({ length: 24 }, (_, index) => ({ ...read, status: 'ok', output: `current ${index}` }));
+  const activity = foldActivity({ status: 'pending', activity: 'running', priorTools: prior, live: { turns: 2, attempt: 0, tools: current } });
+  assert.equal(activity.rows.length, MAX_RETAINED_TOOLS, `the view rendered ${activity.rows.length} rows`);
+  assert.equal(activity.droppedRows, 24);
+  // The last row is the newest call of the current round, and the first rendered row is the one after the dropped ones.
+  assert.equal(activity.rows.at(-1)?.detail?.output, 'current 23');
+  assert.equal(activity.rows[0]?.detail?.output, 'retained 24');
+  // Nothing dropped is nothing said.
+  const small = foldActivity({ status: 'pending', activity: 'running', live: { turns: 0, tools: current } });
+  assert.equal(small.rows.length, 24);
+  assert.equal(small.droppedRows, undefined);
 });
 
 test('a row keeps a settled call time and a running call clock, and hides a failure note only where it belongs', () => {

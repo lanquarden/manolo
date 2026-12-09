@@ -58,7 +58,7 @@ import { selectNotices, stampCarried } from './task-notices.mjs';
 import {
   taskUpdateContent, taskUpdateDestination, taskUpdateEntry, taskUpdateOutcome, taskUpdateRequestId,
 } from './task-update.mjs';
-import { toolActivity } from './live-tool-activity.mjs';
+import { liveStream, toolActivity } from './live-tool-activity.mjs';
 import { clip, toolTranscript } from './tool-transcript.mjs';
 import { conversationUsage, modelLabel, stepUsage, totalUsage } from './model-usage.mjs';
 import { GENERATION_RETRY_POLICY } from './model-retry.mjs';
@@ -147,22 +147,15 @@ const Turns = index('manolo.turns');
 class ConfigurationError extends Error {}
 
 
-// Streamed model output belongs to the turn; the tool projection is shared with running Tasks.
+// Streamed model output belongs to the turn; the tool projection is shared with running Tasks. The stream itself is the same
+// projection a Task's live read spreads (`liveStream`), so the answer is read from its start and the reasoning from its end
+// by one rule on both surfaces.
 async function liveTranscript(tx, live, redact) {
-  const content = live.generation?.message?.content ?? [];
-  const text = content.filter(block => block.type === 'text').map(block => block.text).join('');
-  const thinking = content.filter(block => block.type === 'thinking' && !block.redacted)
-    .map(block => block.thinking).join('');
-  const stream = await toolActivity(tx, live, redact) ?? {};
+  const stream = { ...liveStream(live, redact), ...(await toolActivity(tx, live, redact) ?? {}) };
   // After a tool round, explicitly clear its last running row even before the next model response streams.
   if (!stream.tools && live.run?.turns > 0) stream.tools = [];
-  if (text) stream.text = clip(redact(text), 16_000);
-  if (thinking) stream.thinking = clip(redact(thinking), 16_000);
   if (live.generation?.retry?.error) stream.retry = clip(redact(String(live.generation.retry.error)), 500);
-  if (Object.keys(stream).length === 0) return undefined;
-  if (Number.isSafeInteger(live.run?.turns)) stream.turns = live.run.turns;
-  if (Number.isSafeInteger(live.generation?.attempt)) stream.attempt = live.generation.attempt;
-  return stream;
+  return Object.keys(stream).length === 0 ? undefined : stream;
 }
 
 class RequestError extends Error {

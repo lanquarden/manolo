@@ -12,7 +12,7 @@
 // compact `↑ · ↓ · context` facts; the body deliberately does not repeat them.
 
 import { ChevronRight } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ToolActivity } from "@/components/tool-activity";
 import { ActivityLine } from "@/features/activity/line";
 import { foldActivity, nextToolHistory, type ToolHistory } from "@/features/activity/model";
@@ -73,6 +73,27 @@ export function TaskExecution({
 }) {
   const [open, setOpen] = useState(false);
   const [state, setState] = useState<ExecutionState>({ status: "closed" });
+  // Execution's own unfolded state, as the handler last saw it, and the element the scroll rule listens on. A row inside the
+  // line toggling also reaches this handler on this React version, and Execution has not changed state in that case; the
+  // scroll itself is a native listener on the element, which no nested disclosure's toggle can reach.
+  const unfolded = useRef(false);
+  // A callback ref, for the same reason the line keeps one: the element this rule listens on must be the one in the
+  // document, and React may replace it after mount without re-running an effect that captured the first node.
+  const detachUnfold = useRef<(() => void) | null>(null);
+  useEffect(() => () => {
+    detachUnfold.current?.();
+    detachUnfold.current = null;
+  }, []);
+  const scrollOnUnfold = useCallback((element: HTMLDetailsElement | null) => {
+    detachUnfold.current?.();
+    detachUnfold.current = null;
+    if (!element) return;
+    const onToggle = () => {
+      if (element.open) scrollEndSoon(element);
+    };
+    element.addEventListener("toggle", onToggle);
+    detachUnfold.current = () => element.removeEventListener("toggle", onToggle);
+  }, []);
   const running = task.status === "running";
   // A pane is not a page: the owner's tab selection survives a switch away, so the read asks about both. Hiding either
   // aborts the read in flight and disarms the tick.
@@ -144,12 +165,16 @@ export function TaskExecution({
     <details
       className="group/execution min-w-0 rounded-lg border bg-background"
       data-execution="true"
+      ref={scrollOnUnfold}
       onToggle={(event) => {
-        const next = event.currentTarget.open;
+        const details = event.currentTarget;
+        const next = details.open;
+        // Only a change of Execution's own state is this pane opening: a row inside the line toggling is the row's business.
+        if (next === unfolded.current) return;
+        unfolded.current = next;
         setOpen(next);
-        // Unfolding Execution shows the newest live content - the thinking tail, an output - scrolled to its end. The
+        // The panes of this pane are scrolled to their ends by the native listener above, when the browser opened it. The
         // summary keeps the focus the owner gave it: nothing here calls `focus()`.
-        if (next) scrollEndSoon(event.currentTarget);
         if (next) setState((current) => (current.status === "closed" ? { status: "loading" } : current));
       }}
       open={open}

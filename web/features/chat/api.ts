@@ -16,8 +16,10 @@ export const SETTINGS_PATH = "/api/chat/settings";
 export const POLL_INTERVAL_MS = 800;
 export const POLL_WINDOW_MS = 10 * 60_000;
 export const REQUEST_TIMEOUT_MS = 10_000;
-// The relay keeps more than this; the transcript shows the most recent turns, exactly as the legacy workspace does.
-export const HISTORY_LIMIT = 30;
+// The relay keeps more than this; the transcript shows the most recent turns, exactly as the legacy workspace does. Kept in
+// `./limits.ts` so the merge rules can be loaded by `node --test` without this file's client; re-exported here beside the
+// types that are read with it.
+export { HISTORY_LIMIT } from "./limits.ts";
 
 export type Session = {
   user: string;

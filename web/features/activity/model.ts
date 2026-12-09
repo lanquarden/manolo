@@ -10,8 +10,9 @@
 //     last call, never a bare "Running" that would read as a step backwards;
 //   - which calls are listed, in what order, and with what key info: a shell call's command, a read or write call's path,
 //     never the raw arguments JSON;
-//   - what a thinking trace may claim: the newest characters of the *live* reasoning and nothing else, because no Manolo
-//     store persists it. The label says so, and the retained text has a fixed budget so a long run cannot grow the DOM;
+//   - what a thinking trace may claim: the newest characters of the *live* reasoning and nothing else. The label says which
+//     transcript it is missing from, and the retained text has a fixed budget applied to what is rendered, so a long run
+//     cannot grow the DOM;
 //   - what the right-aligned usage may claim. A call count and a total time come from the tools the projection carries. A
 //     token count comes only from the aggregate the worker recorded for this turn when it settled - input and output, both
 //     or neither; when the turn reported none, the tokens are left out rather than guessed. Nothing here invents a number to
@@ -56,11 +57,12 @@ export type ActivityRow = {
   detail?: ActivityDetail;
 };
 
-// The live reasoning, as the line may show it. `live` is not decoration: thinking is the streamed generation's own content
-// and no Manolo store keeps it, so it exists only while that generation does. A reload shows no reasoning, and the label
-// says so rather than implying a record that is not there.
+// The live reasoning, as the line may show it. `live` is not decoration: thinking is the current generation's own content.
+// It is stored - Pi Durable commits the throttled partial of the in-flight response into the conversation's `pi.live`
+// document on the SQLite-backed harness, and the settled assistant message keeps the same blocks - but this *transcript*
+// does not carry it (both transcript projections keep text blocks only). The label names that gap and nothing more.
 export type ActivityThinking = {
-  // The newest characters of the stream, at most THINKING_TEXT_BUDGET (plus the ellipsis when older text was dropped).
+  // The newest characters of the stream, at most THINKING_TEXT_BUDGET including the ellipsis when older text was dropped.
   text: string;
   truncated: boolean;
   label: string;
@@ -76,19 +78,26 @@ export type ActivityView = {
   // A thinking tail is prose rather than output lines: the component shows its newest lines, scrolled to the end.
   thinking?: ActivityThinking;
   rows: ActivityRow[];
+  // Rows the list had to drop to stay within MAX_RETAINED_TOOLS. Reported rather than silent: the list says how many of the
+  // turn's earlier calls it is not showing.
+  droppedRows?: number;
   // A settled turn has nothing running any more, so its folded line carries no second line.
   settled: boolean;
 };
 
-// The retained reasoning has a fixed budget: the line keeps the newest characters of the stream and drops the oldest, so a
-// long run cannot grow the DOM frame after frame. The relay bounds the payload too (16k), which is why this is a display
-// budget rather than the only cap.
+// The retained reasoning has a fixed budget, applied to what is rendered: the line keeps the newest characters and drops the
+// oldest, so a long run cannot grow the DOM frame after frame. The ellipsis that marks the drop is part of the budget, which
+// is why the rendered text is at most this many UTF-16 units. The producers bound the payload too (16k, as a tail), which is
+// why this is a display budget rather than the only cap.
 export const THINKING_TEXT_BUDGET = 4_000;
-// Said next to the trace itself. "live" is the whole contract: the text is the current generation's, and not saved.
-export const THINKING_LABEL = "thinking · live, not saved";
+// Said next to the trace itself. "live" and "not in this transcript" are the whole claim: this is the current generation's
+// streamed reasoning, and the transcript a reader can reopen does not keep it. Claiming it is unsaved would be false - Pi
+// Durable commits it into the conversation's own document and the assistant entry keeps it.
+export const THINKING_LABEL = "thinking · live, not in this transcript";
 
-// The retained tool rows are bounded for the same reason: a turn that runs for hours keeps its newest rounds, not all of
-// them. The relay's own tool list is bounded too; this cap is about what one page holds after many rounds.
+// The retained tool rows are bounded for the same reason, and the bound is on the rendered list: a turn that runs for hours
+// keeps its newest rounds, not all of them. The relay's own tool list is bounded too (one round); this cap is about the flat
+// list after many rounds.
 export const MAX_RETAINED_TOOLS = 200;
 
 const stringValue = (value: unknown) => (typeof value === "string" ? value : undefined);
@@ -249,22 +258,31 @@ export function nextPriorTools(input: {
   return nextToolHistory(input).priorTools;
 }
 
-// The newest characters of the streamed reasoning, with an explicit label. Thinking is never persisted by Manolo, so the
-// only honest claim is that this is live text; the budget is what keeps the block (and the DOM) bounded on a long run.
+// The newest characters of a stream, for the fields a reader watches from the end, marked when older text was dropped. The
+// result is at most `limit` UTF-16 units, the ellipsis included, so the budget is a property of what is rendered rather than
+// of what arrived. A tail never begins inside a surrogate pair: half an emoji renders as a replacement character, so the pair
+// is dropped whole. `src/view-limits.mjs` keeps the same rule for the worker's and the relay's own bound.
+export function tailText(value: string, limit: number): { text: string; truncated: boolean } {
+  if (value.length <= limit) return { text: value, truncated: false };
+  // One unit of the budget is the marker itself.
+  let start = value.length - (limit - 1);
+  const code = value.charCodeAt(start);
+  if (code >= 0xdc00 && code <= 0xdfff) start += 1;
+  return { text: `…${value.slice(start)}`, truncated: true };
+}
+
+// The newest characters of the streamed reasoning, with an explicit label. The budget is what keeps the block (and the DOM)
+// bounded on a long run, and it is the rendered text that stays within it - the marker included. A stream that has produced
+// nothing but whitespace is not reasoning yet: it gets no trace and no label claiming one.
 export function thinkingTail(source?: string): ActivityThinking | undefined {
-  if (!source) return undefined;
-  const text = source;
-  if (text.length <= THINKING_TEXT_BUDGET) {
-    return { text, truncated: false, label: THINKING_LABEL, live: true };
-  }
-  // Keep the newest characters, marked so nobody mistakes the start of the tail for the start of the reasoning.
-  return { text: `…${text.slice(-THINKING_TEXT_BUDGET)}`, truncated: true, label: THINKING_LABEL, live: true };
+  if (!source || !source.trim()) return undefined;
+  return { ...tailText(source, THINKING_TEXT_BUDGET), label: THINKING_LABEL, live: true };
 }
 
 // The line a finished round leaves behind until the next source arrives: the round's own word, the call that finished
 // last, and its newest output lines. The same shape is used whether the round is still the current projection or has just
 // moved into the retained list, which is what makes the gap one state rather than two.
-function finishedRound(tools: readonly Tool[], rows: ActivityRow[], usage: ActivityUsage): ActivityView {
+function finishedRound(tools: readonly Tool[], rows: ActivityRow[], usage: ActivityUsage, extra: { droppedRows?: number } = {}): ActivityView {
   const cue = roundCue(tools.map((tool) => tool.status));
   const last = tools[tools.length - 1];
   const summary = last ? [last.name, toolSummary(last)].filter(Boolean).join(" · ") : undefined;
@@ -275,6 +293,7 @@ function finishedRound(tools: readonly Tool[], rows: ActivityRow[], usage: Activ
     usage,
     tails: last ? lastLines(last.output) : [],
     rows,
+    ...extra,
     settled: false,
   };
 }
@@ -301,6 +320,17 @@ export function foldActivity({ status, activity, live, tools, priorTools, lastRo
   const running = current.find((tool) => tool.status === "running");
   const usage = usageOf(listed, { tokens, ...(running !== undefined && { runningTool: running }) });
 
+  // The rendered list is bounded, and the bound is on what is rendered rather than on either input: 200 retained calls plus
+  // a 24-call round is 224 rows, which is the number a page would hold. The newest rows are the ones kept - the current round
+  // is the activity - and how many were dropped is reported, so the list says it is continuing an earlier turn instead of
+  // quietly starting in the middle of it.
+  const allRows = pending
+    ? [...rowsFromTools(prior, { running: false }), ...rowsFromTools(current, { running: true, offset: prior.length })]
+    : rowsFromTools(settledTools, { running: false });
+  const rows = allRows.slice(-MAX_RETAINED_TOOLS);
+  const droppedRows = allRows.length - rows.length;
+  const bounded = droppedRows > 0 ? { droppedRows } : {};
+
   if (!pending) {
     // Nothing is running any more, so the line stays folded: the word and the usage, no second line.
     const cue = statusCue(status);
@@ -309,12 +339,11 @@ export function foldActivity({ status, activity, live, tools, priorTools, lastRo
       label: cue.label,
       usage,
       tails: [],
-      rows: rowsFromTools(settledTools, { running: false }),
+      rows,
+      ...bounded,
       settled: true,
     };
   }
-
-  const rows = [...rowsFromTools(prior, { running: false }), ...rowsFromTools(current, { running: true, offset: prior.length })];
 
   if (live?.retry) {
     return {
@@ -324,6 +353,7 @@ export function foldActivity({ status, activity, live, tools, priorTools, lastRo
       usage,
       tails: [],
       rows,
+      ...bounded,
       settled: false,
     };
   }
@@ -339,16 +369,17 @@ export function foldActivity({ status, activity, live, tools, priorTools, lastRo
         usage,
         tails: lastLines(running.output),
         rows,
+        ...bounded,
         settled: false,
       };
     }
     // The round's calls all finished while the model works again: the round's own cue, never a green "Done" the turn has
     // not reached, and the last call kept on the line until the next source replaces it.
-    return finishedRound(current, rows, usage);
+    return finishedRound(current, rows, usage, bounded);
   }
 
   if (live?.text) {
-    return { tone: "running", label: "Writing", summary: "answer streaming", usage, tails: [], rows, settled: false };
+    return { tone: "running", label: "Writing", summary: "answer streaming", usage, tails: [], rows, ...bounded, settled: false };
   }
 
   const thinking = thinkingTail(live?.thinking);
@@ -361,6 +392,7 @@ export function foldActivity({ status, activity, live, tools, priorTools, lastRo
       tails: [],
       thinking,
       rows,
+      ...bounded,
       settled: false,
     };
   }
@@ -369,7 +401,7 @@ export function foldActivity({ status, activity, live, tools, priorTools, lastRo
   // again, and for that moment there is no running call and no text: falling through to a bare "Running" would read as a
   // step backwards. The round that just finished keeps the line, so the only change is the one into Thinking or Writing.
   const round = lastRound && lastRound.length > 0 ? lastRound : undefined;
-  if (round) return finishedRound(round, rows, usage);
+  if (round) return finishedRound(round, rows, usage, bounded);
 
   // Nothing has run yet in this turn: the request itself is the activity.
   return {
@@ -379,6 +411,7 @@ export function foldActivity({ status, activity, live, tools, priorTools, lastRo
     usage,
     tails: [],
     rows,
+    ...bounded,
     settled: false,
   };
 }
