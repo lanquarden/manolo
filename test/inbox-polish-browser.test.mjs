@@ -1,0 +1,366 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { setTimeout as sleep } from "node:timers/promises";
+import test from "node:test";
+import { workspaceChromium } from "../fixtures/workspace-chromium.mjs";
+import { AGENT, basic, builtDir, launchWorker, scopeOf, startRelay, until } from "../fixtures/workspace-freshness.mjs";
+import { openTaskStore } from "../src/task-store.mjs";
+
+// The Inbox polish slice, measured in the built export against a real relay and a real worker:
+//
+//   - the comment marker is a hover affordance: quiet at rest, shown for the hovered block, shown on a visible keyboard focus,
+//     kept by a block that holds a comment - and still reachable (and still shown) at 420 px;
+//   - the Resolved group lists Task items the ledger closed, under the open rows, each with its kind, its title, a relative
+//     time whose exact value is the row's `title`, and the outcome the ledger recorded;
+//   - `/?inbox=<cardKey>` opens the Inbox on exactly that row, survives a reload, follows a same-document navigation, takes no
+//     focus, and says "not available" - rather than inventing a card - when the key names nothing here.
+//
+// Everything is synthetic: one owner, one agent, a temporary ledger this test seeds. Opt-in, like the other built-export
+// tests: `MANOLO_NEXT_WORKSPACE_DIR=web/out`.
+
+const WIDE = { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false };
+const NARROW = { width: 420, height: 860, deviceScaleFactor: 1, mobile: false };
+const T0 = 1_700_000_000_000;
+
+// One running Task with an admitted submission, the state a park needs.
+function seed(dir) {
+  const store = openTaskStore(new DatabaseSync(join(dir, "harness.sqlite")));
+  const scope = scopeOf("owner");
+  let ticket = 0;
+  const base = {
+    owner: "owner", agent: AGENT, scope, originTurnId: "turn-origin", input: "Synthetic work",
+    finishRequired: false, now: T0,
+  };
+  const running = (title) => {
+    ticket += 1;
+    const task = store.create({ ...base, title, key: `seed-${ticket}`, now: T0 + ticket });
+    const claimed = store.claim(T0 + ticket);
+    assert.equal(claimed.id, task.id, "the seed claims the row it just created");
+    const submissionId = `submission-${ticket}`;
+    store.recordAdmission({ taskId: task.id, executionId: claimed.execution_id, submissionId, now: T0 + ticket });
+    return { taskId: task.id, executionId: claimed.execution_id, submissionId };
+  };
+  const parked = (claim, { kind, title, body }) => {
+    ticket += 1;
+    const item = store.park({
+      ...claim, kind, title, body, key: `park-${ticket}`, submissionId: claim.submissionId, now: T0 + 100 + ticket,
+    });
+    return { ...claim, itemId: item.itemId };
+  };
+  // An open report whose body has several blocks, so the rail has one marker per block to observe.
+  const report = parked(running("Compare the two frames"), {
+    kind: "report",
+    title: "Compare the two frames",
+    body: [
+      "## Findings",
+      "The first frame is warm and the second is cool, so the two are not the same exposure.",
+      "The highlight is blown in the second frame, which is what the summary says as well.",
+      "Nothing else in the set changes between them.",
+    ].join("\n\n"),
+  });
+  const openQuestion = parked(running("Which day suits the visit"), {
+    kind: "question", title: "Which day suits the visit", body: "The van is booked on Friday unless you prefer Saturday.",
+  });
+  const answered = parked(running("Which hall for the meeting"), {
+    kind: "question", title: "Which hall for the meeting", body: "The small hall is free from ten, the large one from noon.",
+  });
+  store.respond(scope, answered.itemId, "The small hall at ten.", T0 + 500);
+  // The response queues the Task for a resume. Stopping it keeps the queue clean for the next fixture: nothing here runs a
+  // scheduler, so a queued row would otherwise be the one the next `claim` picks.
+  store.cancel(scope, answered.taskId, T0 + 550);
+  const declined = parked(running("Review the electricity tariff"), {
+    kind: "report", title: "Review the electricity tariff", body: "Two tariffs, one fixed and one variable, both quoted below.",
+  });
+  store.respond(scope, declined.itemId, null, T0 + 600);
+  store.db.close();
+  return {
+    report, openQuestion, answered, declined,
+    // A key this ledger does not hold, in the shape a link would use.
+    unknownTask: "f".repeat(32),
+  };
+}
+
+// One page, one fixture: a real worker over the seeded ledger, a real relay in front of it, and one headless browser. The
+// address is a function of the seed, because the link a test opens is one of the keys the seed minted.
+async function open(t, { metrics = WIDE, path = () => "/" } = {}) {
+  const dir = await mkdtemp(join(tmpdir(), "manolo-inbox-polish-"));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const seeded = seed(dir);
+  const worker = launchWorker(t, dir);
+  const relay = await startRelay(t, { workerUrl: await worker.url() });
+  const { command, run, requests } = await workspaceChromium(t);
+  await command("Network.setExtraHTTPHeaders", { headers: basic });
+  await command("Emulation.setDeviceMetricsOverride", metrics);
+  const wait = async (js, label, attempts = 300) => {
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      if (await run(js)) return;
+      await sleep(50);
+    }
+    assert.fail(label);
+  };
+  await command("Page.navigate", { url: `${relay.base}${path(seeded)}` });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, "the workspace did not load");
+  return { base: relay.base, command, requests, run, seeded, wait };
+}
+
+const markerOf = id => `[...document.querySelectorAll('[data-comment-add]')].find(button => button.dataset.commentAdd === ${JSON.stringify(id)})`;
+const markers = `[...document.querySelectorAll('[data-comment-add]')]`;
+
+test("the comment marker is quiet at rest, shown on hover, on a visible focus and for a commented block, and reachable at 420 px", {
+  timeout: 180_000,
+  skip: !builtDir && "opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export",
+}, async t => {
+  const { command, run, seeded, wait } = await open(t, { path: s => `/?inbox=task:${s.report.itemId}` });
+  // The link opened the report, and its body was read: the rail is one marker per commentable block.
+  await wait(`${markers}.length >= 3`, "the report's comment markers did not render");
+
+  const states = `[...document.querySelectorAll('[data-comment-add]')].map(button => ({
+    id: button.dataset.commentAdd,
+    marker: button.dataset.marker,
+    opacity: getComputedStyle(button).opacity,
+    events: getComputedStyle(button).pointerEvents,
+    count: button.querySelector('[data-comment-count]')?.textContent ?? "",
+  }))`;
+  // 1. At rest: every marker is quiet, and quiet is a paint (opacity 0) plus no hit target, not an absent control - it is
+  //    still in the DOM and still in the tab order, which is what keeps Tab working.
+  const atRest = await run(states);
+  assert.ok(atRest.length >= 3, `the rail has a marker per block (${atRest.length})`);
+  for (const marker of atRest) {
+    assert.equal(marker.marker, "quiet", `a marker at rest is quiet (${marker.id})`);
+    assert.equal(marker.opacity, "0", `a quiet marker is not painted (${marker.id})`);
+    assert.equal(marker.events, "none", `a quiet marker is not a hit target (${marker.id})`);
+  }
+  assert.deepEqual(await run(`[...document.querySelectorAll('[data-comment-add]')].map(button => button.tabIndex >= 0)`),
+    atRest.map(() => true), "a quiet marker is still in the tab order");
+
+  // 2. Hovering a block shows that block's marker, and only that one.
+  const hovered = atRest[1].id;
+  const rect = await run(`(() => {
+    const block = document.querySelector('[data-review-block="${hovered}"]');
+    block.scrollIntoView({ block: "center" });
+    const box = block.getBoundingClientRect();
+    return { x: box.left + box.width / 2, y: box.top + box.height / 2 };
+  })()`);
+  await command("Input.dispatchMouseEvent", { type: "mouseMoved", x: rect.x, y: rect.y });
+  await wait(`${markerOf(hovered)}?.dataset.marker === "shown"`, "the hovered block's marker did not show");
+  const onHover = await run(states);
+  assert.deepEqual(onHover.filter(marker => marker.marker === "shown").map(marker => marker.id), [hovered],
+    "exactly the hovered block's marker is shown");
+  assert.equal(onHover.find(marker => marker.id === hovered).opacity, "1", "the shown marker is painted");
+  assert.equal(onHover.find(marker => marker.id === hovered).events, "auto", "and it can be pressed");
+
+  // 2b. The marker stays up while the pointer crosses from the paragraph into the gutter beside it - the surface holds the
+  //     last block it entered - so the walk from the sentence to the `+` never loses the control halfway.
+  const gutter = await run(`(() => {
+    const box = ${markerOf(hovered)}.getBoundingClientRect();
+    const surface = document.querySelector('[data-review-region]').getBoundingClientRect();
+    return {
+      markerX: box.left + box.width / 2, markerY: box.top + box.height / 2,
+      gutterY: Math.min(surface.top + 6, box.top + box.height / 2),
+    };
+  })()`);
+  // Into the gutter beside the paragraph (inside the surface, over no block), then onto the marker itself.
+  await command("Input.dispatchMouseEvent", { type: "mouseMoved", x: gutter.markerX, y: gutter.gutterY });
+  assert.equal(await run(`${markerOf(hovered)}?.dataset.marker`), "shown", "the marker stayed up over the gutter");
+  await command("Input.dispatchMouseEvent", { type: "mouseMoved", x: gutter.markerX, y: gutter.markerY });
+
+  // 3. Leaving the report quiets it again, so the marker belongs to where the pointer is.
+  await command("Input.dispatchMouseEvent", { type: "mouseMoved", x: 4, y: 4 });
+  await wait(`${markerOf(hovered)}?.dataset.marker === "quiet"`, "the marker stayed shown after the pointer left");
+
+  // 4. Tab reaches a marker, and a keyboard focus paints it. The focus is the browser's own `:focus-visible`, so this is the
+  //    path a keyboard user takes rather than a scripted `.focus()`.
+  const key = async (type, name, code, virtualKeyCode) => command("Input.dispatchKeyEvent", {
+    type, key: name, code, windowsVirtualKeyCode: virtualKeyCode, nativeVirtualKeyCode: virtualKeyCode,
+  });
+  let focused = null;
+  for (let attempt = 0; attempt < 80 && focused === null; attempt += 1) {
+    await key("keyDown", "Tab", "Tab", 9);
+    await key("keyUp", "Tab", "Tab", 9);
+    focused = await run(`document.activeElement?.getAttribute('data-comment-add') ?? null`);
+  }
+  assert.ok(focused, "Tab never reached a comment marker");
+  assert.equal(await run(`getComputedStyle(${markerOf(focused)}).opacity`), "1", "a focused marker is painted");
+  assert.equal(await run(`${markerOf(focused)}.dataset.marker`), "shown", "and the surface says it is shown");
+  assert.equal(await run(`document.activeElement === ${markerOf(focused)}`), true);
+
+  // 5. A block that holds a comment keeps its marker when nothing is hovered and nothing is focused, because the marker is
+  //    what says the block was commented on. The comment itself is added the way an owner adds one: press, type, save.
+  const commented = focused;
+  await run(`${markerOf(commented)}.click()`);
+  await wait(`Boolean(document.querySelector('[data-composer-text]'))`, "the composer did not open");
+  await run(`(() => {
+    const text = document.querySelector('[data-composer-text]');
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+    setter.call(text, "This sentence needs a citation.");
+    text.dispatchEvent(new Event("input", { bubbles: true }));
+    return true;
+  })()`);
+  await wait(`!document.querySelector('[data-composer-save]').disabled`, "the save control stayed disabled");
+  await run(`document.querySelector('[data-composer-save]').click()`);
+  await wait(`Boolean(document.querySelector('[data-comment]'))`, "the comment was not added to the draft");
+  await command("Input.dispatchMouseEvent", { type: "mouseMoved", x: 4, y: 4 });
+  await run(`document.activeElement.blur()`);
+  await wait(`${markerOf(commented)}?.dataset.marker === "shown"`, "a commented block lost its marker");
+  const kept = await run(states);
+  assert.equal(kept.find(marker => marker.id === commented).count, "1", "the marker counts the comment it now holds");
+  assert.equal(kept.find(marker => marker.id === commented).opacity, "1", "a commented block's marker is painted");
+  assert.deepEqual(kept.filter(marker => marker.marker === "shown").map(marker => marker.id), [commented],
+    "nothing else is shown: the comment is the only reason this one is");
+
+  // 6. A touch screen has no hover to give: a tap on a paragraph is the gesture that shows its marker, and the marker stays
+  //    up after the finger lifts (a touch pointer leaves the instant it ends, so a leave cannot be what hides it).
+  await command("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+  const touched = atRest.at(-1).id;
+  const touchPoint = await run(`(() => {
+    const block = document.querySelector('[data-review-block="${touched}"]');
+    block.scrollIntoView({ block: "center" });
+    const box = block.getBoundingClientRect();
+    return { x: box.left + box.width / 2, y: box.top + box.height / 2 };
+  })()`);
+  await command("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: touchPoint.x, y: touchPoint.y }] });
+  await command("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  await wait(`${markerOf(touched)}?.dataset.marker === "shown"`, "a tap did not reveal the touched block's marker");
+  assert.equal(await run(`getComputedStyle(${markerOf(touched)}).opacity`), "1", "and it is painted after the finger lifts");
+  await command("Emulation.setTouchEmulationEnabled", { enabled: false });
+
+  // 7. At 420 px the app is narrow, so every marker is drawn - a phone has no hover to reveal one with, and a control it can
+  //    never see is a control it does not have - and Tab still lands on one inside the viewport.
+  await command("Emulation.setDeviceMetricsOverride", NARROW);
+  await sleep(300);
+  const narrowRest = await run(states);
+  assert.deepEqual(narrowRest.map(marker => marker.marker), narrowRest.map(() => "shown"),
+    `at 420 px every marker is shown (${JSON.stringify(narrowRest)})`);
+  assert.deepEqual(narrowRest.map(marker => marker.opacity), narrowRest.map(() => "1"));
+  assert.deepEqual(narrowRest.map(marker => marker.events), narrowRest.map(() => "auto"), "and every one can be pressed");
+  const reach = await run(`(() => {
+    const button = ${markerOf(narrowRest.at(-1).id)};
+    button.focus();
+    button.scrollIntoView({ block: "center" });
+    const box = button.getBoundingClientRect();
+    return {
+      width: innerWidth, height: innerHeight, top: box.top, bottom: box.bottom, left: box.left, right: box.right,
+      opacity: getComputedStyle(button).opacity,
+      focused: document.activeElement === button,
+      hit: document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)?.closest("[data-comment-add]") === button,
+    };
+  })()`);
+  assert.ok(reach.left >= 0 && reach.right <= reach.width, `the marker is inside the viewport at 420 px (${JSON.stringify(reach)})`);
+  assert.equal(reach.opacity, "1", "and it is painted when it has the focus");
+  assert.equal(reach.focused, true, "a marker at 420 px takes the keyboard focus");
+  assert.equal(reach.hit, true, "and the press lands on the marker itself, not on what is behind it");
+  t.diagnostic("marker at 420 px " + JSON.stringify(reach));
+});
+
+test("the Resolved group lists closed Task items under the open ones, with kind, title, when and outcome", {
+  timeout: 180_000,
+  skip: !builtDir && "opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export",
+}, async t => {
+  const { run, seeded, wait } = await open(t);
+  await run(`document.querySelector('#inbox-tab').click()`);
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-queue-row]'))`, "the Inbox queue did not render");
+
+  // The rows are behind the group's disclosure, which the owner opens: the group is collapsed by default, not sealed.
+  await run(`(() => { const group = document.querySelector('[data-resolved]'); group.open = true; return group.open; })()`);
+  await wait(`document.querySelector('[data-resolved]').open`, "the Resolved group did not open");
+  assert.equal(await run(`(() => {
+    const queue = document.querySelector('[data-queue]');
+    const resolved = document.querySelector('[data-resolved]');
+    return queue.compareDocumentPosition(resolved) === Node.DOCUMENT_POSITION_FOLLOWING;
+  })()`), true, "the Resolved group comes after the open rows");
+  assert.deepEqual(await run(`[...document.querySelectorAll('[data-queue] [data-queue-row]')].map(row => row.dataset.state)`),
+    ["open", "open"], "the queue holds the open rows only");
+  const resolvedOrder = await run(`[...document.querySelectorAll('[data-resolved] [data-queue-row]')].map(row => ({
+    card: row.dataset.card,
+    state: row.dataset.state,
+    kind: row.querySelector('[data-kind-chip]')?.textContent,
+    title: row.querySelector('.font-medium')?.textContent,
+    when: row.querySelector('[data-when]')?.textContent,
+    whenTitle: row.querySelector('[data-when]')?.getAttribute('title'),
+    whenDateTime: row.querySelector('[data-when]')?.getAttribute('datetime'),
+    meta: row.innerText,
+  }))`);
+  // Both closed items are here - the one that was answered and the one that was declined - newest resolution first.
+  assert.deepEqual(resolvedOrder.map(row => row.card), [`task:${seeded.declined.itemId}`, `task:${seeded.answered.itemId}`]);
+  assert.deepEqual(resolvedOrder.map(row => row.state), ["declined", "answered"]);
+  assert.deepEqual(resolvedOrder.map(row => row.kind), ["Task report", "Task question"]);
+  assert.deepEqual(resolvedOrder.map(row => row.title), ["Review the electricity tariff", "Which hall for the meeting"]);
+  // When: a relative age on the row, and the exact time as its `title` - both from the ledger's recorded response.
+  assert.match(resolvedOrder[0].when, /^(just now|\d+mo|\d+[dhm])$/);
+  assert.equal(Number.isFinite(Date.parse(resolvedOrder[0].whenTitle)), true, `the row carries an absolute time (${resolvedOrder[0].whenTitle})`);
+  assert.deepEqual(resolvedOrder.map(row => row.whenDateTime), [
+    new Date(T0 + 600).toISOString(), new Date(T0 + 500).toISOString(),
+  ], "each row is dated by the response the ledger recorded");
+  assert.notEqual(resolvedOrder[0].when, undefined, "a resolved row says when");
+  // Outcome: the word the ledger recorded, on the row, beside the Task it belonged to.
+  assert.match(resolvedOrder[0].meta, /Declined/);
+  assert.match(resolvedOrder[1].meta, /Answered/);
+  // An open row carries no outcome word: it has not ended.
+  for (const text of await run(`[...document.querySelectorAll('[data-queue] [data-queue-row]')].map(row => row.innerText)`)) {
+    assert.doesNotMatch(text, /Answered|Declined|Cancelled/);
+  }
+  // A closed row still opens: reading one is what a person comes back for.
+  await run(`document.querySelector('[data-resolved] [data-queue-row]').click()`);
+  await wait(`Boolean(document.querySelector('[data-reader-item="task:${seeded.declined.itemId}"]'))`,
+    "a resolved row did not open its reading pane");
+  assert.equal(await run(`document.querySelector('[data-reader-item]').innerText.includes("Review the electricity tariff")`), true);
+});
+
+test("a link opens the row it names, survives a reload and a same-document navigation, and is honest about a row it cannot find", {
+  timeout: 180_000,
+  skip: !builtDir && "opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export",
+}, async t => {
+  const { base, command, run, seeded, wait } = await open(t, { path: s => `/?inbox=task:${s.openQuestion.itemId}` });
+  const selected = `document.querySelector('[data-queue-row][aria-current="true"]')?.dataset.card`;
+  // The link opens the Inbox itself, on exactly that row.
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-queue-row]'))`, "the Inbox did not open from the link");
+  assert.equal(await run(`document.querySelector('#inbox-tab').getAttribute('aria-selected')`), "true", "the Inbox tab is shown");
+  assert.equal(await run(`document.querySelector('#inbox-panel').hidden`), false, "and its panel is visible");
+  await wait(`${selected} === "task:${seeded.openQuestion.itemId}"`, "the linked row was not selected");
+  await wait(`Boolean(document.querySelector('[data-reader-item="task:${seeded.openQuestion.itemId}"]'))`,
+    "the linked row was not opened in the reading pane");
+  // Arriving on a link takes no focus: the owner's caret, and a screen reader's cursor, stay where the browser put them.
+  assert.equal(await run(`document.activeElement === document.body || document.activeElement === document.documentElement`), true,
+    "the link moved the focus");
+  // It is in view: the row's own box is inside the scrolling queue.
+  assert.equal(await run(`(() => {
+    const row = document.querySelector('[data-queue-row][aria-current="true"]');
+    const box = row.getBoundingClientRect();
+    const pane = document.querySelector('[data-inbox-queue]').getBoundingClientRect();
+    return box.top >= pane.top - 1 && box.bottom <= pane.bottom + 1;
+  })()`), true, "the linked row is not in view");
+
+  // A hard reload lands in the same place, because the address bar still says so.
+  const hash = `task:${seeded.answered.itemId}`;
+  await command("Page.navigate", { url: `${base}/?inbox=${hash}` });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, "the reloaded workspace did not load");
+  await wait(`${selected} === ${JSON.stringify(hash)}`, "the reload did not open the linked row");
+  // A resolved row lives behind the group's disclosure, and the link opens it: the row is selected *and* visible.
+  assert.equal(await run(`document.querySelector('[data-resolved]').open`), true, "the resolved group was opened for the link");
+  assert.equal(await run(`(() => {
+    const row = document.querySelector('[data-queue-row][aria-current="true"]');
+    return Boolean(row.closest('[data-resolved]'));
+  })()`), true, "the selected row is the resolved one the link named");
+
+  // A same-document navigation re-reads the address bar: the shell owns the tab, so a pushed state plus `popstate` moves it.
+  await run(`(() => {
+    history.pushState({}, "", "/?inbox=task:${seeded.report.itemId}");
+    dispatchEvent(new PopStateEvent("popstate"));
+    return true;
+  })()`);
+  await wait(`${selected} === "task:${seeded.report.itemId}"`, "the same-document navigation did not move the selection");
+
+  // A key this Inbox does not hold: the pane says so, and no card is invented for it.
+  await command("Page.navigate", { url: `${base}/?inbox=task:${seeded.unknownTask}` });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, "the workspace did not load for an unknown key");
+  await wait(`Boolean(document.querySelector('[data-inbox-missing]'))`, "an unknown key did not say it was not available");
+  assert.match(await run(`document.querySelector('[data-inbox-missing]').innerText`), /not available/);
+  assert.equal(await run(`Boolean(document.querySelector('[data-reader-item]'))`), false, "an unknown key rendered a card");
+  assert.equal(await run(`document.querySelectorAll('[data-queue-row][aria-current="true"]').length`), 0,
+    "an unknown key selected a row anyway");
+  assert.equal(await run(`document.querySelector('[data-queue-row]')?.dataset.card`), `task:${seeded.report.itemId}`,
+    "the queue itself is unaffected: the open rows are still listed");
+});

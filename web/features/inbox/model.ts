@@ -16,6 +16,12 @@
 // payload: it is a read of its own, made when the item is opened (`body-model.ts`, `inbox-body.tsx`).
 //
 // **Reports** stays what it was: the open reports a Task is waiting on. Agent notes are not reports, and neither is history.
+//
+// The Inbox also lists what the owner has already dealt with, under the rows still waiting: a Chat question the question
+// store answered or declined, and a Task item the ledger recorded an answer, a decline or a cancellation for. That second
+// Task list is a read of its own (`resolvedTaskItems`), because the open list's meaning - "what is waiting" - is what the
+// sidebar counts and the queue are made of; a relay that does not send it is a relay without the feature, not an empty
+// group.
 
 import type { TaskItemKind, TaskItemStatus } from "@/features/tasks/model";
 
@@ -51,15 +57,21 @@ export type TaskInboxItem = {
   kind: TaskItemKind;
   // The row's heading, and the whole item when its body cannot be read: short, authored by the Task, and never Markdown.
   title: string;
-  // The Task Inbox only ever lists open items, so the status is the list's own fact rather than a field to re-check.
+  // The row's own state. The open list states `open` for every row in it; the resolved list carries the word the ledger
+  // recorded (`answered`, `declined`, `cancelled`), and this model never invents one.
   status: TaskItemStatus;
   createdAt?: string;
+  // Additive, and only on a resolved row: when the ledger recorded the response. Absent on a pod that predates the
+  // projection, and absent on an open row, which has not been resolved at all.
+  respondedAt?: string;
 };
 
 export type InboxData = {
   notes: AgentNote[];
   questions?: Question[];
   taskItems?: TaskInboxItem[];
+  // Absent when the pod does not list the closed items at all: a feature this relay does not have is not an empty list.
+  resolvedTaskItems?: TaskInboxItem[];
 };
 
 const SELECT_SAFE_ID = (value: unknown): value is string =>
@@ -120,32 +132,58 @@ export function parseQuestions(raw: unknown): Question[] {
   });
 }
 
+// The five states an item row may report. `open` is the open list's own fact; the other four are what a resolved row says
+// about itself, and a word that is not one of them is not this build's row.
+const ITEM_STATUS = (value: unknown): TaskItemStatus | undefined =>
+  value === "open" || value === "answered" || value === "declined" || value === "cancelled" || value === "fenced"
+    ? value
+    : undefined;
+
+function taskItemRow(row: Record<string, unknown>, status: TaskItemStatus): TaskInboxItem | undefined {
+  if (
+    typeof row.id !== "string" ||
+    !TASK_ID.test(row.id) ||
+    typeof row.taskId !== "string" ||
+    !TASK_ID.test(row.taskId) ||
+    (row.kind !== "question" && row.kind !== "report") ||
+    typeof row.title !== "string" ||
+    row.title.trim().length === 0
+  ) {
+    return undefined;
+  }
+  return {
+    id: row.id,
+    taskId: row.taskId,
+    kind: row.kind,
+    title: row.title,
+    taskTitle: typeof row.taskTitle === "string" ? row.taskTitle : "Task",
+    status,
+    createdAt: recordedAt(row.createdAt),
+    respondedAt: recordedAt(row.respondedAt),
+  };
+}
+
+// The open items. The list is open items only, so a row here is `open` by being in it: a pod that sent another word for a
+// row on this list would be wrong, and this build does not carry that word into the queue.
 export function parseTaskItems(raw: unknown): TaskInboxItem[] {
   if (!Array.isArray(raw)) throw new Error("Unexpected inbox");
   return raw.flatMap((row): TaskInboxItem[] => {
     if (!isObject(row)) return [];
-    if (
-      typeof row.id !== "string" ||
-      !TASK_ID.test(row.id) ||
-      typeof row.taskId !== "string" ||
-      !TASK_ID.test(row.taskId) ||
-      (row.kind !== "question" && row.kind !== "report") ||
-      typeof row.title !== "string" ||
-      row.title.trim().length === 0
-    ) {
-      return [];
-    }
-    return [
-      {
-        id: row.id,
-        taskId: row.taskId,
-        kind: row.kind,
-        title: row.title,
-        taskTitle: typeof row.taskTitle === "string" ? row.taskTitle : "Task",
-        status: "open",
-        createdAt: recordedAt(row.createdAt),
-      },
-    ];
+    const item = taskItemRow(row, "open");
+    return item ? [item] : [];
+  });
+}
+
+// The closed items, with the state the ledger recorded. A row that reports `open` is not one of these - it would be the same
+// card in two lists - and a row whose status this build cannot read is dropped rather than guessed at.
+export function parseResolvedTaskItems(raw: unknown): TaskInboxItem[] {
+  if (!Array.isArray(raw)) throw new Error("Unexpected inbox");
+  return raw.flatMap((row): TaskInboxItem[] => {
+    if (!isObject(row)) return [];
+    const status = ITEM_STATUS(row.status);
+    if (status === undefined || status === "open") return [];
+    const item = taskItemRow(row, status);
+    return item ? [item] : [];
   });
 }
 
@@ -155,6 +193,8 @@ export function parseInbox(payload: unknown): InboxData {
     notes: parseNotes(payload.messages),
     questions: payload.questions === undefined ? undefined : parseQuestions(payload.questions),
     taskItems: payload.taskItems === undefined ? undefined : parseTaskItems(payload.taskItems),
+    resolvedTaskItems:
+      payload.resolvedTaskItems === undefined ? undefined : parseResolvedTaskItems(payload.resolvedTaskItems),
   };
 }
 
@@ -174,6 +214,9 @@ export type InboxCard = {
   prompt?: string;
   status: TaskItemStatus;
   createdAt?: string;
+  // When the ledger recorded the answer, decline or cancellation of this row. Only a resolved Task item has one; a Chat
+  // question's status is the question store's, and its resolved group is dated by when it was asked.
+  respondedAt?: string;
   taskId?: string;
   taskTitle?: string;
   continuationTurnId?: string;
@@ -203,7 +246,11 @@ export function orderCards(cards: readonly InboxCard[]): InboxCard[] {
   });
 }
 
-export function buildInboxCards(inbox: { questions?: Question[]; taskItems?: TaskInboxItem[] }): InboxCards {
+export function buildInboxCards(inbox: {
+  questions?: Question[];
+  taskItems?: TaskInboxItem[];
+  resolvedTaskItems?: TaskInboxItem[];
+}): InboxCards {
   const questions: InboxCard[] = (inbox.questions ?? []).map((question) => ({
     key: cardKey("chat", question.id),
     id: question.id,
@@ -216,7 +263,17 @@ export function buildInboxCards(inbox: { questions?: Question[]; taskItems?: Tas
     continuationTurnId: question.continuationTurnId,
   }));
   const reports: InboxCard[] = [];
-  for (const item of inbox.taskItems ?? []) {
+  // Open and resolved Task items are the same kind of card; which list a card lands in is its `status`, which is the only
+  // thing that decides it. The resolved rows are a separate read (`resolvedTaskItems`) because the open list must keep its
+  // meaning, not because they are a different shape.
+  //
+  // The two lists are two statements of one answer, so an item can be in both: the ledger answers it between the read that
+  // listed it as open and the read that lists it as closed. The closed row is the later of the two and says what happened, so
+  // it wins and the other is dropped - an item is one card, in one list, never two keys that are the same key.
+  const resolved = inbox.resolvedTaskItems ?? [];
+  const closed = new Set(resolved.map((item) => item.id));
+  const items = [...(inbox.taskItems ?? []).filter((item) => !closed.has(item.id)), ...resolved];
+  for (const item of items) {
     const card: InboxCard = {
       key: cardKey("task", item.id),
       id: item.id,
@@ -225,6 +282,7 @@ export function buildInboxCards(inbox: { questions?: Question[]; taskItems?: Tas
       title: item.title,
       status: item.status,
       createdAt: item.createdAt,
+      respondedAt: item.respondedAt,
       taskId: item.taskId,
       taskTitle: item.taskTitle,
     };
@@ -252,11 +310,32 @@ export function orderQueue(cards: InboxCards): InboxCard[] {
   });
 }
 
-// The rows the owner has already resolved, newest first: a Chat question the question store answered or declined. A Task item's
-// own history is the ledger's, not this list's - the relay hands the Inbox the open items only - so the Resolved group says
-// nothing about a Task item it was never given.
+// When a resolved row was resolved: the ledger's own `respondedAt` for a Task item, and, for a row that records no
+// response (a Chat question the question store answered, a Task item a cancellation closed), when it was asked. An
+// undated row stays undated - a resolved list is not a place to invent a date.
+export function resolvedAt(card: InboxCard): string | undefined {
+  return card.respondedAt ?? card.createdAt;
+}
+
+// The rows the owner has already resolved, most recently resolved first: a Chat question the question store answered or
+// declined, and a Task item the ledger recorded an answer, decline or cancellation for. A Task item only appears here once
+// the Inbox is handed the closed items (`resolvedTaskItems`), which is a read of its own rather than this list's inference.
+// The tie-break is the card key, descending, for the same reason it is everywhere else: two reads of one state must agree.
 export function resolvedCards(cards: InboxCards): InboxCard[] {
-  return orderCards([...cards.questions, ...cards.reports].filter((card) => !isOpen(card)));
+  const time = (card: InboxCard) => {
+    const value = resolvedAt(card);
+    const parsed = value ? Date.parse(value) : Number.NaN;
+    return Number.isFinite(parsed) ? parsed : undefined;
+  };
+  return [...cards.questions, ...cards.reports].filter((card) => !isOpen(card)).sort((left, right) => {
+    const leftTime = time(left);
+    const rightTime = time(right);
+    if (leftTime !== undefined && rightTime !== undefined && leftTime !== rightTime) return rightTime - leftTime;
+    if (leftTime !== undefined && rightTime === undefined) return -1;
+    if (leftTime === undefined && rightTime !== undefined) return 1;
+    if (left.key === right.key) return 0;
+    return left.key < right.key ? 1 : -1;
+  });
 }
 
 // The row the queue selects when nothing else is selected: the first unanswered one, which is the one that has waited longest.
@@ -316,8 +395,9 @@ export function applyQuestionReceipt(questions: Question[] | undefined, receipt:
   );
 }
 
-// A Task's item leaves the list when the ledger records a response for it: the list is open items only, so the row is no
-// longer a member. The next read confirms it; nothing is claimed about the Task beyond the receipt's own wording.
+// A Task's item leaves the *open* list when the ledger records a response for it: that list is open items only, so the row is
+// no longer a member and the next read confirms it. Its resolved row arrives separately (`resolvedTaskItems`), which is the
+// only thing that puts it in the Resolved group: nothing here claims to know what the Task did beyond the receipt's wording.
 export function removeTaskItem(items: TaskInboxItem[] | undefined, id: string): TaskInboxItem[] | undefined {
   return items?.filter((item) => item.id !== id);
 }

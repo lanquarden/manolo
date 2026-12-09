@@ -205,7 +205,10 @@ const TASKS_STATE = `(() => {
   };
 })()`;
 
-const CARD_OF = key => `document.querySelector('#inbox-panel [data-card="${key}"]')`;
+// A card in the *open* queue - the list of what is waiting. The same item may also be listed under the resolved group once it
+// is answered (a closed Task item is a row there, with the same key), so a card that was answered is still "present" in the
+// panel; what these tests mean by "the card left the list" is the open row and the form it carried.
+const CARD_OF = key => `document.querySelector('#inbox-panel [data-queue] [data-card="${key}"]')`;
 
 // Types into a card's field and presses one of its buttons twice in the same tick. The second click is the same gesture
 // arriving before the re-render, and it must not become a second POST.
@@ -467,7 +470,7 @@ test("a stale Inbox GET overtaken by a receipt cannot reopen the card, proven ag
   await until(() => run(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`), "the workspace loaded");
   await run(`document.querySelector('#inbox-tab').click()`);
   const card = CARD_OF(`task:${target.itemId}`);
-  const cardSelector = `#inbox-panel [data-card="task:${target.itemId}"]`;
+  const cardSelector = `#inbox-panel [data-queue] [data-card="task:${target.itemId}"]`;
   await until(() => run(`Boolean(${card})`), "the card is on screen");
   await until(() => run(`document.querySelector('.workspace-shell')?.dataset.freshness === 'live'`), "live");
   await sleep(1_000);

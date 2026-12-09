@@ -7,6 +7,7 @@ import {
   defaultQueueKey,
   orderQueue,
   resolvedCards,
+  resolvedAt,
   closedCardKeys,
   openCardKeys,
   openCountLabel,
@@ -234,4 +235,84 @@ test('a Task item keeps its title, and a row without one is dropped', () => {
   }));
   assert.equal(chat.questions[0].title, `Chat ${CHAT_OLD}`);
   assert.equal(chat.questions[0].prompt, `Chat ${CHAT_OLD}`);
+});
+
+// The Inbox's closed half. The relay hands it as its own list (`resolvedTaskItems`), because the open list must keep meaning
+// "what is waiting"; the model is where the two lists become one queue and one resolved group.
+const resolvedItem = ({ id, kind, status, respondedAt, createdAt = '2026-01-03T09:00:00.000Z' }) => ({
+  ...taskItem({ id, kind, createdAt }), status, ...(respondedAt && { respondedAt }),
+});
+
+test('a closed Task item keeps the state the ledger recorded, and the resolved list is its own field', () => {
+  const parsed = parseInbox({
+    messages: [],
+    taskItems: [taskItem({ id: TASK_QUESTION, kind: 'question', createdAt: '2026-01-03T09:00:00.000Z' })],
+    resolvedTaskItems: [
+      resolvedItem({ id: TASK_REPORT, kind: 'report', status: 'answered', respondedAt: '2026-01-07T09:00:00.000Z' }),
+      resolvedItem({ id: TASK_REPORT_NEW, kind: 'report', status: 'declined' }),
+      // Not a state this build can read, and a row claiming to be open in the closed list: both are dropped, never guessed.
+      resolvedItem({ id: TASK('4'), kind: 'report', status: 'later' }),
+      resolvedItem({ id: TASK('5'), kind: 'report', status: 'open' }),
+    ],
+  });
+  assert.deepEqual(parsed.taskItems.map(item => [item.id, item.status]), [[TASK_QUESTION, 'open']]);
+  assert.deepEqual(parsed.resolvedTaskItems.map(item => [item.id, item.status]), [
+    [TASK_REPORT, 'answered'], [TASK_REPORT_NEW, 'declined'],
+  ]);
+  assert.deepEqual(parsed.resolvedTaskItems.map(item => item.respondedAt), ['2026-01-07T09:00:00.000Z', undefined]);
+  // A pod that does not list them at all is not a pod that resolved nothing: the field stays absent.
+  assert.equal(parseInbox({ messages: [], taskItems: [] }).resolvedTaskItems, undefined);
+  assert.throws(() => parseInbox({ messages: [], resolvedTaskItems: {} }), /Unexpected inbox/);
+});
+
+test('an open row is in the queue and a resolved one is below it, dated by when it was resolved', () => {
+  const cards = buildInboxCards(parseInbox({
+    messages: [],
+    questions: [chatQuestion({ id: CHAT_ANSWERED, createdAt: '2026-01-04T09:00:00.000Z', status: 'answered' })],
+    taskItems: [taskItem({ id: TASK_QUESTION, kind: 'question', createdAt: '2026-01-03T09:00:00.000Z' })],
+    resolvedTaskItems: [
+      resolvedItem({ id: TASK_REPORT, kind: 'report', status: 'answered', respondedAt: '2026-01-08T09:00:00.000Z' }),
+      resolvedItem({ id: TASK_REPORT_NEW, kind: 'report', status: 'cancelled', respondedAt: '2026-01-09T09:00:00.000Z' }),
+    ],
+  }));
+  // Unresolved first: the queue is the open rows only.
+  assert.deepEqual(orderQueue(cards).map(card => card.key), [`task:${TASK_QUESTION}`]);
+  // The resolved group is newest resolution first, across both stores, and every row says what it is and how it ended.
+  const resolved = resolvedCards(cards);
+  assert.deepEqual(resolved.map(card => card.key), [
+    `task:${TASK_REPORT_NEW}`, `task:${TASK_REPORT}`, `chat:${CHAT_ANSWERED}`,
+  ]);
+  assert.deepEqual(resolved.map(card => card.status), ['cancelled', 'answered', 'answered']);
+  assert.deepEqual(resolved.map(card => resolvedAt(card)), [
+    '2026-01-09T09:00:00.000Z', '2026-01-08T09:00:00.000Z', '2026-01-04T09:00:00.000Z',
+  ]);
+  // A Chat question records no response time, so its ask time is the only date it has; a row with neither keeps neither.
+  assert.equal(resolvedAt({ key: 'x', id: 'x', source: 'chat', kind: 'question', title: 'x', status: 'answered' }), undefined);
+  assert.equal(ageLabel(resolvedAt(resolved[0]), Date.parse('2026-01-09T12:00:00.000Z')), '3h');
+  // The draft fence still reads the closed rows, because a resolved Task item is one this listing reports closed.
+  const listed = [...cards.questions, ...cards.reports];
+  assert.deepEqual(closedCardKeys(listed).sort(), [
+    `chat:${CHAT_ANSWERED}`, `task:${TASK_REPORT}`, `task:${TASK_REPORT_NEW}`,
+  ].sort());
+  assert.deepEqual(openCardKeys(listed), [`task:${TASK_QUESTION}`]);
+});
+
+test('an item both reads name is one card, and the closed row is the one that wins', () => {
+  // The two lists are two statements of one answer, and the ledger can answer an item between them: it is listed as open by
+  // the read that ran first and as answered by the read that ran after it. One card, in the closed list, with the state the
+  // later read reported - never the same key twice, which React would render as one row and the queue would count twice.
+  const cards = buildInboxCards(parseInbox({
+    messages: [],
+    taskItems: [
+      taskItem({ id: TASK_QUESTION, kind: 'question', createdAt: '2026-01-03T09:00:00.000Z' }),
+      taskItem({ id: TASK_REPORT, kind: 'report', createdAt: '2026-01-02T09:00:00.000Z' }),
+    ],
+    resolvedTaskItems: [
+      resolvedItem({ id: TASK_QUESTION, kind: 'question', status: 'answered', respondedAt: '2026-01-08T09:00:00.000Z' }),
+    ],
+  }));
+  assert.deepEqual(orderQueue(cards).map(card => card.key), [`task:${TASK_REPORT}`]);
+  assert.deepEqual(resolvedCards(cards).map(card => [card.key, card.status]), [[`task:${TASK_QUESTION}`, 'answered']]);
+  const keys = [...cards.questions, ...cards.reports].map(card => card.key);
+  assert.equal(new Set(keys).size, keys.length, `no card is listed twice (${keys.join(', ')})`);
 });

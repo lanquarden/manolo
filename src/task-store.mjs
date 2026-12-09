@@ -29,6 +29,9 @@ export { TASK_STATUSES } from './view-limits.mjs';
 const TERMINAL = new Set(['done', 'failed', 'cancelled']);
 const MAX_CONTEXT = 4000;
 const MAX_NOTICES = 8;
+// The Inbox's closed half is a *recent* record, not a history: it is a bounded group under the open list, so its cap is
+// smaller than the open list's and it never grows with the ledger.
+const MAX_RESOLVED_ITEMS = 10;
 // The claim lease: how long one claim is presumed to cover an execution that has not been read back yet. It is not
 // evidence of death (design §11 D5). The tick reads every live submission and renews the lease of one Pi still holds; only
 // an execution whose submission is genuinely gone is reclaimed, and even then only Pi's own abort answer may authorise a
@@ -1105,6 +1108,21 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
         .all(scope, MAX_ITEMS).map(item => ({
           id: item.id, taskId: item.task_id, taskTitle: item.task_title, kind: item.kind, title: item.title,
           createdAt: item.created_at,
+        }));
+    },
+
+    // The Inbox's closed half: the items this owner's Tasks have already had answered, declined or cancelled. It is a read of
+    // its own - additive, read-only and bounded by `MAX_RESOLVED_ITEMS` - so the open list keeps the meaning it had (a list of
+    // what is waiting) and a caller that never asks for this one pays nothing. `status` and `respondedAt` are the row's own
+    // record: this read never infers that an item was answered, it reports the item that says it was.
+    resolvedItems(scope) {
+      return db.prepare(`SELECT i.id, i.task_id, i.kind, i.title, i.status, i.created_at, i.responded_at,
+        t.title AS task_title FROM task_inbox_items i
+        JOIN task_ledger t ON t.id=i.task_id WHERE t.scope=? AND i.status<>'open'
+        ORDER BY COALESCE(i.responded_at, i.created_at) DESC, i.rowid DESC LIMIT ?`)
+        .all(scope, MAX_RESOLVED_ITEMS).map(item => ({
+          id: item.id, taskId: item.task_id, taskTitle: item.task_title, kind: item.kind, title: item.title,
+          status: item.status, createdAt: item.created_at, respondedAt: item.responded_at,
         }));
     },
 

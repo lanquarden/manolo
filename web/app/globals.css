@@ -243,6 +243,12 @@
 }
 .comment-rail-button:hover, .comment-rail-button:focus-visible { color: var(--foreground); border-color: var(--ring); outline: 2px solid var(--ring); outline-offset: 1px; }
 .comment-rail-button[data-commented="true"] { background: var(--primary); border-color: var(--primary); color: var(--primary-foreground); font-weight: 650; }
+/* A quiet marker is the one this surface decides is not the owner's business: no pointer on that block, no focus in it, no
+   comment on it. It is drawn at zero opacity rather than removed, because it must stay in the tab order - Tab lands on a
+   marker and the focus reveal paints it, so the keyboard can never focus something invisible. Quiet is also not a hit target:
+   an invisible control that a click in the gutter could press is a bug, not an affordance. A touch or a pen has no hover to
+   give, and the surface's own rule ("the block the owner last touched") is what shows its marker. */
+.comment-rail-button[data-marker="quiet"]:not(:focus-visible):not(:hover) { opacity: 0; pointer-events: none; }
 .comment-composer {
   position: absolute; left: 2rem; right: 0; z-index: 20; display: flex; flex-direction: column; gap: .4rem;
   padding: .55rem; border: 1px solid var(--ring); border-radius: var(--radius); background: var(--card);

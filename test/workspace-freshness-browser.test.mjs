@@ -206,7 +206,7 @@ test('the built workspace is stream-driven, measured at every target, and degrad
   // ---- The receipt: an answer sent from the page is confirmed in the rail, on the card, and in words, inside a quarter of a
   // second. The status line is the rendered confirmation; the badge and the card are the surfaces the trace found stale.
   await run(`document.querySelector('#inbox-tab').click()`);
-  await until(() => run(`Boolean(document.querySelector('#inbox-panel [data-card="task:${seeded.receipt.itemId}"]'))`),
+  await until(() => run(`Boolean(document.querySelector('#inbox-panel [data-queue] [data-card="task:${seeded.receipt.itemId}"]'))`),
     'the receipt card is on screen');
   const receiptBefore = requestsOf(sessionId).length;
   const questionBadge = `document.querySelector('#inbox-tab [data-badge="questions"] span').textContent`;
@@ -216,7 +216,7 @@ test('the built workspace is stream-driven, measured at every target, and degrad
     const readerItem = () => document.querySelector('#inbox-panel [data-reader-item]')?.dataset.readerItem;
     // The queue re-reads while this test drives it, so the row is looked up again for every press rather than held: a row that
     // was replaced between the lookup and the click would otherwise be pressed on a node React has already thrown away.
-    const openTheRow = () => document.querySelector('#inbox-panel [data-card="task:${seeded.receipt.itemId}"]')?.click();
+    const openTheRow = () => document.querySelector('#inbox-panel [data-queue] [data-card="task:${seeded.receipt.itemId}"]')?.click();
     openTheRow();
     // The reading pane is the item the row opened: its form is outside the row, because the queue is a list and the reader is
     // what a row opens. Wait for the reader to *be* this item, pressing the row again if the first press landed on a node the
@@ -236,7 +236,7 @@ test('the built workspace is stream-driven, measured at every target, and degrad
     const status = () => [...document.querySelectorAll('#inbox-panel [role="status"]')]
       .map(node => node.textContent.trim()).filter(Boolean);
     const badge = () => Number(document.querySelector('#inbox-tab [data-badge="questions"] span').textContent);
-    const cardGone = () => !document.querySelector('#inbox-panel [data-card="task:${seeded.receipt.itemId}"]');
+    const cardGone = () => !document.querySelector('#inbox-panel [data-queue] [data-card="task:${seeded.receipt.itemId}"]');
     // The two legs of the receipt are measured separately: the round trip the POST takes, and the render that follows the
     // POST *completing*. The second is the one the target is about ("receipt -> confirmation"), and it is taken from the
     // browser's own record of when the response ended (PerformanceResourceTiming.responseEnd, the same timeline as
@@ -310,7 +310,7 @@ test('the built workspace is stream-driven, measured at every target, and degrad
   const declineBefore = requestsOf(sessionId).length;
   const declined = await run(`(async () => {
     const wanted = 'task:${seeded.declineProbe.itemId}';
-    const openTheRow = () => document.querySelector('#inbox-panel [data-card="task:${seeded.declineProbe.itemId}"]')?.click();
+    const openTheRow = () => document.querySelector('#inbox-panel [data-queue] [data-card="task:${seeded.declineProbe.itemId}"]')?.click();
     openTheRow();
     const state = { want: wanted, reader: '', forms: [], disabled: null, posts: [] };
     const deadline = performance.now() + 5_000;
@@ -389,9 +389,11 @@ test('the built workspace is stream-driven, measured at every target, and degrad
   await sleep(500);
 
   // ---- Inbox samples: answers and cancels committed by somebody else while the owner is looking at the Inbox. A Task
-  // Inbox lists open items, so the rendered confirmation of either transition is the card leaving the list - and the badge
-  // that counted it falling in the same breath. Both item kinds are exercised.
-  const cardGone = itemId => `!document.querySelector('#inbox-panel [data-card="task:${itemId}"]')`;
+  // Inbox's open list holds open items, so the rendered confirmation of either transition is the card leaving that list - and
+  // the badge that counted it falling in the same breath. Both item kinds are exercised. The selector is scoped to the open
+  // queue: the item it names reappears under the Resolved group once it is closed, with the same card key, so an unqualified
+  // `[data-card]` would go on matching the row that just left.
+  const cardGone = itemId => `!document.querySelector('#inbox-panel [data-queue] [data-card="task:${itemId}"]')`;
   for (const [index, sample] of seeded.answerSamples.entries()) {
     const watch = renderWatch(cardGone(sample.itemId), `card ${index + 1} left the list`);
     const posted = await fetch(`${base}/api/tasks/${sample.taskId}/inbox/${sample.itemId}/respond`, {

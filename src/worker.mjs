@@ -1363,7 +1363,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
             res.setHeader('allow', 'GET');
             throw new RequestError(405, 'method not allowed');
           }
-          return reply(res, 200, { items: ledger.openItems(scope) });
+          return reply(res, 200, { items: ledger.openItems(scope), resolved: ledger.resolvedItems(scope) });
         }
         if (taskEvents) {
           if (req.method !== 'GET') {

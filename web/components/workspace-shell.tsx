@@ -9,6 +9,7 @@ import type { KeyboardEvent } from "react";
 import { Chat } from "@/components/chat";
 import { Button } from "@/components/ui/button";
 import { WorkspaceBrandMark } from "@/components/workspace-brand-mark";
+import { inboxKey } from "@/app/inbox-target";
 import { BrowserPanel } from "@/features/browser/browser-panel";
 import { CapabilitiesPanel } from "@/features/capabilities/capabilities-panel";
 import { DashboardPanel } from "@/features/dashboard/dashboard-panel";
@@ -105,6 +106,10 @@ function setTheme(value: string) {
 
 export function WorkspaceShell() {
   const [view, setView] = useState<View>("chat");
+  // The card a link named (`/?inbox=task:<taskId>`). It is shell state because the tab the owner is on is: the link opens
+  // the Inbox, and the panel only has to say whether it holds that row. The value stays the URL's, so a reload and a
+  // back/forward land in the same place.
+  const [inboxTarget, setInboxTarget] = useState<string | undefined>(undefined);
   const [linkedTask, setLinkedTask] = useState<string>();
   const [selectedConversation, setSelectedConversation] = useState<ConversationSelection | null>(null);
   const [sessionList, setSessionList] = useState(INITIAL_SESSION_LIST);
@@ -160,6 +165,22 @@ export function WorkspaceShell() {
   const mobile = useSyncExternalStore(watchMobileWidth, isMobileWidth, desktopSnapshot);
   const theme = useSyncExternalStore(watchTheme, themePreference, defaultTheme);
   const available = views.filter(item => item.key !== "browser" || session?.browser);
+
+  // A link into the Inbox is answered at load and on a same-document navigation (back/forward, or a sender that pushes state
+  // and dispatches `popstate`), never by a panel: this is the layer that owns which tab is shown. Nothing is focused here -
+  // arriving on a linked page must not take the owner's focus - and a location with no link leaves the workspace alone.
+  useEffect(() => {
+    const open = () => {
+      const key = inboxKey(window.location.search);
+      if (key === undefined) return;
+      setInboxTarget(key);
+      setRetained(current => (current.inbox ? current : { ...current, inbox: true }));
+      setView("inbox");
+    };
+    open();
+    window.addEventListener("popstate", open);
+    return () => window.removeEventListener("popstate", open);
+  }, []);
 
   useEffect(() => {
     const reader = createSessionListReader({ read: requestSessions, publish: setSessionList });
@@ -468,7 +489,7 @@ export function WorkspaceShell() {
                 onOpen={chooseConversation} onBack={() => setSelectedConversation(null)} />
                 : key === "tasks" ? <TasksPanel key={linkedTask ?? "list"} visible={view === "tasks"} events={eventFeed} initialTaskId={linkedTask} />
                   : key === "dashboard" ? <DashboardPanel active={view === "dashboard"} /> : key === "browser" ? <BrowserPanel />
-                    : key === "inbox" ? <InboxPanel events={eventFeed} visible={view === "inbox"} onOpenTask={openTask} onOpenChat={openChat} onCountsChanged={refreshCounts} /> : <CapabilitiesPanel />}
+                    : key === "inbox" ? <InboxPanel events={eventFeed} visible={view === "inbox"} inboxTarget={inboxTarget} onOpenTask={openTask} onOpenChat={openChat} onCountsChanged={refreshCounts} /> : <CapabilitiesPanel />}
             </div>
           </> : null}
         </section>)}

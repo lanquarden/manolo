@@ -334,9 +334,12 @@ test('the relay proxies the owner Inbox and keeps no question of its own', { tim
   // The relay's own Inbox shape is unchanged: the transport messages it still holds, the questions the worker owns, and the
   // Task items its ledger owns until S2.
   const inbox = await (await request('/api/inbox')).json();
-  assert.deepEqual(Object.keys(inbox).sort(), ['messages', 'questions', 'taskItems']);
+  assert.deepEqual(Object.keys(inbox).sort(), ['messages', 'questions', 'resolvedTaskItems', 'taskItems']);
   assert.deepEqual(inbox.messages, []);
   assert.deepEqual(inbox.taskItems, []);
+  // The open list and the closed one are two fields: a relay that never asked the pod for closed items does not report an
+  // empty group as if it had.
+  assert.deepEqual(inbox.resolvedTaskItems, []);
 
   const receipt = await (await request(`/api/inbox/questions/${question.id}/respond`, 'POST', { answer: 'Tuesday' })).json();
   assert.equal(receipt.status, 'answered');

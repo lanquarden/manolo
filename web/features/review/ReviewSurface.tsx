@@ -23,8 +23,8 @@
 "use client";
 
 import { Plus } from "lucide-react";
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import type { KeyboardEvent, ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import type { FocusEvent, KeyboardEvent, PointerEvent, ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import type { InboxMarkdownBlock } from "@/features/chat/markdown";
@@ -144,6 +144,14 @@ export function ReviewSurface({
   // The last selection this surface can quote. A control's own press collapses the selection before its handler runs, and a
   // collapsed selection keeps what was picked a moment ago rather than retiring it.
   const picked = useRef<MeasuredSelection | undefined>(undefined);
+  // Where the pointer and the keyboard are, as the block they are in. One `+` per commentable block turns a report into a
+  // column of buttons, so a quiet marker is drawn only for the block the owner is on - plus the block that already holds a
+  // comment, and every block on a device that cannot hover (`globals.css`). The control is hidden, never removed: it stays in
+  // the tab order and stays pressable, so a keyboard and a touch screen reach exactly what they reached before.
+  const [pointerBlock, setPointerBlock] = useState<string | null>(null);
+  const [focusBlock, setFocusBlock] = useState<string | null>(null);
+  // A narrow screen has no hover to reveal a marker with, so there the marker is not quiet at all.
+  const compact = useSyncExternalStore(watchCompact, compactSnapshot, compactServer);
 
   // 1. The blocks of the body as it is drawn now: the renderer's own tree, plus the text the browser holds for each block.
   //    Re-read whenever the body is redrawn, so a picture that painted or a body that arrived is measured as it is.
@@ -248,6 +256,14 @@ export function ReviewSurface({
     return found?.line ?? { place: "", quote: "", attached: false, note: "" };
   }), [comments, review]);
 
+  // The block an event belongs to, whether it happened in the body or on that block's own rail control. The rail is a
+  // sibling of the body, so both carry the block's identity: `data-review-block` on the body's element, `data-comment-add` on
+  // the control that comments on it.
+  const blockAt = (target: EventTarget | null): string | null => {
+    const element = target instanceof Element ? target.closest<HTMLElement>("[data-review-block], [data-comment-add]") : null;
+    return element?.dataset.commentAdd ?? element?.dataset.reviewBlock ?? null;
+  };
+
   const captionOf = (block: IndexedBlock): string =>
     targets.find((target) => target.blockId === block.id)?.label ?? block.text.trim();
 
@@ -332,6 +348,15 @@ export function ReviewSurface({
     buttons[next].focus();
   };
 
+  // Whether one block's marker is drawn. On a wide screen it is the block the pointer is on, the block the keyboard is on,
+  // the block that already holds a comment - the marker is what says the block was commented on - and the block being composed
+  // on, so the composer never loses its own control. Narrower than the app's own breakpoint every marker is drawn, because a
+  // touch screen has no hover to reveal one with. The stylesheet only draws the consequence: a marker that is not shown is
+  // *quiet*, not absent, so it keeps its place in the tab order - Tab lands on one and the focus reveal paints it - and a quiet
+  // marker is not a hit target, so a click in the gutter can never press something the owner cannot see.
+  const markerShown = (id: string, count: number): boolean =>
+    compact || count > 0 || composing?.blockId === id || pointerBlock === id || focusBlock === id;
+
   const rail = geometry.map((entry) => {
     const block = index.find((candidate) => candidate.id === entry.id);
     if (!block) return null;
@@ -343,6 +368,7 @@ export function ReviewSurface({
         className="comment-rail-button"
         data-comment-add={block.id}
         data-commented={count > 0 ? "true" : undefined}
+        data-marker={markerShown(block.id, count) ? "shown" : "quiet"}
         key={block.id}
         onClick={() => open(block)}
         style={{ top: entry.top }}
@@ -353,6 +379,32 @@ export function ReviewSurface({
     );
   });
 
+  // The pointer and the keyboard are tracked on the whole surface, not one block each: the marker lives in the gutter beside
+  // its block, so the pointer crosses out of the block's own text on the way to it. Entering any block names that block, and
+  // only entering a *block* does: the gutter and the rail are part of the surface and leave the last block's marker up, which
+  // is what makes the marker pressable at all. Leaving the surface is what quiets it - for a mouse. A touch or a pen has no
+  // leave to give: the pointer is gone the moment the finger lifts, so its last block stays revealed until the owner touches
+  // another one, and a tap on a paragraph is the whole gesture that shows its marker.
+  const pointer = {
+    onPointerOver: (event: PointerEvent<HTMLDivElement>) => {
+      const id = blockAt(event.target);
+      if (id !== null) setPointerBlock(id);
+    },
+    onPointerLeave: (event: PointerEvent<HTMLDivElement>) => {
+      if (event.pointerType === "mouse") setPointerBlock(null);
+    },
+    onFocus: (event: FocusEvent<HTMLDivElement>) => {
+      const element = event.target;
+      if (!(element instanceof HTMLElement)) return;
+      const own = element.closest("[data-comment-add]") !== null;
+      setFocusBlock(own || element.matches(":focus-visible") ? blockAt(element) : null);
+    },
+    // A focus that moves inside the surface stays this surface's: the next element's own focus handler names its block.
+    onBlur: (event: FocusEvent<HTMLDivElement>) => {
+      if (!region.current?.contains(event.relatedTarget as Node | null)) setFocusBlock(null);
+    },
+  };
+
   const composerTop = composing ? (geometry.find((entry) => entry.id === composing.blockId) ?? { top: 0, height: 0 }) : undefined;
 
   return (
@@ -360,7 +412,7 @@ export function ReviewSurface({
     // composer or editor of the previous review can survive the switch.
     <div className="flex flex-col gap-2" data-review-identity={identity} data-review-surface={variant} ref={surface}>
       {meta}
-      <div className="comment-surface" data-review-region="" ref={region}>
+      <div className="comment-surface" data-review-region="" ref={region} {...pointer}>
         <div className="comment-surface-body" ref={bodyBox}>
           {body}
         </div>
@@ -607,6 +659,20 @@ export function ReviewSurface({
   );
 }
 
+// The width the app itself calls narrow (`app/globals.css`): the same 47rem the Inbox's reader uses, where the rail's control
+// is a 44 px touch target and there is no hover to reveal anything with. There every marker is drawn, because a phone's only
+// way to find one is to see it.
+const compactQuery = "(max-width: 47rem)";
+const compactSnapshot = () => window.matchMedia(compactQuery).matches;
+// No server render can know the width, and the prerendered page is not the one the owner gets: the client's own answer
+// replaces this on the first commit.
+const compactServer = () => false;
+function watchCompact(update: () => void) {
+  const media = window.matchMedia(compactQuery);
+  media.addEventListener("change", update);
+  return () => media.removeEventListener("change", update);
+}
+
 // The block a lost comment can be re-attached to, if the report still has a block at that place with that kind: the owner
 // gets the place back, and the comment keeps its own words. Nothing is re-pointed silently - this is a control.
 function reattachTarget(anchor: CommentAnchor, blocks: readonly IndexedBlock[]): IndexedBlock | undefined {
@@ -621,8 +687,7 @@ function reattached(anchor: CommentAnchor, block: IndexedBlock): CommentAnchor {
   return { type: "block", block: refOf(block), start: 0, end: quote.length, quote };
 }
 
-// The size of one rail control, read from the stylesheet's own custom property so the layout and the buttons cannot disagree:
-// a phone's touch target is 44 px (`app/globals.css`), and stacking controls on the desktop's smaller ones would waste space.
+// The size of one rail control, read from the stylesheet's own custom property so the layout and the buttons cannot disagree:// a phone's touch target is 44 px (`app/globals.css`), and stacking controls on the desktop's smaller ones would waste space.
 // The property is declared in `rem` and in `px`, so both spellings are resolved here.
 function railButtonSize(rail: HTMLElement | null): number {
   const value = rail ? getComputedStyle(rail).getPropertyValue("--comment-rail-button").trim() : "";
