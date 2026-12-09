@@ -20,7 +20,7 @@ import {
   MAX_TURN_INPUT, MAX_TURN_HISTORY, MAX_TURN_TOOLS, MAX_TOOL_DIAGNOSTICS, MAX_TOOL_IMAGES,
   MAX_TOOL_IMAGE_BASE64, MAX_TURN_IMAGE_BASE64, TOOL_IMAGE_TYPE, TASK_STATUSES,
   MAX_TASK_TITLE, MAX_TASK_INPUT, MAX_TASK_NOTE, MAX_TASK_SUMMARY,
-  MAX_TASK_LIST, MAX_TASK_ITEMS, MAX_TASK_PROGRESS,
+  MAX_TASK_LIST, MAX_TASK_ITEMS, MAX_TASK_PROGRESS, MAX_LIVE_STREAM, tailText,
 } from './view-limits.mjs';
 import { OWNER_WORKSPACE_PREFIX, OWNER_WORKSPACE_VERSION } from './owner-workspace-contract.mjs';
 import {
@@ -482,17 +482,28 @@ function relayTurnTokens(value) {
 }
 
 // What the browser may show while a turn runs: bounded streamed text, reasoning and running tool output.
+//
+// The two streamed fields are bounded in opposite directions, as they are in the worker's own projection: the answer is read
+// from its first line, so it keeps a prefix; the reasoning is watched from its newest end, so it keeps a tail with a leading
+// ellipsis. Clipping the reasoning by prefix would freeze the text the reader is following at the limit, and would make the
+// line's "earlier reasoning not shown" claim false - the part dropped would be the newest one.
 function relayLive(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const live = {};
-  const text = clipText(value.text, 16_000);
+  const text = clipText(value.text, MAX_LIVE_STREAM);
   if (text) live.text = text;
-  const thinking = clipText(value.thinking, 16_000);
+  const thinking = tailText(value.thinking, MAX_LIVE_STREAM);
   if (thinking) live.thinking = thinking;
-  const retry = clipText(value.retry, 500);
+  // A retry is the provider's own sentence, which is what the browser's line shows. A Task projects the classified object
+  // Pi's retry decision produced (the deadline and the kind stay in the pod, where the retry is decided); the sentence is
+  // what crosses, so a Task waiting on a backoff reads as Waiting instead of looking hung.
+  const retry = typeof value.retry === 'string'
+    ? clipText(value.retry, 500)
+    : clipText(value.retry?.error, 500);
   if (retry) live.retry = retry;
   if (Number.isSafeInteger(value.turns) && value.turns >= 0) live.turns = value.turns;
-  if (Number.isSafeInteger(value.attempt) && value.attempt >= 0) live.attempt = value.attempt;
+  const attempt = Number.isSafeInteger(value.attempt) ? value.attempt : value.retry?.attempt;
+  if (Number.isSafeInteger(attempt) && attempt >= 0) live.attempt = attempt;
   if (Array.isArray(value.tools)) {
     const tools = value.tools.slice(0, MAX_TURN_TOOLS).flatMap(slot => {
       if (!slot || typeof slot !== 'object' || typeof slot.name !== 'string') return [];

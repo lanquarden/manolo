@@ -19,9 +19,12 @@ import { workspaceChromium } from '../fixtures/workspace-chromium.mjs';
 //
 //   - the last call finishes, the relay clears the round, and the next generation has not streamed yet: the line keeps the
 //     finished round on both surfaces, and hands over to Thinking once. It never flips back to a bare "Running".
-//   - the thinking tail is visible with its own label ("thinking · live, not saved") and within the fixed budget.
+//   - the thinking tail is visible with its own label ("thinking · live, not in this transcript") and within the fixed budget,
+//     and the transcript's live region does not announce it: the trace's own effective aria-live is off, inside a role=log.
 //   - unfolding Execution (Task) and the line (Chat) scrolls the newest content to its end, leaves focus on the summary
-//     the keyboard used, and never scrolls a pane that is closed.
+//     the keyboard used, and never scrolls a pane that is closed, hidden (visibility: hidden) or skipped. A disclosure scrolls
+//     the panes it owns: unfolding the line leaves a row's own output where the owner left it. A reader who scrolled the
+//     reasoning keeps the place they chose, through both a nested toggle and the next delta.
 //   - the narrow (420 px) layout keeps the line and the thinking text inside the viewport.
 //
 // Opt-in on MANOLO_NEXT_WORKSPACE_DIR, like the other built-export tests: building one needs the Next toolchain.
@@ -179,6 +182,21 @@ async function pressEnter(command) {
   await key(command, 'keyUp', 'Enter', 'Enter', 13);
 }
 
+// The live region an element *effectively* belongs to, as a browser computes it: the nearest ancestor-or-self that sets
+// aria-live wins, and a log or status role implies a polite region when none is set. Asserting only that the trace carries no
+// aria-live attribute would pass while the Chat transcript's role="log" announced every delta.
+const effectiveLive = (selector) => `(() => {
+  let node = ${selector};
+  while (node) {
+    const live = node.getAttribute?.('aria-live');
+    if (live) return live;
+    const role = node.getAttribute?.('role');
+    if (role === 'log' || role === 'status' || role === 'alert') return 'polite';
+    node = node.parentElement;
+  }
+  return 'none';
+})()`;
+
 test('Chat keeps the finished round through the gap, then shows a labelled, bounded thinking tail', { timeout: 90_000, skip }, async (t) => {
   assert.ok(existsSync(join(builtDir, 'index.html')), `MANOLO_NEXT_WORKSPACE_DIR (${builtDir}) has no index.html; build web/out first`);
   const fixture = activityFixture();
@@ -226,20 +244,42 @@ test('Chat keeps the finished round through the gap, then shows a labelled, boun
   assert.equal(await run(`${line}?.dataset.activityTone`), 'success');
   assert.equal(await run(`(${label}) !== 'Running'`), true);
 
-  // 3. The first thinking delta is the one hand-over: Thinking, with its live-only label, and a tail within the budget.
+  // 3. The first thinking delta is the one hand-over: Thinking, with the label that names what this transcript leaves out,
+  //    and a tail within the budget.
   fixture.chat.frame = { id: 'thinking', reply: { status: 'pending', activity: 'running', live: { turns: 2, attempt: 0, thinking: LONG_THINKING } } };
   await wait(`(${label}) === 'Thinking'`, 'the thinking frame did not replace the finished round');
-  assert.match(await run(`${thinkingLabel}?.textContent ?? ''`), /thinking · live, not saved/);
+  const labelText = await run(`${thinkingLabel}?.textContent ?? ''`);
+  assert.match(labelText, /thinking · live, not in this transcript/);
+  // The reasoning is persisted (Pi Durable commits the generation's partial; the assistant entry keeps it). Only this
+  // transcript leaves it out, and the label may claim exactly that and no more.
+  assert.doesNotMatch(labelText, /not saved/);
   const shown = await run(`${thinkingText}?.textContent ?? ''`);
   assert.ok(shown.endsWith(NEWEST), 'the thinking tail must show the newest reasoning');
-  assert.ok(shown.length <= 4_001, `the thinking tail is ${shown.length} characters, over the fixed budget`);
-  assert.equal(await run(`${thinkingText}.closest('[aria-live]') === null`), true, 'the thinking tail must not be an aria-live region');
+  // The budget is on the rendered text, the marker included.
+  assert.ok(shown.length <= 4_000, `the thinking tail is ${shown.length} characters, over the fixed budget`);
+  // The trace sits inside the transcript's role="log", which is implicitly polite; its own effective live region is off, so
+  // the reasoning is not announced delta by delta - while it stays on screen and in the accessibility tree.
+  assert.equal(await run(`Boolean(${thinkingText}.closest('[role="log"]'))`), true, 'the Chat transcript should still be a log');
+  assert.equal(await run(effectiveLive(thinkingText)), 'off', 'the transcript would announce every reasoning delta');
+  assert.equal(await run(`Boolean(${thinkingText}.closest('[aria-hidden="true"]'))`), false, 'the trace must stay reachable');
 
   // 4. Unfolding the line keeps focus on its summary, scrolls the thinking tail to its end, and leaves the row's own
   //    output alone: that pane is still collapsed, so it has no layout box and is not scrolled behind the owner's back.
   const row = `${line}.querySelector('[data-activity-row]')`;
   const rowSummary = `${row}.querySelector('summary')`;
   const output = `${row}.querySelector('[aria-label="Tool output"]')`;
+  // A marked pane the browser can lay out but the owner cannot see. It has a box and an overflow, so only a real visibility
+  // check keeps the unfold from writing to it - the default checkVisibility answers neither visibility nor content-visibility.
+  await run(`(() => {
+    const host = document.createElement('div');
+    host.id = 'hidden-pane';
+    host.setAttribute('data-scroll-end', '');
+    host.style.cssText = 'position:absolute;top:0;left:0;width:40px;height:20px;overflow:auto;visibility:hidden';
+    host.textContent = Array.from({ length: 40 }, (_, index) => 'hidden line ' + index).join('\\n');
+    ${line}.appendChild(host);
+    const box = host.getBoundingClientRect();
+    return box.height > 0 && host.scrollHeight > host.clientHeight;
+  })()`, true, 'the hidden pane needs a box to scroll for this check to mean anything');
   assert.equal(await run(`${line}?.open`), false, 'a live line starts folded');
   assert.equal(await run(`(${output}).checkVisibility()`), false, 'the row output starts collapsed');
   await run(`${summary}?.focus()`);
@@ -253,21 +293,60 @@ test('Chat keeps the finished round through the gap, then shows a labelled, boun
   assert.ok(end.scroll > end.height, 'the thinking tail has to overflow for the scroll to mean anything');
   assert.ok(end.top + end.height >= end.scroll - 1, `unfolding the line did not reach the end (${end.top}/${end.scroll})`);
   assert.equal(await run(`(${output}).scrollTop`), 0, 'unfolding the line scrolled a row pane that was still collapsed');
+  assert.equal(await run(`document.querySelector('#hidden-pane').scrollTop`), 0, 'unfolding the line scrolled a pane the owner cannot see');
 
-  // 5. A row's own output opens at its end, with focus still on the row's summary.
+  // 5. The reader scrolls the reasoning back to its oldest text. A row opening inside the line is a nested disclosure: it
+  //    must not run the line's own unfold rule over panes the reader is reading, and the next delta must not drag them back
+  //    to the end either.
+  await run(`(${thinkingText}).scrollTop = 0`);
+  await sleep(150);
   await run(`(${rowSummary}).focus()`);
   await pressEnter(command);
   await wait(`(${row}).open === true`, 'Enter on a row did not unfold it');
   await sleep(150);
   assert.equal(await run(`document.activeElement === (${rowSummary})`), true, 'unfolding a row moved the keyboard');
+  assert.equal(await run(`(${thinkingText}).scrollTop`), 0, 'a nested toggle re-scrolled the line the owner was reading');
+  // The row's own output still opens at its end: the scoping removes the ancestor's write, not the row's.
   const outputEnd = await run(`(() => {
     const node = ${output};
     return { top: node.scrollTop, height: node.clientHeight, scroll: node.scrollHeight };
   })()`);
   assert.ok(outputEnd.scroll > outputEnd.height, 'the output has to overflow');
   assert.ok(outputEnd.top + outputEnd.height >= outputEnd.scroll - 1, 'the output did not open at its end');
+  // A delta arrives while the reader is up there: the newest reasoning is not allowed to take their place.
+  const stillNewest = `${LONG_THINKING} and one more sentence`;
+  fixture.chat.frame = { id: 'thinking-again', reply: { status: 'pending', activity: 'running', live: { turns: 2, attempt: 0, thinking: stillNewest } } };
+  await wait(`(${thinkingText})?.textContent.endsWith('one more sentence')`, 'the next reasoning delta never arrived');
+  await sleep(150);
+  assert.equal(await run(`(${thinkingText}).scrollTop`), 0, "a reasoning delta took back the reader's own scroll position");
 
-  // 6. The phone width: the line and the thinking text stay inside the viewport and the text wraps.
+  // 6. A disclosure scrolls the panes it owns, and only the ones the reader is not holding. The row's output is the row's,
+  //    not the line's; and both panes are positions the reader chose in step 5, so unfolding the line around them moves
+  //    neither - an unfold is not permission to overrule a reader.
+  await run(`(${output}).scrollTop = 0`);
+  await sleep(100);
+  await run(`(${summary}).focus()`);
+  await pressEnter(command);
+  await wait(`${line}?.open === false`, 'Enter on the line did not fold it again');
+  await pressEnter(command);
+  await wait(`${line}?.open === true`, 'Enter on the line did not unfold it again');
+  await sleep(250);
+  assert.equal(await run(`(${output}).scrollTop`), 0, 'unfolding the line re-scrolled a pane the row owns');
+  assert.equal(await run(`(${thinkingText}).scrollTop`), 0, 'unfolding the line took back the position the reader chose');
+  // Scrolling back to the end is how the reader asks to follow again: the next delta then keeps the newest text in view.
+  await run(`(() => { const node = ${thinkingText}; node.scrollTop = node.scrollHeight; return true; })()`);
+  await sleep(150);
+  const resumed = `${stillNewest} And the last line of the reasoning.`;
+  fixture.chat.frame = { id: 'thinking-resumed', reply: { status: 'pending', activity: 'running', live: { turns: 2, attempt: 0, thinking: resumed } } };
+  await wait(`(${thinkingText})?.textContent.endsWith('last line of the reasoning.')`, 'the resumed delta never arrived');
+  await sleep(200);
+  const followed = await run(`(() => {
+    const node = ${thinkingText};
+    return { top: node.scrollTop, height: node.clientHeight, scroll: node.scrollHeight };
+  })()`);
+  assert.ok(followed.top + followed.height >= followed.scroll - 1, `the trace did not follow the newest reasoning again (${followed.top}/${followed.scroll})`);
+
+  // 7. The phone width: the line and the thinking text stay inside the viewport and the text wraps.
   await command('Emulation.setDeviceMetricsOverride', { width: 420, height: 900, deviceScaleFactor: 1, mobile: true });
   assert.equal(await run(`document.documentElement.scrollWidth <= innerWidth`), true, '420 px overflowed horizontally');
   assert.equal(await run(`(() => { const node = ${thinkingText}; return node.scrollWidth <= node.clientWidth + 1; })()`), true,
@@ -326,11 +405,15 @@ test('the Task detail shows the same line, keeps it through the gap, and unfolds
   fixture.task.frame = 'thinking';
   fixture.task.live = { turns: 2, attempt: 0, thinking: LONG_THINKING };
   await wait(`(${label}) === 'Thinking'`, 'the Task line did not show the live reasoning');
-  assert.match(await run(`${thinkingLabel}?.textContent ?? ''`), /thinking · live, not saved/);
+  const labelText = await run(`${thinkingLabel}?.textContent ?? ''`);
+  assert.match(labelText, /thinking · live, not in this transcript/);
+  assert.doesNotMatch(labelText, /not saved/);
   const shown = await run(`${thinkingText}?.textContent ?? ''`);
   assert.ok(shown.endsWith(NEWEST), 'the Task thinking tail must show the newest reasoning');
-  assert.ok(shown.length <= 4_001, `the Task thinking tail is ${shown.length} characters, over the fixed budget`);
-  assert.equal(await run(`${thinkingText}.closest('[aria-live]') === null`), true, 'the Task thinking tail must not be an aria-live region');
+  assert.ok(shown.length <= 4_000, `the Task thinking tail is ${shown.length} characters, over the fixed budget`);
+  // Execution has no log around it, so the trace must still not create one: its own effective live region is off.
+  assert.equal(await run(effectiveLive(thinkingText)), 'off', 'the Task trace must not be announced delta by delta');
+  assert.equal(await run(`Boolean(${thinkingText}.closest('[aria-hidden="true"]'))`), false, 'the Task trace must stay reachable');
 
   const opened = await run(`(() => {
     const node = ${thinkingText};

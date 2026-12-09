@@ -847,3 +847,56 @@ test('a pasted image is bounded here, forwarded with its turn, and never read ba
   assert.deepEqual(history.find(row => row.id === 'web-image').images, [{ mimeType: 'image/png', index: 900 }]);
   assert.equal(JSON.stringify(history).includes(png), false, 'no base64 of an attachment reaches the browser with history');
 });
+
+test('the relay bounds a live stream at its newest end and serves a Task retry as the sentence the line shows', { timeout: 20000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'manolo-live-stream-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const NEWEST = 'NEWEST-DELTA';
+  // A generation that has streamed far past the relay's own bound, with an emoji pair exactly where a prefix cut would sit.
+  const thinking = `${'The notes are in the working tree, so read the file first. '.repeat(400)}${'😀'.repeat(3)}${NEWEST}`;
+  assert.ok(thinking.length > 16_000, `the fixture is ${thinking.length} units`);
+  // What the pod projects for a Task waiting on a backoff: the classified retry object, whose deadline and kind stay here.
+  const retry = { attempt: 2, at: Date.now() + 2_000, error: '429 Too Many Requests: retrying in 2s', kind: 'transient' };
+  const turns = [{
+    id: 'live-stream', text: 'Summarise the build notes', createdAt: new Date(0).toISOString(), status: 'pending',
+    activity: 'running', live: { turns: 3, thinking, retry },
+  }];
+  const mock = createServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/v1/conversations') res.end(JSON.stringify({ turns }));
+    else res.writeHead(404).end();
+  });
+  mock.listen(0, '127.0.0.1');
+  await once(mock, 'listening');
+  t.after(() => mock.close());
+  const base = addr(mock.address().port);
+  const env = { PRIMARY_TOKEN: secret(), OWNER_PASSWORD: secret() };
+  const config = join(root, 'relay.json');
+  await writeFile(config, JSON.stringify({
+    agents: { primary: { url: base, tokenEnv: 'PRIMARY_TOKEN' } },
+    owners: { owner: { agent: 'primary', passwordEnv: 'OWNER_PASSWORD' } }, routes: [], inbox: [],
+  }));
+  const relay = start(t, 'relay', { ...env, MANOLO_RELAY_CONFIG: config, MANOLO_DATA_DIR: root, PORT: '0', MANOLO_INTERNAL_PORT: '0' });
+  await relay.online('web listening on');
+  const web = addr(await relay.port(/web listening on .*:(\d+)/));
+  const auth = basic('owner', env.OWNER_PASSWORD);
+  const served = await until(async () => {
+    const response = await request(web, '/api/turns', auth);
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    return body.turns?.[0]?.live?.thinking && body.turns[0];
+  }, 'the pending live row');
+  const live = served.live;
+  // The newest end survived: the projection ends with what the generation said last, not at the point the bound was reached.
+  assert.ok(live.thinking.endsWith(NEWEST), 'the relay froze the reasoning at the start of the stream');
+  assert.ok(live.thinking.length <= 16_000, `the served reasoning is ${live.thinking.length} units`);
+  assert.equal(live.thinking.startsWith('…'), true);
+  // No half emoji: a tail cut by UTF-16 unit can land inside a surrogate pair.
+  assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(live.thinking), false, 'a high surrogate was left without its pair');
+  assert.equal(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(live.thinking), false, 'a low surrogate was left without its pair');
+  // A Task's classified retry object crosses as the provider's sentence (the browser's line renders text) and keeps the
+  // attempt, so a Task waiting on a backoff reads as Waiting rather than looking hung.
+  assert.equal(live.retry, '429 Too Many Requests: retrying in 2s');
+  assert.equal(live.attempt, 2);
+  assert.equal(live.turns, 3);
+});

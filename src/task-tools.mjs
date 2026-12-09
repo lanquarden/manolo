@@ -13,7 +13,7 @@ import {
   MAX_PENDING_STEERS, MAX_STEER_TEXT, STEER_PRIORITIES, defaultDedupeKey, normaliseSteerText, steerContent, steeredText, taskSteerEntry,
   taskSteerRequestId, validDedupeKey,
 } from './task-steer.mjs';
-import { generationRetry, toolActivity } from './live-tool-activity.mjs';
+import { generationRetry, liveStream, toolActivity } from './live-tool-activity.mjs';
 import { conversationTranscript, validToolImage } from './tool-transcript.mjs';
 import { conversationUsage, modelLabel } from './model-usage.mjs';
 import { placedUserInput } from './run-inputs.mjs';
@@ -2316,18 +2316,13 @@ export function installTasks(registry, {
         const state = await tx.doc(LiveDoc, execution.conversationId);
         const activity = await toolActivity(tx, state, redact);
         const retry = generationRetry(state, redact);
-        // The current generation's own stream. Reasoning is never persisted, so this live projection is the only place it
-        // can come from; the text is the partial answer the Chat turn already streams. Both are redacted and bounded the
-        // same way the Chat turn's live projection bounds them.
-        const content = state.generation?.message?.content ?? [];
-        const thinking = content.filter(block => block.type === 'thinking' && !block.redacted)
-          .map(block => block.thinking).join('');
-        const text = content.filter(block => block.type === 'text').map(block => block.text).join('');
+        // The current generation's own stream, from the one projection the Chat turn also spreads: the reasoning is the
+        // newest of it (a bounded tail, redacted here), the answer text its start, and the round and attempt ride along
+        // even when no tool round exists, so a reader's round count advances and a retry is visible as one.
         const stream = {
           ...(activity ?? {}),
           ...(retry && { retry }),
-          ...(text.trim() && { text: redact(text).slice(0, 16_000) }),
-          ...(thinking.trim() && { thinking: redact(thinking).slice(0, 16_000) }),
+          ...liveStream(state, redact),
         };
         return Object.keys(stream).length > 0 ? stream : undefined;
       }, context)
