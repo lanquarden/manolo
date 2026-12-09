@@ -132,6 +132,10 @@ export function TasksPanel({
   // open unless the owner closed it, so a background refresh that rebuilds every row neither loses the choice nor reopens a
   // closed branch. A query change forces the path to every match open and leaves these choices untouched for the clear.
   const [expansion, setExpansion] = useState<Record<Scope, Record<string, boolean>>>({ active: {}, history: {} });
+  // The Quick view's own disclosure, by scope and Task id, for the same reason: the state is the panel's, so a read that
+  // re-nests a row - a filter that reveals its parent, a child that arrives - rebuilds the row's elements without closing
+  // what the owner opened.
+  const [quickOpen, setQuickOpen] = useState<Record<Scope, Record<string, boolean>>>({ active: {}, history: {} });
 
   const [selectedId, setSelectedId] = useState<string | undefined>(initialTaskId);
   const [detail, setDetail] = useState<TaskDetail | undefined>(undefined);
@@ -181,6 +185,9 @@ export function TasksPanel({
   // The row whose own control last held focus inside the list. React detaches a removed row's ref once its element is out of
   // the document, so the removal is recognised by this id rather than by asking the browser where focus went.
   const focusedRow = useRef<string | undefined>(undefined);
+  // That control itself, by the mark its own element carries: a row that is re-nested is rebuilt under another parent, so the
+  // element the keyboard was on is gone and the same control in the row's new subtree is where the keyboard continues.
+  const focusedControl = useRef<{ id: string; mark: string } | undefined>(undefined);
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const savedScroll = useRef(0);
   // Whether this pane is the one the owner is looking at **and** the document is on screen, readable from a promise
@@ -800,6 +807,17 @@ export function TasksPanel({
     [scope]
   );
 
+  // The same, for the row's own Quick view.
+  const toggleQuick = useCallback(
+    (id: string, next: boolean) => {
+      setQuickOpen((current) => ({
+        ...current,
+        [scope]: { ...current[scope], [id]: next },
+      }));
+    },
+    [scope]
+  );
+
   // The rows themselves, depth first: a parent renders its own children inside itself, so the ordinary nested `ul`/`li`
   // structure carries the hierarchy and the keyboard order stays the visual order.
   const taskRowBranch = (nodes: readonly TaskTreeNode[], depth: number): ReactNode =>
@@ -819,6 +837,7 @@ export function TasksPanel({
           key={id}
           onOpen={openTask}
           onShowParent={openTask}
+          quick={{ open: quickOpen[scope][id] === true, onToggle: toggleQuick }}
           registerTitle={registerTitle}
           selected={selectedId === id}
           task={node.task}
@@ -827,6 +846,23 @@ export function TasksPanel({
         </TaskRow>
       );
     });
+
+  // A row whose place in the tree changed is a row React rebuilds under another parent: the element the keyboard was on is
+  // new, and the browser has already dropped the focus onto the body. A refresh is not the owner moving on, so the same
+  // control of the same row takes the focus back - and only when the rebuild really lost it, so focus the owner put elsewhere
+  // is theirs. The removal of a row altogether is the other effect's question, below.
+  useEffect(() => {
+    const held = focusedControl.current;
+    if (!held) return;
+    const current = document.activeElement;
+    const lost = current === null || current === document.body || current === document.documentElement ||
+      !current.isConnected;
+    if (!lost) return;
+    const control = listScrollRef.current
+      ?.querySelector(`[data-task-id="${held.id}"]`)
+      ?.querySelector(`[data-row-focus="${held.mark}"]`);
+    if (control instanceof HTMLElement) control.focus({ preventScroll: true });
+  });
 
   // The list's own Refresh is where Back goes when the row it names is gone, so it is where a vanished row leaves the
   // keyboard too - and only when the removal really left focus nowhere deliberate, so a rebuild never takes focus the owner
@@ -976,9 +1012,14 @@ export function TasksPanel({
           )}
           data-task-list-pane="true"
           onFocusCapture={(event) => {
-            // Which row the keyboard is in, so a removal can hand focus on instead of losing it with the element.
+            // Which row the keyboard is in, so a removal can hand focus on instead of losing it with the element, and which
+            // control of it, so a re-nesting can hand it back to the same place.
             const row = event.target instanceof Element ? event.target.closest("[data-task-id]") : null;
             focusedRow.current = row?.getAttribute("data-task-id") ?? undefined;
+            const mark = event.target instanceof Element
+              ? event.target.closest("[data-row-focus]")?.getAttribute("data-row-focus")
+              : null;
+            focusedControl.current = row && mark ? { id: row.getAttribute("data-task-id") ?? "", mark } : undefined;
           }}
           ref={listScrollRef}
         >

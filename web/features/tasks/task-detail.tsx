@@ -115,9 +115,11 @@ export function TaskDetailView({
   const executionHeadingId = useId();
   const reportBodyId = useId();
   const [showAllTimeline, setShowAllTimeline] = useState(false);
-  // The report whose text and review are open in this pane, by item id: an item the Task moves on to starts folded, so a
-  // recorded answer never leaves the next item's body open behind it.
+  // The report whose text and review this pane has opened, by item id, and whether it is on screen now. Unfolding mounts the
+  // review for the item; folding hides it again without unmounting it, so the sentence somebody is in the middle of typing is
+  // still there when they come back. An item the Task moves on to is a different item and starts folded.
   const [openReportItem, setOpenReportItem] = useState<string | undefined>(undefined);
+  const [reportOpen, setReportOpen] = useState(false);
   const timelineListRef = useRef<HTMLOListElement | null>(null);
   // Focus bookkeeping for the controls this view removes or disables while the keyboard may be on them: "Show more"
   // disappears when it is pressed, Cancel is disabled while its POST is in flight and disappears when the Task turns out to
@@ -139,7 +141,8 @@ export function TaskDetailView({
   const report = active?.kind === "report";
   // A report is a compact card until the owner asks for its text: the body read (and the review over it) belongs to that
   // press, and to a document somebody is looking at.
-  const reportReadInline = report && active !== undefined && openReportItem === active.id;
+  const reportOpened = active !== undefined && openReportItem === active.id;
+  const reportReadInline = report && reportOpened && reportOpen;
   const reviewPending = activeKey ? reviewDrafts.pending(activeKey) : false;
   // The same body the Inbox card draws, read for this item only while the detail is on screen: a Task that is left, a tab
   // that is switched away or an item that is replaced aborts the read and takes its pictures with it. "On screen" is the
@@ -155,6 +158,28 @@ export function TaskDetailView({
   const token = bodyToken(body);
   const targets = bodyTargets(body);
   const bodyView = task && active ? <InboxBodyView itemId={active.id} state={body} taskId={task.id} /> : null;
+  // The report's review is mounted from the moment the owner unfolds it and stays mounted when they fold it again: the fold
+  // hides it and releases the body read, but the sentence somebody is in the middle of typing is that component's state, and
+  // a fold that unmounted it took the words with it. Nothing hidden is drawn - the body is not passed while folded - and the
+  // surface decides what a fold may hide: a send in flight is never cut, because the form's own receipt read is what the
+  // decision bar is waiting on.
+  const reviewLoading = !reportReadInline || bodyPending(body);
+  const foldReport = () => {
+    if (!active) return;
+    if (!reportOpened) {
+      // The first press: this item's review is mounted and shown, and it is the press that reads the body.
+      setOpenReportItem(active.id);
+      setReportOpen(true);
+      return;
+    }
+    // Folding a review whose POST is in flight (or waiting for the read that decides it) would hide the decision the owner is
+    // waiting on and the receipt the form is about to read. The fold says why and hides nothing.
+    if (reviewPending) {
+      onNotice("This review is being checked. It stays open until the Task has answered.");
+      return;
+    }
+    setReportOpen(!reportOpen);
+  };
   const activity = task ? taskQuickActivity(task) : undefined;
   // The cue names the stages between a recorded answer and the child having it. When the one activity line already carries the
   // delivery, the cue would only repeat it.
@@ -272,8 +297,8 @@ export function TaskDetailView({
             <div className="flex flex-col gap-2 rounded-lg border bg-background px-2.5 py-2" data-report-card="true">
               <div className="flex min-w-0 flex-wrap items-start justify-between gap-x-3 gap-y-1">
                 <p className="min-w-0 break-words text-sm font-medium">{active.title}</p>
-                {/* The exact card key the Inbox names the item by: `?inbox=task:<taskId>`. */}
-                <a className={INBOX_LINK_CLASS} data-inbox-link="true" href={inboxItemLink(task.id)}>
+                {/* The exact card key the Inbox names the item by: `?inbox=task:<itemId>`, the item's own id. */}
+                <a className={INBOX_LINK_CLASS} data-inbox-link="true" href={inboxItemLink(active.id) ?? undefined}>
                   Open in Inbox
                 </a>
               </div>
@@ -297,20 +322,22 @@ export function TaskDetailView({
                   aria-controls={reportBodyId}
                   aria-expanded={reportReadInline}
                   className={DISCLOSURE_BUTTON_CLASS}
-                  onClick={() => setOpenReportItem(reportReadInline ? undefined : active.id)}
+                  onClick={foldReport}
                   type="button"
                 >
                   {reportReadInline ? "Hide the report text" : "Read and review it here"}
                 </button>
               </div>
+              {/* Hidden, not unmounted: the review keeps the composer and the editor the owner was in the middle of, and
+                  folding releases only the body read. */}
               <div hidden={!reportReadInline} id={reportBodyId}>
-                {reportReadInline ? (
+                {reportOpened ? (
                   // The one review surface the Inbox uses, hosted here in its detail variant: the body, the rail of `+`
                   // controls, the numbered comments and the decision bar. Reuse is a file rule - there is no second copy of
                   // this UI to drift.
                   <ReviewSurface
-                    blocks={blocks}
-                    body={bodyView}
+                    blocks={reportReadInline ? blocks : []}
+                    body={reportReadInline ? bodyView : null}
                     bodyToken={token}
                     decision={
                       active.status === "open"
@@ -334,7 +361,7 @@ export function TaskDetailView({
                     draft={review}
                     identity={activeKey ?? active.id}
                     key={`review:${active.id}`}
-                    loading={bodyPending(body)}
+                    loading={reviewLoading}
                     meta={null}
                     onDraft={(change) => {
                       if (activeKey) reviewDrafts.update(activeKey, change);

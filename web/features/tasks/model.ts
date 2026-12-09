@@ -629,8 +629,9 @@ export type TaskTreeNode = {
   children: TaskTreeNode[];
 };
 
-// Arbitrary nesting is supported, and a malformed edge (a self-link, a cycle, a chain longer than this) stops at the last
-// row that can be placed instead of looping or dropping the row.
+// Arbitrary nesting is supported. The bounds are on the **assembled** tree, not on one walk: a chain deeper than this is
+// cut at the bound and the row below the cut starts a branch of its own, so a long chain loses no row to a limit it cannot
+// reach; and a cycle the ledger should never write is broken at one edge, so no row is dropped by having a parent.
 const TREE_DEPTH_LIMIT = 8;
 
 const byIdOrder = (left: string, right: string): number => (left < right ? -1 : left > right ? 1 : 0);
@@ -649,82 +650,133 @@ export function taskTree(
 ): TaskTreeNode[] {
   const byId = new Map(loaded.map((task) => [task.id, task]));
   const matchIds = new Set(matches.map((task) => task.id));
+  // One node per row, and one place each: a page that names a row twice still draws it once.
   const nodes = new Map<string, TaskTreeNode>();
   // The first match a branch leads to: a context row inherits its descendant's place in the page.
   const rank = new Map<string, number>();
+  const order: string[] = [];
+  for (const [index, task] of matches.entries()) {
+    if (nodes.has(task.id)) continue;
+    nodes.set(task.id, { task, context: false, children: [] });
+    rank.set(task.id, index);
+    order.push(task.id);
+  }
+
+  // The edge this page claims for each row, before any of it is drawn. A parent the page does not carry is not a
+  // placement - it is the marker the top row of that branch carries - and a row that names itself names no parent at all.
   const parentOf = new Map<string, string>();
-
-  const nodeFor = (task: TaskSummary, context: boolean, order: number): TaskTreeNode => {
-    const existing = nodes.get(task.id);
-    if (existing) return existing;
-    const node: TaskTreeNode = { task, context, children: [] };
-    nodes.set(task.id, node);
-    rank.set(task.id, order);
-    return node;
-  };
-  // Whether placing `child` under `parent` would close a loop the ledger should never write. A cycle is a data fault, not a
-  // reason to hide a row, so the edge is refused and both rows keep a place of their own.
-  const reaches = (ancestorId: string, nodeId: string): boolean => {
-    let cursor: string | undefined = nodeId;
-    for (let depth = 0; depth <= TREE_DEPTH_LIMIT && cursor !== undefined; depth += 1) {
-      if (cursor === ancestorId) return true;
-      cursor = parentOf.get(cursor);
-    }
-    return false;
-  };
-
-  matches.forEach((task, index) => {
-    const node = nodeFor(task, false, index);
-    const seen = new Set([task.id]);
-    let cursor = task;
-    let child = node;
-    for (let depth = 0; depth < TREE_DEPTH_LIMIT; depth += 1) {
+  // The nodes whose own ancestry this pass has already walked, so a chain is read once rather than once per row of it.
+  const walked = new Set<string>();
+  for (const id of order) {
+    const node = nodes.get(id);
+    let cursor: TaskSummary | undefined = node?.task;
+    let child: TaskTreeNode | undefined = node;
+    const seen = new Set<string>([id]);
+    while (cursor && child) {
       const parentId = cursor.parentTaskId;
-      // No verified edge, or an edge back into this same branch: the row keeps the place it already has.
-      if (!parentId || seen.has(parentId)) return;
+      if (!parentId) break;
+      // A row naming itself, or an edge back into the branch being walked: no placement, and no marker either - the marker
+      // is for a parent that exists elsewhere, not for an edge the page refuses.
+      if (seen.has(parentId)) break;
       const parentTask = byId.get(parentId);
       if (!parentTask) {
         // Verified by the ledger, outside this view: the top row of the branch says so, with the title the row carried.
         child.absentParentId = parentId;
         if (cursor.parentTaskTitle) child.absentParentTitle = cursor.parentTaskTitle;
-        return;
+        break;
       }
       seen.add(parentId);
-      const parent = nodeFor(parentTask, !matchIds.has(parentId), rank.get(task.id) ?? index);
-      if (reaches(child.task.id, parent.task.id)) return;
-      if (!parent.children.includes(child)) {
-        parent.children.push(child);
-        parentOf.set(child.task.id, parent.task.id);
+      parentOf.set(cursor.id, parentId);
+      let parent = nodes.get(parentId);
+      if (!parent) {
+        // An ancestor the filter dropped: still drawn, as the one thing that keeps the path to a match.
+        parent = { task: parentTask, context: !matchIds.has(parentId), children: [] };
+        nodes.set(parentId, parent);
+        rank.set(parentId, rank.get(id) ?? 0);
       }
+      if (walked.has(parentId)) break;
+      walked.add(parentId);
       child = parent;
       cursor = parentTask;
     }
-  });
+  }
 
-  const compare = (left: TaskTreeNode, right: TaskTreeNode): number =>
-    (rank.get(left.task.id) ?? 0) - (rank.get(right.task.id) ?? 0) || byIdOrder(left.task.id, right.task.id);
-  const sortLevel = (level: TaskTreeNode[]): TaskTreeNode[] => {
-    level.sort(compare);
-    for (const node of level) sortLevel(node.children);
-    return level;
+  // A cycle is a data fault, not a reason to hide a row. Each row has at most one parent, so a cycle is one loop: it is
+  // broken at a single edge, and the row that edge hung from becomes the root of the loop. Every row keeps a place.
+  const state = new Map<string, "open" | "closed">();
+  for (const id of nodes.keys()) {
+    if (state.get(id) === "closed") continue;
+    const path: string[] = [];
+    let cursor: string | undefined = id;
+    while (cursor !== undefined && state.get(cursor) !== "closed") {
+      if (state.get(cursor) === "open") {
+        parentOf.delete(cursor);
+        break;
+      }
+      state.set(cursor, "open");
+      path.push(cursor);
+      cursor = parentOf.get(cursor);
+    }
+    for (const visited of path) state.set(visited, "closed");
+  }
+
+  const children = new Map<string, string[]>();
+  for (const [childId, parentId] of parentOf) {
+    const level = children.get(parentId);
+    if (level) level.push(childId);
+    else children.set(parentId, [childId]);
+  }
+  const compare = (left: string, right: string): number =>
+    (rank.get(left) ?? 0) - (rank.get(right) ?? 0) || byIdOrder(left, right);
+  for (const level of children.values()) level.sort(compare);
+
+  // The placement, bounded on the tree it builds: a row below the bound is placed as the root of its own branch rather
+  // than at a depth the view cannot draw, so a chain longer than the bound is a sequence of branches and not a loss.
+  const roots: TaskTreeNode[] = [];
+  const place = (id: string, depth: number, parent: TaskTreeNode | undefined): void => {
+    const node = nodes.get(id);
+    if (!node) return;
+    node.children = [];
+    if (parent && depth <= TREE_DEPTH_LIMIT) parent.children.push(node);
+    else roots.push(node);
+    const childrenOf = children.get(id) ?? [];
+    const cut = parent !== undefined && depth >= TREE_DEPTH_LIMIT;
+    for (const childId of childrenOf) place(childId, cut ? 0 : depth + 1, cut ? undefined : node);
   };
-  return sortLevel([...nodes.values()].filter((node) => !parentOf.has(node.task.id)));
+  for (const id of [...nodes.keys()].sort(compare)) {
+    if (!parentOf.has(id)) place(id, 0, undefined);
+  }
+  return roots;
 }
 
 // The one line a Quick view carries about direct children, from the ledger's own totals. It is not a progress figure and
 // never a percentage: `active` is queued, running or waiting, and everything else the total holds has finished.
+//
+// A row can state a total without stating how many of them are still moving, and then the finished count is **unknown** - not
+// zero. "Children: 6 finished" for a row that never measured activity is the same lie as a guessed progress figure, so the
+// line says what it knows and no more.
 export function taskChildrenLine(task: Pick<TaskSummary, "childCount" | "activeChildCount">): string | undefined {
   const total = task.childCount;
   if (total === undefined) return undefined;
   if (total === 0) return "No children yet";
-  const active = task.activeChildCount ?? 0;
+  const active = task.activeChildCount;
+  if (active === undefined) return `Children: ${total} (active count unknown)`;
   return active > 0 ? `Children: ${active} active of ${total}` : `Children: ${total} finished`;
 }
 
-// The one link from a Task's owner item to the Inbox card for that same item: the `inbox` query parameter, named by the
-// card key the Inbox itself uses (`task:<taskId>`). It is a link, not an event: the Inbox owns what it does with it.
-export function inboxItemLink(taskId: string): string {
-  return `?inbox=task:${taskId}`;
+// The Inbox's own card key for one Task item, in the one shape the Inbox parses: the item's id, never the Task's. A Task can
+// have more than one item over its life, so the Task id would open the wrong card the moment a second report existed.
+export function inboxCardKey(itemId: string): string | undefined {
+  return TASK_ID.test(itemId) ? `task:${itemId}` : undefined;
+}
+
+// The one link from a Task's owner item to the Inbox card for **that item**: `?inbox=<cardKey>`. It is a link, not an event:
+// the Inbox owns what it does with it, and a key it does not hold is reported there as not available. The value is escaped as
+// a query parameter value, so what the Inbox reads back with `URLSearchParams` is exactly the key above.
+export function inboxItemLink(itemId: string): string | undefined {
+  const key = inboxCardKey(itemId);
+  if (!key) return undefined;
+  return `?inbox=${encodeURIComponent(key)}`;
 }
 
 // Recorded activity only: creation, progress notes, and the item stages the projection actually stamps. No transition is

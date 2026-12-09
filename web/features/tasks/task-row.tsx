@@ -64,6 +64,11 @@ export type TaskBranch = {
   onToggle: (id: string, next: boolean) => void;
 };
 
+// The row's own disclosure. Its state is the panel's, by Task id, for the same reason a branch's is: a read that re-nests a
+// row - a parent it now hangs under, or its own children arriving - rebuilds the row's elements, and a disclosure that owned
+// its own open state closed under the owner when that happened.
+export type TaskQuick = { open: boolean; onToggle: (id: string, next: boolean) => void };
+
 export const TaskRow = memo(
   function TaskRow({
     task,
@@ -75,6 +80,7 @@ export const TaskRow = memo(
     context = false,
     absentParent,
     branch,
+    quick,
     children,
   }: {
     task: TaskSummary;
@@ -90,12 +96,14 @@ export const TaskRow = memo(
     /** The verified parent is outside this view. It is named, never invented and never substituted. */
     absentParent?: { id: string; title?: string };
     branch?: TaskBranch;
+    quick?: TaskQuick;
     children?: ReactNode;
   }) {
     const activity = taskQuickActivity(task);
     const line = taskActivityLine(task);
     const childrenId = useId();
     const open = branch?.open === true;
+    const quickOpen = quick?.open === true;
     return (
       <li className="min-w-0">
         <div
@@ -119,6 +127,7 @@ export const TaskRow = memo(
                 aria-expanded={open}
                 aria-label={`${open ? "Collapse" : "Expand"} children of ${task.title}`}
                 className={DISCLOSURE_CLASS}
+                data-row-focus="branch"
                 onClick={() => branch.onToggle(task.id, !open)}
                 type="button"
               >
@@ -134,6 +143,7 @@ export const TaskRow = memo(
             <button
               aria-current={selected ? "true" : undefined}
               className={TITLE_CLASS}
+              data-row-focus="title"
               data-task-title="true"
               onClick={() => onOpen(task.id)}
               ref={(element) => registerTitle(task.id, element)}
@@ -156,6 +166,7 @@ export const TaskRow = memo(
               {onShowParent ? (
                 <button
                   className="shrink-0 rounded-sm font-medium text-primary underline-offset-4 outline-none hover:underline focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                  data-row-focus="parent"
                   onClick={() => onShowParent(absentParent.id)}
                   type="button"
                 >
@@ -173,8 +184,16 @@ export const TaskRow = memo(
               {line}
             </span>
           </p>
-          <details className="group/quick mt-1 min-w-0" data-quick-view="true">
-            <summary className="flex min-h-[24px] w-fit cursor-pointer list-none items-center gap-1 rounded-sm text-xs font-medium text-primary outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 max-[47rem]:min-h-[44px] [&::-webkit-details-marker]:hidden">
+          <details
+            className="group/quick mt-1 min-w-0"
+            data-quick-view="true"
+            onToggle={(event) => quick?.onToggle(task.id, event.currentTarget.open)}
+            open={quickOpen}
+          >
+            <summary
+              className="flex min-h-[24px] w-fit cursor-pointer list-none items-center gap-1 rounded-sm text-xs font-medium text-primary outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 max-[47rem]:min-h-[44px] [&::-webkit-details-marker]:hidden"
+              data-row-focus="quick"
+            >
               <ChevronRight
                 aria-hidden="true"
                 className="size-3 shrink-0 text-muted-foreground transition-transform group-open/quick:rotate-90"
@@ -195,7 +214,13 @@ export const TaskRow = memo(
               </p>
               <TaskMeta task={task} variant="facts" />
               <div>
-                <Button onClick={() => onOpen(task.id)} size="sm" type="button" variant="outline">
+                <Button
+                  data-row-focus="open"
+                  onClick={() => onOpen(task.id)}
+                  size="sm"
+                  type="button"
+                  variant="outline"
+                >
                   Open task
                 </Button>
               </div>
@@ -237,6 +262,8 @@ export const TaskRow = memo(
     previous.branch?.count === next.branch?.count &&
     previous.branch?.toggleable === next.branch?.toggleable &&
     previous.branch?.onToggle === next.branch?.onToggle &&
+    previous.quick?.open === next.quick?.open &&
+    previous.quick?.onToggle === next.quick?.onToggle &&
     previous.children === next.children &&
     sameTaskRow(previous.task, next.task)
 );

@@ -10,6 +10,7 @@ import { test } from "node:test";
 import {
   activeFilterApplied,
   filterActiveTasks,
+  inboxCardKey,
   inboxItemLink,
   parseTask,
   sameTaskRow,
@@ -183,6 +184,35 @@ test("a self-link or a cycle keeps every row and refuses the edge", () => {
   assert.equal(placed.length, 2);
 });
 
+// The bound is on the tree that is built, not on one walk up it. A ring of ten rows used to leave every row with a parent
+// and therefore no root, so the whole cycle vanished; now the ring is broken at one edge and every row is drawn once.
+test("a cycle of ten rows is broken, and every row is still drawn exactly once", () => {
+  const ids = Array.from({ length: 10 }, (_, index) => String(index).padStart(2, "0").repeat(16));
+  const ring = ids.map((taskId, index) =>
+    row({ id: taskId, title: `Ring ${index}`, parentTaskId: ids[(index + 1) % ids.length] }));
+  const tree = taskTree(ring, ring);
+  const placed = flatten(tree);
+  assert.deepEqual(placed.map((node) => node.task.id).sort(), [...ids].sort(), "a row of the ring was lost");
+  assert.equal(placed.length, ids.length, "a row of the ring was drawn twice");
+  assert.equal(Math.max(...placed.map((node) => node.depth)) <= 8, true, "the ring rendered deeper than the bound");
+});
+
+// A chain longer than the bound used to render at its own length: the limit bounded one walk, not the tree. A hundred rows
+// are now a sequence of bounded branches - nothing dropped, nothing duplicated, and no level deeper than the bound.
+test("a chain of a hundred rows loses no row and renders no deeper than the bound", () => {
+  const ids = Array.from({ length: 100 }, (_, index) => String(index % 100).padStart(2, "0").repeat(16));
+  const chain = ids.map((taskId, index) =>
+    row({ id: taskId, title: `Link ${index}`, parentTaskId: index === 0 ? undefined : ids[index - 1] }));
+  const tree = taskTree(chain, chain);
+  const placed = flatten(tree);
+  assert.deepEqual(placed.map((node) => node.task.id).sort(), [...ids].sort(), "a row of the chain was lost");
+  assert.equal(placed.length, ids.length, "a row of the chain was drawn twice");
+  const deepest = Math.max(...placed.map((node) => node.depth));
+  assert.equal(deepest <= 8, true, `the chain rendered ${deepest} levels deep`);
+  // The rest of the chain continues under the row that was placed as the head of its own branch: the last link is placed.
+  assert.equal(placed.some((node) => node.task.id === ids[99]), true);
+});
+
 // The filter bar's own question: whether anything is narrowing the loaded page. It decides when the path to a match is
 // temporarily open, and clearing it is what restores the owner's disclosure choices.
 test("a filter is applied only when it actually narrows the page", () => {
@@ -193,13 +223,14 @@ test("a filter is applied only when it actually narrows the page", () => {
   assert.equal(activeFilterApplied({ status: "all", blueprint: "", text: "lease" }), true);
 });
 
-// The Quick view's child line is the ledger's totals, in words, and nothing at all for a row without them.
+// The Quick view's child line is the ledger's totals, in words, and nothing at all for a row without them. A total with no
+// activity figure says so: it is unknown, not zero, and "finished" would be a claim the row never measured.
 test("the child line states the ledger's totals and never claims an unknown one", () => {
   assert.equal(taskChildrenLine({}), undefined);
   assert.equal(taskChildrenLine({ childCount: 0 }), "No children yet");
   assert.equal(taskChildrenLine({ childCount: 5, activeChildCount: 0 }), "Children: 5 finished");
   assert.equal(taskChildrenLine({ childCount: 6, activeChildCount: 3 }), "Children: 3 active of 6");
-  assert.equal(taskChildrenLine({ childCount: 1 }), "Children: 1 finished");
+  assert.equal(taskChildrenLine({ childCount: 1 }), "Children: 1 (active count unknown)");
 });
 
 // The Quick view names the pinned kind only when the ledger says it is one, so an ordinary Task's facts are unchanged.
@@ -210,9 +241,28 @@ test("the orchestrator kind is a fact only when the ledger pins it", () => {
   assert.equal(lines(row({})).some((line) => line.startsWith("Kind:")), false);
 });
 
-// The link a report card carries, literally: the `inbox` query parameter naming the card key the Inbox uses.
-test("the report card links to the exact Inbox card", () => {
-  assert.equal(inboxItemLink(PARENT), `?inbox=task:${PARENT}`);
+// The link a report card carries, literally: the `inbox` query parameter naming the **item's** card key - the id the Inbox
+// mints its cards from - and never the Task's id, which names no card at all.
+test("the report card links to the exact Inbox card, by the item's own id", () => {
+  const first = id("7");
+  const second = id("8");
+  const link = inboxItemLink(first);
+  assert.equal(link, `?inbox=task%3A${first}`);
+  // The Inbox parses the link with `URLSearchParams` and accepts `task:<ledger id>` only; what this emits has to be exactly
+  // that key once decoded, and the query string has to carry it as a value rather than as part of the parameter name.
+  const parsed = new URLSearchParams(link.slice(1));
+  assert.equal(parsed.get("inbox"), `task:${first}`);
+  assert.match(parsed.get("inbox"), /^task:[0-9a-f]{32}$/);
+  assert.equal(inboxCardKey(first), `task:${first}`);
+
+  // Two reports of one Task are two cards with two keys, so a card's link can never open the other one.
+  assert.notEqual(inboxItemLink(first), inboxItemLink(second));
+  assert.equal(new URLSearchParams(inboxItemLink(second).slice(1)).get("inbox"), `task:${second}`);
+
+  // A value that is not a ledger id names no card, is not a link, and is not escaped into one.
+  assert.equal(inboxCardKey("not-an-item"), undefined);
+  assert.equal(inboxCardKey(`task:${first}`), undefined);
+  assert.equal(inboxItemLink("../../../etc"), undefined);
 });
 
 // A poll rebuilds every row: only a row whose displayed fields are unchanged may skip rendering, and the lineage fields

@@ -221,3 +221,97 @@ test('a pinned orchestrator with no children yet states a known zero', () => {
     assert.equal(row.activeChildCount, 0);
   } finally { store.db.close(); }
 });
+
+test('an edge the ledger could not have written is counted for neither side', () => {
+  const { store, orchestrator, child, plain, set, rowOf, scope } = fixture();
+  try {
+    const parent = orchestrator();
+    const real = child(parent, { title: 'A real child' });
+    // A row that names its own session: it is no parent of itself, so it is no child of itself either - it was reproduced
+    // as "no parent, one finished child", a count of one row that does not exist.
+    const selfLinked = plain('Self linked');
+    set(selfLinked.id, { task_session_id: 'pi-self', parent_session_id: 'pi-self' });
+    // A row in this scope that names the parent's session but belongs to another owner: `create` refuses that edge (it
+    // compares scope, owner and agent), so the projection may not accept it either.
+    const foreignOwner = plain('Another owner', { scope: SCOPE });
+    set(foreignOwner.id, { owner: 'someone-else', agent: 'another-agent', parent_session_id: parent.sessionId });
+    const foreignAgent = plain('Another agent', { scope: SCOPE });
+    set(foreignAgent.id, { agent: 'another-agent', parent_session_id: parent.sessionId });
+
+    const active = store.active(scope, T0 + 100);
+    const parentRow = rowOf(active, parent.id);
+    // One child, and one child only: the two cross-identity rows are not this Task's children.
+    assert.equal(parentRow.childCount, 1);
+    assert.equal(parentRow.activeChildCount, 1);
+    assert.equal(rowOf(active, real.id).parentTaskId, parent.id);
+    // And each refused edge names no parent, so the row is not drawn under a Task that never started it.
+    assert.equal(rowOf(active, foreignOwner.id).parentTaskId, undefined);
+    assert.equal(rowOf(active, foreignAgent.id).parentTaskId, undefined);
+    // The self-link is nobody's child and nobody's parent.
+    const selfRow = rowOf(active, selfLinked.id);
+    assert.equal(selfRow.parentTaskId, undefined);
+    assert.equal(selfRow.childCount, undefined, 'a self-link is not a child of its own row');
+    assert.equal(store.children(scope, 'pi-self').length, 0);
+  } finally { store.db.close(); }
+});
+
+test('one page costs the same number of statements whatever its size', () => {
+  const { store, orchestrator, child, plain, scope } = fixture();
+  try {
+    const parent = orchestrator();
+    child(parent, { title: 'One child' });
+    const single = plain('Only row');
+    // The page's own projection must not read per row: it is the same handful of statements for one row as for many.
+    const statements = read => {
+      const prepare = store.db.prepare.bind(store.db);
+      let count = 0;
+      store.db.prepare = sql => {
+        count += 1;
+        return prepare(sql);
+      };
+      try {
+        read();
+      } finally {
+        delete store.db.prepare;
+      }
+      return count;
+    };
+    store.db.prepare('SELECT 1').get();
+    const small = statements(() => store.active(scope, T0 + 100));
+    for (let index = 0; index < 40; index += 1) plain(`Filler ${index}`);
+    const large = statements(() => store.active(scope, T0 + 100));
+    // One statement for the page itself, and one for each of its four batched reads - whatever the page carries.
+    assert.equal(small, 5);
+    assert.equal(large, small, 'a larger page cost more statements than a smaller one');
+    // And what those statements answer is still the whole projection.
+    const rows = store.active(scope, T0 + 100);
+    assert.equal(rows.length, 43);
+    assert.equal(rows.find(row => row.id === single.id).childCount, undefined);
+    assert.equal(rows.find(row => row.id === parent.id).childCount, 1);
+  } finally { store.db.close(); }
+});
+
+test('a child page is bounded and asks its question exactly, and the tally still counts every child', () => {
+  const { store, orchestrator, child, scope } = fixture();
+  try {
+    const parent = orchestrator();
+    const first = child(parent, { title: 'First', now: T0 + 10 });
+    const second = child(parent, { title: 'Second', now: T0 + 11 });
+    const third = child(parent, { title: 'Third', now: T0 + 12 });
+
+    // The page is bounded to what was asked for, and the totals behind it are not: the parent's quiet view counts all three.
+    assert.deepEqual(store.children(scope, parent.sessionId, { limit: 2 }).map(task => task.id), [first.id, second.id]);
+    const parentRow = store.active(scope, T0 + 100).find(row => row.id === parent.id);
+    assert.equal(parentRow.childCount, 3);
+    assert.equal(parentRow.activeChildCount, 3);
+    // The exact membership question is answered whatever the page carries, which is what a review binding needs.
+    for (const task of [first, second, third]) assert.equal(store.isChild(scope, parent.sessionId, task.id), true, task.title);
+    const standalone = store.active(scope, T0 + 100).find(row => row.id !== parent.id && row.id !== first.id &&
+      row.id !== second.id && row.id !== third.id);
+    if (standalone) assert.equal(store.isChild(scope, parent.sessionId, standalone.id), false);
+    assert.equal(store.isChild(scope, parent.sessionId, 'f'.repeat(32)), false);
+    assert.equal(store.isChild(scope, 'a-session-nothing-binds', first.id), false);
+    // The default page is the ledger's own list cap, not the whole history of a session.
+    assert.equal(store.children(scope, parent.sessionId).length, 3);
+  } finally { store.db.close(); }
+});
