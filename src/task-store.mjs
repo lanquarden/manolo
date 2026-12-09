@@ -262,6 +262,12 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
     -- never deleted and never rewritten except by those transitions, so "what was not applied" is answerable after the
     -- fact. The dedupe key is unique per Task, which is what makes a retried call one steer rather than two, and (task_id,
     -- seq) is unique too: the sequence is the row's address in a claim, so two writers may never share one.
+    --
+    -- reserved_turn is the admission a still-pending row has been composed into, and it is not part of the state machine:
+    -- the row is pending because no request has read it yet, and it is reserved because exactly one submission may carry it.
+    -- A live delivery holds the row under the steer's own request id and a fresh turn under the admission's, so the two can
+    -- never take the same row; the reservation is cleared when that admission applies the row, gives it back, or the Task
+    -- ends.
     CREATE TABLE IF NOT EXISTS task_steers (
       id TEXT PRIMARY KEY NOT NULL,
       task_id TEXT NOT NULL,
