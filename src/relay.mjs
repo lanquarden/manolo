@@ -667,15 +667,19 @@ function relayTaskItems(payload) {
 // and "this relay cannot list resolved items" must not look the same.
 function relayResolvedTaskItems(payload) {
   if (!isObject(payload) || payload.resolved === undefined) return undefined;
-  if (!Array.isArray(payload.resolved)) throw fail(503);
+  // A `resolved` that is not a list is *this field's* failure, not the Inbox's: the list is dropped and the open queue - the
+  // rows the owner can actually answer - is served as it is. A 503 here would take the whole Inbox off the screen because one
+  // additive half-read of it was malformed, which is the opposite of what a half-read is for.
+  if (!Array.isArray(payload.resolved)) return undefined;
   return payload.resolved.slice(0, MAX_TASK_ITEMS).flatMap(item => {
     if (!isTaskItem(item) || !isTaskId(item.taskId) || typeof item.createdAt !== 'string') return [];
     if (!['answered', 'declined', 'cancelled', 'fenced'].includes(item.status)) return [];
+    const respondedAt = clipText(item.respondedAt, 40);
     return [{
       id: item.id, taskId: item.taskId, taskTitle: clipText(item.taskTitle, MAX_TASK_TITLE) ?? '',
       kind: item.kind, title: item.title.slice(0, MAX_TASK_TITLE), status: item.status,
       createdAt: item.createdAt.slice(0, 40),
-      ...(clipText(item.respondedAt, 40) !== undefined && { respondedAt: item.respondedAt.slice(0, 40) }),
+      ...(respondedAt !== undefined && { respondedAt }),
     }];
   });
 }

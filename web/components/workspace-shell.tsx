@@ -107,9 +107,11 @@ function setTheme(value: string) {
 export function WorkspaceShell() {
   const [view, setView] = useState<View>("chat");
   // The card a link named (`/?inbox=task:<taskId>`). It is shell state because the tab the owner is on is: the link opens
-  // the Inbox, and the panel only has to say whether it holds that row. The value stays the URL's, so a reload and a
-  // back/forward land in the same place.
-  const [inboxTarget, setInboxTarget] = useState<string | undefined>(undefined);
+  // the Inbox, and the panel only has to say whether it holds that row. What is tracked is exactly what the address bar
+  // says, including *nothing*: a URL without a link clears the target, so going back to `/` cannot leave the tab naming a row
+  // no address names. `nav` is what makes a repeat link a new request - a sender that pushes the same key again pressed
+  // something, and a target string that did not change would leave the reader on whatever the owner had done since.
+  const [inboxLink, setInboxLink] = useState<{ target?: string; nav: number }>({ nav: 0 });
   const [linkedTask, setLinkedTask] = useState<string>();
   const [selectedConversation, setSelectedConversation] = useState<ConversationSelection | null>(null);
   const [sessionList, setSessionList] = useState(INITIAL_SESSION_LIST);
@@ -168,12 +170,17 @@ export function WorkspaceShell() {
 
   // A link into the Inbox is answered at load and on a same-document navigation (back/forward, or a sender that pushes state
   // and dispatches `popstate`), never by a panel: this is the layer that owns which tab is shown. Nothing is focused here -
-  // arriving on a linked page must not take the owner's focus - and a location with no link leaves the workspace alone.
+  // arriving on a linked page must not take the owner's focus - and a location with no link leaves the workspace alone,
+  // though it does clear the target it was showing.
   useEffect(() => {
     const open = () => {
       const key = inboxKey(window.location.search);
+      setInboxLink((current) => ({
+        target: key,
+        // A navigation that names a key is a new request for the reader, even when it names the key it already names.
+        nav: key === undefined ? current.nav : current.nav + 1,
+      }));
       if (key === undefined) return;
-      setInboxTarget(key);
       setRetained(current => (current.inbox ? current : { ...current, inbox: true }));
       setView("inbox");
     };
@@ -489,7 +496,7 @@ export function WorkspaceShell() {
                 onOpen={chooseConversation} onBack={() => setSelectedConversation(null)} />
                 : key === "tasks" ? <TasksPanel key={linkedTask ?? "list"} visible={view === "tasks"} events={eventFeed} initialTaskId={linkedTask} />
                   : key === "dashboard" ? <DashboardPanel active={view === "dashboard"} /> : key === "browser" ? <BrowserPanel />
-                    : key === "inbox" ? <InboxPanel events={eventFeed} visible={view === "inbox"} inboxTarget={inboxTarget} onOpenTask={openTask} onOpenChat={openChat} onCountsChanged={refreshCounts} /> : <CapabilitiesPanel />}
+                    : key === "inbox" ? <InboxPanel events={eventFeed} visible={view === "inbox"} inboxTarget={inboxLink.target} inboxTargetNav={inboxLink.nav} onOpenTask={openTask} onOpenChat={openChat} onCountsChanged={refreshCounts} /> : <CapabilitiesPanel />}
             </div>
           </> : null}
         </section>)}

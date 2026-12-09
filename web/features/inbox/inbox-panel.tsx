@@ -80,6 +80,10 @@ export type InboxPanelProps = {
   // The card a workspace link named (`/?inbox=task:<taskId>`). The shell parses it - the URL is app-shell state - and this
   // panel hands it to the reader, which opens exactly that row or says it is not here.
   inboxTarget?: string;
+  // The navigation the target came from: the shell counts every link it reads, so a second link to the row already open is a
+  // new request rather than a prop that never changed. The reader is keyed by it, which is what gives a repeat link the same
+  // fresh start a different one gets.
+  inboxTargetNav?: number;
 };
 
 // The continuation framing the worker counts against its input ceiling, so the browser and the worker agree on the budget.
@@ -326,7 +330,7 @@ function ReaderItem({
   );
 }
 
-export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, visible = true, inboxTarget }: InboxPanelProps) {
+export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, visible = true, inboxTarget, inboxTargetNav = 0 }: InboxPanelProps) {
   // The workspace's one record of Task review drafts. A draft is keyed by the item it belongs to, so the Task detail and this
   // reading pane show the same comments, and a re-read or a tab switch does not lose them.
   const reviewDrafts = useReviewDrafts();
@@ -763,8 +767,9 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
         cards={cardsShown}
         empty={empty}
         // A new link is a new request: the reader starts by selecting the row it names, so its own state (selection, scroll,
-        // the disclosure) is keyed by the link rather than patched by an effect afterwards.
-        key={inboxTarget ?? "inbox"}
+        // the disclosure) is keyed by the link rather than patched by an effect afterwards. The identity is the navigation, not
+        // the key: `/?inbox=X` twice is two requests for the same row, and a URL that no longer names one is not a third.
+        key={inboxTargetNav}
         notes={notesNode}
         // `inboxRead` is the panel's own statement that a read has actually answered: a link is answered by that read, not by
         // the empty state the panel starts from, and not by a read that failed.

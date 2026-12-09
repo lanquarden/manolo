@@ -146,12 +146,18 @@ export function ReviewSurface({
   const picked = useRef<MeasuredSelection | undefined>(undefined);
   // Where the pointer and the keyboard are, as the block they are in. One `+` per commentable block turns a report into a
   // column of buttons, so a quiet marker is drawn only for the block the owner is on - plus the block that already holds a
-  // comment, and every block on a device that cannot hover (`globals.css`). The control is hidden, never removed: it stays in
-  // the tab order and stays pressable, so a keyboard and a touch screen reach exactly what they reached before.
+  // comment, and every block on a device that cannot hover at all: a narrow screen, or a touch screen wider than it. The
+  // control is hidden, never removed: it stays in the tab order and stays pressable, so a keyboard and a touch screen reach
+  // exactly what they reached before.
   const [pointerBlock, setPointerBlock] = useState<string | null>(null);
   const [focusBlock, setFocusBlock] = useState<string | null>(null);
-  // A narrow screen has no hover to reveal a marker with, so there the marker is not quiet at all.
+  // Nothing on either of these can hover to reveal a marker with, so there the marker is not quiet at all: a narrow screen (a
+  // phone, where the control is also a 44 px touch target) and a device whose *primary pointer is coarse and cannot hover* (a
+  // touch tablet, which the width alone does not cover). The stylesheet repeats that second answer as its own floor. The query
+  // asks for the coarse pointer on purpose: `(hover: none)` on its own is also what a pointerless environment reports - a
+  // headless run, a page before any mouse moved - and a desktop is not a touch screen.
   const compact = useSyncExternalStore(watchCompact, compactSnapshot, compactServer);
+  const noHover = useSyncExternalStore(watchNoHover, noHoverSnapshot, noHoverServer);
 
   // 1. The blocks of the body as it is drawn now: the renderer's own tree, plus the text the browser holds for each block.
   //    Re-read whenever the body is redrawn, so a picture that painted or a body that arrived is measured as it is.
@@ -350,12 +356,13 @@ export function ReviewSurface({
 
   // Whether one block's marker is drawn. On a wide screen it is the block the pointer is on, the block the keyboard is on,
   // the block that already holds a comment - the marker is what says the block was commented on - and the block being composed
-  // on, so the composer never loses its own control. Narrower than the app's own breakpoint every marker is drawn, because a
-  // touch screen has no hover to reveal one with. The stylesheet only draws the consequence: a marker that is not shown is
-  // *quiet*, not absent, so it keeps its place in the tab order - Tab lands on one and the focus reveal paints it - and a quiet
-  // marker is not a hit target, so a click in the gutter can never press something the owner cannot see.
+  // on, so the composer never loses its own control. Anywhere nothing can hover - narrower than the app's own breakpoint, or a
+  // device whose primary pointer is coarse and cannot hover - every marker is drawn, because a touch screen has no hover to
+  // reveal one with. The stylesheet only draws the consequence: a marker that is not shown is *quiet*, not absent, so it keeps its place in the tab
+  // order - Tab lands on one and the focus reveal paints it - and a quiet marker is not a hit target, so a click in the gutter
+  // can never press something the owner cannot see.
   const markerShown = (id: string, count: number): boolean =>
-    compact || count > 0 || composing?.blockId === id || pointerBlock === id || focusBlock === id;
+    compact || noHover || count > 0 || composing?.blockId === id || pointerBlock === id || focusBlock === id;
 
   const rail = geometry.map((entry) => {
     const block = index.find((candidate) => candidate.id === entry.id);
@@ -672,6 +679,22 @@ function watchCompact(update: () => void) {
   media.addEventListener("change", update);
   return () => media.removeEventListener("change", update);
 }
+// A device that cannot hover is the other half of the same fact, and the width does not cover it: a touch tablet is wider than
+// 47rem and still has no pointer to reveal a marker with. There every marker is drawn too - the same rule as a phone, for the
+// same reason - and the stylesheet's own `@media (hover: none) and (pointer: coarse)` block is the floor under this answer. The
+// coarse pointer is the load-bearing half of the query: `(hover: none)` alone is also what a browser with no pointer device at
+// all reports, and a desktop is not a touch screen.
+const noHoverQuery = "(hover: none) and (pointer: coarse)";
+const noHoverSnapshot = () => window.matchMedia(noHoverQuery).matches;
+// Unknown before the client's first commit: a device that might hover is treated as one until it says otherwise, which is the
+// conservative answer - a marker revealed only by a pointer that does exist is the design, and a touch screen's next paint
+// adds the rule above.
+const noHoverServer = () => false;
+function watchNoHover(update: () => void) {
+  const media = window.matchMedia(noHoverQuery);
+  media.addEventListener("change", update);
+  return () => media.removeEventListener("change", update);
+}
 
 // The block a lost comment can be re-attached to, if the report still has a block at that place with that kind: the owner
 // gets the place back, and the comment keeps its own words. Nothing is re-pointed silently - this is a control.
@@ -687,7 +710,8 @@ function reattached(anchor: CommentAnchor, block: IndexedBlock): CommentAnchor {
   return { type: "block", block: refOf(block), start: 0, end: quote.length, quote };
 }
 
-// The size of one rail control, read from the stylesheet's own custom property so the layout and the buttons cannot disagree:// a phone's touch target is 44 px (`app/globals.css`), and stacking controls on the desktop's smaller ones would waste space.
+// The size of one rail control, read from the stylesheet's own custom property so the layout and the buttons cannot disagree:
+// a phone's touch target is 44 px (`app/globals.css`), and stacking controls on the desktop's smaller ones would waste space.
 // The property is declared in `rem` and in `px`, so both spellings are resolved here.
 function railButtonSize(rail: HTMLElement | null): number {
   const value = rail ? getComputedStyle(rail).getPropertyValue("--comment-rail-button").trim() : "";

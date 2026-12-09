@@ -215,7 +215,8 @@ export type InboxCard = {
   status: TaskItemStatus;
   createdAt?: string;
   // When the ledger recorded the answer, decline or cancellation of this row. Only a resolved Task item has one; a Chat
-  // question's status is the question store's, and its resolved group is dated by when it was asked.
+  // question's status is the question store's, and that store records no resolution time at all - the row's ask time is
+  // never promoted to this field.
   respondedAt?: string;
   taskId?: string;
   taskTitle?: string;
@@ -310,16 +311,19 @@ export function orderQueue(cards: InboxCards): InboxCard[] {
   });
 }
 
-// When a resolved row was resolved: the ledger's own `respondedAt` for a Task item, and, for a row that records no
-// response (a Chat question the question store answered, a Task item a cancellation closed), when it was asked. An
-// undated row stays undated - a resolved list is not a place to invent a date.
+// When a resolved row was resolved: only the response time its own store recorded, which today is the Task ledger's
+// `respondedAt`. A Chat question's store records that it was answered, not when - so its ask time is the one date it has,
+// and it is *not* this: showing "asked" under a resolution's name is a resolved list inventing a fact. Such a row is undated
+// here, and a caller that still wants to say something honest about it says "asked" in so many words (`reader.tsx`).
 export function resolvedAt(card: InboxCard): string | undefined {
-  return card.respondedAt ?? card.createdAt;
+  return card.respondedAt;
 }
 
 // The rows the owner has already resolved, most recently resolved first: a Chat question the question store answered or
 // declined, and a Task item the ledger recorded an answer, decline or cancellation for. A Task item only appears here once
 // the Inbox is handed the closed items (`resolvedTaskItems`), which is a read of its own rather than this list's inference.
+// A row with no recorded resolution time (a Chat question, whose store keeps the question and not the answer) has no
+// resolution time to sort or print by: it sorts after the dated rows rather than borrowing its ask time for the job.
 // The tie-break is the card key, descending, for the same reason it is everywhere else: two reads of one state must agree.
 export function resolvedCards(cards: InboxCards): InboxCard[] {
   const time = (card: InboxCard) => {

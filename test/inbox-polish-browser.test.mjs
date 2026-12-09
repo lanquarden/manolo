@@ -12,11 +12,14 @@ import { openTaskStore } from "../src/task-store.mjs";
 // The Inbox polish slice, measured in the built export against a real relay and a real worker:
 //
 //   - the comment marker is a hover affordance: quiet at rest, shown for the hovered block, shown on a visible keyboard focus,
-//     kept by a block that holds a comment - and still reachable (and still shown) at 420 px;
+//     kept by a block that holds a comment - still reachable (and still shown) at 420 px, and shown for *every* block on a
+//     device whose pointer is coarse and cannot hover, which is a touch tablet wider than the breakpoint;
 //   - the Resolved group lists Task items the ledger closed, under the open rows, each with its kind, its title, a relative
 //     time whose exact value is the row's `title`, and the outcome the ledger recorded;
-//   - `/?inbox=<cardKey>` opens the Inbox on exactly that row, survives a reload, follows a same-document navigation, takes no
-//     focus, and says "not available" - rather than inventing a card - when the key names nothing here.
+//   - `/?inbox=<cardKey>` opens the Inbox on exactly that row, survives a reload, follows a same-document navigation, honours a
+//     repeat link to the key the address already names, clears the target when a location names none, takes no focus on a
+//     desktop *or a phone*, and says "not available" - rather than inventing a card - when the key names nothing here;
+//   - a link to a row behind the Resolved group opens that group once, and the owner can close it and keep it closed.
 //
 // Everything is synthetic: one owner, one agent, a temporary ledger this test seeds. Opt-in, like the other built-export
 // tests: `MANOLO_NEXT_WORKSPACE_DIR=web/out`.
@@ -211,9 +214,22 @@ test("the comment marker is quiet at rest, shown on hover, on a visible focus an
   assert.deepEqual(kept.filter(marker => marker.marker === "shown").map(marker => marker.id), [commented],
     "nothing else is shown: the comment is the only reason this one is");
 
-  // 6. A touch screen has no hover to give: a tap on a paragraph is the gesture that shows its marker, and the marker stays
-  //    up after the finger lifts (a touch pointer leaves the instant it ends, so a leave cannot be what hides it).
+  // 6. A touch screen has no hover to give. Emulating one is emulating exactly that device: `(hover: none)` with a coarse
+  //    primary pointer, which is what a tablet wider than 47rem is. There the width rule is not what shows the markers - the
+  //    pointer's own capability is - so every marker is drawn, exactly as on a phone, and none of them is left invisible on a
+  //    device that cannot point at it. That is asserted here in full; the surface reads the query and the stylesheet repeats it,
+  //    so the paint does not wait for the client's first commit.
   await command("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+  assert.equal(await run(`matchMedia("(hover: none) and (pointer: coarse)").matches`), true,
+    "touch emulation did not report a device whose pointer is coarse and cannot hover");
+  await sleep(200);
+  const tablet = await run(states);
+  assert.deepEqual(tablet.map(marker => marker.marker), tablet.map(() => "shown"),
+    `a device that cannot hover shows every marker (${JSON.stringify(tablet)})`);
+  assert.deepEqual(tablet.map(marker => marker.opacity), tablet.map(() => "1"), "and every one of them is painted");
+  assert.deepEqual(tablet.map(marker => marker.events), tablet.map(() => "auto"), "and every one of them can be pressed");
+  // A tap on a paragraph is still the gesture a finger makes, and it quiets nothing: a touch pointer leaves the instant it ends,
+  // so a leave cannot be what closes the surface's own state (only a mouse's leave may).
   const touched = atRest.at(-1).id;
   const touchPoint = await run(`(() => {
     const block = document.querySelector('[data-review-block="${touched}"]');
@@ -223,9 +239,31 @@ test("the comment marker is quiet at rest, shown on hover, on a visible focus an
   })()`);
   await command("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: touchPoint.x, y: touchPoint.y }] });
   await command("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
-  await wait(`${markerOf(touched)}?.dataset.marker === "shown"`, "a tap did not reveal the touched block's marker");
-  assert.equal(await run(`getComputedStyle(${markerOf(touched)}).opacity`), "1", "and it is painted after the finger lifts");
+  await sleep(200);
+  const afterTap = await run(states);
+  assert.deepEqual(afterTap.map(marker => marker.marker), afterTap.map(() => "shown"),
+    "the tap quieted the markers a touch device can see");
+  assert.equal(afterTap.find(marker => marker.id === touched).opacity, "1", "and the tapped block's marker stayed painted");
   await command("Emulation.setTouchEmulationEnabled", { enabled: false });
+  await sleep(300);
+  // Back on a hovering pointer: the rule is off again, so a quiet marker is quiet - and pointing at its block is what reveals
+  // it, which is the whole of the mouse contract.
+  assert.equal(await run(`matchMedia("(hover: none) and (pointer: coarse)").matches`), false,
+    "the emulation outlived the device it was emulating");
+  const backOnAMouse = await run(states);
+  const quietOne = backOnAMouse.find(marker => marker.marker === "quiet");
+  assert.ok(quietOne, `a hovering device has quiet markers again (${JSON.stringify(backOnAMouse)})`);
+  assert.equal(quietOne.opacity, "0", "and a quiet one is not painted");
+  const quietPoint = await run(`(() => {
+    const block = document.querySelector('[data-review-block="${quietOne.id}"]');
+    block.scrollIntoView({ block: "center" });
+    const box = block.getBoundingClientRect();
+    return { x: box.left + box.width / 2, y: box.top + box.height / 2 };
+  })()`);
+  await command("Input.dispatchMouseEvent", { type: "mouseMoved", x: quietPoint.x, y: quietPoint.y });
+  await wait(`${markerOf(quietOne.id)}?.dataset.marker === "shown"`, "the pointer no longer reveals a marker");
+  assert.equal(await run(`getComputedStyle(${markerOf(quietOne.id)}).opacity`), "1", "and the revealed marker is painted again");
+  await command("Input.dispatchMouseEvent", { type: "mouseMoved", x: 4, y: 4 });
 
   // 7. At 420 px the app is narrow, so every marker is drawn - a phone has no hover to reveal one with, and a control it can
   //    never see is a control it does not have - and Tab still lands on one inside the viewport.
@@ -309,6 +347,37 @@ test("the Resolved group lists closed Task items under the open ones, with kind,
   assert.equal(await run(`document.querySelector('[data-reader-item]').innerText.includes("Review the electricity tariff")`), true);
 });
 
+test("a link to a resolved row opens the group once, and the owner can close it again", {
+  timeout: 180_000,
+  skip: !builtDir && "opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export",
+}, async t => {
+  const { command, run, seeded, wait } = await open(t, { path: s => `/?inbox=task:${s.answered.itemId}` });
+  // The link names a row that lives behind the disclosure, so the disclosure is open when the page arrives: the row it named
+  // has to be on the screen it named, selected, and inside that group.
+  await wait(`document.querySelector('[data-resolved]')?.open === true`, "the link did not open the resolved group");
+  assert.equal(await run(`document.querySelector('[data-queue-row][aria-current="true"]')?.closest('[data-resolved]') !== null`),
+    true, "the selected row is the resolved one the link named");
+
+  // ...and it is the owner's disclosure, not the link's: closing it closes it, and it stays closed. The link's force is
+  // one-shot state, not a derivation re-applied on every render - and the place the derivation showed was a remount, where a
+  // derived `open` re-opened a group the owner had already answered. On a phone the queue is unmounted while a row is read, so
+  // crossing the breakpoint and coming back is exactly that remount.
+  await run(`(() => { const group = document.querySelector('[data-resolved]'); group.open = false; return group.open; })()`);
+  await sleep(200);
+  assert.equal(await run(`document.querySelector('[data-resolved]').open`), false, "the owner could not close the group a link opened");
+  await command("Emulation.setDeviceMetricsOverride", NARROW);
+  await sleep(300);
+  await command("Emulation.setDeviceMetricsOverride", WIDE);
+  await wait(`Boolean(document.querySelector('[data-resolved]'))`, "the queue did not come back across the breakpoint");
+  await sleep(200);
+  assert.equal(await run(`document.querySelector('[data-resolved]').open`), false,
+    "the group re-opened itself when the queue was remounted");
+
+  // The closed rows are still there and still pressable: closing the group hides them, it does not retire them.
+  await run(`(() => { const group = document.querySelector('[data-resolved]'); group.open = true; return group.open; })()`);
+  await wait(`Boolean(document.querySelector('[data-resolved] [data-queue-row]'))`, "the resolved rows were lost");
+});
+
 test("a link opens the row it names, survives a reload and a same-document navigation, and is honest about a row it cannot find", {
   timeout: 180_000,
   skip: !builtDir && "opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export",
@@ -332,6 +401,19 @@ test("a link opens the row it names, survives a reload and a same-document navig
     const pane = document.querySelector('[data-inbox-queue]').getBoundingClientRect();
     return box.top >= pane.top - 1 && box.bottom <= pane.bottom + 1;
   })()`), true, "the linked row is not in view");
+
+  // A repeat link to the key the address already names is a new request, not a prop that never changed: the owner has picked
+  // another row since, and the sender pressed the same link again. The address is still the one this page arrived on, so the
+  // only thing that can carry the press is the navigation itself.
+  await run(`document.querySelector('[data-queue] [data-queue-row][data-card="task:${seeded.report.itemId}"]').click()`);
+  await wait(`${selected} === "task:${seeded.report.itemId}"`, "a row the owner pressed was not selected");
+  await run(`(() => {
+    history.pushState({}, "", "/?inbox=task:${seeded.openQuestion.itemId}");
+    dispatchEvent(new PopStateEvent("popstate"));
+    return true;
+  })()`);
+  await wait(`${selected} === "task:${seeded.openQuestion.itemId}"`,
+    "a repeat link to the row the address already named was ignored");
 
   // A hard reload lands in the same place, because the address bar still says so.
   const hash = `task:${seeded.answered.itemId}`;
@@ -363,4 +445,61 @@ test("a link opens the row it names, survives a reload and a same-document navig
     "an unknown key selected a row anyway");
   assert.equal(await run(`document.querySelector('[data-queue-row]')?.dataset.card`), `task:${seeded.report.itemId}`,
     "the queue itself is unaffected: the open rows are still listed");
+
+  // ...and a location that names nothing clears the target it was showing: the sentence about a key goes with the key, and the
+  // queue falls back to its own row. A shell that returned early on a URL with no link kept the stale target, so the pane went
+  // on naming a row the address bar no longer named.
+  await run(`(() => { history.pushState({}, "", "/"); dispatchEvent(new PopStateEvent("popstate")); return true; })()`);
+  await wait(`!document.querySelector('[data-inbox-missing]')`, "a location with no link kept the target it no longer named");
+  await wait(`Boolean(document.querySelector('[data-queue-row][aria-current="true"]'))`,
+    "clearing the link did not fall back to the queue's own row");
+  assert.equal(await run(`${selected}`), `task:${seeded.report.itemId}`, "the fallback is the row the queue selects by itself");
+});
+
+test("a link on a phone opens its row and never moves the focus to a control the owner did not press", {
+  timeout: 180_000,
+  skip: !builtDir && "opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export",
+}, async t => {
+  // The phone case the earlier link tests missed: the reader starts on the wide layout (`narrow` is `false` until the media
+  // query's answer lands a commit later), so a focus effect that reacted to that first wide run cleared the link's one fact and
+  // then, on the narrow run, focused the leading "← Queue" control - a control nobody pressed, on arrival, with the page's own
+  // focus thrown away.
+  const { base, command, run, seeded, wait } = await open(t, { metrics: NARROW, path: s => `/?inbox=task:${s.openQuestion.itemId}` });
+  const linked = `task:${seeded.openQuestion.itemId}`;
+  await wait(`document.querySelector('[data-inbox-reader]')?.dataset.layout === "narrow"`, "the Inbox did not lay out as a phone");
+  await wait(`Boolean(document.querySelector('[data-reader-item="${linked}"]'))`, "the linked row was not opened on a phone");
+  await wait(`Boolean(document.querySelector('[data-queue-back]'))`, "the reader has no way back");
+  // Give any effect that wanted the focus every chance to take it.
+  await sleep(400);
+  assert.equal(await run(`document.activeElement === document.querySelector('[data-queue-back]')`), false,
+    "opening a link moved the focus to the Back control");
+  assert.equal(await run(`document.activeElement === document.body || document.activeElement === document.documentElement`), true,
+    `opening a link moved the focus (${await run(`document.activeElement?.outerHTML?.slice(0, 120)`)}`);
+  // The row is still brought into view: taking no focus is not the same as not showing it.
+  const inView = await run(`(() => {
+    const item = document.querySelector('[data-reader-item]');
+    const pane = document.querySelector('[data-reader-pane]');
+    const box = item.getBoundingClientRect();
+    const frame = pane.getBoundingClientRect();
+    return { top: box.top, bottom: box.bottom, paneTop: frame.top, paneBottom: frame.bottom, height: innerHeight,
+      visible: box.top >= frame.top - 1 && box.top < Math.min(frame.bottom, innerHeight) };
+  })()`);
+  assert.equal(inView.visible, true, `the linked item is not in view on a phone (${JSON.stringify(inView)})`);
+
+  // A hard reload says the same thing, because the address bar still does.
+  await command("Page.navigate", { url: `${base}/?inbox=${linked}` });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, "the reloaded workspace did not load");
+  await wait(`document.querySelector('[data-inbox-reader]')?.dataset.layout === "narrow"`, "the reload did not lay out as a phone");
+  await wait(`Boolean(document.querySelector('[data-reader-item="${linked}"]'))`, "the reload did not open the linked row");
+  await sleep(400);
+  assert.equal(await run(`document.activeElement === document.querySelector('[data-queue-back]')`), false,
+    "a reloaded link moved the focus to the Back control");
+
+  // What the link suppresses is the *link's* focus move, not the reader's: the owner pressing a row still gets the reader's
+  // first control focused, which is what the back gesture on a phone is for.
+  await run(`document.querySelector('[data-queue-back]').click()`);
+  await wait(`Boolean(document.querySelector('[data-queue] [data-queue-row]'))`, "the queue did not come back");
+  await run(`document.querySelector('[data-queue] [data-queue-row]').click()`);
+  await wait(`document.activeElement === document.querySelector('[data-queue-back]')`,
+    "pressing a row on a phone did not hand the focus to the reader's first control");
 });

@@ -385,6 +385,49 @@ test('the real relay serves the workspace at / only after owner auth, and retire
   assert.equal((await session.json()).user, 'owner');
 });
 
+test('a malformed closed-item list costs the Inbox its Resolved group, never its open queue', { timeout: 30_000 }, async t => {
+  // The pod's own `/v1/tasks/inbox` shape, with the additive half broken: `items` is a list and `resolved` is not. The two
+  // halves are two reads of one route, so the failure of the newer, additive one must not take the older one off the screen -
+  // a 503 here would answer "the Inbox is down" about a queue this relay is holding in its hand.
+  const TASK = 'e'.repeat(32);
+  const OPEN = '4'.repeat(32);
+  const broken = { resolved: { nope: true } };
+  const { base } = await startRelay(t, {
+    dir: await exportDir(t),
+    workerRoute: (req, res) => {
+      const path = new URL(req.url, 'http://127.0.0.1').pathname;
+      const send = (payload, code = 200) => {
+        res.writeHead(code, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(payload));
+      };
+      if (path === '/v1/inbox') return send({ questions: [] });
+      if (path === '/v1/tasks/inbox') {
+        return send({
+          items: [{ id: OPEN, taskId: TASK, taskTitle: 'Checkout review', kind: 'report', title: 'Checkout comparison',
+            createdAt: '2026-01-03T09:00:00.000Z' }],
+          ...broken,
+        });
+      }
+      return send({ error: 'not_found' }, 404);
+    },
+    relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' },
+  });
+  const on = path => fetch(new URL(path, base), { headers: { authorization } });
+
+  const inbox = await on('/api/inbox');
+  assert.equal(inbox.status, 200, 'a malformed closed list is not a failed Inbox');
+  const body = await inbox.json();
+  assert.deepEqual(body.taskItems.map(item => [item.id, item.title]), [[OPEN, 'Checkout comparison']],
+    'the open queue is served exactly as it was sent');
+  assert.equal('resolvedTaskItems' in body, false,
+    'the list that could not be read is dropped, not reported as an empty group');
+
+  // The open queue still works as the list it is: a list that is not a list is the whole route's failure, and stays a 503.
+  broken.resolved = [];
+  const recover = await (await on('/api/inbox')).json();
+  assert.deepEqual(recover.resolvedTaskItems, [], 'a well-formed empty list is forwarded as one');
+});
+
 test('the built Next export signs in and completes a fixture chat turn through the relay', {
   timeout: 120_000,
   skip: builtDir ? false : 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export (npm run demo with it set)',

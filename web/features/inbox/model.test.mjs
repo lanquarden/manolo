@@ -284,9 +284,16 @@ test('an open row is in the queue and a resolved one is below it, dated by when 
   ]);
   assert.deepEqual(resolved.map(card => card.status), ['cancelled', 'answered', 'answered']);
   assert.deepEqual(resolved.map(card => resolvedAt(card)), [
-    '2026-01-09T09:00:00.000Z', '2026-01-08T09:00:00.000Z', '2026-01-04T09:00:00.000Z',
+    '2026-01-09T09:00:00.000Z', '2026-01-08T09:00:00.000Z', undefined,
   ]);
-  // A Chat question records no response time, so its ask time is the only date it has; a row with neither keeps neither.
+  // A Chat question's store records *that* it was answered, not when, so the row has no resolution time at all - and the
+  // model does not promote its ask time into that field, which would be a resolved row printing a resolution that never
+  // happened at that time. The ask time is still there, under its own name, for a caller that wants to say "asked".
+  assert.equal(resolvedAt(resolved[2]), undefined);
+  assert.equal(resolved[2].createdAt, '2026-01-04T09:00:00.000Z');
+  assert.equal(resolved[2].respondedAt, undefined);
+  // A row with no resolution time sorts after the dated ones rather than borrowing the ask time for the job.
+  assert.deepEqual(resolved.map(card => card.key).at(-1), `chat:${CHAT_ANSWERED}`);
   assert.equal(resolvedAt({ key: 'x', id: 'x', source: 'chat', kind: 'question', title: 'x', status: 'answered' }), undefined);
   assert.equal(ageLabel(resolvedAt(resolved[0]), Date.parse('2026-01-09T12:00:00.000Z')), '3h');
   // The draft fence still reads the closed rows, because a resolved Task item is one this listing reports closed.

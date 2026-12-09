@@ -337,8 +337,9 @@ test('the relay proxies the owner Inbox and keeps no question of its own', { tim
   assert.deepEqual(Object.keys(inbox).sort(), ['messages', 'questions', 'resolvedTaskItems', 'taskItems']);
   assert.deepEqual(inbox.messages, []);
   assert.deepEqual(inbox.taskItems, []);
-  // The open list and the closed one are two fields: a relay that never asked the pod for closed items does not report an
-  // empty group as if it had.
+  // The open list and the closed one are two fields, and both are here: this pod answers `{ items, resolved: [] }`, so the
+  // relay forwards an empty closed list - which is the pod saying it has resolved nothing, and is not the same fact as the
+  // field being absent, which is a pod (or a malformed answer) that never listed them at all.
   assert.deepEqual(inbox.resolvedTaskItems, []);
 
   const receipt = await (await request(`/api/inbox/questions/${question.id}/respond`, 'POST', { answer: 'Tuesday' })).json();

@@ -1115,6 +1115,14 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
     // its own - additive, read-only and bounded by `MAX_RESOLVED_ITEMS` - so the open list keeps the meaning it had (a list of
     // what is waiting) and a caller that never asks for this one pays nothing. `status` and `respondedAt` are the row's own
     // record: this read never infers that an item was answered, it reports the item that says it was.
+    //
+    // The sort has no index behind it, and none can serve it here: the query is pinned to this owner's Tasks by
+    // `task_ledger_scope` *before* the item join, so the rows a temp B-tree sorts are this owner's closed items and nothing
+    // else - the whole table is never in play. `ORDER BY COALESCE(responded_at, created_at)` is also not an expression a
+    // bounded index can answer across the join: measured on a synthetic ledger of 35,000 items (4 of every 5 closed), the read
+    // is 1.8 ms median at 1,600 closed rows for the owner, 8.3 ms at 8,000 and 18.6 ms at 20,000; adding
+    // `task_inbox_items(status, responded_at, created_at)` and a partial `COALESCE(responded_at, created_at)` index changed
+    // neither the plan nor the time, so this schema is left without one rather than carrying a write cost nothing reads.
     resolvedItems(scope) {
       return db.prepare(`SELECT i.id, i.task_id, i.kind, i.title, i.status, i.created_at, i.responded_at,
         t.title AS task_title FROM task_inbox_items i

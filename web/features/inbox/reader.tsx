@@ -36,6 +36,18 @@ export const CARD_STATE: Record<TaskItemStatus, string> = {
 export const kindLabel = (card: InboxCard): string =>
   card.source === "chat" ? "Chat question" : card.kind === "question" ? "Task question" : "Task report";
 
+// When a row is dated, and *what* that date is. An open row is dated by when it was asked. A resolved row is dated by the
+// response its own store recorded - and a row whose store recorded none (a Chat question's) is dated by nothing, or, when it
+// has an ask time at all, by that time saying `asked`: the one thing it actually is, never a resolution time it does not have
+// and never a bare age a reader would take for one.
+type RowStamp = { when: string; label?: "asked" };
+function rowStamp(card: InboxCard): RowStamp | undefined {
+  if (isOpen(card)) return card.createdAt ? { when: card.createdAt } : undefined;
+  const resolved = resolvedAt(card);
+  if (resolved !== undefined) return { when: resolved };
+  return card.createdAt ? { when: card.createdAt, label: "asked" } : undefined;
+}
+
 const ROW_CLASS =
   "flex w-full flex-col gap-0.5 rounded-md border border-transparent px-2 py-1.5 text-left text-sm outline-none " +
   "hover:border-border focus-visible:ring-[3px] focus-visible:ring-ring/50";
@@ -117,10 +129,24 @@ export function InboxReader({
     : (missing !== undefined ? undefined : (selectedCard ?? (fallback ? known.get(fallback) : undefined)));
   const activeKey = active?.key;
   const linkedResolved = linkedKey !== undefined && selectedCard !== undefined && !isOpen(selectedCard);
-  const resolvedOpen = resolvedExpanded || linkedResolved;
+  const resolvedOpen = resolvedExpanded;
+
+  // A link to a row behind the Resolved group opens that group - it has to, or the row it names is not on the screen it
+  // named - but only once, and only as the disclosure's own state: the owner can close the group again, and it stays closed.
+  // The earlier `resolvedExpanded || linkedResolved` made the open a *derivation* of the link, so the `<details>` element was
+  // re-opened on the next render and the toggle the owner pressed was undone - DOM and state drifting apart.
+  const forcedResolved = useRef(false);
+  useEffect(() => {
+    if (forcedResolved.current || !linkedResolved) return;
+    forcedResolved.current = true;
+    setResolvedExpanded(true);
+  }, [linkedResolved]);
 
   const select = useCallback((key: string | undefined) => {
     setAnswered(true);
+    // The owner has answered the link themselves. From here on the link says nothing about this reader - including the one
+    // thing it says about a phone, which is that the focus must not move to the reader's own first control.
+    linked.current = false;
     if (key === undefined) {
       // Going back: the queue is not on screen, so what to return to is what was recorded when the row was pressed.
       pendingReturn.current = true;
@@ -158,11 +184,13 @@ export function InboxReader({
   // Opening a row on a phone is a screen change: the reader's first control is where the focus belongs, and it is also the
   // way back. Desktop keeps the focus where the owner put it, on the row or in the reader. A row a *link* opened is the one
   // case that does not take the focus: arriving on a linked page must not move the owner's focus at all.
+  //
+  // The link's flag is therefore *consumed* here and cleared here, never by a wide viewport: the first run of this effect
+  // happens while `narrow` is still its initial `false` (the media query's answer lands a commit later), so clearing it on the
+  // wide path threw the link's one fact away before the narrow run could read it - and a deep link on a phone focused the
+  // Back button, a control the owner never pressed. A wide viewport has nothing to do here; it is not an answer to the link.
   useEffect(() => {
-    if (!narrow) {
-      linked.current = false;
-      return;
-    }
+    if (!narrow) return;
     if (activeKey === undefined) return;
     if (linked.current) {
       linked.current = false;
@@ -185,12 +213,12 @@ export function InboxReader({
   const row = (card: InboxCard) => {
     const current = card.key === activeKey;
     const Icon = card.source === "chat" || card.kind === "question" ? MessageCircleQuestion : FileText;
-    // When the row is dated: a resolved row by when it was resolved, everything else by when it was asked. The relative age
-    // is what the row shows, and the exact time is its `title` - a resolved list is read for "what happened, when", and a
-    // sentence like "3d" alone cannot be checked against a clock.
-    const when = isOpen(card) ? card.createdAt : resolvedAt(card);
-    const age = ageLabel(when);
-    const exact = formatTime(when);
+    // When the row is dated is `rowStamp`'s own answer; what is left here is drawing it. The relative age is what the row
+    // shows and the exact time is its `title`, because a resolved list is read for "what happened, when" and a sentence like
+    // "3d" cannot be checked against a clock.
+    const stamp = rowStamp(card);
+    const age = ageLabel(stamp?.when);
+    const exact = formatTime(stamp?.when);
     return (
       <li key={card.key}>
         <button
@@ -214,10 +242,11 @@ export function InboxReader({
               <time
                 className="shrink-0 text-xs text-muted-foreground"
                 data-when=""
-                dateTime={when}
-                title={exact || undefined}
+                data-when-label={stamp?.label}
+                dateTime={stamp?.when}
+                title={stamp?.label && exact ? `${stamp.label} ${exact}` : exact || undefined}
               >
-                {age}
+                {stamp?.label ? `${stamp.label} ${age}` : age}
               </time>
             ) : null}
           </span>
