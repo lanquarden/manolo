@@ -25,10 +25,24 @@
 //     history: transitions older than the limit, and transitions of Tasks that already left the ledger's current state,
 //     are not reconstructed. From then on the outbox is the record, and it survives a restart.
 //   * outage: an undeliverable transition stays in the outbox, in order, and is retried at the capped interval until it
-//     succeeds. Ordering is preserved by stopping a pass at its first failure, so a later transition can never overtake an
-//     earlier one; the backlog is bounded by the transitions a ledger can produce while the endpoint is unreachable, and
-//     each Task contributes only one row per transition it actually made (a coalescing queue would risk applying an older
-//     state after a newer one).
+//     succeeds. Ordering is preserved by the head of the queue alone: a pass walks rows in `seq` order and breaks at the
+//     first row whose own `next_at` is still in the future, so a backed-off head holds every row behind it and a later
+//     transition can never overtake an earlier one. Each Task contributes only one row per transition it actually made (a
+//     coalescing queue would risk applying an older state after a newer one).
+//
+// Two facts about a *durable* pod keep the projection from lying about a Board it no longer points at, or from growing the
+// ledger without limit:
+//
+//   * binding: the outbox rows carry no scope, so `task_board_outbox` and the seed marker are only meaningful for the exact
+//     (scope, endpoint) pair that wrote them. That pair is persisted without the token, and a boot that finds a different
+//     pair - including a legacy state file that predates the binding - clears the queue and the marker and starts over, so a
+//     changed `MANOLO_BOARD_TASK_OWNER` on the same PVC can never ship the previous owner's undelivered rows.
+//   * bound: the outbox keeps at most `outboxLimit` rows (newest kept), pruned by the drain loop and never by the ledger's
+//     write path. A Board left unreachable long enough drops the oldest transitions instead of filling the pod's volume; the
+//     newest rows still describe the recent lifecycle of each Task. The drop is reported once.
+//
+// Turning the projection off is an action, not just an omission: the worker clears any state it left behind on boot (see
+// `clearBoardProjection`), because installed triggers would otherwise keep recording transitions for a Board nobody reads.
 
 import { isPrincipal } from './principal.mjs';
 import { withImmediateTransaction } from './sqlite.mjs';
@@ -50,6 +64,9 @@ const INTERVAL_MS = 2_000;
 const REQUEST_TIMEOUT_MS = 5_000;
 const PASS_LIMIT = 25;
 const SEED_LIMIT = 200;
+// The most queued transitions one ledger may hold for this projection. It is a disk bound, not a delivery policy: the drain
+// keeps the newest rows and drops the oldest, so one broken Board can never fill the pod's volume with an unbounded queue.
+const OUTBOX_LIMIT = 5_000;
 // A failed delivery is retried behind a local backoff (1s, 2s, 4s, ... and no longer than this). It is a pace, not a
 // budget: the projection never gives up on a transition, because dropping one would leave the Board quietly wrong.
 const MAX_BACKOFF_MS = 60_000;
@@ -120,7 +137,8 @@ const discard = async response => { try { await response?.body?.cancel?.(); } ca
 // it.
 export function openBoardProjection({
   db, scope, config, fetch: fetchImpl = globalThis.fetch, now = Date.now,
-  intervalMs = INTERVAL_MS, timeoutMs = REQUEST_TIMEOUT_MS, limit = PASS_LIMIT, seedLimit = SEED_LIMIT, onError = () => {},
+  intervalMs = INTERVAL_MS, timeoutMs = REQUEST_TIMEOUT_MS, limit = PASS_LIMIT, seedLimit = SEED_LIMIT,
+  outboxLimit = OUTBOX_LIMIT, onError = () => {},
 } = {}) {
   if (typeof db?.exec !== 'function' || typeof db?.prepare !== 'function') {
     throw new TypeError('A Board projection needs the open ledger database');
@@ -159,27 +177,46 @@ export function openBoardProjection({
 
   // Statements are prepared after the schema exists: one open creates the tables a second open reads.
   const seeded = db.prepare("SELECT 1 AS yes FROM task_board_state WHERE key='seeded'");
-  const rowsDue = db.prepare(`SELECT seq, task_id, status, created_at, attempts FROM task_board_outbox
-    WHERE next_at <= ? ORDER BY seq LIMIT ?`);
+  const bindingRow = db.prepare("SELECT value FROM task_board_state WHERE key='binding'");
+  const setState = db.prepare('INSERT INTO task_board_state(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
+  const clearOutbox = db.prepare('DELETE FROM task_board_outbox');
+  const clearState = db.prepare('DELETE FROM task_board_state');
+  const seedRun = db.prepare(`INSERT INTO task_board_outbox(task_id, status, created_at)
+    SELECT id, status, updated_at FROM (
+      SELECT id, status, updated_at FROM task_ledger WHERE scope=? ORDER BY updated_at DESC LIMIT ?
+    ) ORDER BY updated_at`);
+  // The queue is read in `seq` order without a due filter, and the pass stops at the first row that is not due: the head's
+  // own schedule is what holds the rows behind it. `next_at = 0` is "due now", so a fresh row never blocks anything.
+  const rowsHead = db.prepare(`SELECT seq, task_id, status, created_at, attempts, next_at FROM task_board_outbox
+    ORDER BY seq LIMIT ?`);
   const rowAttempts = db.prepare('SELECT attempts FROM task_board_outbox WHERE seq=?');
   const dropRow = db.prepare('DELETE FROM task_board_outbox WHERE seq=?');
   const retryRow = db.prepare('UPDATE task_board_outbox SET attempts=attempts+1, next_at=? WHERE seq=?');
+  // Keep the newest `outboxLimit` rows. `NULL` (fewer rows than the bound) deletes nothing, because `seq <= NULL` is not true.
+  const pruneOutbox = db.prepare(`DELETE FROM task_board_outbox
+    WHERE seq <= (SELECT seq FROM task_board_outbox ORDER BY seq DESC LIMIT 1 OFFSET ?)`);
 
-  // The one-time snapshot. It is the difference between "enabled on a pod that already has a history" and "blank until the
-  // next Task moves": the newest `seedLimit` Tasks of this owner are queued with the state they are in now, oldest first so
-  // the outbox's sequence reads chronologically. The marker commits with it, so a restart re-sends nothing.
-  if (seeded.get() === undefined) {
-    withImmediateTransaction(db, () => {
-      if (seeded.get() !== undefined) return;
-      db.prepare(`INSERT INTO task_board_outbox(task_id, status, created_at)
-        SELECT id, status, updated_at FROM (
-          SELECT id, status, updated_at FROM task_ledger WHERE scope=? ORDER BY updated_at DESC LIMIT ?
-        ) ORDER BY updated_at`)
-        .run(scope, seedLimit);
-      db.prepare("INSERT INTO task_board_state(key, value) VALUES('seeded', ?)").run(iso(now()));
-    });
-  }
+  // The binding, and the one-time snapshot. The queue has no scope column, so it only means anything for the exact pair of
+  // owner scope and endpoint that filled it: a boot that finds a different pair - or state from before the binding existed -
+  // is a different projection on the same volume, and the previous owner's undelivered rows are not this one's to send.
+  // Both decisions and the marker commit together, so a crash in between cannot leave half a queue behind.
+  const desiredBinding = JSON.stringify({ scope, url: config.url });
+  withImmediateTransaction(db, () => {
+    if (bindingRow.get()?.value !== desiredBinding) {
+      clearOutbox.run();
+      clearState.run();
+      setState.run('binding', desiredBinding);
+    }
+    // The snapshot is the difference between "enabled on a pod that already has a history" and "blank until the next Task
+    // moves": the newest `seedLimit` Tasks of this owner are queued with the state they are in now, oldest first so the
+    // outbox's sequence reads chronologically. The marker commits with it, so a restart re-sends nothing.
+    if (seeded.get() === undefined) {
+      seedRun.run(scope, seedLimit);
+      setState.run('seeded', iso(now()));
+    }
+  });
 
+  const shutdown = new AbortController();
   let timer;
   let started = false;
   let running;
@@ -187,22 +224,25 @@ export function openBoardProjection({
   // The consecutive-failure count is what keeps an outage to one log line per process: the first failed pass reports, the
   // passes behind it stay quiet, and the first successful delivery re-arms the report.
   let failing = 0;
+  // The bound reports itself once per process: a queue that has outgrown `outboxLimit` is a fact an operator should see,
+  // not one repeated on every pass for as long as the Board stays unreachable.
+  let bounded = false;
 
   const report = error => { try { onError(error); } catch { /* a reporter cannot break the loop */ } };
 
-  // One delivery. Any non-2xx answer is a failure for the same reason a network error is: the row stays queued, so a
-  // receiver that is briefly unhealthy is not silently told a transition that never landed. Redirects are not followed
-  // at all (`redirect: 'manual'`), so a bearer token can only ever reach the configured endpoint.
+  // Redirects are not followed, so the bearer only reaches the configured endpoint. Payload errors are permanent;
+  // authentication failures, server errors and timeouts hold the queue until an operator or the server fixes them.
   async function deliver(payload) {
     const response = await fetchImpl(config.url, {
       method: 'POST',
       headers: { authorization: `Bearer ${config.token}`, 'content-type': 'application/json' },
       body: JSON.stringify(payload),
       redirect: 'manual',
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: AbortSignal.any([shutdown.signal, AbortSignal.timeout(timeoutMs)]),
     });
     await discard(response);
-    return response?.ok === true;
+    if (response?.ok === true) return 'accepted';
+    return [400, 413, 415, 422].includes(response?.status) ? 'invalid' : 'retry';
   }
 
   // One bounded pass: at most `limit` rows, one request at a time, and no request without a timeout. A row this build cannot
@@ -215,19 +255,34 @@ export function openBoardProjection({
       const result = { sent: 0, failed: 0, dropped: 0 };
       try {
         if (stopped) return result;
-        for (const row of rowsDue.all(now(), limit)) {
+        // The disk bound, enforced by the drain and never by the ledger's write path: a stuck queue sheds its oldest rows
+        // so the volume cannot fill, and the newest rows still describe where each Task recently was.
+        if (outboxLimit > 0 && pruneOutbox.run(outboxLimit).changes > 0 && !bounded) {
+          bounded = true;
+          report(new Error(`The Board outbox exceeded ${outboxLimit} rows; the oldest transitions were dropped.`));
+        }
+        for (const row of rowsHead.all(limit)) {
           if (stopped) return result;
+          // A row behind its backoff holds every row after it, so a pass before the head is due sends nothing at all: the
+          // queue is FIFO and one transition can never overtake an earlier one.
+          if (row.next_at > now()) break;
           const updatedAt = canonicalTime(row.created_at);
           if (!TASK_ID.test(row.task_id) || !STATUSES.has(row.status) || updatedAt === undefined) {
             dropRow.run(row.seq);
             result.dropped += 1;
             continue;
           }
-          let delivered = false;
-          try { delivered = await deliver({ taskId: row.task_id, status: row.status, updatedAt }); } catch { delivered = false; }
+          let outcome = 'retry';
+          try { outcome = await deliver({ taskId: row.task_id, status: row.status, updatedAt }); } catch { /* retry */ }
           // A stop closes the ledger under us; the answer is not this pass's to record.
           if (stopped) return result;
-          if (delivered) {
+          if (outcome === 'invalid') {
+            dropRow.run(row.seq);
+            result.dropped += 1;
+            report(new Error('The Board permanently rejected a Task event; it was dropped.'));
+            continue;
+          }
+          if (outcome === 'accepted') {
             dropRow.run(row.seq);
             result.sent += 1;
             failing = 0;
@@ -264,8 +319,32 @@ export function openBoardProjection({
     },
     stop() {
       stopped = true;
+      shutdown.abort();
       if (timer) clearInterval(timer);
       timer = undefined;
     },
   };
+}
+
+// Turning the projection off is an action, not the absence of one. Its triggers live in the ledger, so a worker that simply
+// stops opening the projection would keep recording every transition of that scope into a queue nobody drains - the ledger
+// would grow for a Board no longer configured. Clearing here removes the triggers, the queue and the binding marker
+// together, so a later enable is a fresh start against the state the ledger is in now rather than a stale backlog.
+// It writes nothing at all on a ledger that never enabled the projection, and it returns whether there was anything to
+// clear: "off" stays free for a pod that never used the feature.
+export function clearBoardProjection(db) {
+  if (typeof db?.exec !== 'function' || typeof db?.prepare !== 'function') {
+    throw new TypeError('Clearing a Board projection needs the open ledger database');
+  }
+  const present = db.prepare("SELECT 1 AS yes FROM sqlite_master WHERE name LIKE 'task_board%' LIMIT 1").get() !== undefined;
+  if (!present) return false;
+  withImmediateTransaction(db, () => {
+    db.exec(`
+      DROP TRIGGER IF EXISTS task_board_status_insert;
+      DROP TRIGGER IF EXISTS task_board_status_update;
+      DROP TABLE IF EXISTS task_board_outbox;
+      DROP TABLE IF EXISTS task_board_state;
+    `);
+  });
+  return true;
 }

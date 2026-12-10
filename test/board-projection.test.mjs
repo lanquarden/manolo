@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { BOARD_ENDPOINT_PATH, BOARD_STATUSES, openBoardProjection, readBoardConfig } from '../src/board-projection.mjs';
+import { BOARD_ENDPOINT_PATH, BOARD_STATUSES, clearBoardProjection, openBoardProjection, readBoardConfig } from '../src/board-projection.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
 
 // The Board projection, proved without a Board. Its whole contract is three facts and one request: the Task id, the status
@@ -300,10 +300,141 @@ test('a loop stops cleanly and a second start is not a second loop', async () =>
   assert.equal(remote.calls.length, 1, 'nothing runs after stop');
 });
 
+test('stop aborts the in-flight delivery and keeps its row for a restart', async () => {
+  const ledger = store();
+  const remote = receiver(({ init }) => new Promise((resolve, reject) => {
+    init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+  }));
+  const board = projection(ledger, remote);
+  task(ledger, { key: 'abort-delivery' });
+  const pass = board.pass();
+  board.stop();
+  assert.equal(remote.calls[0].init.signal.aborted, true);
+  assert.deepEqual(await pass, { sent: 0, failed: 0, dropped: 0 });
+  assert.equal(outbox(ledger).length, 1);
+});
+
+test('a rejected payload cannot block later transitions', async () => {
+  const ledger = store();
+  const remote = receiver(call => call.at === 1 ? { ok: false, status: 422 } : { ok: true, status: 204 });
+  const board = projection(ledger, remote);
+  const id = task(ledger, { key: 'reject-payload' });
+  move(ledger, id, 'done', '2023-11-14T22:13:20.000Z');
+  assert.deepEqual(await board.pass(), { sent: 1, failed: 0, dropped: 1 });
+  assert.deepEqual(remote.calls.map(call => JSON.parse(call.body).status), ['queued', 'done']);
+  assert.deepEqual(outbox(ledger), []);
+});
+
 test('every status the ledger can hold is one the receiver accepts', () => {
   // The closed sets are the same list, so no projection can invent a status or silently map one away.
   const ledger = store();
   for (const status of BOARD_STATUSES) {
     assert.equal(ledger.db.prepare("SELECT sql FROM sqlite_master WHERE name='task_ledger'").get().sql.includes(`'${status}'`), true);
   }
+});
+
+test('a backed-off head holds the queue: no later transition can overtake it', async () => {
+  const ledger = store();
+  let now = Date.UTC(2023, 10, 14, 22, 13, 20);
+  const remote = receiver(call => (call.at === 1 ? { ok: false, status: 503 } : { ok: true, status: 204 }));
+  const board = projection(ledger, remote, { now: () => now });
+  const id = task(ledger, { key: 'fifo-head' });
+  move(ledger, id, 'running', '2023-11-14T22:13:20.000Z');
+  assert.deepEqual(outbox(ledger).map(row => row.status), ['queued', 'running']);
+
+  // The head fails and is scheduled a second out. The row behind it is due by its own clock (`next_at` 0) - which is exactly
+  // the row that must not be sent, or the Board would apply "running" and then "queued" in that order.
+  assert.deepEqual(await board.pass(), { sent: 0, failed: 1, dropped: 0 });
+  assert.equal(remote.calls.length, 1);
+  assert.deepEqual(await board.pass(), { sent: 0, failed: 0, dropped: 0 }, 'nothing is due while the head is backed off');
+  assert.equal(remote.calls.length, 1);
+
+  // Once the head is due it goes first, and only then does the transition behind it follow.
+  now += 1_500;
+  assert.equal((await board.pass()).sent, 2);
+  assert.deepEqual(remote.calls.map(call => JSON.parse(call.body).status), ['queued', 'queued', 'running']);
+  assert.deepEqual(outbox(ledger), []);
+});
+
+test('a changed owner or endpoint on the same volume starts clean; an unchanged binding keeps its backlog', async () => {
+  const ledger = store();
+  const remote = receiver(() => ({ ok: false, status: 503 }));
+  const ownerA = projection(ledger, remote);
+  const a = task(ledger, { key: 'owner-a' });
+  move(ledger, a, 'running', '2023-11-14T22:13:20.000Z');
+  await ownerA.pass();
+  ownerA.stop();
+  assert.deepEqual(outbox(ledger).map(row => [row.task_id, row.status]), [[a, 'queued'], [a, 'running']]);
+
+  // The same pair on the same file is a restart: the backlog is exactly what it was, and a restart re-sends nothing else.
+  const restart = receiver();
+  const retryAt = outbox(ledger)[0].next_at;
+  const again = projection(ledger, restart, { now: () => retryAt });
+  assert.equal(outbox(ledger).length, 2, 'an unchanged binding resumes the queue it left');
+  assert.equal((await again.pass()).sent, 2);
+  again.stop();
+  assert.deepEqual(restart.calls.map(call => JSON.parse(call.body).taskId), [a, a]);
+  assert.deepEqual(JSON.parse(ledger.db.prepare("SELECT value FROM task_board_state WHERE key='binding'").get().value), { scope: SCOPE, url: ENDPOINT });
+
+  // A backlog for the first owner that never went out, then the deployment changes MANOLO_BOARD_TASK_OWNER on the same PVC.
+  const left = task(ledger, { key: 'left-behind' });
+  move(ledger, left, 'failed', '2023-11-14T22:14:00.000Z');
+  assert.equal(outbox(ledger).length, 2);
+  const ownerB = projection(ledger, remote, { scope: OTHER_SCOPE });
+  assert.deepEqual(outbox(ledger), [], 'the previous owner\'s undelivered rows are not this owner\'s to send');
+  assert.deepEqual(JSON.parse(ledger.db.prepare("SELECT value FROM task_board_state WHERE key='binding'").get().value), { scope: OTHER_SCOPE, url: ENDPOINT });
+  assert.equal(outbox(ledger).some(row => row.task_id === left), false, 'nothing of the previous owner is left queued');
+  // And the new binding records its own scope, so a transition of the new owner is queued while the old owner's is not.
+  const b = task(ledger, { scope: OTHER_SCOPE, key: 'owner-b' });
+  assert.deepEqual(outbox(ledger).map(row => [row.task_id, row.status]), [[b, 'queued']]);
+
+  // The endpoint is half the binding too: a backlog for owner B does not follow the owner to a different Board.
+  move(ledger, b, 'running', '2023-11-14T22:15:00.000Z');
+  assert.equal(outbox(ledger).length, 2);
+  const elsewhere = `https://other.example.com${BOARD_ENDPOINT_PATH}`;
+  projection(ledger, remote, { scope: OTHER_SCOPE, config: { url: elsewhere, token: TOKEN, owner: 'pepijn' } });
+  assert.deepEqual(outbox(ledger).map(row => [row.task_id, row.status]), [[b, 'running']], 'a new endpoint starts from the ledger, not the old queue');
+});
+
+test('turning the projection off removes its triggers, queue and marker; a fresh ledger stays untouched', () => {
+  const ledger = store();
+  const remote = receiver(() => ({ ok: false, status: 503 }));
+  const on = projection(ledger, remote);
+  const id = task(ledger, { key: 'while-on' });
+  move(ledger, id, 'done', '2023-11-14T22:13:20.000Z');
+  on.stop();
+  assert.equal(outbox(ledger).length, 2);
+  assert.equal(clearBoardProjection(ledger.db), true);
+  assert.deepEqual(ledger.db.prepare("SELECT name FROM sqlite_master WHERE name LIKE 'task_board%'").all(), [], 'no triggers, no queue, no marker');
+
+  // Off means off: the ledger still moves, and nothing records it, because the triggers are gone rather than abandoned.
+  move(ledger, id, 'failed', '2023-11-14T22:14:00.000Z');
+  assert.equal(ledger.db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name LIKE 'task_board%'").get().n, 0);
+
+  // A re-enable is a fresh start against the state the ledger is in now, not the queue that was cleared.
+  const again = projection(ledger, remote);
+  assert.deepEqual(outbox(ledger).map(row => [row.task_id, row.status]), [[id, 'failed']]);
+  clearBoardProjection(ledger.db);
+  // A ledger that never enabled the projection is never written to, so "off" costs a pod nothing.
+  assert.equal(clearBoardProjection(store().db), false);
+});
+
+test('the outbox is bounded: an unreachable Board drops the oldest transitions instead of filling the volume', async () => {
+  const ledger = store();
+  const remote = receiver(() => ({ ok: false, status: 503 }));
+  const errors = [];
+  const board = projection(ledger, remote, { outboxLimit: 3, onError: error => errors.push(error.message) });
+  const id = task(ledger, { key: 'bounded' });
+  for (const [status, at] of [['running', '2023-11-14T22:13:20.000Z'], ['waiting', '2023-11-14T22:13:30.000Z'],
+    ['done', '2023-11-14T22:13:40.000Z'], ['failed', '2023-11-14T22:13:50.000Z']]) {
+    move(ledger, id, status, at);
+  }
+  // Five transitions queued against a bound of three: the drain keeps the newest and drops the oldest, and it is the head
+  // that is attempted, so the queue is still in order.
+  await board.pass();
+  assert.deepEqual(outbox(ledger).map(row => row.status), ['waiting', 'done', 'failed']);
+  assert.equal(JSON.parse(remote.calls[0].body).status, 'waiting');
+  assert.equal(errors.filter(message => /exceeded 3 rows/.test(message)).length, 1, 'the drop is reported once, not every pass');
+  await board.pass();
+  assert.equal(errors.filter(message => /exceeded 3 rows/.test(message)).length, 1);
 });

@@ -20,8 +20,8 @@ One HTTP request per Task lifecycle transition:
 - `status` — `queued`, `running`, `waiting`, `done`, `failed` or `cancelled`. That
   is the ledger's whole closed set, so the projection never maps or invents one.
 - `updatedAt` — the timestamp the transition was **committed** with, as canonical
-  ISO 8601 UTC (`Date.toISOString()`). It is the ledger row's own time, never the
-  time of the read.
+  ISO 8601 UTC (`Date.toISOString()`). Initial snapshots use the row's last
+  update time instead, which can include non-status updates.
 
 Nothing else is sent: no title, Task input, progress notes, owner, scope,
 Blueprint, repository or pull-request fact. The module does not read those
@@ -43,8 +43,8 @@ Set all three variables on **one** worker:
 | `MANOLO_BOARD_TASK_TOKEN` | The bearer token, printable ASCII without spaces. Write-only. |
 | `MANOLO_BOARD_TASK_OWNER` | Exactly one owner principal, and one this worker lists in `MANOLO_OWNERS`. A comma list or a foreign owner refuses startup. |
 
-Two of three is a configuration error, not a partial default. Unset all three
-and the feature costs nothing: no tables, no triggers, no timers, no network.
+Set all three or none. With all three unset, startup removes any previous
+projection queue and triggers. No board timers or network requests run.
 
 The owner names the **scope**, so the projection can only ever export the Tasks
 that belong to that owner on that agent. The scope is derived at startup with
@@ -53,7 +53,7 @@ ledger triggers that feed the projection are created for that one scope — anot
 owner's transitions are never recorded at all.
 
 Optional: `MANOLO_BOARD_TASK_TICK_MS` (default `2000`) sets the drain interval.
-It is a local pace, like the Task scheduler's tick; `0` runs no tick.
+Use `0` only for tests: it runs one pass on startup but no periodic drain.
 
 ## How it is fed
 
@@ -75,19 +75,16 @@ effect — a row is deleted when the receiver accepts it.
   with history is not blank. This is a bounded snapshot, not a reconstruction:
   transitions older than that, or that a Task has already moved past, are not
   replayed. A marker commits with the snapshot, so a restart never re-sends it.
-- **Restart.** Undelivered rows live in the same SQLite file as the ledger, so a
-  restart resumes the backlog exactly where it stopped; triggers are re-created
-  idempotently.
-- **Outage.** A failed delivery stays queued and is retried at 1 s, 2 s, 4 s …
-  up to 60 s, forever. The projection never drops a transition it can express,
-  because dropping one would leave the Board quietly wrong. The backlog is
-  bounded by the transitions the ledger makes while the endpoint is unreachable,
-  and each Task contributes one row per transition it actually made. A non-2xx
-  answer — including a 401 from a wrong token — is treated like a network
-  failure, so it retries at the capped interval instead of giving up.
-- **Logging.** One line per outage (`Manolo Board projection delivery failed.`),
-  not one per attempt; the first successful delivery re-arms it. Nothing about a
-  Task, and never the token, is logged.
+- **Restart.** An unchanged owner scope and endpoint resume the durable queue.
+  Changing either discards the old queue and seeds a snapshot for the new
+  binding. An in-flight request is cancelled on shutdown and may be retried.
+- **Outage.** Transient failures and auth errors hold the queue head, with
+  backoff from 1 s up to 60 s. Each pass keeps at most the newest 5,000 queued
+  transitions, dropping older ones. A payload rejection (400, 413, 415, 422)
+  drops that event without holding up later ones.
+- **Logging.** Transient delivery failures are logged once per outage;
+  the first successful delivery resets that limit. Drops are reported without
+  logging any Task data or the token.
 
 A row the contract cannot express — an id or status outside the grammar, or a
 timestamp that does not parse — is dropped rather than retried forever, because
@@ -118,5 +115,5 @@ No line after startup means either no transitions yet or a healthy mirror. To
 confirm what was sent, point `MANOLO_BOARD_TASK_URL` at a local receiver first:
 
 ```sh
-node -e "require('node:http').createServer((q,s)=>{let b='';q.on('data',c=>b+=c);q.on('end',()=>{console.log(q.method,q.url,q.headers.authorization,b);s.writeHead(204).end()})}).listen(8099)"
+node -e "require('node:http').createServer((q,s)=>{let b='';q.on('data',c=>b+=c);q.on('end',()=>{console.log(q.method,q.url,b);s.writeHead(204).end()})}).listen(8099)"
 ```

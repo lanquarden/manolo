@@ -47,7 +47,7 @@ import { openInboxStore } from './inbox-store.mjs';
 import { createInboxDrainer } from './inbox-drain.mjs';
 import { openTaskStore } from './task-store.mjs';
 import { createTaskLoop } from './task-loop.mjs';
-import { openBoardProjection, readBoardConfig } from './board-projection.mjs';
+import { clearBoardProjection, openBoardProjection, readBoardConfig } from './board-projection.mjs';
 import { createOwnerWorkspace, parseTaskListQuery } from './owner-workspace.mjs';
 import { ownerWorkspaceRoute } from './owner-workspace-contract.mjs';
 import { WORKER_EVENTS_PATH, STREAM_HEARTBEAT_MS, STREAM_ROTATE_MS, STREAM_REFUSED_RETRY_AFTER, STREAM_REFUSED_STATUS, mintEpoch } from './workspace-events-contract.mjs';
@@ -2174,12 +2174,17 @@ async function main() {
   // needs both the ledger (whose triggers feed it) and the turn store (whose derived scope is the only one it will ever
   // export), and it is started with the scheduler below. It is not part of the scheduler: the ledger triggers are plain local
   // writes, so no claim, settle or cancel waits on the Board, and a Board outage only delays the projection.
+  //
+  // Turning it off is its own step: the triggers this feature installs live in the ledger, so a boot with no Board config
+  // removes them (and the queue, and the binding marker) rather than leaving the ledger recording transitions for a Board
+  // nobody drains. On a ledger that never enabled the projection this writes nothing at all.
+  if (cfg.board === undefined) clearBoardProjection(ledger.db);
   const boardProjection = cfg.board === undefined ? undefined : openBoardProjection({
     db: ledger.db,
     scope: turnStore.sessionKey({ owner: cfg.board.owner, agent: cfg.agentId }),
     config: cfg.board,
     intervalMs: cfg.boardTickMs,
-    onError: () => console.error('Manolo Board projection delivery failed.'),
+    onError: error => console.error(`Manolo Board projection: ${error.message}`),
   });
   // Classify and repair claims before any HTTP/Inbox admission can change Pi's answer. Do not serve if that read fails.
   await taskLoop.repairNotices();
