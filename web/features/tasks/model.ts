@@ -750,18 +750,21 @@ export function taskTree(
 }
 
 // The one line a Quick view carries about direct children, from the ledger's own totals. It is not a progress figure and
-// never a percentage: `active` is queued, running or waiting, and everything else the total holds has finished.
+// never a percentage: `active` is queued, running or waiting, and nothing else. What the rest of the total settled as is a
+// fact the ledger's tally does not carry - a done, a failed and a cancelled child all read as inactive there - so the line
+// never calls them "finished": one done, one failed and one cancelled child is not three that finished.
 //
-// A row can state a total without stating how many of them are still moving, and then the finished count is **unknown** - not
+// A row can state a total without stating how many of them are still moving, and then the inactive count is **unknown** - not
 // zero. "Children: 6 finished" for a row that never measured activity is the same lie as a guessed progress figure, so the
-// line says what it knows and no more.
+// line says what it knows and no more: a measured zero is "none active", which is true of every settled child whatever
+// became of it.
 export function taskChildrenLine(task: Pick<TaskSummary, "childCount" | "activeChildCount">): string | undefined {
   const total = task.childCount;
   if (total === undefined) return undefined;
   if (total === 0) return "No children yet";
   const active = task.activeChildCount;
   if (active === undefined) return `Children: ${total} (active count unknown)`;
-  return active > 0 ? `Children: ${active} active of ${total}` : `Children: ${total} finished`;
+  return active > 0 ? `Children: ${active} active of ${total}` : `Children: ${total}, none active`;
 }
 
 // The Inbox's own card key for one Task item, in the one shape the Inbox parses: the item's id, never the Task's. A Task can

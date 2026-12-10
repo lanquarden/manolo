@@ -224,13 +224,17 @@ test("a filter is applied only when it actually narrows the page", () => {
 });
 
 // The Quick view's child line is the ledger's totals, in words, and nothing at all for a row without them. A total with no
-// activity figure says so: it is unknown, not zero, and "finished" would be a claim the row never measured.
+// activity figure says so: it is unknown, not zero, and "finished" would be a claim the row never measured. A measured zero
+// is "none active" rather than "finished": the tally does not say how the rest settled, and a done, a failed and a
+// cancelled child are not three that finished.
 test("the child line states the ledger's totals and never claims an unknown one", () => {
   assert.equal(taskChildrenLine({}), undefined);
   assert.equal(taskChildrenLine({ childCount: 0 }), "No children yet");
-  assert.equal(taskChildrenLine({ childCount: 5, activeChildCount: 0 }), "Children: 5 finished");
+  assert.equal(taskChildrenLine({ childCount: 5, activeChildCount: 0 }), "Children: 5, none active");
   assert.equal(taskChildrenLine({ childCount: 6, activeChildCount: 3 }), "Children: 3 active of 6");
   assert.equal(taskChildrenLine({ childCount: 1 }), "Children: 1 (active count unknown)");
+  // The three settled buckets the tally collapses: no child is active, so the line claims no child finished either.
+  assert.equal(taskChildrenLine({ childCount: 3, activeChildCount: 0 }), "Children: 3, none active");
 });
 
 // The Quick view names the pinned kind only when the ledger says it is one, so an ordinary Task's facts are unchanged.

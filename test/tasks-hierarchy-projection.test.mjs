@@ -17,6 +17,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { createOwnerWorkspace } from '../src/owner-workspace.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
+import { taskChildrenLine } from '../web/features/tasks/model.ts';
 
 const T0 = 1_700_000_000_000;
 const ORCHESTRATOR = { id: 'orchestrator', revision: 'r1', orchestrator: true };
@@ -149,6 +150,30 @@ test('a child whose parent is on another page still carries the verified edge th
     // The parent's own row still counts the child it has, whatever page the child was read from.
     assert.equal(rowOf(active, parent.id).childCount, 1);
     assert.equal(rowOf(active, parent.id).activeChildCount, 0);
+  } finally { store.db.close(); }
+});
+
+// The tally's own blind spot, from a real store: `active` is queued, running or waiting, so a done, a failed and a
+// cancelled child are one bucket - "inactive" - and nothing in the row says which. A report card that turned that bucket
+// into "finished" claimed three children had finished where one had, so the mixed case is pinned here on the row the
+// ledger actually projects, and on the line the card renders from it.
+test('a done, a failed and a cancelled child are none active, never three finished', () => {
+  const { store, orchestrator, child, set, rowOf, scope } = fixture();
+  try {
+    const parent = orchestrator();
+    const done = child(parent, { title: 'Shipped', now: T0 + 10 });
+    const failed = child(parent, { title: 'Broke', now: T0 + 11 });
+    const cancelled = child(parent, { title: 'Set aside', now: T0 + 12 });
+    set(done.id, { status: 'done', outcome: 'Merged.' });
+    set(failed.id, { status: 'failed', outcome: 'The check failed.' });
+    set(cancelled.id, { status: 'cancelled' });
+
+    const parentRow = rowOf(store.active(scope, T0 + 100), parent.id);
+    assert.equal(parentRow.childCount, 3);
+    assert.equal(parentRow.activeChildCount, 0, 'none of the three is queued, running or waiting');
+    // The tally cannot tell the three apart, so the row may state the total and the zero and nothing else about them.
+    assert.equal(taskChildrenLine(parentRow), 'Children: 3, none active');
+    assert.notEqual(taskChildrenLine(parentRow), 'Children: 3 finished');
   } finally { store.db.close(); }
 });
 
