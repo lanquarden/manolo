@@ -15,8 +15,9 @@ import { createTaskPod } from '../fixtures/task-pod-harness.mjs';
 //   2. the three termination modes the ledger can tell apart stay distinct - a finish never called (`missing_finish`), a
 //      finish attempted and refused (`finish_rejected`), and an execution the worker no longer had (`worker_lost`) - so a
 //      count of one is never a count of another;
-//   3. a parent that ends `failed` or `cancelled` with children writes exactly one `rollup` event carrying counts and child
-//      ids (never a title, summary or failure text), cancels nothing, and `orphans()` reports the children it left live.
+//   3. a parent that ends `failed` or `cancelled` with children records exactly one roll-up - counts and child ids, never a
+//      title, summary or failure text - in a column of its own row rather than in the notice table, cancels nothing, and
+//      `orphans()` reports the children it left live.
 //
 // The last case drives the real pod tools twice - once after a refused finish and once with no finish call at all - because
 // the distinction between those two is a decision the watcher makes, not a value a test may assert into existence.
@@ -25,10 +26,12 @@ const T0 = 1_700_000_000_000;
 const ORCHESTRATOR = { id: 'orchestrator', revision: 'r1', orchestrator: true };
 const WORKER = { id: 'worker', revision: 'r1' };
 
-function fixture() {
-  const store = openTaskStore(new DatabaseSync(':memory:'), { maxActiveChildren: 8 });
+function fixture({ maxActiveChildren = 8, database } = {}) {
+  const store = openTaskStore(database ?? new DatabaseSync(':memory:'), { maxActiveChildren });
   const raw = id => store.db.prepare('SELECT * FROM task_ledger WHERE id=?').get(id);
-  const events = (id, kind) => store.db.prepare('SELECT * FROM task_events WHERE task_id=? AND kind=? ORDER BY seq').all(id, kind);
+  const events = (id, kind) => (kind === undefined
+    ? store.db.prepare('SELECT * FROM task_events WHERE task_id=? ORDER BY seq').all(id)
+    : store.db.prepare('SELECT * FROM task_events WHERE task_id=? AND kind=? ORDER BY seq').all(id, kind));
   let keys = 0;
   const key = label => `${label}-${++keys}`;
   // A parent that is running and admitted: the exact fence a child creation has to name.
@@ -162,9 +165,9 @@ test('a failed parent records one roll-up of what it left, and cancels nothing',
     store.settle({ taskId: delivered.id, executionId: claimed.execution_id, outcome: 'done', summary: 'delivered', key: 'delivered-settle', submissionId: 'sub-delivered', now: T0 + 50 });
 
     settleParent(parent, 'failed', FAILURE_CODES.missingFinish, T0 + 100);
-    const rollups = events(parent.taskId, 'rollup');
-    assert.equal(rollups.length, 1, 'exactly one roll-up row per terminal parent');
-    const recorded = JSON.parse(rollups[0].text);
+    const rollupText = raw(parent.taskId).rollup;
+    assert.equal(typeof rollupText, 'string', 'exactly one roll-up record per terminal parent');
+    const recorded = JSON.parse(rollupText);
     assert.deepEqual(
       [recorded.parent, recorded.children, recorded.delivered, recorded.live],
       ['failed', 2, 1, 1],
@@ -173,7 +176,7 @@ test('a failed parent records one roll-up of what it left, and cancels nothing',
     assert.deepEqual(recorded.left, [{ id: live.id, status: 'queued' }]);
     // Counts and ids only: a roll-up is a routine read, so no title, summary or failure sentence travels in it.
     assert.deepEqual(Object.keys(recorded).sort(), ['children', 'counts', 'delivered', 'left', 'live', 'parent']);
-    assert.doesNotMatch(rollups[0].text, /published|handoff/iu,
+    assert.doesNotMatch(rollupText, /published|handoff/iu,
       'a child title or summary would be a copy of its content here');
 
     // The children are left exactly as they were: a child that is nearly done may still be the deliverable.
@@ -183,7 +186,7 @@ test('a failed parent records one roll-up of what it left, and cancels nothing',
     // A second failure path cannot write a second roll-up: this row is already terminal, so a reclaim of it is refused and
     // the record it left stands as the one it wrote.
     assert.equal(store.reclaimLost({ taskId: parent.taskId, executionId: parent.executionId, reason: 'gone', now: T0 + 200 }), false);
-    assert.equal(events(parent.taskId, 'rollup').length, 1);
+    assert.equal(raw(parent.taskId).rollup, rollupText, 'the record it left stands as the one it wrote');
   } finally { store.db.close(); }
 });
 
@@ -194,7 +197,7 @@ test('a reclaimed execution and an undeliverable answer each roll up the childre
     const parent = lost.orchestrator();
     const child = lost.child(parent, { now: T0 + 1 });
     assert.equal(lost.store.reclaimLost({ taskId: parent.taskId, executionId: parent.executionId, reason: 'gone', now: T0 + 10 }), true);
-    const recorded = JSON.parse(lost.events(parent.taskId, 'rollup')[0].text);
+    const recorded = JSON.parse(lost.raw(parent.taskId).rollup);
     assert.deepEqual([recorded.parent, recorded.children, recorded.live, recorded.left[0].id],
       ['failed', 1, 1, child.id]);
     assert.deepEqual([lost.raw(child.id).status, lost.raw(parent.taskId).failure_code], ['queued', 'worker_lost']);
@@ -215,7 +218,7 @@ test('a reclaimed execution and an undeliverable answer each roll up the childre
     assert.equal(resumed.store.resumeUnavailable({
       taskId: parent.taskId, executionId: parent.executionId, itemId: parked.itemId, reason: 'no execution', now: T0 + 40,
     }), true);
-    assert.equal(JSON.parse(resumed.events(parent.taskId, 'rollup')[0].text).live, 1);
+    assert.equal(JSON.parse(resumed.raw(parent.taskId).rollup).live, 1);
     assert.equal(resumed.raw(parent.taskId).failure_code, 'execution_lost');
   } finally { resumed.store.db.close(); }
 });
@@ -235,7 +238,7 @@ test('a cancelled parent records what it had delivered before the cascade stops 
     store.cancel('scope', parent.taskId, T0 + 100);
     // Written inside the tombstone's transaction and before the cascade, so it says what the parent had delivered rather
     // than a row of cancellations it caused.
-    const recorded = JSON.parse(events(parent.taskId, 'rollup')[0].text);
+    const recorded = JSON.parse(raw(parent.taskId).rollup);
     assert.deepEqual([recorded.parent, recorded.children, recorded.delivered, recorded.live], ['cancelled', 2, 1, 1]);
     assert.deepEqual([raw(live.id).status, raw(done.id).status], ['cancelled', 'done'],
       'the cascade still stops the live child and leaves the finished one');
@@ -243,7 +246,7 @@ test('a cancelled parent records what it had delivered before the cascade stops 
 });
 
 test('a Task that never bound a conversation cannot be a parent, so it has nothing to roll up', () => {
-  const { store, events } = fixture();
+  const { store, raw, events } = fixture();
   try {
     const unbound = store.create({
       owner: 'owner', agent: 'agent', scope: 'scope', originTurnId: 'turn', title: 'legacy', input: 'legacy',
@@ -256,23 +259,27 @@ test('a Task that never bound a conversation cannot be a parent, so it has nothi
       taskId: unbound.id, executionId: claimed.execution_id, outcome: 'failed', summary: 'legacy failed',
       key: 'legacy-settle', submissionId: 'sub-legacy', now: T0 + 10,
     });
-    assert.deepEqual(events(unbound.id, 'rollup'), []);
+    assert.equal(raw(unbound.id).rollup, null, 'a Task with no children has nothing to roll up');
     assert.deepEqual(store.orphans('scope', { now: T0 + 20 }), []);
   } finally { store.db.close(); }
 });
 
-test('a roll-up is a ledger record, not a notice in the conversation whose turn it is', () => {
-  const { store, orchestrator, child, settleParent } = fixture();
+test('a roll-up is a column of the parent\u2019s row, so it never enters the notice table a rollback reads', () => {
+  const { store, raw, events, orchestrator, child, settleParent } = fixture();
   try {
     const parent = orchestrator();
     child(parent, { now: T0 + 10 });
     settleParent(parent, 'failed', FAILURE_CODES.missingFinish, T0 + 100);
     const kinds = store.pendingNotices('scope', 20).map(event => event.kind);
     assert.ok(kinds.includes('outcome'), 'the failure itself is still the notice the turn carries');
-    assert.ok(!kinds.includes('rollup'), 'the roll-up is state a query reads, not a chat line');
-    assert.deepEqual(store.notices('scope', 20).map(event => event.kind).filter(kind => kind === 'rollup'), []);
-    // It is still in the ledger, which is the point: `SELECT ... WHERE kind='rollup'` is the aggregate the plan asks for.
-    assert.equal(store.db.prepare("SELECT count(*) AS n FROM task_events WHERE kind='rollup' AND task_id=?").get(parent.taskId).n, 1);
+    // Nothing about a roll-up reaches `task_events`: that table is a chat line to every reader of it, including a build
+    // older than this one started again on the same data after a rollback. The record lives on the parent's own row.
+    assert.deepEqual(events(parent.taskId).map(event => event.kind).filter(kind => kind !== 'outcome'), []);
+    assert.equal(store.db.prepare("SELECT count(*) AS n FROM task_events WHERE kind='rollup'").get().n, 0,
+      'no roll-up row exists for a rollback reader to show as a notice');
+    assert.equal(typeof raw(parent.taskId).rollup, 'string', 'and the record is where it can be read as state');
+    // The owner's read is the same one it was before this slice: the outcome, and nothing else from this parent.
+    assert.deepEqual(store.notices('scope', 20).map(event => event.kind), ['outcome']);
   } finally { store.db.close(); }
 });
 
@@ -385,6 +392,41 @@ test('a ledger written before the codes existed gains the column, keeps its rows
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
+test('the roll-up reads the ledger\u2019s aggregate and a bounded list of live children, never the whole history', () => {
+  // A parent whose delegation history is long. Building the record by loading every child row happens under the terminal
+  // write lock, so the read is proved here rather than argued: the handle records what each statement executed.
+  const executed = [];
+  const db = new DatabaseSync(':memory:');
+  const prepare = db.prepare.bind(db);
+  db.prepare = sql => {
+    const statement = prepare(sql);
+    const all = statement.all.bind(statement);
+    return new Proxy(statement, {
+      get(target, property) {
+        if (property === 'all') return (...args) => { executed.push(String(sql).replace(/\s+/gu, ' ').trim()); return all(...args); };
+        const value = Reflect.get(target, property, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+  };
+  const { store, raw, orchestrator, child, settleParent } = fixture({ maxActiveChildren: 20, database: db });
+  try {
+    const parent = orchestrator();
+    for (let index = 0; index < 20; index += 1) child(parent, { now: T0 + 10 + index });
+    executed.length = 0;
+    settleParent(parent, 'failed', FAILURE_CODES.missingFinish, T0 + 100);
+    assert.deepEqual(executed.filter(sql => /^SELECT \* FROM task_ledger WHERE scope=\? AND parent_session_id=\?/u.test(sql)), [],
+      'the terminal write never loads a parent\u2019s children as rows');
+    assert.ok(executed.some(sql => /SELECT status, count\(\*\) AS count FROM task_ledger/u.test(sql)),
+      'the counts are the ledger\u2019s own aggregate');
+    assert.ok(executed.some(sql => /SELECT id, status FROM task_ledger .* LIMIT \?/u.test(sql)),
+      'and the ids are the ones the record names, and no more');
+    const recorded = JSON.parse(raw(parent.taskId).rollup);
+    assert.deepEqual([recorded.children, recorded.live, recorded.left.length, recorded.more], [20, 20, 12, 8],
+      'the record itself is still bounded: twelve ids and the count of the rest');
+  } finally { store.db.close(); }
+});
+
 // --- the decision itself, through the pod's own tools ---------------------------------------------------------------
 //
 // The codes above are values a caller passes; the two below are the watcher *deciding*. A Task whose finish the ledger
@@ -448,9 +490,9 @@ test('a finish the ledger refused fails as finish_rejected, and one never called
   assert.equal(failed.failure_code, 'finish_rejected');
   assert.match(failed.failure, /without calling its finish tool/, 'the sentence a reader recognises is unchanged');
   // What the parent left behind is recorded in the same transaction, and nothing was cancelled by it.
-  const rollups = pod.events(parent.taskId).filter(event => event.kind === 'rollup');
-  assert.equal(rollups.length, 1);
-  const recorded = JSON.parse(rollups[0].text);
+  assert.equal(pod.events(parent.taskId).filter(event => event.kind === 'rollup').length, 0,
+    'the roll-up is not an event, so nothing in the notice table can read it as one');
+  const recorded = JSON.parse(pod.row(parent.taskId).rollup);
   assert.deepEqual([recorded.parent, recorded.children, recorded.live], ['failed', 2, 2]);
   assert.deepEqual(recorded.left.map(entry => entry.status), ['queued', 'queued']);
   assert.deepEqual(pod.store.children(pod.scope, parent.conversationId).map(task => task.status), ['queued', 'queued']);
@@ -467,6 +509,77 @@ test('a finish the ledger refused fails as finish_rejected, and one never called
   const never = await endWithoutFinish(plain, plainId, plain.row(plainId).admitted_submission_id);
   assert.equal(never.failure_code, 'missing_finish');
   assert.equal(never.failure, failed.failure, 'both endings share the sentence, so only the code separates them');
-  assert.deepEqual(plain.events(plainId).filter(event => event.kind === 'rollup'), [], 'a Task with no children rolls nothing up');
+  assert.equal(plain.row(plainId).rollup, null, 'a Task with no children rolls nothing up');
   assert.equal(plain.document(plainId).finishRejected, undefined);
+});
+
+test('a whitespace-only finish is a recorded refusal, and a marker that cannot be written is reported', async t => {
+  const pod = await createTaskPod(t, { parentEvents: readyTransport() });
+  const parent = await admittedOrchestrator(pod);
+  const finish = pod.tasks.worker.tools.find(tool => tool.name === 'finish');
+  // The schema accepts a blank summary, so this is a refusal the model can act on - not a throw, which ends the run
+  // `failed` before the marker below exists and leaves the Task recorded as one that never called finish at all.
+  const blank = await finish.execute({ summary: '   \n\t ' }, toolApi(pod, parent.conversationId, 'finish-blank'), {});
+  assert.equal(blank.isError, true);
+  const reply = JSON.parse(blank.output[0].text);
+  assert.deepEqual([reply.code, /non-empty finish summary/u.test(reply.error)], ['empty_summary', true]);
+  assert.equal(pod.document(parent.taskId).finishRejected.code, 'empty_summary', 'the refusal is durable state');
+  const failed = await endWithoutFinish(pod, parent.taskId, pod.document(parent.taskId).submissionId);
+  assert.equal(failed.failure_code, 'finish_rejected', 'a finish that was attempted and refused is not a missing one');
+
+  // The marker is bookkeeping the refusal can survive without, but not silently: a write that fails is reported on the
+  // reply, because the run it did not record will read as `missing_finish`.
+  const lossy = await createTaskPod(t);
+  const target = await admittedOrchestrator(lossy);
+  lossy.controls.documentError = kind => kind === 'manolo.task-execution';
+  const lossyFinish = lossy.tasks.worker.tools.find(tool => tool.name === 'finish');
+  const unrecorded = await lossyFinish.execute({ summary: '  ' }, toolApi(lossy, target.conversationId, 'finish-unrecorded'), {});
+  assert.equal(unrecorded.isError, true);
+  const reported = JSON.parse(unrecorded.output[0].text);
+  assert.equal(reported.code, 'empty_summary', 'the model still gets the refusal it can act on');
+  assert.equal(reported.recorded, false);
+  assert.match(reported.recordError, /injected transaction document read failure/u);
+  assert.equal(lossy.document(target.taskId).finishRejected, undefined, 'and nothing claims a marker that was not written');
+});
+
+test('a terminal model failure is classified from its whole sentence, and only its kind and clipped text persist', async t => {
+  const pod = await createTaskPod(t);
+  const taskId = pod.createTask({ title: 'Quota', input: 'work', finishRequired: true });
+  const claimed = pod.claim();
+  assert.equal(claimed.id, taskId);
+  assert.equal((await pod.dispatch(claimed)).outcome, 'admitted');
+  // The phrase that decides the category sits past the clip point the stored sentence is cut at.
+  const detail = `${'x'.repeat(4_000)} quota exceeded`;
+  pod.pi.settle(pod.row(taskId).admitted_submission_id, { status: 'error', reason: 'model_error', detail });
+  const row = await until(() => {
+    const current = pod.row(taskId);
+    return current.status === 'failed' && current;
+  }, 'the Task to fail');
+  assert.equal(row.failure_code, 'quota_exhausted', 'the classifier read the sentence in memory, before the clip');
+  assert.match(row.failure, /^Model request failed: /u);
+  assert.doesNotMatch(row.failure, /quota exceeded/u, 'the stored sentence is the redacted, clipped one');
+  assert.ok(row.failure.length <= 2_500, 'and it is bounded by the ledger\u2019s own summary limit');
+});
+
+test('a definitive start refusal records its own reason code, never worker_lost', async t => {
+  const pod = await createTaskPod(t, { blueprints: new Map() });
+  // A Task pinned to a blueprint this worker does not have, with no snapshot to run from: a definitive refusal, because no
+  // attempt of this Task will find the recipe.
+  const missing = pod.createTask({ title: 'Missing blueprint', input: 'work', blueprint: { id: 'gone', revision: 'r1' } });
+  const claimed = pod.claim();
+  assert.equal(claimed.id, missing);
+  assert.deepEqual(await pod.dispatch(claimed), { outcome: 'failed' });
+  assert.deepEqual([pod.row(missing).status, pod.row(missing).failure_code], ['failed', 'unknown_blueprint']);
+  assert.match(pod.row(missing).failure, /no longer configured for this worker/u);
+
+  // The other definitive refusal with a name of its own: another execution is current for this Task.
+  const other = pod.createTask({ title: 'Other execution', input: 'work' });
+  const otherClaim = pod.claim();
+  assert.equal(otherClaim.id, other);
+  pod.docs.set(`manolo.task-execution:${other}`, {
+    taskId: other, executionId: 'someone-else', conversationId: 'conversation-other', state: 'running',
+  });
+  assert.deepEqual(await pod.dispatch(otherClaim), { outcome: 'failed' });
+  assert.deepEqual([pod.row(other).status, pod.row(other).failure_code], ['failed', 'another_execution_current']);
+  assert.notEqual(pod.row(other).failure_code, 'worker_lost', 'no worker was lost in either refusal');
 });

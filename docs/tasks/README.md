@@ -47,7 +47,10 @@ a model profile, or a repository.
   [`src/task-store.mjs`](../../src/task-store.mjs), settable once per store as `openTaskStore(db, { maxActiveChildren })`).
   The create past the cap is refused with `fan_out_cap`, inside the transaction that would have written the row, and
   `create_task` answers with the cap and the two legal moves; nothing is queued silently behind a scheduler. A child parked
-  in Inbox is `waiting`, which is not active: one slow question cannot freeze a whole fan-out. A Conversation's own root
+  in Inbox is `waiting`, which is not active: one slow question cannot freeze a whole fan-out. The same cap is applied to an
+  Inbox answer, because answering queues that parked child and is the same increase a create would be: if the answer would
+  make the third child active it is refused with `fan_out_cap` **before** the item closes, so the item stays open and
+  sending the answer again once a child has finished is the retry. A Conversation's own root
   Tasks are not one Task's fan-out and are never limited.
 - The scheduler claims eligible work. Opening a question or submitting a report for review changes the Task to **waiting
   for input** and releases its scheduler slot. Save the open Inbox item and pending notification durably with the pause.
@@ -178,12 +181,22 @@ kind instead (`quota_exhausted`, `transient`, `permanent`, `unknown` - [`src/mod
 and a definitive start refusal records its own reason code (`another_execution_current`, `unknown_blueprint`, ...). Nothing
 acts on a code: it records what happened.
 
-A parent that ends `failed` or `cancelled` while it has children writes **exactly one** `rollup` event, in the same
-transaction as its own outcome. The event carries counts and child ids only - never a child's title, summary or failure
-text - and it cancels nothing: a child that is nearly done may still be the deliverable, and stopping it would be a change
-to what cancellation means. For a cancelled parent the roll-up is written before the cascade, so it says what the parent
-had *delivered* rather than a row of cancellations it caused. The event is a ledger record, not a notice: it never enters
-the conversation, and the failure's own `outcome` event is still what that turn carries.
+A parent that ends `failed` or `cancelled` while it has children records **exactly one** roll-up, in the same transaction as
+its own outcome, in `task_ledger.rollup` - a nullable column of the parent's own row. It carries counts and child ids only -
+never a child's title, summary or failure text - and it cancels nothing: a child that is nearly done may still be the
+deliverable, and stopping it would be a change to what cancellation means. For a cancelled parent the roll-up is written
+before the cascade, so it says what the parent had *delivered* rather than a row of cancellations it caused. It is a column
+and not an event on purpose: every `task_events` row is a chat line to whoever reads that table, including a build older than
+this one started again on the same data, so a record of state must not live there. The counts are the ledger's own aggregate
+and the record names the first twelve live children (with `more` for the rest), so a parent with a long delegation history
+never has that history loaded under its terminal write lock.
+
+The record is bounded and readable as state:
+
+```json
+{ "parent": "failed", "children": 3, "counts": { "done": 1, "queued": 2 }, "delivered": 1,
+  "live": 2, "left": [{ "id": "…", "status": "queued" }], "more": 0 }
+```
 
 `store.orphans(scope, { now, deadlineMs })` is the read that finds what such a parent left: a child still non-terminal
 under a parent that ended `failed` or `cancelled`, with the parent's failure code and `pastDeadline`
@@ -250,10 +263,11 @@ decision about where an attempt is charged and what the owner is told.
 - Reversal: drop `MANOLO_WORK_SESSION_AGENT` (or the agent from it) and the Task surfaces disappear while existing rows
   stay for a later re-enable. Deleting the six `task*` tables removes the ledger; queued Tasks are then lost, so drain or
   cancel them first.
-- The failure category and the roll-up are additive in the same way: `task_ledger.failure_code` is added in place on the
-  next start, and the one new event kind (`rollup` for a terminal parent's record) is a value in a table that already
-  exists. A previous build reads neither, and a rollback leaves both inert. The codes start at this build; there is no
-  backfill, because inferring one from a sentence is exactly what the column exists to stop.
+- The failure category and the roll-up are additive in the same way: `task_ledger.failure_code` and `task_ledger.rollup`
+  are added in place on the next start, and nothing new is written to `task_events` at all. A previous build reads neither
+  column, and a rollback leaves both inert - there is no new event kind for its notice query to pick up.
+  The codes start at this build; there is no backfill, because inferring one from a sentence is exactly what the column
+  exists to stop.
 - The Tasks view is additive. The legacy Sessions view and `/api/sessions` are unchanged, so old work sessions stay
   readable even though they are not Tasks.
 
@@ -264,7 +278,7 @@ Not implemented in this slice, and not implied by the UI:
 - Messaging (Telegram/Discord) notification or delegation of Tasks; messaging replies are not Inbox responses.
 - Recurring schedules and event Triggers, occurrence admission keys, and catch-up/DST policy.
 - Dependencies between Tasks, fork/auto follow-up creation, and the proposed `propose_follow_up` tool. A failed or
-  cancelled parent records a `rollup` of the children it left (counts and ids) and nothing acts on it: no re-drive, no
+  cancelled parent records a roll-up of the children it left (counts and ids) and nothing acts on it: no re-drive, no
   cancellation, and no watchdog.
 - Multiple concurrent executions of one Task, and graph-wide cycle handling. A lease is not evidence of death: an expired
   lease only asks Pi about the submission the ledger recorded, and Pi's own answer decides between reattaching, a restart
