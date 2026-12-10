@@ -11,6 +11,7 @@ import {
 import { INBOX_TOPIC, TASKS_TOPIC, WORKER_WORKSPACE_TOPICS } from './worker-workspace-topics.mjs';
 import { bindRevisionPublisher, openRevisions } from './workspace-revisions.mjs';
 import { createChildWaits } from './task-wait.mjs';
+import { withSavepoint } from './sqlite.mjs';
 import { createProfileHealth } from './profile-health.mjs';
 import {
   TASK_STATUSES, MAX_TASK_TITLE as MAX_TITLE, MAX_TASK_INPUT as MAX_INPUT,
@@ -776,7 +777,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     return recorded;
   }
 
-  function settleIn({ taskId, executionId, outcome, summary, deliveredItems = [], key, submissionId, now, settledBy, failureCode }) {
+  function settleIn({ taskId, executionId, outcome, summary, deliveredItems = [], key, submissionId, now, settledBy, failureCode, cooldown }) {
     const task = row.get(taskId);
     // Delivery is recorded only from the child's own durable receipt for that item. A settle can land while the answer is
     // still queued, so the settle alone proves nothing about delivery; the outcome is recorded either way, and the two
@@ -846,6 +847,14 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     // A parent that failed leaves the work it started behind, so it records what it left: in this same transaction, and only
     // when it has children. Nothing is cancelled and nothing is re-driven.
     if (outcome === 'failed') writeRollup(fencedTask, now, 'failed');
+    // The cooldown a confirmed capacity failure implies is written in the *same* transaction as the failure it came from: one
+    // commit, so a crash cannot leave a failed Task behind a profile the breaker still believes is open, and a replayed
+    // settle (answered by its receipt above) cannot extend a deadline it already set. The cooldown is the smaller fact of the
+    // two, so it is written inside a savepoint: a table somebody dropped or a value nobody can store costs the cooldown and
+    // never the Task's own failure record.
+    if (outcome === 'failed' && cooldown) {
+      withSavepoint(db, 'profile_cooldown', () => profiles.recordWithinTransaction({ ...cooldown, now }));
+    }
     // The terminal outcome moves the Task from Active to History and the counts with it; an item this settle proved was
     // delivered moves the Inbox too. A replayed settle returned its receipt above, so it never reaches this line.
     publisher.bump(fencedTask.owner, deliveredItems.length > 0 ? [TASKS_TOPIC, INBOX_TOPIC] : TASKS_TOPIC);
@@ -1190,6 +1199,19 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         if (key) remember(key, id, 'create', view, now);
         return view;
       });
+    },
+
+    // The create a replayed tool call already made. A model tool marked `replay: 'safe'` runs again after a restart with the
+    // same arguments under the same operation key, and that rerun is the *same* create - so a caller that refuses a new one
+    // (the quota breaker's own admission check) must be able to see that this key already has an answer, instead of refusing
+    // to repeat the answer it gave. The lineage rules are `create`'s own: a key is one kind, and one parent session.
+    replayedCreate(key, parentSessionId) {
+      if (typeof key !== 'string' || key.length === 0) return undefined;
+      const stored = operation.get(key);
+      if (!stored || stored.kind !== 'create') return undefined;
+      const recorded = JSON.parse(stored.receipt);
+      if (sessionIdentity(recorded.parentSessionId) !== sessionIdentity(parentSessionId)) return undefined;
+      return recorded;
     },
 
     // The Orchestrator's own read. The web view uses active() and history() so terminal traffic can never crowd out
@@ -1702,8 +1724,8 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       });
     },
 
-    settle({ taskId, executionId, outcome, summary, deliveredItems = [], key, submissionId, now = Date.now(), failureCode }) {
-      return transaction(() => settleIn({ taskId, executionId, outcome, summary, deliveredItems, key, submissionId, now, failureCode }));
+    settle({ taskId, executionId, outcome, summary, deliveredItems = [], key, submissionId, now = Date.now(), failureCode, cooldown }) {
+      return transaction(() => settleIn({ taskId, executionId, outcome, summary, deliveredItems, key, submissionId, now, failureCode, cooldown }));
     },
 
     // A response is the one authoritative transition from waiting to eligible. It closes the item, queues the SAME Task

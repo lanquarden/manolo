@@ -263,6 +263,15 @@ timestamp must cost at most one hour of one profile and never admission at all. 
 read, a row that cannot be read as a millisecond instant is removed and the profile admitted, and a past deadline never
 blocks. A second observation only ever extends a cooldown, so two workers cannot shorten each other's verdict.
 
+Two properties hold the state together. The cooldown is written **inside the transaction that records the failure**
+(`store.settle`), so a crash cannot leave a failed Task behind a profile the breaker still believes is open, and a replayed
+settle is answered by its receipt and never extends a deadline it already set; the row is the smaller of the two facts, so a
+savepoint keeps a cooldown that cannot be written from costing the failure record. And the profile that is **cooled** is
+resolved exactly as the profile admission **refused** it - the Task's own pin first, its Blueprint's second - so a Task whose
+profile comes from its Blueprint is skipped and cooled on the same name. A replayed `create_task` call is the create it
+already made: it answers with that Task even if the profile has cooled since, because a breaker refuses new work and never
+denies an answer the tool already gave.
+
 Clearing one is supported: `DELETE FROM profile_health` (or `store.profiles.clear(profileId)`) restores admission
 immediately, the table is new, nothing else reads it, and rollback is a code rollback. Deleting a row is not a repair of a
 Task - it never rewrites one.

@@ -38,6 +38,8 @@ const configured = profile => ({
   id: profile.id, description: profile.description, model: { modelId: profile.model, provider: profile.provider },
 });
 const PROFILES = new Map([[PROFILE.id, configured(PROFILE)], [OTHER.id, configured(OTHER)]]);
+// The model catalog a pod resolves a pinned profile against, as a real worker answers it.
+const catalog = { getModel: (provider, modelId) => ({ id: modelId, provider, reasoning: false, input: ['text'] }) };
 
 const iso = epoch => new Date(epoch).toISOString();
 const until = async (check, label, ms = 15_000) => {
@@ -124,6 +126,63 @@ test('a corrupt or mis-scaled cooling_until never stalls admission', () => {
     store.db.prepare("UPDATE profile_health SET cooling_until='garbage' WHERE profile_id=?").run(OTHER.id);
     const rerecorded = store.profiles.cool({ profileId: OTHER.id, until: T0 + 10 * 60_000, reason: 'again', now: T0 });
     assert.equal(rerecorded.remainingMs, 10 * 60_000, 'the new deadline replaces the unreadable one');
+  } finally { close(); }
+});
+
+test('a deadline SQLite cannot hand back as a number is unreadable, not fatal', () => {
+  const { store, close } = ledger();
+  try {
+    store.profiles.cool({ profileId: PROFILE.id, until: T0 + 60_000, reason: 'probe', now: T0 });
+    // Nanoseconds where milliseconds belong: an integer past the safe range. `node:sqlite` raises `ERR_OUT_OF_RANGE` when it
+    // has to hand such a value back as a JavaScript number, so an unsafe read would turn every admission on this profile -
+    // and every attempt to cool it again - into an exception instead of the "not a cooldown" answer this boundary owes.
+    store.db.prepare('UPDATE profile_health SET cooling_until=? WHERE profile_id=?').run(1_700_000_060_000_000_000n, PROFILE.id);
+    assert.equal(store.profiles.cooling(PROFILE.id, T0), undefined, 'an unreadable deadline is not a cooldown');
+    assert.equal(cooldownRow(store, PROFILE.id), undefined, 'and the row is cleared, not left to poison every later read');
+    // A real cooldown still lands afterwards, instead of being swallowed by a row nobody can read.
+    assert.equal(store.profiles.cool({ profileId: PROFILE.id, until: T0 + 10 * 60_000, reason: 'again', now: T0 }).remainingMs,
+      10 * 60_000, 'the profile cools again after the unreadable row is gone');
+  } finally { close(); }
+});
+
+test('the cooldown a failure implies is written by the commit that records the failure', () => {
+  const { store, close } = ledger();
+  try {
+    let makes = 0;
+    const running = () => {
+      const task = store.create({
+        owner: 'owner', agent: 'agent', scope: 'scope', originTurnId: 'turn', title: 'fails', input: 'work',
+        profile: PROFILE, key: `create-${++makes}`, now: T0,
+      });
+      const claimed = store.claim(T0);
+      assert.equal(claimed.id, task.id);
+      assert.equal(store.bindTaskSession({ taskId: task.id, executionId: claimed.execution_id, sessionId: `pi-${task.id}`, now: T0 }), true);
+      assert.equal(store.recordAdmission({ taskId: task.id, executionId: claimed.execution_id, submissionId: `sub-${task.id}`, now: T0 }), true);
+      return { taskId: task.id, executionId: claimed.execution_id, submissionId: `sub-${task.id}` };
+    };
+    const settleFailed = (task, key, cooldown, now) => store.settle({
+      taskId: task.taskId, executionId: task.executionId, outcome: 'failed', summary: 'Model request failed: quota exceeded',
+      key, submissionId: task.submissionId, now, failureCode: 'quota_exhausted', cooldown,
+    });
+
+    // One commit writes both facts: the failed row and the profile deadline nothing else has to remember to write.
+    const first = running();
+    const asked = T0 + 10 * 60_000;
+    settleFailed(first, 'settle-1', { profileId: PROFILE.id, taskId: first.taskId, until: asked, reason: 'A model request failed: quota exceeded' }, T0 + 1);
+    assert.equal(store.get('scope', first.taskId, T0 + 2).status, 'failed');
+    assert.equal(cooldownRow(store, PROFILE.id).cooling_until, asked, 'the deadline landed with the failure');
+
+    // A replay is answered by its receipt, so it cannot push a deadline it already set further out.
+    settleFailed(first, 'settle-1', { profileId: PROFILE.id, taskId: first.taskId, until: asked + 3_600_000, reason: 'again' }, T0 + 60_000);
+    assert.equal(cooldownRow(store, PROFILE.id).cooling_until, asked, 'a replayed settle never extends the cooldown');
+
+    // The cooldown is the smaller of the two facts: a row nobody can write costs the cooldown and never the failure.
+    store.db.exec("CREATE TRIGGER no_cooling BEFORE INSERT ON profile_health BEGIN SELECT RAISE(ABORT, 'injected'); END");
+    const second = running();
+    settleFailed(second, 'settle-2', { profileId: OTHER.id, taskId: second.taskId, until: T0 + 20 * 60_000, reason: 'probe' }, T0 + 100);
+    assert.equal(store.get('scope', second.taskId, T0 + 200).status, 'failed', 'the Task keeps its visible failure');
+    assert.equal(cooldownRow(store, OTHER.id), undefined, 'and no half-written cooldown is left behind');
+    store.db.exec('DROP TRIGGER no_cooling');
   } finally { close(); }
 });
 
@@ -237,9 +296,12 @@ async function openPod(t, { retry, clock } = {}) {
   return { store, tasks, harness, loop, now, requests, clock: clock ?? { get now() { return Date.now(); } } };
 }
 
-async function startTask(pod, { title = 'probe', input, profile, tools = TASK_TOOLS }) {
+// `profile` pins the value on the Task's own row (what `create_task` writes). `blueprintProfile` pins it on the Blueprint
+// instead, the shape a Task created before the row-level pin existed carries - and the shape `resolvePinned` reads second.
+async function startTask(pod, { title = 'probe', input, profile, blueprintProfile, tools = TASK_TOOLS }) {
   const snapshot = sealBlueprintSnapshot({
     id: 'general', role: 'task', description: 'probe', instructions: 'Probe the breaker.', tools, files: [],
+    ...(blueprintProfile && { profile: blueprintProfile }),
   });
   const assignment = pod.store.create({
     owner: 'owner', agent: 'agent', scope: 'scope', originTurnId: 'turn', title, input,
@@ -254,6 +316,25 @@ async function startTask(pod, { title = 'probe', input, profile, tools = TASK_TO
 
 const skipEvents = (store, taskId) => store.db
   .prepare("SELECT * FROM task_events WHERE task_id=? AND kind='profile' ORDER BY seq").all(taskId);
+
+// The authority `create_task` reads, which is the ledger's and Pi's own record of one admitted Task rather than a stub: an
+// Orchestrator Task whose pinned Blueprint offers the tool, admitted through the pod's own dispatch.
+const toolApi = (pod, conversationId, taskId) => ({ conversationId, taskId, commit: pod.harness.commit, now: () => pod.clock.now });
+
+async function admittedOrchestrator(pod) {
+  const pin = sealBlueprintSnapshot({
+    id: 'orchestrator', role: 'task', description: 'Orchestrates', instructions: 'Delegate, then finish.',
+    tools: ['create_task', 'finish'], files: [], orchestrator: true,
+  });
+  const taskId = pod.createTask({
+    title: 'Parent', input: 'delegate', finishRequired: true,
+    blueprintSnapshot: pin, blueprint: { id: pin.id, revision: pin.revision },
+  });
+  const claimed = pod.claim();
+  assert.equal(claimed.id, taskId);
+  assert.equal((await pod.dispatch(claimed)).outcome, 'admitted');
+  return { taskId, executionId: claimed.execution_id, conversationId: pod.document(taskId).conversationId };
+}
 
 test('a confirmed quota failure cools the profile, and the next admission on it is skipped', async t => {
   const pod = await openPod(t, { clock: { now: T0 } });
@@ -287,6 +368,24 @@ test('a confirmed quota failure cools the profile, and the next admission on it 
   assert.equal(third.outcome, 'admitted');
   await terminal(pod.store, third.id);
   assert.ok(pod.requests.length > before, 'a profile that is not cooling is dispatched exactly as before');
+});
+
+test('the profile a Task runs on is cooled whether its own row or its Blueprint pinned it', async t => {
+  const pod = await openPod(t, { clock: { now: T0 } });
+  // A Task whose profile comes from its Blueprint: there is no row-level pin, so the only answer to "which profile did this
+  // run on" is the Blueprint's - the one admission itself refused on.
+  const first = await startTask(pod, { title: 'blueprint pin', input: `fixture:error:1|${QUOTA}`, blueprintProfile: PROFILE });
+  assert.equal((await terminal(pod.store, first.id)).status, 'failed');
+  assert.equal(pod.store.task(first.id).profile_snapshot, null, 'this Task pins no profile of its own');
+  assert.equal(pod.store.get('scope', first.id).profile, undefined);
+  const cooled = await until(() => pod.store.profiles.cooling(PROFILE.id, pod.now()), 'the profile the Blueprint pinned to cool');
+  assert.equal(cooled.taskId, first.id, 'the profile that failed is the profile that is cooled');
+  // And the next admission on it is skipped, exactly as it is for a Task that pinned the profile itself.
+  const before = pod.requests.length;
+  const second = await startTask(pod, { title: 'skipped', input: 'fixture:finish', blueprintProfile: PROFILE });
+  assert.equal(second.outcome, 'blocked');
+  assert.equal(pod.requests.length, before, 'no dispatch into a cooling profile');
+  assert.match(pod.store.get('scope', second.id).blocked, new RegExp(PROFILE.id));
 });
 
 test('a bare 429 throttle is still retried inside one submission, and cools nothing', async t => {
@@ -386,30 +485,37 @@ test('the attempt budget stays finite: an always-failing stream ends in a visibl
     'a dropped stream is not a confirmed capacity failure, so it cools nothing');
 });
 
-test('create_task refuses a cooling profile and names the ones that are not cooling', async t => {
-  const pod = await openPod(t, { clock: { now: T0 } });
-  pod.store.profiles.cool({ profileId: PROFILE.id, until: pod.now() + 10 * 60_000, reason: 'probe', now: pod.now() });
+test('create_task refuses a cooling profile, writes nothing, and still answers a replayed call', async t => {
+  const pod = await createTaskPod(t, { profiles: PROFILES, models: catalog });
+  const parent = await admittedOrchestrator(pod);
   const createTask = pod.tasks.orchestrator.tools.find(tool => tool.name === 'create_task');
-  const api = { now: () => pod.now() };
+  const api = toolApi(pod, parent.conversationId, 'create-1');
+  // One create that lands, which is the receipt a replay of this call is answered with.
+  const first = JSON.parse((await createTask.execute({ title: 'first', task: 'work', profile: PROFILE.id }, api, {})).output[0].text);
+  assert.equal(first.status, 'queued');
   const created = rows(pod.store);
+
+  pod.store.profiles.cool({ profileId: PROFILE.id, until: pod.clock.now + 10 * 60_000, reason: 'probe', now: pod.clock.now });
   await assert.rejects(
-    () => createTask.execute({ title: 'child', task: 'work', profile: PROFILE.id }, api, {}),
+    () => createTask.execute({ title: 'second', task: 'work', profile: PROFILE.id }, toolApi(pod, parent.conversationId, 'create-2'), {}),
     error => {
       assert.match(error.message, new RegExp(`${PROFILE.id}`), 'the refusal names the profile');
-      assert.match(error.message, new RegExp(iso(pod.now() + 10 * 60_000)), 'and when it clears');
+      assert.match(error.message, new RegExp(iso(pod.clock.now + 10 * 60_000)), 'and when it clears');
       assert.match(error.message, new RegExp(OTHER.id), 'and offers the profiles that are not cooling');
       assert.match(error.message, /never swapped/, 'and says plainly that nothing was rerouted');
       return true;
     },
   );
   assert.equal(rows(pod.store), created, 'a refused create writes nothing');
+
+  // The same call again is not a new create: it is the one its operation key already recorded, answered unchanged even
+  // though the profile has cooled since. A breaker refuses new work; it never denies an answer the tool already gave.
+  const replay = JSON.parse((await createTask.execute({ title: 'first', task: 'work', profile: PROFILE.id }, api, {})).output[0].text);
+  assert.equal(replay.id, first.id, 'a replayed create answers the Task it created, not a cooldown refusal');
+  assert.equal(rows(pod.store), created, 'and creates nothing a second time');
 });
 
 // --- two admissions of one execution ----------------------------------------------------------------------
-
-// A pod whose Pi is faked and whose clock is a number, so "two workers dispatched the same execution" is an ordering a
-// test can state rather than a race it hopes for.
-const catalog = { getModel: (provider, modelId) => ({ id: modelId, provider, reasoning: false, input: ['text'] }) };
 
 test('two admissions of one execution cannot both be spent once the profile is cooling', async t => {
   const pod = await createTaskPod(t, { profiles: PROFILES, models: catalog });

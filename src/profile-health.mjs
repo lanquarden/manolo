@@ -1,7 +1,8 @@
 // Which model profiles are cooling down, and until when. It is a boundary beside the ledger, built the same way
-// `src/task-wait.mjs` is: one small table, `CREATE TABLE IF NOT EXISTS` inside an immediate transaction, three methods,
-// and no new Task status, no new Task tool, and no second lifecycle. A cooling profile is not a Task state - it is a
-// fact about a *profile*, shared by every Task that would use it.
+// `src/task-wait.mjs` is: one small table, `CREATE TABLE IF NOT EXISTS` inside an immediate transaction, three methods
+// (`cooling`, `cool`, `clear`), and no new Task status, no new Task tool, and no second lifecycle. A cooling profile is not a
+// Task state - it is a fact about a *profile*, shared by every Task that would use it. The one extra export is the same
+// write without its own transaction, because a Task's failure and the cooldown it implies are one ledger commit.
 //
 // **Why the ledger and not the process.** The measured waste was 14 of 16 quota failures on one profile, 9 of them within
 // an hour of an earlier one, and 10 dead in 15-34 s: three attempts at a window the provider had already closed. A
@@ -41,6 +42,19 @@ import { MAX_QUOTA_COOLDOWN_MS, MIN_QUOTA_COOLDOWN_MS, QUOTA_COOLDOWN_MS } from 
 const PROFILE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const MAX_REASON = 300;
 const MAX_TASK_ID = 64;
+const SAFE_MAX = BigInt(Number.MAX_SAFE_INTEGER);
+const SAFE_MIN = BigInt(Number.MIN_SAFE_INTEGER);
+
+// What a stored `cooling_until` means, read safely. The column is declared INTEGER, SQLite stores whatever it is given
+// (INTEGER, REAL, TEXT) and `node:sqlite` **throws** `ERR_OUT_OF_RANGE` on an integer it cannot hand back as a JavaScript
+// number - so a value pasted in nanoseconds, or a row written by another build, would otherwise turn every admission on
+// that profile into an exception instead of the "not a cooldown" answer this file exists to give. A value that is not an
+// integral millisecond instant this process can represent is `undefined`: unreadable, and never a reason to stop work.
+function deadline(value) {
+  if (typeof value === 'bigint') return value >= SAFE_MIN && value <= SAFE_MAX ? Number(value) : undefined;
+  if (typeof value === 'number' && Number.isSafeInteger(value)) return value;
+  return undefined;
+}
 
 export function createProfileHealth({ db, cooldownMs = QUOTA_COOLDOWN_MS, maxCooldownMs = MAX_QUOTA_COOLDOWN_MS } = {}) {
   // A boundary's setting, not a Task's: one number for this pod, checked once so a caller cannot hand in a cooldown that
@@ -62,7 +76,10 @@ export function createProfileHealth({ db, cooldownMs = QUOTA_COOLDOWN_MS, maxCoo
     `);
   });
 
+  // Read integers as BigInt so a value outside the safe range is *returned* rather than throwing out of the statement,
+  // and let `deadline()` decide what is readable. This is the only read of the column, so one setting covers it.
   const stored = db.prepare('SELECT * FROM profile_health WHERE profile_id=?');
+  stored.setReadBigInts(true);
   // Later-of-the-two upsert: a re-observation extends a cooldown and never shortens it, and it carries the reason and the
   // Task that produced the later deadline. The `created_at` of the row is the first time this profile was cooled.
   const upsert = db.prepare(`INSERT INTO profile_health (profile_id, cooling_until, reason, task_id, created_at, updated_at)
@@ -73,9 +90,9 @@ export function createProfileHealth({ db, cooldownMs = QUOTA_COOLDOWN_MS, maxCoo
   const remove = db.prepare('DELETE FROM profile_health WHERE profile_id=?');
 
   const iso = epoch => new Date(epoch).toISOString();
-  const view = record => record && ({
+  const view = (record, until) => record && ({
     profileId: record.profile_id,
-    until: Number(record.cooling_until),
+    until,
     reason: record.reason,
     ...(record.task_id && { taskId: record.task_id }),
     createdAt: record.created_at,
@@ -107,12 +124,12 @@ export function createProfileHealth({ db, cooldownMs = QUOTA_COOLDOWN_MS, maxCoo
   // millisecond instant is reported as *not cooling* and removed: a corrupt cooldown must never be the reason work stops.
   function evaluate(record, now) {
     if (!record) return {};
-    const until = Number(record.cooling_until);
-    if (!Number.isSafeInteger(until)) return { corrupt: true };
+    const until = deadline(record.cooling_until);
+    if (until === undefined) return { corrupt: true };
     const ceiling = now + maxCooldownMs;
-    if (until > ceiling) return { entry: { ...view(record), until: ceiling, remainingMs: ceiling - now }, clampTo: ceiling };
+    if (until > ceiling) return { entry: { ...view(record, ceiling), remainingMs: ceiling - now }, clampTo: ceiling };
     if (until <= now) return {};
-    return { entry: { ...view(record), remainingMs: until - now } };
+    return { entry: { ...view(record, until), remainingMs: until - now } };
   }
 
   // The write that makes the ledger agree with the read clamp, when `evaluate` says it does not. It is a separate
@@ -121,43 +138,55 @@ export function createProfileHealth({ db, cooldownMs = QUOTA_COOLDOWN_MS, maxCoo
   function repair(record, now, decision) {
     if (decision.corrupt) return withImmediateTransaction(db, () => remove.run(record.profile_id));
     if (decision.clampTo !== undefined) {
+      // The comparison binds the value exactly as it was stored (BigInt included), so the corrective write can only land
+      // on the row the read saw.
       return withImmediateTransaction(db, () => db.prepare(
         'UPDATE profile_health SET cooling_until=?, updated_at=? WHERE profile_id=? AND cooling_until=?')
-        .run(decision.clampTo, iso(now), record.profile_id, Number(record.cooling_until)));
+        .run(decision.clampTo, iso(now), record.profile_id, record.cooling_until));
     }
     return undefined;
+  }
+
+  // The write itself, without a transaction of its own: the caller already owns one, which is what lets a Task's failure
+  // and the cooldown it implies land in the same ledger commit (`src/task-store.mjs` `settle`). `cool` below is the same
+  // write for callers that are not inside a transaction.
+  function record({ profileId, until, reason, taskId, now = Date.now() }) {
+    const id = validProfileId(profileId);
+    const text = String(reason ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, MAX_REASON);
+    if (!text) throw Object.assign(new TypeError('A cooldown needs a reason'), { statusCode: 400 });
+    const target = typeof taskId === 'string' && taskId.length > 0 && taskId.length <= MAX_TASK_ID ? taskId : null;
+    // A row this build cannot read as a millisecond instant is removed first. The upsert's own guard compares deadlines,
+    // and SQLite orders TEXT after every INTEGER, so a corrupt value would otherwise win that comparison and refuse the
+    // write for ever - the profile would stay "cooling" to nobody and "not cooling" to everyone. An integer past the
+    // safe range is unreadable in the same way: `deadline` answers `undefined` for it.
+    const current = stored.get(id);
+    if (current && deadline(current.cooling_until) === undefined) remove.run(id);
+    const coolingUntil = clamp(until, now);
+    upsert.run(id, coolingUntil, text, target, iso(now), iso(now));
+    // Read back rather than assume: the upsert keeps a later deadline, so the row may be further out than this call
+    // asked for, and the caller is told what is actually stored.
+    return evaluate(stored.get(id), now).entry;
   }
 
   return {
     // The one question the admission path asks: is this profile cooling at `now`, and for how much longer.
     cooling(profileId, now = Date.now()) {
       if (typeof profileId !== 'string' || !PROFILE_ID.test(profileId)) return undefined;
-      const record = stored.get(profileId);
-      const decision = evaluate(record, now);
-      if (decision.corrupt || decision.clampTo !== undefined) repair(record, now, decision);
+      const storedRow = stored.get(profileId);
+      const decision = evaluate(storedRow, now);
+      if (decision.corrupt || decision.clampTo !== undefined) repair(storedRow, now, decision);
       return decision.entry;
     },
 
     // Record a confirmed capacity failure. `until` is clamped here and the row is extended, never shortened, so the caller
     // may pass the instant the provider named, the standing default, or a value it is not sure about.
-    cool({ profileId, until, reason, taskId, now = Date.now() }) {
-      const id = validProfileId(profileId);
-      const text = String(reason ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, MAX_REASON);
-      if (!text) throw Object.assign(new TypeError('A cooldown needs a reason'), { statusCode: 400 });
-      const target = typeof taskId === 'string' && taskId.length > 0 && taskId.length <= MAX_TASK_ID ? taskId : null;
-      return withImmediateTransaction(db, () => {
-        // A row this build cannot read as a millisecond instant is removed first. The upsert's own guard compares
-        // deadlines, and SQLite orders TEXT after every INTEGER, so a corrupt value would otherwise win that comparison
-        // and refuse the write for ever - the profile would stay "cooling" to nobody and "not cooling" to everyone.
-        const current = stored.get(id);
-        if (current && !Number.isSafeInteger(Number(current.cooling_until))) remove.run(id);
-        const coolingUntil = clamp(until, now);
-        upsert.run(id, coolingUntil, text, target, iso(now), iso(now));
-        // Read back rather than assume: the upsert keeps a later deadline, so the row may be further out than this call
-        // asked for, and the caller is told what is actually stored.
-        return evaluate(stored.get(id), now).entry;
-      });
+    cool(args) {
+      return withImmediateTransaction(db, () => record(args));
     },
+
+    // The same write for a caller that already holds the ledger's write transaction (the failure and its cooldown are one
+    // commit). It is not the public way in - `cool` is - and every other caller must use that one.
+    recordWithinTransaction: record,
 
     // The supported manual clear, and the operation a rollout uses to undo a bad row.
     clear(profileId) {

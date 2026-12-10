@@ -315,6 +315,11 @@ export function installTasks(registry, {
     });
   }
 
+  // The profile this Task runs on, by the one precedence `modelFor` applies: the Task's own pin first (nothing may override
+  // it), the Blueprint's own second. It is answered here so that no two readers can disagree about it - the admission gate
+  // refuses a name, the failure path cools a name, and they must be the same one.
+  const profileOf = (task, blueprint) => task?.profile ?? blueprint?.profile;
+
   function resolvePinned(task) {
     const blueprint = blueprintFor(task.blueprint?.id, task.blueprint?.revision, task.blueprint?.snapshot);
     return {
@@ -323,8 +328,17 @@ export function installTasks(registry, {
       // The profile this execution will actually run on, by the same precedence `modelFor` applies: the Task's own pin
       // first (nothing may override it), the Blueprint's own second. It is answered here so that a caller cannot decide
       // availability against a different profile than the one about to be called.
-      profile: task.profile ?? blueprint?.profile,
+      profile: profileOf(task, blueprint),
     };
+  }
+
+  // The same answer for a Task read back from the ledger, for the failure that cools its profile. A Blueprint the current
+  // manifest no longer serves leaves the Task's own pin as the only answer, which is what `resolvePinned` would have used
+  // anyway before it refused to start.
+  function profileOfTask(task) {
+    let blueprint;
+    try { blueprint = blueprintFor(task?.blueprint?.id, task?.blueprint?.revision, task?.blueprint?.snapshot); } catch { blueprint = undefined; }
+    return profileOf(task, blueprint);
   }
 
   // --- orchestrator tools: create and observe Tasks from the originating conversation --------------------------
@@ -402,6 +416,20 @@ export function installTasks(registry, {
         when = Math.max(0, Math.min(parsed, api.now() + 366 * 24 * 60 * 60_000));
       }
       const selected = blueprintFor(blueprint);
+      // The turn this create belongs to, and its operation key, are read before anything can refuse it: a replayed call is
+      // answered by the receipt the first call wrote, and only the key can tell the two apart. A refusal that does not know
+      // which one it is looking at would refuse to repeat an answer it already gave.
+      const turn = await api.commit(async tx => parentAuthority(tx, api), ctx);
+      // The operation key is this execution and this tool call, never the incoming text: a model that repeats itself is a
+      // replay of one create, and a retry of the same call is that same create.
+      const key = turn.kind === 'task'
+        ? idempotency('create_task', cfg.agentId, 'task', turn.taskId, turn.executionId, api.taskId)
+        : idempotency('create_task', cfg.agentId, turn.id, api.taskId);
+      // A replay of this call is the create it already answered - the same Task, returned unchanged - and not a new create.
+      // So the availability check below does not apply to it: a profile that cooled after the first call is a reason to
+      // refuse new work on it, never a reason to deny the answer the tool already gave.
+      const replayed = store.replayedCreate(key, turn.sessionId);
+      if (replayed) return toolResult(replayed);
       let pinnedProfile;
       const requestedProfile = profile ?? selected?.profile?.id;
       // Availability-aware routing, at the one moment a profile is chosen. A profile known to be cooling is refused with
@@ -431,7 +459,6 @@ export function installTasks(registry, {
           ...(known.thinkingLevel && { thinkingLevel: known.thinkingLevel }),
         };
       }
-      const turn = await api.commit(async tx => parentAuthority(tx, api), ctx);
       // Only opted-in bundle Blueprints consult the active bundle, and only at creation. Legacy Blueprints keep
       // their old id/revision with no snapshot, so pre-upgrade queued rows continue to resolve.
       let globalContextRevision;
@@ -465,11 +492,9 @@ export function installTasks(registry, {
         ...(turn.kind === 'task' && {
           parentExecution: { taskId: turn.taskId, executionId: turn.executionId, submissionId: turn.submissionId },
         }),
-        // The operation key is this execution and this tool call, never the incoming text: a model that repeats itself is a
-        // replay of one create, and a retry of the same call is that same create.
-        key: turn.kind === 'task'
-          ? idempotency('create_task', cfg.agentId, 'task', turn.taskId, turn.executionId, api.taskId)
-          : idempotency('create_task', cfg.agentId, turn.id, api.taskId),
+        // The operation key this create was read under, before anything could refuse it, so the create the tool answers and
+        // the replay it recognises cannot be two different calls.
+        key,
         now: now(),
       });
       return toolResult(created);
@@ -975,8 +1000,10 @@ export function installTasks(registry, {
   // Settle returns only an authoritative terminal state. The ledger is in this process, so a rejection is a *decision* -
   // an exact fence refusing a submission that is no longer current - and is never retried; only a momentarily locked
   // database is. An accepted finish is authoritative even when a failure report races it. `failureCode` is the category the
-  // ledger records beside the sentence (`src/task-store.mjs` `FAILURE_CODES`), and every caller that knows it passes it.
-  async function settleOutcome(taskId, executionId, outcome, summary, { submissionId, failureCode } = {}) {
+  // ledger records beside the sentence (`src/task-store.mjs` `FAILURE_CODES`), and `cooldown` is the profile state a
+  // confirmed capacity failure implies: both are handed to the one ledger write, so the failure and the breaker's state it
+  // produces are one commit rather than two.
+  async function settleOutcome(taskId, executionId, outcome, summary, { submissionId, failureCode, cooldown } = {}) {
     let desired = outcome;
     let text = summary;
     const deliveredItems = await deliveryEvidence(taskId, executionId).catch(() => []);
@@ -994,6 +1021,7 @@ export function installTasks(registry, {
         receipt = store.settle({
           taskId, executionId, outcome: desired, summary: text, deliveredItems, submissionId,
           ...(desired === 'failed' && failureCode && { failureCode }),
+          ...(desired === 'failed' && cooldown && { cooldown }),
           key: idempotency('settle', taskId, executionId, desired), now: now(),
         });
       } catch (error) {
@@ -1011,23 +1039,26 @@ export function installTasks(registry, {
     }
   }
 
-  // The profile a failed Task ran on, cooled for one confirmed capacity failure. The id is read from the Task's own
-  // pin - the same snapshot `resolvePinned` used - so a Task that pinned nothing (it runs the worker default model) cools
-  // nothing: there is no profile to skip, and inventing one would skip work that never failed.
+  // The cooldown a confirmed capacity failure implies. The profile is the one this Task actually ran on (`profileOfTask`, the
+  // same answer admission used), so the profile that is *refused* and the profile that is *cooled* are one name; a Task that
+  // pinned none - it runs the worker default model - has no profile to skip, and inventing one would skip work that never
+  // failed.
   //
-  // The deadline is the instant the provider named when it named a usable one, the standing default otherwise, and never
-  // less than a minute (`src/model-retry.mjs`), all of it clamped to an hour by the ledger. A failure to record a
-  // cooldown is swallowed: the Task has already failed with its own reason, and a bookkeeping miss must not replace it.
-  // The next confirmed failure cools the profile again.
-  function coolProfile(taskId, detail) {
-    let profileId;
-    try { profileId = JSON.parse(store.task(taskId)?.profile_snapshot ?? 'null')?.id; } catch { profileId = undefined; }
-    if (typeof profileId !== 'string' || profileId.length === 0) return undefined;
+  // The deadline is the instant the provider named when it named a usable one, the standing default otherwise, and never less
+  // than a minute (`src/model-retry.mjs`), all of it clamped to an hour by the ledger. It travels with the failure into the
+  // settle (`store.settle`), which writes both in one transaction. Reading it is best-effort on purpose: this runs *before*
+  // the failure is recorded, and no bookkeeping miss may become the reason a failed Task is never written down.
+  function cooldownFor(taskId, detail) {
     try {
-      return store.profiles.cool({
-        profileId, taskId, now: now(), until: cooldownUntil(detail, now()),
+      // The row is read back as the same assignment shape `resolvePinned` reads (`assignmentFrom`), so the failure's profile
+      // is resolved by the one rule the admission gate used and not by a second reading of the row.
+      const row = store.task(taskId);
+      const profileId = row ? profileOfTask(assignmentFrom(row))?.id : undefined;
+      if (typeof profileId !== 'string' || profileId.length === 0) return undefined;
+      return {
+        profileId, taskId, until: cooldownUntil(detail, now()),
         reason: `A model request failed: ${boundedPlain(redact(detail), 200)}`,
-      });
+      };
     } catch {
       return undefined;
     }
@@ -1307,11 +1338,15 @@ export function installTasks(registry, {
           const kind = classifyGenerationFailure(detail).kind;
           const confirmation = await settleOutcome(taskId, executionId, 'failed',
             detail ? `Model request failed: ${detail}` : 'The Task execution ended without an answer.',
-            { submissionId: current, failureCode: kind });
+            {
+              submissionId: current, failureCode: kind,
+              // Only a confirmed capacity failure cools a profile, and it does so *with* the failure, not after it: the
+              // settle writes the row this Task's outcome implies in its own transaction (`store.settle`). A bare throttle
+              // is not among those kinds - it is load, it is retried inside this submission, and it cools nothing.
+              ...(coolsProfile(kind) && { cooldown: cooldownFor(taskId, detail) }),
+            });
           if (confirmation.state) {
-            // Only after the outcome is authoritative: a submission that lost its fence settles nothing, and must not cool
-            // a profile on the strength of a failure nobody accepted.
-            if (confirmation.state === 'failed' && coolsProfile(kind)) coolProfile(taskId, detail);
+            // The outcome is authoritative here: a submission that lost its fence settles nothing, and cooled nothing either.
             await applyTerminal(taskId, executionId, confirmation, current);
           }
           return;
