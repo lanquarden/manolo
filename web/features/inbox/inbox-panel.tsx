@@ -437,13 +437,18 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
     const listed = buildInboxCards(inbox);
     const closedKeys = [...closedCardKeys(listed.questions), ...closedCardKeys(listed.reports)];
     setDrafts((current) => retainUnlessClosed(current, closedKeys));
-    if (inbox.taskItems !== undefined) {
-      const closed = inbox.taskItems
+    if (inbox.taskItems !== undefined || inbox.resolvedTaskItems !== undefined) {
+      // The open list states what is open; the resolved list is the one that carries the word for what was closed. A row that
+      // moved between the two since the last read is therefore named closed here - reading only the open list left a declined
+      // report's draft alive, and the reader drew that text against an item with no way to send it.
+      const closed = [...(inbox.taskItems ?? []), ...(inbox.resolvedTaskItems ?? [])]
         .filter((item) => item.status !== "open")
         .map((item) => reviewDraftKey(item.taskId, item.id));
-      // The list is open items only, so an item it does not mention is one this read cannot speak for either way: pruning by
+      // The open list is open items only, so an item it does not mention is one this read cannot speak for either way: pruning by
       // the listed keys would forget it (and its text), so what is retired here is exactly what the answer reports closed.
       for (const key of closed) pruneReviewDraft(key);
+    }
+    if (inbox.taskItems !== undefined) {
       // An authoritative read is also the end of a send nobody could confirm - but only for the attempt it can speak about.
       // It was dispatched at `before`, so it opens the attempts that had already answered by then and leaves a POST that is
       // still in flight (or one that began after it was dispatched) exactly where it is. A read pressed during a held POST

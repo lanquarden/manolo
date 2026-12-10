@@ -80,7 +80,11 @@ export function InboxReader({
   const queue = useRef<HTMLElement | null>(null);
   const rows = useRef(new Map<string, HTMLButtonElement | null>());
   const backButton = useRef<HTMLButtonElement | null>(null);
-  const [selected, setSelected] = useState<string | undefined>(target);
+  // The row the owner pressed, kept apart from the row the link names. `selected` used to be seeded from the link once and
+  // could never be unsaid, so a link that went away - the address back at `/`, another Task, another entry - left its row
+  // selected: the reading pane went on showing a row the address bar no longer named, and on a phone it stayed open instead of
+  // handing the queue back. A manual pick is the owner's own answer and outlives the link; the link's row does not.
+  const [picked, setPicked] = useState<string | undefined>(undefined);
   // Narrow only: the owner has come back to the queue on purpose, so nothing is selected until they pick a row again.
   const [returned, setReturned] = useState(false);
   // The Resolved group's disclosure. It is state rather than the `<details>` element's own, because on a phone the queue is
@@ -96,6 +100,9 @@ export function InboxReader({
   // step with them.
   const linked = useRef(target !== undefined);
   const [answered, setAnswered] = useState(false);
+  // What this reader shows: the owner's own press once they have made one, and until then the row the address bar names
+  // *now* - so a link that is cleared stops naming anything, and the queue's own default takes over again.
+  const selected = answered ? picked : target;
 
   useEffect(() => {
     const media = window.matchMedia(narrowQuery);
@@ -152,13 +159,13 @@ export function InboxReader({
       // Going back: the queue is not on screen, so what to return to is what was recorded when the row was pressed.
       pendingReturn.current = true;
       setReturned(true);
-      setSelected(undefined);
+      setPicked(undefined);
       return;
     }
     savedScroll.current = queue.current?.scrollTop ?? savedScroll.current;
     savedRow.current = key;
     setReturned(false);
-    setSelected(key);
+    setPicked(key);
   }, []);
 
   // Coming back to the queue restores what the owner left: the scroll position they were at and the row they pressed. The

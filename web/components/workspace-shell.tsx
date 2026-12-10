@@ -9,7 +9,7 @@ import type { KeyboardEvent } from "react";
 import { Chat } from "@/components/chat";
 import { Button } from "@/components/ui/button";
 import { WorkspaceBrandMark } from "@/components/workspace-brand-mark";
-import { inboxKey } from "@/app/inbox-target";
+import { inboxKey, inboxLinkRequest, INBOX_LINK_EVENT } from "@/app/inbox-target";
 import { BrowserPanel } from "@/features/browser/browser-panel";
 import { CapabilitiesPanel } from "@/features/capabilities/capabilities-panel";
 import { DashboardPanel } from "@/features/dashboard/dashboard-panel";
@@ -109,9 +109,12 @@ export function WorkspaceShell() {
   // The card a link named (`/?inbox=task:<taskId>`). It is shell state because the tab the owner is on is: the link opens
   // the Inbox, and the panel only has to say whether it holds that row. What is tracked is exactly what the address bar
   // says, including *nothing*: a URL without a link clears the target, so going back to `/` cannot leave the tab naming a row
-  // no address names. `nav` is what makes a repeat link a new request - a sender that pushes the same key again pressed
+  // no address names. `nav` is what makes a repeat link a new request - a sender that asks for the same key again pressed
   // something, and a target string that did not change would leave the reader on whatever the owner had done since.
   const [inboxLink, setInboxLink] = useState<{ target?: string; nav: number }>({ nav: 0 });
+  // The Inbox target the shell has already answered. A same-document navigation is a request only when it names a different
+  // one; a repeat press of the link that names it again is a request the sender makes in the document (`INBOX_LINK_EVENT`).
+  const handledLink = useRef<string | undefined>(undefined);
   const [linkedTask, setLinkedTask] = useState<string>();
   const [selectedConversation, setSelectedConversation] = useState<ConversationSelection | null>(null);
   const [sessionList, setSessionList] = useState(INITIAL_SESSION_LIST);
@@ -168,13 +171,20 @@ export function WorkspaceShell() {
   const theme = useSyncExternalStore(watchTheme, themePreference, defaultTheme);
   const available = views.filter(item => item.key !== "browser" || session?.browser);
 
-  // A link into the Inbox is answered at load and on a same-document navigation (back/forward, or a sender that pushes state
-  // and dispatches `popstate`), never by a panel: this is the layer that owns which tab is shown. Nothing is focused here -
-  // arriving on a linked page must not take the owner's focus - and a location with no link leaves the workspace alone,
-  // though it does clear the target it was showing.
+  // A link into the Inbox is answered at load and when the document says the owner asked for one - a same-document navigation
+  // that names a new key, or a sender's own request (`INBOX_LINK_EVENT`) - never by a panel: this is the layer that owns which
+  // tab is shown. Nothing is focused here - arriving on a linked page must not take the owner's focus - and a location with no
+  // link leaves the workspace alone, though it does clear the target it was showing.
+  //
+  // A navigation is answered only when it is *about* the Inbox. `popstate` fires for every same-document navigation in this
+  // document, and a location that still carries an `?inbox=` from an earlier entry is not evidence that the owner asked for
+  // the Inbox now: traversing a hash-only entry while reading a Task dragged the owner back to the Inbox, with the linked row
+  // reopened as well. So the target the shell already handles is left alone. A repeat press - which names the target the
+  // address bar already names, and so changes nothing a navigation could carry - is a request the sender makes in the
+  // document instead (`INBOX_LINK_EVENT`), and it is the only thing that re-opens a target this shell has already answered.
   useEffect(() => {
-    const open = () => {
-      const key = inboxKey(window.location.search);
+    const answer = (key: string | undefined) => {
+      handledLink.current = key;
       setInboxLink((current) => ({
         target: key,
         // A navigation that names a key is a new request for the reader, even when it names the key it already names.
@@ -184,9 +194,25 @@ export function WorkspaceShell() {
       setRetained(current => (current.inbox ? current : { ...current, inbox: true }));
       setView("inbox");
     };
-    open();
-    window.addEventListener("popstate", open);
-    return () => window.removeEventListener("popstate", open);
+    const readAddress = () => {
+      const key = inboxKey(window.location.search);
+      // Not about the Inbox: a different hash, an anchor, an entry from another Task keeping a stale `?inbox=`. Leaving it
+      // alone is what keeps the owner on the tab they are on.
+      if (key === handledLink.current) return;
+      answer(key);
+    };
+    readAddress();
+    // A sender's own request for one key: the link pressed again while the address bar already names it.
+    const onLink = (event: Event) => {
+      const key = inboxLinkRequest((event as CustomEvent<unknown>).detail);
+      if (key !== undefined) answer(key);
+    };
+    window.addEventListener("popstate", readAddress);
+    window.addEventListener(INBOX_LINK_EVENT, onLink);
+    return () => {
+      window.removeEventListener("popstate", readAddress);
+      window.removeEventListener(INBOX_LINK_EVENT, onLink);
+    };
   }, []);
 
   useEffect(() => {

@@ -106,7 +106,7 @@ async function open(t, { metrics = WIDE, path = () => "/" } = {}) {
   };
   await command("Page.navigate", { url: `${relay.base}${path(seeded)}` });
   await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, "the workspace did not load");
-  return { base: relay.base, command, requests, run, seeded, wait };
+  return { base: relay.base, command, dir, requests, run, seeded, wait };
 }
 
 const markerOf = id => `[...document.querySelectorAll('[data-comment-add]')].find(button => button.dataset.commentAdd === ${JSON.stringify(id)})`;
@@ -403,13 +403,13 @@ test("a link opens the row it names, survives a reload and a same-document navig
   })()`), true, "the linked row is not in view");
 
   // A repeat link to the key the address already names is a new request, not a prop that never changed: the owner has picked
-  // another row since, and the sender pressed the same link again. The address is still the one this page arrived on, so the
-  // only thing that can carry the press is the navigation itself.
+  // another row since, and the sender pressed the same link again. The location a repeat press names is bit-identical to the
+  // one the shell already answered - and a mark on a pushed history entry would be a full page reload, which this app's router
+  // performs for an entry it did not write - so the press is made in the document: `manolo:inbox-link` with the key.
   await run(`document.querySelector('[data-queue] [data-queue-row][data-card="task:${seeded.report.itemId}"]').click()`);
   await wait(`${selected} === "task:${seeded.report.itemId}"`, "a row the owner pressed was not selected");
   await run(`(() => {
-    history.pushState({}, "", "/?inbox=task:${seeded.openQuestion.itemId}");
-    dispatchEvent(new PopStateEvent("popstate"));
+    dispatchEvent(new CustomEvent("manolo:inbox-link", { detail: { key: "task:${seeded.openQuestion.itemId}" } }));
     return true;
   })()`);
   await wait(`${selected} === "task:${seeded.openQuestion.itemId}"`,
@@ -502,4 +502,177 @@ test("a link on a phone opens its row and never moves the focus to a control the
   await run(`document.querySelector('[data-queue] [data-queue-row]').click()`);
   await wait(`document.activeElement === document.querySelector('[data-queue-back]')`,
     "pressing a row on a phone did not hand the focus to the reader's first control");
+});
+
+test("a history traversal that leaves the Inbox target alone does not reopen the Inbox from another Task", {
+  timeout: 180_000,
+  skip: !builtDir && "opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export",
+}, async t => {
+  // The link the page arrived on stays in the address bar for the life of the document: switching tabs is not a navigation,
+  // so a Task opened from the Inbox keeps a location that still names the Inbox key. Every `popstate` in this document then
+  // lands on that same key - a hash, an anchor, an entry made before the owner switched tabs - and re-reading it there is
+  // what dragged the owner back to the Inbox from the Task they were reading.
+  const { run, seeded, wait } = await open(t, { path: s => `/?inbox=task:${s.openQuestion.itemId}` });
+  const tab = (key) => `document.querySelector('#${key}-tab').getAttribute('aria-selected')`;
+  await wait(`${tab("inbox")} === "true"`, "the link did not open the Inbox tab");
+  await wait(`Boolean(document.querySelector('[data-reader-item="task:${seeded.openQuestion.itemId}"]'))`,
+    "the link did not open its row");
+
+  // The owner opens the Task the linked item belongs to, and the Inbox is put away.
+  await run(`document.querySelector('#tasks-tab').click()`);
+  await wait(`${tab("tasks")} === "true"`, "the Tasks tab did not open");
+  await wait(`document.querySelector('#inbox-panel').hidden === true`, "the Inbox panel stayed on screen");
+  assert.match(await run(`location.search`), new RegExp(`inbox=task:${seeded.openQuestion.itemId}`),
+    "a tab switch is not a navigation: the address bar still names the link");
+
+  // History traversal inside the document: an entry that differs only by its hash, and back to the entry that carries the
+  // link. The Inbox target is the one the shell already handles, so neither event is a request for the Inbox.
+  await run(`(() => { history.pushState({}, "", "#timeline"); return location.hash; })()`);
+  assert.equal(await run(`location.hash`), "#timeline");
+  await run(`history.back()`);
+  await sleep(400);
+  assert.equal(await run(tab("tasks")), "true", "a hash-only traversal reopened the Inbox from another Task");
+  assert.equal(await run(`document.querySelector('#inbox-panel').hidden`), true, "the Inbox was shown again");
+  // ...and it did not re-answer the link behind the owner's back either: the reader is where they left it.
+  await run(`document.querySelector('#inbox-tab').click()`);
+  await wait(`${tab("inbox")} === "true"`, "the Inbox tab did not come back");
+  await wait(`Boolean(document.querySelector('[data-reader-item="task:${seeded.openQuestion.itemId}"]'))`,
+    "the reader lost the row the link named");
+
+  // The one request that does ask for the Inbox again is the one the sender makes in the document. Same target, no event, is
+  // the guard above in its sharpest form - the location is bit-identical to the one the shell already answered, so nothing a
+  // navigation can carry says the owner asked for the Inbox.
+  await run(`document.querySelector('#tasks-tab').click()`);
+  await wait(`${tab("tasks")} === "true"`, "the Tasks tab did not open a second time");
+  await run(`(() => {
+    history.pushState({}, "", "/?inbox=task:${seeded.openQuestion.itemId}");
+    dispatchEvent(new PopStateEvent("popstate"));
+    return true;
+  })()`);
+  await sleep(400);
+  assert.equal(await run(tab("tasks")), "true", "an unmarked navigation to the target the shell already handles reopened the Inbox");
+
+  // ...and the sender's own request - "this is the same link, pressed again" - is answered: the Inbox tab comes back, and the
+  // reader answers the key it names.
+  await run(`(() => {
+    dispatchEvent(new CustomEvent("manolo:inbox-link", { detail: { key: "task:${seeded.openQuestion.itemId}" } }));
+    return true;
+  })()`);
+  await wait(`document.querySelector('#inbox-tab')?.getAttribute('aria-selected') === "true"`,
+    "an explicit Inbox request did not open the Inbox");
+  await wait(`Boolean(document.querySelector('[data-reader-item="task:${seeded.openQuestion.itemId}"]'))`,
+    "the repeat press did not answer the link it named");
+});
+
+test("clearing a link gives back the queue's own row, and clearing it on a phone gives back the queue", {
+  timeout: 180_000,
+  skip: !builtDir && "opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export",
+}, async t => {
+  // A valid, non-default row: the link names it, so it is selected - and the queue's own row is a different one.
+  const { run, seeded, wait } = await open(t, { path: s => `/?inbox=task:${s.openQuestion.itemId}` });
+  const selected = `document.querySelector('[data-queue-row][aria-current="true"]')?.dataset.card`;
+  const linked = `task:${seeded.openQuestion.itemId}`;
+  await wait(`${selected} === ${JSON.stringify(linked)}`, "the link did not select its row");
+  const own = await run(`document.querySelector('[data-queue] [data-queue-row]')?.dataset.card`);
+  assert.notEqual(own, linked, `the linked row is not the queue's own row (${own})`);
+  assert.equal(await run(`document.querySelector('[data-reader-item]')?.dataset.readerItem`), linked, "the linked row is open");
+
+  // The address stops naming a link - back to `/` - so the link stops naming a row. What is left is the queue's own
+  // selection, not the row the address bar no longer mentions.
+  await run(`(() => { history.pushState({}, "", "/"); dispatchEvent(new PopStateEvent("popstate")); return true; })()`);
+  await wait(`${selected} === ${JSON.stringify(own)}`, "clearing the link left the row the link named selected");
+  assert.equal(await run(`document.querySelector('[data-reader-item]')?.dataset.readerItem`), own,
+    "the reading pane still showed the row the link named");
+});
+
+test("clearing a link on a phone hands the queue back instead of leaving the reader open", {
+  timeout: 180_000,
+  skip: !builtDir && "opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export",
+}, async t => {
+  const { run, seeded, wait } = await open(t, {
+    metrics: NARROW,
+    path: s => `/?inbox=task:${s.openQuestion.itemId}`,
+  });
+  await wait(`document.querySelector('[data-inbox-reader]')?.dataset.layout === "narrow"`, "the Inbox did not lay out as a phone");
+  await wait(`Boolean(document.querySelector('[data-reader-item="task:${seeded.openQuestion.itemId}"]'))`,
+    "the link did not open the reader on a phone");
+
+  // The queue is a screen of its own on a phone, and the reader is the other one. A link that went away names nothing, so the
+  // screen the owner is left with is the queue - not a reader opened for a row no address names.
+  await run(`(() => { history.pushState({}, "", "/"); dispatchEvent(new PopStateEvent("popstate")); return true; })()`);
+  await wait(`Boolean(document.querySelector('[data-inbox-queue]')) && !document.querySelector('[data-reader-pane]')`,
+    "clearing the link left the phone in the reader");
+});
+
+test("a resolved report is read-only, and a draft typed before it was closed is retired with it", {
+  timeout: 180_000,
+  skip: !builtDir && "opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export",
+}, async t => {
+  // A declined report has no decision bar - there is nothing left to send - so the surface that draws it must not offer to
+  // compose either: a comment written there would be text with no way to send it.
+  const { run, seeded, wait } = await open(t, { path: s => `/?inbox=task:${s.declined.itemId}` });
+  const card = `[data-reader-item="task:${seeded.declined.itemId}"]`;
+  await wait(`Boolean(document.querySelector('${card}'))`, "the link did not open the resolved report");
+  // The body has to be read and indexed before "no markers" means anything: a surface that has not drawn its blocks yet has
+  // nothing to put a marker beside. One paragraph is one block, which is exactly one `+` on a report that can be reviewed.
+  await wait(`Boolean(document.querySelector('${card} [data-review-block]'))`, "the report's body was not drawn");
+  await sleep(200);
+  assert.deepEqual(await run(`[...document.querySelectorAll('#inbox-panel [data-comment-add]')].map(button => button.dataset.commentAdd)`),
+    [], "a resolved report offered comment markers");
+  assert.equal(await run(`Boolean(document.querySelector('#inbox-panel [data-comment-rail]'))`), false,
+    "a resolved report drew the comment rail");
+  assert.equal(await run(`Boolean(document.querySelector('#inbox-panel [data-decision-bar]'))`), false,
+    "a resolved report offered a decision bar");
+  assert.equal(await run(`Boolean(document.querySelector('#inbox-panel [data-composer-text]'))`), false,
+    "a resolved report offered a comment composer");
+  // What is left is the reading: the body it was declined on, and nothing that would let a comment be written and stranded.
+  assert.match(await run(`document.querySelector('${card} [data-review-region]').innerText`), /Two tariffs/,
+    "the resolved report's body is still readable");
+});
+
+test("a draft whose report the ledger closed is retired, so the resolved row cannot show text it cannot send", {
+  timeout: 180_000,
+  skip: !builtDir && "opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export",
+}, async t => {
+  // The open report: the owner writes a comment on it, and the Task is answered - or declined - somewhere else. The re-read
+  // states that closure in the *resolved* list, which is the only list that carries the word: a prune that inspects the open
+  // list alone never sees it, so the draft outlived the item and the resolved row drew a comment with no way to send it.
+  const { dir, run, seeded, wait } = await open(t, { path: s => `/?inbox=task:${s.report.itemId}` });
+  await wait(`[...document.querySelectorAll('[data-comment-add]')].length >= 1`, "the report's comment markers did not render");
+  const block = await run(`document.querySelector('[data-comment-add]').dataset.commentAdd`);
+  await run(`document.querySelector('[data-comment-add="${block}"]').click()`);
+  await wait(`Boolean(document.querySelector('[data-composer-text]'))`, "the composer did not open");
+  await run(`(() => {
+    const text = document.querySelector('[data-composer-text]');
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+    setter.call(text, "This sentence needs a citation.");
+    text.dispatchEvent(new Event("input", { bubbles: true }));
+    return true;
+  })()`);
+  await wait(`!document.querySelector('[data-composer-save]').disabled`, "the save control stayed disabled");
+  await run(`document.querySelector('[data-composer-save]').click()`);
+  await wait(`document.querySelector('[data-review-count]')?.textContent.startsWith("1 comment")`,
+    "the comment was not added to the draft");
+
+  // The ledger closes the item while this page is open - the same write the worker would make for a decline - and one read is
+  // what tells the panel: the row leaves the open list and appears in the resolved one.
+  const store = openTaskStore(new DatabaseSync(join(dir, "harness.sqlite")));
+  try {
+    store.respond(scopeOf("owner"), seeded.report.itemId, null, Date.now());
+  } finally {
+    store.db.close();
+  }
+  await run(`document.querySelector('[aria-label="Refresh inbox"]').click()`);
+  await wait(`!document.querySelector('[data-queue] [data-queue-row][data-card="task:${seeded.report.itemId}"]')`,
+    "the closed report stayed in the open queue");
+
+  // Its resolved row opens read-only, and the comment the owner typed before the closure is gone with the item it belonged to
+  // rather than drawn beside a body that can no longer be reviewed.
+  await run(`document.querySelector('[data-resolved] [data-queue-row][data-card="task:${seeded.report.itemId}"]').click()`);
+  await wait(`Boolean(document.querySelector('[data-reader-item="task:${seeded.report.itemId}"]'))`,
+    "the resolved row did not open");
+  assert.equal(await run(`document.querySelector('[data-review-count]').textContent`), "No comments yet",
+    "the closed report kept the draft it was answered without");
+  assert.equal(await run(`Boolean(document.querySelector('#inbox-panel [data-comment-edit]'))`), false,
+    "the closed report let its recorded comments be edited");
 });

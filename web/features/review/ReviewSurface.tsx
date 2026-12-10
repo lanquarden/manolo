@@ -122,6 +122,11 @@ export function ReviewSurface({
   decision,
   response,
 }: ReviewSurfaceProps) {
+  // A closed item is *read*, not reviewed. Its decision bar is absent by design (`decision` is only passed for an open one),
+  // so a comment written here would be text with no way to send it: the rail's `+` controls, the composer and the controls that
+  // change a recorded comment are drawn only while there is a decision to send. The body, the numbered comments and the
+  // response stay on screen - reading back what was said is what a resolved row is for.
+  const readOnly = decision === undefined;
   const region = useRef<HTMLDivElement | null>(null);
   const surface = useRef<HTMLDivElement | null>(null);
   const bodyBox = useRef<HTMLDivElement | null>(null);
@@ -231,10 +236,10 @@ export function ReviewSurface({
   //    nothing is written - so an old draft is placed where its passage is rather than dropped or read against the wrong
   //    block. This is the production caller of `upgradeLegacyAnchor`.
   useEffect(() => {
-    if (index.length === 0) return;
+    if (readOnly || index.length === 0) return;
     const upgraded = upgradeDraft(draft, index);
     if (upgraded !== draft) onDraft(() => upgraded);
-  }, [draft, index, onDraft]);
+  }, [draft, index, onDraft, readOnly]);
 
   // 5. A control that replaced another one hands the focus back when it closes, so Escape in an editor and the end of an
   //    edit leave the keyboard where it was rather than on the document body. The lookup is scoped to *this* surface: the
@@ -364,7 +369,7 @@ export function ReviewSurface({
   const markerShown = (id: string, count: number): boolean =>
     compact || noHover || count > 0 || composing?.blockId === id || pointerBlock === id || focusBlock === id;
 
-  const rail = geometry.map((entry) => {
+  const rail = readOnly ? null : geometry.map((entry) => {
     const block = index.find((candidate) => candidate.id === entry.id);
     if (!block) return null;
     const count = commentsOnBlock(comments, block.id);
@@ -424,15 +429,17 @@ export function ReviewSurface({
           {body}
         </div>
         {/* The room the stacked rail needs beyond the body, so the pane grows with its controls (see `reserve`). */}
-        {reserve > 0 ? (
+        {!readOnly && reserve > 0 ? (
           <div aria-hidden="true" className="comment-rail-reserve" data-rail-reserve={reserve} style={{ height: reserve }} />
         ) : null}
         {/* The rail: one control per commentable block, positioned from that block's own rectangle. Outside the body's HTML,
             so the body keeps nothing that can be focused, followed or run. */}
-        <div aria-label="Comment on a block of the report" className="comment-rail" data-comment-rail={geometry.length} onKeyDown={railKeys} ref={railRef} role="toolbar">
-          {rail}
-        </div>
-        {composing && composerTop ? (
+        {readOnly ? null : (
+          <div aria-label="Comment on a block of the report" className="comment-rail" data-comment-rail={geometry.length} onKeyDown={railKeys} ref={railRef} role="toolbar">
+            {rail}
+          </div>
+        )}
+        {!readOnly && composing && composerTop ? (
           <div className="comment-composer" data-composer={composing.blockId} style={{ top: composerTop.top + composerTop.height }}>
             <p className="flex flex-wrap items-baseline gap-x-1 text-xs">
               <span className="font-medium">{composing.anchor.type === "target" ? "On" : "Quoting"}</span>
@@ -477,10 +484,12 @@ export function ReviewSurface({
           <h4 className="text-xs font-semibold" data-review-count={comments.length}>
             {comments.length === 0 ? "No comments yet" : `${comments.length} comment${comments.length === 1 ? "" : "s"}`}
           </h4>
-          <p className="text-xs text-muted-foreground">
-            Select a passage and press its <span aria-hidden="true">+</span>, or press <span aria-hidden="true">+</span> beside
-            a block to comment on all of it.
-          </p>
+          {readOnly ? null : (
+            <p className="text-xs text-muted-foreground">
+              Select a passage and press its <span aria-hidden="true">+</span>, or press <span aria-hidden="true">+</span> beside
+              a block to comment on all of it.
+            </p>
+          )}
         </div>
         {review.comments.length === 0 ? null : (
           <ol className="flex flex-col gap-2" data-comments={review.comments.length}>
@@ -533,89 +542,93 @@ export function ReviewSurface({
                       rows={2}
                       value={editText}
                     />
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Button
-                        data-comment-save={entry.comment.id}
-                        onClick={() => {
-                          changeDraft((current) => setCommentText(current, entry.comment.id, editText));
-                          restoreFocus.current = editControl(entry.comment.id);
-                          setEditing(null);
-                        }}
-                        size="sm"
-                        type="button"
-                      >
-                        Save changes
-                      </Button>
-                      <Button
-                        onClick={() => {
-                          restoreFocus.current = editControl(entry.comment.id);
-                          setEditing(null);
-                        }}
-                        size="sm"
-                        type="button"
-                        variant="ghost"
-                      >
-                        Cancel
-                      </Button>
-                      <Button
-                        data-comment-delete={entry.comment.id}
-                        onClick={() => {
-                          changeDraft((current) => removeComment(current, entry.comment.id));
-                          setEditing(null);
-                        }}
-                        size="sm"
-                        type="button"
-                        variant="ghost"
-                      >
-                        Delete
-                      </Button>
-                    </div>
+                    {readOnly ? null : (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                          data-comment-save={entry.comment.id}
+                          onClick={() => {
+                            changeDraft((current) => setCommentText(current, entry.comment.id, editText));
+                            restoreFocus.current = editControl(entry.comment.id);
+                            setEditing(null);
+                          }}
+                          size="sm"
+                          type="button"
+                        >
+                          Save changes
+                        </Button>
+                        <Button
+                          onClick={() => {
+                            restoreFocus.current = editControl(entry.comment.id);
+                            setEditing(null);
+                          }}
+                          size="sm"
+                          type="button"
+                          variant="ghost"
+                        >
+                          Cancel
+                        </Button>
+                        <Button
+                          data-comment-delete={entry.comment.id}
+                          onClick={() => {
+                            changeDraft((current) => removeComment(current, entry.comment.id));
+                            setEditing(null);
+                          }}
+                          size="sm"
+                          type="button"
+                          variant="ghost"
+                        >
+                          Delete
+                        </Button>
+                      </div>
+                    )}
                   </>
                 ) : (
                   <>
                     <p className="whitespace-pre-wrap break-words text-sm" data-comment-text={entry.comment.id}>
                       {entry.comment.text.trim() || <span className="text-muted-foreground">No note yet</span>}
                     </p>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Button
-                        data-comment-edit={entry.comment.id}
-                        onClick={() => {
-                          setEditing(entry.comment.id);
-                          setEditText(entry.comment.text);
-                          setComposing(null);
-                        }}
-                        size="sm"
-                        type="button"
-                        variant="ghost"
-                      >
-                        Edit
-                      </Button>
-                      {entry.resolved.state === "detached" && reattachTarget(entry.comment.anchor, index) ? (
+                    {readOnly ? null : (
+                      <div className="flex flex-wrap items-center gap-2">
                         <Button
-                          data-comment-reattach={entry.comment.id}
+                          data-comment-edit={entry.comment.id}
                           onClick={() => {
-                            const target = reattachTarget(entry.comment.anchor, index);
-                            if (!target) return;
-                            changeDraft((current) => setCommentAnchor(current, entry.comment.id, reattached(entry.comment.anchor, target)));
-                            onNotice(`Re-attached the comment to ${blockLabel(target, index, target.text.trim())}.`);
+                            setEditing(entry.comment.id);
+                            setEditText(entry.comment.text);
+                            setComposing(null);
                           }}
                           size="sm"
                           type="button"
                           variant="ghost"
                         >
-                          Re-attach
+                          Edit
                         </Button>
-                      ) : null}
-                      <Button
-                        data-comment-delete={entry.comment.id}
-                        onClick={() => changeDraft((current) => removeComment(current, entry.comment.id))}
-                        size="sm"
-                        type="button"
-                        variant="ghost"
-                      >
-                        Delete
-                      </Button>
-                    </div>
+                        {entry.resolved.state === "detached" && reattachTarget(entry.comment.anchor, index) ? (
+                          <Button
+                            data-comment-reattach={entry.comment.id}
+                            onClick={() => {
+                              const target = reattachTarget(entry.comment.anchor, index);
+                              if (!target) return;
+                              changeDraft((current) => setCommentAnchor(current, entry.comment.id, reattached(entry.comment.anchor, target)));
+                              onNotice(`Re-attached the comment to ${blockLabel(target, index, target.text.trim())}.`);
+                            }}
+                            size="sm"
+                            type="button"
+                            variant="ghost"
+                          >
+                            Re-attach
+                          </Button>
+                        ) : null}
+                        <Button
+                          data-comment-delete={entry.comment.id}
+                          onClick={() => changeDraft((current) => removeComment(current, entry.comment.id))}
+                          size="sm"
+                          type="button"
+                          variant="ghost"
+                        >
+                          Delete
+                        </Button>
+                      </div>
+                    )}
                   </>
                 )}
               </li>
