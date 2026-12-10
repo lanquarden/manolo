@@ -48,5 +48,9 @@ A rule that creates a new task for each matching time or event occurrence.
 **Inbox item**:
 A question or report awaiting the user's response. A question requests an answer; a report requests a review. A progress update does neither.
 
+**Board projection**:
+The one-way, off-by-default mirror of one owner's Task lifecycle to a self-hosted Board: an opaque Task id, the ledger's status, and the timestamp the transition was committed with, and nothing else. The pod's ledger stays authoritative and the Board is advisory, so no scheduler step waits on it; the mirror is off unless the deployment names exactly one owner, one endpoint and one token, and only that owner's scope is ever recorded.
+_Avoid_: Sync or integration, when naming a mirror the pod never reads back.
+
 **Finish**:
 The child's explicit declaration that the Task's work is complete and verified. Acceptance is a one-way durable boundary: later work, progress, Inbox items, or a failure report cannot undo it. A bare final turn triggers at most one corrective turn, then fails.
