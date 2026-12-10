@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { openTaskStore } from '../src/task-store.mjs';
 import {
-  assertQueryOnly, classifyFailure, extract, openReadOnly, parseOptions, renderMarkdown,
+  assertQueryOnly, classifyFailure, extract, extractOn, openReadOnly, parseOptions, readSnapshot, renderMarkdown,
 } from '../tools/reflection-extract.mjs';
 
 // The extractor reads a Task ledger and writes a dataset. These tests prove the four properties a reader has to be able to
@@ -172,8 +172,8 @@ function insertTask(db, task) {
 
 // A fixture ledger with the repository's own schema, one old Task for the window, one parent with two children, one
 // review that was repeated, and a text marker in every column this tool must never emit.
-function buildFixture(directory) {
-  const path = join(directory, 'ledger.sqlite');
+function buildFixture(directory, name = 'ledger.sqlite') {
+  const path = join(directory, name);
   const store = openTaskStore(new DatabaseSync(path));
   store.db.exec(TURNS);
   // The live ledger carries a preview column the repository schema does not declare yet. The fixture adds it so the
@@ -262,7 +262,11 @@ test('a Task, its children and its evidence are aggregated from columns only', t
   assert.deepEqual([smell('abort_debt').window_count, smell('abort_debt').severity], [1, 'high']);
   assert.deepEqual([smell('finish_missing').window_count], [0]);
   assert.deepEqual([smell('review_pingpong').window_count, smell('review_pingpong').evidence.review_edges], [1, 2]);
-  assert.deepEqual([smell('provider_failure').window_count, smell('provider_failure').severity], [3, 'high']);
+  // `provider_failure` is the provider-category subset of the three failed Tasks; the `no-go` and the unclassifiable
+  // failure belong to other categories and stay in the failure rollup.
+  assert.deepEqual([smell('provider_failure').window_count, smell('provider_failure').severity], [1, 'high']);
+  assert.deepEqual(smell('provider_failure').evidence.by_category, { quota_exhausted: 1 });
+  assert.deepEqual([smell('provider_failure').evidence.failed_tasks_in_window, smell('provider_failure').evidence.failed_tasks_outside_provider_categories], [3, 2]);
   for (const kind of ['finish_churn', 'tool_loop', 'tool_error', 'duplicate_work', 'handoff_missing', 'duplicate_child', 'context_gap']) {
     assert.deepEqual([smell(kind).computed, smell(kind).window_count, typeof smell(kind).not_computable], [false, null, 'string'], kind);
   }
@@ -379,7 +383,7 @@ test('an absent optional table leaves its fields null, an absent required table 
   const result = run(['--db', db, '--out', out]);
   assert.equal(result.status, 0, result.stderr);
   const dataset = JSON.parse(readFileSync(join(out, 'dataset.json'), 'utf8'));
-  assert.deepEqual(dataset.column_inventory.task_child_waits, { table_present: false, rows: 0, empty_columns: [], constant_columns: [], sparse_columns: [], varying_columns: [], columns_not_emitted: {} });
+  assert.deepEqual(dataset.column_inventory.task_child_waits, { table_present: false, rows: 0, empty_columns: [], not_scanned_columns: [], constant_columns: [], sparse_columns: [], varying_columns: [], columns_not_emitted: {} });
   assert.equal(dataset.tasks.every(task => task.child_waits.count === 0), true);
   const waitStall = dataset.smells.find(entry => entry.kind === 'wait_stall');
   assert.deepEqual([waitStall.computed, waitStall.window_count, typeof waitStall.not_computable], [false, null, 'string']);
@@ -489,4 +493,269 @@ test('the option parser states its own defaults', () => {
   assert.equal(parseOptions(['--db', 'x', '--since', '3d']).windowDays, 3);
   assert.equal(parseOptions(['--db', 'x', '--since', '2026-12-01T00:00:00Z']).since, '2026-12-01T00:00:00.000Z');
   assert.equal(parseOptions(['--help']).help, true);
+});
+
+test('an artifact path that resolves to the ledger is refused before anything is written', t => {
+  const directory = workspace(t);
+  // The database is named `dataset.json`, which is what the artifact is called: comparing the --out directory with the
+  // database path never caught it, and the run replaced the ledger with JSON and exited 0.
+  const db = buildFixture(directory, 'dataset.json');
+  const before = sha256(db);
+  const listing = readdirSync(directory).sort();
+
+  const refused = run(['--db', db, '--out', directory]);
+  assert.equal(refused.status, 2);
+  assert.match(refused.stderr, /resolves to the database being read/);
+  assert.equal(sha256(db), before, 'the ledger is still the ledger');
+  assert.deepEqual(readdirSync(directory).sort(), listing, 'no artifact was written beside it');
+
+  // The same for the other artifact name (`--format md` writes only summary.md).
+  const other = join(workspace(t), 'summary.md');
+  const mdDb = buildFixture(join(other, '..'), 'summary.md');
+  const mdBefore = sha256(mdDb);
+  const mdRefused = run(['--db', mdDb, '--out', join(other, '..'), '--format', 'md']);
+  assert.equal(mdRefused.status, 2);
+  assert.match(mdRefused.stderr, /resolves to the database being read/);
+  assert.equal(sha256(mdDb), mdBefore);
+});
+
+test('an artifact is written from a unique, exclusive, owner-only temporary that failure cleans up', t => {
+  const directory = workspace(t);
+  const db = buildFixture(directory);
+  const out = join(directory, 'out');
+  mkdirSync(out);
+  // A leftover from another run, and a name that looks like this tool's temporary: neither is opened, reused or removed.
+  writeFileSync(join(out, 'dataset.json.tmp'), 'stale');
+  writeFileSync(join(out, '.reflection-extract-tmp.dataset.json.decoy'), 'decoy');
+
+  const result = run(['--db', db, '--out', out]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(readFileSync(join(out, 'dataset.json.tmp'), 'utf8'), 'stale');
+  assert.equal(readFileSync(join(out, '.reflection-extract-tmp.dataset.json.decoy'), 'utf8'), 'decoy');
+  assert.deepEqual(readdirSync(out).sort(), ['.reflection-extract-tmp.dataset.json.decoy', 'dataset.json', 'dataset.json.tmp', 'summary.md']);
+  for (const file of ['dataset.json', 'summary.md']) assert.equal(statSync(join(out, file)).mode & 0o777, 0o600, `${file} is owner-only`);
+
+  // A write that cannot land leaves what was there and no temporary of its own: the rename onto a directory fails.
+  const blocked = join(directory, 'blocked');
+  mkdirSync(join(blocked, 'summary.md'), { recursive: true });
+  const failed = run(['--db', db, '--out', blocked]);
+  assert.equal(failed.status, 2);
+  assert.deepEqual(readdirSync(blocked).sort(), ['dataset.json', 'summary.md']);
+  assert.deepEqual(readdirSync(join(blocked, 'summary.md')), [], 'the failed target is untouched');
+});
+
+test('a Task with a 140,000-row history is cut at the read limit, not at the stack', t => {
+  const directory = workspace(t);
+  const db = buildFixture(directory);
+  const writable = new DatabaseSync(db);
+  writable.exec('BEGIN');
+  const note = writable.prepare('INSERT INTO task_progress (task_id, execution_id, note, created_at) VALUES (?, ?, ?, ?)');
+  // One Task with 140,000 progress notes: the earlier read collected them into an array and spread that array into another,
+  // which is a RangeError well below this size, with `--max-tasks 1` and the cap saying nothing about it. The notes go on
+  // the newest Task, which is the one the cap keeps.
+  const busiest = TASKS.reduce((newest, task) => (task.created > newest.created ? task : newest), TASKS[0]).id;
+  for (let index = 0; index < 140_000; index += 1) note.run(busiest, 'execution-1', `note ${index}`, at(0));
+  writable.exec('COMMIT');
+  writable.close();
+
+  const result = run(['--db', db, '--out', join(directory, 'out'), '--max-tasks', '1']);
+  assert.equal(result.status, 0, result.stderr);
+  const dataset = JSON.parse(readFileSync(join(directory, 'out', 'dataset.json'), 'utf8'));
+  assert.equal(dataset.tasks.length, 1);
+  // The read stopped at the stated limit and the artifact says so, instead of reporting a total it did not read.
+  assert.equal(dataset.tasks[0].progress.notes, dataset.truncation.read_limits.rows_per_table);
+  assert.equal(dataset.truncation.reads.task_progress.rows, dataset.truncation.read_limits.rows_per_table);
+  assert.equal(dataset.truncation.reads.task_progress.truncated, true);
+  assert.equal(dataset.truncation.truncated, true);
+  assert.equal(dataset.truncation.reads.task_inbox_items.truncated, false);
+
+  // The cap itself is bounded: "read the whole ledger into memory" is not a request this CLI accepts.
+  const tooMany = run(['--db', db, '--out', join(directory, 'never'), '--max-tasks', '20001']);
+  assert.equal(tooMany.status, 1);
+  assert.match(tooMany.stderr, /--max-tasks may be at most/);
+  assert.equal(existsSync(join(directory, 'never')), false);
+});
+
+test('an excluded column is counted for emptiness and never value-scanned', t => {
+  const directory = workspace(t);
+  const db = buildFixture(directory);
+  const dataset = extract({ db, generatedAt: 'fixed' });
+  const turns = dataset.column_inventory.turns;
+  // The transcript columns carry the largest values in a real ledger. They are reported by presence only: no distinct count,
+  // so no value is read to classify them.
+  for (const column of ['input', 'output', 'tools', 'pi_turn']) {
+    assert.equal(turns.not_scanned_columns.includes(column), true, column);
+    assert.equal(turns.varying_columns.includes(column), false, column);
+    assert.equal(turns.constant_columns.includes(column), false, column);
+  }
+  // A column this tool does read keeps its classification.
+  assert.equal(turns.varying_columns.includes('created_at'), true);
+  assert.equal(turns.not_scanned_columns.includes('created_at'), false);
+});
+
+test('a structured field outside the ledger schema is dropped, never rendered', t => {
+  const directory = workspace(t);
+  const db = buildFixture(directory);
+  const writable = new DatabaseSync(db);
+  // The values a JSON column can hold although the ledger never writes them. The first one used to abort the run with
+  // `Cannot convert object to primitive value`; the rest reached the artifact as a pull request, a profile id and a review
+  // edge that do not exist.
+  const set = (column, table, value, id) => writable.prepare(`UPDATE ${table} SET ${column} = ? WHERE id = ?`).run(value, id);
+  set('handoff_evidence', 'task_ledger', '{"pullRequest":{"url":{"toString":null,"valueOf":null}}}', TASKS[1].id);
+  set('handoff_evidence', 'task_ledger', JSON.stringify({ commit: 'c0ffee', pullRequest: { url: 42 } }), TASKS[2].id);
+  set('profile_snapshot', 'task_ledger', JSON.stringify({ id: 'pro|file\nX', model: 'vendor/model-x' }), TASKS[3].id);
+  set('profile_snapshot', 'task_ledger', JSON.stringify({ id: 'p'.repeat(100_000), model: 'vendor/model-x' }), TASKS[5].id);
+  set('review_snapshot', 'task_ledger', JSON.stringify({ sourceTaskId: 'bad|id' }), TASKS[8].id);
+  set('usage', 'turns', JSON.stringify({ input: 1e300, output: 1 }), `turn-${TASKS[0].id}`);
+  writable.close();
+
+  const out = join(directory, 'out');
+  const result = run(['--db', db, '--out', out]);
+  assert.equal(result.status, 0, result.stderr);
+  const dataset = JSON.parse(readFileSync(join(out, 'dataset.json'), 'utf8'));
+  const tasks = byId(dataset);
+  assert.deepEqual([tasks.get(TASKS[1].id).handoff.has_pull_request, tasks.get(TASKS[2].id).handoff.has_pull_request], [false, false]);
+  assert.deepEqual([tasks.get(TASKS[3].id).profile, tasks.get(TASKS[5].id).profile], [null, null]);
+  assert.equal(tasks.get(TASKS[8].id).handoff.review_source_task_id, null);
+  assert.equal(tasks.get(TASKS[0].id).tokens.input, null, 'a token count the ledger could not have written is null, not 1e300');
+  assert.deepEqual(dataset.corpus_totals.tasks_by_profile, { none: 2, 'review-profile': 2, 'strong-profile': 5 });
+  // The one review edge that is a Task id survives.
+  assert.equal(dataset.smells.find(entry => entry.kind === 'review_pingpong').evidence.review_edges, 1);
+
+  // The renderer escapes what it interpolates anyway: a value that reaches a dataset cannot open a table cell or start a
+  // line of its own.
+  const poisoned = {
+    ...dataset,
+    source: { ...dataset.source, file: 'ledger|name.sqlite' },
+    rollups: { ...dataset.rollups, by_profile: [{ ...dataset.rollups.by_profile[0], key: 'a|b\nc' }, ...dataset.rollups.by_profile.slice(1)] },
+  };
+  const rendered = renderMarkdown(poisoned);
+  const lines = rendered.split('\n');
+  const header = lines.find(line => line.startsWith('| key | tasks |'));
+  const escaped = lines.filter(line => line.includes('a\\|b'));
+  assert.equal(escaped.length, 1, 'the value is one escaped cell');
+  const columns = line => line.replaceAll('\\|', '').split('|').length;
+  assert.equal(columns(escaped[0]), columns(header), 'and it cannot add a column');
+  assert.equal(lines.some(line => line.trim() === 'c'), false, 'the newline became a space, not a row');
+  assert.equal(rendered.includes('ledger\\|name.sqlite'), true);
+});
+
+test('a turn shared by a parent and its children is counted once, and a share uses one population', t => {
+  const directory = workspace(t);
+  const db = buildFixture(directory);
+  const writable = new DatabaseSync(db);
+  // `src/task-store.mjs` gives a child its creator's origin turn, so one 1,000-token turn is the origin of the parent and of
+  // both children. Summing the per-Task attribution reported 3,000 tokens for it.
+  writable.prepare('UPDATE task_ledger SET origin_turn_id = ? WHERE id IN (?, ?, ?)').run(`turn-${TASKS[0].id}`, TASKS[0].id, TASKS[1].id, TASKS[2].id);
+  writable.prepare('UPDATE turns SET usage = ? WHERE id = ?').run(JSON.stringify({ input: 1000, output: 100 }), `turn-${TASKS[0].id}`);
+  // The parent is the newest row, so `--max-tasks 1` emits it and drops its children.
+  writable.prepare('UPDATE task_ledger SET created_at = ? WHERE id = ?').run(at(5000), TASKS[0].id);
+  writable.close();
+
+  const dataset = extract({ db, generatedAt: 'fixed' });
+  const perTask = dataset.tasks.reduce((total, task) => total + (task.tokens.input ?? 0), 0);
+  // The per-Task attribution is not disjoint and is labelled as such; the corpus total is over distinct turns.
+  assert.equal(perTask, 1000 * 3 + 100 + 90_000 + 700 + 300 + 400);
+  assert.equal(dataset.corpus_totals.tokens_input_total, 1000 + 100 + 90_000 + 700 + 300 + 400);
+  assert.equal(dataset.corpus_totals.origin_turns_with_usage, 6);
+  const repository = dataset.rollups.by_blueprint.find(row => row.key === 'repository');
+  assert.deepEqual([repository.tokens_input_total, repository.origin_turns_with_usage, repository.tokens_available_tasks], [1000, 1, 3]);
+
+  // A child has no execution cost of its own in the ledger: the turn it inherits is its creator's.
+  assert.equal(dataset.hierarchy.child_execution_tokens, null);
+  assert.equal(typeof dataset.hierarchy.child_execution_tokens_unavailable, 'string');
+  const share = dataset.smells.find(entry => entry.kind === 'child_cost_share');
+  assert.deepEqual(share.not_computable_parts.map(part => part.part), ['child_execution_tokens']);
+  assert.equal(share.evidence.child_token_share <= 1, true);
+
+  // At `--max-tasks 1` the children are outside the emitted population: they contributed 2,000 of child tokens against a
+  // 1,000-token denominator, a share of 2.
+  const capped = extract({ db, generatedAt: 'fixed', maxTasks: 1 });
+  assert.deepEqual(capped.tasks.map(task => task.id), [TASKS[0].id]);
+  const cappedShare = capped.smells.find(entry => entry.kind === 'child_cost_share');
+  assert.deepEqual(cappedShare.evidence, {
+    child_input_tokens: 0, task_input_tokens: 1000, child_token_share: 0, child_tasks_emitted: 0, child_tasks: 2, unsampled_children: 2,
+  });
+  assert.deepEqual([capped.hierarchy.child_tasks, capped.hierarchy.child_tasks_emitted, capped.hierarchy.child_token_share], [2, 0, 0]);
+});
+
+test('every read of a run comes from one read-only transaction', t => {
+  const directory = workspace(t);
+  const handle = openReadOnly(buildFixture(directory));
+  t.after(() => handle.close());
+
+  // The point is not that the helper exists but that extraction's own reads sit inside it: a handle that records what the
+  // run executes shows one BEGIN before the first read and one COMMIT after the last.
+  const calls = [];
+  const recording = {
+    exec: statement => {
+      calls.push(statement);
+      return handle.exec(statement);
+    },
+    prepare: (...args) => handle.prepare(...args),
+  };
+  const dataset = extractOn(recording, { file: 'ledger.sqlite', since: null, windowDays: null, maxTasks: 2000, generatedAt: 'fixed' });
+  assert.equal(dataset.corpus_totals.tasks_emitted, TASKS.length);
+  assert.equal(calls[0], 'BEGIN');
+  assert.equal(calls.at(-1), 'COMMIT');
+  assert.equal(calls.filter(statement => statement === 'BEGIN').length, 1);
+  assert.equal(calls.filter(statement => statement === 'COMMIT').length, 1);
+
+  // The snapshot is real: while it is open a second connection cannot commit a write, so no read inside it can see a row
+  // that arrived after the first one.
+  const db = buildFixture(join(workspace(t)), 'snapshot.sqlite');
+  const reader = openReadOnly(db);
+  t.after(() => reader.close());
+  const writer = new DatabaseSync(db);
+  t.after(() => writer.close());
+  const insert = () => writer.prepare('INSERT INTO task_events (task_id, scope, kind, text, created_at) VALUES (?, ?, ?, ?, ?)').run(TASKS[0].id, 'scope', 'probe', 'text', at(0));
+  insert();
+  const before = reader.prepare('SELECT count(*) AS rows FROM task_events').get().rows;
+  let inside = null;
+  readSnapshot(reader, () => {
+    inside = reader.prepare('SELECT count(*) AS rows FROM task_events').get().rows;
+    assert.throws(insert, /locked/i, 'a write from another connection cannot land inside the snapshot');
+    return 'value';
+  });
+  assert.equal(inside, before);
+  insert();
+  assert.equal(reader.prepare('SELECT count(*) AS rows FROM task_events').get().rows, before + 1, 'the write lands once the transaction is over');
+
+  // A failure inside the transaction rolls back and is the error the caller sees.
+  assert.throws(() => readSnapshot(reader, () => {
+    throw new Error('boom');
+  }), /boom/);
+  insert();
+  assert.equal(reader.prepare('SELECT count(*) AS rows FROM task_events').get().rows, before + 2);
+});
+
+test('provider_failure counts provider categories, not every failure', t => {
+  const directory = workspace(t);
+  const db = buildFixture(directory);
+  const writable = new DatabaseSync(db);
+  // The three failed Tasks in the fixture are now `missing_finish`, `other` and `review_no_go`: none of them is a provider
+  // incident, and the earlier detector reported all three as one.
+  writable.prepare('UPDATE task_ledger SET failure = ? WHERE id = ?').run('the execution ended without calling its finish', TASKS[2].id);
+  writable.close();
+
+  const dataset = extract({ db, generatedAt: 'fixed' });
+  const smell = dataset.smells.find(entry => entry.kind === 'provider_failure');
+  assert.deepEqual([smell.window_count, smell.severity, smell.tasks.length], [0, 'none', 0]);
+  assert.deepEqual(smell.evidence.by_category, {});
+  assert.deepEqual([smell.evidence.failed_tasks_in_window, smell.evidence.failed_tasks_outside_provider_categories], [3, 3]);
+  // Nothing is lost: every category is still in the corpus total and the failure rollup.
+  assert.deepEqual(dataset.corpus_totals.tasks_by_failure_category, { missing_finish: 1, other: 1, review_no_go: 1 });
+  assert.deepEqual(dataset.rollups.by_failure_category.map(row => row.key).filter(key => key !== null).sort(), ['missing_finish', 'other', 'review_no_go']);
+
+  // A provider category is counted, and only that Task.
+  const writableAgain = new DatabaseSync(db);
+  writableAgain.prepare('UPDATE task_ledger SET failure = ? WHERE id = ?').run('Model request failed: insufficient_quota', TASKS[3].id);
+  writableAgain.close();
+  const second = extract({ db, generatedAt: 'fixed' });
+  const provider = second.smells.find(entry => entry.kind === 'provider_failure');
+  assert.deepEqual([provider.window_count, provider.severity], [1, 'high']);
+  assert.deepEqual(provider.tasks.map(entry => entry.task), [TASKS[3].id]);
+  assert.deepEqual(provider.evidence.by_category, { quota_exhausted: 1 });
+  assert.deepEqual([provider.evidence.failed_tasks_in_window, provider.evidence.failed_tasks_outside_provider_categories], [3, 2]);
+  assert.equal(provider.basis.includes('by_failure_category'), true);
 });

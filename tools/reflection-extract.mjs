@@ -9,19 +9,24 @@
 //
 // Three properties the code is organised around:
 //
-// - Read-only. The database is opened `mode=ro` with `readOnly: true` and then pinned with `PRAGMA query_only = 1`, and
-//   the open refuses a connection that is not pinned, so a write cannot happen even if one were attempted by mistake.
-// - Bounded. `--since`/`--window-days` bound the window and `--max-tasks` bounds the rows read; every number in the
+// - Read-only. The database is opened `mode=ro` with `readOnly: true`, then pinned with `PRAGMA query_only = 1`, and the
+//   open refuses a connection that is not pinned, so a write cannot happen even if one were attempted by mistake. Every
+//   read of a run happens inside one read-only transaction, so the artifact describes one state of a live ledger. The
+//   write step refuses a destination that resolves to the ledger it just read, and writes through a unique, exclusive,
+//   owner-only temporary.
+// - Bounded. `--since`/`--window-days` bound the window and `--max-tasks` bounds the Task rows read; every number in the
 //   artifact is computed over exactly the Tasks it reports, so `truncation` says how much was left out rather than
-//   hiding a larger denominator. Nothing is read uncapped.
+//   hiding a larger denominator. The rows that hang off a Task are bounded by `READ_LIMITS` per table, and a read cut by
+//   a limit is reported in `truncation.reads`. Nothing is read uncapped.
 // - Deterministic. No wall clock (the window end is the newest `created_at` in the ledger), no randomness, no locale:
 //   every array is sorted by a stated key, every map is built in code order, and the only non-reproducible field is
 //   `generated_at`.
 //
 // A smell whose detector needs transcript rows (tool names, tool arguments, per-generation stop reasons) is emitted with
 // `window_count: null` and a `not_computable` reason instead of a guess: this tool reads ledger columns only.
-import { existsSync, mkdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { closeSync, existsSync, mkdirSync, openSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
 
@@ -31,6 +36,33 @@ const DEFAULT_MAX_TASKS = 2000;
 const MAX_SMELL_TASKS = 100;
 const MAX_PARAM_CHUNK = 500;
 const DAY_MS = 86_400_000;
+
+// Hard bounds, so that `--max-tasks` is not the only thing standing between a live ledger and this process's memory. The
+// cap bounds Task rows, not the rows that hang off them: one busy Task can own a hundred thousand progress notes, and the
+// turns table can hold a large usage blob per Task. Each read stops at the row limit and, where it reads text as a size,
+// at the character limit, and `truncation.reads` reports the table it stopped on instead of a stack limit or an OOM.
+const MAX_MAX_TASKS = 20_000;
+const READ_LIMITS = { max_rows: 20_000, max_chars: 8 * 1024 * 1024 };
+// A window that reaches further back than this is a typo, not a request: the ledger starts in 2026.
+const MAX_WINDOW_DAYS = 36_525;
+
+// The shapes the ledger itself writes, so a structured column cannot smuggle a free-text value into the artifact. These
+// mirror the repository's own definitions rather than inventing a second one: `TASK_ID` is what `src/task-git.mjs` and
+// `src/owner-workspace.mjs` test a Task id against (`newId()`: 16 random bytes as hex), `PROFILE_ID` is `BLUEPRINT_ID` in
+// `src/work-blueprints.mjs`, `MODEL_ID` is the model identifier that file validates, and a token count is a safe
+// non-negative integer.
+const TASK_ID = /^[0-9a-f]{32}$/;
+const PROFILE_ID = /^[a-z][a-z0-9-]{0,31}$/;
+const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
+const PR_URL = /^https?:\/\/[^\s]{1,2048}$/;
+const PULL_NUMBER = /\/pull\/([0-9]{1,12})(?:[^0-9]|$)/;
+
+// The two artifacts, by format, and what a refusal has to be checked against: the ledger this run reads, and the two
+// SQLite sidecars that belong to it. A final path that resolves to any of them is refused before anything is written - the
+// database is opened read-only, and the write step is the only writer in this program.
+const ARTIFACTS = { json: 'dataset.json', md: 'summary.md' };
+const DB_SIDECARS = ['', '-wal', '-shm'];
+const TEMP_HINT = 'reflection-extract-tmp';
 const TASK_ENDED = ['done', 'failed', 'cancelled'];
 const OPEN_STATUSES = ['queued', 'running', 'waiting'];
 const SEVERITY_ORDER = ['high', 'medium', 'low', 'info', 'none'];
@@ -56,6 +88,8 @@ const FAILURE_RULES = [
 ];
 const FAILURE_FALLBACK = 'other';
 const FAILURE_CATEGORIES = [...FAILURE_RULES.map(([id]) => id), FAILURE_FALLBACK];
+// The categories a provider caused, and therefore the only ones the `provider_failure` smell counts.
+const PROVIDER_FAILURE_CATEGORIES = ['quota_exhausted', 'missing_credential', 'timeout', 'provider_error'];
 const COMPILED_RULES = FAILURE_RULES.map(([id, anyOf, allOf]) => [
   id,
   anyOf.map(pattern => new RegExp(pattern, 'i')),
@@ -209,7 +243,9 @@ export function openReadOnly(path) {
   if (!statSync(file).isFile()) throw new Refusal(`${NAME}: refusing ${file}: not a regular file`);
   let db;
   try {
-    db = new DatabaseSync(`file:${file}?mode=ro`, { readOnly: true });
+    // The path is percent-encoded segment by segment: a ledger whose name carries `#`, `?` or `%` is otherwise parsed as a
+    // URI query and the open fails on a file that is right there.
+    db = new DatabaseSync(`file:${file.split('/').map(encodeURIComponent).join('/')}?mode=ro`, { readOnly: true });
   } catch (error) {
     throw new Refusal(`${NAME}: refusing ${file}: ${error.message}`);
   }
@@ -223,6 +259,25 @@ export function openReadOnly(path) {
   return db;
 }
 
+// One read-only transaction around every read a run makes. Separate autocommit reads can count the Tasks in the window
+// before a concurrent insert and return that Task's row afterwards, which is how `tasks_dropped_by_cap` goes negative and
+// how one artifact can hold two different states of the ledger. In WAL a read transaction is a snapshot; on a
+// rollback-journal file it holds a shared lock for the same reason. `BEGIN` is a transaction statement, not a write, so a
+// connection pinned with `PRAGMA query_only = 1` accepts it.
+export function readSnapshot(db, run) {
+  db.exec('BEGIN');
+  try {
+    const result = run();
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK');
+    } catch { /* the transaction is gone already; the original error is the one that matters */ }
+    throw error;
+  }
+}
+
 const tableExists = (db, table) => Boolean(db.prepare("SELECT 1 AS present FROM sqlite_master WHERE type='table' AND name=?").get(table));
 const quoteId = name => `"${String(name).replaceAll('"', '""')}"`;
 
@@ -234,53 +289,110 @@ function tableRowCounts(db) {
 
 // Which columns carry anything at all, so a reader can tell "0" from "the column is empty" and "always 1" from "we
 // measured it". Only tables this tool reads are inventoried.
+//
+// Two scans per table: `count(column)` for every column, which reads no value, and `count(DISTINCT column)` only for the
+// allowlisted columns. A distinct count over an excluded column is exactly the full value scan this tool promises not to
+// do - on a real ledger the transcript columns are the largest in the database - so an excluded column is reported by its
+// non-null count alone, in `not_scanned_columns`, and never classified as constant or varying.
 function columnInventory(db) {
   const inventory = {};
   for (const table of READ_TABLES) {
     if (!tableExists(db, table)) {
-      inventory[table] = { table_present: false, rows: 0, empty_columns: [], constant_columns: [], sparse_columns: [], varying_columns: [], columns_not_emitted: {} };
+      inventory[table] = { table_present: false, rows: 0, empty_columns: [], not_scanned_columns: [], constant_columns: [], sparse_columns: [], varying_columns: [], columns_not_emitted: {} };
       continue;
     }
     const columns = db.prepare(`PRAGMA table_info(${quoteId(table)})`).all().map(column => column.name);
+    const excluded = NOT_EMITTED[table] ?? {};
     const rows = db.prepare(`SELECT count(*) AS rows FROM ${quoteId(table)}`).get().rows;
+    const nonnull = columns.length
+      ? db.prepare(`SELECT ${columns.map((column, index) => `count(${quoteId(column)}) AS c${index}`).join(', ')} FROM ${quoteId(table)}`).get()
+      : {};
+    const scanned = columns.map((column, index) => [column, index]).filter(([column]) => !(column in excluded));
+    const distinct = scanned.length
+      ? db.prepare(`SELECT ${scanned.map(([, index]) => `count(DISTINCT ${quoteId(columns[index])}) AS d${index}`).join(', ')} FROM ${quoteId(table)}`).get()
+      : {};
     const empty = [];
+    const notScanned = [];
     const constant = [];
     const varying = [];
     const sparse = [];
-    for (const column of columns) {
-      const { nonnull, distinct_count: distinct } = db.prepare(`SELECT count(${quoteId(column)}) AS nonnull, count(DISTINCT ${quoteId(column)}) AS distinct_count FROM ${quoteId(table)}`).get();
-      if (nonnull === 0) empty.push(column);
-      else if (distinct <= 1) constant.push(column);
+    for (const [index, column] of columns.entries()) {
+      const present = Number(nonnull[`c${index}`] ?? 0);
+      if (present === 0) {
+        empty.push(column);
+        continue;
+      }
+      const isSparse = rows && present * 2 <= rows;
+      if (column in excluded) {
+        notScanned.push(column);
+        continue;
+      }
+      const values = Number(distinct[`d${index}`] ?? 0);
+      if (values <= 1) constant.push(column);
       else {
         varying.push(column);
-        if (rows && nonnull * 2 <= rows) sparse.push({ column, nonnull, rows, pct_nonnull: round1((100 * nonnull) / rows) });
+        if (isSparse) sparse.push({ column, nonnull: present, rows, pct_nonnull: round1((100 * present) / rows) });
       }
     }
     inventory[table] = {
       table_present: true,
       rows,
       empty_columns: empty,
+      not_scanned_columns: notScanned,
       constant_columns: constant,
       sparse_columns: sparse,
       varying_columns: varying,
       columns_not_emitted: Object.fromEntries(
-        Object.entries(NOT_EMITTED[table] ?? {}).filter(([column]) => columns.includes(column)).sort(([a], [b]) => a.localeCompare(b)),
+        Object.entries(excluded).filter(([column]) => columns.includes(column)).sort(([a], [b]) => a.localeCompare(b)),
       ),
     };
   }
   return inventory;
 }
 
-// A predicate over the emitted Task ids, chunked so a large `--max-tasks` cannot hit SQLite's parameter limit.
-function byTaskIds(db, sql, ids) {
+// What a child read may materialize, per table. `LIMIT` bounds the result before it is materialized, `chars` bounds the
+// text a read of sizes pulls through (one `length(note)` per progress row, one usage blob per turn), and the page is
+// appended one row at a time because `rows.push(...page)` is a stack limit waiting for a Task with a long history.
+const createBudget = (limits = READ_LIMITS) => ({ limits, tables: {} });
+const budgetFor = (budget, table) => budget.tables[table] ?? (budget.tables[table] = { table, rows: 0, chars: 0, truncated: false });
+
+function readRows(db, budget, table, sql, ids, charsOf = () => 0) {
+  const entry = budgetFor(budget, table);
   const rows = [];
   for (let index = 0; index < ids.length; index += MAX_PARAM_CHUNK) {
+    if (entry.truncated) break;
     const chunk = ids.slice(index, index + MAX_PARAM_CHUNK);
     if (!chunk.length) continue;
-    rows.push(...db.prepare(sql.replaceAll('?ids', chunk.map(() => '?').join(','))).all(...chunk));
+    const remaining = budget.limits.max_rows - entry.rows;
+    if (remaining <= 0) {
+      entry.truncated = true;
+      break;
+    }
+    const page = db.prepare(`${sql} LIMIT ${remaining}`.replaceAll('?ids', chunk.map(() => '?').join(','))).all(...chunk);
+    for (const row of page) {
+      const chars = Number(charsOf(row)) || 0;
+      if (entry.rows >= budget.limits.max_rows || entry.chars + chars > budget.limits.max_chars) {
+        entry.truncated = true;
+        break;
+      }
+      rows.push(row);
+      entry.rows += 1;
+      entry.chars += chars;
+    }
+    // A page that filled the row budget exactly may have been cut at the limit rather than at the end of the table, so it is
+    // reported as truncated: the artifact never claims completeness it cannot show.
+    if (page.length === remaining) entry.truncated = true;
   }
   return rows;
 }
+
+// What a run read from each child table and whether it stopped early. This is the report `truncation` carries, so a reader
+// can tell a short table from a cut read.
+const readReport = budget => Object.fromEntries(
+  Object.values(budget.tables)
+    .sort((a, b) => (a.table < b.table ? -1 : a.table > b.table ? 1 : 0))
+    .map(entry => [entry.table, { rows: entry.rows, chars: entry.chars, truncated: entry.truncated }]),
+);
 
 // ---------------------------------------------------------------------------------------------------------------
 // CLI
@@ -318,6 +430,10 @@ export function parseOptions(argv) {
     }
     maxTasks = Number(parsed['max-tasks']);
   }
+  // The cap is also a limit on this process: at some point "read the whole ledger" is not a request to hold it in memory.
+  if (maxTasks > MAX_MAX_TASKS) {
+    throw new Refusal(`${NAME}: --max-tasks may be at most ${MAX_MAX_TASKS}\n\n${USAGE}`, 1);
+  }
   if (parsed.since !== undefined && parsed['window-days'] !== undefined) {
     throw new Refusal(`${NAME}: --since and --window-days bound the same window; give one\n\n${USAGE}`, 1);
   }
@@ -334,12 +450,20 @@ export function parseOptions(argv) {
       if (!since) throw new Refusal(`${NAME}: --since must be an ISO 8601 timestamp or a number of days\n\n${USAGE}`, 1);
     }
   }
+  // A day count far beyond the ledger's own age is a typo, and `Date` answers one with a RangeError inside the read: bound it
+  // here, where it is a usage error that names the flag.
+  if (windowDays !== null && !(Number.isFinite(windowDays) && windowDays >= 0 && windowDays <= MAX_WINDOW_DAYS)) {
+    throw new Refusal(`${NAME}: the window must be 0..${MAX_WINDOW_DAYS} days back\n\n${USAGE}`, 1);
+  }
   const out = parsed.out ?? 'reflection-out';
   if (out === '-' && format !== 'json') throw new Refusal(`${NAME}: --out - writes JSON to stdout, so --format must be json\n\n${USAGE}`, 1);
   return { help: false, db: parsed.db, out, format, maxTasks, since, windowDays };
 }
 
 function resolveWindow(db, { since, windowDays }) {
+  if (windowDays !== null && !(Number.isFinite(windowDays) && windowDays >= 0 && windowDays <= MAX_WINDOW_DAYS)) {
+    throw new Refusal(`${NAME}: the window must be 0..${MAX_WINDOW_DAYS} days back`);
+  }
   const newest = db.prepare('SELECT max(created_at) AS until FROM task_ledger').get()?.until ?? null;
   const until = typeof newest === 'string' ? normalizeIso(newest) : null;
   if (windowDays !== null) {
@@ -360,9 +484,10 @@ export function classifyFailure(text) {
   return FAILURE_FALLBACK;
 }
 
-function readProgress(db, ids) {
-  // `length(note)` is the only thing read from a note; the text itself is never selected.
-  const rows = byTaskIds(db, 'SELECT task_id, length(note) AS chars FROM task_progress WHERE task_id IN (?ids) ORDER BY task_id, seq', ids);
+function readProgress(db, ids, budget) {
+  // `length(note)` is the only thing read from a note; the text itself is never selected. What it costs the budget is the
+  // length, because computing it is what makes SQLite read the note.
+  const rows = readRows(db, budget, 'task_progress', 'SELECT task_id, length(note) AS chars FROM task_progress WHERE task_id IN (?ids) ORDER BY task_id, seq', ids, row => row.chars);
   const byTask = new Map();
   for (const row of rows) {
     if (!byTask.has(row.task_id)) byTask.set(row.task_id, []);
@@ -371,8 +496,8 @@ function readProgress(db, ids) {
   return byTask;
 }
 
-function readInbox(db, ids) {
-  const rows = byTaskIds(db, 'SELECT task_id, kind, status, created_at, responded_at FROM task_inbox_items WHERE task_id IN (?ids) ORDER BY task_id, created_at, id', ids);
+function readInbox(db, ids, budget) {
+  const rows = readRows(db, budget, 'task_inbox_items', 'SELECT task_id, kind, status, created_at, responded_at FROM task_inbox_items WHERE task_id IN (?ids) ORDER BY task_id, created_at, id', ids);
   const byTask = new Map();
   for (const row of rows) {
     if (!byTask.has(row.task_id)) byTask.set(row.task_id, []);
@@ -381,8 +506,8 @@ function readInbox(db, ids) {
   return byTask;
 }
 
-function readWaits(db, ids) {
-  const rows = byTaskIds(db, 'SELECT task_id, state, wake_seq, created_at, updated_at FROM task_child_waits WHERE task_id IN (?ids) ORDER BY task_id', ids);
+function readWaits(db, ids, budget) {
+  const rows = readRows(db, budget, 'task_child_waits', 'SELECT task_id, state, wake_seq, created_at, updated_at FROM task_child_waits WHERE task_id IN (?ids) ORDER BY task_id', ids);
   const byTask = new Map();
   for (const row of rows) {
     if (!byTask.has(row.task_id)) byTask.set(row.task_id, []);
@@ -395,8 +520,8 @@ function readWaits(db, ids) {
   return byTask;
 }
 
-function readEvents(db, ids) {
-  const rows = byTaskIds(db, 'SELECT task_id, kind, count(*) AS events FROM task_events WHERE task_id IN (?ids) GROUP BY task_id, kind ORDER BY task_id, kind', ids);
+function readEvents(db, ids, budget) {
+  const rows = readRows(db, budget, 'task_events', 'SELECT task_id, kind, count(*) AS events FROM task_events WHERE task_id IN (?ids) GROUP BY task_id, kind ORDER BY task_id, kind', ids);
   const byTask = new Map();
   for (const row of rows) {
     if (!byTask.has(row.task_id)) byTask.set(row.task_id, new Map());
@@ -405,11 +530,13 @@ function readEvents(db, ids) {
   return byTask;
 }
 
-function readTurnUsage(db, turnIds) {
+function readTurnUsage(db, turnIds, budget) {
   const usage = new Map();
   if (!tableExists(db, 'turns')) return usage;
   const ids = [...new Set(turnIds.filter(Boolean))];
-  const rows = byTaskIds(db, 'SELECT id, state, usage FROM turns WHERE id IN (?ids) ORDER BY id', ids);
+  // The usage blob is the largest allowlisted value read from `turns`; its length is what it costs the budget. The model
+  // transcript beside it is never selected.
+  const rows = readRows(db, budget, 'turns', 'SELECT id, state, usage FROM turns WHERE id IN (?ids) ORDER BY id', ids, row => (typeof row.usage === 'string' ? row.usage.length : 0));
   for (const row of rows) {
     let input = null;
     let output = null;
@@ -417,8 +544,10 @@ function readTurnUsage(db, turnIds) {
       try {
         const parsed = JSON.parse(row.usage);
         if (parsed && typeof parsed === 'object') {
-          input = Number.isInteger(parsed.input) ? parsed.input : null;
-          output = Number.isInteger(parsed.output) ? parsed.output : null;
+          // A count the ledger could not have written (negative, fractional, beyond a safe integer) is a null, not a number
+          // that would end up in a percentile and a token total.
+          input = Number.isSafeInteger(parsed.input) && parsed.input >= 0 ? parsed.input : null;
+          output = Number.isSafeInteger(parsed.output) && parsed.output >= 0 ? parsed.output : null;
         }
       } catch { /* a usage blob this tool cannot read is a null, never a guess */ }
     }
@@ -435,17 +564,21 @@ function readTurnUsage(db, turnIds) {
 // The parent/child edges that exist in the ledger: a child names its parent by session, and the parent Task carries that
 // session. A parent_session_id that names a chat Conversation instead of a Task resolves to nothing and is counted, not
 // dropped.
-function readTree(db, ids) {
-  const children = byTaskIds(
+function readTree(db, ids, budget) {
+  const children = readRows(
     db,
+    budget,
+    'task_ledger (children of emitted)',
     `SELECT p.id AS parent_id, c.id AS child_id, c.status, c.created_at, c.origin_turn_id
        FROM task_ledger p JOIN task_ledger c ON c.parent_session_id = p.task_session_id
       WHERE p.id IN (?ids)
       ORDER BY p.id, c.created_at, c.id`,
     ids,
   );
-  const parents = byTaskIds(
+  const parents = readRows(
     db,
+    budget,
+    'task_ledger (parent of emitted)',
     `SELECT c.id AS child_id, p.id AS parent_id, p.status AS parent_status,
             (c.parent_session_id IS NOT NULL) AS has_parent_session
        FROM task_ledger c LEFT JOIN task_ledger p ON p.task_session_id = c.parent_session_id
@@ -472,7 +605,16 @@ export function extract({ db: file, since = null, windowDays = null, maxTasks = 
   }
 }
 
-function extractOn(db, { file, since, windowDays, maxTasks, generatedAt }) {
+// The reads of one run: every statement below runs inside a single read-only transaction, so the counts, the rows and the
+// inventory all describe one state of the ledger. Exported for the test that proves the transaction wraps every read.
+export function extractOn(db, { file, since, windowDays, maxTasks, generatedAt }) {
+  return readSnapshot(db, () => extractInTransaction(db, { file, since, windowDays, maxTasks, generatedAt }));
+}
+
+function extractInTransaction(db, { file, since, windowDays, maxTasks, generatedAt }) {
+  if (!Number.isInteger(maxTasks) || maxTasks < 1 || maxTasks > MAX_MAX_TASKS) {
+    throw new Refusal(`${NAME}: refusing ${file}: --max-tasks may be 1..${MAX_MAX_TASKS} (read ${maxTasks})`);
+  }
   for (const table of REQUIRED_TABLES) {
     if (!tableExists(db, table)) throw new Refusal(`${NAME}: refusing ${file}: required table ${table} is absent`);
   }
@@ -512,12 +654,13 @@ function extractOn(db, { file, since, windowDays, maxTasks, generatedAt }) {
   const ids = rows.map(row => row.id);
   const emitted = rows.length;
 
-  const progress = tableExists(db, 'task_progress') ? readProgress(db, ids) : new Map();
-  const inbox = tableExists(db, 'task_inbox_items') ? readInbox(db, ids) : new Map();
-  const waits = tableExists(db, 'task_child_waits') ? readWaits(db, ids) : new Map();
-  const events = tableExists(db, 'task_events') ? readEvents(db, ids) : new Map();
-  const tree = readTree(db, ids);
-  const usage = readTurnUsage(db, [...rows.map(row => row.origin_turn_id), ...tree.children.map(child => child.origin_turn_id)]);
+  const budget = createBudget();
+  const progress = tableExists(db, 'task_progress') ? readProgress(db, ids, budget) : new Map();
+  const inbox = tableExists(db, 'task_inbox_items') ? readInbox(db, ids, budget) : new Map();
+  const waits = tableExists(db, 'task_child_waits') ? readWaits(db, ids, budget) : new Map();
+  const events = tableExists(db, 'task_events') ? readEvents(db, ids, budget) : new Map();
+  const tree = readTree(db, ids, budget);
+  const usage = readTurnUsage(db, [...rows.map(row => row.origin_turn_id), ...tree.children.map(child => child.origin_turn_id)], budget);
 
   const tasks = [];
   // Per-Task working values (flags, note lengths, raw latencies, tree edges). They stay in this map so that nothing the
@@ -537,11 +680,13 @@ function extractOn(db, { file, since, windowDays, maxTasks, generatedAt }) {
 
   const counts = tableRowCounts(db);
   const capabilities = Object.fromEntries(OPTIONAL_TABLES.map(table => [table, tableExists(db, table)]));
+  const reads = readReport(budget);
   const corpusTotals = corpus(tasks, internals, { emitted, inWindow, beforeWindow });
-  const rollups = buildRollups(tasks);
+  const rollups = buildRollups(tasks, internals);
   const hierarchy = buildHierarchy({ tasks, tree, internals, usage });
   const smells = detectSmells({ tasks, tree, internals, usage, rollups, hierarchy, capabilities });
   const inventory = columnInventory(db);
+  const readsTruncated = Object.values(reads).some(entry => entry.truncated);
 
   return {
     schema_version: SCHEMA_VERSION,
@@ -549,7 +694,7 @@ function extractOn(db, { file, since, windowDays, maxTasks, generatedAt }) {
     generated_at: generatedAt,
     window,
     truncation: {
-      truncated: emitted < inWindow || beforeWindow > 0,
+      truncated: emitted < inWindow || beforeWindow > 0 || readsTruncated,
       max_tasks: maxTasks,
       tasks_in_ledger: counts.task_ledger ?? null,
       tasks_in_window: inWindow,
@@ -557,6 +702,10 @@ function extractOn(db, { file, since, windowDays, maxTasks, generatedAt }) {
       tasks_dropped_by_cap: inWindow - emitted,
       tasks_before_window: beforeWindow,
       cap_keeps: 'the newest Tasks, then emitted in (created_at, id) ascending order',
+      read_limits: { rows_per_table: READ_LIMITS.max_rows, chars_per_table: READ_LIMITS.max_chars, max_tasks: MAX_MAX_TASKS },
+      // What the child reads actually got, per table: a `truncated: true` entry is a table this run stopped reading early,
+      // so the fields that come from it describe the rows that were read and not the whole table.
+      reads,
     },
     source: { file: basename(file), access: 'sqlite mode=ro, readOnly: true, PRAGMA query_only = 1' },
     failure_category_rules: {
@@ -584,8 +733,11 @@ function buildTask(row, { progress, inbox, waits, events, usage }) {
     try {
       const snapshot = JSON.parse(row.profile_snapshot);
       if (snapshot && typeof snapshot === 'object') {
-        profile = typeof snapshot.id === 'string' ? snapshot.id : null;
-        profileModel = typeof snapshot.model === 'string' ? snapshot.model : null;
+        // The snapshot is a JSON document, so its fields are untyped until they are checked: an id that is an object, a
+        // sentence or a page of text is not a profile id the ledger could have written, and it would otherwise reach a
+        // rollup key and the Markdown table as row data.
+        profile = ledgerId(snapshot.id, PROFILE_ID);
+        profileModel = ledgerId(snapshot.model, MODEL_ID);
       }
     } catch { /* an unreadable snapshot leaves the profile null */ }
   }
@@ -698,7 +850,8 @@ function buildTask(row, { progress, inbox, waits, events, usage }) {
   };
 
   // Working values the smell detectors need and the artifact does not declare: the scheduler flags, the raw note
-  // lengths and latencies behind the per-Task medians, and the tree edges filled in once the tree is read.
+  // lengths and latencies behind the per-Task medians, the origin turn the token totals are deduplicated by, and the tree
+  // edges filled in once the tree is read.
   return {
     task,
     internals: {
@@ -706,6 +859,7 @@ function buildTask(row, { progress, inbox, waits, events, usage }) {
       noteChars,
       inboxLatencies: latencies,
       wakeLatencies,
+      originTurn: row.origin_turn_id ?? null,
       parent: null,
       children: 0,
     },
@@ -740,28 +894,55 @@ function handoffFlags(raw) {
   handoff.branch_has_task_prefix = typeof evidence.branch === 'string' && evidence.branch.startsWith('task/');
   handoff.has_handoff_remote = Boolean(evidence.handoff);
   const pull = evidence.pullRequest;
-  if (pull && typeof pull === 'object' && pull.url) {
+  // A string URL, in the ledger's own shape, is the only thing that is a pull request: `String()` on whatever the document
+  // holds threw on an object without a primitive value, and a number or an object there was recorded as an opened PR.
+  if (pull && typeof pull === 'object' && typeof pull.url === 'string' && PR_URL.test(pull.url)) {
     handoff.has_pull_request = true;
-    const number = /\/pull\/(\d+)/.exec(String(pull.url));
+    const number = PULL_NUMBER.exec(pull.url);
     if (number) handoff.pull_request_number = Number(number[1]);
   }
   const review = evidence.review;
   if (review && typeof review === 'object') {
     handoff.has_review = true;
-    if (typeof review.sourceTaskId === 'string') handoff.review_source_task_id = review.sourceTaskId;
+    handoff.review_source_task_id = ledgerId(review.sourceTaskId, TASK_ID);
   }
   return handoff;
 }
 
+// A structured field is taken only if it is a string in the shape the ledger writes; anything else is `null`, so a value
+// that is not an id cannot become one in the artifact.
+function ledgerId(value, shape) {
+  return typeof value === 'string' && value.length <= 128 && shape.test(value) ? value : null;
+}
 // A review edge recorded on the task_ledger row rather than in the handoff evidence (the row a review Task writes).
 function reviewSource(raw) {
   if (!raw) return null;
   try {
     const snapshot = JSON.parse(raw);
-    return snapshot && typeof snapshot === 'object' && typeof snapshot.sourceTaskId === 'string' ? snapshot.sourceTaskId : null;
+    return snapshot && typeof snapshot === 'object' ? ledgerId(snapshot.sourceTaskId, TASK_ID) : null;
   } catch {
     return null;
   }
+}
+
+// Usage is recorded on the origin turn, and a Task one Task created inherits its creator's origin turn - `src/task-store.mjs`
+// makes that a ledger fact. Summing the per-Task attribution therefore counts one turn once per Task it spawned: a parent
+// and the two children of its single 100-token turn sum to 300. A corpus total is instead a sum over distinct origin turns,
+// so it measures the work and not the number of Tasks that inherited it.
+function turnTotals(tasks, internals, field) {
+  const seen = new Set();
+  let total = 0;
+  let turns = 0;
+  for (const task of tasks) {
+    const turn = internals.get(task.id)?.originTurn ?? null;
+    if (!turn || seen.has(turn)) continue;
+    seen.add(turn);
+    const value = task.tokens[field];
+    if (value === null || value === undefined) continue;
+    total += value;
+    turns += 1;
+  }
+  return { total, turns };
 }
 
 function corpus(tasks, internals, { emitted, inWindow, beforeWindow }) {
@@ -778,6 +959,8 @@ function corpus(tasks, internals, { emitted, inWindow, beforeWindow }) {
     if (task.failure_category) failures[task.failure_category] = (failures[task.failure_category] ?? 0) + 1;
   }
   const count = predicate => tasks.filter(predicate).length;
+  const input = turnTotals(tasks, internals, 'input');
+  const output = turnTotals(tasks, internals, 'output');
   return {
     tasks_emitted: emitted,
     tasks_in_window: inWindow,
@@ -807,12 +990,14 @@ function corpus(tasks, internals, { emitted, inWindow, beforeWindow }) {
     progress_notes_total: sum(tasks.map(task => task.progress.notes)),
     progress_chars_total: sum(tasks.map(task => task.progress.chars_total)),
     inbox_items_total: sum(tasks.map(task => task.inbox.total)),
-    inbox_items_with_response_latency: count(task => task.inbox.response_latency_s.n > 0),
+    tasks_with_inbox_response_latency: count(task => task.inbox.response_latency_s.n > 0),
     child_waits_total: sum(tasks.map(task => task.child_waits.count)),
     child_waits_woken: sum(tasks.map(task => task.child_waits.woken)),
     events_total: sum(tasks.map(task => task.events.count)),
-    tokens_input_total: sum(tasks.map(task => task.tokens.input ?? 0)),
-    tokens_output_total: sum(tasks.map(task => task.tokens.output ?? 0)),
+    // Token totals are per distinct origin turn, not per Task: see `turnTotals`.
+    origin_turns_with_usage: Math.max(input.turns, output.turns),
+    tokens_input_total: input.total,
+    tokens_output_total: output.total,
   };
 }
 
@@ -832,7 +1017,7 @@ function buildPercentiles(tasks, internals) {
   };
 }
 
-function buildRollups(tasks) {
+function buildRollups(tasks, internals) {
   const group = keyOf => {
     const groups = new Map();
     for (const task of tasks) {
@@ -846,6 +1031,10 @@ function buildRollups(tasks) {
         const status = {};
         for (const task of group) status[task.status] = (status[task.status] ?? 0) + 1;
         const durations = group.map(task => task.duration_s).filter(value => value !== null);
+        // A group's token total is a sum over the distinct origin turns of its Tasks, the way the corpus total is: a turn
+        // two Tasks in the group inherited is counted once, and a turn shared across two groups is counted in each.
+        const input = turnTotals(group, internals, 'input');
+        const output = turnTotals(group, internals, 'output');
         return {
           key,
           tasks: group.length,
@@ -854,8 +1043,9 @@ function buildRollups(tasks) {
           cancelled: status.cancelled ?? 0,
           failure_share: share(status.failed ?? 0, group.length),
           duration_s: { n: durations.length, p50: percentile(durations, 0.5), p90: percentile(durations, 0.9) },
-          tokens_input_total: sum(group.map(task => task.tokens.input ?? 0)),
-          tokens_output_total: sum(group.map(task => task.tokens.output ?? 0)),
+          tokens_input_total: input.total,
+          tokens_output_total: output.total,
+          origin_turns_with_usage: Math.max(input.turns, output.turns),
           tokens_available_tasks: group.filter(task => task.tokens.total !== null).length,
           progress_notes_median: median(group.map(task => task.progress.notes)),
           tasks_with_pull_request: group.filter(task => task.handoff.has_pull_request).length,
@@ -895,10 +1085,18 @@ function buildHierarchy({ tasks, tree, internals, usage }) {
         : null,
     });
   }
-  const childInput = sum(tree.children.map(child => usage.get(child.origin_turn_id)?.input ?? 0));
-  const taskInput = sum(tasks.map(task => task.tokens.input ?? 0));
   const childStatus = {};
   for (const child of tree.children) childStatus[child.status] = (childStatus[child.status] ?? 0) + 1;
+  // Both sides of the cost share are the emitted population. Counting every child of an emitted parent against the input
+  // of the emitted Tasks alone made the share a ratio of two different sets - at `--max-tasks 1` a parent whose children
+  // were dropped by the cap produced a share above 1. The child figure is therefore the input of the origin turns that
+  // belong to both sets, which is what makes the share a share. And a child inherits its creator's origin turn, so what it
+  // "costs" here is that turn's usage attributed to it, not its own execution: `child_execution_tokens` stays null.
+  const emittedChildren = tree.children.filter(child => internals.has(child.child_id));
+  const emittedTaskTurns = new Set(tasks.map(task => internals.get(task.id).originTurn).filter(Boolean));
+  const childTurns = [...new Set(emittedChildren.map(child => child.origin_turn_id).filter(Boolean))].filter(turn => emittedTaskTurns.has(turn));
+  const childInput = sum(childTurns.map(turn => usage.get(turn)?.input ?? 0));
+  const taskInput = turnTotals(tasks, internals, 'input').total;
   // A parent_session_id that names a chat Conversation instead of a Task: it is counted, never dropped, and never
   // guessed at.
   const unresolved = tree.parents.filter(row => Number(row.has_parent_session) === 1 && !row.parent_id).length;
@@ -907,11 +1105,14 @@ function buildHierarchy({ tasks, tree, internals, usage }) {
     unresolved_parent_sessions: unresolved,
     parent_tasks: parents.length,
     child_tasks: tree.children.length,
+    child_tasks_emitted: emittedChildren.length,
     child_status: sortedKeys(childStatus),
     child_input_tokens: childInput,
     task_input_tokens: taskInput,
     child_token_share: share(childInput, taskInput),
-    basis: 'parent_session_id -> task_ledger.task_session_id, one level; a parent_session_id that names a chat Conversation resolves to no Task and is counted in unresolved_parent_sessions',
+    child_execution_tokens: null,
+    child_execution_tokens_unavailable: 'a child created by another Task inherits that Task\'s origin turn, so the child has no usage of its own in the ledger; the child figure here is the origin turn\'s tokens attributed to the child',
+    basis: 'parent_session_id -> task_ledger.task_session_id, one level; a parent_session_id that names a chat Conversation resolves to no Task and is counted in unresolved_parent_sessions; the cost share is over emitted Tasks and emitted children only, each turn counted once',
     parents,
   };
 }
@@ -973,16 +1174,27 @@ export function detectSmells({ tasks, tree, internals, usage, rollups, hierarchy
   // -- tool_error: an error rate per tool is a transcript fact.
   push(notComputable('tool_error', TRANSCRIPT_TOOLS));
 
-  // -- provider_failure: task-level, from the recorded failure category (a generation-level stopReason is not a column).
+  // -- provider_failure: provider-side incidents only. A failure category says what kind of failure it was, and
+  // `missing_finish`, `review_no_go`, `gate_failed`, `ambiguous_scope`, `tool_error` and `other` are failures of the Task or
+  // of its review, not provider incidents: counting every failed Task here reported one Task that never called finish as one
+  // provider incident. Those failures stay in `corpus_totals.tasks_by_failure_category` and in the `by_failure_category`
+  // rollup, so nothing is lost by keeping this smell to its own categories.
+  const providerFailures = tasks.filter(task => task.status === 'failed' && PROVIDER_FAILURE_CATEGORIES.includes(task.failure_category));
   const failed = tasks.filter(task => task.status === 'failed');
-  const failedShare = share(failed.length, windowTasks);
+  const providerShare = share(providerFailures.length, windowTasks);
   push(computed('provider_failure', {
-    severity: (failedShare ?? 0) >= 0.1 ? 'high' : 'medium',
-    count: failed.length,
-    detector: 'failed Tasks, grouped by the bounded failure category of the recorded failure; high at >= 10% of window Tasks',
-    basis: 'task_ledger.status and the failure category derived from task_ledger.failure (a Task-level count: per-generation stop reasons are not a ledger column)',
-    tasks: failed.map(task => ({ task: task.id, metrics: { failure_category: task.failure_category, duration_s: task.duration_s, tokens_input: task.tokens.input } })),
-    evidence: { failed_share: failedShare, by_category: sortedKeys(tasks.reduce((map, task) => (task.failure_category ? { ...map, [task.failure_category]: (map[task.failure_category] ?? 0) + 1 } : map), {})) },
+    severity: (providerShare ?? 0) >= 0.1 ? 'high' : 'medium',
+    count: providerFailures.length,
+    detector: `failed Tasks whose failure category is a provider category (${PROVIDER_FAILURE_CATEGORIES.join(', ')}); high at >= 10% of window Tasks`,
+    basis: 'task_ledger.status and the failure category derived from task_ledger.failure (a Task-level count: per-generation stop reasons are not a ledger column); every other failure category is outside this smell and stays in the by_failure_category rollup',
+    tasks: providerFailures.map(task => ({ task: task.id, metrics: { failure_category: task.failure_category, duration_s: task.duration_s, tokens_input: task.tokens.input } })),
+    evidence: {
+      provider_failure_share: providerShare,
+      provider_categories: PROVIDER_FAILURE_CATEGORIES,
+      by_category: sortedKeys(providerFailures.reduce((map, task) => ({ ...map, [task.failure_category]: (map[task.failure_category] ?? 0) + 1 }), {})),
+      failed_tasks_in_window: failed.length,
+      failed_tasks_outside_provider_categories: failed.length - providerFailures.length,
+    },
     unavailable: [{ part: 'generation_stop_reason', reason: '`turns.pi_turn` holds the model transcript and is excluded; a per-generation failure class is unavailable' }],
   }));
 
@@ -1194,18 +1406,26 @@ export function detectSmells({ tasks, tree, internals, usage, rollups, hierarchy
   // -- context_gap: a child whose first tool call was post_inbox.
   push(notComputable('context_gap', 'the detector reads the first tool call of each child from the transcript; no ledger column records a child\'s tool calls'));
 
-  // -- child_cost_share: a metric, not a fault.
-  const childTokens = sum(tree.children.map(child => usage.get(child.origin_turn_id)?.input ?? 0));
+  // -- child_cost_share: a metric, not a fault. Its two sides are the same population - emitted children over emitted
+  // Tasks - and each origin turn is counted once, because a child inherits its creator's turn (see `buildHierarchy`).
   push({
     ...computed('child_cost_share', {
       severity: 'info',
-      count: tree.children.length,
+      count: hierarchy.child_tasks_emitted,
       countBasis: 'children',
       taskRole: 'child',
-      detector: 'child input tokens divided by all Task input tokens in the window',
-      basis: 'origin-turn usage of the children of the emitted parents (non-disjoint, as for tasks[].tokens)',
-      tasks: tree.children.map(child => ({ task: child.child_id, metrics: { parent_task_id: child.parent_id, status: child.status } })),
-      evidence: { child_input_tokens: childTokens, task_input_tokens: hierarchy.task_input_tokens, child_token_share: share(childTokens, hierarchy.task_input_tokens) },
+      detector: 'input tokens of the origin turns of the emitted children, divided by the input tokens of the origin turns of the emitted Tasks',
+      basis: 'origin-turn usage of the children of the emitted parents that are themselves emitted (a turn two Tasks inherited is counted once; not child execution cost)',
+      tasks: tree.children.filter(child => internals.has(child.child_id)).map(child => ({ task: child.child_id, metrics: { parent_task_id: child.parent_id, status: child.status } })),
+      evidence: {
+        child_input_tokens: hierarchy.child_input_tokens,
+        task_input_tokens: hierarchy.task_input_tokens,
+        child_token_share: hierarchy.child_token_share,
+        child_tasks_emitted: hierarchy.child_tasks_emitted,
+        child_tasks: hierarchy.child_tasks,
+        unsampled_children: hierarchy.child_tasks - hierarchy.child_tasks_emitted,
+      },
+      unavailable: [{ part: 'child_execution_tokens', reason: hierarchy.child_execution_tokens_unavailable }],
     }),
     metric: true,
   });
@@ -1239,9 +1459,15 @@ function sampleLimits({ inventory, corpusTotals }) {
 // ---------------------------------------------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------------------------------------------
-// Every interpolated value is a number, an enum id, a table or column name, or a Task id that the guard above renders;
-// no text from a row reaches this file.
-const cell = value => (value === null || value === undefined ? '-' : String(value));
+// Every interpolated value is a number, an enum id, a table or column name, or a Task id. Most of them come from a column
+// this tool wrote itself, but a few - a profile id, a review's Task id, the source file name - came out of a JSON document
+// or a path, so at render time they are still row data: a `|` is escaped and a control character or a newline becomes a
+// space, so no value can open a table cell it was not given or start a line of its own.
+const escapeCell = value => String(value).replace(/[\u0000-\u001f\u007f]+/g, ' ').replaceAll('|', '\\|');
+const cell = value => (value === null || value === undefined ? '-' : escapeCell(value));
+// A code span: the same rule (a `|` still ends a table cell inside a code span, so it is escaped there too), and a backtick
+// becomes an apostrophe instead of closing the span.
+const code = value => `\`${String(value).replace(/[`\u0000-\u001f\u007f]+/g, "'").replaceAll('|', '\\|')}\``;
 
 export function renderMarkdown(dataset) {
   const lines = [];
@@ -1251,7 +1477,7 @@ export function renderMarkdown(dataset) {
 
   add('# Reflection dataset');
   add('');
-  add(`Generated by \`${NAME}\` at \`${dataset.generated_at}\` from \`${dataset.source.file}\` (read-only).`);
+  add(`Generated by \`${NAME}\` at \`${cell(dataset.generated_at)}\` from ${code(dataset.source.file)} (read-only).`);
   add('');
   add('Structural and aggregate data only: no Task input, turn input or output, finish summary, Inbox body, preview, prompt or failure string is included. A failure is reduced to a bounded category id before it is written.');
   add('');
@@ -1297,7 +1523,7 @@ export function renderMarkdown(dataset) {
     add(`### ${severity}`);
     add('');
     for (const smell of ranked) {
-      const top = (smell.tasks ?? []).slice(0, 3).map(entry => `\`${entry.task}\``).join(', ');
+      const top = (smell.tasks ?? []).slice(0, 3).map(entry => code(entry.task)).join(', ');
       const unit = smell.window_count === 1 ? smell.count_basis.replace(/s$/, '') : smell.count_basis;
       add(`- **${smell.kind}** (${smell.window_count} ${unit})${top ? `: ${top}` : ''}`);
     }
@@ -1378,22 +1604,59 @@ export function renderMarkdown(dataset) {
 // ---------------------------------------------------------------------------------------------------------------
 // Writing
 // ---------------------------------------------------------------------------------------------------------------
+// The final paths this run would write, so they can be checked against the ledger before anything is written or created.
+function artifactPaths(outDir, format) {
+  const paths = [];
+  if (format === 'json' || format === 'both') paths.push(join(outDir, ARTIFACTS.json));
+  if (format === 'md' || format === 'both') paths.push(join(outDir, ARTIFACTS.md));
+  return paths;
+}
+
+// A destination that resolves to the ledger being read, or to one of its sidecars, is refused: the ledger is opened
+// read-only, and writing `dataset.json` over a database that happens to be called `dataset.json` would replace the input
+// with the artifact. The check is on the final paths, not the directory - the directory matching the database was the only
+// case the earlier check caught, and it is the case that cannot happen.
+function assertWritableTargets(paths, dbPath) {
+  const guarded = DB_SIDECARS.map(suffix => resolve(`${dbPath}${suffix}`));
+  for (const path of paths) {
+    if (guarded.includes(resolve(path))) {
+      throw new Refusal(`${NAME}: refusing ${path}: it resolves to the database being read (or one of its sidecars)`);
+    }
+  }
+}
+
+// One artifact, atomically and exclusively: a name unique to this write (pid plus random bytes), created with `wx` so an
+// existing file - a leftover from an interrupted run, or another process's temporary - is never opened or reused, and mode
+// 0600 so the intermediate is owner-only like the artifact it becomes. A failure removes the temporary, so a crashed run
+// leaves the two artifacts as they were and no debris beside them.
 function writeAtomic(path, contents) {
-  const temporary = `${path}.tmp`;
-  writeFileSync(temporary, contents);
-  renameSync(temporary, path);
+  const temporary = join(dirname(path), `.${TEMP_HINT}.${basename(path)}.${process.pid}.${randomBytes(8).toString('hex')}`);
+  let handle;
+  try {
+    handle = openSync(temporary, 'wx', 0o600);
+    writeFileSync(handle, contents);
+    closeSync(handle);
+    handle = undefined;
+    renameSync(temporary, path);
+  } catch (error) {
+    if (handle !== undefined) {
+      try {
+        closeSync(handle);
+      } catch { /* the write already failed; the cleanup below is best effort */ }
+    }
+    rmSync(temporary, { force: true });
+    throw error;
+  }
 }
 
 export function writeOutputs(dataset, outDir, format) {
+  const body = {
+    [ARTIFACTS.json]: () => `${JSON.stringify(dataset, null, 2)}\n`,
+    [ARTIFACTS.md]: () => renderMarkdown(dataset),
+  };
   const written = [];
-  if (format === 'json' || format === 'both') {
-    const path = join(outDir, 'dataset.json');
-    writeAtomic(path, `${JSON.stringify(dataset, null, 2)}\n`);
-    written.push(path);
-  }
-  if (format === 'md' || format === 'both') {
-    const path = join(outDir, 'summary.md');
-    writeAtomic(path, renderMarkdown(dataset));
+  for (const path of artifactPaths(outDir, format)) {
+    writeAtomic(path, body[basename(path)]());
     written.push(path);
   }
   return written;
@@ -1416,9 +1679,11 @@ export async function main(argv, io = { stdout: process.stdout, stderr: process.
       io.stdout.write(`${JSON.stringify(dataset, null, 2)}\n`);
     } else {
       const directory = resolve(options.out);
-      if (directory === resolve(options.db) || ['-wal', '-shm'].some(suffix => directory === `${resolve(options.db)}${suffix}`)) {
+      if (directory === resolve(options.db) || DB_SIDECARS.slice(1).some(suffix => directory === `${resolve(options.db)}${suffix}`)) {
         throw new Refusal(`${NAME}: refusing ${directory}: --out resolves to the database`);
       }
+      // Both final destinations are checked against the database before the directory is created or a byte is written.
+      assertWritableTargets(artifactPaths(directory, options.format), options.db);
       let written;
       try {
         mkdirSync(directory, { recursive: true });
