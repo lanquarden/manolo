@@ -9,7 +9,7 @@ import { GITHUB_OPERATING_POLICY, githubRepository, validatePullRequestEvidence 
 import { normaliseInboxBody, redactInboxBody } from './inbox-body.mjs';
 import { readTaskWorkspaceImage } from './inbox-image-file.mjs';
 import { submissionIdentity, FAILURE_CODES } from './task-store.mjs';
-import { classifyGenerationFailure } from './model-retry.mjs';
+import { classifyGenerationFailure, cooldownUntil, coolsProfile } from './model-retry.mjs';
 import {
   MAX_PENDING_STEERS, MAX_STEER_TEXT, STEER_PRIORITIES, defaultDedupeKey, normaliseSteerText, steerContent, steeredText, taskSteerEntry,
   taskSteerRequestId, validDedupeKey,
@@ -434,12 +434,30 @@ export function installTasks(registry, {
     });
   }
 
+  // The profile this Task runs on, by the one precedence `modelFor` applies: the Task's own pin first (nothing may override
+  // it), the Blueprint's own second. It is answered here so that no two readers can disagree about it - the admission gate
+  // refuses a name, the failure path cools a name, and they must be the same one.
+  const profileOf = (task, blueprint) => task?.profile ?? blueprint?.profile;
+
   function resolvePinned(task) {
     const blueprint = blueprintFor(task.blueprint?.id, task.blueprint?.revision, task.blueprint?.snapshot);
     return {
       blueprint, selected: modelFor(blueprint, task.profile),
       tools: toolsFor(blueprint, { pinned: task.blueprint?.snapshot !== undefined }),
+      // The profile this execution will actually run on, by the same precedence `modelFor` applies: the Task's own pin
+      // first (nothing may override it), the Blueprint's own second. It is answered here so that a caller cannot decide
+      // availability against a different profile than the one about to be called.
+      profile: profileOf(task, blueprint),
     };
+  }
+
+  // The same answer for a Task read back from the ledger, for the failure that cools its profile. A Blueprint the current
+  // manifest no longer serves leaves the Task's own pin as the only answer, which is what `resolvePinned` would have used
+  // anyway before it refused to start.
+  function profileOfTask(task) {
+    let blueprint;
+    try { blueprint = blueprintFor(task?.blueprint?.id, task?.blueprint?.revision, task?.blueprint?.snapshot); } catch { blueprint = undefined; }
+    return profileOf(task, blueprint);
   }
 
   // --- orchestrator tools: create and observe Tasks from the originating conversation --------------------------
@@ -529,11 +547,36 @@ export function installTasks(registry, {
       const key = turn.kind === 'task'
         ? idempotency('create_task', cfg.agentId, 'task', turn.taskId, turn.executionId, api.taskId)
         : idempotency('create_task', cfg.agentId, turn.id, api.taskId);
+      // A replay of this call is the create it already answered - the same Task, returned unchanged - and not a new create.
+      // So the availability check below does not apply to it: a profile that cooled after the first call is a reason to
+      // refuse new work on it, never a reason to deny the answer the tool already gave. `createReceipt` is read here, before
+      // anything can refuse the call, and carries the lineage check a replay of another parent must fail.
       const replayed = store.createReceipt({ key, parentSessionId: turn.sessionId, parentExecution });
       if (replayed) return toolResult(replayed);
       const selected = blueprintFor(blueprint);
       let pinnedProfile;
       const requestedProfile = profile ?? selected?.profile?.id;
+      // Availability-aware routing, at the one moment a profile is chosen. A profile known to be cooling is refused with
+      // the instant it clears and the profiles that are not cooling, so the model can pick one deliberately - and the
+      // refusal is *not* a reroute: nothing is created against a profile other than the one asked for. A `notBefore`
+      // already past the cooldown is a create scheduled for after it, so that one is allowed.
+      if (requestedProfile !== undefined) {
+        const cooling = store.profiles.cooling(requestedProfile, api.now());
+        if (cooling && when <= cooling.until) {
+          const open = [...profiles.values()].map(item => item.id).filter(id => !store.profiles.cooling(id, api.now()));
+          // An expired cooldown is not open either: exactly one Task at a time probes it (`store.profiles.admit`), so a
+          // create during that probe is refused until the lease is over. Same sentence, because it is the same answer.
+          throw new Error([
+            cooling.probe
+              ? `Model profile “${requestedProfile}” is cooling down after a confirmed provider capacity failure and one probe of it is in flight until ${new Date(cooling.until).toISOString()}; nothing was created.`
+              : `Model profile “${requestedProfile}” is cooling down until ${new Date(cooling.until).toISOString()} after a confirmed provider capacity failure; nothing was created.`,
+            open.length
+              ? `Profiles that are not cooling: ${open.slice(0, 8).join(', ')}${open.length > 8 ? ` (and ${open.length - 8} more)` : ''}.`
+              : 'No configured model profile is available right now; wait for the cooldown to expire.',
+            'The profile this Task asked for is never swapped for another. Schedule the Task after that time with notBefore, or wait and create it then.',
+          ].join(' '));
+        }
+      }
       if (requestedProfile !== undefined) {
         const known = modelProfiles().get(requestedProfile);
         if (!known) throw new Error('Unknown model profile; use one listed in the create_task description.');
@@ -1197,10 +1240,15 @@ export function installTasks(registry, {
   // Settle returns only an authoritative terminal state. The ledger is in this process, so a rejection is a *decision* -
   // an exact fence refusing a submission that is no longer current - and is never retried; only a momentarily locked
   // database is. An accepted finish is authoritative even when a failure report races it. `failureCode` is the category the
-  // ledger records beside the sentence (`src/task-store.mjs` `FAILURE_CODES`), and every caller that knows it passes it.
-  async function settleOutcome(taskId, executionId, outcome, summary, { submissionId, failureCode } = {}) {
+  // ledger records beside the sentence (`src/task-store.mjs` `FAILURE_CODES`), and `cooldown` is the profile state a
+  // confirmed capacity failure implies: both are handed to the one ledger write, so the failure and the breaker's state it
+  // produces are one commit rather than two.
+  async function settleOutcome(taskId, executionId, outcome, summary, { submissionId, failureCode, cooldown } = {}) {
     let desired = outcome;
     let text = summary;
+    // The probe this Task may have held on a cooled profile (`src/profile-health.mjs` `admit`), resolved once for the one
+    // ledger write: a successful probe closes the window, any other outcome hands the single probe to the next dispatch.
+    const probe = probeProfile(taskId);
     const deliveredItems = await deliveryEvidence(taskId, executionId).catch(() => []);
     for (let attempt = 0; ; attempt += 1) {
       const current = await harness.snapshot(TaskExecution, taskId, context).catch(() => undefined);
@@ -1216,6 +1264,8 @@ export function installTasks(registry, {
         receipt = store.settle({
           taskId, executionId, outcome: desired, summary: text, deliveredItems, submissionId,
           ...(desired === 'failed' && failureCode && { failureCode }),
+          ...(desired === 'failed' && cooldown && { cooldown }),
+          ...(probe && { probe }),
           key: idempotency('settle', taskId, executionId, desired), now: now(),
         });
       } catch (error) {
@@ -1230,6 +1280,45 @@ export function installTasks(registry, {
         continue;
       }
       return { state: receipt.status, summary: text };
+    }
+  }
+
+  // The cooldown a confirmed capacity failure implies. The profile is the one this Task actually ran on (`profileOfTask`, the
+  // same answer admission used), so the profile that is *refused* and the profile that is *cooled* are one name; a Task that
+  // pinned none - it runs the worker default model - has no profile to skip, and inventing one would skip work that never
+  // failed.
+  //
+  // The deadline is the instant the provider named when it named a usable one, the standing default otherwise, and never less
+  // than a minute (`src/model-retry.mjs`), all of it clamped to an hour by the ledger. It travels with the failure into the
+  // settle (`store.settle`), which writes both in one transaction. Reading it is best-effort on purpose: this runs *before*
+  // the failure is recorded, and no bookkeeping miss may become the reason a failed Task is never written down.
+  function cooldownFor(taskId, detail) {
+    try {
+      // The row is read back as the same assignment shape `resolvePinned` reads (`assignmentFrom`), so the failure's profile
+      // is resolved by the one rule the admission gate used and not by a second reading of the row.
+      const row = store.task(taskId);
+      const profileId = row ? profileOfTask(assignmentFrom(row))?.id : undefined;
+      if (typeof profileId !== 'string' || profileId.length === 0) return undefined;
+      return {
+        profileId, taskId, until: cooldownUntil(detail, now()),
+        reason: `A model request failed: ${boundedPlain(redact(detail), 200)}`,
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  // The profile a settle may have a probe to report for. A done Task whose profile row names it as the probe's holder closes
+  // the cooldown for everybody; any other outcome hands the single probe on. The store's write is guarded by the holder, so
+  // resolving the profile here is enough - a Task that held no lease writes nothing. It is best-effort for the same reason
+  // `cooldownFor` is: no bookkeeping miss may become the reason an outcome is never recorded.
+  function probeProfile(taskId) {
+    try {
+      const row = store.task(taskId);
+      const profileId = row ? profileOfTask(assignmentFrom(row))?.id : undefined;
+      return typeof profileId === 'string' && profileId.length > 0 ? profileId : undefined;
+    } catch {
+      return undefined;
     }
   }
 
@@ -1535,15 +1624,28 @@ export function installTasks(registry, {
           // reader sees: a terminal phrase past the clip (`... quota exceeded`) would otherwise classify as `unknown`
           // while the run was a quota exhaustion. Only the enum and the redacted, clipped sentence are persisted.
           const raw = settled.reason === 'model_error' && typeof settled.detail === 'string' ? settled.detail : '';
-          const category = classifyGenerationFailure(raw).kind;
+          const kind = classifyGenerationFailure(raw).kind;
           const detail = raw ? boundedPlain(redact(raw), MAX_RESULT - 24) : '';
-          // The category is the classifier's own kind (`quota_exhausted`, `transient`, `permanent`, `unknown`), recorded
-          // beside the provider's sentence so a failure can be counted without reading it. Nothing here acts on the kind:
-          // it changes no attempt, no profile and no admission.
+          // The category is the classifier's own kind (`quota_exhausted`, `capacity_cooldown`, `transient`, `permanent`,
+          // `unknown`), recorded beside the provider's sentence so a failure can be counted without reading it. Two of
+          // those kinds are also an *admission* fact: a confirmed exhausted allowance and a provider-named cooldown mean
+          // the profile will not answer until a deadline, so it is cooled for every Task that would have used it. A bare
+          // throttle is not among them - it is load, it is retried inside this submission, and it cools nothing.
           const confirmation = await settleOutcome(taskId, executionId, 'failed',
             detail ? `Model request failed: ${detail}` : 'The Task execution ended without an answer.',
-            { submissionId: current, failureCode: category });
-          if (confirmation.state) await applyTerminal(taskId, executionId, confirmation, current);
+            {
+              submissionId: current, failureCode: kind,
+              // Only a confirmed capacity failure cools a profile, and it does so *with* the failure, not after it: the
+              // settle writes the row this Task's outcome implies in its own transaction (`store.settle`). A bare throttle
+              // is not among those kinds - it is load, it is retried inside this submission, and it cools nothing. The
+              // deadline is read from the same unclipped sentence the classifier read, for the same reason it is: a
+              // provider's own `cooldown until ...` past the clip would otherwise become the standing default.
+              ...(coolsProfile(kind) && { cooldown: cooldownFor(taskId, raw) }),
+            });
+          if (confirmation.state) {
+            // The outcome is authoritative here: a submission that lost its fence settles nothing, and cooled nothing either.
+            await applyTerminal(taskId, executionId, confirmation, current);
+          }
           return;
         }
         // Legacy/in-flight executions created before the finish protocol settle from a bare final turn.
@@ -1656,11 +1758,26 @@ export function installTasks(registry, {
     ['worktree_missing', 'The Task worktree is missing or was replaced. Restore it; the Task will resume.'],
     ['git_failed', 'The worker could not prepare the Task worktree.'],
     ['invalid_review', 'The review binding needs a repository Blueprint and exact commit.'],
+    // A profile cooling after a confirmed capacity failure is recoverable by *waiting*, never by rerouting: this sentence
+    // names the profile and the expiry, because it is what a reader of the Task sees and "blocked" alone would not say
+    // when to look again. Nothing is dispatched to another profile, and the assignment is unchanged. A profile whose
+    // cooldown has expired is probed by exactly one Task at a time, and a Task deferred behind that probe is told so: it is
+    // not waiting for a deadline it can read, it is waiting for one attempt's answer.
+    ['profile_cooling', error => {
+      const profile = `The pinned model profile ${error?.profileId ? `“${error.profileId}” ` : ''}`;
+      const until = error?.until ? ` until ${new Date(error.until).toISOString()}` : '';
+      return error?.probe
+        ? `${profile}is cooling down after a confirmed provider capacity failure, and its cooldown has expired: one probe of the profile is in flight${until}, and this dispatch waits for that probe's answer instead of adding a second attempt into the same window. Nothing was rerouted and the assignment is unchanged; the same execution resumes when the probe reports or its lease expires.`
+        : `${profile}is cooling down after a confirmed provider capacity failure${until}. Nothing was rerouted and the assignment is unchanged; the same execution resumes when the cooldown expires.`;
+    }],
     ['review_commit_missing', 'The exact review commit is not available from the configured handoff remote.'],
   ]);
   const START_BACKOFF_MS = 60_000;
+  // The longest horizon a recoverable refusal may set. `block()` clamps to the same number; it is named here because the
+  // cooldown gate wants the *smaller* of "when the profile clears" and "when the scheduler may look again".
+  const MAX_START_BACKOFF_MS = 300_000;
 
-  function refuseStart(taskId, executionId, reason, error) {
+  function refuseStart(taskId, executionId, reason, error, { retryAfterMs } = {}) {
     const reasonCode = error?.reason ?? (error?.blueprintRevision ? 'blueprint_revision_unavailable' : 'invalid_task');
     const definitive = DEFINITIVE_START.get(reasonCode);
     if (definitive) {
@@ -1670,9 +1787,15 @@ export function installTasks(registry, {
       return 'failed';
     }
     const blocking = BLOCKING_START.get(reasonCode);
+    // A sentence that depends on the refusal itself (which profile, until when) is a function of the error; a fixed one
+    // stays a string. Either way the map is the one list of recoverable reasons.
+    const message = typeof blocking === 'function' ? blocking(error) : blocking;
     store.block({
-      taskId, executionId, withdraw: true, retryAfterMs: START_BACKOFF_MS, now: now(),
-      reason: blocking ?? boundedPlain(error?.message ?? reason ?? 'The Task execution could not be started.', MAX_NOTE),
+      taskId, executionId, withdraw: true, retryAfterMs: retryAfterMs ?? START_BACKOFF_MS, now: now(),
+      reason: message ?? boundedPlain(error?.message ?? reason ?? 'The Task execution could not be started.', MAX_NOTE),
+      // One `profile` event per refused admission is how "dispatches skipped because a profile was cooling" is counted
+      // from the ledger; every other refusal stays the `blocked` event it has always been.
+      ...(reasonCode === 'profile_cooling' && { eventKind: 'profile' }),
     });
     return 'blocked';
   }
@@ -1683,11 +1806,52 @@ export function installTasks(registry, {
   async function startExecution(task, executionId) {
     let pinned;
     let workspace;
+    // The one probe this dispatch may take (`profile-health.mjs` `admit`), remembered so that a refusal which says nothing
+    // about the provider hands the lease back instead of holding the profile for it.
+    let probing;
+    // A refusal after the gate is not an answer about the profile - a broken workspace, a missing global context - so a
+    // probe this dispatch took is handed back rather than kept: holding it would defer every other Task on the profile for
+    // the whole lease over a reason that was never the provider's.
+    const refuseAdmission = (...args) => {
+      if (probing !== undefined) {
+        try {
+          store.profiles.settleProbe({ profileId: probing, taskId: task.id, outcome: 'failed', now: now() });
+        } catch {
+          // A lease nobody could release is forfeit when it expires; it is never a reason to abandon the refusal.
+        }
+        probing = undefined;
+      }
+      return refuseStart(...args);
+    };
     try {
       pinned = resolvePinned(assignmentFrom(task));
     } catch (error) {
-      return refuseStart(task.id, executionId, 'The Task assignment could not be resolved.', error);
+      return refuseAdmission(task.id, executionId, 'The Task assignment could not be resolved.', error);
     }
+    // The quota circuit breaker's admission gate, and the one place a profile in cooldown is skipped rather than tried
+    // again. It sits after the assignment is resolved (so the profile is the one that would actually be called) and
+    // before the workspace is prepared, because a cooldown is not a reason to churn a checkout: the measured waste was
+    // attempts dying in 15-34 s, and a git preparation for an attempt that cannot run is waste of the same kind.
+    //
+    // It refuses; it never substitutes. The Task keeps the profile it was created with, the ledger records the reason and
+    // the horizon on the Task's own row, and the same execution resumes when the cooldown clears. A Task that pinned no
+    // profile runs the worker default model, has no profile to skip, and is admitted exactly as before.
+    //
+    // The gate *takes* rather than only reads: an expired cooldown admits exactly one caller as its probe, and every other
+    // deferred Task - and every new one - waits for that probe's answer. One decision per dispatch, with the Task's own
+    // id as the lease's holder, because the probe's answer is the Task outcome the ledger settles under the same id.
+    const profileId = pinned.profile?.id;
+    const gate = profileId === undefined ? { state: 'admitted' } : store.profiles.admit(profileId, now(), { holder: task.id });
+    if (gate.state === 'cooling') {
+      const { entry } = gate;
+      return refuseAdmission(task.id, executionId, undefined, Object.assign(
+        new Error(entry.probe
+          ? `The pinned model profile “${profileId}” has one probe in flight until ${new Date(entry.until).toISOString()}; this dispatch was skipped.`
+          : `The pinned model profile “${profileId}” is cooling down until ${new Date(entry.until).toISOString()}; this dispatch was skipped.`),
+        { reason: 'profile_cooling', profileId, until: entry.until, ...(entry.probe && { probe: entry.probe }) },
+      ), { retryAfterMs: Math.min(entry.remainingMs, MAX_START_BACKOFF_MS) });
+    }
+    if (gate.state === 'probe') probing = profileId;
     const { blueprint, selected, tools } = pinned;
     if (taskGit) {
       try {
@@ -1698,7 +1862,7 @@ export function installTasks(registry, {
           workspace = blueprint?.repository ? await taskGit.prepare(task.id, blueprint.repository) : await taskGit.prepareScratch(task.id);
         }
       } catch (error) {
-        return refuseStart(task.id, executionId, 'The Task workspace is unavailable.', Object.assign(error, { reason: error.code ?? 'worktree_missing' }));
+        return refuseAdmission(task.id, executionId, 'The Task workspace is unavailable.', Object.assign(error, { reason: error.code ?? 'worktree_missing' }));
       }
     }
     const workspaceText = workspace?.kind === 'worktree'
@@ -1733,7 +1897,7 @@ export function installTasks(registry, {
           });
           if (typeof guidance !== 'string') throw new Error('Invalid global context guidance.');
         } catch {
-          return refuseStart(task.id, executionId, undefined, { reason: 'global_context_unavailable' });
+          return refuseAdmission(task.id, executionId, undefined, { reason: 'global_context_unavailable' });
         }
       }
       const instructions = taskInstructions({ tools, blueprint, workspaceText, guidance, redact });
@@ -1880,7 +2044,12 @@ export function installTasks(registry, {
       });
       return 'failed';
     }
-    store.recordAdmission({ taskId: task.id, executionId, submissionId: admission.submissionId, now: now() });
+    // `clearBlock`: this admission is the proof that whatever a recoverable refusal was waiting for has cleared. Without
+    // it a Task the quota breaker deferred would keep showing the cooldown as its `blocked_reason` while it runs - and a
+    // running row with a reason is counted as *paused* by the fleet read - and the cooldown would be reported as a state
+    // the Task is still in. Clearing it also lets the next skip of a genuinely new cooldown be one new `profile` event
+    // instead of being suppressed as a repeat of the last one.
+    store.recordAdmission({ taskId: task.id, executionId, submissionId: admission.submissionId, clearBlock: true, now: now() });
     // Unconditional, including a re-drive: an admission Pi already holds under this request id is the submission this
     // holder's rows were composed into, so whatever it reserved is what that submission carried. Rows already applied are
     // not claimed again, and one this attempt never reserved is not its to claim.

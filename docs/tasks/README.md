@@ -52,6 +52,12 @@ a model profile, or a repository.
   make the third child active it is refused with `fan_out_cap` **before** the item closes, so the item stays open and
   sending the answer again once a child has finished is the retry. A Conversation's own root
   Tasks are not one Task's fan-out and are never limited.
+- A model profile that confirmed it will not answer until a deadline is **skipped**, not retried: the failure cools the
+  profile in the ledger (`profile_health`), the next dispatch pinned to it is refused with the profile and the instant it
+  clears, and the same execution resumes when the window closes. At the deadline exactly one Task probes the profile and the
+  rest keep waiting for that answer. No Task is rerouted to another profile, and none is failed *because* of a cooldown. A
+  bare `429` throttle is load and cools nothing. See
+  [the breaker](#a-profile-that-is-cooling-is-skipped-not-retried).
 - The scheduler claims eligible work. Opening a question or submitting a report for review changes the Task to **waiting
   for input** and releases its scheduler slot. Save the open Inbox item and pending notification durably with the pause.
   Progress updates and completion summaries are non-blocking.
@@ -88,6 +94,7 @@ One durable path, end to end, for flagged web conversations. Everything below is
 | GitHub operating policy and structured handoff validation | [`src/github-policy.mjs`](../../src/github-policy.mjs), [policy](github-policy.md) |
 | Tasks view: active tree, history filters, detail, chat notices | [`web/features/tasks/tasks-panel.tsx`](../../web/features/tasks/tasks-panel.tsx), [`web/components/chat.tsx`](../../web/components/chat.tsx) |
 | Inbox Markdown bodies, image references, and the scoped read | [`src/inbox-body.mjs`](../../src/inbox-body.mjs), [`web/features/inbox/inbox-body.tsx`](../../web/features/inbox/inbox-body.tsx), [authoring](tools.md#write-an-inbox-item) |
+| Quota circuit breaker: a profile in cooldown is skipped at admission, one probe at expiry, clamped on write and on read, and counted from the ledger | [`src/profile-health.mjs`](../../src/profile-health.mjs), [`src/model-retry.mjs`](../../src/model-retry.mjs), [the breaker](#a-profile-that-is-cooling-is-skipped-not-retried) |
 
 ### Flow, as implemented
 
@@ -177,7 +184,8 @@ The codes this build writes:
 The last two are the *execution* problems; `missing_finish` and `finish_rejected` are the two different shapes of *finish
 discipline* and are deliberately not the same row - a Task whose finish was refused and a Task that never called the tool
 take the same failure path, so only the recorded refusal can tell them apart. A model failure records the classifier's own
-kind instead (`quota_exhausted`, `transient`, `permanent`, `unknown` - [`src/model-retry.mjs`](../../src/model-retry.mjs)),
+kind instead (`quota_exhausted`, `capacity_cooldown`, `transient`, `permanent`, `unknown` -
+[`src/model-retry.mjs`](../../src/model-retry.mjs)),
 and a definitive start refusal records its own reason code (`another_execution_current`, `unknown_blueprint`, ...). Nothing
 acts on a code: it records what happened.
 
@@ -224,6 +232,7 @@ the generation's terminal message:
 | Dropped or interrupted stream (including this deployment's `upstream stream closed before any chunk carried finish_reason`), timeout, temporary upstream failure, `5xx` | `transient` | retried |
 | Ordinary `429` throttle, or a `Retry-After` inside the backoff | `transient` | retried |
 | Confirmed exhausted quota or billing (`insufficient_quota`, `quota exceeded`, monthly usage limit, out of budget, Go/free-tier usage limit) | `quota_exhausted` | not retried |
+| The gateway says the model itself is in a cooldown (`model_cooldown`, "in cooldown", "cooling down until ...") | `capacity_cooldown` | not retried, and the profile is skipped until the instant it named |
 | Credentials, permissions, unknown model or route, context limit, content filter (`401`, `invalid api key`, `model_not_found`, `context window`) | `permanent` | not retried |
 | Anything unrecognized | `unknown` | not retried, and no quota claim is made |
 
@@ -231,6 +240,15 @@ pi-ai already recognizes most transient provider text. What it cannot know is a 
 annotates a message it refuses with the phrase pi-ai's list does read (`stream ended before a terminal response event`)
 and leaves the provider's sentence after it. It never annotates a recognized message, so the attempt budget stays Pi's own
 and is not multiplied by a second classifier or an inner retry loop.
+
+The other direction exists for the two kinds that cool a profile. The retry is decided by Pi Durable's generation task
+through pi-ai's `isRetryableAssistantError`, which is a text match with no veto hook, and a `429 model_cooldown` is an
+ordinary `429` to it - so a confirmed capacity failure used to spend the submission's whole budget inside a window the
+provider had already closed. The boundary therefore appends a marker to such a message
+(`TERMINAL_CAPACITY_MARKER` in [`src/model-retry.mjs`](../../src/model-retry.mjs)), which is the one input both layers read:
+the provider's own words come first, then manolo's annotation saying the window is confirmed closed and nothing was
+repeated. The marker is only added where pi-ai would have retried and the kind is `quota_exhausted` or `capacity_cooldown`,
+so a throttle stays a retry and a message pi-ai already refuses is untouched.
 
 The budget is three retries after the first attempt, doubling from 2s and capped at 60s (2s, 4s, 8s), with no jitter; it is
 written out in `GENERATION_RETRY_POLICY` rather than left to a dependency default. Fixture mode shortens only the waits.
@@ -243,9 +261,62 @@ Task stops the backoff with the run (the abort settles the sleeping generation),
 from the checkpoint instead of starting the Task again. The Task detail panel does not render `live.retry` yet: it shows the
 attempt in the tool round and the failure reason once the Task settles.
 
-Not implemented, and not implied by the above: cross-model fallback (another model or profile after the budget is spent),
-wake-on-reset for an exhausted quota, live auth or limits changes, and operator profile ordering. Each needs its own
-decision about where an attempt is charged and what the owner is told.
+### A profile that is cooling is skipped, not retried
+
+A confirmed capacity failure is not one Task's private bad luck: every Task pinned to that profile would meet the same
+closed window, which is why 14 of the 16 measured quota failures landed on one profile, nine within an hour of an earlier
+one and ten of them dying within 15-34 s. So the profile itself is cooled, in the ledger, by whichever worker observed the
+failure: `profile_health` (one row per profile, created with the rest of the schema) records `cooling_until`, the reason
+and the Task that set it, and the next admission for that profile is refused instead of attempted
+([`src/profile-health.mjs`](../../src/profile-health.mjs)). The two kinds that cool a profile are `quota_exhausted` and
+`capacity_cooldown`; a bare `429 Too Many Requests` throttle - and the gateway's "the model is at capacity" - stay
+`transient`, are retried inside the budget above, and cool nothing.
+
+What a refusal looks like: the Task **stays `running`** with `blocked_reason` naming the profile and the instant it
+clears, `next_at` set to the shorter of that instant and five minutes, and one `task_events` row of kind `profile`. So
+"dispatches skipped because a profile was cooling" is a count - `SELECT count(*) FROM task_events WHERE kind='profile'` -
+and a cooldown is one contiguous skip however many ticks it spans. The same execution resumes when the window closes; a
+cooldown never fails a Task, never reroutes one and never changes the profile it pinned. `create_task` refuses a cooling
+profile outright and names the profiles that are not cooling, so routing is a decision the caller makes with the state in
+front of it, and a `notBefore` already past the cooldown is allowed.
+
+The length: the instant the provider named when it named a usable one, otherwise 30 minutes, never less than a minute and
+never more than an hour. That upper clamp is the point of the design rather than a detail - `cooling_until` is milliseconds
+epoch, written by one process and read by another, and a value in the wrong unit, a clock that jumped or a pasted
+timestamp must cost at most one hour of one profile and never admission at all. It is therefore clamped on write **and** on
+read, a row that cannot be read as a millisecond instant is removed and the profile admitted, and a past deadline never
+blocks. A second observation only ever extends a cooldown, so two workers cannot shorten each other's verdict.
+
+An expired cooldown is not open - it is **probeable**, and exactly one Task at a time probes it. A deadline that simply
+expired admitted every deferred Task at once (measured: three Tasks deferred on one profile, three admissions on the first
+tick after the deadline, three attempts into a window nobody had checked). So the first dispatch after the deadline takes a
+**lease** on the profile - `probe_task_id` and `probe_until` columns on the same row, claimed by one guarded UPDATE inside
+`BEGIN IMMEDIATE`, so two processes cannot both win it - and every other dispatch is refused with the instant the lease is
+forfeit instead of a deadline that has passed. A probe that succeeds (`done`) deletes the row and admission is unconditional
+again; a probe that fails with a capacity failure clears the lease and the cooldown written beside it extends the window,
+so the other deferred Tasks wait for the new deadline; a probe that ends any other way clears only the lease, and the next
+dispatch probes. The lease is five minutes (`PROBE_LEASE_MS`), which is longer than a measured attempt (15-34 s) and equal
+to the longest horizon the scheduler waits before looking at a Task again, so a process that takes the lease and dies is
+re-probed within one scheduling horizon. It is a constant, not a setting, and it is a lease rather than a lock precisely so
+that a crash can never close a profile for ever.
+
+Two properties hold the state together. The cooldown is written **inside the transaction that records the failure**
+(`store.settle`), so a crash cannot leave a failed Task behind a profile the breaker still believes is open, and a replayed
+settle is answered by its receipt and never extends a deadline it already set; the row is the smaller of the two facts, so a
+savepoint keeps a cooldown that cannot be written from costing the failure record. And the profile that is **cooled** is
+resolved exactly as the profile admission **refused** it - the Task's own pin first, its Blueprint's second - so a Task whose
+profile comes from its Blueprint is skipped and cooled on the same name. A replayed `create_task` call is the create it
+already made: it answers with that Task even if the profile has cooled since, because a breaker refuses new work and never
+denies an answer the tool already gave.
+
+Clearing one is supported: `DELETE FROM profile_health` (or `store.profiles.clear(profileId)`) restores admission
+immediately, the table is new, nothing else reads it, and rollback is a code rollback. Deleting a row is not a repair of a
+Task - it never rewrites one.
+
+Not implemented, and not implied by the above: cross-model fallback (another model or profile after the budget is spent,
+and the breaker never substitutes one), wake-on-reset for an exhausted quota (the cooldown is a timer, not a subscription),
+live auth or limits changes, and operator profile ordering. Each needs its own decision about where an attempt is charged
+and what the owner is told.
 
 ### Rollout and reversal
 
@@ -264,10 +335,17 @@ decision about where an attempt is charged and what the owner is told.
   stay for a later re-enable. Deleting the six `task*` tables removes the ledger; queued Tasks are then lost, so drain or
   cancel them first.
 - The failure category and the roll-up are additive in the same way: `task_ledger.failure_code` and `task_ledger.rollup`
-  are added in place on the next start, and nothing new is written to `task_events` at all. A previous build reads neither
+  are added in place on the next start, and neither writes a new `task_events` kind. A previous build reads neither
   column, and a rollback leaves both inert - there is no new event kind for its notice query to pick up.
   The codes start at this build; there is no backfill, because inferring one from a sentence is exactly what the column
   exists to stop.
+- The breaker is additive too: `profile_health` is a new `CREATE TABLE IF NOT EXISTS` beside the ledger, with one row per
+  cooling profile and no Task column changed; the probe lease's two columns (`probe_task_id`, `probe_until`) are added in
+  place on an existing table, so a database written before the half-open state gains them on the next start. A previous
+  build ignores the whole table and admits exactly as it did (its behaviour is the pre-breaker behaviour, which is the
+  rollback). It is cleared automatically when a cooldown expires - and by a successful probe at expiry - and
+  `DELETE FROM profile_health` clears it by hand. Every skip it causes is one `task_events` row of kind `profile`, so the
+  first week of a rollout can be read as *how many dispatches the breaker saved* without any new query language.
 - The Tasks view is additive. The legacy Sessions view and `/api/sessions` are unchanged, so old work sessions stay
   readable even though they are not Tasks.
 

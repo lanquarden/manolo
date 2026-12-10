@@ -15,8 +15,10 @@ import { createAssistantMessageEventStream, isRetryableAssistantError } from '@e
 // instead of earning the second one that would have answered.
 //
 // So this module adds one classification pass at the model boundary and nothing else: it never sleeps, counts, or
-// re-requests anything, and it only ever *annotates* a message that pi-ai's classifier already refuses, so the attempt
-// stays inside Pi's budget instead of multiplying it. A failure that stays unrecognized is left alone.
+// re-requests anything. It annotates a terminal message in the *direction* that layer's classifier reads, and only that
+// message's own text - a dropped stream the list cannot know is annotated so Pi retries it, and a confirmed capacity
+// failure is annotated so Pi does not (`TERMINAL_CAPACITY_MARKER`, below). Everything else is left exactly as the provider
+// sent it, and a failure that stays unrecognized stays unrecognized.
 //
 // The policy Pi applies to a failed generation. Written out rather than left to the library default, so that a
 // dependency bump cannot silently change how long a Task waits before it fails; Pi doubles `baseDelayMs` per attempt and
@@ -42,6 +44,17 @@ const INTERRUPTED_STREAM = [
 // rather than read as a confirmed exhausted amount it does not name.
 const EXHAUSTED_QUOTA = /insufficient_quota|quota exceeded|out of budget|exceeded your current quota|usage limit reached|GoUsageLimitError|FreeUsageLimitError|available balance/i;
 
+// A gateway saying *this model is in a cooldown*: the model proxy's own state, rather than an account's exhausted
+// allowance. It is the same admission decision as an exhausted quota and is deliberately not the same kind, because the
+// two name different remedies and a reader of the ledger should be able to tell them apart - one is bought, the other waits.
+//
+// The wording is matched narrowly and on purpose. A bare `429 Too Many Requests` with a `Retry-After` stays `transient`
+// (see above) and "the model is at capacity" stays transient too: those are load, they clear in seconds, and Pi's own
+// backoff already covers them. What is matched here is a state the provider has already placed the profile in and
+// already said when it ends - measured in this deployment as three `429 model_cooldown` failures in a row on one
+// profile (2 s and 18 s apart), where every attempt inside the window was wasted and the next dispatch would have been too.
+const PROFILE_COOLDOWN = /model[_ -]?cooldown|profile[_ -]?cooldown|\bmodel is in cooldown\b|\bcooling down until\b|\bcooldown (?:until|ends?|resets?)\b/i;
+
 // A failure that repeating cannot change: credentials, configuration, or a request the provider will refuse again.
 const PERMANENT = /invalid api key|incorrect api key|unauthorized|authentication|permission denied|forbidden|model_not_found|does not exist|context (?:length|window)|too many tokens|content_filter/i;
 
@@ -52,15 +65,25 @@ const PERMANENT = /invalid api key|incorrect api key|unauthorized|authentication
  *   short `Retry-After` is evidence of load, not of an exhausted allowance, and Pi's own backoff (2s/4s/8s) already
  *   waits longer than any throttle window it would be told to respect.
  * - `quota_exhausted`: the account's allowance is confirmed gone until it resets. Not attempted.
+ * - `capacity_cooldown`: the provider has put this model (and so this profile) in a cooldown, and usually said when it
+ *   ends. The kind exists for the *next admission*, not for this one: the message is marked terminal for the layer that
+ *   owns the retry (`TERMINAL_CAPACITY_MARKER`), so the submission spends none of its budget inside a window the provider
+ *   has already closed, and the profile is skipped until it clears (`src/profile-health.mjs`) instead of being handed the
+ *   next Task's dispatch.
  * - `permanent`: credentials, configuration, or a refused request. Not attempted.
  * - `unknown`: not recognized, so no claim about quota or transience is made and nothing is repeated.
  *
  * `recognizedBy` says who classified it: `pi-ai` when its own list already did, `manolo` when the gateway wording above
- * did. Only the second case needs the message annotated for Pi to retry it.
+ * did. Only the second case is a message Pi has to be *told* about, in one direction or the other.
  */
 export function classifyGenerationFailure(errorMessage) {
   const text = typeof errorMessage === 'string' ? errorMessage : '';
   if (!text.trim()) return { kind: 'unknown', retryable: false };
+  // The provider's own cooldown wording is tested before the generic exhaustion list, and not the other way round: a
+  // message that names a cooldown time says the *model* is closed until then, which is a narrower fact than "a quota
+  // number was mentioned", and it is the fact the remedy follows from (wait, rather than buy). It is also what keeps the
+  // terminal marker below (`TERMINAL_CAPACITY_MARKER`) from turning the kind it is appended to into a different one.
+  if (PROFILE_COOLDOWN.test(text)) return { kind: 'capacity_cooldown', retryable: false };
   if (EXHAUSTED_QUOTA.test(text)) return { kind: 'quota_exhausted', retryable: false };
   if (PERMANENT.test(text)) return { kind: 'permanent', retryable: false };
   if (isRetryableAssistantError({ stopReason: 'error', errorMessage: text })) {
@@ -81,6 +104,43 @@ export function retryableInterruptionMessage(message) {
   const classification = classifyGenerationFailure(message.errorMessage);
   if (!classification.retryable || classification.recognizedBy !== 'manolo') return message;
   message.errorMessage = `${RETRYABLE_INTERRUPTION}: ${message.errorMessage}`;
+  return message;
+}
+
+/**
+ * The marker manolo appends to a confirmed capacity failure so the *durable* layer stops retrying it, and why it is a
+ * marker at all.
+ *
+ * The retry is not decided in this repository. `pi-durable`'s generation task decides it in one expression -
+ * `@earendil-works/pi-durable/dist/harness/generation.js`: `retry = message.stopReason === "error" &&
+ * isRetryableAssistantError(message) && policy.enabled && attempt <= policy.maxRetries` - and the only thing it consults is
+ * `isRetryableAssistantError` from `pi-ai` (`dist/utils/retry.js`), which is two text patterns over `errorMessage`. There is
+ * no veto hook, no error-code field, and no settings value this repository can set for one message: the message text is the
+ * one input both layers read. So the repo makes the terminal message the shape that layer already refuses.
+ *
+ * `quota exceeded` is pi-ai's own generic word for an exhausted amount (its comment: "Generic quota/budget/billing
+ * exhaustion"), and it is checked *before* its retryable patterns, which is what makes it win over the `429` in the
+ * provider's sentence. The marker is labelled as manolo's and states the consequence, so the sentence a reader of the Task
+ * sees still leads with the provider's own words and then explains why nothing was repeated. The classification is
+ * unaffected by the marker: the provider-cooldown wording is tested first (`classifyGenerationFailure`), so the kind stays
+ * `capacity_cooldown`, its deadline is still parsed from the provider's own instant, and the profile is still cooled.
+ *
+ * Marking a message is one-way and idempotent, and only ever applied to a message pi-ai would retry *and* this module calls
+ * a cooling kind - an exhausted quota pi-ai already refuses, a throttle that is load, and an unrecognized failure are all
+ * left exactly as the provider sent them.
+ */
+export const TERMINAL_CAPACITY_MARKER = '[manolo capacity_cooldown: quota exceeded; not retried before the named reset]';
+
+/**
+ * The terminal message the durable layer classifies, for a confirmed capacity failure it would otherwise retry. Unchanged
+ * for everything else, and for a message that already carries the marker.
+ */
+export function terminalCapacityMessage(message) {
+  if (message?.stopReason !== 'error' || typeof message.errorMessage !== 'string') return message;
+  if (message.errorMessage.includes(TERMINAL_CAPACITY_MARKER)) return message;
+  if (!coolsProfile(classifyGenerationFailure(message.errorMessage).kind)) return message;
+  if (!isRetryableAssistantError({ stopReason: 'error', errorMessage: message.errorMessage })) return message;
+  message.errorMessage = `${message.errorMessage} ${TERMINAL_CAPACITY_MARKER}`;
   return message;
 }
 
@@ -109,7 +169,7 @@ function classifiedStream(source, model) {
     try {
       for await (const event of source) {
         if (event.type === 'error') {
-          terminal = retryableInterruptionMessage(event.error);
+          terminal = terminalCapacityMessage(retryableInterruptionMessage(event.error));
         } else if (event.type === 'done') {
           terminal = event.message;
         }
@@ -123,6 +183,66 @@ function classifiedStream(source, model) {
     }
   })();
   return target;
+}
+
+/**
+ * The two kinds whose remedy is a profile cooldown: a confirmed exhausted allowance and the provider's own cooldown. Both
+ * fail the generation on the spot - the message is made terminal for the layer that owns the retry when that layer would
+ * otherwise retry it - and what they share is the *admission* consequence: the profile is skipped until its deadline.
+ */
+export const COOLING_KINDS = Object.freeze(['quota_exhausted', 'capacity_cooldown']);
+export const coolsProfile = kind => COOLING_KINDS.includes(kind);
+
+/**
+ * How long a profile is skipped after a confirmed capacity failure that named no time, and the ceiling any cooldown is
+ * clamped to. Thirty minutes is the shortest window the measured burst fits: nine of sixteen quota failures landed within
+ * an hour of an earlier one, ten died in 15-34 s, and the next attempt after the burst succeeded. The ceiling exists
+ * because `cooling_until` is a number written by one process and read by another: a clock that jumped, a pasted
+ * millisecond value or a mis-scaled seconds value must cost at most one hour of one profile, never admission.
+ */
+export const QUOTA_COOLDOWN_MS = 30 * 60_000;
+export const MAX_QUOTA_COOLDOWN_MS = 60 * 60_000;
+// The other end of the same clamp. A confirmed exhaustion is never a sub-minute state: the failures it is read from took
+// 15-34 s to die, so a cooldown shorter than a minute would re-admit the very next dispatch into the same closed window.
+// It is the floor for a *stated* reset too, because the `Retry-After` such a message carries is throttle wording, not a
+// reset, and it must not turn a confirmed exhaustion into one more attempt.
+export const MIN_QUOTA_COOLDOWN_MS = 60_000;
+
+/**
+ * The instant a failure text names, if it names one: an ISO 8601 timestamp, a `reset`/`retry after` in seconds, or an
+ * integer epoch in seconds or milliseconds. `undefined` when the text names nothing usable, so the caller falls back to
+ * `QUOTA_COOLDOWN_MS` instead of inventing a deadline from an unrelated number.
+ */
+export function cooldownUntilFrom(errorMessage, now = Date.now()) {
+  const text = typeof errorMessage === 'string' ? errorMessage : '';
+  if (!text.trim()) return undefined;
+  const iso = /\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d{1,3})?Z)\b/.exec(text);
+  if (iso) {
+    const parsed = Date.parse(iso[1]);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  const after = /retry[ _-]?after[:\s]+(\d{1,6})\s*(?:s|sec|secs|seconds)?\b/i.exec(text);
+  if (after) {
+    const seconds = Number(after[1]);
+    if (Number.isSafeInteger(seconds) && seconds > 0) return now + seconds * 1_000;
+  }
+  const epoch = /\b(?:reset|resets|resetting|until)(?:\s+(?:at|time|on))?[:\s]+(\d{10,13})\b/i.exec(text);
+  if (epoch) {
+    const value = Number(epoch[1]);
+    if (Number.isFinite(value) && value > 0) return epoch[1].length <= 10 ? value * 1_000 : value;
+  }
+  return undefined;
+}
+
+/**
+ * How long to skip a profile for one confirmed capacity failure: the instant the provider named when it named a usable
+ * one, the standing default when it named nothing, and never less than `MIN_QUOTA_COOLDOWN_MS`. The upper clamp is the
+ * ledger's, applied on write and on read (`src/profile-health.mjs`), because a value that is too *long* is the one that
+ * can stop admission.
+ */
+export function cooldownUntil(errorMessage, now = Date.now()) {
+  const named = cooldownUntilFrom(errorMessage, now);
+  return Math.max(named === undefined ? now + QUOTA_COOLDOWN_MS : named, now + MIN_QUOTA_COOLDOWN_MS);
 }
 
 /**

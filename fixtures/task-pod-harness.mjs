@@ -55,7 +55,12 @@ export async function createTaskPod(t, {
   // The Blueprint catalog the way the worker passes it: readers, so a test can publish or drop a Blueprint between two tool
   // calls exactly as an owner's publish or a local bundle does. A plain Map is accepted in the same slot - `live()` unwraps
   // either - which is how the lifecycle tests pin an id the catalog does not define, and `installTasks` defaults it.
-  blueprints, profiles, blueprintReason,
+  blueprints, blueprintReason,
+  // The catalog and the named model profiles the pod resolves a pinned assignment against. Empty by default, which is what a
+  // pod that pins nothing needs; a test that dispatches an assignment pinned to a profile supplies the profile and the
+  // `getModel` catalog a real worker would answer with, so the resolution under test is the pod's own and not a stub.
+  models,
+  profiles = new Map(),
 } = {}) {
   const dir = ledger === 'file' ? await mkdtemp(join(tmpdir(), 'manolo-task-pod-')) : undefined;
   const path = dir ? join(dir, 'tasks.sqlite') : ':memory:';
@@ -209,9 +214,8 @@ export async function createTaskPod(t, {
   function open() {
     store = openTaskStore(ledger === 'file' ? new DatabaseSync(path) : new DatabaseSync(':memory:'));
     tasks = installTasks(createRegistry(), {
-      store, cfg: { agentId: 'agent' }, redact, now: () => clock.now, Turns, parentEvents,
+      store, cfg: { agentId: 'agent' }, redact, now: () => clock.now, Turns, parentEvents, models, profiles,
       ...(blueprints !== undefined && { blueprints }),
-      ...(profiles !== undefined && { profiles }),
       ...(blueprintReason !== undefined && { blueprintReason }),
       scopeOfTurn: () => ({ owner: 'owner', scope }),
       scopeOfOwner: owner => ({ owner, scope }),

@@ -12,6 +12,8 @@ import { INBOX_TOPIC, TASKS_TOPIC, WORKER_WORKSPACE_TOPICS } from './worker-work
 import { bindRevisionPublisher, openRevisions } from './workspace-revisions.mjs';
 import { createChildWaits } from './task-wait.mjs';
 import { MAX_PENDING_STEERS, MAX_STEER_TEXT, MAX_STEERS_PER_MINUTE, steerSource } from './task-steer.mjs';
+import { withSavepoint } from './sqlite.mjs';
+import { createProfileHealth } from './profile-health.mjs';
 import {
   TASK_STATUSES, MAX_TASK_TITLE as MAX_TITLE, MAX_TASK_INPUT as MAX_INPUT,
   MAX_TASK_NOTE as MAX_NOTE, MAX_TASK_SUMMARY as MAX_SUMMARY, MAX_TASK_LIST as MAX_LIST,
@@ -187,7 +189,7 @@ function detailView(row, items, progress, now) {
   };
 }
 
-export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_ACTIVE_CHILDREN } = {}) {
+export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_ACTIVE_CHILDREN, quotaCooldownMs } = {}) {
   // The fan-out cap is a boundary's setting, not a Task's: one number for this pod, read here once so a create cannot see a
   // different one halfway through. A value that is not a positive integer is a wiring error and stops the open, rather than
   // silently becoming a cap nobody expects.
@@ -990,7 +992,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     return writeRollupRow.run(JSON.stringify(recorded), task.id).changes === 1 ? recorded : undefined;
   }
 
-  function settleIn({ taskId, executionId, outcome, summary, deliveredItems = [], key, submissionId, now, settledBy, failureCode }) {
+  function settleIn({ taskId, executionId, outcome, summary, deliveredItems = [], key, submissionId, now, settledBy, failureCode, cooldown, probe }) {
     const task = row.get(taskId);
     // Delivery is recorded only from the child's own durable receipt for that item. A settle can land while the answer is
     // still queued, so the settle alone proves nothing about delivery; the outcome is recorded either way, and the two
@@ -1064,6 +1066,21 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     // A parent that failed leaves the work it started behind, so it records what it left: in this same transaction, and only
     // when it has children. Nothing is cancelled and nothing is re-driven.
     if (outcome === 'failed') writeRollup(fencedTask, 'failed');
+    // The cooldown a confirmed capacity failure implies is written in the *same* transaction as the failure it came from: one
+    // commit, so a crash cannot leave a failed Task behind a profile the breaker still believes is open, and a replayed
+    // settle (answered by its receipt above) cannot extend a deadline it already set. The cooldown is the smaller fact of the
+    // two, so it is written inside a savepoint: a table somebody dropped or a value nobody can store costs the cooldown and
+    // never the Task's own failure record.
+    if (outcome === 'failed' && cooldown) {
+      withSavepoint(db, 'profile_cooldown', () => profiles.recordWithinTransaction({ ...cooldown, now }));
+    }
+    // And the answer of the one probe this Task held, if it held one: a `done` Task closes the profile's window for
+    // everybody, and any other outcome hands the single probe on so the breaker cannot stay half-open with nobody probing
+    // it. It is guarded by the holder inside `profile_health`, so a lease this Task lost to expiry is not its to release.
+    // Same savepoint rule as the cooldown: a probe bookkeeping miss may never cost the Task's own outcome.
+    if (probe) {
+      withSavepoint(db, 'profile_probe', () => profiles.settleProbeWithinTransaction({ profileId: probe, taskId, outcome, now }));
+    }
     // The terminal outcome moves the Task from Active to History and the counts with it; an item this settle proved was
     // delivered moves the Inbox too. A replayed settle returned its receipt above, so it never reaches this line.
     publisher.bump(fencedTask.owner, deliveredItems.length > 0 ? [TASKS_TOPIC, INBOX_TOPIC] : TASKS_TOPIC);
@@ -1241,9 +1258,16 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     if (held.size === 0) carrying.delete(taskId);
   };
 
+  // Which model profiles are cooling down, and until when (the quota circuit breaker's state). It sits beside the
+  // ledger rather than inside a Task row because the fact is one per *profile*, shared by every Task that would use
+  // it: a failure one worker observed skips the next dispatch from any worker. Nothing here changes a Task status -
+  // an admission a cooldown refuses is a recoverable block like any other, recorded on the Task's own row.
+  const profiles = createProfileHealth({ db, ...(quotaCooldownMs !== undefined && { cooldownMs: quotaCooldownMs }) });
+
   return {
     db,
     waits,
+    profiles,
     parentEvents,
     // The fan-out cap this store enforces, so the tool that can refuse a create names the same number the ledger applied.
     maxActiveChildren,
@@ -1413,6 +1437,19 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         if (key) remember(key, id, 'create', view, now);
         return view;
       });
+    },
+
+    // The create a replayed tool call already made. A model tool marked `replay: 'safe'` runs again after a restart with the
+    // same arguments under the same operation key, and that rerun is the *same* create - so a caller that refuses a new one
+    // (the quota breaker's own admission check) must be able to see that this key already has an answer, instead of refusing
+    // to repeat the answer it gave. The lineage rules are `create`'s own: a key is one kind, and one parent session.
+    replayedCreate(key, parentSessionId) {
+      if (typeof key !== 'string' || key.length === 0) return undefined;
+      const stored = operation.get(key);
+      if (!stored || stored.kind !== 'create') return undefined;
+      const recorded = JSON.parse(stored.receipt);
+      if (sessionIdentity(recorded.parentSessionId) !== sessionIdentity(parentSessionId)) return undefined;
+      return recorded;
     },
 
     // The Orchestrator's own read. The web view uses active() and history() so terminal traffic can never crowd out
@@ -1789,7 +1826,12 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     // has ended is withdrawn - its identity cleared, which refuses any settlement still in flight from it, and the intent
     // re-opened so the same execution is continued after the backoff - while a temporary condition on a live submission is
     // only recorded, leaving that submission the authority to finish.
-    block({ taskId, executionId, reason, now = Date.now(), retryAfterMs = 60_000, withdraw = false, expectedSubmissionId }) {
+    //
+    // `eventKind` names the one event a *new* reason writes. It is `blocked` unless the caller is saying something the
+    // ledger wants counted separately: the quota breaker passes `profile`, so "dispatches skipped because a profile was
+    // cooling" is one `SELECT count(*) FROM task_events WHERE kind='profile'`. A repeated reason still writes nothing, so a
+    // cooldown that spans many ticks is one event and not one per tick.
+    block({ taskId, executionId, reason, now = Date.now(), retryAfterMs = 60_000, withdraw = false, expectedSubmissionId, eventKind = 'blocked' }) {
       return transaction(() => {
         const task = row.get(taskId);
         if (!task || task.status !== 'running' || task.execution_id !== executionId || task.finish_accepted_at ||
@@ -1803,7 +1845,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
           claim_expires=CASE WHEN ? THEN NULL ELSE claim_expires END, updated_at=? WHERE id=?`)
           .run(plain(reason, MAX_NOTE), withdraw ? 1 : 0, now + backoff, withdraw ? 1 : 0, withdraw ? 1 : 0, withdraw ? 1 : 0,
             withdraw ? 1 : 0, iso(now), taskId);
-        if (first) addEvent.run(taskId, task.scope, 'blocked', `Task “${task.title}” is blocked: ${plain(reason, MAX_NOTE)}`, iso(now));
+        if (first) addEvent.run(taskId, task.scope, eventKind, `Task “${task.title}” is blocked: ${plain(reason, MAX_NOTE)}`, iso(now));
         // A block the owner can read is a visible change; repeating the same reason only moves a local retry horizon (the
         // scheduler's own bookkeeping) and is not announced, so a retrying block cannot become a per-tick frame.
         if (first || withdraw) publisher.bump(task.owner, TASKS_TOPIC);
@@ -2122,8 +2164,8 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       });
     },
 
-    settle({ taskId, executionId, outcome, summary, deliveredItems = [], key, submissionId, now = Date.now(), failureCode }) {
-      return transaction(() => settleIn({ taskId, executionId, outcome, summary, deliveredItems, key, submissionId, now, failureCode }));
+    settle({ taskId, executionId, outcome, summary, deliveredItems = [], key, submissionId, now = Date.now(), failureCode, cooldown, probe }) {
+      return transaction(() => settleIn({ taskId, executionId, outcome, summary, deliveredItems, key, submissionId, now, failureCode, cooldown, probe }));
     },
 
     // A response is the one authoritative transition from waiting to eligible. It closes the item, queues the SAME Task
