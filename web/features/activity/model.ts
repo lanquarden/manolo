@@ -13,7 +13,9 @@
 //   - what a thinking trace may claim: the newest characters of the *live* reasoning and nothing else. The label says which
 //     transcript it is missing from, and the retained text has a fixed budget applied to what is rendered, so a long run
 //     cannot grow the DOM;
-//   - what the right-aligned usage may claim. A call count and a total time come from the tools the projection carries. A
+//   - what the right-aligned usage may claim. A call count and a total time come from the tools the projection carries, and
+//     the count is the turn's own: calls a cap removed from the retained list are carried as a number, so the count and the
+//     list's "not shown" line describe the same turn instead of the size of what survived the cap. A
 //     token count comes only from the aggregate the worker recorded for this turn when it settled - input and output, both
 //     or neither; when the turn reported none, the tokens are left out rather than guessed. Nothing here invents a number to
 //     fill the line.
@@ -78,8 +80,9 @@ export type ActivityView = {
   // A thinking tail is prose rather than output lines: the component shows its newest lines, scrolled to the end.
   thinking?: ActivityThinking;
   rows: ActivityRow[];
-  // Rows the list had to drop to stay within MAX_RETAINED_TOOLS. Reported rather than silent: the list says how many of the
-  // turn's earlier calls it is not showing.
+  // Calls of this turn the list is not showing, either because an earlier round was already capped or because this render's
+  // own cap removed rows. Reported rather than silent: the list says how many of the turn's earlier calls it is not showing,
+  // and the usage count still counts them.
   droppedRows?: number;
   // A settled turn has nothing running any more, so its folded line carries no second line.
   settled: boolean;
@@ -158,18 +161,24 @@ export function totalDuration(tools: readonly Tool[]): number | undefined {
   return recorded ? total : undefined;
 }
 
-export function callCount(tools: readonly Tool[]): string | undefined {
-  if (!tools.length) return undefined;
-  return `${tools.length} call${tools.length === 1 ? "" : "s"}`;
+// `dropped` is the number of calls an earlier cap already removed from the list handed in: the count is the turn's own, not
+// the length of what is left of it. A capped list that reported its own length would undercount the turn without saying so.
+export function callCount(tools: readonly Tool[], dropped = 0): string | undefined {
+  const total = tools.length + Math.max(0, dropped);
+  if (!total) return undefined;
+  return `${total} call${total === 1 ? "" : "s"}`;
 }
 
 // The right-aligned usage, in one place, so the overview and a row cannot drift apart.
-export function usageOf(tools: readonly Tool[], options: { tokens?: { input: number; output: number }; runningTool?: Tool } = {}): ActivityUsage {
-  const { tokens, runningTool } = options;
+export function usageOf(
+  tools: readonly Tool[],
+  options: { tokens?: { input: number; output: number }; runningTool?: Tool; dropped?: number } = {},
+): ActivityUsage {
+  const { tokens, runningTool, dropped = 0 } = options;
   const settledTime = runningTool === undefined ? formatDuration(totalDuration(tools)) : undefined;
   const compact = (value: number) => value >= 1e6 ? `${(value / 1e6).toFixed(1)}M` : value >= 1e3 ? `${(value / 1e3).toFixed(1)}k` : String(value);
   return {
-    ...(callCount(tools) !== undefined && { count: callCount(tools) }),
+    ...(callCount(tools, dropped) !== undefined && { count: callCount(tools, dropped) }),
     ...(tokens && { tokens: `↑${compact(tokens.input)} ↓${compact(tokens.output)}` }),
     ...(runningTool !== undefined
       ? { ticking: true, ...(runningTool.startedAt !== undefined && { startedAt: runningTool.startedAt }) }
@@ -207,6 +216,10 @@ export function rowsFromTools(tools: readonly Tool[], options: { running?: boole
 export type ToolHistory = {
   priorTools?: Tool[];
   lastRound?: Tool[];
+  // How many calls the retained list has already dropped to stay within MAX_RETAINED_TOOLS. It is carried forward rather than
+  // recomputed, because the list it was dropped from is gone: the view still has to say how many of the turn's calls it is
+  // not showing, and the usage still has to count them.
+  dropped?: number;
 };
 
 // The rounds this screen has already seen, and the one that finished last.
@@ -224,12 +237,16 @@ export function nextToolHistory(input: {
   lastRound?: readonly Tool[];
   previousLive?: Live;
   nextLive?: Live;
+  // The count a previous result of this fold carried, so the cap's removals accumulate rather than reset.
+  dropped?: number;
 }): ToolHistory {
   const { previousLive, nextLive } = input;
   const prior = input.priorTools ? [...input.priorTools] : [];
+  const dropped = Math.max(0, input.dropped ?? 0);
   const kept: ToolHistory = {
     ...(prior.length > 0 && { priorTools: prior }),
     ...(input.lastRound && input.lastRound.length > 0 && { lastRound: [...input.lastRound] }),
+    ...(dropped > 0 && { dropped }),
   };
   const previous = previousLive?.tools ?? [];
   if (!previous.length) return kept;
@@ -240,9 +257,15 @@ export function nextToolHistory(input: {
   if (next.length > 0 && nextTurns === previousTurns) return kept;
   // The round cleared: the next generation started, or the relay now projects no live round. Keep it, and keep its word.
   if (next.length === 0 || nextTurns > previousTurns) {
+    // The cap is on the retained list, and what it removes is counted here: `dropped` accumulates across rounds, so five rounds
+    // of 60 calls read as 300 calls with 100 not shown rather than as the 200 that survived the cap.
+    const combined = [...prior, ...previous];
+    const bounded = combined.slice(-MAX_RETAINED_TOOLS);
+    const droppedNow = dropped + (combined.length - bounded.length);
     return {
-      priorTools: [...prior, ...previous].slice(-MAX_RETAINED_TOOLS),
+      priorTools: bounded,
       lastRound: previous.slice(-MAX_RETAINED_TOOLS),
+      ...(droppedNow > 0 && { dropped: droppedNow }),
     };
   }
   // A snapshot that went backwards is not evidence of a new round: keep what was already read.
@@ -254,6 +277,7 @@ export function nextPriorTools(input: {
   priorTools?: readonly Tool[];
   previousLive?: Live;
   nextLive?: Live;
+  dropped?: number;
 }): Tool[] | undefined {
   return nextToolHistory(input).priorTools;
 }
@@ -304,21 +328,25 @@ export type ActivityInput = {
   activity?: "queued" | "running";
   live?: Live;
   tools?: readonly Tool[];
-  // Calls of rounds this screen already watched, and the round that finished last.
+  // Calls of rounds this screen already watched, the round that finished last, and how many earlier calls the retained list
+  // already dropped (carried from `nextToolHistory`).
   priorTools?: readonly Tool[];
   lastRound?: readonly Tool[];
+  droppedTools?: number;
   tokens?: { input: number; output: number };
 };
 
 // The one fold: how a turn's or Task's projection becomes the line and its flat list.
-export function foldActivity({ status, activity, live, tools, priorTools, lastRound, tokens }: ActivityInput): ActivityView {
+export function foldActivity({ status, activity, live, tools, priorTools, lastRound, droppedTools, tokens }: ActivityInput): ActivityView {
   const pending = status === "pending";
   const settledTools = tools ?? [];
   const prior = priorTools ?? [];
   const current = pending ? live?.tools ?? [] : [];
   const listed = pending ? [...prior, ...current] : [...settledTools];
   const running = current.find((tool) => tool.status === "running");
-  const usage = usageOf(listed, { tokens, ...(running !== undefined && { runningTool: running }) });
+  // A settled turn carries its whole transcript, so a drop from the retained rounds applies only while it is still running.
+  const carried = pending ? Math.max(0, droppedTools ?? 0) : 0;
+  const usage = usageOf(listed, { tokens, ...(carried > 0 && { dropped: carried }), ...(running !== undefined && { runningTool: running }) });
 
   // The rendered list is bounded, and the bound is on what is rendered rather than on either input: 200 retained calls plus
   // a 24-call round is 224 rows, which is the number a page would hold. The newest rows are the ones kept - the current round
@@ -328,7 +356,9 @@ export function foldActivity({ status, activity, live, tools, priorTools, lastRo
     ? [...rowsFromTools(prior, { running: false }), ...rowsFromTools(current, { running: true, offset: prior.length })]
     : rowsFromTools(settledTools, { running: false });
   const rows = allRows.slice(-MAX_RETAINED_TOOLS);
-  const droppedRows = allRows.length - rows.length;
+  // What the list is not showing is the calls the retained rounds already lost to their own cap, plus whatever this render's
+  // cap removed. Reporting only the second number would claim a 300-call turn was 260 calls with 60 missing.
+  const droppedRows = carried + (allRows.length - rows.length);
   const bounded = droppedRows > 0 ? { droppedRows } : {};
 
   if (!pending) {

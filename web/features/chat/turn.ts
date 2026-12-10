@@ -27,6 +27,9 @@ export type Turn = {
   // round would vanish the moment the model starts again; keeping them here is what lets the Chat status line list every
   // call of the turn in one flat list, in start order.
   priorTools?: Tool[];
+  // How many earlier calls the retained list already dropped to stay within MAX_RETAINED_TOOLS. Carried so the line keeps
+  // counting the turn's calls and says how many it is not showing, instead of reporting the size of what survived the cap.
+  droppedTools?: number;
   // The round that finished last, kept alone so the status line can go on saying what it did until the next activity
   // source (thinking or text) arrives: the moment the relay clears the round's tools is one state, not a fall back to a
   // bare "Running".
@@ -71,6 +74,7 @@ function pendingPatch(turn: Turn | undefined, next: { activity?: Turn["activity"
   const history = nextToolHistory({
     ...(turn?.priorTools !== undefined && { priorTools: turn.priorTools }),
     ...(turn?.lastRound !== undefined && { lastRound: turn.lastRound }),
+    ...(turn?.droppedTools !== undefined && { dropped: turn.droppedTools }),
     ...(turn?.live !== undefined && { previousLive: turn.live }),
     ...(next.live !== undefined && { nextLive: next.live }),
   });
@@ -83,6 +87,7 @@ function pendingPatch(turn: Turn | undefined, next: { activity?: Turn["activity"
     // that finished last, which the line keeps until the next source arrives.
     ...(history.priorTools && { priorTools: history.priorTools }),
     ...(history.lastRound && { lastRound: history.lastRound }),
+    ...(history.dropped !== undefined && { droppedTools: history.dropped }),
   };
 }
 
@@ -102,6 +107,7 @@ export function replyPatch(turn: Turn, result: TurnReply): TurnPatch {
       // The settled reply carries the turn's whole transcript, so the retained rounds are no longer needed.
       priorTools: undefined,
       lastRound: undefined,
+      droppedTools: undefined,
       note: undefined,
     };
   }
@@ -115,6 +121,7 @@ export function replyPatch(turn: Turn, result: TurnReply): TurnPatch {
       live: undefined,
       priorTools: undefined,
       lastRound: undefined,
+      droppedTools: undefined,
       note: undefined,
     };
   }

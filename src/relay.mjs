@@ -717,9 +717,11 @@ function relayTaskDetail(payload) {
   const transcript = Array.isArray(payload.transcript) ? relayConversation(payload.transcript) : [];
   const live = task.status === 'running' ? relayLive(payload.live) : undefined;
   // A live projection can be more than a tool round: between generations it carries the streaming reasoning or text, which
-  // is exactly the gap the Task detail used to show as nothing. Bound to the same fields the Chat route serves.
+  // is exactly the gap the Task detail used to show as nothing. A retry is one of those fields - the first generation can be
+  // rate-limited before it streams anything - so it crosses here like the Chat route's own live, or the Task detail could
+  // never say it is waiting on one. Bound to the same fields the Chat route serves.
   return { task, ...(transcript.length > 0 && { transcript }),
-    ...(live && (live.tools?.length || live.thinking || live.text) && { live }) };
+    ...(live && (live.tools?.length || live.thinking || live.text || live.retry) && { live }) };
 }
 
 function relayTaskTranscript(payload) {

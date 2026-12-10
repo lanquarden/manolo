@@ -46,16 +46,24 @@ function outputTail(output: string | undefined): string | undefined {
 // The rounds this pane has already been shown, and the one that finished last, derived in the render that first sees a new
 // poll. The detail read replaces the whole projection, so the round it drops between generations has to be kept here or the
 // line would lose the result it was just showing. The comparison is on the projection object, which every read replaces.
-function useRetainedHistory(live: Live | undefined): ToolHistory {
-  const [seen, setSeen] = useState<ToolHistory & { live?: Live }>({});
+// Keyed on the Task's own id as well: this pane is reused when the panel switches Tasks, and another Task's retained rounds
+// are not this one's history.
+function useRetainedHistory(taskId: string, live: Live | undefined): ToolHistory {
+  const [seen, setSeen] = useState<ToolHistory & { taskId?: string; live?: Live }>({});
+  if (seen.taskId !== taskId) {
+    const reset: ToolHistory & { taskId: string; live?: Live } = { taskId, ...(live !== undefined && { live }) };
+    setSeen(reset);
+    return reset;
+  }
   if (seen.live !== live) {
     const history = nextToolHistory({
       ...(seen.priorTools !== undefined && { priorTools: seen.priorTools }),
       ...(seen.lastRound !== undefined && { lastRound: seen.lastRound }),
+      ...(seen.dropped !== undefined && { dropped: seen.dropped }),
       ...(seen.live !== undefined && { previousLive: seen.live }),
       ...(live !== undefined && { nextLive: live }),
     });
-    const value = { live, ...history };
+    const value = { taskId, live, ...history };
     setSeen(value);
     return value;
   }
@@ -122,7 +130,7 @@ export function TaskExecution({
   }, [open, running, shown, task.id]);
 
   const liveTools = task.live?.tools ?? [];
-  const history = useRetainedHistory(task.live);
+  const history = useRetainedHistory(task.id, task.live);
   // The one progress line, fed by the same fold the Chat transcript uses. A terminal Task has nothing live to say: its
   // retained transcript below is the record. A running one shows the line as soon as there is anything to show - the
   // current round, or the round that just finished while the model thinks.
@@ -133,6 +141,7 @@ export function TaskExecution({
         ...(task.live !== undefined && { live: task.live }),
         ...(history.priorTools !== undefined && { priorTools: history.priorTools }),
         ...(history.lastRound !== undefined && { lastRound: history.lastRound }),
+        ...(history.dropped !== undefined && { droppedTools: history.dropped }),
       })
     : undefined;
   const transcript = state.status === "ready" ? state.transcript : undefined;

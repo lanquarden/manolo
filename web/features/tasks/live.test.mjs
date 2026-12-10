@@ -37,3 +37,14 @@ test('live reasoning and text are kept even between tool rounds, with no tool li
   assert.equal(detail(undefined).live, undefined);
   assert.equal(detail({ turns: 1, tools: [] }).live, undefined);
 });
+
+// A retry is a live field, and it can be the only one: a first generation that is rate-limited never streamed text, never
+// reasoned and never ran a tool, so a parser that keeps only those three drops the whole projection and the Task detail falls
+// back to "Running" while the provider is backing off. The relay forwards the sentence; this is the page keeping it.
+test('a retry alone is a live projection, and an empty one is not', () => {
+  const waiting = detail({ retry: 'Rate limited by the provider (429); retrying in 4s.', attempt: 1, turns: 0 });
+  assert.equal(waiting.live?.retry, 'Rate limited by the provider (429); retrying in 4s.');
+  assert.equal(waiting.live?.attempt, 1);
+  assert.equal(waiting.live?.tools, undefined);
+  assert.equal(detail({ retry: '' }).live, undefined);
+});
