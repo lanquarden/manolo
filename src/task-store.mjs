@@ -777,7 +777,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     return recorded;
   }
 
-  function settleIn({ taskId, executionId, outcome, summary, deliveredItems = [], key, submissionId, now, settledBy, failureCode, cooldown }) {
+  function settleIn({ taskId, executionId, outcome, summary, deliveredItems = [], key, submissionId, now, settledBy, failureCode, cooldown, probe }) {
     const task = row.get(taskId);
     // Delivery is recorded only from the child's own durable receipt for that item. A settle can land while the answer is
     // still queued, so the settle alone proves nothing about delivery; the outcome is recorded either way, and the two
@@ -854,6 +854,13 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     // never the Task's own failure record.
     if (outcome === 'failed' && cooldown) {
       withSavepoint(db, 'profile_cooldown', () => profiles.recordWithinTransaction({ ...cooldown, now }));
+    }
+    // And the answer of the one probe this Task held, if it held one: a `done` Task closes the profile's window for
+    // everybody, and any other outcome hands the single probe on so the breaker cannot stay half-open with nobody probing
+    // it. It is guarded by the holder inside `profile_health`, so a lease this Task lost to expiry is not its to release.
+    // Same savepoint rule as the cooldown: a probe bookkeeping miss may never cost the Task's own outcome.
+    if (probe) {
+      withSavepoint(db, 'profile_probe', () => profiles.settleProbeWithinTransaction({ profileId: probe, taskId, outcome, now }));
     }
     // The terminal outcome moves the Task from Active to History and the counts with it; an item this settle proved was
     // delivered moves the Inbox too. A replayed settle returned its receipt above, so it never reaches this line.
@@ -1724,8 +1731,8 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       });
     },
 
-    settle({ taskId, executionId, outcome, summary, deliveredItems = [], key, submissionId, now = Date.now(), failureCode, cooldown }) {
-      return transaction(() => settleIn({ taskId, executionId, outcome, summary, deliveredItems, key, submissionId, now, failureCode, cooldown }));
+    settle({ taskId, executionId, outcome, summary, deliveredItems = [], key, submissionId, now = Date.now(), failureCode, cooldown, probe }) {
+      return transaction(() => settleIn({ taskId, executionId, outcome, summary, deliveredItems, key, submissionId, now, failureCode, cooldown, probe }));
     },
 
     // A response is the one authoritative transition from waiting to eligible. It closes the item, queues the SAME Task

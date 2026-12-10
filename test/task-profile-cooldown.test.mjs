@@ -6,8 +6,9 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { test } from 'node:test';
-import { MAX_QUOTA_COOLDOWN_MS, MIN_QUOTA_COOLDOWN_MS, QUOTA_COOLDOWN_MS } from '../src/model-retry.mjs';
+import { MAX_QUOTA_COOLDOWN_MS, MIN_QUOTA_COOLDOWN_MS, QUOTA_COOLDOWN_MS, TERMINAL_CAPACITY_MARKER } from '../src/model-retry.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
+import { PROBE_LEASE_MS } from '../src/profile-health.mjs';
 import { installTasks } from '../src/task-tools.mjs';
 import { createTaskLoop } from '../src/task-loop.mjs';
 import { createWorkerModels } from '../src/worker-runtime.mjs';
@@ -248,6 +249,118 @@ test('the table is additive and idempotent, and a ledger written before it keeps
   } finally { twice.db.close(); }
 });
 
+// --- the half-open state: one probe at expiry -------------------------------------------------------------
+// The measured failure this group exists for: a deadline that simply expired admitted *every* deferred Task at once, so
+// three Tasks deferred on one profile produced three admissions in one tick. The lease is the fix, and these are the four
+// properties it has to have - one winner, a failed probe extending the window, a successful probe closing it, and a lease
+// whose holder died never wedging the breaker.
+
+test('an expired cooldown admits exactly one probe, and the lease defers the rest', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'manolo-cooldown-'));
+  const path = join(dir, 'tasks.sqlite');
+  // Two workers on one database: the claim is the ledger's, so two processes cannot both win it.
+  const a = openTaskStore(new DatabaseSync(path));
+  const b = openTaskStore(new DatabaseSync(path));
+  try {
+    const expires = T0 + 10 * 60_000;
+    a.profiles.cool({ profileId: PROFILE.id, until: expires, reason: 'probe', now: T0 });
+    // Inside the window nobody is admitted, probe or not.
+    assert.equal(a.profiles.admit(PROFILE.id, expires - 1, { holder: 'task-a' }).state, 'cooling');
+    // At the expiry instant both workers ask at once - the shape that used to admit everything.
+    const first = a.profiles.admit(PROFILE.id, expires, { holder: 'task-a' });
+    const second = b.profiles.admit(PROFILE.id, expires, { holder: 'task-b' });
+    assert.equal(first.state, 'probe', 'the first caller takes the one probe');
+    assert.equal(second.state, 'cooling', 'and the second is deferred, as it was before the deadline');
+    assert.equal(second.entry.probe.taskId, 'task-a', 'it waits on the probe that is actually in flight');
+    assert.equal(second.entry.until, expires + PROBE_LEASE_MS, 'and on that lease, not on a deadline that has passed');
+    assert.equal(second.entry.remainingMs, PROBE_LEASE_MS);
+    // Every later caller sees the same lease, through the read the create gate uses as well.
+    assert.equal(b.profiles.cooling(PROFILE.id, expires + 1_000).probe.taskId, 'task-a');
+    assert.equal(a.profiles.admit(PROFILE.id, expires + 1_000, { holder: 'task-c' }).state, 'cooling');
+
+    // A lease whose holder died is not a lock: past its expiry the next caller probes, and only that one.
+    const afterLease = expires + PROBE_LEASE_MS + 1;
+    assert.equal(a.profiles.admit(PROFILE.id, afterLease, { holder: 'task-c' }).state, 'probe');
+    assert.equal(b.profiles.admit(PROFILE.id, afterLease, { holder: 'task-d' }).state, 'cooling',
+      'the dead holder cost one lease, not the profile');
+    // A healthy profile - no row at all - is admitted without a lease and without a write.
+    assert.equal(b.profiles.admit(OTHER.id, afterLease, { holder: 'task-d' }).state, 'admitted');
+    assert.equal(cooldownRow(b, OTHER.id), undefined, 'admission of an uncooled profile writes nothing');
+  } finally {
+    a.db.close();
+    b.db.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a probe that fails extends the window, and its answer is only the holder\'s to give', () => {
+  const { store, close } = ledger();
+  try {
+    const expires = T0 + 10 * 60_000;
+    store.profiles.cool({ profileId: PROFILE.id, until: expires, reason: 'first', now: T0 });
+    assert.equal(store.profiles.admit(PROFILE.id, expires, { holder: 'task-a' }).state, 'probe');
+
+    // A Task that does not hold the lease cannot answer for it: the guard is the holder, so a late settle from a Task whose
+    // lease expired and was taken over changes nothing.
+    assert.equal(store.profiles.settleProbe({ profileId: PROFILE.id, taskId: 'task-z', outcome: 'done', now: expires }), false);
+    assert.ok(cooldownRow(store, PROFILE.id), 'the window is still the probe\'s');
+
+    // The probe confirms the window is still closed: the cooldown write extends it, exactly as any failure does, and the
+    // lease is released so the profile is deferred by a *deadline* again rather than by a probe nobody is running.
+    store.profiles.cool({ profileId: PROFILE.id, until: expires + 20 * 60_000, reason: 'probe failed', now: expires + 1_000 });
+    assert.equal(store.profiles.settleProbe({ profileId: PROFILE.id, taskId: 'task-a', outcome: 'failed', now: expires + 1_000 }), true);
+    const deferred = store.profiles.admit(PROFILE.id, expires + 2_000, { holder: 'task-b' });
+    assert.equal(deferred.state, 'cooling');
+    assert.equal(deferred.entry.probe, undefined, 'no probe is in flight; the new deadline is what defers');
+    assert.equal(deferred.entry.until, expires + 20 * 60_000, 'the window the failed probe extended');
+
+    // And a probe that produced no answer about the provider releases only the lease: the next caller probes.
+    assert.equal(store.profiles.admit(PROFILE.id, expires + 21 * 60_000, { holder: 'task-c' }).state, 'probe');
+    assert.equal(store.profiles.settleProbe({ profileId: PROFILE.id, taskId: 'task-c', outcome: 'failed', now: expires + 21 * 60_000 }), true);
+    assert.equal(store.profiles.admit(PROFILE.id, expires + 21 * 60_000, { holder: 'task-d' }).state, 'probe',
+      'a probe that said nothing about capacity hands the one probe on');
+  } finally { close(); }
+});
+
+test('a probe that succeeds clears the cooldown for everybody', () => {
+  const { store, close } = ledger();
+  try {
+    const expires = T0 + 10 * 60_000;
+    store.profiles.cool({ profileId: PROFILE.id, until: expires, reason: 'first', now: T0 });
+    assert.equal(store.profiles.admit(PROFILE.id, expires, { holder: 'task-a' }).state, 'probe');
+    assert.equal(store.profiles.settleProbe({ profileId: PROFILE.id, taskId: 'task-a', outcome: 'done', now: expires + 30_000 }), true);
+    // No row, so no cooldown and no lease: every deferred Task is admitted, concurrently, exactly as before the failure.
+    assert.equal(cooldownRow(store, PROFILE.id), undefined);
+    assert.equal(store.profiles.cooling(PROFILE.id, expires + 31_000), undefined);
+    assert.deepEqual(['a', 'b', 'c'].map(holder => store.profiles.admit(PROFILE.id, expires + 31_000, { holder }).state),
+      ['admitted', 'admitted', 'admitted']);
+  } finally { close(); }
+});
+
+test('the probe columns are added in place, so a ledger written before the half-open state keeps its rows', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'manolo-cooldown-'));
+  const path = join(dir, 'tasks.sqlite');
+  try {
+    const first = openTaskStore(new DatabaseSync(path));
+    first.profiles.cool({ profileId: PROFILE.id, until: T0 + 10 * 60_000, reason: 'before', now: T0 });
+    // What a build without the probe looks like: the cooldown row exists, the two columns do not.
+    first.db.exec('DROP TABLE profile_health');
+    first.db.exec(`CREATE TABLE profile_health (profile_id TEXT PRIMARY KEY NOT NULL, cooling_until INTEGER NOT NULL,
+      reason TEXT NOT NULL, task_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`);
+    first.db.prepare('INSERT INTO profile_health VALUES (?,?,?,?,?,?)')
+      .run(PROFILE.id, T0 + 10 * 60_000, 'before', null, iso(T0), iso(T0));
+    first.db.close();
+
+    const reopened = openTaskStore(new DatabaseSync(path));
+    try {
+      assert.equal(reopened.db.prepare('SELECT count(*) AS n FROM profile_health').get().n, 1, 'the cooldown survives the migration');
+      // The migrated row is probeable exactly like a row this build wrote, and the lease lands in the new columns.
+      assert.equal(reopened.profiles.admit(PROFILE.id, T0 + 10 * 60_000, { holder: 'task-a' }).state, 'probe');
+      assert.equal(cooldownRow(reopened, PROFILE.id).probe_task_id, 'task-a');
+    } finally { reopened.db.close(); }
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 // --- the admission path, through the pod's real Task tools ------------------------------------------------
 
 // One pod: a real ledger, the pod's Task module, a real Pi harness over the fixture provider, and the scheduler the worker
@@ -400,21 +513,122 @@ test('a bare 429 throttle is still retried inside one submission, and cools noth
   assert.equal(cooldownRow(pod.store, PROFILE.id), undefined);
 });
 
-test('a provider-named cooldown is retried only inside the budget, then cools until the instant it names', async t => {
+test('a provider-named cooldown is not retried at all, and cools until the instant it names', async t => {
   const pod = await openPod(t, { retry: { enabled: true, maxRetries: 2, baseDelayMs: 20, maxAgentDelayMs: 100 } });
+  // The measured blocker: a `429 model_cooldown` is an ordinary 429 to the layer that owns the retry, so the submission used
+  // to spend its whole budget inside a window the provider had already closed (3 requests for a budget of 2 retries). The
+  // refusal now carries the terminal marker, which is the one input that layer's classifier reads.
   const clears = Date.now() + 20 * 60_000;
   const message = `429 model_cooldown: the model is cooling down until ${iso(clears)}`;
   const { id } = await startTask(pod, { title: 'cooling', input: `fixture:error:all|${message}`, profile: PROFILE });
   const failed = await terminal(pod.store, id);
   assert.equal(failed.status, 'failed');
   assert.equal(failed.failureCode, 'capacity_cooldown', 'the provider closed the window; the kind says so');
-  assert.equal(pod.requests.length, 3, 'one attempt plus exactly the two the configured budget allows, never a loop');
+  assert.equal(pod.requests.length, 1, 'a confirmed capacity failure is not retried: one attempt, no budget spent');
+  assert.match(failed.failure, /model_cooldown/, 'the sentence a reader sees still leads with the provider\'s own words');
+  assert.ok(failed.failure.includes(TERMINAL_CAPACITY_MARKER), 'and carries the marker the durable layer treats as terminal');
   const cooled = await until(() => pod.store.profiles.cooling(PROFILE.id, pod.now()), 'the profile to cool');
   assert.equal(cooled.until, clears, 'the deadline the provider named is used as given, not the standing default');
   // And the next dispatch on that profile never leaves the pod.
   const before = pod.requests.length;
   assert.equal((await startTask(pod, { title: 'skipped', input: 'fixture:finish', profile: PROFILE })).outcome, 'blocked');
   assert.equal(pod.requests.length, before);
+});
+
+// --- one probe at expiry, through the pod's real dispatch -------------------------------------------------
+
+test('three Tasks deferred on one profile are admitted one probe at a time after the deadline', async t => {
+  const pod = await openPod(t, { clock: { now: T0 } });
+  // The measured shape of the blocker: one cooling profile, three Tasks deferred on it, all admitted on the first tick
+  // after the deadline. One of them probes; the other two keep waiting, and the pod sends exactly one request.
+  const first = await startTask(pod, { title: 'exhausted', input: `fixture:error:1|${QUOTA}`, profile: PROFILE });
+  await terminal(pod.store, first.id);
+  const cooled = await until(() => pod.store.profiles.cooling(PROFILE.id, pod.now()), 'the profile to cool');
+  const waiting = [];
+  for (const title of ['waited one', 'waited two', 'waited three']) {
+    const task = await startTask(pod, { title, input: 'fixture:finish', profile: PROFILE });
+    assert.equal(task.outcome, 'blocked', `${title} is deferred inside the window`);
+    waiting.push(task);
+  }
+  const before = pod.requests.length;
+  // The deadline passes. All three are due at once - exactly the tick that used to admit all three - and they race for
+  // the one probe.
+  pod.clock.now = cooled.until + 1;
+  const intents = pod.store.dueIntents(pod.now()).filter(intent => waiting.some(task => task.id === intent.id));
+  assert.equal(intents.length, 3, 'all three are due');
+  const outcomes = await Promise.all(intents.map(intent => pod.tasks.dispatch(intent)));
+  assert.deepEqual(outcomes.map(outcome => outcome.outcome).sort(), ['admitted', 'blocked', 'blocked'],
+    'one probe, two still deferred - never three admissions in one tick');
+  const probing = waiting[intents.findIndex((intent, index) => outcomes[index].outcome === 'admitted')];
+  assert.ok(probing, 'one Task was admitted through the probe');
+  // The two that lost are told they are waiting on a probe, not on a deadline they could read.
+  const losers = waiting.filter(task => task.id !== probing.id);
+  for (const loser of losers) {
+    assert.match(pod.store.get('scope', loser.id).blocked, /probe/);
+    assert.equal(skipEvents(pod.store, loser.id).length, 2, 'one skip event per refused dispatch');
+  }
+  // The probe succeeds (its input is a plain finish), and that closes the window for everybody.
+  await terminal(pod.store, probing.id);
+  assert.equal(pod.store.profiles.cooling(PROFILE.id, pod.now()), undefined, 'a successful probe clears the cooldown');
+  assert.equal(cooldownRow(pod.store, PROFILE.id), undefined);
+  // The two losers kept a local backoff at the lease horizon they were told about; once it is reached they are admitted,
+  // and nothing about the probe is left behind to defer them.
+  pod.clock.now = pod.store.task(losers[0].id).next_at;
+  for (const loser of losers) {
+    const owed = pod.store.dueIntents(pod.now()).find(intent => intent.id === loser.id);
+    assert.ok(owed, 'the deferred Task is due again');
+    assert.equal((await pod.tasks.dispatch(owed)).outcome, 'admitted', 'and it runs on the profile the probe cleared');
+    await terminal(pod.store, loser.id);
+  }
+});
+
+test('a failed probe extends the window, and the Tasks behind it stay deferred', async t => {
+  const pod = await openPod(t, { clock: { now: T0 } });
+  const first = await startTask(pod, { title: 'exhausted', input: `fixture:error:1|${QUOTA}`, profile: PROFILE });
+  await terminal(pod.store, first.id);
+  const cooled = await until(() => pod.store.profiles.cooling(PROFILE.id, pod.now()), 'the profile to cool');
+  const waiting = await startTask(pod, { title: 'waits', input: 'fixture:finish', profile: PROFILE });
+  assert.equal(waiting.outcome, 'blocked');
+
+  // The deadline passes and a Task probes it - and the probe confirms the window is still closed.
+  pod.clock.now = cooled.until + 1;
+  const probe = await startTask(pod, { title: 'probe', input: `fixture:error:1|${QUOTA}`, profile: PROFILE });
+  assert.equal(probe.outcome, 'admitted', 'the expired cooldown admits exactly the one probe');
+  const probeFailed = await terminal(pod.store, probe.id);
+  assert.equal(probeFailed.failureCode, 'quota_exhausted');
+
+  // The window is a *deadline* again, further out than the one that expired, and the Task that was already waiting is
+  // still deferred by it - not by a lease nobody is holding.
+  const extended = await until(() => {
+    const entry = pod.store.profiles.cooling(PROFILE.id, pod.now());
+    return entry && entry.until > cooled.until && !entry.probe && entry;
+  }, 'the failed probe to extend the window');
+  assert.ok(extended.until > cooled.until);
+  assert.equal(cooldownRow(pod.store, PROFILE.id).probe_task_id, null, 'the failed probe released its lease');
+  const before = pod.requests.length;
+  const owed = pod.store.dueIntents(pod.now()).find(intent => intent.id === waiting.id);
+  assert.equal((await pod.tasks.dispatch(owed)).outcome, 'blocked', 'the deferred Task waits for the new deadline');
+  assert.equal(pod.requests.length, before, 'and nothing is dispatched into it');
+});
+
+test('a lease whose holder died is forfeit, so a crash cannot wedge the breaker', async t => {
+  const pod = await openPod(t, { clock: { now: T0 } });
+  const first = await startTask(pod, { title: 'exhausted', input: `fixture:error:1|${QUOTA}`, profile: PROFILE });
+  await terminal(pod.store, first.id);
+  const cooled = await until(() => pod.store.profiles.cooling(PROFILE.id, pod.now()), 'the profile to cool');
+
+  // A process that takes the one probe and dies: the lease is taken, and no answer ever comes for it.
+  pod.clock.now = cooled.until + 1;
+  assert.equal(pod.store.profiles.admit(PROFILE.id, pod.now(), { holder: 'died-mid-probe' }).state, 'probe');
+  assert.equal((await startTask(pod, { title: 'behind the dead probe', input: 'fixture:finish', profile: PROFILE })).outcome,
+    'blocked', 'the dead holder\'s lease still defers everybody, briefly');
+
+  // Past the lease the next dispatch probes, so the profile is never closed for ever by a crash.
+  pod.clock.now = cooled.until + PROBE_LEASE_MS + 1;
+  const after = await startTask(pod, { title: 'probes after the lease', input: 'fixture:finish', profile: PROFILE });
+  assert.equal(after.outcome, 'admitted', 'the lease expired, so a later request can probe');
+  await terminal(pod.store, after.id);
+  assert.equal(cooldownRow(pod.store, PROFILE.id), undefined, 'and its success clears the window');
 });
 
 test('an expired cooldown admits again, and clearing it restores admission immediately', async t => {
