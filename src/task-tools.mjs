@@ -263,9 +263,15 @@ export function installTasks(registry, {
       return pinned;
     }
     if (id === undefined) return undefined;
-    if (typeof id !== 'string' || !BLUEPRINT_ID.test(id)) throw new Error('Unknown work blueprint.');
+    // A pinned id no manifest defines is not a retryable wiring problem: the Task names a recipe this worker does not have,
+    // and no attempt of it will. Each refusal carries its own reason, because the reason code is what the Task's failure
+    // records (`src/task-store.mjs` `FAILURE_CODES`) - a start refusal that arrived here would otherwise be recorded as
+    // the generic `invalid_task`, or worse, as a worker that was lost.
+    if (typeof id !== 'string' || !BLUEPRINT_ID.test(id)) throw Object.assign(new Error('Unknown work blueprint.'), { reason: 'unknown_blueprint' });
     const blueprint = blueprints.get(id);
-    if (!blueprint || blueprint.role === 'conversation') throw new Error('Unknown work blueprint; use inspect_manolo to list available blueprints.');
+    if (!blueprint || blueprint.role === 'conversation') {
+      throw Object.assign(new Error('Unknown work blueprint; use inspect_manolo to list available blueprints.'), { reason: 'unknown_blueprint' });
+    }
     // A Task pins one revision. A changed blueprint is a different recipe and must not silently run as this Task.
     if (revision !== undefined && revision !== blueprint.revision) {
       throw Object.assign(new Error('The pinned blueprint revision is no longer available.'), { blueprintRevision: true });
@@ -736,8 +742,11 @@ export function installTasks(registry, {
       pullRequestUrl: { type: 'string', maxLength: 2048 },
     }, ['summary']),
     async execute({ summary, pullRequestUrl }, api, ctx) {
+      // The summary is normalised here and *judged* further down, through the refusal path: a value the schema let through
+      // but the protocol does not accept is a refusal the model can fix, and a throw is not - a throw from a tool ends the
+      // run `failed` before anything is recorded, and a Task whose finish really was attempted would be recorded as one
+      // that never called it (`src/task-store.mjs` `FAILURE_CODES`).
       summary = boundedPlain(redact(summary), MAX_RESULT).trim();
-      if (!summary) throw new Error('A non-empty finish summary is required.');
       const run = await api.commit(tx => readRun(api, tx), ctx);
       if (run.yielded !== undefined) return toolResult({ error: 'This execution already yielded; finish is not available until the owner responds.' }, true);
       const execution = await harness.snapshot(TaskExecution, run.taskId, context);
@@ -764,16 +773,27 @@ export function installTasks(registry, {
       // `FAILURE_CODES`). Only refusals this execution could act on are recorded: a yielded run, a stale execution and a
       // cancelled Task are not this run's finish, so they return their result and write nothing.
       const refuse = async (value) => {
-        await api.commit(async tx => {
-          const record = await tx.doc(TaskExecution, run.taskId, null);
-          if (record.executionId !== run.executionId || record.state === 'cancelled' || record.finishAccepted) return;
-          record.finishRejected = {
-            code: boundedPlain(redact(typeof value.code === 'string' ? value.code : 'finish_refused'), 64),
-            at: new Date(now()).toISOString(),
-          };
-        }, ctx).catch(() => {});
+        try {
+          await api.commit(async tx => {
+            const record = await tx.doc(TaskExecution, run.taskId, null);
+            if (record.executionId !== run.executionId || record.state === 'cancelled' || record.finishAccepted) return;
+            record.finishRejected = {
+              code: boundedPlain(redact(typeof value.code === 'string' ? value.code : 'finish_refused'), 64),
+              at: new Date(now()).toISOString(),
+            };
+          }, ctx);
+        } catch (error) {
+          // The reply below is still the refusal - it is what the model can act on - but a marker that never landed is
+          // reported beside it rather than discarded: without the marker this execution is recorded as `missing_finish`
+          // instead of `finish_rejected`, and that difference must not be invisible to the caller and the log alike.
+          return toolResult({
+            ...value, recorded: false,
+            recordError: boundedPlain(redact(error?.message ?? 'The finish refusal could not be recorded.'), 200),
+          }, true);
+        }
         return toolResult(value, true);
       };
+      if (!summary) return refuse({ error: 'A non-empty finish summary is required.', code: 'empty_summary' });
       if (execution.finishAccepted) return remember({ replay: true, summary: execution.finishSummary ?? summary, evidence: execution.finishEvidence });
       // A finish that is already authoritative is reconciled from the ledger before any Git is sampled again. The accepted
       // finish is the durable boundary; later workspace changes cannot invalidate it.
@@ -1254,14 +1274,18 @@ export function installTasks(registry, {
           return;
         }
         if (settled.status !== 'done') {
-          const detail = settled.reason === 'model_error' && typeof settled.detail === 'string'
-            ? boundedPlain(redact(settled.detail), MAX_RESULT - 24) : '';
+          // The classifier reads the provider's own sentence in memory (`raw`), before the clip that shapes the text a
+          // reader sees: a terminal phrase past the clip (`... quota exceeded`) would otherwise classify as `unknown`
+          // while the run was a quota exhaustion. Only the enum and the redacted, clipped sentence are persisted.
+          const raw = settled.reason === 'model_error' && typeof settled.detail === 'string' ? settled.detail : '';
+          const category = classifyGenerationFailure(raw).kind;
+          const detail = raw ? boundedPlain(redact(raw), MAX_RESULT - 24) : '';
           // The category is the classifier's own kind (`quota_exhausted`, `transient`, `permanent`, `unknown`), recorded
           // beside the provider's sentence so a failure can be counted without reading it. Nothing here acts on the kind:
           // it changes no attempt, no profile and no admission.
           const confirmation = await settleOutcome(taskId, executionId, 'failed',
             detail ? `Model request failed: ${detail}` : 'The Task execution ended without an answer.',
-            { submissionId: current, failureCode: classifyGenerationFailure(detail).kind });
+            { submissionId: current, failureCode: category });
           if (confirmation.state) await applyTerminal(taskId, executionId, confirmation, current);
           return;
         }
@@ -1383,7 +1407,9 @@ export function installTasks(registry, {
     const reasonCode = error?.reason ?? (error?.blueprintRevision ? 'blueprint_revision_unavailable' : 'invalid_task');
     const definitive = DEFINITIVE_START.get(reasonCode);
     if (definitive) {
-      store.reclaimLost({ taskId, executionId, reason: definitive, now: now() });
+      // The refusal's own reason code is the failure's category: this execution never ran, and nothing was lost. Leaving
+      // it to `reclaimLost`'s default would record the one code that means the opposite - a worker that disappeared.
+      store.reclaimLost({ taskId, executionId, reason: definitive, failureCode: reasonCode, now: now() });
       return 'failed';
     }
     const blocking = BLOCKING_START.get(reasonCode);
@@ -1575,7 +1601,12 @@ export function installTasks(registry, {
       // submission it names is Pi's to stop and this path admitted nothing to stop.
       if (admission.refused === 'task_cancelled') return 'cancelled';
       if (admission.refused === 'not_current') return 'refused';
-      store.reclaimLost({ taskId: task.id, executionId, reason: DEFINITIVE_START.get('another_execution_current'), now: now() });
+      // Another execution is current for this Task, which is the reason this refusal knows by name: it is recorded as that
+      // reason rather than as the default `worker_lost`, because no worker was lost here.
+      store.reclaimLost({
+        taskId: task.id, executionId, reason: DEFINITIVE_START.get('another_execution_current'),
+        failureCode: 'another_execution_current', now: now(),
+      });
       return 'failed';
     }
     store.recordAdmission({ taskId: task.id, executionId, submissionId: admission.submissionId, now: now() });
@@ -1805,7 +1836,10 @@ export function installTasks(registry, {
     if (admission.refused) {
       if (admission.refused === 'task_cancelled') return 'cancelled';
       if (admission.refused === 'not_current') return 'refused';
-      store.reclaimLost({ taskId, executionId, reason: DEFINITIVE_START.get('another_execution_current'), now: now() });
+      store.reclaimLost({
+        taskId, executionId, reason: DEFINITIVE_START.get('another_execution_current'),
+        failureCode: 'another_execution_current', now: now(),
+      });
       return 'failed';
     }
     // The acknowledgement. A refused write leaves the event owed and the frozen sequence in place, so the next intent
@@ -1849,7 +1883,10 @@ export function installTasks(registry, {
     }
     const record = await harness.snapshot(TaskExecution, taskId, context);
     if (record && record.executionId !== undefined && record.executionId !== executionId) {
-      store.reclaimLost({ taskId, executionId, reason: DEFINITIVE_START.get('another_execution_current'), now: now() });
+      store.reclaimLost({
+        taskId, executionId, reason: DEFINITIVE_START.get('another_execution_current'),
+        failureCode: 'another_execution_current', now: now(),
+      });
       return { outcome: 'failed' };
     }
     // A resume whose child this pod no longer records is a stated failure, never a fresh conversation. Starting one would

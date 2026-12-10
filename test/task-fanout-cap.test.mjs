@@ -60,7 +60,8 @@ function fixture({ maxActiveChildren } = {}) {
   };
   const children = session => store.db.prepare('SELECT * FROM task_ledger WHERE parent_session_id=? ORDER BY rowid').all(session);
   const rows = () => store.db.prepare('SELECT count(*) AS n FROM task_ledger').get().n;
-  return { store, key, orchestrator, spawn, finish, children, rows };
+  const raw = id => store.db.prepare('SELECT * FROM task_ledger WHERE id=?').get(id);
+  return { store, key, orchestrator, spawn, finish, children, rows, raw };
 }
 
 test('the default cap is two: the second child is allowed and the third is refused', () => {
@@ -134,6 +135,46 @@ test('a child parked on a person\u2019s answer does not consume the parent\u2019
     // ...and the next one may not, because now two are.
     assert.throws(() => spawn(parent, { now: T0 + 31 }), { code: 'fan_out_cap', active: 2, limit: 2 });
     assert.deepEqual(children(parent.session).map(row => row.status), ['running', 'waiting', 'queued']);
+  } finally { store.db.close(); }
+});
+
+test('an Inbox answer cannot queue a third active child, and the item stays open when it cannot', () => {
+  const { store, spawn, finish, orchestrator, children, raw } = fixture();
+  try {
+    const parent = orchestrator();
+    // One child parked on a person's question holds no slot, so two more may still start.
+    const parked = spawn(parent, { now: T0 + 1 });
+    const parkedClaim = store.claim(T0 + 10);
+    assert.equal(parkedClaim.id, parked.id);
+    store.recordAdmission({ taskId: parked.id, executionId: parkedClaim.execution_id, submissionId: 'sub-parked', now: T0 + 10 });
+    const item = store.park({
+      taskId: parked.id, executionId: parkedClaim.execution_id, kind: 'question', title: 'Which?', body: 'Which?',
+      key: 'park', now: T0 + 20, submissionId: 'sub-parked',
+    });
+    const running = spawn(parent, { now: T0 + 30 });
+    spawn(parent, { now: T0 + 31 });
+    assert.deepEqual(children(parent.session).map(row => row.status), ['waiting', 'queued', 'queued']);
+
+    // Answering queues the parked child, which is the same fan-out increase a create would be - so it is refused by the
+    // same rule, inside the transaction that would have made it.
+    assert.throws(() => store.respond('scope', item.itemId, 'that one', T0 + 40), {
+      statusCode: 409,
+      code: 'fan_out_cap',
+      active: 2,
+      limit: 2,
+    });
+    // A refused answer closes nothing: the item is still open and the child still waiting, so the reply is not lost.
+    assert.deepEqual([
+      store.db.prepare('SELECT status FROM task_inbox_items WHERE id=?').get(item.itemId).status,
+      raw(parked.id).status,
+      raw(parked.id).resume_item_id,
+    ], ['open', 'waiting', item.itemId]);
+
+    // A child that finishes releases a slot; the same answer then queues the parked child, on the same execution.
+    finish(running.id, T0 + 50);
+    const receipt = store.respond('scope', item.itemId, 'that one', T0 + 60);
+    assert.deepEqual([receipt.status, receipt.taskStatus, raw(parked.id).status], ['answered', 'queued', 'queued']);
+    assert.equal(raw(parked.id).execution_kind, 'resume');
   } finally { store.db.close(); }
 });
 

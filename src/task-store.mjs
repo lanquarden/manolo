@@ -249,6 +249,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       outcome TEXT,
       failure TEXT,
       failure_code TEXT,
+      rollup TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -409,6 +410,10 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       // The category of a failure, beside the sentence that names it. Nullable and additive: a row written before this
       // column existed reads NULL, which the docs state as "before the codes existed" and every query must COALESCE.
       ['failure_code', 'TEXT'],
+      // The roll-up a terminal parent leaves: counts and child ids of what it delivered and what it left live, as JSON.
+      // A column, not an event, so no notice reader - this build's or an older one's after a rollback - can mistake a
+      // record of state for a chat line. Nullable and additive: every row that is not a rolled-up parent reads NULL.
+      ['rollup', 'TEXT'],
       ['review_snapshot', 'TEXT'],
       ['requires_pr', 'INTEGER NOT NULL DEFAULT 0'],
       // The FIFO parent event a child wait froze when it woke. Null until a wake selects one; a later wake overwrites it
@@ -464,8 +469,19 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
   // it may not consume the parent's fan-out room.
   const activeChildren = db.prepare(`SELECT count(*) AS count FROM task_ledger
     WHERE scope=? AND parent_session_id=? AND status IN ('queued','running')`);
-  // A terminal parent's roll-up is written once, by whichever path reached the terminal state first.
-  const rollupWritten = db.prepare("SELECT 1 AS held FROM task_events WHERE task_id=? AND kind='rollup'");
+  // The roll-up's own reads. They are the ledger's aggregate, not its history: a parent that delegated over and over has
+  // a child list nobody bounds, and building one record by loading all of it under a terminal write lock is the cost this
+  // avoids. The counts come back as one row per status, the live ids are the twelve the record names (with their own
+  // count for the `more` field), and the total is what says whether there is anything to record at all.
+  const rollupCounts = db.prepare(`SELECT status, count(*) AS count FROM task_ledger
+    WHERE scope=? AND parent_session_id=? GROUP BY status`);
+  const rollupLive = db.prepare(`SELECT id, status FROM task_ledger
+    WHERE scope=? AND parent_session_id=? AND status NOT IN ('done','failed','cancelled') ORDER BY created_at, rowid LIMIT ?`);
+  const rollupLiveCount = db.prepare(`SELECT count(*) AS count FROM task_ledger
+    WHERE scope=? AND parent_session_id=? AND status NOT IN ('done','failed','cancelled')`);
+  // The roll-up is written once per parent row, by whichever path reached the terminal state first. The write is
+  // conditional on the column still being NULL, so two paths racing in one file cannot produce a second record.
+  const writeRollupRow = db.prepare('UPDATE task_ledger SET rollup=? WHERE id=? AND rollup IS NULL');
   // The orphans read: a still-live child of a parent that ended without it. The parent's own outcome event is the anchor
   // for "how long has this child outlived its parent", because a terminal row's `updated_at` keeps moving (a discharged
   // abort stamps it), while the outcome event is written once, in the transaction that ended the parent.
@@ -532,17 +548,16 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     AND ${task}.parent_session_id IS NOT NULL
     AND EXISTS (SELECT 1 FROM task_ledger p WHERE p.task_session_id = ${task}.parent_session_id
       AND p.scope = ${task}.scope AND p.owner = ${task}.owner))`;
-  // The model's selection excludes all three shapes; the owner's own read excludes the descendant's housekeeping and the
-  // ledger-only records. Both are `NOT (...)` over predicates that are false for an event with no ledger row, so a row whose
-  // Task vanished reads as it did.
+  // The model's selection excludes both shapes; the owner's own read excludes the descendant's housekeeping. Both are
+  // `NOT (...)` over predicates that are false for an event with no ledger row, so a row whose Task vanished reads as it
+  // did.
   //
-  // A **ledger record** is an event written to be read as state, not as a chat line: a `rollup` is the bounded record of
-  // what a terminal parent left behind (counts and child ids), which the Tasks view and an aggregate query read. It is
-  // excluded here so a failed parent does not spend a notice line on it in the conversation whose turn it is; the
-  // failure's own `outcome` event is still the notice that turn carries.
-  const ledgerRecord = event => `${event}.kind IN ('rollup')`;
-  const selectableNotice = (event, task) => `NOT (${ledgerRecord(event)} OR ${descendantHousekeeping(event, task)} OR ${conversationOutcome(event, task)})`;
-  const ownerNotice = (event, task) => `NOT (${ledgerRecord(event)} OR ${descendantHousekeeping(event, task)})`;
+  // A roll-up is deliberately not an event: it is a column on the parent's own row (`task_ledger.rollup`), because a
+  // `task_events` row is a chat line to every reader of that table - including a build older than this one, which would
+  // show it as a notice after a rollback. Looked at from the other side, that also means every selection below is exactly
+  // the one it was before this slice.
+  const selectableNotice = (event, task) => `NOT (${descendantHousekeeping(event, task)} OR ${conversationOutcome(event, task)})`;
+  const ownerNotice = (event, task) => `NOT ${descendantHousekeeping(event, task)}`;
 
   // The Conversation-outcome reads. A *root* Task is one the owner asked for directly in a Conversation: its
   // `parent_session_id` names that Conversation, so no ledger row binds the identifier as a Task session. A child names its
@@ -747,32 +762,37 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     return value;
   }
 
-  // The roll-up of a parent that ended without its children: exactly one `rollup` event, in the same transaction as the
-  // outcome it describes, carrying counts and child ids and nothing else - no title, summary or failure text, because a
-  // task_events row is a routine read. It cancels nothing: a child that is nearly done may still be the deliverable, and
-  // making a failed parent stop it would be a change to what cancellation means. What was missing before was not a stop but
-  // a *record* - nothing said what a failed parent had delivered, or what it left running.
-  function writeRollup(task, now, reason) {
+  // The roll-up of a parent that ended without its children: one JSON record in `task_ledger.rollup`, written in the same
+  // transaction as the outcome it describes, carrying counts and child ids and nothing else - no title, summary or failure
+  // text. It is a column rather than an event because every `task_events` row is a chat line to whoever reads that table,
+  // and a record of state must not become one - in this build or in the one a rollback restores. It cancels nothing: a
+  // child that is nearly done may still be the deliverable, and making a failed parent stop it would be a change to what
+  // cancellation means. What was missing before was not a stop but a *record* - nothing said what a failed parent had
+  // delivered, or what it left running.
+  function writeRollup(task, reason) {
     const session = sessionIdentity(task.task_session_id);
     // A row never bound to a conversation cannot have children, so it has nothing to roll up.
     if (session === undefined) return undefined;
-    if (rollupWritten.get(task.id)) return undefined;
-    const children = childRows.all(task.scope, session);
-    if (children.length === 0) return undefined;
     const counts = {};
-    for (const child of children) counts[child.status] = (counts[child.status] ?? 0) + 1;
-    const live = children.filter(child => !TERMINAL.has(child.status));
+    let children = 0;
+    for (const row of rollupCounts.all(task.scope, session)) {
+      counts[row.status] = row.count;
+      children += row.count;
+    }
+    if (children === 0) return undefined;
+    const live = Number(rollupLiveCount.get(task.scope, session)?.count ?? 0);
     const recorded = {
       parent: reason,
-      children: children.length,
+      children,
       counts,
       delivered: counts.done ?? 0,
-      live: live.length,
-      left: live.slice(0, ROLLUP_IDS).map(child => ({ id: child.id, status: child.status })),
-      ...(live.length > ROLLUP_IDS && { more: live.length - ROLLUP_IDS }),
+      live,
+      left: rollupLive.all(task.scope, session, ROLLUP_IDS),
+      ...(live > ROLLUP_IDS && { more: live - ROLLUP_IDS }),
     };
-    addEvent.run(task.id, task.scope, 'rollup', JSON.stringify(recorded), iso(now));
-    return recorded;
+    // Conditional on the column being NULL: the first path to reach the terminal state writes the record, and a second
+    // one in the same transaction leaves it alone.
+    return writeRollupRow.run(JSON.stringify(recorded), task.id).changes === 1 ? recorded : undefined;
   }
 
   function settleIn({ taskId, executionId, outcome, summary, deliveredItems = [], key, submissionId, now, settledBy, failureCode }) {
@@ -844,7 +864,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       outcome === 'done' ? `Task “${fencedTask.title}” finished.` : `Task “${fencedTask.title}” failed.`, iso(now));
     // A parent that failed leaves the work it started behind, so it records what it left: in this same transaction, and only
     // when it has children. Nothing is cancelled and nothing is re-driven.
-    if (outcome === 'failed') writeRollup(fencedTask, now, 'failed');
+    if (outcome === 'failed') writeRollup(fencedTask, 'failed');
     // The terminal outcome moves the Task from Active to History and the counts with it; an item this settle proved was
     // delivered moves the Inbox too. A replayed settle returned its receipt above, so it never reaches this line.
     publisher.bump(fencedTask.owner, deliveredItems.length > 0 ? [TASKS_TOPIC, INBOX_TOPIC] : TASKS_TOPIC);
@@ -1493,7 +1513,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
           .run(plain(reason, MAX_NOTE), code, iso(now), taskId);
         addEvent.run(taskId, task.scope, 'outcome', `Task “${task.title}” failed: ${plain(reason, MAX_NOTE)}`, iso(now));
         // The children a dead execution started are left exactly as they are; the roll-up is the record that they existed.
-        writeRollup(task, now, 'failed');
+        writeRollup(task, 'failed');
         publisher.bump(task.owner, TASKS_TOPIC);
         return true;
       });
@@ -1713,6 +1733,22 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         }
         if (task.finish_accepted_at) throw bad(409, 'Finish was accepted; this Inbox item can no longer advance the Task');
         if (task.status !== 'waiting' || task.resume_item_id !== itemId) throw bad(409, 'This Inbox item is not open for response');
+        // The fan-out cap is a rule about how many of a parent's children are *active*, and an answer queues a child that
+        // was parked, so this is the same increase a create would be - checked here, inside the transaction that would
+        // make it, before the item is closed. A parent that has ended is not fanning out any more (its children are its
+        // orphans, which `orphans()` reports), so its room is no longer limited. When the cap is full the item stays open
+        // and nothing moves: the answer is not lost, and sending it again once a child has finished is the retry.
+        const parentSession = sessionIdentity(task.parent_session_id);
+        const parent = parentSession === undefined ? undefined : taskBySession.get(parentSession);
+        if (parent && !TERMINAL.has(parent.status)) {
+          const active = Number(activeChildren.get(parent.scope, parentSession)?.count ?? 0);
+          if (active >= maxActiveChildren) {
+            throw Object.assign(
+              bad(409, `This Task’s parent already has ${active} child Task${active === 1 ? '' : 's'} queued or running, and the fan-out limit is ${maxActiveChildren}. The answer was not saved: send it again once one of them has finished.`),
+              { code: 'fan_out_cap', active, limit: maxActiveChildren },
+            );
+          }
+        }
         const changed = db.prepare(`UPDATE task_inbox_items SET status=?, response=?, responded_at=? WHERE id=? AND status='open'`)
           .run(status, response, iso(now), itemId);
         if (changed.changes !== 1) throw bad(409, 'This Inbox item is already resolved');
@@ -1744,7 +1780,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         addEvent.run(taskId, task.scope, 'outcome',
           `Task “${task.title}” failed: its execution is no longer available.` +
           (record && record.response !== null ? ' Your response is saved in the Task.' : ''), iso(now));
-        writeRollup(task, now, 'failed');
+        writeRollup(task, 'failed');
         publisher.bump(task.owner, TASKS_TOPIC);
         return true;
       });
@@ -1771,7 +1807,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         // The descendants commit with the parent's tombstone, so a child can never be started by a claim that reads a row
         // its parent has already stopped in the same file. The roll-up is written first, still inside this transaction, so
         // it records what the parent had delivered *before* the cascade runs rather than a row of cancellations it caused.
-        writeRollup(task, now, 'cancelled');
+        writeRollup(task, 'cancelled');
         const descendants = cancelDescendants(task, now);
         // The tombstone is the visible terminal state of this Task and of every descendant it stopped; an Inbox item that
         // closed with a tombstone is the Inbox's own change. Both topics move in this commit or the card outlives its badge.

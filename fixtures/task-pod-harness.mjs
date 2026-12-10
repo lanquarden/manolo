@@ -45,6 +45,9 @@ function docs() {
 
 export async function createTaskPod(t, {
   now = POD_T0, scope = 'scope', finishRequired = false, workspaceLost = false, ledger = 'file',
+  // The legacy Blueprint map the pod resolves a Task's pinned id through. Empty by default: a Task that pinned a snapshot
+  // carries its own recipe, and one that names an id this map does not hold is a definitive start refusal.
+  blueprints = new Map(),
   // The parent-event transport a test may inject instead of the pod's own. A pod now builds the real one from its ledger
   // (`pending`/`read` + `recordAdmission`), so the wait is installed by default; `parentEvents: false` is the explicit opt-out
   // a test uses for the dormant pod, and an injected transport still wins so a fake outbox can be exercised.
@@ -106,10 +109,13 @@ export async function createTaskPod(t, {
       record.abortAnswer = answer;
       return record;
     },
-    settle(submissionId, { status = 'done', text = 'from the child' } = {}) {
+    settle(submissionId, { status = 'done', text = 'from the child', reason, detail } = {}) {
       const record = pi.submissions.get(submissionId);
       record.state = status === 'done' ? 'done' : 'unanswered';
-      record.settled = { step: 'settled', status, conversationId: record.conversationId, answer: `answer-${submissionId}`, text };
+      record.settled = {
+        step: 'settled', status, conversationId: record.conversationId, answer: `answer-${submissionId}`, text,
+        ...(reason !== undefined && { reason }), ...(detail !== undefined && { detail }),
+      };
       record.waiters.splice(0).forEach(resolve => resolve(record.settled));
       if (record.waitFor) record.waitFor();
       return record;
@@ -196,7 +202,7 @@ export async function createTaskPod(t, {
   function open() {
     store = openTaskStore(ledger === 'file' ? new DatabaseSync(path) : new DatabaseSync(':memory:'));
     tasks = installTasks(createRegistry(), {
-      store, cfg: { agentId: 'agent' }, redact, now: () => clock.now, Turns, parentEvents,
+      store, cfg: { agentId: 'agent' }, redact, now: () => clock.now, Turns, parentEvents, blueprints,
       scopeOfTurn: () => ({ owner: 'owner', scope }),
       scopeOfOwner: owner => ({ owner, scope }),
       taskGit: {
