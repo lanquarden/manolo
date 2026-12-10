@@ -3,7 +3,8 @@ import { test } from 'node:test';
 import { createAssistantMessageEventStream, fauxAssistantMessage, isRetryableAssistantError } from '@earendil-works/pi-ai';
 import {
   classifyGenerationFailure, cooldownUntil, cooldownUntilFrom, coolsProfile, GENERATION_RETRY_POLICY,
-  MAX_QUOTA_COOLDOWN_MS, MIN_QUOTA_COOLDOWN_MS, QUOTA_COOLDOWN_MS, retryableInterruptionMessage, withRetryableInterruptions,
+  MAX_QUOTA_COOLDOWN_MS, MIN_QUOTA_COOLDOWN_MS, QUOTA_COOLDOWN_MS, retryableInterruptionMessage,
+  TERMINAL_CAPACITY_MARKER, terminalCapacityMessage, withRetryableInterruptions,
 } from '../src/model-retry.mjs';
 
 // The classification one failed generation gets, and the one thing this worker adds to it: the gateway wording pi-ai's
@@ -93,6 +94,45 @@ test('only the gateway sentence pi-ai cannot know is annotated, and doing it twi
   const done = fauxAssistantMessage('answer');
   assert.deepEqual(retryableInterruptionMessage(done), done);
   assert.deepEqual(retryableInterruptionMessage(undefined), undefined);
+});
+
+test('a confirmed capacity failure is marked terminal for the layer that owns the retry', () => {
+  const message = text => ({ ...fauxAssistantMessage('partial', { stopReason: 'error', errorMessage: text }) });
+  const cooldown = `429 model_cooldown: the model is cooling down until 2026-12-10T00:00:00Z`;
+  // The blocker this exists for: the retry is decided by pi-durable's generation task through pi-ai's classifier, and a
+  // `429 model_cooldown` is an ordinary 429 to that classifier - so the submission spent its budget inside a window the
+  // provider had already closed. The message is the one input both layers read, so the refusal is made terminal there.
+  assert.equal(isRetryableAssistantError(message(cooldown)), true, 'the text the durable layer retries');
+  const marked = terminalCapacityMessage(message(cooldown));
+  assert.ok(marked.errorMessage.endsWith(TERMINAL_CAPACITY_MARKER));
+  assert.equal(isRetryableAssistantError(marked), false, 'and the same text, once marked, is not retried');
+  // The kind is unchanged by the marker - the provider's own words still lead, and the cooldown deadline is still read - so
+  // the profile is cooled exactly as before and only the retry decision moved.
+  assert.equal(classifyGenerationFailure(marked.errorMessage).kind, 'capacity_cooldown');
+  assert.equal(cooldownUntil(marked.errorMessage, 0), Date.parse('2026-12-10T00:00:00Z'));
+  // Idempotent: a second pass leaves one marker.
+  assert.equal(terminalCapacityMessage(marked).errorMessage, marked.errorMessage);
+
+  // An exhausted quota pi-ai already refuses is not touched: the sentence stays the provider's own.
+  for (const text of ['429: {"error":{"code":"insufficient_quota"}}', 'quota exceeded for this billing period']) {
+    const untouched = message(text);
+    assert.equal(terminalCapacityMessage(untouched).errorMessage, text);
+  }
+  // The one gap left in pi-ai's list on the quota kind - wording it does not recognize - is closed by the same marker.
+  const usage = message('429 usage limit reached for this account');
+  assert.equal(classifyGenerationFailure(usage.errorMessage).kind, 'quota_exhausted');
+  assert.equal(isRetryableAssistantError(usage), true, 'pi-ai does not know this wording');
+  assert.equal(isRetryableAssistantError(terminalCapacityMessage(usage)), false);
+  assert.equal(classifyGenerationFailure(terminalCapacityMessage(message('429 usage limit reached')).errorMessage).kind,
+    'quota_exhausted', 'and the kind does not move either');
+  // Load is still load: a bare throttle is retried and gets no marker, and neither does a failure nobody recognizes.
+  for (const text of ['429 Too Many Requests: rate limit exceeded, retry after 1s', OBSERVED, 'a failure nobody has seen']) {
+    assert.equal(terminalCapacityMessage(message(text)).errorMessage, text);
+  }
+  // A non-error message, and one with no text, are left exactly as they are.
+  const done = fauxAssistantMessage('answer');
+  assert.deepEqual(terminalCapacityMessage(done), done);
+  assert.deepEqual(terminalCapacityMessage(undefined), undefined);
 });
 
 // A source stream a case can end however it likes.

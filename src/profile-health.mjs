@@ -1,8 +1,9 @@
 // Which model profiles are cooling down, and until when. It is a boundary beside the ledger, built the same way
-// `src/task-wait.mjs` is: one small table, `CREATE TABLE IF NOT EXISTS` inside an immediate transaction, three methods
-// (`cooling`, `cool`, `clear`), and no new Task status, no new Task tool, and no second lifecycle. A cooling profile is not a
-// Task state - it is a fact about a *profile*, shared by every Task that would use it. The one extra export is the same
-// write without its own transaction, because a Task's failure and the cooldown it implies are one ledger commit.
+// `src/task-wait.mjs` is: one small table, `CREATE TABLE IF NOT EXISTS` inside an immediate transaction, a handful of methods
+// (`cooling`, `admit`, `cool`, `settleProbe`, `clear`), and no new Task status, no new Task tool, and no second lifecycle. A
+// cooling profile is not a Task state - it is a fact about a *profile*, shared by every Task that would use it. The extra
+// exports are the same writes without their own transaction, because a Task's failure and the cooldown it implies - and a
+// probe's answer and the Task outcome it produced - are one ledger commit.
 //
 // **Why the ledger and not the process.** The measured waste was 14 of 16 quota failures on one profile, 9 of them within
 // an hour of an earlier one, and 10 dead in 15-34 s: three attempts at a window the provider had already closed. A
@@ -25,6 +26,32 @@
 // A past deadline never blocks and needs no special case beyond the comparison: `cooling()` answers nothing unless
 // `cooling_until > now`. An expired row is left where it is - the next failure overwrites it, and `clear()` deletes it.
 //
+// **The half-open state: one probe at expiry.** A deadline that simply expires admits *every* deferred Task at once - the
+// measured shape was three Tasks deferred on one profile, three admissions on the first tick after the deadline, three
+// attempts into a window nobody had checked yet. So an expired row is not closed and not open: it is *probeable*, and the
+// admission gate asks `admit()` for the one decision that matters at that instant.
+//
+// The first caller after the deadline takes a **lease** on the profile - `probe_task_id` names the Task holding it and
+// `probe_until` is when the lease is forfeit - inside `BEGIN IMMEDIATE`, with the claim itself filtered by
+// `cooling_until <= now AND (probe_until IS NULL OR probe_until <= now)`. Two processes claiming at once serialise on the
+// database: the first UPDATE changes one row, the second changes none, and the loser is told the profile is cooling (it
+// reads the winner's lease and defers exactly as it deferred before). No in-memory flag, no second table, no lock.
+//
+// The lease is released by the probe's own answer, in the same ledger commit as that answer (`store.settle`): a `done`
+// probe deletes the row - the window is open, admission is unconditional again - and a failed probe clears the lease and
+// lets the cooldown write beside it extend the deadline, so every other deferred Task waits for the *new* deadline. A
+// probe that ends any other way clears only the lease: it was not an answer about the profile, so the next caller probes.
+//
+// The lease length is the one risk this half-open state adds, and it is bounded two ways. It must outlive a probe's first
+// request - the measured failures died in 15-34 s and a healthy first answer arrives in seconds - or a healthy profile
+// would be probed twice for no reason. And it must not outlive a dead holder for long, because a process that takes the
+// lease and dies wedges the profile until the lease expires; that is the closest this design gets to the failure the whole
+// file is written against, so it is a *lease* and never a lock. Five minutes is both: longer than any attempt that could
+// still be in flight, equal to the longest horizon the scheduler waits before looking at a Task again
+// (`MAX_START_BACKOFF_MS` in `src/task-tools.mjs`), so a holder that died is re-probed within one scheduling horizon.
+// It is one constant rather than a setting: an operator who shortens it would re-open the window sooner and an operator
+// who lengthens it would pay more for a crash, and neither is a decision a deployment makes per pod.
+//
 // **Concurrency.** Two workers can observe the same cooldown at once, and the write is a single upsert inside
 // `BEGIN IMMEDIATE`: the row either exists afterwards or was already further out. The update only applies when the new
 // deadline is *later* than the stored one, so a second observer cannot shorten a cooldown the first one recorded, and
@@ -44,6 +71,10 @@ const MAX_REASON = 300;
 const MAX_TASK_ID = 64;
 const SAFE_MAX = BigInt(Number.MAX_SAFE_INTEGER);
 const SAFE_MIN = BigInt(Number.MIN_SAFE_INTEGER);
+
+// How long the one probe of an expired cooldown holds the profile (see the header for why five minutes, and why this is a
+// constant and not a knob).
+export const PROBE_LEASE_MS = 5 * 60_000;
 
 // What a stored `cooling_until` means, read safely. The column is declared INTEGER, SQLite stores whatever it is given
 // (INTEGER, REAL, TEXT) and `node:sqlite` **throws** `ERR_OUT_OF_RANGE` on an integer it cannot hand back as a JavaScript
@@ -74,6 +105,12 @@ export function createProfileHealth({ db, cooldownMs = QUOTA_COOLDOWN_MS, maxCoo
         updated_at TEXT NOT NULL
       );
     `);
+    // The probe lease is a later column on a table that already shipped, added in place the way every later column of this
+    // ledger is (`src/task-store.mjs`): a database written before the half-open state gains the two columns on the next
+    // start, and a build without them ignores them, which is the rollback's behaviour.
+    const columns = new Set(db.prepare('PRAGMA table_info(profile_health)').all().map(column => column.name));
+    if (!columns.has('probe_task_id')) db.exec('ALTER TABLE profile_health ADD COLUMN probe_task_id TEXT');
+    if (!columns.has('probe_until')) db.exec('ALTER TABLE profile_health ADD COLUMN probe_until INTEGER');
   });
 
   // Read integers as BigInt so a value outside the safe range is *returned* rather than throwing out of the statement,
@@ -88,6 +125,14 @@ export function createProfileHealth({ db, cooldownMs = QUOTA_COOLDOWN_MS, maxCoo
       task_id=excluded.task_id, updated_at=excluded.updated_at
     WHERE excluded.cooling_until > profile_health.cooling_until`);
   const remove = db.prepare('DELETE FROM profile_health WHERE profile_id=?');
+  // The probe claim is one statement, so the decision and the write cannot be separated: the WHERE clause is what says the
+  // cooldown has expired and no live lease is held, and a claim that matched nothing is a profile somebody else is probing.
+  const claimProbe = db.prepare(`UPDATE profile_health SET probe_task_id=?, probe_until=?, updated_at=?
+    WHERE profile_id=? AND cooling_until <= ? AND (probe_until IS NULL OR probe_until <= ?)`);
+  // A probe's answer, guarded by the holder: a lease that expired and was taken over is not this Task's to release.
+  const releaseProbe = db.prepare(`UPDATE profile_health SET probe_task_id=NULL, probe_until=NULL, updated_at=?
+    WHERE profile_id=? AND probe_task_id=?`);
+  const clearProbed = db.prepare('DELETE FROM profile_health WHERE profile_id=? AND probe_task_id=?');
 
   const iso = epoch => new Date(epoch).toISOString();
   const view = (record, until) => record && ({
@@ -128,7 +173,21 @@ export function createProfileHealth({ db, cooldownMs = QUOTA_COOLDOWN_MS, maxCoo
     if (until === undefined) return { corrupt: true };
     const ceiling = now + maxCooldownMs;
     if (until > ceiling) return { entry: { ...view(record, ceiling), remainingMs: ceiling - now }, clampTo: ceiling };
-    if (until <= now) return {};
+    if (until <= now) {
+      // Expired. A live lease is the one probe already in the window, and it is the only thing that defers anybody: a
+      // caller reading this entry waits for the probe's answer or its expiry, whichever comes first.
+      const lease = record.probe_until === null || record.probe_until === undefined
+        ? undefined : deadline(record.probe_until);
+      if (lease !== undefined && lease > now) {
+        return {
+          entry: {
+            ...view(record, lease), remainingMs: lease - now,
+            probe: { until: lease, ...(record.probe_task_id && { taskId: record.probe_task_id }) },
+          },
+        };
+      }
+      return {};
+    }
     return { entry: { ...view(record, until), remainingMs: until - now } };
   }
 
@@ -168,14 +227,56 @@ export function createProfileHealth({ db, cooldownMs = QUOTA_COOLDOWN_MS, maxCoo
     return evaluate(stored.get(id), now).entry;
   }
 
+  // One read: what is true about this profile at `now`, and whether there is a row at all. The repair is the same one
+  // `cooling` has always done, kept in one place so admission and the probe claim see one answer.
+  function look(profileId, now) {
+    const storedRow = stored.get(profileId);
+    if (!storedRow) return { exists: false };
+    const decision = evaluate(storedRow, now);
+    if (decision.corrupt || decision.clampTo !== undefined) repair(storedRow, now, decision);
+    return { exists: !decision.corrupt, entry: decision.entry };
+  }
+
+  // The probe's answer, written inside the ledger commit that records it (`src/task-store.mjs` `settle`): a successful
+  // probe closes the window for everybody, and a probe that produced no answer hands the one probe to the next caller so
+  // the profile is never left half-open with nobody probing it. Only the holder may do either.
+  function settleProbe({ profileId, taskId, outcome, now = Date.now() }) {
+    const id = validProfileId(profileId);
+    const holder = typeof taskId === 'string' ? taskId.slice(0, MAX_TASK_ID) : '';
+    return outcome === 'done'
+      ? clearProbed.run(id, holder).changes === 1
+      : releaseProbe.run(iso(now), id, holder).changes === 1;
+  }
+
   return {
-    // The one question the admission path asks: is this profile cooling at `now`, and for how much longer.
+    // The read half of the admission gate: is this profile cooling at `now`, and for how much longer. A profile whose
+    // cooldown has expired but whose one probe is still in flight answers with the *lease* - that is what defers the other
+    // deferred Tasks until the probe reports or its lease is forfeit.
     cooling(profileId, now = Date.now()) {
       if (typeof profileId !== 'string' || !PROFILE_ID.test(profileId)) return undefined;
-      const storedRow = stored.get(profileId);
-      const decision = evaluate(storedRow, now);
-      if (decision.corrupt || decision.clampTo !== undefined) repair(storedRow, now, decision);
-      return decision.entry;
+      return look(profileId, now).entry;
+    },
+
+    // The write half: the one decision an admission makes, taken atomically. `admitted` means the profile has no cooldown
+    // at all; `probe` means this caller won the single lease on an expired one (and may therefore call the model);
+    // `cooling` means it waits, with the entry naming the instant to look again.
+    //
+    // The read and the claim are two statements on purpose: a profile with no row - every dispatch of a healthy profile -
+    // is answered without a write, and only an expired row is ever claimed. The claim's own WHERE clause is the decision,
+    // so a second caller that read the same expired row wins nothing and is answered from the winner's lease.
+    admit(profileId, now = Date.now(), { holder } = {}) {
+      if (typeof profileId !== 'string' || !PROFILE_ID.test(profileId)) return { state: 'admitted' };
+      const before = look(profileId, now);
+      if (!before.exists) return { state: 'admitted' };
+      if (before.entry) return { state: 'cooling', entry: before.entry };
+      const leaseUntil = now + PROBE_LEASE_MS;
+      const taken = withImmediateTransaction(db, () => claimProbe
+        .run(typeof holder === 'string' ? holder.slice(0, MAX_TASK_ID) : '', leaseUntil, iso(now), profileId, now, now)
+        .changes === 1);
+      if (taken) return { state: 'probe', profileId, leaseUntil };
+      // Somebody else claimed between the read and the write: answer with their lease, exactly as if this call had read it.
+      const after = look(profileId, now);
+      return after.entry ? { state: 'cooling', entry: after.entry } : { state: 'admitted' };
     },
 
     // Record a confirmed capacity failure. `until` is clamped here and the row is extended, never shortened, so the caller
@@ -187,6 +288,15 @@ export function createProfileHealth({ db, cooldownMs = QUOTA_COOLDOWN_MS, maxCoo
     // The same write for a caller that already holds the ledger's write transaction (the failure and its cooldown are one
     // commit). It is not the public way in - `cool` is - and every other caller must use that one.
     recordWithinTransaction: record,
+
+    // The probe's answer for a caller that is *not* inside a transaction: an admission that took the lease and then
+    // refused for a reason that says nothing about the provider hands it back instead of holding the profile for it.
+    settleProbe(args) {
+      return withImmediateTransaction(db, () => settleProbe(args));
+    },
+
+    // The same write inside the ledger's transaction, where a Task's own outcome and the probe it held are one commit.
+    settleProbeWithinTransaction: settleProbe,
 
     // The supported manual clear, and the operation a rollout uses to undo a bad row.
     clear(profileId) {
