@@ -158,10 +158,17 @@ const sessionIdentity = submissionIdentity;
 // a pinned revision for the child's workspace and exact tool names (throwing if the revision cannot be read).
 export function installTasks(registry, {
   store, scopeOfTurn, scopeOfOwner, cfg, model, thinkingLevel, models, profiles = new Map(), Turns, redact,
-  blueprints = new Map(), taskGit, activeGlobalContext, readGlobalContext, subscriptionUsage,
+  blueprints = new Map(), blueprintReason, taskGit, activeGlobalContext, readGlobalContext, subscriptionUsage,
   parentEvents, memini, now = () => Date.now(),
 }) {
   let harness;
+  // The Blueprint catalog and the model profiles may be given once (a Map, as a fixture or a worker with no local bundle
+  // uses) or read per call. The worker passes a reader, so a Task created after an owner publishes a bundle pins the
+  // Blueprint revision and profile of the bundle in force at that moment - while a Task that already exists never reads
+  // either again, because its ledger row carries the snapshot it was created with.
+  const live = value => (typeof value === 'function' ? value() : value);
+  const catalog = () => live(blueprints);
+  const modelProfiles = () => live(profiles);
   // The parent-event transport. The pod now dispatches the wake itself (`dispatchWake` below), so the ledger's own read side
   // is enough to make the wait installable: this process holds the producer, the consumer and the scheduler, and there is no
   // second process to lose a message to.
@@ -366,8 +373,12 @@ export function installTasks(registry, {
     }
     if (id === undefined) return undefined;
     if (typeof id !== 'string' || !BLUEPRINT_ID.test(id)) throw new Error('Unknown work blueprint.');
-    const blueprint = blueprints.get(id);
-    if (!blueprint || blueprint.role === 'conversation') throw new Error('Unknown work blueprint; use inspect_manolo to list available blueprints.');
+    const blueprint = catalog().get(id);
+    // A Blueprint the bundle in force does not define is unavailable with the reason the source gives - a local bundle that
+    // omits it, or a profile this worker cannot resolve - and never falls back to another bundle or another profile.
+    if (!blueprint || blueprint.role === 'conversation') {
+      throw new Error(blueprintReason?.(id) ?? 'Unknown work blueprint; use inspect_manolo to list available blueprints.');
+    }
     // A Task pins one revision. A changed blueprint is a different recipe and must not silently run as this Task.
     if (revision !== undefined && revision !== blueprint.revision) {
       throw Object.assign(new Error('The pinned blueprint revision is no longer available.'), { blueprintRevision: true });
@@ -428,13 +439,15 @@ export function installTasks(registry, {
 
   // --- orchestrator tools: create and observe Tasks from the originating conversation --------------------------
 
-  const taskBlueprints = [...blueprints.values()].filter(blueprint => blueprint.role === 'task');
+  // The advertised catalog is read once, when the tool description is built, so a Blueprint published later is selectable
+  // by name but only advertised after a restart. Resolution itself is live; the description is not.
+  const taskBlueprints = [...catalog().values()].filter(blueprint => blueprint.role === 'task');
   const discovery = [
     taskBlueprints.length
       ? `Available blueprints: ${taskBlueprints.map(blueprint => `${blueprint.id} (${blueprint.description})`).join('; ')}.`
       : 'No Blueprint is configured; the Task uses the worker defaults.',
-    profiles.size
-      ? `Available model profiles: ${[...profiles.values()].map(profile => `${profile.id} (${profile.description})`).join('; ')}.`
+    modelProfiles().size
+      ? `Available model profiles: ${[...modelProfiles().values()].map(profile => `${profile.id} (${profile.description})`).join('; ')}.`
       : 'No named model profile is configured.',
     'Choose the Blueprint that fits the work; use the default generic Task when nothing specialized applies. State the profile when a Blueprint does not pin one. If repository routing is consequential and ambiguous, ask the owner instead of guessing.',
   ].join(' ');
@@ -484,11 +497,24 @@ export function installTasks(registry, {
         if (!Number.isFinite(parsed)) throw new Error('notBefore must be an ISO 8601 date and time.');
         when = Math.max(0, Math.min(parsed, api.now() + 366 * 24 * 60 * 60_000));
       }
+      // The authority, and then the receipt this exact tool call already committed. Only a new operation resolves the
+      // live Blueprint, catalog and parent row: a replay answers the ledger even after the Blueprint it pinned has left the
+      // bundle, so a lost acknowledgement cannot turn a committed `create_task` into an error.
+      const turn = await api.commit(async tx => parentAuthority(tx, api), ctx);
+      const parentExecution = turn.kind === 'task'
+        ? { taskId: turn.taskId, executionId: turn.executionId, submissionId: turn.submissionId } : undefined;
+      // The operation key is this execution and this tool call, never the incoming text: a model that repeats itself is a
+      // replay of one create, and a retry of the same call is that same create.
+      const key = turn.kind === 'task'
+        ? idempotency('create_task', cfg.agentId, 'task', turn.taskId, turn.executionId, api.taskId)
+        : idempotency('create_task', cfg.agentId, turn.id, api.taskId);
+      const replayed = store.createReceipt({ key, parentSessionId: turn.sessionId, parentExecution });
+      if (replayed) return toolResult(replayed);
       const selected = blueprintFor(blueprint);
       let pinnedProfile;
       const requestedProfile = profile ?? selected?.profile?.id;
       if (requestedProfile !== undefined) {
-        const known = profiles.get(requestedProfile);
+        const known = modelProfiles().get(requestedProfile);
         if (!known) throw new Error('Unknown model profile; use one listed in the create_task description.');
         // The resolved provider is part of the durable assignment, even when it is the worker default.
         pinnedProfile = {
@@ -497,7 +523,6 @@ export function installTasks(registry, {
           ...(known.thinkingLevel && { thinkingLevel: known.thinkingLevel }),
         };
       }
-      const turn = await api.commit(async tx => parentAuthority(tx, api), ctx);
       // Only opted-in bundle Blueprints consult the active bundle, and only at creation. Legacy Blueprints keep
       // their old id/revision with no snapshot, so pre-upgrade queued rows continue to resolve.
       let globalContextRevision;
@@ -528,14 +553,11 @@ export function installTasks(registry, {
         // A root Task records the Conversation it was asked for. A child records its parent Task's own Pi conversation and
         // the execution fence the ledger verifies; the model supplies neither.
         parentSessionId: turn.sessionId,
-        ...(turn.kind === 'task' && {
-          parentExecution: { taskId: turn.taskId, executionId: turn.executionId, submissionId: turn.submissionId },
-        }),
+        ...(parentExecution !== undefined && { parentExecution }),
         // The operation key is this execution and this tool call, never the incoming text: a model that repeats itself is a
-        // replay of one create, and a retry of the same call is that same create.
-        key: turn.kind === 'task'
-          ? idempotency('create_task', cfg.agentId, 'task', turn.taskId, turn.executionId, api.taskId)
-          : idempotency('create_task', cfg.agentId, turn.id, api.taskId),
+        // replay of one create, and a retry of the same call is that same create. It was computed before the live
+        // resolution above, and is the same key the receipt was asked for.
+        key,
         now: now(),
       });
       return toolResult(created);

@@ -40,6 +40,7 @@ import { createWebSessions } from './web-session.mjs';
 import { createNextWorkspace } from './relay-next-workspace.mjs';
 import { createRelayWorkspace, loadBundledNextWorkspace } from './relay-workspace.mjs';
 import { GLOBAL_CONTEXT_WIRE_LIMIT, validateGlobalFiles } from './global-context.mjs';
+import { BLUEPRINT_WIRE_LIMIT, MAX_REVISIONS, validateBlueprintFiles } from './blueprint-store.mjs';
 import { WORKSPACE_NEXT_WIRE_LIMIT, WORKSPACE_PATH } from './workspace-release.mjs';
 import { BLUEPRINT_ID, TASK_CATALOG_LIMIT, TASK_PROFILE_LIMIT } from './work-blueprints.mjs';
 
@@ -1025,6 +1026,104 @@ async function globalContextApi(owner, path, method, body) {
   } catch { throw fail(503); }
 }
 
+// The agent-local Blueprint bundle, projected the way the global context store is: the relay validates the worker's answer
+// against the same shapes and caps the worker applies, so a skewed or malformed document becomes a 503 instead of a body a
+// template would dereference. The relay stores nothing and interprets nothing - the bundle lives on the agent's own volume.
+const BLUEPRINT_SOURCES = ['local', 'gitops'];
+const BLUEPRINT_ORIGINS = ['published', 'changed-on-disk'];
+const BLUEPRINT_VIA = ['import', 'publish', 'rollback'];
+function blueprintProjection(value) {
+  const revision = candidate => candidate === null || (typeof candidate === 'string' && /^[0-9a-f]{64}$/.test(candidate));
+  const text = (item, key, limit) => (typeof item?.[key] === 'string' ? item[key].slice(0, limit) : undefined);
+  if (!isObject(value) || !BLUEPRINT_SOURCES.includes(value.source)) throw fail(503);
+  if (!revision(value.revision) || !revision(value.previous)) throw fail(503);
+  if (value.origin !== null && !BLUEPRINT_ORIGINS.includes(value.origin)) throw fail(503);
+  if (value.via !== null && !BLUEPRINT_VIA.includes(value.via)) throw fail(503);
+  for (const key of ['blueprints', 'profiles', 'repositories', 'revisions', 'warnings']) {
+    if (!Array.isArray(value[key])) throw fail(503);
+  }
+  const path = item => Array.isArray(item?.files) ? item.files.slice(0, 8).flatMap(file => typeof file?.path === 'string'
+    ? [{ path: file.path.slice(0, 256), bytes: Number.isSafeInteger(file.bytes) && file.bytes >= 0 ? file.bytes : 0 }] : []) : [];
+  const profile = item => (isObject(item?.profile) && typeof item.profile.id === 'string'
+    ? { id: item.profile.id.slice(0, 64), ...(text(item.profile, 'model', 128) !== undefined && { model: text(item.profile, 'model', 128) }),
+      ...(typeof item.profile.thinkingLevel === 'string' && { thinkingLevel: item.profile.thinkingLevel.slice(0, 16) }) }
+    : undefined);
+  const blueprint = item => {
+    if (typeof item?.id !== 'string') return undefined;
+    const resolved = profile(item);
+    return {
+      id: item.id.slice(0, 64),
+      role: item.role === 'conversation' ? 'conversation' : 'task',
+      ...(text(item, 'description', 200) !== undefined && { description: text(item, 'description', 200) }),
+      ...(resolved && { profile: resolved }),
+      ...(Array.isArray(item.tools) && { tools: item.tools.slice(0, 64).flatMap(tool => typeof tool === 'string' ? [tool.slice(0, 64)] : []) }),
+      ...(item.tools === null && { tools: null }),
+      ...(isObject(item.repository) && typeof item.repository.name === 'string' && {
+        repository: { name: item.repository.name.slice(0, 64), ...(text(item.repository, 'base', 128) !== undefined && { base: text(item.repository, 'base', 128) }) },
+      }),
+      ...(item.globalContext === true && { globalContext: true }),
+      ...(item.orchestrator === true && { orchestrator: true }),
+      files: path(item),
+      available: item.available === true,
+      ...(text(item, 'reason', 400) !== undefined && { reason: text(item, 'reason', 400) }),
+    };
+  };
+  // An empty file map is what a GitOps-sourced projection carries; a local one is the bundle's own text, judged by the same
+  // validator a publish is judged by (and by the same caps), so an oversized or non-text answer is a skew, not a document.
+  const empty = isObject(value.files) && Object.keys(value.files).length === 0;
+  const files = empty ? {} : validateBlueprintFiles(value.files);
+  return {
+    source: value.source, revision: value.revision, previous: value.previous,
+    origin: value.origin, via: value.via, createdAt: text(value, 'createdAt', 40) ?? null, changed: value.changed === true,
+    ...(text(value, 'unavailable', 400) !== undefined && { unavailable: text(value, 'unavailable', 400) }),
+    files,
+    blueprints: value.blueprints.slice(0, TASK_CATALOG_LIMIT).map(blueprint).filter(Boolean),
+    ...(blueprint(value.conversation) && { conversation: blueprint(value.conversation) }),
+    profiles: value.profiles.slice(0, TASK_PROFILE_LIMIT).flatMap(item => typeof item?.id === 'string' ? [{
+      id: item.id.slice(0, 64),
+      ...(text(item, 'description', 200) !== undefined && { description: text(item, 'description', 200) }),
+      ...(text(item, 'model', 128) !== undefined && { model: text(item, 'model', 128) }),
+      ...(typeof item.thinkingLevel === 'string' && { thinkingLevel: item.thinkingLevel.slice(0, 16) }),
+      available: item.available === true,
+    }] : []),
+    repositories: value.repositories.slice(0, 16).flatMap(item => typeof item?.name === 'string' ? [{
+      name: item.name.slice(0, 64), ...(text(item, 'base', 128) !== undefined && { base: text(item.base, 128) }), permitted: item.permitted === true,
+    }] : []),
+    revisions: blueprintRevisions(value.revisions),
+    warnings: value.warnings.slice(0, 8).flatMap(item => isObject(item) && typeof item.code === 'string' && typeof item.message === 'string'
+      ? [{ code: item.code.slice(0, 40), message: item.message.slice(0, 400) }] : []),
+  };
+}
+
+// One retained revision, as the panel lists it: the id a pin resolves to, where it came from, and whether it is the one in
+// force.
+function blueprintRevisions(list) {
+  return list.slice(0, MAX_REVISIONS).flatMap(item => typeof item?.revision === 'string' && /^[0-9a-f]{64}$/.test(item.revision) ? [{
+    revision: item.revision,
+    origin: BLUEPRINT_ORIGINS.includes(item.origin) ? item.origin : 'published',
+    via: BLUEPRINT_VIA.includes(item.via) ? item.via : null,
+    ...(typeof item.createdAt === 'string' && { createdAt: item.createdAt.slice(0, 40) }),
+    active: item.active === true,
+  }] : []);
+}
+
+async function blueprintsApi(owner, path, method, body) {
+  let result;
+  try {
+    result = await workerApi(owner.agent, path, { owner: owner.name, method, body, maxBytes: BLUEPRINT_WIRE_LIMIT, timeout: 8000 });
+  } catch (error) {
+    // A worker that refuses this relay's own credential or owner assertion is an outage here, never a 401/403 that would
+    // send a signed-in owner to the sign-in page over a session that is perfectly valid.
+    if (error?.statusCode === 401 || error?.statusCode === 403) throw fail(503);
+    throw error;
+  }
+  try {
+    // The retained-revision list is its own small document; everything else is the projection.
+    if (Array.isArray(result?.revisions) && !('source' in result)) return { revisions: blueprintRevisions(result.revisions) };
+    return blueprintProjection(result);
+  } catch { throw fail(503); }
+}
+
 // The panel renders what it gets, so the relay projects a worker's inventory onto the fields it reads: a version skew or
 // a malformed row becomes 503 instead of a null a template would dereference.
 const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
@@ -1282,6 +1381,19 @@ async function web(req, res, path, search = '') {
     if (req.headers['x-manolo-request'] !== '1') throw fail(403);
     const body = await readJson(req, GLOBAL_CONTEXT_WIRE_LIMIT);
     return respond(res, 200, await globalContextApi(owner, workerPath, req.method, body));
+  }
+  // The agent-local Blueprint bundle: the same five owner actions as the global context store, forwarded to the worker that
+  // owns the bundle. The relay authenticates, forwards and validates the answer; it never stores a bundle, and an agent's
+  // bundle is only ever reachable through that agent's own worker.
+  if (path === '/api/blueprints' || path.startsWith('/api/blueprints/')) {
+    const operation = path === '/api/blueprints' ? undefined : path.slice('/api/blueprints/'.length);
+    if (operation === undefined && req.method === 'GET') return respond(res, 200, await blueprintsApi(owner, '/v1/blueprints', 'GET'));
+    if (operation === 'revisions' && req.method === 'GET') return respond(res, 200, await blueprintsApi(owner, '/v1/blueprints/revisions', 'GET'));
+    if (operation !== undefined && operation !== 'rollback' && operation !== 'import') throw fail(404);
+    if (req.method !== (operation === undefined ? 'PUT' : 'POST')) throw fail(404);
+    if (req.headers['x-manolo-request'] !== '1') throw fail(403);
+    const body = await readJson(req, BLUEPRINT_WIRE_LIMIT);
+    return respond(res, 200, await blueprintsApi(owner, `/v1/blueprints${operation === undefined ? '' : `/${operation}`}`, req.method, body));
   }
   if (path === '/api/mcp' || path.startsWith('/api/mcp/')) {
     if (req.method === 'GET' && path === '/api/mcp') {

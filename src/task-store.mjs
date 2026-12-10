@@ -665,6 +665,23 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
     return value;
   }
 
+  // The receipt a replay answers, readable on its own so a caller can ask *before* it resolves anything live. `create` uses
+  // it for the same decision, so a replayed operation key is answered identically wherever it is asked: a receipt belongs
+  // to the lineage it recorded, and the same key under another parent is a different Task.
+  function createReceipt(key, parentSession, parentExecution) {
+    if (!key) return undefined;
+    const stored = operation.get(key);
+    if (!stored) return undefined;
+    if (stored.kind !== 'create') throw bad(409, 'Operation key already used');
+    const recorded = JSON.parse(stored.receipt);
+    if (sessionIdentity(recorded.parentSessionId) !== parentSession) throw bad(409, 'Operation key already used');
+    if (parentExecution !== undefined) {
+      const recordedParent = parentSession === undefined ? undefined : taskBySession.get(parentSession);
+      if (!recordedParent || recordedParent.id !== parentExecution?.taskId) throw bad(409, 'Operation key already used');
+    }
+    return recorded;
+  }
+
   // The current execution is the only writer allowed to change a non-terminal Task. `allowQueued` is for a settle that
   // legitimately lands while a response is queued for the same execution, before the loop claims it again.
   function fenced(taskId, executionId, { allowQueued = false } = {}) {
@@ -1090,6 +1107,13 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
       });
     },
 
+    // The committed receipt of a `create` this process already made, read before any live resolution. A replay has to answer
+    // what the operation recorded even when the Blueprint, the profile or the parent row it used have moved on since; a new
+    // operation gets `undefined` and resolves what it needs.
+    createReceipt({ key, parentSessionId, parentExecution } = {}) {
+      return createReceipt(key, sessionIdentity(parentSessionId), parentExecution);
+    },
+
     // `parentSessionId` is the session this Task was created from - the owner's Conversation, or a parent Task's own Pi
     // conversation. `parentExecution` is internal: the runtime passes it, the model never does, and the ledger verifies it
     // against the parent row rather than believing it. Everything a child would inherit is then taken from that row.
@@ -1100,21 +1124,8 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
         if (parentSessionId !== undefined && parentSessionId !== null && parentSession === undefined) {
           throw bad(400, 'A parent session id cannot be empty');
         }
-        if (key) {
-          const stored = operation.get(key);
-          if (stored) {
-            if (stored.kind !== 'create') throw bad(409, 'Operation key already used');
-            const recorded = JSON.parse(stored.receipt);
-            // A replay answers its own receipt, and only for the lineage it recorded: the same key under another parent is
-            // a different Task, not the one this receipt described.
-            if (sessionIdentity(recorded.parentSessionId) !== parentSession) throw bad(409, 'Operation key already used');
-            if (parentExecution !== undefined) {
-              const recordedParent = parentSession === undefined ? undefined : taskBySession.get(parentSession);
-              if (!recordedParent || recordedParent.id !== parentExecution?.taskId) throw bad(409, 'Operation key already used');
-            }
-            return recorded;
-          }
-        }
+        const replayed = createReceipt(key, parentSession, parentExecution);
+        if (replayed) return replayed;
         if (parentExecution !== undefined) {
           const parentTaskId = typeof parentExecution === 'object' && parentExecution !== null && typeof parentExecution.taskId === 'string'
             ? parentExecution.taskId : undefined;

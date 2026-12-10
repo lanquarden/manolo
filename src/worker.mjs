@@ -26,7 +26,9 @@ import { readConversationContextConfig } from './conversation-context.mjs';
 import { bindMemini, installMemini, MEMINI_EXTENSION } from './memini.mjs';
 import { createMeminiClient, readMeminiConfig } from './memini-client.mjs';
 import { createSubscriptionUsage } from './subscription-usage.mjs';
-import { BLUEPRINT_ID, loadWorkBlueprints } from './work-blueprints.mjs';
+import { BLUEPRINT_ID } from './work-blueprints.mjs';
+import { BLUEPRINT_WIRE_LIMIT } from './blueprint-store.mjs';
+import { openBlueprintSource } from './blueprint-source.mjs';
 import { openTaskGit } from './task-git.mjs';
 import { discoverSkills, readCapabilities, skillSection } from './capabilities.mjs';
 import { GLOBAL_CONTEXT_WIRE_LIMIT, openGlobalContext } from './global-context.mjs';
@@ -840,7 +842,7 @@ async function readJsonBody(req, maxBytes = 32 * 1024) {
 }
 
 function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
-  store, ledger, dashboard, globalContext, admission, owners, agentId, device, runtimeAgent, signal, runtimeHost, inboxDrainMs = 1000, execEnabled = false, maintenance, feed,
+  store, ledger, dashboard, globalContext, blueprintBundles, admission, owners, agentId, device, runtimeAgent, signal, runtimeHost, inboxDrainMs = 1000, execEnabled = false, maintenance, feed,
 }) {
   const expected = digest(token);
   // Inbox questions are pod state, opened on the turn store's own connection: a question is scoped to a turn this pod
@@ -1120,6 +1122,10 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       const workspacePath = req.method === 'GET' && req.url === WORKSPACE_PATH;
       const dashboardPath = /^\/v1\/dashboard(?:\/(draft|publish|rollback))?$/.exec(path);
       const globalPath = path === '/v1/global-context' || path === '/v1/global-context/rollback';
+      // The agent-local Blueprint bundle, the same five owner actions the global context store answers: the projection,
+      // publish, restore the previous revision, the retained revisions, and the one-off import of the GitOps bundle.
+      const blueprintPath = path === '/v1/blueprints' || path === '/v1/blueprints/rollback' ||
+        path === '/v1/blueprints/import' || path === '/v1/blueprints/revisions';
       const inboxPath = path === INBOX_PATH;
       const eventsPath = path === WORKER_EVENTS_PATH;
       const inboxAsk = path === INBOX_ASK_PATH;
@@ -1135,7 +1141,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       const ownerRuntimes = runtimeSurface && (path === '/api/runtimes' || path === '/api/runtimes/enroll' ||
         /^\/api\/runtimes\/[0-9a-f-]{36}\/revoke$/.test(path) || /^\/api\/runtimes\/pending\/[0-9a-f-]{36}\/deny$/.test(path));
       if (!match && !live && !turnUsage && !chatSettings && !image && !scope && !conversationsPath && !turnEntriesPath && !sessionsPath && !sessionPath && !work && !anyTaskPath &&
-          !mcpMatch && !capabilitiesPath && !workspacePath && !dashboardPath && !globalPath && !executePath && !ownerRuntimes &&
+          !mcpMatch && !capabilitiesPath && !workspacePath && !dashboardPath && !globalPath && !blueprintPath && !executePath && !ownerRuntimes &&
           !inboxPath && !inboxAsk && !inboxRespond && !countsPath && !ownerWorkspace && !eventsPath) {
         throw new RequestError(404, 'not found');
       }
@@ -1199,6 +1205,44 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         const asserted = ownerRuntimes ? ownerOf(req) : undefined;
         if (await workerDevice.internal(req, res, path, asserted)) return;
         throw new RequestError(404, 'not found');
+      }
+      if (blueprintPath) {
+        // The owner's own agent volume, edited through the owner UI: the same principal rule as the global context store
+        // (a browser owner of this agent, the relay's owner assertion, no new auth model), and the same shape of answer -
+        // every accepted write returns the projection the panel re-renders from.
+        if (!isBrowserOwner(ownerOf(req))) throw new RequestError(403, 'forbidden');
+        const operation = path === '/v1/blueprints' ? 'bundle' : path.slice('/v1/blueprints/'.length);
+        try {
+          if (operation === 'bundle') {
+            if (req.method === 'GET') return reply(res, 200, blueprintBundles.projection());
+            if (req.method === 'PUT') {
+              blueprintBundles.publish(await readJsonBody(req, BLUEPRINT_WIRE_LIMIT));
+              return reply(res, 200, blueprintBundles.projection());
+            }
+            res.setHeader('allow', 'GET, PUT');
+            throw new RequestError(405, 'method not allowed');
+          }
+          if (operation === 'revisions') {
+            if (req.method !== 'GET') {
+              res.setHeader('allow', 'GET');
+              throw new RequestError(405, 'method not allowed');
+            }
+            return reply(res, 200, { revisions: blueprintBundles.revisions() });
+          }
+          if (operation === 'rollback' || operation === 'import') {
+            if (req.method !== 'POST') {
+              res.setHeader('allow', 'POST');
+              throw new RequestError(405, 'method not allowed');
+            }
+            const body = await readJsonBody(req, BLUEPRINT_WIRE_LIMIT);
+            if (operation === 'rollback') blueprintBundles.rollback(body); else blueprintBundles.importGitOps(body);
+            return reply(res, 200, blueprintBundles.projection());
+          }
+          throw new RequestError(404, 'not found');
+        } catch (error) {
+          if (Number.isInteger(error?.statusCode)) throw new RequestError(error.statusCode, error.message);
+          throw error;
+        }
       }
       if (globalPath) {
         if (!isBrowserOwner(ownerOf(req))) throw new RequestError(403, 'forbidden');
@@ -1722,9 +1766,22 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
 
 async function main() {
   const cfg = loadConfig(process.env);
+  // The Blueprint source: this agent's own bundle store when an owner has published one, and the GitOps bundle the
+  // deployment mounts until then. Nothing is copied at boot; a local revision that cannot be read fails startup exactly as
+  // an invalid GitOps bundle always has, rather than being silently replaced by one.
+  let blueprintBundles;
+  const profileResolver = { resolve: profiles => new Map(profiles) };
+  try {
+    blueprintBundles = openBlueprintSource({
+      dataDir: cfg.dataDir, gitopsDir: process.env.MANOLO_BLUEPRINTS_DIR, legacy: process.env.MANOLO_WORK_BLUEPRINTS,
+      resolveProfiles: profiles => profileResolver.resolve(profiles),
+      // A provenance warning is a fact about this agent's volume, not a failure: the replica log carries it.
+      log: message => console.warn(message),
+    });
+  } catch (error) { throw new ConfigurationError(error.message); }
   let bundles, meminiConfig;
   try {
-    bundles = loadWorkBlueprints(process.env.MANOLO_WORK_BLUEPRINTS, { dir: process.env.MANOLO_BLUEPRINTS_DIR });
+    bundles = blueprintBundles.effective().bundles;
     meminiConfig = readMeminiConfig(process.env);
   } catch (error) { throw new ConfigurationError(error.message); }
   const { blueprints, profiles: declaredProfiles } = bundles;
@@ -1741,6 +1798,9 @@ async function main() {
   // A declared profile this worker cannot reach is dropped before anything can select it. A Task pinned to one is
   // refused at dispatch with an actionable reason rather than running on a substituted model.
   const profiles = resolveProfiles({ models, model, thinkingLevel, profiles: declaredProfiles });
+  // The catalog a locally published bundle is resolved against is the same one this worker just built: a profile the
+  // served models do not include leaves its Blueprint unavailable, with that reason, rather than being substituted.
+  profileResolver.resolve = declared => resolveProfiles({ models, model, thinkingLevel, profiles: declared });
   let subscriptionUsage;
   try {
     subscriptionUsage = createSubscriptionUsage({ model, profiles, url: process.env.MANOLO_SUBSCRIPTION_PROMETHEUS_URL,
@@ -1859,7 +1919,12 @@ async function main() {
     },
   });
   const tasks = installTasks(registry, {
-    cfg, model, thinkingLevel, models, profiles, Turns, redact, blueprints: taskBlueprints, taskGit, store: ledger,
+    cfg, model, thinkingLevel, models, profiles, Turns, redact, taskGit, store: ledger,
+    // Read per call, so a Task created after an owner publish pins the Blueprint and profile of the bundle in force then.
+    // A running Task never consults either: its ledger row carries the snapshot it was created with.
+    blueprints: () => blueprintBundles.current().blueprints,
+    profiles: () => blueprintBundles.current().profiles,
+    blueprintReason: id => blueprintBundles.unavailableReason(id),
     subscriptionUsage, memini,
     activeGlobalContext: globalContext.activeRevision, readGlobalContext,
     // The scope a Task is filed under is minted here, from the pod's own turn store: the relay holds no Task row and can no
@@ -1872,23 +1937,27 @@ async function main() {
     scopeOfOwner: owner => ({ owner, scope: turnStore.sessionKey({ owner, agent: cfg.agentId }) }),
   });
   // A conversation Blueprint is read for each new turn. Profile selection is resolved against this worker's reachable
-  // catalog; an unavailable profile fails the turn instead of substituting another one.
+  // catalog; an unavailable profile fails the turn instead of substituting another one. The read is the Blueprint source's,
+  // so a local bundle revision published by the owner applies to the next turn exactly as an operator edit of the GitOps
+  // bundle always has, and a running turn or a retry keeps what it was admitted with.
   async function conversationSelection() {
-    if (!process.env.MANOLO_BLUEPRINTS_DIR) return { profiles };
     let fresh;
     try {
-      fresh = loadWorkBlueprints(process.env.MANOLO_WORK_BLUEPRINTS, { dir: process.env.MANOLO_BLUEPRINTS_DIR });
+      fresh = blueprintBundles.current({ reload: true });
     } catch (error) {
       throw new RequestError(409, `Conversation Blueprint is invalid: ${error.message}`);
     }
     const blueprint = fresh.conversation;
-    const resolved = resolveProfiles({ models, model, thinkingLevel, profiles: fresh.profiles });
+    const resolved = fresh.profiles;
     if (!blueprint) return { profiles: resolved };
     let selectedModel = model;
     let selectedThinking = thinkingLevel;
     if (blueprint.profile) {
       const reachable = resolved.get(blueprint.profile.id);
-      if (!reachable) throw new RequestError(409, 'Conversation Blueprint model profile is not available on this worker.');
+      if (!reachable) {
+        throw new RequestError(409, blueprintBundles.conversationReason(fresh) ??
+          'Conversation Blueprint model profile is not available on this worker.');
+      }
       selectedModel = reachable.model;
       // A profile that does not name a reasoning level keeps the worker's default rather than clearing it.
       selectedThinking = reachable.thinkingLevel ?? thinkingLevel;
@@ -2030,12 +2099,18 @@ async function main() {
     () => {
       const revision = globalContext.activeRevision();
       const snapshot = revision ? globalContext.read(revision) : undefined;
+      // The catalog the panel shows is the bundle in force now, not the one this process started with, so an owner's
+      // publish (or a refused profile) is visible without a restart. A bundle the panel cannot read is not this read's
+      // failure: the startup resolution is shown and the refusal itself is reported by the Blueprint route.
+      let catalog;
+      try { catalog = blueprintBundles.current(); } catch { catalog = undefined; }
       return readCapabilities({ workspaceDir: cfg.workspaceDir, globalRoot: snapshot?.dir, globalAgents: snapshot?.agents,
-        registry, cfg, blueprints: taskBlueprints, conversation: bundles.conversation, profiles,
+        registry, cfg, blueprints: catalog?.blueprints ?? taskBlueprints,
+        conversation: catalog ? catalog.conversation : bundles.conversation, profiles: catalog?.profiles ?? profiles,
         workSessionRules: WORK_PARENT_RULES, redact: capabilityRedact });
     },
     {
-      store: turnStore, ledger, dashboard, globalContext, admission: cfg.admission, owners: cfg.owners, agentId: cfg.agentId,
+      store: turnStore, ledger, dashboard, globalContext, blueprintBundles, admission: cfg.admission, owners: cfg.owners, agentId: cfg.agentId,
       device: cfg.device, runtimeAgent: cfg.runtimeAgent, signal: runtimeStop.signal, runtimeHost,
       inboxDrainMs: cfg.inboxDrainMs, execEnabled: cfg.runtimeExec, maintenance, feed,
     },

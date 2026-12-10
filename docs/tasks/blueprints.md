@@ -60,6 +60,81 @@ The legacy `MANOLO_WORK_BLUEPRINTS` text map still loads and keeps the old behav
 or pod global guidance. Duplicate ids between the two formats are refused. A legacy Blueprint is never an Orchestrator
 Blueprint.
 
+## Agent-local bundle store
+
+Open **Capabilities → Blueprints** while signed in to the agent you want to change. **Import the GitOps bundle** copies the
+bundle this deployment mounts into the agent's own first revision, after the same validation a deployment gets. From then
+on **Save changes** publishes a new revision of that bundle and **Restore previous revision** swaps the previous one back.
+A stale editor cannot overwrite another save. Review any repository binding before importing: the pod's own API is not a
+sandbox against the agent's shell, and the owner editor is the only supported way to change a revision.
+
+```
+$MANOLO_DATA_DIR/blueprints/
+  active.json              the revision in force, and the one before it
+  revisions/<revision>/    manifest.json and the files it names, exactly as the loader reads them
+  meta/<revision>.json     where the revision came from, and when
+```
+
+The store is the same machinery as the [global context](global-context.md) store, never a second one: one complete
+revision written to a temporary directory and renamed, a pointer beside the revisions, optimistic concurrency against the
+revision the editor read, and retained revisions with the same per-file and per-bundle caps — 64 KiB per file, 256 KiB per
+bundle and 128 retained revisions. The file count is the closed manifest's own: 193 files, because at most 24 Blueprints may
+name 8 files each, plus `manifest.json`. A publish carries exactly the files its manifest names; an extra file nothing
+references is refused rather than stored and then read back as a different revision. When the store is full it refuses a new
+revision rather than evicting one a Task may still pin. A revision directory *is* a bundle directory, so it is judged by the
+loader described above: the closed manifest schema, the lifecycle tools, one Conversation Blueprint, the role and
+Orchestrator rules, path and symlink containment, and unknown references all still fail. A tool *name* the manifest lists is
+not the loader's test — whether that tool is installed decides dispatch, exactly as for a GitOps bundle. A revision id is
+the SHA-256 of its own bytes.
+
+**Nothing is copied at boot.** Until an owner imports, the worker runs the GitOps bundle exactly as it always has, and a
+restart changes nothing. After the first import the local bundle is the *only* source: there is no per-Blueprint fallback to
+GitOps, so an owner's edit to one Blueprint cannot be undone by an operator's older copy of it. A Blueprint the local bundle
+does not define is unavailable with a reason that says so (and `create_task` refuses it instead of using the GitOps copy). A
+Blueprint whose model profile this worker cannot resolve against the served catalog is unavailable with that reason too,
+never swapped for another profile.
+
+A locally published bundle may only name a repository the **GitOps** bundle already permits, unchanged — its remote, base
+and handoff. The pod's volume can then never point a Task at a remote an operator did not allow. Tool names are still the
+ones installed in code: a Blueprint naming a tool this worker does not have fails its dispatch, exactly as before.
+
+**Provenance is recorded.** Each revision says how it came to be: published through the owner UI (an import, a save or a
+restore), or — detected by comparing the digest of the stored revision with the bytes on disk — changed *outside* it. A
+change found on disk is recorded and reported as a warning, and it is not blocked: resolution reads what is there. The owner
+UI is the supported way to edit a revision; a shell edit is visible rather than silent. The label belongs to the server: a
+`PUT` is always a save, whatever the request body says, and only an import or a restore records itself as one.
+
+**A restore is judged before it happens.** Restoring the previous revision runs the same loader and repository check a
+publish does, so a revision whose bytes changed on disk and no longer load cannot become the one in force. A revision whose
+stored bytes no longer match its id is not reused either: publishing a bundle that hashes to an already-retained id verifies
+that id's bytes first, and refuses instead of activating bytes the owner did not send.
+
+**Repairing a broken local bundle is an offline owner action.** If the revision in force cannot be read — a file deleted or
+edited outside the owner UI, or a pointer written by hand — the worker refuses to start, and the error names the repair: edit
+`$MANOLO_DATA_DIR/blueprints/active.json` to point at the previous revision, or remove that file to return to the GitOps
+bundle, and then start the worker again. Nothing performs that swap on its own: an unreadable local bundle is never silently
+replaced by the operator's copy, because a fallback would undo an owner's edit without saying so. A revision whose bytes
+changed but still load is the tolerant case above — it is reported, not repaired.
+
+Owner API, the same five actions the global context store answers:
+
+| Route | Meaning |
+| --- | --- |
+| `GET /api/blueprints` | The projection: source (local or GitOps), revision, origin, the bundle's own files, every Blueprint and profile with whether this worker can offer it, and the retained revisions. |
+| `PUT /api/blueprints` | Publish `{revision, files}`; 409 when the revision read is stale, 400/413 when the loader or the caps refuse it. |
+| `POST /api/blueprints/rollback` | Restore `{revision, target}` — the previous revision only. |
+| `POST /api/blueprints/import` | Copy the GitOps bundle into the first local revision; 409 once a local bundle exists. |
+| `GET /api/blueprints/revisions` | The retained revisions and which one is in force. |
+
+A write is an owner action with the relay's own mutation guard, and the owner scope is the agent's own: an agent's bundle
+is never visible from another agent, and another owner of the same agent edits the same one. The relay authenticates and
+forwards; it stores no bundle.
+
+**A publish applies to the next selection, never to running work.** A Task pins its snapshot — the Blueprint revision and
+the resolved profile values — in the ledger when it is created, and dispatch reads that snapshot, so a mid-run edit or a
+restore never changes a Task that already exists, a retry of it, or a child it dispatches. A Conversation Blueprint is
+re-read for each new turn, and the existing rule stands: a new turn is refused while the session is busy on the old one.
+
 ## Orchestrator Task
 
 An **Orchestrator Task** is an ordinary Task with a grant: its Blueprint sets `"orchestrator": true`, so it may start
@@ -379,6 +454,15 @@ These are measured limits of this slice, not silent downgrades:
   `MANOLO_TASK_FINISH` was removed with the wire; the chart still templates its `taskFinish` value, and it is inert.
 - A worktree preserved for ignored or unhanded work stays until an operator removes it, because cleanup is
   opportunistic. A workspace lost repeatedly stops continuing after five attempts.
+- The local bundle store has no delete-to-return-to-GitOps action: an import is once, a publish and a restore are the two
+  edits, and the GitOps bundle takes over again only in a worker whose data directory has no `blueprints/` pointer.
+- The catalog advertised to the model (`create_task`'s own description, `inspect_manolo`) is read when the worker starts, so
+  a Blueprint published afterwards is selectable by name and resolvable per call but is described only after a restart.
+- A revision is held to the operator's repository map when it is published or imported. A revision that is already
+  retained keeps working if the GitOps map later changes, because the Tasks pinned to it must keep resolving; nothing
+  re-validates a stored revision against a newer GitOps bundle.
+- The provenance check compares the stored revision's digest with the bytes on disk when the bundle is read. A file added
+  to a revision directory that the manifest does not name is neither read nor reported.
 
 ## Wiring and rollout
 
