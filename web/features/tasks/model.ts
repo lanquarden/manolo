@@ -300,14 +300,19 @@ function parseTaskLive(raw: unknown): Live | undefined {
     }];
   }) : [];
   // A live projection is not only a tool round: between generations it can carry the streaming reasoning or text with no
-  // tools at all. Those are the fields that let the Task detail show the same live line the Chat transcript shows.
+  // tools at all. Those are the fields that let the Task detail show the same live line the Chat transcript shows. A retry is
+  // one of them: the first generation of a Task can be rate-limited before it streams anything, and the line reads "Waiting"
+  // from the provider's own sentence rather than "Running". Reading the same fields the relay forwards keeps the two parses of
+  // one projection from disagreeing about what a Task is doing.
   const thinking = nonEmptyText(raw.thinking);
   const text = nonEmptyText(raw.text);
-  return tools.length > 0 || thinking || text
+  const retry = nonEmptyText(raw.retry);
+  return tools.length > 0 || thinking || text || retry
     ? {
         ...(tools.length > 0 && { tools }),
         ...(thinking && { thinking }),
         ...(text && { text }),
+        ...(retry && { retry }),
         turns: isCount(raw.turns) ? raw.turns : undefined,
         attempt: isCount(raw.attempt) ? raw.attempt : undefined,
       }

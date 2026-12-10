@@ -342,6 +342,44 @@ test('the rendered row list is bounded as a whole, keeps the newest rows and say
   assert.equal(small.droppedRows, undefined);
 });
 
+// The cap is on the list the page holds, and both surfaces keep rounds in the same `ToolHistory` from poll to poll. A turn
+// longer than the cap therefore has to carry what the cap already removed: five rounds of 60 calls is 300 calls with 100 not
+// shown - not the 200 that survived, and not 260-with-60 as if the earlier rounds had never existed. Every number the line
+// shows comes from the turn, so the count and the dropped number are the turn's own at every point of it.
+test('a turn longer than the row cap counts every call and says exactly how many it is not showing', () => {
+  const round = (index) => Array.from({ length: 60 }, (_, position) => ({ ...read, output: `round ${index} call ${position}` }));
+  let history = {};
+  let live;
+  for (let index = 0; index < 5; index += 1) {
+    live = { turns: index, attempt: 0, tools: round(index) };
+    history = { ...nextToolHistory({ ...history, previousLive: history.live, nextLive: live }), live };
+  }
+  // Mid-turn: rounds one to four are retained (240 calls, capped to the newest 200, so 40 dropped there) and round five is
+  // still running. The list renders 200 rows, and the 100 calls it is not showing are 40 from the cap plus 60 it just cut.
+  const mid = foldActivity({
+    status: 'pending', activity: 'running', priorTools: history.priorTools, lastRound: history.lastRound,
+    droppedTools: history.dropped, live,
+  });
+  assert.equal(mid.usage.count, '300 calls');
+  assert.equal(mid.droppedRows, 100);
+  assert.equal(mid.rows.length, MAX_RETAINED_TOOLS);
+  assert.equal(mid.rows.at(-1)?.detail?.output, 'round 4 call 59');
+  // After the round clears - the gap before the next source - the same total and the same drop, from the retained list alone.
+  const cleared = nextToolHistory({ ...history, previousLive: live, nextLive: { turns: 5 } });
+  const end = foldActivity({
+    status: 'pending', activity: 'running', priorTools: cleared.priorTools, lastRound: cleared.lastRound,
+    droppedTools: cleared.dropped,
+  });
+  assert.equal(end.usage.count, '300 calls');
+  assert.equal(end.droppedRows, 100);
+  assert.equal(end.rows.length, MAX_RETAINED_TOOLS);
+  assert.equal(end.rows.at(-1)?.detail?.output, 'round 4 call 59');
+  // A settled turn carries its whole transcript, so nothing a still-running turn dropped may reach it.
+  const settled = foldActivity({ status: 'done', tools: round(5), droppedTools: 100 });
+  assert.equal(settled.usage.count, '60 calls');
+  assert.equal(settled.droppedRows, undefined);
+});
+
 test('a row keeps a settled call time and a running call clock, and hides a failure note only where it belongs', () => {
   const [done] = rowsFromTools([read]);
   assert.deepEqual(done.usage, { time: '0.1s' });

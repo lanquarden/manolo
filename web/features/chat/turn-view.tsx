@@ -65,6 +65,7 @@ function Answer({ turn }: { turn: Turn }) {
     ...(turn.tools !== undefined && { tools: turn.tools }),
     ...(turn.priorTools !== undefined && { priorTools: turn.priorTools }),
     ...(turn.lastRound !== undefined && { lastRound: turn.lastRound }),
+    ...(turn.droppedTools !== undefined && { droppedTools: turn.droppedTools }),
     ...(turn.tokens !== undefined && { tokens: turn.tokens }),
   });
   const tools = turn.status === "pending" ? live?.tools : turn.tools;
