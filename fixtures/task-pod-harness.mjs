@@ -53,7 +53,8 @@ export async function createTaskPod(t, {
   // test needs a pod that really redacts something, and it is passed through unchanged so a test cannot drift from it.
   redact = text => text,
   // The Blueprint catalog the way the worker passes it: readers, so a test can publish or drop a Blueprint between two tool
-  // calls exactly as an owner's publish or a local bundle does.
+  // calls exactly as an owner's publish or a local bundle does. A plain Map is accepted in the same slot - `live()` unwraps
+  // either - which is how the lifecycle tests pin an id the catalog does not define, and `installTasks` defaults it.
   blueprints, profiles, blueprintReason,
 } = {}) {
   const dir = ledger === 'file' ? await mkdtemp(join(tmpdir(), 'manolo-task-pod-')) : undefined;
@@ -115,10 +116,13 @@ export async function createTaskPod(t, {
       record.abortAnswer = answer;
       return record;
     },
-    settle(submissionId, { status = 'done', text = 'from the child' } = {}) {
+    settle(submissionId, { status = 'done', text = 'from the child', reason, detail } = {}) {
       const record = pi.submissions.get(submissionId);
       record.state = status === 'done' ? 'done' : 'unanswered';
-      record.settled = { step: 'settled', status, conversationId: record.conversationId, answer: `answer-${submissionId}`, text };
+      record.settled = {
+        step: 'settled', status, conversationId: record.conversationId, answer: `answer-${submissionId}`, text,
+        ...(reason !== undefined && { reason }), ...(detail !== undefined && { detail }),
+      };
       record.waiters.splice(0).forEach(resolve => resolve(record.settled));
       if (record.waitFor) record.waitFor();
       return record;

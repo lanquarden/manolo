@@ -30,8 +30,8 @@ const OWNER = 'owner';
 
 // A store plus the small set of moves that make a parent an admitted orchestrator: a created Task, the claim that makes it
 // running, the Pi conversation it is bound to, and the admission a child creation is fenced against.
-function fixture() {
-  const store = openTaskStore(new DatabaseSync(':memory:'));
+function fixture({ maxActiveChildren } = {}) {
+  const store = openTaskStore(new DatabaseSync(':memory:'), maxActiveChildren === undefined ? {} : { maxActiveChildren });
   let keys = 0;
   const key = label => `${label}-${++keys}`;
   const orchestrator = ({ title = 'Prepare the release preview', scope = SCOPE, snapshot = ORCHESTRATOR, now = T0 } = {}) => {
@@ -161,11 +161,14 @@ test('a done, a failed and a cancelled child are none active, never three finish
   const { store, orchestrator, child, set, rowOf, scope } = fixture();
   try {
     const parent = orchestrator();
+    // Settled one at a time, because a child that is still queued or running counts against the ledger's fan-out cap and
+    // the cap (not this projection) is what `task-fanout-cap.test.mjs` pins. The subject here is the tally's blind spot:
+    // three children in three different terminal states, all inactive, and one sentence that must not say "finished".
     const done = child(parent, { title: 'Shipped', now: T0 + 10 });
-    const failed = child(parent, { title: 'Broke', now: T0 + 11 });
-    const cancelled = child(parent, { title: 'Set aside', now: T0 + 12 });
     set(done.id, { status: 'done', outcome: 'Merged.' });
+    const failed = child(parent, { title: 'Broke', now: T0 + 11 });
     set(failed.id, { status: 'failed', outcome: 'The check failed.' });
+    const cancelled = child(parent, { title: 'Set aside', now: T0 + 12 });
     set(cancelled.id, { status: 'cancelled' });
 
     const parentRow = rowOf(store.active(scope, T0 + 100), parent.id);
@@ -317,7 +320,9 @@ test('one page costs the same number of statements whatever its size', () => {
 });
 
 test('a child page is bounded and asks its question exactly, and the tally still counts every child', () => {
-  const { store, orchestrator, child, scope } = fixture();
+  // Three children live at once is the point of this page test (a bounded page over three, and a tally of three), so the
+  // store is opened with a cap above the default two. The default cap and its refusal have their own test file.
+  const { store, orchestrator, child, scope } = fixture({ maxActiveChildren: 3 });
   try {
     const parent = orchestrator();
     const first = child(parent, { title: 'First', now: T0 + 10 });
