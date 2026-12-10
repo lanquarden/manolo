@@ -8,7 +8,7 @@ import { getSupportedThinkingLevels } from '@earendil-works/pi-ai';
 import { GITHUB_OPERATING_POLICY, githubRepository, validatePullRequestEvidence } from './github-policy.mjs';
 import { normaliseInboxBody, redactInboxBody } from './inbox-body.mjs';
 import { readTaskWorkspaceImage } from './inbox-image-file.mjs';
-import { submissionIdentity, FAILURE_CODES } from './task-store.mjs';
+import { submissionIdentity, FAILURE_CODES, REVIEW_VERDICTS } from './task-store.mjs';
 import { classifyGenerationFailure, cooldownUntil, coolsProfile } from './model-retry.mjs';
 import {
   MAX_PENDING_STEERS, MAX_STEER_TEXT, STEER_PRIORITIES, defaultDedupeKey, normaliseSteerText, steerContent, steeredText, taskSteerEntry,
@@ -478,7 +478,7 @@ export function installTasks(registry, {
   // Creating a review Task binds it to the exact commit the source Task handed off (design §3 "Create-time verification").
   // The relay used to do this before it wrote a row; it is one check now, in the process that owns the row. A Task child may
   // only review work it started; a root Conversation keeps the owner's whole scope, as it always has.
-  function reviewBinding(scope, reviewOf, blueprintSnapshot, { parentSessionId } = {}) {
+  function reviewBinding(scope, reviewOf, blueprintSnapshot, { parentSessionId, rereview } = {}) {
     if (parentSessionId !== undefined && !store.isChild(scope, parentSessionId, reviewOf)) {
       throw Object.assign(new Error('A review Task must review one of this Task\'s own children.'), { statusCode: 409 });
     }
@@ -496,6 +496,10 @@ export function installTasks(registry, {
       sourceTaskId: source.id, commit: source.handoff.commit, baseSha: source.handoff.base,
       ...(source.handoff.branch && { branch: source.handoff.branch }),
       ...(source.handoff.handoff && { handoff: source.handoff.handoff }),
+      // An explicit re-review is a distinct intent, and it is recorded as one: the binding carries the flag, and the ledger
+      // stamps the review it supersedes (`rereviewOf`) from the row it finds. The flag never names a Task id - which review
+      // a re-review supersedes is a ledger fact, not something a caller can assert.
+      ...(rereview === true && { rereview: true }),
     };
   }
 
@@ -515,18 +519,38 @@ export function installTasks(registry, {
     }
   }
 
+  // The review dedupe's own refusal, in the words of the two legal moves it leaves open. The ledger decides (one live run per
+  // source Task and commit is its rule, checked inside the transaction that would write the row) and records the refusal on
+  // the source Task's ledger; translating it here is what turns "refused" into something a model can act on in this turn
+  // rather than an invitation to retry the same call.
+  function createOrRefuseReview(args) {
+    try {
+      return createOrRefuseCap(args);
+    } catch (error) {
+      if (error?.code !== 'review_exists') throw error;
+      throw Object.assign(
+        new Error(`${error.message}, so no second review was created. ` +
+          (error.reason === 'in_flight'
+            ? 'Wait for that review with wait_for_children and read its outcome; do not start another reviewer on the same commit.'
+            : 'Pass rereview: true only if a new review of the same commit is genuinely wanted; otherwise review a different commit, or act on the review that exists.')),
+        { statusCode: error.statusCode, code: 'review_exists', existing: error.existing },
+      );
+    }
+  }
+
   const createTask = defineTool({
     name: 'create_task', callers: ['model'], replay: 'safe',
-    description: `Queue one durable Task for a separate pod session. Returns its ID and status without waiting for execution. Optionally pin a blueprint and model profile, bind a review of a finished Task's exact handed-off commit with reviewOf, require pull-request evidence, or set notBefore to schedule it later. The Task keeps its identity while it runs, waits for Inbox input, and must call its finish tool to succeed. At most ${store.maxActiveChildren} of this Task's children may be queued or running at once: a further create is refused, so wait for one with wait_for_children before starting more. ${discovery}`,
+    description: `Queue one durable Task for a separate pod session. Returns its ID and status without waiting for execution. Optionally pin a blueprint and model profile, bind a review of a finished Task's exact handed-off commit with reviewOf, require pull-request evidence, or set notBefore to schedule it later. One source Task and commit gets one review: a second request for the same pair is refused unless rereview is true, which records a deliberate re-review. The Task keeps its identity while it runs, waits for Inbox input, and must call its finish tool to succeed. At most ${store.maxActiveChildren} of this Task's children may be queued or running at once: a further create is refused, so wait for one with wait_for_children before starting more. ${discovery}`,
     parameters: schema({
       title: textField(MAX_TITLE), task: textField(MAX_TASK),
       blueprint: { type: 'string', pattern: BLUEPRINT_ID.source },
       profile: { type: 'string', pattern: BLUEPRINT_ID.source },
       reviewOf: { type: 'string', pattern: ID.source },
+      rereview: { type: 'boolean' },
       requiresPullRequest: { type: 'boolean' },
       notBefore: { type: 'string', maxLength: 40 },
     }, ['title', 'task']),
-    async execute({ title, task, blueprint, profile, reviewOf, requiresPullRequest, notBefore }, api, ctx) {
+    async execute({ title, task, blueprint, profile, reviewOf, rereview, requiresPullRequest, notBefore }, api, ctx) {
       title = boundedPlain(redact(title), MAX_TITLE).trim();
       task = boundedPlain(redact(task), MAX_TASK).trim();
       if (!title || !task) throw new Error('A non-empty title and task are required.');
@@ -599,8 +623,8 @@ export function installTasks(registry, {
       // cannot change what this Task runs.
       if (snapshot && pinnedProfile) snapshot = sealBlueprintSnapshot({ ...snapshot, profile: pinnedProfile });
       const review = reviewOf === undefined ? undefined : reviewBinding(turn.scope, reviewOf, snapshot,
-        turn.kind === 'task' ? { parentSessionId: turn.sessionId } : undefined);
-      const created = createOrRefuseCap({
+        { ...(turn.kind === 'task' && { parentSessionId: turn.sessionId }), ...(rereview === true && { rereview: true }) });
+      const created = createOrRefuseReview({
         owner: turn.owner, agent: cfg.agentId, scope: turn.scope, originTurnId: turn.kind === 'task' ? turn.originTurnId : turn.id,
         title, input: task, notBefore: when,
         blueprint: snapshot
@@ -1002,12 +1026,13 @@ export function installTasks(registry, {
 
   const finishTask = defineTool({
     name: 'finish', callers: ['model'], replay: 'safe',
-    description: 'Complete this Task successfully. Validates the Task workspace read-only, records a replay-stable finish, and ends the Task after this turn. A dirty worktree, an unverified commit, or a required pull request without structured evidence is refused with an actionable error; fix it and call finish again.',
+    description: `Complete this Task successfully. Validates the Task workspace read-only, records a replay-stable finish, and ends the Task after this turn. A dirty worktree, an unverified commit, or a required pull request without structured evidence is refused with an actionable error; fix it and call finish again. A Task that reviews another Task's commit states its verdict as ${REVIEW_VERDICTS.join(', ')}: go when the commit is acceptable, go_with_nits when it is acceptable with remarks that need not hold up the merge, no_go when it is not. A review bound to the commit it reviews that states none is recorded as unstated, never guessed; a Task that is not bound to a reviewed commit has no verdict to record, so nothing is recorded for it and its summary is the only record.`,
     parameters: schema({
       summary: textField(MAX_RESULT),
       pullRequestUrl: { type: 'string', maxLength: 2048 },
+      verdict: { enum: [...REVIEW_VERDICTS] },
     }, ['summary']),
-    async execute({ summary, pullRequestUrl }, api, ctx) {
+    async execute({ summary, pullRequestUrl, verdict }, api, ctx) {
       // The summary is normalised here and *judged* further down, through the refusal path: a value the schema let through
       // but the protocol does not accept is a refusal the model can fix, and a throw is not - a throw from a tool ends the
       // run `failed` before anything is recorded, and a Task whose finish really was attempted would be recorded as one
@@ -1106,6 +1131,7 @@ export function installTasks(registry, {
       try {
         store.acceptFinish({
           taskId: run.taskId, executionId: run.executionId, summary,
+          ...(verdict !== undefined && { verdict }),
           ...(evidence.commit && { evidence }),
           // The fence: this finish belongs to the submission the execution is admitted under, and the ledger refuses one from
           // a submission a retirement withdrew.

@@ -440,19 +440,35 @@ test('Blueprint snapshots pin profiles and tools; model/reasoning reach the requ
   assert.equal(continued.blocked, undefined, 'the healthy continuation clears the block');
   assert.equal(continued.outcome, 'corrective finish', 'the block did not consume the corrective turn');
 
-  // A required pull request fails closed without structured evidence and succeeds with a URL bound to the exact commit.  // A required pull request fails closed without structured evidence and succeeds with a URL bound to the exact commit.
+  // A required pull request fails closed without structured evidence and succeeds with a URL bound to the exact commit.
+  // Both are deliberate re-reviews of the commit `Review task` already reviewed, so they say so: a second review of the
+  // same (source Task, commit) is refused unless it is asked for as a re-review.
   await createTask('review-pr', {
-    title: 'Review PR task', task: 'fixture:finish-pr', blueprint: 'repo', reviewOf: repoTask.id, requiresPullRequest: true,
+    title: 'Review PR task', task: 'fixture:finish-pr', blueprint: 'repo', reviewOf: repoTask.id,
+    rereview: true, requiresPullRequest: true,
   });
   const prTask = await settled('Review PR task');
   assert.equal(prTask.handoff.pullRequest.commit, head);
   assert.match(prTask.handoff.pullRequest.url, /^https:\/\/github\.com\/lanquarden\/manolo\/pull\/1$/);
+  assert.equal(prTask.review.rereviewOf, reviewTask.id, 'the ledger stamps the review a re-review supersedes');
   await createTask('review-pr-missing', {
-    title: 'Missing PR proof', task: 'fixture:finish', blueprint: 'repo', reviewOf: repoTask.id, requiresPullRequest: true,
+    title: 'Missing PR proof', task: 'fixture:finish', blueprint: 'repo', reviewOf: repoTask.id,
+    rereview: true, requiresPullRequest: true,
   });
   const missingPr = await settled('Missing PR proof', 'failed');
   assert.match(missingPr.failure, /finish tool after one corrective turn/);
   assert.equal(missingPr.handoff, undefined);
+
+  // A second review of the same commit without that intent is refused, and creates no run of its own.
+  await createTask('review-dup', {
+    title: 'Duplicate review', task: 'fixture:finish', blueprint: 'repo', reviewOf: repoTask.id,
+  });
+  const refusedTurn = await until(async () => {
+    const row = await (await request(web, '/api/turns/review-dup', auth)).json();
+    return row.status === 'done' && row;
+  }, 'duplicate review refused');
+  assert.equal(refusedTurn.tools.find(tool => tool.name === 'create_task')?.status, 'error', 'the refusal is the turn\'s answer');
+  assert.equal((await tasksOf()).some(entry => entry.title === 'Duplicate review'), false, 'a refused duplicate is not a review run');
 
   await relay.end();
   await worker.end();

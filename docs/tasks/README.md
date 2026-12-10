@@ -318,6 +318,47 @@ and the breaker never substitutes one), wake-on-reset for an exhausted quota (th
 live auth or limits changes, and operator profile ordering. Each needs its own decision about where an attempt is charged
 and what the owner is told.
 
+### One review of a commit, and a verdict you can count
+
+A review Task binds the exact commit its source Task handed off, and that binding is now also the review's identity: the
+pair **(source Task, commit)**. Both halves are recorded on the review row when it is created - `review_source_id` and
+`review_commit`, taken from the binding, never re-read from the source afterwards - so a later move of the branch cannot
+make two reviews of one commit look like reviews of two. The measured waste this closes: 33 review runs over 21 sources,
+**every** re-review on a commit that had already been reviewed, and 12 of the 33 re-runs after a mechanical failure.
+
+The rule is in `create()`'s own transaction, not only in the tool that asks, because the ledger is the single writer:
+
+| existing review of that (source, commit) | a second create |
+| --- | --- |
+| `queued`, `running` or `waiting` | **Refused**, always. It has not answered yet, so a second reviewer would duplicate work and report. |
+| `done` | **Refused** with `code:'review_exists'` and the verdict the **latest** finished review recorded - unless the create is an explicit re-review (`rereview: true`). |
+| only `failed` or `cancelled` | **Allowed.** A mechanical failure is not an opinion about the commit; the retry needs no flag. |
+
+A re-review is a distinct, named intent rather than a duplicate nobody can tell apart: the tool passes `rereview: true`,
+and the ledger stamps the row with `rereviewOf` naming the review it supersedes - the latest finished one, so A → B → C
+leaves B superseded by C and C's row naming B. The caller never supplies that id - which review a re-review supersedes
+is a ledger fact. So "reviews per source-commit" is one number and re-reviews are countable
+separately (`SELECT count(*) FROM task_ledger WHERE review_source_id IS NOT NULL GROUP BY review_source_id, review_commit`).
+
+Two creates that race cannot both pass: the rule runs inside the create's `BEGIN IMMEDIATE` transaction, so the second
+writer sees the first row and is refused. A refused create writes **no Task row** - that is the point - so the decision is
+recorded on the source Task instead, as one `task_events` row of kind `review`: the commit, the Task that already holds
+the key, the reason and, when there is one, its verdict. Like the roll-up, it is a ledger record and not a notice, so a
+refusal costs no turn in the conversation.
+
+The verdict is a column beside that identity. `review_verdict` holds one of a closed set - `go` (acceptable as it stands),
+`go_with_nits` (acceptable, with remarks that need not hold up the merge), `no_go` (not acceptable) - and `finish` records
+it on a review Task that states one. `unstated` is the fallback and is never asked for: a review that finished without
+stating a verdict, a review that finished before the column existed, and any value this build does not recognise all read
+as `unstated`, so the column is additive in both directions and an unknown value is never mistaken for a verdict somebody
+gave. A Task that is not a review leaves the column `NULL` whatever its finish said. What this deliberately is **not**: a
+gate. A review that states no verdict is recorded, not refused - no finish semantics changed here, and the instruction that
+asks reviewers for one lives in their Blueprint.
+
+`store.get(scope, id).reviewVerdict` is the read, and it applies the same fallback. Not implemented, and not implied: a
+verdict that blocks a merge (the ledger records, the GitHub policy decides), verdict-aware roll-ups, and dedupe across
+scopes - the key is compared inside one scope, which is exactly one owner's ledger.
+
 ### Rollout and reversal
 
 - The ledger lives in the pod's own `harness.sqlite`, as tables of its own (`task_ledger`, `task_inbox_items`,
@@ -346,6 +387,14 @@ and what the owner is told.
   rollback). It is cleared automatically when a cooldown expires - and by a successful probe at expiry - and
   `DELETE FROM profile_health` clears it by hand. Every skip it causes is one `task_events` row of kind `profile`, so the
   first week of a rollout can be read as *how many dispatches the breaker saved* without any new query language.
+- The review identity and the verdict are additive in the same way. `review_source_id`, `review_commit` and
+  `review_verdict` are added in place on the next start (nullable, so a row written before them reads `NULL`), and the two
+  key columns are **backfilled once from the binding the row already stores** (`review_snapshot`) - an idempotent update
+  that only fills a `NULL` column, and never refuses, re-states or removes a row. That backfill is what keeps dedupe honest
+  across the upgrade: without it, the first duplicate created after the deploy would look like the first review of that
+  commit. A row whose binding is not readable keeps no key and therefore blocks nothing, so it cannot refuse work. A
+  previous build ignores the three columns; rollback is a code rollback, and the refusal record is one event kind it does
+  not read.
 - The Tasks view is additive. The legacy Sessions view and `/api/sessions` are unchanged, so old work sessions stay
   readable even though they are not Tasks.
 
