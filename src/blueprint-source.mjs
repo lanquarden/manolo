@@ -20,6 +20,7 @@
  *    permits, with the same remote, base and handoff. The pod's own volume can therefore never point a Task at a remote an
  *    operator did not allow.
  */
+import { join } from 'node:path';
 import { openBlueprintStore, readBundleDirectory, MAX_REVISIONS } from './blueprint-store.mjs';
 import { loadWorkBlueprints, MAX_BLUEPRINTS, MAX_PROFILES } from './work-blueprints.mjs';
 
@@ -37,16 +38,13 @@ export function openBlueprintSource({
   describeCatalog = () => 'this worker\'s model catalog', log = () => {},
 }) {
   if (typeof dataDir !== 'string' || dataDir === '') throw new Error('The Blueprint bundle store needs a data directory.');
-  let permitted;
   // The operator's repository map: the GitOps bundle's own, read from disk so it stays available after a local bundle
   // replaced that bundle as the source. A deployment with no GitOps bundle permits no repository, so a local bundle
-  // cannot introduce one.
+  // cannot introduce one. It is read on every use, never cached: the mount is the current map, and a cache would both
+  // refuse a binding that an operator has just added and approve one that has just been revoked.
   function permittedRepositories() {
-    if (permitted === undefined) {
-      permitted = new Map();
-      if (gitopsDir) permitted = loadWorkBlueprints(undefined, { dir: gitopsDir }).repositories;
-    }
-    return permitted;
+    if (!gitopsDir) return new Map();
+    return loadWorkBlueprints(undefined, { dir: gitopsDir }).repositories;
   }
 
   function checkRepositories(repositories) {
@@ -65,12 +63,15 @@ export function openBlueprintSource({
     check: staging => checkRepositories(loadWorkBlueprints(legacy, { dir: staging }).repositories),
   });
 
-  // The GitOps bundle is read once, exactly as a deployment without a local store reads it at startup. `reload` is the
-  // per-turn read a conversation Blueprint already does.
-  let gitops;
+  // The GitOps bundle is read once, exactly as a deployment without a local store reads it at startup, and *that* snapshot
+  // is what Task selection uses for the rest of the process. `reload` is the per-turn read a conversation Blueprint already
+  // does; it answers the turn from fresh bytes without replacing the startup snapshot, so a mounted edit reaches the next
+  // conversation turn but not the next Task.
+  let startup;
   function gitopsBundle({ reload = false } = {}) {
-    if (reload || gitops === undefined) gitops = loadWorkBlueprints(legacy, { dir: gitopsDir });
-    return gitops;
+    if (reload) return loadWorkBlueprints(legacy, { dir: gitopsDir });
+    if (startup === undefined) startup = loadWorkBlueprints(legacy, { dir: gitopsDir });
+    return startup;
   }
 
   // The effective bundle and where it came from, before any profile is resolved: what the worker needs at startup, when
@@ -85,7 +86,13 @@ export function openBlueprintSource({
     }
     let stored;
     try { stored = store.read(state.revision); } catch (error) {
-      throw invalid(409, `The agent-local Blueprint bundle revision ${state.revision} is unavailable: ${error.message}`);
+      // No fallback: the bytes on disk are the only source while a local bundle exists, so the caller - and a restart - fails
+      // with the repair it can act on rather than resolving an operator's older copy behind the owner's back.
+      const pointer = join(store.root, 'active.json');
+      const repair = state.previous === null
+        ? `Remove ${pointer} to return to the GitOps bundle, or publish the bundle again.`
+        : `Point ${pointer} at the previous revision (${state.previous}), or publish the bundle again.`;
+      throw invalid(409, `The agent-local Blueprint bundle revision ${state.revision} is unavailable: ${error.message} ${repair} Repairing the volume is an offline owner action; this worker never substitutes another source for it.`);
     }
     const bundles = loadWorkBlueprints(legacy, { dir: stored.dir });
     const warnings = [];
@@ -203,9 +210,15 @@ export function openBlueprintSource({
     // leaves the flag unset rather than failing the read the owner came for.
     let allowed;
     try { allowed = permittedRepositories(); } catch { allowed = new Map(); }
-    const repositories = [...source.bundles.repositories].map(([name, repository]) => ({
-      name: clip(name, 64), base: clip(repository.base, 128), permitted: allowed.has(name),
-    }));
+    const repositories = [...source.bundles.repositories].map(([name, repository]) => {
+      // The whole binding is compared, exactly as a write compares it: a name the operator still lists with another remote,
+      // base or handoff is not a permitted binding.
+      const known = allowed.get(name);
+      return {
+        name: clip(name, 64), base: clip(repository.base, 128),
+        permitted: known !== undefined && JSON.stringify(known) === JSON.stringify(repository),
+      };
+    });
     return {
       source: source.source, revision: source.revision, previous: source.previous,
       origin: source.origin, via: source.via, createdAt: source.createdAt, changed: source.changed,
@@ -224,9 +237,11 @@ export function openBlueprintSource({
   }
 
   // Publish, restore and import are owner actions on this agent's own volume. `save` refuses a stale editor by revision,
-  // a full store by count, and anything the loader or the operator's repository map refuses.
+  // a full store by count, and anything the loader or the operator's repository map refuses. A save is always a save: the
+  // provenance label is this module's, so a request body cannot call its own write an import or a restore.
   function publish(input) {
-    return store.save(input);
+    if (input !== undefined && !object(input)) throw invalid(400, 'Invalid Blueprint publish request.');
+    return store.save({ revision: input?.revision, files: input?.files, via: 'publish' });
   }
 
   function rollback(input) {

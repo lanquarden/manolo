@@ -309,3 +309,106 @@ test('the owner projection carries the bundle text, the catalog and the retained
   assert.match(broken.warnings[0].message, /unavailable/);
   assert.deepEqual(broken.blueprints, []);
 });
+
+test('a publish carries exactly the files its manifest names, so a revision reads back as itself', async t => {
+  const root = await workspace(t);
+  const store = openBlueprintStore(root);
+  // A file nothing references would be hashed into the id and then not stored, so the revision would report tampering the
+  // first time it was read. It is refused before anything is staged.
+  assert.throws(() => store.save({ revision: null, files: { ...bundle({ general: general() }), 'NOTE.md': 'not named\n' } }),
+    { statusCode: 400, message: /NOTE\.md is not named by manifest\.json/ });
+  assert.deepEqual([store.activeRevision(), store.revisions()], [null, []]);
+
+  const one = store.save({ revision: null, files: bundle({ general: general() }) });
+  // A freshly published revision is exactly the id it was published under: read back, it is not "changed".
+  assert.deepEqual([store.read(one.revision).digest, store.read(one.revision).changed], [one.revision, false]);
+
+  // The bytes of a retained revision change on disk: the id may not be reused for bytes that are no longer there.
+  await writeFile(join(root, 'blueprints', 'revisions', one.revision, 'IDENTITY.md'), 'Changed by a shell.\n');
+  assert.throws(() => store.save({ revision: one.revision, files: bundle({ general: general() }) }),
+    { statusCode: 409, message: /no longer matches its digest/ });
+  assert.equal(store.activeRevision(), one.revision, 'a refused save leaves the pointer where it was');
+  // What is actually on disk is still publishable: it is a different bundle, so it is a different revision.
+  const two = store.save({ revision: one.revision, files: { ...bundle({ general: general() }), 'IDENTITY.md': 'Changed by a shell.\n' } });
+  assert.notEqual(two.revision, one.revision);
+  assert.equal(store.activeRevision(), two.revision);
+});
+
+test('a restore judges the previous revision before it swaps, so a corrupt target cannot become active', async t => {
+  const dataDir = await workspace(t);
+  const source = openBlueprintSource({ dataDir, gitopsDir: undefined, legacy: undefined });
+  const one = source.publish({ revision: null, files: bundle({ general: general() }) });
+  const two = source.publish({ revision: one.revision, files: bundle({ general: general({ description: 'Edited' }) }) });
+
+  // The previous revision is corrupted on the volume after it was published: bytes that read but no longer load.
+  const previous = join(dataDir, 'blueprints', 'revisions', one.revision, 'manifest.json');
+  await writeFile(previous, JSON.stringify({ version: 2, blueprints: {} }));
+  assert.throws(() => source.rollback({ revision: two.revision, target: one.revision }),
+    { statusCode: 400, message: /previous revision cannot be restored: Blueprint manifest must have version 1/ });
+  assert.equal(source.activeRevision(), two.revision, 'the pointer never moved');
+  assert.deepEqual([...source.current().blueprints.keys()], ['general']);
+  assert.equal(source.projection().blueprints.length, 1, 'the owner API still answers after the refused restore');
+
+  // An active revision that cannot be read at all stops the agent with the repair it can perform, and never falls back.
+  await writeFile(join(dataDir, 'blueprints', 'revisions', two.revision, 'manifest.json'), 'not json');
+  assert.throws(() => source.effective(), error => error.statusCode === 409
+    && /revision .* is unavailable/.test(error.message)
+    && /active\.json/.test(error.message)
+    && /previous revision \(/.test(error.message));
+  assert.deepEqual([source.projection().source, source.projection().warnings[0].code], ['local', 'unreadable']);
+});
+
+test('the operator repository map is read on every write and every projection, never cached', async t => {
+  const gitops = await gitopsBundle(t, { general: general() }, {
+    repositories: { sample: { remote: '/srv/git/sample.git', base: 'main' } },
+  });
+  const dataDir = await workspace(t);
+  const source = openBlueprintSource({ dataDir, gitopsDir: gitops, legacy: undefined });
+  const naming = (name, remote, description) => bundle(
+    { general: general({ repository: name, description }) }, { repositories: { [name]: { remote, base: 'main' } } });
+  const first = naming('sample', '/srv/git/sample.git', 'First');
+  const one = source.publish({ revision: null, files: first });
+  assert.equal(one.revision.length, 64);
+
+  // The operator's mount changes: `sample` is revoked and `other` is permitted instead.
+  const mount = (repositories) => writeFile(join(gitops, 'manifest.json'), manifest({ general: general() }, { repositories }));
+  await mount({ other: { remote: '/srv/git/other.git', base: 'main' } });
+  // The projection compares the whole binding, so a revoked name is not "permitted" merely because it is still listed.
+  assert.deepEqual(source.projection().repositories.map(row => [row.name, row.permitted]), [['sample', false]]);
+  // A cache would still approve the revoked binding on a new write, and refuse the one that was just added.
+  assert.throws(() => source.publish({ revision: source.activeRevision(), files: naming('sample', '/srv/git/sample.git', 'Second') }),
+    { statusCode: 400, message: /not permitted/ });
+  const other = source.publish({ revision: source.activeRevision(), files: naming('other', '/srv/git/other.git', 'Third') });
+  assert.equal(other.revision.length, 64);
+  // Republishing bytes that are already a retained revision is not a way around the map either: it would activate one.
+  assert.throws(() => source.publish({ revision: source.activeRevision(), files: first }),
+    { statusCode: 400, message: /not permitted/ });
+  assert.equal(source.activeRevision(), other.revision);
+
+  // The same name under another remote is a different binding, and the projection says so too.
+  await mount({ other: { remote: '/srv/git/elsewhere.git', base: 'main' } });
+  assert.deepEqual(source.projection().repositories.map(row => [row.name, row.permitted]), [['other', false]]);
+});
+
+test('a per-turn GitOps read does not move Task selection: the startup snapshot stays that source', async t => {
+  const gitops = await gitopsBundle(t, { general: general(), later: general({ description: 'Added later' }) });
+  const dataDir = await workspace(t);
+  const source = openBlueprintSource({ dataDir, gitopsDir: gitops, legacy: undefined });
+  assert.deepEqual([...source.current().blueprints.keys()].sort(), ['general', 'later']);
+
+  // The operator's mount changes after the process started. A conversation turn reads the fresh bundle...
+  await writeFile(join(gitops, 'manifest.json'), manifest({ general: general() }));
+  assert.deepEqual([...source.current({ reload: true }).blueprints.keys()], ['general']);
+  // ...while Task selection keeps the startup snapshot, exactly as it did before this store existed.
+  assert.deepEqual([...source.current().blueprints.keys()].sort(), ['general', 'later']);
+  assert.deepEqual([...source.current({ reload: true }).blueprints.keys()], ['general']);
+});
+
+test('a save is always a save: the request body cannot label its own provenance', async t => {
+  const dataDir = await workspace(t);
+  const source = openBlueprintSource({ dataDir, gitopsDir: undefined, legacy: undefined });
+  const one = source.publish({ revision: null, files: bundle({ general: general() }), via: 'import' });
+  assert.equal(source.projection().via, 'publish');
+  source.publish({ revision: one.revision, files: bundle({ general: general({ description: 'Edited' }) }), via: 'rollback' });
+  assert.deepEqual(source.revisions().map(entry => entry.via), ['publish', 'publish']);
+});

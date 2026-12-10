@@ -52,6 +52,9 @@ export async function createTaskPod(t, {
   // The worker's own secret redaction, which every projection in the pod takes as an argument. It is identity here unless a
   // test needs a pod that really redacts something, and it is passed through unchanged so a test cannot drift from it.
   redact = text => text,
+  // The Blueprint catalog the way the worker passes it: readers, so a test can publish or drop a Blueprint between two tool
+  // calls exactly as an owner's publish or a local bundle does.
+  blueprints, profiles, blueprintReason,
 } = {}) {
   const dir = ledger === 'file' ? await mkdtemp(join(tmpdir(), 'manolo-task-pod-')) : undefined;
   const path = dir ? join(dir, 'tasks.sqlite') : ':memory:';
@@ -197,6 +200,9 @@ export async function createTaskPod(t, {
     store = openTaskStore(ledger === 'file' ? new DatabaseSync(path) : new DatabaseSync(':memory:'));
     tasks = installTasks(createRegistry(), {
       store, cfg: { agentId: 'agent' }, redact, now: () => clock.now, Turns, parentEvents,
+      ...(blueprints !== undefined && { blueprints }),
+      ...(profiles !== undefined && { profiles }),
+      ...(blueprintReason !== undefined && { blueprintReason }),
       scopeOfTurn: () => ({ owner: 'owner', scope }),
       scopeOfOwner: owner => ({ owner, scope }),
       taskGit: {

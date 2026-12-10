@@ -157,7 +157,8 @@ function readBundleFile(root, ref, { realRoot = realpathSync(root) } = {}) {
 
 /**
  * One bundle directory on disk, as the files it is made of: the manifest plus every file it names. Extra files are not
- * part of a bundle - the loader never reads them - so they neither travel into a revision nor change its digest.
+ * part of a bundle - the loader never reads them - so they neither travel into a revision nor change its digest. (A bundle
+ * an owner *sends* may not carry one either: `save` refuses that, because the submitted bytes are what its id is made of.)
  */
 export function readBundleDirectory(dir, { realRoot } = {}) {
   const root = resolve(dir);
@@ -218,6 +219,24 @@ export function openBlueprintStore(dataDir, { check } = {}) {
     } finally { rmSync(staging, { recursive: true, force: true }); }
   }
 
+  // A revision the caller is about to *reuse* has to be the bytes it claims to be. Nothing here records provenance: a save
+  // that is refused in a moment must not write a fact it did not establish. `true` means the directory exists and reads back
+  // as its own id; `false` means there is nothing to reuse and the caller stages it.
+  function verifyStored(revision) {
+    let present = false;
+    try { present = lstatSync(join(revisions, revision)).isDirectory(); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if (!present) return false;
+    let digest;
+    try { digest = blueprintDigest(readBundleDirectory(join(revisions, revision))); } catch (error) {
+      throw invalid(409, `The stored Blueprint bundle revision ${revision} cannot be read back: ${error.message} Restore another revision, or publish this bundle as a new revision.`);
+    }
+    if (digest !== revision) {
+      throw invalid(409, `The stored Blueprint bundle revision ${revision} no longer matches its digest: its bytes changed on disk outside the owner UI. Restore another revision, or publish the bytes you want as a new revision.`);
+    }
+    return true;
+  }
+
   // One retained revision. The digest of the bytes on disk is compared with the revision that was published: a mismatch
   // means the directory changed outside the owner UI, which is recorded as provenance and warned about, never blocked -
   // the agent's own shell is inside this trust boundary, and resolution still has to read what is there.
@@ -272,13 +291,23 @@ export function openBlueprintStore(dataDir, { check } = {}) {
     const via = input.via ?? 'publish';
     if (!BLUEPRINT_VIA.includes(via)) throw invalid(400, 'Invalid Blueprint publish request.');
     const files = validateBlueprintFiles(input.files);
+    // A revision directory is exactly the files its manifest names, so a bundle that also carries a file nothing references
+    // would be stored without it and read back as different bytes: its own id would report tampering the moment it was read.
+    // Refused before anything is staged.
+    let parsed;
+    try { parsed = JSON.parse(files[BLUEPRINT_MANIFEST]); } catch { parsed = undefined; }
+    if (parsed !== undefined) {
+      const named = new Set(referencedFiles(parsed));
+      const extra = Object.keys(files).filter(path => path !== BLUEPRINT_MANIFEST && !named.has(path));
+      if (extra.length > 0) {
+        throw invalid(400, `Blueprint bundle file ${extra[0]} is not named by manifest.json. A bundle carries exactly the files its manifest names.`);
+      }
+    }
     const current = expect(input.revision);
     const id = blueprintDigest(files);
-    if (current.revision === id) return { ...view(current), files };
     mkdirSync(revisions, { recursive: true, mode: 0o700 });
-    let present = false;
-    try { present = lstatSync(join(revisions, id)).isDirectory(); }
-    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    const present = verifyStored(id);
+    if (current.revision === id) return { ...view(current), files };
     if (!present) {
       const retained = readdirSync(revisions, { withFileTypes: true }).filter(entry => entry.isDirectory() && validRevision(entry.name));
       if (retained.length >= MAX_REVISIONS) {
@@ -301,6 +330,11 @@ export function openBlueprintStore(dataDir, { check } = {}) {
         check?.(staging);
         renameSync(staging, join(revisions, id));
       } finally { rmSync(staging, { recursive: true, force: true }); }
+    } else {
+      // A retained revision may be republished instead of staged. Its bytes are already the ones that were published (and
+      // were loaded then), but the operator's repository map is read now: reusing a revision must not activate a binding
+      // that was revoked after it was published.
+      check?.(join(revisions, id));
     }
     if (meta(id) === undefined) {
       writeMeta({ revision: id, origin: 'published', via, createdAt: new Date().toISOString(), previous: current.revision });
@@ -317,7 +351,14 @@ export function openBlueprintStore(dataDir, { check } = {}) {
     if (!validRevision(input.target) || current.previous === null || input.target !== current.previous) {
       throw invalid(409, 'Only the previous revision can be restored.');
     }
-    read(input.target);
+    const stored = read(input.target);
+    // The target is judged exactly as a publish is, before the pointer moves: a revision whose bytes no longer load would
+    // otherwise become the active one, resolution would stop answering, and the next restart would abort before the owner
+    // could restore anything else.
+    try { loadWorkBlueprints(undefined, { dir: stored.dir }); } catch (error) {
+      throw invalid(Number.isInteger(error?.statusCode) ? error.statusCode : 400, `The previous revision cannot be restored: ${error.message}`);
+    }
+    check?.(stored.dir);
     return publishState(input.target, current.revision);
   }
 

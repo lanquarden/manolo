@@ -77,11 +77,15 @@ $MANOLO_DATA_DIR/blueprints/
 
 The store is the same machinery as the [global context](global-context.md) store, never a second one: one complete
 revision written to a temporary directory and renamed, a pointer beside the revisions, optimistic concurrency against the
-revision the editor read, and retained revisions with the same caps — 128 text files, 64 KiB per file, 256 KiB per bundle
-and 128 retained revisions. When the store is full it refuses a new revision rather than evicting one a Task may still pin.
-A revision directory *is* a bundle directory, so it is judged by the loader described above: the closed manifest schema,
-known tools, one Conversation Blueprint, the role and Orchestrator rules, path and symlink containment, and unknown
-references all still fail. A revision id is the SHA-256 of its own bytes.
+revision the editor read, and retained revisions with the same per-file and per-bundle caps — 64 KiB per file, 256 KiB per
+bundle and 128 retained revisions. The file count is the closed manifest's own: 193 files, because at most 24 Blueprints may
+name 8 files each, plus `manifest.json`. A publish carries exactly the files its manifest names; an extra file nothing
+references is refused rather than stored and then read back as a different revision. When the store is full it refuses a new
+revision rather than evicting one a Task may still pin. A revision directory *is* a bundle directory, so it is judged by the
+loader described above: the closed manifest schema, the lifecycle tools, one Conversation Blueprint, the role and
+Orchestrator rules, path and symlink containment, and unknown references all still fail. A tool *name* the manifest lists is
+not the loader's test — whether that tool is installed decides dispatch, exactly as for a GitOps bundle. A revision id is
+the SHA-256 of its own bytes.
 
 **Nothing is copied at boot.** Until an owner imports, the worker runs the GitOps bundle exactly as it always has, and a
 restart changes nothing. After the first import the local bundle is the *only* source: there is no per-Blueprint fallback to
@@ -97,7 +101,20 @@ ones installed in code: a Blueprint naming a tool this worker does not have fail
 **Provenance is recorded.** Each revision says how it came to be: published through the owner UI (an import, a save or a
 restore), or — detected by comparing the digest of the stored revision with the bytes on disk — changed *outside* it. A
 change found on disk is recorded and reported as a warning, and it is not blocked: resolution reads what is there. The owner
-UI is the supported way to edit a revision; a shell edit is visible rather than silent.
+UI is the supported way to edit a revision; a shell edit is visible rather than silent. The label belongs to the server: a
+`PUT` is always a save, whatever the request body says, and only an import or a restore records itself as one.
+
+**A restore is judged before it happens.** Restoring the previous revision runs the same loader and repository check a
+publish does, so a revision whose bytes changed on disk and no longer load cannot become the one in force. A revision whose
+stored bytes no longer match its id is not reused either: publishing a bundle that hashes to an already-retained id verifies
+that id's bytes first, and refuses instead of activating bytes the owner did not send.
+
+**Repairing a broken local bundle is an offline owner action.** If the revision in force cannot be read — a file deleted or
+edited outside the owner UI, or a pointer written by hand — the worker refuses to start, and the error names the repair: edit
+`$MANOLO_DATA_DIR/blueprints/active.json` to point at the previous revision, or remove that file to return to the GitOps
+bundle, and then start the worker again. Nothing performs that swap on its own: an unreadable local bundle is never silently
+replaced by the operator's copy, because a fallback would undo an owner's edit without saying so. A revision whose bytes
+changed but still load is the tolerant case above — it is reported, not repaired.
 
 Owner API, the same five actions the global context store answers:
 

@@ -10,7 +10,9 @@ import { createRegistry, Harness } from '../node_modules/@earendil-works/pi-dura
 import { MemoryStorage } from '../node_modules/@earendil-works/pi-durable/dist/storage/memory.js';
 import { BACKGROUND_CONTEXT as context } from '../node_modules/@earendil-works/chord/dist/context/index.js';
 import { createWorkerModels, resolveProfiles } from '../src/worker-runtime.mjs';
+import { createTaskPod } from '../fixtures/task-pod-harness.mjs';
 import { installTasks } from '../src/task-tools.mjs';
+import { sealBlueprintSnapshot } from '../src/work-blueprints.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
 import { openBlueprintSource } from '../src/blueprint-source.mjs';
 import { blueprintSnapshot } from '../src/work-blueprints.mjs';
@@ -72,6 +74,35 @@ const edited = files => {
   manifest.blueprints.general = { ...manifest.blueprints.general, description: 'Edited Task', profile: 'fast' };
   return { ...files, 'manifest.json': JSON.stringify(manifest) };
 };
+
+test('a create_task replay answers its committed receipt after the Blueprint has left the bundle', async t => {
+  // The real tool against the real ledger with Pi faked. The catalog is a reader, as the worker passes it, so the test can
+  // take the Blueprint away between the call and its replay.
+  const worker = sealBlueprintSnapshot({
+    id: 'worker', role: 'task', description: 'Does Task work', instructions: 'Do the work.', tools: ['finish'], files: [],
+  });
+  let catalog = new Map([['worker', worker]]);
+  const pod = await createTaskPod(t, { blueprints: () => catalog });
+  // A root Conversation turn as the pod places it: the input is in Pi's live doc, and the durable turn opted into Tasks.
+  pod.docs.set('pi.live:conversation-root', { run: { inputs: ['input-1'] }, tools: [{ taskId: 'create-call' }, { taskId: 'create-call-2' }] });
+  pod.pi.submissions.set('input-1', { id: 'input-1', conversationId: 'conversation-root', state: 'placed', content: 'create a Task' });
+  pod.docs.set('manolo.turns:request', { conversationId: 'conversation-root', submissionId: 'input-1', workSessions: true });
+  const api = { conversationId: 'conversation-root', taskId: 'create-call', commit: pod.harness.commit, now: () => pod.clock.now };
+  const tool = pod.tasks.orchestrator.tools.find(entry => entry.name === 'create_task');
+  const args = { title: 'Pinned', task: 'fixture:finish', blueprint: 'worker' };
+  const created = JSON.parse((await tool.execute({ ...args }, api, {})).output[0].text);
+  assert.deepEqual([pod.row(created.id).blueprint_id, pod.row(created.id).blueprint_revision], ['worker', worker.revision]);
+
+  // The Blueprint is gone before the acknowledgement is repeated - a publish that dropped it, or a profile the catalog no
+  // longer serves. The replay is the same operation, so it answers what the ledger committed instead of resolving again.
+  catalog = new Map();
+  const replay = JSON.parse((await tool.execute({ ...args }, api, {})).output[0].text);
+  assert.equal(replay.id, created.id);
+  assert.equal(pod.store.list(pod.scope).length, 1, 'a replay never writes a second Task');
+  // A different call is still a new operation, and it fails closed on the Blueprint that is no longer there.
+  await assert.rejects(() => tool.execute({ ...args }, { ...api, taskId: 'create-call-2' }, {}), /Unknown work blueprint/);
+  assert.equal(pod.store.list(pod.scope).length, 1);
+});
 
 test('a Task pins its Blueprint revision and profile values, so a mid-run publish changes neither', { timeout: 60_000 }, async t => {
   const cfg = { mode: 'fixture', agentId: 'agent' };

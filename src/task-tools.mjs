@@ -393,6 +393,19 @@ export function installTasks(registry, {
         if (!Number.isFinite(parsed)) throw new Error('notBefore must be an ISO 8601 date and time.');
         when = Math.max(0, Math.min(parsed, api.now() + 366 * 24 * 60 * 60_000));
       }
+      // The authority, and then the receipt this exact tool call already committed. Only a new operation resolves the
+      // live Blueprint, catalog and parent row: a replay answers the ledger even after the Blueprint it pinned has left the
+      // bundle, so a lost acknowledgement cannot turn a committed `create_task` into an error.
+      const turn = await api.commit(async tx => parentAuthority(tx, api), ctx);
+      const parentExecution = turn.kind === 'task'
+        ? { taskId: turn.taskId, executionId: turn.executionId, submissionId: turn.submissionId } : undefined;
+      // The operation key is this execution and this tool call, never the incoming text: a model that repeats itself is a
+      // replay of one create, and a retry of the same call is that same create.
+      const key = turn.kind === 'task'
+        ? idempotency('create_task', cfg.agentId, 'task', turn.taskId, turn.executionId, api.taskId)
+        : idempotency('create_task', cfg.agentId, turn.id, api.taskId);
+      const replayed = store.createReceipt({ key, parentSessionId: turn.sessionId, parentExecution });
+      if (replayed) return toolResult(replayed);
       const selected = blueprintFor(blueprint);
       let pinnedProfile;
       const requestedProfile = profile ?? selected?.profile?.id;
@@ -406,7 +419,6 @@ export function installTasks(registry, {
           ...(known.thinkingLevel && { thinkingLevel: known.thinkingLevel }),
         };
       }
-      const turn = await api.commit(async tx => parentAuthority(tx, api), ctx);
       // Only opted-in bundle Blueprints consult the active bundle, and only at creation. Legacy Blueprints keep
       // their old id/revision with no snapshot, so pre-upgrade queued rows continue to resolve.
       let globalContextRevision;
@@ -437,14 +449,11 @@ export function installTasks(registry, {
         // A root Task records the Conversation it was asked for. A child records its parent Task's own Pi conversation and
         // the execution fence the ledger verifies; the model supplies neither.
         parentSessionId: turn.sessionId,
-        ...(turn.kind === 'task' && {
-          parentExecution: { taskId: turn.taskId, executionId: turn.executionId, submissionId: turn.submissionId },
-        }),
+        ...(parentExecution !== undefined && { parentExecution }),
         // The operation key is this execution and this tool call, never the incoming text: a model that repeats itself is a
-        // replay of one create, and a retry of the same call is that same create.
-        key: turn.kind === 'task'
-          ? idempotency('create_task', cfg.agentId, 'task', turn.taskId, turn.executionId, api.taskId)
-          : idempotency('create_task', cfg.agentId, turn.id, api.taskId),
+        // replay of one create, and a retry of the same call is that same create. It was computed before the live
+        // resolution above, and is the same key the receipt was asked for.
+        key,
         now: now(),
       });
       return toolResult(created);
