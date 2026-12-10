@@ -329,6 +329,14 @@ test('the database is opened read-only, refused if it is not, and left byte-iden
   assert.match(refused.stderr, /no such database file/);
   assert.equal(existsSync(join(directory, 'never')), false);
   assert.equal(sha256(db), before);
+
+  // A ledger whose name carries URI syntax opens: the path is percent-encoded before it becomes a `file:` URI, which used to
+  // cut `ledger #1?.sqlite` at the `#` and refuse a file that was right there.
+  const awkwardDirectory = workspace(t);
+  const awkward = buildFixture(awkwardDirectory, 'ledger #1?.sqlite');
+  const awkwardRun = run(['--db', awkward, '--out', join(awkwardDirectory, 'out')]);
+  assert.equal(awkwardRun.status, 0, awkwardRun.stderr);
+  assert.equal(JSON.parse(readFileSync(join(awkwardDirectory, 'out', 'dataset.json'), 'utf8')).corpus_totals.tasks_emitted, TASKS.length);
 });
 
 test('no text from any row reaches an artifact or the output', t => {
