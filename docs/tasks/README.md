@@ -68,7 +68,8 @@ One durable path, end to end, for flagged web conversations. Everything below is
 | Piece | Where |
 | --- | --- |
 | Task ledger, claim, Inbox items, progress, operation receipts, notice claims | [`src/task-store.mjs`](../../src/task-store.mjs) (the pod's own SQLite database) |
-| Orchestrator tools `create_task`, `list_tasks`, `get_task`, `cancel_task` | [`src/task-tools.mjs`](../../src/task-tools.mjs#L66) |
+| Orchestrator tools `create_task`, `list_tasks`, `get_task`, `cancel_task`, `steer_task` | [`src/task-tools.mjs`](../../src/task-tools.mjs#L66) |
+| Durable steer queue: `task_steers`, its boundaries, dedupe and supersede | [`src/task-store.mjs`](../../src/task-store.mjs), [`src/task-steer.mjs`](../../src/task-steer.mjs) |
 | Worker tools `report_progress`, `post_inbox` and the yield guard | [`src/task-tools.mjs`](../../src/task-tools.mjs#L230), [guard](../../src/task-tools.mjs#L276) |
 | One child execution per Task, parked on a signal, reattached after restart | [`dispatch`](../../src/task-tools.mjs), [`deliverResume`](../../src/task-tools.mjs) |
 | Scheduler loop, recovery order and lease renewal | [`src/task-loop.mjs`](../../src/task-loop.mjs) |
@@ -274,6 +275,7 @@ installed elsewhere):
 | Task scheduler gates claims, applies dependencies, cancels work, admits triggers | **Partial.** Claims, not-before eligibility, one execution at a time, fencing and cancellation ship. Dependencies and triggers do not. | [`claim`](../../src/task-store.mjs#L243), [`runTask`](../../src/relay.mjs#L1065) |
 | Tasks view groups work by blueprint with execution history | **Shipped** as an additive tab: Scheduled/Queued/Running/Waiting for input, blueprint subgroups, and a History page that the ledger filters and pages by status, blueprint and text. Task detail shows the newest open item first, progress, transcript, outcome, and whether the worker stop is confirmed. Sessions stays for legacy work. | [`web/features/tasks/tasks-panel.tsx`](../../web/features/tasks/tasks-panel.tsx) |
 | Task outcome reaches the conversation without model polling | **Shipped** as one native `manolo.task-update` steer into the originating Conversation, admitted by the pod's own outbox and receipted against the Pi submission; Inbox questions and reports stay one-shot notices in the next orchestrator turn. | [`taskUpdate`](../../src/worker.mjs#L660), [`pumpConversationOutcomes`](../../src/task-loop.mjs#L113), [`pendingNotices`](../../src/task-store.mjs#L1566) |
+| The owner or a parent Task redirects a non-terminal Task | **Shipped.** `steer_task` writes one durable `task_steers` row (monotonic per-Task sequence, dedupe, owner-outranks-parent ordering) and the text reaches the Task at a safe boundary: an input admitted with `whenBusy: 'steer'` into its live run, or the next fresh turn (start, wake, continuation, corrective). One row has one carrier: a turn reserves what it composes, so a steer is never both delivered live and re-injected into the run it starts, and `applied` is written once. A steer cannot change tools, repository, Blueprint, model, budget or merge/deploy authority, never answers an Inbox item, and expires with a stated count if the Task ends first. | [`src/task-tools.mjs`](../../src/task-tools.mjs), [`src/task-steer.mjs`](../../src/task-steer.mjs), [`task_steers`](../../src/task-store.mjs), [tests](../../test/task-steer-pod.test.mjs) |
 
 `npm test` passes on this checkout, including the fixture relay/worker flow, the ledger unit test, and the Chromium
 Tasks view test.

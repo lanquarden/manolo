@@ -8,15 +8,16 @@ chat and worker transcripts are not a second source of truth.
 
 Offered to the Conversation on a flagged web turn of an agent listed in `MANOLO_WORK_SESSION_AGENT`. An Orchestrator
 Task - a Task Blueprint with `orchestrator: true` ([Blueprints](blueprints.md#orchestrator-task)) - may select only
-`create_task` and, when its Blueprint lists it and the parent-event transport is ready, `wait_for_children`; those are
-the only tools in this section a Task can select. `list_tasks`, `get_task`, `cancel_task`, and `subscription_usage`
-remain Conversation tools and are not offered inside a Task. Authority and owner come from the Conversation's placed
+`create_task`, `steer_task` and, when its Blueprint lists it and the parent-event transport is ready,
+`wait_for_children`; those are the only tools in this section a Task can select. `list_tasks`, `get_task`,
+`cancel_task`, and `subscription_usage` remain Conversation tools and are not offered inside a Task. Authority and owner come from the Conversation's placed
 input; inside a Task they come from the Task's own record. No tool accepts an owner, scope, or delivery destination.
 
 | Tool | Status | Contract |
 | --- | --- | --- |
 | `create_task` | **Shipped** | Queue one task with a title, task text, optional Blueprint and named model profile, optional `reviewOf` a finished Task's exact handed-off commit (from an Orchestrator Task, one of its own children), optional `requiresPullRequest`, and optional `notBefore` ISO time. The resolved Blueprint text, tools, profile, and repository are pinned as a content-addressed snapshot. Returns the Task ID and current status without waiting. A future time makes it Scheduled until due. Called from a web turn the new Task is a root of that Conversation; called from an Orchestrator Task it is that Task's child, with the parent relation taken from the record rather than the call. |
 | `wait_for_children` | **Shipped** | Orchestrator Task only, only when its Blueprint lists it, and the round's sole tool call. Ends the current Pi run and returns nothing to read; once Pi reports that run settled, the Task parks as `waiting` and releases its lease, or queues the same execution immediately when a child outcome is already owed. The outcome arrives in the next run of the same Task and session. A round that shares it with another call is refused. |
+| `steer_task` | **Shipped** | Redirect a **non-terminal** Task this caller created: `taskId`, `text` (1-2000 characters), optional `dedupeKey` and `priority` (`normal`/`high`). A Conversation may steer a Task it created; a Task may steer only its own direct children - never itself, a grandchild, another scope's Task, or a terminal one. The call writes one row of the durable `task_steers` queue and answers `queued` with the boundary the text will reach the Task at (`post_tool_round` when it was placed into a run Pi is holding now, `next_turn` otherwise) or `refused` with `not_found`, `terminal`, `unauthorized`, `self`, `scope`, `rate_limited`, `queue_full`, or `empty`. See [Steering a Task](#steering-a-task). |
 | `list_tasks` / `get_task` | **Shipped** | List or read this conversation's Tasks, including blueprint, latest progress, the open or answered Inbox item, and the terminal outcome. Filter by state, blueprint, or text. |
 | `cancel_task` | **Shipped** | Cancel a non-terminal Task, close its pending Inbox item, and fence late execution updates. The ledger cancellation and the retried worker stop are reported separately. Does not undo external effects. |
 | `subscription_usage` | **Shipped, opt-in** | Read-only quota snapshots from Prometheus for the worker default and configured Task model profiles. Reports remaining and used percentages, each window's reset time, and Codex banked reset count/earliest expiry when available. No arguments; no reset, purchase, or Task mutation. |
@@ -40,6 +41,59 @@ and does not authorize paid fallback. Antigravity may return cached provider dat
 Before an expiring banked reset, recheck between batches and ask the owner to redeem it if useful for requested work.
 Banked resets are not regular refreshes, and the tool neither redeems them nor sends unattended expiry notifications.
 Quota is advisory: the Task scheduler does not automatically pause, reroute, or launch work based on these readings.
+
+### Steering a Task
+
+A steer redirects work that is already assigned - emphasis, order, one extra check - and nothing else. It is deliberately
+narrower than a Task: it cannot change the Task's tools, repository, Blueprint, model, or budget, and it can neither grant
+nor remove merge, deploy, or any other authority. Those limits travel with the text: every steer is delivered under one
+fixed advisory header that says so, so a Task reading it knows what it may not do with it.
+
+The ledger row is the source of truth. `task_steers` keeps the caller (the owner's Conversation or the parent Task), a
+monotonic per-Task `seq`, the text, the dedupe key, the priority, and the row's whole life: `pending` until a
+submission carries it, `applied` with the Pi submission that did, `superseded` when a later owner steer replaced it
+while it was still pending, `expired` when the Task reached a terminal state first. Rows are never deleted, so what was
+not applied stays answerable. `(task_id, seq)` is unique: the sequence is how a row is named by the submission that
+carries it, so two writers can never share one.
+
+One row has one carrier. A submission that is about to carry steers *reserves* them inside the same commit that admits
+it, and composes its text from what the ledger actually gave that admission - so a steer is either delivered live into a
+run or composed into one turn, never both, and `applied` keeps its one meaning: a request was prompted with it. An
+admission that places nothing, or that fails, gives its reservation back, and the rows stay pending for the next turn. A
+reservation cannot outlive the carrier that wrote it: while a handle is carrying an admission its rows are out of every
+other carrier's reach, and when that turn ends without applying them - the process died between its admitting commit and
+the claim, or the claim could not be written - the next turn takes them and applies them once, under its own submission,
+instead of leaving a queue the owner was told was accepted unread until the Task ends. A live delivery whose own claim
+could not be written is the one exception: the input it admitted may already have been read, so its row stays held and the
+terminal expiry reports it rather than risking a second injection of the same text.
+
+There are two boundaries, and neither is mid-tool-call:
+
+- **`post_tool_round`** - the Task has a live run. The text is admitted into that exact run with `whenBusy: 'steer'`,
+  so Pi reads it after the in-flight tool round and before the next model request. The admission is decided in the same
+  commit that reads the run, so a steer can never start a run of its own; a waiting Task is therefore never woken by one.
+  A Task whose finish is already accepted, or one that has reached a terminal state, takes no live delivery at all: the
+  row stays pending and the terminal path expires it with the count the owner reads.
+  The input carries this pod's own `manolo.task-steer` entry, which the run-input resolver treats as an internal machine
+  input rather than as the owner speaking - the Task's own tools keep resolving the authority they had.
+- **`next_turn`** - a Task with no live run (queued, parked, blocked, or dead). The steers still pending when the next
+  submission is composed - a first start or reattach, a child-outcome wake, a workspace continuation, the one corrective
+  turn - ride in that submission's own text under a fixed header, and are marked applied only after Pi answers with the
+  submission's identity.
+
+Ordering: the owner outranks the parent, then `high` before `normal`, then arrival. A later owner steer supersedes the
+parent steers still pending (kept and reported, never deleted). Bounds: 8 pending per Task, 10 steers per caller per
+minute, 1-2000 characters, and a dedupe key that defaults to a hash of the caller and the text - so a retried call is the
+same steer, not a second one. Queueing, applying and expiring each add a progress note to the Task; applying and expiring
+also write one `task_events` row (`steer_applied`, `steer_expired`) beside it, and the notice partition keeps both kinds
+out of every prompt - they are the Task's own audit, never a Conversation notice. A Task that ends with steers still
+pending states "N steer(s) not applied" in its outcome.
+Because the default key is the caller and the text, the same sentence twice is one steer: pass a distinct `dedupeKey` to
+steer the same words again later.
+
+Use it rarely and precisely. A steer is not an answer to a Task's Inbox item (that is `post_inbox`'s response route and
+never a steer), not a way to undo work already done, and not a substitute for cancel and re-create when the target itself
+was wrong.
 
 ## Task: execute and communicate about its own work
 

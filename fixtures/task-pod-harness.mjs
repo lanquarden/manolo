@@ -77,7 +77,13 @@ export async function createTaskPod(t, {
           if (existing) return existing;
           const submissionId = `submission-${++pi.grants}`;
           byRequest.set(draft.requestId, submissionId);
-          pi.admissions.push({ conversationId: id, requestId: draft.requestId, submissionId, content: draft.content });
+          pi.admissions.push({
+            conversationId: id, requestId: draft.requestId, submissionId, content: draft.content,
+            // The admission's own shape, so a test can assert *how* an input was placed (`whenBusy`) and what it carried
+            // beside its text (the application `entry` a machine input is recognised by).
+            ...(draft.whenBusy !== undefined && { whenBusy: draft.whenBusy }),
+            ...(draft.entry !== undefined && { entry: draft.entry }),
+          });
           pi.submissions.set(submissionId, { id: submissionId, conversationId: id, state: 'placed', content: draft.content });
           return submissionId;
         },
