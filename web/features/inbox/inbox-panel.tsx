@@ -77,6 +77,13 @@ export type InboxPanelProps = {
   events?: WorkspaceEventFeed;
   // Whether this panel's tab is the shown one. A hidden tab keeps its state and issues no routine read.
   visible?: boolean;
+  // The card a workspace link named (`/?inbox=task:<taskId>`). The shell parses it - the URL is app-shell state - and this
+  // panel hands it to the reader, which opens exactly that row or says it is not here.
+  inboxTarget?: string;
+  // The navigation the target came from: the shell counts every link it reads, so a second link to the row already open is a
+  // new request rather than a prop that never changed. The reader is keyed by it, which is what gives a repeat link the same
+  // fresh start a different one gets.
+  inboxTargetNav?: number;
 };
 
 // The continuation framing the worker counts against its input ceiling, so the browser and the worker agree on the budget.
@@ -323,7 +330,7 @@ function ReaderItem({
   );
 }
 
-export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, visible = true }: InboxPanelProps) {
+export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, visible = true, inboxTarget, inboxTargetNav = 0 }: InboxPanelProps) {
   // The workspace's one record of Task review drafts. A draft is keyed by the item it belongs to, so the Task detail and this
   // reading pane show the same comments, and a re-read or a tab switch does not lose them.
   const reviewDrafts = useReviewDrafts();
@@ -342,8 +349,14 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
   const [notes, setNotes] = useState<AgentNote[]>([]);
   const [questions, setQuestions] = useState<Question[] | undefined>(undefined);
   const [taskItems, setTaskItems] = useState<TaskInboxItem[] | undefined>(undefined);
+  // The closed items this pod lists (answered, declined, cancelled). Absent when it does not list them at all, which is not
+  // the same fact as "nothing has been resolved": the reader only draws the group it was actually given.
+  const [resolvedTaskItems, setResolvedTaskItems] = useState<TaskInboxItem[] | undefined>(undefined);
   const [status, setStatus] = useState("");
   const [loading, setLoading] = useState(true);
+  // Whether a real read has answered at all. A link is only ever reported as "not available" against an answer: a failed
+  // read is not evidence that the row is gone, and the reader must not say it is.
+  const [inboxRead, setInboxRead] = useState(false);
   const [pending, setPending] = useState(false);
   const [verify, setVerify] = useState(false);
   const [itemNotices, setItemNotices] = useState<Record<string, string>>({});
@@ -387,7 +400,7 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
   }, [shown, visible]);
   const notesHeadingId = useId();
 
-  const cards = useMemo(() => buildInboxCards({ questions, taskItems }), [questions, taskItems]);
+  const cards = useMemo(() => buildInboxCards({ questions, taskItems, resolvedTaskItems }), [questions, taskItems, resolvedTaskItems]);
   const questionsById = useMemo(
     () => new Map((questions ?? []).map((question) => [question.id, question])),
     [questions]
@@ -410,6 +423,7 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
     setNotes(inbox.notes);
     setQuestions(inbox.questions);
     setTaskItems(inbox.taskItems);
+    setResolvedTaskItems(inbox.resolvedTaskItems);
     // A re-read is the truth about every row: a notice for a row that is gone is stale, and a notice for a row that is
     // still here (an uncertain response the ledger still holds open) is exactly what the owner needs to see.
     setItemNotices((current) => {
@@ -423,13 +437,18 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
     const listed = buildInboxCards(inbox);
     const closedKeys = [...closedCardKeys(listed.questions), ...closedCardKeys(listed.reports)];
     setDrafts((current) => retainUnlessClosed(current, closedKeys));
-    if (inbox.taskItems !== undefined) {
-      const closed = inbox.taskItems
+    if (inbox.taskItems !== undefined || inbox.resolvedTaskItems !== undefined) {
+      // The open list states what is open; the resolved list is the one that carries the word for what was closed. A row that
+      // moved between the two since the last read is therefore named closed here - reading only the open list left a declined
+      // report's draft alive, and the reader drew that text against an item with no way to send it.
+      const closed = [...(inbox.taskItems ?? []), ...(inbox.resolvedTaskItems ?? [])]
         .filter((item) => item.status !== "open")
         .map((item) => reviewDraftKey(item.taskId, item.id));
-      // The list is open items only, so an item it does not mention is one this read cannot speak for either way: pruning by
+      // The open list is open items only, so an item it does not mention is one this read cannot speak for either way: pruning by
       // the listed keys would forget it (and its text), so what is retired here is exactly what the answer reports closed.
       for (const key of closed) pruneReviewDraft(key);
+    }
+    if (inbox.taskItems !== undefined) {
       // An authoritative read is also the end of a send nobody could confirm - but only for the attempt it can speak about.
       // It was dispatched at `before`, so it opens the attempts that had already answered by then and leaves a POST that is
       // still in flight (or one that began after it was dispatched) exactly where it is. A read pressed during a held POST
@@ -446,6 +465,7 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
       setStatus("");
     }
     setLoading(false);
+    setInboxRead(true);
     // The sidebar's badges are an aggregate of open items: a read that moved nothing they count (a note, a re-read of the
     // same rows) asks for no counts GET. The signature covers both lists *and* whether the pod reports them at all, so a relay
     // that stops answering for items is still a reason to re-read the count.
@@ -751,8 +771,16 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
       <InboxReader
         cards={cardsShown}
         empty={empty}
+        // A new link is a new request: the reader starts by selecting the row it names, so its own state (selection, scroll,
+        // the disclosure) is keyed by the link rather than patched by an effect afterwards. The identity is the navigation, not
+        // the key: `/?inbox=X` twice is two requests for the same row, and a URL that no longer names one is not a third.
+        key={inboxTargetNav}
         notes={notesNode}
+        // `inboxRead` is the panel's own statement that a read has actually answered: a link is answered by that read, not by
+        // the empty state the panel starts from, and not by a read that failed.
+        ready={inboxRead}
         renderItem={renderItem}
+        target={inboxTarget}
       />
     </section>
   );

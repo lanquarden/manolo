@@ -71,6 +71,11 @@ jobs:
           MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test --test-timeout=120000 test/next-workspace.test.mjs
           # The built workspace opens a Markdown report from the real worker through the relay and records an anchored review.
           MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test --test-timeout=180000 test/inbox-body-relay.test.mjs
+          # The Inbox's own polish, measured in a real browser against a real relay: the comment marker's hover, focus and
+          # commented-block behaviour at three pointer widths, the Resolved group's dates and outcomes, and the deep link
+          # `?inbox=<key>` - its row, a reload, a same-document navigation, a repeat press, a location with no link, a history
+          # traversal that only keeps a stale link, and the honesty of a key this Inbox does not hold.
+          MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test --test-timeout=180000 test/inbox-polish-browser.test.mjs
           # The built workspace is driven by the freshness stream: zero routine list/count/Inbox reads while it is healthy,
           # a committed external change visible inside a second, a receipt confirmed inside a quarter of one, and the bounded
           # fallback (with no hidden-tab reads) when the stream is missing. Long by design - it measures cadences - so it gets

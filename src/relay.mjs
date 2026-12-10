@@ -662,6 +662,28 @@ function relayTaskItems(payload) {
     }];
   });
 }
+// The Tasks half of the browser Inbox, closed items: the rows the ledger has recorded an answer, decline or cancellation
+// for. It is a separate bounded read and a separate field, so the open list above keeps the shape it had; a worker that does
+// not send the list at all (a build that predates it) gives no field rather than an empty one, because "nothing was resolved"
+// and "this relay cannot list resolved items" must not look the same.
+function relayResolvedTaskItems(payload) {
+  if (!isObject(payload) || payload.resolved === undefined) return undefined;
+  // A `resolved` that is not a list is *this field's* failure, not the Inbox's: the list is dropped and the open queue - the
+  // rows the owner can actually answer - is served as it is. A 503 here would take the whole Inbox off the screen because one
+  // additive half-read of it was malformed, which is the opposite of what a half-read is for.
+  if (!Array.isArray(payload.resolved)) return undefined;
+  return payload.resolved.slice(0, MAX_TASK_ITEMS).flatMap(item => {
+    if (!isTaskItem(item) || !isTaskId(item.taskId) || typeof item.createdAt !== 'string') return [];
+    if (!['answered', 'declined', 'cancelled', 'fenced'].includes(item.status)) return [];
+    const respondedAt = clipText(item.respondedAt, 40);
+    return [{
+      id: item.id, taskId: item.taskId, taskTitle: clipText(item.taskTitle, MAX_TASK_TITLE) ?? '',
+      kind: item.kind, title: item.title.slice(0, MAX_TASK_TITLE), status: item.status,
+      createdAt: item.createdAt.slice(0, 40),
+      ...(respondedAt !== undefined && { respondedAt }),
+    }];
+  });
+}
 // The sidebar's counts. They are the pod's own aggregates over the owner's scope, so this is only a shape check: an
 // answer with a missing or impossible number is a 503 and never a zero. A zero is a fact the workspace is allowed to show;
 // a made-up one would say "nothing is waiting for you" during an outage, which is the one thing the counts must not say.
@@ -1484,6 +1506,7 @@ async function web(req, res, path, search = '') {
       messages: store.messages(owner.agent),
       ...(work && { questions: relayQuestions(questions) }),
       ...(work && { taskItems: relayTaskItems(items) }),
+      ...(work && { resolvedTaskItems: relayResolvedTaskItems(items) }),
     });
   }
   // Tasks are the pod's state; these six routes are proxies, and none of them names an owner the request could choose.

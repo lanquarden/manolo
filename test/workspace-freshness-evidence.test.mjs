@@ -205,7 +205,10 @@ const TASKS_STATE = `(() => {
   };
 })()`;
 
-const CARD_OF = key => `document.querySelector('#inbox-panel [data-card="${key}"]')`;
+// A card in the *open* queue - the list of what is waiting. The same item may also be listed under the resolved group once it
+// is answered (a closed Task item is a row there, with the same key), so a card that was answered is still "present" in the
+// panel; what these tests mean by "the card left the list" is the open row and the form it carried.
+const CARD_OF = key => `document.querySelector('#inbox-panel [data-queue] [data-card="${key}"]')`;
 
 // Types into a card's field and presses one of its buttons twice in the same tick. The second click is the same gesture
 // arriving before the re-render, and it must not become a second POST.
@@ -234,8 +237,21 @@ function pressCard(cardSelector, { text, button }) {
     }
     const target = [...readerFor().querySelectorAll('form button')].find(node => node.textContent.trim() === ${JSON.stringify(button)});
     if (!target) return { ok: false, why: 'no button' };
-    target.click();
-    target.click();
+    // A disabled control is the form saying it is not ready yet - a report's review button stays disabled until the item's body
+    // has been read and indexed - so a press that lands on it sends nothing, and the assertion after it would be a report about
+    // a press that never happened. Wait for the control the press is about, bounded, and fail loudly if it never comes. The
+    // control is looked up again on every pass: a form that re-renders while it waits replaces the node, and a node the
+    // document has already dropped can never become enabled - waiting on it reports "stayed disabled" about a button that is
+    // not on the page, and pressing it, when it does come, sends nothing.
+    let ready = null;
+    for (let attempt = 0; attempt < 600; attempt += 1) {
+      const next = [...readerFor().querySelectorAll('form button')].find(node => node.textContent.trim() === ${JSON.stringify(button)});
+      if (next && next.isConnected && !next.disabled) { ready = next; break; }
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    if (!ready) return { ok: false, why: 'button never became connected and enabled' };
+    ready.click();
+    ready.click();
     return { ok: true };
   })()`;
 }
@@ -467,7 +483,7 @@ test("a stale Inbox GET overtaken by a receipt cannot reopen the card, proven ag
   await until(() => run(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`), "the workspace loaded");
   await run(`document.querySelector('#inbox-tab').click()`);
   const card = CARD_OF(`task:${target.itemId}`);
-  const cardSelector = `#inbox-panel [data-card="task:${target.itemId}"]`;
+  const cardSelector = `#inbox-panel [data-queue] [data-card="task:${target.itemId}"]`;
   await until(() => run(`Boolean(${card})`), "the card is on screen");
   await until(() => run(`document.querySelector('.workspace-shell')?.dataset.freshness === 'live'`), "live");
   await sleep(1_000);

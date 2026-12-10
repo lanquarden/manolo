@@ -243,6 +243,21 @@
 }
 .comment-rail-button:hover, .comment-rail-button:focus-visible { color: var(--foreground); border-color: var(--ring); outline: 2px solid var(--ring); outline-offset: 1px; }
 .comment-rail-button[data-commented="true"] { background: var(--primary); border-color: var(--primary); color: var(--primary-foreground); font-weight: 650; }
+/* A quiet marker is the one this surface decides is not the owner's business: no pointer on that block, no focus in it, no
+   comment on it. It is drawn at zero opacity rather than removed, because it must stay in the tab order - Tab lands on a
+   marker and the focus reveal paints it, so the keyboard can never focus something invisible. Quiet is also not a hit target:
+   an invisible control that a click in the gutter could press is a bug, not an affordance. A mouse is what makes "quiet" a
+   safe default: it can point at a block to reveal that block's marker. */
+.comment-rail-button[data-marker="quiet"]:not(:focus-visible):not(:hover) { opacity: 0; pointer-events: none; }
+/* A device that cannot hover - a touch tablet wider than the breakpoint - has no way to reveal a marker, so nothing there is
+   quiet: every marker is drawn and pressable, exactly as every marker is drawn on a phone. The query is the primary pointer's
+   on purpose: `(hover: none)` alone is also what a browser reports when it has no pointer device at all (a headless run, a
+   server-rendered page before a mouse moved), and a desktop is not a touch screen. `(pointer: coarse)` is the part that says
+   a finger is the pointer. This block is the stylesheet's own floor under the component's answer (it reads the same query), it
+   comes after the quiet rule it overrides, and a media query adds no specificity. */
+@media (hover: none) and (pointer: coarse) {
+  .comment-rail-button[data-marker="quiet"]:not(:focus-visible):not(:hover) { opacity: 1; pointer-events: auto; }
+}
 .comment-composer {
   position: absolute; left: 2rem; right: 0; z-index: 20; display: flex; flex-direction: column; gap: .4rem;
   padding: .55rem; border: 1px solid var(--ring); border-radius: var(--radius); background: var(--card);

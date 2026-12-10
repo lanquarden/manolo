@@ -23,8 +23,8 @@
 "use client";
 
 import { Plus } from "lucide-react";
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import type { KeyboardEvent, ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import type { FocusEvent, KeyboardEvent, PointerEvent, ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import type { InboxMarkdownBlock } from "@/features/chat/markdown";
@@ -122,6 +122,11 @@ export function ReviewSurface({
   decision,
   response,
 }: ReviewSurfaceProps) {
+  // A closed item is *read*, not reviewed. Its decision bar is absent by design (`decision` is only passed for an open one),
+  // so a comment written here would be text with no way to send it: the rail's `+` controls, the composer and the controls that
+  // change a recorded comment are drawn only while there is a decision to send. The body, the numbered comments and the
+  // response stay on screen - reading back what was said is what a resolved row is for.
+  const readOnly = decision === undefined;
   const region = useRef<HTMLDivElement | null>(null);
   const surface = useRef<HTMLDivElement | null>(null);
   const bodyBox = useRef<HTMLDivElement | null>(null);
@@ -144,6 +149,20 @@ export function ReviewSurface({
   // The last selection this surface can quote. A control's own press collapses the selection before its handler runs, and a
   // collapsed selection keeps what was picked a moment ago rather than retiring it.
   const picked = useRef<MeasuredSelection | undefined>(undefined);
+  // Where the pointer and the keyboard are, as the block they are in. One `+` per commentable block turns a report into a
+  // column of buttons, so a quiet marker is drawn only for the block the owner is on - plus the block that already holds a
+  // comment, and every block on a device that cannot hover at all: a narrow screen, or a touch screen wider than it. The
+  // control is hidden, never removed: it stays in the tab order and stays pressable, so a keyboard and a touch screen reach
+  // exactly what they reached before.
+  const [pointerBlock, setPointerBlock] = useState<string | null>(null);
+  const [focusBlock, setFocusBlock] = useState<string | null>(null);
+  // Nothing on either of these can hover to reveal a marker with, so there the marker is not quiet at all: a narrow screen (a
+  // phone, where the control is also a 44 px touch target) and a device whose *primary pointer is coarse and cannot hover* (a
+  // touch tablet, which the width alone does not cover). The stylesheet repeats that second answer as its own floor. The query
+  // asks for the coarse pointer on purpose: `(hover: none)` on its own is also what a pointerless environment reports - a
+  // headless run, a page before any mouse moved - and a desktop is not a touch screen.
+  const compact = useSyncExternalStore(watchCompact, compactSnapshot, compactServer);
+  const noHover = useSyncExternalStore(watchNoHover, noHoverSnapshot, noHoverServer);
 
   // 1. The blocks of the body as it is drawn now: the renderer's own tree, plus the text the browser holds for each block.
   //    Re-read whenever the body is redrawn, so a picture that painted or a body that arrived is measured as it is.
@@ -217,10 +236,10 @@ export function ReviewSurface({
   //    nothing is written - so an old draft is placed where its passage is rather than dropped or read against the wrong
   //    block. This is the production caller of `upgradeLegacyAnchor`.
   useEffect(() => {
-    if (index.length === 0) return;
+    if (readOnly || index.length === 0) return;
     const upgraded = upgradeDraft(draft, index);
     if (upgraded !== draft) onDraft(() => upgraded);
-  }, [draft, index, onDraft]);
+  }, [draft, index, onDraft, readOnly]);
 
   // 5. A control that replaced another one hands the focus back when it closes, so Escape in an editor and the end of an
   //    edit leave the keyboard where it was rather than on the document body. The lookup is scoped to *this* surface: the
@@ -247,6 +266,14 @@ export function ReviewSurface({
     const found = comments.find((entry) => entry.comment.id === comment.id);
     return found?.line ?? { place: "", quote: "", attached: false, note: "" };
   }), [comments, review]);
+
+  // The block an event belongs to, whether it happened in the body or on that block's own rail control. The rail is a
+  // sibling of the body, so both carry the block's identity: `data-review-block` on the body's element, `data-comment-add` on
+  // the control that comments on it.
+  const blockAt = (target: EventTarget | null): string | null => {
+    const element = target instanceof Element ? target.closest<HTMLElement>("[data-review-block], [data-comment-add]") : null;
+    return element?.dataset.commentAdd ?? element?.dataset.reviewBlock ?? null;
+  };
 
   const captionOf = (block: IndexedBlock): string =>
     targets.find((target) => target.blockId === block.id)?.label ?? block.text.trim();
@@ -332,7 +359,17 @@ export function ReviewSurface({
     buttons[next].focus();
   };
 
-  const rail = geometry.map((entry) => {
+  // Whether one block's marker is drawn. On a wide screen it is the block the pointer is on, the block the keyboard is on,
+  // the block that already holds a comment - the marker is what says the block was commented on - and the block being composed
+  // on, so the composer never loses its own control. Anywhere nothing can hover - narrower than the app's own breakpoint, or a
+  // device whose primary pointer is coarse and cannot hover - every marker is drawn, because a touch screen has no hover to
+  // reveal one with. The stylesheet only draws the consequence: a marker that is not shown is *quiet*, not absent, so it keeps its place in the tab
+  // order - Tab lands on one and the focus reveal paints it - and a quiet marker is not a hit target, so a click in the gutter
+  // can never press something the owner cannot see.
+  const markerShown = (id: string, count: number): boolean =>
+    compact || noHover || count > 0 || composing?.blockId === id || pointerBlock === id || focusBlock === id;
+
+  const rail = readOnly ? null : geometry.map((entry) => {
     const block = index.find((candidate) => candidate.id === entry.id);
     if (!block) return null;
     const count = commentsOnBlock(comments, block.id);
@@ -343,6 +380,7 @@ export function ReviewSurface({
         className="comment-rail-button"
         data-comment-add={block.id}
         data-commented={count > 0 ? "true" : undefined}
+        data-marker={markerShown(block.id, count) ? "shown" : "quiet"}
         key={block.id}
         onClick={() => open(block)}
         style={{ top: entry.top }}
@@ -353,6 +391,32 @@ export function ReviewSurface({
     );
   });
 
+  // The pointer and the keyboard are tracked on the whole surface, not one block each: the marker lives in the gutter beside
+  // its block, so the pointer crosses out of the block's own text on the way to it. Entering any block names that block, and
+  // only entering a *block* does: the gutter and the rail are part of the surface and leave the last block's marker up, which
+  // is what makes the marker pressable at all. Leaving the surface is what quiets it - for a mouse. A touch or a pen has no
+  // leave to give: the pointer is gone the moment the finger lifts, so its last block stays revealed until the owner touches
+  // another one, and a tap on a paragraph is the whole gesture that shows its marker.
+  const pointer = {
+    onPointerOver: (event: PointerEvent<HTMLDivElement>) => {
+      const id = blockAt(event.target);
+      if (id !== null) setPointerBlock(id);
+    },
+    onPointerLeave: (event: PointerEvent<HTMLDivElement>) => {
+      if (event.pointerType === "mouse") setPointerBlock(null);
+    },
+    onFocus: (event: FocusEvent<HTMLDivElement>) => {
+      const element = event.target;
+      if (!(element instanceof HTMLElement)) return;
+      const own = element.closest("[data-comment-add]") !== null;
+      setFocusBlock(own || element.matches(":focus-visible") ? blockAt(element) : null);
+    },
+    // A focus that moves inside the surface stays this surface's: the next element's own focus handler names its block.
+    onBlur: (event: FocusEvent<HTMLDivElement>) => {
+      if (!region.current?.contains(event.relatedTarget as Node | null)) setFocusBlock(null);
+    },
+  };
+
   const composerTop = composing ? (geometry.find((entry) => entry.id === composing.blockId) ?? { top: 0, height: 0 }) : undefined;
 
   return (
@@ -360,20 +424,22 @@ export function ReviewSurface({
     // composer or editor of the previous review can survive the switch.
     <div className="flex flex-col gap-2" data-review-identity={identity} data-review-surface={variant} ref={surface}>
       {meta}
-      <div className="comment-surface" data-review-region="" ref={region}>
+      <div className="comment-surface" data-review-region="" ref={region} {...pointer}>
         <div className="comment-surface-body" ref={bodyBox}>
           {body}
         </div>
         {/* The room the stacked rail needs beyond the body, so the pane grows with its controls (see `reserve`). */}
-        {reserve > 0 ? (
+        {!readOnly && reserve > 0 ? (
           <div aria-hidden="true" className="comment-rail-reserve" data-rail-reserve={reserve} style={{ height: reserve }} />
         ) : null}
         {/* The rail: one control per commentable block, positioned from that block's own rectangle. Outside the body's HTML,
             so the body keeps nothing that can be focused, followed or run. */}
-        <div aria-label="Comment on a block of the report" className="comment-rail" data-comment-rail={geometry.length} onKeyDown={railKeys} ref={railRef} role="toolbar">
-          {rail}
-        </div>
-        {composing && composerTop ? (
+        {readOnly ? null : (
+          <div aria-label="Comment on a block of the report" className="comment-rail" data-comment-rail={geometry.length} onKeyDown={railKeys} ref={railRef} role="toolbar">
+            {rail}
+          </div>
+        )}
+        {!readOnly && composing && composerTop ? (
           <div className="comment-composer" data-composer={composing.blockId} style={{ top: composerTop.top + composerTop.height }}>
             <p className="flex flex-wrap items-baseline gap-x-1 text-xs">
               <span className="font-medium">{composing.anchor.type === "target" ? "On" : "Quoting"}</span>
@@ -418,10 +484,12 @@ export function ReviewSurface({
           <h4 className="text-xs font-semibold" data-review-count={comments.length}>
             {comments.length === 0 ? "No comments yet" : `${comments.length} comment${comments.length === 1 ? "" : "s"}`}
           </h4>
-          <p className="text-xs text-muted-foreground">
-            Select a passage and press its <span aria-hidden="true">+</span>, or press <span aria-hidden="true">+</span> beside
-            a block to comment on all of it.
-          </p>
+          {readOnly ? null : (
+            <p className="text-xs text-muted-foreground">
+              Select a passage and press its <span aria-hidden="true">+</span>, or press <span aria-hidden="true">+</span> beside
+              a block to comment on all of it.
+            </p>
+          )}
         </div>
         {review.comments.length === 0 ? null : (
           <ol className="flex flex-col gap-2" data-comments={review.comments.length}>
@@ -474,89 +542,93 @@ export function ReviewSurface({
                       rows={2}
                       value={editText}
                     />
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Button
-                        data-comment-save={entry.comment.id}
-                        onClick={() => {
-                          changeDraft((current) => setCommentText(current, entry.comment.id, editText));
-                          restoreFocus.current = editControl(entry.comment.id);
-                          setEditing(null);
-                        }}
-                        size="sm"
-                        type="button"
-                      >
-                        Save changes
-                      </Button>
-                      <Button
-                        onClick={() => {
-                          restoreFocus.current = editControl(entry.comment.id);
-                          setEditing(null);
-                        }}
-                        size="sm"
-                        type="button"
-                        variant="ghost"
-                      >
-                        Cancel
-                      </Button>
-                      <Button
-                        data-comment-delete={entry.comment.id}
-                        onClick={() => {
-                          changeDraft((current) => removeComment(current, entry.comment.id));
-                          setEditing(null);
-                        }}
-                        size="sm"
-                        type="button"
-                        variant="ghost"
-                      >
-                        Delete
-                      </Button>
-                    </div>
+                    {readOnly ? null : (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                          data-comment-save={entry.comment.id}
+                          onClick={() => {
+                            changeDraft((current) => setCommentText(current, entry.comment.id, editText));
+                            restoreFocus.current = editControl(entry.comment.id);
+                            setEditing(null);
+                          }}
+                          size="sm"
+                          type="button"
+                        >
+                          Save changes
+                        </Button>
+                        <Button
+                          onClick={() => {
+                            restoreFocus.current = editControl(entry.comment.id);
+                            setEditing(null);
+                          }}
+                          size="sm"
+                          type="button"
+                          variant="ghost"
+                        >
+                          Cancel
+                        </Button>
+                        <Button
+                          data-comment-delete={entry.comment.id}
+                          onClick={() => {
+                            changeDraft((current) => removeComment(current, entry.comment.id));
+                            setEditing(null);
+                          }}
+                          size="sm"
+                          type="button"
+                          variant="ghost"
+                        >
+                          Delete
+                        </Button>
+                      </div>
+                    )}
                   </>
                 ) : (
                   <>
                     <p className="whitespace-pre-wrap break-words text-sm" data-comment-text={entry.comment.id}>
                       {entry.comment.text.trim() || <span className="text-muted-foreground">No note yet</span>}
                     </p>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Button
-                        data-comment-edit={entry.comment.id}
-                        onClick={() => {
-                          setEditing(entry.comment.id);
-                          setEditText(entry.comment.text);
-                          setComposing(null);
-                        }}
-                        size="sm"
-                        type="button"
-                        variant="ghost"
-                      >
-                        Edit
-                      </Button>
-                      {entry.resolved.state === "detached" && reattachTarget(entry.comment.anchor, index) ? (
+                    {readOnly ? null : (
+                      <div className="flex flex-wrap items-center gap-2">
                         <Button
-                          data-comment-reattach={entry.comment.id}
+                          data-comment-edit={entry.comment.id}
                           onClick={() => {
-                            const target = reattachTarget(entry.comment.anchor, index);
-                            if (!target) return;
-                            changeDraft((current) => setCommentAnchor(current, entry.comment.id, reattached(entry.comment.anchor, target)));
-                            onNotice(`Re-attached the comment to ${blockLabel(target, index, target.text.trim())}.`);
+                            setEditing(entry.comment.id);
+                            setEditText(entry.comment.text);
+                            setComposing(null);
                           }}
                           size="sm"
                           type="button"
                           variant="ghost"
                         >
-                          Re-attach
+                          Edit
                         </Button>
-                      ) : null}
-                      <Button
-                        data-comment-delete={entry.comment.id}
-                        onClick={() => changeDraft((current) => removeComment(current, entry.comment.id))}
-                        size="sm"
-                        type="button"
-                        variant="ghost"
-                      >
-                        Delete
-                      </Button>
-                    </div>
+                        {entry.resolved.state === "detached" && reattachTarget(entry.comment.anchor, index) ? (
+                          <Button
+                            data-comment-reattach={entry.comment.id}
+                            onClick={() => {
+                              const target = reattachTarget(entry.comment.anchor, index);
+                              if (!target) return;
+                              changeDraft((current) => setCommentAnchor(current, entry.comment.id, reattached(entry.comment.anchor, target)));
+                              onNotice(`Re-attached the comment to ${blockLabel(target, index, target.text.trim())}.`);
+                            }}
+                            size="sm"
+                            type="button"
+                            variant="ghost"
+                          >
+                            Re-attach
+                          </Button>
+                        ) : null}
+                        <Button
+                          data-comment-delete={entry.comment.id}
+                          onClick={() => changeDraft((current) => removeComment(current, entry.comment.id))}
+                          size="sm"
+                          type="button"
+                          variant="ghost"
+                        >
+                          Delete
+                        </Button>
+                      </div>
+                    )}
                   </>
                 )}
               </li>
@@ -605,6 +677,36 @@ export function ReviewSurface({
       ) : null}
     </div>
   );
+}
+
+// The width the app itself calls narrow (`app/globals.css`): the same 47rem the Inbox's reader uses, where the rail's control
+// is a 44 px touch target and there is no hover to reveal anything with. There every marker is drawn, because a phone's only
+// way to find one is to see it.
+const compactQuery = "(max-width: 47rem)";
+const compactSnapshot = () => window.matchMedia(compactQuery).matches;
+// No server render can know the width, and the prerendered page is not the one the owner gets: the client's own answer
+// replaces this on the first commit.
+const compactServer = () => false;
+function watchCompact(update: () => void) {
+  const media = window.matchMedia(compactQuery);
+  media.addEventListener("change", update);
+  return () => media.removeEventListener("change", update);
+}
+// A device that cannot hover is the other half of the same fact, and the width does not cover it: a touch tablet is wider than
+// 47rem and still has no pointer to reveal a marker with. There every marker is drawn too - the same rule as a phone, for the
+// same reason - and the stylesheet's own `@media (hover: none) and (pointer: coarse)` block is the floor under this answer. The
+// coarse pointer is the load-bearing half of the query: `(hover: none)` alone is also what a browser with no pointer device at
+// all reports, and a desktop is not a touch screen.
+const noHoverQuery = "(hover: none) and (pointer: coarse)";
+const noHoverSnapshot = () => window.matchMedia(noHoverQuery).matches;
+// Unknown before the client's first commit: a device that might hover is treated as one until it says otherwise, which is the
+// conservative answer - a marker revealed only by a pointer that does exist is the design, and a touch screen's next paint
+// adds the rule above.
+const noHoverServer = () => false;
+function watchNoHover(update: () => void) {
+  const media = window.matchMedia(noHoverQuery);
+  media.addEventListener("change", update);
+  return () => media.removeEventListener("change", update);
 }
 
 // The block a lost comment can be re-attached to, if the report still has a block at that place with that kind: the owner
