@@ -138,6 +138,64 @@ test('a finished review refuses a second one unless it is asked for as an explic
   } finally { store.db.close(); }
 });
 
+// The review a key refuses with, and the review a re-review supersedes, are the same question: which review of this commit
+// stands *now*. With one finished review the answer was right by accident; with a re-review in the key the oldest row is a
+// superseded verdict, and quoting it refuses the next request in the wrong direction (`go` over the current `no_go`).
+test('with two finished reviews the key speaks for the latest one - in the refusal and in what a re-review supersedes', () => {
+  const store = openTaskStore(new DatabaseSync(':memory:'));
+  try {
+    const f = fixture(store);
+    const sourceId = f.source();
+
+    // A says `go`; a deliberate re-review B says `no_go`. Both finished, so the key has two `done` rows and only B is the
+    // verdict the commit currently carries.
+    const a = f.create({ sourceTaskId: sourceId }, T0 + 1000);
+    f.run(a.id, { verdict: 'go', now: T0 + 1000 });
+    f.settle(a.id, 'done', T0 + 1000);
+    const b = f.create({ sourceTaskId: sourceId, rereview: true }, T0 + 2000);
+    f.run(b.id, { verdict: 'no_go', now: T0 + 2000 });
+    f.settle(b.id, 'done', T0 + 2000);
+    assert.equal(JSON.parse(f.raw(b.id).review_snapshot).rereviewOf, a.id, 'B supersedes A');
+
+    // A third request is refused naming B and quoting `no_go`. Refusing with A's `go` would tell a caller to merge the work
+    // its current review refused - the merge-direction error this fixes.
+    assert.throws(() => f.create({ sourceTaskId: sourceId }, T0 + 3000),
+      error => error.code === 'review_exists' && error.reason === 'reviewed' && error.existing === b.id
+        && error.existingVerdict === 'no_go'
+        && new RegExp(`Task ${b.id} already reviewed that commit with the verdict no_go`).test(error.message));
+    assert.equal(f.reviews().length, 2, 'a refused duplicate is still not a review run');
+    // The refusal record on the source Task carries the same row and verdict, so the ledger cannot disagree with itself.
+    assert.match(f.events(sourceId).at(-1).text,
+      new RegExp(`Task ${b.id} already reviewed that commit with the verdict no_go`));
+
+    // C: an explicit re-review supersedes B, the review that stands. Naming A here would leave B - the review whose verdict
+    // the commit carried - superseded by nothing, and A superseded twice.
+    const c = f.create({ sourceTaskId: sourceId, rereview: true }, T0 + 4000);
+    assert.equal(JSON.parse(f.raw(c.id).review_snapshot).rereviewOf, b.id, 'C supersedes B');
+    assert.equal(JSON.parse(f.raw(b.id).review_snapshot).rereviewOf, a.id, 'B still supersedes A');
+    assert.equal(JSON.parse(f.raw(a.id).review_snapshot).rereviewOf, undefined, 'A supersedes nothing');
+    assert.match(f.events(sourceId).at(-1).text, new RegExp(`superseding Task ${b.id}`));
+    // C finishes too: `claim` takes the oldest still-queued row, so a row left queued here would be claimed by the chain
+    // below instead of the row it just created.
+    f.run(c.id, { verdict: 'no_go', now: T0 + 4000 });
+    f.settle(c.id, 'done', T0 + 4000);
+
+    // The same chain in one millisecond, which is what a fast re-review actually looks like: `created_at` ties and the
+    // rowid tie-break is the only thing keeping "latest" latest.
+    const tied = f.source({ commit: OTHER_COMMIT });
+    const t1 = f.create({ sourceTaskId: tied, commit: OTHER_COMMIT });
+    f.run(t1.id, { verdict: 'go' });
+    f.settle(t1.id, 'done');
+    const t2 = f.create({ sourceTaskId: tied, commit: OTHER_COMMIT, rereview: true });
+    f.run(t2.id, { verdict: 'no_go' });
+    f.settle(t2.id, 'done');
+    assert.equal(f.raw(t1.id).created_at, f.raw(t2.id).created_at, 'the two rows share one created_at');
+    assert.throws(() => f.create({ sourceTaskId: tied, commit: OTHER_COMMIT }),
+      error => error.code === 'review_exists' && error.existing === t2.id && error.existingVerdict === 'no_go');
+    assert.equal(JSON.parse(f.raw(f.create({ sourceTaskId: tied, commit: OTHER_COMMIT, rereview: true }).id).review_snapshot).rereviewOf, t2.id);
+  } finally { store.db.close(); }
+});
+
 test('a review whose earlier attempts only failed is free to run again', () => {
   const store = openTaskStore(new DatabaseSync(':memory:'));
   try {

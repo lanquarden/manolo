@@ -331,12 +331,13 @@ The rule is in `create()`'s own transaction, not only in the tool that asks, bec
 | existing review of that (source, commit) | a second create |
 | --- | --- |
 | `queued`, `running` or `waiting` | **Refused**, always. It has not answered yet, so a second reviewer would duplicate work and report. |
-| `done` | **Refused** with `code:'review_exists'` and the verdict it recorded - unless the create is an explicit re-review (`rereview: true`). |
+| `done` | **Refused** with `code:'review_exists'` and the verdict the **latest** finished review recorded - unless the create is an explicit re-review (`rereview: true`). |
 | only `failed` or `cancelled` | **Allowed.** A mechanical failure is not an opinion about the commit; the retry needs no flag. |
 
 A re-review is a distinct, named intent rather than a duplicate nobody can tell apart: the tool passes `rereview: true`,
-and the ledger stamps the row with `rereviewOf` naming the review it supersedes. The caller never supplies that id - which
-review a re-review supersedes is a ledger fact. So "reviews per source-commit" is one number and re-reviews are countable
+and the ledger stamps the row with `rereviewOf` naming the review it supersedes - the latest finished one, so A → B → C
+leaves B superseded by C and C's row naming B. The caller never supplies that id - which review a re-review supersedes
+is a ledger fact. So "reviews per source-commit" is one number and re-reviews are countable
 separately (`SELECT count(*) FROM task_ledger WHERE review_source_id IS NOT NULL GROUP BY review_source_id, review_commit`).
 
 Two creates that race cannot both pass: the rule runs inside the create's `BEGIN IMMEDIATE` transaction, so the second

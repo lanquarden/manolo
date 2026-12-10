@@ -596,10 +596,13 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
   // The roll-up is written once per parent row, by whichever path reached the terminal state first. The write is
   // conditional on the column still being NULL, so two paths racing in one file cannot produce a second record.
   const writeRollupRow = db.prepare('UPDATE task_ledger SET rollup=? WHERE id=? AND rollup IS NULL');
-  // Every review of one (source Task, commit), oldest first. It reads the two key columns rather than the JSON binding: the
+  // Every review of one (source Task, commit), newest first. It reads the two key columns rather than the JSON binding: the
   // key is what a create compares, and the backfill at open gives every review written by an earlier build those columns.
+  // Newest first because both questions a create asks this set are about the *current* state of the key: whether one is in
+  // flight (at most one can be - a second create in flight is refused, so the order cannot change that answer) and, once
+  // one has answered, which verdict stands. A re-reviewed key has several finished rows and only the latest is its verdict.
   const existingReviews = db.prepare(`SELECT id, status, review_verdict FROM task_ledger
-    WHERE scope=? AND review_source_id=? AND review_commit=? ORDER BY created_at, rowid`);
+    WHERE scope=? AND review_source_id=? AND review_commit=? ORDER BY created_at DESC, rowid DESC`);
   // The orphans read: a still-live child of a parent that ended without it. The parent's own outcome event is the anchor
   // for "how long has this child outlived its parent", because a terminal row's `updated_at` keeps moving (a discharged
   // abort stamps it), while the outcome event is written once, in the transaction that ended the parent.
@@ -1542,6 +1545,10 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
                 { code: 'review_exists', reason: 'in_flight', existing: inFlight.id, existingStatus: inFlight.status },
               );
             }
+            // The finished review whose verdict stands: the *latest* one, never the first. A key that was re-reviewed has
+            // more than one `done` row and every earlier one is superseded, so quoting the oldest would refuse a third
+            // request with a verdict the commit no longer carries - a merge-direction error, `go` told over a `no_go`.
+            // The same row is what an explicit re-review below is stamped as superseding.
             const decided = existing.find(row => row.status === 'done');
             if (decided && review?.rereview !== true) {
               const verdict = decided.review_verdict ? reviewVerdict(decided.review_verdict) : undefined;
