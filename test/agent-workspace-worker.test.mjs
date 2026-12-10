@@ -113,6 +113,9 @@ const fullRow = () => ({
     respondedAt: new Date(T0).toISOString(), deliveredAt: new Date(T0).toISOString(),
     createdAt: new Date(T0).toISOString(),
   },
+  // The hierarchy's fields, all of them, so the declared row is asserted whole: a verified parent, its title, the pinned
+  // orchestrator flag and the two direct-child totals.
+  parentTaskId: id(), parentTaskTitle: 'T'.repeat(200), isOrchestrator: true, childCount: 6, activeChildCount: 3,
 });
 
 // The contract is the shared declaration, so it is asserted directly: one version, a reserved prefix, a derived
@@ -160,6 +163,17 @@ test('the contract declares the versioned route and the exact browser row', () =
     ['id', 'kind', 'title', 'status', 'response', 'respondedAt', 'deliveredAt', 'createdAt']);
   assert.equal(row.inboxItem.preview, undefined);
   assert.equal(row.inboxItem.hasBody, undefined);
+  // The hierarchy's fields are bounded and checked like every other one: a title is cut to the row's title cap, and an
+  // active count above its own total is not a count this row may carry.
+  assert.equal(row.parentTaskTitle.length, 120);
+  assert.equal(row.childCount, 6);
+  assert.equal(row.activeChildCount, 3);
+  assert.equal(taskListRow({ ...fullRow(), activeChildCount: 7 }).activeChildCount, undefined);
+  assert.equal(taskListRow({ ...fullRow(), parentTaskId: 'not-a-task' }).parentTaskId, undefined);
+  assert.equal(taskListRow({ ...fullRow(), childCount: -1 }).childCount, undefined);
+  // A row that carries none of them is complete without them: absence is the ordinary Task, not a claim about a parent.
+  assert.equal(taskListRow({ ...fullRow(), parentTaskId: undefined, isOrchestrator: undefined, childCount: undefined }).parentTaskId,
+    undefined);
   assert.equal(row.input, undefined);
   assert.equal(row.items, undefined);
   assert.equal(row.scope, undefined);

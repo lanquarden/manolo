@@ -2742,6 +2742,15 @@ test('the narrow Inbox is two screens: a full-width queue, and a reader whose wa
   assert.equal(await run(`document.querySelector('#inbox-panel [data-resolved]').open`), true, 'the group stays open');
 });
 
+// The Task detail draws a report as a card and keeps the shared review one press away: every check that reviews a report
+// there opens it the same way, so the press is spelled once.
+const reportReviewToggle = `[...document.querySelectorAll('#tasks-panel [data-report-card] button')]
+  .find(button => button.textContent.trim() === 'Read and review it here')`;
+async function openReportInDetail({ run, wait }) {
+  await wait(`Boolean(document.querySelector('#tasks-panel [data-report-card]'))`, 'the report card did not render');
+  await run(`(${reportReviewToggle}).click()`);
+}
+
 test('the Task detail hosts the same review surface, and one submit closes it in both places', {
   timeout: 150_000,
   skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
@@ -2766,6 +2775,7 @@ test('the Task detail hosts the same review surface, and one submit closes it in
   // 2. Opening the Task from the reader shows the same surface in its detail variant: the same comment, the same place, and
   //    the same rail outside the same inert body.
   await run(`document.querySelector('#inbox-panel [data-open-task="${fixture.TASK}"]').click()`);
+  await openReportInDetail({ run, wait });
   await wait(`Boolean(document.querySelector('#tasks-panel [data-review-surface="detail"]'))`, 'the Task detail did not host the review');
   // The detail reads the same body for itself, so its comment is exact once its own blocks are measured - and its place is the
   // place the Inbox showed, because a place is a position in the report and not a position in a window.
@@ -3049,6 +3059,7 @@ test('a POST still in flight is not unlocked by a read, so one review is never p
   // 1. The Task detail hosts the same review; the owner goes back to the Inbox and submits there. The one POST is held inside
   //    the browser: it has left the page and has not reached the server, which is the moment no read can speak about yet.
   await run(`document.querySelector('#inbox-panel [data-open-task="${fixture.TASK}"]').click()`);
+  await openReportInDetail({ run, wait });
   await wait(`Boolean(document.querySelector('#tasks-panel [data-comment-add="body:1"]'))`, 'the detail rail was not measured');
   await run(`document.querySelector('#inbox-tab').click()`);
   await wait(`!document.querySelector('#inbox-panel').hidden`, 'the Inbox tab did not come back');
@@ -3102,6 +3113,7 @@ test('an unconfirmed refusal is opened by the Task detail’s own read, not only
   await run(`document.querySelector('[data-queue-row="task:${fixture.ids.rich}"]').click()`);
   await wait(`Boolean(document.querySelector('#inbox-panel [data-inbox-body]'))`, 'the report did not open');
   await run(`document.querySelector('#inbox-panel [data-open-task="${fixture.TASK}"]').click()`);
+  await openReportInDetail({ run, wait });
   await wait(`Boolean(document.querySelector('#tasks-panel [data-review-surface="detail"]'))`, 'the detail did not host the review');
   await wait(`Boolean(document.querySelector('#tasks-panel [data-comment-add="body:1"]'))`, 'the detail rail was not measured');
   await run(`document.querySelector('#tasks-panel [data-comment-add="body:1"]').click()`);
@@ -3157,6 +3169,7 @@ test('a renderer that never arrives leaves a report readable and a general note 
   // The Task detail is the surface the review could not send from: its body is read, its renderer is gone, and the fallback
   // source is what the owner reads.
   await run(`document.querySelector('#inbox-panel [data-open-task="${fixture.TASK}"]').click()`);
+  await openReportInDetail({ run, wait });
   await wait(`Boolean(document.querySelector('#tasks-panel [data-review-surface="detail"]'))`, 'the detail did not open');
   await wait(`Boolean(document.querySelector('#tasks-panel [data-inbox-body-plain]'))`, 'the detail drew no fallback body');
   assert.equal(await run(`document.querySelector('#tasks-panel [data-decision-bar] textarea').disabled`), false,
@@ -3322,6 +3335,7 @@ test('closing an editor puts the focus back in the pane it was opened in, with b
 
   // 1. The same review is opened in the Task detail, so both surfaces are mounted and only one of them is on screen.
   await run(`document.querySelector('#inbox-panel [data-open-task="${fixture.TASK}"]').click()`);
+  await openReportInDetail({ run, wait });
   await wait(`document.querySelectorAll('#tasks-panel [data-comment]').length === 1`, 'the detail did not show the comment');
   assert.equal(await run(`document.querySelector('#inbox-panel [data-comment]').dataset.comment === '1'`), true,
     'the Inbox pane is retained while the detail is read');
@@ -3372,6 +3386,7 @@ test('a late verification of a refused send never releases the retry that replac
   fixture.fail.respond = { status: 503, delayMs: 150 };
   await run(`(${submitButton}).click()`);
   await run(`document.querySelector('#inbox-panel [data-open-task="${fixture.TASK}"]').click()`);
+  await openReportInDetail({ run, wait });
   await wait(`Boolean(document.querySelector('#tasks-panel [data-review-surface="detail"]'))`, 'the Task detail did not open');
   for (let attempt = 0; attempt < 200 && fixture.reads.responds.length === 0; attempt += 1) await sleep(25);
   assert.equal(fixture.reads.responds.length, 1, 'attempt A was made once');

@@ -102,6 +102,19 @@ export function taskListRow(row) {
     ...(clipText(row.stopConfirmedAt, LIMITS.timestamp) !== undefined && { stopConfirmedAt: row.stopConfirmedAt.slice(0, LIMITS.timestamp) }),
     ...(typeof row.progress === 'string' && { progress: row.progress.slice(0, LIMITS.note) }),
     ...(inboxItem && { inboxItem }),
+    // The row's place in the tree (design A1, as the ledger projects it). A parent is named only by a verified 32-hex id,
+    // its title is bounded like every other title, and the two totals are only read when they are real counts - a value
+    // this API cannot check is dropped rather than forwarded as a number a template would draw.
+    ...(isTaskId(row.parentTaskId) && {
+      parentTaskId: row.parentTaskId,
+      ...(typeof row.parentTaskTitle === 'string' && { parentTaskTitle: row.parentTaskTitle.slice(0, LIMITS.title) }),
+    }),
+    ...(row.isOrchestrator === true && { isOrchestrator: true }),
+    ...(Number.isSafeInteger(row.childCount) && row.childCount >= 0 && {
+      childCount: row.childCount,
+      ...(Number.isSafeInteger(row.activeChildCount) && row.activeChildCount >= 0 && row.activeChildCount <= row.childCount &&
+        { activeChildCount: row.activeChildCount }),
+    }),
   };
 }
 

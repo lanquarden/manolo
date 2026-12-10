@@ -13,23 +13,31 @@
 //
 // Active filtering is the documented fallback: the ledger sends the first 100 active rows unfiltered and has no active
 // cursor, so Status and Blueprint narrow those loaded rows and text matches the loaded titles (the input names that
-// honestly). History keeps the server's own filter and paging. The hierarchy, Kind, Parent and child counts need the
-// design's API changes A1-A3 and are not invented here.
+// honestly). History keeps the server's own filter and paging.
+//
+// The hierarchy is drawn from what the same page verifies and from nothing else: a row's parent edge (`parentTaskId`) and
+// the direct child totals the ledger measured. A parent the page carries but the filter dropped stays as ancestor context,
+// a parent outside the page is a marker on the child itself, and no row is ever re-parented. Kind and wait reason need the
+// design's API changes that this slice does not ship, so neither is invented here.
 
 import { RefreshCwIcon } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { TaskDetailView } from "@/features/tasks/task-detail";
 import { TaskRow } from "@/features/tasks/task-row";
 import { requestTaskList } from "@/features/tasks/task-list";
 import {
+  activeFilterApplied,
   filterActiveTasks,
   parseTaskDetail,
   TASK_ID,
+  taskTree,
   type ActiveTaskStatus,
   type TaskDetail,
   type TaskList,
   type TaskSummary,
+  type TaskTreeNode,
   type TranscriptEntry,
 } from "@/features/tasks/model";
 import { reviewDraftKey } from "@/features/review/model";
@@ -120,6 +128,15 @@ export function TasksPanel({
   const [historyText, setHistoryText] = useState("");
   const [appliedHistoryText, setAppliedHistoryText] = useState("");
 
+  // The owner's own disclosure choices, per scope, by Task id. Only an explicit collapse or expand is stored: a branch is
+  // open unless the owner closed it, so a background refresh that rebuilds every row neither loses the choice nor reopens a
+  // closed branch. A query change forces the path to every match open and leaves these choices untouched for the clear.
+  const [expansion, setExpansion] = useState<Record<Scope, Record<string, boolean>>>({ active: {}, history: {} });
+  // The Quick view's own disclosure, by scope and Task id, for the same reason: the state is the panel's, so a read that
+  // re-nests a row - a filter that reveals its parent, a child that arrives - rebuilds the row's elements without closing
+  // what the owner opened.
+  const [quickOpen, setQuickOpen] = useState<Record<Scope, Record<string, boolean>>>({ active: {}, history: {} });
+
   const [selectedId, setSelectedId] = useState<string | undefined>(initialTaskId);
   const [detail, setDetail] = useState<TaskDetail | undefined>(undefined);
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
@@ -168,6 +185,9 @@ export function TasksPanel({
   // The row whose own control last held focus inside the list. React detaches a removed row's ref once its element is out of
   // the document, so the removal is recognised by this id rather than by asking the browser where focus went.
   const focusedRow = useRef<string | undefined>(undefined);
+  // That control itself, by the mark its own element carries: a row that is re-nested is rebuilt under another parent, so the
+  // element the keyboard was on is gone and the same control in the row's new subtree is where the keyboard continues.
+  const focusedControl = useRef<{ id: string; mark: string } | undefined>(undefined);
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const savedScroll = useRef(0);
   // Whether this pane is the one the owner is looking at **and** the document is on screen, readable from a promise
@@ -744,6 +764,106 @@ export function TasksPanel({
     [activeBlueprint, activeShown, activeStatus, appliedActiveText]
   );
 
+  // Whether a filter is narrowing what is shown. It is what keeps the path to a match temporarily open; the owner's own
+  // choices stay recorded and come back when the filter is cleared.
+  const activeFiltering = activeFilterApplied({
+    status: activeStatus,
+    blueprint: activeBlueprint,
+    text: appliedActiveText,
+  });
+  const historyFiltering = historyStatus !== "history" || historyBlueprint !== "" || appliedHistoryText !== "";
+
+  // The two scopes keep their own tree. Active nests the rows its filter keeps under the parents the same page verifies;
+  // History is the ledger's own answer, so its rows nest only when the page happens to carry both ends of an edge.
+  const activeTree = useMemo(
+    () => taskTree(activeRows, activeShown ?? []),
+    [activeRows, activeShown]
+  );
+  const historyTree = useMemo(
+    () => (historyShown ? taskTree(historyShown, historyShown) : []),
+    [historyShown]
+  );
+  const visibleIds = useMemo(() => {
+    const ids = new Set<string>();
+    const walk = (nodes: readonly TaskTreeNode[]) => {
+      for (const node of nodes) {
+        ids.add(node.task.id);
+        walk(node.children);
+      }
+    };
+    walk(scope === "active" ? activeTree : historyTree);
+    return ids;
+  }, [activeTree, historyTree, scope]);
+
+  // One disclosure per parent, and one place the choice lives: a row never owns its own open state, so a refresh cannot
+  // reset it. `next` is the state the pressed control asked for.
+  const toggleBranch = useCallback(
+    (id: string, next: boolean) => {
+      setExpansion((current) => ({
+        ...current,
+        [scope]: { ...current[scope], [id]: next },
+      }));
+    },
+    [scope]
+  );
+
+  // The same, for the row's own Quick view.
+  const toggleQuick = useCallback(
+    (id: string, next: boolean) => {
+      setQuickOpen((current) => ({
+        ...current,
+        [scope]: { ...current[scope], [id]: next },
+      }));
+    },
+    [scope]
+  );
+
+  // The rows themselves, depth first: a parent renders its own children inside itself, so the ordinary nested `ul`/`li`
+  // structure carries the hierarchy and the keyboard order stays the visual order.
+  const taskRowBranch = (nodes: readonly TaskTreeNode[], depth: number): ReactNode =>
+    nodes.map((node) => {
+      const id = node.task.id;
+      const count = node.children.length;
+      const forced = node.context || (scope === "active" ? activeFiltering : historyFiltering);
+      const open = count > 0 && (forced || (expansion[scope][id] ?? true));
+      return (
+        <TaskRow
+          absentParent={node.absentParentId ? { id: node.absentParentId, title: node.absentParentTitle } : undefined}
+          branch={count > 0
+            ? { count, open, onToggle: toggleBranch, toggleable: !forced }
+            : undefined}
+          context={node.context}
+          depth={depth}
+          key={id}
+          onOpen={openTask}
+          onShowParent={openTask}
+          quick={{ open: quickOpen[scope][id] === true, onToggle: toggleQuick }}
+          registerTitle={registerTitle}
+          selected={selectedId === id}
+          task={node.task}
+        >
+          {taskRowBranch(node.children, depth + 1)}
+        </TaskRow>
+      );
+    });
+
+  // A row whose place in the tree changed is a row React rebuilds under another parent: the element the keyboard was on is
+  // new, and the browser has already dropped the focus onto the body. A refresh is not the owner moving on, so the same
+  // control of the same row takes the focus back - and only when the rebuild really lost it, so focus the owner put elsewhere
+  // is theirs. The removal of a row altogether is the other effect's question, below.
+  useEffect(() => {
+    const held = focusedControl.current;
+    if (!held) return;
+    const current = document.activeElement;
+    const lost = current === null || current === document.body || current === document.documentElement ||
+      !current.isConnected;
+    if (!lost) return;
+    const control = listScrollRef.current
+      ?.querySelector(`[data-task-id="${held.id}"]`)
+      ?.querySelector(`[data-row-focus="${held.mark}"]`);
+    if (control instanceof HTMLElement) control.focus({ preventScroll: true });
+  });
+
   // The list's own Refresh is where Back goes when the row it names is gone, so it is where a vanished row leaves the
   // keyboard too - and only when the removal really left focus nowhere deliberate, so a rebuild never takes focus the owner
   // kept. It reads the rendered rows, not only the reads: a debounced Active filter drops a row without any list read, and
@@ -758,12 +878,10 @@ export function TasksPanel({
   }, [activeRows, history]);
 
   // Whether the loaded result set still contains the selected row. The label waits for a list: "outside" before a page has
-  // answered would be a claim about a read that has not happened.
+  // answered would be a claim about a read that has not happened. A row shown as ancestor context is shown, so it is inside
+  // the current results; it is simply not a match.
   const resultsLoaded = (scope === "active" ? activeShown : historyShown) !== undefined;
-  const selectedInResults = selectedId !== undefined &&
-    (scope === "active"
-      ? activeRows.some((task) => task.id === selectedId)
-      : (historyShown ?? []).some((task) => task.id === selectedId));
+  const selectedInResults = selectedId !== undefined && visibleIds.has(selectedId);
 
   const statusText = ended
     ? SIGN_IN_EXPIRED
@@ -894,9 +1012,14 @@ export function TasksPanel({
           )}
           data-task-list-pane="true"
           onFocusCapture={(event) => {
-            // Which row the keyboard is in, so a removal can hand focus on instead of losing it with the element.
+            // Which row the keyboard is in, so a removal can hand focus on instead of losing it with the element, and which
+            // control of it, so a re-nesting can hand it back to the same place.
             const row = event.target instanceof Element ? event.target.closest("[data-task-id]") : null;
             focusedRow.current = row?.getAttribute("data-task-id") ?? undefined;
+            const mark = event.target instanceof Element
+              ? event.target.closest("[data-row-focus]")?.getAttribute("data-row-focus")
+              : null;
+            focusedControl.current = row && mark ? { id: row.getAttribute("data-task-id") ?? "", mark } : undefined;
           }}
           ref={listScrollRef}
         >
@@ -914,15 +1037,7 @@ export function TasksPanel({
                 </p>
               ) : null}
               <ul className="flex flex-col gap-1.5">
-                {activeRows.map((task) => (
-                  <TaskRow
-                    key={task.id}
-                    onOpen={openTask}
-                    registerTitle={registerTitle}
-                    selected={selectedId === task.id}
-                    task={task}
-                  />
-                ))}
+                {taskRowBranch(activeTree, 0)}
               </ul>
             </div>
           ) : (
@@ -932,15 +1047,7 @@ export function TasksPanel({
                 <p className="text-xs text-muted-foreground">No tasks match these filters.</p>
               ) : null}
               <ul className="flex flex-col gap-1.5">
-                {(historyShown ?? []).map((task) => (
-                  <TaskRow
-                    key={task.id}
-                    onOpen={openTask}
-                    registerTitle={registerTitle}
-                    selected={selectedId === task.id}
-                    task={task}
-                  />
-                ))}
+                {taskRowBranch(historyTree, 0)}
               </ul>
               {historyCursorShown ? (
                 <div>

@@ -105,7 +105,7 @@ test("Active filters narrow the loaded rows by state, Blueprint and title", () =
 });
 
 // The facts a Quick view expands: no status line (the badge owns it), no activity or outcome (the summary owns those), and
-// nothing invented for a field the ledger left out. Child counts need API change A1, so none are claimed.
+// nothing invented for a field the ledger left out. A row without the ledger's child totals claims none.
 test("expanded facts show what the row carries and no guessed hierarchy", () => {
   const task = row({
     blueprint: { id: "review" },

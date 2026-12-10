@@ -456,7 +456,7 @@ export function installTasks(registry, {
   // The relay used to do this before it wrote a row; it is one check now, in the process that owns the row. A Task child may
   // only review work it started; a root Conversation keeps the owner's whole scope, as it always has.
   function reviewBinding(scope, reviewOf, blueprintSnapshot, { parentSessionId } = {}) {
-    if (parentSessionId !== undefined && !store.children(scope, parentSessionId).some(child => child.id === reviewOf)) {
+    if (parentSessionId !== undefined && !store.isChild(scope, parentSessionId, reviewOf)) {
       throw Object.assign(new Error('A review Task must review one of this Task\'s own children.'), { statusCode: 409 });
     }
     const source = store.get(scope, reviewOf);

@@ -450,12 +450,62 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
   // own Pi conversation resolves back to the one row bound to it - never by looking at turns.
   const taskBySession = db.prepare('SELECT * FROM task_ledger WHERE task_session_id=?');
   const childRows = db.prepare('SELECT * FROM task_ledger WHERE scope=? AND parent_session_id=? ORDER BY created_at, rowid');
+  // The bounded child page, under the create-time identity fence: a row is a child of the Task its session names only when
+  // it shares that Task's scope, owner and agent and is a different row. A session that binds no Task (the owner's
+  // Conversation a root Task was asked from) has no Task row to compare with, and keeps the scope as its only fence - which
+  // is the fence `create` applied to it too, since nothing else could have written the edge.
+  const childPageSql = `SELECT c.* FROM task_ledger c
+    LEFT JOIN task_ledger p ON p.task_session_id = c.parent_session_id
+    WHERE c.scope=? AND c.parent_session_id=?
+      AND (p.id IS NULL OR (p.scope = c.scope AND p.owner = c.owner AND p.agent = c.agent AND p.id <> c.id))
+    ORDER BY c.created_at, c.rowid`;
   const unfinishedChildren = db.prepare(`SELECT count(*) AS count FROM task_ledger
     WHERE scope=? AND parent_session_id=? AND status IN ('queued','running','waiting')`);
   const itemList = db.prepare('SELECT *, rowid AS seqrowid FROM task_inbox_items WHERE task_id=? ORDER BY rowid DESC LIMIT ?');
-  const lastProgress = db.prepare('SELECT note FROM task_progress WHERE task_id=? ORDER BY seq DESC LIMIT 1');
-  const lastItem = db.prepare('SELECT id, kind, title, status FROM task_inbox_items WHERE task_id=? ORDER BY rowid DESC LIMIT 1');
   const progressList = db.prepare('SELECT * FROM task_progress WHERE task_id=? ORDER BY seq DESC LIMIT ?');
+  // The page's own projection, in a fixed number of statements however many rows it carries. The newest progress note and the
+  // newest Inbox item of every row are one `GROUP BY` each, the parent Task a session resolves to is one `IN` read, and the
+  // direct-child tally is one `GROUP BY` over the page's parents - never a scan of each parent's history in turn. What bounds
+  // them is the caller's page (`ACTIVE_LIMIT`, `HISTORY_PAGE`, `MAX_LIST`, and the child page below).
+  const marks = count => Array.from({ length: count }, () => '?').join(', ');
+  function pageReads(rows) {
+    const progress = new Map();
+    const items = new Map();
+    const parents = new Map();
+    const tallies = new Map();
+    const ids = rows.map(task => task.id);
+    if (ids.length === 0) return { progress, items, parents, tallies };
+    for (const note of db.prepare(`SELECT p.task_id AS task_id, p.note AS note FROM task_progress p
+      JOIN (SELECT task_id, MAX(seq) AS seq FROM task_progress WHERE task_id IN (${marks(ids.length)}) GROUP BY task_id) newest
+        ON newest.task_id = p.task_id AND newest.seq = p.seq`).all(...ids)) {
+      progress.set(note.task_id, note.note);
+    }
+    for (const item of db.prepare(`SELECT i.id, i.task_id, i.kind, i.title, i.status FROM task_inbox_items i
+      JOIN (SELECT task_id, MAX(rowid) AS rowid FROM task_inbox_items WHERE task_id IN (${marks(ids.length)}) GROUP BY task_id) newest
+        ON newest.rowid = i.rowid`).all(...ids)) {
+      items.set(item.task_id, item);
+    }
+    const sessions = [...new Set(rows.map(task => task.parent_session_id).filter(session => session))];
+    if (sessions.length > 0) {
+      // `task_ledger_task_session` is unique, so one session is at most one row and a tally can be keyed by the session.
+      for (const parent of db.prepare(`SELECT id, title, scope, owner, agent, task_session_id FROM task_ledger
+        WHERE task_session_id IN (${marks(sessions.length)})`).all(...sessions)) {
+        parents.set(parent.task_session_id, parent);
+      }
+    }
+    // The children of every parent on this page, counted only where the edge is one `create` could have written: the child
+    // in the parent's own scope, owner and agent, naming the parent's own session, and never the parent itself (a self-link).
+    // An edge that fence refuses is no child, so it is counted for neither side.
+    for (const tally of db.prepare(`SELECT c.parent_session_id AS session, count(*) AS total,
+      COALESCE(SUM(c.status IN ('queued','running','waiting')), 0) AS active
+      FROM task_ledger c JOIN task_ledger p ON p.task_session_id = c.parent_session_id
+      WHERE p.id IN (${marks(ids.length)})
+        AND c.scope = p.scope AND c.owner = p.owner AND c.agent = p.agent AND c.id <> p.id
+      GROUP BY c.parent_session_id`).all(...ids)) {
+      tallies.set(tally.session, tally);
+    }
+    return { progress, items, parents, tallies };
+  }
   const operation = db.prepare('SELECT task_id, kind, receipt FROM task_operations WHERE key=?');
   const addOperation = db.prepare('INSERT INTO task_operations(key,task_id,kind,receipt,created_at) VALUES(?,?,?,?,?)');
   const addEvent = db.prepare('INSERT INTO task_events(task_id,scope,kind,text,created_at) VALUES(?,?,?,?,?)');
@@ -630,14 +680,51 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
       : { id: 'COALESCE(c.pi_turn, c.turn)', join: '' };
   }
 
-  const summary = (task, now) => {
-    const last = lastItem.get(task.id);
+  // What a list row says about its place in the tree, derived from the ledger's own columns and never from a title or a
+  // turn (design A1, bounded to what a page of rows can verify):
+  //
+  //   - `isOrchestrator` is the *pinned* Blueprint snapshot's flag, the same one that decides who may create a child, and it
+  //     is sent only when true - absence means the ordinary Task, exactly like `requiresPullRequest`;
+  //   - `parentTaskId`/`parentTaskTitle` name the parent Task only when this row's `parent_session_id` resolves in the same
+  //     scope, owner and agent, and to a different row - the identity fence `create` applies to a child. An unresolved
+  //     session id is unknown lineage, not a root, so nothing is sent for it;
+  //   - `childCount`/`activeChildCount` are the direct children that same fence admits (active = queued, running or waiting).
+  //     A self-link and another owner's same-scope row are edges this ledger could not have written, so they are counted for
+  //     neither side: the parent's tally excludes them and the child names no parent. A known zero travels for a pinned
+  //     orchestrator; for any other row the fields appear only once a child exists, so a page never claims a count it did
+  //     not measure.
+  //
+  // The ledger's `waitReason` is not part of this: it is a live execution fact (`src/task-wait.mjs`), not a column of the
+  // row, so the list keeps saying "Waiting" rather than naming a reason it cannot prove.
+  const lineage = (task, page) => {
+    const orchestrator = pinnedSnapshot(task.blueprint_snapshot)?.orchestrator === true;
+    const parent = task.parent_session_id ? page.parents.get(task.parent_session_id) : undefined;
+    const verified = parent && parent.id !== task.id && parent.scope === task.scope &&
+      parent.owner === task.owner && parent.agent === task.agent ? parent : undefined;
+    const tally = task.task_session_id ? page.tallies.get(task.task_session_id) : undefined;
+    const total = Number(tally?.total ?? 0);
     return {
-      ...taskView(task, now),
-      ...(lastProgress.get(task.id) && { progress: lastProgress.get(task.id).note }),
-      // A Task row's own newest item gets the same projection a detail's item does: its title and status, never its body.
-      ...(last && { inboxItem: { id: last.id, kind: last.kind, title: last.title, status: last.status } }),
+      ...(orchestrator && { isOrchestrator: true }),
+      ...(verified && { parentTaskId: verified.id, parentTaskTitle: verified.title }),
+      ...((orchestrator || total > 0) && { childCount: total, activeChildCount: Number(tally?.active ?? 0) }),
     };
+  };
+
+  // One page of rows, projected by the page's batched reads: a list costs the same handful of statements whether it carries
+  // one row or a hundred.
+  const project = (tasks, now) => {
+    const page = pageReads(tasks);
+    return tasks.map(task => {
+      const last = page.items.get(task.id);
+      const note = page.progress.get(task.id);
+      return {
+        ...taskView(task, now),
+        ...(note && { progress: note }),
+        // A Task row's own newest item gets the same projection a detail's item does: its title and status, never its body.
+        ...(last && { inboxItem: { id: last.id, kind: last.kind, title: last.title, status: last.status } }),
+        ...lineage(task, page),
+      };
+    });
   };
 
   // `order` is a code literal, never caller input. `before` is a rowid keyset for History paging.
@@ -1186,12 +1273,12 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
     // active work and History can page without loading everything.
     list(scope, { status, blueprint, text, limit = MAX_LIST } = {}, now = Date.now()) {
       const query = taskQuery(scope, { status, blueprint, text, limit, order: 'created_at DESC, rowid DESC' });
-      return db.prepare(query.sql).all(...query.values).map(task => summary(task, now));
+      return project(db.prepare(query.sql).all(...query.values), now);
     },
 
     active(scope, now = Date.now()) {
       const query = taskQuery(scope, { status: 'active', limit: ACTIVE_LIMIT, order: 'rowid DESC' });
-      return db.prepare(query.sql).all(...query.values).map(task => summary(task, now));
+      return project(db.prepare(query.sql).all(...query.values), now);
     },
 
     history(scope, { status = 'history', blueprint, text, cursor, limit = HISTORY_PAGE } = {}, now = Date.now()) {
@@ -1200,17 +1287,37 @@ export function openTaskStore(db, { pendingEvent, feed } = {}) {
       const rows = db.prepare(query.sql).all(...query.values);
       const last = rows.at(-1)?.seqrowid;
       return {
-        tasks: rows.map(task => summary(task, now)),
+        tasks: project(rows, now),
         ...(rows.length === Math.min(Math.max(limit, 1), MAX_LIST) && last !== undefined ? { nextCursor: String(last) } : {}),
       };
     },
 
-    // The children of one session, in the owner's scope only. The relation is the recorded column, so this answer is the
-    // same before and after any turn, and a session of another scope names nothing here.
-    children(scope, parentSessionId, now = Date.now()) {
+    // The direct children of one session, in the owner's scope only and bounded to one page: a session that started an
+    // unbounded number of Tasks answers with a page of them, never with all of them. The relation is the recorded column, so
+    // this answer is the same before and after any turn, a session of another scope names nothing here, and an edge the
+    // create-time fence refuses (another owner's row, a row naming itself) is not a child.
+    //
+    // A parent's totals are on the list projection (`childCount`/`activeChildCount`), which counts every child of the page's
+    // parents whatever the page carries, and the exact membership question is `isChild` - so a bounded page never changes
+    // what a count says and never hides a child from the question that asks about one.
+    children(scope, parentSessionId, { limit = MAX_LIST, now = Date.now() } = {}) {
       const parentSession = sessionIdentity(parentSessionId);
       if (parentSession === undefined) return [];
-      return childRows.all(scope, parentSession).map(task => summary(task, now));
+      return project(db.prepare(`${childPageSql} LIMIT ?`)
+        .all(scope, parentSession, Math.min(Math.max(limit, 1), MAX_LIST)), now);
+    },
+
+    // Whether one Task is a direct child of the Task bound to this session: the same fence, asked about one row. It is what
+    // a caller that must not be wrong about one child uses, so bounding a child page cannot change its answer.
+    isChild(scope, parentSessionId, childTaskId) {
+      const parentSession = sessionIdentity(parentSessionId);
+      const child = typeof childTaskId === 'string' ? childTaskId : undefined;
+      if (parentSession === undefined || child === undefined) return false;
+      return db.prepare(`SELECT 1 AS found FROM task_ledger c
+        LEFT JOIN task_ledger p ON p.task_session_id = c.parent_session_id
+        WHERE c.scope=? AND c.parent_session_id=? AND c.id=?
+          AND (p.id IS NULL OR (p.scope = c.scope AND p.owner = c.owner AND p.agent = c.agent AND p.id <> c.id))
+        LIMIT 1`).get(scope, parentSession, child) !== undefined;
     },
 
     blueprints(scope) {
