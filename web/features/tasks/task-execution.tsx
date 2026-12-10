@@ -12,12 +12,17 @@
 // compact `↑ · ↓ · context` facts; the body deliberately does not repeat them.
 
 import { ChevronRight } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ToolActivity } from "@/components/tool-activity";
+import { ActivityLine } from "@/features/activity/line";
+import { foldActivity, nextToolHistory, type ToolHistory } from "@/features/activity/model";
+import { scrollEndSoon } from "@/features/activity/scroll";
+import type { Live } from "@/features/chat/api";
 import { stepText } from "@/features/chat/format";
 import { failure, requestStatus } from "@/features/tasks/failure";
 import {
   readTaskExecution,
+  TASK_TERMINAL,
   taskExecutionImagePath,
   taskMetrics,
   type TaskDetail,
@@ -38,6 +43,33 @@ function outputTail(output: string | undefined): string | undefined {
   return lines.length > 0 ? lines.join("\n") : undefined;
 }
 
+// The rounds this pane has already been shown, and the one that finished last, derived in the render that first sees a new
+// poll. The detail read replaces the whole projection, so the round it drops between generations has to be kept here or the
+// line would lose the result it was just showing. The comparison is on the projection object, which every read replaces.
+// Keyed on the Task's own id as well: this pane is reused when the panel switches Tasks, and another Task's retained rounds
+// are not this one's history.
+function useRetainedHistory(taskId: string, live: Live | undefined): ToolHistory {
+  const [seen, setSeen] = useState<ToolHistory & { taskId?: string; live?: Live }>({});
+  if (seen.taskId !== taskId) {
+    const reset: ToolHistory & { taskId: string; live?: Live } = { taskId, ...(live !== undefined && { live }) };
+    setSeen(reset);
+    return reset;
+  }
+  if (seen.live !== live) {
+    const history = nextToolHistory({
+      ...(seen.priorTools !== undefined && { priorTools: seen.priorTools }),
+      ...(seen.lastRound !== undefined && { lastRound: seen.lastRound }),
+      ...(seen.dropped !== undefined && { dropped: seen.dropped }),
+      ...(seen.live !== undefined && { previousLive: seen.live }),
+      ...(live !== undefined && { nextLive: live }),
+    });
+    const value = { taskId, live, ...history };
+    setSeen(value);
+    return value;
+  }
+  return seen;
+}
+
 export function TaskExecution({
   task,
   shortTranscript,
@@ -49,6 +81,27 @@ export function TaskExecution({
 }) {
   const [open, setOpen] = useState(false);
   const [state, setState] = useState<ExecutionState>({ status: "closed" });
+  // Execution's own unfolded state, as the handler last saw it, and the element the scroll rule listens on. A row inside the
+  // line toggling also reaches this handler on this React version, and Execution has not changed state in that case; the
+  // scroll itself is a native listener on the element, which no nested disclosure's toggle can reach.
+  const unfolded = useRef(false);
+  // A callback ref, for the same reason the line keeps one: the element this rule listens on must be the one in the
+  // document, and React may replace it after mount without re-running an effect that captured the first node.
+  const detachUnfold = useRef<(() => void) | null>(null);
+  useEffect(() => () => {
+    detachUnfold.current?.();
+    detachUnfold.current = null;
+  }, []);
+  const scrollOnUnfold = useCallback((element: HTMLDetailsElement | null) => {
+    detachUnfold.current?.();
+    detachUnfold.current = null;
+    if (!element) return;
+    const onToggle = () => {
+      if (element.open) scrollEndSoon(element);
+    };
+    element.addEventListener("toggle", onToggle);
+    detachUnfold.current = () => element.removeEventListener("toggle", onToggle);
+  }, []);
   const running = task.status === "running";
   // A pane is not a page: the owner's tab selection survives a switch away, so the read asks about both. Hiding either
   // aborts the read in flight and disarms the tick.
@@ -77,6 +130,20 @@ export function TaskExecution({
   }, [open, running, shown, task.id]);
 
   const liveTools = task.live?.tools ?? [];
+  const history = useRetainedHistory(task.id, task.live);
+  // The one progress line, fed by the same fold the Chat transcript uses. A terminal Task has nothing live to say: its
+  // retained transcript below is the record. A running one shows the line as soon as there is anything to show - the
+  // current round, or the round that just finished while the model thinks.
+  const activity = !TASK_TERMINAL.has(task.status) && (task.live !== undefined || history.priorTools?.length)
+    ? foldActivity({
+        status: "pending",
+        activity: task.status === "queued" ? "queued" : "running",
+        ...(task.live !== undefined && { live: task.live }),
+        ...(history.priorTools !== undefined && { priorTools: history.priorTools }),
+        ...(history.lastRound !== undefined && { lastRound: history.lastRound }),
+        ...(history.dropped !== undefined && { droppedTools: history.dropped }),
+      })
+    : undefined;
   const transcript = state.status === "ready" ? state.transcript : undefined;
   const metrics = transcript ? taskMetrics(transcript.usage, transcript.context) : undefined;
   const current = liveTools.find((tool) => tool.status === "running") ?? liveTools.find((tool) => tool.status === "pending");
@@ -107,9 +174,16 @@ export function TaskExecution({
     <details
       className="group/execution min-w-0 rounded-lg border bg-background"
       data-execution="true"
+      ref={scrollOnUnfold}
       onToggle={(event) => {
-        const next = event.currentTarget.open;
+        const details = event.currentTarget;
+        const next = details.open;
+        // Only a change of Execution's own state is this pane opening: a row inside the line toggling is the row's business.
+        if (next === unfolded.current) return;
+        unfolded.current = next;
         setOpen(next);
+        // The panes of this pane are scrolled to their ends by the native listener above, when the browser opened it. The
+        // summary keeps the focus the owner gave it: nothing here calls `focus()`.
         if (next) setState((current) => (current.status === "closed" ? { status: "loading" } : current));
       }}
       open={open}
@@ -149,8 +223,8 @@ export function TaskExecution({
         <p className="min-h-4 text-xs text-muted-foreground" role="status">
           {status}
         </p>
-        {/* Live activity first: the current round is what is happening now. */}
-        {liveTools.length > 0 ? <ToolActivity liveRound={task.live} tools={liveTools} /> : null}
+        {/* Live activity first: the current round is what is happening now, in the same line the Chat transcript draws. */}
+        {activity ? <ActivityLine activity={activity} /> : null}
         {transcript && transcript.entries.length > 0 ? (
           <ol aria-label="Detailed execution transcript" className="flex min-w-0 flex-col gap-2 text-sm">
             {transcript.entries.map((entry, index) => (

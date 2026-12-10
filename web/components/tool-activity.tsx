@@ -1,8 +1,8 @@
 "use client";
 
 import { ChevronRight, CornerDownRight } from "lucide-react";
-import { useEffect, useState } from "react";
 import { StatusCue, StatusMark } from "@/components/status-cue";
+import { Elapsed } from "@/features/activity/line";
 import { roundCue } from "@/lib/status";
 
 type ToolActivityItem = {
@@ -142,28 +142,6 @@ function OutputTail({ output }: { output?: string }) {
           ))}
         </span>
       ) : <span>Waiting for output…</span>}
-    </span>
-  );
-}
-
-// The live clock of a running call. Exported so the Chat status line ticks with the same rule the tool cards use.
-export function Elapsed({ startedAt }: { startedAt?: number }) {
-  const [seconds, setSeconds] = useState(0);
-  useEffect(() => {
-    const seenAt = performance.now();
-    const elapsedOnArrival = startedAt === undefined ? 0 : Math.max(0, Date.now() - startedAt);
-    const tick = () => setSeconds(Math.floor((elapsedOnArrival + performance.now() - seenAt) / 1000));
-    const first = setTimeout(tick, 0);
-    const timer = setInterval(tick, 1000);
-    return () => {
-      clearTimeout(first);
-      clearInterval(timer);
-    };
-  }, [startedAt]);
-  const elapsed = seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
-  return (
-    <span className="tabular-nums" title={startedAt === undefined ? "Time since this page saw the tool running" : "Time since the tool started"}>
-      {startedAt === undefined ? "~" : ""}{elapsed}
     </span>
   );
 }

@@ -3,9 +3,12 @@
 // never demotes a reply this page already read, and an in-page turn the relay has not projected yet keeps its place.
 
 import type { HistoryTurn, Live, Tool, TurnReply, TurnTokens } from "@/features/chat/api";
-import { HISTORY_LIMIT } from "@/features/chat/api";
+// Relative, explicit specifiers for the two values this module needs at run time: they let `turn.test.mjs` load the merge
+// rules directly under `node --test` (type stripping), which is where the history path is checked. The type imports above are
+// erased, so the bundler's alias is only used for types here.
+import { HISTORY_LIMIT } from "./limits.ts";
 import type { PromptImage } from "@/features/chat/attachments";
-import { nextPriorTools } from "@/features/chat/activity";
+import { nextToolHistory } from "../activity/model.ts";
 
 export type Turn = {
   id: string;
@@ -24,6 +27,13 @@ export type Turn = {
   // round would vanish the moment the model starts again; keeping them here is what lets the Chat status line list every
   // call of the turn in one flat list, in start order.
   priorTools?: Tool[];
+  // How many earlier calls the retained list already dropped to stay within MAX_RETAINED_TOOLS. Carried so the line keeps
+  // counting the turn's calls and says how many it is not showing, instead of reporting the size of what survived the cap.
+  droppedTools?: number;
+  // The round that finished last, kept alone so the status line can go on saying what it did until the next activity
+  // source (thinking or text) arrives: the moment the relay clears the round's tools is one state, not a fall back to a
+  // bare "Running".
+  lastRound?: Tool[];
   // The turn's own settled token aggregate, as its worker recorded it: input and output, both or neither. The status line
   // shows these totals and nothing else - it never estimates one, and a turn that reported none carries no number here.
   tokens?: TurnTokens;
@@ -52,6 +62,35 @@ export function fromHistory(row: HistoryTurn): Turn {
   };
 }
 
+// What a pending answer changes, whichever read it came from: a status poll, or a history snapshot taken between rounds.
+//
+// The relay projects only the *current* round, so a read that arrives after the last call finished but before the next
+// generation streamed carries no tools at all. Retaining the round that cleared is what keeps the line saying "Succeeded"
+// in that gap instead of falling back to a bare "Running" - and it has to happen on both reads, or the same gap would read
+// differently depending on which one the page happened to make. `next` is the relay's own answer: a reply that carries no
+// `live` keeps the one this page already has (its caller resolves that), and a history row passes exactly what it carries,
+// including nothing.
+function pendingPatch(turn: Turn | undefined, next: { activity?: Turn["activity"]; live?: Live }): TurnPatch {
+  const history = nextToolHistory({
+    ...(turn?.priorTools !== undefined && { priorTools: turn.priorTools }),
+    ...(turn?.lastRound !== undefined && { lastRound: turn.lastRound }),
+    ...(turn?.droppedTools !== undefined && { dropped: turn.droppedTools }),
+    ...(turn?.live !== undefined && { previousLive: turn.live }),
+    ...(next.live !== undefined && { nextLive: next.live }),
+  });
+  return {
+    status: "pending",
+    relayConfirmed: true,
+    activity: next.activity ?? turn?.activity,
+    live: next.live,
+    // The calls of rounds this screen already watched, kept in start order for the status line's flat list, and the round
+    // that finished last, which the line keeps until the next source arrives.
+    ...(history.priorTools && { priorTools: history.priorTools }),
+    ...(history.lastRound && { lastRound: history.lastRound }),
+    ...(history.dropped !== undefined && { droppedTools: history.dropped }),
+  };
+}
+
 // What one answer about a turn changes. A pending answer keeps the last live output it saw, because a status-only update
 // (an older relay, or a poll between two stream frames) must not blank the transcript it is still polling.
 export function replyPatch(turn: Turn, result: TurnReply): TurnPatch {
@@ -67,6 +106,8 @@ export function replyPatch(turn: Turn, result: TurnReply): TurnPatch {
       live: undefined,
       // The settled reply carries the turn's whole transcript, so the retained rounds are no longer needed.
       priorTools: undefined,
+      lastRound: undefined,
+      droppedTools: undefined,
       note: undefined,
     };
   }
@@ -79,18 +120,12 @@ export function replyPatch(turn: Turn, result: TurnReply): TurnPatch {
       activity: undefined,
       live: undefined,
       priorTools: undefined,
+      lastRound: undefined,
+      droppedTools: undefined,
       note: undefined,
     };
   }
-  const live = result.live ?? turn.live;
-  return {
-    status: "pending",
-    relayConfirmed: true,
-    activity: result.activity ?? turn.activity,
-    live,
-    // The calls of rounds this screen already watched, kept in start order for the Chat status line's flat list.
-    priorTools: nextPriorTools({ ...(turn.priorTools !== undefined && { priorTools: turn.priorTools }), ...(turn.live !== undefined && { previousLive: turn.live }), ...(live !== undefined && { nextLive: live }) }),
-  };
+  return pendingPatch(turn, { ...(result.activity !== undefined && { activity: result.activity }), live: result.live ?? turn.live });
 }
 
 export function applyPatch(turns: Turn[], id: string, patch: TurnPatch): Turn[] {
@@ -118,13 +153,30 @@ export function removeTurn(turns: Turn[], id: string): Turn[] {
 // A history snapshot merged into what this page already holds. A settled local turn is newer than a snapshot that still
 // calls it pending (the snapshot was taken before the reply came back), so it stays; otherwise history wins because it
 // carries the worker's own live output and tools. Local turns the relay has not projected yet keep their place at the end.
+//
+// A pending row is merged through the same transition a status poll uses (`pendingPatch`), not replaced wholesale: a
+// snapshot taken between two rounds carries no round, and the retained one is what keeps the line on the result it was just
+// showing. Reading history is a normal thing for the page to do, so the gap must not look different because of it.
 export function mergeHistory(turns: Turn[], rows: HistoryTurn[]): Turn[] {
   const local = new Map(turns.map((turn) => [turn.id, turn]));
   const merged: Turn[] = [];
   for (const row of rows) {
     const existing = local.get(row.id);
     local.delete(row.id);
-    merged.push(existing && existing.status !== "pending" && row.status === "pending" ? existing : fromHistory(row));
+    if (existing && existing.status !== "pending" && row.status === "pending") {
+      merged.push(existing);
+      continue;
+    }
+    const read = fromHistory(row);
+    merged.push(row.status === "pending"
+      ? {
+          ...read,
+          ...pendingPatch(existing, {
+            ...(row.activity !== undefined && { activity: row.activity }),
+            live: row.live,
+          }),
+        }
+      : read);
   }
   return [...merged, ...local.values()].slice(-HISTORY_LIMIT);
 }

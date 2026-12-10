@@ -13,7 +13,7 @@ import {
   MAX_PENDING_STEERS, MAX_STEER_TEXT, STEER_PRIORITIES, defaultDedupeKey, normaliseSteerText, steerContent, steeredText, taskSteerEntry,
   taskSteerRequestId, validDedupeKey,
 } from './task-steer.mjs';
-import { generationRetry, toolActivity } from './live-tool-activity.mjs';
+import { generationRetry, liveStream, toolActivity } from './live-tool-activity.mjs';
 import { conversationTranscript, validToolImage } from './tool-transcript.mjs';
 import { conversationUsage, modelLabel } from './model-usage.mjs';
 import { placedUserInput } from './run-inputs.mjs';
@@ -2316,8 +2316,15 @@ export function installTasks(registry, {
         const state = await tx.doc(LiveDoc, execution.conversationId);
         const activity = await toolActivity(tx, state, redact);
         const retry = generationRetry(state, redact);
-        if (activity) return retry ? { ...activity, retry } : activity;
-        return retry ? { tools: [], retry } : undefined;
+        // The current generation's own stream, from the one projection the Chat turn also spreads: the reasoning is the
+        // newest of it (a bounded tail, redacted here), the answer text its start, and the round and attempt ride along
+        // even when no tool round exists, so a reader's round count advances and a retry is visible as one.
+        const stream = {
+          ...(activity ?? {}),
+          ...(retry && { retry }),
+          ...liveStream(state, redact),
+        };
+        return Object.keys(stream).length > 0 ? stream : undefined;
       }, context)
       : undefined;
     const result = execution.result === undefined ? undefined : boundedPlain(redact(execution.result), MAX_TRANSCRIPT);
