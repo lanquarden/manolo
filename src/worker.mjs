@@ -47,6 +47,7 @@ import { openInboxStore } from './inbox-store.mjs';
 import { createInboxDrainer } from './inbox-drain.mjs';
 import { openTaskStore } from './task-store.mjs';
 import { createTaskLoop } from './task-loop.mjs';
+import { clearBoardProjection, openBoardProjection, readBoardConfig } from './board-projection.mjs';
 import { createOwnerWorkspace, parseTaskListQuery } from './owner-workspace.mjs';
 import { ownerWorkspaceRoute } from './owner-workspace-contract.mjs';
 import { WORKER_EVENTS_PATH, STREAM_HEARTBEAT_MS, STREAM_ROTATE_MS, STREAM_REFUSED_RETRY_AFTER, STREAM_REFUSED_STATUS, mintEpoch } from './workspace-events-contract.mjs';
@@ -255,11 +256,25 @@ function loadConfig(env) {
   const rawTaskTick = env.MANOLO_TASK_TICK_MS ?? '500';
   const taskTickMs = Number(rawTaskTick);
   if (!/^\d{1,6}$/.test(rawTaskTick) || taskTickMs > 600_000) throw new ConfigurationError('Invalid MANOLO_TASK_TICK_MS.');
+  // How often the Board projection drains its outbox. A local pace beside the Task tick's: `0` runs no drain timer, which is
+  // what a test sets to drive the passes by hand. It is parsed whether or not the projection is enabled, so a typo is a
+  // configuration fact rather than something an operator discovers on the day they switch the mirror on.
+  const rawBoardTick = env.MANOLO_BOARD_TASK_TICK_MS ?? '2000';
+  const boardTickMs = Number(rawBoardTick);
+  if (!/^\d{1,6}$/.test(rawBoardTick) || boardTickMs > 600_000) throw new ConfigurationError('Invalid MANOLO_BOARD_TASK_TICK_MS.');
   const codingTools = env.MANOLO_CODING_TOOLS ?? '1';
   if (codingTools !== '0' && codingTools !== '1') throw new ConfigurationError('MANOLO_CODING_TOOLS must be 0 or 1.');
   const codemode = env.MANOLO_CODEMODE ?? '0';
   if (codemode !== '0' && codemode !== '1') throw new ConfigurationError('MANOLO_CODEMODE must be 0 or 1.');
   const owners = loadOwners(env.MANOLO_OWNERS);
+  // The Board projection (off by default) is a one-way mirror of one owner's Task lifecycle. Its token is a write-only
+  // credential, and its owner is one exact principal: the deployment chooses a scope rather than a list, which is what keeps
+  // this pod from exporting work that belongs to somebody else.
+  let board;
+  try { board = readBoardConfig(env); } catch (error) { throw new ConfigurationError(error.message); }
+  if (board !== undefined && !owners.has(board.owner)) {
+    throw new ConfigurationError('MANOLO_BOARD_TASK_OWNER must name an owner in MANOLO_OWNERS.');
+  }
   // The Conversation context cut's marks. A bad value is a configuration fact, so the worker refuses to start instead of
   // silently keeping a policy nobody asked for.
   let contextPrune;
@@ -294,7 +309,7 @@ function loadConfig(env) {
     agentId, token, dataDir, mode, relay, fixtureDelay, instructions, codingTools: codingTools === '1', host: env.HOST ?? '127.0.0.1', port,
     workspaceDir: join(dataDir, 'workspace'), bashEnv: loadBashEnv(env.MANOLO_BASH_ENV), timeoutSeconds, browserCdp, publicUrl,
     codemode: codemode === '1', remoteTargets, owners, admission, device, runtimeAgent, inboxDrainMs, taskTickMs,
-    runtimeExec: rawExec === 'on', contextPrune,
+    runtimeExec: rawExec === 'on', contextPrune, board, boardTickMs,
   };
 }
 
@@ -1759,6 +1774,10 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
 
 async function main() {
   const cfg = loadConfig(process.env);
+  // The Board token is write-only and read exactly once, here. It is removed from this process's own environment before any
+  // subprocess integration exists (MCP servers, coding tools, git, a Task child), so no child can inherit it; the shell's
+  // allowlist refuses to name it below, and that check reads config, not the environment it was just removed from.
+  delete process.env.MANOLO_BOARD_TASK_TOKEN;
   // The Blueprint source: this agent's own bundle store when an owner has published one, and the GitOps bundle the
   // deployment mounts until then. Nothing is copied at boot; a local revision that cannot be read fails startup exactly as
   // an invalid GitOps bundle always has, rather than being silently replaced by one.
@@ -1813,8 +1832,10 @@ async function main() {
   // summarizing them (GLOSSARY: Context cut). Installed before `Harness.open()` and left in the worker's default
   // selection; it affects only the conversations the turn admission marks.
   const contextPrune = installConversationContext(registry, { config: cfg.contextPrune });
-  // The shell never receives a credential, whatever the operator lists.
-  for (const name of [credentialEnv, 'MANOLO_AGENT_TOKEN', 'MEMINI_API_KEY']) {
+  // The shell never receives a credential, whatever the operator lists. The Board token is on this list for the same reason
+  // as the others - it is a bearer credential, even though it can only write lifecycle rows - and the loop that uses it
+  // reads it from config rather than from the environment a shell could see.
+  for (const name of [credentialEnv, 'MANOLO_AGENT_TOKEN', 'MEMINI_API_KEY', 'MANOLO_BOARD_TASK_TOKEN']) {
     if (name !== undefined && cfg.bashEnv.includes(name)) {
       throw new ConfigurationError(`MANOLO_BASH_ENV cannot pass ${name} to the shell.`);
     }
@@ -1862,9 +1883,9 @@ async function main() {
   for (const name of mcp.referencedEnv) {
     if (cfg.bashEnv.includes(name)) throw new ConfigurationError(`MANOLO_BASH_ENV cannot pass ${name}, which an MCP server uses.`);
   }
-  const redact = redactSecrets([cfg.token, apiKey, meminiConfig?.apiKey, ...mcp.secrets].filter(Boolean));
+  const redact = redactSecrets([cfg.token, apiKey, meminiConfig?.apiKey, cfg.board?.token, ...mcp.secrets].filter(Boolean));
   // Rebuild for each prompt or inventory: MCP servers may have reloaded their environment since startup.
-  const capabilityRedact = text => redactSecrets([cfg.token, apiKey, meminiConfig?.apiKey, ...mcp.secrets].filter(Boolean))(text);
+  const capabilityRedact = text => redactSecrets([cfg.token, apiKey, meminiConfig?.apiKey, cfg.board?.token, ...mcp.secrets].filter(Boolean))(text);
   async function readGlobalContext({ revision, workspaceDir, tools, invokedSkill, privateTurn = false }) {
     const snapshot = revision ? globalContext.read(revision) : undefined;
     const canRead = tools === undefined ? cfg.codingTools : tools.some(tool => (tool.name ?? tool) === 'read');
@@ -2149,6 +2170,22 @@ async function main() {
     onError: () => console.error('Manolo task scheduler pass failed.'),
     paused: () => maintenance?.paused,
   });
+  // The Board projection: one-way, out of band, and off unless the deployment configured it. It is opened here because it
+  // needs both the ledger (whose triggers feed it) and the turn store (whose derived scope is the only one it will ever
+  // export), and it is started with the scheduler below. It is not part of the scheduler: the ledger triggers are plain local
+  // writes, so no claim, settle or cancel waits on the Board, and a Board outage only delays the projection.
+  //
+  // Turning it off is its own step: the triggers this feature installs live in the ledger, so a boot with no Board config
+  // removes them (and the queue, and the binding marker) rather than leaving the ledger recording transitions for a Board
+  // nobody drains. On a ledger that never enabled the projection this writes nothing at all.
+  if (cfg.board === undefined) clearBoardProjection(ledger.db);
+  const boardProjection = cfg.board === undefined ? undefined : openBoardProjection({
+    db: ledger.db,
+    scope: turnStore.sessionKey({ owner: cfg.board.owner, agent: cfg.agentId }),
+    config: cfg.board,
+    intervalMs: cfg.boardTickMs,
+    onError: error => console.error(`Manolo Board projection: ${error.message}`),
+  });
   // Classify and repair claims before any HTTP/Inbox admission can change Pi's answer. Do not serve if that read fails.
   await taskLoop.repairNotices();
   let startup;
@@ -2161,6 +2198,9 @@ async function main() {
     // actually live. Nothing is reclaimed by a lease alone.
     startup = taskLoop.start();
     void startup.catch(() => console.error('Manolo task recovery failed.'));
+    // Advisory and never awaited: the projection's first pass runs on its own timer, so an unreachable Board cannot delay
+    // recovery, the listener, or a Task.
+    boardProjection?.start();
   };
   const ready = connectWorkerUpdate({ maintenance, startWork, startup: () => startup, taskLoop, harness, context });
   server.listen(cfg.port, cfg.host, () => {
@@ -2169,7 +2209,7 @@ async function main() {
     ready(port);
     console.log(`Manolo worker listening on ${port}`);
   });
-  runtimeStop.signal.addEventListener('abort', () => taskLoop.stop(), { once: true });
+  runtimeStop.signal.addEventListener('abort', () => { taskLoop.stop(); boardProjection?.stop(); }, { once: true });
 }
 
 if (import.meta.main) main().catch(error => {

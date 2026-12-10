@@ -829,6 +829,33 @@ test('an invalid or credential bash environment name fails startup', { timeout: 
   assert.match(worker.logs(), /MANOLO_BASH_TIMEOUT_SECONDS/);
 });
 
+// The Board projection is off unless the deployment configures all three values, and its token can never reach a shell.
+// The default is the interesting case: a worker that was never told about a Board must not even create its tables, so
+// "off" costs a pod nothing.
+test('the Board projection is off by default, needs one exact owner, and reserves its token', { timeout: 30_000 }, async t => {
+  const plainDir = await dataDir(t);
+  const plain = launch(t, plainDir);
+  await plain.start();
+  assert.deepEqual(rows(plainDir, "SELECT name FROM sqlite_master WHERE name LIKE 'task_board%'"), [], 'no Board tables or triggers without config');
+
+  const board = {
+    MANOLO_BOARD_TASK_URL: `https://board.example.test/api/manolo/v1/task-events`,
+    MANOLO_BOARD_TASK_TOKEN: 'board-token-value',
+  };
+  // Half a mirror, a foreign owner, and a shell that could read the token all fail startup with a configuration message.
+  for (const [options, message] of [
+    [{ MANOLO_BOARD_TASK_URL: board.MANOLO_BOARD_TASK_URL }, /must be set together/],
+    [{ ...board, MANOLO_BOARD_TASK_OWNER: 'unlisted-owner' }, /MANOLO_BOARD_TASK_OWNER/],
+    [{ ...board, MANOLO_BOARD_TASK_OWNER: `${owner},other` }, /MANOLO_BOARD_TASK_OWNER/],
+    [{ ...board, MANOLO_BOARD_TASK_OWNER: owner, MANOLO_BASH_ENV: 'MANOLO_BOARD_TASK_TOKEN' }, /MANOLO_BASH_ENV/],
+  ]) {
+    const dir = await dataDir(t);
+    const worker = launch(t, dir, options);
+    assert.deepEqual(await worker.closed, [1, null], JSON.stringify(options));
+    assert.match(worker.logs(), message);
+  }
+});
+
 test('subscription_usage is offered only to orchestrating turns and reads quota through the real tool', { timeout: 15_000 }, async t => {
   const dir = await dataDir(t);
   let queries = 0;

@@ -15,6 +15,7 @@
 - [Kubernetes deployment](deployment.md) — images, secrets, canary checks, and pod troubleshooting.
 - [Messaging](messaging.md) — Telegram DMs, attachments, and rooms, plus Discord DMs.
 - [Worker tools and integrations](worker-tools.md) — shell and file access, Chromium, MCP, and SSH workspace targets.
+- [Board Task projection](board-projection.md) — mirror one owner's Task lifecycle to a self-hosted Board, off by default.
 - [Global context](global-context.md) — manage an agent's `AGENTS.md` and skills.
 - [Conversation context cut](conversation-context.md) — how a large-window Conversation evicts its oldest turns instead of summarising them.
 - [Write an Inbox item](tasks/tools.md#write-an-inbox-item) — post a question or report with Markdown, diagrams, and images.
