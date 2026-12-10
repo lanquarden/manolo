@@ -12,7 +12,8 @@
 // - Read-only. The database is opened `mode=ro` with `readOnly: true`, then pinned with `PRAGMA query_only = 1`, and the
 //   open refuses a connection that is not pinned, so a write cannot happen even if one were attempted by mistake. Every
 //   read of a run happens inside one read-only transaction, so the artifact describes one state of a live ledger. The
-//   write step refuses a destination that resolves to the ledger it just read, and writes through a unique, exclusive,
+//   write step refuses a destination whose physical path - realpath of the directory plus the artifact's name - is the
+//   ledger it just read, before anything is written and again before each rename, and writes through a unique, exclusive,
 //   owner-only temporary.
 // - Bounded. `--since`/`--window-days` bound the window and `--max-tasks` bounds the Task rows read; every number in the
 //   artifact is computed over exactly the Tasks it reports, so `truncation` says how much was left out rather than
@@ -25,7 +26,7 @@
 // A smell whose detector needs transcript rows (tool names, tool arguments, per-generation stop reasons) is emitted with
 // `window_count: null` and a `not_computable` reason instead of a guess: this tool reads ledger columns only.
 import { randomBytes } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
@@ -287,27 +288,56 @@ function tableRowCounts(db) {
   return Object.fromEntries(names.map(name => [name, db.prepare(`SELECT count(*) AS rows FROM ${quoteId(name)}`).get().rows]));
 }
 
+// A `count(DISTINCT column)` reads every value in the table: cheap for a status, not for `turns.usage`, which is a token
+// blob per row - one real ledger spent 2.6 s scanning 6 000 x 32 KiB of them. A column listed here is classified from a
+// bounded sample of its first rows in storage order instead of the whole table, and `bounded_columns` reports the sample
+// it used, so a reader can tell a sampled classification from a full one. The row cap is deliberately smaller than
+// `READ_LIMITS.max_rows`: 500 is a few tens of megabytes even if every sampled blob is 32 KiB.
+const BOUNDED_SCAN = { turns: { usage: 500 } };
+
+// The bounded distinct count: one `LIMIT`ed page, never the whole column, and the sample it took is what it returns.
+function boundedDistinct(db, table, column, limit, rows, present) {
+  const sample = db.prepare(`SELECT ${quoteId(column)} AS value FROM ${quoteId(table)} WHERE ${quoteId(column)} IS NOT NULL LIMIT ${limit}`).all();
+  const distinct = new Set();
+  let chars = 0;
+  for (const row of sample) {
+    const text = typeof row.value === 'string' ? row.value : String(row.value ?? '');
+    distinct.add(text);
+    chars += text.length;
+  }
+  return { rows_scanned: sample.length, chars_scanned: chars, rows, nonnull: present, truncated: present > sample.length, distinct_in_sample: distinct.size };
+}
+
 // Which columns carry anything at all, so a reader can tell "0" from "the column is empty" and "always 1" from "we
 // measured it". Only tables this tool reads are inventoried.
 //
 // Two scans per table: `count(column)` for every column, which reads no value, and `count(DISTINCT column)` only for the
 // allowlisted columns. A distinct count over an excluded column is exactly the full value scan this tool promises not to
 // do - on a real ledger the transcript columns are the largest in the database - so an excluded column is reported by its
-// non-null count alone, in `not_scanned_columns`, and never classified as constant or varying.
+// non-null count alone, in `not_scanned_columns`, and never classified as constant or varying. A large allowed column is
+// counted over a bounded sample (`BOUNDED_SCAN`) and reported in `bounded_columns`, never as a claim about the table.
 function columnInventory(db) {
   const inventory = {};
   for (const table of READ_TABLES) {
     if (!tableExists(db, table)) {
-      inventory[table] = { table_present: false, rows: 0, empty_columns: [], not_scanned_columns: [], constant_columns: [], sparse_columns: [], varying_columns: [], columns_not_emitted: {} };
+      inventory[table] = { table_present: false, rows: 0, empty_columns: [], not_scanned_columns: [], constant_columns: [], sparse_columns: [], varying_columns: [], bounded_columns: {}, columns_not_emitted: {} };
       continue;
     }
     const columns = db.prepare(`PRAGMA table_info(${quoteId(table)})`).all().map(column => column.name);
     const excluded = NOT_EMITTED[table] ?? {};
+    const bounded = BOUNDED_SCAN[table] ?? {};
     const rows = db.prepare(`SELECT count(*) AS rows FROM ${quoteId(table)}`).get().rows;
     const nonnull = columns.length
       ? db.prepare(`SELECT ${columns.map((column, index) => `count(${quoteId(column)}) AS c${index}`).join(', ')} FROM ${quoteId(table)}`).get()
       : {};
-    const scanned = columns.map((column, index) => [column, index]).filter(([column]) => !(column in excluded));
+    // A bounded column with no value at all is empty, which the presence count already answers: no sample is read for it.
+    const sampled = {};
+    for (const [column, limit] of Object.entries(bounded)) {
+      const index = columns.indexOf(column);
+      const present = Number(nonnull[`c${index}`] ?? 0);
+      if (index >= 0 && present > 0) sampled[column] = boundedDistinct(db, table, column, limit, rows, present);
+    }
+    const scanned = columns.map((column, index) => [column, index]).filter(([column]) => !(column in excluded) && !(column in sampled));
     const distinct = scanned.length
       ? db.prepare(`SELECT ${scanned.map(([, index]) => `count(DISTINCT ${quoteId(columns[index])}) AS d${index}`).join(', ')} FROM ${quoteId(table)}`).get()
       : {};
@@ -327,6 +357,9 @@ function columnInventory(db) {
         notScanned.push(column);
         continue;
       }
+      // A sampled column is classified from its sample and reported in `bounded_columns`: it is neither constant nor
+      // varying as a statement about the table.
+      if (column in sampled) continue;
       const values = Number(distinct[`d${index}`] ?? 0);
       if (values <= 1) constant.push(column);
       else {
@@ -342,6 +375,7 @@ function columnInventory(db) {
       constant_columns: constant,
       sparse_columns: sparse,
       varying_columns: varying,
+      bounded_columns: sortedKeys(sampled),
       columns_not_emitted: Object.fromEntries(
         Object.entries(excluded).filter(([column]) => columns.includes(column)).sort(([a], [b]) => a.localeCompare(b)),
       ),
@@ -1460,14 +1494,24 @@ function sampleLimits({ inventory, corpusTotals }) {
 // Rendering
 // ---------------------------------------------------------------------------------------------------------------
 // Every interpolated value is a number, an enum id, a table or column name, or a Task id. Most of them come from a column
-// this tool wrote itself, but a few - a profile id, a review's Task id, the source file name - came out of a JSON document
-// or a path, so at render time they are still row data: a `|` is escaped and a control character or a newline becomes a
-// space, so no value can open a table cell it was not given or start a line of its own.
-const escapeCell = value => String(value).replace(/[\u0000-\u001f\u007f]+/g, ' ').replaceAll('|', '\\|');
+// this tool wrote itself, but a few - a status, a blueprint id, a column name, a profile id, a review's Task id, the
+// source file name - came out of a row, a database schema or a path, so at render time they are still data: a control
+// character or a newline becomes a space, and a `|` is escaped, so no value can open a table cell it was not given or
+// start a line of its own.
+//
+// The backslash is escaped *before* the pipe, and that order is the whole point: GFM delimits a cell at a `|` preceded by
+// an even number of backslashes (a `|` is escaped only by an odd run), so escaping the pipe alone turned a value `a\|b`
+// into `a\\|b` - one cell too many - and a name carrying a `\` could add a column to every row it appeared in.
+const escapeBackslashes = text => text.replaceAll('\\', '\\\\');
+const escapeCell = value => escapeBackslashes(String(value).replace(/[\u0000-\u001f\u007f]+/g, ' ')).replaceAll('|', '\\|');
 const cell = value => (value === null || value === undefined ? '-' : escapeCell(value));
-// A code span: the same rule (a `|` still ends a table cell inside a code span, so it is escaped there too), and a backtick
-// becomes an apostrophe instead of closing the span.
-const code = value => `\`${String(value).replace(/[`\u0000-\u001f\u007f]+/g, "'").replaceAll('|', '\\|')}\``;
+// A code span: the same rule (a `|` still ends a table cell inside a code span, so it is escaped there too, and a
+// backslash before it is doubled with it), and a backtick becomes an apostrophe instead of closing the span.
+const code = value => `\`${escapeBackslashes(String(value).replace(/[`\u0000-\u001f\u007f]+/g, "'")).replaceAll('|', '\\|')}\``;
+// A `key=value` map rendered as one line (a status map, a child-status map). Both sides are row data, so both go through
+// `cell()`: a status or a column name carrying a newline used to start a line of its own - and a `#` there opened a
+// heading - because these maps were joined raw.
+const pairs = map => Object.entries(map).map(([key, value]) => `${cell(key)}=${cell(value)}`).join(', ') || '-';
 
 export function renderMarkdown(dataset) {
   const lines = [];
@@ -1504,9 +1548,9 @@ export function renderMarkdown(dataset) {
     add(`| ${key} | ${cell(c[key])} |`);
   }
   add('');
-  add(`Status: ${Object.entries(c.tasks_by_status).map(([key, value]) => `${key}=${value}`).join(', ')}`);
+  add(`Status: ${pairs(c.tasks_by_status)}`);
   add('');
-  add(`Outcome classes: ${Object.entries(c.tasks_by_outcome_class).map(([key, value]) => `${key}=${value}`).join(', ')}`);
+  add(`Outcome classes: ${pairs(c.tasks_by_outcome_class)}`);
   add('');
 
   add('## Smells');
@@ -1565,7 +1609,7 @@ export function renderMarkdown(dataset) {
     add(`| ${key} | ${cell(dataset.hierarchy[key])} |`);
   }
   add('');
-  add(`Child status: ${Object.entries(dataset.hierarchy.child_status).map(([key, value]) => `${key}=${value}`).join(', ') || '-'}`);
+  add(`Child status: ${pairs(dataset.hierarchy.child_status)}`);
   add('');
 
   add('## Sample limits');
@@ -1585,10 +1629,10 @@ export function renderMarkdown(dataset) {
   add('');
   for (const [table, entry] of Object.entries(dataset.column_inventory)) {
     if (!entry.table_present) {
-      add(`- **${table}**: table absent (its fields are null, and a smell that needs it says so)`);
+      add(`- **${code(table)}**: table absent (its fields are null, and a smell that needs it says so)`);
       continue;
     }
-    add(`- **${table}** (${entry.rows} rows): empty = ${entry.empty_columns.map(name => `\`${name}\``).join(', ') || 'none'}; constant = ${entry.constant_columns.map(name => `\`${name}\``).join(', ') || 'none'}${entry.sparse_columns.length ? `; sparse = ${entry.sparse_columns.map(row => `\`${row.column}\` ${row.nonnull}/${row.rows}`).join(', ')}` : ''}`);
+    add(`- **${code(table)}** (${entry.rows} rows): empty = ${entry.empty_columns.map(name => code(name)).join(', ') || 'none'}; constant = ${entry.constant_columns.map(name => code(name)).join(', ') || 'none'}${entry.sparse_columns.length ? `; sparse = ${entry.sparse_columns.map(row => `${code(row.column)} ${row.nonnull}/${row.rows}`).join(', ')}` : ''}${Object.keys(entry.bounded_columns ?? {}).length ? `; sampled = ${Object.entries(entry.bounded_columns).map(([column, sample]) => `${code(column)} ${sample.rows_scanned}/${sample.nonnull} values`).join(', ')}` : ''}`);
   }
   add('');
   add('### Reproducibility');
@@ -1615,11 +1659,33 @@ function artifactPaths(outDir, format) {
 // A destination that resolves to the ledger being read, or to one of its sidecars, is refused: the ledger is opened
 // read-only, and writing `dataset.json` over a database that happens to be called `dataset.json` would replace the input
 // with the artifact. The check is on the final paths, not the directory - the directory matching the database was the only
-// case the earlier check caught, and it is the case that cannot happen.
+// case an earlier check caught, and it is the case that cannot happen.
+//
+// The comparison is on the physical path, not the lexical one: `resolve()` does not follow a symlink, so a ledger at
+// `real/dataset.json` with `--out` pointing at a link to `real` passed the check and the run replaced the ledger it had
+// just read (exit 0, a new sha256).
+function physicalPath(path) {
+  const absolute = resolve(path);
+  const missing = [];
+  let current = absolute;
+  for (;;) {
+    try {
+      // The nearest ancestor that exists decides the directory the path really lives in; the names below it do not exist
+      // yet and cannot be links.
+      return join(realpathSync(current), ...[...missing].reverse());
+    } catch {
+      missing.push(basename(current));
+      const parent = dirname(current);
+      if (parent === current) return absolute;
+      current = parent;
+    }
+  }
+}
+
 function assertWritableTargets(paths, dbPath) {
-  const guarded = DB_SIDECARS.map(suffix => resolve(`${dbPath}${suffix}`));
+  const guarded = [...DB_SIDECARS.map(suffix => `${dbPath}${suffix}`), dbPath].map(physicalPath);
   for (const path of paths) {
-    if (guarded.includes(resolve(path))) {
+    if (guarded.includes(physicalPath(path))) {
       throw new Refusal(`${NAME}: refusing ${path}: it resolves to the database being read (or one of its sidecars)`);
     }
   }
@@ -1629,7 +1695,10 @@ function assertWritableTargets(paths, dbPath) {
 // existing file - a leftover from an interrupted run, or another process's temporary - is never opened or reused, and mode
 // 0600 so the intermediate is owner-only like the artifact it becomes. A failure removes the temporary, so a crashed run
 // leaves the two artifacts as they were and no debris beside them.
-function writeAtomic(path, contents) {
+//
+// `recheck` runs after the bytes are written and immediately before the rename: the preflight compared the paths as they
+// were, and a directory link swapped in between would otherwise land the artifact on the ledger.
+function writeAtomic(path, contents, recheck) {
   const temporary = join(dirname(path), `.${TEMP_HINT}.${basename(path)}.${process.pid}.${randomBytes(8).toString('hex')}`);
   let handle;
   try {
@@ -1637,6 +1706,7 @@ function writeAtomic(path, contents) {
     writeFileSync(handle, contents);
     closeSync(handle);
     handle = undefined;
+    recheck?.(path);
     renameSync(temporary, path);
   } catch (error) {
     if (handle !== undefined) {
@@ -1649,14 +1719,14 @@ function writeAtomic(path, contents) {
   }
 }
 
-export function writeOutputs(dataset, outDir, format) {
+export function writeOutputs(dataset, outDir, format, recheck) {
   const body = {
     [ARTIFACTS.json]: () => `${JSON.stringify(dataset, null, 2)}\n`,
     [ARTIFACTS.md]: () => renderMarkdown(dataset),
   };
   const written = [];
   for (const path of artifactPaths(outDir, format)) {
-    writeAtomic(path, body[basename(path)]());
+    writeAtomic(path, body[basename(path)](), recheck);
     written.push(path);
   }
   return written;
@@ -1679,17 +1749,19 @@ export async function main(argv, io = { stdout: process.stdout, stderr: process.
       io.stdout.write(`${JSON.stringify(dataset, null, 2)}\n`);
     } else {
       const directory = resolve(options.out);
-      if (directory === resolve(options.db) || DB_SIDECARS.slice(1).some(suffix => directory === `${resolve(options.db)}${suffix}`)) {
+      if (DB_SIDECARS.some(suffix => physicalPath(directory) === physicalPath(`${options.db}${suffix}`))) {
         throw new Refusal(`${NAME}: refusing ${directory}: --out resolves to the database`);
       }
-      // Both final destinations are checked against the database before the directory is created or a byte is written.
+      // Both final destinations are checked against the database before the directory is created or a byte is written, and
+      // each one is checked again after its temporary is written and before the rename that makes it final.
+      const guard = path => assertWritableTargets([path], options.db);
       assertWritableTargets(artifactPaths(directory, options.format), options.db);
       let written;
       try {
         mkdirSync(directory, { recursive: true });
-        written = writeOutputs(dataset, directory, options.format);
+        written = writeOutputs(dataset, directory, options.format, guard);
       } catch (error) {
-        throw new Refusal(`${NAME}: refusing ${directory}: ${error.message}`);
+        throw error instanceof Refusal ? error : new Refusal(`${NAME}: refusing ${directory}: ${error.message}`);
       }
       for (const path of written) io.stdout.write(`wrote ${path}\n`);
       io.stdout.write(`tasks=${dataset.corpus_totals.tasks_emitted} window=${dataset.corpus_totals.tasks_in_window} truncated=${dataset.truncation.truncated}\n`);

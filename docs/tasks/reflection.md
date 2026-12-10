@@ -48,6 +48,11 @@ prefixed `reflection-extract:` and never carry a row value.
   (`length(note)`, a `turns.usage` blob), applied with SQL `LIMIT` before anything is materialized and accumulated one row
   at a time. `truncation.read_limits` states both bounds and `truncation.reads` reports, per table, the rows read and
   whether the read stopped early — a cut read is reported, never silently reported as a total.
+- **The column inventory.** Presence (`count(column)`) reads no value. A distinct count over a small column is exact; one
+  over `turns.usage`, a token blob per row, is taken over a bounded sample of 500 rows in storage order, because the exact
+  count reads every blob in the database (2.6 s for 6 000 × 32 KiB). `column_inventory.turns.bounded_columns.usage` states
+  `rows_scanned`, `chars_scanned`, `rows`, `nonnull`, `truncated` and `distinct_in_sample`, so a sampled classification is never
+  mistaken for a statement about the whole table.
 - **`truncation`** says what was left out: `tasks_in_window`, `tasks_emitted`, `tasks_dropped_by_cap`,
   `tasks_before_window`, `reads`, and `truncated: true` when a bound dropped a Task or a read stopped early.
 - **The window end and the counts.** Every read of a run — the window, the counts, the Task rows, the child rows and the
@@ -67,7 +72,10 @@ Each artifact is written atomically: a temporary named for this run (pid plus ra
 (`O_EXCL`) and owner-only (0600), then renamed onto the final name; a failed write removes its temporary. The two
 artifacts are replaced individually, not as one atomic pair — a run that dies between them leaves a `dataset.json` from
 this run and a `summary.md` from the previous one. Both final paths are checked against the ledger being read (and its
-`-wal`/`-shm` sidecars) before the directory is created or a byte is written. `generated_at` is the only wall-clock value
+`-wal`/`-shm` sidecars) before the directory is created or a byte is written, and each artifact is checked again after its
+temporary is written and before the rename that makes it final. The comparison is on the **physical** path — the realpath
+of the nearest existing ancestor plus the names below it — so an `--out` that is a symlink to the ledger's directory is
+refused like the directory itself. `generated_at` is the only wall-clock value
 in either file; two runs over the same database bytes are byte-identical apart from it.
 
 ## Top-level fields
@@ -85,7 +93,7 @@ in either file; two runs over the same database bytes are byte-identical apart f
 | `rollups` | `by_blueprint`, `by_profile`, `by_status`, `by_failure_category`; each row has `tasks`, `by_status`, `failed`, `cancelled`, `failure_share`, duration p50/p90, token totals over the group's distinct origin turns (`origin_turns_with_usage`), notes median, Tasks with a PR and Tasks with an Inbox item. |
 | `hierarchy` | `tasks_with_parent`, `unresolved_parent_sessions`, `parent_tasks`, `child_tasks`, `child_tasks_emitted`, `child_status`, `child_input_tokens`, `task_input_tokens`, `child_token_share`, `child_execution_tokens` (always `null`), `child_execution_tokens_unavailable` (why), `basis`, and one row per parent (`children`, `child_status`, `spawn_gaps_s`, `children_open_after_parent_terminal`). |
 | `smells` | The catalogue below. |
-| `column_inventory` | Per table read: `table_present`, `rows`, `empty_columns`, `not_scanned_columns`, `constant_columns`, `sparse_columns`, `varying_columns`, `columns_not_emitted`. |
+| `column_inventory` | Per table read: `table_present`, `rows`, `empty_columns`, `not_scanned_columns`, `constant_columns`, `sparse_columns`, `varying_columns`, `bounded_columns` (`rows_scanned`, `chars_scanned`, `rows`, `nonnull`, `truncated`, `distinct_in_sample`), `columns_not_emitted`. |
 | `sample_limits` | Fixed text for the basis of each statistic and a `capabilities` map of which optional tables were present. |
 | `tasks` | One object per emitted Task. |
 
@@ -156,16 +164,20 @@ finish summary, a blocked or abort reason, an Inbox title/body/preview/response,
   (`/^[a-z][a-z0-9-]{0,31}$/`, as `src/work-blueprints.mjs` validates it); a model must be that file's model identifier;
   a review's `sourceTaskId` must be a Task id (`/^[0-9a-f]{32}$/`, `newId()`); a token count must be a non-negative safe
   integer. Anything else is `null`, so a value that is not an id cannot become one.
-- `summary.md` escapes what it interpolates: a `|` becomes `\|` and a control character or newline becomes a space, in a
-  table cell and in a code span alike, so no value can add a column or start a line.
+- `summary.md` escapes what it interpolates: a control character or newline becomes a space, and a `|` becomes `\|`, in a
+  table cell and in a code span alike, so no value can add a column or start a line. The backslash is escaped **before** the
+  pipe (GFM delimits a cell at a `|` preceded by an even number of backslashes), so a value `a\|b` renders as one cell
+  reading `a\|b` instead of two. That covers every data-derived value the renderer interpolates, including the `Status:`,
+  `Outcome classes:` and `Child status:` lines and every table and column name in the inventory.
 - Identifiers that join to a raw transcript, a session or a principal are used but not emitted: `origin_turn_id`,
   `parent_session_id` (resolved to a parent Task id), `task_session_id`, `owner`, `agent`, `scope`.
 - Every excluded column is listed per table in `column_inventory.*.columns_not_emitted`, so the artifact states its own
   omissions.
 - `column_inventory` counts presence (`count(column)`, no value read) for every column and distinct values only for the
   allowlisted ones: an excluded column is never value-scanned, and it is reported in `not_scanned_columns` rather than
-  classified as constant or varying.
-- `summary.md` interpolates numbers, enum ids, table and column names, and Task ids only.
+  classified as constant or varying. A large allowed column (`turns.usage`) is counted over a bounded sample and reported in
+  `bounded_columns` instead of being classified.
+- `summary.md` interpolates numbers, enum ids, table and column names, and Task ids only, all of them escaped as above.
 
 Treat a `dataset.json` as internal operational data anyway: it carries Task ids and counts from a live ledger.
 

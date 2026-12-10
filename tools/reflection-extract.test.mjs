@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { openTaskStore } from '../src/task-store.mjs';
 import {
-  assertQueryOnly, classifyFailure, extract, extractOn, openReadOnly, parseOptions, readSnapshot, renderMarkdown,
+  assertQueryOnly, classifyFailure, extract, extractOn, openReadOnly, parseOptions, readSnapshot, renderMarkdown, writeOutputs,
 } from '../tools/reflection-extract.mjs';
 
 // The extractor reads a Task ledger and writes a dataset. These tests prove the four properties a reader has to be able to
@@ -185,6 +185,36 @@ function buildFixture(directory, name = 'ledger.sqlite') {
 }
 
 const sha256 = path => createHash('sha256').update(readFileSync(path)).digest('hex');
+
+// GFM's table rule, which is what a reader's renderer applies: a `|` delimits a cell unless an odd number of backslashes
+// precedes it, so `a\|b` is one cell and `a\\|b` - an escaped backslash and then a delimiter - is two. Counting the cells of
+// a rendered row against its header is the assertion an escaping bug cannot pass: the raw text looks escaped either way.
+function tableCells(line) {
+  const cells = [];
+  let current = '';
+  let backslashes = 0;
+  for (const char of line) {
+    if (char === '\\') {
+      backslashes += 1;
+      current += char;
+      continue;
+    }
+    if (char === '|' && backslashes % 2 === 0) {
+      cells.push(current);
+      current = '';
+      backslashes = 0;
+      continue;
+    }
+    backslashes = 0;
+    current += char;
+  }
+  cells.push(current);
+  // The line opens and closes with a delimiter, so the first and last fragments sit outside the row.
+  return cells.slice(1, -1).map(cell => cell.trim());
+}
+
+// The inverse of the escaping these tests assert: every backslash escape inside a cell is one literal character.
+const unescapeCell = text => text.replace(/\\(.)/g, '$1');
 
 function workspace(t) {
   const directory = mkdtempSync(join(tmpdir(), 'reflection-extract-'));
@@ -391,7 +421,7 @@ test('an absent optional table leaves its fields null, an absent required table 
   const result = run(['--db', db, '--out', out]);
   assert.equal(result.status, 0, result.stderr);
   const dataset = JSON.parse(readFileSync(join(out, 'dataset.json'), 'utf8'));
-  assert.deepEqual(dataset.column_inventory.task_child_waits, { table_present: false, rows: 0, empty_columns: [], not_scanned_columns: [], constant_columns: [], sparse_columns: [], varying_columns: [], columns_not_emitted: {} });
+  assert.deepEqual(dataset.column_inventory.task_child_waits, { table_present: false, rows: 0, empty_columns: [], not_scanned_columns: [], constant_columns: [], sparse_columns: [], varying_columns: [], bounded_columns: {}, columns_not_emitted: {} });
   assert.equal(dataset.tasks.every(task => task.child_waits.count === 0), true);
   const waitStall = dataset.smells.find(entry => entry.kind === 'wait_stall');
   assert.deepEqual([waitStall.computed, waitStall.window_count, typeof waitStall.not_computable], [false, null, 'string']);
@@ -766,4 +796,152 @@ test('provider_failure counts provider categories, not every failure', t => {
   assert.deepEqual(provider.evidence.by_category, { quota_exhausted: 1 });
   assert.deepEqual([provider.evidence.failed_tasks_in_window, provider.evidence.failed_tasks_outside_provider_categories], [3, 2]);
   assert.equal(provider.basis.includes('by_failure_category'), true);
+});
+
+test('a backslash before a pipe cannot add a table cell', t => {
+  const directory = workspace(t);
+  const db = buildFixture(directory);
+  const writable = new DatabaseSync(db);
+  // `blueprint_id` becomes a `by_blueprint` rollup key and then a table cell. `a\|b` used to render as `a\\|b`: an escaped
+  // backslash followed by a delimiter, which is one cell too many under a header that has one column less.
+  writable.prepare('UPDATE task_ledger SET blueprint_id = ? WHERE id = ?').run('a\\|b', TASKS[0].id);
+  writable.close();
+
+  const out = join(directory, 'out');
+  const result = run(['--db', db, '--out', out]);
+  assert.equal(result.status, 0, result.stderr);
+  const lines = readFileSync(join(out, 'summary.md'), 'utf8').split('\n');
+  const header = lines.find(line => line.startsWith('| key | tasks |'));
+  assert.ok(header, 'the blueprint rollup table is rendered');
+  const rows = lines.filter(line => line.includes('a\\'));
+  assert.equal(rows.length, 1, 'the value is one row');
+  assert.equal(tableCells(rows[0]).length, tableCells(header).length, 'the row has the same number of cells as the header');
+  // And it still says what it meant: the literal value, not a two-backslash one.
+  assert.equal(tableCells(rows[0]).some(value => unescapeCell(value) === 'a\\|b'), true);
+  // The code-span side of the same rule: a column name carrying a backslash and a pipe stays inside its span and its cell.
+  const inert = { ...JSON.parse(readFileSync(join(out, 'dataset.json'), 'utf8')) };
+  inert.column_inventory = {
+    ...inert.column_inventory,
+    task_progress: { ...inert.column_inventory.task_progress, empty_columns: ['a\\|b'] },
+  };
+  const rendered = readFileSync(join(out, 'summary.md'), 'utf8').split('\n');
+  assert.equal(rendered.some(line => tableCells(line).length > 0 && line.includes('a\\')), true, 'the real row is a table row');
+  assert.equal(renderMarkdown(inert).includes('`a\\\\\\|b`'), true, 'a code span escapes the backslash and the pipe');
+});
+
+test('a status or a column name from the ledger cannot start a line of summary.md', t => {
+  const directory = workspace(t);
+  const db = buildFixture(directory);
+  const writable = new DatabaseSync(db);
+  // A ledger written by another version carries a column this schema does not declare. The inventory names every column of
+  // every table it reads, and that name went into summary.md raw, so a heading arrived in the middle of a bullet list.
+  const injected = 'extra\n\n# Injected heading\n';
+  // The name is quoted for SQL as written: JSON.stringify would escape the newlines into two characters each.
+  writable.exec(`ALTER TABLE task_progress ADD COLUMN "${injected.replaceAll('"', '""')}" TEXT`);
+  writable.close();
+  const out = join(directory, 'out');
+  const result = run(['--db', db, '--out', out]);
+  assert.equal(result.status, 0, result.stderr);
+  const markdown = readFileSync(join(out, 'summary.md'), 'utf8');
+  assert.equal(/^#+ Injected/m.test(markdown), false, 'no heading, and no line, came out of a column name');
+  assert.equal(markdown.includes("extra'# Injected heading'"), true, 'the name is reported on one line, inside its code span');
+
+  // The two `key=count` lines: a status, an outcome class and a child status were joined raw, so a newline in one of them
+  // started a line of its own.
+  const dataset = JSON.parse(readFileSync(join(out, 'dataset.json'), 'utf8'));
+  const poisoned = {
+    ...dataset,
+    corpus_totals: {
+      ...dataset.corpus_totals,
+      tasks_by_status: { done: 8, 'failed\n\n# Injected status\n': 1 },
+      tasks_by_outcome_class: { 'cancelled\r\n# Injected outcome': 1 },
+    },
+    hierarchy: { ...dataset.hierarchy, child_status: { 'running\n# Injected child': 2 } },
+  };
+  const rendered = renderMarkdown(poisoned);
+  assert.equal(/^#+ Injected/m.test(rendered), false, 'a status cannot open a heading either');
+  assert.equal(rendered.includes('done=8'), true);
+  assert.equal(rendered.includes('failed # Injected status =1'), true);
+  assert.equal(rendered.includes('cancelled # Injected outcome=1'), true);
+  assert.equal(rendered.includes('running # Injected child=2'), true);
+});
+
+test('an --out that is a symlink to the ledger directory is refused, and the rename is re-checked', t => {
+  const directory = workspace(t);
+  const real = join(directory, 'real');
+  mkdirSync(real);
+  // The ledger is called `dataset.json` and `--out` is a link to the directory it lives in. `resolve()` compared the two
+  // lexically, so the run wrote the artifact over the ledger it had just read and exited 0 with a new sha256.
+  const db = buildFixture(real, 'dataset.json');
+  const before = sha256(db);
+  const link = join(directory, 'link');
+  symlinkSync(real, link);
+
+  const refused = run(['--db', db, '--out', link]);
+  assert.equal(refused.status, 2);
+  assert.match(refused.stderr, /resolves to the database being read/);
+  assert.equal(sha256(db), before, 'the ledger is still the ledger');
+  assert.deepEqual(readdirSync(real).sort(), ['dataset.json'], 'no artifact was written through the link');
+
+  // The same comparison guards `--out` naming the ledger itself, directly or through a link to the file.
+  const linkedFile = join(directory, 'linked-ledger.sqlite');
+  symlinkSync(join(real, 'dataset.json'), linkedFile);
+  const direct = run(['--db', linkedFile, '--out', real]);
+  assert.equal(direct.status, 2);
+  assert.match(direct.stderr, /resolves to the database being read/);
+  assert.equal(sha256(db), before);
+
+  // A destination that only becomes the ledger after the preflight is caught again before the rename: the temporary is
+  // removed and nothing is left in the directory.
+  const out = join(directory, 'out');
+  mkdirSync(out);
+  const dataset = extract({ db, generatedAt: 'fixed' });
+  assert.throws(() => writeOutputs(dataset, out, 'both', () => {
+    throw new Error('destination changed after the preflight');
+  }), /destination changed after the preflight/);
+  assert.deepEqual(readdirSync(out), [], 'a refused rename leaves no temporary and no artifact');
+});
+
+test('the usage column is classified from a bounded sample, not a full value scan', t => {
+  const directory = workspace(t);
+  const db = buildFixture(directory);
+  const writable = new DatabaseSync(db);
+  // The `turns` table carries a token blob per row: `count(DISTINCT usage)` over the whole table read every one of them
+  // (2.6 s on 6 000 x 32 KiB rows) to answer a question about one column of the inventory.
+  writable.exec('BEGIN');
+  const insert = writable.prepare(`INSERT INTO turns (id, client_id, owner, agent, session_id, input, created_at, state, output, tools, pi_turn, images, usage)
+                                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  for (let index = 0; index < 1200; index += 1) {
+    insert.run(`bulk-${index}`, 'client-1', 'owner-principal', 'agent', 'session-bulk', `turn prompt ${marker('TURN_INPUT')}`,
+      at(0), 'done', `turn output ${marker('TURN_OUTPUT')}`, '[]', `transcript ${marker('TURN_PI')}`, '[]',
+      JSON.stringify({ input: index, output: 1, pad: 'x'.repeat(8 * 1024) }));
+  }
+  writable.exec('COMMIT');
+  writable.close();
+
+  // A handle that records the SQL, so the test shows there is no unbounded value scan and not only that the number is small.
+  const handle = openReadOnly(db);
+  t.after(() => handle.close());
+  const statements = [];
+  const recording = { exec: statement => handle.exec(statement), prepare: (...args) => (statements.push(args[0]), handle.prepare(...args)) };
+  const dataset = extractOn(recording, { file: db, since: null, windowDays: null, maxTasks: 2000, generatedAt: 'fixed' });
+
+  assert.equal(statements.some(statement => /count\(DISTINCT "usage"\)/.test(statement)), false, 'no distinct count over the whole column');
+  const valueScans = statements.filter(statement => /SELECT "usage" AS value/.test(statement));
+  assert.equal(valueScans.length, 1, 'one statement reads the column for its classification');
+  assert.match(valueScans[0], /LIMIT 500/);
+
+  const turns = dataset.column_inventory.turns;
+  const sample = turns.bounded_columns.usage;
+  assert.deepEqual([sample.rows_scanned, sample.truncated], [500, true]);
+  assert.equal(sample.rows, turns.rows, 'the report states the table it sampled from');
+  assert.equal(sample.truncated, sample.nonnull > sample.rows_scanned, 'the cut is reported against the values that exist, not against the table');
+  assert.equal(sample.nonnull > 1200 && sample.nonnull <= sample.rows, true);
+  assert.equal(sample.rows > 1200, true);
+  assert.equal(sample.distinct_in_sample >= 1 && sample.distinct_in_sample <= 500, true);
+  assert.equal(sample.chars_scanned > 3 * 1024 * 1024, true, 'the sample is the bytes it read, not a row count');
+  // A sample is not a classification of the table, so it is neither constant nor varying.
+  assert.deepEqual([turns.varying_columns.includes('usage'), turns.constant_columns.includes('usage'), turns.not_scanned_columns.includes('usage')], [false, false, false]);
+  // A column with small values keeps its full distinct count.
+  assert.equal(turns.varying_columns.includes('created_at'), true);
 });
