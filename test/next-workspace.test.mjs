@@ -2695,10 +2695,11 @@ test('the narrow Inbox is two screens: a full-width queue, and a reader whose wa
   assert.equal(await run(`${queue} === null`), true, 'the queue is replaced by the reader on a phone');
   assert.equal(await run(`document.activeElement.hasAttribute('data-queue-back')`), true, 'the focus is on “Queue”');
   assert.equal(await run(`document.querySelectorAll('#inbox-panel [data-reader-item]').length`), 1);
-  assert.equal(fixture.reads.bodies.length, inboxReads + 1, 'only the selected item’s body is read');
+  // The pane can take focus before the relay receives the body request. The measured rail needs the returned Markdown.
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-comment-add="body:2"]'))`, 'the rail was not measured');
+  assert.deepEqual(fixture.reads.bodies.slice(inboxReads), [fixture.ids.rich], 'only the selected item’s body is read');
 
   // 3. The composer fits a phone: it opens under its block, with the rail control at a touch size.
-  await wait(`Boolean(document.querySelector('#inbox-panel [data-comment-add="body:2"]'))`, 'the rail was not measured');
   await run(`document.querySelector('#inbox-panel [data-comment-add="body:2"]').click()`);
   await wait(`Boolean(document.querySelector('#inbox-panel [data-composer="body:2"]'))`, 'the composer did not open on a phone');
   assert.equal(await run(`document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1`), true,
