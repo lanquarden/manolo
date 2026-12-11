@@ -402,18 +402,44 @@ export function installTasks(registry, {
   // The refusal names a stable code, the parameter it is about, and only safe facts: the Blueprint id and content-addressed
   // revisions are the same values this tool's own catalog line already shows the caller, while instructions, file paths and
   // credentials are never echoed. It is a JSON message because Pi carries a tool error to the model as its text alone.
+  function createRefusal(code, statusCode, message, facts = {}) {
+    return Object.assign(new Error(JSON.stringify({ code, error: message, ...facts })), { statusCode, code });
+  }
   function refusedBlueprintPin(code, statusCode, message, facts = {}) {
-    return Object.assign(new Error(JSON.stringify({ code, parameter: 'blueprintRevision', error: message, ...facts })), { statusCode, code });
+    return createRefusal(code, statusCode, message, { parameter: 'blueprintRevision', ...facts });
+  }
+  // The catalog readers are the worker's own storage. A read that fails - an unreadable local revision, a pointer to bytes
+  // this worker cannot load - is a worker fault whose own message names the volume and the offline repair. A model may not be
+  // shown that: the refusal says what the caller can do, names no path, and never substitutes another revision. This module's
+  // own decisions (`reason`) and pin refusals (`code`) travel unchanged.
+  function catalogRead(read) {
+    try {
+      return read();
+    } catch (error) {
+      if (error?.reason !== undefined || error?.code !== undefined) throw error;
+      throw createRefusal('blueprint_catalog_unavailable', 409, 'This worker cannot read its Blueprint catalog right now, so no Task was created. Retry after the worker is healthy; nothing was substituted and no revision was changed.');
+    }
+  }
+  // Pi repairs a model's arguments before the schema sees them, and its coercion turns `null` for an optional property into
+  // the property being absent. For this parameter that is not a harmless omission: it would quietly pin whatever revision is
+  // in force for a call that named a revision as null. The repair runs first, so this is the only boundary that still sees
+  // what the call carried - and it refuses a shape the schema would otherwise echo back with the call's private arguments.
+  function prepareCreateArguments(args) {
+    if (args === null || typeof args !== 'object' || Array.isArray(args) || !Object.hasOwn(args, 'blueprintRevision')) return args;
+    if (typeof args.blueprintRevision !== 'string' || args.blueprintRevision.length > 128) {
+      throw refusedBlueprintPin('invalid_blueprint_revision', 400, 'blueprintRevision must be one 64-character lowercase hexadecimal SHA-256 catalog revision; null, an object, an array, a number, or a value longer than 128 characters is not one. Nothing was created; omit blueprintRevision to pin the revision this worker serves when the Task is created.');
+    }
+    return args;
   }
   function selectedForCreate(blueprint, blueprintRevision) {
-    if (blueprintRevision === undefined) return blueprintFor(blueprint);
+    if (blueprintRevision === undefined) return catalogRead(() => blueprintFor(blueprint));
     if (typeof blueprintRevision !== 'string' || !BLUEPRINT_REVISION.test(blueprintRevision)) {
       throw refusedBlueprintPin('invalid_blueprint_revision', 400, 'blueprintRevision must be the 64-character lowercase hexadecimal SHA-256 revision listed for the Blueprint. Nothing was created; omit blueprintRevision to pin the revision this worker serves when the Task is created.');
     }
     if (blueprint === undefined) {
       throw refusedBlueprintPin('blueprint_revision_requires_blueprint', 400, 'blueprintRevision pins one named Blueprint, so pass its blueprint id as well. Nothing was created; omit blueprintRevision to use the default Task.');
     }
-    const selected = blueprintFor(blueprint);
+    const selected = catalogRead(() => blueprintFor(blueprint));
     if (selected.revision !== blueprintRevision) {
       throw refusedBlueprintPin('blueprint_revision_mismatch', 409, [
         `Blueprint “${selected.id}” is at revision ${selected.revision}, not the requested ${blueprintRevision}, so no Task was created and nothing was substituted.`,
@@ -499,12 +525,12 @@ export function installTasks(registry, {
   const taskBlueprints = [...catalog().values()].filter(blueprint => blueprint.role === 'task');
   const discovery = [
     taskBlueprints.length
-      ? `Available blueprints: ${taskBlueprints.map(blueprint => `${blueprint.id} (revision ${blueprint.revision}; ${blueprint.description})`).join('; ')}.`
+      ? `Available blueprints: ${taskBlueprints.map(blueprint => `${blueprint.id} (catalog revision ${blueprint.revision}; ${blueprint.description})`).join('; ')}.`
       : 'No Blueprint is configured; the Task uses the worker defaults.',
     modelProfiles().size
       ? `Available model profiles: ${[...modelProfiles().values()].map(profile => `${profile.id} (${profile.description})`).join('; ')}.`
       : 'No named model profile is configured.',
-    'Pass blueprintRevision with blueprint to require one exact revision from that list; a create that names another revision is refused, and the revision in force is never substituted for it. Choose the Blueprint that fits the work; use the default generic Task when nothing specialized applies. State the profile when a Blueprint does not pin one. If repository routing is consequential and ambiguous, ask the owner instead of guessing.',
+    'Pass blueprintRevision with blueprint to require one exact catalog revision from that list; a create that names another revision is refused, and the revision in force is never substituted for it. A Task pins its own sealed snapshot, so the blueprint revision in list_tasks or get_task is the resolved snapshot digest, not the catalog revision to pass here; create_task reports both as revision and catalogRevision when it answers. Choose the Blueprint that fits the work; use the default generic Task when nothing specialized applies. State the profile when a Blueprint does not pin one. If repository routing is consequential and ambiguous, ask the owner instead of guessing.',
   ].join(' ');
 
   // Creating a review Task binds it to the exact commit the source Task handed off (design §3 "Create-time verification").
@@ -585,6 +611,9 @@ export function installTasks(registry, {
       requiresPullRequest: { type: 'boolean' },
       notBefore: { type: 'string', maxLength: 40 },
     }, ['title', 'task']),
+    // The repair Pi runs before this schema: a null or non-string pin is refused with this tool's own safe code instead of
+    // being coerced to an omitted property or echoed back with the call's private arguments.
+    prepareArguments: prepareCreateArguments,
     async execute({ title, task, blueprint, blueprintRevision, profile, reviewOf, rereview, requiresPullRequest, notBefore }, api, ctx) {
       title = boundedPlain(redact(title), MAX_TITLE).trim();
       task = boundedPlain(redact(task), MAX_TASK).trim();
@@ -622,7 +651,8 @@ export function installTasks(registry, {
       if (requestedProfile !== undefined) {
         const cooling = store.profiles.cooling(requestedProfile, api.now());
         if (cooling && when <= cooling.until) {
-          const open = [...profiles.values()].map(item => item.id).filter(id => !store.profiles.cooling(id, api.now()));
+          const open = catalogRead(() => [...modelProfiles().values()])
+            .map(item => item.id).filter(id => !store.profiles.cooling(id, api.now()));
           // An expired cooldown is not open either: exactly one Task at a time probes it (`store.profiles.admit`), so a
           // create during that probe is refused until the lease is over. Same sentence, because it is the same answer.
           throw new Error([
@@ -637,7 +667,7 @@ export function installTasks(registry, {
         }
       }
       if (requestedProfile !== undefined) {
-        const known = modelProfiles().get(requestedProfile);
+        const known = catalogRead(() => modelProfiles().get(requestedProfile));
         if (!known) throw new Error('Unknown model profile; use one listed in the create_task description.');
         // The resolved provider is part of the durable assignment, even when it is the worker default.
         pinnedProfile = {
@@ -657,6 +687,12 @@ export function installTasks(registry, {
       // The resolved profile overrides the Blueprint's profile and is always pinned by value. A later config edit
       // cannot change what this Task runs.
       if (snapshot && pinnedProfile) snapshot = sealBlueprintSnapshot({ ...snapshot, profile: pinnedProfile });
+      // A requested catalog revision and the sealed snapshot digest are different facts, and conflating them is how a
+      // round-trip goes wrong: the digest also covers the resolved profile and any pinned global context. When the caller
+      // asked for a revision, the sealed content records which catalog revision it validated, so both stay readable from the
+      // ledger row. An unpinned create is sealed exactly as before, and an older snapshot without the optional field still
+      // verifies because the seal hashes exactly the content it carries.
+      if (snapshot && blueprintRevision !== undefined) snapshot = sealBlueprintSnapshot({ ...snapshot, catalogRevision: selected.revision });
       const review = reviewOf === undefined ? undefined : reviewBinding(turn.scope, reviewOf, snapshot,
         { ...(turn.kind === 'task' && { parentSessionId: turn.sessionId }), ...(rereview === true && { rereview: true }) });
       const created = createOrRefuseReview({
@@ -683,7 +719,12 @@ export function installTasks(registry, {
         key,
         now: now(),
       });
-      return toolResult(created);
+      return toolResult(snapshot
+        // `blueprint.revision` is the resolved snapshot digest; `blueprint.catalogRevision` is the catalog revision this create
+        // validated and the value a later pin must name while it is in force. Both are content hashes of the recipe; neither
+        // discloses the instruction text behind them.
+        ? { ...created, blueprint: { ...created.blueprint, catalogRevision: selected.revision } }
+        : created);
     },
   });
 

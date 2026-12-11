@@ -405,6 +405,10 @@ export function verifyBlueprintSnapshot(value) {
   if (!isObject(value) || value.role !== 'task' || !BLUEPRINT_ID.test(value.id) ||
       !isSha256(value.revision) ||
       (Object.hasOwn(value, 'globalContextRevision') && !isSha256(value.globalContextRevision)) ||
+      // The catalog revision a create validated, kept beside the resolved snapshot digest. It is optional because every
+      // snapshot sealed before the field existed must keep verifying; presence is what counts, so an explicitly-present
+      // undefined is refused exactly like any other malformed value. It is inside the sealed content, so the hash covers it.
+      (Object.hasOwn(value, 'catalogRevision') && !isSha256(value.catalogRevision)) ||
       // Only the canonical true field may exist. Presence is what counts, so an explicitly-present undefined is
       // refused even though the seal hashes it exactly like the omitted field.
       (Object.hasOwn(value, 'orchestrator') && value.orchestrator !== true) ||

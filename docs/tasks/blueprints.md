@@ -281,11 +281,30 @@ the requested revision and, for a mismatch, the revision in force. Those are con
 refusal never echoes instruction text, a file path, or a credential. A resolved request is pinned like any other create: the
 Task's own snapshot is what dispatch reads, so a later publish or restore cannot move it.
 
+**The catalog revision and the resolved digest are two different hashes.** `blueprintRevision` names the revision of the
+Blueprint recipe in this worker's catalog. The Task row's `blueprint.revision` is the sealed snapshot's own digest, which
+also covers the resolved profile values and any pinned global context, so it can differ. When a create names a catalog
+revision, the sealed snapshot records it as an optional `catalogRevision`, and `create_task` answers with both - `revision`
+is the resolved digest and `catalogRevision` is the value a later pin must name while that revision is in force. Passing the
+resolved digest as `blueprintRevision` is a mismatch, not a second way to pin the same Task. The field is inside the sealed
+content, so verification covers it; a snapshot sealed before the field existed carries none and still verifies, and an
+unpinned create is sealed exactly as before. A legacy text Blueprint has no sealed snapshot, so its Task row keeps the
+catalog revision itself as `blueprint.revision`.
+
+The tool boundary is the harness's, not only `execute()`'s. Pi repairs a model's arguments before the schema sees them, and
+its coercion turns `null` for an optional property into an absent one, which would silently pin whatever revision is in
+force. `create_task` therefore inspects `blueprintRevision` at the repair boundary and refuses null, an object, an array, a
+number, or an oversized value with `invalid_blueprint_revision`; a wrong-shaped value is never echoed back along with the
+rest of the call's private arguments, as a schema validation error would. If this worker cannot read its own Blueprint or
+profile catalog - an unreadable local revision, a pointer to bytes it cannot load - the create is refused with
+`blueprint_catalog_unavailable` and nothing is substituted. That message names no volume, path, or offline repair step;
+those are operator facts, not model-visible ones.
+
 Discovery follows the same boundary. The worker's own `create_task` tool description lists each Task Blueprint it can offer
-as an id with its content-addressed revision, so a caller already authorized to create Tasks can name exactly what it asked
-for. That is the worker's catalog, not a Board field: a Board projection that displays a Blueprint is a separate change and
-may show only the id and revision this worker reports, never the instruction text, file paths, or model outputs behind them.
-A revision that has left the catalog stays readable on an existing Task, and a replay of its create answers the committed
+as an id with its catalog revision, so a caller already authorized to create Tasks can name exactly what it asked for. That
+is the worker's catalog, not a Board field: a Board projection that displays a Blueprint is a separate change and may show
+only the id and revision this worker reports, never the instruction text, file paths, or model outputs behind them. A
+revision that has left the catalog stays readable on an existing Task, and a replay of its create answers the committed
 Task instead of resolving the catalog again.
 
 ## Profiles

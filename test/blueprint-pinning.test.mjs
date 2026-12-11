@@ -12,7 +12,7 @@ import { BACKGROUND_CONTEXT as context } from '../node_modules/@earendil-works/c
 import { createWorkerModels, resolveProfiles } from '../src/worker-runtime.mjs';
 import { createTaskPod } from '../fixtures/task-pod-harness.mjs';
 import { installTasks } from '../src/task-tools.mjs';
-import { sealBlueprintSnapshot } from '../src/work-blueprints.mjs';
+import { sealBlueprintSnapshot, verifyBlueprintSnapshot } from '../src/work-blueprints.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
 import { openBlueprintSource } from '../src/blueprint-source.mjs';
 import { blueprintSnapshot } from '../src/work-blueprints.mjs';
@@ -209,14 +209,14 @@ const publishedBundleFiles = files => ({
   })()),
 });
 
-async function pinningSource(t) {
-  const cfg = { mode: 'fixture', agentId: 'agent' };
+async function pinningSource(t, { relay = false, bundles = {} } = {}) {
+  const cfg = { mode: 'fixture', agentId: 'agent', ...(relay && { relay: true }) };
   const { models, model } = await createWorkerModels(cfg, {}, ['fixture-deep', 'fixture-fast']);
   const gitopsDir = await mkdtemp(join(tmpdir(), 'manolo-pinning-pin-gitops-'));
   const dataDir = await mkdtemp(join(tmpdir(), 'manolo-pinning-pin-data-'));
   t.after(() => rm(gitopsDir, { recursive: true, force: true }));
   t.after(() => rm(dataDir, { recursive: true, force: true }));
-  const files = pinningBundleFiles({});
+  const files = pinningBundleFiles(bundles);
   await writeFile(join(gitopsDir, 'IDENTITY.md'), files['IDENTITY.md']);
   await writeFile(join(gitopsDir, 'manifest.json'), files['manifest.json']);
   const source = openBlueprintSource({
@@ -224,7 +224,7 @@ async function pinningSource(t) {
     resolveProfiles: declared => resolveProfiles({ models, model, profiles: declared }),
   });
   source.importGitOps({ revision: null });
-  return { source, files, models };
+  return { source, files, models, model, dataDir };
 }
 
 // The tool the test drives, with the fake Pi turn that authorizes it. Each new operation names its own call id, so the
@@ -252,12 +252,12 @@ test('create_task requires the exact requested Blueprint revision and refuses wi
     models,
     blueprintReason: id => source.unavailableReason(id),
   });
-  const ids = ['pin-1', 'pin-2', 'pin-3', 'pin-4', 'pin-5', 'pin-6', 'pin-7'];
+  const ids = ['pin-1', 'pin-2', 'pin-3', 'pin-4', 'pin-5', 'pin-6', 'pin-7', 'pin-8'];
   const { tool, api } = createTaskTool(pod, ids);
   // Discovery is safe and complete: every offered id carries the content hash a caller may ask for, and only a caller that
   // was already allowed to create Tasks is told it. No instruction text rides along with the hash.
-  assert.match(tool.description, new RegExp(`general \\(revision ${v1.revision}; Generic Task\\)`));
-  assert.match(tool.description, new RegExp(`other \\(revision ${other1.revision}; Other Task\\)`));
+  assert.match(tool.description, new RegExp(`general \\(catalog revision ${v1.revision}; Generic Task\\)`));
+  assert.match(tool.description, new RegExp(`other \\(catalog revision ${other1.revision}; Other Task\\)`));
   assert.doesNotMatch(tool.description, /Version one instructions/);
 
   const create = async (callId, args) => JSON.parse((await tool.execute(args, api(callId), {})).output[0].text);
@@ -280,6 +280,11 @@ test('create_task requires the exact requested Blueprint revision and refuses wi
   assert.equal(firstRow.blueprint_id, 'general');
   assert.deepEqual([firstPin.instructions.includes('Version one instructions.'), firstPin.instructions.includes('Version two instructions.'), firstPin.profile.model], [true, false, 'fixture-deep']);
   assert.equal(firstPin.revision, firstRow.blueprint_revision);
+  // The answer separates the catalog revision the create validated from the resolved snapshot digest, and the sealed content
+  // records the catalog revision it validated so the two can never be confused in the ledger.
+  assert.equal(first.blueprint.catalogRevision, v1.revision);
+  assert.notEqual(first.blueprint.revision, first.blueprint.catalogRevision);
+  assert.equal(firstPin.catalogRevision, v1.revision);
   // The authorized read of that Task exposes the safe id and pinned revision and none of the private recipe text.
   const firstView = pod.store.get('scope', first.id);
   assert.deepEqual(firstView.blueprint, { id: 'general', revision: firstRow.blueprint_revision });
@@ -314,6 +319,7 @@ test('create_task requires the exact requested Blueprint revision and refuses wi
   assert.notEqual(secondRow.blueprint_revision, firstRow.blueprint_revision);
   assert.deepEqual([secondPin.instructions.includes('Version two instructions.'), secondPin.profile.model], [true, 'fixture-fast']);
   assert.equal(secondPin.revision, secondRow.blueprint_revision);
+  assert.equal(second.blueprint.catalogRevision, v2.revision);
   assert.equal(pod.store.list('scope').length, 2);
 
   // A replay of the first call answers the committed Task after its revision left the catalog - the receipt precedes any
@@ -332,6 +338,12 @@ test('create_task requires the exact requested Blueprint revision and refuses wi
   // An id the catalog does not define keeps the existing unknown-Blueprint refusal: a revision cannot make it resolvable.
   const unknown = await refused(ids[6], { title: 'missing blueprint', task: 'do the work', blueprint: 'missing', blueprintRevision: v2.revision });
   assert.match(unknown.error.message, /Unknown work blueprint/);
+  assert.equal(pod.store.list('scope').length, 2);
+
+  // The resolved snapshot digest is never accepted as a catalog pin: a round-trip that used it is refused with the same
+  // stable mismatch, while the persisted catalog revision round-trips to a new Task only while it is in force.
+  const resolvedAsPin = await refused(ids[7], { title: 'resolved digest', task: 'do the work', blueprint: 'general', blueprintRevision: first.blueprint.revision });
+  assert.equal(resolvedAsPin.body.code, 'blueprint_revision_mismatch');
   assert.equal(pod.store.list('scope').length, 2);
 
   assert.equal(source.current().revision, published.revision);
@@ -448,4 +460,159 @@ test('two Tasks under different Blueprints keep one agent identity and their own
   assert.equal(boundFirst.remote, 'https://github.com/lanquarden/manolo.git');
   assert.notEqual(`/tmp/pinned-${pinned.id}`, `/tmp/pinned-${other.id}`);
   assert.equal(new Set(workspaces.map(entry => entry.taskId)).size, 2);
+});
+
+test('the create answer separates the catalog revision from the resolved snapshot digest, and only the catalog revision round-trips', async t => {
+  const { source, models } = await pinningSource(t);
+  const v1 = source.current().blueprints.get('general');
+  const pod = await createTaskPod(t, {
+    blueprints: () => source.current().blueprints,
+    profiles: () => source.current().profiles,
+    models,
+    blueprintReason: id => source.unavailableReason(id),
+  });
+  const { tool, api } = createTaskTool(pod, ['rt-1', 'rt-2', 'rt-3', 'rt-4']);
+  const create = async (callId, args) => JSON.parse((await tool.execute(args, api(callId), {})).output[0].text);
+
+  const pinned = await create('rt-1', { title: 'requested', task: 'do the work', blueprint: 'general', blueprintRevision: v1.revision });
+  const row = pod.row(pinned.id);
+  const snapshot = JSON.parse(row.blueprint_snapshot);
+  // Two distinct hashes, one on each side of the same answer: the recipe this worker validated, and the assignment digest
+  // that also covers the resolved profile.
+  assert.equal(pinned.blueprint.catalogRevision, v1.revision);
+  assert.notEqual(pinned.blueprint.revision, pinned.blueprint.catalogRevision);
+  assert.equal(pinned.blueprint.revision, row.blueprint_revision);
+  assert.equal(snapshot.catalogRevision, v1.revision);
+  assert.equal(snapshot.revision, row.blueprint_revision);
+  // The sealed content still verifies, so the new field is inside the digest rather than alongside it.
+  assert.equal(verifyBlueprintSnapshot(snapshot).revision, row.blueprint_revision);
+
+  // The catalog revision round-trips to a new Task while it is in force.
+  const roundTripped = await create('rt-2', { title: 'round trip', task: 'do the work', blueprint: 'general', blueprintRevision: pinned.blueprint.catalogRevision });
+  assert.equal(roundTripped.blueprint.catalogRevision, v1.revision);
+  assert.equal(JSON.parse(pod.row(roundTripped.id).blueprint_snapshot).catalogRevision, v1.revision);
+
+  // The resolved digest never does: it is an assignment hash, not a catalog revision, and nothing here accepts it as one.
+  await assert.rejects(
+    () => tool.execute({ title: 'resolved digest', task: 'do the work', blueprint: 'general', blueprintRevision: pinned.blueprint.revision }, api('rt-3'), {}),
+    error => JSON.parse(error.message).code === 'blueprint_revision_mismatch',
+  );
+  assert.equal(pod.store.list('scope').length, 2);
+
+  // An unpinned create keeps the pre-existing seal exactly: no catalogRevision in the content, and the same verification.
+  const unpinned = await create('rt-4', { title: 'unpinned', task: 'do the work', blueprint: 'general' });
+  const unpinnedSnapshot = JSON.parse(pod.row(unpinned.id).blueprint_snapshot);
+  assert.equal(Object.hasOwn(unpinnedSnapshot, 'catalogRevision'), false);
+  assert.equal(unpinned.blueprint.catalogRevision, v1.revision);
+  assert.notEqual(unpinned.blueprint.revision, unpinned.blueprint.catalogRevision);
+  assert.equal(verifyBlueprintSnapshot(unpinnedSnapshot).revision, pod.row(unpinned.id).blueprint_revision);
+
+  // Older snapshots (no optional field) and tampered ones are still judged by the same rule.
+  const older = sealBlueprintSnapshot({ ...blueprintSnapshot(v1), catalogRevision: undefined });
+  assert.throws(() => verifyBlueprintSnapshot(older), /Invalid Blueprint snapshot/);
+  const sealed = sealBlueprintSnapshot({ ...blueprintSnapshot(v1), catalogRevision: v1.revision });
+  assert.equal(verifyBlueprintSnapshot(sealed).catalogRevision, v1.revision);
+  assert.throws(() => verifyBlueprintSnapshot({ ...sealed, catalogRevision: '0'.repeat(64) }), /revision does not match/);
+});
+
+// The real Pi boundary: the harness repairs and validates a model's arguments before execute(), so these cases go through a
+// dispatched Task whose fixture model calls create_task, exactly as a model's tool call would.
+test('the Pi boundary refuses a null or wrongly shaped pin and never echoes it, and a broken catalog stays safe', { timeout: 60_000 }, async t => {
+  // `relay` lets the fixture model invoke create_task from inside a Task, which is the branch a real Orchestrator uses.
+  const { source, models, model, dataDir } = await pinningSource(t, {
+    relay: true,
+    // The dispatched parent is an Orchestrator so create_task is one of its pinned tools, exactly as the tool authority
+    // that reaches this boundary in production.
+    bundles: { other: { orchestrator: true, tools: ['create_task', 'report_progress', 'post_inbox', 'finish'] } },
+  });
+  const first = source.current();
+  const orchestrator = blueprintSnapshot(first.blueprints.get('other'));
+  const general = first.blueprints.get('general');
+
+  const registry = createRegistry();
+  const store = openTaskStore(new DatabaseSync(':memory:'));
+  const tasks = installTasks(registry, {
+    store, cfg: { mode: 'fixture', relay: true, agentId: 'agent' }, model, models, redact: text => text,
+    blueprints: () => source.current().blueprints,
+    profiles: () => source.current().profiles,
+    blueprintReason: id => source.unavailableReason(id),
+    scopeOfTurn: () => ({ owner: 'owner', scope: 'scope' }), scopeOfOwner: owner => ({ owner, scope: 'scope' }),
+  });
+  const harness = await Harness.open(new MemoryStorage(), {
+    models, registry, settings: () => ({ extensions: [], followUpMode: 'one-at-a-time', retry: { baseDelayMs: 1 } }),
+  }, context);
+  tasks.attach(harness);
+  harness.resume();
+  t.after(async () => { await harness.close(context); store.db.close(); });
+
+  let outerSeq = 0;
+  let innerSeq = 0;
+  // One dispatched parent per case: the pinned Orchestrator blueprint is the tool authority, and its input is the directive
+  // the fixture model turns into the tool call the harness repairs, validates and runs.
+  const runOuter = async args => {
+    const outer = store.create({
+      owner: 'owner', agent: 'agent', scope: 'scope', originTurnId: 'turn', title: `outer-${++outerSeq}`,
+      input: `fixture-tool:${JSON.stringify({ name: 'create_task', args })}`,
+      blueprint: { id: orchestrator.id, revision: orchestrator.revision }, blueprintSnapshot: orchestrator, finishRequired: true,
+      key: `outer-${outerSeq}`, now: Date.now(),
+    });
+    // An earlier case may have left its created child queued; drive whatever the scheduler claims first so this case's
+    // parent is the one that runs next, exactly as one scheduler pass would.
+    let claimed = store.claim(Date.now());
+    for (let attempt = 0; claimed && claimed.id !== outer.id && attempt < 8; attempt += 1) {
+      await tasks.dispatch(claimed).catch(() => {});
+      claimed = store.claim(Date.now());
+    }
+    assert.equal(claimed?.id, outer.id);
+    await tasks.dispatch(claimed);
+    await terminal(store, outer.id);
+    const transcript = await tasks.detailedTranscript(outer.id);
+    return transcript.entries.flatMap(entry => entry.tools ?? []).find(entry => entry.name === 'create_task');
+  };
+  const inner = overrides => ({ title: `inner-${++innerSeq}`, task: 'synthetic work', blueprint: 'general', ...overrides });
+  const children = () => store.list('scope').filter(row => row.title.startsWith('inner-'));
+
+  // null would be coerced by Pi to "property absent", which would silently pin the revision in force for a call that named
+  // one as null. The repair boundary refuses it instead, with this tool's own code and no private argument echoed.
+  const nil = await runOuter(inner({ blueprintRevision: null }));
+  assert.equal(nil.status, 'error');
+  assert.match(nil.output, /"code":"invalid_blueprint_revision"/);
+  assert.deepEqual(children(), []);
+
+  // A wrong-shaped or oversized value is refused before the schema can echo the call's whole private argument object.
+  const shaped = await runOuter(inner({ blueprintRevision: { marker: 'synthetic-private-marker' } }));
+  assert.match(shaped.output, /"code":"invalid_blueprint_revision"/);
+  assert.doesNotMatch(shaped.output, /synthetic-private-marker/);
+  const oversized = await runOuter(inner({ blueprintRevision: '/synthetic-private/'.repeat(10) }));
+  assert.match(oversized.output, /"code":"invalid_blueprint_revision"/);
+  assert.doesNotMatch(oversized.output, /synthetic-private/);
+  assert.deepEqual(children(), []);
+
+  // The exact pin is still admitted through the same boundary, and its answer carries both revisions.
+  const exact = await runOuter(inner({ blueprintRevision: general.revision }));
+  assert.equal(exact.status, 'ok');
+  const exactAnswer = JSON.parse(exact.output);
+  assert.equal(exactAnswer.blueprint.catalogRevision, general.revision);
+  assert.notEqual(exactAnswer.blueprint.revision, general.revision);
+  const [child] = children();
+  assert.equal(JSON.parse(store.task(child.id).blueprint_snapshot).catalogRevision, general.revision);
+
+  // A cooling profile is refused with the cooldown sentence and the profiles that are open, read from the live catalog.
+  store.profiles.cool({ profileId: 'deep', reason: 'probe', until: Date.now() + 60_000, now: Date.now() });
+  const cooling = await runOuter(inner({}));
+  assert.equal(cooling.status, 'error');
+  assert.match(cooling.output, /cooling down/);
+  assert.match(cooling.output, /Profiles that are not cooling: fast/);
+  assert.doesNotMatch(cooling.output, /profiles\.values is not a function/);
+  assert.equal(children().length, 1);
+
+  // A catalog this worker cannot read is a worker fault whose own message names the volume and the offline repair. The model
+  // is shown a stable code instead, with no local path.
+  await rm(join(dataDir, 'blueprints', 'revisions', source.activeRevision(), 'manifest.json'));
+  const broken = await runOuter(inner({ blueprintRevision: general.revision }));
+  assert.equal(broken.status, 'error');
+  assert.match(broken.output, /"code":"blueprint_catalog_unavailable"/);
+  assert.doesNotMatch(broken.output, new RegExp(dataDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.doesNotMatch(broken.output, /active\.json|publish the bundle again|offline owner action/);
+  assert.equal(children().length, 1);
 });
