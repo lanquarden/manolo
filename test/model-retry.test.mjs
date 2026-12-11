@@ -4,7 +4,8 @@ import { createAssistantMessageEventStream, fauxAssistantMessage, isRetryableAss
 import {
   classifyGenerationFailure, cooldownUntil, cooldownUntilFrom, coolsProfile, GENERATION_FAILURE_KINDS,
   GENERATION_RETRY_POLICY, MAX_QUOTA_COOLDOWN_MS, MIN_QUOTA_COOLDOWN_MS, QUOTA_COOLDOWN_MS,
-  retryableInterruptionMessage, TERMINAL_CAPACITY_MARKER, terminalCapacityMessage, withRetryableInterruptions,
+  retryableInterruptionMessage, TERMINAL_CAPACITY_MARKER, TERMINAL_KINDS, terminalFailureMessage,
+  withRetryableInterruptions,
 } from '../src/model-retry.mjs';
 
 // The kinds that are a fact about admission: a deadline the profile waits out. Every other kind is a fact about one
@@ -54,23 +55,28 @@ test('a failure is classified once, by what it says and before what Pi thinks', 
     ['capacity_cooldown', 'quota_exhausted', 'provider_refusal', 'auth', 'context_overflow', 'permanent'],
     'a failure repeating cannot change is not retried');
   // A provider that says it will not answer this content is a different fact from a bad credential or a full window: the
-  // same request gets the same refusal, so it is named and never retried.
+  // same request gets the same refusal, so it is named and never retried. The wording is the provider's *decision*: a
+  // safety/moderation/policy block, a refusal of generation, or the finish reason it reports for one.
   for (const text of ['400: content_filter', '{"error":{"code":"content_filter"}}', 'the model declined to answer',
     'blocked by our safety system', 'the response was flagged by the moderation policy', 'content policy violation',
-    'Output blocked by content filtering policy', 'The response was blocked due to safety',
-    'your prompt was flagged as potentially violating our usage policy']) {
+    'content_policy_violation', 'Output blocked by content filtering policy', 'The response was blocked due to safety',
+    'your prompt was flagged as potentially violating our usage policy', 'Google prompt blocked: SAFETY',
+    'Provider stopped with: sensitive']) {
     assert.equal(classifyGenerationFailure(text).kind, 'provider_refusal', text);
   }
   // Credentials, permissions and a route the account may not use: repeatable never, fixed in the profile instead.
   for (const text of ['401 Unauthorized: invalid api key', 'Incorrect API key provided', 'permission denied for this model',
-    'insufficient permissions for this model', 'The API key does not exist', '403 Forbidden',
-    'API key not valid. Please pass a valid API key.', 'authentication_error', 'the access token is expired']) {
+    'insufficient permissions for this model', 'The API key does not exist', '403 Forbidden', 'invalid x-api-key',
+    'API key not valid. Please pass a valid API key.', 'authentication_error', 'the access token is expired',
+    '401: Missing authentication credentials', '401: Authentication token expired']) {
     assert.equal(classifyGenerationFailure(text).kind, 'auth', text);
   }
-  // The request did not fit: identical again, so not an attempt, and the one safe recovery is not this layer's.
+  // The request did not fit, read by the *same* predicate pi-durable uses to decide an attempt is compacted rather than
+  // repeated, so the name and the action cannot disagree.
   for (const text of ['context window exceeded', "This model's maximum context length is 200000 tokens",
     'context_length_exceeded', 'too many tokens in the prompt',
-    'prompt is too long: reduce the length of the messages']) {
+    'prompt is too long: reduce the length of the messages', 'Prompt exceeds max length',
+    'Provider finish_reason: model_context_window_exceeded']) {
     assert.equal(classifyGenerationFailure(text).kind, 'context_overflow', text);
   }
   // What is left in `permanent` is configuration that names no credential, content or window.
@@ -101,6 +107,8 @@ test('the precedence is fixed, so one sentence containing two facts names the on
     ['403 Forbidden: blocked by our safety system', 'provider_refusal'],
     // And a gateway that copies a 401 around an overflow is still first about who may ask.
     ['401 Unauthorized: context length exceeded', 'auth'],
+    // A `moderation` in a sentence about a credential is the *name of a service*, not a decision about the content.
+    ['401 Unauthorized: invalid API key for moderation endpoint', 'auth'],
     ['400 context_length_exceeded: the model_not_found route also failed', 'context_overflow'],
     ['model_not_found: content_filter', 'provider_refusal'],
     // Transport comes last, as it already did: a recognized transient phrase does not outrank a permanent one.
@@ -113,6 +121,24 @@ test('the precedence is fixed, so one sentence containing two facts names the on
   for (const [text, kind] of mixed) assert.equal(coolsProfile(kind), COOLING.includes(kind), text);
 });
 
+test('an availability failure vetoes the specific kinds, because a subsystem name is not a decision', () => {
+  // The words the specific kinds are built from are also the names of services and units. Each sentence below names one
+  // inside an availability failure, so the transport list settles it - as it would have before this classifier existed -
+  // and no refusal, credential, overflow or configuration kind is invented from the mention.
+  for (const text of [
+    '503 moderation service overloaded',
+    '503 moderation service unavailable',
+    '503 Service Unavailable: cannot determine context window',
+    '503 safety service temporarily unavailable',
+    '429 Too Many Requests: content filter service overloaded',
+    '429 rate limit: too many tokens per minute',
+    '429 Too Many Requests: maximum tokens per minute exceeded',
+  ]) {
+    const classified = classifyGenerationFailure(text);
+    assert.deepEqual(classified, { kind: 'transient', retryable: true, recognizedBy: 'pi-ai' }, text);
+  }
+});
+
 test('generic provider words do not become a classification', () => {
   // Ordinary transport wording that contains a word the new kinds are built from. `connection refused` is a dropped
   // connection pi-ai retries, and reading it as a provider refusal would stop a retry that would have answered.
@@ -123,9 +149,13 @@ test('generic provider words do not become a classification', () => {
   // A bare status code is not a credential fact either: only the provider's own words are read.
   for (const text of ['403', '401', 'a request to the provider was blocked by a proxy', 'the tool was refused permission',
     'the authorized reviewer approved it', 'the author rewrote the section', 'token', 'quota', 'no capacity was left',
-    'the content of the file was large']) {
+    'the content of the file was large', 'moderation', 'the safety review completed', 'content of the report']) {
     assert.equal(classifyGenerationFailure(text).kind, 'unknown', text);
   }
+  // A malformed wrapper around the gateway's own dropped-stream sentence is still that sentence: the wrapper word is not
+  // a configuration failure, and the retry it earns is the whole point of the module.
+  const malformed = `malformed upstream response: ${OBSERVED}`;
+  assert.deepEqual(classifyGenerationFailure(malformed), { kind: 'transient', retryable: true, recognizedBy: 'manolo' });
 });
 
 test('a classification carries the kind and never the sentence it was read from', () => {
@@ -180,14 +210,14 @@ test('only the gateway sentence pi-ai cannot know is annotated, and doing it twi
   assert.deepEqual(retryableInterruptionMessage(undefined), undefined);
 });
 
-test('a confirmed capacity failure is marked terminal for the layer that owns the retry', () => {
+test('a terminal failure is marked for the layer that owns the retry, and the marker never changes its kind', () => {
   const message = text => ({ ...fauxAssistantMessage('partial', { stopReason: 'error', errorMessage: text }) });
   const cooldown = `429 model_cooldown: the model is cooling down until 2026-12-10T00:00:00Z`;
   // The blocker this exists for: the retry is decided by pi-durable's generation task through pi-ai's classifier, and a
   // `429 model_cooldown` is an ordinary 429 to that classifier - so the submission spent its budget inside a window the
   // provider had already closed. The message is the one input both layers read, so the refusal is made terminal there.
   assert.equal(isRetryableAssistantError(message(cooldown)), true, 'the text the durable layer retries');
-  const marked = terminalCapacityMessage(message(cooldown));
+  const marked = terminalFailureMessage(message(cooldown));
   assert.ok(marked.errorMessage.endsWith(TERMINAL_CAPACITY_MARKER));
   assert.equal(isRetryableAssistantError(marked), false, 'and the same text, once marked, is not retried');
   // The kind is unchanged by the marker - the provider's own words still lead, and the cooldown deadline is still read - so
@@ -195,28 +225,50 @@ test('a confirmed capacity failure is marked terminal for the layer that owns th
   assert.equal(classifyGenerationFailure(marked.errorMessage).kind, 'capacity_cooldown');
   assert.equal(cooldownUntil(marked.errorMessage, 0), Date.parse('2026-12-10T00:00:00Z'));
   // Idempotent: a second pass leaves one marker.
-  assert.equal(terminalCapacityMessage(marked).errorMessage, marked.errorMessage);
+  assert.equal(terminalFailureMessage(marked).errorMessage, marked.errorMessage);
 
   // An exhausted quota pi-ai already refuses is not touched: the sentence stays the provider's own.
   for (const text of ['429: {"error":{"code":"insufficient_quota"}}', 'quota exceeded for this billing period']) {
     const untouched = message(text);
-    assert.equal(terminalCapacityMessage(untouched).errorMessage, text);
+    assert.equal(terminalFailureMessage(untouched).errorMessage, text);
   }
   // The one gap left in pi-ai's list on the quota kind - wording it does not recognize - is closed by the same marker.
   const usage = message('429 usage limit reached for this account');
   assert.equal(classifyGenerationFailure(usage.errorMessage).kind, 'quota_exhausted');
   assert.equal(isRetryableAssistantError(usage), true, 'pi-ai does not know this wording');
-  assert.equal(isRetryableAssistantError(terminalCapacityMessage(usage)), false);
-  assert.equal(classifyGenerationFailure(terminalCapacityMessage(message('429 usage limit reached')).errorMessage).kind,
+  assert.equal(isRetryableAssistantError(terminalFailureMessage(usage)), false);
+  assert.equal(classifyGenerationFailure(terminalFailureMessage(message('429 usage limit reached')).errorMessage).kind,
     'quota_exhausted', 'and the kind does not move either');
   // Load is still load: a bare throttle is retried and gets no marker, and neither does a failure nobody recognizes.
   for (const text of ['429 Too Many Requests: rate limit exceeded, retry after 1s', OBSERVED, 'a failure nobody has seen']) {
-    assert.equal(terminalCapacityMessage(message(text)).errorMessage, text);
+    assert.equal(terminalFailureMessage(message(text)).errorMessage, text);
   }
   // A non-error message, and one with no text, are left exactly as they are.
   const done = fauxAssistantMessage('answer');
-  assert.deepEqual(terminalCapacityMessage(done), done);
-  assert.deepEqual(terminalCapacityMessage(undefined), undefined);
+  assert.deepEqual(terminalFailureMessage(done), done);
+  assert.deepEqual(terminalFailureMessage(undefined), undefined);
+
+  // The same asymmetry is true of every other kind this module calls terminal: a gateway that wraps a credential failure or
+  // a refusal in `Provider returned error` matches pi-ai's transient list, so an unmarked sentence spends the whole budget
+  // on answers that cannot change. Each is marked once, and the kind still comes from the provider's own words.
+  for (const [text, kind] of [
+    ['Provider returned error: insufficient permissions for this model', 'auth'],
+    ['Provider returned error: blocked by our safety system', 'provider_refusal'],
+    ['Provider returned error: the model does not exist', 'permanent'],
+  ]) {
+    const wrapped = message(text);
+    assert.equal(isRetryableAssistantError(wrapped), true, `${text}: the wrapper is what pi-ai retries`);
+    const terminal = terminalFailureMessage(wrapped);
+    assert.equal(isRetryableAssistantError(terminal), false, text);
+    assert.equal(classifyGenerationFailure(terminal.errorMessage).kind, kind, text);
+    assert.equal(terminalFailureMessage(terminal).errorMessage, terminal.errorMessage, `${text}: one marker only`);
+  }
+  // A context overflow needs no marker: the durable layer never retries one (it compacts instead), so an annotation would
+  // only be text in a failure nobody decided from. Unknown makes no claim, so its attempt stays pi-ai's own.
+  assert.deepEqual(TERMINAL_KINDS, ['capacity_cooldown', 'quota_exhausted', 'provider_refusal', 'auth', 'permanent']);
+  for (const text of ['Prompt exceeds max length', 'a failure nobody has seen', OBSERVED]) {
+    assert.equal(terminalFailureMessage(message(text)).errorMessage, text);
+  }
 });
 
 // A source stream a case can end however it likes.
