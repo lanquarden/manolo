@@ -1,6 +1,17 @@
 # Manolo documentation
 
-[Back to the project overview](../README.md)
+[Back to the project overview](../README.md) · [Agent guide](../AGENTS.md) · [Glossary](../GLOSSARY.md)
+
+**This page is the index.** Every other documentation page is reachable from here, directly or through the guide that
+owns it. The sections say which kind of page each link is:
+
+- **Use Manolo**, **Deploy and configure** and **Develop and maintain** describe behaviour that ships in this checkout.
+- **Design records and history** describes decisions, not the running system. Each entry says what shipped and what is
+  still a proposal, and [Deferred](tasks/README.md#deferred) is the list of what does not exist yet.
+
+`node scripts/check-docs.mjs` - part of `npm run check` - fails when a page here is missing, when a link or heading does
+not resolve, when a documented page is reachable from nowhere, or when a shipped row in
+[What ships](tasks/README.md#what-ships) does not map to the test that asserts it.
 
 ## Use Manolo
 
@@ -28,6 +39,16 @@
 - [In-place worker updates](worker-updates.md) — stage, activate, and roll back development worker code.
 - [Architecture](architecture.md) — component boundaries, source map, and design notes.
 - [Reflection dataset](tasks/reflection.md) — read a Task ledger read-only into per-Task aggregates, rollups and orchestration smells.
+- [Tasks redesign: browser evidence](tasks-redesign/README.md) — synthetic screenshots of the shipped workspace, and the tests that assert the behaviour.
+
+## Design records and history
+
+Read these to understand why a decision was made. They are not the running system: where a page here and
+[What ships](tasks/README.md#what-ships) disagree, the shipped table and the code win.
+
+- [Relay split: agent-owned state](relay-split.md) — decided direction, partly shipped: the Task ledger now lives in the pod (S2); the remainder of the relay-as-proxy and A2A design is still a proposal.
+- [S2: the Task ledger moves into the pod](s2-task-ledger.md) — the design note that the shipped ledger implements: atomic boundaries, recovery order, and the test-migration rule.
+- [S2a: test classification](s2-test-classification.md) — the inventory of 81 Task/Inbox cases taken before deletion, and where the estimate disagreed with the measurement.
 
 ## Pilots
 

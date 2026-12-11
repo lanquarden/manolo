@@ -8,6 +8,7 @@
   },
   "scripts": {
     "test": "node --test",
+    "check": "node scripts/check.mjs",
     "relay": "node src/relay.mjs",
     "worker": "node src/worker.mjs",
     "demo": "node scripts/demo.mjs"
