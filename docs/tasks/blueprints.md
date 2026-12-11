@@ -272,6 +272,22 @@ so the snapshot, profile, review binding and finish rule travel from the ledger 
 There is no versioned admission route and no capability probe to negotiate with; a pinned snapshot that this worker cannot
 serve is refused as a blocked Task with the same execution identity, never substituted with defaults.
 
+**A requested revision is a constraint on a new create.** `create_task` accepts an optional `blueprintRevision` alongside
+`blueprint`. The worker resolves both against the catalog in force and admits the create only when that id exists and its
+content-addressed revision is exactly the requested one; otherwise it writes no Task and substitutes nothing. A malformed
+revision and a revision without an id are refused the same way. The refusal carries a stable code -
+`invalid_blueprint_revision`, `blueprint_revision_requires_blueprint`, or `blueprint_revision_mismatch` - the blueprint id,
+the requested revision and, for a mismatch, the revision in force. Those are content-addressed hashes of the recipe, and the
+refusal never echoes instruction text, a file path, or a credential. A resolved request is pinned like any other create: the
+Task's own snapshot is what dispatch reads, so a later publish or restore cannot move it.
+
+Discovery follows the same boundary. The worker's own `create_task` tool description lists each Task Blueprint it can offer
+as an id with its content-addressed revision, so a caller already authorized to create Tasks can name exactly what it asked
+for. That is the worker's catalog, not a Board field: a Board projection that displays a Blueprint is a separate change and
+may show only the id and revision this worker reports, never the instruction text, file paths, or model outputs behind them.
+A revision that has left the catalog stays readable on an existing Task, and a replay of its create answers the committed
+Task instead of resolving the catalog again.
+
 ## Profiles
 
 Profiles are resolved against the models the worker can actually reach at startup. An unresolvable profile is dropped,

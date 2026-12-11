@@ -40,6 +40,9 @@ const TERMINAL_TASK = new Set(['done', 'failed', 'cancelled']);
 const CONTINUE_TEXT = 'Your Task workspace was unavailable and is available again. Continue this Task in the same execution; call the finish tool when the work is complete and verified.';
 const EXECUTION_ID = /^[0-9a-f]{32}$/;
 const ID = /^[0-9a-f]{32}$/;
+// A Blueprint revision is the content-addressed SHA-256 of the recipe (`src/work-blueprints.mjs`). A create may name one,
+// and then that exact revision is the only one it may be given.
+const BLUEPRINT_REVISION = /^[0-9a-f]{64}$/;
 // How many times a settlement is attempted when the ledger itself is momentarily busy. It is not a retry ladder over a
 // network: a refusal from the ledger is a decision and is never retried, only a lock is, and the ledger's own busy timeout
 // is what makes this rare. `isLocked` is the only error this loop may retry.
@@ -391,6 +394,35 @@ export function installTasks(registry, {
     return blueprint;
   }
 
+  // A requested revision on a *new* create is a constraint, never a hint: the Task either pins the exact catalog revision
+  // it names or no Task is created. Nothing here can reach an existing Task - a replay answers its committed receipt
+  // before this is called, and a row already in the ledger is resolved from its own snapshot - so a requested revision
+  // cannot drift to a newer one, and the revision in force is never substituted for the one asked for.
+  //
+  // The refusal names a stable code, the parameter it is about, and only safe facts: the Blueprint id and content-addressed
+  // revisions are the same values this tool's own catalog line already shows the caller, while instructions, file paths and
+  // credentials are never echoed. It is a JSON message because Pi carries a tool error to the model as its text alone.
+  function refusedBlueprintPin(code, statusCode, message, facts = {}) {
+    return Object.assign(new Error(JSON.stringify({ code, parameter: 'blueprintRevision', error: message, ...facts })), { statusCode, code });
+  }
+  function selectedForCreate(blueprint, blueprintRevision) {
+    if (blueprintRevision === undefined) return blueprintFor(blueprint);
+    if (typeof blueprintRevision !== 'string' || !BLUEPRINT_REVISION.test(blueprintRevision)) {
+      throw refusedBlueprintPin('invalid_blueprint_revision', 400, 'blueprintRevision must be the 64-character lowercase hexadecimal SHA-256 revision listed for the Blueprint. Nothing was created; omit blueprintRevision to pin the revision this worker serves when the Task is created.');
+    }
+    if (blueprint === undefined) {
+      throw refusedBlueprintPin('blueprint_revision_requires_blueprint', 400, 'blueprintRevision pins one named Blueprint, so pass its blueprint id as well. Nothing was created; omit blueprintRevision to use the default Task.');
+    }
+    const selected = blueprintFor(blueprint);
+    if (selected.revision !== blueprintRevision) {
+      throw refusedBlueprintPin('blueprint_revision_mismatch', 409, [
+        `Blueprint “${selected.id}” is at revision ${selected.revision}, not the requested ${blueprintRevision}, so no Task was created and nothing was substituted.`,
+        `Pass blueprintRevision ${selected.revision} to run the revision in force, or omit blueprintRevision to pin whatever this worker serves when the Task is created.`,
+      ].join(' '), { blueprint: selected.id, requestedRevision: blueprintRevision, availableRevision: selected.revision });
+    }
+    return selected;
+  }
+
   // A saved snapshot is the assignment. Its pinned provider, model, and reasoning level survive an edit or removal of
   // the manifest profile (or of the whole manifest), and a profile whose current alias points elsewhere is not
   // re-resolved: the values are validated against the models this worker can actually reach, and nothing is substituted.
@@ -467,12 +499,12 @@ export function installTasks(registry, {
   const taskBlueprints = [...catalog().values()].filter(blueprint => blueprint.role === 'task');
   const discovery = [
     taskBlueprints.length
-      ? `Available blueprints: ${taskBlueprints.map(blueprint => `${blueprint.id} (${blueprint.description})`).join('; ')}.`
+      ? `Available blueprints: ${taskBlueprints.map(blueprint => `${blueprint.id} (revision ${blueprint.revision}; ${blueprint.description})`).join('; ')}.`
       : 'No Blueprint is configured; the Task uses the worker defaults.',
     modelProfiles().size
       ? `Available model profiles: ${[...modelProfiles().values()].map(profile => `${profile.id} (${profile.description})`).join('; ')}.`
       : 'No named model profile is configured.',
-    'Choose the Blueprint that fits the work; use the default generic Task when nothing specialized applies. State the profile when a Blueprint does not pin one. If repository routing is consequential and ambiguous, ask the owner instead of guessing.',
+    'Pass blueprintRevision with blueprint to require one exact revision from that list; a create that names another revision is refused, and the revision in force is never substituted for it. Choose the Blueprint that fits the work; use the default generic Task when nothing specialized applies. State the profile when a Blueprint does not pin one. If repository routing is consequential and ambiguous, ask the owner instead of guessing.',
   ].join(' ');
 
   // Creating a review Task binds it to the exact commit the source Task handed off (design §3 "Create-time verification").
@@ -540,17 +572,20 @@ export function installTasks(registry, {
 
   const createTask = defineTool({
     name: 'create_task', callers: ['model'], replay: 'safe',
-    description: `Queue one durable Task for a separate pod session. Returns its ID and status without waiting for execution. Optionally pin a blueprint and model profile, bind a review of a finished Task's exact handed-off commit with reviewOf, require pull-request evidence, or set notBefore to schedule it later. One source Task and commit gets one review: a second request for the same pair is refused unless rereview is true, which records a deliberate re-review. The Task keeps its identity while it runs, waits for Inbox input, and must call its finish tool to succeed. At most ${store.maxActiveChildren} of this Task's children may be queued or running at once: a further create is refused, so wait for one with wait_for_children before starting more. ${discovery}`,
+    description: `Queue one durable Task for a separate pod session. Returns its ID and status without waiting for execution. Optionally pin a blueprint, one exact blueprint revision and model profile, bind a review of a finished Task's exact handed-off commit with reviewOf, require pull-request evidence, or set notBefore to schedule it later. One source Task and commit gets one review: a second request for the same pair is refused unless rereview is true, which records a deliberate re-review. The Task keeps its identity while it runs, waits for Inbox input, and must call its finish tool to succeed. At most ${store.maxActiveChildren} of this Task's children may be queued or running at once: a further create is refused, so wait for one with wait_for_children before starting more. ${discovery}`,
     parameters: schema({
       title: textField(MAX_TITLE), task: textField(MAX_TASK),
       blueprint: { type: 'string', pattern: BLUEPRINT_ID.source },
+      // Shape is checked in the call, not by the schema, so a malformed revision is refused with its own stable code instead
+      // of a generic schema error. Only the length is bounded here.
+      blueprintRevision: { type: 'string', maxLength: 128 },
       profile: { type: 'string', pattern: BLUEPRINT_ID.source },
       reviewOf: { type: 'string', pattern: ID.source },
       rereview: { type: 'boolean' },
       requiresPullRequest: { type: 'boolean' },
       notBefore: { type: 'string', maxLength: 40 },
     }, ['title', 'task']),
-    async execute({ title, task, blueprint, profile, reviewOf, rereview, requiresPullRequest, notBefore }, api, ctx) {
+    async execute({ title, task, blueprint, blueprintRevision, profile, reviewOf, rereview, requiresPullRequest, notBefore }, api, ctx) {
       title = boundedPlain(redact(title), MAX_TITLE).trim();
       task = boundedPlain(redact(task), MAX_TASK).trim();
       if (!title || !task) throw new Error('A non-empty title and task are required.');
@@ -577,7 +612,7 @@ export function installTasks(registry, {
       // anything can refuse the call, and carries the lineage check a replay of another parent must fail.
       const replayed = store.createReceipt({ key, parentSessionId: turn.sessionId, parentExecution });
       if (replayed) return toolResult(replayed);
-      const selected = blueprintFor(blueprint);
+      const selected = selectedForCreate(blueprint, blueprintRevision);
       let pinnedProfile;
       const requestedProfile = profile ?? selected?.profile?.id;
       // Availability-aware routing, at the one moment a profile is chosen. A profile known to be cooling is refused with
