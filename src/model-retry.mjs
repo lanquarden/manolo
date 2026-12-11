@@ -55,8 +55,48 @@ const EXHAUSTED_QUOTA = /insufficient_quota|quota exceeded|out of budget|exceede
 // profile (2 s and 18 s apart), where every attempt inside the window was wasted and the next dispatch would have been too.
 const PROFILE_COOLDOWN = /model[_ -]?cooldown|profile[_ -]?cooldown|\bmodel is in cooldown\b|\bcooling down until\b|\bcooldown (?:until|ends?|resets?)\b/i;
 
-// A failure that repeating cannot change: credentials, configuration, or a request the provider will refuse again.
-const PERMANENT = /invalid api key|incorrect api key|unauthorized|authentication|permission denied|forbidden|model_not_found|does not exist|context (?:length|window)|too many tokens|content_filter/i;
+// The provider saying, in its own words, that it will not answer *this content*: a safety/guardrail block, a moderation
+// flag, a policy refusal, a recitation stop. It is not a transport failure and not a credential problem - the same request
+// sent again gets the same refusal - so it is its own kind: the one a repeated-refusal count is read from once that exists,
+// and in the meantime the fact that tells a reader no retry will answer.
+//
+// It deliberately does not match a bare `refused` or `blocked`, because both are ordinary transport words here:
+// `connection refused`/`ECONNREFUSED` is a dropped connection pi-ai retries, and `blocked by the provider` names no
+// decision. Only a refusal *of generation* and an explicit safety/moderation/policy block are matched, and they are tested
+// before the credential words below because a gateway's `403 Forbidden` is frequently a guardrail block rather than a bad
+// key: the sentence's content is what names the remedy, and the status code alone never does (it is not matched anywhere).
+const PROVIDER_REFUSAL = /\bcontent[ _-]?filter(?:ing|ed)?\b|\bcontent[ _-]?polic(?:y|ies)\b|\bsafety (?:system|polic(?:y|ies)|filter|guardrail)s?\b|\bmoderation\b|\bpolic(?:y|ies) violation\b|\bviolat(?:e|es|ed|ing) (?:our|the) (?:usage|content|safety) polic(?:y|ies)\b|\bflagged (?:by|as|for) (?:our |the )?(?:safety|moderation|content|polic(?:y|ies)|provider|guardrail)\b|\brecitation\b|\b(?:declined|refus(?:ed|es|al)) to (?:answer|respond|generate|complete|comply)\b|\bblocked (?:by|as|due to) (?:our |the )?(?:safety|moderation|content|polic(?:y|ies)|guardrail)s?\b/i;
+
+// Who is allowed to ask at all: a rejected or missing credential, a token that expired, or a route the account may not use.
+// These are the wording pi-ai on its own would mostly retry as load (`401`, `403`), and no retry can change them - the same
+// request from the same credentials is refused again - so they are named rather than left in `permanent`. The patterns stay
+// on credential nouns (`api key`, `token`, `credentials`) and on the provider's own status words; a bare `auth`, `key`, or
+// `token` would match unrelated prose.
+const AUTH = /\binvalid[ _-]?api[ _-]?key\b|\bincorrect[ _-]?api[ _-]?key\b|\bapi[ _-]?key (?:is )?(?:invalid|missing|required|expired|revoked|not valid|not set|unrecognized)\b|\bapi[ _-]?key (?:does not exist|not found|unknown)\b|\bno (?:api[ _-]?key|credentials)\b|\bunauthori[sz]ed\b|\bunauthenticated\b|\b(?:invalid|failed) authentication\b|\bauthentication[ _-]?(?:failed|failure|error|required|exception)\b|\bpermission denied\b|\binsufficient (?:permissions?|scopes?)\b|\baccess denied\b|\bforbidden\b|\b(?:credentials?|bearer token|access token|token) (?:are|is) (?:invalid|expired|revoked|missing)\b|\bnot (?:signed|logged) in\b/i;
+
+// The request did not fit the window the model has. Retrying it unchanged fails identically, so it is not an attempt; the
+// one safe way to recover - shedding context and asking once more - belongs to the execution that holds the conversation,
+// not to this classifier, which only names what happened. `context length`/`context window` keep the wording this kind had
+// inside `permanent` before, and `too many requests` is deliberately not here (that is load, see above).
+const CONTEXT_OVERFLOW = /\bcontext[ _-]?(?:length|window)\b|\bmaximum context\b|\bcontext[ _-]?length[ _-]?exceeded\b|\btoo many tokens\b|\b(?:prompt|input) (?:is )?too long\b|\bmaximum (?:number of )?tokens?\b|\breduce the length of the (?:messages|prompt|input)\b|\btoken limit exceeded\b|\bexceed(?:s|ed)? the (?:model'?s? )?(?:maximum|max) (?:context|tokens?)\b/i;
+
+// A failure that repeating cannot change and that names no credential, content or window: the model or route does not exist,
+// or the request shape is not one the provider accepts. Kept narrow on purpose - the three kinds above took the wording that
+// used to be here, so what remains is configuration.
+const PERMANENT = /\bmodel_not_found\b|\bdoes not exist\b|\bunknown model\b|\binvalid[ _]request[ _]error\b|\bbad request\b|\binvalid request\b|\bunsupported (?:model|parameter|value|api)\b|\bnot supported\b|\binvalid (?:parameter|argument|schema)\b|\bmalformed\b|\bmissing required (?:parameter|field)\b/i;
+
+/**
+ * Every kind `classifyGenerationFailure` can return, in the order the classifier tests them.
+ *
+ * It is a closed set of short snake_case tokens because two callers already treat one as an enum: the ledger records the
+ * kind in `task_ledger.failure_code` (whose column shape is `/^[a-z][a-z0-9_]{0,39}$/`) so a failure can be counted
+ * without reading the provider's sentence, and the live projection shows it beside the retrying attempt. It is a
+ * *provider* classification and not a Task failure code: `src/task-store.mjs` owns the codes for the ways a Task itself
+ * ends (`missing_finish`, `finish_rejected`, ...), and the two only meet in that one column.
+ */
+export const GENERATION_FAILURE_KINDS = Object.freeze([
+  'capacity_cooldown', 'quota_exhausted', 'provider_refusal', 'auth', 'context_overflow', 'permanent', 'transient', 'unknown',
+]);
 
 /**
  * What one terminal model failure means for the attempt budget.
@@ -70,11 +110,30 @@ const PERMANENT = /invalid api key|incorrect api key|unauthorized|authentication
  *   owns the retry (`TERMINAL_CAPACITY_MARKER`), so the submission spends none of its budget inside a window the provider
  *   has already closed, and the profile is skipped until it clears (`src/profile-health.mjs`) instead of being handed the
  *   next Task's dispatch.
- * - `permanent`: credentials, configuration, or a refused request. Not attempted.
+ * - `provider_refusal`: the provider declined to answer this content - a safety block, a moderation flag, a policy refusal.
+ *   Not attempted: the same content is refused again. It is a *decision about the request* rather than a transport fact, so
+ *   it is the kind a later repeated-refusal check counts; naming it is all this classifier does.
+ * - `auth`: rejected, missing or expired credentials, or a route this account may not use. Not attempted; the remedy is in
+ *   the profile's configuration, not in the attempt budget.
+ * - `context_overflow`: the request did not fit the model's window. Not attempted unchanged: a second identical request
+ *   overflows identically, and the one safe recovery (shed context, ask once) belongs to the execution holding the
+ *   conversation.
+ * - `permanent`: a configuration failure that is none of the above - the model or route does not exist, or the request shape
+ *   is not accepted. Not attempted.
  * - `unknown`: not recognized, so no claim about quota or transience is made and nothing is repeated.
  *
- * `recognizedBy` says who classified it: `pi-ai` when its own list already did, `manolo` when the gateway wording above
- * did. Only the second case is a message Pi has to be *told* about, in one direction or the other.
+ * `recognizedBy` says who classified a *transient* failure: `pi-ai` when its own list already did, `manolo` when the
+ * gateway wording above did. Only the second case is a message Pi has to be *told* about, in one direction or the other.
+ * The result carries the kind and never the sentence it was read from, so a provider's text - which can quote a request, a
+ * key fragment or a customer's content - is not copied into a ledger column or a live projection by classifying it.
+ *
+ * **Precedence is fixed and is the point of the order below**: the provider's own cooldown window, then a confirmed
+ * exhausted allowance, then a content refusal, then credentials, then the request's size, then configuration, then
+ * transport. Two facts can appear in one sentence (a gateway relaying `429 model_cooldown: context length exceeded`, a
+ * provider copying a `403 Forbidden` around a guardrail block, a proxy appending `insufficient_quota` to an auth error),
+ * and the first one that names a *remedy* is the kind recorded. The cooldown and quota tests stay first for a second,
+ * mechanical reason too: `TERMINAL_CAPACITY_MARKER` contains `quota exceeded`, so a marked cooldown must keep classifying
+ * as the cooling kind it is.
  */
 export function classifyGenerationFailure(errorMessage) {
   const text = typeof errorMessage === 'string' ? errorMessage : '';
@@ -85,6 +144,10 @@ export function classifyGenerationFailure(errorMessage) {
   // terminal marker below (`TERMINAL_CAPACITY_MARKER`) from turning the kind it is appended to into a different one.
   if (PROFILE_COOLDOWN.test(text)) return { kind: 'capacity_cooldown', retryable: false };
   if (EXHAUSTED_QUOTA.test(text)) return { kind: 'quota_exhausted', retryable: false };
+  // The provider decided about the *content*: a narrower, and differently remedied, fact than who may ask or how much fits.
+  if (PROVIDER_REFUSAL.test(text)) return { kind: 'provider_refusal', retryable: false };
+  if (AUTH.test(text)) return { kind: 'auth', retryable: false };
+  if (CONTEXT_OVERFLOW.test(text)) return { kind: 'context_overflow', retryable: false };
   if (PERMANENT.test(text)) return { kind: 'permanent', retryable: false };
   if (isRetryableAssistantError({ stopReason: 'error', errorMessage: text })) {
     return { kind: 'transient', retryable: true, recognizedBy: 'pi-ai' };

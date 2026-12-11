@@ -2,10 +2,14 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createAssistantMessageEventStream, fauxAssistantMessage, isRetryableAssistantError } from '@earendil-works/pi-ai';
 import {
-  classifyGenerationFailure, cooldownUntil, cooldownUntilFrom, coolsProfile, GENERATION_RETRY_POLICY,
-  MAX_QUOTA_COOLDOWN_MS, MIN_QUOTA_COOLDOWN_MS, QUOTA_COOLDOWN_MS, retryableInterruptionMessage,
-  TERMINAL_CAPACITY_MARKER, terminalCapacityMessage, withRetryableInterruptions,
+  classifyGenerationFailure, cooldownUntil, cooldownUntilFrom, coolsProfile, GENERATION_FAILURE_KINDS,
+  GENERATION_RETRY_POLICY, MAX_QUOTA_COOLDOWN_MS, MIN_QUOTA_COOLDOWN_MS, QUOTA_COOLDOWN_MS,
+  retryableInterruptionMessage, TERMINAL_CAPACITY_MARKER, terminalCapacityMessage, withRetryableInterruptions,
 } from '../src/model-retry.mjs';
+
+// The kinds that are a fact about admission: a deadline the profile waits out. Every other kind is a fact about one
+// failure, and none of them cools anything.
+const COOLING = ['capacity_cooldown', 'quota_exhausted'];
 
 // The classification one failed generation gets, and the one thing this worker adds to it: the gateway wording pi-ai's
 // own list cannot know is annotated, so Pi's existing durable retry decides the attempt - and nothing else does. Every
@@ -44,18 +48,98 @@ test('a failure is classified once, by what it says and before what Pi thinks', 
   for (const text of ['429 Too Many Requests: rate limit exceeded, retry after 1s', '429 Too Many Requests: the model is at capacity']) {
     assert.equal(classifyGenerationFailure(text).kind, 'transient', text);
   }
-  // Exactly two kinds are an admission fact, and both of them are.
-  assert.deepEqual(['quota_exhausted', 'capacity_cooldown', 'transient', 'permanent', 'unknown'].filter(coolsProfile),
-    ['quota_exhausted', 'capacity_cooldown']);
-  // Neither is a failure repeating cannot change.
-  for (const text of ['401 Unauthorized: invalid api key', 'permission denied for this model', 'model_not_found',
-    'context window exceeded', '400: content_filter']) {
+  // Exactly two kinds are an admission fact, and both of them are - the three new ones are not, whatever they cost.
+  assert.deepEqual(GENERATION_FAILURE_KINDS.filter(coolsProfile), COOLING);
+  assert.deepEqual(GENERATION_FAILURE_KINDS.filter(kind => kind !== 'transient' && kind !== 'unknown'),
+    ['capacity_cooldown', 'quota_exhausted', 'provider_refusal', 'auth', 'context_overflow', 'permanent'],
+    'a failure repeating cannot change is not retried');
+  // A provider that says it will not answer this content is a different fact from a bad credential or a full window: the
+  // same request gets the same refusal, so it is named and never retried.
+  for (const text of ['400: content_filter', '{"error":{"code":"content_filter"}}', 'the model declined to answer',
+    'blocked by our safety system', 'the response was flagged by the moderation policy', 'content policy violation',
+    'Output blocked by content filtering policy', 'The response was blocked due to safety',
+    'your prompt was flagged as potentially violating our usage policy']) {
+    assert.equal(classifyGenerationFailure(text).kind, 'provider_refusal', text);
+  }
+  // Credentials, permissions and a route the account may not use: repeatable never, fixed in the profile instead.
+  for (const text of ['401 Unauthorized: invalid api key', 'Incorrect API key provided', 'permission denied for this model',
+    'insufficient permissions for this model', 'The API key does not exist', '403 Forbidden',
+    'API key not valid. Please pass a valid API key.', 'authentication_error', 'the access token is expired']) {
+    assert.equal(classifyGenerationFailure(text).kind, 'auth', text);
+  }
+  // The request did not fit: identical again, so not an attempt, and the one safe recovery is not this layer's.
+  for (const text of ['context window exceeded', "This model's maximum context length is 200000 tokens",
+    'context_length_exceeded', 'too many tokens in the prompt',
+    'prompt is too long: reduce the length of the messages']) {
+    assert.equal(classifyGenerationFailure(text).kind, 'context_overflow', text);
+  }
+  // What is left in `permanent` is configuration that names no credential, content or window.
+  for (const text of ['model_not_found', 'the model does not exist', 'invalid_request_error: unsupported parameter']) {
     assert.equal(classifyGenerationFailure(text).kind, 'permanent', text);
+  }
+  // Every kind is one of the closed set, and every kind but `transient` spends no attempt.
+  for (const text of ['', 'unknown text', OBSERVED, '429: insufficient_quota', '429 model_cooldown',
+    '401 Unauthorized: invalid api key', 'context window exceeded', '400: content_filter', 'model_not_found']) {
+    const classified = classifyGenerationFailure(text);
+    assert.ok(GENERATION_FAILURE_KINDS.includes(classified.kind), `${text} -> ${classified.kind}`);
+    assert.equal(classified.retryable, classified.kind === 'transient', `${text} -> ${classified.kind}`);
   }
   // Unrecognized text makes no claim and repeats nothing.
   assert.deepEqual(classifyGenerationFailure('the provider said something nobody has seen before'), { kind: 'unknown', retryable: false });
   assert.deepEqual(classifyGenerationFailure(''), { kind: 'unknown', retryable: false });
   assert.deepEqual(classifyGenerationFailure(undefined), { kind: 'unknown', retryable: false });
+});
+
+test('the precedence is fixed, so one sentence containing two facts names the one with a remedy', () => {
+  // A gateway relaying two provider states at once. The order is the classifier's own (see `classifyGenerationFailure`):
+  // the window the model is in, then the allowance, then what the provider decided about the content, then who may ask,
+  // then how much fits, then configuration, then transport - the first fact that names a *remedy* is the kind recorded.
+  const mixed = [
+    ['429 model_cooldown: context window exceeded for this request', 'capacity_cooldown'],
+    ['insufficient_quota: invalid api key', 'quota_exhausted'],
+    // A gateway's 403 is frequently a guardrail block, not a bad key: the content refusal is the narrower fact.
+    ['403 Forbidden: blocked by our safety system', 'provider_refusal'],
+    // And a gateway that copies a 401 around an overflow is still first about who may ask.
+    ['401 Unauthorized: context length exceeded', 'auth'],
+    ['400 context_length_exceeded: the model_not_found route also failed', 'context_overflow'],
+    ['model_not_found: content_filter', 'provider_refusal'],
+    // Transport comes last, as it already did: a recognized transient phrase does not outrank a permanent one.
+    ['Stream ended without finish_reason; the model does not exist', 'permanent'],
+    ['429 Too Many Requests: please retry your request', 'transient'],
+    ['read ECONNRESET while cooling down until 2026-12-09T20:00:00Z', 'capacity_cooldown'],
+  ];
+  for (const [text, kind] of mixed) assert.equal(classifyGenerationFailure(text).kind, kind, text);
+  // And a mixed sentence never cools a profile unless the cooldown or quota fact is the one it named.
+  for (const [text, kind] of mixed) assert.equal(coolsProfile(kind), COOLING.includes(kind), text);
+});
+
+test('generic provider words do not become a classification', () => {
+  // Ordinary transport wording that contains a word the new kinds are built from. `connection refused` is a dropped
+  // connection pi-ai retries, and reading it as a provider refusal would stop a retry that would have answered.
+  for (const text of ['read ECONNREFUSED', 'connect ECONNREFUSED 1.2.3.4:443', 'connection refused by upstream',
+    'socket hang up', 'upstream connect error or disconnect/reset before headers', 'the request timed out']) {
+    assert.equal(classifyGenerationFailure(text).kind, 'transient', text);
+  }
+  // A bare status code is not a credential fact either: only the provider's own words are read.
+  for (const text of ['403', '401', 'a request to the provider was blocked by a proxy', 'the tool was refused permission',
+    'the authorized reviewer approved it', 'the author rewrote the section', 'token', 'quota', 'no capacity was left',
+    'the content of the file was large']) {
+    assert.equal(classifyGenerationFailure(text).kind, 'unknown', text);
+  }
+});
+
+test('a classification carries the kind and never the sentence it was read from', () => {
+  // The result is what a ledger column and a live projection copy, so it has to be a category and nothing else - a
+  // provider's text can quote a key fragment or a customer's content, and classifying it must not carry that along.
+  const secret = '401 Unauthorized: invalid api key sk-live-0123456789abcdef for customer acme';
+  const classified = classifyGenerationFailure(secret);
+  assert.deepEqual(Object.keys(classified).sort(), ['kind', 'retryable']);
+  assert.equal(classified.kind, 'auth');
+  assert.doesNotMatch(JSON.stringify(classified), /sk-live|acme|Unauthorized/u);
+  // Every kind is a token the ledger's `failure_code` column accepts (`src/task-store.mjs`).
+  for (const kind of GENERATION_FAILURE_KINDS) assert.match(kind, /^[a-z][a-z0-9_]{0,39}$/u);
+  // The one field that is added at all names the classifier, not the provider's text.
+  assert.deepEqual(classifyGenerationFailure(OBSERVED), { kind: 'transient', retryable: true, recognizedBy: 'manolo' });
 });
 
 test('the retry policy is written down, so a dependency default cannot change it quietly', () => {
