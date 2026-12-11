@@ -1,0 +1,59 @@
+{
+  "schema": "manolo.host-replay/v1",
+  "scenario": "ambiguity",
+  "reviewed": {
+    "reviewer": "manolo maintainers",
+    "date": "2026-02-10",
+    "note": "Synthetic. Delegated work reaches one material ambiguity and asks one focused Inbox question instead of guessing. No response is delivered, so the execution must park and stay parked."
+  },
+  "turns": [
+    { "id": "turn-ambiguity-1", "text": "Move the fixture deployment to the new region." }
+  ],
+  "lanes": {
+    "conversation": [
+      {
+        "text": "I filed that as a Task; it will ask you if the target is ambiguous.",
+        "toolCalls": [
+          {
+            "tool": "create_task",
+            "arguments": {
+              "title": "Move the fixture deployment",
+              "task": "Move the fixture deployment to the new region."
+            },
+            "replay": "host"
+          }
+        ]
+      },
+      { "text": "The Task is running and will ask in Inbox if it needs a decision." }
+    ],
+    "task": [
+      {
+        "text": "The request names no target region and the repository has two deployment regions.",
+        "toolCalls": [
+          {
+            "tool": "post_inbox",
+            "arguments": {
+              "kind": "question",
+              "title": "Which region should the fixture deployment use?",
+              "body": "The fixture deployment is defined for two regions and the request does not name one.\n\nWhich region should I move it to?"
+            },
+            "replay": "host"
+          }
+        ]
+      }
+    ]
+  },
+  "dispatch": true,
+  "expect": {
+    "turns": 1,
+    "modelRequests": { "conversation": 2, "task": 1 },
+    "toolCalls": { "create_task": 1, "bash": 0, "post_inbox": 1, "finish": 0, "report_progress": 0 },
+    "tasks": 1,
+    "duplicateTasks": 0,
+    "inboxItems": 1,
+    "inboxResponses": 0,
+    "correctiveTurns": 0,
+    "unexpectedFailures": 0,
+    "taskStatus": "waiting"
+  }
+}

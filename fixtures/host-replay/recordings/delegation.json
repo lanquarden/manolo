@@ -1,0 +1,43 @@
+{
+  "schema": "manolo.host-replay/v1",
+  "scenario": "delegation",
+  "reviewed": {
+    "reviewer": "manolo maintainers",
+    "date": "2026-02-10",
+    "note": "Synthetic. A private Conversation turn files one durable Task and is then answered again under the same turn id, which is the retry a relay makes. Nothing here is a transcript of a real owner."
+  },
+  "turns": [
+    { "id": "turn-delegation-1", "text": "Please write the release notes for the fixture repository." }
+  ],
+  "lanes": {
+    "conversation": [
+      {
+        "text": "I filed that as a Task so it can run on its own.",
+        "toolCalls": [
+          {
+            "tool": "create_task",
+            "arguments": {
+              "title": "Write release notes",
+              "task": "Write the release notes for the fixture repository and report the result."
+            },
+            "replay": "host"
+          }
+        ]
+      },
+      { "text": "The Task is queued; I will report when it finishes." }
+    ]
+  },
+  "dispatch": false,
+  "expect": {
+    "turns": 1,
+    "modelRequests": { "conversation": 2, "task": 0 },
+    "toolCalls": { "create_task": 1, "bash": 0, "post_inbox": 0, "finish": 0, "report_progress": 0 },
+    "tasks": 1,
+    "duplicateTasks": 0,
+    "inboxItems": 0,
+    "inboxResponses": 0,
+    "correctiveTurns": 0,
+    "unexpectedFailures": 0,
+    "taskStatus": "queued"
+  }
+}
