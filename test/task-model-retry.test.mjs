@@ -216,6 +216,29 @@ test('a throttle is retried, while an exhausted quota and a permanent failure ar
   }
 });
 
+test('a gateway wrapper does not buy a retry for a failure that cannot change, and a malformed one still earns it', async t => {
+  // The gateway's own frame - `Provider returned error: ...` - matches pi-ai's transient list, so without the terminal
+  // marker the whole budget would be spent on answers that cannot differ. Each case is terminal for a different reason;
+  // the third is the same kind of wrapper around the one sentence only this module recognizes, where the retry is right.
+  const cases = [
+    { message: 'Provider returned error: insufficient permissions for this model', kind: 'auth', requests: 1 },
+    { message: 'Provider returned error: blocked by our safety system', kind: 'provider_refusal', requests: 1 },
+    { message: `malformed upstream response: ${STREAM_INTERRUPTED}`, kind: 'transient', requests: 4 },
+  ];
+  for (const sample of cases) {
+    const pod = await openPod(t, { retry: { enabled: true, maxRetries: 3, baseDelayMs: 8, maxAgentDelayMs: 40 } });
+    const { id } = await startTask(pod, { title: 'gateway wrapper', input: `fixture:error:all|${sample.message}` });
+    const settled = await terminal(pod.store, id);
+    assert.deepEqual([settled.status, settled.failureCode, pod.requests.length],
+      ['failed', sample.kind, sample.requests], sample.message);
+    // The terminal kinds say so in the sentence a reader sees, after the provider's own words rather than instead of them.
+    if (sample.kind !== 'transient') {
+      assert.match(settled.failure, /not retried/u, sample.message);
+      assert.ok(settled.failure.includes(sample.message.slice('Provider returned error: '.length)), sample.message);
+    }
+  }
+});
+
 test('a cancellation during the backoff stops the Task and is never undone by the retry', async t => {
   const pod = await openPod(t, { retry: { enabled: true, maxRetries: 3, baseDelayMs: 3_000, maxAgentDelayMs: 10_000 } });
   const { id } = await startTask(pod, { title: 'cancelled while retrying', input: `fixture:error:all|${STREAM_INTERRUPTED}` });

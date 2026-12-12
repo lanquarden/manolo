@@ -192,7 +192,8 @@ The codes this build writes:
 The last two are the *execution* problems; `missing_finish` and `finish_rejected` are the two different shapes of *finish
 discipline* and are deliberately not the same row - a Task whose finish was refused and a Task that never called the tool
 take the same failure path, so only the recorded refusal can tell them apart. A model failure records the classifier's own
-kind instead (`quota_exhausted`, `capacity_cooldown`, `transient`, `permanent`, `unknown` -
+kind instead (`quota_exhausted`, `capacity_cooldown`, `provider_refusal`, `auth`, `context_overflow`, `permanent`,
+`transient`, `unknown` -
 [`src/model-retry.mjs`](../../src/model-retry.mjs)),
 and a definitive start refusal records its own reason code (`another_execution_current`, `unknown_blueprint`, ...). Nothing
 acts on a code: it records what happened.
@@ -241,7 +242,11 @@ the generation's terminal message:
 | Ordinary `429` throttle, or a `Retry-After` inside the backoff | `transient` | retried |
 | Confirmed exhausted quota or billing (`insufficient_quota`, `quota exceeded`, monthly usage limit, out of budget, Go/free-tier usage limit) | `quota_exhausted` | not retried |
 | The gateway says the model itself is in a cooldown (`model_cooldown`, "in cooldown", "cooling down until ...") | `capacity_cooldown` | not retried, and the profile is skipped until the instant it named |
-| Credentials, permissions, unknown model or route, context limit, content filter (`401`, `invalid api key`, `model_not_found`, `context window`) | `permanent` | not retried |
+| Credentials, permissions or a route the account may not use (`invalid api key`, `x-api-key`, `401`, `permission denied`) | `auth` | not retried |
+| The provider declined to answer this content (safety/moderation/policy block, `content_filter`, `declined to answer`, `provider stopped with: sensitive`) | `provider_refusal` | not retried |
+| The request did not fit the window, by pi-ai's own overflow predicate (`prompt is too long`, `context_length_exceeded`, `Prompt exceeds max length`) | `context_overflow` | not retried; the durable layer compacts instead of repeating |
+| Unknown model or route, or a capability the provider does not offer (`model_not_found`, `unsupported model`) | `permanent` | not retried |
+| An availability failure (`5xx`, `overloaded`, service unavailable, `at capacity`), even when it names a subsystem or a unit - `503 moderation service overloaded`, `429 ... tokens per minute` | settled by the transport list | retried when Pi recognizes the wording |
 | Anything unrecognized | `unknown` | not retried, and no quota claim is made |
 
 pi-ai already recognizes most transient provider text. What it cannot know is a gateway's own wording, so the boundary
@@ -249,14 +254,17 @@ annotates a message it refuses with the phrase pi-ai's list does read (`stream e
 and leaves the provider's sentence after it. It never annotates a recognized message, so the attempt budget stays Pi's own
 and is not multiplied by a second classifier or an inner retry loop.
 
-The other direction exists for the two kinds that cool a profile. The retry is decided by Pi Durable's generation task
-through pi-ai's `isRetryableAssistantError`, which is a text match with no veto hook, and a `429 model_cooldown` is an
-ordinary `429` to it - so a confirmed capacity failure used to spend the submission's whole budget inside a window the
-provider had already closed. The boundary therefore appends a marker to such a message
-(`TERMINAL_CAPACITY_MARKER` in [`src/model-retry.mjs`](../../src/model-retry.mjs)), which is the one input both layers read:
-the provider's own words come first, then manolo's annotation saying the window is confirmed closed and nothing was
-repeated. The marker is only added where pi-ai would have retried and the kind is `quota_exhausted` or `capacity_cooldown`,
-so a throttle stays a retry and a message pi-ai already refuses is untouched.
+The other direction exists for every kind the classifier calls terminal. The retry is decided by Pi Durable's generation
+task through pi-ai's `isRetryableAssistantError`, which is a text match with no veto hook, and a gateway's own frame -
+`Provider returned error: ...` - matches it whatever the sentence says inside. So a confirmed capacity failure used to
+spend the submission's whole budget inside a window the provider had already closed, and a wrapped credential failure or
+refusal spent it on answers that could not differ. The boundary therefore appends a marker to such a message
+(`TERMINAL_CAPACITY_MARKER` for the two cooling kinds, one marker per kind otherwise, in
+[`src/model-retry.mjs`](../../src/model-retry.mjs)), which is the one input both layers read: the provider's own words come
+first, then manolo's annotation saying nothing was repeated. A marker is only added where pi-ai would have retried and the
+kind is terminal - so a throttle stays a retry, a `context_overflow` needs none (the durable layer never repeats one),
+`unknown` stays pi-ai's own decision, and a message pi-ai already refuses is untouched. The classifier reads the sentence
+with manolo's markers removed, so a marker can never change the kind it was written beside.
 
 The budget is three retries after the first attempt, doubling from 2s and capped at 60s (2s, 4s, 8s), with no jitter; it is
 written out in `GENERATION_RETRY_POLICY` rather than left to a dependency default. Fixture mode shortens only the waits.
