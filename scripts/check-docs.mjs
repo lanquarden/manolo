@@ -336,6 +336,8 @@ export async function checkDocs(root) {
   const reachable = new Set();
   const linked = new Set();
   const queue = [RULES.index];
+  // Validate the guide's own links without counting it as a second index.
+  if (await exists(root, RULES.budget.file)) queue.push(RULES.budget.file);
   const docs = (await Promise.all(RULES.roots.map(dir => walkMarkdown(root, dir)))).flat();
   const pageSet = new Set(docs);
 
@@ -343,7 +345,8 @@ export async function checkDocs(root) {
     const page = queue.shift();
     if (reachable.has(page)) continue;
     reachable.add(page);
-    report.pages += 1;
+    const isGuide = page === RULES.budget.file;
+    if (!isGuide) report.pages += 1;
     const text = await source(page);
     for (const link of linksIn(text)) {
       if (link.target === '' || link.target.startsWith('#')) {
@@ -370,10 +373,10 @@ export async function checkDocs(root) {
         problem('missing-file', page, link.line, `${link.target} does not exist (${resolved})`);
         continue;
       }
-      linked.add(resolved);
+      if (page === RULES.index) linked.add(resolved);
       // A page reached from the index pulls its own nested pages in: `docs/tasks/README.md` is where `docs/tasks/*.md` are
       // listed, so the top-level index does not have to repeat them.
-      if (pageSet.has(resolved) && !reachable.has(resolved)) queue.push(resolved);
+      if (!isGuide && pageSet.has(resolved) && !reachable.has(resolved)) queue.push(resolved);
       if (fragment === undefined || fragment === '') continue;
       if (resolved.endsWith('.md')) {
         if (!headingsIn(await source(resolved)).has(fragment)) {

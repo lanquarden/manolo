@@ -80,6 +80,17 @@ test('a documented page that nothing links to fails as unlisted, in either a roo
   assert.match(problems[0].message, /not reachable from the index/);
 });
 
+test('guide links are checked but cannot replace an index entry', async t => {
+  const root = await tree(t, clean({
+    'AGENTS.md': guide() + '[missing](src/gone.mjs) [stale](docs/store.md#gone) [solo](docs/solo.md)\n',
+    'docs/solo.md': '# Not indexed\n',
+  }));
+  const { problems } = await checkDocs(root);
+  assert.deepEqual(problems.map(({ file, code }) => [file, code]), [
+    ['AGENTS.md', 'missing-file'], ['AGENTS.md', 'missing-heading'], ['docs/solo.md', 'unlisted-doc'],
+  ]);
+});
+
 test('a required page outside the roots must be linked from the index', async t => {
   const root = await tree(t, clean({ 'docs/README.md': '# Docs\n\n- [Store](store.md)\n- [Tasks](tasks/README.md)\n' }));
   const { problems } = await checkDocs(root);
