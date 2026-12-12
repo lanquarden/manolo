@@ -23,15 +23,17 @@ npm ci                 # the pilot's own lockfile for @vercel/board
 npm run pilot          # 57 checks, ~33 s (includes a real 30 s lease expiry)
 npm run conformance    # both upstream kit runs, ~8 s
 npm run recovery       # opt-in #100 slice: 79 checks, ~2 s, no root install needed
+npm run filing         # opt-in #100 slice: 89 checks, ~2 s, no root install needed
 ```
 
 `npm run pilot -- --json` prints one JSON summary; `--keep` leaves the temporary Board directories
 for inspection. `npm run conformance -- --report-dir /tmp/board-reports` writes the two kit reports.
 `npm run recovery [-- --json] [-- --keep]` runs the lost-completion-acknowledgement slice described
-below; it is opt-in and neither `npm run check` nor the pilot run invokes it. All commands exit
+below; `npm run filing [-- --json] [-- --keep]` runs the filing-to-linking slice. Both are opt-in and
+neither `npm run check` nor the pilot run invokes them. All commands exit
 non-zero on any failure. Two installs are required for the pilot: the pilot has its own lockfile, and
 the private-work check opens the real Task ledger from the root `src/` (with `markdown-it` from the
-root install). `npm run recovery` needs only the pilot's own install.
+root install). `npm run recovery` and `npm run filing` need only the pilot's own install.
 
 ## What the pilot proves
 
@@ -249,6 +251,123 @@ comes from the client counter and every claim about "one effect" from the Board'
   process), renewal scheduling, Board Inbox delivery, the #89 projection, multi-worker arcs and any
   workspace view. `local()` is single-process SQLite, so "durable" here means one file on one volume.
 
+## Filing → linking (#100, second slice)
+
+`npm run filing` is an opt-in fault-injection run for the **filing → linking** boundary: the Board kept
+a task, and the pod crashed before it recorded which task it filed. It uses the pinned Board's own
+native idempotency key and its own `GET /posts/:id` read as the replay proof, and links at most one
+task. It is deliberately narrow. No worker, scheduler, chart, projection or workspace code calls it;
+nothing here dispatches an execution, admits a submission, claims a Board task or reads a Board row as
+the authority for a Manolo Task. The other #100 boundaries (claim → admission, verified finish →
+publication, decision → unblock → resume, outcome → conversation delivery) are not in this slice.
+
+| Fact | Value |
+| --- | --- |
+| Helper | `filing-receipts.mjs`: one durable SQLite receipt per filing operation, plus `reconcileFiling()` |
+| Receipt store | Its own temporary SQLite file — never the Board's `local.db`, never the Task ledger |
+| Test | `filing-recovery.mjs`, over the same loopback `startBoard` the pilot uses |
+| Result payload | Fixed synthetic fixture text. Nothing executed, and no Manolo verification stands behind it |
+| Idempotency | The Board's native `id` field, in its accepted `key:<principal>:<32 hex>` shape |
+| Replay proof | The Board's own `GET /posts/:id`, which answers the post that key landed or 404 |
+| Invoked by | Nothing automatic. `npm run filing` only; not `npm run check`, not `npm run pilot` |
+| Side effects | Temporary directories, loopback requests and caller-supplied run-only tokens only |
+
+### Three identities, and what a link binds
+
+```
+payloadCommitment = sha256({v, channel, text, assignTo})              // the exact filing request
+filingId          = sha256({v, board, obligation, principal, payloadCommitment}) // the qualified operation
+idempotencyKey    = key:<principal>:<32 hex from filingId>             // the Board's native replay key
+```
+
+The operation is scoped by a stable caller-supplied **board identifier**, an **obligation**, the
+**principal** that files (and owns) the task, and the exact payload. The board identifier is never the
+Board's URL: the pilot binds a new ephemeral loopback port on every start, and an operation that moved
+with the port could not be reconciled after a restart. The `key:` shape is the one the Board accepts
+for a caller-supplied id, and the Board takes it only from the principal it names, so a foreign
+principal is refused by the Board and by the receipt before either sends.
+
+A link is written only after all of these hold:
+
+- the supplied board identity and principal equal the receipt's, before any read or write;
+- a post under the receipt's key carries the receipt's **channel**, **text** and **owner**, and the
+  committed **assignment target** — a proved task with other bytes, another owner or another assignment
+  is a terminal `conflict`, never a link and never a retry;
+- an accepted `POST` is not its own proof: the key is read again after the write, and only the post that
+  key holds can be linked. A write the key does not show is `filing-unproven`, not a link and not a
+  retry, so a writer that used another key cannot link the task it created;
+- the channel lists **exactly one** task with those committed bytes and owner, and it is the post the
+  key names. Two such tasks are `ambiguous-evidence`; none is `evidence-missing`; a different id is
+  `evidence-mismatch`. The two ids are compared as identifier strings, never by coercion;
+- that latest channel entry carries the committed assignment. A reassignment after the post is
+  `assignment-mismatch`; the link records the assignment the channel showed, never the earlier one;
+- no other receipt on this board already linked this Board task (`duplicate-task-link`, enforced by a
+  durable partial unique index as well);
+- the link records the one task id and the assignment the Board showed at that moment. The Board stays
+  the authority for every later change.
+
+Reads that the Board does not answer are `unresolved`, never an absence: only the key's own `404` says
+nothing was filed, while a `5xx`, a throttled or timed-out read, and a malformed body keep the receipt
+repairable. The same holds for the channel read; its adapter throws on a failed or bodyless response
+instead of returning an empty task list.
+
+Evidence is read by type, not by shape coercion. A proof post or a channel entry that does not carry its
+id, channel, text, owner and assignment in their committed types is **unreadable**: `proof-unreadable`
+for the key read and `evidence-unreadable` for the channel read. Neither is a `conflict`, because no
+commitment was actually compared, and neither is a link: `{id:'3'}` is not a post in another channel,
+`[{}]` is not a channel with no task, and a channel task id `['3']` is not the proof's `'3'`. A channel
+that cannot be read in full cannot exclude the one filed task, so it waits for a read like any other
+unanswered one.
+
+A durable CAS reserves the one filing attempt before a request is sent, and a reservation is a token,
+not a flag, so a second reconcile cannot file over a live attempt. A `filing` marker with no live owner
+is a crash: it is repaired by reading the key first. `linked` and `conflict` are terminal.
+
+### What the run proves
+
+| Fault | Observed |
+| --- | --- |
+| crash after filing | A **separate process** files and exits in the window; the receipt survives as `filing`, the Board holds one task, and the repair links it from `GET /posts/:id` with **zero** writes |
+| crash before filing | The receipt is `prepared`; the first reconcile files once under the native key and links; a settled filing sends nothing |
+| lost acknowledgement | The Board committed and the reply was lost: `unresolved`, no link; a cold client reads the key and links with no second write |
+| changed payload | A key already used for another write, and a writer closure that sends other bytes, are both terminal `payload-mismatch` conflicts with no link |
+| unproven write | A writer that sends another key leaves this receipt's key empty: `filing-unproven`, no link, and a second obligation repeating the bug cannot claim the same Board task |
+| changed assignment | A task reassigned in the crash window, or between the post and the channel read, is `assignment-mismatch`: an operator resolves it, the helper does not guess and never records the older assignment |
+| ambiguous evidence | Two tasks with the exact bytes and owner are `ambiguous-evidence`; a copy is visible on the Board and unlinked locally |
+| unreadable evidence | A proved post with a failed or bodyless channel read stays `unresolved`; reading again links without a write |
+| malformed evidence | A proof post with only an id, or with a non-string text, owner or id, is `proof-unreadable`; a channel entry that is not a task with typed fields, including a task id that would coerce onto the proof's, is `evidence-unreadable`. Both stay `unresolved` with no write, and a well-formed read links the same receipt; well-formed contradictions still conflict |
+| transient reads | A `503` on the key read before a filing, or on the key read that verifies an accepted write, is `unresolved` with the write visible on the Board; the next reconcile links it with no second write |
+| delayed proof | A stale `404` after a lost acknowledgement makes a second request, but the native key replays it and the post-write read links the one task the Board kept |
+| outage and restart | The Board closes, both states stay unresolved with no write, then a restart on a **new port** links the filed one by proof and files the prepared one once |
+| foreign principal | Another principal, no principal and a foreign board identity are refused before any read; the Board still holds no task |
+| receipts | Identity, commitment, the native key's shape, one obligation per board, a changed payload refused before any request, legal transitions and a closed reason vocabulary |
+
+### Honest upstream limits
+
+- **The native key replays by write, not by bytes.** The pinned Board answers a repeated `POST /tasks`
+  under the same key with the task the first request made, even when the second request's text differs.
+  `npm run filing` asserts that behaviour directly, and the receipt's payload commitment is what fails
+  closed on it. A design that trusted "same key, therefore same write" would link the wrong task.
+- **A stale proof read cannot duplicate a task.** A delayed `404` under the key may let a retry send again,
+  but the Board replays the native key and the post-write read verifies the one task, so the receipt links
+  that task rather than a copy. The reservation is not what proves freshness; the key read after the
+  write is.
+- **Assignment is mutable.** The Board lets an owner reassign after filing. A reassignment in the crash
+  window, or between the post and the channel read, makes the committed assignment unprovable, so this
+  slice conflicts instead of linking. An operator must resolve it; there is no silent re-file and no
+  automatic reclaim.
+- **The fixture is not an execution.** No admission, workspace or artifact check stands behind the
+  filed text. A real slice has to bind a verified local obligation and its exact payload.
+- **One task per obligation page.** The "exactly one" evidence reads one page of up to 500 tasks in the
+  channel. A larger channel would need paging before the same claim holds.
+- **A crash is a process exit, not a power loss.** The child process exits after the Board committed,
+  which is the window this slice names; the receipt file's own crash durability is `node:sqlite`'s WAL.
+- **Single process, two reconcilers; not two processes.** The reservation registry coordinates handles
+  in one process. A second *process* sees a durable `filing` marker as interrupted and repairs by
+  reading; nothing treats age or timeout as proof that the other writer is dead.
+- **The receipt file is disposable pilot state.** A file written by an earlier revision must be
+  recreated rather than migrated.
+
 ## Principal → actor mapping, and eligibility
 
 - A bearer token is verified by the host verifier and becomes `{ id: 'pilot:user:<name>', kind:
@@ -343,5 +462,7 @@ backend or a new protocol.
 | `conformance.mjs` | Both kit runs, group/skip/failure summary, optional JSON reports |
 | `completion-receipts.mjs` | The #100 slice's narrow helper: durable completion receipts, stable operation identity, `reconcile()` |
 | `recovery.mjs` | The opt-in lost-completion-acknowledgement fault-injection run, with `--json` and `--keep` |
+| `filing-receipts.mjs` | The #100 filing slice's narrow helper: durable filing receipts, the qualified native key, `reconcileFiling()` |
+| `filing-recovery.mjs` | The opt-in filing-to-linking fault-injection run, including a real separate-process crash, with `--json` and `--keep` |
 | `test/board-completion-receipts.test.mjs` | The helper's deterministic guard cases: one write under competing settlements, two handles on one file, and the post-write checks. Part of `npm run check` |
 | `package.json`, `package-lock.json` | `@vercel/board` `0.75.0`, exact and independently locked |
