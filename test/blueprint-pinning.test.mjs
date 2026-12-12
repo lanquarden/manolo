@@ -94,13 +94,17 @@ test('a create_task replay answers its committed receipt after the Blueprint has
   assert.deepEqual([pod.row(created.id).blueprint_id, pod.row(created.id).blueprint_revision], ['worker', worker.revision]);
 
   // The Blueprint is gone before the acknowledgement is repeated - a publish that dropped it, or a profile the catalog no
-  // longer serves. The replay is the same operation, so it answers what the ledger committed instead of resolving again.
+  // longer serves - and the ledger restart is a new handle and a new Task module. The replay is the same operation, so it
+  // answers what the ledger committed, byte for byte, instead of resolving again.
   catalog = new Map();
-  const replay = JSON.parse((await tool.execute({ ...args }, api, {})).output[0].text);
+  pod.restart();
+  const replayedTool = pod.tasks.orchestrator.tools.find(entry => entry.name === 'create_task');
+  const replay = JSON.parse((await replayedTool.execute({ ...args }, api, {})).output[0].text);
   assert.equal(replay.id, created.id);
+  assert.deepEqual(replay, created, 'a replay answers the exact receipt the create committed, across a restart');
   assert.equal(pod.store.list(pod.scope).length, 1, 'a replay never writes a second Task');
   // A different call is still a new operation, and it fails closed on the Blueprint that is no longer there.
-  await assert.rejects(() => tool.execute({ ...args }, { ...api, taskId: 'create-call-2' }, {}), /Unknown work blueprint/);
+  await assert.rejects(() => replayedTool.execute({ ...args }, { ...api, taskId: 'create-call-2' }, {}), /Unknown work blueprint/);
   assert.equal(pod.store.list(pod.scope).length, 1);
 });
 
@@ -304,6 +308,10 @@ test('create_task requires the exact requested Blueprint revision and refuses wi
   assert.deepEqual([stale.body.blueprint, stale.body.requestedRevision, stale.body.availableRevision], ['general', v1.revision, v2.revision]);
   assert.doesNotMatch(stale.error.message, /Version (one|two) instructions/);
   assert.match(stale.error.message, new RegExp(`blueprintRevision ${v2.revision}`));
+  // The remedy is the exact catalog revision or an authorized change, never dropping or swapping a required one.
+  assert.match(stale.error.message, /exact catalog revision/);
+  assert.match(stale.error.message, /explicitly authorized change/);
+  assert.doesNotMatch(stale.error.message, /omit blueprintRevision|pin whatever this worker serves/);
   assert.equal(pod.store.list('scope').length, 1, 'a refused create writes no Task');
 
   // The same revision under the wrong id is the same refusal: the pair is what is checked, not the revision alone.
@@ -463,7 +471,7 @@ test('two Tasks under different Blueprints keep one agent identity and their own
 });
 
 test('the create answer separates the catalog revision from the resolved snapshot digest, and only the catalog revision round-trips', async t => {
-  const { source, models } = await pinningSource(t);
+  const { source, files, models } = await pinningSource(t);
   const v1 = source.current().blueprints.get('general');
   const pod = await createTaskPod(t, {
     blueprints: () => source.current().blueprints,
@@ -507,12 +515,79 @@ test('the create answer separates the catalog revision from the resolved snapsho
   assert.notEqual(unpinned.blueprint.revision, unpinned.blueprint.catalogRevision);
   assert.equal(verifyBlueprintSnapshot(unpinnedSnapshot).revision, pod.row(unpinned.id).blueprint_revision);
 
+  // The answer's second hash is metadata of the committed receipt, not a decoration applied after the write. Publishing an
+  // incompatible bundle moves the catalog on, and a restart replaces the ledger handle and the Task module: the replay is
+  // still the identical answer, and it writes no third Task.
+  source.publish({ revision: source.activeRevision(), files: publishedBundleFiles(files) });
+  pod.restart();
+  const replayTool = pod.tasks.orchestrator.tools.find(entry => entry.name === 'create_task');
+  const replayed = JSON.parse((await replayTool.execute(
+    { title: 'requested', task: 'do the work', blueprint: 'general', blueprintRevision: v1.revision }, api('rt-1'), {},
+  )).output[0].text);
+  assert.deepEqual(replayed, pinned, 'a replay answers the receipt the create committed, including catalogRevision');
+  assert.equal(pod.store.list('scope').length, 3, 'a replay never writes a fourth Task');
+
   // Older snapshots (no optional field) and tampered ones are still judged by the same rule.
   const older = sealBlueprintSnapshot({ ...blueprintSnapshot(v1), catalogRevision: undefined });
   assert.throws(() => verifyBlueprintSnapshot(older), /Invalid Blueprint snapshot/);
   const sealed = sealBlueprintSnapshot({ ...blueprintSnapshot(v1), catalogRevision: v1.revision });
   assert.equal(verifyBlueprintSnapshot(sealed).catalogRevision, v1.revision);
   assert.throws(() => verifyBlueprintSnapshot({ ...sealed, catalogRevision: '0'.repeat(64) }), /revision does not match/);
+});
+
+// A filesystem failure while reading the worker's own catalog is an operator fact, never a model-visible one. It must not
+// travel through merely because it carries an error `code`: `EACCES`, `ENOTDIR` and `ENOENT` are exactly that, and their
+// messages name the volume. Each is refused with the stable code, writes nothing, and echoes no path.
+test('a filesystem failure while reading a catalog is refused safely and never echoed', async t => {
+  const { source, models } = await pinningSource(t);
+  const v1 = source.current().blueprints.get('general');
+  const hidden = '/synthetic-private/blueprints/active.json';
+  const fsError = code => Object.assign(new Error(`${code}: permission denied, open '${hidden}'`), {
+    code, errno: -13, syscall: 'open', path: hidden,
+  });
+  // Readers that fail the way a volume does. The catalog is read per call, as the worker passes it, so one fault can be
+  // switched on for a single call and off for the next.
+  let blueprintFault;
+  let profileFault;
+  const pod = await createTaskPod(t, {
+    blueprints: () => {
+      if (blueprintFault) throw fsError(blueprintFault);
+      return source.current().blueprints;
+    },
+    profiles: () => {
+      if (profileFault) throw fsError(profileFault);
+      return source.current().profiles;
+    },
+    models,
+    blueprintReason: id => source.unavailableReason(id),
+  });
+  const { tool, api } = createTaskTool(pod, ['fs-1', 'fs-2', 'fs-3', 'fs-4', 'fs-5']);
+  const refused = async (callId, args) => {
+    try { await tool.execute(args, api(callId), {}); }
+    catch (error) {
+      const body = JSON.parse(error.message);
+      assert.equal(body.code, 'blueprint_catalog_unavailable');
+      assert.doesNotMatch(error.message, /synthetic-private|\/blueprints\/|permission denied|EACCES|ENOTDIR|ENOENT/);
+      assert.equal(pod.store.list('scope').length, 0, 'a refused catalog read writes no Task');
+      return body;
+    }
+    assert.fail('the create was expected to be refused');
+  };
+  for (const [index, code] of ['EACCES', 'ENOTDIR', 'ENOENT'].entries()) {
+    blueprintFault = code;
+    await refused(`fs-${index + 1}`, { title: `fault ${code}`, task: 'do the work', blueprint: 'general', blueprintRevision: v1.revision });
+  }
+  // The profile catalog is the same boundary and gets the same answer.
+  blueprintFault = undefined;
+  profileFault = 'EACCES';
+  await refused('fs-4', { title: 'profile fault', task: 'do the work', blueprint: 'general', profile: 'deep' });
+  // The refusal is not sticky and never substitutes: once the catalog is readable, the same exact pin is admitted.
+  profileFault = undefined;
+  const created = JSON.parse((await tool.execute(
+    { title: 'healthy', task: 'do the work', blueprint: 'general', blueprintRevision: v1.revision }, api('fs-5'), {},
+  )).output[0].text);
+  assert.equal(created.blueprint.catalogRevision, v1.revision);
+  assert.equal(pod.store.list('scope').length, 1);
 });
 
 // The real Pi boundary: the harness repairs and validates a model's arguments before execute(), so these cases go through a
@@ -577,6 +652,9 @@ test('the Pi boundary refuses a null or wrongly shaped pin and never echoes it, 
   const nil = await runOuter(inner({ blueprintRevision: null }));
   assert.equal(nil.status, 'error');
   assert.match(nil.output, /"code":"invalid_blueprint_revision"/);
+  // The refusal asks for the exact revision; it never suggests dropping or swapping the one the caller required.
+  assert.match(nil.output, /exact catalog revision/);
+  assert.doesNotMatch(nil.output, /omit blueprintRevision|pin whatever this worker serves/);
   assert.deepEqual(children(), []);
 
   // A wrong-shaped or oversized value is refused before the schema can echo the call's whole private argument object.

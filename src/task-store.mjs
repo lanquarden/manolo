@@ -1457,7 +1457,8 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
 
     // `parentSessionId` is the session this Task was created from - the owner's Conversation, or a parent Task's own Pi
     // conversation. `parentExecution` is internal: the runtime passes it, the model never does, and the ledger verifies it
-    // against the parent row rather than believing it. Everything a child would inherit is then taken from that row.
+    // against the parent row rather than believing it. `blueprint.catalogRevision` is optional answer metadata: it records
+    // the catalog revision the create validated, and only ever decorates the view this call commits as its receipt.
     create({ owner, agent, scope, originTurnId, title, input, blueprint, blueprintSnapshot, profile, review,
       requiresPr = false, finishRequired = true, notBefore = 0, key, now = Date.now(), parentSessionId, parentExecution }) {
       // A refused review is still a decision the ledger should be able to show, and the refusal itself rolls back the
@@ -1585,6 +1586,14 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
               `A deliberate re-review of ${identity.commit} was created as Task ${id}, superseding Task ${rereviewOf}.`, createdAt);
           }
           const view = taskView(row.get(id), now);
+          // A create may report the catalog revision it validated beside the resolved snapshot digest. It is not a column:
+          // the row already carries that revision inside its sealed snapshot, so this is answer metadata, and it is added
+          // to the view *before* the receipt is remembered. A replay then answers the identical answer - the value cannot
+          // drift after publication - and no schema migration is owed. A caller that passes none, including every legacy
+          // path, keeps the pre-existing view and receipt byte for byte.
+          if (blueprint?.catalogRevision !== undefined && view.blueprint !== undefined) {
+            view.blueprint.catalogRevision = blueprint.catalogRevision;
+          }
           // A new Task is a visible change of the owner's list and counts, whether it is a root or a child. `create` is the
           // only place a row appears, so it is the only place this topic moves on creation - a replayed operation key returned
           // above and bumps nothing.

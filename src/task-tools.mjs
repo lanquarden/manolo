@@ -410,13 +410,19 @@ export function installTasks(registry, {
   }
   // The catalog readers are the worker's own storage. A read that fails - an unreadable local revision, a pointer to bytes
   // this worker cannot load - is a worker fault whose own message names the volume and the offline repair. A model may not be
-  // shown that: the refusal says what the caller can do, names no path, and never substitutes another revision. This module's
-  // own decisions (`reason`) and pin refusals (`code`) travel unchanged.
+  // shown that: the refusal says what the caller can do, names no path, and never substitutes another revision. Only a
+  // refusal this module itself produced travels unchanged, and both sets are explicit: a filesystem failure carries a
+  // `code` too (`EACCES`, `ENOTDIR`, `ENOENT`), so "any coded error" would carry the leak straight through.
+  const SAFE_CATALOG_CODES = new Set([
+    'blueprint_catalog_unavailable', 'invalid_blueprint_revision',
+    'blueprint_revision_requires_blueprint', 'blueprint_revision_mismatch',
+  ]);
+  const SAFE_CATALOG_REASONS = new Set(['invalid_blueprint', 'unknown_blueprint']);
   function catalogRead(read) {
     try {
       return read();
     } catch (error) {
-      if (error?.reason !== undefined || error?.code !== undefined) throw error;
+      if (SAFE_CATALOG_CODES.has(error?.code) || SAFE_CATALOG_REASONS.has(error?.reason)) throw error;
       throw createRefusal('blueprint_catalog_unavailable', 409, 'This worker cannot read its Blueprint catalog right now, so no Task was created. Retry after the worker is healthy; nothing was substituted and no revision was changed.');
     }
   }
@@ -427,23 +433,24 @@ export function installTasks(registry, {
   function prepareCreateArguments(args) {
     if (args === null || typeof args !== 'object' || Array.isArray(args) || !Object.hasOwn(args, 'blueprintRevision')) return args;
     if (typeof args.blueprintRevision !== 'string' || args.blueprintRevision.length > 128) {
-      throw refusedBlueprintPin('invalid_blueprint_revision', 400, 'blueprintRevision must be one 64-character lowercase hexadecimal SHA-256 catalog revision; null, an object, an array, a number, or a value longer than 128 characters is not one. Nothing was created; omit blueprintRevision to pin the revision this worker serves when the Task is created.');
+      throw refusedBlueprintPin('invalid_blueprint_revision', 400, 'blueprintRevision must be one 64-character lowercase hexadecimal SHA-256 catalog revision; null, an object, an array, a number, or a value longer than 128 characters is not one. Nothing was created; name the exact catalog revision of the Blueprint you require, or ask the owner for it, before retrying.');
     }
     return args;
   }
   function selectedForCreate(blueprint, blueprintRevision) {
     if (blueprintRevision === undefined) return catalogRead(() => blueprintFor(blueprint));
     if (typeof blueprintRevision !== 'string' || !BLUEPRINT_REVISION.test(blueprintRevision)) {
-      throw refusedBlueprintPin('invalid_blueprint_revision', 400, 'blueprintRevision must be the 64-character lowercase hexadecimal SHA-256 revision listed for the Blueprint. Nothing was created; omit blueprintRevision to pin the revision this worker serves when the Task is created.');
+      throw refusedBlueprintPin('invalid_blueprint_revision', 400, 'blueprintRevision must be the 64-character lowercase hexadecimal SHA-256 revision listed for the Blueprint. Nothing was created; name the exact catalog revision of the Blueprint you require, or ask the owner for it, before retrying.');
     }
     if (blueprint === undefined) {
-      throw refusedBlueprintPin('blueprint_revision_requires_blueprint', 400, 'blueprintRevision pins one named Blueprint, so pass its blueprint id as well. Nothing was created; omit blueprintRevision to use the default Task.');
+      throw refusedBlueprintPin('blueprint_revision_requires_blueprint', 400, 'blueprintRevision pins one named Blueprint, so pass its blueprint id as well. Nothing was created; ask the owner for the exact catalog revision if you do not know which Blueprint supplies it.');
     }
     const selected = catalogRead(() => blueprintFor(blueprint));
     if (selected.revision !== blueprintRevision) {
       throw refusedBlueprintPin('blueprint_revision_mismatch', 409, [
         `Blueprint “${selected.id}” is at revision ${selected.revision}, not the requested ${blueprintRevision}, so no Task was created and nothing was substituted.`,
-        `Pass blueprintRevision ${selected.revision} to run the revision in force, or omit blueprintRevision to pin whatever this worker serves when the Task is created.`,
+        `To pin the revision in force, pass blueprintRevision ${selected.revision} only if its recipe is the one the work requires.`,
+        'Otherwise ask the owner for the exact catalog revision that supplies the required recipe, or obtain an explicitly authorized change. A required revision is never dropped or swapped for another.',
       ].join(' '), { blueprint: selected.id, requestedRevision: blueprintRevision, availableRevision: selected.revision });
     }
     return selected;
@@ -698,8 +705,12 @@ export function installTasks(registry, {
       const created = createOrRefuseReview({
         owner: turn.owner, agent: cfg.agentId, scope: turn.scope, originTurnId: turn.kind === 'task' ? turn.originTurnId : turn.id,
         title, input: task, notBefore: when,
+        // `catalogRevision` is a fact of this create's own answer, and the ledger records it as part of the committed view
+        // before the receipt is remembered. It stays outside the row's columns: a create that names a catalog revision can
+        // already read that revision from its sealed snapshot, while an unpinned create keeps its pre-existing seal and no
+        // column is added.
         blueprint: snapshot
-          ? { id: snapshot.id, revision: snapshot.revision }
+          ? { id: snapshot.id, revision: snapshot.revision, catalogRevision: selected.revision }
           : selected && { id: selected.id, revision: selected.revision },
         blueprintSnapshot: snapshot,
         profile: pinnedProfile,
@@ -719,12 +730,10 @@ export function installTasks(registry, {
         key,
         now: now(),
       });
-      return toolResult(snapshot
-        // `blueprint.revision` is the resolved snapshot digest; `blueprint.catalogRevision` is the catalog revision this create
-        // validated and the value a later pin must name while it is in force. Both are content hashes of the recipe; neither
-        // discloses the instruction text behind them.
-        ? { ...created, blueprint: { ...created.blueprint, catalogRevision: selected.revision } }
-        : created);
+      // `blueprint.revision` is the resolved snapshot digest; `blueprint.catalogRevision` is the catalog revision this create
+      // validated and the value a later pin must name while it is in force. Both arrived in the committed receipt, so a replay
+      // - after a restart or after the catalog moved on - answers the identical answer instead of losing the second hash.
+      return toolResult(created);
     },
   });
 
