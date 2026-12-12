@@ -33,11 +33,22 @@
 // `published-unattributed`: the exact bytes are there, authorship is not established, and the note says so
 // instead of guessing. A different epoch or different bytes is `superseded`, which never republishes.
 //
+// A publication is a *reservation*, not a flag. The durable `publishing` marker is written together with an
+// opaque reservation token, and every store handle opened on the same receipt file in this process shares one
+// registry of live tokens. Leaving `publishing` is a transaction that re-reads the row and requires the token
+// that reserved it: a competitor's board failure, a competitor's lease refusal or a competitor's proof is
+// refused without writing, so a non-publisher can never release a live attempt. Two overlapping reconcilers
+// therefore still send exactly one write. A marker whose token is not live in this process is an interrupted
+// attempt - a crash - and is repaired by reading only, as before. Nothing here reads a clock to decide that a
+// writer is dead: an old reservation is not a dead one, and a second *process* cannot take over a live one
+// (see the pilot README's limitation).
+
 // Nothing untrusted is stored or returned. Reasons come from the closed vocabulary below, notes are fixed
 // templates whose only interpolated values are validated integers (epochs, counts), and no error message,
 // lease field or Board error code is ever written to a receipt, an attempt row or a caller's output. A
 // thrown message can carry anything, including a secret.
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
 /** Bumped when the canonical input to either identity changes; old receipts then keep their own identity. */
@@ -93,6 +104,7 @@ const NOTES = {
   'attribution-unavailable': () => "the board holds this operation's exact bytes at this operation's epoch, but no readable completion event attributes the write. No write was sent; the receipt records the uncertainty instead of claiming the effect",
   'attribution-ambiguous': () => "this operation's exact bytes appear at its epoch but the completion records do not agree on who wrote them; no write was sent",
   'attribution-conflict': () => "this operation's exact bytes are the authoritative result at its epoch, but the completion attribution names another actor, so this operation claims nothing; no write was sent",
+  'publication-mismatch': () => 'the board answered the publication with a completion of another task, so this operation claims nothing: the attempt is recorded as unverified and nothing more is sent',
   'superseded-foreign-epoch': ({ epoch, taskEpoch }) => `a completion this operation did not publish is authoritative at epoch ${taskEpoch}, while this receipt binds epoch ${epoch}. No write was sent and none will be: identical text is not authorship`,
   'superseded-same-epoch-other-bytes': ({ epoch }) => `a different result settled this operation's epoch ${epoch}. No write was sent and none will be: this operation publishes only its own committed bytes`,
   'task-terminal-not-completed': () => 'the board task has ended in a state no completion of this operation settles; nothing was written',
@@ -110,7 +122,7 @@ const NOTES = {
   'claim-actor-mismatch': () => 'the authoritative claim is held by another actor than this operation; nothing was written',
   'claim-expiry-invalid': () => 'the authoritative claim carries no readable expiry; nothing was written',
   'claim-expired': () => 'the authoritative claim has expired; nothing was written',
-  'publish-in-flight': () => 'another reconcile in this process recorded this publication first; this call sent nothing',
+  'publish-in-flight': () => 'another reconcile holds this receipt\'s publication reservation; this call sent nothing',
   'publication-outcome-unknown': () => 'the publication attempt ended without a usable outcome, so an effect may already be committed. This receipt records the unknown outcome and sends nothing more; the next reconcile reads the board before deciding',
   'board-refused': () => 'the board refused the publication; nothing is claimed as published, and a lost claim is not renewed behind this operation\'s back',
   'accepted-unverified': () => 'the board accepted the write but the authoritative read does not confirm this operation\'s bytes and attribution, so the outcome is recorded as unverified rather than assumed',
@@ -151,10 +163,19 @@ export function publishedTextFor(body, operationId) {
 }
 
 /**
+ * Live publication reservations, keyed by the receipt file and then by operation. Two handles opened on the
+ * same file in one process share this registry, so neither can mistake the other's live attempt for a
+ * crashed one. It is deliberately not a cross-process lock: the durable marker carries no clock reading and
+ * nothing here infers death from elapsed time.
+ */
+const liveReservations = new Map()
+
+/**
  * Opens the receipt store at `file` - its own SQLite file, never the Board's `local.db` and never the
  * Task ledger's `harness.sqlite`. Every write is one transaction, so a receipt exists either fully or not
  * at all; a caller never touches the handle. The file is pilot state: a previous revision's file must be
- * recreated rather than migrated, because its state set did not include `publishing`.
+ * recreated rather than migrated, because its state set did not include `publishing` and its rows carry no
+ * publication reservation.
  */
 export function openCompletionReceipts(file) {
   const db = new DatabaseSync(file)
@@ -174,6 +195,7 @@ export function openCompletionReceipts(file) {
     state TEXT NOT NULL CHECK (state IN ('prepared','publishing','published','published-unattributed','superseded','unresolved')),
     reason TEXT,
     note TEXT,
+    reserve TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   )`)
@@ -197,17 +219,28 @@ export function openCompletionReceipts(file) {
   const insertOperation = db.prepare(`INSERT INTO completion_operations(operation_id, board, task_id, epoch, actor, submission,
     result_commitment, result_body, published_text, state, reason, note, created_at, updated_at)
     VALUES(?,?,?,?,?,?,?,?,?,'prepared','prepared',NULL,?,?)`)
-  const updateState = db.prepare('UPDATE completion_operations SET state=?, reason=?, note=?, updated_at=? WHERE operation_id=?')
-  const claimPublication = db.prepare(`UPDATE completion_operations SET state='publishing', reason='publishing', note=?, updated_at=?
+  const updateState = db.prepare('UPDATE completion_operations SET state=?, reason=?, note=?, reserve=NULL, updated_at=? WHERE operation_id=?')
+  const claimPublication = db.prepare(`UPDATE completion_operations SET state='publishing', reason='publishing', note=?, reserve=?, updated_at=?
     WHERE operation_id=? AND state IN ('prepared','unresolved')`)
   const insertAttempt = db.prepare('INSERT INTO completion_attempts(operation_id, kind, outcome, reason, created_at) VALUES(?,?,?,?,?)')
   const selectAttempts = db.prepare('SELECT seq, operation_id, kind, outcome, reason, created_at FROM completion_attempts WHERE operation_id=? ORDER BY seq')
   const selectAll = db.prepare('SELECT * FROM completion_operations ORDER BY created_at, operation_id')
   // The durable `publishing` marker cannot tell "a write is out right now" from "the process that held it
-  // died", so the owner of this store also tracks its own live attempts. A reconcile in this process never
-  // clears another call's reservation; only an unowned marker is an interrupted attempt.
-  const inFlight = new Set()
+  // died", so the handles in this process also track their own live reservations. A reconcile never clears
+  // another call's reservation; only an unowned marker is an interrupted attempt.
+  const key = resolve(file)
+  if (!liveReservations.has(key)) liveReservations.set(key, { tokens: new Map(), handles: 0 })
+  const shared = liveReservations.get(key)
+  shared.handles += 1
+  const live = shared.tokens
+  const owned = new Set()
   let closed = false
+
+  /** Drops this handle's live reservations, as a process exit would. The durable marker stays behind. */
+  const releaseOwned = () => {
+    for (const operationId of owned) live.delete(operationId)
+    owned.clear()
+  }
 
   const attempt = (operationId, kind, outcome, reason, now) => {
     insertAttempt.run(operationId, kind, outcome, String(reason).slice(0, 600), iso(now))
@@ -260,41 +293,66 @@ export function openCompletionReceipts(file) {
       return selectAttempts.all(operationId)
     },
     /**
-     * Durably reserves the one publication attempt for this operation. A second reconciler - concurrent or
-     * after a crash mid-write - finds `publishing` and does not publish; only this CAS may transition out of
-     * `prepared`/`unresolved` into `publishing`.
+     * Durably reserves the one publication attempt for this operation, returning the reservation token (or
+     * `false` when another attempt already holds it). The CAS is the only way into `publishing`, and the
+     * token it returns is the only way back out: a call that does not hold it cannot settle this receipt.
      */
     claimPublication(operationId, { now = Date.now(), note = NOTES['publish-in-flight']() } = {}) {
       return transaction(() => {
-        const result = claimPublication.run(note, iso(now), operationId)
+        const reserve = randomUUID()
+        const result = claimPublication.run(note, reserve, iso(now), operationId)
         if (result.changes !== 1) return false
-        inFlight.add(operationId)
+        live.set(operationId, reserve)
+        owned.add(operationId)
         attempt(operationId, 'publish', 'in-flight', 'publication attempt reserved before sending', now)
-        return true
+        return reserve
       })
     },
-    /** Whether this store's owner is publishing this operation right now, in this process. */
+    /**
+     * Whether a live attempt holds this operation's reservation. The question is asked of the whole receipt
+     * file in this process, not of one handle, so two handles on the same file agree about it.
+     */
     inFlight(operationId) {
-      return inFlight.has(operationId)
+      return live.has(operationId)
     },
-    /** Records a conclusion with a closed reason code and a fixed-template note. Never takes a token. */
-    record(operationId, state, { reason = state, note, kind = 'reconcile', outcome = state, now = Date.now() } = {}) {
+    /**
+     * Records a conclusion with a closed reason code and a fixed-template note. Never takes a claim token.
+     *
+     * `reserve` is the token `claimPublication` returned, held only by the attempt that took it. The check
+     * runs inside the writing transaction against the row as it is now, not as the caller read it earlier:
+     * when the row is `publishing` under a live reservation, a call that cannot present that reservation is
+     * refused by returning `false` and writing nothing. A marker with no live reservation in this process is
+     * an interrupted attempt, and any caller may conclude it - by reading, never by publishing in that call.
+     */
+    record(operationId, state, { reason = state, note, kind = 'reconcile', outcome = state, now = Date.now(), reserve } = {}) {
       if (!RECEIPT_STATES.includes(state)) throw new Error('unknown receipt state')
       if (!Object.hasOwn(NOTES, reason) && reason !== state) throw new Error('unknown reason code')
-      const current = getOperation.get(operationId)
-      if (!current) throw new Error('no such completion operation')
-      if (!ALLOWED[current.state].has(state)) throw new Error('illegal receipt transition')
-      transaction(() => {
+      return transaction(() => {
+        const current = getOperation.get(operationId)
+        if (!current) throw new Error('no such completion operation')
+        if (!ALLOWED[current.state].has(state)) throw new Error('illegal receipt transition')
+        if (current.state === 'publishing') {
+          // Only the attempt that reserved this publication may release it. The reservation's token is the
+          // authority; the live registry says whether anybody is still trying to honour it.
+          const active = live.has(operationId)
+          if (active && (reserve === undefined || reserve !== current.reserve || live.get(operationId) !== current.reserve)) return false
+          if (reserve !== undefined && current.reserve !== null && reserve !== current.reserve) return false
+        }
         updateState.run(state, reason, String(note ?? '').slice(0, 600), iso(now), operationId)
         attempt(operationId, kind, outcome, `${reason}: ${String(note ?? '').slice(0, 500)}`, now)
+        if (state !== 'publishing') {
+          live.delete(operationId)
+          owned.delete(operationId)
+        }
+        return getOperation.get(operationId)
       })
-      if (state !== 'publishing') inFlight.delete(operationId)
-      return getOperation.get(operationId)
     },
     close() {
       if (closed) return
       closed = true
-      inFlight.clear()
+      releaseOwned()
+      shared.handles -= 1
+      if (shared.handles <= 0) liveReservations.delete(key)
       db.close()
     },
   }
@@ -365,6 +423,13 @@ function leaseRefusal(lease, record, task, now) {
  *     authoritative claim that has not expired), and only after a durable CAS reserves the attempt;
  *   - a receipt left `publishing` by a crash is repaired by reading only: it never publishes in the same
  *     call;
+ *   - a conclusion is one transaction over the row as it is *now*. While a live attempt holds this
+ *     operation's reservation, a reconcile that does not hold it writes nothing at all - so a competitor's
+ *     outage, its lease refusal or its proof cannot release the attempt that is still out;
+ *   - a publication is only accepted when the Board's answer names *this* task, and is only `published`
+ *     when the authoritative read and the Board's own attribution agree: a completion event that names
+ *     another actor, or several that disagree, leaves the receipt `unresolved` rather than
+ *     `published-unattributed`;
  *   - a publication whose reply was lost leaves the receipt `unresolved` and the effect unknown: the next
  *     reconcile reads the Board before deciding, which is what makes a lost acknowledgement repairable
  *     without a second effect.
@@ -382,8 +447,23 @@ export async function reconcile(store, operationId, { board, readTask, readEvent
   // all here - not even a read - because settling would clear the reservation and let a third call send a
   // second write while the first is still out.
   if (record.state === 'publishing' && store.inFlight(operationId)) return result('publishing', 'publish-in-flight')
+  // The token a successful CAS returns. Only the attempt that holds it may conclude this receipt.
+  let reserve
   const settle = (state, reason, { kind = 'reconcile', outcome = reason, posted = 0, values = {} } = {}) => {
-    store.record(operationId, state, { reason, note: noteFor(reason, { state, epoch: record.epoch, ...values }), kind, outcome, now })
+    let recorded
+    try {
+      recorded = store.record(operationId, state, { reason, note: noteFor(reason, { state, epoch: record.epoch, ...values }), kind, outcome, now, reserve })
+    } catch (error) {
+      // This call read the receipt before another reconcile settled it. Settling is monotone, so the only
+      // honest answer is the one the receipt already holds; anything else is a real illegal transition and
+      // is rethrown.
+      const current = store.read(operationId)
+      if (current && SETTLED.has(current.state)) return result(current.state, 'settled')
+      throw error
+    }
+    // Refused: a live publication owns the receipt, so this call's conclusion - a competing refusal, an
+    // outage or a proof - was not written and nothing is released.
+    if (recorded === false) return result('publishing', 'publish-in-flight')
     return result(state, reason, posted, values)
   }
 
@@ -430,7 +510,8 @@ export async function reconcile(store, operationId, { board, readTask, readEvent
   }
 
   // The durable CAS: concurrent or re-entered reconcilers cannot both send the one publication.
-  if (!store.claimPublication(operationId, { now })) return result('publishing', 'publish-in-flight')
+  reserve = store.claimPublication(operationId, { now })
+  if (!reserve) return result('publishing', 'publish-in-flight')
 
   let answer
   try {
@@ -438,7 +519,13 @@ export async function reconcile(store, operationId, { board, readTask, readEvent
   } catch {
     return settle('unresolved', 'publication-outcome-unknown', { kind: 'publish', outcome: 'unknown', posted: 1 })
   }
-  const accepted = answer && answer.status >= 200 && answer.status < 300 && answer.json?.task?.task?.state === 'completed'
+  // An accepted answer has to be *this* task's completion: an answer about another task says nothing about
+  // this operation, so it is not treated as a refusal and not treated as a publication either.
+  const answered = Boolean(answer) && answer.status >= 200 && answer.status < 300
+  if (answered && answer.json?.task?.task?.id !== undefined && String(answer.json.task.task.id) !== String(record.task_id)) {
+    return settle('unresolved', 'publication-mismatch', { kind: 'publish', outcome: 'unverified', posted: 1 })
+  }
+  const accepted = answered && answer.json?.task?.task?.state === 'completed'
   if (!accepted) return settle('unresolved', 'board-refused', { kind: 'publish', outcome: 'refused', posted: 1 })
   // The write was accepted, but a receipt is only proof after the authoritative read and the board's own
   // attribution agree - the same rule the lost-acknowledgement path uses.
@@ -448,10 +535,13 @@ export async function reconcile(store, operationId, { board, readTask, readEvent
   } catch {
     return settle('unresolved', 'accepted-unverified', { kind: 'publish', outcome: 'unverified', posted: 1 })
   }
-  if (after?.state !== 'completed' || after?.epoch !== record.epoch || after?.result !== record.published_text) {
+  if (String(after?.id) !== record.task_id || after?.state !== 'completed' || after?.epoch !== record.epoch || after?.result !== record.published_text) {
     return settle('unresolved', 'accepted-unverified', { kind: 'publish', outcome: 'unverified', posted: 1 })
   }
   const attribution = await attributionOf(readEvents, { taskId: record.task_id, epoch: record.epoch, publishedText: record.published_text, actor: record.actor })
   if (attribution === 'ours') return settle('published', 'proved-by-read', { kind: 'publish', outcome: 'published', posted: 1 })
-  return settle('published-unattributed', 'attribution-unavailable', { kind: 'publish', outcome: 'published-unattributed', posted: 1 })
+  if (attribution === 'unavailable') return settle('published-unattributed', 'attribution-unavailable', { kind: 'publish', outcome: 'published-unattributed', posted: 1 })
+  // A completion event naming another actor contradicts this operation's own accepted write. That is
+  // unresolved, not published: the visible bytes match, authorship does not.
+  return settle('unresolved', attribution === 'ambiguous' ? 'attribution-ambiguous' : 'attribution-conflict', { kind: 'publish', outcome: 'uncertain', posted: 1 })
 }

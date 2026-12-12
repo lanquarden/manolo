@@ -137,6 +137,15 @@ A publication therefore requires all of the following, and a refusal in any of t
 - a **durable CAS** reserves the one attempt first, so a concurrent or re-entrant reconcile finds it
   reserved and writes nothing.
 
+The reservation is a **token, not a flag**. `claimPublication` writes a `publishing` marker together with
+an opaque reservation token and returns it to the caller that will publish; leaving `publishing` is one
+transaction that re-reads the row as it is now and requires that token. So a second reconcile cannot
+settle a receipt an attempt is still writing — not on its own lease refusal, not on a Board outage, and
+not on proof it read while the write was out — and it returns `publish-in-flight` instead. Every handle
+opened on the same receipt file in one process shares that live-reservation registry, so two handles
+behave like two calls rather than like two strangers. Only the attempt that took the reservation
+releases it.
+
 Reasons and notes are a **closed vocabulary**: a fixed template per reason, interpolating only validated
 integers and the helper's own state names. A thrown message, a Board error code, a lease field or a
 reader's failure is never stored, returned or logged — a thrown string can carry a secret. The store
@@ -147,6 +156,13 @@ Receipt states are monotone: `prepared` and `unresolved` may enter `publishing`,
 conclude, and a settled receipt never moves again. `publishing` is written durably *before* the write is
 sent, so a crash mid-publication is visible. A receipt left `publishing` by a crash is repaired by
 reading only, and never publishes in the same call.
+
+A publication is also only **accepted when the Board's answer names this task**: an accepted answer about
+another task is `unresolved`/`publication-mismatch`, and the read that follows it must be this task's
+completed result with these exact bytes, or the outcome stays `unresolved`/`accepted-unverified`. When
+the write is accepted and the bytes match but the Board's completion event names **another actor** — or
+several events disagree — the receipt stays `unresolved` (`attribution-conflict`, `attribution-ambiguous`)
+rather than `published-unattributed`: a contradictory record is not the documented absence of one.
 
 ### Why text is not authorship
 
@@ -181,6 +197,20 @@ stream, so "one effect" is an observation rather than a claim.
 | Interrupted publication, then a re-entrant reconcile | the durable `publishing` marker survives a cold restart: the first reconcile repairs by read only (**0** POSTs), the next publishes once; a reconcile that arrives while an attempt is live returns `publish-in-flight` without a single read or write, and the two overlapping calls produce exactly **1** write and **1** completion |
 | Monotonicity | a published receipt refuses to regress to an earlier state, and a settled receipt is not re-read or re-written |
 
+### Deterministic guard cases
+
+`test/board-completion-receipts.test.mjs` runs in `npm run check` and needs neither a Board nor a clock.
+Every interleaving is decided by an explicit gate, so each case is the same on every run:
+
+| Case | What it settles |
+| --- | --- |
+| A competitor settles a receipt an attempt is still writing | the reproduction of the duplicate: one competitor's lease refusal once cleared a live reservation and a third call sent a **second** write. Now the refusal, the competitor's Board outage and the competitor's proof are all refused (`publish-in-flight`), the durable marker and its reservation survive, and the case ends with **1** write |
+| Two independent handles on one receipt file | the second handle sees the live reservation rather than a crash, cannot publish, cannot settle it through `record`, and writes nothing; after the publisher concludes it reads `settled` |
+| An interrupted attempt, a century later | the marker is repaired by reading (`interrupted-publication`, **0** writes) and the next reconcile publishes once — the same answer at any `now`, because no elapsed time is treated as proof of death |
+| A publication answered for another task | `publication-mismatch` and `unresolved`, never `published`; an authoritative read of another task is `accepted-unverified` |
+| A completion event naming another actor, or two that disagree | `attribution-conflict` / `attribution-ambiguous` and `unresolved`; no readable attribution at all is still `published-unattributed` |
+| A settle that loses the race to a settled receipt | reports the settled state instead of throwing an illegal-transition error |
+
 Observed total for the run: **79 checks passed, 0 failed, 9 completion POSTs, 67 POSTs**. Eight of the
 nine completion POSTs are effects; the ninth is the deliberately refused stale write the fence rejects.
 The helper's own `posted` count is an attempt count, not a measurement — one attempt in the guard cases
@@ -206,12 +236,15 @@ comes from the client counter and every claim about "one effect" from the Board'
   choices are to leave the Board's state as authority or to publish under the original claim through the
   explicit transfer (#54). Re-claiming and re-using the old operation is exactly the stale write this
   slice refuses.
-- **Single process, two reconcilers.** The durable marker and the store's own in-memory attempt owner
-  coordinate reconcilers inside one process. Two *processes* sharing one receipt file are not
-  coordinated: the second sees the durable marker as interrupted and repairs by reading, which is safe
-  but is an untested arc.
-- **The receipt file is disposable pilot state.** Its state set now includes `publishing`, so a file
-  written by the previous revision must be recreated rather than migrated.
+- **Single process, two reconcilers; not two processes.** The durable marker, its reservation token and
+  the store's per-file live-reservation registry coordinate reconcilers inside one process, including
+  several handles on the same file. Two *processes* sharing one receipt file are still not coordinated:
+  the second sees the durable marker as interrupted and repairs by reading. That repair is safe for the
+  effects (it sends nothing and publishes in a later call), and it is deliberate that no expiry, timeout
+  or age is treated as proof that the other writer is dead — a clock cannot fence a write.
+- **The receipt file is disposable pilot state.** Its state set now includes `publishing` and its rows
+  carry a publication reservation, so a file written by the previous revision must be recreated rather
+  than migrated.
 - **Not exercised:** a real process kill (both crash cases are a store and client restart in one
   process), renewal scheduling, Board Inbox delivery, the #89 projection, multi-worker arcs and any
   workspace view. `local()` is single-process SQLite, so "durable" here means one file on one volume.
@@ -310,4 +343,5 @@ backend or a new protocol.
 | `conformance.mjs` | Both kit runs, group/skip/failure summary, optional JSON reports |
 | `completion-receipts.mjs` | The #100 slice's narrow helper: durable completion receipts, stable operation identity, `reconcile()` |
 | `recovery.mjs` | The opt-in lost-completion-acknowledgement fault-injection run, with `--json` and `--keep` |
+| `test/board-completion-receipts.test.mjs` | The helper's deterministic guard cases: one write under competing settlements, two handles on one file, and the post-write checks. Part of `npm run check` |
 | `package.json`, `package-lock.json` | `@vercel/board` `0.75.0`, exact and independently locked |
