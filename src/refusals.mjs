@@ -265,7 +265,11 @@ export const REFUSAL_PRODUCERS = Object.freeze({
   }),
   // The two post-yield denials that are not a payload call. `post_inbox.yield` is absent on purpose: it is still output-only.
   report_progress: Object.freeze({ [REFUSAL_DIAGNOSTIC]: Object.freeze(['report_progress.yield']) }),
-  finish: Object.freeze({ [REFUSAL_DIAGNOSTIC]: Object.freeze(['finish.yield']) }),
+  // The yield denial and both structural finish-evidence denials are returned through the same producer path; a refused
+  // finish is still recorded as `finish_rejected` and never as an accepted finish.
+  finish: Object.freeze({
+    [REFUSAL_DIAGNOSTIC]: Object.freeze(['finish.yield', 'finish.evidence', 'finish.pull_request']),
+  }),
 });
 
 const producerRules = tool => typeof tool === 'string' && Object.hasOwn(REFUSAL_PRODUCERS, tool) ? REFUSAL_PRODUCERS[tool] : undefined;

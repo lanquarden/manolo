@@ -89,4 +89,18 @@ test('pull-request evidence is structural, canonical, and bound to one commit an
     destination: { owner: 'lanquarden', repo: 'manolo' } }), /must target lanquarden\/manolo/);
   assert.throws(() => validatePullRequestEvidence({ url: 'https://github.com/lanquarden/manolo/pull/1', commit: 'not-a-sha' }),
     /accepted commit/);
+
+  // A structural failure carries a stable code beside the unchanged sentence, so the finish boundary can name the fault
+  // without forwarding a sentence that names the destination's owner or repository.
+  const codeOf = run => { try { run(); } catch (error) { return error.code; } };
+  assert.equal(codeOf(() => validatePullRequestEvidence({ commit })), 'pull_request_url_required');
+  assert.equal(codeOf(() => validatePullRequestEvidence({ url: `https://github.com/lanquarden/manolo/pull/1${' '.repeat(2040)}`, commit })),
+    'pull_request_url_required');
+  assert.equal(codeOf(() => validatePullRequestEvidence({ url: 'https://github.com/./../pull/1', commit })), 'pull_request_url_shape');
+  assert.equal(codeOf(() => validatePullRequestEvidence({ url: 'https://github.com/lanquarden/manolo/pull/1', commit: 'not-a-sha' })),
+    'pull_request_commit_required');
+  assert.equal(codeOf(() => validatePullRequestEvidence({ url: 'https://github.com/lanquarden/manolo/pull/1', commit: other, expectedCommit: commit })),
+    'pull_request_commit_mismatch');
+  assert.equal(codeOf(() => validatePullRequestEvidence({ url: 'https://github.com/lanquarden/other/pull/1', commit,
+    destination: { owner: 'lanquarden', repo: 'manolo' } })), 'pull_request_destination_mismatch');
 });

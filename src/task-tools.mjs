@@ -1620,6 +1620,72 @@ export function installTasks(registry, {
     },
   });
 
+  // The finish evidence boundaries, in the one contract of `src/refusals.mjs`. The workspace check's own sentence can name
+  // a file in this Task's worktree, the handoff remote - a configured GitHub URL or a local operator path - and the
+  // pull-request validator's sentence names the destination's owner and repository. A refusal is read by a model and
+  // retained in the owner's Task detail, so none of that text travels: the stable code this boundary already used is the
+  // fact, the sentence below is code-owned, and `observed` publishes a measured token (the evidence code, the URL's shape
+  // and length) rather than a copy of the caller's URL or a path. `src/github-policy.mjs` still decides which URL and exact
+  // commit are accepted, and the Git check still decides which workspace evidence passes; only their refusing sentence
+  // stops travelling.
+  const FINISH_EVIDENCE = new Map([
+    ['dirty_worktree', 'The worktree has uncommitted or untracked work. Commit or remove it, then call finish again.'],
+    ['ignored_worktree_files', 'The worktree has ignored files that finish does not delete. Move or remove what you no longer need, then call finish again.'],
+    ['handoff_required', 'This Task has commits beyond its recorded base but no configured handoff remote. Push the exact commit to a configured handoff remote on this Task’s branch, then call finish again.'],
+    ['handoff_missing', 'This Task’s branch is not on the configured handoff remote. Push the exact handed-off commit to that remote, then call finish again.'],
+    ['handoff_mismatch', 'The configured handoff branch does not point at this Task’s exact commit. Push the exact commit, then call finish again.'],
+  ]);
+  // The only codes this boundary may publish. The Git layer names these itself when it refuses or throws; a value outside
+  // the set - a future call's error, a remote's text, an injected fault that happens to look like a code - is masked to the
+  // one generic code rather than echoed, because a regex-valid string is not evidence that this boundary decided anything.
+  const FINISH_EVIDENCE_CODES = new Set([
+    ...FINISH_EVIDENCE.keys(), 'worktree_missing', 'invalid_task_git_state', 'invalid_branch', 'git_failed',
+  ]);
+  const evidenceRefusal = code => {
+    const evidence = FINISH_EVIDENCE_CODES.has(code) ? code : 'workspace_check_failed';
+    const sentence = FINISH_EVIDENCE.get(evidence)
+      ?? 'The Task workspace could not be checked. Resolve the workspace problem, then call finish again.';
+    return refusal({
+      code: evidence, rule: 'finish.evidence', parameters: [],
+      faults: [{ code: evidence, error: sentence }],
+      observed: { evidence }, passes: ['summary'], actions: [{ type: 'retry' }], error: sentence,
+    });
+  };
+
+  // A measure of the caller's argument, never the argument: a URL can name another owner's repository, and the length is
+  // what a malformed or oversized value can be told about without quoting it.
+  const pullRequestShape = url => (typeof url === 'string'
+    ? { pullRequestUrlShape: 'string', pullRequestUrlLength: url.length }
+    : { pullRequestUrlShape: url === undefined || url === null ? 'missing' : typeof url });
+  const PULL_REQUEST_FAULTS = new Map([
+    ['pull_request_url_required', 'A pull-request URL is required.'],
+    ['pull_request_url_shape', 'A pull-request URL must be a canonical https://github.com/<owner>/<repository>/pull/<number> URL.'],
+    ['pull_request_commit_required', 'The pull request must be bound to this Task’s exact handed-off commit.'],
+    ['pull_request_commit_mismatch', 'The pull request must be bound to this Task’s exact handed-off commit.'],
+    ['pull_request_destination_mismatch', 'The pull request must be in the repository this Task was configured to hand off to.'],
+  ]);
+  const pullRequestRefusal = (error, url) => {
+    const fault = PULL_REQUEST_FAULTS.has(error?.code) ? error.code : 'pull_request_evidence_invalid';
+    const sentence = PULL_REQUEST_FAULTS.get(fault) ?? 'The pull request is not evidence this Task can verify.';
+    return refusal({
+      code: 'pull_request_required', rule: 'finish.pull_request', parameters: ['pullRequestUrl'],
+      faults: [{ parameter: 'pullRequestUrl', code: fault, error: sentence }],
+      observed: pullRequestShape(url), passes: ['summary'],
+      actions: [{ type: 'retry', parameters: ['pullRequestUrl'] }],
+      error: `This Task requires the URL of an existing pull request bound to its handed-off commit. ${sentence} Call finish again with that pull request's URL.`,
+    });
+  };
+  // The requirement with no commit at all is not a URL the caller can correct: no parameter of this call can supply the
+  // missing evidence, so no action is offered and nothing suggests that trying the same call again would find one.
+  const pullRequestCommitRefusal = () => {
+    const sentence = 'A pull request must name this Task’s handed-off commit; no commit is available.';
+    return refusal({
+      code: 'pull_request_required', rule: 'finish.pull_request', parameters: [],
+      faults: [{ code: 'commit_missing', error: sentence }],
+      observed: {}, passes: ['summary'], actions: [], error: sentence,
+    });
+  };
+
   const finishTask = defineTool({
     name: 'finish', callers: ['model'], replay: 'safe',
     description: `Complete this Task successfully. Validates the Task workspace read-only, records a replay-stable finish, and ends the Task after this turn. A dirty worktree, an unverified commit, or a required pull request without structured evidence is refused with an actionable error; fix it and call finish again. A Task that reviews another Task's commit states its verdict as ${REVIEW_VERDICTS.join(', ')}: go when the commit is acceptable, go_with_nits when it is acceptable with remarks that need not hold up the merge, no_go when it is not. A review bound to the commit it reviews that states none is recorded as unstated, never guessed; a Task that is not bound to a reviewed commit has no verdict to record, so nothing is recorded for it and its summary is the only record.`,
@@ -1665,7 +1731,7 @@ export function installTasks(registry, {
       // recorded as `finish_rejected` rather than as a Task that never called the tool (`src/task-store.mjs`
       // `FAILURE_CODES`). Only refusals this execution could act on are recorded: a yielded run, a stale execution and a
       // cancelled Task are not this run's finish, so they return their result and write nothing.
-      const refuse = async (value) => {
+      const refuse = async (value, { retained = false } = {}) => {
         try {
           await api.commit(async tx => {
             const record = await tx.doc(TaskExecution, run.taskId, null);
@@ -1684,7 +1750,9 @@ export function installTasks(registry, {
             recordError: boundedPlain(redact(error?.message ?? 'The finish refusal could not be recorded.'), 200),
           }, true);
         }
-        return toolResult(value, true);
+        // A typed structural denial is a producer diagnostic: the model reads the contract once, and the owner's authorized
+        // detail binds the same facts. The record above still makes it `finish_rejected`, exactly as the output-only path did.
+        return retained ? refusalResult(value) : toolResult(value, true);
       };
       if (!summary) return refuse({ error: 'A non-empty finish summary is required.', code: 'empty_summary' });
       if (execution.finishAccepted) return remember({ replay: true, summary: execution.finishSummary ?? summary, evidence: execution.finishEvidence });
@@ -1701,13 +1769,13 @@ export function installTasks(registry, {
         // were part of its evidence still reports them.
         if (taskGit && execution.workspace) check = await taskGit.checkFinish(run.taskId, { review: execution.review });
       } catch (error) {
-        return refuse({ error: error.message ?? 'The Task workspace could not be checked.', code: error.code ?? 'workspace_check_failed' });
+        return refuse(evidenceRefusal(error?.code), { retained: true });
       }
-      if (!check.ok) return refuse({ error: check.message, code: check.code });
+      if (!check.ok) return refuse(evidenceRefusal(check.code), { retained: true });
       const commit = check.commit ?? execution.workspace?.expectedHead;
       let pullRequest;
       if (execution.requiresPullRequest) {
-        if (!commit) return refuse({ error: 'A pull request needs a Task commit; no commit is available.', code: 'pull_request_required' });
+        if (!commit) return refuse(pullRequestCommitRefusal(), { retained: true });
         try {
           // Structural evidence only: no GitHub request is made. It must name this Task's exact accepted commit and, when
           // the repository has a GitHub destination, that destination - not an unrelated repository's pull request.
@@ -1717,10 +1785,7 @@ export function installTasks(registry, {
           });
           pullRequest = { url: redact(evidence.url), commit: evidence.commit };
         } catch (error) {
-          return refuse({
-            error: `This Task requires a pull request bound to its handed-off commit. ${error.message} Open it, then call finish again.`,
-            code: 'pull_request_required',
-          });
+          return refuse(pullRequestRefusal(error, pullRequestUrl), { retained: true });
         }
       }
       const evidence = {

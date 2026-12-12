@@ -16,9 +16,10 @@ import { refusal, refusalError, refusalOf } from '../src/refusals.mjs';
 import { createTaskPod } from '../fixtures/task-pod-harness.mjs';
 
 // #91: a refusal is an answer the caller can act on. One contract at the model-visible boundaries converted in this slice -
-// create_task's catalog, argument, cooldown, profile and fan-out refusals, and post_inbox's argument and yield refusals -
-// with a stable code, the rule responsible, every safe-to-report fault, the measured or redacted shape of the input, what
-// passed, typed available actions and the unchanged sentence. The cases below are the ones that can silently go wrong:
+// create_task's catalog, argument, cooldown, profile and fan-out refusals, post_inbox's argument, picture-budget and yield
+// refusals, finish's yield and structural-evidence refusals, and the child-wait fences - with a stable code, the rule
+// responsible, every safe-to-report fault, the measured or redacted shape of the input, what passed, typed available
+// actions and the unchanged sentence. The cases below are the ones that can silently go wrong:
 //
 //   * the contract is closed and parseable, and its facts are primitives rather than a copy of the request;
 //   * a real Pi harness reports every safe fault of one call at once, opens nothing, echoes nothing, and does not turn the
@@ -31,7 +32,9 @@ import { createTaskPod } from '../fixtures/task-pod-harness.mjs';
 //     call - a private brief included - into the tool result and the transcript;
 //   * a park refused for the Task's picture budget is named as a resource bound rather than a malformed body, and each 409
 //     names the ledger fact that refused it instead of merging two causes into one sentence;
-//   * a ledger message at the park is redacted before it can carry a secret.
+//   * a ledger message at the park is redacted before it can carry a secret;
+//   * finish's required-pull-request and workspace-evidence refusals keep their stable code and measured shape while the
+//     URL, its owner, the configured destination and any worktree path stay out of every field.
 
 const durable = name => import(pathToFileURL(join(import.meta.dirname, `../node_modules/@earendil-works/pi-durable/dist/${name}`)));
 const { BACKGROUND_CONTEXT: context } = await import(pathToFileURL(join(import.meta.dirname, '../node_modules/@earendil-works/chord/dist/context/index.js')));
@@ -127,8 +130,10 @@ async function fixtureRuntime() {
 
 // `redact`, `workspaceRoot` and `park` are the seams the Inbox park cases need: the worker's own secret redaction, a Task
 // workspace a body's picture is really read from, and a ledger whose park fails the way an injected fault does. Everything
-// else is the real tool, the real ledger and a real Pi harness.
-async function openHarnessPod(t, { blueprints, redact = text => text, workspaceRoot, park } = {}) {
+// else is the real tool, the real ledger and a real Pi harness. `taskGit` replaces the fixture's read-only workspace with
+// one a finish case can arrange: the fixture check always passes, and a structural failure or a handoff URL is what these
+// cases decide per Task.
+async function openHarnessPod(t, { blueprints, redact = text => text, workspaceRoot, park, taskGit } = {}) {
   const runtime = await fixtureRuntime();
   const registry = createRegistry();
   const opened = openTaskStore(new DatabaseSync(':memory:'));
@@ -141,18 +146,17 @@ async function openHarnessPod(t, { blueprints, redact = text => text, workspaceR
     },
   };
   const workspace = () => ({ kind: 'scratch', path: workspaceRoot?.() ?? '/tmp/task-workspace' });
+  const git = taskGit ?? (workspaceRoot === undefined ? undefined : {
+    workspaceRoot, prepareScratch: async () => workspace(), assertWorkspace: async () => workspace(),
+    checkFinish: async () => ({ ok: true, commit: 'a'.repeat(40), base: 'b'.repeat(40) }),
+    cleanup: async () => ({ removed: false }),
+  });
   const tasks = installTasks(registry, {
     store, cfg: runtime.cfg, model: runtime.model, models: runtime.models, profiles: new Map(),
     redact, now: () => Date.now(),
     scopeOfTurn: () => ({ owner: 'owner', scope: 'scope' }), scopeOfOwner: owner => ({ owner, scope: 'scope' }),
     ...(blueprints !== undefined && { blueprints }),
-    ...(workspaceRoot !== undefined && {
-      taskGit: {
-        workspaceRoot, prepareScratch: async () => workspace(), assertWorkspace: async () => workspace(),
-        checkFinish: async () => ({ ok: true, commit: 'a'.repeat(40), base: 'b'.repeat(40) }),
-        cleanup: async () => ({ removed: false }),
-      },
-    }),
+    ...(git !== undefined && { taskGit: git }),
   });
   const harness = await Harness.open(new MemoryStorage(), {
     models: runtime.models, registry,
@@ -167,14 +171,17 @@ async function openHarnessPod(t, { blueprints, redact = text => text, workspaceR
 const callDirective = args => `fixture-tool:${JSON.stringify({ name: 'post_inbox', args })}`;
 const toolDirective = (name, args) => `fixture-tool:${JSON.stringify({ name, args })}`;
 
-async function startTask(pod, { title, input, tools = TASK_TOOLS, orchestrator = false, prepare, finishRequired = true }) {
+async function startTask(pod, {
+  title, input, tools = TASK_TOOLS, orchestrator = false, prepare, finishRequired = true, requiresPr = false, repository,
+}) {
   const snapshot = sealBlueprintSnapshot({
     id: 'general', role: 'task', description: 'probe', instructions: 'Probe.', tools, files: [],
     ...(orchestrator && { orchestrator: true }),
+    ...(repository !== undefined && { repository }),
   });
   const assignment = pod.store.create({
     owner: 'owner', agent: 'agent', scope: 'scope', originTurnId: 'turn', title, input: prepare ? 'prepare' : input,
-    blueprint: { id: snapshot.id, revision: snapshot.revision }, blueprintSnapshot: snapshot, finishRequired,
+    blueprint: { id: snapshot.id, revision: snapshot.revision }, blueprintSnapshot: snapshot, finishRequired, requiresPr,
   });
   // A case that has to arrange the ledger before the call runs does it here: after the row exists, before dispatch admits
   // this execution, exactly as the pod would have written it.
@@ -974,4 +981,199 @@ test('catalog and profile refusals name a safe rule and never a private path or 
   assert.equal(broken.error.message.includes(hidden), false);
   assert.doesNotMatch(broken.error.message, /EACCES|permission denied/);
   fault = undefined;
+});
+
+// --- finish evidence: the pull-request requirement and the workspace check -------------------------------------------
+//
+// A finish refusal is a tool result, and the Git check's own sentence can name a worktree file, a handoff URL or a local
+// operator path while the pull-request validator's sentence names the destination owner. Both used to travel verbatim into
+// the model's result and the owner's Task detail. These cases hold the contract at the boundary: the stable code the ledger
+// already recorded, a code-owned sentence, and a measured token instead of the URL, owner or path.
+
+const HANDOFF_URL = 'https://github.com/lanquarden/manolo.git';
+const WORKSPACE_SECRET = '/srv/manolo-private/worktrees/secret-checkout';
+const REPOSITORY = { name: 'sample', remote: HANDOFF_URL, base: 'main', handoff: HANDOFF_URL };
+const ACCEPTED_HEAD = 'a'.repeat(40);
+
+// The fixture's read-only workspace, arranged per Task: `checkFinish` is whatever the case is proving, while the rest is the
+// shape dispatch records and the finish path reads. The path and the remote are deliberately sensitive-looking: a refusal
+// that repeats either is a failed assertion below, not a hidden detail.
+const finishTaskGit = checkFinish => ({
+  workspaceRoot: () => WORKSPACE_SECRET,
+  prepare: async () => ({
+    kind: 'worktree', path: WORKSPACE_SECRET, branch: 'task/0123456789abcdef0123456789abcdef',
+    baseSha: 'b'.repeat(40), expectedHead: ACCEPTED_HEAD, handoff: HANDOFF_URL, remote: HANDOFF_URL,
+  }),
+  prepareScratch: async () => ({ kind: 'scratch', path: WORKSPACE_SECRET }),
+  assertWorkspace: async () => ({ kind: 'worktree', path: WORKSPACE_SECRET }),
+  checkFinish,
+  cleanup: async () => ({ removed: false }),
+});
+
+const passingCheck = async () => ({ ok: true, commit: ACCEPTED_HEAD, base: 'b'.repeat(40) });
+const finishRefusals = (seen, needle) => toolResultsFor(seen, 'finish').filter(result => result.isError && result.text.includes(needle));
+
+test('a required pull request is refused as structural evidence without echoing the URL or the destination', { timeout: 60_000 }, async t => {
+  const pod = await openHarnessPod(t, { taskGit: finishTaskGit(passingCheck) });
+  // The URL carries the configured owner but another repository: the refusal must not copy either the caller's text or
+  // the destination's owner/repository, so one string contains all three values it must not echo.
+  const url = 'https://github.com/lanquarden/elsewhere/pull/12';
+  const { id } = await startTask(pod, {
+    title: 'wrong destination',
+    input: toolDirective('finish', { summary: 'The work is done.', pullRequestUrl: url }),
+    requiresPr: true, repository: REPOSITORY,
+  });
+
+  const refused = parseRefusal(await until(
+    () => finishRefusals(pod.seen, 'pull_request_destination_mismatch')[0],
+    'the wrong-destination refusal',
+  ));
+  assert.deepEqual(Object.keys(refused), KEYS);
+  assert.equal(refused.code, 'pull_request_required');
+  assert.equal(refused.rule, 'finish.pull_request');
+  assert.deepEqual(refused.parameters, ['pullRequestUrl']);
+  assert.deepEqual(refused.faults.map(fault => [fault.parameter, fault.code]), [['pullRequestUrl', 'pull_request_destination_mismatch']]);
+  assert.deepEqual(refused.observed, { pullRequestUrlShape: 'string', pullRequestUrlLength: url.length });
+  assert.deepEqual(refused.passes, ['summary']);
+  assert.deepEqual(refused.actions, [{ type: 'retry', parameters: ['pullRequestUrl'] }]);
+  assert.match(refused.error, /^This Task requires the URL of an existing pull request bound to its handed-off commit\./);
+  assert.match(refused.error, /Call finish again with that pull request's URL\.$/);
+  // The refusal asks for evidence of an existing, permitted pull request. It never tells the child to create one or reopen
+  // one, and its one move is a retry of this call.
+  assert.doesNotMatch(refused.error, /\b(create|reopen|re-open|open)\b/i);
+  assert.deepEqual(refused.actions, [{ type: 'retry', parameters: ['pullRequestUrl'] }]);
+  // The caller's URL, the configured destination owner inside it, and the configured repository are in no field.
+  for (const secret of [url, 'lanquarden', 'elsewhere', 'manolo']) {
+    assert.equal(JSON.stringify(refused).includes(secret), false, `the refusal echoes ${secret}`);
+  }
+
+  assert.equal((await terminal(pod.store, id)).status, 'failed', 'a refused finish is not an accepted one');
+  assert.equal(pod.store.meta(id).finishAccepted, false);
+  const execution = await pod.harness.snapshot(TaskExecutionProbe, id, context);
+  assert.equal(execution.finishRejected?.code, 'pull_request_required', 'the stable code is what the execution records');
+  assert.equal(pod.store.meta(id).failureCode, 'finish_rejected', 'the corrective accounting is unchanged');
+});
+
+test('an invalid or absent pull-request URL is measured and never quoted', { timeout: 60_000 }, async t => {
+  const pod = await openHarnessPod(t, { taskGit: finishTaskGit(passingCheck) });
+  const malformed = 'https://github.com/./../pull/1';
+  const first = await startTask(pod, {
+    title: 'malformed url', input: toolDirective('finish', { summary: 'Done.', pullRequestUrl: malformed }),
+    requiresPr: true, repository: REPOSITORY,
+  });
+  const shape = parseRefusal(await until(
+    () => finishRefusals(pod.seen, 'pull_request_url_shape')[0],
+    'the malformed-URL refusal',
+  ));
+  assert.equal(shape.code, 'pull_request_required');
+  assert.deepEqual(shape.observed, { pullRequestUrlShape: 'string', pullRequestUrlLength: malformed.length });
+  assert.deepEqual(shape.actions, [{ type: 'retry', parameters: ['pullRequestUrl'] }]);
+  assert.deepEqual(shape.faults.map(fault => [fault.parameter, fault.code]), [['pullRequestUrl', 'pull_request_url_shape']]);
+  assert.equal(JSON.stringify(shape).includes(malformed), false);
+  await terminal(pod.store, first.id);
+
+  // The call the schema admits without an argument is the fault the retry can fix: the requirement names the missing URL,
+  // publishes its absent shape, and offers the parameter the caller has to supply.
+  const second = await startTask(pod, {
+    title: 'absent url', input: toolDirective('finish', { summary: 'Done.' }), requiresPr: true, repository: REPOSITORY,
+  });
+  const absent = parseRefusal(await until(
+    () => finishRefusals(pod.seen, 'pull_request_url_required')[0],
+    'the absent-URL refusal',
+  ));
+  assert.deepEqual(absent.observed, { pullRequestUrlShape: 'missing' });
+  assert.deepEqual(absent.actions, [{ type: 'retry', parameters: ['pullRequestUrl'] }]);
+  assert.equal(absent.faults[0].error, 'A pull-request URL is required.');
+  await terminal(pod.store, second.id);
+});
+
+test('a pull request with no Task commit is refused with no action an unavailable commit could satisfy', { timeout: 60_000 }, async t => {
+  // A read-only workspace: the check passes and names no commit, and the recorded binding has no expected head either, so
+  // the requirement has nothing to bind a URL to.
+  const git = finishTaskGit(async () => ({ ok: true, base: null }));
+  git.prepare = async () => ({ kind: 'worktree', path: WORKSPACE_SECRET, remote: HANDOFF_URL });
+  const pod = await openHarnessPod(t, { taskGit: git });
+  const { id } = await startTask(pod, {
+    title: 'no commit', input: toolDirective('finish', { summary: 'Done.', pullRequestUrl: 'https://github.com/lanquarden/manolo/pull/3' }),
+    requiresPr: true, repository: REPOSITORY,
+  });
+  const refused = parseRefusal(await until(() => finishRefusals(pod.seen, 'commit_missing')[0], 'the missing-commit refusal'));
+  assert.equal(refused.code, 'pull_request_required');
+  assert.equal(refused.rule, 'finish.pull_request');
+  assert.deepEqual(refused.faults, [{ code: 'commit_missing', error: 'A pull request must name this Task’s handed-off commit; no commit is available.' }]);
+  assert.deepEqual(refused.observed, {});
+  assert.deepEqual(refused.actions, [], 'no parameter of this call can supply the missing commit');
+  assert.equal(JSON.stringify(refused).includes(WORKSPACE_SECRET), false);
+  assert.equal((await terminal(pod.store, id)).status, 'failed');
+  assert.equal(pod.store.meta(id).finishAccepted, false);
+});
+
+test('a failed workspace evidence check keeps its code and never echoes the handoff remote or a path', { timeout: 60_000 }, async t => {
+  const handoff = `Branch task/0123456789abcdef0123456789abcdef is not on the handoff remote. Push ${ACCEPTED_HEAD} to ${WORKSPACE_SECRET}/handoff.git, then call finish again.`;
+  const pod = await openHarnessPod(t, {
+    taskGit: finishTaskGit(async () => ({ ok: false, code: 'handoff_missing', message: handoff })),
+  });
+  const { id } = await startTask(pod, {
+    title: 'missing handoff', input: toolDirective('finish', { summary: 'Done.' }), repository: REPOSITORY,
+  });
+  const refused = parseRefusal(await until(() => finishRefusals(pod.seen, 'finish.evidence')[0], 'the handoff refusal'));
+  assert.deepEqual(Object.keys(refused), KEYS);
+  assert.equal(refused.code, 'handoff_missing', 'the check code the ledger already recorded is preserved');
+  assert.equal(refused.rule, 'finish.evidence');
+  assert.deepEqual(refused.parameters, []);
+  assert.deepEqual(refused.faults.map(fault => fault.code), ['handoff_missing']);
+  assert.deepEqual(refused.observed, { evidence: 'handoff_missing' });
+  assert.deepEqual(refused.passes, ['summary']);
+  assert.deepEqual(refused.actions, [{ type: 'retry' }]);
+  for (const secret of [WORKSPACE_SECRET, 'handoff.git', 'lanquarden', 'manolo']) {
+    assert.equal(JSON.stringify(refused).includes(secret), false, `the refusal echoes ${secret}`);
+  }
+  assert.equal((await terminal(pod.store, id)).status, 'failed');
+  const execution = await pod.harness.snapshot(TaskExecutionProbe, id, context);
+  assert.equal(execution.finishRejected?.code, 'handoff_missing');
+});
+
+test('a check that throws is a stable workspace code with a fixed sentence, never the failing error text', { timeout: 60_000 }, async t => {
+  const pod = await openHarnessPod(t, {
+    taskGit: finishTaskGit(async () => {
+      throw Object.assign(new Error(`git ls-remote failed: ${WORKSPACE_SECRET} is not a git repository`), { code: 'git_failed' });
+    }),
+  });
+  const { id } = await startTask(pod, {
+    title: 'check threw', input: toolDirective('finish', { summary: 'Done.' }), repository: REPOSITORY,
+  });
+  const refused = parseRefusal(await until(() => finishRefusals(pod.seen, 'finish.evidence')[0], 'the thrown-check refusal'));
+  assert.equal(refused.code, 'git_failed');
+  assert.deepEqual(refused.faults.map(fault => [fault.code, fault.error]), [['git_failed', refused.error]]);
+  assert.equal(JSON.stringify(refused).includes(WORKSPACE_SECRET), false);
+  assert.doesNotMatch(refused.error, /git ls-remote failed|not a git repository/);
+  assert.match(refused.error, /Resolve the workspace problem, then call finish again\./);
+  assert.equal((await terminal(pod.store, id)).status, 'failed');
+});
+
+test('a correct pull-request URL bound to the accepted commit still finishes, and the same refusal is byte-identical', { timeout: 60_000 }, async t => {
+  const pod = await openHarnessPod(t, { taskGit: finishTaskGit(passingCheck) });
+  const url = 'https://github.com/lanquarden/manolo/pull/7';
+  const run = input => startTask(pod, { title: 'valid evidence', input, requiresPr: true, repository: REPOSITORY });
+  // Two Tasks that make the same wrong call answer the same bytes: a retry is comparable, and the accepted validator is
+  // what decides the difference between them and the valid case below.
+  const wrong = toolDirective('finish', { summary: 'Done.', pullRequestUrl: 'https://github.com/someone/elsewhere/pull/1' });
+  const first = await run(wrong);
+  const firstRefusals = await until(() => {
+    const found = toolResultsFor(pod.seen, 'finish').filter(result => result.isError);
+    return found.length > 0 && found;
+  }, 'the first refusals');
+  await terminal(pod.store, first.id);
+  const second = await run(wrong);
+  await terminal(pod.store, second.id);
+  // `toolResultsFor` keeps one row per distinct byte string, so a changed answer would arrive as an extra row while the
+  // same answer leaves exactly the rows the first Task already produced.
+  assert.deepEqual(toolResultsFor(pod.seen, 'finish').filter(result => result.isError).map(result => result.text),
+    firstRefusals.map(result => result.text));
+
+  const valid = await run(toolDirective('finish', { summary: 'Done.', pullRequestUrl: url }));
+  assert.equal((await terminal(pod.store, valid.id)).status, 'done');
+  const meta = pod.store.meta(valid.id);
+  assert.equal(meta.finishAccepted, true);
+  assert.deepEqual(meta.handoff.pullRequest, { url, commit: ACCEPTED_HEAD });
 });
