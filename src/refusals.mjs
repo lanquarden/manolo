@@ -184,3 +184,62 @@ export function refusalOf(error) {
     return undefined;
   }
 }
+
+// --- reading a refusal back out of the store ---------------------------------------------------------------------------
+//
+// The contract above is also a durable record: Pi carries a tool error to the model as its text, so a refused call is
+// persisted - content, diagnostic and all - in the conversation store, and the Task detail is the read that finds it again
+// long after the process that answered it is gone. Reading one back is a *narrower* boundary than writing one, so nothing
+// here trusts the row. Every field passes the same builders that wrote it: an object that is not exactly a contract this
+// module could have produced - a legacy sentence, a hand-edited record, another build's JSON that merely starts with `{`
+// - is not a refusal the workspace may show, and the caller keeps the text it already had. The projection is closed
+// (unknown fields are dropped, never forwarded), redacted, bounded, and either whole or absent: half a refusal is a wrong
+// answer, not a partial one.
+
+// One projected contract, as UTF-8 JSON. A contract is deliberately small - a code, a rule, a few names and sentences -
+// and this is what stops a hand-edited or other-build record from crowding a transcript that carries 24 calls a row.
+export const MAX_REFUSAL_FACTS = 4096;
+// The longest text this module will parse at all. A recorded tool error is bounded well below this by the harness; anything
+// longer is skipped rather than searched for a contract inside it.
+export const MAX_REFUSAL_SOURCE = 16 * 1024;
+const CONTRACT_KEYS = Object.freeze(['code', 'rule', 'parameters', 'faults', 'observed', 'passes', 'actions', 'error']);
+const isObject = value => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+// Every string in the projection passes the caller's redactor, because the ids a refusal measured - a profile, a Blueprint,
+// a revision - are still this worker's own text, and redaction is the rule every owner-visible projection follows. A
+// redactor that throws leaves no facts rather than unredacted ones.
+function redacted(value, redact) {
+  if (typeof value === 'string') return text(redact(value), MAX_ERROR);
+  if (Array.isArray(value)) return Object.freeze(value.map(each => redacted(each, redact)));
+  if (isObject(value)) {
+    return Object.freeze(Object.fromEntries(Object.entries(value).map(([key, each]) => [key, redacted(each, redact)])));
+  }
+  return value;
+}
+
+/**
+ * The facts one retained refusal may publish, or `undefined` when the value is not a contract this module wrote. Accepts
+ * the contract itself or a text a reader already unwrapped (the error the harness recorded), so the worker and the relay
+ * both validate through the same builder.
+ */
+export function refusalFacts(value, redact = plain => plain) {
+  let record = value;
+  if (typeof value === 'string') {
+    if (value.length > MAX_REFUSAL_SOURCE) return undefined;
+    try { record = JSON.parse(value); } catch { return undefined; }
+  }
+  if (!isObject(record) || !CONTRACT_KEYS.every(key => Object.hasOwn(record, key))) return undefined;
+  const { parameters, faults, passes, actions, observed } = record;
+  // A count above the contract's own item bound is refused rather than trimmed: dropping the thirteenth fault would publish
+  // a refusal that says it found fewer mistakes than it did.
+  if (![parameters, faults, passes, actions].every(list => Array.isArray(list) && list.length <= MAX_ITEMS)) return undefined;
+  if (!isObject(observed) || Object.keys(observed).length > MAX_ITEMS) return undefined;
+  let contract;
+  try {
+    contract = refusal({ code: record.code, rule: record.rule, parameters, faults, observed, passes, actions, error: record.error });
+  } catch { return undefined; }
+  let facts;
+  try { facts = redacted(contract, redact); } catch { return undefined; }
+  const bytes = Buffer.byteLength(JSON.stringify(facts), 'utf8');
+  return bytes > MAX_REFUSAL_FACTS ? undefined : facts;
+}

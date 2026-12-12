@@ -23,6 +23,7 @@ import {
   MAX_TASK_LIST, MAX_TASK_ITEMS, MAX_TASK_PROGRESS, MAX_LIVE_STREAM, tailText,
 } from './view-limits.mjs';
 import { OWNER_WORKSPACE_PREFIX, OWNER_WORKSPACE_VERSION } from './owner-workspace-contract.mjs';
+import { refusalFacts } from './refusals.mjs';
 import {
   STREAM_HEARTBEAT_MS, STREAM_ROTATE_MS, WORKSPACE_EVENTS_PATH, mintEpoch,
 } from './workspace-events-contract.mjs';
@@ -416,6 +417,14 @@ function relayTools(value, mode = 'history') {
       if (text !== undefined) tool[field] = text;
     }
     if (Number.isFinite(item.durationMs)) tool.durationMs = Math.round(item.durationMs);
+    // A refused Task call crosses as the contract it retained, in the Task transcript only. The worker has already dropped
+    // the text and the diagnostic that repeated it; this re-reads the facts with the same module that wrote them, so a field
+    // this relay does not know, an untyped action or a sentence posing as a measurement is dropped rather than handed to a
+    // template. A history row is not a retained Task record and never carries one.
+    if (mode === 'task' && item.refusal !== undefined) {
+      const refusal = refusalFacts(item.refusal);
+      if (refusal) tool.refusal = refusal;
+    }
     const diagnostics = relayDiagnostics(item.diagnostics);
     if (diagnostics.length) tool.diagnostics = diagnostics;
     if (Array.isArray(item.images)) {

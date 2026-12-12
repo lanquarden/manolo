@@ -56,6 +56,16 @@ export const CLASSIFIED = {
     rationale: 'Limit the number of values inside an observed fact.',
     wayOut: 'Use a count or a smaller representative set of authorized values.',
   },
+  'src/refusals.mjs::MAX_REFUSAL_FACTS': {
+    class: 'physical-resource', kind: 'projection-budget', owner: 'Worker Task transcript (a retained refusal)',
+    rationale: 'One refused call\'s facts are read back into the Task detail beside every other tool call of the turn, so the projection is bounded as JSON rather than by how large a hand-edited or other-build record happens to be.',
+    wayOut: 'A contract that does not fit is not published in pieces: the row keeps the failed-call text, and a tool that needs more room has to say less. The bound is not a transport cap - the relay and the worker apply their own independent lengths to every field.',
+  },
+  'src/refusals.mjs::MAX_REFUSAL_SOURCE': {
+    class: 'physical-resource', kind: 'parse-budget', owner: 'Worker Task transcript (a retained refusal)',
+    rationale: 'The longest text this module will parse as a contract at all, so an over-long legacy or foreign record is skipped instead of being searched for one.',
+    wayOut: 'Keep the contract small enough to be one line of Pi\'s diagnostics block; a longer record is read as no refusal at all, never as a partial one.',
+  },
   'src/task-tools.mjs::MAX_TITLE': {
     class: 'physical-resource',
     kind: 'display-cap',

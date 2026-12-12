@@ -165,6 +165,27 @@ persistent worktree on `task/<task id>`; every other Task gets its own scratch d
 - Default authority split: Tasks **propose** follow-ups; the Conversation, or an Orchestrator Task inside it, **creates**
   them within the user's scope. Recurring schedules and event triggers stay with the Conversation.
 
+## A refusal an owner can read
+
+A tool refusal is one [contract](../../src/refusals.mjs): a stable code, the rule responsible, the parameters and faults it
+is about, the measured or redacted shape of what arrived, what already passed, and the typed moves that remain. The model
+reads it as the tool's error. An owner reads the same facts in the Task detail's **Execution** pane, because Pi persists
+the error text with the tool result and the transcript is a read of that record - there is no second store.
+
+- The pane shows the code, rule, faults, measured values, what passed and the available actions as **text only**. Every
+  action is a move the refused caller already had (retry the same call, retry after an instant, choose an offered value,
+  wait, do the work in this Task, ask the owner, read a tool description), and nothing in the pane is a control: a suggested
+  action can never turn an unavailable capability into an authorized one.
+- The model's JSON and the `invalid_arguments` diagnostic that repeats it are **not** shown beside the facts. A refused
+  `post_inbox` call is the one exception that shows no facts at all: its body is exactly the private text a refusal must not
+  repeat, so the row keeps its fixed note.
+- A row is read as a refusal only when the error the harness recorded for that call is exactly the whole contract - not
+  when a contract merely appears in a tool's output, which is somebody else's text. A legacy sentence, a hand-edited row,
+  another build's JSON, an untyped action or a sentence posing as a measured value is not one, and the row keeps the
+  failed-call text it already had. A contract above the projection bound (4 KiB of JSON) is not published in pieces either.
+- The read is the ordinary Task detail route (`/api/tasks/{id}?details=1`), so it carries the owner session and the worker's
+  own Task scope. Nothing here is a new route, a new scope or a new authority.
+
 ## Shipped tool coverage
 
 Every tool marked **Shipped** above names the test that asserts its behavior. `node scripts/check-docs.mjs` fails when a
