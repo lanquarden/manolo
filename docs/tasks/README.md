@@ -103,7 +103,7 @@ shipped tool in the Orchestrator row below has its own named behavior test in th
 
 | Piece | Implementation | Test |
 | --- | --- | --- |
-| Task ledger, claim, Inbox items, progress, operation receipts, notice claims | [`src/task-store.mjs`](../../src/task-store.mjs) (the pod's own SQLite database) | [`test/task-flow.test.mjs`](../../test/task-flow.test.mjs), [`test/task-boundaries.test.mjs`](../../test/task-boundaries.test.mjs) |
+| Task ledger, claim, Inbox items, progress, operation receipts, notice claims | [`src/task-store.mjs`](../../src/task-store.mjs) (the pod's own SQLite database) | [`test/task-flow.test.mjs`](../../test/task-flow.test.mjs), [`test/task-boundaries.test.mjs`](../../test/task-boundaries.test.mjs), [`test/task-capacity.test.mjs`](../../test/task-capacity.test.mjs) |
 | Orchestrator tools `create_task`, `list_tasks`, `get_task`, `cancel_task`, `steer_task` | [`src/task-tools.mjs`](../../src/task-tools.mjs#L66) | [`test/task-cancel-tool.test.mjs`](../../test/task-cancel-tool.test.mjs), [`test/steer-authority.test.mjs`](../../test/steer-authority.test.mjs), [`test/task-steer-pod.test.mjs`](../../test/task-steer-pod.test.mjs) |
 | Durable steer queue: `task_steers`, its boundaries, dedupe and supersede | [`src/task-store.mjs`](../../src/task-store.mjs), [`src/task-steer.mjs`](../../src/task-steer.mjs) | [`test/task-steer-store.test.mjs`](../../test/task-steer-store.test.mjs), [`test/task-steer-live.test.mjs`](../../test/task-steer-live.test.mjs) |
 | Worker tools `report_progress`, `post_inbox` and the yield guard | [`src/task-tools.mjs`](../../src/task-tools.mjs#L230), [guard](../../src/task-tools.mjs#L276) | [`test/inbox-authoring.test.mjs`](../../test/inbox-authoring.test.mjs), [`test/tool-guard.test.mjs`](../../test/tool-guard.test.mjs) |
@@ -178,6 +178,54 @@ shipped tool in the Orchestrator row below has its own named behavior test in th
 
 Everything else is idempotent by operation key: resume delivery, progress, settle, stop, and the next-turn notice
 exposure.
+
+### Execution capacity, and the worker slots that bound it
+
+A plan may declare thirty Tasks while a worker can run four. Consent to the plan is not a reservation of thirty
+executions, so `create_task` files every entry whole and the **claim** admits only what fits: the plan waits in the
+ledger, in order, instead of refusing the operator. The bound is opt-in per worker, read once from its environment, and
+unset means the legacy claim exactly - one eligible `queued` row at a time, in `not_before, rowid` order, with no worker
+bound at all.
+
+| Variable | Meaning |
+| --- | --- |
+| `MANOLO_TASK_SLOTS` | Positive integer. How many background Task executions this worker runs at once, across every Conversation and every joined Board. Unset means no total bound. |
+| `MANOLO_TASK_PROFILE_SLOTS` | Comma-separated `profile=count` pairs, for example `fast=2,reasoning=1`. Each count is a positive integer, profiles must be distinct, and a profile id is a catalog profile id: a lowercase letter then lowercase letters, digits or `-`, at most 32 characters. The optional `default` entry bounds every row the map does not name, unprofiled Tasks included; without it those rows are unbounded. Unset means no per-profile bound. |
+
+A limit is charged to the profile the dispatch resolved - the row's own pin, else its Blueprint's profile, else the one
+Pi reported for the admission - so a legacy assignment that pins only a Blueprint id is charged to the profile it really
+runs, not silently to `default`. A profile the map does not name shares nothing with `default`: it is simply unlimited
+unless `default` is set. Both variables may be used together; the total is checked first, then the profile bucket.
+
+What holds a slot is a **row fact**, `slot_held`, not a count derived from status. One claimed execution reserves one, and
+it is returned by a park, a finish or a failure, a lost execution, a capacity refusal, a confirmed withdrawn submission
+and a confirmed stop. It is **kept** by a cancellation whose stop nobody confirmed yet, because that execution may still
+be live; a parked question, a queued obligation, a cooling profile and a row whose submission Pi confirmed was never
+placed hold none. So a full worker is not a leak: the reported Inbox question and the queued resume leave room at once,
+and an uncertain live submission never becomes a free slot. A claim, the slot check and the execution identity land in one
+`BEGIN IMMEDIATE` transaction over durable rows, so two connections, a restart and a second process all see the same
+total. A lowered limit admits nothing new until the reservations fall back inside it: it cancels nothing and ends nothing
+that already runs, and a retry it refuses is deferred, with a fresh horizon, until the room is free.
+
+A refusal is a deferral, never an answer about the provider: the row stays `running` with a short `next_at` and no
+submission, and the dispatch retries when the room is free. The profile cooldown and its single probe are untouched by
+all of this - a cooling profile is still skipped at dispatch, and a probe taken by a dispatch that capacity then refuses
+is handed back rather than held for the rest of its lease. Quota accounting stays at the model proxy; nothing here changes
+a model or reroutes a Task.
+
+An invalid value fails worker startup (`ConfigurationError`) instead of becoming a different bound, and the failure names
+the variable and never echoes its contents.
+
+Scope, stated because it is easy to assume more: these are **this worker's** background Task executions. Interactive turns
+never queue behind them. There is no shared, cross-worker or Board-level fairness - two Boards joined to one worker share
+its single bound in ledger order, and a Board does not reserve capacity on the workers of its members. Adding slots later
+admits waiting work; it never re-admits work that already ran.
+
+Older Tasks need no migration of their own: `slot_held` is an additive column and the first open that adds it also
+reserves exactly the rows that may still be live - a `running` row whose stop was not confirmed, and a `cancelled` row
+that still owes its abort and names an execution. A row whose submission Pi confirmed was never placed, a parked or queued
+row, and a cancellation that never ran all arrive with no slot, which is what the deployed build already meant by them.
+The promotion runs once: a slot this build released on purpose is not handed back by the next restart.
 
 ### Startup and recovery
 

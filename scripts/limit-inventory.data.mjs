@@ -36,6 +36,11 @@ export const CLASSIFIED = {
     rationale: 'Cap the submission references attached to one generation.',
     wayOut: 'Consult authorized durable run evidence for the full input list.',
   },
+  'src/task-store.mjs::CLAIM_CANDIDATE_BATCH': {
+    class: 'physical-resource', kind: 'query-page-size', owner: 'Worker Task ledger',
+    rationale: 'Bound each page of claim candidates in memory while scanning past full profile buckets.',
+    wayOut: 'Continue to the next page; tune the batch with a test that places eligible work beyond a full page.',
+  },
   'src/task-tools.mjs::MAX_TITLE': {
     class: 'physical-resource',
     kind: 'display-cap',
@@ -155,6 +160,7 @@ export const CLASSIFIED = {
 
 // Known bounds the name pattern cannot see. Each is a deliberate, named exception with the reason it exists.
 export const INCLUDE = [
+  { key: 'src/task-store.mjs::CLAIM_CANDIDATE_BATCH', reason: 'claim query page size without a magnitude word' },
   { key: 'src/task-tools.mjs::WAKE_OUTCOME', reason: 'the child outcome line in a wake message; the name carries no magnitude word' },
   { key: 'src/task-tools.mjs::WAKE_PROVENANCE', reason: 'the review and handoff provenance in a wake message; the name carries no magnitude word' },
 ];

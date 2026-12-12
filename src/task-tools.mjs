@@ -525,6 +525,13 @@ export function installTasks(registry, {
     return profileOf(task, blueprint);
   }
 
+  // The profile this dispatch's admission will be charged to, resolved from the ledger row by the same precedence the gate
+  // and `resolvePinned` use. A legacy assignment pins only a Blueprint id and revision, so this is the one place its profile
+  // can be named before the admission that will use it; a row that pins nothing runs the worker default and answers with none.
+  function slotProfileOf(task) {
+    try { return profileOfTask(assignmentFrom(task))?.id; } catch { return undefined; }
+  }
+
   // --- orchestrator tools: create and observe Tasks from the originating conversation --------------------------
 
   // The advertised catalog is read once, when the tool description is built, so a Blueprint published later is selectable
@@ -1589,7 +1596,10 @@ export function installTasks(registry, {
     if (!conversation) return { ok: false, reason: 'unknown_execution' };
     // A continuation is a replacement admission for the same execution, so it opens the admission window like any other.
     const authorised = store.beginAdmission({ taskId, executionId, now: now() });
-    if (!authorised.allowed) return { ok: false, reason: 'unknown_execution' };
+    if (!authorised.allowed) {
+      // A full worker is not a stale execution: the caller defers the same continuation instead of relabelling the block.
+      return { ok: false, reason: authorised.reason === 'capacity' ? 'capacity' : 'unknown_execution' };
+    }
     // Restoring a blocked workspace is a fresh turn, so the steers pending at composition ride with the continuation. The
     // request id is fixed here, from the continuation this call is granting, so it is also the holder the composition
     // reserves its rows under - and the commit below refuses if the record moved on, rather than admitting a turn Pi
@@ -2085,6 +2095,7 @@ export function installTasks(registry, {
       // record a stop that never happened for a submission that may be running.
       if (authorised.reason === 'cancelled') return 'cancelled';
       if (authorised.reason === 'finished') return 'finished';
+      if (authorised.reason === 'capacity') return 'retry';
       return 'refused';
     }
     const admission = await harness.commit(async tx => {
@@ -2206,6 +2217,7 @@ export function installTasks(registry, {
       if (record.blockIntent !== undefined && record.state !== 'blocked') await promoteBlocked(taskId, executionId, record.submissionId, record.blockIntent);
       const continued = await continueExecution(taskId, executionId, { note: value, itemId });
       if (continued.ok) return 'delivered';
+      if (continued.reason === 'capacity') return 'retry';
       if (continued.reason === 'not_blocked') {
         // A competing pass already continued it; the answer is delivered by that continuation's own receipt.
         const latest = await harness.snapshot(TaskExecution, taskId, context).catch(() => undefined);
@@ -2354,6 +2366,7 @@ export function installTasks(registry, {
     if (!authorised.allowed) {
       if (authorised.reason === 'cancelled') return 'cancelled';
       if (authorised.reason === 'finished') return 'finished';
+      if (authorised.reason === 'capacity') return 'retry';
       return 'refused';
     }
     const admission = await harness.commit(async tx => {
@@ -2451,6 +2464,13 @@ export function installTasks(registry, {
       if (target.reason === 'cancelled') return { outcome: 'cancelled' };
       return { outcome: target.reason === 'finished' ? 'finished' : 'refused' };
     }
+    // The worker's execution slot, reacquired atomically before anything is admitted (issue #99). A fresh claim already took
+    // one; a retry after a confirmed withdrawal (a cooling profile, an aborted submission), a resume re-driven after a restart
+    // and a legacy assignment whose profile exists only in the live catalog all pass here. The resolved profile is charged to
+    // the row, so the named bucket applies instead of a silent `default`. A refusal leaves no slot with this row and the ledger
+    // has already set its retry horizon, so a dispatch never admits over the bound and cannot hot-loop on the refusal.
+    const slot = store.acquireSlot({ taskId, executionId, profileId: slotProfileOf(target.task), now: now() });
+    if (!slot.held) return { outcome: 'retry' };
     const record = await harness.snapshot(TaskExecution, taskId, context);
     if (record && record.executionId !== undefined && record.executionId !== executionId) {
       store.reclaimLost({
@@ -2485,6 +2505,7 @@ export function installTasks(registry, {
       if (current?.state === 'blocked') {
         const continued = await continueExecution(taskId, executionId);
         if (continued.ok) return { outcome: 'continued' };
+        if (continued.reason === 'capacity') return { outcome: 'retry' };
         if (continued.reason === 'continuation_limit') {
           store.reclaimLost({
             taskId, executionId, now: now(),

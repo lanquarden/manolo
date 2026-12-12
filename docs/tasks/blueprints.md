@@ -512,6 +512,8 @@ Worker environment:
 | `MANOLO_MODEL_PROXY_LIMITS` | Optional JSON map, for example `{"vendor/model":{"contextWindow":32000,"maxTokens":4000}}`. Both are positive integers, with `maxTokens` below `contextWindow`. In Helm, set `agents.<id>.modelProxyLimits` to the equivalent mapping. |
 | `MANOLO_MODEL_PROXY_TEXT_ONLY` | Optional comma-separated list of exact served IDs that cannot accept an image, for example `vendor/text-only`. Every other route is declared image-capable, so a Telegram photo, a pasted picture and an image a tool read reach the model as an image; Pi replaces one with a placeholder on a route named here. In Helm, set `agents.<id>.modelProxyTextOnly` to the same list. |
 | `MANOLO_TASK_TICK_MS` | Scheduler interval. Claims, lease renewal, reclaim, abort debts and owed admissions are driven from this tick, not from a transport. `0` runs recovery once and starts no tick. |
+| `MANOLO_TASK_SLOTS` | Optional positive integer: how many background Task executions this worker runs at once. Unset means no total bound. See [execution capacity](README.md#execution-capacity-and-the-worker-slots-that-bound-it). |
+| `MANOLO_TASK_PROFILE_SLOTS` | Optional comma-separated `profile=count` pairs, for example `fast=2,reasoning=1`, with `default` bounding every row the map does not name. Unset means no per-profile bound. See [execution capacity](README.md#execution-capacity-and-the-worker-slots-that-bound-it). |
 
 The Task surfaces remain gated by `MANOLO_WORK_SESSION_AGENT`. An unconfigured worker keeps its old default model, no
 Blueprint, and the default tool set, but still requires `finish` for new Tasks. Drop `MANOLO_BLUEPRINTS_DIR` to return to

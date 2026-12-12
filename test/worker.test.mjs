@@ -481,6 +481,38 @@ test('operator instructions update stored sessions on new turns, retain history,
   assert.deepEqual(await settled(third, 'cleared-setup'), expectedSetup());
 });
 
+test('worker rejects invalid Task slot settings without logging their contents', { timeout: 15_000 }, async t => {
+  for (const [name, value] of [
+    ['MANOLO_TASK_SLOTS', '0'], ['MANOLO_TASK_SLOTS', '9007199254740992'],
+    ['MANOLO_TASK_PROFILE_SLOTS', 'fast=1,fast=2'], ['MANOLO_TASK_PROFILE_SLOTS', 'private-marker=2.5'],
+  ]) {
+    const worker = launch(t, await dataDir(t), { [name]: value });
+    assert.deepEqual(await worker.closed, [1, null]);
+    assert.ok(worker.logs().includes(name), worker.logs());
+    assert.doesNotMatch(worker.logs(), /private-marker/);
+  }
+});
+
+for (const settings of [{ MANOLO_TASK_SLOTS: '1' }, { MANOLO_TASK_PROFILE_SLOTS: 'fast=2,default=1' }]) {
+  test(`worker applies ${Object.keys(settings)[0]} during a real scheduler pass`, { timeout: 15_000 }, async t => {
+    const dir = await dataDir(t);
+    const ledger = openTaskStore(new DatabaseSync(join(dir, 'harness.sqlite')));
+    try {
+      // Record each claim inside its transaction; polling for overlaps could miss a short-lived second admission.
+      ledger.db.exec(`CREATE TABLE observed_claims (running INTEGER);
+        CREATE TRIGGER observe_claim AFTER UPDATE OF status ON task_ledger
+        WHEN NEW.status='running' AND OLD.status='queued' BEGIN
+          INSERT INTO observed_claims SELECT count(*) FROM task_ledger WHERE status='running';
+        END`);
+      for (const key of ['first', 'second']) ledger.create({ key, owner, agent: agentId, scope: 'scope',
+        originTurnId: 'turn', title: key, input: 'Do the work.', now: Date.now() });
+    } finally { ledger.db.close(); }
+    await launch(t, dir, { ...settings, MANOLO_TASK_TICK_MS: '25', MANOLO_FIXTURE_DELAY_MS: '150' }).start();
+    await until(() => rows(dir, 'SELECT * FROM observed_claims').length >= 2, 'both Tasks claimed');
+    assert.deepEqual(rows(dir, 'SELECT running FROM observed_claims ORDER BY rowid').map(row => row.running), [1, 1]);
+  });
+}
+
 test('oversize instructions fail startup without dumping the value', { timeout: 10_000 }, async t => {
   const dir = await dataDir(t);
   const worker = launch(t, dir, { MANOLO_AGENT_INSTRUCTIONS: `oversize-test-marker:${'x'.repeat(4000)}` });
