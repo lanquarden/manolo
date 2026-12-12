@@ -9,6 +9,7 @@
   },
   "scripts": {
     "conformance": "node conformance.mjs",
+    "assignment": "node assignment.mjs",
     "pilot": "node pilot.mjs",
     "recovery": "node recovery.mjs",
     "filing": "node filing-recovery.mjs"
