@@ -135,6 +135,11 @@ storage is in memory, and the fixture provider throws if a stream is ever reache
 call and creates no Inbox item. Every number is an `estimateTextTokens` estimate over the section and declaration bytes Pi
 would serve, never billed usage.
 
+The runtime counterpart lives with the request evidence: each prepared-request link carries the same six facts (window,
+reserve, instructions, tools, promised history, trim target) measured on the request that was actually sent, with the trim
+target taken from the live cut's own configured marks. See [prompt evidence](prompt-evidence.md#the-budget-a-prepared-request-carries);
+this report stays the per-layer, offline check.
+
 Per composition the report names the model window, the output reserve and where it came from, the usable input, the
 instructions and tools with per-layer token counts, the history the composition leaves promised against the floor its
 reviewed ceiling allows, and the trim target the policy would act on. Two policies are reported, because they are two

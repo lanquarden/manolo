@@ -1867,8 +1867,9 @@ async function main() {
   const contextPrune = installConversationContext(registry, { config: cfg.contextPrune });
   // What each model request was prepared to carry - the replayed system prompt and the canonical tool declarations, as
   // hashes - linked to its own generation. Installed directly after the cut, so it observes the request the cut produced;
-  // it never rewrites the request and adds no tool.
-  const promptEvidence = installPromptEvidence(registry);
+  // it never rewrites the request and adds no tool. The cut's own budget function is bound here, so a link's budget is the
+  // policy this conversation is actually trimmed by, not a copy of the offline report's numbers.
+  const promptEvidence = installPromptEvidence(registry, { budget: contextPrune.budget });
   // The shell never receives a credential, whatever the operator lists. The Board token is on this list for the same reason
   // as the others - it is a bearer credential, even though it can only write lifecycle rows - and the loop that uses it
   // reads it from config rather than from the environment a shell could see.
