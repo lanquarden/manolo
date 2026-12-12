@@ -10,6 +10,8 @@ import { Chat } from "@/components/chat";
 import { Button } from "@/components/ui/button";
 import { WorkspaceBrandMark } from "@/components/workspace-brand-mark";
 import { inboxKey, inboxLinkRequest, INBOX_LINK_EVENT } from "@/app/inbox-target";
+import { executionLinks, namesExecution } from "@/app/execution-link";
+import { isSessionId, sessionKey, sessionLink } from "@/app/session-target";
 import { isTaskId, taskKey, taskLink } from "@/app/task-target";
 import { BrowserPanel } from "@/features/browser/browser-panel";
 import { CapabilitiesPanel } from "@/features/capabilities/capabilities-panel";
@@ -135,6 +137,11 @@ export function WorkspaceShell() {
   // bar, so going back from the direct link it wrote has nothing else to return them to.
   const taskReturnView = useRef<View | undefined>(undefined);
   const [selectedConversation, setSelectedConversation] = useState<ConversationSelection | null>(null);
+  // The work-session detail a location names (`/?session=<id>`), the other execution link beside `?task=`. The selection
+  // itself is the Conversations panel's; these two refs only keep the address true to it: what the panel shows, and what the
+  // shell has already answered from a location (a session the location still names is not evidence the owner asked again).
+  const shownSession = useRef<string | undefined>(undefined);
+  const handledSession = useRef<string | undefined>(undefined);
   const [sessionList, setSessionList] = useState(INITIAL_SESSION_LIST);
   const sessionListReader = useRef<ReturnType<typeof createSessionListReader> | null>(null);
   const sessionsByTurn = useMemo(() => indexSessions(sessionList.sessions), [sessionList.sessions]);
@@ -245,6 +252,47 @@ export function WorkspaceShell() {
     return () => window.removeEventListener("popstate", readAddress);
   }, []);
 
+  // A link into one work session is answered here for the same reason the Task link is: the tab and the detail the owner
+  // is on are shell state, and the Conversations panel only has to read the ID it is handed. A location that also names a
+  // Task is that Task's surface (`sessionKey` declines the session key), so the session is answered only when the address
+  // names it alone; Back out of the Task then leaves the session's own address, which this answers. A location that stops
+  // naming one closes the session it was showing and nothing else - a conversation detail was never in the address.
+  useEffect(() => {
+    const answer = (key: string | undefined) => {
+      handledSession.current = key;
+      if (key === undefined) {
+        if (shownSession.current === undefined) return;
+        shownSession.current = undefined;
+        setSelectedConversation(current => (current?.kind === "work-session" ? null : current));
+        // The tab is what the address names now, and a card beside where the session was is the card's own tab - the same
+        // rule a Task detail's Back follows above. Without it, Back from a session opened over an Inbox link left
+        // Conversations selected with no detail, a surface the address does not name.
+        if (inboxKey(window.location.search) !== undefined) {
+          setRetained(current => (current.inbox ? current : { ...current, inbox: true }));
+          setView("inbox");
+        }
+        return;
+      }
+      // The session the panel already shows is not a new request: the address still names what is on screen. The tab is
+      // still the address's, though - a Back to this entry after a Task press moved the owner elsewhere returns here.
+      setRetained(current => (current.conversations ? current : { ...current, conversations: true }));
+      setView("conversations");
+      if (shownSession.current === key) return;
+      shownSession.current = key;
+      setSelectedConversation(current => ({ kind: "work-session", id: key, version: (current?.version ?? 0) + 1 }));
+    };
+    const readAddress = () => {
+      const key = sessionKey(window.location.search);
+      // Not about this session: a different hash, an anchor, or an entry that still carries the link of a detail the shell
+      // already answered. Leaving it alone keeps the owner where they are.
+      if (key === handledSession.current) return;
+      answer(key);
+    };
+    readAddress();
+    window.addEventListener("popstate", readAddress);
+    return () => window.removeEventListener("popstate", readAddress);
+  }, []);
+
   // A link into the Inbox is answered at load and when the document says the owner asked for one - a same-document navigation
   // that names a new key, or a sender's own request (`INBOX_LINK_EVENT`) - never by a panel: this is the layer that owns which
   // tab is shown. Nothing is focused here - arriving on a linked page must not take the owner's focus - and a location with no
@@ -274,10 +322,10 @@ export function WorkspaceShell() {
       // Not about the Inbox: a different hash, an anchor, an entry from another Task keeping a stale `?inbox=`. Leaving it
       // alone is what keeps the owner on the tab they are on.
       if (key === handledLink.current) return;
-      // An address that also names a Task detail is that detail's surface (see the Task effect above): the card is opened and
-      // kept for the Inbox tab, but the tab the address names is the Task's. An address naming only a card takes the tab as it
-      // always has.
-      answer(key, taskKey(window.location.search) === undefined);
+      // An address that names an execution detail is that detail's surface (see the Task and session effects above): the
+      // card is opened and kept for the Inbox tab, but the Task's or the work session's tab is the one the address names.
+      // Both links outrank it, so a card beside either does not take the tab on arrival.
+      answer(key, !namesExecution(window.location.search));
     };
     readAddress();
     // A sender's own request for one key: the link pressed again while the address bar already names it. It is a press, so it
@@ -465,14 +513,38 @@ export function WorkspaceShell() {
   }
 
   function chooseConversation(summary: ConversationSummary) {
+    // A conversation row is not the work session an address may still name: one press names one detail, so the link goes
+    // with the selection it replaced.
+    if (shownSession.current !== undefined) {
+      shownSession.current = undefined;
+      writeSessionLink(undefined, "replace");
+    }
     setSelectedConversation(current => ({ kind: "conversation", id: summary.id, label: summary.label, version: (current?.version ?? 0) + 1 }));
   }
 
-  // A Chat turn's related work session still opens its transcript. It is a detail view inside Conversations: work sessions
-  // are not listed there, and the Sessions list they used to live in is gone.
+  // A Chat turn's related work session opens its transcript. It is a detail view inside Conversations - work sessions are
+  // not listed there - and it leaves a direct link behind, exactly as a Task press does: a branch summary is an execution
+  // the owner can copy, reload or return to.
   function openChatSession(summary: SessionSummary) {
-    setSelectedConversation(current => ({ kind: "work-session", summary, version: (current?.version ?? 0) + 1 }));
+    openSession(summary.id);
+  }
+
+  function openSession(id: string) {
+    if (!isSessionId(id)) return;
+    shownSession.current = id;
+    writeSessionLink(id, "push");
+    setSelectedConversation(current => ({ kind: "work-session", id, version: (current?.version ?? 0) + 1 }));
     selectTab("conversations");
+  }
+
+  // The panel's Back: the list behind the detail, and an address that no longer names the session it left. A conversation
+  // that was never in the address is closed the same way, without touching the link beside it.
+  function closeConversation() {
+    const closing = selectedConversation;
+    setSelectedConversation(null);
+    if (closing?.kind !== "work-session") return;
+    shownSession.current = undefined;
+    writeSessionLink(undefined, "replace");
   }
 
   function openChat() {
@@ -492,7 +564,6 @@ export function WorkspaceShell() {
     // The tab this press leaves: what Back returns to when the location no longer names a Task.
     taskReturnView.current = view === "tasks" ? undefined : view;
     shownTask.current = id;
-    handledTask.current = id;
     writeTaskLink(id, "push");
     if (!already) setTaskPanel(current => ({ id, nav: current.nav + 1 }));
     setRetained(current => (current.tasks ? current : { ...current, tasks: true }));
@@ -503,16 +574,56 @@ export function WorkspaceShell() {
     (mobile ? menuButton.current : tabs.current[surface])?.focus();
   }
 
+  // Every link write lands here first: the address a write leaves is what the shell has answered, for both execution links
+  // at once. A write of an open detail retires the other link's key (one address names one detail), so recording only the
+  // key it minted would leave the displaced detail looking like a location already handled - and Back to that detail's own
+  // entry, which still names it, would leave the owner on the tab the write moved them to. Reading both keys back from the
+  // address is the one rule that keeps the two links in step, including a write that changed nothing.
+  //
+  // The `written` key is the one this write answered: its caller opened that detail, or closed it. The other key can only
+  // survive a *close* - `taskLink(…, undefined)` retires `task` alone and `sessionLink(…, undefined)` retires `session`
+  // alone - and while the closed detail was in the address that key was declined, not answered. So it is cleared here and
+  // the write replays the address as a traversal: the effect that owns the key answers the detail the close exposed,
+  // instead of leaving the address naming a transcript no surface would open.
+  function markAnswered(search: string, written: "task" | "session") {
+    const links = executionLinks(search);
+    if (written === "task") {
+      handledTask.current = links.task;
+      handledSession.current = undefined;
+    } else {
+      handledSession.current = links.session;
+      handledTask.current = undefined;
+    }
+    return links;
+  }
+
   // The address names the Task detail on screen, or none when the panel went back to its list. Only the `task` parameter is
   // touched: an Inbox key beside it is the link the owner arrived on. `push` for a detail just opened, so the surface it was
   // opened from is one Back away; `replace` for one the panel closed itself, which is not a navigation the owner asked for.
   function writeTaskLink(id: string | undefined, mode: "push" | "replace") {
     const search = taskLink(window.location.search, id);
+    const links = markAnswered(search, "task");
     if (search === window.location.search) return;
     // The app router's own history state is carried across untouched: without its mark a traversal is a full page reload, and
     // this entry is this document's, not another one's.
     const write = mode === "push" ? window.history.pushState : window.history.replaceState;
     write.call(window.history, window.history.state, "", `${window.location.pathname}${search}${window.location.hash}`);
+    // A session left beside the Task this write closed is the address's detail for the first time, so the address is read
+    // again exactly as a traversal of it would be.
+    if (links.session !== undefined) window.dispatchEvent(new PopStateEvent("popstate"));
+  }
+
+  // The work session's own direct link, the Task link's sibling. `push` for a detail just opened, so the surface the press
+  // left is one Back away; `replace` for one the panel closed itself. Only the execution keys are touched: the Inbox key
+  // beside them is the link the owner arrived on.
+  function writeSessionLink(id: string | undefined, mode: "push" | "replace") {
+    const search = sessionLink(window.location.search, id);
+    const links = markAnswered(search, "session");
+    if (search === window.location.search) return;
+    const write = mode === "push" ? window.history.pushState : window.history.replaceState;
+    write.call(window.history, window.history.state, "", `${window.location.pathname}${search}${window.location.hash}`);
+    // A Task left beside the session this write closed is the detail the address now names.
+    if (links.task !== undefined) window.dispatchEvent(new PopStateEvent("popstate"));
   }
 
   // The panel's own selection - a row pressed, its Back to the list - is the detail on screen, so the address follows it: a
@@ -520,7 +631,6 @@ export function WorkspaceShell() {
   // focus bookkeeping, the filters, the scroll); this only keeps the address honest.
   function taskShown(id: string | undefined) {
     shownTask.current = id;
-    handledTask.current = id;
     if (id === undefined) taskReturnView.current = undefined;
     writeTaskLink(id, id === undefined ? "replace" : "push");
   }
@@ -656,7 +766,7 @@ export function WorkspaceShell() {
               {key !== "tasks" && key !== "inbox" && <header className="workspace-toolbar"><h1>{label}</h1></header>}
               <div className="workspace-view" data-view={panelKey}>
                 {key === "conversations" ? <ConversationsPanel active={view === "conversations"} selected={selectedConversation}
-                  onOpen={chooseConversation} onBack={() => setSelectedConversation(null)} />
+                  sessions={sessionList.sessions} onOpen={chooseConversation} onBack={closeConversation} />
                   : key === "tasks" ? <TasksPanel events={eventFeed} mode={taskSurface} taskRequest={taskPanel}
                     onTaskShown={taskShown} visible={panelShown} />
                     : key === "dashboard" ? <DashboardPanel active={view === "dashboard"} /> : key === "browser" ? <BrowserPanel />
