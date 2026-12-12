@@ -719,24 +719,32 @@ test('the Pi boundary refuses a null or wrongly shaped pin and never echoes it, 
   };
   const inner = overrides => ({ title: `inner-${++innerSeq}`, task: 'synthetic work', blueprint: 'general', ...overrides });
   const children = () => store.list('scope').filter(row => row.title.startsWith('inner-'));
+  // What the owner reads back: a refusal is projected as the facts it retained (`src/refusals.mjs`), and the model's JSON
+  // is not repeated beside them. A record that is not exactly one of those contracts keeps the failed call's own text, so
+  // every case below asserts on the projection rather than on a string the row happened to carry.
+  const refused = row => {
+    assert.equal(row.output, undefined, `the model’s JSON is not repeated in the owner’s row (${row.status})`);
+    assert.ok(row.refusal, 'the refused call carries its retained facts');
+    return row.refusal;
+  };
 
   // null would be coerced by Pi to "property absent", which would silently pin the revision in force for a call that named
   // one as null. The repair boundary refuses it instead, with this tool's own code and no private argument echoed.
   const nil = await runOuter(inner({ blueprintRevision: null }));
   assert.equal(nil.status, 'error');
-  assert.match(nil.output, /"code":"invalid_blueprint_revision"/);
+  assert.equal(refused(nil).code, 'invalid_blueprint_revision');
   // The refusal asks for the exact revision; it never suggests dropping or swapping the one the caller required.
-  assert.match(nil.output, /exact catalog revision/);
-  assert.doesNotMatch(nil.output, /omit blueprintRevision|pin whatever this worker serves/);
+  assert.match(refused(nil).error, /exact catalog revision/);
+  assert.doesNotMatch(JSON.stringify(refused(nil)), /omit blueprintRevision|pin whatever this worker serves/);
   assert.deepEqual(children(), []);
 
   // A wrong-shaped or oversized value is refused before the schema can echo the call's whole private argument object.
   const shaped = await runOuter(inner({ blueprintRevision: { marker: 'synthetic-private-marker' } }));
-  assert.match(shaped.output, /"code":"invalid_blueprint_revision"/);
-  assert.doesNotMatch(shaped.output, /synthetic-private-marker/);
+  assert.equal(refused(shaped).code, 'invalid_blueprint_revision');
+  assert.doesNotMatch(JSON.stringify(refused(shaped)), /synthetic-private-marker/);
   const oversized = await runOuter(inner({ blueprintRevision: '/synthetic-private/'.repeat(10) }));
-  assert.match(oversized.output, /"code":"invalid_blueprint_revision"/);
-  assert.doesNotMatch(oversized.output, /synthetic-private/);
+  assert.equal(refused(oversized).code, 'invalid_blueprint_revision');
+  assert.doesNotMatch(JSON.stringify(refused(oversized)), /synthetic-private/);
   assert.deepEqual(children(), []);
 
   // The exact pin is still admitted through the same boundary, and its answer carries both revisions.
@@ -752,9 +760,10 @@ test('the Pi boundary refuses a null or wrongly shaped pin and never echoes it, 
   store.profiles.cool({ profileId: 'deep', reason: 'probe', until: Date.now() + 60_000, now: Date.now() });
   const cooling = await runOuter(inner({}));
   assert.equal(cooling.status, 'error');
-  assert.match(cooling.output, /cooling down/);
-  assert.match(cooling.output, /Profiles that are not cooling: fast/);
-  assert.doesNotMatch(cooling.output, /profiles\.values is not a function/);
+  assert.equal(refused(cooling).code, 'profile_cooling');
+  assert.match(refused(cooling).error, /cooling down/);
+  assert.match(refused(cooling).error, /Profiles that are not cooling: fast/);
+  assert.doesNotMatch(JSON.stringify(refused(cooling)), /profiles\.values is not a function/);
   assert.equal(children().length, 1);
 
   // A catalog this worker cannot read is a worker fault whose own message names the volume and the offline repair. The model
@@ -762,8 +771,8 @@ test('the Pi boundary refuses a null or wrongly shaped pin and never echoes it, 
   await rm(join(dataDir, 'blueprints', 'revisions', source.activeRevision(), 'manifest.json'));
   const broken = await runOuter(inner({ blueprintRevision: general.revision }));
   assert.equal(broken.status, 'error');
-  assert.match(broken.output, /"code":"blueprint_catalog_unavailable"/);
-  assert.doesNotMatch(broken.output, new RegExp(dataDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
-  assert.doesNotMatch(broken.output, /active\.json|publish the bundle again|offline owner action/);
+  assert.equal(refused(broken).code, 'blueprint_catalog_unavailable');
+  assert.doesNotMatch(JSON.stringify(refused(broken)), new RegExp(dataDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.doesNotMatch(JSON.stringify(refused(broken)), /active\.json|publish the bundle again|offline owner action/);
   assert.equal(children().length, 1);
 });

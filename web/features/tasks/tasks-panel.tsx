@@ -15,6 +15,14 @@
 // cursor, so Status and Blueprint narrow those loaded rows and text matches the loaded titles (the input names that
 // honestly). History keeps the server's own filter and paging.
 //
+// The same pane is also the workspace's **Activity** view. That is one feed of this owner's private Task activity: the
+// loaded active rows and the loaded History pages, one row per Task, newest last update first. It is a view of this surface
+// and not a second reader - no second list read, no second detail, no second stream subscription - so moving the rail
+// between Tasks and Activity reads nothing, and the direct link, the detail read and Back behave exactly as they do here.
+// The feed never calls a Task an execution or a run: the ledger fences an execution per admission and the list projection
+// carries it on a running summary only, so a queued, scheduled or waiting Task has none to name. Its filters narrow the
+// loaded rows and say so, because the ledger offers no time filter and no newest-first query to ask.
+//
 // The hierarchy is drawn from what the same page verifies and from nothing else: a row's parent edge (`parentTaskId`) and
 // the direct child totals the ledger measured. A parent the page carries but the filter dropped stays as ancestor context,
 // a parent outside the page is a marker on the child itself, and no row is ever re-parented. Kind and wait reason need the
@@ -27,6 +35,14 @@ import { Button } from "@/components/ui/button";
 import { TaskDetailView } from "@/features/tasks/task-detail";
 import { TaskRow } from "@/features/tasks/task-row";
 import { requestTaskList } from "@/features/tasks/task-list";
+import {
+  ACTIVITY_STATUSES,
+  activityFilterApplied,
+  filterTaskActivity,
+  taskActivityFeed,
+  taskActivityUpdatedLabel,
+  type ActivityStatus,
+} from "@/features/tasks/activity-feed";
 import {
   activeFilterApplied,
   filterActiveTasks,
@@ -100,9 +116,17 @@ type AppendRequest = { query: string; generation: number; attempt: number };
 // and never to "the detail this pane happens to show".
 type CancelAttempt = { taskId: string; attempt: number };
 
+// The two views the one Tasks surface draws. The rail's Tasks tab is the scopes, filters and hierarchy; the Activity tab is
+// the merged feed ordered by last update. Both are this component, so the list read, the selected detail, the Cancel
+// bookkeeping and the freshness subscription are one of each.
+export type TaskSurfaceMode = "tasks" | "activity";
+
 export function TasksPanel({
-  taskRequest, visible = true, events, onTaskShown,
+  mode = "tasks", taskRequest, visible = true, events, onTaskShown,
 }: {
+  /** Which view of this surface the rail is on. Switching it keeps the list, the pages, the filters and the selected
+   * detail: the shell moves one panel between two tabs, and only the Activity feed's presentation differs. */
+  mode?: TaskSurfaceMode;
   /** The detail the shell is asking for, from the address bar: the Task a `/?task=<taskId>` link names, or `undefined` once the
    * address names none. `nav` counts requests, so the same address asked for again is a new request and each count is answered
    * once. The request is answered by this pane's own open and Back, so the filters, the loaded pages, the scroll and the focus
@@ -138,6 +162,12 @@ export function TasksPanel({
   const [historyBlueprint, setHistoryBlueprint] = useState("");
   const [historyText, setHistoryText] = useState("");
   const [appliedHistoryText, setAppliedHistoryText] = useState("");
+  // The Activity feed's filters. They are its own, and they narrow the loaded rows only: the feed's list query stays the
+  // plain History page both views share, so changing one of these issues no read at all.
+  const [activityStatus, setActivityStatus] = useState<ActivityStatus>("all");
+  const [activityBlueprint, setActivityBlueprint] = useState("");
+  const [activityText, setActivityText] = useState("");
+  const [appliedActivityText, setAppliedActivityText] = useState("");
 
   // The owner's own disclosure choices, per scope, by Task id. Only an explicit collapse or expand is stored: a branch is
   // open unless the owner closed it, so a background refresh that rebuilds every row neither loses the choice nor reopens a
@@ -147,6 +177,9 @@ export function TasksPanel({
   // re-nests a row - a filter that reveals its parent, a child that arrives - rebuilds the row's elements without closing
   // what the owner opened.
   const [quickOpen, setQuickOpen] = useState<Record<Scope, Record<string, boolean>>>({ active: {}, history: {} });
+  // The feed's rows have their own disclosure record, for the same reason: a read that reruns the merge or the sort rebuilds
+  // every row, and the one the owner unfolded must stay open.
+  const [activityQuick, setActivityQuick] = useState<Record<string, boolean>>({});
 
   const [selectedId, setSelectedId] = useState<string | undefined>(taskRequest?.id);
   const [detail, setDetail] = useState<TaskDetail | undefined>(undefined);
@@ -421,6 +454,7 @@ export function TasksPanel({
       // A blueprint that no longer exists would otherwise filter the ledger to nothing with no visible reason.
       setActiveBlueprint((current) => (current && !list.blueprints.includes(current) ? "" : current));
       setHistoryBlueprint((current) => (current && !list.blueprints.includes(current) ? "" : current));
+      setActivityBlueprint((current) => (current && !list.blueprints.includes(current) ? "" : current));
       setListError("");
       const selected = selectedIdRef.current;
       // The selected detail is part of this read. Returning its promise keeps the answer honest: `true` means the list *and*
@@ -434,15 +468,20 @@ export function TasksPanel({
   // The History query is the only one the server sees, and it does not change with the visible scope: Active narrows the
   // loaded rows locally. That keeps the pages the owner loaded in History across a scope switch, and it means changing an
   // Active filter issues no read at all.
+  //
+  // The Activity view asks the plain History page and nothing else. Its own filters narrow the rows already loaded, so they
+  // never enter this query: changing one is a render, not a read. A Tasks query that carries no filter is that same plain
+  // page, so moving the rail between the two views with no filter applied re-reads nothing.
   const queryFor = useCallback(
     (cursor?: string) => {
-      const params = new URLSearchParams({ status: historyStatus });
-      if (historyBlueprint) params.set("blueprint", historyBlueprint);
-      if (appliedHistoryText) params.set("text", appliedHistoryText);
+      const filters = mode === "tasks";
+      const params = new URLSearchParams({ status: filters ? historyStatus : "history" });
+      if (filters && historyBlueprint) params.set("blueprint", historyBlueprint);
+      if (filters && appliedHistoryText) params.set("text", appliedHistoryText);
       if (cursor) params.set("cursor", cursor);
       return params.toString();
     },
-    [appliedHistoryText, historyBlueprint, historyStatus]
+    [appliedHistoryText, historyBlueprint, historyStatus, mode]
   );
   // The query that is on screen *now*, readable from a call that a handler or a promise continuation made in an earlier
   // render: a receipt resolves the query at dispatch, so it asks the one the owner is looking at. A response is then only
@@ -546,7 +585,9 @@ export function TasksPanel({
     if (ended || !shownRef.current || !documentVisible()) return;
     const controller = new AbortController();
     const seq = ++listSeq.current;
-    const query = queryFor();
+    // The query **string** on screen, not this render's callback identity: moving the rail between Tasks and Activity with
+    // no filter applied asks for the same page, and asking again for it would be a read the owner never requested.
+    const query = listQuery;
     // The transition this read answers, recorded at the moment it leaves: the pages it brings are this query's, as asked
     // for now, and a later transition supersedes them without a second read having to land first.
     const generation = queryGenerationRef.current;
@@ -560,7 +601,7 @@ export function TasksPanel({
         applyList({ error }, { append: false, paging: false, query, generation });
       });
     return () => controller.abort();
-  }, [applyList, ended, queryFor]);
+  }, [applyList, ended, listQuery]);
 
   // Server-side text filtering is debounced so typing does not issue a request per keystroke. Active's own text filter is
   // local, so it is debounced the same way to keep the list from re-filtering on every keypress.
@@ -576,6 +617,13 @@ export function TasksPanel({
     }, TEXT_FILTER_DEBOUNCE_MS);
     return () => clearTimeout(timer);
   }, [historyText]);
+  // The feed's search is local, so the debounce is only there to keep a long list from re-filtering on every keypress.
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setAppliedActivityText(activityText.trim());
+    }, TEXT_FILTER_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [activityText]);
 
   // The stream is the list's cadence while it is healthy: a committed change arrives as an invalidation and this panel
   // re-reads the first page it shows.
@@ -864,6 +912,30 @@ export function TasksPanel({
     return ids;
   }, [activeTree, historyTree, scope]);
 
+  // The Activity feed: the loaded active rows and the loaded History page(s), merged into one row per Task and ordered by
+  // the ledger's last update. It reads nothing of its own - the page the scopes above already drew is the feed's whole
+  // input - so the feed costs no request, no transcript and no second subscription.
+  const activityLoaded = useMemo(
+    () => (mode === "activity" && activeShown !== undefined && historyShown !== undefined
+      ? taskActivityFeed({ active: activeShown, history: historyShown })
+      : []),
+    [activeShown, historyShown, mode]
+  );
+  // The feed's filters, over exactly `activityLoaded`. Nothing behind those rows is searched: no ledger read is issued and
+  // the panel states the loaded count so the scope of a filter is visible rather than assumed.
+  const activityFiltering = activityFilterApplied({
+    status: activityStatus,
+    blueprint: activityBlueprint,
+    text: appliedActivityText,
+  });
+  const activityRows = activityFiltering
+    ? filterTaskActivity(activityLoaded, {
+      status: activityStatus,
+      blueprint: activityBlueprint,
+      text: appliedActivityText,
+    })
+    : activityLoaded;
+
   // One disclosure per parent, and one place the choice lives: a row never owns its own open state, so a refresh cannot
   // reset it. `next` is the state the pressed control asked for.
   const toggleBranch = useCallback(
@@ -886,6 +958,12 @@ export function TasksPanel({
     },
     [scope]
   );
+
+  // The feed's rows have one more disclosure to remember: the Quick view of a Task in Activity is not the Quick view of
+  // the same Task in a scope, because the two surfaces show the row in different places in a different order.
+  const toggleActivityQuick = useCallback((id: string, next: boolean) => {
+    setActivityQuick((current) => ({ ...current, [id]: next }));
+  }, []);
 
   // The rows themselves, depth first: a parent renders its own children inside itself, so the ordinary nested `ul`/`li`
   // structure carries the hierarchy and the keyboard order stays the visual order.
@@ -944,18 +1022,24 @@ export function TasksPanel({
     if (current === null || current === document.body || current === document.documentElement || !current.isConnected) {
       refreshRef.current?.focus();
     }
-  }, [activeRows, history]);
+  }, [activeRows, activityRows, history]);
 
   // Whether the loaded result set still contains the selected row. The label waits for a list: "outside" before a page has
   // answered would be a claim about a read that has not happened. A row shown as ancestor context is shown, so it is inside
   // the current results; it is simply not a match.
-  const resultsLoaded = (scope === "active" ? activeShown : historyShown) !== undefined;
-  const selectedInResults = selectedId !== undefined && visibleIds.has(selectedId);
+  const resultsLoaded = mode === "activity"
+    ? activeShown !== undefined && historyShown !== undefined
+    : (scope === "active" ? activeShown : historyShown) !== undefined;
+  const selectedInResults = selectedId !== undefined && (mode === "activity"
+    ? activityRows.some((task) => task.id === selectedId)
+    : visibleIds.has(selectedId));
 
   const statusText = ended
     ? SIGN_IN_EXPIRED
     : listError ||
-      ((scope === "active" ? activeShown : historyShown) === undefined ? "Loading tasks…" : "");
+      (mode === "activity"
+        ? (resultsLoaded ? "" : "Loading task activity…")
+        : ((scope === "active" ? activeShown : historyShown) === undefined ? "Loading tasks…" : ""));
 
   const scopeStatus = scope === "active" ? activeStatus : historyStatus;
   const scopeBlueprints = scope === "active" ? activeBlueprint : historyBlueprint;
@@ -965,11 +1049,15 @@ export function TasksPanel({
     <section className="flex h-full min-h-0 flex-col gap-3">
       <header className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0">
-          <h1 className="text-base font-semibold tracking-tight">Tasks</h1>
-          <p className="text-xs text-muted-foreground">Follow active work and find finished tasks.</p>
+          <h1 className="text-base font-semibold tracking-tight">{mode === "activity" ? "Activity" : "Tasks"}</h1>
+          <p className="text-xs text-muted-foreground">
+            {mode === "activity"
+              ? "Private task activity, newest update first."
+              : "Follow active work and find finished tasks."}
+          </p>
         </div>
         <Button
-          aria-label="Refresh tasks"
+          aria-label={mode === "activity" ? "Refresh task activity" : "Refresh tasks"}
           className="max-[47rem]:h-[44px]"
           onClick={() => {
             void loadTasks();
@@ -990,7 +1078,7 @@ export function TasksPanel({
           selectedId !== undefined && "hidden min-[72rem]:flex"
         )}
       >
-        <nav aria-label="Task scope" className="flex gap-1 border-b">
+        {mode === "tasks" && <nav aria-label="Task scope" className="flex gap-1 border-b">
           <button
             aria-current={scope === "active" ? "page" : undefined}
             className={cn(SCOPE_BUTTON_CLASS, scope === "active"
@@ -1011,8 +1099,8 @@ export function TasksPanel({
           >
             History
           </button>
-        </nav>
-        <div aria-label="Task filters" className="grid grid-cols-2 gap-2 sm:grid-cols-4" role="group">
+        </nav>}
+        {mode === "tasks" && <div aria-label="Task filters" className="grid grid-cols-2 gap-2 sm:grid-cols-4" role="group">
           <label className="flex min-w-0 flex-col gap-1 text-xs text-muted-foreground">
             Status
             <select
@@ -1063,7 +1151,62 @@ export function TasksPanel({
               value={scopeText}
             />
           </label>
-        </div>
+        </div>}
+        {mode === "activity" ? (
+          <>
+            <div aria-label="Task activity filters" className="grid grid-cols-2 gap-2 sm:grid-cols-4" role="group">
+              <label className="flex min-w-0 flex-col gap-1 text-xs text-muted-foreground">
+                Status
+                <select
+                  className={CONTROL_CLASS}
+                  onChange={(event) => setActivityStatus(event.target.value as ActivityStatus)}
+                  value={activityStatus}
+                >
+                  {ACTIVITY_STATUSES.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex min-w-0 flex-col gap-1 text-xs text-muted-foreground">
+                Blueprint
+                <select
+                  className={CONTROL_CLASS}
+                  onChange={(event) => setActivityBlueprint(event.target.value)}
+                  value={activityBlueprint}
+                >
+                  <option value="">All blueprints</option>
+                  {blueprints.map((name) => (
+                    <option key={name} value={name}>
+                      {name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="col-span-2 flex min-w-0 flex-col gap-1 text-xs text-muted-foreground">
+                Search
+                <input
+                  className={CONTROL_CLASS}
+                  maxLength={120}
+                  onChange={(event) => setActivityText(event.target.value)}
+                  placeholder="Search loaded task activity"
+                  type="search"
+                  value={activityText}
+                />
+              </label>
+            </div>
+            {/* What a filter can and cannot reach is stated rather than implied: these narrow the rows this view has
+                already loaded, and no read is issued behind them. */}
+            <p className="text-xs text-muted-foreground" data-activity-scope="loaded">
+              {resultsLoaded
+                ? (activityFiltering
+                  ? `Filters narrow the ${activityLoaded.length} loaded tasks: ${activityRows.length} match.`
+                  : `Filters narrow the ${activityLoaded.length} loaded tasks; nothing older is searched behind them.`)
+                : "Filters narrow the tasks this view has loaded."}
+            </p>
+          </>
+        ) : null}
       </div>
       <p className="min-h-4 text-xs text-muted-foreground" role="status">
         {statusText}
@@ -1092,7 +1235,51 @@ export function TasksPanel({
           }}
           ref={listScrollRef}
         >
-          {scope === "active" ? (
+          {mode === "activity" ? (
+            <div aria-label="Task activity" className="flex flex-col gap-2" role="group">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold">Task activity</h2>
+                <span className="text-xs text-muted-foreground">Newest update first</span>
+              </div>
+              {resultsLoaded && activityRows.length === 0 ? (
+                <p className="text-xs text-muted-foreground">
+                  {activityLoaded.length === 0
+                    ? "No task activity loaded yet."
+                    : "No loaded task activity matches these filters."}
+                </p>
+              ) : null}
+              <ul className="flex flex-col gap-1.5">
+                {activityRows.map((task) => (
+                  <TaskRow
+                    depth={0}
+                    key={task.id}
+                    lastChange={taskActivityUpdatedLabel(task)}
+                    onOpen={openTask}
+                    quick={{ open: activityQuick[task.id] === true, onToggle: toggleActivityQuick }}
+                    registerTitle={registerTitle}
+                    selected={selectedId === task.id}
+                    task={task}
+                  />
+                ))}
+              </ul>
+              {historyCursorShown ? (
+                <div>
+                  <Button
+                    className="max-[47rem]:h-[44px]"
+                    disabled={appendShown}
+                    onClick={() => {
+                      void loadTasks({ append: true });
+                    }}
+                    size="sm"
+                    type="button"
+                    variant="outline"
+                  >
+                    {appendShown ? "Loading…" : "Load older activity"}
+                  </Button>
+                </div>
+              ) : null}
+            </div>
+          ) : scope === "active" ? (
             <div aria-label="Active tasks" className="flex flex-col gap-2" role="group">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-sm font-semibold">Active tasks</h2>
@@ -1140,6 +1327,7 @@ export function TasksPanel({
         {selectedId !== undefined ? (
           <div className="min-h-0 min-w-0 overflow-y-auto pe-1">
             <TaskDetailView
+              backLabel={mode === "activity" ? "Back to activity" : undefined}
               canceling={canceling}
               headingRef={headingRef}
               // One detail per Task. The view keeps the records a Task's own controls leave behind - the focus a disabled

@@ -490,8 +490,9 @@ test('the built Next export signs in and completes a fixture chat turn through t
   assert.ok(seen.scripts.some(src => src.startsWith(`${base}/next-workspace/_next/static/`)),
     `no basePath asset scripts on the page: ${JSON.stringify(seen.scripts)}`);
   // The rail is the Next shell's own inventory and order. There is no second renderer left to compare against, so the
-  // list is pinned here; Browser is absent only because this fixture has no agent browser.
-  const nextTabs = ['chat', 'conversations', 'tasks', 'dashboard', 'inbox', 'capabilities'];
+  // list is pinned here; Browser is absent only because this fixture has no agent browser. Activity sits beside Tasks
+  // because it is that surface's other view, not a second reader.
+  const nextTabs = ['chat', 'conversations', 'tasks', 'activity', 'dashboard', 'inbox', 'capabilities'];
   assert.deepEqual(await run(`[...document.querySelectorAll('[role="tab"]')].map(tab => tab.id.replace(/-tab$/, ''))`), nextTabs);
   assert.equal(await run(`getComputedStyle(document.querySelector('.workspace-shell')).gridTemplateColumns.split(' ').length`), 2);
   assert.equal(await run(`document.querySelector('#browser-tab') === null`), true, 'the fixture has no agent browser');
@@ -1582,6 +1583,210 @@ test('Back out of a linked Task keeps the History filter, its rows and the row t
   await wait(`document.activeElement === ${rowTitle(`${historyRows}[0]`)} || document.activeElement === ${quickSummary(`${historyRows}[0]`)}`,
     'Back did not put the keyboard back on the row that was open');
   assert.equal(await run(tab('tasks')), 'true');
+  assert.deepEqual(security, []);
+});
+
+test('the Activity tab lists one private task activity feed by last update, filters loaded rows and opens the same detail', {
+  timeout: 120_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  // Activity is the Tasks surface's other view, not a second reader: the rail's tab moves the one panel between its scopes
+  // and a feed of the same loaded rows, merged by the ledger's last update. So the feed reads nothing when it is opened, a
+  // filter narrows only what is on screen, and every row is the same authorized detail link with the same Back.
+  //
+  // A Task is not an execution: the queued row below has never been admitted, so no execution exists to name, and no row in
+  // this feed may be worded as one.
+  const fixture = tasksFixture({ delegated: true });
+  const queued = '6'.repeat(32);
+  fixture.state.active.push({
+    id: queued, title: 'Queued without a run', status: 'queued', scheduled: false,
+    createdAt: '2026-01-07T08:00:00.000Z',
+  });
+  const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
+  const { command, run, security } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  await command('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+  const wait = async (js, label) => {
+    for (let attempt = 0; attempt < 240; attempt++) {
+      if (await run(js)) return;
+      await sleep(50);
+    }
+    assert.fail(label);
+  };
+  const tab = key => `document.querySelector('#${key}-tab').getAttribute('aria-selected')`;
+  const panel = `document.querySelector('#activity-panel')`;
+  const rows = `document.querySelectorAll('#activity-panel [aria-label="Task activity"] [data-task-id]')`;
+  const titles = `[...${rows}].map(row => row.querySelector('[data-task-title]').textContent)`;
+  const updated = `[...${rows}].map(row => row.querySelector('[data-task-updated]')?.textContent ?? '')`;
+  const heading = `${panel}?.querySelector('[data-task-heading]')?.textContent`;
+  const filterSelect = name =>
+    `[...document.querySelectorAll('#activity-panel [aria-label="Task activity filters"] select')].find(select => select.closest('label').textContent.includes(${JSON.stringify(name)}))`;
+  const setSelect = (selector, value) =>
+    run(`(() => { const select = ${selector}; select.value = ${JSON.stringify(value)}; select.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+  const loadOlder = `[...document.querySelectorAll('#activity-panel button')].find(button => button.textContent.trim() === 'Load older activity')`;
+  const done = '1'.repeat(32); // "Old report".
+
+  await command('Page.navigate', { url: `${base}/?theme=dark` });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the workspace did not load');
+  await run(`document.querySelector('#tasks-tab').click()`);
+  await wait(`${activeRows}.length === 2`, 'the Tasks surface did not load');
+
+  // 1. The Activity tab is the same panel on its other view: switching to it mounts nothing, so it issues no list read, and
+  //    the feed is built from the rows the Tasks read already delivered - both scopes, newest recorded update first.
+  await run(`document.querySelector('#tasks-tab').focus()`);
+  const readsBeforeTab = fixture.reads.lists.length;
+  await run(`document.querySelector('#activity-tab').click()`);
+  await wait(`${rows}.length === 4`, 'the Activity feed did not render the loaded rows');
+  assert.equal(await run(tab('activity')), 'true');
+  assert.equal(await run(tab('tasks')), 'false');
+  assert.equal(await run(`Boolean(document.querySelector('#activity-panel [data-task-list-pane]'))`), true,
+    'the Activity tab mounted a second panel instead of moving the Tasks one');
+  assert.equal(fixture.reads.lists.length, readsBeforeTab, 'opening Activity asked the ledger for a list it already held');
+  assert.deepEqual(await run(titles), [
+    'Queued without a run', 'Summarize the lease', 'Old report', 'Lease <b>draft</b>',
+  ]);
+  // Each row states where its place in the order comes from, including the rows with no recorded update.
+  const stamps = await run(updated);
+  assert.match(stamps[0], /^Created .* · no update recorded$/, `the queued row's stamp: ${stamps[0]}`);
+  assert.match(stamps[1], /^Created .* · no update recorded$/, `the running row's stamp: ${stamps[1]}`);
+  assert.match(stamps[2], /^Last changed /, `the finished row's stamp: ${stamps[2]}`);
+  assert.match(stamps[3], /^Created .* · no update recorded$/, `the failed row's stamp: ${stamps[3]}`);
+  const feedText = await run(`${panel}.innerText`);
+  assert.match(feedText, /Activity/);
+  assert.match(feedText, /Private task activity, newest update first\./);
+  assert.match(feedText, /Task activity/);
+  assert.match(feedText, /Newest update first/);
+  // The ledger records a state, never a run: a queued Task has no execution to name and this surface does not invent one.
+  assert.match(await run(`document.querySelector('#activity-panel [data-task-id="${queued}"] [data-task-state]').textContent.trim()`), /Queued/);
+  assert.equal(/execution/i.test(feedText), false, `the feed labels a Task an execution: ${feedText}`);
+
+  // 2. The filters are the feed's own and they narrow the loaded rows: a change is a render, not a ledger query, and the
+  //    panel states the loaded count so the scope of a filter is visible rather than assumed.
+  const readsBeforeFilters = fixture.reads.lists.length;
+  await setSelect(filterSelect('Status'), 'queued');
+  await wait(`${rows}.length === 1`, 'the queued filter did not narrow the loaded feed');
+  assert.deepEqual(await run(titles), ['Queued without a run']);
+  assert.match(await run(`${panel}.innerText`), /Filters narrow the 4 loaded tasks: 1 match\./);
+  assert.equal(fixture.reads.lists.length, readsBeforeFilters, 'a feed filter asked the ledger, which has no such query');
+  await setSelect(filterSelect('Status'), 'waiting');
+  await wait(`${rows}.length === 0`, 'the waiting filter matched a row it should not');
+  assert.match(await run(`${panel}.innerText`), /No loaded task activity matches these filters\./);
+  await setSelect(filterSelect('Status'), 'all');
+  await setSelect(filterSelect('Blueprint'), 'review');
+  await wait(`${rows}.length === 2`, 'the Blueprint filter did not narrow the loaded feed');
+  assert.deepEqual(await run(titles), ['Summarize the lease', 'Old report']);
+  await setSelect(filterSelect('Blueprint'), '');
+  await wait(`${rows}.length === 4`, 'clearing the Blueprint filter did not restore the loaded feed');
+  await run(`(() => {
+    const input = document.querySelector('#activity-panel input[type="search"]');
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setValue.call(input, 'lease');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`);
+  await wait(`${rows}.length === 2`, 'the feed search did not narrow the loaded rows');
+  assert.deepEqual(await run(titles), ['Summarize the lease', 'Lease <b>draft</b>']);
+  assert.match(await run(`${panel}.innerText`), /Filters narrow the 4 loaded tasks: 2 match\./);
+  await run(`(() => {
+    const input = document.querySelector('#activity-panel input[type="search"]');
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setValue.call(input, '');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`);
+  await wait(`${rows}.length === 4`, 'clearing the feed search did not restore the loaded rows');
+  assert.equal(fixture.reads.lists.length, readsBeforeFilters, 'a feed filter change issued a list read');
+  assert.deepEqual(fixture.reads.details, [], 'the feed read a Task transcript');
+
+  // 3. Older activity is the same History paging read: one page at a time, and the merged feed keeps its order.
+  await run(`${loadOlder}.click()`);
+  await wait(`${rows}.length === 6`, 'Load older activity did not append the next page');
+  assert.equal(fixture.reads.lists.at(-1).cursor, '2');
+  assert.deepEqual(await run(titles), [
+    'Queued without a run', 'Summarize the lease',
+    'Quarterly revenue reconciliation for the household accounts, the two rentals and the shared utilities',
+    'Moving date', 'Old report', 'Lease <b>draft</b>',
+  ]);
+
+  // 4. A feed row is the same direct link into the same authorized detail, and Back is the feed's own Back: the Activity tab
+  //    stays selected, the address stops naming the Task, the loaded pages and the filter survive, and the transcript stays
+  //    unread until the Execution disclosure is unfolded.
+  await setSelect(filterSelect('Status'), 'done');
+  await wait(`${rows}.length === 2`, 'the done filter did not narrow the appended feed');
+  const readsBeforeDetail = fixture.reads.lists.length;
+  await run(`${rows}[1].querySelector('[data-task-title]').click()`);
+  await wait(`${heading} === 'Old report'`, 'the feed row did not open its Task');
+  assert.equal(await run(tab('activity')), 'true', 'opening a Task from the feed moved the owner to the Tasks tab');
+  assert.match(await run('location.search'), new RegExp(`task=${done}`), 'the feed row did not leave a direct link');
+  assert.ok((await run(`${panel}.innerText`)).includes('Back to activity'), 'the detail did not offer the feed’s own Back');
+  assert.equal(await run(`document.activeElement === document.querySelector('#activity-panel [data-task-heading]')`), true,
+    'the opened detail did not take the keyboard to its heading');
+  assert.deepEqual(fixture.reads.details, [], 'the detail read the Execution transcript');
+  assert.equal(fixture.reads.lists.length, readsBeforeDetail, 'opening a detail issued a list read');
+  await run(`[...document.querySelectorAll('#activity-panel button')].find(button => button.textContent.trim() === 'Back to activity').click()`);
+  await wait(`!${heading}`, 'the detail’s Back did not return to the feed');
+  assert.equal(await run('location.search'), '?theme=dark');
+  assert.equal(await run(tab('activity')), 'true');
+  assert.equal(await run(`${rows}.length`), 2, 'Back lost the loaded pages or the filter the feed was showing');
+  assert.equal(await run(`${filterSelect('Status')}.value`), 'done', 'Back dropped the feed filter');
+  assert.equal(await run(`document.activeElement === ${rows}[1].querySelector('[data-task-title]')`), true,
+    'Back did not put the keyboard back on the row the detail was opened from');
+
+  // A Back by history is the same move: the address no longer names the Task, so the detail closes and the feed stays.
+  await run(`${rows}[0].querySelector('[data-task-title]').click()`);
+  await wait(`${heading} === 'Quarterly revenue reconciliation for the household accounts, the two rentals and the shared utilities'`,
+    'the second feed row did not open its Task');
+  await run(`history.back()`);
+  await wait(`!${heading}`, 'a history Back did not close the detail');
+  assert.equal(await run('location.search'), '?theme=dark');
+  assert.equal(await run(tab('activity')), 'true');
+  assert.equal(await run(`${rows}.length`), 2, 'a history Back restored the default rows');
+
+  // 5. A Task the ledger no longer answers is reported on the pane that asked, and the feed it was opened from stays: the
+  //    detail read is the only authority, not the address and not this feed's last list.
+  await setSelect(filterSelect('Status'), 'all');
+  await wait(`${rows}.length === 6`, 'clearing the feed filter did not restore the appended rows');
+  fixture.fail.live = { id: done, status: 404, after: 0 };
+  await run(`[...${rows}].find(row => row.querySelector('[data-task-title]').textContent === 'Old report').querySelector('[data-task-title]').click()`);
+  await wait(`${panel}.innerText.includes('This task is no longer available.')`, 'a revoked Task did not say it was unavailable');
+  assert.equal(await run(`Boolean(document.querySelector('#activity-panel [data-detail-state]'))`), false,
+    'a Task the ledger does not answer for still rendered a detail');
+  assert.equal(await run(`${rows}.length`), 6, 'a revoked Task emptied the feed it was opened from');
+  // The pane still offers the one control that leaves it, and taking it returns to the feed rather than dropping the owner.
+  await run(`[...document.querySelectorAll('#activity-panel button')].find(button => button.textContent.trim() === 'Back to activity').click()`);
+  await wait(`!${panel}.innerText.includes('This task is no longer available.')`, 'the revoked detail did not close');
+  assert.equal(await run(tab('activity')), 'true');
+  assert.equal(await run('location.search'), '?theme=dark');
+  // The other refusal: this session may no longer read the Task it pressed. The pane says so, and the feed it was opened
+  // from is not what the refusal is about.
+  fixture.fail.live = { id: queued, status: 403, after: 0 };
+  await run(`document.querySelector('#activity-panel [data-task-id="${queued}"] [data-task-title]').click()`);
+  await wait(`${panel}.innerText.includes('Sign in as an owner')`, 'a Task this session may no longer read did not say so');
+  assert.equal(await run(`Boolean(document.querySelector('#activity-panel [data-detail-state]'))`), false,
+    'a refused Task rendered a summary from a read it was not allowed');
+  assert.equal(await run(`${rows}.length`), 6, 'a refused Task emptied the feed it was opened from');
+  await run(`[...document.querySelectorAll('#activity-panel button')].find(button => button.textContent.trim() === 'Back to activity').click()`);
+  await wait(`!${panel}.innerText.includes('Sign in as an owner')`, 'the refused detail did not close');
+  assert.equal(await run(tab('activity')), 'true');
+  fixture.fail.live = undefined;
+
+  // 6. The phone: the rail's Activity tab, the feed and the drill-in detail all fit, and the detail's Back returns to the feed.
+  await command('Emulation.setDeviceMetricsOverride', { width: 420, height: 860, deviceScaleFactor: 1, mobile: false });
+  await command('Page.navigate', { url: `${base}/` });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the workspace did not load on a phone');
+  await run(`document.querySelector('[aria-label="Open workspace menu"]').click()`);
+  await wait(`Boolean(document.querySelector('#workspace-menu[open]'))`, 'the phone workspace menu did not open');
+  await run(`document.querySelector('#activity-tab').click()`);
+  await wait(`${rows}.length === 4`, 'the Activity feed did not load on a phone');
+  assert.equal(await run(tab('activity')), 'true');
+  assert.equal(await run(`document.documentElement.scrollWidth <= innerWidth`), true, 'the phone feed overflowed');
+  await run(`${rows}[2].querySelector('[data-task-title]').click()`);
+  await wait(`${heading} === 'Old report'`, 'the phone feed row did not open its Task');
+  assert.equal(await run(`document.documentElement.scrollWidth <= innerWidth`), true, 'the phone detail overflowed');
+  await run(`[...document.querySelectorAll('#activity-panel button')].find(button => button.textContent.trim() === 'Back to activity').click()`);
+  await wait(`${rows}.length === 4`, 'the phone detail’s Back did not return to the feed');
+  assert.equal(await run(tab('activity')), 'true');
+  assert.equal(await run(`document.documentElement.scrollWidth <= innerWidth`), true);
   assert.deepEqual(security, []);
 });
 

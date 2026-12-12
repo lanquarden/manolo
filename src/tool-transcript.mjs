@@ -1,5 +1,6 @@
 import { AssistantEntry, CompactionEntry, ToolResultEntry, UserEntry } from '@earendil-works/pi-durable';
 import { stepUsage } from './model-usage.mjs';
+import { retainedRefusal } from './refusals.mjs';
 import {
   MAX_TURN_TOOLS, MAX_TOOL_DIAGNOSTICS, MAX_TOOL_IMAGES, MAX_TOOL_IMAGE_BASE64, MAX_TURN_IMAGE_BASE64, TOOL_IMAGE_TYPE,
 } from './view-limits.mjs';
@@ -60,11 +61,33 @@ export function clip(text, limit) {
   return text.length > limit ? `${text.slice(0, limit)}…` : text;
 }
 
+// The refusal a refused call retained, if it retained one, and only from the evidence that binds it to *that* call. Two
+// identities must agree before anything is read - the call's own name and the name Pi stored on its result, which is written
+// from the call - and then `src/refusals.mjs` decides: a whole contract, recorded as this tool's own `error` diagnostic on
+// the code its raising path uses, carrying a rule this tool actually writes. A diagnostic another tool recorded, a forged
+// message on an unoffered call, a malformed or unbindable record: none of them is a refusal, so the row keeps the generic
+// error it already had instead of publishing somebody else's facts.
+function callRefusal(callName, message, diagnostics, redact) {
+  if (typeof callName !== 'string' || message.toolName !== callName) return undefined;
+  for (const diagnostic of diagnostics) {
+    if (diagnostic?.severity !== 'error' || typeof diagnostic.code !== 'string') continue;
+    if (typeof diagnostic.message !== 'string' || !diagnostic.message.startsWith('{')) continue;
+    const facts = retainedRefusal(diagnostic.message, { tool: callName, code: diagnostic.code, redact });
+    if (facts) return facts;
+  }
+  return undefined;
+}
+
 // Tool calls and results for one turn, as the browser transcript shows them. Entries are immutable, so this is a read,
 // never a replay. Every string is redacted with the worker's secrets before it leaves the process.
-export function toolTranscript(entries, redact, { onCall, imageFor, maxTools = MAX_TURN_TOOLS } = {}) {
+//
+// `refusals` asks for the one thing only the retained Task detail shows: a refused call's own `src/refusals.mjs` contract,
+// read back from the error the harness recorded for it. The live tool row and the Chat transcript keep the shape they had,
+// because neither is a settled record an owner reopens later.
+export function toolTranscript(entries, redact, { onCall, imageFor, maxTools = MAX_TURN_TOOLS, refusals = false } = {}) {
   const tools = [];
   const byCall = new Map();
+  const callNames = new Map();
   const payloadCalls = new Set();
   let imageBudget = MAX_TURN_IMAGE_BASE64;
   for (const entry of entries) {
@@ -76,6 +99,7 @@ export function toolTranscript(entries, redact, { onCall, imageFor, maxTools = M
         tools.push(tool);
         onCall?.(entry, tool, block.id);
         byCall.set(block.id, tool);
+        callNames.set(block.id, block.name);
         if (carriesPayload(block.name, block.arguments, block.argumentsError)) payloadCalls.add(block.id);
       }
       continue;
@@ -86,20 +110,31 @@ export function toolTranscript(entries, redact, { onCall, imageFor, maxTools = M
     tool.status = message.isError ? 'error' : 'ok';
     // The timing of a call is not something the caller wrote, so a refused row keeps it.
     if (Number.isFinite(message.durationMs)) tool.durationMs = Math.round(message.durationMs);
+    const text = message.content.filter(block => block.type === 'text').map(block => block.text).join('\n');
     // A refused payload call keeps its row and its error state, and carries nothing else. The harness persists an
     // `invalid_arguments` diagnostic that quotes the whole call, and a record written before that was closed still holds
     // it, so this is decided here, on every read, for both: neither the result text nor its diagnostics, diff or images are
-    // projected. The rule the call broke is still in the Task's own tool result, where the model reads it.
+    // projected. The rule the call broke is still in the Task's own tool result, where the model reads it - and a refused
+    // body is exactly where a refusal contract must not be read back either.
     if (message.isError && payloadCalls.has(message.toolCallId)) {
       tool.output = REFUSED_PAYLOAD_DETAIL;
       continue;
     }
-    const text = message.content.filter(block => block.type === 'text').map(block => block.text).join('\n');
+    // A retained refusal is projected as the facts it persisted, never as the text that carried them. Pi writes the contract
+    // into the result's rendered message and into its own `invalid_arguments`/`tool_error` diagnostic, so a row that kept both
+    // would repeat the model's JSON twice and call it an owner's evidence. The projection is validated, redacted and bounded
+    // by `src/refusals.mjs`, read from the diagnostic (this worker's own decision, never a tool's printed output); a row that
+    // is not exactly one of our contracts keeps today's text and diagnostics.
+    const structured = Array.isArray(entry.data?.diagnostics) ? entry.data.diagnostics : [];
+    const refusal = refusals && message.isError ? callRefusal(callNames.get(message.toolCallId), message, structured, redact) : undefined;
+    if (refusal) {
+      tool.refusal = refusal;
+      continue;
+    }
     if (text) tool.output = clip(redact(text), MAX_TOOL_OUTPUT);
     const details = message.details;
     const diff = typeof details?.patch === 'string' ? details.patch : typeof details?.diff === 'string' ? details.diff : undefined;
     if (diff) tool.diff = clip(redact(diff), MAX_TOOL_DIFF);
-    const structured = Array.isArray(entry.data?.diagnostics) ? entry.data.diagnostics : [];
     const diagnostics = structured.slice(0, MAX_TOOL_DIAGNOSTICS).flatMap(each => {
       const message = typeof each?.message === 'string' ? clip(redact(each.message), 500) : '';
       if (!message) return [];
@@ -126,6 +161,9 @@ export function conversationTranscript(page, redact) {
   const maxTools = 100;
   toolTranscript(entries, redact, {
     maxTools,
+    // This is the Task detail's own read - the retained transcript of one execution, behind the worker's owner and Task
+    // scope checks - so it is the one projection that publishes a refused call's retained facts.
+    refusals: true,
     onCall(entry, tool) {
       if (!tools.has(entry.id)) tools.set(entry.id, []);
       tools.get(entry.id).push(tool);

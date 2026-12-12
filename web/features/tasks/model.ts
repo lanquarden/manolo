@@ -7,6 +7,7 @@
 // that one bad row does not take the rest of the list down with it.
 
 import type { ContextWindow, Live, TokenUsage, Tool, ToolDiagnostic, TurnUsageStep } from "@/features/chat/api";
+import { parseRefusalFacts, type RefusalFacts } from "../../lib/refusal.ts";
 
 export const TASK_ID = /^[0-9a-f]{32}$/;
 
@@ -302,6 +303,10 @@ export type TaskExecutionTool = {
   durationMs?: number;
   diagnostics: ToolDiagnostic[];
   images: TaskExecutionImage[];
+  // A refused call's retained facts. Present only when the worker projected a whole `src/refusals.mjs` contract and the
+  // relay forwarded it: a refusal that does not survive `parseRefusalFacts` is dropped, and the row is then the failed call
+  // it always was, never a partial refusal.
+  refusal?: RefusalFacts;
 };
 
 type TaskExecutionEntry = {
@@ -410,6 +415,7 @@ function parseExecutionTool(raw: unknown): TaskExecutionTool[] {
   if (!name) return [];
   const status = raw.status === "ok" || raw.status === "error" ? raw.status : "pending";
   const diagnostics = parseToolDiagnostics(raw.diagnostics);
+  const refusal = status === "error" ? parseRefusalFacts(raw.refusal) : undefined;
   return [{
     name, status, diagnostics,
     args: nonEmptyText(raw.args),
@@ -417,6 +423,7 @@ function parseExecutionTool(raw: unknown): TaskExecutionTool[] {
     diff: nonEmptyText(raw.diff),
     durationMs: typeof raw.durationMs === "number" && Number.isFinite(raw.durationMs) ? raw.durationMs : undefined,
     images: Array.isArray(raw.images) ? raw.images.flatMap(parseTaskExecutionImage) : [],
+    ...(refusal !== undefined && { refusal }),
   }];
 }
 

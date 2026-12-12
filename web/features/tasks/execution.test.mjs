@@ -48,6 +48,30 @@ test('detailed execution keeps relay order, tool-only rows, and recorded usage',
   assert.equal(result.thinkingLevel, 'high');
 });
 
+test('a refused call keeps its retained facts, and only a whole contract on an error row survives', () => {
+  const refusal = {
+    code: 'invalid_arguments', rule: 'create_task.arguments', parameters: ['title'],
+    faults: [{ code: 'not_text', parameter: 'title', error: 'title must be plain text.' }],
+    observed: { titleShape: 'object' }, passes: ['task'],
+    actions: [{ type: 'retry', parameters: ['title'] }], error: 'title must be plain text.',
+  };
+  const parsed = parseTaskExecution({ entries: [{ role: 'assistant', text: '', tools: [
+    { name: 'create_task', status: 'error', durationMs: 12, refusal },
+    // A row that claims success never publishes a refusal, and a forged one is dropped with it.
+    { name: 'create_task', status: 'ok', refusal },
+    { name: 'create_task', status: 'error', refusal: { ...refusal, actions: [{ type: 'grant_admin' }] } },
+    // A contract that did not survive validation is absent: the failed call and its own text are all that is left.
+    { name: 'create_task', status: 'error', output: '<harness>\n[error] not a contract\n</harness>', refusal: { code: 'x' } },
+  ] }] });
+  const tools = parsed.entries[0].tools;
+  assert.deepEqual(tools[0].refusal, refusal);
+  assert.equal(tools[0].durationMs, 12);
+  assert.equal(tools[1].refusal, undefined);
+  assert.equal(tools[2].refusal, undefined);
+  assert.equal(tools[3].refusal, undefined);
+  assert.match(tools[3].output, /not a contract/);
+});
+
 test('an empty transcript is valid but a malformed response is not', () => {
   assert.deepEqual(parseTaskExecution({ entries: [] }).entries, []);
   assert.throws(() => parseTaskExecution({ transcript: [] }), /Unexpected task transcript/);
