@@ -81,6 +81,7 @@ export const TaskRow = memo(
     absentParent,
     branch,
     quick,
+    lastChange,
     children,
   }: {
     task: TaskSummary;
@@ -97,6 +98,11 @@ export const TaskRow = memo(
     absentParent?: { id: string; title?: string };
     branch?: TaskBranch;
     quick?: TaskQuick;
+    /**
+     * When the ledger last changed this row, for a surface ordered by that time (the Activity feed). The Tasks scopes keep
+     * their reads' own order and leave it out; a surface that orders by a time states it, including when it was not recorded.
+     */
+    lastChange?: string;
     children?: ReactNode;
   }) {
     const activity = taskQuickActivity(task);
@@ -174,6 +180,9 @@ export const TaskRow = memo(
                 </button>
               ) : null}
             </p>
+          ) : null}
+          {lastChange !== undefined ? (
+            <p className="mt-0.5 text-xs text-muted-foreground" data-task-updated="true">{lastChange}</p>
           ) : null}
           <p className="mt-0.5 flex min-w-0 gap-1.5 text-xs text-muted-foreground">
             <span className="shrink-0">{blueprintLabel(task)}</span>
@@ -264,6 +273,7 @@ export const TaskRow = memo(
     previous.branch?.onToggle === next.branch?.onToggle &&
     previous.quick?.open === next.quick?.open &&
     previous.quick?.onToggle === next.quick?.onToggle &&
+    previous.lastChange === next.lastChange &&
     previous.children === next.children &&
     sameTaskRow(previous.task, next.task)
 );
