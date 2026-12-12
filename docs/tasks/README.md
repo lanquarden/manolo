@@ -38,6 +38,14 @@ conversation and is recorded in the worker's SQLite ledger.
   the pinned profile and model. Choose **Execution → Details** for retained
   messages and tool calls, including across resumes and model-context
   compaction.
+- A Task that is eligible but not being admitted says why, and what releases
+  it: the worker's execution slots in use against the bound, or the model
+  profile bucket it is short of, or the time of its next admission attempt.
+  The line is in the Quick view of a Tasks or Activity row and in the detail's
+  facts, and it is read, never remembered - see
+  [execution capacity](#execution-capacity-and-the-worker-slots-that-bound-it).
+  A Task that is running, blocked, scheduled or parked on a question names no
+  such wait.
 - A Task's detail is a link: `/?task=<taskId>`, the ledger's own Task ID.
   Opening a Task from Chat, the Inbox or the list writes it, so a copied URL, a
   reload and a Back traversal all land on the same authorized detail, and the
@@ -246,6 +254,27 @@ reserves exactly the rows that may still be live - a `running` row whose stop wa
 that still owes its abort and names an execution. A row whose submission Pi confirmed was never placed, a parked or queued
 row, and a cancellation that never ran all arrive with no slot, which is what the deployed build already meant by them.
 The promotion runs once: a slot this build released on purpose is not handed back by the next restart.
+
+A wait is **shown where the Task is**, and it is a derivation rather than a record. An eligible `queued` row - and a
+`running` row whose admission is deferred - carries a `waiting` note on every read (the Task list, the Activity feed and
+the detail): `capacity` with the total reservations and the worker's bound, `profile` with the bucket the limits name, or
+`retry` with the instant of the next admission attempt. The numbers are the same `slot_held` rows `claim` compares, read
+at the same instant, so a note can never disagree with the claim that refused. Nothing is written when a refusal happens
+and nothing is replayed afterwards: a freed slot, a raised bound or an elapsed horizon removes the note on the next read,
+which is what keeps a stale refusal and an invented hold off the screen. Because the bound is the worker's and a note can
+sit on any owner's row, the commit that takes or gives back a slot announces `tasks` for every owner whose row can carry a
+note, not only for the owner whose row moved - and so does a reassignment that keeps a reservation but moves the profile
+bucket it is charged to, because that alone changes what another owner's note says. A commit that only moves one row's
+retry horizon announces that row's own owner. Without both, a healthy stream, which never polls, would keep the old
+explanation on screen. No revision moves when a time passes either, so the workspace takes one read at the instant a
+visible row names: a note's next admission attempt, which drops the clause, and a scheduled row's `notBefore`, which is
+when the row becomes eligible and the note it then sits behind appears. Both reads are scheduled from the row itself
+rather than polled for. The counts are the whole disclosure - no other
+Task, owner or scope is named, and the workspace words a bound as "2 of 4 in use", or as two facts when a lowered bound
+leaves more reservations than it now allows. A row that holds a slot says nothing (a full worker is often full of that
+very row), and so does an owner-facing block (its reason is the thing to read), a scheduled row while its `notBefore` is
+still ahead (`notBefore` is its own field), a parked question and a terminal row. With no capacity configured there is no
+note at all, which is the legacy claim unchanged.
 
 ### Startup and recovery
 

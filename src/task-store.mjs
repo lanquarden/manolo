@@ -189,8 +189,8 @@ const capacityBucket = (row, profileLimits) => {
 // selected before this slice. A profile limit is looked up by the profile id the row pins (or its Blueprint's), and the
 // `default` entry is the limit every other row shares - unprofiled Tasks included.
 function taskCapacity({ maxRunningTasks, maxRunningTasksByProfile } = {}) {
-  if (maxRunningTasks !== undefined && (!Number.isInteger(maxRunningTasks) || maxRunningTasks < 1)) {
-    throw new TypeError('maxRunningTasks must be a positive integer');
+  if (maxRunningTasks !== undefined && (!Number.isSafeInteger(maxRunningTasks) || maxRunningTasks < 1)) {
+    throw new TypeError(`maxRunningTasks must be a positive integer`);
   }
   if (maxRunningTasksByProfile === undefined) {
     return { off: maxRunningTasks === undefined, ...(maxRunningTasks !== undefined && { maxRunningTasks }) };
@@ -201,7 +201,7 @@ function taskCapacity({ maxRunningTasks, maxRunningTasksByProfile } = {}) {
   const profileLimits = {};
   for (const [key, value] of Object.entries(maxRunningTasksByProfile)) {
     if (key.length === 0) throw new TypeError('maxRunningTasksByProfile keys must be profile ids or "default"');
-    if (!Number.isInteger(value) || value < 1) {
+    if (!Number.isSafeInteger(value) || value < 1) {
       throw new TypeError(`maxRunningTasksByProfile.${key} must be a positive integer`);
     }
     profileLimits[key] = value;
@@ -720,6 +720,79 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
   // previous process, never just this one's memory.
   const reservedRows = db.prepare(`SELECT resolved_profile, profile_snapshot, blueprint_snapshot FROM task_ledger
     WHERE slot_held=1`);
+  // The owners who can be reading a waiting note: one row per owner that has a row the derivation below can explain. A
+  // reservation moving is news to every one of them, not only to the owner whose row moved, because the bound every note
+  // compares is the worker's. An owner-facing block is left out: that row says nothing, so a capacity note cannot appear
+  // beside it. The read is cheap and bounded by the owners of this pod's live Task work, and it never writes.
+  const waitingOwners = db.prepare(`SELECT DISTINCT owner FROM task_ledger
+    WHERE slot_held=0 AND blocked_reason IS NULL AND status IN ('queued','running')`);
+  // The same reservations, counted by bucket, for the waiting projection below. It is one read of the rows the bound
+  // itself compares, so a note about a full worker can never disagree with the claim that refused: `nextClaim` and this
+  // both read `slot_held=1` under the same `capacityBucket` precedence. It is empty when the boundary asked for no
+  // capacity at all, because then there is no bound to be full.
+  function capacityUsage() {
+    if (capacity.off) return undefined;
+    const reserved = reservedRows.all();
+    const limits = capacity.profileLimits;
+    const buckets = new Map();
+    if (limits !== undefined) {
+      for (const reservedRow of reserved) {
+        const bucket = capacityBucket(reservedRow, limits);
+        buckets.set(bucket, (buckets.get(bucket) ?? 0) + 1);
+      }
+    }
+    return { total: reserved.length, buckets, limits };
+  }
+  // Why an eligible Task is not being admitted, read from that same policy at the moment of the read. It is deliberately
+  // a *derivation*, never a record: nothing is written when a claim is refused and nothing is replayed later, so a freed
+  // slot, a lowered-then-raised bound and an expired retry horizon all make the note disappear on the next read instead of
+  // leaving a historical refusal on screen. The exhaustive list of what says nothing here is the point:
+  //
+  //   * a row that holds a slot (`slot_held=1`) - it is not being kept out of anything, and a full worker is often full of
+  //     that very row;
+  //   * an owner-facing block (`blocked_reason`) - the reason the person must read is already on screen, and a capacity
+  //     note beside it would compete with the thing that actually has to change;
+  //   * a scheduled row - it waits for its `notBefore`, which is its own field;
+  //   * a parked (`waiting`), terminal, or not-yet-eligible row, and a running row whose admission window is open;
+  //   * any row at all when the boundary configured no capacity.
+  //
+  // Two reasons are claims about the bound and are only made while it is full *now*: `capacity` (the worker's total) and
+  // `profile` (the row's own bucket, the id the map names, never another row's). `retry` is the weaker fact and says only
+  // what the ledger knows - this row's next admission is at a time still ahead - which is what a refusal that has since
+  // been cleared leaves behind. Nothing here names another Task, its owner or its scope: a count of busy slots is the
+  // whole disclosure, and it is the one fact a reader needs to understand the wait.
+  function waitingFor(task, usage, now) {
+    if (usage === undefined || task.blocked_reason || task.slot_held === 1) return undefined;
+    const queued = task.status === 'queued';
+    const resuming = task.status === 'running' && task.admission_pending === 0 &&
+      (task.admitted_submission_id === null || task.admitted_submission_id === undefined);
+    if (!queued && !resuming) return undefined;
+    if (queued && task.not_before > now) return undefined;
+    const retryAt = task.next_at > now ? iso(task.next_at) : undefined;
+    if (capacity.maxRunningTasks !== undefined && usage.total >= capacity.maxRunningTasks) {
+      return { reason: 'capacity', used: usage.total, limit: capacity.maxRunningTasks, ...(retryAt && { retryAt }) };
+    }
+    if (usage.limits !== undefined) {
+      const bucket = capacityBucket(task, usage.limits);
+      const limit = usage.limits[bucket];
+      const used = usage.buckets.get(bucket) ?? 0;
+      if (limit !== undefined && used >= limit) {
+        return { reason: 'profile', profile: bucket, used, limit, ...(retryAt && { retryAt }) };
+      }
+    }
+    // Neither bound holds it back at this read, so no capacity is claimed: only the row's own horizon, stated as that.
+    return retryAt === undefined ? undefined : { reason: 'retry', retryAt };
+  }
+  // A revision is per owner and a waiting note is worker-wide, so a capacity move is announced to every reader it can
+  // reach - not only to the owner whose row took or gave the slot back. `announced` is the owner the mutation already told
+  // with its own bump: a revision counts changes, not readers, so it is not moved twice. With no capacity configured there
+  // is no note anywhere and nothing to announce.
+  function announceWaiting(announced) {
+    if (capacity.off) return;
+    for (const { owner } of waitingOwners.all()) {
+      if (owner !== announced) publisher.bump(owner, TASKS_TOPIC);
+    }
+  }
   // The legacy selection: one ordered read of the head. `/tests` rely on this ordering, and a store opened without capacity
   // options must select exactly this row - the new options are a bounded admission, not another scheduler.
   const headClaim = db.prepare(`SELECT * FROM task_ledger WHERE status='queued' AND not_before<=? AND next_at<=?
@@ -785,9 +858,14 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     if (resolved !== undefined && resolved !== task.resolved_profile) {
       db.prepare('UPDATE task_ledger SET resolved_profile=?, updated_at=? WHERE id=?').run(resolved, iso(now), taskId);
     }
+    // A reassignment of a reservation that is already held keeps the row's one slot but moves the bucket that slot is
+    // charged to, so the note another owner reads can change without `slot_held` moving at all. It is read here, from the
+    // same map the projection uses, so the announcement below follows the bucket and never the column.
+    let bucketMoved = false;
     if (!capacity.off) {
       const reserved = slotsExcept.all(taskId);
       const release = reason => {
+        const heldBefore = task.slot_held === 1;
         db.prepare(`UPDATE task_ledger SET slot_held=0, next_at=?, updated_at=?
           WHERE id=? AND execution_id=? AND status='running'`).run(now + CAPACITY_RETRY_MS, iso(now), taskId, executionId);
         // A capacity refusal is not an answer about the provider, so a single probe this dispatch took before the refusal is
@@ -796,6 +874,9 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         if (resolved !== undefined) {
           try { profiles.settleProbeWithinTransaction({ profileId: resolved, taskId, outcome: 'failed', now }); } catch { /* forfeit on expiry */ }
         }
+        // A returned slot is news to every reader a note can reach; a row that already held none changed only its own
+        // retry horizon, which is its own owner's note.
+        if (heldBefore) announceWaiting(); else publisher.bump(task.owner, TASKS_TOPIC);
         return { held: false, reason, ...(resolved !== undefined && { profileId: resolved }) };
       };
       if (capacity.maxRunningTasks !== undefined && reserved.length >= capacity.maxRunningTasks) {
@@ -804,6 +885,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       const limits = capacity.profileLimits;
       if (limits !== undefined) {
         const bucket = capacityBucket({ ...task, resolved_profile: resolved ?? task.resolved_profile }, limits);
+        bucketMoved = resolved !== undefined && bucket !== capacityBucket(task, limits);
         const limit = limits[bucket];
         if (limit !== undefined) {
           const used = reserved.reduce((count, other) => count + (capacityBucket(other, limits) === bucket ? 1 : 0), 0);
@@ -813,6 +895,10 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     }
     db.prepare(`UPDATE task_ledger SET slot_held=1, updated_at=?
       WHERE id=? AND execution_id=? AND status='running'`).run(iso(now), taskId, executionId);
+    // Re-taking a slot the row already held is the same reservation every other reader already sees - unless the bucket it
+    // is charged to moved, which changes what those readers are told. Taking one it gave back - after a confirmed
+    // withdrawal - fills the bound again, so it is announced like a claim.
+    if (task.slot_held !== 1 || bucketMoved) announceWaiting();
     return { held: true, ...(resolved !== undefined && { profileId: resolved }) };
   }
   // The roll-up's own reads. They are the ledger's aggregate, not its history: a parent that delegated over and over has
@@ -1106,15 +1192,20 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
   // one row or a hundred.
   const project = (tasks, now) => {
     const page = pageReads(tasks);
+    // One read of the reservations for the whole page, not one per row: the count is a pod-wide fact and the page's rows
+    // all share the same instant.
+    const usage = capacityUsage();
     return tasks.map(task => {
       const last = page.items.get(task.id);
       const note = page.progress.get(task.id);
+      const waiting = waitingFor(task, usage, now);
       return {
         ...taskView(task, now),
         ...(note && { progress: note }),
         // A Task row's own newest item gets the same projection a detail's item does: its title and status, never its body.
         ...(last && { inboxItem: { id: last.id, kind: last.kind, title: last.title, status: last.status } }),
         ...lineage(task, page),
+        ...(waiting && { waiting }),
       };
     });
   };
@@ -1408,8 +1499,10 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       withSavepoint(db, 'profile_probe', () => profiles.settleProbeWithinTransaction({ profileId: probe, taskId, outcome, now }));
     }
     // The terminal outcome moves the Task from Active to History and the counts with it; an item this settle proved was
-    // delivered moves the Inbox too. A replayed settle returned its receipt above, so it never reaches this line.
+    // delivered moves the Inbox too. A replayed settle returned its receipt above, so it never reaches this line. The slot
+    // this row held is free now, so every other owner's capacity note is re-read as well.
     publisher.bump(fencedTask.owner, deliveredItems.length > 0 ? [TASKS_TOPIC, INBOX_TOPIC] : TASKS_TOPIC);
+    announceWaiting(fencedTask.owner);
     return remember(key, taskId, 'settle', { status: outcome, submissionId: settledSubmission, ...(settledBy && { settledBy }) }, now);
   }
 
@@ -1936,7 +2029,11 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     get(scope, id, now = Date.now()) {
       const task = scoped.get(id, scope);
       if (!task) return undefined;
-      return detailView(task, itemList.all(id, MAX_ITEMS), progressList.all(id, MAX_PROGRESS), now);
+      const view = detailView(task, itemList.all(id, MAX_ITEMS), progressList.all(id, MAX_PROGRESS), now);
+      // The detail carries the same waiting derivation a list row does, from the same policy and the same instant: the
+      // owner reads one reason for a wait, not a list's reason and a detail's silence.
+      const waiting = waitingFor(task, capacityUsage(), now);
+      return { ...view, ...(waiting && { waiting }) };
     },
 
     // Open Inbox items of one conversation, for the web Inbox. Only the owner's own scope is visible, and the Markdown body
@@ -2055,8 +2152,10 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
           .run(executionId, now, now + CLAIM_LEASE_MS, fresh ? 0 : (next.attempts ?? 0), iso(now), next.id, now);
         if (changed.changes !== 1) return undefined;
         // Queued -> running is what the Active list and the running count show, and it is the row's own recorded owner whose
-        // topic moves: the scheduler runs for every owner in this pod.
+        // topic moves: the scheduler runs for every owner in this pod. The slot this claim took is worker-wide, though, so
+        // every other owner whose queued row now has a bound to explain is announced too.
         publisher.bump(next.owner, TASKS_TOPIC);
+        announceWaiting(next.owner);
         return row.get(next.id);
       });
     },
@@ -2209,6 +2308,10 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         // retry reacquires it atomically just before its own admission.
         db.prepare(`UPDATE task_ledger SET admitted_submission_id=NULL, admission_withdrawn=1, admission_pending=0, slot_held=0, attempts=?,
           claim_expires=NULL, next_at=?, updated_at=? WHERE id=?`).run(attempts, now + delay(attempts), iso(now), taskId);
+        // The row's own note changes (its horizon), and the slot it handed back is every waiting reader's news: a bound
+        // that is no longer full must stop saying it is.
+        publisher.bump(task.owner, TASKS_TOPIC);
+        announceWaiting(task.owner);
         return true;
       });
     },
@@ -2230,18 +2333,24 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         // The children a dead execution started are left exactly as they are; the roll-up is the record that they existed.
         writeRollup(task, 'failed');
         publisher.bump(task.owner, TASKS_TOPIC);
+        announceWaiting(task.owner);
         return true;
       });
     },
 
     // An obligation that is owed but not yet due: a resume whose child has not parked, a pre-admission refusal that has to
     // wait for a workspace. It is not a block - nothing is wrong with the Task that the owner should read - so it records no
-    // reason and shows nothing; only the retry horizon moves.
+    // reason; only the retry horizon moves, which the waiting note on an unadmitted execution holding no slot states.
     deferIntent({ taskId, executionId, ms = 1_000, now = Date.now() }) {
+      const task = row.get(taskId);
       const changed = db.prepare(`UPDATE task_ledger SET next_at=?, updated_at=?
         WHERE id=? AND execution_id=? AND status='running' AND admitted_submission_id IS NULL`)
         .run(now + Math.min(Math.max(ms, 100), 300_000), iso(now), taskId, executionId);
-      return changed.changes === 1;
+      if (changed.changes !== 1) return false;
+      // The horizon is a visible fact only on a row that can carry the note: an unadmitted execution holding no slot and
+      // naming no owner-facing block. Everywhere else it is the scheduler's own bookkeeping and announces nothing.
+      if (task && task.slot_held === 0 && !task.blocked_reason) publisher.bump(task.owner, TASKS_TOPIC);
+      return true;
     },
 
     // A recoverable refusal (an unavailable profile, a lost worktree, a workspace that moved) keeps the Task running with a
@@ -2271,8 +2380,10 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
             withdraw ? 1 : 0, withdraw ? 1 : 0, iso(now), taskId);
         if (first) addEvent.run(taskId, task.scope, eventKind, `Task “${task.title}” is blocked: ${plain(reason, MAX_NOTE)}`, iso(now));
         // A block the owner can read is a visible change; repeating the same reason only moves a local retry horizon (the
-        // scheduler's own bookkeeping) and is not announced, so a retrying block cannot become a per-tick frame.
+        // scheduler's own bookkeeping) and is not announced, so a retrying block cannot become a per-tick frame. A
+        // withdrawal is the exception that matters here: it hands a reservation back, which moves every waiting note.
         if (first || withdraw) publisher.bump(task.owner, TASKS_TOPIC);
+        if (withdraw && task.slot_held === 1) announceWaiting(task.owner);
         return true;
       });
     },
@@ -2346,8 +2457,9 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
           : `Task “${task.title}” submitted a report for review: ${storedTitle.slice(0, MAX_NOTE)}`;
         addEvent.run(taskId, task.scope, 'inbox', text, iso(now));
         // One parked item is two visible things: the Task left the running list for "waiting for input", and the Inbox gained
-        // an open item with a badge count.
+        // an open item with a badge count. The question also leaves the slot free, which every waiting reader can see.
         publisher.bump(task.owner, [TASKS_TOPIC, INBOX_TOPIC]);
+        announceWaiting(task.owner);
         return remember(key, taskId, 'inbox', { itemId: id, status: 'open' }, now);
       });
     },
@@ -2671,6 +2783,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
           (record && record.response !== null ? ' Your response is saved in the Task.' : ''), iso(now));
         writeRollup(task, 'failed');
         publisher.bump(task.owner, TASKS_TOPIC);
+        announceWaiting(task.owner);
         return true;
       });
     },
@@ -2729,9 +2842,12 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         // Nothing was owed (a replay, or a row somebody else's discharge already confirmed): no write, no announcement.
         if (changed.changes !== 1) return false;
         // The detail the owner reads carries `abortPending` and `stopConfirmedAt`, so confirming the stop is a visible change
-        // of that detail even though the Task's status does not move.
+        // of that detail even though the Task's status does not move. The slot it returns is news to every waiting reader.
         const task = row.get(taskId);
-        if (task) publisher.bump(task.owner, TASKS_TOPIC);
+        if (task) {
+          publisher.bump(task.owner, TASKS_TOPIC);
+          announceWaiting(task.owner);
+        }
         return true;
       });
     },

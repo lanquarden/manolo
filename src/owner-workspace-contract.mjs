@@ -90,6 +90,8 @@ export const OWNER_WORKSPACE_LIMITS = Object.freeze({
   // cap, so a picture read is a document the passthrough already knows how to forward.
   previewAssetBytes: MAX_PREVIEW_ASSET_BYTES,
   previewAssetEnvelope: 4 * Math.ceil(MAX_PREVIEW_ASSET_BYTES / 3) + 512,
+  // Match admission: a display field cannot narrow an existing worker's valid slot configuration.
+  slots: Number.MAX_SAFE_INTEGER,
   // The Markdown body document: its version, the UTF-8 size of its text, how many pictures it may name, the length of one
   // source, and the whole serialized payload the route may answer. All five are the gate's own numbers, re-applied here so
   // the wire never carries a document the contract does not declare.
@@ -110,6 +112,9 @@ export const OWNER_WORKSPACE_TASK_ROW_FIELDS = Object.freeze([
   // The hierarchy's additive fields (design A1). They are optional exactly as the flags above are: a row carries one only
   // when the ledger verified it, so an older worker's row is complete without them and no reader has to guess.
   'parentTaskId', 'parentTaskTitle', 'isOrchestrator', 'childCount', 'activeChildCount',
+  // The waiting note (issue #99): why an eligible Task is not being admitted and what releases it. Optional like the flags
+  // above - a working worker with no configured capacity, and every older worker, sends no such field.
+  'waiting',
 ]);
 
 // One frozen declaration, and a fingerprint derived from it: any edit to the shape changes the fingerprint, which is what

@@ -22,7 +22,7 @@ import {
   MAX_TASK_TITLE, MAX_TASK_INPUT, MAX_TASK_NOTE, MAX_TASK_SUMMARY,
   MAX_TASK_LIST, MAX_TASK_ITEMS, MAX_TASK_PROGRESS, MAX_LIVE_STREAM, tailText,
 } from './view-limits.mjs';
-import { OWNER_WORKSPACE_PREFIX, OWNER_WORKSPACE_VERSION } from './owner-workspace-contract.mjs';
+import { OWNER_WORKSPACE_LIMITS, OWNER_WORKSPACE_PREFIX, OWNER_WORKSPACE_VERSION } from './owner-workspace-contract.mjs';
 import { refusalFacts, refusalRuleSupported } from './refusals.mjs';
 import {
   STREAM_HEARTBEAT_MS, STREAM_ROTATE_MS, WORKSPACE_EVENTS_PATH, mintEpoch,
@@ -629,6 +629,30 @@ const taskItemView = item => {
     ...(clipText(item.createdAt, 40) !== undefined && { createdAt: item.createdAt.slice(0, 40) }),
   };
 };
+// The waiting note (issue #99) is a closed vocabulary with bounded values, forwarded only as a complete note: `capacity`
+// and `profile` must carry both counts (a profile also its bucket), and `retry` its parseable time, because each of
+// those is the claim the reason makes. A note that cannot prove its own reason is dropped whole rather than printed, and
+// a row that carried none keeps none, so a worker that predates this field is projected exactly as before.
+const WAITING_REASONS = Object.freeze(['capacity', 'profile', 'retry']);
+const WAITING_PROFILE = /^[a-z][a-z0-9-]{0,31}$/;
+const waitingCount = value => Number.isSafeInteger(value) && value >= 0 && value <= OWNER_WORKSPACE_LIMITS.slots;
+function taskWaitingView(waiting) {
+  if (!isObject(waiting) || !WAITING_REASONS.includes(waiting.reason)) return undefined;
+  const used = waitingCount(waiting.used) ? waiting.used : undefined;
+  const limit = waitingCount(waiting.limit) && waiting.limit >= 1 ? waiting.limit : undefined;
+  const bucket = typeof waiting.profile === 'string' && WAITING_PROFILE.test(waiting.profile) ? waiting.profile : undefined;
+  const retryAt = clipText(waiting.retryAt, 40) !== undefined && !Number.isNaN(Date.parse(waiting.retryAt))
+    ? waiting.retryAt.slice(0, 40) : undefined;
+  if (waiting.reason === 'capacity') {
+    if (used === undefined || limit === undefined) return undefined;
+    return { reason: 'capacity', used, limit, ...(retryAt !== undefined && { retryAt }) };
+  }
+  if (waiting.reason === 'profile') {
+    if (used === undefined || limit === undefined || bucket === undefined) return undefined;
+    return { reason: 'profile', profile: bucket, used, limit, ...(retryAt !== undefined && { retryAt }) };
+  }
+  return retryAt === undefined ? undefined : { reason: 'retry', retryAt };
+}
 // One Task row: the fields the workspace renders, and nothing a template would have to guard.
 function taskRowView(row, detail = false) {
   if (!isObject(row) || !isTaskId(row.id) || typeof row.title !== 'string' ||
@@ -668,6 +692,7 @@ function taskRowView(row, detail = false) {
       ...(Number.isSafeInteger(row.activeChildCount) && row.activeChildCount >= 0 && row.activeChildCount <= row.childCount &&
         { activeChildCount: row.activeChildCount }),
     }),
+    ...(() => { const waiting = taskWaitingView(row.waiting); return waiting === undefined ? {} : { waiting }; })(),
   };
   if (!detail) return summary;
   // The requested catalog revision is detail-only, exactly as the worker serves it: the sealed snapshot records it only when
