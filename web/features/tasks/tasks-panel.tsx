@@ -101,8 +101,19 @@ type AppendRequest = { query: string; generation: number; attempt: number };
 type CancelAttempt = { taskId: string; attempt: number };
 
 export function TasksPanel({
-  initialTaskId, visible = true, events,
-}: { initialTaskId?: string; visible?: boolean; events?: WorkspaceEventFeed } = {}) {
+  taskRequest, visible = true, events, onTaskShown,
+}: {
+  /** The detail the shell is asking for, from the address bar: the Task a `/?task=<taskId>` link names, or `undefined` once the
+   * address names none. `nav` counts requests, so the same address asked for again is a new request and each count is answered
+   * once. The request is answered by this pane's own open and Back, so the filters, the loaded pages, the scroll and the focus
+   * the owner left behind all survive it: the selection stays this pane's, and the shell only keeps the address in step. */
+  taskRequest?: { id?: string; nav: number };
+  visible?: boolean;
+  events?: WorkspaceEventFeed;
+  /** The detail this pane shows, or `undefined` once it is back on the list: the shell keeps the address bar's direct link in
+   * step with it. The selection stays this pane's - the report is a statement, not a controlled value. */
+  onTaskShown?: (taskId: string | undefined) => void;
+} = {}) {
   const [active, setActive] = useState<TaskSummary[] | undefined>(undefined);
   const [history, setHistory] = useState<TaskSummary[] | undefined>(undefined);
   // The History cursor, and the query it was read with. A cursor answers exactly one query: while the query on screen is
@@ -137,11 +148,17 @@ export function TasksPanel({
   // what the owner opened.
   const [quickOpen, setQuickOpen] = useState<Record<Scope, Record<string, boolean>>>({ active: {}, history: {} });
 
-  const [selectedId, setSelectedId] = useState<string | undefined>(initialTaskId);
+  const [selectedId, setSelectedId] = useState<string | undefined>(taskRequest?.id);
   const [detail, setDetail] = useState<TaskDetail | undefined>(undefined);
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
   const [detailStatus, setDetailStatus] = useState("");
   const [detailReadError, setDetailReadError] = useState("");
+  // The last shell request this pane answered. A request is answered once: the count is what tells a new one from the prop
+  // being handed over again on the shell's next render.
+  const answeredRequest = useRef(taskRequest?.nav ?? 0);
+  // The Task whose detail the ledger no longer answers for this owner (404) or this session may no longer read (401/403). Its
+  // summary and transcript are gone, so the 1 s running read that followed this detail has nothing left to watch.
+  const detailGone = useRef<string | undefined>(undefined);
   // Cancellation state, per Task: the attempt in flight and the notice each Task's last attempt left. A receipt or a
   // refusal is read on the Task it was pressed on and on no other one.
   const [cancelPending, setCancelPending] = useState<CancelAttempt | undefined>(undefined);
@@ -210,6 +227,12 @@ export function TasksPanel({
   // prop, so the reads below ask it directly and the render empties what it used to show - nothing is cleared by a state
   // write in an effect, which would be a second render for a fact this one already has.
   const ended = events?.ended === true;
+  // The shell's report of the detail on screen. A ref, so a callback the shell rebuilt for its own render never changes the
+  // identity of this pane's handlers (they are dependencies of its reads and of every row it renders).
+  const reportShown = useRef(onTaskShown);
+  useEffect(() => {
+    reportShown.current = onTaskShown;
+  }, [onTaskShown]);
   // The workspace's one record of review attempts: a read dispatched here may open a send only if that attempt had already
   // answered when the read left (`features/review/drafts.tsx`).
   const reviewDrafts = useReviewDrafts();
@@ -248,8 +271,19 @@ export function TasksPanel({
     (id: string, outcome: { payload: unknown } | { error: unknown }): TaskDetail | undefined => {
       if (selectedIdRef.current !== id) return undefined;
       if ("error" in outcome) {
+        const status = requestStatus(outcome.error);
+        // A Task this read can no longer show at all: the ledger does not hold it for this owner (404 - it never existed, or it
+        // is gone), or this session may not read it (401/403, including an ended sign-in). The detail read is the only
+        // authority on that, so the summary it last showed and the transcript that belongs to it go with it: what stays is the
+        // reason, on this pane. Keeping them drew a running Task's last progress beside "no longer available" and left the 1 s
+        // running read asking the ledger about a Task that is gone, once a second, for as long as the pane was open.
+        if (status === 404 || status === 401 || status === 403 || isSignInExpired(outcome.error)) {
+          detailGone.current = id;
+          setDetail(undefined);
+          setTranscript([]);
+        }
         setDetailReadError(
-          requestStatus(outcome.error) === 404
+          status === 404
             ? "This task is no longer available."
             : isSignInExpired(outcome.error)
               ? failure(outcome.error)
@@ -259,6 +293,7 @@ export function TasksPanel({
       }
       try {
         const parsed = parseTaskDetail(outcome.payload);
+        detailGone.current = undefined;
         setDetail(parsed.task);
         setTranscript(parsed.transcript);
         setDetailReadError("");
@@ -319,7 +354,9 @@ export function TasksPanel({
         // the document hides, and this is the second line of the same defence for a tick that fires as it does.
         if (!shownRef.current) return;
         await loadDetail(id, controller.signal);
-        if (!controller.signal.aborted) schedule(id);
+        // A Task the answer said is gone (404) or no longer readable (401/403) has no running state left to watch, and the
+        // detail that armed this read is already cleared: no tick may put another `?live=1` on the wire for it.
+        if (!controller.signal.aborted && detailGone.current !== id) schedule(id);
       }, RUNNING_DETAIL_POLL_MS);
     }
     schedule(selectedId);
@@ -630,7 +667,10 @@ export function TasksPanel({
     if (removed && focusedRow.current === id) rowFocusLost.current = true;
   }, []);
 
-  const openTask = useCallback((id: string) => {
+  // The one path into a detail, shared by a row press and by the shell's request from the address bar. `report` says whether
+  // the shell has to hear about it: a press is news (the address must follow it), a request the shell made is already named
+  // there.
+  const showTask = useCallback((id: string, report: boolean) => {
     if (!TASK_ID.test(id)) return;
     // Clicking the row that is already open keeps the detail it shows. Clearing it here would blank the pane and no read
     // would follow: the selection did not change, so nothing re-reads it.
@@ -639,6 +679,9 @@ export function TasksPanel({
     returnFocusId.current = id;
     selectedIdRef.current = id;
     setSelectedId(id);
+    // The shell keeps the address bar's direct link true to the detail on screen; it owns no part of the selection.
+    if (report) reportShown.current?.(id);
+    detailGone.current = undefined;
     setDetail(undefined);
     setTranscript([]);
     setDetailStatus("");
@@ -653,18 +696,44 @@ export function TasksPanel({
     });
   }, []);
 
+  const openTask = useCallback((id: string) => showTask(id, true), [showTask]);
+
   useEffect(() => {
     if (selectedId) headingRef.current?.focus();
   }, [selectedId]);
 
-  const backToList = useCallback(() => {
+  // The other half of `showTask`: the list the owner was on, with the filters, the pages and the scroll it had. `report` is the
+  // same distinction - a press says the address should stop naming the Task, a Back already made from that address does not.
+  const closeDetail = useCallback((report: boolean) => {
+    if (report) reportShown.current?.(undefined);
     returnFocusPending.current = true;
     selectedIdRef.current = undefined;
     setSelectedId(undefined);
+    detailGone.current = undefined;
     setDetail(undefined);
     setTranscript([]);
     setDetailStatus("");
   }, []);
+
+  const backToList = useCallback(() => closeDetail(true), [closeDetail]);
+
+  // The shell's requests - the `?task=` link at load, a navigation that names another Task, and the Back that leaves the
+  // detail - are answered here, by the pane that owns the selection, once per request. Opening is a row press's own path and
+  // closing is the press's own Back, so the detail reads, the History filter, the loaded pages, the scroll and the focus on the
+  // row that was open all behave the same; the only difference is that the address already names what the pane shows, so the
+  // pane does not report it back. Nothing is re-read for a selection that did not change.
+  const requestNav = taskRequest?.nav;
+  const requestId = taskRequest?.id;
+  useEffect(() => {
+    if (requestNav === undefined || requestNav === answeredRequest.current) return;
+    answeredRequest.current = requestNav;
+    if (requestId === undefined) {
+      if (selectedIdRef.current !== undefined) closeDetail(false);
+      return;
+    }
+    // The one case a request leaves alone: the address names the detail this pane already shows.
+    if (selectedIdRef.current !== requestId) showTask(requestId, false);
+  }, [closeDetail, requestId, requestNav, showTask]);
 
   // Back restores the list's own scroll position and moves focus to the row that was open. If that row is no longer shown
   // (a filter removed it, or a background read made it terminal), Refresh is the nearest stable control.
