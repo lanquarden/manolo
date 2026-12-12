@@ -55,7 +55,16 @@ conversation and is recorded in the worker's SQLite ledger.
   Back out of a detail returns to the list it was opened from with that list's
   filter, loaded pages and keyboard position intact. Selecting another tab does
   not rewrite the address, so a Task link keeps opening its detail until a
-  press replaces it.
+  press replaces it. The workspace's other execution link is `/?session=<id>`
+  for a delegated work session, which opens inside **Conversations** (see
+  [delegate from web chat](../work-sessions.md)); one address names one
+  detail, so writing either link retires the other's key and an address that
+  names both is the Task's. A Back to the entry that named the detail a write
+  displaced returns to that detail, not to the tab the write moved the owner
+  to. Closing a detail answers the key the address still names: a Task closed
+  out of `/?task=<taskId>&session=<sessionId>` leaves that session's link and
+  opens the session, and a session closed over a Task opens the Task. A Back
+  that leaves an Inbox card as the address's only link opens the Inbox.
 - A Task whose record the ledger no longer answers for this owner, or one this
   session may not read, is cleared rather than left on screen: the pane says so
   and stops the one-second running read behind the summary.

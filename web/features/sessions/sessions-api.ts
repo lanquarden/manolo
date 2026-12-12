@@ -4,13 +4,16 @@ import { parseSessionList, SESSIONS_PATH, toSessionSummary, type SessionListOutc
 type TranscriptRow = { role: string; text: string };
 export type SessionDetail = { title: string; summary: SessionSummary | null; rows: TranscriptRow[]; status: string };
 
+// Neither read supplies an owner or agent. The same-origin relay takes both from its existing authenticated session.
 function detailFailure(error: unknown): string {
   const status = requestStatus(error);
   if (status === 404) return "This session is no longer available.";
   if (status === 401 || status === 403) return "Sign in as an owner and try again.";
   // An ended sign-in is not retryable from here: the shell's prompt owns that, so this line does not offer a refresh.
   if (isSignInExpired(error)) return failureMessage(error);
-  return `${failureMessage(error)} Use “Refresh sessions” to try again.`;
+  // This detail's own control says Refresh: an unreachable worker or a timeout is retried there, not in a list this pane
+  // does not show.
+  return `${failureMessage(error)} Use “Refresh” to try again.`;
 }
 
 // Neither read supplies an owner or agent. The same-origin relay takes both from its existing authenticated session.

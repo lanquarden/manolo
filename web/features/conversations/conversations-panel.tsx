@@ -15,11 +15,12 @@ import {
 } from "./model";
 import { WorkSessionTranscript } from "./work-session";
 
-// What the panel is showing. A work session is reached only from the Chat turn that started it; it is a detail view, not a
-// row in the list and not a second section.
+// What the panel is showing. A work session is reached from the Chat turn that started it or from its own `?session=`
+// link; it is a detail view, not a row in the list and not a second section. The selection carries the session's ID only -
+// the transcript read is the authority on its title and metadata, exactly as the Task detail's read is.
 export type ConversationSelection =
   | { kind: "conversation"; id: string; label: string; version: number }
-  | { kind: "work-session"; summary: SessionSummary; version: number };
+  | { kind: "work-session"; id: string; version: number };
 
 type ListState = {
   conversations: ConversationSummary[];
@@ -174,8 +175,9 @@ function MessageBody({ conversation, message }: { conversation: Pick<Conversatio
     : <div className="whitespace-pre-wrap break-words text-sm">{message.text}</div>;
 }
 
-function ConversationTranscript({ selection, onBack }: {
+function ConversationTranscript({ selection, active, onBack }: {
   selection: Extract<ConversationSelection, { kind: "conversation" }>;
+  active: boolean;
   onBack: () => void;
 }) {
   const [detail, setDetail] = useState<ConversationDetail | undefined>(undefined);
@@ -196,12 +198,17 @@ function ConversationTranscript({ selection, onBack }: {
     setStatus(detailFailure(error));
   }), [selection.id]);
 
+  // The read follows the tab, as the list beside it does: a transcript read while Conversations was elsewhere is not
+  // evidence this conversation is still the owner's to read. Returning reads it again, and a refused read clears what the
+  // previous one left rather than leaving a transcript on screen behind a sign-in that may have ended.
   useEffect(() => {
+    if (!active) return;
     const controller = new AbortController();
+    request.current?.abort();
     request.current = controller;
     void run(controller.signal);
     return () => controller.abort();
-  }, [run]);
+  }, [active, run]);
 
   const refresh = () => {
     const controller = new AbortController();
@@ -258,18 +265,25 @@ function ConversationTranscript({ selection, onBack }: {
   </>;
 }
 
-export function ConversationsPanel({ active, selected, onOpen, onBack }: {
+export function ConversationsPanel({ active, selected, sessions, onOpen, onBack }: {
   active: boolean;
   selected: ConversationSelection | null;
+  /** The sessions the shell already holds, so a linked work session opens with its title before its own read answers. */
+  sessions?: readonly SessionSummary[];
   onOpen: (summary: ConversationSummary) => void;
   onBack: () => void;
 }) {
+  // The list is not a second source: it only supplies the title the panel already has when the owner pressed the Chat link.
+  const initial = selected?.kind === "work-session"
+    ? sessions?.find(summary => summary.id === selected.id)
+    : undefined;
   return <div className="mx-auto flex w-full max-w-5xl flex-col gap-4 pb-4">
     <ConversationList active={active} selected={selected} onOpen={onOpen} />
     {selected && <section aria-labelledby="conversation-title" className="flex min-w-0 flex-col gap-3">
       {selected.kind === "work-session"
-        ? <WorkSessionTranscript key={selected.version} summary={selected.summary} onBack={onBack} />
-        : <ConversationTranscript key={selected.version} selection={selected} onBack={onBack} />}
+        ? <WorkSessionTranscript key={selected.version} sessionId={selected.id} active={active}
+          {...(initial && { initial })} onBack={onBack} />
+        : <ConversationTranscript key={selected.version} selection={selected} active={active} onBack={onBack} />}
     </section>}
   </div>;
 }

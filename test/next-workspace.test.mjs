@@ -1111,6 +1111,328 @@ test('the Next Conversations browser and optional desktop use the real relay rou
   assert.deepEqual(security, []);
 });
 
+test('a work-session branch opens the same authoritative detail from Chat, a link and a reload', {
+  timeout: 90_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  // A work session is the Chat turn's branch summary: quick work that never became a Task, so it has its own durable
+  // record and its own detail rather than a second transcript on the Task route. The Conversation entry point has to resolve
+  // that detail the way a Task notice resolves the Task's: a press leaves a link, the link reloads into the same authorized
+  // read, an id this conversation may not read says so, and the phone is the same surface with no overflow.
+  const branch = { id: 'sess-branch', parentTurnId: 'turn-branch', status: 'done', target: 'pod', title: 'Lease review' };
+  // One Task beside the session, so the two execution links can share a history stack: its own title is what "Back returned
+  // to the Task the session displaced" is asserted by.
+  const task = { id: 'd'.repeat(32), title: 'Lease checklist', status: 'done', scheduled: false,
+    createdAt: '2026-01-07T08:00:00.000Z', updatedAt: '2026-01-07T09:00:00.000Z', outcome: 'Sent the checklist.' };
+  const reads = { details: [] };
+  const failDetail = { 'sess-gone': 404, 'sess-denied': 403, 'sess-unreachable': 503 };
+  // Access that ends while the owner is on another tab: the same session, refused from the next read on. The delay holds
+  // that refusal open, so the window between the return and its answer can be observed.
+  let denyBranch = false;
+  let denyDelay = 0;
+  const turn = { id: 'turn-branch', text: 'Review the lease', createdAt: '2026-01-08T08:00:00.000Z', status: 'done', reply: 'I delegated the review.' };
+  const { base } = await startRelay(t, {
+    dir: builtDir,
+    relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' },
+    async workerRoute(req, res) {
+      const path = new URL(req.url, 'http://127.0.0.1').pathname;
+      let payload;
+      if (req.headers['x-manolo-owner'] === 'owner') {
+        if (path === '/v1/conversations') payload = { turns: [turn] };
+        else if (path === '/v1/sessions') payload = { sessions: [branch] };
+        else if (path === '/v1/tasks') payload = { active: [], history: [task] };
+        else if (path === '/v1/tasks/events') payload = { events: [] };
+        else if (path === `/v1/tasks/${task.id}`) {
+          payload = { task: { ...task, input: 'Check the lease.', items: [], progress: [] }, transcript: [] };
+        } else if (path.startsWith('/v1/sessions/')) {
+          const id = decodeURIComponent(path.slice('/v1/sessions/'.length));
+          const refusal = failDetail[id];
+          if (refusal !== undefined) {
+            res.writeHead(refusal, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: refusal === 404 ? 'not_found' : refusal === 403 ? 'forbidden' : 'unavailable' }));
+            return;
+          }
+          if (id === branch.id) {
+            reads.details.push(id);
+            if (denyBranch) {
+              if (denyDelay > 0) await sleep(denyDelay);
+              res.writeHead(403, { 'content-type': 'application/json' });
+              res.end(JSON.stringify({ error: 'forbidden' }));
+              return;
+            }
+            payload = { session: { ...branch, transcript: [
+              { role: 'user', text: 'Check the renewal date.' },
+              { role: 'assistant', text: '## Completed lease review' },
+            ] } };
+          }
+        }
+      }
+      res.writeHead(payload ? 200 : 404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(payload ?? { error: 'not_found' }));
+    },
+  });
+  const { command, run, security } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  await command('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+  const wait = async (js, label) => {
+    for (let attempt = 0; attempt < 240; attempt++) {
+      if (await run(js)) return;
+      await sleep(50);
+    }
+    assert.fail(label);
+  };
+  const tab = key => `document.querySelector('#${key}-tab').getAttribute('aria-selected')`;
+  const heading = `document.querySelector('[data-work-session-id]')?.textContent`;
+  const transcript = `document.querySelector('[aria-label="Work session transcript"]')`;
+  const paneText = `document.querySelector('#conversations-panel').innerText`;
+  const related = `[...document.querySelectorAll('#chat-panel button, #chat-panel a')].find(el => el.textContent.includes('Lease review'))`;
+  const back = `[...document.querySelectorAll('#conversations-panel button')].find(el => el.textContent.trim() === 'Back to conversations')`;
+
+  // 1. The Chat turn names the branch it delegated, and pressing it is a press like a Task notice's: the Conversations tab
+  //    opens on that one work session, the address names it, and its transcript is the one authorized read.
+  await command('Page.navigate', { url: `${base}/` });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the workspace did not load');
+  // The session list is what the Chat links are indexed from; opening Conversations reads it once, as the legacy view did.
+  await run(`document.querySelector('#conversations-tab').click()`);
+  await wait(`location.search === ''`, 'opening a tab wrote an address it was not given');
+  await run(`document.querySelector('#chat-tab').click()`);
+  await wait(`Boolean(${related})`, 'Chat did not name the work session its turn delegated');
+  await run(`${related}.click()`);
+  assert.equal(await run(tab('conversations')), 'true', 'the branch summary did not open in Conversations');
+  assert.match(await run('location.search'), /^\?session=sess-branch$/, 'the branch summary left no direct link');
+  await wait(`${heading} === 'Lease review'`, 'the linked work session did not open its title');
+  await wait(`${transcript} && ${transcript}.innerText.includes('Completed lease review')`,
+    'the work session transcript did not load');
+  assert.ok((await run(paneText)).includes('Status: Done'), 'the work session summary is missing its state');
+  assert.deepEqual(reads.details, [branch.id], 'a press read a detail other than the session it named');
+  assert.equal(await run(`document.activeElement === document.querySelector('[data-work-session-id]')`), true,
+    'the opened work session did not take the keyboard to its heading');
+
+  // 2. The address is the link: a reload lands on the same session and reads it again - not shown from a cached selection.
+  await command('Page.reload');
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the reloaded workspace did not load');
+  await wait(`${heading} === 'Lease review'`, 'the reload did not reopen the linked work session');
+  assert.equal(await run(tab('conversations')), 'true');
+  assert.deepEqual(reads.details, [branch.id, branch.id], 'the reload did not re-read the session it showed');
+
+  // 3. Back out of the detail is the panel's own Back: the list behind it, and an address that no longer names the session.
+  //    The work session is not promoted into the list - it was never a conversation row.
+  await run(`${back}.click()`);
+  await wait(`!document.querySelector('[data-work-session-id]')`, 'Back did not close the work session');
+  assert.equal(await run('location.search'), '', 'Back left the address naming the session it closed');
+  assert.ok(await run(`Boolean(document.querySelector('#conversations-panel [data-conversation-id], #conversations-panel [aria-labelledby="conversations-list-heading"]'))`),
+    'Back did not return to the conversation list');
+  assert.equal(await run(`${paneText}.includes('Lease review')`), false, 'a work session was promoted into the conversation list');
+
+  // 4. A same-document navigation is the shell's to answer, and a cold link is the same detail: the tab is what the address
+  //    names, so a copied link (or a traversal) lands on it without a press.
+  await run(`(() => { history.pushState({}, "", "/?theme=dark&session=sess-branch"); dispatchEvent(new PopStateEvent("popstate")); return true; })()`);
+  await wait(`${heading} === 'Lease review'`, 'a same-document navigation did not open the session it named');
+  assert.equal(await run(tab('conversations')), 'true');
+  await run(`history.back()`);
+  await wait(`!document.querySelector('[data-work-session-id]')`, 'Back did not close the session the address stopped naming');
+  assert.equal(await run('location.search'), '', 'Back kept the address naming a session the pane does not show');
+  await command('Page.navigate', { url: `${base}/?theme=dark&session=sess-branch` });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the workspace did not load on the link');
+  await wait(`${heading} === 'Lease review'`, 'a cold link did not open its work session');
+  assert.equal(await run(tab('conversations')), 'true');
+
+  // 5. A session this conversation may no longer read says so on the detail it asked for, and does not pretend to be empty:
+  //    gone (404) and refused (403) are the same explicit answer the Task detail gives, with no invented transcript.
+  await command('Page.navigate', { url: `${base}/?session=sess-gone` });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the workspace did not load for a gone session');
+  await wait(`${paneText}.includes('This session is no longer available.')`, 'a gone work session did not say it was unavailable');
+  assert.equal(await run(`${heading}`), 'Work session', 'a gone session invented a title for itself');
+  assert.equal(await run(`document.querySelectorAll('[aria-label="Work session transcript"] li').length`), 0,
+    'a gone work session drew a transcript from no read');
+  await command('Page.navigate', { url: `${base}/?session=sess-denied` });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the workspace did not load for a refused session');
+  await wait(`${paneText}.includes('Sign in as an owner and try again.')`, 'a refused work session did not say it was refused');
+  assert.equal(await run(`document.querySelectorAll('[aria-label="Work session transcript"] li').length`), 0,
+    'a refused work session drew a transcript from no read');
+  // An unreachable worker is the relay's 503, not a refusal and not an empty transcript: the pane names it and offers the
+  // one control that retries this detail.
+  await command('Page.navigate', { url: `${base}/?session=sess-unreachable` });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the workspace did not load for an unreachable worker');
+  await wait(`${paneText}.includes('Manolo is unreachable right now. Try again in a moment. Use “Refresh” to try again.')`,
+    'an unavailable worker did not say it was unreachable on the session detail');
+  assert.equal(await run(`document.querySelectorAll('[aria-label="Work session transcript"] li').length`), 0,
+    'an unreachable worker drew a transcript from no read');
+
+  // 6. Back out of a work session returns to the execution detail its press displaced. The press retires `?task=`, but the
+  //    Task's own entry still names it: Back must open the Task again instead of staying on the transcript because the shell
+  //    believes it has already answered that Task.
+  await command('Page.navigate', { url: `${base}/?task=${task.id}` });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the workspace did not load for a Task link');
+  await wait(`document.querySelector('[data-task-heading]')?.innerText === 'Lease checklist'`,
+    'the Task link did not open its own detail');
+  assert.equal(await run(tab('tasks')), 'true');
+  // The session list is what the Chat links are indexed from; opening Conversations reads it once.
+  await run(`document.querySelector('#conversations-tab').click()`);
+  await run(`document.querySelector('#chat-tab').click()`);
+  await wait(`Boolean(${related})`, 'Chat did not name the work session after a Task link');
+  await run(`${related}.click()`);
+  await wait(`${heading} === 'Lease review'`, 'the session press did not open the transcript over the Task link');
+  assert.equal(await run(tab('conversations')), 'true');
+  assert.equal(await run('location.search'), '?session=sess-branch', 'the press did not retire the Task key it displaced');
+  await run('history.back()');
+  await wait(`location.search === '?task=${task.id}' && ${tab('tasks')} === 'true'`,
+    'Back did not return to the Task the session press displaced');
+  assert.equal(await run(`document.querySelector('[data-task-heading]')?.innerText`), 'Lease checklist',
+    'Back returned to the Tasks tab without the detail the address names');
+  assert.equal(await run(`Boolean(document.querySelector('[data-work-session-id]'))`), false,
+    'the transcript stayed open behind the Task the address names');
+
+  // 7. An address names one execution detail, and an Inbox card beside it is kept for the Inbox tab rather than taking the
+  //    tab the detail is on: a card link that also names a work session reloads into that transcript.
+  await command('Page.navigate', { url: `${base}/?inbox=chat:lease&session=sess-branch` });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the workspace did not load for a card beside a session');
+  await wait(`${heading} === 'Lease review'`, 'a card beside a session hid the transcript the address names');
+  assert.equal(await run(tab('conversations')), 'true', 'the Inbox card took the tab from the session the address names');
+  assert.equal(await run(tab('inbox')), 'false');
+  assert.equal(await run(`Boolean(document.querySelector('#inbox-panel'))`), true,
+    'the card the address names was not kept for the Inbox tab');
+
+  // 8. Access can end while the tab is elsewhere: a return to Conversations re-reads the session it shows, and the rows
+  //    the earlier read left are gone *while the new read is pending* - not only after it refuses - because an answer that
+  //    has not arrived is not evidence the owner may still read that transcript. The refusal is held open so the window is
+  //    observable; the same read then reports the refusal in the empty pane.
+  await command('Page.navigate', { url: `${base}/?session=sess-branch` });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the workspace did not load for the session');
+  await wait(`${transcript} && ${transcript}.innerText.includes('Completed lease review')`,
+    'the transcript did not load before access ended');
+  const readsBeforeDenial = reads.details.length;
+  await run(`document.querySelector('#chat-tab').click()`);
+  denyBranch = true;
+  denyDelay = 1200;
+  await run(`document.querySelector('#conversations-tab').click()`);
+  // Node-side wait for the re-read itself, so the assertions below are inside the window before its refusal lands.
+  for (let attempt = 0; attempt < 240 && reads.details.length === readsBeforeDenial; attempt++) await sleep(25);
+  assert.equal(reads.details.length, readsBeforeDenial + 1, 'returning to the tab did not re-read the session it shows');
+  assert.equal(await run(`document.querySelectorAll('[aria-label="Work session transcript"] li').length`), 0,
+    'the earlier transcript stayed on screen while the re-read that could refuse it was pending');
+  assert.equal(await run(`${paneText}.includes('Sign in as an owner and try again.')`), false,
+    'the return showed a refusal the pending read had not answered with yet');
+  assert.equal(await run(`${paneText}.includes('Loading transcript…')`), true,
+    'the re-reading pane did not say it was reading');
+  await wait(`${paneText}.includes('Sign in as an owner and try again.')`, 'the return did not report the refusal');
+  assert.equal(reads.details.length, readsBeforeDenial + 1, 'the return read the session more than once');
+  assert.equal(await run(heading), 'Work session', 'a refused re-read kept the title of the transcript it cleared');
+  denyBranch = false;
+  denyDelay = 0;
+
+  // 8b. Hiding the browser document while on `/?session=...` drops the transcript from the DOM immediately, and returning
+  //     after access was revoked triggers a fresh read without painting the old transcript on any commit frame.
+  await command('Page.navigate', { url: `${base}/?session=sess-branch` });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the workspace did not load for visibility check');
+  await wait(`${transcript} && ${transcript}.innerText.includes('Completed lease review')`,
+    'the transcript did not load before hiding the document');
+  await command('Page.setWebLifecycleState', { state: 'frozen' });
+  await sleep(250);
+  await command('Page.setWebLifecycleState', { state: 'active' });
+  await wait(`document.visibilityState === 'hidden'`, 'the document did not report itself hidden');
+  await wait(`document.querySelectorAll('[aria-label="Work session transcript"] li').length === 0`,
+    'a hidden document kept work-session transcript rows in the DOM');
+  assert.equal(await run(`${paneText}.includes('Completed lease review')`), false,
+    'a hidden document kept work-session transcript text in the DOM');
+  await run(`(() => {
+    window.__sawStaleTranscript = false;
+    const panel = document.querySelector('#conversations-panel');
+    window.__transcriptObserver = new MutationObserver(() => {
+      if (panel.innerText.includes('Completed lease review') || document.querySelectorAll('[aria-label="Work session transcript"] li').length > 0) {
+        window.__sawStaleTranscript = true;
+      }
+    });
+    window.__transcriptObserver.observe(panel, { childList: true, subtree: true, characterData: true });
+    return true;
+  })()`);
+  const readsBeforeHideReturn = reads.details.length;
+  denyBranch = true;
+  denyDelay = 1200;
+  await command('Emulation.setFocusEmulationEnabled', { enabled: true });
+  await wait(`document.visibilityState === 'visible'`, 'the document did not come back on screen');
+  for (let attempt = 0; attempt < 240 && reads.details.length === readsBeforeHideReturn; attempt++) await sleep(25);
+  assert.equal(reads.details.length, readsBeforeHideReturn + 1,
+    'returning to a hidden document did not re-read the session it shows');
+  assert.equal(await run(`document.querySelectorAll('[aria-label="Work session transcript"] li').length`), 0,
+    'returning to the document painted stale transcript rows while the re-read was pending');
+  assert.equal(await run(`${paneText}.includes('Loading transcript…')`), true,
+    'the returning pane did not say it was reading');
+  await wait(`${paneText}.includes('Sign in as an owner and try again.')`,
+    'the returning pane did not report the refusal');
+  assert.equal(await run(`window.__sawStaleTranscript`), false,
+    'returning to the document painted the old transcript on an intermediate commit frame');
+  await run(`(() => { window.__transcriptObserver?.disconnect(); delete window.__transcriptObserver; return true; })()`);
+  denyBranch = false;
+  denyDelay = 0;
+
+  // 9. Back from a session opened over an Inbox link returns to the Inbox, the tab the address names, not to Conversations
+  //    with no detail on screen: the card the owner arrived on is still the address's link.
+  await command('Page.navigate', { url: `${base}/?inbox=chat:lease` });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the workspace did not load for an Inbox card');
+  assert.equal(await run(tab('inbox')), 'true', 'an Inbox card link did not open the Inbox tab');
+  // The session list feeds the Chat links, which are the only press that opens a delegated session from this fixture.
+  await run(`document.querySelector('#conversations-tab').click()`);
+  await run(`document.querySelector('#chat-tab').click()`);
+  await wait(`Boolean(${related})`, 'Chat did not name the work session over an Inbox card');
+  await run(`${related}.click()`);
+  await wait(`${heading} === 'Lease review'`, 'the press did not open the session over the Inbox link');
+  assert.equal(await run('location.search'), '?inbox=chat:lease&session=sess-branch',
+    'the press did not keep the card link beside the session');
+  assert.equal(await run(tab('conversations')), 'true');
+  await run('history.back()');
+  await wait(`!document.querySelector('[data-work-session-id]')`, 'Back did not close the session the address stopped naming');
+  assert.equal(await run('location.search'), '?inbox=chat:lease', 'Back left an address the entry did not have');
+  await wait(`${tab('inbox')} === 'true'`,
+    'Back from the session left Conversations selected instead of the Inbox the address names');
+  assert.equal(await run(`${paneText}.includes('Lease review')`), false, 'the closed session stayed in the Conversations pane');
+
+  // 10. A close answers the detail the address exposes. `?task=<id>&session=<id>` is the Task's surface, and closing that
+  //     Task leaves `?session=<id>`: the session must open, not be recorded as an address the shell already answered - a
+  //     Tasks tab with no detail is neither surface the address names.
+  await command('Page.navigate', { url: `${base}/?task=${task.id}&session=sess-branch` });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the workspace did not load for a Task beside a session');
+  await wait(`document.querySelector('#tasks-panel [data-task-heading]')?.innerText === 'Lease checklist'`,
+    'the Task beside the session did not open its own detail');
+  assert.equal(await run(tab('tasks')), 'true');
+  assert.equal(await run(`Boolean(document.querySelector('[data-work-session-id]'))`), false,
+    'the session the Task outranked opened beside it');
+  const readsBeforeClose = reads.details.length;
+  await run(`[...document.querySelectorAll('#tasks-panel button')].find(button => button.textContent.trim() === 'Back to tasks').click()`);
+  await wait(`location.search === '?session=sess-branch'`, 'closing the Task did not leave the session link it exposed');
+  await wait(`${heading} === 'Lease review'`, 'the session the closed Task exposed was never opened');
+  assert.equal(await run(tab('conversations')), 'true', 'the session the address names did not take the tab');
+  await wait(`${transcript} && ${transcript}.innerText.includes('Completed lease review')`,
+    'the exposed session drew no transcript');
+  assert.equal(reads.details.length, readsBeforeClose + 1, 'the exposed session was marked answered instead of read');
+
+  // 11. A value this build cannot read is not a link: the address bar is left exactly as it arrived and the owner stays on
+  //     the tab they were on. The same for the empty value an older build could write.
+  for (const bad of ['%20', '', 'sess-branch%0A', 'task%3Abranch']) {
+    await command('Page.navigate', { url: `${base}/?session=${bad}` });
+    await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the workspace did not load for a malformed link');
+    assert.equal(await run(tab('chat')), 'true', `a malformed session value (${bad}) moved the owner off Chat`);
+    assert.equal(await run(`Boolean(document.querySelector('[data-work-session-id]'))`), false,
+      `a malformed session value (${bad}) opened a work session`);
+    assert.equal(await run('location.search'), `?session=${bad}`, `a malformed session value (${bad}) was rewritten`);
+  }
+
+  // 12. The phone: the link is the whole surface, it reloads into the same detail, Back is the list, and nothing overflows.
+  await command('Emulation.setDeviceMetricsOverride', { width: 420, height: 860, deviceScaleFactor: 1, mobile: false });
+  await command('Page.navigate', { url: `${base}/?session=sess-branch` });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the workspace did not load on a phone');
+  await wait(`${heading} === 'Lease review'`, 'the linked work session did not open on a phone');
+  assert.equal(await run(tab('conversations')), 'true');
+  assert.equal(await run(`document.documentElement.scrollWidth <= innerWidth`), true, 'the linked phone detail overflowed');
+  await command('Page.reload');
+  await wait(`${heading} === 'Lease review'`, 'the phone reload did not reopen the linked work session');
+  await run(`${back}.click()`);
+  await wait(`!document.querySelector('[data-work-session-id]')`, 'the phone Back did not close the work session');
+  assert.equal(await run('location.search'), '', 'the phone Back kept the address naming the session');
+  assert.equal(await run(`document.documentElement.scrollWidth <= innerWidth`), true, 'the phone list overflowed');
+  assert.deepEqual(security, []);
+});
+
 // The worker fixture the two Tasks History checks share: a running Task with live tool rows, one History row per terminal
 // state (one title that looks like markup, one long enough to truncate), a paged History, and a transcript that records
 // every explicit `details=1` read so "a collapsed row reads nothing" is a real assertion.

@@ -50,6 +50,11 @@ test("a Task link keeps every other parameter and never repeats its own", () => 
   assert.equal(taskLink(`?task=${TASK}`, undefined), "");
   assert.equal(taskLink(`?inbox=task:${OTHER}&task=${TASK}`, undefined), `?inbox=task:${OTHER}`);
   assert.equal(taskLink("", undefined), "");
+  // The other execution link is retired when a Task is written: one address names one detail. Closing the Task leaves a
+  // work session's key alone - this only retires the key it writes.
+  assert.equal(taskLink("?session=sess-finished", TASK), `?task=${TASK}`);
+  assert.equal(taskLink(`?theme=dark&session=sess-finished&task=${OTHER}`, TASK), `?theme=dark&task=${TASK}`);
+  assert.equal(taskLink("?session=sess-finished", undefined), "?session=sess-finished");
 });
 
 // Every spelling of the key has to go, not only the one this module writes. `URLSearchParams` reads the first value of a

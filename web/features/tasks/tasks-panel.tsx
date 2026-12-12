@@ -1263,6 +1263,11 @@ export function TasksPanel({
                 <h2 className="text-sm font-semibold">Task activity</h2>
                 <span className="text-xs text-muted-foreground">Newest update first</span>
               </div>
+              {/* What this feed cannot show is stated, not implied: quick branches are executions the session store keeps
+                  without a timestamp this ledger can order them by, so they are opened where they were started. */}
+              <p className="text-xs text-muted-foreground" data-activity-branches="absent">
+                Only Tasks appear here. A quick branch without a Task opens from the Chat turn that started it.
+              </p>
               {resultsLoaded && activityRows.length === 0 ? (
                 <p className="text-xs text-muted-foreground">
                   {activityLoaded.length === 0

@@ -13,10 +13,25 @@ tracking, or a durable pause for owner input.
    by default and covers only authenticated web turns for the named agents.
 2. Sign in to the canary, ask it to delegate a small task, and open the work
    link from chat. In the Next workspace that link opens the transcript inside
-   **Conversations**, where work sessions are shown but never listed. The legacy
-   shell's **Sessions** explorer still shows recent work and can include ended
-   sessions to inspect a completed transcript. Access follows the originating
-   conversation, not just the agent; the explorer shows recent work.
+   **Conversations**, where work sessions are shown but never listed. The
+   detail is also a link: `/?session=<id>`, the session's own ID, read through
+   the same authorized `/api/sessions/{id}` route. A press writes it, so a
+   copied URL, a reload and a Back traversal land on the same transcript;
+   a session this conversation may no longer read, or one that is gone, says so
+   on the detail instead of showing an empty transcript. The address holds one
+   execution detail: an address that also names a Task (`/?task=`) is the
+   Task's, and writing either link retires the other's key - a Back out of one
+   returns to the detail it displaced, and closing one answers the key its
+   address still names (a Task closed out of `/?task=…&session=…` opens the
+   session). An Inbox card beside either link is kept for the Inbox tab, never
+   the tab a transcript opens on; a Back that leaves only the card returns to
+   the Inbox. Returning to **Conversations** re-reads the session the detail
+   shows and clears the rows the earlier read returned while that read is in
+   flight, so a refusal never leaves rows on screen and a pending read claims
+   no access.
+   The legacy shell's **Sessions** explorer still shows recent work and can
+   include ended sessions to inspect a completed transcript. Access follows the
+   originating conversation, not just the agent; the explorer shows recent work.
 
 The chat agent can use `delegate_work`, `get_work_result`, and
 `inspect_manolo` (read-only app metadata, not source or environment access).
