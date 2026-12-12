@@ -2071,10 +2071,12 @@ async function main() {
     }
   }
   const harness = await Harness.open(storage, {
-    // The Harness sees the pod's own `Models` through the cut's adapter: everything forwards unchanged, and a request
-    // this policy refused to send (an overflow even the maximal cut could not clear) is answered with Pi's own explicit
-    // overflow instead of reaching a provider that would clamp, truncate, or accept it.
-    models: contextPrune.wrapModels(models), registry, identity: { attribution: { name: 'Manolo' } },
+    // The Harness sees the pod's own `Models` through the transport evidence and then the cut's adapter: the evidence
+    // adapter only observes (it asks the cut whether it refuses, then hands the provider entry a ticket on the request's
+    // own options), and the cut answers a request it refused to send (an overflow even the maximal cut could not clear)
+    // with Pi's own explicit overflow instead of reaching a provider that would clamp, truncate, or accept it.
+    models: promptEvidence.wrapTransport(contextPrune.wrapModels(models), { refuses: contextPrune.refuses }),
+    registry, identity: { attribution: { name: 'Manolo' } },
     // A conversation that chose a workspace target runs its file and shell tools there; everything else stays in the pod.
     env: async (target, context) => {
       const taskWorkspace = await target.read.snapshot(TaskWorkspace, target.conversationId, context).catch(() => undefined);
