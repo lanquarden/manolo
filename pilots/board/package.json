@@ -9,7 +9,8 @@
   },
   "scripts": {
     "conformance": "node conformance.mjs",
-    "pilot": "node pilot.mjs"
+    "pilot": "node pilot.mjs",
+    "recovery": "node recovery.mjs"
   },
   "dependencies": {
     "@vercel/board": "0.75.0"
