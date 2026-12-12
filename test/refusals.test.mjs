@@ -35,8 +35,17 @@ import { createTaskPod } from '../fixtures/task-pod-harness.mjs';
 
 const durable = name => import(pathToFileURL(join(import.meta.dirname, `../node_modules/@earendil-works/pi-durable/dist/${name}`)));
 const { BACKGROUND_CONTEXT: context } = await import(pathToFileURL(join(import.meta.dirname, '../node_modules/@earendil-works/chord/dist/context/index.js')));
-const { Harness, createRegistry } = await durable('index.js');
+const { Harness, createRegistry, defineDocFamily } = await durable('index.js');
 const { MemoryStorage } = await durable('storage/memory.js');
+
+// The pod's own Task documents, read and arranged from here as read-only probes: a session-scoped family document is
+// addressed by its kind and key, so the same kind names the records `src/task-tools.mjs` writes.
+const TaskRunProbe = defineDocFamily({
+  kind: 'manolo.task-run', scope: 'session', version: 1, family: true, initial: () => ({}), checkpointWhen: () => true,
+});
+const TaskExecutionProbe = defineDocFamily({
+  kind: 'manolo.task-execution', scope: 'session', version: 1, family: true, initial: () => ({}), checkpointWhen: () => true,
+});
 
 const KEYS = ['code', 'rule', 'parameters', 'faults', 'observed', 'passes', 'actions', 'error'];
 const MARK = 'K7REFUSALMARKER';
@@ -158,14 +167,14 @@ async function openHarnessPod(t, { blueprints, redact = text => text, workspaceR
 const callDirective = args => `fixture-tool:${JSON.stringify({ name: 'post_inbox', args })}`;
 const toolDirective = (name, args) => `fixture-tool:${JSON.stringify({ name, args })}`;
 
-async function startTask(pod, { title, input, tools = TASK_TOOLS, orchestrator = false, prepare }) {
+async function startTask(pod, { title, input, tools = TASK_TOOLS, orchestrator = false, prepare, finishRequired = true }) {
   const snapshot = sealBlueprintSnapshot({
     id: 'general', role: 'task', description: 'probe', instructions: 'Probe.', tools, files: [],
     ...(orchestrator && { orchestrator: true }),
   });
   const assignment = pod.store.create({
     owner: 'owner', agent: 'agent', scope: 'scope', originTurnId: 'turn', title, input: prepare ? 'prepare' : input,
-    blueprint: { id: snapshot.id, revision: snapshot.revision }, blueprintSnapshot: snapshot, finishRequired: true,
+    blueprint: { id: snapshot.id, revision: snapshot.revision }, blueprintSnapshot: snapshot, finishRequired,
   });
   // A case that has to arrange the ledger before the call runs does it here: after the row exists, before dispatch admits
   // this execution, exactly as the pod would have written it.
@@ -261,6 +270,75 @@ test('a post_inbox call after the yield is refused with no available action and 
   assert.equal(delivered, true);
   assert.equal((await terminal(pod.store, parked.id)).status, 'done');
   assert.equal(pod.store.get('scope', parked.id).items.length, 1, 'the resumed call opens no second item');
+});
+
+// The yield boundary is a fence in the run record, not a status on the tool. A model that puts a second Task call in the
+// same round as `post_inbox`, or a recovery that continues before the park's signal resolves, reaches a tool of an
+// execution that has already yielded. Every such call must be answered with the one contract - the stable
+// `execution_yielded` code, the rule of the tool that was called, and no action, because the owner's answer is the only
+// move - and must write nothing. These cases run the real Pi harness on the real ledger: the fixture holds its first
+// generation at a gate file, so the marker is committed before any tool of the execution runs, and the model is handed the
+// refusal as its tool result.
+const postYieldPod = async (t, marker) => {
+  const dir = mkdtempSync(join(tmpdir(), 'manolo-post-yield-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const gate = join(dir, 'gate');
+  const pod = await openHarnessPod(t);
+  const task = await startTask(pod, {
+    title: `post yield ${marker}`,
+    input: `fixture:gate:${gate}\n${toolDirective('report_progress', { note: marker })}`,
+  });
+  assert.equal(task.outcome, 'admitted');
+  const execution = await until(() => pod.harness.snapshot(TaskExecutionProbe, task.id, context), 'the admitted execution');
+  await pod.harness.commit(async tx => {
+    const run = await tx.doc(TaskRunProbe, execution.conversationId, null);
+    run.yielded = task.id;
+  }, context);
+  writeFileSync(gate, '');
+  return { pod, task };
+};
+
+test('a Task tool called after this execution yielded is refused as a contract and writes nothing', async t => {
+  const first = await postYieldPod(t, MARK);
+  // Two calls of the refused execution: the progress note the fixture asked for, and the finish it then tried so the run
+  // could end. The first keeps its old sentence, and both carry the same code and no available action.
+  await until(() => toolResultsFor(first.pod.seen, 'finish')[0], 'the post-yield finish refusal');
+  const progress = parseRefusal(toolResultsFor(first.pod.seen, 'report_progress')[0]);
+  assert.deepEqual(Object.keys(progress), KEYS);
+  assert.deepEqual(progress, {
+    code: 'execution_yielded', rule: 'report_progress.yield', parameters: [],
+    faults: [{ code: 'already_yielded', error: 'This execution already yielded; no progress was recorded.' }],
+    observed: {}, passes: ['note'], actions: [],
+    error: 'This execution already yielded; no progress was recorded.',
+  });
+  const finish = parseRefusal(toolResultsFor(first.pod.seen, 'finish')[0]);
+  assert.deepEqual(finish, {
+    code: 'execution_yielded', rule: 'finish.yield', parameters: [],
+    faults: [{ code: 'already_yielded', error: 'This execution already yielded; finish is not available until the owner responds.' }],
+    observed: {}, passes: ['summary'], actions: [],
+    error: 'This execution already yielded; finish is not available until the owner responds.',
+  });
+  // Nothing was written by either refusal: no progress note, no accepted finish, and no rejected finish either - this
+  // execution never got to call finish, so the Task's own record is exactly what the yield left it.
+  assert.equal(first.pod.store.get('scope', first.task.id).progress.some(note => note.note === MARK), false,
+    'a refused progress note is not recorded');
+  assert.equal(first.pod.store.meta(first.task.id).finishAccepted, false, 'a refused finish is not recorded as accepted');
+  const execution = await first.pod.harness.snapshot(TaskExecutionProbe, first.task.id, context);
+  assert.equal(execution.finishRejected, undefined, 'a yield refusal is not a finish the execution attempted');
+  // The execution's own way out of a yield is the owner's answer, which this case does not produce: the Task is stopped
+  // here rather than left for a settlement that belongs to another path.
+  first.pod.store.cancel('scope', first.task.id, Date.now());
+  assert.equal((await terminal(first.pod.store, first.task.id)).status, 'cancelled');
+
+  // The same execution state in a second Task answers byte-for-byte the same contracts: a retry is comparable.
+  const second = await postYieldPod(t, MARK);
+  await until(() => toolResultsFor(second.pod.seen, 'finish')[0], 'the second post-yield finish refusal');
+  assert.equal(toolResultsFor(second.pod.seen, 'report_progress')[0].text, toolResultsFor(first.pod.seen, 'report_progress')[0].text);
+  assert.equal(toolResultsFor(second.pod.seen, 'finish')[0].text, toolResultsFor(first.pod.seen, 'finish')[0].text);
+  assert.equal(second.pod.store.get('scope', second.task.id).progress.some(note => note.note === MARK), false);
+  assert.equal(second.pod.store.meta(second.task.id).finishAccepted, false);
+  second.pod.store.cancel('scope', second.task.id, Date.now());
+  assert.equal((await terminal(second.pod.store, second.task.id)).status, 'cancelled');
 });
 
 // The park's refusals, through the real ledger. The tool used to fold every non-400 status into one sentence and one code: a

@@ -135,7 +135,8 @@ shipped tool in the Orchestrator row below has its own named behavior test in th
    `finish`; nothing is inherited from the parent.
 4. `post_inbox` writes the item, the `waiting` transition and the lease release in one ledger transaction, then parks the
    tool on a pi-durable signal and holds no process. The worker's yield guard refuses every other tool call in that
-   execution, and the ledger refuses progress, another item, or a settlement from it.
+   execution, and the ledger refuses progress, another item, or a settlement from it. A Task tool that still reaches its
+   implementation after the yield answers the typed `execution_yielded` refusal with no action and writes nothing.
 5. A web Inbox response is the only transition out of `waiting`. One transaction closes the item, stores the response, and
    queues the **same Task** with `execution_kind='resume'`; an identical retry returns the recorded receipt, a
    conflicting one is refused, and no chat turn is inserted. The scheduler claims it and delivers the response to the

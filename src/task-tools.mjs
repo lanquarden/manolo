@@ -1154,6 +1154,54 @@ export function installTasks(registry, {
 
   // --- the Orchestrator's own yield ---------------------------------------------------------------------------
 
+  // Every model-visible reason a wait can be refused, in the one contract of `src/refusals.mjs`: the stable code, the rule
+  // responsible, the measured round or caller, and the moves that remain - never a move this waiting Task has not got. The
+  // sentence is the one this tool always gave, so a reader that only knew the prose keeps it, and `actions` is empty where
+  // the only move is the owner's answer or another execution's own progress rather than an invented capability.
+  const WAIT_SENTENCES = {
+    round_shared: 'wait_for_children must be the only tool call of this round for this Task.',
+    not_orchestrator: 'Only an Orchestrator Task can wait on child work.',
+    authority_unavailable: 'This execution cannot wait on child work.',
+    arm_unavailable: 'This Task cannot wait on child work.',
+  };
+  const waitRefusal = ({ code, rule, fault, error, observed = {}, passes = [], actions = [] }) => refusal({
+    code, rule, parameters: [], faults: [{ code: fault, error }], observed, passes, actions, error,
+  });
+  // The ledger's own arm fences, each mapped to its stable code so a caller can tell "nothing to wait for" from "your
+  // admission moved" without parsing the sentence. The arm writes nothing when it refuses, so a retried identical call is a
+  // new attempt at the same arm and never a second wait: only the round's own shape decides that, and retrying there is the
+  // same call once it is alone.
+  const WAIT_ARM_REFUSALS = [
+    ['This Task has no unfinished child Task and no pending event to wait for', {
+      code: 'wait_nothing_to_wait_for', rule: 'wait_for_children.children', fault: 'nothing_to_wait_for',
+      actions: [{ type: 'do_in_this_task' }],
+    }],
+    ['Only an orchestrator Task can wait on child work', {
+      code: 'wait_not_orchestrator', rule: 'wait_for_children.authority', fault: 'not_a_task',
+    }],
+    ['Finish was accepted; this execution cannot arm a child wait', {
+      code: 'wait_finish_accepted', rule: 'wait_for_children.admission', fault: 'finish_accepted',
+    }],
+    ['A child wait is already armed for this Task', {
+      code: 'wait_already_armed', rule: 'wait_for_children.admission', fault: 'already_armed',
+    }],
+    ['This child wait key belongs to another execution', {
+      code: 'wait_other_execution', rule: 'wait_for_children.admission', fault: 'other_execution',
+    }],
+  ];
+  // The ledger's sentence is code-owned text, so it travels unchanged; anything else is a worker fault, and only its
+  // redacted sentence may reach a model, with no claim about what was or was not armed.
+  function waitArmRefusal(error) {
+    const raw = typeof error?.message === 'string' ? error.message : '';
+    const known = WAIT_ARM_REFUSALS.find(([sentence]) => raw.startsWith(sentence));
+    if (known) return waitRefusal({ ...known[1], error: known[0] });
+    const message = safeMessage(error, WAIT_SENTENCES.arm_unavailable);
+    return waitRefusal({
+      code: 'wait_unavailable', rule: 'wait_for_children.admission', fault: 'unavailable', error: message,
+      actions: [{ type: 'retry' }],
+    });
+  }
+
   // The one tool that ends this run on purpose. It is not a chat tool, it is not one of the orchestrator extension's tools,
   // and it is never part of a default set: it exists only in the wait extension installed when a parent-event transport is
   // ready, and only a verified pinned Orchestrator (see `toolsFor`) may select it.
@@ -1164,20 +1212,37 @@ export function installTasks(registry, {
     async execute(_args, api, ctx) {
       // The call is this run's own only when the live document names exactly this one slot: `terminate` ends a run when every
       // result of its round asks for it, so a round shared with another call is never a yield. The authority is then the
-      // delegation's - read from the ledger row and Pi's own admission, never from an argument the model supplies.
+      // delegation's - read from the ledger row and Pi's own admission, never from an argument the model supplies. A shared
+      // round is answered as a fact of this call, so it is named with the round's own measured call count and the one move
+      // that can arm: the same call again, alone.
       let authority;
       try {
         authority = await api.commit(async tx => {
           const live = await tx.doc(LiveDoc, api.conversationId);
           const slots = Array.isArray(live?.tools) ? live.tools : [];
-          if (slots.length !== 1 || slots[0]?.taskId !== api.taskId) {
-            throw new Error('wait_for_children must be the only tool call of this round for this Task.');
-          }
+          if (slots.length !== 1 || slots[0]?.taskId !== api.taskId) return { sharedRound: slots.length };
           return parentAuthority(tx, api);
         }, ctx);
-        if (authority.kind !== 'task') throw new Error('Only an Orchestrator Task can wait on child work.');
       } catch (error) {
-        return toolResult({ error: error.message ?? 'This execution cannot wait on child work.' }, true);
+        return toolResult(waitRefusal({
+          code: 'wait_authority_unavailable', rule: 'wait_for_children.authority', fault: 'unavailable',
+          error: safeMessage(error, WAIT_SENTENCES.authority_unavailable), observed: {}, passes: [], actions: [],
+        }), true);
+      }
+      if (authority.sharedRound !== undefined) {
+        return toolResult(waitRefusal({
+          code: 'wait_round_shared', rule: 'wait_for_children.round', fault: 'round_shared',
+          error: WAIT_SENTENCES.round_shared, observed: { roundCalls: authority.sharedRound }, passes: [],
+          actions: [{ type: 'retry' }],
+        }), true);
+      }
+      // A caller without a Task's own delegation has not got this tool to use: no action is offered, because following one
+      // must never turn a capability it has not got into authority it has.
+      if (authority.kind !== 'task') {
+        return toolResult(waitRefusal({
+          code: 'wait_not_orchestrator', rule: 'wait_for_children.authority', fault: 'not_a_task',
+          error: WAIT_SENTENCES.not_orchestrator, observed: { callerKind: authority.kind }, passes: [], actions: [],
+        }), true);
       }
       let armed;
       try {
@@ -1192,7 +1257,7 @@ export function installTasks(registry, {
       } catch (error) {
         // A Task with nothing to wait for, or one whose admission moved, is refused by the ledger. The refusal is the tool's
         // answer: the run keeps its own turn instead of parking behind an event nobody will produce.
-        return toolResult({ error: error.message ?? 'This Task cannot wait on child work.' }, true);
+        return toolResult(waitArmRefusal(error), true);
       }
       return {
         ...toolResult({
@@ -1207,6 +1272,15 @@ export function installTasks(registry, {
 
   // --- task tools: used by the child execution ---------------------------------------------------------------
 
+  // One execution's yield boundary, answered as the same typed refusal by every Task tool: the stable `execution_yielded`
+  // code, the rule of the tool that was called, and no action - the only move left is the owner's answer that wakes this
+  // execution, and offering another would suggest a capability it has not got. The sentence is the one each tool always
+  // gave, and a refused call writes nothing.
+  const yieldedRefusal = (rule, error, passes) => refusal({
+    code: 'execution_yielded', rule, parameters: [], faults: [{ code: 'already_yielded', error }],
+    observed: {}, passes, actions: [], error,
+  });
+
   const reportProgress = defineTool({
     name: 'report_progress', callers: ['model'], replay: 'safe',
     description: 'Save a concise milestone for this Task without pausing it. Progress is visible in Task details and does not interrupt the conversation.',
@@ -1215,7 +1289,9 @@ export function installTasks(registry, {
       note = boundedPlain(redact(note), MAX_NOTE).trim();
       if (!note) throw new Error('A non-empty progress note is required.');
       const run = await api.commit(tx => readRun(api, tx), ctx);
-      if (run.yielded !== undefined) return toolResult({ error: 'This execution already yielded; no progress was recorded.' }, true);
+      if (run.yielded !== undefined) {
+        return toolResult(yieldedRefusal('report_progress.yield', 'This execution already yielded; no progress was recorded.', ['note']), true);
+      }
       try {
         // A note is a report from one submission, so it names the admission it belongs to, exactly like a park or a finish.
         const execution = await harness.snapshot(TaskExecution, run.taskId, context).catch(() => undefined);
@@ -1441,12 +1517,7 @@ export function installTasks(registry, {
       // The yield boundary, as a typed refusal: this execution already parked, so nothing it could do now is legal until
       // the owner's answer wakes it. There is no action to offer, and inventing one would suggest a capability it has not got.
       if (run.yielded !== undefined && run.yielded !== api.taskId) {
-        return toolResult(refusal({
-          code: 'execution_yielded', rule: 'post_inbox.yield', parameters: [],
-          faults: [{ code: 'already_yielded', error: 'This execution already yielded; no Inbox item was opened.' }],
-          observed: {}, passes: ['kind', 'title', 'body'], actions: [],
-          error: 'This execution already yielded; no Inbox item was opened.',
-        }), true);
+        return toolResult(yieldedRefusal('post_inbox.yield', 'This execution already yielded; no Inbox item was opened.', ['kind', 'title', 'body']), true);
       }
       // A body's pictures come from this Task's own workspace, and the workspace root is the Task's recorded one - never this
       // pod's own working directory, which every Task shares. The lookup is read-only and cheap; the files themselves are read
@@ -1534,7 +1605,9 @@ export function installTasks(registry, {
       // that never called it (`src/task-store.mjs` `FAILURE_CODES`).
       summary = boundedPlain(redact(summary), MAX_RESULT).trim();
       const run = await api.commit(tx => readRun(api, tx), ctx);
-      if (run.yielded !== undefined) return toolResult({ error: 'This execution already yielded; finish is not available until the owner responds.' }, true);
+      if (run.yielded !== undefined) {
+        return toolResult(yieldedRefusal('finish.yield', 'This execution already yielded; finish is not available until the owner responds.', ['summary']), true);
+      }
       const execution = await harness.snapshot(TaskExecution, run.taskId, context);
       if (!execution || execution.executionId !== run.executionId) {
         return toolResult({ error: 'This Task execution is no longer current.' }, true);

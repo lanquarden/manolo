@@ -180,9 +180,15 @@ the turn it came from; the legacy `delegate_work` path keeps its own parent-turn
 **The wait is the yield.** `wait_for_children` ends the current Pi run; it does not itself park the Task or release the
 lease. Once Pi reports that exact run settled, the watcher either parks the Task as `waiting` and releases the lease, or
 queues the same execution immediately when a child outcome is already owed. It must be the round's sole tool call; a
-round that shares it with another call is refused rather than raced into a park. The wake freezes one FIFO event
-sequence at that moment, not while the Task is parked, so a lost acknowledgement re-drives the same wake instead of
-consuming the next event.
+round that shares it with another call is refused rather than raced into a park, and every refusal is the same typed
+contract the other Task tools answer with - a stable code, the rule responsible, the measured round, and only the moves
+this caller actually has. A shared round is `wait_round_shared` with the round's call count and the same call again as
+its one move; `wait_nothing_to_wait_for` offers the work itself; an accepted finish (`wait_finish_accepted`), a wait
+already armed (`wait_already_armed`), another execution's key (`wait_other_execution`), a caller that is not an
+Orchestrator Task (`wait_not_orchestrator`) and an authority this pod cannot resolve (`wait_authority_unavailable`) offer
+none, because no other move exists or none may be granted by following one. A
+refused wait arms nothing. The wake freezes one FIFO event sequence at that moment, not while the Task is parked, so a
+lost acknowledgement re-drives the same wake instead of consuming the next event.
 
 **A child outcome resumes the same Task and session.** The wake keeps the orchestrator's execution identity and its
 `task-<task id>-<execution id>-wake-<seq>` request id, so a restart continues the same child conversation with the same
