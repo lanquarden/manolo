@@ -40,7 +40,7 @@ not resolve, when a documented page is reachable from nowhere, when a shipped ro
 - [Workspace UI updates](workspace-updates.md) — preview a PR, activate a signed build, or promote it.
 - [In-place worker updates](worker-updates.md) — stage, activate, and roll back development worker code.
 - [Architecture](architecture.md) — component boundaries, source map, and design notes.
-- [Prompt evidence](prompt-evidence.md) — what each model request was composed of, and whether it was refused, dispatched, or unmeasured.
+- [Prompt evidence](prompt-evidence.md) — what each model request was composed of, the budget it was prepared under, and whether it was refused, dispatched, or unmeasured.
 - [Behavioral evaluation](behavioral-evaluation.md) — ask the model fresh routing, clarification and completion scenarios against the current host prompt, on demand, and compare the first move to a reviewed baseline.
 - [Execution health](execution-health.md) — the read-only diagnostics: real retained Pi operations and outcomes become one repetition candidate per streak, and Pi's own measured durations become inference, tool and whole-turn timing with no lease clock.
 - [Reflection dataset](tasks/reflection.md) — read a Task ledger read-only into per-Task aggregates, rollups and orchestration smells.

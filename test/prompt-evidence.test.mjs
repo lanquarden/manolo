@@ -8,17 +8,19 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from '@earendil-works/pi-ai';
-import { getCurrentSystemPrompt, getCurrentTools, toToolDeclaration } from '@earendil-works/pi-ai/utils/transcript';
+import { estimateMessageTokens, estimateTextTokens } from '@earendil-works/pi-ai/utils/estimate';
+import { getCurrentSystemMessage, getCurrentSystemPrompt, getCurrentTools, toToolDeclaration } from '@earendil-works/pi-ai/utils/transcript';
 import {
-  AgentDoc, GenerationTask, Harness, LiveDoc, configure, createRegistry, defineDocFamily, defineExtension, defineTool, hook,
+  AgentDoc, DEFAULT_COMPACTION_POLICY, GenerationTask, Harness, LiveDoc, configure, createRegistry, defineDocFamily, defineExtension, defineTool, hook,
 } from '@earendil-works/pi-durable';
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
 import { key } from '../src/relay-config.mjs';
-import { readConversationContextConfig } from '../src/conversation-context.mjs';
-import { installConversationContext } from '../src/conversation-context-extension.mjs';
+import { conversationContextBudget, readConversationContextConfig } from '../src/conversation-context.mjs';
+import { ConversationContext, installConversationContext } from '../src/conversation-context-extension.mjs';
+import { PROMPT_TRIM } from '../src/prompt-budget.mjs';
 import {
   PROMPT_ATTEMPT_FACT, PROMPT_EVIDENCE_BOUNDS, PROMPT_EVIDENCE_STATUS, PromptEvidence, appendAttemptFact,
-  appendPromptEvidence, installPromptEvidence, observeDispatch, promptFingerprint,
+  appendPromptEvidence, installPromptEvidence, observeDispatch, promptFingerprint, requestBudget,
 } from '../src/prompt-evidence.mjs';
 import { withRetryableInterruptions } from '../src/model-retry.mjs';
 import { installTasks, TASK_CHILD_RULES } from '../src/task-tools.mjs';
@@ -135,7 +137,7 @@ async function createPod(t, { unconfigured = false } = {}) {
       },
     })],
   }));
-  pod.promptEvidence = installPromptEvidence(registry);
+  pod.promptEvidence = installPromptEvidence(registry, { budget: pod.contextPrune.budget });
   // After the evidence hook, so it is handed the same request: the identity the link must name, read where the hook reads.
   registry.install(defineExtension({
     name: 'prompt-evidence-spy',
@@ -339,6 +341,68 @@ test('a link is unique on generation, composition and model pin', () => {
   assert.ok(doc.links.every(link => link.status === PROMPT_EVIDENCE_STATUS.prepared));
 });
 
+test('the runtime budget is measured, bounded, and absent rather than guessed', () => {
+  const messages = [...system('Rules.', { sections: { instructions: 'Blueprint text.' } }), ...tools('Return the text')];
+  // No catalog window, no window at all, or no message list: unmeasured, never a zero budget.
+  assert.equal(requestBudget(messages, { model: { provider: 'manolo-fixture', modelId: 'lost' } }), undefined);
+  assert.equal(requestBudget(messages, { model: { contextWindow: 0, maxTokens: 16_384 } }), undefined);
+  assert.equal(requestBudget('not a message list', { model: pin('wide') }), undefined);
+  // A reserve that leaves no usable input is unmeasured too, not a budget of zero.
+  assert.equal(requestBudget(messages, { model: { contextWindow: DEFAULT_COMPACTION_POLICY.reserveTokens, maxTokens: 1 } }), undefined);
+  // The cut's own accounting, when the installation owns this conversation.
+  const cut = conversationContextBudget({ contextWindow: 500_000, maxTokens: 16_384 }, SCALED);
+  const owned = requestBudget(messages, { model: pin('wide'), cut });
+  assert.deepEqual({ window: owned.window, reserve: owned.reserve, usable: owned.usable },
+    { window: cut.window, reserve: cut.reserve, usable: cut.usable });
+  assert.deepEqual(owned.trim, { policy: PROMPT_TRIM.contextCut, high: cut.high, low: cut.low });
+  assert.equal(owned.fixed, owned.instructions + owned.tools);
+  assert.equal(owned.history, owned.usable - owned.fixed);
+  // Pi's compaction target, from the resolved policy's own numbers, when the cut does not own it.
+  const compacted = requestBudget(messages, { model: { contextWindow: 400_000, maxTokens: 8_192 }, cut: { eligible: false } });
+  assert.equal(compacted.reserve, DEFAULT_COMPACTION_POLICY.reserveTokens);
+  assert.equal(compacted.usable, 400_000 - DEFAULT_COMPACTION_POLICY.reserveTokens);
+  assert.deepEqual(compacted.trim, {
+    policy: PROMPT_TRIM.piCompaction,
+    at: compacted.usable,
+    background: compacted.usable - DEFAULT_COMPACTION_POLICY.backgroundTokens,
+    keepRecent: DEFAULT_COMPACTION_POLICY.keepRecentTokens,
+  });
+  // An overrun is a negative promise, never clamped to zero: the fixed layers alone have spent the usable input.
+  const overrun = requestBudget([...system('x'.repeat(30_000))], { model: { contextWindow: 20_000, maxTokens: 8_192 } });
+  assert.ok(overrun.history < 0);
+  assert.equal(overrun.history, overrun.usable - overrun.fixed);
+  // Every number is a safe integer: the shape is fixed, and no measurement is a float or a string.
+  for (const budget of [owned, compacted, overrun]) {
+    for (const value of [budget.window, budget.reserve, budget.usable, budget.instructions, budget.tools, budget.fixed, budget.history]) {
+      assert.ok(Number.isSafeInteger(value));
+    }
+  }
+});
+
+test('a legacy link carries no budget, and a budget is written once with its link', () => {
+  const observed = composition(1);
+  const wide = pin('wide');
+  let doc = appendPromptEvidence({ records: [], links: [] }, { taskId: 'generation-1', observed, model: wide, at: 1 });
+  assert.equal('budget' in doc.links[0], false, 'a link written before this producer is unmeasured, not zero');
+  const budget = requestBudget([...system('Rules.', { sections: { instructions: 'Blueprint.' } }), ...tools('Return the text')], { model: wide });
+  doc = appendPromptEvidence(doc, { taskId: 'generation-2', observed, model: wide, budget, at: 2 });
+  assert.deepEqual(doc.links[1].budget, budget);
+  // A transport fact folds into the link and never adds, moves or rewrites its budget.
+  const withFact = appendAttemptFact(doc, {
+    taskId: 'generation-2', record: observed.id, model: { provider: 'manolo-fixture', modelId: 'wide' },
+    attempt: 1, fact: PROMPT_ATTEMPT_FACT.dispatched, at: 3,
+  });
+  assert.deepEqual(withFact.links[1].budget, budget);
+  assert.equal(typeof withFact.links[1].attempts[0].dispatched.at, 'number');
+  // A re-preparation of the same generation keeps the budget it was prepared with, even if the policy now reads differently.
+  const replay = appendPromptEvidence(withFact, {
+    taskId: 'generation-2', observed, model: wide, budget: { ...budget, window: 1, usable: 0, history: 0 }, at: 4,
+  });
+  assert.equal(replay.links.length, 2);
+  assert.deepEqual(replay.links[1].budget, budget, 'a retry reuses the prepared budget');
+  assert.deepEqual(replay.links[1].attempts, withFact.links[1].attempts);
+});
+
 // ---------------------------------------------------------------------------------------------------------------
 // Attribution: the base layer, the split, and what the stored bound leaves out.
 // ---------------------------------------------------------------------------------------------------------------
@@ -484,6 +548,30 @@ test('a private Conversation records the request the provider received, keyed to
   assert.deepEqual({ ...doc.links[0].model, api: 'faux' },
     { provider: 'manolo-fixture', modelId: 'wide', api: 'faux', contextWindow: 500_000, maxTokens: 16_384, thinking: 'off' });
   assert.match(doc.links[0].model.api, /^faux/, 'the API the resolved model reports is recorded, not assumed');
+  // The budget is measured on the request the transport was handed and accounted against the cut's own configured policy,
+  // never against the offline report's fixtures. The reserve and the marks are the values `conversationContextBudget()`
+  // derives for this model with this worker's scaled config.
+  const budget = doc.links[0].budget;
+  const cut = conversationContextBudget({ contextWindow: 500_000, maxTokens: 16_384 }, SCALED);
+  assert.deepEqual(Object.keys(budget).sort(),
+    ['estimated', 'fixed', 'history', 'instructions', 'reserve', 'tools', 'trim', 'usable', 'window'],
+    'the budget is a fixed, bounded shape');
+  assert.equal(budget.estimated, true, 'an estimate, never presented as billed usage');
+  assert.deepEqual({ window: budget.window, reserve: budget.reserve, usable: budget.usable },
+    { window: cut.window, reserve: cut.reserve, usable: cut.usable }, 'the cut policy\'s own accounting');
+  assert.deepEqual(budget.trim, { policy: PROMPT_TRIM.contextCut, high: cut.high, low: cut.low },
+    'the marks this conversation is actually trimmed at');
+  const servedPrompt = getCurrentSystemPrompt(request.messages);
+  const servedDeclarations = getCurrentTools(request.messages).map(toToolDeclaration);
+  assert.equal(budget.instructions, estimateTextTokens(servedPrompt), 'measured from the served prompt');
+  assert.equal(budget.tools, servedDeclarations.length === 0 ? 0 : estimateTextTokens(JSON.stringify(servedDeclarations)));
+  assert.equal(budget.fixed, budget.instructions + budget.tools);
+  assert.equal(budget.fixed, estimateMessageTokens(getCurrentSystemMessage(request.messages)),
+    'the fixed cost is Pi\'s own estimate for the system message, not a second formula');
+  assert.equal(budget.history, budget.usable - budget.fixed);
+  assert.ok(budget.history > 0, 'this composition leaves history promised');
+  assert.ok(JSON.stringify(budget).length < 512, 'the budget is bounded, so the link stays a record of numbers');
+  assert.equal(stored.includes(servedPrompt.slice(0, 40)), false, 'no prompt text reached the budget either');
   // Prepared, and never claimed as served by this evidence.
   assert.equal(doc.links[0].status, PROMPT_EVIDENCE_STATUS.prepared);
   assert.notEqual(PROMPT_EVIDENCE_STATUS.prepared, PROMPT_EVIDENCE_STATUS.served);
@@ -509,6 +597,9 @@ test('a retried attempt keeps one link, and a second tool round links to the sam
   assert.equal(doc.links.length, 1, 'the retry is the same generation, so it extends the same link');
   assert.equal(doc.links[0].taskId, retried.observations[0].taskId);
   assert.deepEqual(doc.links[0].attempts.map(entry => entry.attempt), [1, 2], 'both real attempts stay observable');
+  // The retry extended the attempt list; the budget it was prepared with was not rewritten by it.
+  assert.equal(doc.links[0].budget.estimated, true);
+  assert.equal(doc.links[0].budget.trim.policy, PROMPT_TRIM.contextCut);
 
   // A tool round is a second model request in the same conversation: a new link over the same composition.
   pod.answer = answer;
@@ -607,12 +698,39 @@ test('a room turn records its own composition and no tools', { timeout: 60_000 }
   assert.equal(roomDoc.links[0].status, PROMPT_EVIDENCE_STATUS.prepared);
   assert.equal(roomDoc.records[0].tools.count, 0, 'a shared room is offered no tool');
   assert.deepEqual(roomDoc.records[0].tools.digests, []);
+  assert.equal(roomDoc.links[0].budget.tools, 0, 'and is charged no tool tokens in its budget');
+  // An eligible room is an ordinary Conversation: the cut owns it, so the budget reports the cut's marks rather than
+  // Pi's compaction target. (The offline report's room fixture uses a smaller window, which is a different case.)
+  assert.equal(roomDoc.links[0].budget.trim.policy, PROMPT_TRIM.contextCut);
   assert.equal(roomDoc.records[0].id, fingerprintOf(room.requests[0]).id);
   // The audience is the difference, so the two conversations never share a record.
   const privateDoc = await evidence(pod, privateTurn.conversationId);
   assert.equal(privateDoc.records.length, 1);
   assert.notEqual(privateDoc.records[0].id, roomDoc.records[0].id);
   assert.equal(JSON.stringify(roomDoc).includes('Shared room instructions.'), false, 'room text is not stored either');
+});
+
+test('a Conversation outside the cut reports Pi\'s compaction target as its trim policy', { timeout: 60_000 }, async t => {
+  const pod = await createPod(t);
+  // 400k is below the cut policy's own eligibility floor, so the admission leaves the conversation unmarked and Pi's own
+  // summarizing compaction is its trim policy.
+  pod.aim = 'small';
+  const current = await turn(pod, 'TURN-001 ask the fixture');
+  const doc = await evidence(pod, current.conversationId);
+  const budget = doc.links[0].budget;
+  assert.equal(budget.window, 400_000);
+  // Pi's compaction reserve is the policy's reserve, not the model's own output ceiling (8_192 here).
+  assert.equal(budget.reserve, DEFAULT_COMPACTION_POLICY.reserveTokens);
+  assert.equal(budget.usable, 400_000 - DEFAULT_COMPACTION_POLICY.reserveTokens);
+  assert.deepEqual(budget.trim, {
+    policy: PROMPT_TRIM.piCompaction,
+    at: budget.usable,
+    background: budget.usable - DEFAULT_COMPACTION_POLICY.backgroundTokens,
+    keepRecent: DEFAULT_COMPACTION_POLICY.keepRecentTokens,
+  });
+  // Still the served request's own measurement, never a fixture's.
+  assert.equal(budget.fixed, estimateMessageTokens(getCurrentSystemMessage(current.requests[0].messages)));
+  assert.equal(budget.history, budget.usable - budget.fixed);
 });
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -911,7 +1029,7 @@ const SYNTHETIC_MODEL = { provider: 'manolo-fixture', modelId: 'wide', id: 'wide
 const leading = (content = 'Rules.') => ({ role: 'system', content, timestamp: 1, sections: { instructions: 'Blueprints.' } });
 const requestOf = first => ({ messages: [first, { role: 'user', content: 'hello', timestamp: 2 }] });
 
-function syntheticInstall({ conversationId = 1 } = {}) {
+function syntheticInstall({ conversationId = 1, budget, pruned = false, model = SYNTHETIC_MODEL, pin = undefined } = {}) {
   const docs = new Map();
   const doc = id => {
     if (!docs.has(id)) docs.set(id, { records: [], links: [] });
@@ -921,7 +1039,7 @@ function syntheticInstall({ conversationId = 1 } = {}) {
   const refused = new WeakSet();
   const calls = [];
   const models = {
-    getModel: () => SYNTHETIC_MODEL,
+    getModel: () => model,
     streamSimple(model, request, options) {
       calls.push({ request });
       // Local stand-in for the cut's adapter: a marked request is answered, so no provider entry happens for it.
@@ -931,7 +1049,7 @@ function syntheticInstall({ conversationId = 1 } = {}) {
       return { kind: 'stream' };
     },
   };
-  const records = installPromptEvidence(createRegistry());
+  const records = installPromptEvidence(createRegistry(), { budget });
   records.attach({ commit: async change => change({ doc: async (_definition, id) => doc(id) }) });
   const api = (attempt, { taskId = 'generation-1', conversation = conversationId } = {}) => ({
     taskId,
@@ -939,20 +1057,22 @@ function syntheticInstall({ conversationId = 1 } = {}) {
     models,
     now: () => 1_000 + attempt,
     async getTask() {
-      return { state: { checkpoint: { attempt, model: { provider: 'manolo-fixture', modelId: 'wide' }, thinkingLevel: 'off' } } };
+      return { state: { checkpoint: { attempt, model: pin ?? { provider: 'manolo-fixture', modelId: 'wide' }, thinkingLevel: 'off' } } };
     },
-    async snapshot() { return undefined; },
+    // The cut's own document: `pruned` is the mark that says this installation owns the conversation.
+    async snapshot(definition) { return pruned && definition === ConversationContext ? { cut: true } : undefined; },
   });
   return {
     records,
     doc,
     refused,
     calls,
+    model,
     // Hook A, as the Harness would call it: the installed handler, the messages, the attempt's own hook API.
     prepare: (request, attempt, options) => records.extension.hooks[0].handlers.beforeRequest({ messages: request.messages }, api(attempt, options), context),
     // The transport adapter and then the provider entry, as the two seams are composed in the worker.
     dispatch: request => records.wrapTransport(models, { refuses: request => refused.has(request.messages[0]) })
-      .streamSimple(SYNTHETIC_MODEL, request, {}),
+      .streamSimple(model, request, {}),
   };
 }
 
@@ -995,6 +1115,54 @@ test('a sequential preparation on the same leading object still names every atte
   const attempts = install.doc(1).links[0].attempts;
   assert.deepEqual(attempts.map(entry => entry.attempt), [1, 2, 3]);
   assert.ok(attempts.every(entry => entry.dispatched !== undefined && entry.refused === undefined));
+});
+
+test('a retry keeps the budget its link was prepared with, and a policy change cannot rewrite it', async () => {
+  const policy = conversationContextBudget(SYNTHETIC_MODEL, SCALED);
+  let current = policy;
+  const install = syntheticInstall({ budget: () => current, pruned: true });
+  const request = requestOf(leading());
+  await install.prepare(request, 1);
+  install.dispatch(request);
+  await settle();
+  const prepared = install.doc(1).links[0].budget;
+  assert.equal(prepared.window, 500_000);
+  assert.deepEqual(prepared.trim, { policy: PROMPT_TRIM.contextCut, high: policy.high, low: policy.low });
+  // The policy moves under the retry - a reloaded mark, another reservation. The link keeps what it was prepared under,
+  // because a retry is the same prepared request rather than a second budget observation.
+  current = { ...policy, reserve: 1, usable: 499_999, high: 1, low: 1 };
+  await install.prepare(request, 2);
+  install.dispatch(request);
+  await settle();
+  const link = install.doc(1).links[0];
+  assert.deepEqual(link.budget, prepared, 'a retry never rewrites the budget');
+  assert.deepEqual(link.attempts.map(entry => entry.attempt), [1, 2]);
+});
+
+test('a conversation the cut does not own reports Pi\'s compaction target, not the cut\'s', async () => {
+  // The cut installation supplies its budget, but the conversation carries no `cut` mark (a Task execution, or a
+  // Conversation the policy does not own), so the marks it would use are not the ones this request is trimmed at.
+  const install = syntheticInstall({ budget: () => conversationContextBudget(SYNTHETIC_MODEL, SCALED), pruned: false });
+  const request = requestOf(leading());
+  await install.prepare(request, 1);
+  const budget = install.doc(1).links[0].budget;
+  assert.equal(budget.trim.policy, PROMPT_TRIM.piCompaction);
+  assert.equal(budget.reserve, DEFAULT_COMPACTION_POLICY.reserveTokens);
+  // Without the live policy installed, the composition is still recorded and the budget is simply unmeasured.
+  const bare = syntheticInstall();
+  await bare.prepare(request, 1);
+  assert.equal('budget' in bare.doc(1).links[0], false, 'no policy, no claimed budget');
+});
+
+test('an unknown catalog window leaves the link without a budget', async () => {
+  // The pin carries no window, so nothing can be accounted for: the link is still written, its budget is unmeasured.
+  const unknown = syntheticInstall({
+    budget: model => conversationContextBudget(model, SCALED), pruned: true,
+    model: { ...SYNTHETIC_MODEL, contextWindow: undefined },
+  });
+  await unknown.prepare(requestOf(leading()), 1);
+  assert.equal(unknown.doc(1).links.length, 1);
+  assert.equal('budget' in unknown.doc(1).links[0], false);
 });
 
 test('a refused preflight is still refused, with the leading identity the cut marks', async () => {
@@ -1054,6 +1222,10 @@ test('a link is pinned to the attempt it was prepared with, not to a rewritten a
   assert.equal(doc.links.length, 1);
   assert.equal(doc.links[0].model.modelId, 'wide', 'the pin names the attempt, not the rewritten live agent document');
   assert.equal(doc.links[0].model.contextWindow, 500_000);
+  // The budget follows the same pinned reference: the live document now names `edge` (a 480k output ceiling), which would
+  // reserve a different number if the budget were read from it.
+  assert.equal(doc.links[0].budget.window, 500_000);
+  assert.equal(doc.links[0].budget.reserve, 16_384, 'the budget follows the prepared pin, not the rewritten document');
   assert.equal(doc.links[0].status, PROMPT_EVIDENCE_STATUS.prepared);
   // The drift really happened during the request, so this is not a test of an unchanged document.
   const live = await pod.harness.snapshot(AgentDoc, current.conversationId, context);

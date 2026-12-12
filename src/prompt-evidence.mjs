@@ -71,12 +71,26 @@
 // a diff is attributable to the layer that changed without storing a name that could carry a path or private content; a
 // layer or declaration past the stored bound is covered by one aggregate digest of the tail, so truncation never makes a
 // change unattributable. #104 owns the authorized view.
+//
+// The request's budget, as the six numbers #90 asks for: the window it is sent into, the output reserve held back, the
+// tokens the replayed instructions and tool declarations spend on every request, the history that leaves promised, and the
+// target the conversation's own trim policy enforces. It is derived from the *actual* post-cut request with Pi's own
+// estimator, and the policy half is asked of the live cut installation (`conversationContextBudget()`, bound through
+// `installPromptEvidence(registry, { budget })`) rather than copied from the offline report's fixtures: the marks reported
+// are the ones a cut would act on, and a conversation the cut does not own reports Pi's compaction target instead. It is a
+// function of the composition, the attempt's pinned model and that policy only - no attempt number and no live document -
+// so a retry reuses the link's budget instead of rewriting it. Absence is honest: an unknown window, a read that failed or
+// a producer installed without the policy leaves no `budget` field at all, which reads `unmeasured`.
+//
 // Pi's summarising compaction runs as a `CompactionTask` with its own system prompt and is not a generation request, so it
 // is not fingerprinted here (the cut already declines it for the conversations this product owns).
 import { createHash } from 'node:crypto';
 import { BACKGROUND_CONTEXT as background } from '@earendil-works/chord/context';
+import { estimateTextTokens } from '@earendil-works/pi-ai/utils/estimate';
 import { getCurrentSystemMessage, getCurrentSystemPrompt, getCurrentTools, toToolDeclaration } from '@earendil-works/pi-ai/utils/transcript';
-import { AgentDoc, GenerationTask, LiveDoc, defineDoc, defineExtension, hook } from '@earendil-works/pi-durable';
+import { AgentDoc, DEFAULT_COMPACTION_POLICY, GenerationTask, LiveDoc, defineDoc, defineExtension, hook } from '@earendil-works/pi-durable';
+import { ConversationContext } from './conversation-context-extension.mjs';
+import { PROMPT_TRIM } from './prompt-budget.mjs';
 
 export const PROMPT_EVIDENCE_EXTENSION = 'manolo-prompt-evidence';
 
@@ -252,6 +266,77 @@ async function attemptPin(api, context) {
   return { attempt, model: modelPin(agent?.model, agent?.thinkingLevel, api.models) };
 }
 
+const positive = value => Number.isSafeInteger(value) && value > 0;
+const nonNegative = value => Number.isSafeInteger(value) && value >= 0;
+
+/**
+ * The budget of one prepared request: the window it is sent into, the output reserve held back, the tokens the replayed
+ * instructions and the canonical tool declarations are paid on every request, the history that leaves promised, and the
+ * target the conversation's own trim policy enforces. Every number is Pi's own estimate over the exact bytes the request
+ * carries (`estimateTextTokens`, the same function the transport's accounting uses), never billed usage - which is why the
+ * record says `estimated` instead of presenting a measurement.
+ *
+ * `model` is the attempt's pinned model - the checkpoint's own reference, never the live agent document - and `cut` is the
+ * live cut installation's budget for it (`conversationContextBudget()`), supplied only when that installation owns this
+ * conversation. Ownership is asked, not assumed: a Task execution, a room on a large model and every Conversation outside
+ * 500k-1M keep Pi's compaction, so reporting the cut's marks for them would name a target nothing enforces.
+ *
+ * Honest absence, never zero: a pin with no window, an unusable reserve, or a non-integer measurement yields no budget at
+ * all, and a reader must treat the missing field as unmeasured. `history` is not clamped - a composition whose fixed layers
+ * already spend the usable input reports a negative promise, because that is what the request would carry.
+ */
+export function requestBudget(messages, { model, cut } = {}) {
+  if (!Array.isArray(messages)) return undefined;
+  const owned = cut?.eligible === true;
+  const window = owned ? cut.window : model?.contextWindow;
+  if (!positive(window)) return undefined;
+  let reserve;
+  let usable;
+  let trim;
+  if (owned) {
+    // The cut's own accounting for the window it owns: the reserve it holds back and the marks it evicts at.
+    reserve = cut.reserve;
+    usable = cut.usable;
+    if (!nonNegative(reserve) || !positive(usable) || !nonNegative(cut.high) || !nonNegative(cut.low)) return undefined;
+    trim = { policy: PROMPT_TRIM.contextCut, high: cut.high, low: cut.low };
+  }
+  else {
+    // Pi's summarizing compaction, which is what every conversation the cut does not own keeps. The reserve and the marks
+    // are the resolved policy's own values, so this is the target Pi acts on rather than a second opinion about it.
+    reserve = DEFAULT_COMPACTION_POLICY.reserveTokens;
+    if (!nonNegative(reserve) || reserve >= window) return undefined;
+    usable = window - reserve;
+    const background = usable - DEFAULT_COMPACTION_POLICY.backgroundTokens;
+    const keepRecent = DEFAULT_COMPACTION_POLICY.keepRecentTokens;
+    if (!Number.isSafeInteger(background) || !nonNegative(keepRecent)) return undefined;
+    trim = { policy: PROMPT_TRIM.piCompaction, at: usable, background, keepRecent };
+  }
+  // The numbers must be the policy's own consistent accounting, or nothing is claimed.
+  if (!nonNegative(reserve) || !positive(usable) || usable !== window - reserve) return undefined;
+  // Measured on the request the hook was handed, not on a fixture: the replayed system prompt Pi renders and the canonical
+  // declarations Pi resolved. `fixed` is therefore exactly Pi's estimate for that system message (a test asserts it).
+  const prompt = getCurrentSystemPrompt(messages);
+  const declarations = getCurrentTools(messages).map(toToolDeclaration);
+  const instructions = estimateTextTokens(prompt);
+  const tools = declarations.length === 0 ? 0 : estimateTextTokens(JSON.stringify(declarations));
+  const fixed = instructions + tools;
+  const budget = {
+    estimated: true,
+    window,
+    reserve,
+    usable,
+    instructions,
+    tools,
+    fixed,
+    // What the composition leaves for the transcript. Negative is an overrun, not a zero: nothing clamps it.
+    history: usable - fixed,
+    trim,
+  };
+  const numeric = [budget.window, budget.reserve, budget.usable, budget.instructions, budget.tools, budget.fixed,
+    budget.history, ...Object.values(budget.trim).filter(value => typeof value === 'number')];
+  return numeric.every(Number.isSafeInteger) ? budget : undefined;
+}
+
 const identity = value => (value === undefined || value === null || value === '' ? undefined : String(value));
 
 const samePin = (left, right) => canonical(left ?? null) === canonical(right ?? null);
@@ -322,9 +407,11 @@ function createHandOff() {
  *     changed composition or pin under the same generation is a second link and keeps both references;
  *   - a reused composition moves to the end of `records` (most recently used), so it is not evicted behind newer but
  *     unused ones;
- *   - when a record rolls out of `records`, every link that names it rolls out too: a link never dangles.
+ *   - when a record rolls out of `records`, every link that names it rolls out too: a link never dangles;
+ *   - `budget` is attached once, with the first preparation of that link: a retry writes nothing, so it cannot rewrite the
+ *     numbers the request was prepared under. A legacy link (or one whose budget could not be derived) simply has none.
  */
-export function appendPromptEvidence(current, { taskId, observed, model, inputs, first, at }) {
+export function appendPromptEvidence(current, { taskId, observed, model, inputs, first, budget, at }) {
   const records = Array.isArray(current?.records) ? current.records.slice() : [];
   const links = Array.isArray(current?.links) ? current.links.slice() : [];
   const generation = identity(taskId);
@@ -344,6 +431,8 @@ export function appendPromptEvidence(current, { taskId, observed, model, inputs,
     ...(placed.length > 0 && { inputs: placed }),
     ...(first !== undefined && { first }),
     ...(model !== undefined && { model }),
+    // The six budget numbers, when this request's composition and trim policy could be accounted for at all.
+    ...(budget !== undefined && { budget }),
     // Prepared: committed before the attempt is dispatched, and never a claim that a model read it.
     status: PROMPT_EVIDENCE_STATUS.prepared,
     at,
@@ -465,11 +554,29 @@ export function observeDispatch(model, request, options) {
 /**
  * Install the evidence hook in the worker's default selection. It carries no tool, writes nothing a request depends on,
  * and never changes the messages it is shown: every path out of it is `undefined`, so a failure is missing evidence and
- * never a different request.
+ * never a different request. `budget` is the live cut installation's own budget function
+ * (`installConversationContext().budget`); without it the composition is still fingerprinted, but no link claims a budget.
  */
-export function installPromptEvidence(registry) {
+export function installPromptEvidence(registry, { budget } = {}) {
   let harness;
   const handoff = createHandOff();
+
+  /**
+   * The budget of this request, from the live cut's own accounting when that installation owns the conversation. A
+   * conversation it does not own keeps Pi's compaction, so the trim target reported is the one Pi actually enforces.
+   * Absence is honest: no policy supplied, no catalog window, or a read that failed all leave the link without a budget,
+   * and a failed derivation never costs the link itself.
+   */
+  async function requestBudgetFor(api, context, messages, model) {
+    if (budget === undefined) return undefined;
+    try {
+      const owned = (await api.snapshot(ConversationContext, api.conversationId, context))?.cut === true;
+      return requestBudget(messages, { model, cut: owned ? budget(model) : undefined });
+    }
+    catch {
+      return undefined;
+    }
+  }
 
   /**
    * Commit one transport fact for one attempt through the background context: the two observers run off the task's own
@@ -522,12 +629,15 @@ export function installPromptEvidence(registry) {
             if (recorded((await api.snapshot(PromptEvidence, api.conversationId, context))?.links, taskId, observed.id, model)) {
               return undefined;
             }
+            // The budget is derived from this composition and the attempt's own pin - never from the live agent document -
+            // and only for a link that is about to be committed: a retry reuses the budget it was prepared with.
+            const requestBudgetOfAttempt = await requestBudgetFor(api, context, messages, model);
             const at = api.now();
             await harness.commit(async tx => {
               const doc = await tx.doc(PromptEvidence, api.conversationId);
               // Re-checked in the commit: the observation above is a read, and the winner of two attempts writes once.
               const next = appendPromptEvidence(doc, {
-                taskId, observed, model, at,
+                taskId, observed, model, at, budget: requestBudgetOfAttempt,
                 inputs: (run?.inputs ?? []).map(identity).filter(value => value !== undefined)
                   .slice(0, PROMPT_EVIDENCE_BOUNDS.inputs),
                 first: identity(run?.first),

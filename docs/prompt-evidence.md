@@ -1,18 +1,19 @@
 # Prompt evidence
 
 This page owns the prepared-request half of [#90](https://github.com/lanquarden/manolo/issues/90) and the two facts that
-close it to the provider: what a model request was composed of, whether the request was refused before a provider was
-asked, and whether it entered one. It stores digests and attempt facts, never prompt text. The authorized view
-([#104](https://github.com/lanquarden/manolo/issues/104)), the offline budget report
-([prompt budget](../src/prompt-budget.mjs)), [host replay](../fixtures/host-replay/README.md) and
+close it to the provider: what a model request was composed of, what budget it was prepared under, whether the request
+was refused before a provider was asked, and whether it entered one. It stores digests, six budget numbers and attempt
+facts, never prompt text. The authorized view ([#104](https://github.com/lanquarden/manolo/issues/104)), the offline
+per-layer budget report ([prompt budget](../src/prompt-budget.mjs)), [host replay](../fixtures/host-replay/README.md) and
 [behavioural evaluation](behavioral-evaluation.md) are separate slices and are not claimed here.
 
 ## What ships
 
 | Piece | Where |
 | --- | --- |
-| Composition record, evidence links and attempt facts | [`src/prompt-evidence.mjs`](../src/prompt-evidence.mjs) |
+| Composition record, evidence links, attempt facts and each request's budget | [`src/prompt-evidence.mjs`](../src/prompt-evidence.mjs) |
 | Preparation hook (`GenerationTask.beforeRequest`, installed after the cut) | [`src/worker.mjs`](../src/worker.mjs) |
+| The live trim policy a link's budget is accounted against | [`src/conversation-context.mjs`](../src/conversation-context.mjs) |
 | Transport adapter on the Harness `Models`, and the provider entry | [`src/model-retry.mjs`](../src/model-retry.mjs) |
 | The cut's own refusal mark, asked rather than re-decided | [`src/conversation-context-extension.mjs`](../src/conversation-context-extension.mjs) |
 | Behaviour tests over a real Harness and synthetic providers | [`test/prompt-evidence.test.mjs`](../test/prompt-evidence.test.mjs) |
@@ -29,8 +30,9 @@ record is content-addressed: unchanged bytes reuse it, changed bytes are a secon
 kept.
 
 `links` names one model request: the generation (`api.taskId`), the record, the model pin the attempt was prepared under
-(its own committed checkpoint, never the live agent document), the run's placed submissions, and `status: prepared`. A
-link is unique on that triple, so a retry, a tool round or a restart of the same request never mints a second identity.
+(its own committed checkpoint, never the live agent document), the run's placed submissions, `status: prepared`, and - when
+it could be accounted for - the request's `budget` (below). A link is unique on that triple, so a retry, a tool round or a
+restart of the same request never mints a second identity, and its budget is never rewritten by one either.
 
 `attempts` is the transport half, and it belongs to the attempt rather than to the link, because one generation can have
 several attempts. Each entry is `{ attempt, refused?, dispatched? }` with a timestamp per fact and nothing else:
@@ -53,6 +55,46 @@ Two consequences are deliberate:
   the provider object, so the attempt stays unmeasured rather than reading as sent.
 - **An aborted attempt is `dispatched` and nothing more.** The terminal message is not observed here, so nothing is
   inferred from its absence — not a success, not a failure, not a retry.
+
+## The budget a prepared request carries
+
+[#90](https://github.com/lanquarden/manolo/issues/90) scope 3 asks for the budget of each composition as well as its
+identity, so a link carries one optional `budget` object. It is six numbers and a trim target, all of them Pi's own token
+estimate over the exact bytes the request carried:
+
+| Field | Meaning |
+| --- | --- |
+| `window` | the pinned model's context window |
+| `reserve` | the output reserve the conversation's trim policy holds back |
+| `usable` | `window - reserve`: the input budget |
+| `instructions` | tokens of the replayed system prompt Pi serves (the base content and every section) |
+| `tools` | tokens of the canonical served tool declarations |
+| `fixed` | `instructions + tools`: paid on every request and evicted by nothing |
+| `history` | `usable - fixed`: the history this composition promises; negative means the fixed layers already overran it |
+| `trim` | the policy that trims this conversation and the target it enforces |
+
+`trim` is `{ policy: 'context-cut', high, low }` for a conversation the cut owns, and
+`{ policy: 'pi-compaction', at, background, keepRecent }` for one it does not. `estimated: true` travels with the object:
+these are `estimateTextTokens` estimates, never billed usage. `fixed` is exactly Pi's own `estimateMessageTokens()` for
+the served system message, which the tests assert instead of assuming.
+
+The policy half is **asked of the live cut installation**, not copied from the offline report: the worker binds
+`installPromptEvidence(registry, { budget: contextPrune.budget })`, and a link reports the cut's marks only when its
+conversation carries the cut's own `cut` mark and the pinned model is one the cut owns. A room is an ordinary
+Conversation here - when its pinned model is inside 500k-1M it is marked and reports the cut's marks, exactly like a
+private Conversation - while a Task execution (never marked), a Conversation outside that window, and one whose cut is
+disabled or still deferred behind a running compaction keep Pi's compaction and report `DEFAULT_COMPACTION_POLICY`'s
+target, which is the policy they are actually trimmed by. The measurement half is taken from the post-cut request the hook
+was handed, so the numbers describe what that request carried rather than what a fixture would have carried.
+
+A budget is a function of the composition, the attempt's pinned model and that policy only: no attempt number, no clock,
+no live agent document. A retry therefore reuses the link and its budget, and a model rewritten under the request cannot
+move the numbers (a test proves the pin). The field is **absent rather than zero** when it cannot be derived - a catalog
+with no window, a reserve that leaves no usable input, or a producer installed without the policy - so a reader treats
+absence as `unmeasured`, exactly like a missing link. A budget names no layer and stores no text; attributing an overspend
+to a layer stays the offline report's job, and a reader that needs the layer goes there. The object is a fixed shape, so
+the document's existing bounds - eight compositions and thirty-two links per Conversation - bound it too; it adds no new
+limit to the inventory.
 
 ## How a fact stays attached to its attempt
 
@@ -77,8 +119,8 @@ retry, a compaction and a shared leading message would all be confusable. So:
   exactly one matches. A stale commit therefore cannot create a record or resurrect an evicted one, a fact whose link is
   gone leaves no claim, and two links an observation cannot tell apart are ambiguous and are not written at all.
 
-The document holds digests, attempt numbers and timestamps: no prompt or section text, no tool name or description, no
-workspace path, no provider payload or error message, no credential.
+The document holds digests, budget numbers, attempt numbers and timestamps: no prompt or section text, no tool name or
+description, no workspace path, no provider payload or error message, no credential.
 
 ### The fail-closed rule for one leading object
 
@@ -105,4 +147,6 @@ its attempts on one link, and a tool round names one attempt per generation.
 
 A missing link is `unmeasured`. A link with no attempts was prepared and then not observed, which is not the same as a
 provider that was never asked: only `refused` says a provider was not asked. `dispatched` with no further fact is a
-normal, honest record of an attempt whose terminal outcome belongs to the turn's own execution, not to this evidence.
+normal, honest record of an attempt whose terminal outcome belongs to the turn's own execution, not to this evidence. A
+link with no `budget` was prepared without a derivable budget, which is not the same as a budget of zero: the trim target
+is read as unmeasured, and `history` is never inferred from its absence.
