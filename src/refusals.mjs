@@ -1,0 +1,186 @@
+// One refusal at a model-visible boundary, in one shape. A refusal is an answer, not a status code: it names the stable
+// code and the rule responsible, every safe-to-report fault (so a caller with two mistakes is told both), the measured or
+// redacted shape of what it sent, what already passed, and the typed moves that remain. It is deliberately small and
+// closed: a caller that has to guess what "failed" meant starts again at the same place.
+//
+// What must never travel through it: the caller's own text (a title, a body, a path, a raw argument object), a private
+// identifier or filesystem location, a credential, or a choice the caller is not allowed to make. Every field is
+// code-owned. `error` is the sentence a model reads; it is the stable prior message of the boundary that raised it, which
+// is why an existing caller keeps the wording it already had while new fields are added beside it.
+//
+// Actions are typed and closed. Each one is a move that already exists and is already available to this caller - retry the
+// same call, retry after an instant, choose one of the values the tool itself offers, wait on children, do the work here,
+// ask the owner, or read the tool's own description. None of them grants a capability: following a suggested action can
+// never turn an unavailable capability into an authorized one.
+
+const CODE = /^[a-z][a-z0-9_]{0,63}$/;
+const RULE = /^[a-z][a-z0-9_]{0,31}(?:\.[a-z][a-z0-9_]{0,31}){0,3}$/;
+const NAME = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+// A value the tool itself offers (a catalog profile or Blueprint id): the same shape its own description lists, never a
+// caller's string.
+const OFFER = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+// The same class the tool layer strips: C0/C1 controls and bidi overrides. They are invisible, so they cannot be part of a
+// fact a person or a model is asked to read.
+const CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]|\p{Bidi_Control}/gu;
+const MAX_ERROR = 1200;
+const MAX_FACT = 240;
+const MAX_ITEMS = 12;
+// A measure is a value, never prose: an id, an instant, a revision, a shape name - one token. A string carrying whitespace is
+// either a sentence this module already has a field for (`error`, `faults[].error`) or text the caller sent, and neither is a
+// measurement. Refusing it here is what keeps `observed` from becoming a second place a refusal can leak text through.
+const MEASURE = /^\S{1,240}$/;
+
+const text = (value, max) => {
+  const plain = String(value).toWellFormed().replace(CONTROL, '');
+  return plain.length > max ? `${plain.slice(0, max - 1).toWellFormed()}…` : plain;
+};
+
+// A defect in the contract itself, never in a caller's input: the boundary passed a bad name, an untyped action or an
+// object where a safe measure belongs. It fails closed before anything reaches a model, and it is never derived from
+// request data, so it cannot quote it.
+const invalid = what => new TypeError(`refusal contract: ${what}`);
+
+const codeOf = (value, what) => {
+  if (typeof value !== 'string' || !CODE.test(value)) throw invalid(`${what} must be a stable lowercase code`);
+  return value;
+};
+
+const nameOf = (value, what) => {
+  if (typeof value !== 'string' || !NAME.test(value)) throw invalid(`${what} must be a parameter name`);
+  return value;
+};
+
+const listOf = (values, what) => {
+  if (!Array.isArray(values)) throw invalid(`${what} must be an array`);
+  return values.map(value => nameOf(value, what));
+};
+
+const offeredOf = (values, what) => {
+  if (!Array.isArray(values)) throw invalid(`${what} must be an array`);
+  return values.map(value => {
+    if (typeof value !== 'string' || !OFFER.test(value)) throw invalid(`${what} must be ids this tool offers`);
+    return value;
+  });
+};
+
+const plain = (value, max, what) => {
+  if (typeof value !== 'string' || value.length === 0) throw invalid(`${what} must be a non-empty string`);
+  return text(value, max);
+};
+
+// A measure is a primitive or a flat list of primitives. Nested objects are refused: a refusal may publish what was
+// measured, never a copy of what was sent.
+const factOf = (value, what) => {
+  if (typeof value === 'string') {
+    if (!MEASURE.test(value)) throw invalid(`${what} must be one measured value, never a sentence`);
+    return text(value, MAX_FACT);
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'boolean') return value;
+  if (Array.isArray(value)) {
+    if (value.length > MAX_ITEMS) throw invalid(`${what} carries too many values`);
+    return value.map((item, index) => factOf(item, `${what}[${index}]`));
+  }
+  throw invalid(`${what} must be a string, a finite number, a boolean, or a list of those`);
+};
+
+const actionOf = (value, index) => {
+  const what = `actions[${index}]`;
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw invalid(`${what} must be an object`);
+  const { type } = value;
+  switch (type) {
+    case 'retry': {
+      // The same call again, optionally after correcting the listed parameters. No value is carried: the caller supplies
+      // its own.
+      const keys = Object.keys(value);
+      if (keys.some(key => key !== 'type' && key !== 'parameters')) throw invalid(`${what} has an unknown field`);
+      const action = { type };
+      if (value.parameters !== undefined) {
+        const parameters = listOf(value.parameters, `${what}.parameters`);
+        action.parameters = Object.freeze([...new Set(parameters)]);
+      }
+      return action;
+    }
+    case 'retry_after': {
+      if (Object.keys(value).some(key => key !== 'type' && key !== 'at')) throw invalid(`${what} has an unknown field`);
+      const at = plain(value.at, 32, `${what}.at`);
+      if (!ISO.test(at) || !Number.isFinite(Date.parse(at))) throw invalid(`${what}.at must be an ISO 8601 instant`);
+      return { type, at };
+    }
+    case 'use_offered': {
+      if (Object.keys(value).some(key => !['type', 'parameter', 'values'].includes(key))) throw invalid(`${what} has an unknown field`);
+      const parameter = nameOf(value.parameter, `${what}.parameter`);
+      if (!Array.isArray(value.values) || value.values.length === 0) throw invalid(`${what}.values must be a non-empty list`);
+      return { type, parameter, values: Object.freeze(offeredOf(value.values, `${what}.values`)) };
+    }
+    case 'wait_for_children':
+    case 'do_in_this_task':
+      if (Object.keys(value).length !== 1) throw invalid(`${what} takes no field`);
+      return { type };
+    case 'ask_owner': {
+      if (Object.keys(value).some(key => key !== 'type' && key !== 'about')) throw invalid(`${what} has an unknown field`);
+      const action = { type };
+      if (value.about !== undefined) action.about = Object.freeze([...new Set(listOf(value.about, `${what}.about`))]);
+      return action;
+    }
+    case 'inspect': {
+      if (Object.keys(value).some(key => key !== 'type' && key !== 'target')) throw invalid(`${what} has an unknown field`);
+      return { type, target: nameOf(value.target, `${what}.target`) };
+    }
+    default:
+      throw invalid(`${what}.type is not a typed action`);
+  }
+};
+
+// Build, validate and freeze one contract. The key order is fixed so a replayed call and its first answer serialise to the
+// same bytes, which is what makes a retry comparable.
+export function refusal({ code, rule, parameters = [], faults = [], observed = {}, passes = [], actions = [], error }) {
+  if (typeof rule !== 'string' || !RULE.test(rule)) throw invalid('rule must be a stable dotted rule name');
+  if (typeof error !== 'string' || error.trim().length === 0) throw invalid('error must be the refusal sentence');
+  if (typeof observed !== 'object' || observed === null || Array.isArray(observed)) throw invalid('observed must be an object');
+  const measures = {};
+  for (const [key, value] of Object.entries(observed)) measures[nameOf(key, `observed.${key}`)] = factOf(value, `observed.${key}`);
+  const reported = faults.map((fault, index) => {
+    const what = `faults[${index}]`;
+    if (typeof fault !== 'object' || fault === null || Array.isArray(fault)) throw invalid(`${what} must be an object`);
+    const entry = { code: codeOf(fault.code, `${what}.code`) };
+    if (fault.parameter !== undefined) entry.parameter = nameOf(fault.parameter, `${what}.parameter`);
+    if (fault.error !== undefined) entry.error = plain(fault.error, MAX_ERROR, `${what}.error`);
+    return Object.freeze(entry);
+  });
+  return Object.freeze({
+    code: codeOf(code, 'code'),
+    rule,
+    parameters: Object.freeze([...new Set(listOf(parameters, 'parameters'))]),
+    faults: Object.freeze(reported),
+    observed: Object.freeze(measures),
+    passes: Object.freeze([...new Set(listOf(passes, 'passes'))]),
+    actions: Object.freeze(actions.map(actionOf)),
+    error: text(error, MAX_ERROR),
+  });
+}
+
+// Pi carries a tool error to the model as its text alone, so the contract is the message. The status code and the code stay
+// on the Error for the caller that already reads them (and for the log), and are the same facts the body names.
+export function refusalError(spec, statusCode = 400) {
+  const contract = refusal(spec);
+  return Object.assign(new Error(JSON.stringify(contract)), { statusCode, code: contract.code, refusal: contract });
+}
+
+// Read a contract back from an Error this module built (or a message a transport preserved). Anything else is undefined,
+// so a caller that only knows the old sentence is never handed a half-parsed object.
+export function refusalOf(error) {
+  const raw = typeof error?.message === 'string' ? error.message : error;
+  if (typeof raw !== 'string' || !raw.startsWith('{')) return undefined;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      && typeof parsed.code === 'string' && typeof parsed.rule === 'string'
+      && Array.isArray(parsed.parameters) && Array.isArray(parsed.faults) && Array.isArray(parsed.passes)
+      && Array.isArray(parsed.actions) && typeof parsed.error === 'string'
+      ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}

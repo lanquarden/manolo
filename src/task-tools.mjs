@@ -16,6 +16,7 @@ import {
 } from './task-steer.mjs';
 import { generationRetry, liveStream, toolActivity } from './live-tool-activity.mjs';
 import { conversationTranscript, validToolImage } from './tool-transcript.mjs';
+import { refusal, refusalError } from './refusals.mjs';
 import { conversationUsage, modelLabel } from './model-usage.mjs';
 import { placedUserInput } from './run-inputs.mjs';
 import { bindMemini, markMeminiTaskInput, MEMINI_EXTENSION } from './memini.mjs';
@@ -139,6 +140,12 @@ function boundedPlain(text, max) {
   const plain = String(text).toWellFormed().replace(unsafe, '');
   return plain.length > max ? `${plain.slice(0, max - 1).toWellFormed()}…` : plain;
 }
+
+// The shape of a refused argument, never its value: what kind of thing arrived and, for a string, how long it was. It is
+// the only measurement a refusal may publish about caller-supplied input.
+const shapeOf = value => (typeof value === 'string'
+  ? { shape: 'string', length: value.length }
+  : { shape: value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value });
 
 function toolResult(value, isError = false) {
   return { output: [{ type: 'text', text: JSON.stringify(value) }], isError };
@@ -399,59 +406,260 @@ export function installTasks(registry, {
   // before this is called, and a row already in the ledger is resolved from its own snapshot - so a requested revision
   // cannot drift to a newer one, and the revision in force is never substituted for the one asked for.
   //
-  // The refusal names a stable code, the parameter it is about, and only safe facts: the Blueprint id and content-addressed
-  // revisions are the same values this tool's own catalog line already shows the caller, while instructions, file paths and
-  // credentials are never echoed. It is a JSON message because Pi carries a tool error to the model as its text alone.
-  function createRefusal(code, statusCode, message, facts = {}) {
-    return Object.assign(new Error(JSON.stringify({ code, error: message, ...facts })), { statusCode, code });
-  }
-  function refusedBlueprintPin(code, statusCode, message, facts = {}) {
-    return createRefusal(code, statusCode, message, { parameter: 'blueprintRevision', ...facts });
+  // The refusal is one `src/refusals.mjs` contract: a stable code, the rule responsible, the parameters it is about, every
+  // safe-to-report fault, the measured or redacted shape of the input, what already passed, the typed moves that remain, and
+  // the stable sentence a model reads. The sentence is the same one this tool always gave, so a reader that only knew the
+  // prose keeps it, while the fields beside it are what make the refusal actionable. Nothing here repeats a request value:
+  // the Blueprint id and content-addressed revisions are the same facts this tool's own catalog line already shows, while
+  // instructions, file paths, credentials and the model's argument text are never carried.
+  function createRefusal(spec, statusCode = 409) {
+    return refusalError(spec, statusCode);
   }
   // The catalog readers are the worker's own storage. A read that fails - an unreadable local revision, a pointer to bytes
   // this worker cannot load - is a worker fault whose own message names the volume and the offline repair. A model may not be
   // shown that: the refusal says what the caller can do, names no path, and never substitutes another revision. Only a
   // refusal this module itself produced travels unchanged, and both sets are explicit: a filesystem failure carries a
-  // `code` too (`EACCES`, `ENOTDIR`, `ENOENT`), so "any coded error" would carry the leak straight through.
+  // `code` too (`EACCES`, `ENOTDIR`, `ENOENT`), so "any coded error" would carry the leak straight through. A name the
+  // catalog does not define keeps the sentence the catalog source gave (or this tool's old one) and gains the code and the
+  // one move that resolves it - read the catalog this tool already advertises, never substitute another Blueprint.
   const SAFE_CATALOG_CODES = new Set([
     'blueprint_catalog_unavailable', 'invalid_blueprint_revision',
     'blueprint_revision_requires_blueprint', 'blueprint_revision_mismatch',
   ]);
-  const SAFE_CATALOG_REASONS = new Set(['invalid_blueprint', 'unknown_blueprint']);
-  function catalogRead(read) {
+  const SAFE_CATALOG_REASONS = new Set(['invalid_blueprint']);
+  function catalogRead(read, parameter = 'blueprint') {
     try {
       return read();
     } catch (error) {
       if (SAFE_CATALOG_CODES.has(error?.code) || SAFE_CATALOG_REASONS.has(error?.reason)) throw error;
-      throw createRefusal('blueprint_catalog_unavailable', 409, 'This worker cannot read its Blueprint catalog right now, so no Task was created. Retry after the worker is healthy; nothing was substituted and no revision was changed.');
+      if (error?.reason === 'unknown_blueprint') {
+        throw createRefusal({
+          code: 'unknown_blueprint', rule: 'create_task.catalog', parameters: [parameter],
+          faults: [{ parameter, code: 'not_in_catalog', error: 'The requested Blueprint is not in this worker\u2019s catalog.' }],
+          observed: {}, passes: [], actions: [{ type: 'inspect', target: 'create_task' }],
+          error: boundedPlain(redact(error.message ?? 'Unknown work blueprint.'), 500),
+        });
+      }
+      throw createRefusal({
+        code: 'blueprint_catalog_unavailable', rule: 'create_task.catalog', parameters: [parameter],
+        faults: [{ parameter, code: 'unreadable', error: 'This worker cannot read its Blueprint catalog right now.' }],
+        observed: {}, passes: [], actions: [{ type: 'retry' }],
+        error: 'This worker cannot read its Blueprint catalog right now, so no Task was created. Retry after the worker is healthy; nothing was substituted and no revision was changed.',
+      });
     }
   }
   // Pi repairs a model's arguments before the schema sees them, and its coercion turns `null` for an optional property into
-  // the property being absent. For this parameter that is not a harmless omission: it would quietly pin whatever revision is
-  // in force for a call that named a revision as null. The repair runs first, so this is the only boundary that still sees
+  // the property being absent. For `blueprintRevision` that is not a harmless omission: it would quietly pin whatever revision
+  // is in force for a call that named a revision as null. The repair runs first, so this is the only boundary that still sees
   // what the call carried - and it refuses a shape the schema would otherwise echo back with the call's private arguments.
-  function prepareCreateArguments(args) {
-    if (args === null || typeof args !== 'object' || Array.isArray(args) || !Object.hasOwn(args, 'blueprintRevision')) return args;
-    if (typeof args.blueprintRevision !== 'string' || args.blueprintRevision.length > 128) {
-      throw refusedBlueprintPin('invalid_blueprint_revision', 400, 'blueprintRevision must be one 64-character lowercase hexadecimal SHA-256 catalog revision; null, an object, an array, a number, or a value longer than 128 characters is not one. Nothing was created; name the exact catalog revision of the Blueprint you require, or ask the owner for it, before retrying.');
+  //
+  // The same boundary has to cover *every* declared argument, not one: Pi's refusal quotes the whole call ("Received
+  // arguments:" plus the argument object) and that text is persisted as the tool result's content and as its
+  // `invalid_arguments` diagnostic, so one malformed title would publish a private brief beside it. This repeats the checks
+  // the schema declares - it never widens them, and the schema below still refuses anything this returns that does not fit -
+  // and it refuses only what the schema could not have coerced into place, or what it would have refused on length alone, so
+  // a call that used to be admitted is still admitted. It collects every fault of one call, names no argument value, and
+  // never names an undeclared key: a key is the caller's text too.
+  // What this tool declares, in one object: the schema below is built from it and the repair reads the same names, so an
+  // argument added here cannot become one the repair refuses as undeclared (the over-refusal a second hand-kept list would
+  // produce the day someone adds a field).
+  const CREATE_PARAMETERS = {
+    title: textField(MAX_TITLE), task: textField(MAX_TASK),
+    blueprint: { type: 'string', pattern: BLUEPRINT_ID.source },
+    // Shape is checked in the call, not by the schema, so a malformed revision is refused with its own stable code instead
+    // of a generic schema error. Only the length is bounded here.
+    blueprintRevision: { type: 'string', maxLength: 128 },
+    profile: { type: 'string', pattern: BLUEPRINT_ID.source },
+    reviewOf: { type: 'string', pattern: ID.source },
+    rereview: { type: 'boolean' },
+    requiresPullRequest: { type: 'boolean' },
+    notBefore: { type: 'string', maxLength: 40 },
+  };
+  const CREATE_ARGUMENTS = Object.keys(CREATE_PARAMETERS);
+  const CREATE_REQUIRED = ['title', 'task'];
+  // What the repair checks, read from the schema this tool declares rather than repeated beside it: a `boolean` is a flag Pi
+  // coerces from its own spellings, a `pattern` is one of the ids this tool's description lists, and a bounded string is text
+  // Pi also coerces from a primitive. `blueprintRevision` is the one parameter whose value also decides a recipe, so it keeps
+  // its own check and its own code below.
+  const CREATE_FIELDS = Object.fromEntries(Object.entries(CREATE_PARAMETERS).map(([name, field]) => [name, {
+    kind: field.type === 'boolean' ? 'flag' : field.pattern === undefined ? 'text' : 'id',
+    required: CREATE_REQUIRED.includes(name),
+    ...(field.maxLength !== undefined && { max: field.maxLength }),
+    ...(field.minLength !== undefined && { min: field.minLength }),
+    ...(field.pattern !== undefined && { pattern: new RegExp(field.pattern) }),
+  }]));
+  // The spellings Pi's boolean coercion accepts. Anything else it refuses with the echo, so it is refused here instead.
+  const COERCED_TRUE = new Set(['true', '1']);
+  const COERCED_FALSE = new Set(['false', '0']);
+  const flagLike = value => typeof value === 'boolean'
+    || (typeof value === 'number' && (value === 0 || value === 1))
+    || (typeof value === 'string' && (COERCED_TRUE.has(value.toLowerCase()) || COERCED_FALSE.has(value.toLowerCase())));
+  // A schema `maxLength`/`minLength` counts code points, so this does too: a bound counted in UTF-16 units would refuse a
+  // value the schema admits.
+  const codePoints = value => [...value].length;
+
+  function createFaults(args) {
+    const faults = [];
+    const passes = [];
+    const observed = {};
+    const refuse = (name, code, error, length) => {
+      faults.push({ parameter: name, code, error });
+      const shape = shapeOf(args[name]);
+      observed[`${name}Shape`] = shape.shape;
+      // A published length is the number the refusing rule measured. A schema `maxLength`/`minLength` counts code points, so a
+      // text field publishes the code-point count and never the UTF-16 length a surrogate pair doubles
+      // (`'😀'.repeat(121)` is 121 characters and 242 units; reporting 242 against a 120-character bound is unreadable).
+      // Every other parameter here is bounded by a pattern rather than a length, and publishes the shape's own measure.
+      const measured = length ?? shape.length;
+      if (measured !== undefined) observed[`${name}Length`] = measured;
+    };
+    // One fault for any number of undeclared keys: the sentence names what the call may carry, and naming how many keys were
+    // wrong would be a fact about text this refusal does not repeat.
+    if (Object.keys(args).some(key => !Object.hasOwn(CREATE_FIELDS, key))) {
+      faults.push({ code: 'unknown_argument', error: `create_task has an unknown argument; allowed arguments are ${CREATE_ARGUMENTS.join(', ')}.` });
     }
-    return args;
+    for (const [name, field] of Object.entries(CREATE_FIELDS)) {
+      const value = args[name];
+      // An absent optional field passes silently: `passes` is what the call already got right, not the shape of the schema.
+      if (value === undefined) {
+        if (field.required) refuse(name, 'missing', `${name} is required.`);
+        continue;
+      }
+      // Pi's own "absent": a null optional property is dropped before the schema sees it, while a null required one is
+      // coerced to the text "null". Neither is a shape this repair has to answer, so neither is a fault here.
+      if (value === null) {
+        if (field.required) passes.push(name);
+        continue;
+      }
+      if (field.kind === 'id') {
+        if (typeof value === 'string' && field.pattern.test(value)) passes.push(name);
+        else refuse(name, 'not_an_id', `${name} must be one of the ids this tool's own description lists.`);
+        continue;
+      }
+      if (field.kind === 'flag') {
+        if (flagLike(value)) passes.push(name);
+        else refuse(name, 'not_a_boolean', `${name} must be true or false.`);
+        continue;
+      }
+      // `text`: a primitive is coerced by Pi and its own bound then decides; a shape Pi cannot carry, or a string outside
+      // the declared bound, is a fault here rather than an echo of the whole call.
+      if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') {
+        refuse(name, 'not_text', `${name} must be plain text.`);
+        continue;
+      }
+      if (typeof value === 'string') {
+        const length = codePoints(value);
+        if (field.min !== undefined && length < field.min) {
+          refuse(name, length === 0 ? 'empty' : 'too_short',
+            length === 0 ? `${name} must not be empty.` : `${name} must be at least ${field.min} characters.`, length);
+          continue;
+        }
+        if (field.max !== undefined && length > field.max) {
+          refuse(name, 'too_long', `${name} must be ${field.max} characters or fewer.`, length);
+          continue;
+        }
+      }
+      passes.push(name);
+    }
+    return { faults, passes, observed };
+  }
+
+  function prepareCreateArguments(args) {
+    if (args === null || typeof args !== 'object' || Array.isArray(args)) {
+      const error = `create_task arguments must be an object with ${CREATE_ARGUMENTS.join(', ')}.`;
+      throw createRefusal({
+        code: 'invalid_arguments', rule: 'create_task.arguments', parameters: [],
+        faults: [{ code: 'not_an_object', error }], observed: shapeOf(args), passes: [],
+        actions: [{ type: 'retry' }], error,
+      }, 400);
+    }
+    const { faults, passes, observed } = createFaults(args);
+    // The revision keeps its own code and its own rule, as it always had: it is the one parameter whose value decides a Task's
+    // recipe, and the move that resolves it is naming the exact revision, not correcting a shape. A null, a number or an
+    // oversized value is refused here, before Pi's coercion could turn it into an absent property or a schema error that
+    // quotes the call.
+    if (args.blueprintRevision !== undefined
+      && (typeof args.blueprintRevision !== 'string' || args.blueprintRevision.length > 128)) {
+      // One call can be wrong in more than one place, and the revision is only one of the fields it sent. The pin fault keeps
+      // the stable code and the first sentence - a reader that only knew the old prose still finds it - and every other fault
+      // of the same call travels beside it, so a caller is told the whole call once instead of finding the next mistake after
+      // it fixes this one. `blueprintRevision` itself is reported once: the pin's own fault replaces the generic text-field
+      // measurement it would otherwise duplicate (an oversized string is the one overlap).
+      const pin = {
+        parameter: 'blueprintRevision', code: 'not_sha256_text',
+        error: 'blueprintRevision must be one 64-character lowercase hexadecimal SHA-256 catalog revision.',
+      };
+      const rest = faults.filter(fault => fault.parameter !== 'blueprintRevision');
+      const reported = [...rest, pin];
+      const parameters = [...new Set(reported.flatMap(fault => fault.parameter ?? []))];
+      // `shapeOf` is the measure this pin's own rule took (`value.length`, the same UTF-16 bound the check above applies), and
+      // it is the one the refusal published before the repair answered every field. The generic loop's code-point measure of
+      // an oversized value is not published beside it.
+      const measured = shapeOf(args.blueprintRevision);
+      throw createRefusal({
+        code: 'invalid_blueprint_revision', rule: 'create_task.blueprint_revision', parameters,
+        faults: reported,
+        observed: {
+          ...observed,
+          blueprintRevisionShape: measured.shape,
+          ...(measured.length !== undefined && { blueprintRevisionLength: measured.length }),
+        },
+        passes: passes.filter(name => name !== 'blueprintRevision'),
+        actions: [{ type: 'retry', parameters }, { type: 'ask_owner', about: ['blueprintRevision'] }],
+        error: [
+          'blueprintRevision must be one 64-character lowercase hexadecimal SHA-256 catalog revision; null, an object, an array, a number, or a value longer than 128 characters is not one. Nothing was created; name the exact catalog revision of the Blueprint you require, or ask the owner for it, before retrying.',
+          ...rest.map(fault => fault.error),
+        ].join(' '),
+      }, 400);
+    }
+    if (faults.length === 0) return args;
+    // Every fault of one call, each by its own parameter name and code. The sentence joins them so a caller that only reads
+    // `error` is still told everything that is wrong, and no part of the call - a value or an undeclared key - is repeated.
+    const parameters = [...new Set(faults.flatMap(fault => fault.parameter ?? []))];
+    throw createRefusal({
+      code: 'invalid_arguments', rule: 'create_task.arguments', parameters, faults, observed, passes,
+      actions: [{ type: 'retry', ...(parameters.length > 0 && { parameters }) }],
+      error: faults.map(fault => fault.error).join(' '),
+    }, 400);
   }
   function selectedForCreate(blueprint, blueprintRevision) {
     if (blueprintRevision === undefined) return catalogRead(() => blueprintFor(blueprint));
     if (typeof blueprintRevision !== 'string' || !BLUEPRINT_REVISION.test(blueprintRevision)) {
-      throw refusedBlueprintPin('invalid_blueprint_revision', 400, 'blueprintRevision must be the 64-character lowercase hexadecimal SHA-256 revision listed for the Blueprint. Nothing was created; name the exact catalog revision of the Blueprint you require, or ask the owner for it, before retrying.');
+      throw createRefusal({
+        code: 'invalid_blueprint_revision', rule: 'create_task.blueprint_revision', parameters: ['blueprintRevision'],
+        faults: [{ parameter: 'blueprintRevision', code: 'not_sha256_text', error: 'blueprintRevision must be the 64-character lowercase hexadecimal SHA-256 revision listed for the Blueprint.' }],
+        observed: shapeOf(blueprintRevision), passes: [],
+        actions: [{ type: 'retry', parameters: ['blueprintRevision'] }, { type: 'ask_owner', about: ['blueprintRevision'] }],
+        error: 'blueprintRevision must be the 64-character lowercase hexadecimal SHA-256 revision listed for the Blueprint. Nothing was created; name the exact catalog revision of the Blueprint you require, or ask the owner for it, before retrying.',
+      }, 400);
     }
     if (blueprint === undefined) {
-      throw refusedBlueprintPin('blueprint_revision_requires_blueprint', 400, 'blueprintRevision pins one named Blueprint, so pass its blueprint id as well. Nothing was created; ask the owner for the exact catalog revision if you do not know which Blueprint supplies it.');
+      throw createRefusal({
+        code: 'blueprint_revision_requires_blueprint', rule: 'create_task.blueprint_revision',
+        parameters: ['blueprintRevision', 'blueprint'],
+        faults: [{ parameter: 'blueprint', code: 'missing', error: 'blueprintRevision pins one named Blueprint, so pass its blueprint id as well.' }],
+        observed: { blueprint: 'absent', blueprintRevision: 'sha256' }, passes: [],
+        actions: [{ type: 'retry', parameters: ['blueprint', 'blueprintRevision'] }, { type: 'ask_owner', about: ['blueprintRevision'] }],
+        error: 'blueprintRevision pins one named Blueprint, so pass its blueprint id as well. Nothing was created; ask the owner for the exact catalog revision if you do not know which Blueprint supplies it.',
+      }, 400);
     }
     const selected = catalogRead(() => blueprintFor(blueprint));
     if (selected.revision !== blueprintRevision) {
-      throw refusedBlueprintPin('blueprint_revision_mismatch', 409, [
-        `Blueprint “${selected.id}” is at revision ${selected.revision}, not the requested ${blueprintRevision}, so no Task was created and nothing was substituted.`,
-        `To pin the revision in force, pass blueprintRevision ${selected.revision} only if its recipe is the one the work requires.`,
-        'Otherwise ask the owner for the exact catalog revision that supplies the required recipe, or obtain an explicitly authorized change. A required revision is never dropped or swapped for another.',
-      ].join(' '), { blueprint: selected.id, requestedRevision: blueprintRevision, availableRevision: selected.revision });
+      throw createRefusal({
+        code: 'blueprint_revision_mismatch', rule: 'create_task.blueprint_revision', parameters: ['blueprintRevision'],
+        faults: [{ parameter: 'blueprintRevision', code: 'revision_not_in_force', error: `The catalog serves revision ${selected.revision} for this Blueprint, not the requested one.` }],
+        observed: { blueprint: selected.id, requestedRevision: blueprintRevision, availableRevision: selected.revision },
+        passes: ['blueprint'],
+        actions: [
+          { type: 'retry', parameters: ['blueprintRevision'] }, { type: 'inspect', target: 'create_task' },
+          { type: 'ask_owner', about: ['blueprintRevision'] },
+        ],
+        error: [
+          `Blueprint “${selected.id}” is at revision ${selected.revision}, not the requested ${blueprintRevision}, so no Task was created and nothing was substituted.`,
+          `To pin the revision in force, pass blueprintRevision ${selected.revision} only if its recipe is the one the work requires.`,
+          'Otherwise ask the owner for the exact catalog revision that supplies the required recipe, or obtain an explicitly authorized change. A required revision is never dropped or swapped for another.',
+        ].join(' '),
+      }, 409);
     }
     return selected;
   }
@@ -578,16 +786,22 @@ export function installTasks(registry, {
   // The one refusal this tool has to translate. A create past the fan-out cap is refused by the ledger inside the
   // transaction that would have written it; the ledger's own message names the count and the cap (enough for a log line),
   // and a model needs the two legal moves as well, because one that reads only "refused" starts again at the same place.
-  // Every other refusal is the ledger's own and travels unchanged.
+  // The measured counts are safe facts the ledger itself already wrote; every other refusal is the ledger's own and travels
+  // unchanged.
   function createOrRefuseCap(args) {
     try {
       return store.create(args);
     } catch (error) {
       if (error?.code !== 'fan_out_cap') throw error;
-      throw Object.assign(
-        new Error(`${error.message}. Wait for one to finish with wait_for_children, or do that work in this Task yourself.`),
-        { statusCode: error.statusCode, code: 'fan_out_cap' },
-      );
+      const active = Number(error.active);
+      const limit = Number(error.limit);
+      throw createRefusal({
+        code: 'fan_out_cap', rule: 'create_task.fan_out', parameters: [],
+        faults: [{ code: 'cap_reached', error: boundedPlain(redact(error.message), 400) }],
+        observed: Number.isFinite(active) && Number.isFinite(limit) ? { active, limit } : {},
+        passes: [], actions: [{ type: 'wait_for_children' }, { type: 'do_in_this_task' }],
+        error: `${error.message}. Wait for one to finish with wait_for_children, or do that work in this Task yourself.`,
+      }, error.statusCode ?? 409);
     }
   }
 
@@ -613,29 +827,39 @@ export function installTasks(registry, {
   const createTask = defineTool({
     name: 'create_task', callers: ['model'], replay: 'safe',
     description: `Queue one durable Task for a separate pod session. Returns its ID and status without waiting for execution. Optionally pin a blueprint, one exact blueprint revision and model profile, bind a review of a finished Task's exact handed-off commit with reviewOf, require pull-request evidence, or set notBefore to schedule it later. One source Task and commit gets one review: a second request for the same pair is refused unless rereview is true, which records a deliberate re-review. The Task keeps its identity while it runs, waits for Inbox input, and must call its finish tool to succeed. At most ${store.maxActiveChildren} of this Task's children may be queued or running at once: a further create is refused, so wait for one with wait_for_children before starting more. ${discovery}`,
-    parameters: schema({
-      title: textField(MAX_TITLE), task: textField(MAX_TASK),
-      blueprint: { type: 'string', pattern: BLUEPRINT_ID.source },
-      // Shape is checked in the call, not by the schema, so a malformed revision is refused with its own stable code instead
-      // of a generic schema error. Only the length is bounded here.
-      blueprintRevision: { type: 'string', maxLength: 128 },
-      profile: { type: 'string', pattern: BLUEPRINT_ID.source },
-      reviewOf: { type: 'string', pattern: ID.source },
-      rereview: { type: 'boolean' },
-      requiresPullRequest: { type: 'boolean' },
-      notBefore: { type: 'string', maxLength: 40 },
-    }, ['title', 'task']),
+    parameters: schema(CREATE_PARAMETERS, CREATE_REQUIRED),
     // The repair Pi runs before this schema: a null or non-string pin is refused with this tool's own safe code instead of
     // being coerced to an omitted property or echoed back with the call's private arguments.
     prepareArguments: prepareCreateArguments,
     async execute({ title, task, blueprint, blueprintRevision, profile, reviewOf, rereview, requiresPullRequest, notBefore }, api, ctx) {
       title = boundedPlain(redact(title), MAX_TITLE).trim();
       task = boundedPlain(redact(task), MAX_TASK).trim();
-      if (!title || !task) throw new Error('A non-empty title and task are required.');
+      // Both fields are checked together so a call that left both blank is told both, not sent back twice for one answer.
+      if (!title || !task) {
+        const faults = [
+          ...(!title ? [{ parameter: 'title', code: 'empty', error: 'title must not be empty.' }] : []),
+          ...(!task ? [{ parameter: 'task', code: 'empty', error: 'task must not be empty.' }] : []),
+        ];
+        const parameters = faults.map(fault => fault.parameter);
+        throw createRefusal({
+          code: 'empty_text', rule: 'create_task.arguments', parameters,
+          faults, observed: {}, passes: ['title', 'task'].filter(name => !parameters.includes(name)),
+          actions: [{ type: 'retry', parameters }],
+          error: 'A non-empty title and task are required.',
+        }, 400);
+      }
       let when = 0;
       if (notBefore !== undefined) {
         const parsed = Date.parse(notBefore);
-        if (!Number.isFinite(parsed)) throw new Error('notBefore must be an ISO 8601 date and time.');
+        if (!Number.isFinite(parsed)) {
+          throw createRefusal({
+            code: 'invalid_not_before', rule: 'create_task.schedule', parameters: ['notBefore'],
+            faults: [{ parameter: 'notBefore', code: 'not_iso8601', error: 'notBefore must be an ISO 8601 date and time.' }],
+            observed: shapeOf(notBefore), passes: ['title', 'task'],
+            actions: [{ type: 'retry', parameters: ['notBefore'] }],
+            error: 'notBefore must be an ISO 8601 date and time.',
+          }, 400);
+        }
         when = Math.max(0, Math.min(parsed, api.now() + 366 * 24 * 60 * 60_000));
       }
       // The authority, and then the receipt this exact tool call already committed. Only a new operation resolves the
@@ -656,38 +880,68 @@ export function installTasks(registry, {
       const replayed = store.createReceipt({ key, parentSessionId: turn.sessionId, parentExecution });
       if (replayed) return toolResult(replayed);
       const selected = selectedForCreate(blueprint, blueprintRevision);
-      let pinnedProfile;
       const requestedProfile = profile ?? selected?.profile?.id;
+      // The profile is resolved from the catalog *before* anything is said about its availability, so every fact the
+      // cooldown refusal publishes - the id, the instant it clears, the profiles that are not cooling - is a value this
+      // worker's own catalog holds. An id the catalog does not serve is refused as unknown before a cooldown can be looked up
+      // for it, which is also why a caller's string can never become the subject of a 429 here.
+      const knownProfile = requestedProfile === undefined
+        ? undefined
+        : catalogRead(() => modelProfiles().get(requestedProfile), 'profile');
+      if (requestedProfile !== undefined && knownProfile === undefined) {
+        throw createRefusal({
+          code: 'unknown_profile', rule: 'create_task.profile_availability', parameters: ['profile'],
+          faults: [{ parameter: 'profile', code: 'not_configured', error: 'Unknown model profile; use one listed in the create_task description.' }],
+          observed: {}, passes: [], actions: [{ type: 'inspect', target: 'create_task' }],
+          error: 'Unknown model profile; use one listed in the create_task description.',
+        }, 400);
+      }
+      let pinnedProfile;
       // Availability-aware routing, at the one moment a profile is chosen. A profile known to be cooling is refused with
       // the instant it clears and the profiles that are not cooling, so the model can pick one deliberately - and the
       // refusal is *not* a reroute: nothing is created against a profile other than the one asked for. A `notBefore`
       // already past the cooldown is a create scheduled for after it, so that one is allowed.
-      if (requestedProfile !== undefined) {
-        const cooling = store.profiles.cooling(requestedProfile, api.now());
+      if (knownProfile !== undefined) {
+        const cooling = store.profiles.cooling(knownProfile.id, api.now());
         if (cooling && when <= cooling.until) {
-          const open = catalogRead(() => [...modelProfiles().values()])
+          const open = catalogRead(() => [...modelProfiles().values()], 'profile')
             .map(item => item.id).filter(id => !store.profiles.cooling(id, api.now()));
+          const until = new Date(cooling.until).toISOString();
+          const offered = open.slice(0, 8);
           // An expired cooldown is not open either: exactly one Task at a time probes it (`store.profiles.admit`), so a
           // create during that probe is refused until the lease is over. Same sentence, because it is the same answer.
-          throw new Error([
-            cooling.probe
-              ? `Model profile “${requestedProfile}” is cooling down after a confirmed provider capacity failure and one probe of it is in flight until ${new Date(cooling.until).toISOString()}; nothing was created.`
-              : `Model profile “${requestedProfile}” is cooling down until ${new Date(cooling.until).toISOString()} after a confirmed provider capacity failure; nothing was created.`,
-            open.length
-              ? `Profiles that are not cooling: ${open.slice(0, 8).join(', ')}${open.length > 8 ? ` (and ${open.length - 8} more)` : ''}.`
-              : 'No configured model profile is available right now; wait for the cooldown to expire.',
-            'The profile this Task asked for is never swapped for another. Schedule the Task after that time with notBefore, or wait and create it then.',
-          ].join(' '));
+          // The two moves beside it are typed and are exactly the two the sentence names: retry after the instant, or
+          // choose one of the profiles this worker itself already offers. Nothing is rerouted.
+          throw createRefusal({
+            code: 'profile_cooling', rule: 'create_task.profile_availability', parameters: ['profile', 'notBefore'],
+            faults: [{
+              parameter: 'profile', code: cooling.probe ? 'probe_in_flight' : 'cooling',
+              error: cooling.probe
+                ? `Model profile “${knownProfile.id}” has one probe in flight until ${until}.`
+                : `Model profile “${knownProfile.id}” is cooling down until ${until} after a confirmed provider capacity failure.`,
+            }],
+            observed: { profile: knownProfile.id, until, probe: cooling.probe === true, ...(offered.length > 0 && { profiles: offered }) },
+            passes: ['profile'],
+            actions: [
+              { type: 'retry_after', at: until },
+              ...(offered.length > 0 ? [{ type: 'use_offered', parameter: 'profile', values: offered }] : []),
+            ],
+            error: [
+              cooling.probe
+                ? `Model profile “${knownProfile.id}” is cooling down after a confirmed provider capacity failure and one probe of it is in flight until ${until}; nothing was created.`
+                : `Model profile “${knownProfile.id}” is cooling down until ${until} after a confirmed provider capacity failure; nothing was created.`,
+              open.length
+                ? `Profiles that are not cooling: ${offered.join(', ')}${open.length > 8 ? ` (and ${open.length - 8} more)` : ''}.`
+                : 'No configured model profile is available right now; wait for the cooldown to expire.',
+              'The profile this Task asked for is never swapped for another. Schedule the Task after that time with notBefore, or wait and create it then.',
+            ].join(' '),
+          }, 429);
         }
-      }
-      if (requestedProfile !== undefined) {
-        const known = catalogRead(() => modelProfiles().get(requestedProfile));
-        if (!known) throw new Error('Unknown model profile; use one listed in the create_task description.');
         // The resolved provider is part of the durable assignment, even when it is the worker default.
         pinnedProfile = {
-          id: known.id, description: known.description, model: known.model.modelId,
-          provider: known.model.provider,
-          ...(known.thinkingLevel && { thinkingLevel: known.thinkingLevel }),
+          id: knownProfile.id, description: knownProfile.description, model: knownProfile.model.modelId,
+          provider: knownProfile.model.provider,
+          ...(knownProfile.thinkingLevel && { thinkingLevel: knownProfile.thinkingLevel }),
         };
       }
       // Only opted-in bundle Blueprints consult the active bundle, and only at creation. Legacy Blueprints keep
@@ -988,41 +1242,144 @@ export function installTasks(registry, {
   const TITLE_GUIDE = 'title is a plain one-line summary of the item, at most 120 characters: no Markdown, no code, no file ' +
     'paths and no newlines. It is what a list, a Task row and a notification show; the body carries the detail.';
 
-  // The one fixed refusal the harness records for a call rejected before `execute()` ran. It names the rule and nothing the
-  // caller wrote: the harness's own "Validation failed … Received arguments:" text quotes the whole call, title and body
-  // included, and that text is persisted as the tool result's content *and* its `invalid_arguments` diagnostic, so it would
-  // reach the settled transcript and the live tool row of an owner's routine read.
+  // The one refusal the harness records for a call rejected before `execute()` ran. It is the same `src/refusals.mjs`
+  // contract as every other refusal, collected across the whole call so two mistakes are answered together: the harness's
+  // own "Validation failed … Received arguments:" text quotes the whole call, title and body included, and that text is
+  // persisted as the tool result's content *and* its `invalid_arguments` diagnostic, so it would reach the settled
+  // transcript and the live tool row of an owner's routine read. Every field below is code-owned - the refused key names
+  // are never echoed, because a key is the caller's text too.
   const INBOX_ARGUMENTS = ['kind', 'title', 'body'];
   const INBOX_KINDS = ['question', 'report'];
-  const refusedArguments = message => Object.assign(new Error(message), { statusCode: 400 });
 
   // `prepareArguments` is the harness's supported pre-validation hook: it runs before the schema is checked, and a throw
   // there is recorded as `invalid_arguments` with only the thrown message (`ToolRegistration.prepareArguments`, Pi Durable).
   // This repeats the checks the schema declares - it does not replace or weaken them, and the schema below still refuses
   // anything this returns that does not fit - so the failure that used to quote the call is refused here instead. The body's
-  // own rules are named exactly as `normaliseInboxBody` names them, which never repeats a value or a child-chosen key;
-  // everything else is one fixed sentence. It is pure and returns its argument untouched.
+  // own rules are named exactly as `normaliseInboxBody` names them, which never repeats a value or a child-chosen key. It is
+  // pure and returns its argument untouched.
   function prepareInboxArguments(args) {
     if (typeof args !== 'object' || args === null || Array.isArray(args)) {
-      throw refusedArguments(`post_inbox arguments must be an object with ${INBOX_ARGUMENTS.join(', ')}.`);
+      const error = `post_inbox arguments must be an object with ${INBOX_ARGUMENTS.join(', ')}.`;
+      throw refusalError({
+        code: 'invalid_arguments', rule: 'post_inbox.arguments', parameters: [],
+        faults: [{ code: 'not_an_object', error }], observed: shapeOf(args), passes: [],
+        actions: [{ type: 'retry' }], error,
+      }, 400);
     }
-    for (const key of Object.keys(args)) {
-      if (!INBOX_ARGUMENTS.includes(key)) {
-        throw refusedArguments(`post_inbox has an unknown argument; allowed arguments are ${INBOX_ARGUMENTS.join(', ')}.`);
-      }
+    const faults = [];
+    const passes = [];
+    if (Object.keys(args).some(key => !INBOX_ARGUMENTS.includes(key))) {
+      faults.push({ code: 'unknown_argument', error: `post_inbox has an unknown argument; allowed arguments are ${INBOX_ARGUMENTS.join(', ')}.` });
     }
     if (typeof args.kind !== 'string' || !INBOX_KINDS.includes(args.kind)) {
-      throw refusedArguments(`kind must be one of ${INBOX_KINDS.join(', ')}.`);
-    }
-    if (typeof args.title !== 'string') throw refusedArguments('title must be text.');
-    if (args.title.trim().length === 0) throw refusedArguments('title must not be empty.');
-    if (args.title.length > MAX_TITLE) throw refusedArguments(`title must be ${MAX_TITLE} characters or fewer.`);
+      faults.push({ parameter: 'kind', code: 'invalid_kind', error: `kind must be one of ${INBOX_KINDS.join(', ')}.` });
+    } else passes.push('kind');
+    if (typeof args.title !== 'string') faults.push({ parameter: 'title', code: 'title_not_text', error: 'title must be text.' });
+    else if (args.title.trim().length === 0) faults.push({ parameter: 'title', code: 'title_empty', error: 'title must not be empty.' });
+    else if (args.title.length > MAX_TITLE) faults.push({ parameter: 'title', code: 'title_too_long', error: `title must be ${MAX_TITLE} characters or fewer.` });
+    else passes.push('title');
     // The body is mandatory, and its own gate is named exactly as `normaliseInboxBody` names it. Its refusals never repeat the
     // caller's text (an image source is a path, so a refusal says which rule was broken and never quotes the path), which is
     // what keeps a refused call's diagnostic safe to project.
-    if (typeof args.body !== 'string') throw refusedArguments('body must be text.');
-    try { normaliseInboxBody(args.body); } catch (error) { throw refusedArguments(error.message); }
-    return args;
+    if (typeof args.body !== 'string') faults.push({ parameter: 'body', code: 'body_not_text', error: 'body must be text.' });
+    else {
+      try { normaliseInboxBody(args.body); passes.push('body'); }
+      catch (error) { faults.push({ parameter: 'body', code: 'invalid_body', error: boundedPlain(error.message, 500) }); }
+    }
+    if (faults.length === 0) return args;
+    // Every fault is reported, each one by its own parameter name and code. The top-level sentence joins them so a caller
+    // that only reads `error` is still told everything that is wrong, and it repeats no part of the call.
+    const parameters = [...new Set(faults.flatMap(fault => fault.parameter ?? []))];
+    const observed = typeof args.title === 'string' ? { titleLength: args.title.length } : {};
+    throw refusalError({
+      code: 'invalid_arguments', rule: 'post_inbox.arguments', parameters, faults, observed, passes,
+      actions: [{ type: 'retry', ...(parameters.length > 0 && { parameters }) }],
+      error: faults.map(fault => fault.error).join(' '),
+    }, 400);
+  }
+
+  // A message this file did not write is the only thing at these boundaries that could carry a secret or a filesystem
+  // location: the ledger's own refusals are sentences, but a storage or workspace failure is not, so it is redacted the way
+  // every owner-visible projection is - and a redactor that fails never becomes the answer.
+  const safeMessage = (error, fallback) => {
+    const raw = typeof error?.message === 'string' ? error.message : '';
+    if (raw.trim().length === 0) return fallback;
+    try { return boundedPlain(redact(raw), 500) || fallback; } catch { return fallback; }
+  };
+
+  // The park's own refusal, answered as the ledger recorded it. The status alone is not enough to act on: a 400 names a body
+  // rule the caller can correct, a 429 is this Task's picture budget - a resource bound that repeating the same call can
+  // never clear - and a 409 is a conflict whose cause the Task's own row states. Nothing here repeats the body, an image
+  // source, a path or a filesystem error, and the status the ledger used travels as the measured fact beside it. A cause the
+  // row cannot name stays the generic conflict: an admission in flight, a withdrawn submission and a reused operation key
+  // are one answer, because naming a cause this tool cannot prove would be a guess a caller acts on.
+  function parkRefusal(error, run, pictures) {
+    const status = Number(error?.statusCode);
+    const measured = Number.isFinite(status) ? { status } : {};
+    if (status === 429) {
+      // The ledger's own 429 sentence is written for the capture tool's operator - "attach or discard one first" - and states
+      // that the Task already holds the maximum. Neither is true for this caller: a Task child has no attach and no discard
+      // tool, and a body whose pictures do not fit is refused with a slot still free (the second insert is the one that
+      // crosses), after which the park's rollback leaves nothing attached. The fault is code-owned for exactly that reason:
+      // it names the bound this park would cross and leaves the move to the sentence, which offers only what the caller can do.
+      const bound = 'The pictures named in body would take this Task past its preview picture budget, so none of them was stored and no Inbox item was opened; the budget is a bounded number of pictures and a bounded total size per Task.';
+      return refusal({
+        code: 'preview_budget_exceeded', rule: 'post_inbox.picture_budget', parameters: ['body'],
+        faults: [{ parameter: 'body', code: 'resource_bound', error: bound }],
+        // The count is this call's own body, measured here; the limit is the ledger's, and a refusal publishes no numeric bound
+        // it would have to keep in step with the ledger.
+        observed: { ...measured, ...(Number.isInteger(pictures) && pictures > 0 && { images: pictures }) },
+        passes: ['kind', 'title'], actions: [{ type: 'retry', parameters: ['body'] }],
+        // No absolute claim about the future here: the same body is refused again while the Task holds what it holds, and only
+        // the caller's own correction is a move it can make now.
+        error: `${bound} The text of the body is not what was refused: post the body without that picture, or with fewer pictures, and retry.`,
+      });
+    }
+    if (status === 409) {
+      let ledger;
+      let open = false;
+      try { ledger = store.meta(run.taskId); } catch { ledger = undefined; }
+      try {
+        open = ledger?.scope !== undefined
+          && (store.get(ledger.scope, run.taskId)?.items ?? []).some(item => item.status === 'open');
+      } catch { open = false; }
+      const cause = ledger?.finishAccepted === true ? 'finish_accepted'
+        : ledger === undefined ? 'conflict'
+        : TERMINAL_TASK.has(ledger.status) ? 'task_finished'
+        : ledger.executionId !== run.executionId ? 'stale_execution'
+        : open ? 'already_open'
+        : 'conflict';
+      const sentences = {
+        finish_accepted: 'Finish was already accepted for this Task, so this execution cannot open another Inbox item; nothing was written and the Task is concluding.',
+        task_finished: 'This Task has already finished, failed or been cancelled, so no Inbox item was opened and nothing was written.',
+        stale_execution: 'This execution is no longer current for this Task, so no Inbox item was opened for it and nothing was written.',
+        already_open: 'This Task already has an open Inbox item, so no second item was opened; the owner\u2019s answer to that item is what resumes this Task.',
+        conflict: 'The ledger refused this park, so no Inbox item was opened and nothing was written.',
+      };
+      return refusal({
+        code: 'inbox_conflict', rule: 'post_inbox.park', parameters: [],
+        faults: [{ code: cause, error: sentences[cause] }],
+        observed: { ...measured, ...(typeof ledger?.status === 'string' && { taskStatus: ledger.status }) },
+        passes: ['kind', 'title', 'body'], actions: [], error: sentences[cause],
+      });
+    }
+    if (status === 400) {
+      const refused = safeMessage(error, 'The body was refused by this worker\u2019s own Inbox gate.');
+      return refusal({
+        code: 'invalid_body', rule: 'post_inbox.body', parameters: ['body'],
+        faults: [{ parameter: 'body', code: 'refused', error: refused }],
+        observed: measured, passes: ['kind', 'title'], actions: [{ type: 'retry', parameters: ['body'] }],
+        error: refused,
+      });
+    }
+    // Anything else is a worker fault - a Task this ledger no longer has, an unreadable row - not a rule of the body. The
+    // retry is what a live pod can still offer, and the sentence claims nothing about what was written.
+    return refusal({
+      code: 'inbox_unavailable', rule: 'post_inbox.park', parameters: [],
+      faults: [{ code: 'unavailable', error: 'The Inbox item could not be opened.' }],
+      observed: measured, passes: [], actions: [{ type: 'retry' }],
+      error: 'The Inbox item could not be opened.',
+    });
   }
 
   const postInbox = defineTool({
@@ -1037,8 +1394,22 @@ export function installTasks(registry, {
     async execute({ kind, title, body }, api, ctx) {
       // Redaction can lengthen the title; apply the same bound to what will actually be stored.
       title = String(redact(title)).toWellFormed().replace(unsafe, '').trim();
-      if (!title) return toolResult({ error: 'A non-empty title is required.' }, true);
-      if (title.length > MAX_TITLE) return toolResult({ error: `title must be ${MAX_TITLE} characters or fewer.` }, true);
+      if (!title) {
+        return toolResult(refusal({
+          code: 'title_empty', rule: 'post_inbox.title', parameters: ['title'],
+          faults: [{ parameter: 'title', code: 'empty', error: 'A non-empty title is required after redaction.' }],
+          observed: { titleLength: 0 }, passes: ['kind'], actions: [{ type: 'retry', parameters: ['title'] }],
+          error: 'A non-empty title is required.',
+        }), true);
+      }
+      if (title.length > MAX_TITLE) {
+        return toolResult(refusal({
+          code: 'title_too_long', rule: 'post_inbox.title', parameters: ['title'],
+          faults: [{ parameter: 'title', code: 'too_long', error: `title must be ${MAX_TITLE} characters or fewer.` }],
+          observed: { titleLength: title.length }, passes: ['kind'], actions: [{ type: 'retry', parameters: ['title'] }],
+          error: `title must be ${MAX_TITLE} characters or fewer.`,
+        }), true);
+      }
       // The body is mandatory and is validated and redacted here so a refusal names its rule before anything is written. The
       // *redacted* text is what the ledger re-validates and stores, so the image sources a reader resolves are always the
       // ones the stored text itself names.
@@ -1048,10 +1419,27 @@ export function installTasks(registry, {
         const prepared = redactInboxBody(body, redact);
         markdown = prepared.markdown;
         imageCount = prepared.images.length;
-      } catch (error) { return toolResult({ error: error.message }, true); }
+      } catch (error) {
+        // The body's own gate names its rule and never the text, but the redactor it runs through is this process's, so its
+        // message is redacted the same way every other upstream message here is.
+        const refused = safeMessage(error, 'The body was refused by this worker\u2019s own Inbox gate.');
+        return toolResult(refusal({
+          code: 'invalid_body', rule: 'post_inbox.body', parameters: ['body'],
+          faults: [{ parameter: 'body', code: 'invalid_body', error: refused }],
+          observed: {}, passes: ['kind', 'title'], actions: [{ type: 'retry', parameters: ['body'] }],
+          error: refused,
+        }), true);
+      }
       const run = await api.commit(tx => readRun(api, tx), ctx);
+      // The yield boundary, as a typed refusal: this execution already parked, so nothing it could do now is legal until
+      // the owner's answer wakes it. There is no action to offer, and inventing one would suggest a capability it has not got.
       if (run.yielded !== undefined && run.yielded !== api.taskId) {
-        return toolResult({ error: 'This execution already yielded; no Inbox item was opened.' }, true);
+        return toolResult(refusal({
+          code: 'execution_yielded', rule: 'post_inbox.yield', parameters: [],
+          faults: [{ code: 'already_yielded', error: 'This execution already yielded; no Inbox item was opened.' }],
+          observed: {}, passes: ['kind', 'title', 'body'], actions: [],
+          error: 'This execution already yielded; no Inbox item was opened.',
+        }), true);
       }
       // A body's pictures come from this Task's own workspace, and the workspace root is the Task's recorded one - never this
       // pod's own working directory, which every Task shares. The lookup is read-only and cheap; the files themselves are read
@@ -1062,7 +1450,15 @@ export function installTasks(registry, {
         let root;
         try { root = taskGit?.workspaceRoot?.(run.taskId); } catch { root = undefined; }
         if (root === undefined) {
-          return toolResult({ error: 'An image in body needs this Task\u2019s own workspace, which is not available; no Inbox item was opened.' }, true);
+          // The body names pictures but this Task has no proven workspace to read them from. Retrying with a corrected body - one
+          // without the picture, or once the workspace is restored - is the move that exists; nothing is opened now.
+          return toolResult(refusal({
+            code: 'image_workspace_unavailable', rule: 'post_inbox.body', parameters: ['body'],
+            faults: [{ parameter: 'body', code: 'workspace_unavailable', error: 'An image in body needs this Task\u2019s own workspace, which is not available.' }],
+            observed: { images: imageCount }, passes: ['kind', 'title'],
+            actions: [{ type: 'retry', parameters: ['body'] }],
+            error: 'An image in body needs this Task\u2019s own workspace, which is not available; no Inbox item was opened.',
+          }), true);
         }
         readImage = source => readTaskWorkspaceImage(root, source);
       }
@@ -1077,20 +1473,20 @@ export function installTasks(registry, {
           key: idempotency('inbox', run.taskId, api.taskId), now: now(),
         });
       } catch (error) {
-        // A refused body or a picture the gate would not accept is the caller's answer and already names its rule; a fence is
-        // the one conflict this tool reports as such. Nothing here repeats the body, an image source or a filesystem error.
-        const message = error?.statusCode === 400 || error?.statusCode === 429
-          ? error.message
-          : error?.statusCode === 409
-            ? 'This Task already has an open Inbox item or is no longer running.'
-            : 'The Inbox item could not be opened.';
-        return toolResult({ error: message }, true);
+        return toolResult(parkRefusal(error, run, imageCount), true);
       }
       const itemId = parked.itemId;
       // A replay after the wake reads the delivered value; a fresh call parks. Both paths use the same receipt.
       const signal = await api.readSignal(TaskInboxResponse, itemId, ctx);
       if (signal !== undefined) {
-        if (signal.kind === 'expired') return toolResult({ error: 'The Inbox item expired before it was answered.' }, true);
+        if (signal.kind === 'expired') {
+          return toolResult(refusal({
+            code: 'inbox_expired', rule: 'post_inbox.wait', parameters: [],
+            faults: [{ code: 'expired', error: 'The Inbox item expired before it was answered.' }],
+            observed: {}, passes: [], actions: [],
+            error: 'The Inbox item expired before it was answered.',
+          }), true);
+        }
         const value = signal.value;
         await api.commit(async tx => {
           const record = await runDoc(api, tx);
