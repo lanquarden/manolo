@@ -63,6 +63,9 @@ const EXPECTED_COUNTS = [
 // How long the host must stay quiet after it reaches its resting state. A parked run makes no further request; a run that
 // keeps talking after the fixture's last step is a host that went further than the recording says.
 const QUIET_MS = 150;
+// The one Task tool whose effect suspends the execution: `post_inbox` stores the item and yields the run on the signal
+// (`src/task-tools.mjs`), so it is the only dispatched call the host may leave without a result.
+const PARKING_TOOL = 'post_inbox';
 
 export class ReplayFixtureError extends Error {
   constructor(message) { super(message); this.name = 'ReplayFixtureError'; }
@@ -639,12 +642,16 @@ async function collect(host, recording, { conversationId, taskId, receipts }) {
         }
       }
     }
-    // A dispatched call with no result must be explained by the host's own durable suspension. A dropped result entry is not
-    // evidence that the call parked; the run document is.
-    const suspended = run?.yielded !== undefined && run.state === 'parked';
+    // A dispatched call with no result must be explained by the host's own durable suspension, and only the one call that
+    // suspends the run can be: the Task lane's Inbox tool. A park elsewhere in the replay is not evidence for another lane's
+    // call, so a dropped `create_task` result is still an unaccounted result while the child sits parked. The run document
+    // names the item it waits for, and that item must be a real open Inbox row for this Task.
+    const parkedItem = items.find(item => item.id === run?.itemId && item.status === 'open' && item.task_id === taskId);
+    const suspended = run?.yielded !== undefined && run.state === 'parked' && parkedItem !== undefined;
     const unsettled = dispatched.filter(call => !call.settled);
     if (unsettled.length > 0) {
-      if (!suspended || unsettled.length !== 1) {
+      const explained = suspended && lane === 'task' && unsettled.length === 1 && unsettled[0].tool === PARKING_TOOL;
+      if (!explained) {
         for (const call of unsettled) {
           unaccounted.push({ lane: call.lane, tool: call.tool, id: call.id, yielded: run?.yielded ?? null, runState: run?.state ?? null });
         }

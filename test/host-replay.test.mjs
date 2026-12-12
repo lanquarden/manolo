@@ -266,6 +266,30 @@ test('host replay: a dropped tool result is reported, not read as a park', { tim
   );
 });
 
+test('host replay: a missing Conversation result is not excused by the Task lane\'s park', { timeout: 120_000 }, async t => {
+  const recording = loadRecording('ambiguity');
+  await assert.rejects(
+    runReplay(t, recording, {
+      // The regression: Pi's record loses the Conversation's `create_task` result while the Task lane still parks on its Inbox
+      // call. One parked run elsewhere is not evidence for *this* call: only the Task lane's own Inbox park may leave a
+      // dispatched call without a result, so the missing delegation receipt has to be reported as an unaccounted result.
+      prepare: host => {
+        const entries = host.entries.bind(host);
+        host.entries = async id => (await entries(id)).filter(entry => {
+          const message = entry.model?.[0];
+          return !(message?.role === 'toolResult' && message.toolName === 'create_task');
+        });
+      },
+    }).then(report => assertReplay(report, recording)),
+    error => {
+      assert.ok(error instanceof ReplayMismatch, `expected a replay mismatch, got ${error?.name}: ${error?.message}`);
+      assert.match(error.message, /dispatched tool call\(s\) have no result and no durable suspension: conversation:create_task/);
+      assert.match(error.message, /counts\.unexpectedFailures: expected 0/);
+      return true;
+    },
+  );
+});
+
 test('host replay: a park must be a real durable suspension, and a degraded retry receipt is refused', { timeout: 120_000 }, async t => {
   const recording = loadRecording('ambiguity');
   const report = await runReplay(t, recording);
