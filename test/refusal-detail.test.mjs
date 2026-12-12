@@ -371,7 +371,7 @@ const toolDirective = (name, args) => `fixture-tool:${JSON.stringify({ name, arg
 
 // One pod on its own files: the ledger and Pi's durable store live on disk, so `close()` then `open()` is the restart a
 // process restart performs - not a harness that merely forgot.
-async function openPod(dir) {
+async function openPod(dir, { taskGit } = {}) {
   const runtime = await fixtureRuntime();
   const registry = createRegistry();
   const ledger = openTaskStore(new DatabaseSync(join(dir, 'tasks.sqlite')));
@@ -380,6 +380,7 @@ async function openPod(dir) {
     store: ledger, cfg: runtime.cfg, model: runtime.model, models: runtime.models, profiles: new Map(),
     redact: text => text, now: () => Date.now(),
     scopeOfTurn: () => ({ owner: 'owner', scope: 'scope' }), scopeOfOwner: owner => ({ owner, scope: 'scope' }),
+    ...(taskGit !== undefined && { taskGit }),
   });
   const harness = await Harness.open(storage, {
     models: runtime.models, registry,
@@ -397,14 +398,15 @@ const orchestrator = (id, tools = ['create_task', 'finish']) => sealBlueprintSna
   id, role: 'task', description: 'probe', instructions: 'Probe.', files: [], tools, orchestrator: true,
 });
 
-const workerSnapshot = (id, tools) => sealBlueprintSnapshot({
+const workerSnapshot = (id, tools, repository) => sealBlueprintSnapshot({
   id, role: 'task', description: 'probe', instructions: 'Probe.', files: [], tools,
+  ...(repository !== undefined && { repository }),
 });
 
-async function startTask(pod, { title, input, snapshot }) {
+async function startTask(pod, { title, input, snapshot, requiresPr = false }) {
   const assignment = pod.ledger.create({
     owner: 'owner', agent: 'agent', scope: 'scope', originTurnId: 'turn', title, input,
-    blueprint: { id: snapshot.id, revision: snapshot.revision }, blueprintSnapshot: snapshot, finishRequired: true,
+    blueprint: { id: snapshot.id, revision: snapshot.revision }, blueprintSnapshot: snapshot, finishRequired: true, requiresPr,
   });
   const claimed = pod.ledger.claim(Date.now());
   assert.equal(claimed.id, assignment.id);
@@ -598,5 +600,122 @@ test('a returned wait and post-yield refusal is retained once, read by the Task 
   assert.equal(JSON.stringify(afterWait), before.wait, 'the wait refusal survives the restart byte for byte');
   assert.equal(JSON.stringify(afterProgress), before.progress, 'the progress refusal survives the restart byte for byte');
   assert.equal(JSON.stringify(afterFinish), before.finish, 'the finish refusal survives the restart byte for byte');
+  assert.equal((await readRows(quietId)).some(tool => tool.refusal !== undefined), false);
+});
+
+test('a returned finish evidence refusal is retained once in its own Task detail and survives a restart', { timeout: 90_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'manolo-finish-refusal-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  const repository = {
+    name: 'sample', remote: 'https://github.com/lanquarden/manolo.git', base: 'main',
+    handoff: 'https://github.com/lanquarden/manolo.git',
+  };
+  const head = 'a'.repeat(40);
+  const workspacePath = '/srv/manolo-private/worktrees/secret-checkout';
+  const state = { failure: undefined };
+  const taskGit = {
+    workspaceRoot: () => workspacePath,
+    prepare: async () => ({
+      kind: 'worktree', path: workspacePath, branch: 'task/0123456789abcdef0123456789abcdef',
+      baseSha: 'b'.repeat(40), expectedHead: head, handoff: repository.handoff, remote: repository.remote,
+    }),
+    prepareScratch: async () => ({ kind: 'scratch', path: workspacePath }),
+    assertWorkspace: async () => ({ kind: 'worktree', path: workspacePath }),
+    checkFinish: async () => (state.failure === undefined
+      ? { ok: true, commit: head, base: 'b'.repeat(40) }
+      : { ok: false, code: state.failure.code, message: state.failure.message }),
+    cleanup: async () => ({ removed: false }),
+  };
+  let pod = await openPod(dir, { taskGit });
+  t.after(async () => { await pod.close().catch(() => {}); });
+  const readRows = async id => (await pod.tasks.detailedTranscript(id)).entries.flatMap(entry => entry.tools ?? []);
+  const finishSnapshot = id => workerSnapshot(id, ['finish'], repository);
+
+  // A structural pull-request denial, returned through `refusalResult`: one typed diagnostic, retained by the same Task.
+  const prId = await startTask(pod, {
+    title: 'refused pull request',
+    input: toolDirective('finish', { summary: 'Done.', pullRequestUrl: 'https://github.com/lanquarden/elsewhere/pull/5' }),
+    snapshot: finishSnapshot('finish-pr'), requiresPr: true,
+  });
+  assert.equal((await terminal(pod.ledger, prId)).status, 'failed');
+  const prRow = (await readRows(prId)).find(tool => tool.name === 'finish'
+    && tool.refusal?.faults?.some(fault => fault.code === 'pull_request_destination_mismatch'));
+  assert.ok(prRow, 'the retained pull-request refusal is in its own Task detail');
+  assert.equal(prRow.status, 'error');
+  assert.equal(prRow.output, undefined, 'the model’s rendered block is not repeated in the owner’s row');
+  assert.equal(prRow.diagnostics, undefined);
+  assert.deepEqual([prRow.refusal.code, prRow.refusal.rule], ['pull_request_required', 'finish.pull_request']);
+  // The refusal names evidence of an existing pull request and one move. It never asks the child to create or re-open one.
+  assert.doesNotMatch(prRow.refusal.error, /\b(create|reopen|re-open|open)\b/i);
+  assert.deepEqual(prRow.refusal.actions, [{ type: 'retry', parameters: ['pullRequestUrl'] }]);
+  assert.equal(JSON.stringify(prRow.refusal).includes('lanquarden'), false);
+  assert.equal(JSON.stringify(prRow.refusal).includes('elsewhere'), false);
+  const prSeen = resultsFor(pod.seen, 'finish').filter(message => message.isError
+    && (message.content ?? []).some(block => block.text?.includes('pull_request_destination_mismatch')));
+  assert.equal(prSeen.length, 1, 'the refusal renders once');
+  const prContract = renderedContract(prSeen[0]);
+  assert.deepEqual(prRow.refusal, prContract, 'the owner reads exactly the contract the model read');
+  assert.equal(pod.ledger.meta(prId).failureCode, 'finish_rejected', 'the refusal is still recorded as a rejected finish');
+  assert.equal((await pod.harness.snapshot(TaskExecutionProbe, prId, context)).finishRejected?.code, 'pull_request_required');
+
+  // A failed workspace check whose own sentence carries a private path: the retained refusal keeps the code and masks it.
+  state.failure = { code: 'handoff_missing', message: `Push ${head} to ${workspacePath}/handoff.git, then call finish again.` };
+  const evidenceId = await startTask(pod, {
+    title: 'refused workspace evidence', input: toolDirective('finish', { summary: 'Done.' }),
+    snapshot: finishSnapshot('finish-evidence'),
+  });
+  assert.equal((await terminal(pod.ledger, evidenceId)).status, 'failed');
+  const evidenceRow = (await readRows(evidenceId)).find(tool => tool.refusal?.rule === 'finish.evidence');
+  assert.ok(evidenceRow, 'the retained evidence refusal is in its own Task detail');
+  assert.deepEqual([evidenceRow.refusal.code, evidenceRow.refusal.faults.map(fault => fault.code)],
+    ['handoff_missing', ['handoff_missing']]);
+  assert.deepEqual(evidenceRow.refusal.observed, { evidence: 'handoff_missing' });
+  assert.equal(JSON.stringify(evidenceRow.refusal).includes(workspacePath), false);
+  assert.equal(evidenceRow.output, undefined);
+  assert.equal(evidenceRow.diagnostics, undefined);
+  const evidenceSeen = resultsFor(pod.seen, 'finish').filter(message => message.isError
+    && (message.content ?? []).some(block => block.text?.includes('finish.evidence')));
+  assert.equal(evidenceSeen.length, 1, 'the evidence refusal renders once');
+  assert.deepEqual(evidenceRow.refusal, renderedContract(evidenceSeen[0]));
+
+  // An arbitrary regex-valid code a check invents is masked: it is not evidence that this boundary decided anything.
+  state.failure = { code: 'secret_but_valid_code', message: `${workspacePath} is not a git repository` };
+  const maskedId = await startTask(pod, {
+    title: 'masked workspace code', input: toolDirective('finish', { summary: 'Done.' }),
+    snapshot: finishSnapshot('finish-masked'),
+  });
+  assert.equal((await terminal(pod.ledger, maskedId)).status, 'failed');
+  const maskedRow = (await readRows(maskedId)).find(tool => tool.refusal?.rule === 'finish.evidence');
+  assert.ok(maskedRow, 'the masked refusal is retained');
+  assert.equal(maskedRow.refusal.code, 'workspace_check_failed');
+  assert.deepEqual(maskedRow.refusal.faults.map(fault => fault.code), ['workspace_check_failed']);
+  assert.deepEqual(maskedRow.refusal.observed, { evidence: 'workspace_check_failed' });
+  assert.equal(JSON.stringify(maskedRow.refusal).includes('secret_but_valid_code'), false, 'an unknown code is not echoed');
+  assert.equal(JSON.stringify(maskedRow.refusal).includes(workspacePath), false);
+  assert.equal((await pod.harness.snapshot(TaskExecutionProbe, maskedId, context)).finishRejected?.code, 'workspace_check_failed');
+
+  // A successful finish on the same pod: its own detail carries no refusal row, so the facts stay scoped to the Task.
+  state.failure = undefined;
+  const quietId = await startTask(pod, {
+    title: 'successful finish',
+    input: toolDirective('finish', { summary: 'Done.', pullRequestUrl: 'https://github.com/lanquarden/manolo/pull/9' }),
+    snapshot: finishSnapshot('finish-quiet'), requiresPr: true,
+  });
+  assert.equal((await terminal(pod.ledger, quietId)).status, 'done');
+  assert.equal((await readRows(quietId)).some(tool => tool.refusal !== undefined), false);
+  assert.equal((await readRows(prId)).some(tool => tool.refusal?.rule === 'finish.evidence'), false);
+  assert.equal((await readRows(evidenceId)).some(tool => tool.refusal?.code === 'pull_request_required'), false);
+
+  // The restart: the same files, a new harness and a new task module, and the same retained bytes.
+  const before = { pr: JSON.stringify(prRow), evidence: JSON.stringify(evidenceRow), masked: JSON.stringify(maskedRow) };
+  await pod.close();
+  pod = await openPod(dir, { taskGit });
+  const afterPr = (await readRows(prId)).find(tool => tool.name === 'finish'
+    && tool.refusal?.faults?.some(fault => fault.code === 'pull_request_destination_mismatch'));
+  const afterEvidence = (await readRows(evidenceId)).find(tool => tool.refusal?.rule === 'finish.evidence');
+  const afterMasked = (await readRows(maskedId)).find(tool => tool.refusal?.rule === 'finish.evidence');
+  assert.equal(JSON.stringify(afterPr), before.pr, 'the pull-request refusal survives the restart byte for byte');
+  assert.equal(JSON.stringify(afterEvidence), before.evidence, 'the evidence refusal survives the restart byte for byte');
+  assert.equal(JSON.stringify(afterMasked), before.masked, 'the masked refusal survives the restart byte for byte');
   assert.equal((await readRows(quietId)).some(tool => tool.refusal !== undefined), false);
 });

@@ -486,10 +486,13 @@ before the source branch and handoff were part of that evidence is completed fro
 same exact commit and base — without moving the checkout. The Orchestrator and Task history expose the same evidence.
 
 When an assignment explicitly requires a pull request, `finish` fails closed without a structured GitHub pull-request
-URL bound to the accepted commit. This is evidence validation, not a live GitHub API check; no pull request is
-published automatically, and `finish` never merges or confirms a merge. Whether the child may merge its own pull
-request is the trusted [GitHub policy's](github-policy.md#merging-a-tasks-own-pull-request) one narrow exception for a
-first-party implementation Task; the service itself still holds no merge action.
+URL bound to the accepted commit. That refusal is the [structural finish contract](github-policy.md#structural-finish-refusals):
+it names the validator's fault and the URL's shape and length, never the URL's owner or the configured handoff, and the
+only move it offers is a retry with the URL of an existing pull request that the unchanged validator accepts. It never
+asks for a pull request to be created or re-opened. This is evidence validation, not a live GitHub
+API check; no pull request is published automatically, and `finish` never merges or confirms a merge. Whether the child
+may merge its own pull request is the trusted [GitHub policy's](github-policy.md#merging-a-tasks-own-pull-request) one
+narrow exception for a first-party implementation Task; the service itself still holds no merge action.
 
 The worktree is a working arrangement, not a security boundary. The shell is not a sandbox: it can run installed
 binaries and read credentials the pod exposes. No external worktree setup hook runs.

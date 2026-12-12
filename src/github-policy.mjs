@@ -18,6 +18,11 @@ const GITHUB = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\
 const LOCAL = /^(?:\/|file:\/\/)/;
 const PULL_REQUEST = /^https:\/\/github\.com\/([A-Za-z0-9_-][A-Za-z0-9._-]*)\/([A-Za-z0-9_-][A-Za-z0-9._-]*)\/pull\/([1-9][0-9]{0,9})$/;
 
+// A structural refusal carries a stable code beside its sentence. The accepted shapes and the sentences are unchanged -
+// the code is what a caller (the finish tool) reads to report the fault without forwarding a sentence that names another
+// owner's repository or the destination this Task was configured for.
+const evidenceError = (code, message) => Object.assign(new Error(message), { code });
+
 /**
  * Structural pull-request evidence: one canonical `https://github.com/<owner>/<repository>/pull/<number>` URL bound to
  * the accepted Task commit. This is not a live GitHub check - no request is made - but it is strict about the shape:
@@ -27,11 +32,11 @@ const PULL_REQUEST = /^https:\/\/github\.com\/([A-Za-z0-9_-][A-Za-z0-9._-]*)\/([
  * stand in for this Task's handoff.
  */
 export function validatePullRequestEvidence({ url, commit, expectedCommit, destination } = {}) {
-  if (typeof url !== 'string' || url.length > 2048) throw new Error('A pull-request URL is required.');
+  if (typeof url !== 'string' || url.length > 2048) throw evidenceError('pull_request_url_required', 'A pull-request URL is required.');
   const match = PULL_REQUEST.exec(url);
-  if (!match) throw new Error('A pull-request URL must be https://github.com/<owner>/<repository>/pull/<number>.');
+  if (!match) throw evidenceError('pull_request_url_shape', 'A pull-request URL must be https://github.com/<owner>/<repository>/pull/<number>.');
   let parsed;
-  try { parsed = new URL(url); } catch { throw new Error('A pull-request URL must be a valid URL.'); }
+  try { parsed = new URL(url); } catch { throw evidenceError('pull_request_url_shape', 'A pull-request URL must be a valid URL.'); }
   const [, owner, repo, number] = match;
   // A canonical pull-request URL has the bare repository name: `.git`, a dot segment, or a trailing dot is a different
   // string that only normalization would hide.
@@ -39,17 +44,17 @@ export function validatePullRequestEvidence({ url, commit, expectedCommit, desti
       repo.endsWith('.git') || repo.endsWith('.') || owner.endsWith('.') ||
       parsed.origin !== 'https://github.com' || parsed.pathname !== `/${owner}/${repo}/pull/${number}` ||
       parsed.search !== '' || parsed.hash !== '' || parsed.href !== url) {
-    throw new Error('A pull-request URL must be exactly https://github.com/<owner>/<repository>/pull/<number>.');
+    throw evidenceError('pull_request_url_shape', 'A pull-request URL must be exactly https://github.com/<owner>/<repository>/pull/<number>.');
   }
   if (typeof commit !== 'string' || !/^[0-9a-f]{40,64}$/.test(commit)) {
-    throw new Error('Pull-request evidence must name the accepted commit.');
+    throw evidenceError('pull_request_commit_required', 'Pull-request evidence must name the accepted commit.');
   }
   if (expectedCommit !== undefined && commit !== expectedCommit) {
-    throw new Error('Pull-request evidence must name the accepted Task commit.');
+    throw evidenceError('pull_request_commit_mismatch', 'Pull-request evidence must name the accepted Task commit.');
   }
   if (destination !== undefined) {
     if (destination.owner.toLowerCase() !== owner.toLowerCase() || destination.repo.toLowerCase() !== repo.toLowerCase()) {
-      throw new Error(`The pull request must target ${destination.owner}/${destination.repo}.`);
+      throw evidenceError('pull_request_destination_mismatch', `The pull request must target ${destination.owner}/${destination.repo}.`);
     }
   }
   return { url, owner, repo, number: Number(number), commit };

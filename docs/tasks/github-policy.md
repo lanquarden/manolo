@@ -46,13 +46,37 @@ merging someone else's work.
 There is no auto-merge service, no CI watcher, and no GitHub credential broker behind this. `finish` still records
 structural evidence only: it neither merges nor verifies the merge.
 
+## Structural finish refusals
+
+A refused `finish` is answered with one [`src/refusals.mjs`](../../src/refusals.mjs) contract, the same shape every converted
+Task-tool boundary uses: the stable code, the rule responsible, the measured shape of what was sent, what already passed,
+and the moves that remain. It is returned as the result's one error diagnostic - `refusalResult`, the same producer path as
+the post-yield denial - so the model reads the contract once and the owner's authorized Task detail can show the same
+facts. The code is one this boundary already records, so a caller matching `pull_request_required`, `dirty_worktree`,
+`ignored_worktree_files`, `handoff_required`, `handoff_missing`, `handoff_mismatch` or `workspace_check_failed` keeps
+matching. A code outside that fixed set is masked to `workspace_check_failed` rather than echoed. The execution still
+records the same `finishRejected` code and the ledger still records `finish_rejected`; a refusal is never an accepted
+finish.
+
+| Boundary | Rule | Faults | Measured | Move |
+| --- | --- | --- | --- | --- |
+| Required pull request | `finish.pull_request` | `pull_request_url_required`, `pull_request_url_shape`, `pull_request_commit_required`, `pull_request_commit_mismatch`, `pull_request_destination_mismatch`, `commit_missing`, and `pull_request_evidence_invalid` for a fault this build does not name | the URL's shape (`string` or `missing`) and length, never its text | retry with `pullRequestUrl` citing an existing pull request the Task may point at; no action when no commit exists. The refusal never asks for a pull request to be created or re-opened |
+| Workspace and handoff evidence | `finish.evidence` | the check's own fixed code (`dirty_worktree`, `ignored_worktree_files`, `handoff_required`, `handoff_missing`, `handoff_mismatch`, a Git failure) | that code as `observed.evidence` | retry after repairing the workspace |
+
+The validator's and the Git check's own sentences are not forwarded. A pull-request URL can name another owner's
+repository, and a check sentence can name a worktree file, the handoff URL or a local operator path; those are exactly
+what a refusal must not echo. The accepted canonical URL, exact commit and configured destination are unchanged:
+`validatePullRequestEvidence` still decides them, and a refusal never suggests a destination, repository, merge or any
+other authority. Retrying with the URL of an existing, permitted pull request is the only move the pull-request refusal
+offers; it neither creates one nor re-opens one.
+
 ## Where it is enforced
 
 | Place | Enforcement |
 | --- | --- |
 | Worker Task instructions | The trusted policy text is prepended to every Task child. |
 | Blueprint load | A non-owned GitHub `handoff` remote is rejected. |
-| Task Git | Only `task/<task id>` is created, checked, and handed off; the finish check is read-only. |
+| Task Git | Only `task/<task id>` is created, checked, and handed off; the finish check is read-only, and its refusal names the check code rather than a worktree file, handoff URL or operator path. |
 | Shell | Not enforceable here. The model is told the policy; the shell is not a sandbox. |
 | Merging a Task's own pull request | Instruction-level only: no app code merges, watches CI, or verifies the merge live. |
 
