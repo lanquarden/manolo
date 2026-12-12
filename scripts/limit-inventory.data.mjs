@@ -1,0 +1,514 @@
+// Classification, explicit lists, baseline fingerprints and the two layer investigations for the named-limit inventory.
+// `scripts/limit-inventory.mjs` reads this file; `test/limit-inventory.test.mjs` makes the default `node --test` fail when
+// it and `src/**/*.mjs` disagree.
+//
+// This file holds no numeric values. `CLASSIFIED` describes a bound (class, owner, rationale, way out); `LEGACY_BASELINE`
+// records the initializer expression each untouched legacy bound was accepted at, so a silent edit to one is a failure.
+// Every value is read from the source on each run.
+//
+// `LEGACY_BASELINE` exists so untouched legacy constants do not block unrelated work; it is not a place to put a new
+// limit. Adding a limit to `src` fails until it is classified, a classified key that disappears is stale and fails, and a
+// baseline key that disappears is a warning because pruning it changes no behaviour.
+
+export const CLASSIFIED = {
+  'src/task-tools.mjs::MAX_TITLE': {
+    class: 'physical-resource',
+    kind: 'display-cap',
+    owner: 'Task tools (create_task titles and Inbox item titles)',
+    rationale: 'One reader-facing line: a Task title in a list row or notification, and an Inbox item title, which is the whole visible item because its Markdown body is a read of its own. The ledger refuses a longer Inbox title and cuts a longer Task title; the relay projects a row title at the same view bound.',
+    wayOut: 'Shorten the title and put the assignment in `task` or the detail in the Inbox body (MAX_INBOX_BODY_BYTES of Markdown). An over-long post_inbox title is refused with this bound rather than truncated, so the writer knows to move the detail.',
+  },
+  'src/task-tools.mjs::MAX_TASK': {
+    class: 'physical-resource',
+    kind: 'model-input-budget',
+    owner: 'Task tools (create_task assignment and owner answers)',
+    rationale: 'The assignment text is stored in the ledger, replayed into the execution prompt and rendered in Task detail, and an owner answer travels through the same input field. It keeps one Task a bounded assignment rather than a transcript.',
+    wayOut: 'Split the obligation into a plan or child Tasks, and attach detail as workspace files. The relay refuses an owner answer longer than its view input bound, so a long answer must be shortened or filed as a report body.',
+  },
+  'src/task-tools.mjs::MAX_NOTE': {
+    class: 'physical-resource',
+    kind: 'one-line-display-budget',
+    owner: 'Task tools (report_progress notes, block reasons, failure reasons, steer notes)',
+    rationale: 'One line of progress, block or failure text, stored once and read in Task detail, the list row and steering. The ledger applies the same view bound to the same rows before writing them. It deliberately does not bound an Inbox item title: a title is a Task-title line, bounded by MAX_TITLE as post_inbox and the ledger check show.',
+    wayOut: 'Keep the note as the headline and put the detail in an Inbox report body (post_inbox, bounded by MAX_INBOX_BODY_BYTES) or a workspace artifact. The tool clips after redaction, so a composed note cannot exceed the bound.',
+  },
+  'src/task-tools.mjs::MAX_RESULT': {
+    class: 'physical-resource',
+    kind: 'result-summary-budget',
+    owner: 'Task tools (finish summary and the child result read-back)',
+    rationale: 'The answer a parent or a person reads: the finish summary, the child result read back into the parent, and the detail persisted for a failed generation. The provider sentence a failure is classified from is read in memory *before* any clip, and only the persisted detail is cut short of this bound so the classifier marker still fits; the classification is not limited by it.',
+    wayOut: 'Put the full evidence in the Inbox report body or the Task workspace and keep the summary for the verdict. The producer clips to the bound and the ledger and relay clip again at their own view bounds.',
+  },
+  'src/task-tools.mjs::MAX_TRANSCRIPT': {
+    class: 'physical-resource',
+    kind: 'model-input-budget',
+    owner: 'Task tools (get_task transcript)',
+    rationale: 'get_task returns the execution input and result as transcript lines. This is the budget for one read that still fits the model turn that asked for it; it is larger than a note or a summary because it reads a record that already exists rather than accepting a new write.',
+    wayOut: 'Read one Task detail at a time, or open the authorized trace for the full execution. The transcript is clipped to the bound rather than refused.',
+  },
+  'src/task-tools.mjs::MAX_CONTINUATIONS': {
+    class: 'physical-resource',
+    kind: 'recovery-admission',
+    not: 'a conversational turn limit, or a grant of fresh budget when a blocked execution is answered.',
+    owner: 'Task tools (continueExecution, blocked-workspace recovery)',
+    rationale: 'A blocked workspace can be restored and the same execution continued, and each continuation opens a fresh admission window and composes a new turn. Without a bound, a workspace that keeps disappearing could re-admit the same execution indefinitely. The bound counts continuations of that one execution, including the continuation an Inbox answer or a declined answer triggers; it is checked before a continuation spends anything.',
+    wayOut: 'When the allowance is exhausted the execution is not resumed: the Task is failed with workspace_lost and the reason that the workspace was lost repeatedly. The owner restores the workspace and starts a new Task, or finishes explicitly; answering the same blocked execution again does not reset the allowance.',
+  },
+  'src/task-tools.mjs::MAX_START_BACKOFF_MS': {
+    class: 'discretionary',
+    kind: 'retry-policy-cap',
+    not: 'a refusal: it caps the wait before a refused start is attempted again, and no caller is refused because of it.',
+    owner: 'Task tools (start retry backoff)',
+    rationale: 'A start refused for a transient reason is attempted again after a backoff, and this is the ceiling of that backoff, so a Task cannot sit parked for an unbounded wait. The ladder itself is time and retry policy and is not inventoried; the ceiling is, because it is a named MAX_ bound in this module.',
+    wayOut: 'A longer wait is a deliberate retry-policy change reviewed with the ladder in src/model-retry.mjs, never something a caller passes; the tool does not offer it as an argument.',
+  },
+  'src/task-tools.mjs::WAKE_OUTCOME': {
+    class: 'physical-resource',
+    kind: 'wake-text-budget',
+    owner: 'Task tools (the wake message a parent receives from a finished child)',
+    rationale: 'The child outcome text a wake hands the model, bounded so one finished child cannot consume the parent turn with its report. The wake text is rebuilt from the scoped read of one sequence, so a retry delivers the same outcome. Its name carries no magnitude word, which is why it is in the explicit INCLUDE list rather than found by the name pattern.',
+    wayOut: 'Use get_task to read the full child Task; the outcome line is a summary and the full result is a bounded read of its own.',
+  },
+  'src/task-tools.mjs::WAKE_PROVENANCE': {
+    class: 'physical-resource',
+    kind: 'wake-text-budget',
+    owner: 'Task tools (the wake message a parent receives from a finished child)',
+    rationale: 'The review and handoff provenance a wake carries, as JSON, bounded separately from the outcome so a large provenance record cannot crowd out the outcome it explains. Explicitly included for the same reason as WAKE_OUTCOME.',
+    wayOut: 'Use get_task for the child detail; the provenance in a wake is the pointer a parent needs to decide, not a copy of the record.',
+  },
+  'src/task-store.mjs::MAX_ACTIVE_CHILDREN': {
+    class: 'physical-resource',
+    kind: 'concurrency-admission',
+    not: 'a consent boundary or a plan-size limit. Consent to a plan does not reserve an execution slot (#99), and a Conversation\'s own root Tasks are never counted against one Task\'s fan-out.',
+    owner: 'Task ledger (openTaskStore maxActiveChildren) and the worker capacity behind it',
+    rationale: 'A parent may have at most the bound\'s children queued or running at once. The count is read and the child written inside one immediate transaction, so two creates in the same turn cannot both pass it. It bounds the worker\'s own concurrent child executions, which is capacity rather than authorisation; waiting children are excluded because a child parked on a person\'s answer consumes no run.',
+    wayOut: 'create_task refuses with code fan_out_cap and the two legal moves: wait for one to finish with wait_for_children, or do that work in this Task yourself. A caller that needs a different number passes maxActiveChildren once at the openTaskStore boundary; a worker-wide change is the capacity decision tracked by #99, not a per-call retry.',
+  },
+  'src/view-limits.mjs::MAX_TASK_TITLE': {
+    class: 'physical-resource',
+    kind: 'display-cap',
+    owner: 'Owner workspace contract (relay projection and the delegated owner read)',
+    rationale: 'The relay clips every list and detail row title to this number and OWNER_WORKSPACE_LIMITS.title re-declares it for the delegated read. It is the transport\'s own line bound, applied independently of the producer title bound.',
+    wayOut: 'A shorter title, with the obligation in `task`; the transport clips rather than refuses, so a caller that needs its whole title visible must stay inside the bound.',
+  },
+  'src/view-limits.mjs::MAX_TASK_INPUT': {
+    class: 'physical-resource',
+    kind: 'transport-cap',
+    owner: 'Owner workspace contract (relay projection, owner answers, delegated owner read)',
+    rationale: 'The relay clips a Task input and an owner answer to this number, OWNER_WORKSPACE_LIMITS.input re-declares it, and src/worker.mjs admits an owner answer against its own copy of the same number. It is the transport and admission bound, separate from the tool\'s assignment bound.',
+    wayOut: 'Shorten the input or the answer; long prose belongs in a workspace file or an Inbox body. The relay refuses an answer above the bound, so the owner must file the detail as a report instead.',
+  },
+  'src/view-limits.mjs::MAX_TASK_NOTE': {
+    class: 'physical-resource',
+    kind: 'one-line-display-budget',
+    owner: 'Owner workspace contract (relay projection and the delegated owner read)',
+    rationale: 'The relay clips blocked reasons and progress notes to this number, the ledger applies it to the same rows, and OWNER_WORKSPACE_LIMITS.note re-declares it for the delegated read. Inbox item titles are not on this path: they are title-bound.',
+    wayOut: 'A short headline note with the detail in an Inbox body or a workspace file; the transport clips, so a note that must be read whole does not belong in a note.',
+  },
+  'src/view-limits.mjs::MAX_TASK_SUMMARY': {
+    class: 'physical-resource',
+    kind: 'result-summary-budget',
+    owner: 'Owner workspace contract (ledger finish/failure rows, relay projection and delegated owner read)',
+    rationale: 'The finish summary, outcome and failure text are clipped here and written by the ledger, the relay and the owner workspace. The delegated work session declares its own result budget rather than importing this one.',
+    wayOut: 'The evidence goes in an Inbox report body or a workspace artifact; the summary stays the answer. The transport clips, so a summary that must be read whole does not belong in a summary.',
+  },
+  'src/view-limits.mjs::MAX_TASK_PROMPT': {
+    class: 'physical-resource',
+    kind: 'model-input-budget',
+    owner: 'Owner workspace contract (declared, not yet enforced)',
+    rationale: 'A prompt budget the contract declares for a Task prompt. No module in src reads it today, so it is a declared bound without an enforcer. It is retained rather than removed because deleting an exported limit is a separate decision; the unused export is recorded as a gap in the #91 inventory slice.',
+    wayOut: 'A reader that composes a Task prompt must use this bound rather than a new number; if no reader appears, remove the export deliberately and this record with it.',
+  },
+  'src/worker.mjs::MAX_TASK_INPUT': {
+    class: 'physical-resource',
+    kind: 'admission-cap',
+    owner: 'Relay admission (an owner answer posted to a Task)',
+    rationale: 'The relay refuses an owner answer longer than this before it reaches the turn store. It is a second declaration of the same number as src/view-limits.mjs MAX_TASK_INPUT rather than an import, so it is inventoried and classified separately.',
+    wayOut: 'Shorten the answer; the full prose belongs in a report body. Raising the bound means changing the view limit and this declaration together, a reviewed edit rather than a per-call retry.',
+  },
+};
+
+// Known bounds the name pattern cannot see. Each is a deliberate, named exception with the reason it exists.
+export const INCLUDE = [
+  { key: 'src/task-tools.mjs::WAKE_OUTCOME', reason: 'the child outcome line in a wake message; the name carries no magnitude word' },
+  { key: 'src/task-tools.mjs::WAKE_PROVENANCE', reason: 'the review and handoff provenance in a wake message; the name carries no magnitude word' },
+];
+
+// Pattern matches that are not bounds. Each needs a reason, and the check reports an exclusion whose key is gone.
+export const EXCLUDE = {
+  'src/owner-workspace-contract.mjs::OWNER_WORKSPACE_LIMITS.bodyVersion': 'the Inbox body format version, not a bound: it moves with a format change, not with a size budget',
+};
+
+// The two cross-layer questions issue #91 asks to settle before changing a number. These are recorded findings, not a
+// machine-checked claim: the behaviour is proven by the behavioural gates named on each one.
+export const INVESTIGATIONS = [
+  {
+    title: 'MAX_NOTE across producer, ledger, transport and UI',
+    finding: [
+      'Producer: src/task-tools.mjs MAX_NOTE bounds report_progress notes, block reasons and failure reasons. The tool normalises with boundedPlain(redact(value), MAX_NOTE), and continueExecution clips a restored-workspace note the same way.',
+      'Ledger: src/task-store.mjs imports the bound as MAX_TASK_NOTE from src/view-limits.mjs and applies plain(text, MAX_NOTE) to Task events, block reasons and progress rows. No TEXT column in the ledger carries a length CHECK, so the bound is enforced by the writers and projections, not by SQLite.',
+      'Transport: src/relay.mjs clips blocked and progress fields at MAX_TASK_NOTE; src/owner-workspace-contract.mjs re-declares it as OWNER_WORKSPACE_LIMITS.note for the delegated owner read. Inbox item titles are not on this path: post_inbox, the ledger and the relay all bound a title with MAX_TITLE, a different line.',
+      'UI: web/features/tasks/model.ts renders the note text the relay or the owner-workspace document delivered; it adds no numeric note cap of its own, so the workspace cannot truncate below the transport bound.',
+      'Verdict: one reader-facing line budget implemented at the producer, the ledger and two transports. The producer and ledger half is proven by the real pod test; the relay half by the real relay test; neither is inferred from two constants having the same value.',
+    ],
+    gates: ['limit-inventory test: the Task tools clip a progress note and refuse an over-long Inbox title', 'limit-inventory test: the relay projects Task rows and details at the published display bounds'],
+  },
+  {
+    title: 'MAX_RESULT across producer, ledger, transport and UI',
+    finding: [
+      'Producer: src/task-tools.mjs MAX_RESULT bounds the finish summary and the conversation text read back from a child. The provider sentence that classifies a failed generation is read in memory before any clip, and only the persisted detail is clipped short of the bound so the classifier marker fits.',
+      'Ledger: src/task-store.mjs imports the bound as MAX_TASK_SUMMARY and applies plain(summary, MAX_SUMMARY) to finish, outcome, failure and review summaries. The stored columns are plain TEXT with no length CHECK, so the bound is enforced at these call sites.',
+      'Transport: src/relay.mjs clips outcome and failure at MAX_TASK_SUMMARY; the owner-workspace contract declares the same bound as OWNER_WORKSPACE_LIMITS.summary for the delegated read. src/work-sessions.mjs declares its own result budget for a delegated work session result rather than importing the Task one.',
+      'UI: web/features/tasks/model.ts renders the summary text as delivered, with no independent numeric cap; long evidence is expected to arrive as an Inbox body or an artifact rather than a longer summary.',
+      'Verdict: one result budget for Task summaries, implemented at the producer, the ledger and two reads, with a separate budget for delegated work sessions. The relay projection is proven against the real relay; the ledger against the real store.',
+    ],
+    gates: ['limit-inventory test: the Task tools clip a progress note and refuse an over-long Inbox title (ledger row caps)', 'limit-inventory test: the relay projects Task rows and details at the published display bounds'],
+  },
+];
+
+// Untouched legacy limits, per file: the initializer expression each was accepted at. Accepting a new limit here is a
+// deliberate edit a reviewer sees; the list is expected to shrink as limits are classified.
+export const LEGACY_BASELINE = {
+  "src/authority.mjs": {
+    "MAX_ACTION": "64",
+    "MAX_INPUT_BYTES": "16 * 1024",
+    "MAX_SKEW_MS": "2 * 60_000",
+    "MAX_TOKEN_BYTES": "4096",
+    "MAX_TTL_MS": "30 * 60_000"
+  },
+  "src/blueprint-store.mjs": {
+    "BLUEPRINT_WIRE_LIMIT": "2 * 1024 * 1024",
+    "MAX_BUNDLE_BYTES": "256 * 1024",
+    "MAX_BUNDLE_FILES": "1 + MAX_BLUEPRINTS * MAX_BLUEPRINT_FILES",
+    "MAX_FILE_BYTES": "64 * 1024",
+    "MAX_REVISIONS": "128"
+  },
+  "src/board-projection.mjs": {
+    "MAX_BACKOFF_MS": "60_000",
+    "OUTBOX_LIMIT": "5_000",
+    "PASS_LIMIT": "25",
+    "SEED_LIMIT": "200"
+  },
+  "src/browser-tools.mjs": {
+    "MAX_ELEMENTS": "120",
+    "MAX_PAGE_TEXT": "1500",
+    "MAX_SHOT_BASE64": "4_000_000",
+    "MAX_SNAPSHOT": "6000",
+    "MAX_URL": "2048"
+  },
+  "src/capabilities.mjs": {
+    "MAX_AGENT_FILES": "16",
+    "MAX_BLUEPRINT_FILES": "8",
+    "MAX_BLUEPRINT_TOOLS": "64",
+    "MAX_BUILTIN_INSTRUCTIONS": "4000",
+    "MAX_INSTRUCTIONS": "4000",
+    "MAX_JSON_BYTES": "8 * 1024",
+    "MAX_SKILLS": "12",
+    "MAX_SKILL_DEPTH": "2",
+    "MAX_SKILL_DESCRIPTION": "1024",
+    "MAX_SKILL_DIRECTORIES": "256",
+    "MAX_SKILL_FILE_BYTES": "64 * 1024",
+    "MAX_SKILL_SECTION_CHARS": "2500",
+    "MAX_SUMMARY": "160",
+    "MAX_TOOLS": "128",
+    "MAX_WALK_UP": "16"
+  },
+  "src/conversation-context-extension.mjs": {
+    "APPEND_MAX_PAGES": "4"
+  },
+  "src/conversations.mjs": {
+    "CONVERSATION_LIMITS.default": "20",
+    "CONVERSATION_LIMITS.max": "50"
+  },
+  "src/dashboard.mjs": {
+    "MAX_HISTORY": "20",
+    "MAX_SPEC_BYTES": "16_384",
+    "MAX_TEXT": "2_000",
+    "MAX_TITLE": "120",
+    "MAX_WIDGETS": "20"
+  },
+  "src/device-auth.mjs": {
+    "MAX_JWT_BYTES": "8192"
+  },
+  "src/discord.mjs": {
+    "MAX_INPUT_UNITS": "4000",
+    "MAX_SEND_UNITS": "2000"
+  },
+  "src/global-context.mjs": {
+    "GLOBAL_CONTEXT_WIRE_LIMIT": "2 * 1024 * 1024",
+    "MAX_BUNDLE_BYTES": "256 * 1024",
+    "MAX_FILES": "128",
+    "MAX_FILE_BYTES": "64 * 1024",
+    "MAX_REVISIONS": "128"
+  },
+  "src/inbox-body.mjs": {
+    "MAX_INBOX_BODY_BYTES": "16 * 1024",
+    "MAX_INBOX_BODY_IMAGES": "8",
+    "MAX_INBOX_BODY_PAYLOAD": "64 * 1024",
+    "MAX_INBOX_BODY_SOURCE": "512"
+  },
+  "src/inbox-drain.mjs": {
+    "MAX_REPORTED": "512"
+  },
+  "src/inbox-store.mjs": {
+    "MAX_ANSWER": "4000",
+    "MAX_ATTEMPT_DELAY": "60_000",
+    "MAX_CONTINUATION": "4000",
+    "MAX_IDEMPOTENCY_KEY": "128",
+    "MAX_OPEN_QUESTIONS": "50",
+    "MAX_PROMPT": "2000",
+    "MAX_PROMPT_JSON": "2500",
+    "MAX_QUESTION_HISTORY": "100"
+  },
+  "src/live-tool-output.mjs": {
+    "MAX_LIVE_TOOL_OUTPUT": "4000"
+  },
+  "src/mcp-config.mjs": {
+    "MAX_SERVERS": "8",
+    "MAX_TOOLS": "96",
+    "MAX_TOOLS_PER_SERVER": "48"
+  },
+  "src/mcp.mjs": {
+    "MAX_IMAGE_BASE64": "4_000_000",
+    "MAX_SAVED_BYTES": "1_000_000",
+    "MAX_SAVED_PER_CALL": "4_000_000"
+  },
+  "src/memini-client.mjs": {
+    "MAX_NAMESPACE_BYTES": "256",
+    "MAX_RESPONSE_BYTES": "4 * 1024 * 1024"
+  },
+  "src/memini.mjs": {
+    "MAX_QUERY": "2000",
+    "MIN_TEXT": "12",
+    "RECALL_LIMIT": "3"
+  },
+  "src/model-retry.mjs": {
+    "MAX_QUOTA_COOLDOWN_MS": "60 * 60_000",
+    "MIN_QUOTA_COOLDOWN_MS": "60_000"
+  },
+  "src/owner-workspace-contract.mjs": {
+    "OWNER_WORKSPACE_LIMITS.blueprint": "64",
+    "OWNER_WORKSPACE_LIMITS.blueprints": "32",
+    "OWNER_WORKSPACE_LIMITS.bodyBytes": "MAX_INBOX_BODY_BYTES",
+    "OWNER_WORKSPACE_LIMITS.bodyImages": "MAX_INBOX_BODY_IMAGES",
+    "OWNER_WORKSPACE_LIMITS.bodyPayload": "MAX_INBOX_BODY_PAYLOAD",
+    "OWNER_WORKSPACE_LIMITS.bodySource": "MAX_INBOX_BODY_SOURCE",
+    "OWNER_WORKSPACE_LIMITS.cursorDigits": "16",
+    "OWNER_WORKSPACE_LIMITS.filterText": "120",
+    "OWNER_WORKSPACE_LIMITS.input": "MAX_TASK_INPUT",
+    "OWNER_WORKSPACE_LIMITS.note": "MAX_TASK_NOTE",
+    "OWNER_WORKSPACE_LIMITS.originTurn": "128",
+    "OWNER_WORKSPACE_LIMITS.previewAssetBytes": "MAX_PREVIEW_ASSET_BYTES",
+    "OWNER_WORKSPACE_LIMITS.previewAssetEnvelope": "4 * Math.ceil(MAX_PREVIEW_ASSET_BYTES / 3) + 512",
+    "OWNER_WORKSPACE_LIMITS.summary": "MAX_TASK_SUMMARY",
+    "OWNER_WORKSPACE_LIMITS.tasks": "MAX_TASK_LIST",
+    "OWNER_WORKSPACE_LIMITS.text": "4000",
+    "OWNER_WORKSPACE_LIMITS.timestamp": "40",
+    "OWNER_WORKSPACE_LIMITS.title": "MAX_TASK_TITLE"
+  },
+  "src/preview-image.mjs": {
+    "MAX_PREVIEW_ASSET_BYTES": "512 * 1024",
+    "MAX_PREVIEW_ASSET_PIXELS": "2_400_000",
+    "MAX_PREVIEW_ASSET_SIDE": "2400",
+    "MAX_PREVIEW_TASK_ASSETS": "32",
+    "MAX_PREVIEW_TASK_BYTES": "6 * 1024 * 1024"
+  },
+  "src/profile-health.mjs": {
+    "MAX_REASON": "300",
+    "MAX_TASK_ID": "64",
+    "SAFE_MAX": "BigInt(Number.MAX_SAFE_INTEGER)",
+    "SAFE_MIN": "BigInt(Number.MIN_SAFE_INTEGER)"
+  },
+  "src/protocol.mjs": {
+    "HEALTHZ_BODY_LIMIT": "1024"
+  },
+  "src/relay-next-workspace.mjs": {
+    "MAX_FILES": "512",
+    "MAX_FILE_BYTES": "4 * 1024 * 1024",
+    "MAX_TOTAL_BYTES": "32 * 1024 * 1024"
+  },
+  "src/relay-proxy.mjs": {
+    "MAX_DEVICE_BODY": "32 * 1024",
+    "MAX_PAIRINGS": "32",
+    "MAX_PENDING": "32",
+    "MAX_RUNTIME_BODY": "64 * 1024",
+    "MAX_SUBMISSION_TEXT": "4000"
+  },
+  "src/relay-workspace.mjs": {
+    "MAX_NEXT_BUILDS": "3",
+    "MAX_NEXT_BYTES": "16 * 1024 * 1024",
+    "MAX_NEXT_OWNERS": "8"
+  },
+  "src/relay.mjs": {
+    "AGENT_WORKSPACE_MAX_BYTES": "1_048_576",
+    "AGENT_WORKSPACE_MAX_QUERY": "2048",
+    "AGENT_WORKSPACE_MAX_SEGMENTS": "4",
+    "MAX_INBOX_PROMPT": "2000",
+    "MAX_LOGIN_FAILURES": "10",
+    "MAX_PROMPT_IMAGES": "4",
+    "MAX_TURN_BLOB_BYTES": "8_000_000",
+    "MAX_TURN_BODY_BYTES": "32 * 1024 + MAX_TURN_IMAGE_BYTES",
+    "MAX_TURN_IMAGE_BYTES": "12_000_000"
+  },
+  "src/remote-env.mjs": {
+    "MAX_TARGETS": "8"
+  },
+  "src/rtk-rewrite.mjs": {
+    "MAX_COMMAND": "32_000"
+  },
+  "src/runtime-companion.mjs": {
+    "OUTPUT_LIMIT": "8_000"
+  },
+  "src/speech.mjs": {
+    "MAX_SPEECH_TEXT": "1000",
+    "MAX_VOICE_BYTES": "2 * 1024 * 1024",
+    "MAX_VOICE_SECONDS": "60"
+  },
+  "src/subscription-usage.mjs": {
+    "MAX_ACCOUNTS": "3",
+    "MAX_BYTES": "192 * 1024",
+    "MAX_SERIES": "512",
+    "MAX_WINDOWS": "8"
+  },
+  "src/task-git.mjs": {
+    "MAX_GIT_OUTPUT": "4 * 1024 * 1024"
+  },
+  "src/task-steer.mjs": {
+    "MAX_DEDUPE": "128",
+    "MAX_PENDING_STEERS": "8",
+    "MAX_STEERS_PER_MINUTE": "10",
+    "MAX_STEER_TEXT": "2000"
+  },
+  "src/task-store.mjs": {
+    "ACTIVE_LIMIT": "100",
+    "MAX_CONTEXT": "4000",
+    "MAX_NOTICES": "8",
+    "MAX_RESOLVED_ITEMS": "10"
+  },
+  "src/task-update.mjs": {
+    "MAX_EVENT": "200",
+    "MAX_SUMMARY": "1000",
+    "MAX_TITLE": "200"
+  },
+  "src/task-wait.mjs": {
+    "MAX_SCAN": "32"
+  },
+  "src/telegram-document.mjs": {
+    "MAX_DOCUMENT_BASE64": "Math.ceil(MAX_DOCUMENT_BYTES / 3) * 4",
+    "MAX_DOCUMENT_BYTES": "8_000_000"
+  },
+  "src/telegram-image.mjs": {
+    "MAX_IMAGE_BYTES": "3_300_000"
+  },
+  "src/telegram-room.mjs": {
+    "ROOM_BACKLOG_LIMIT": "4"
+  },
+  "src/telegram-xmpp.mjs": {
+    "MAX_RESPONSE": "150_000"
+  },
+  "src/telegram.mjs": {
+    "MAX_INPUT_UNITS": "4000",
+    "MAX_SEND_UNITS": "4096"
+  },
+  "src/tool-transcript.mjs": {
+    "MAX_TOOL_ARGS": "2000",
+    "MAX_TOOL_DIFF": "6000",
+    "MAX_TOOL_OUTPUT": "6000"
+  },
+  "src/turn-store.mjs": {
+    "MAX_ADMISSION": "4096",
+    "MAX_HISTORY_LIMIT": "100",
+    "MAX_IMAGE_INDEX": "999",
+    "MAX_LIVE_BYTES": "256 * 1024",
+    "MAX_LIVE_TURNS": "100",
+    "MAX_NOTICES": "8",
+    "MAX_OUTPUT": "32_000",
+    "MAX_PROMPT_IMAGES": "4",
+    "MAX_STORED_IMAGE_BYTES": "8_000_000",
+    "MAX_TRANSCRIPT_BYTES": "512 * 1024",
+    "MAX_TURN_IMAGES": "100"
+  },
+  "src/view-limits.mjs": {
+    "MAX_LIVE_STREAM": "16_000",
+    "MAX_TASK_ITEMS": "20",
+    "MAX_TASK_LIST": "100",
+    "MAX_TASK_PROGRESS": "50",
+    "MAX_TOOL_DIAGNOSTICS": "20",
+    "MAX_TOOL_IMAGES": "2",
+    "MAX_TOOL_IMAGE_BASE64": "4_500_000",
+    "MAX_TURN_HISTORY": "30",
+    "MAX_TURN_IMAGE_BASE64": "8_000_000",
+    "MAX_TURN_INPUT": "4000",
+    "MAX_TURN_TOOLS": "24"
+  },
+  "src/work-blueprints.mjs": {
+    "MAX_BLUEPRINTS": "24",
+    "MAX_BUNDLE_BYTES": "64 * 1024",
+    "MAX_DESCRIPTION": "160",
+    "MAX_FILES": "8",
+    "MAX_FILE_BYTES": "16 * 1024",
+    "MAX_INSTRUCTIONS": "4000",
+    "MAX_LEGACY_BLUEPRINTS": "12",
+    "MAX_MANIFEST_BYTES": "32 * 1024",
+    "MAX_PROFILES": "16",
+    "MAX_TOOLS": "64",
+    "TASK_CATALOG_LIMIT": "MAX_BLUEPRINTS + MAX_LEGACY_BLUEPRINTS"
+  },
+  "src/work-sessions.mjs": {
+    "MAX_PER_TURN": "4",
+    "MAX_QUESTION": "2000",
+    "MAX_QUESTION_RECEIPT_BYTES": "1024",
+    "MAX_RECENT": "64",
+    "MAX_RESULT": "2500",
+    "MAX_TASK": "4000",
+    "MAX_TITLE": "120"
+  },
+  "src/worker-device.mjs": {
+    "MAX_CLAIMS": "8",
+    "MAX_RUNTIMES": "8",
+    "MAX_SUBMISSION_BYTES": "32 * 1024",
+    "MAX_SUBMISSION_TEXT": "4000",
+    "MAX_TIMEOUT_MS": "120_000"
+  },
+  "src/worker-runtime.mjs": {
+    "MAX_PROXY_CATALOG_BYTES": "512 * 1024",
+    "MAX_RUNTIME_SCOPES": "8"
+  },
+  "src/worker.mjs": {
+    "MAX_BODY_BYTES": "38 * 1024",
+    "MAX_INBOX_ANSWER": "4000",
+    "MAX_INSTRUCTION_UNITS": "4000",
+    "MAX_OWNERS": "64",
+    "MAX_PRIVATE_BODY_BYTES": "32 * 1024",
+    "MAX_TASK_BODY_BYTES": "64 * 1024",
+    "MAX_TURN_BODY_BYTES": "MAX_BODY_BYTES + Math.max(MAX_TURN_IMAGE_BYTES, MAX_TURN_DOCUMENT_BYTES)",
+    "MAX_TURN_DOCUMENT_BYTES": "MAX_DOCUMENT_BASE64 + 64 * 1024",
+    "MAX_TURN_ENTRIES": "200",
+    "MAX_TURN_ENTRY_BATCH": "100",
+    "MAX_TURN_IMAGE_BYTES": "12_000_000",
+    "MAX_USAGE_BACKFILL": "10"
+  },
+  "src/workspace-artifact.mjs": {
+    "WORKSPACE_NEXT_ARTIFACT_LIMIT": "WORKSPACE_NEXT_WIRE_LIMIT + 8192"
+  },
+  "src/workspace-events-contract.mjs": {
+    "MAX_EVENT_TOPICS": "16",
+    "MAX_FRAME_BYTES": "2048",
+    "MAX_REVISION": "Number.MAX_SAFE_INTEGER",
+    "MAX_STREAMS_PER_RELAY": "32",
+    "MAX_STREAMS_PER_SCOPE": "4",
+    "MAX_WORKER_EVENT_TOPICS": "MAX_EVENT_TOPICS - 1",
+    "MAX_WORKER_STREAMS": "32",
+    "MAX_WORKER_STREAMS_PER_SCOPE": "4",
+    "STREAM_MAX_PENDING_BYTES": "64 * 1024"
+  },
+  "src/workspace-release.mjs": {
+    "MAX_BASE64_FILE": "Math.ceil(WORKSPACE_NEXT_LIMITS.fileBytes / 3) * 4",
+    "MAX_BASE64_TOTAL": "Math.ceil(WORKSPACE_NEXT_LIMITS.totalBytes / 3) * 4",
+    "MAX_NAME_BYTES": "512",
+    "WORKSPACE_NEXT_LIMITS.fileBytes": "1024 * 1024",
+    "WORKSPACE_NEXT_LIMITS.files": "128",
+    "WORKSPACE_NEXT_LIMITS.totalBytes": "3 * 1024 * 1024",
+    "WORKSPACE_NEXT_WIRE_LIMIT": "5 * 1024 * 1024"
+  }
+};
