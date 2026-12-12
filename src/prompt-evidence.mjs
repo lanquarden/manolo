@@ -59,7 +59,12 @@
 // request's own `options`. The provider entry never looks anything up by content or by message identity, so two identical
 // requests in flight, a retry, a compaction and a shared first message cannot be confused with each other; the message
 // object is only the one-shot A-to-adapter channel, because Pi reuses it across every request in a Conversation and the
-// adapter deletes it from its view as it is taken.
+// adapter deletes it from its view as it is taken. That channel is owned by one installation (`createHandOff`), so another
+// installation can neither take nor overwrite it, and two preparations that share one leading object while the first is
+// still unclaimed fail closed: the object is poisoned and every attempt bound to it reads `unmeasured`, because the
+// transport cannot tell which preparation it is serving and the composition and pin can be identical. Cloning the leading
+// message to make the channel unique is not an option - `src/conversation-context-extension.mjs` keys its refusal mark on
+// that identity, and a copy would let a refused preflight be sent.
 //
 // The document holds digests, never the bytes they cover: no prompt text, no section text, no section or tool name, no
 // workspace path, no provider payload, no credential. The base layer, each section and each declaration are digested, so
@@ -267,14 +272,47 @@ const sameWire = (left, right) => left !== undefined && right !== undefined
   && left.provider === right.provider && left.modelId === right.modelId
   && (left.api === undefined || right.api === undefined || left.api === right.api);
 
-// The prepared-request ticket, written by hook A and taken by the host `Models` adapter. Pi reuses one leading message
-// object across every request in a Conversation, so this is a hand-off, never an identity: the adapter deletes the entry as
-// it takes it, and a ticket only becomes a fact after its composition and pin are re-checked against the request.
-const prepared = new WeakMap();
-
 // The adapter-to-provider channel: one symbol on the request's own options object, which `Models` copies into the options
 // it hands the provider. A request-specific object, so a provider entry can never read evidence written by another request.
 const DISPATCH_TICKET = Symbol('manolo.prompt-evidence.dispatch');
+
+/**
+ * The prepared-request hand-off one installation owns. Hook A writes a ticket, the host `Models` adapter takes it once, and
+ * the ticket then travels to the provider entry on the request's own options.
+ *
+ * The state is per installation and keyed on the leading message object, because Pi reuses one such object across every
+ * request in a Conversation (measured in `test/prompt-evidence.test.mjs`). Two consequences are deliberate:
+ *
+ *   - **Owned, not global.** A second installation of this module in the same process has its own WeakMap, so it can
+ *     neither take nor overwrite this installation's ticket. A shared leading object crossing installations therefore
+ *     never carries a fact from one harness to another.
+ *   - **Fail closed on a duplicate.** A live ticket still in the slot when another preparation writes means two attempts
+ *     share one leading object, and the transport cannot tell which preparation a take belongs to - not from the
+ *     composition, and not from the pin, which can be identical. The object is then poisoned for its lifetime: the ticket
+ *     is dropped, no later preparation writes one, and no take names a fact. The alternative is naming the wrong attempt,
+ *     which this evidence exists to make impossible. The cost is bounded to evidence - the attempt reads `unmeasured` -
+ *     and never to dispatch.
+ */
+function createHandOff() {
+  // Leading message object -> `{ ticket }` or `{ poisoned: true }`; weak, so it dies with the conversation.
+  const handoff = new WeakMap();
+  return {
+    /** Write this attempt's ticket, unless the leading object already carries one or was ambiguous. */
+    stamp(first, ticket) {
+      const state = handoff.get(first);
+      if (state === undefined) handoff.set(first, { ticket });
+      else if (state.ticket === undefined) return;
+      else handoff.set(first, { poisoned: true });
+    },
+    /** Take the ticket for the request about to be forwarded, once; nothing at all when the object is ambiguous. */
+    take(first) {
+      const state = handoff.get(first);
+      if (state?.ticket === undefined) return undefined;
+      handoff.delete(first);
+      return state.ticket;
+    },
+  };
+}
 
 /**
  * Fold one observed request into a conversation's evidence and return the next `records` and `links`. Pure, so the hook's
@@ -353,20 +391,20 @@ export function appendAttemptFact(current, { taskId, record, model, attempt, fac
 }
 
 /**
- * The transport adapter: it is composed outside the cut's own adapter, and it only observes. A ticket is taken once, for
- * the request it was prepared for - its composition re-computed and its pinned provider and model compared, so a request
- * the cut rewrote, another conversation's request, or a compaction can never be attributed to it. A refused request is
- * recorded from the cut's own mark and forwarded unchanged so the cut still answers it; a forwarded request carries the
- * ticket to the provider entry on this call's own options and is not itself a fact. The observation may not throw or
- * change a request: every failure leaves the attempt unmeasured, and the dispatch is forwarded exactly as it arrived.
+ * The transport adapter for one installation: it is composed outside the cut's own adapter, and it only observes. A ticket
+ * is taken once, for the request it was prepared for - its composition re-computed and its pinned provider and model
+ * compared, so a request the cut rewrote, another conversation's request, or a compaction can never be attributed to it.
+ * A refused request is recorded from the cut's own mark and forwarded unchanged so the cut still answers it; a forwarded
+ * request carries the ticket to the provider entry on this call's own options and is not itself a fact. The observation
+ * may not throw or change a request: every failure leaves the attempt unmeasured, and the dispatch is forwarded exactly as
+ * it arrived - including its leading message, whose identity is the cut's own refusal mark.
  */
-export function wrapTransport(models, { refuses } = {}) {
+function wrapTransport(models, handoff, { refuses } = {}) {
   const take = (model, request) => {
     const messages = request?.messages;
     if (!Array.isArray(messages) || messages.length === 0) return undefined;
-    const ticket = prepared.get(messages[0]);
+    const ticket = handoff.take(messages[0]);
     if (ticket === undefined) return undefined;
-    prepared.delete(messages[0]);
     if (promptFingerprint(messages).id !== ticket.record) return undefined;
     if (!sameWire(ticket.wire, wireIdentity(model))) return undefined;
     return ticket;
@@ -431,6 +469,7 @@ export function observeDispatch(model, request, options) {
  */
 export function installPromptEvidence(registry) {
   let harness;
+  const handoff = createHandOff();
 
   /**
    * Commit one transport fact for one attempt through the background context: the two observers run off the task's own
@@ -468,10 +507,11 @@ export function installPromptEvidence(registry) {
             const { attempt, model } = await attemptPin(api, context);
             const wire = wireIdentity(model);
             // The ticket is written for every attempt that can name one, before the commit that may be skipped: a retry
-            // reuses the link it already has, and the transport fact is still this attempt's own.
+            // reuses the link it already has, and the transport fact is still this attempt's own. A leading object that
+            // already carries a ticket is a duplicate preparation, and the hand-off refuses both rather than guess.
             if (attempt !== undefined && wire !== undefined && Array.isArray(messages) && messages.length > 0) {
               const conversationId = api.conversationId;
-              prepared.set(messages[0], {
+              handoff.stamp(messages[0], {
                 taskId, record: observed.id, wire, attempt,
                 note: fact => noteTransportFact({ taskId, conversationId, record: observed.id, wire, attempt, fact }),
               });
@@ -510,6 +550,10 @@ export function installPromptEvidence(registry) {
     extension,
     /** Attach the open Harness (the evidence is committed through the session, as the cut's hook does). */
     attach(openHarness) { harness = openHarness; },
-    wrapTransport,
+    /**
+     * The transport adapter for this installation, owned by this installation's own hand-off: another installation's
+     * ticket is neither taken nor overwritten here.
+     */
+    wrapTransport: (models, options) => wrapTransport(models, handoff, options),
   };
 }

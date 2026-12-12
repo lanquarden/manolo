@@ -16,6 +16,7 @@ claimed here.
 | Transport adapter on the Harness `Models`, and the provider entry | [`src/model-retry.mjs`](../src/model-retry.mjs) |
 | The cut's own refusal mark, asked rather than re-decided | [`src/conversation-context-extension.mjs`](../src/conversation-context-extension.mjs) |
 | Behaviour tests over a real Harness and synthetic providers | [`test/prompt-evidence.test.mjs`](../test/prompt-evidence.test.mjs) |
+| The fail-closed hand-off, driven with a synthetic hook API, transport and provider entry | [`test/prompt-evidence.test.mjs`](../test/prompt-evidence.test.mjs) |
 
 The bounds are named in the [limit inventory](../scripts/limit-inventory.data.mjs) as classified limits: eight
 compositions and thirty-two links per Conversation, eight attempts per generation.
@@ -64,6 +65,9 @@ The design exists because the obvious binding is unsafe. Pi reuses one leading m
 Conversation, so keying evidence on message identity would be last-writer-wins; two identical requests in flight, a
 retry, a compaction and a shared leading message would all be confusable. So:
 
+- the hand-off is **owned by one installation**: each `installPromptEvidence()` call has its own state, so a second
+  installation in the same process — another harness, another pod — can neither take nor overwrite its ticket. A leading
+  object shared across installations therefore carries no fact from one harness to another;
 - nothing is looked up by content or by message identity at the provider, and the A-to-adapter channel is one-shot and
   deleted on take, bound to the request's own composition and pin;
 - a request that does not match — a rewrite by a hook installed after the preparation hook, another conversation's
@@ -75,6 +79,27 @@ retry, a compaction and a shared leading message would all be confusable. So:
 
 The document holds digests, attempt numbers and timestamps: no prompt or section text, no tool name or description, no
 workspace path, no provider payload or error message, no credential.
+
+### The fail-closed rule for one leading object
+
+The pod never interleaves two preparations on one leading message: a preparation is followed by that request's transport
+before the next attempt is prepared, so the slot is empty when the next attempt writes. A duplicate — a live ticket still
+present when another preparation writes — means two attempts share one leading object, and the transport cannot tell
+which preparation a take belongs to. It cannot be told from the composition either, which can be identical: an attempt
+whose dispatch is still in flight and a retry that has not been sent are the same bytes and the same pin.
+
+So a duplicate **poisons the leading object for its lifetime**. The live ticket is dropped, no later preparation writes
+one, and no take names a fact: every attempt bound to that object reads `unmeasured` until the Conversation composes a
+different leading message. Naming the second attempt for the first attempt's dispatch would be a false claim of exactly
+the kind this evidence exists to prevent, so the ambiguity is recorded as nothing at all.
+
+Copying or replacing the leading message is deliberately not an option: `src/conversation-context-extension.mjs` keys its
+refusal mark on that object's identity (`refuses()`, `rejectionOf()`), so a copy would remove the mark and turn a refused
+preflight into a request that is actually sent. The hand-off observes; it never rewrites a request.
+
+The rule is proven with a synthetic hook API, transport and provider entry in `test/prompt-evidence.test.mjs` — the pod
+cannot produce the interleaving on purpose — and the same file keeps the real integration honest: a retry names both of
+its attempts on one link, and a tool round names one attempt per generation.
 
 ## Reading it
 
