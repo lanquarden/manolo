@@ -9,3 +9,6 @@ coverage/
 
 # The codegraph index is built per checkout and regenerated on demand.
 .codegraph/
+
+# The local check log (scripts/check.mjs writes it when CI's RUNNER_TEMP is unset).
+.check/

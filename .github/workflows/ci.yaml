@@ -39,35 +39,22 @@ jobs:
           cache: true
       - name: Install
         run: npm ci
-      - name: Test
-        run: |
-          set -o pipefail
-          command -v "$CHROMIUM_BIN" > /dev/null || { echo "::error::CHROMIUM_BIN does not resolve ($CHROMIUM_BIN)"; exit 1; }
-          # `--test-timeout` fails a hung test (or after hook) after two minutes and names it, instead of leaving the job
-          # to its own timeout; a test that sets its own `timeout` keeps that one. `--test-force-exit` ends a file whose
-          # last test already reported but whose event loop is still held open, which is how a run once went silent after
-          # `ok 388` with no failure to show.
-          node --test --test-timeout=120000 --test-force-exit --test-reporter=tap | tee "$RUNNER_TEMP/tests.tap"
-          # The workspace tests skip themselves when they cannot start a browser, which is how a run looks green while
-          # nothing was rendered. The toolchain installs Chrome, so a skip is a failure here.
-          if grep -qE '# SKIP.*chromium unavailable' "$RUNNER_TEMP/tests.tap"; then
-            echo "::error::A workspace test skipped although Chrome is installed."
-            exit 1
-          fi
-
-      - name: Install Next.js workspace dependencies
+      - name: Install the Next.js workspace dependencies
         run: npm --prefix web ci
-      - name: Lint the Next.js workspace
-        run: npm --prefix web run lint
-      - name: Type-check the Next.js workspace
+      # One list, the same one `npm run check` runs locally. The suite step keeps the two guards this job has always had:
+      # it fails when CHROMIUM_BIN does not resolve, and it fails when a workspace test skips itself with "chromium
+      # unavailable" although Chrome is installed - a run that renders nothing must not read green. `--strict` also makes a
+      # step skipped for a missing prerequisite a failure, so the list cannot pass by verifying less than it claims.
+      - name: Run the check list
         env:
           NEXT_TELEMETRY_DISABLED: '1'
-        run: npm --prefix web run typecheck
+        run: npm run check -- --strict
+
+      # The export `npm run check` just built is the one the browser cases drive, so it is not rebuilt here.
       - name: Test the Next.js static export through the relay
         env:
           NEXT_TELEMETRY_DISABLED: '1'
         run: |
-          npm --prefix web run build
           MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test --test-timeout=120000 test/next-workspace.test.mjs
           # The Tasks hierarchy and the report card: the loaded children nested under the parent the page verifies, a
           # keyboard-operable disclosure whose choice survives a refresh, the ancestor and "parent not in this view" paths a

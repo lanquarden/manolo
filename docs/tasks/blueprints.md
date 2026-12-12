@@ -75,7 +75,7 @@ $MANOLO_DATA_DIR/blueprints/
   meta/<revision>.json     where the revision came from, and when
 ```
 
-The store is the same machinery as the [global context](global-context.md) store, never a second one: one complete
+The store is the same machinery as the [global context](../global-context.md) store, never a second one: one complete
 revision written to a temporary directory and renamed, a pointer beside the revisions, optimistic concurrency against the
 revision the editor read, and retained revisions with the same per-file and per-bundle caps — 64 KiB per file, 256 KiB per
 bundle and 128 retained revisions. The file count is the closed manifest's own: 193 files, because at most 24 Blueprints may

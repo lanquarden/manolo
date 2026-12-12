@@ -36,13 +36,18 @@ a model profile, or a repository.
 
 ## Lifecycle
 
+This is the agreed lifecycle, written once so the shipped parts read in context. The path this build runs is
+[What ships](#what-ships); everything a bullet describes that is not in that table is listed under [Deferred](#deferred).
+
 - Web chat and messaging talk to an Orchestrator. It creates and looks up Tasks in a durable ledger rather than inferring
   state from the transcript. Every delegation creates a Task; casual chat need not. The originating conversation is a
   notification destination, not the execution owner.
 - Creation pins the blueprint revision and queues the Task. “Run now” is eligibility now, not a second dispatch route. A
-  future not-before time and unresolved dependencies can each keep a Task from being eligible. A dependent Task normally
-  requires upstream success; an explicit **any terminal outcome** dependency also accepts failure or cancellation.
-  Waiting for input is never a terminal outcome.
+  future not-before time keeps a Task from being eligible in this build. **Dependencies between Tasks are designed, not
+  shipped** - they are under [Deferred](#deferred), and the ledger has no dependency column. An earlier design note
+  recorded an unresolved dependency keeping a Task from being eligible, a dependent Task normally requiring upstream
+  success, and an explicit **any terminal outcome** dependency also accepting failure or cancellation. That is history,
+  not a commitment in this build. Waiting for input is never a terminal outcome.
 - One parent Task may hold **two** children that are queued or running at once (`MAX_ACTIVE_CHILDREN` in
   [`src/task-store.mjs`](../../src/task-store.mjs), settable once per store as `openTaskStore(db, { maxActiveChildren })`).
   The create past the cap is refused with `fan_out_cap`, inside the transaction that would have written the row, and
@@ -77,24 +82,27 @@ a model profile, or a repository.
 
 ## What ships
 
-One durable path, end to end, for flagged web conversations. Everything below is implemented and covered by
-[`test/task-flow.test.mjs`](../../test/task-flow.test.mjs) and [`test/web-tasks.test.mjs`](../../test/web-tasks.test.mjs).
+One durable path, end to end, for flagged web conversations. Every row is implemented, every row names the test that
+asserts it, and `node scripts/check-docs.mjs` (part of `npm run check`) fails when a linked test or implementation file is
+missing, when a line anchor points past the end of a file, or when none of a row's tests reach its implementation. Each
+shipped tool in the Orchestrator row below has its own named behavior test in the
+[shipped tool coverage](tools.md#shipped-tool-coverage) table, which the same check enforces.
 
-| Piece | Where |
-| --- | --- |
-| Task ledger, claim, Inbox items, progress, operation receipts, notice claims | [`src/task-store.mjs`](../../src/task-store.mjs) (the pod's own SQLite database) |
-| Orchestrator tools `create_task`, `list_tasks`, `get_task`, `cancel_task`, `steer_task` | [`src/task-tools.mjs`](../../src/task-tools.mjs#L66) |
-| Durable steer queue: `task_steers`, its boundaries, dedupe and supersede | [`src/task-store.mjs`](../../src/task-store.mjs), [`src/task-steer.mjs`](../../src/task-steer.mjs) |
-| Worker tools `report_progress`, `post_inbox` and the yield guard | [`src/task-tools.mjs`](../../src/task-tools.mjs#L230), [guard](../../src/task-tools.mjs#L276) |
-| One child execution per Task, parked on a signal, reattached after restart | [`dispatch`](../../src/task-tools.mjs), [`deliverResume`](../../src/task-tools.mjs) |
-| Scheduler loop, recovery order and lease renewal | [`src/task-loop.mjs`](../../src/task-loop.mjs) |
-| Notice selection, stamping and repair | [`src/task-notices.mjs`](../../src/task-notices.mjs) |
-| Task routes the relay proxies for the browser | [`src/relay.mjs`](../../src/relay.mjs), [`src/worker.mjs`](../../src/worker.mjs) |
-| Blueprint bundles, snapshot pinning, profiles, finish gate, Task worktrees | [`src/work-blueprints.mjs`](../../src/work-blueprints.mjs), [`src/task-tools.mjs`](../../src/task-tools.mjs), [`src/task-git.mjs`](../../src/task-git.mjs), [design](blueprints.md) |
-| GitHub operating policy and structured handoff validation | [`src/github-policy.mjs`](../../src/github-policy.mjs), [policy](github-policy.md) |
-| Tasks view: active tree, history filters, detail, chat notices | [`web/features/tasks/tasks-panel.tsx`](../../web/features/tasks/tasks-panel.tsx), [`web/components/chat.tsx`](../../web/components/chat.tsx) |
-| Inbox Markdown bodies, image references, and the scoped read | [`src/inbox-body.mjs`](../../src/inbox-body.mjs), [`web/features/inbox/inbox-body.tsx`](../../web/features/inbox/inbox-body.tsx), [authoring](tools.md#write-an-inbox-item) |
-| Quota circuit breaker: a profile in cooldown is skipped at admission, one probe at expiry, clamped on write and on read, and counted from the ledger | [`src/profile-health.mjs`](../../src/profile-health.mjs), [`src/model-retry.mjs`](../../src/model-retry.mjs), [the breaker](#a-profile-that-is-cooling-is-skipped-not-retried) |
+| Piece | Implementation | Test |
+| --- | --- | --- |
+| Task ledger, claim, Inbox items, progress, operation receipts, notice claims | [`src/task-store.mjs`](../../src/task-store.mjs) (the pod's own SQLite database) | [`test/task-flow.test.mjs`](../../test/task-flow.test.mjs), [`test/task-boundaries.test.mjs`](../../test/task-boundaries.test.mjs) |
+| Orchestrator tools `create_task`, `list_tasks`, `get_task`, `cancel_task`, `steer_task` | [`src/task-tools.mjs`](../../src/task-tools.mjs#L66) | [`test/task-cancel-tool.test.mjs`](../../test/task-cancel-tool.test.mjs), [`test/steer-authority.test.mjs`](../../test/steer-authority.test.mjs), [`test/task-steer-pod.test.mjs`](../../test/task-steer-pod.test.mjs) |
+| Durable steer queue: `task_steers`, its boundaries, dedupe and supersede | [`src/task-store.mjs`](../../src/task-store.mjs), [`src/task-steer.mjs`](../../src/task-steer.mjs) | [`test/task-steer-store.test.mjs`](../../test/task-steer-store.test.mjs), [`test/task-steer-live.test.mjs`](../../test/task-steer-live.test.mjs) |
+| Worker tools `report_progress`, `post_inbox` and the yield guard | [`src/task-tools.mjs`](../../src/task-tools.mjs#L230), [guard](../../src/task-tools.mjs#L276) | [`test/inbox-authoring.test.mjs`](../../test/inbox-authoring.test.mjs), [`test/tool-guard.test.mjs`](../../test/tool-guard.test.mjs) |
+| One child execution per Task, parked on a signal, reattached after restart | [`dispatch`](../../src/task-tools.mjs), [`deliverResume`](../../src/task-tools.mjs) | [`test/task-invariants.test.mjs`](../../test/task-invariants.test.mjs), [`test/task-child-wait.test.mjs`](../../test/task-child-wait.test.mjs) |
+| Scheduler loop, recovery order and lease renewal | [`src/task-loop.mjs`](../../src/task-loop.mjs) | [`test/task-pod-wake-integration.test.mjs`](../../test/task-pod-wake-integration.test.mjs), [`test/task-crash-recovery.test.mjs`](../../test/task-crash-recovery.test.mjs) |
+| Notice selection, stamping and repair | [`src/task-notices.mjs`](../../src/task-notices.mjs) | [`test/turn-notices.test.mjs`](../../test/turn-notices.test.mjs) |
+| Task routes the relay proxies for the browser | [`src/relay.mjs`](../../src/relay.mjs), [`src/worker.mjs`](../../src/worker.mjs) | [`test/task-live-retry.test.mjs`](../../test/task-live-retry.test.mjs), [`test/task-update-receiver.test.mjs`](../../test/task-update-receiver.test.mjs) |
+| Blueprint bundles, snapshot pinning, profiles, finish gate, Task worktrees | [`src/work-blueprints.mjs`](../../src/work-blueprints.mjs), [`src/task-tools.mjs`](../../src/task-tools.mjs), [`src/task-git.mjs`](../../src/task-git.mjs), [design](blueprints.md) | [`test/blueprint-bundles.test.mjs`](../../test/blueprint-bundles.test.mjs), [`test/task-git.test.mjs`](../../test/task-git.test.mjs) |
+| GitHub operating policy and structured handoff validation | [`src/github-policy.mjs`](../../src/github-policy.mjs), [policy](github-policy.md) | [`test/github-policy.test.mjs`](../../test/github-policy.test.mjs) |
+| Tasks view: active tree, history filters, detail, chat notices | [`web/features/tasks/tasks-panel.tsx`](../../web/features/tasks/tasks-panel.tsx), [`web/components/chat.tsx`](../../web/components/chat.tsx) | [`test/tasks-hierarchy-browser.test.mjs`](../../test/tasks-hierarchy-browser.test.mjs), [`test/tasks-hierarchy-projection.test.mjs`](../../test/tasks-hierarchy-projection.test.mjs) |
+| Inbox Markdown bodies, image references, and the scoped read | [`src/inbox-body.mjs`](../../src/inbox-body.mjs), [`web/features/inbox/inbox-body.tsx`](../../web/features/inbox/inbox-body.tsx), [authoring](tools.md#write-an-inbox-item) | [`test/inbox-body.test.mjs`](../../test/inbox-body.test.mjs), [`test/inbox-body-relay.test.mjs`](../../test/inbox-body-relay.test.mjs) |
+| Quota circuit breaker: a profile in cooldown is skipped at admission, one probe at expiry, clamped on write and on read, and counted from the ledger | [`src/profile-health.mjs`](../../src/profile-health.mjs), [`src/model-retry.mjs`](../../src/model-retry.mjs), [the breaker](#a-profile-that-is-cooling-is-skipped-not-retried) | [`test/task-profile-cooldown.test.mjs`](../../test/task-profile-cooldown.test.mjs), [`test/model-retry.test.mjs`](../../test/model-retry.test.mjs) |
 
 ### Flow, as implemented
 
@@ -416,7 +424,7 @@ Not implemented in this slice, and not implied by the UI:
 - Automated pull-request creation, merge, or deployment. A requested pull request needs structured URL/commit evidence;
   this slice does not publish or live-verify the GitHub write. Review Tasks bind the exact handed-off commit and base.
   Merging is instruction-level only: the trusted
-  [GitHub policy](tasks/github-policy.md#merging-a-tasks-own-pull-request) lets a first-party implementation Task
+  [GitHub policy](github-policy.md#merging-a-tasks-own-pull-request) lets a first-party implementation Task
   squash-merge its own green, head-pinned pull request; no app code watches CI, merges, or verifies the merge.
 - Security isolation between Tasks. A worktree and a scratch directory are working arrangements; `bash` is not a
   sandbox and can use the pod's binaries and credentials.
@@ -469,5 +477,6 @@ installed elsewhere):
 | Task outcome reaches the conversation without model polling | **Shipped** as one native `manolo.task-update` steer into the originating Conversation, admitted by the pod's own outbox and receipted against the Pi submission; Inbox questions and reports stay one-shot notices in the next orchestrator turn. | [`taskUpdate`](../../src/worker.mjs#L660), [`pumpConversationOutcomes`](../../src/task-loop.mjs#L113), [`pendingNotices`](../../src/task-store.mjs#L1566) |
 | The owner or a parent Task redirects a non-terminal Task | **Shipped.** `steer_task` writes one durable `task_steers` row (monotonic per-Task sequence, dedupe, owner-outranks-parent ordering) and the text reaches the Task at a safe boundary: an input admitted with `whenBusy: 'steer'` into its live run, or the next fresh turn (start, wake, continuation, corrective). One row has one carrier: a turn reserves what it composes, so a steer is never both delivered live and re-injected into the run it starts, and `applied` is written once. A steer cannot change tools, repository, Blueprint, model, budget or merge/deploy authority, never answers an Inbox item, and expires with a stated count if the Task ends first. | [`src/task-tools.mjs`](../../src/task-tools.mjs), [`src/task-steer.mjs`](../../src/task-steer.mjs), [`task_steers`](../../src/task-store.mjs), [tests](../../test/task-steer-pod.test.mjs) |
 
-`npm test` passes on this checkout, including the fixture relay/worker flow, the ledger unit test, and the Chromium
-Tasks view test.
+`npm run check` passes on this checkout: the documentation check above, the fixture relay/worker flow, the ledger unit
+test, and the Chromium Tasks view test. Its `tests` step is the same `node --test` run CI makes, with the same timeout,
+force-exit and browser-skip guard.

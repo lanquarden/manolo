@@ -30,15 +30,25 @@ the `Secure` cookie attribute for plain HTTP on loopback. Use the
 ## Run tests
 
 ```sh
-mise exec -- npm test
+mise exec -- npm run check
 ```
 
-[`mise.toml`](../mise.toml) pins Node 24 and the Chrome headless shell used
-by the workspace tests. `mise exec` puts both on the path and sets
-`CHROMIUM_BIN`; without Chrome the workspace tests may skip.
+`npm run check` is the one list, and the
+[CI workflow](../.github/workflows/ci.yaml) runs the same command. It covers
+the documentation index (`scripts/check-docs.mjs`), the whole suite, and the
+Next.js workspace's lint, typecheck and static export. `--list` prints the
+steps, `--only docs,tests` runs a subset, and `--strict` - what CI uses - fails
+a step that was skipped for a missing prerequisite. A failing step does not
+cancel the rest, so one run reports every failure it can reach.
+
+`npm test` runs the suite alone, which is what to use while iterating on one
+test file. [`mise.toml`](../mise.toml) pins Node 24 and the Chrome headless
+shell the workspace tests drive. `mise exec` puts both on the path and sets
+`CHROMIUM_BIN`; without Chrome those cases skip, which `npm run check`
+reports and CI treats as a failure.
 Integration tests use a local fake Telegram API and restart real processes
 against their SQLite stores.
 
-The [CI workflow](../.github/workflows/ci.yaml) runs **Tests** on PRs before
-building the unsigned workspace preview. Backend image builds run separately;
+The [CI workflow](../.github/workflows/ci.yaml) runs the check list on PRs
+before building the unsigned workspace preview. Backend image builds run separately;
 ordinary pushes to `main` skip the build when image inputs haven't changed.
