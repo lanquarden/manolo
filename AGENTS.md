@@ -4,7 +4,8 @@ Manolo is a self-hosted agent workspace. A **relay** authenticates owners and ro
 Discord DMs; each personal agent runs in its own Pi Durable **worker**, which owns its conversations, Task ledger, Inbox
 and workspace on its own volume. [README.md](README.md) is the overview, [docs/README.md](docs/README.md) is the one
 documentation index, and [GLOSSARY.md](GLOSSARY.md) fixes the words: Task, Execution, Blueprint, Steer, Inbox item,
-Board projection. Use the glossary's words in code, comments, documents and commit messages.
+Board projection. Before changing how these compose, read the [primitives catalog](primitives/README.md).
+For shared work, check the [migration gates](docs/board-migration.md) before moving authority.
 
 ## Verify with one command
 
@@ -75,7 +76,7 @@ The checks prove shape, not judgement. These hold by reasoning and review:
 folder README or this file. Add a section entry when you add a page, and open the page you are editing to check its
 neighbours still make sense.
 
-- Every page under `docs/` and `pilots/` must be reachable from the index, directly or through the guide that owns it -
+- Every page under `docs/`, `primitives/` and `pilots/` must be reachable from the index, directly or through the guide that owns it -
   `docs/tasks/README.md` lists `docs/tasks/*.md`.
 - Sections carry the status: "Use Manolo", "Deploy and configure" and "Develop and maintain" describe behaviour that
   ships; "Design records and history" never does.

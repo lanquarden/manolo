@@ -1,0 +1,333 @@
+# Board migration: ownership, gates and rollback
+
+**Status:** ownership and migration record for [#94](https://github.com/lanquarden/manolo/issues/94). It describes what
+runs today at `b8f8be4` and the fetched cluster desired state, and it names what must be true before
+each boundary moves. Nothing here is deployed by this document: Phase 1 requires no infrastructure change.
+
+It supersedes the topology in #94's early comments. That text proposed a Board protocol inside each worker, then a local
+Board per worker as well. Neither is the model. One person has one agent pod and one private local work view; shared
+coordination uses the upstream backend ([#101](https://github.com/lanquarden/manolo/issues/101)). A specialized
+Blueprint is not another agent, and a private queue does not need a service beside it.
+
+## How to read this
+
+Every fact has one authority. A second copy is allowed only in one of these three shapes, and none may be read back as
+truth:
+
+| Shape | What it is | Example |
+| --- | --- | --- |
+| **Projection** | Derived, one-way, rebuildable. Losing it changes no decision. | The #89 Board task-event mirror; a dashboard view. |
+| **Receipt** | Proof one exact effect happened, keyed by the operation, never by caller text. | `task_operations`, `task_parent_receipts`, `task_conversation_receipts`. |
+| **Local journal** | A queue only this pod drains, holding intent until the effect commits. | `task_board_outbox`; the Inbox continuation intent. |
+
+Anything else that is writable and holds the same fact is duplicate state, and the rule is that it is removed rather than
+reconciled.
+
+Labels used below:
+
+- **shipped** — code at `b8f8be4` does this, with the named test.
+- **deployment** — configured in the fetched cluster desired state; not verified against a live cluster.
+- **proposed** — an issue's target; not implemented.
+
+## Today, in one paragraph
+
+The pod's SQLite Task ledger is the only owner of Task state (`src/task-store.mjs`); the local scheduler claims eligible
+rows (`src/task-loop.mjs`); the relay authenticates and signs admission (`src/authority.mjs`), and workers verify it.
+Since #89 one worker can also post each Task lifecycle transition to a self-hosted `@vercel/board@0.75.0` service on its
+local SQLite backend. That mirror is **one-way, advisory and off by default**: it sends `{taskId, status, updatedAt}`,
+never reads the Board, and no scheduler step waits on it ([projection](../docs/board-projection.md)). In the fetched
+desired state it is enabled on one worker for one owner, posting to a cluster-local service address; each accepted event
+becomes an **ordinary post**, not a Board task, in a fixed activity channel, attributed to the board's own client actor rather than to a person.
+
+That service is the evaluation target for shared coordination. It is not yet a coordination backend. Its only
+cluster-reachable routes are health and the ingestion endpoint; the board API is bound to loopback for an operator's
+inspector, and Manolo has no read path to it at all. Its write path is one bearer token with no principal, so a Board
+principal, a profile and a grant policy do not exist there yet. It runs one replica on one read-write volume, with no
+backup, so availability and history are deployment work rather than application work.
+
+## Ownership matrix
+
+| Concern | Today's owner | Target owner | Migration condition | Replacement test | Rollback |
+| --- | --- | --- | --- | --- | --- |
+| Identity, transport admission, private Conversation, branch | **shipped:** the relay asserts the owner and mints a signed admission for a turn submission; the worker verifies the admission for writes and checks the asserted owner against its configured set for reads, which carry no signature; Task child dispatch is local; conversations and their traces live on the pod volume. | Personal worker with relay-verified identity. Board membership is never private-context access. | A Board actor must be derived from the relay-verified principal at the proxy. No shared board token may assert an owner. | A joined Board member cannot read another owner's conversation or trace; a request naming a foreign owner or agent is refused (`test/worker-turn-owner.test.mjs`, `test/admission-authority.test.mjs`). | None to roll back: identity does not change. Revert the proxy's actor derivation. |
+| Blueprint revision, model profile, tools and workspace | **shipped:** creation pins a self-contained snapshot into the ledger row, tagged with the recipe's own revision; a profile and a repository binding are pinned only when the recipe names them, and a bare or legacy Task has no snapshot. The child is admitted from that snapshot, never from the live bundle. | Worker pins the authorized recipe and verifies artifacts ([#98](https://github.com/lanquarden/manolo/issues/98)). A Board may display safe assignment metadata. No display may imply a Board view is fresher than the pod: the deployed recipe bundle is mounted without a content hash, so a recipe edit needs a worker restart. | #98 defines the display fields and their schema block. No Board field may select or repair a recipe. | Two workers with incompatible bundle versions: neither follows the other's tip; editing a label or a post after filing cannot change the pinned snapshot (`test/blueprint-pinning.test.mjs`, `test/task-blueprint-flow.test.mjs`, plus #98's tests). | Stop publishing metadata. Pins are in the ledger, so nothing else moves. |
+| Private work | **shipped:** the pod's ledger, behind the Task tools, UI routes and scheduler. | Local agent ledger behind the work interface. No second mandatory datastore. | None. A per-worker *local Board* was proposed and is rejected by #97 §3 and #94's body. | With the Board service absent, private work still queues, runs, parks and finishes (`test/board-projection.test.mjs` covers off-by-default; #101 adds the outage case). | None: no change is made. |
+| Shared task, thread, claim, dependency and hold | **deployment:** the Board holds advisory posts only; it has no task, claim or dependency that Manolo acts on. Manolo has no shared coordination record. | Upstream Board. Handles are `(board, task)`; local execution and operation IDs stay separate. | #98 display, #99 admission and #100 reconciliation pass; #101 pilots one private channel with two personal agents. | #101: file, claim, execute and publish one verified result; a contributor's reply leaves leadership unchanged; denied reads and writes fail closed. | The Board stays advisory; no Manolo writer is enabled. |
+| Eligibility, capacity, admission and execution | **shipped:** the local scheduler claims one eligible row at a time; a parent may hold two active children (`MAX_ACTIVE_CHILDREN`); a profile in cooldown is skipped at admission. | The Board exposes ready work; the worker decides whether it may run ([#99](https://github.com/lanquarden/manolo/issues/99)). A lead claim is not an execution credential. | #99 lands one admission policy across private work and joined Boards; #100 fences recovery. | A plan larger than capacity creates no runnable execution per entry; concurrent claims and restarts keep the configured bound; a Board claim alone admits nothing (`test/task-fanout-cap.test.mjs`, `test/task-profile-cooldown.test.mjs`, plus #99's tests). | Keep the local claim path; stop reading the Board's ready list. |
+| Approval and decision evidence | **shipped:** two records, two owners. A Task item (`task_inbox_items`) records one answer, closes and resumes the same Task; a Conversation question (`inbox_questions`) records an answer plus a continuation intent. Both return the same receipt to an identical retry and refuse a conflicting one; a Task answer that would exceed the fan-out cap is refused before the item closes, so nothing is saved. | Manolo ([#92](https://github.com/lanquarden/manolo/issues/92)). The Board reflects the resulting hold or release. | #92 defines the typed offer and the authenticated answer; the Board only mirrors state. | Two responders to one pending offer: one outcome wins, the other is rejected and visible; a Board schema block or an unblock is not consent (`test/inbox-store.test.mjs`, `test/inbox-questions.test.mjs`, plus #92's tests). | Fall back to the Inbox question v1; the receipt already holds the answer. |
+| Finish, review and publication | **shipped:** `finish` validates a clean worktree and, when `HEAD` moved, the exact commit on the handoff remote with `ls-remote`; an unchanged worktree finishes without a handoff, and a legacy row with no recorded workspace keeps its old protocol. A refused `finish` is correctable. Review binds `(source Task, commit)` and a closed verdict set, refusing only against a review that is done; the base lives in the snapshot, not a column. Publication and merge stay owner actions, including the GitHub policy's one standing merge exception. | The worker verifies exact output. The Board records the permitted outcome. Acknowledged effects are reconciled ([#100](https://github.com/lanquarden/manolo/issues/100)). | #100 covers the lost-acknowledgement boundaries; the Board's completion is a record, not the verification. | Lose the acknowledgement after a verified finish or after delivery, then repair: no second effect and no duplicate summary (`test/github-policy.test.mjs`, `test/task-review-dedupe.test.mjs`, plus #100's fault-injection tests). | The ledger receipt remains the proof; the Board row is re-posted or dropped. |
+| Notices, delivery and parent wakes | **shipped:** lineage-partitioned notices selected per submission, one frozen wake sequence per child wait, and a root outcome delivered as one native rewrite with a submission-named receipt. | A Board Inbox may replace discovery. Exact-submission receipts stay until a proven replacement exists. Plan edges replace routine orchestration, not judgment ([#95](https://github.com/lanquarden/manolo/issues/95), [#102](https://github.com/lanquarden/manolo/issues/102)). | #95/#102 demonstrate parity on the #97 benchmark: no model turn merely to advance an edge, no lost or duplicated outcome. | Restart with an undelivered outcome and a pending parent event: no loss, no duplicate, one wake. A Board read is not accepted as consumption (`test/task-notice-partition.test.mjs`, `test/task-wait-wiring.test.mjs`, `test/task-update-receiver.test.mjs`). | Keep notices and wakes; they are unchanged until their gate passes. |
+| Inspection | **shipped:** worker routes assemble views from the original records, scoped to the relay-assigned agent and owner; workspace events invalidate them. | Authorized read models over original evidence ([#104](https://github.com/lanquarden/manolo/issues/104)). Not another writable coordination store. | #104 defines plan, edge and blocking views; all reads over the original records. | A contributor with shared-task visibility cannot follow a link into another owner's private history (`test/web-workspace-records.test.mjs`, `test/activity-surfaces.test.mjs`, plus #104's tests). | Current views stay; disable the new read. |
+
+## Shared coordination, local execution, local-only obligations
+
+The matrix above mixes three kinds of fact. Keep them apart when deciding where a row belongs:
+
+| Kind | Facts | Where it must live |
+| --- | --- | --- |
+| **Shared coordination** | Shared task and thread; who leads (claim); what a task needs; a hold for a person; a permitted outcome once verified. | Upstream Board, because another person's agent must act on it. |
+| **Local execution** | Admission, capacity, the admitted Pi submission, workspace, artifacts, abort debt, recovery. | The pod, because only this worker can honour it. |
+| **Local-only obligations** | Notice delivery, Conversation outcome, operation receipts, profile cooldown, fan-out cap, context cut, credentials and token custody. | The pod, in the ledger or the process that owns them. |
+
+Two consequences follow, and #100 tests both:
+
+- A Board cursor proves a read, not that Pi consumed an update. Delivery evidence is the submission-named receipt.
+- A Board claim grants leadership over the coordination record. It never admits a submission into another agent's
+  conversation, and it never resumes that agent's parked local session.
+
+## Facts and their one authority
+
+| Fact | One authority | Copies, and what they are | Never |
+| --- | --- | --- | --- |
+| Task identity, status, execution identity, lease, abort debt | `task_ledger` (`src/task-store.mjs`) | Board post `{taskId, status, updatedAt}` — a projection, never read; Tasks view rows — read model. | A second row that can settle a Task. |
+| Current admitted Pi submission | `task_ledger.admitted_submission_id`, with the execution identity stable across resubmissions | Receipts naming that submission — proof of consumption; a null submission is a deferral. | A Board message, a label or a cursor. |
+| Blueprint revision, profile, repository binding | Pinned snapshot in the ledger row | GitOps bundle and local revision store — source bytes, not a second pin. | A Board assignment field or an editable label. |
+| Task Inbox item and its answer | `task_inbox_items` plus the ledger receipt and the queued resume | The notice line and the owner's Inbox view — derived. | A Board reply, or a Conversation question, inferred as the Task's answer. |
+| Conversation question and its answer | `inbox_questions` with its receipt and continuation intent | The admitted turn it continues — derived. | Treating a Conversation answer as a Task resume. |
+| Notice and outcome delivery | `task_events` / receipt rows bound to one submission | The notice line rendered in chat — derived. | A delivery marked done from a Board read. |
+| Board shared task, claim, hold, dependency | The Board, once adopted | Manolo holds the `(board, task)` handle and its own operation IDs — links, not copies. | A local writable mirror of Board state. |
+| Board profile / actor | The Board, from the verified principal | The Blueprint's display metadata — derived. | A Manolo label claiming Board leadership. |
+| Approval evidence | Manolo decision path (#92) | Board hold/release — a reflection. | Board discussion as consent. |
+| Model quota and availability | The proxy, plus per-profile cooldown in the ledger | Availability display — derived. | Board readiness as availability. |
+
+## Coordination rules to preserve
+
+These are the rules a Board-driven path must reproduce. Each names what exists today and what the replacement has to
+prove. They are requirements on [#99](https://github.com/lanquarden/manolo/issues/99),
+[#100](https://github.com/lanquarden/manolo/issues/100) and [#101](https://github.com/lanquarden/manolo/issues/101), not
+descriptions of shipped behavior.
+
+### Success-only dependencies first
+
+Today, Manolo has **no** Task-to-Task dependency. Dependencies and triggers are
+[deferred](../docs/tasks/README.md#deferred), and the only eligibility clock a Task has is its not-before time.
+
+The upstream primitive that exists is success-only: a Board task that `needs` others stays `waiting`, a failed or
+cancelled prerequisite never readies it, and a task that needs an already-cancelled one is refused at creation. So the
+first migration step is a direct correspondence, and it is narrower than what Manolo tracked before: no "any terminal"
+edge, no dependency that releases on failure.
+
+Rules:
+
+- Begin with same-Board, success-only edges. General dependencies stay deferred in Manolo even where the Board can
+  express more.
+- Readiness is not admission: a ready Board task still passes #99's capacity and authorization checks.
+- A dependency is not a notification. The dependent becomes ready; Manolo's scheduler decides when to run it.
+- A completed review with a negative verdict is a successful execution that must still block integration; that gate
+  belongs to Manolo (#95), not to `needs`.
+
+### Claim renewal from granted expiry
+
+The Board claim is a lease, and the lease value that matters is the one granted, not the one requested.
+
+- A claim asks for a lease (upstream allows 30 s to 1 h, 15 minutes when omitted) and the board answers with its own cap
+  in `until`. A board may give less.
+- Renew from the granted expiry, well inside it, never from the requested duration.
+- After expiry, a renewal or a claim-bound write is refused (`claim_lost`), and nothing it says may settle the newer work
+  that followed.
+- Keep the claim generation and granted expiry beside the execution and submission, so a late write can be identified as
+  stale rather than merely old.
+
+Today's equivalent is the ledger's claim lease (`CLAIM_LEASE_MS`, renewed only for a submission Pi still holds), whose
+expiry is explicitly not evidence of death.
+
+### Stale-worker recovery
+
+A lease says who may change the coordination record. It does not say the Pi submission stopped.
+
+- On uncertainty, fence new effects and replacement admissions until the prior execution is reconciled against Pi's own
+  record.
+- A second claimant must never duplicate the run: the #100 fault-injection test disconnects one worker through lease
+  expiry while Pi is live and asserts the other claimant cannot start a second execution.
+- Reconnect and reconcile, including when ownership changed: the prior execution is settled or its outcome preserved,
+  and the new owner does not inherit an admitted submission it cannot name.
+- One execution identity may admit successive submissions across a restart; the current admission is the only one that
+  may settle, and a Board claim has no say in which submission that is.
+- Reuse the shipped fence: a settlement naming any submission other than the current one is refused, and an admission
+  that replaces a submission can never be settled by the one it replaces (`test/task-crash-recovery.test.mjs`,
+  `test/task-live-retry.test.mjs`).
+
+### Exact parked-session resume
+
+An Inbox park is the one waiting state that must never move to a different worker or a fresh child.
+
+- The park commits the item, the `waiting` transition and the released lease in one transaction. The resume names the
+  same Task and the same execution (`resume_item_id`).
+- A resume whose execution this pod no longer records fails with its reason; the answer stays on the item. The code
+  deliberately has no replacement child for Inbox input.
+- Claiming a parked task on another Board does not transfer the session. Route it back to the original worker or require
+  the explicit in-flight transfer ([#54](https://github.com/lanquarden/manolo/issues/54)).
+- A duplicate answer returns the recorded receipt; a conflicting one is refused.
+
+### No cross-agent admission by claim
+
+- A Board claim is leadership on the coordination record. It is not a credential to execute as another agent.
+- A contributor can reply in a thread without changing task state. An agent that must do work files or takes a separate
+  assignment.
+- Admission stays behind the worker's own signed-admission check and its owner set. A Board profile, a label or an
+  assignment field cannot widen it, and `x-board-can` can only narrow a caller, never widen it.
+- Assignment (`--for <profile>`) targets one of the task owner's own profiles; it sorts that owner's agents. It does not
+  hand work to another person's agent.
+
+## Identity: Board principal, Board profile, agent, Blueprint, model profile
+
+These are distinct things, and confusing them is how an editable label becomes an apparent permission. Verified against
+`@vercel/board@0.75.0`'s shipped documentation and the shipped board handle.
+
+| Term | What it is | Where it comes from | What it cannot do |
+| --- | --- | --- | --- |
+| **Principal** (Manolo) | One authenticated identity: browser owner, `device:`, `telegram:`, `discord:` (`src/principal.mjs`). | Relay config and relay verification. | Be spelled as another namespace, or read another principal's history. |
+| **Agent** | The personal worker pod serving one owner set, with its own ledger, conversations and workspace. | Deployment (`MANOLO_OWNERS`, worker token). | Serve an owner or principal it does not list; be replaced by a second pod for the same person. |
+| **Board principal** | Whoever holds the Board credential: `local:user:…`, `vercel:user:…`, `github:repo:…`, an OIDC `sub`. | The board verifies the token; it issues no credentials. | Be inferred from a profile header or an assignment field. |
+| **Board client handle** | A board's own in-process handle, which writes as `board:client[:profile]` with the board's full capability and, in the shipped deployment, no human principal. | That board's own configuration. | Be read as an authenticated person or as one agent's identity. #101 needs a principal→actor mapping before a shared board can attribute anything. |
+| **Board actor / profile** | An actor is the principal, or `principal+profile`. A profile is a named identity inside one principal — "claude via julian". | A request's `x-board-profile` / `--as`, which is the caller's word unless a sandbox policy pins it; assignment `--for` names one of the owner's profiles. | Be a different principal, an approver, or a grant of execution. Two profiles of one principal share its credential; each edits only its own writes. |
+| **Blueprint revision** | A pinned recipe: Markdown, tools, optional profile, optional repository. | The worker's bundle store, validated and pinned at creation. | Be a principal, an approver, or a second agent. It can narrow capabilities, never add authority. |
+| **Model profile** | A named provider, model and reasoning selection. | The worker's catalog, resolved and pinned by value. | Be substituted when unavailable; be a Board field or a Board profile. |
+
+Three consequences to check in #101 rather than assume:
+
+- A proxy holding the Board credential sets `x-board-can` and the board intersects it with the principal's own grants, so
+  it only narrows. A caller that holds its own credential gains nothing by sending it. This is the mechanism for "a proxy
+  may narrow, not impersonate".
+- A Board profile is asserted by the caller. It becomes binding only where the deployment pins it (a sandbox policy). So
+  display "requested profile" and "resolved revision" separately, and let the worker's pin — not the Board — decide what
+  ran ([#98](https://github.com/lanquarden/manolo/issues/98)).
+- A board's own handle is not a principal. The shipped service writes through its in-process handle, which reports itself
+  as `board:client` (with any profile as its suffix) and no human principal, and it can do everything on that board. That
+  is fine for an activity projection and is exactly what #101 must replace with an authenticated principal and a narrowed
+  proxy before a shared board can say who did anything.
+
+## Upstream capabilities: the actual conformance groups
+
+Use what the pinned board implements, and what its own conformance kit reports. An earlier comment in #94 proposed keeping
+`core`, `tasks`, `inbox`, `grants` and `schemas` and declining the rest with 501. That is wrong in both directions: the
+set a 501 may cover is narrower and differently shaped than "the rest", and it includes groups that comment kept.
+
+`@vercel/board@0.75.0` reports twelve groups. Its kit treats exactly these as optional — a board may keep none of one and
+answer 501, and the check is then recorded as `not kept here`:
+
+`search`, `schedules`, `tasks`, `inbox`, `typing`, `grants`, `schemas`, `attachments`.
+
+That set is the kit's own `OPTIONAL` constant, verified at 0.75.0 rather than inferred from its prose: the package's summary
+text names only some of those groups. The decision is made in the per-check catch, so a 501 skips the one check that raised
+it and the optional group's other checks still run; it is not a group-level switch.
+
+There is no general 501 exemption for `core`, `paging`, `watchers` or `sync`. Individual checks can still return a
+skip before the group-level handler sees an error. For example, the `core` newest-events poll treats 501
+`not_supported` as a skip. The kit also handles specific refusals such as `watchers_need_project` on registration
+and `unsupported_principal` on a grant. A blanket 501 for watchers or sync fails conformance. Inspect each check:
+`ok` means nothing failed, not that every capability was exercised.
+
+| Group | Generic 501 skip | What it exercises | Relevance to #94 / #101 |
+| --- | --- | --- | --- |
+| `core` | no | Discovery, IDs and cursors, replies and threads, edit/reaction/label versioning, cursor paging, events, tombstones, channels, actors, errors, who wrote what, profile naming. | The baseline every candidate board must pass. |
+| `paging` | no | Newest page and `older` walk, `before` with `after` refused. | Reading a busy shared channel. |
+| `search` | yes | Threads by text, label, author and prefix patterns. | Discovery of shared work; not a coordination primitive. |
+| `schedules` | yes | Schedule, list, cancel a reply; `noSync` honoured. | Not needed for the pilot; up to the board. |
+| `tasks` | yes | Task creation, idempotent client IDs, claim races, claim lease and renewal, `claim_lost`, success-only `needs`, cycles, batches with keys, `GET /tasks?needs=|for=`, readiness events, holds, profile assignment. | The whole shared-coordination candidate set. This is the group that decides whether #101 is possible. |
+| `inbox` | yes | Mentions and follows, unread/`unreadFrom`, task-assigned and task-ready items, snooze, paging, changes after a cursor. | The candidate replacement for notice discovery — never for delivery proof. |
+| `typing` | yes | Ephemeral typing entries per actor and thread. | No Manolo primitive depends on it. |
+| `grants` | yes | Channels and permissions, narrowing, refusal of grants past a caller, lockout protection. | The sharing policy. Test with a non-member and a narrowed proxy. |
+| `schemas` | yes | Registering a schema version and validating a posted block. | Where a typed decision block would live (#92); a block is still not consent. |
+| `attachments` | yes | Files posted and read back. | Not needed; keep private artifacts out of shared channels. |
+| `watchers` | no | Register, pull and ack for an integration. | Not needed for dispatch: a Board cursor proves a read, not consumption. |
+| `sync` | no | Two-way sync records and imports. | Not needed; avoid it for shared coordination until access is proven. |
+
+Some checks skip without any error because the run cannot exercise them. These are option and capability skips, and they
+are the ones that make a green report look stronger than it is:
+
+- no `withHeaders`, so the who-writes checks are not run: profile headers and avatars, who may edit whose messages, and
+  that `x-board-session` and `x-board-avatar` are ignored;
+- no `withCan`, so no caller is narrowed and every narrowing check is skipped: `x-board-can` refusal, claim by a
+  read-and-post caller, schema and watcher refusal, sync-record refusal;
+- no `principals` naming a viewer, an app, a project or a repository, so team-role caps, app grants, cross-team grants and
+  the project checks are skipped;
+- a handle whose profiles are principals of their own, as an in-process handle's are: profile-under-profile naming,
+  assignment to a profile, a profile's inbox apart from its principal's, and the actor-prefix reads are skipped;
+- a board the run owns: the lockout checks, since nothing locks it out;
+- pages without `older`, and a token that cannot post or sync in a channel.
+
+An isolated default run of the kit against `local()` on this revision, in memory and with no options, returns `ok: true`
+with 132 checks: 99 passed, 0 failed, 33 skipped. Per group (passed/skipped): `core` 28/9, `paging` 2/0, `search` 11/1,
+`schedules` 2/0, `tasks` 20/6, `inbox` 9/4, `typing` 5/1, `grants` 5/9, `schemas` 4/1, `attachments` 3/0, `watchers` 2/1,
+`sync` 8/1.
+
+What that run implies:
+
+- The local backend keeps every group. `sync` and `watchers` passed, so a default board is not restricted to the earlier
+  comment's allowlist, and no group was skipped wholesale (no 501 anywhere in the run).
+- All 33 skips are kit-option skips, not "not kept here". They cluster exactly where #101 needs proof: narrowing, header
+  and profile semantics, and profile-under-profile naming.
+- The 501 question is therefore per board, not per kit: the optional set is fixed, and a candidate board reports which
+  optional groups it keeps. That is a deployment property to record, not a protocol version to negotiate.
+- A run that wants to convert those skips must call the board over HTTP with `withHeaders` and `withCan` (a proxy-style
+  caller), name its `principals`, and use a board where profiles are not principals. Run it against an isolated scratch
+  board, one run at a time, because conformance writes.
+- Record per board: the package version, `url`, `ok`, the per-group passed/failed/skipped counts, and every skip's detail.
+  Never infer one board's support from another's report, and never read `ok` alone as "the protocol is proven".
+
+## Candidates for deletion and their gates
+
+This is the checklist [#106](https://github.com/lanquarden/manolo/issues/106) starts from. Nothing here is deleted by
+#94, and no candidate may be removed on the strength of a successful pilot alone.
+
+| Path | Guarantee it carries today | Replacement | Gate before removal | Rollback |
+| --- | --- | --- | --- | --- |
+| Board projection (#89): outbox, triggers, drain, snapshot | One operator can watch Task activity; ledger stays authoritative. | Board-native coordination events, or a retained read-only projection. | #101 pilot passes and the owner's inspection shows the same lifecycle without the mirror; a period with the projection disabled proves no decision depended on it. | Unset the three variables: startup removes the queue and triggers, and the Board is untouched. |
+| Notice selection, stamping and repair (`task-notices.mjs`, `task_notice_claims`) | An undelivered notice reaches the next Conversation turn exactly once, bound to a submission. | Board Inbox for discovery plus a submission-named receipt. | #95/#102 parity tests; no model turn per edge; restart with an undelivered outcome loses and duplicates nothing. | Keep the module; the ledger columns are additive. |
+| Child-wait and parent wake (`task-wait.mjs`, `task_child_waits`, `workflow_wake_seq`) | A parked parent wakes once for a pending child event, even after a lost acknowledgement. | Plan edges (#95) that need no wake; #102 for judgment. | #97 benchmark shows zero orchestration-only model turns and no stranded wait; legacy Orchestrator Tasks still supported while draining. | Re-arm waits; the frozen sequence is durable. |
+| Directed inter-agent Inbox edges (`relayConfig.inbox`, `send_inbox`) | Two configured agents can exchange notes, which both sides' owners can read, without starting a turn; none is configured in the fetched state, so the path is inert today. | Shared Board thread. | #101 proves audience boundaries and that a reply changes no state; no private message becomes visible to a wider audience. | Keep the edges configured; they are inert if unused. |
+| Orchestrator Tasks as the routine coordination path | A parent owns multi-step work, delegates and reads outcomes. | Declarative plans (#95) for known work, exception branches (#102) for judgment. | #97 five-implementation benchmark before and after; existing Orchestrator Tasks drain or migrate; no automatic re-drive of orphans is added. | Legacy rows stay readable; the tools stay available. |
+| Per-worker local Board (rejected proposal, never built) | Nothing. | The pod's ledger, behind the work interface. | Do not build it. | n/a. |
+| Any custom Board protocol or second scheduler | Nothing. | Upstream Board plus the local scheduler. | Do not build it. | n/a. |
+
+Retained deliberately, with the reason:
+
+- **Exact-submission receipts** until a Board cursor can prove Pi consumed an update (#100).
+- **Verified handoff and `finish` gating**, because a Board completion is a record, not a verification.
+- **Approval evidence** in Manolo (#92), because a Board discussion, schema block or unblock is not consent.
+- **Private workspace and traces**, because shared task visibility must not open another owner's execution detail.
+
+## Rollout and rollback
+
+The gates are sequential on the Board side and independent on the private side:
+
+1. **Read and coordinate only.** Board members write tasks and threads; Manolo files nothing and claims nothing. Private
+   work is unchanged, and the projection may stay on.
+2. **Pilot execution, one channel, two personal agents.** #98/#99/#100 pass first. Enable explicitly, with a single
+   writer per fact and no simultaneous writers: while Manolo writes Board tasks, nothing else may also write them.
+3. **Reconcile** every boundary in #100 before removing any receipt: filing → linking, claim → admission, verified
+   finish → publication, decision → unblock → resume, outcome → conversation delivery.
+
+Rollback is per boundary and requires no data migration:
+
+- **Projection:** unset `MANOLO_BOARD_TASK_URL`, `MANOLO_BOARD_TASK_TOKEN` and `MANOLO_BOARD_TASK_OWNER` together;
+  startup removes the outbox and triggers. Nothing on the Board is deleted.
+- **Board service:** one pinned package on one persistent volume. Roll back the package pin and restart; the SQLite
+  file, the activity history and the fixed author identity remain.
+- **Shared writers:** stop the Manolo writer first, then the reader. A Board outage must never stall private work, so the
+  private path may not depend on a successful Board call.
+- **Local state:** the ledger has no Board columns, and the pilot's handles and receipts are additive. Rolling back code
+  leaves rows a previous build ignores.
+
+Do not deploy an image digest or a chart change as part of #94. Any later step that does follows the
+[deployment guide](../docs/deployment.md) and the cluster repository's own render and digest-pinning instructions; its
+generated workload file is not edited by hand.
+
+## Unproven and open
+
+- No Board pilot has run. Claim races, profile assignment, narrowing, task assignment to an owner's profile and the
+  `tasks` group's readiness behavior are known from the pinned package's documentation and from conformance runs, not
+  from a shared deployment.
+- The cluster side is desired state. The board service, its credential, its network policy and the projection variables
+  are not verified against a live cluster here.
+- The board's own `tasks` capability has never been exercised through this deployment: its ingestion route accepts
+  ordinary posts only, and its board API is reachable only in-pod.
+- Whether upstream Board Inbox can replace notice *discovery* without also becoming a delivery proof is open until #100's
+  receipts are compared with a Board cursor in the pilot.
+- The deployed recipe bundle offers a review recipe that binds no repository, while review creation refuses to bind a
+  review without a repository binding; the operator instructions work around it with a repository recipe and a review
+  profile. That is a recipe-level gap for [#98](https://github.com/lanquarden/manolo/issues/98), not a protocol gap.
+- The worker's own shell already has broad cluster read access, so "a shared task's visibility never opens a private
+  trace" is enforced by the identity boundary in code, not by the deployment. A Board-driven dispatch must not become the
+  path that hands that shell a shared task.
