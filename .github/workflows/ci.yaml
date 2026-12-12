@@ -60,6 +60,12 @@ jobs:
           # keyboard-operable disclosure whose choice survives a refresh, the ancestor and "parent not in this view" paths a
           # filter can leave behind, and the Inbox deep link a report card carries - at 1280 and at 420.
           MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test --test-timeout=180000 test/tasks-hierarchy-browser.test.mjs
+          # The normal suite runs before the export exists. Exercise the live Execution pane and retained refusal
+          # redaction here, against the same built workspace as the navigation tests.
+          MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test --test-timeout=180000 --test-concurrency=2 \
+            test/activity-surfaces.test.mjs test/task-refusal-browser.test.mjs \
+            test/task-capacity-waiting-browser.test.mjs test/task-execution-health-browser.test.mjs \
+            test/task-execution-evidence-browser.test.mjs test/turn-evidence-browser.test.mjs
           # The built workspace opens a Markdown report from the real worker through the relay and records an anchored review.
           MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test --test-timeout=180000 test/inbox-body-relay.test.mjs
           # The Inbox's own polish, measured in a real browser against a real relay: the comment marker's hover, focus and
