@@ -189,6 +189,16 @@ async function waitFor(run, check, label, tries = 200) {
   assert.fail(`the page never reached ${label}; last state: ${JSON.stringify(last).slice(0, 2000)}`);
 }
 
+// Open a tab of the shell. The export is a static page, so the tab is in the DOM before the code that answers a press on it
+// has run, and a press dispatched inside that window is dropped by the browser: the tab keeps `aria-selected="false"` and no
+// panel renders. `[data-testid="next-workspace-ready"]` is written by an effect after the shell's own session read, which
+// cannot happen before hydration attached the handlers; every other built-export test waits for it before pressing
+// anything, and this is the same wait - not a retry of the press and not a longer one.
+async function openTab(run, id) {
+  await until(run, `Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the interactive workspace shell');
+  await run(`document.querySelector('#${id}-tab').click()`);
+}
+
 // A real key press, dispatched to the focused element by the browser rather than simulated in page script.
 async function press(command, key) {
   const codes = { Enter: 13, ' ': 32, Tab: 9 };
@@ -234,8 +244,7 @@ test('the built inventory lists every Blueprint, expands by keyboard and never o
   await command('Network.setExtraHTTPHeaders', { headers: basic });
   await command('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
   await command('Page.navigate', { url: `${base}/` });
-  await until(run, 'document.querySelector("#capabilities-tab")', 'the workspace shell');
-  await run(`document.querySelector('#capabilities-tab').click()`);
+  await openTab(run, 'capabilities');
 
   // ---- The list: one row per Blueprint, conversation first, then the Task catalog.
   const wide = await waitFor(run, (seen) => seen.loaded && seen.rows.length === 5, 'the Blueprint inventory');
@@ -410,8 +419,7 @@ test('the Global context editor still saves, restores, discards and reports a co
   const { command, run } = await workspaceChromium(t);
   await command('Network.setExtraHTTPHeaders', { headers: basic });
   await command('Page.navigate', { url: `${base}/` });
-  await until(run, 'document.querySelector("#capabilities-tab")', 'the workspace shell');
-  await run(`document.querySelector('#capabilities-tab').click()`);
+  await openTab(run, 'capabilities');
   const shown = await waitFor(run, (seen) => seen.loaded && seen.global.text !== null, 'the Global context editor');
   assert.match(shown.global.note, new RegExp(`Revision ${saved.revision}`));
   assert.equal(shown.global.saveDisabled, true, 'nothing to save until the draft changes');
