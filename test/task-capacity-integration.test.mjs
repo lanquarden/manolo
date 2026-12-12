@@ -12,9 +12,9 @@ import { fileURLToPath } from 'node:url';
 import { openTaskStore } from '../src/task-store.mjs';
 import { turnHeaders, workerEnv } from '../fixtures/admission.mjs';
 
-// #99 end to end, on the real pod: the deployed `src/worker.mjs` in fixture mode, its real Pi Durable store on a file, and
-// the real Task ledger the scheduler claims from. Nothing here is the ledger-only capacity fixture any more - the bound is
-// read from `MANOLO_TASK_SLOTS`, the scheduler is the worker's own `createTaskLoop`, and every execution is a real Pi
+// #99 end to end, on a local fixture worker: `src/worker.mjs` in fixture mode, its real Pi Durable store on a file, and the
+// real Task ledger the scheduler claims from. Nothing here is the ledger-only capacity fixture any more - the bound is read
+// from `MANOLO_TASK_SLOTS`, the scheduler is the worker's own `createTaskLoop`, and every execution is a real Pi
 // submission.
 //
 // What the test proves, in the order the issue states it:
@@ -27,9 +27,10 @@ import { turnHeaders, workerEnv } from '../fixtures/admission.mjs';
 //
 // A gate file and a real park make the ordering a fact instead of a race, so no assertion depends on a wall time: the held
 // Task blocks inside its first model call until a gate file exists, and the parking Task posts its question through the
-// real `post_inbox` tool, which releases its slot while the owner decides. A durable trigger records the running count at
-// every queued -> running transition, so "the bound admitted one at a time" is read from the ledger's own history rather
-// than sampled by a poll.
+// real `post_inbox` tool, which releases its slot while the owner decides. A durable trigger records what each claim saw -
+// the running count and the reservation count at the transition itself - so "the bound admitted one at a time" is read
+// from the ledger's own history rather than sampled by a poll. The test never asserts that the worker is momentarily
+// empty: between a park and the next tick it may legitimately claim again, and that is correctness, not a race.
 
 const workerPath = fileURLToPath(new URL('../src/worker.mjs', import.meta.url));
 const token = 'fixture-task-capacity-token';
@@ -134,30 +135,35 @@ test('the private Task slot bounds work while a newer Conversation turn is serve
   }));
 
   // Three Tasks, filed whole before the worker starts, in the order the issue describes: one that parks on a person, one
-  // held inside its own model call, and one that has to wait behind the bound. `observed_claims` is the ledger's own record
-  // of how many rows were running at each queued -> running transition, written by SQLite inside the worker's transaction.
+  // held inside its own model call, and one that has to wait behind the bound. Their not-before times are distinct and in
+  // the past, so the claim order is the explicit one below even if all three were eligible at the same instant, rather than
+  // an accident of insertion order. `observed_claims` is the ledger's own record of what each queued -> running transition
+  // saw: how many rows were running and how many held a reservation, written by SQLite inside the claim's transaction.
+  const filedAt = Date.now() - 60_000;
   const setup = openTaskStore(new DatabaseSync(join(dir, 'harness.sqlite')));
   const created = {};
   try {
-    setup.db.exec(`CREATE TABLE observed_claims (running INTEGER);
+    setup.db.exec(`CREATE TABLE observed_claims (running INTEGER, reserved INTEGER);
       CREATE TRIGGER observe_claim AFTER UPDATE OF status ON task_ledger
       WHEN NEW.status='running' AND OLD.status='queued' BEGIN
-        INSERT INTO observed_claims SELECT count(*) FROM task_ledger WHERE status='running';
+        INSERT INTO observed_claims (running, reserved) VALUES (
+          (SELECT count(*) FROM task_ledger WHERE status='running'),
+          (SELECT count(*) FROM task_ledger WHERE slot_held=1));
       END`);
     created.parked = setup.create({
       key: 'create-parked', owner, agent: agentId, scope, originTurnId: 'turn-origin',
       title: 'Asks the owner', input: `Ask one question before continuing.\nfixture-tool-script:${scriptPath}`,
-      now: Date.now(),
+      now: filedAt, notBefore: filedAt,
     }).id;
     created.held = setup.create({
       key: 'create-held', owner, agent: agentId, scope, originTurnId: 'turn-origin',
       title: 'Held execution', input: `Hold this execution until the gate opens.\nfixture:gate:${gatePath}`,
-      now: Date.now(),
+      now: filedAt + 1, notBefore: filedAt + 1,
     }).id;
     created.queued = setup.create({
       key: 'create-queued', owner, agent: agentId, scope, originTurnId: 'turn-origin',
       title: 'Queued behind the bound', input: 'Finish when claimed.\nfixture:finish',
-      now: Date.now(),
+      now: filedAt + 2, notBefore: filedAt + 2,
     }).id;
   } finally { setup.db.close(); }
 
@@ -176,14 +182,17 @@ test('the private Task slot bounds work while a newer Conversation turn is serve
   // The parking Task runs, opens its question, and gives its slot back: a parked obligation consumes no execution slot.
   const question = await until(() => row(created.parked).status === 'waiting' && items(created.parked).find(item => item.status === 'open'),
     'the first Task parks its question');
+  // The durable fact is the parked row's own slot, not a count of the whole worker taken at an arbitrary moment: the next
+  // Task may already be claimed by the time this read happens, and that is the bound working.
   assert.equal(row(created.parked).slot_held, 0, 'a parked question holds no slot');
-  assert.equal(reserved(), 0);
+  assert.equal(row(created.parked).status, 'waiting');
 
   // The held Task then takes the only slot - and stays in it, because its first model call is waiting on a file this test
   // has not written. The queued Task has been eligible the whole time and is still queued.
   await until(() => row(created.held).status === 'running' && row(created.held).slot_held === 1 && row(created.held).admitted_submission_id,
     'the held Task reserves the only slot under a real submission');
   const heldExecution = row(created.held).execution_id;
+  // The held row holds its own slot and the bound is one, so this is the bound's invariant, not a sampled empty window.
   assert.equal(reserved(), 1, 'exactly one reservation exists while the bound is full');
   assert.equal(row(created.queued).status, 'queued', 'the third Task was not claimed over the bound');
   assert.equal(row(created.queued).execution_id, null, 'a waiting Task has no execution of its own');
@@ -237,12 +246,16 @@ test('the private Task slot bounds work while a newer Conversation turn is serve
   await until(() => row(created.queued).status === 'done', 'the queued Task advances after the slot is released');
   assert.equal(row(created.queued).execution_id !== null, true, 'the queued Task really ran');
 
-  // The bound was never exceeded: every queued -> running transition in this pod saw exactly one running row, including the
-  // resume and the Task that waited behind it. Four claims in all - the parking start, the held start, the answered resume
-  // and the Task that waited for room - and every one of them found the worker empty because the previous execution had
-  // already given its slot back.
-  const observed = db.prepare('SELECT running FROM observed_claims ORDER BY rowid').all().map(entry => entry.running);
+  // The bound was never exceeded. Every queued -> running transition in this local fixture worker saw exactly one running
+  // row and exactly one reservation - the reservation that transition itself took - instead of inheriting a leftover slot.
+  // Four claims in all - the parking start, the held start, the answered resume and the Task that waited for room - and the
+  // counts are the claim's own durable evidence, not a poll that could catch the worker between a park and the next tick.
+  const observed = db.prepare('SELECT running, reserved FROM observed_claims ORDER BY rowid').all();
   assert.equal(observed.length, 4, `four claims were observed, got ${JSON.stringify(observed)}`);
-  assert.deepEqual(observed, [1, 1, 1, 1], `no transition ran two background executions, got ${JSON.stringify(observed)}`);
+  assert.deepEqual(observed.map(entry => entry.running), [1, 1, 1, 1],
+    `no transition ran two background executions, got ${JSON.stringify(observed)}`);
+  assert.deepEqual(observed.map(entry => entry.reserved), [1, 1, 1, 1],
+    `no transition found a slot it did not take, got ${JSON.stringify(observed)}`);
+  // And with every Task settled, nothing is left reserved.
   assert.equal(reserved(), 0, 'a finished worker holds no slot');
 });
