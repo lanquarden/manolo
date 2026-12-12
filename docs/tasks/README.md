@@ -20,6 +20,19 @@ conversation and is recorded in the worker's SQLite ledger.
 - Open a Task to see progress, a blocked reason if any, the Inbox item, and
   the outcome. Choose **Execution → Details** for retained messages and tool
   calls, including across resumes and model-context compaction.
+- A Task's detail is a link: `/?task=<taskId>`, the ledger's own Task ID.
+  Opening a Task from Chat, the Inbox or the list writes it, so a copied URL, a
+  reload and a Back traversal all land on the same authorized detail, and the
+  transcript stays unread until Execution is unfolded. An address that names a
+  Task shows the Task even when it also names an Inbox card (`/?inbox=`), which
+  the Inbox tab still opens; an address that names only a card is the Inbox.
+  Back out of a detail returns to the list it was opened from with that list's
+  filter, loaded pages and keyboard position intact. Selecting another tab does
+  not rewrite the address, so a Task link keeps opening its detail until a
+  press replaces it.
+- A Task whose record the ledger no longer answers for this owner, or one this
+  session may not read, is cleared rather than left on screen: the pane says so
+  and stops the one-second running read behind the summary.
 - In **Inbox**, answer a question or review a report to resume the same Task.
   The Task releases its execution slot while waiting. The response does not
   add a new chat turn; the originating chat gets durable Task notices.
@@ -100,7 +113,7 @@ shipped tool in the Orchestrator row below has its own named behavior test in th
 | Task routes the relay proxies for the browser | [`src/relay.mjs`](../../src/relay.mjs), [`src/worker.mjs`](../../src/worker.mjs) | [`test/task-live-retry.test.mjs`](../../test/task-live-retry.test.mjs), [`test/task-update-receiver.test.mjs`](../../test/task-update-receiver.test.mjs) |
 | Blueprint bundles, snapshot pinning, profiles, finish gate, Task worktrees | [`src/work-blueprints.mjs`](../../src/work-blueprints.mjs), [`src/task-tools.mjs`](../../src/task-tools.mjs), [`src/task-git.mjs`](../../src/task-git.mjs), [design](blueprints.md) | [`test/blueprint-bundles.test.mjs`](../../test/blueprint-bundles.test.mjs), [`test/task-git.test.mjs`](../../test/task-git.test.mjs) |
 | GitHub operating policy and structured handoff validation | [`src/github-policy.mjs`](../../src/github-policy.mjs), [policy](github-policy.md) | [`test/github-policy.test.mjs`](../../test/github-policy.test.mjs) |
-| Tasks view: active tree, history filters, detail, chat notices | [`web/features/tasks/tasks-panel.tsx`](../../web/features/tasks/tasks-panel.tsx), [`web/components/chat.tsx`](../../web/components/chat.tsx) | [`test/tasks-hierarchy-browser.test.mjs`](../../test/tasks-hierarchy-browser.test.mjs), [`test/tasks-hierarchy-projection.test.mjs`](../../test/tasks-hierarchy-projection.test.mjs) |
+| Tasks view: active tree, history filters, detail, chat notices, and one direct link per detail | [`web/features/tasks/tasks-panel.tsx`](../../web/features/tasks/tasks-panel.tsx), [`web/components/chat.tsx`](../../web/components/chat.tsx), [`web/app/task-target.ts`](../../web/app/task-target.ts) | [`test/tasks-hierarchy-browser.test.mjs`](../../test/tasks-hierarchy-browser.test.mjs), [`test/tasks-hierarchy-projection.test.mjs`](../../test/tasks-hierarchy-projection.test.mjs), [`test/next-workspace.test.mjs`](../../test/next-workspace.test.mjs) |
 | Inbox Markdown bodies, image references, and the scoped read | [`src/inbox-body.mjs`](../../src/inbox-body.mjs), [`web/features/inbox/inbox-body.tsx`](../../web/features/inbox/inbox-body.tsx), [authoring](tools.md#write-an-inbox-item) | [`test/inbox-body.test.mjs`](../../test/inbox-body.test.mjs), [`test/inbox-body-relay.test.mjs`](../../test/inbox-body-relay.test.mjs) |
 | Quota circuit breaker: a profile in cooldown is skipped at admission, one probe at expiry, clamped on write and on read, and counted from the ledger | [`src/profile-health.mjs`](../../src/profile-health.mjs), [`src/model-retry.mjs`](../../src/model-retry.mjs), [the breaker](#a-profile-that-is-cooling-is-skipped-not-retried) | [`test/task-profile-cooldown.test.mjs`](../../test/task-profile-cooldown.test.mjs), [`test/model-retry.test.mjs`](../../test/model-retry.test.mjs) |
 

@@ -1142,7 +1142,12 @@ function tasksFixture({ delegated = false } = {}) {
   const reads = { lists: [], listPaths: [], details: [], live: [], cancels: [] };
   // A cancel the worker refuses after a delay, without the ledger recording anything: the shape the detail has to survive
   // while the POST is on its way and after it comes back refused. One refusal, then the route is normal again.
-  const fail = { cancel: undefined };
+  //
+  // `live` is the other refusal: the Task stops being the ledger's answer for this owner. After `after` normal `?live=1`
+  // answers, every one after that is `status` (404 for a Task that is gone, 403 for one this session may no longer read).
+  // The read is still recorded, so a test can count the 1 s running read that must stop when the answer says so.
+  const fail = { cancel: undefined, live: undefined };
+  const liveReads = new Map();
   const pageSize = 2;
   function handler(req, res) {
     const url = new URL(req.url, 'http://127.0.0.1');
@@ -1192,11 +1197,19 @@ function tasksFixture({ delegated = false } = {}) {
       } else if (/^\/v1\/tasks\/[0-9a-f]{32}$/.test(path)) {
         const id = path.slice('/v1/tasks/'.length);
         const task = [...state.active, ...state.history].find(row => row.id === id);
+        const live = url.searchParams.get('live') === '1';
+        if (live) reads.live.push(id);
+        const answers = live ? (liveReads.get(id) ?? 0) + 1 : (liveReads.get(id) ?? 0);
+        if (live) liveReads.set(id, answers);
+        if (live && fail.live?.id === id && answers > (fail.live.after ?? 0)) {
+          res.writeHead(fail.live.status, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: fail.live.status === 404 ? 'not_found' : 'forbidden' }));
+          return;
+        }
         if (task && url.searchParams.get('details') === '1') {
           reads.details.push(id);
           payload = { entries: [{ entryId: 1, role: 'assistant', text: 'Checked the dates.', tools: state.transcript }], ...(state.execution ?? {}) };
         } else if (task) {
-          if (url.searchParams.get('live') === '1') reads.live.push(id);
           payload = {
             task: {
               ...task, input: 'Do the work.', items: [],
@@ -1387,6 +1400,354 @@ test('Next Tasks keeps compact Quick-view rows, real filters and paging, and a d
   await run(`${noticeButton}.click()`);
   assert.equal(await run(`document.querySelector('#tasks-tab').getAttribute('aria-selected')`), 'true');
   await wait(`document.querySelector('#tasks-panel [data-task-heading]')?.textContent === 'Moving date'`, 'the notice did not open its Task');
+  // The press leaves a direct link behind: the address names the Task on screen. Back returns to the surface the press left,
+  // which for a Chat notice is Chat - not a Tasks list the owner never asked for.
+  assert.match(await run(`location.search`), new RegExp(`task=${'3'.repeat(32)}`));
+  await run(`history.back()`);
+  await wait(`document.querySelector('#chat-tab').getAttribute('aria-selected') === 'true'`, 'Back from the Task did not return to Chat');
+  assert.equal(await run(`location.search.includes('task=')`), false, 'Back kept the address naming the Task it left');
+  assert.deepEqual(security, []);
+});
+
+test('a ?task= link opens the same authorized detail from a cold load, a reload and a traversal', {
+  timeout: 120_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  // The direct link is the address of one Task detail - the ID the ledger already authorizes on `/api/tasks/{id}` - so the
+  // shell only has to say which detail to open. It must not add a read of its own: the detail is the panel's one authorized
+  // read, and no link, reload or traversal may reach the Execution transcript (`details=1`) behind it.
+  const fixture = tasksFixture({ delegated: true });
+  const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
+  const { command, run, security } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  await command('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+  const wait = async (js, label) => {
+    for (let attempt = 0; attempt < 240; attempt++) {
+      if (await run(js)) return;
+      await sleep(50);
+    }
+    assert.fail(label);
+  };
+  const tab = key => `document.querySelector('#${key}-tab').getAttribute('aria-selected')`;
+  const heading = `document.querySelector('#tasks-panel [data-task-heading]')?.textContent`;
+  const detailState = `document.querySelector('#tasks-panel [data-detail-state]')?.textContent`;
+  const done = '1'.repeat(32); // "Old report": terminal, so the detail has no 1 s live poll to blur a count.
+  const running = '5'.repeat(32); // "Summarize the lease".
+  const missing = 'f'.repeat(32);
+
+  // 1. A cold load on the link opens the Tasks tab on the Task the ledger holds, through the row's own authorized read. No
+  //    other detail is read, the transcript is not read at all, and arriving takes no focus.
+  await command('Page.navigate', { url: `${base}/?theme=dark&task=${done}` });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the workspace did not load');
+  await wait(`${heading} === 'Old report'`, 'the linked Task did not open');
+  assert.equal(await run(tab('tasks')), 'true');
+  assert.deepEqual([...new Set(fixture.reads.live)], [done], 'the link read a detail other than the one it named');
+  assert.deepEqual(fixture.reads.details, [], 'a closed detail read the Execution transcript');
+  assert.match(await run(detailState), /Done/);
+  // Arriving is the pane's own focus rule, the same one a row press follows: the keyboard continues at the detail heading.
+  assert.equal(await run(`document.activeElement === document.querySelector('#tasks-panel [data-task-heading]')`), true,
+    'the opened detail did not take the keyboard to its heading');
+
+  // 2. The address is the link: a reload lands on the same detail, read again - not shown from a cached selection.
+  await command('Page.reload');
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the reloaded workspace did not load');
+  await wait(`${heading} === 'Old report'`, 'the reload did not reopen the linked Task');
+  assert.equal(await run(tab('tasks')), 'true');
+  assert.deepEqual([...new Set(fixture.reads.live)], [done], 'a reload read a detail the address did not name');
+  assert.deepEqual(fixture.reads.details, [], 'a reload read the Execution transcript');
+
+  // 3. A same-document navigation is the shell's to answer, because the tab and the selection are shell state: the entry names
+  //    another Task, and Back / Forward move between the two details without a page load.
+  await run(`(() => { history.pushState({}, "", "/?task=${running}"); dispatchEvent(new PopStateEvent("popstate")); return true; })()`);
+  await wait(`${heading} === 'Summarize the lease'`, 'a same-document navigation did not open the Task it named');
+  await run(`history.back()`);
+  await wait(`${heading} === 'Old report'`, 'Back did not return to the Task the previous entry named');
+  await run(`history.forward()`);
+  await wait(`${heading} === 'Summarize the lease'`, 'Forward did not return to the other Task');
+  await run(`history.back()`);
+  await wait(`${heading} === 'Old report'`, 'Back did not settle on the Task again');
+  assert.deepEqual(fixture.reads.details, [], 'a traversal read the Execution transcript');
+
+  // 4. A link this ledger does not hold - a revoked or mistyped Task - is unavailable, not invented: the list it did not name
+  //    is still there, no row is selected, and nothing from the previous detail survives the mount.
+  await command('Page.navigate', { url: `${base}/?task=${missing}` });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the workspace did not load for an unknown Task');
+  await wait(`document.querySelector('#tasks-panel')?.innerText.includes('This task is no longer available.')`,
+    'an unknown Task id did not say it was unavailable');
+  assert.equal(await run(`Boolean(document.querySelector('#tasks-panel [data-detail-state]'))`), false, 'an unknown Task rendered a detail');
+  assert.equal(await run(`document.querySelectorAll('#tasks-panel [aria-current="true"]').length`), 0, 'an unknown Task selected a row');
+  assert.ok(await run(`document.querySelectorAll('#tasks-panel [data-task-id]').length > 0`), 'an unknown Task link emptied the list');
+
+  // 5. A Tasks row is a direct link too: opening it names the Task in the address, keeps the parameters beside it, and Back
+  //    returns to the list the row was on rather than to a detail the address no longer names.
+  await command('Page.navigate', { url: `${base}/?theme=dark` });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the workspace did not load for the list');
+  await run(`document.querySelector('#tasks-tab').click()`);
+  await wait(`${activeRows}.length === 1`, 'the Active list did not load');
+  await run(`[...${activeRows}[0].querySelectorAll('button')].find(button => button.textContent.trim() === 'Open task').click()`);
+  await wait(`${heading} === 'Summarize the lease'`, 'the row did not open its Task');
+  assert.match(await run(`location.search`), new RegExp(`theme=dark&task=${running}$`), 'the row did not leave a direct link');
+  await run(`history.back()`);
+  await wait(`Boolean(document.querySelector('#tasks-panel [aria-label="Active tasks"]'))`, 'Back from the row did not return to the list');
+  assert.equal(await run(`location.search`), '?theme=dark', 'Back left the address naming a Task the pane does not show');
+  assert.equal(await run(`Boolean(${heading})`), false, 'Back kept the detail on screen');
+
+  // 6. The phone: the link is the whole Tasks surface, it reloads into the same detail, and nothing overflows.
+  await command('Emulation.setDeviceMetricsOverride', { width: 420, height: 860, deviceScaleFactor: 1, mobile: false });
+  await command('Page.navigate', { url: `${base}/?task=${done}` });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the workspace did not load on a phone');
+  await wait(`${heading} === 'Old report'`, 'the linked Task did not open on a phone');
+  assert.equal(await run(tab('tasks')), 'true');
+  assert.equal(await run(`document.documentElement.scrollWidth <= innerWidth`), true, 'the linked phone detail overflowed');
+  await command('Page.reload');
+  await wait(`${heading} === 'Old report'`, 'the phone reload did not reopen the linked Task');
+  assert.deepEqual(security, []);
+});
+
+test('Back out of a linked Task keeps the History filter, its rows and the row the owner left', {
+  timeout: 90_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  // A link and the Back out of it are the pane's own two moves: the detail is opened on the list the owner had (History,
+  // filtered by the ledger's own query), and Back is the pane's own Back, so the filter, the page it loaded and the row it was
+  // opened from are all still there. A pane rebuilt for the traversal would drop all three and ask the ledger for a list it
+  // never stopped showing.
+  const fixture = tasksFixture({ delegated: true });
+  const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
+  const { command, run, security } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  await command('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+  const wait = async (js, label) => {
+    for (let attempt = 0; attempt < 240; attempt++) {
+      if (await run(js)) return;
+      await sleep(50);
+    }
+    assert.fail(label);
+  };
+  const tab = key => `document.querySelector('#${key}-tab').getAttribute('aria-selected')`;
+  const heading = `document.querySelector('#tasks-panel [data-task-heading]')?.textContent`;
+  const failed = '2'.repeat(32); // "Lease <b>draft</b>": the one Failed row of the fixture.
+
+  await command('Page.navigate', { url: `${base}/?theme=dark` });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the workspace did not load');
+  await run(`document.querySelector('#tasks-tab').click()`);
+  await wait(`${activeRows}.length === 1`, 'the Active page did not load');
+  await run(`${scopeButton('History')}.click()`);
+  await wait(`${historyRows}.length === 2`, 'the History page did not load');
+  const status = `[...document.querySelectorAll('#tasks-panel [aria-label="Task filters"] select')].find(select => select.closest('label').textContent.includes('Status'))`;
+  await run(`(() => { const select = ${status}; select.value = 'failed'; select.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+  await wait(`${historyRows}.length === 1`, 'the failed filter did not narrow History');
+  assert.equal(fixture.reads.lists.at(-1).status, 'failed', 'the filter has to reach the ledger; the rest is the ledger’s answer');
+
+  await run(`[...${historyRows}[0].querySelectorAll('button')].find(button => button.textContent.trim() === 'Open task').click()`);
+  await wait(`${heading} === 'Lease <b>draft</b>'`, 'the row did not open its Task');
+  assert.match(await run(`location.search`), new RegExp(`task=${failed}`), 'the row press did not leave a direct link');
+  assert.equal(await run(tab('tasks')), 'true');
+
+  // Back is the address no longer naming the Task: the detail closes and the pane is left exactly as it was.
+  const before = fixture.reads.lists.length;
+  await run(`history.back()`);
+  await wait(`!${heading}`, 'Back did not close the detail');
+  assert.ok(await run(`Boolean(document.querySelector('#tasks-panel [aria-label="Task history"]'))`),
+    'Back restored the Active scope instead of the History list the detail was opened from');
+  assert.equal(await run(`location.search`), '?theme=dark');
+  assert.equal(await run(`${scopeButton('History')}.getAttribute('aria-current')`), 'page', 'Back reset the scope to Active');
+  assert.equal(await run(`${status}.value`), 'failed', 'Back dropped the History filter the owner applied');
+  assert.equal(await run(`${historyRows}.length`), 1, 'Back restored the default rows instead of the filtered page');
+  // Nothing was asked of the ledger for a list the pane never stopped showing: a read after the press can only answer the
+  // filter on screen, and the default query is the one a rebuilt pane would have sent.
+  assert.deepEqual(fixture.reads.lists.slice(before).filter(query => query.status !== 'failed'), [],
+    'Back asked the ledger for a list the pane was still showing');
+  await wait(`document.activeElement === ${rowTitle(`${historyRows}[0]`)} || document.activeElement === ${quickSummary(`${historyRows}[0]`)}`,
+    'Back did not put the keyboard back on the row that was open');
+  assert.equal(await run(tab('tasks')), 'true');
+  assert.deepEqual(security, []);
+});
+
+test('a Task the ledger no longer answers is cleared, and its running read stops', {
+  timeout: 90_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  // The detail read is the only authority on whether this Task is still one this owner may read. When it says it is not - gone
+  // (404), or not this session's to read any more (403) - the summary it last drew and the transcript that belongs to it go with
+  // it, and so does the 1 s running read that was watching them. What is left is the reason, on the pane that asked.
+  const fixture = tasksFixture({ delegated: true });
+  const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
+  const { command, run, security } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  await command('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+  const wait = async (js, label) => {
+    for (let attempt = 0; attempt < 240; attempt++) {
+      if (await run(js)) return;
+      await sleep(50);
+    }
+    assert.fail(label);
+  };
+  const heading = `document.querySelector('#tasks-panel [data-task-heading]')?.textContent`;
+  const detailState = `Boolean(document.querySelector('#tasks-panel [data-detail-state]'))`;
+  const paneText = `document.querySelector('#tasks-panel').innerText`;
+  const running = '5'.repeat(32); // "Summarize the lease": the one running Task, so the detail has its 1 s read.
+
+  // A cold link on it: the detail is read, then the running read follows it.
+  await command('Page.navigate', { url: `${base}/?task=${running}` });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the workspace did not load');
+  await wait(`${heading} === 'Summarize the lease'`, 'the linked running Task did not open');
+  assert.match(await run(`document.querySelector('#tasks-panel [data-detail-state]').textContent`), /Running/);
+  await wait(`document.querySelectorAll('#tasks-panel [data-task-id]').length >= 1`, 'the list behind the detail did not load');
+  for (let attempt = 0; attempt < 120 && fixture.reads.live.length < 3; attempt++) await sleep(50);
+  assert.ok(fixture.reads.live.length >= 3, 'a running Task kept no periodic read to prove it stops');
+
+  // The Task is gone: the next answer says so, and takes the stale summary with it.
+  fixture.fail.live = { id: running, status: 404 };
+  await wait(`${paneText}.includes('This task is no longer available.')`, 'a Task the ledger does not hold did not say so');
+  assert.equal(await run(detailState), false, 'a Task the ledger does not hold still drew its last summary');
+  assert.equal(await run(`Boolean(document.querySelector('#tasks-panel [data-activity-summary]'))`), false,
+    'the current activity of a Task that is gone is still drawn beside the reason');
+  // The running read is over. The pane still refreshes its list, and that list read re-asks the selected detail, so the only
+  // read allowed here is one that arrives with a list read - never the 1 s cadence that would answer four times over.
+  const stopped = fixture.reads.live.length;
+  await sleep(2500);
+  assert.ok(fixture.reads.live.length - stopped <= 1,
+    `a Task the ledger no longer answers kept its running read: ${fixture.reads.live.length - stopped} reads in 2.5 s`);
+
+  // The same for a Task this session may no longer read. It is a fresh load, so this is the first answer, and nothing has been
+  // drawn yet: what is asserted is that no summary is left to go stale and no read keeps asking.
+  fixture.fail.live = { id: running, status: 403 };
+  await command('Page.navigate', { url: `${base}/?task=${running}` });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the workspace did not reload');
+  await wait(`${paneText}.includes('Sign in as an owner')`, 'a revoked read did not say it was refused');
+  assert.equal(await run(detailState), false, 'a revoked Task drew a summary from a read it was refused');
+  assert.equal(await run(`Boolean(document.querySelector('#tasks-panel [data-activity-summary]'))`), false,
+    'a revoked Task drew activity beside the refusal');
+  const refused = fixture.reads.live.length;
+  await sleep(2500);
+  assert.ok(fixture.reads.live.length - refused <= 1,
+    `a Task the session may not read kept its running read: ${fixture.reads.live.length - refused} reads in 2.5 s`);
+  assert.deepEqual(fixture.reads.details, [], 'a refused detail read the Execution transcript');
+  assert.deepEqual(security, []);
+});
+
+test('an address naming a Task and an Inbox card is the Task detail, on arrival, on reload and after Back', {
+  timeout: 90_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  // One address names one surface, so an entry shows the same tab however it is reached. A Task the address names is that
+  // detail's tab, and the Inbox card beside it is the link the owner arrived on - opened, kept, and shown by the Inbox tab -
+  // rather than a second request for the tab. Back to the card's own address is the Inbox's tab, which is where a reload of
+  // that entry lands too; nothing is re-written, so both links stay the links they were.
+  const fixture = tasksFixture({ delegated: true });
+  const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
+  const { command, run, security } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  await command('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+  const wait = async (js, label) => {
+    for (let attempt = 0; attempt < 240; attempt++) {
+      if (await run(js)) return;
+      await sleep(50);
+    }
+    assert.fail(label);
+  };
+  const tab = key => `document.querySelector('#${key}-tab').getAttribute('aria-selected')`;
+  const heading = `document.querySelector('#tasks-panel [data-task-heading]')?.textContent`;
+  const done = '1'.repeat(32); // "Old report": terminal, so its detail has no periodic read.
+  const item = '6'.repeat(32);
+  const card = `?inbox=task:${item}`;
+  const both = `${card}&task=${done}`;
+
+  // 1. Arrival at an address naming both is the Task it names, not whichever link was answered last.
+  await command('Page.navigate', { url: `${base}/${both}` });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the workspace did not load');
+  await wait(`${heading} === 'Old report'`, 'a Task link beside an Inbox key did not open its detail');
+  assert.equal(await run(tab('tasks')), 'true');
+  assert.equal(await run(tab('inbox')), 'false');
+
+  // 2. The same entry is the same surface after a reload: the tab is what the address names, not what a press left behind.
+  await command('Page.reload');
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the workspace did not reload');
+  await wait(`${heading} === 'Old report'`, 'the reload did not reopen the Task the address names');
+  assert.equal(await run(tab('tasks')), 'true');
+
+  // 3. The card beside it is still a link: its own tab shows it, and the address is left exactly as it arrived.
+  await run(`document.querySelector('#inbox-tab').click()`);
+  await wait(`${tab('inbox')} === 'true'`, 'the Inbox tab did not open');
+  assert.equal(await run(`location.search`), both, 'selecting a tab rewrote the address it was given');
+
+  // 4. The other direction is the same rule: the card's own address is the Inbox, and the Task it names beside it is not there.
+  //    Back from that Task is the card's address again - not a Tasks list the address does not name.
+  await command('Page.navigate', { url: `${base}/${card}` });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the workspace did not load for the card');
+  await wait(`${tab('inbox')} === 'true'`, 'an address naming only a card did not show the Inbox');
+  await run(`(() => { history.pushState({}, "", "${both}"); dispatchEvent(new PopStateEvent("popstate")); return true; })()`);
+  await wait(`${heading} === 'Old report'`, 'a navigation that named the Task did not open it');
+  assert.equal(await run(tab('tasks')), 'true');
+  await run(`history.back()`);
+  await wait(`location.search === "${card}"`, 'Back did not return to the card’s own address');
+  assert.equal(await run(tab('inbox')), 'true', 'Back to an address naming only a card did not show the Inbox');
+  assert.equal(await run(`Boolean(${heading})`), false, 'Back kept a detail the address no longer names');
+  // And forward, the Task the address names is the detail again - no page load, and no second transcript read anywhere.
+  await run(`history.forward()`);
+  await wait(`${heading} === 'Old report'`, 'Forward did not reopen the Task');
+  assert.equal(await run(tab('tasks')), 'true');
+  assert.deepEqual(fixture.reads.details, [], 'a traversal read the Execution transcript');
+  assert.deepEqual([...new Set(fixture.reads.live)], [done], 'a traversal read a detail the address did not name');
+  assert.deepEqual(security, []);
+});
+
+test('an address a link was closed on still names one Task, and reloads into it', {
+  timeout: 90_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export',
+}, async t => {
+  // The address this build writes is one `task` key. An address it finds can carry the key in another spelling - a bare `task`
+  // with no value, an escaped `%74ask` - and `URLSearchParams` answers with the *first* value of a key, so a link that only
+  // replaced the spelling it writes left the old value in front of it: the press wrote a link that reopened nothing, and a
+  // reload of it lost the detail the owner was reading. Every spelling goes, and what is left is one address naming one Task.
+  const fixture = tasksFixture({ delegated: true });
+  const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture.handler, relayEnv: { MANOLO_WORK_SESSION_AGENT: 'primary' } });
+  const { command, run, security } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  await command('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+  const wait = async (js, label) => {
+    for (let attempt = 0; attempt < 240; attempt++) {
+      if (await run(js)) return;
+      await sleep(50);
+    }
+    assert.fail(label);
+  };
+  const heading = `document.querySelector('#tasks-panel [data-task-heading]')?.textContent`;
+  const done = '1'.repeat(32); // "Old report": terminal, so no periodic read blurs a count.
+  const running = '5'.repeat(32); // "Summarize the lease": the one Active row, which is the one a row press opens.
+
+  // 1. A bare `task` in front of the link a press writes.
+  await command('Page.navigate', { url: `${base}/?theme=dark&task` });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the workspace did not load');
+  assert.equal(await run(`location.search`), '?theme=dark&task', 'the fixture address did not survive');
+  await run(`document.querySelector('#tasks-tab').click()`);
+  await wait(`${activeRows}.length === 1`, 'the Active page did not load');
+  await run(`[...${activeRows}[0].querySelectorAll('button')].find(button => button.textContent.trim() === 'Open task').click()`);
+  await wait(`${heading} === 'Summarize the lease'`, 'the row did not open its Task');
+  assert.equal(await run(`location.search`), `?theme=dark&task=${running}`,
+    'the press left the address naming the Task twice, so it names nothing');
+  assert.equal(await run(`new URLSearchParams(location.search).getAll('task').length`), 1);
+  // The link it wrote is the detail it shows: a reload lands on it, not on the list.
+  await command('Page.reload');
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the workspace did not reload');
+  await wait(`${heading} === 'Summarize the lease'`, 'the link the press wrote did not reload into its Task');
+
+  // 2. An escaped key in front of it: the same address, spelled so that only a decoded comparison finds it.
+  await command('Page.navigate', { url: `${base}/?theme=dark&%74ask=${done}` });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the workspace did not load for the escaped key');
+  await wait(`${heading} === 'Old report'`, 'an escaped task key did not name its Task');
+  await run(`history.pushState({}, "", "/?theme=dark&%74ask=${done}"); dispatchEvent(new PopStateEvent("popstate")); true`);
+  await wait(`${activeRows}.length === 1`, 'the Active page did not load behind the escaped key');
+  await run(`[...${activeRows}[0].querySelectorAll('button')].find(button => button.textContent.trim() === 'Open task').click()`);
+  await wait(`${heading} === 'Summarize the lease'`, 'the row did not open its Task from an escaped-key address');
+  assert.equal(await run(`location.search`), `?theme=dark&task=${running}`,
+    'the escaped key was left in front of the link the press wrote');
+  assert.equal(await run(`new URLSearchParams(location.search).getAll('task').length`), 1);
+  await command('Page.reload');
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'the workspace did not reload from the escaped-key address');
+  await wait(`${heading} === 'Summarize the lease'`, 'the reload did not reopen the Task the press wrote');
+  assert.deepEqual(fixture.reads.details, [], 'a link or a reload read the Execution transcript');
   assert.deepEqual(security, []);
 });
 

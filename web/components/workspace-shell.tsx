@@ -10,6 +10,7 @@ import { Chat } from "@/components/chat";
 import { Button } from "@/components/ui/button";
 import { WorkspaceBrandMark } from "@/components/workspace-brand-mark";
 import { inboxKey, inboxLinkRequest, INBOX_LINK_EVENT } from "@/app/inbox-target";
+import { isTaskId, taskKey, taskLink } from "@/app/task-target";
 import { BrowserPanel } from "@/features/browser/browser-panel";
 import { CapabilitiesPanel } from "@/features/capabilities/capabilities-panel";
 import { DashboardPanel } from "@/features/dashboard/dashboard-panel";
@@ -115,7 +116,21 @@ export function WorkspaceShell() {
   // The Inbox target the shell has already answered. A same-document navigation is a request only when it names a different
   // one; a repeat press of the link that names it again is a request the sender makes in the document (`INBOX_LINK_EVENT`).
   const handledLink = useRef<string | undefined>(undefined);
-  const [linkedTask, setLinkedTask] = useState<string>();
+  // The Task detail a location names (`/?task=<taskId>`). Like the Inbox key it is shell state: the link opens the Tasks tab
+  // on one authorized detail and the panel only has to read it. What is tracked is the *request* - a Task ID and a count of
+  // how many times the shell has asked for it - and the panel answers each count once by opening that detail or by going back
+  // to its list. It is not a controlled value: the panel keeps its selection, its filters and its focus, so a link, a Back or
+  // a press from Chat moves it without rebuilding it. The panel's own row presses and its Back are reported back through
+  // `taskShown`; this only decides what to ask for and keeps the address bar true to it.
+  const [taskPanel, setTaskPanel] = useState<{ id?: string; nav: number }>({ nav: 0 });
+  // The Task detail the panel is actually showing (its own row presses included) and the Task the shell has already answered
+  // from a location. A location that names the Task already answered is not evidence the owner asked for it now - the same
+  // rule the Inbox target follows - and a location that names nothing closes only a detail something was showing.
+  const shownTask = useRef<string | undefined>(undefined);
+  const handledTask = useRef<string | undefined>(undefined);
+  // The tab a press opened a Task from. A press is the one case where the owner's previous surface is not in the address
+  // bar, so going back from the direct link it wrote has nothing else to return them to.
+  const taskReturnView = useRef<View | undefined>(undefined);
   const [selectedConversation, setSelectedConversation] = useState<ConversationSelection | null>(null);
   const [sessionList, setSessionList] = useState(INITIAL_SESSION_LIST);
   const sessionListReader = useRef<ReturnType<typeof createSessionListReader> | null>(null);
@@ -171,10 +186,65 @@ export function WorkspaceShell() {
   const theme = useSyncExternalStore(watchTheme, themePreference, defaultTheme);
   const available = views.filter(item => item.key !== "browser" || session?.browser);
 
+  // A link into a Task detail is answered at load and on a same-document navigation - never by a panel: this is the layer that
+  // owns which tab is shown. The shell focuses nothing here; the opened detail follows the pane's own rule and puts the
+  // keyboard on its heading, exactly as a row press does. A location that names no Task leaves the tab alone unless the address
+  // had named a detail, which is then closed: an address that no longer names a detail must not keep showing one.
+  //
+  // The tab an address names is one rule shared with the Inbox effect below, so an address shows the same surface however it
+  // is reached: a Task it names is the detail's tab, and the Inbox card beside it is the link the owner arrived on - kept, and
+  // shown by the Inbox tab - rather than a second request for the tab. Without it the tab would depend on which effect ran last
+  // (the Inbox on arrival, the detail on reload), and a press could not be undone by Back. An address that names no Task is the
+  // card's, and only a surface that is not in the address at all (Chat) is remembered here. This effect runs first, so an
+  // address naming both is decided here before the Inbox answers its own key.
+  useEffect(() => {
+    const answer = (key: string | undefined) => {
+      handledTask.current = key;
+      const search = window.location.search;
+      if (key === undefined) {
+        // Back to the list, because the address no longer names a detail. A panel already showing the list is left alone:
+        // there is nothing to close, and asking it again would drop the owner's filters for a fact that did not change.
+        if (shownTask.current === undefined) return;
+        shownTask.current = undefined;
+        setTaskPanel(current => ({ nav: current.nav + 1 }));
+        // The tab is what the address names now: an Inbox card beside where the detail was is the card's own tab, and a
+        // surface the owner pressed from (Chat) is not in the address at all, so it is the one thing remembered here.
+        const previous = taskReturnView.current;
+        taskReturnView.current = undefined;
+        if (inboxKey(search) !== undefined) {
+          setRetained(current => (current.inbox ? current : { ...current, inbox: true }));
+          setView("inbox");
+          return;
+        }
+        // Back from the detail a press opened: the surface the owner left is theirs, once.
+        if (previous !== undefined) setView(previous);
+        return;
+      }
+      // The same Task the panel already shows is not a new selection: the link only brings its tab forward.
+      if (shownTask.current !== key) {
+        shownTask.current = key;
+        setTaskPanel(current => ({ id: key, nav: current.nav + 1 }));
+      }
+      setRetained(current => (current.tasks ? current : { ...current, tasks: true }));
+      setView("tasks");
+    };
+    const readAddress = () => {
+      const key = taskKey(window.location.search);
+      // Not about this Task: another tab, an anchor, an entry that still carries the `?task=` of a detail the shell already
+      // answered. Leaving it alone is what keeps the owner where they are.
+      if (key === handledTask.current) return;
+      answer(key);
+    };
+    readAddress();
+    window.addEventListener("popstate", readAddress);
+    return () => window.removeEventListener("popstate", readAddress);
+  }, []);
+
   // A link into the Inbox is answered at load and when the document says the owner asked for one - a same-document navigation
   // that names a new key, or a sender's own request (`INBOX_LINK_EVENT`) - never by a panel: this is the layer that owns which
   // tab is shown. Nothing is focused here - arriving on a linked page must not take the owner's focus - and a location with no
-  // link leaves the workspace alone, though it does clear the target it was showing.
+  // link leaves the workspace alone, though it does clear the target it was showing. The card is still opened and kept beside an
+  // address that names a Task: that address is the Task detail's surface (the rule above), and the card is reached by this tab.
   //
   // A navigation is answered only when it is *about* the Inbox. `popstate` fires for every same-document navigation in this
   // document, and a location that still carries an `?inbox=` from an earlier entry is not evidence that the owner asked for
@@ -183,7 +253,7 @@ export function WorkspaceShell() {
   // address bar already names, and so changes nothing a navigation could carry - is a request the sender makes in the
   // document instead (`INBOX_LINK_EVENT`), and it is the only thing that re-opens a target this shell has already answered.
   useEffect(() => {
-    const answer = (key: string | undefined) => {
+    const answer = (key: string | undefined, tab: boolean) => {
       handledLink.current = key;
       setInboxLink((current) => ({
         target: key,
@@ -192,20 +262,24 @@ export function WorkspaceShell() {
       }));
       if (key === undefined) return;
       setRetained(current => (current.inbox ? current : { ...current, inbox: true }));
-      setView("inbox");
+      if (tab) setView("inbox");
     };
     const readAddress = () => {
       const key = inboxKey(window.location.search);
       // Not about the Inbox: a different hash, an anchor, an entry from another Task keeping a stale `?inbox=`. Leaving it
       // alone is what keeps the owner on the tab they are on.
       if (key === handledLink.current) return;
-      answer(key);
+      // An address that also names a Task detail is that detail's surface (see the Task effect above): the card is opened and
+      // kept for the Inbox tab, but the tab the address names is the Task's. An address naming only a card takes the tab as it
+      // always has.
+      answer(key, taskKey(window.location.search) === undefined);
     };
     readAddress();
-    // A sender's own request for one key: the link pressed again while the address bar already names it.
+    // A sender's own request for one key: the link pressed again while the address bar already names it. It is a press, so it
+    // takes the tab whatever else the address names.
     const onLink = (event: Event) => {
       const key = inboxLinkRequest((event as CustomEvent<unknown>).detail);
-      if (key !== undefined) answer(key);
+      if (key !== undefined) answer(key, true);
     };
     window.addEventListener("popstate", readAddress);
     window.addEventListener(INBOX_LINK_EVENT, onLink);
@@ -376,6 +450,8 @@ export function WorkspaceShell() {
   }
 
   function selectTab(next: View) {
+    // Choosing a tab is the owner moving on: a Task link's previous surface is not waiting behind the next history event.
+    taskReturnView.current = undefined;
     // The desktop is a live stream: leaving its tab releases it, as the legacy page did, so it is never retained.
     if (next !== "browser") setRetained(current => (current[next] ? current : { ...current, [next]: true }));
     setView(next);
@@ -400,10 +476,45 @@ export function WorkspaceShell() {
     (mobile ? menuButton.current : tabs.current.chat)?.focus();
   }
 
+  // A press that opens one Task detail - Chat's Task notice, an Inbox item, or a Tasks row - leaves a direct link behind: the
+  // address names the Task on screen, so a reload, a copied URL or a return by history lands on the same authorized detail.
+  // The detail itself is read by the panel, never here.
   function openTask(id: string) {
-    setLinkedTask(id);
+    if (!isTaskId(id)) return;
+    // The Task already on screen is not a second selection: the press brings its tab forward and leaves the detail (and the
+    // read behind it) alone.
+    const already = shownTask.current === id;
+    // The tab this press leaves: what Back returns to when the location no longer names a Task.
+    taskReturnView.current = view === "tasks" ? undefined : view;
+    shownTask.current = id;
+    handledTask.current = id;
+    writeTaskLink(id, "push");
+    if (!already) setTaskPanel(current => ({ id, nav: current.nav + 1 }));
+    setRetained(current => (current.tasks ? current : { ...current, tasks: true }));
     setView("tasks");
     (mobile ? menuButton.current : tabs.current.tasks)?.focus();
+  }
+
+  // The address names the Task detail on screen, or none when the panel went back to its list. Only the `task` parameter is
+  // touched: an Inbox key beside it is the link the owner arrived on. `push` for a detail just opened, so the surface it was
+  // opened from is one Back away; `replace` for one the panel closed itself, which is not a navigation the owner asked for.
+  function writeTaskLink(id: string | undefined, mode: "push" | "replace") {
+    const search = taskLink(window.location.search, id);
+    if (search === window.location.search) return;
+    // The app router's own history state is carried across untouched: without its mark a traversal is a full page reload, and
+    // this entry is this document's, not another one's.
+    const write = mode === "push" ? window.history.pushState : window.history.replaceState;
+    write.call(window.history, window.history.state, "", `${window.location.pathname}${search}${window.location.hash}`);
+  }
+
+  // The panel's own selection - a row pressed, its Back to the list - is the detail on screen, so the address follows it: a
+  // reload, a copied link and a history traversal all land on what the owner is reading. The panel keeps the selection (the
+  // focus bookkeeping, the filters, the scroll); this only keeps the address honest.
+  function taskShown(id: string | undefined) {
+    shownTask.current = id;
+    handledTask.current = id;
+    if (id === undefined) taskReturnView.current = undefined;
+    writeTaskLink(id, id === undefined ? "replace" : "push");
   }
 
   function navigateTabs(event: KeyboardEvent<HTMLButtonElement>, current: View) {
@@ -520,7 +631,8 @@ export function WorkspaceShell() {
             <div className="workspace-view" data-view={key}>
               {key === "conversations" ? <ConversationsPanel active={view === "conversations"} selected={selectedConversation}
                 onOpen={chooseConversation} onBack={() => setSelectedConversation(null)} />
-                : key === "tasks" ? <TasksPanel key={linkedTask ?? "list"} visible={view === "tasks"} events={eventFeed} initialTaskId={linkedTask} />
+                : key === "tasks" ? <TasksPanel visible={view === "tasks"} events={eventFeed} taskRequest={taskPanel}
+                  onTaskShown={taskShown} />
                   : key === "dashboard" ? <DashboardPanel active={view === "dashboard"} /> : key === "browser" ? <BrowserPanel />
                     : key === "inbox" ? <InboxPanel events={eventFeed} visible={view === "inbox"} inboxTarget={inboxLink.target} inboxTargetNav={inboxLink.nav} onOpenTask={openTask} onOpenChat={openChat} onCountsChanged={refreshCounts} /> : <CapabilitiesPanel />}
             </div>
