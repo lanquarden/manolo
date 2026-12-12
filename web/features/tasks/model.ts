@@ -9,6 +9,8 @@
 import type { ContextWindow, Live, TokenUsage, Tool, ToolDiagnostic, TurnUsageStep } from "@/features/chat/api";
 import { parseRefusalFacts, type RefusalFacts } from "../../lib/refusal.ts";
 
+import { parseExecutionEvidence, type ExecutionEvidence } from "./evidence.ts";
+
 export const TASK_ID = /^[0-9a-f]{32}$/;
 
 export const TASK_STATUSES = ["queued", "running", "waiting", "done", "failed", "cancelled"] as const;
@@ -346,7 +348,100 @@ type TaskExecution = {
   context?: ContextWindow;
   model?: string;
   thinkingLevel?: string;
+  // #104's read-only health half of the same authorized execution read. Absent on a worker that predates it or on a
+  // projection the relay refused; `unavailable` when the worker could not project it. The pane states which, so a missing
+  // field is never drawn as health.
+  health?: ExecutionHealth;
+  evidence?: ExecutionEvidence;
 };
+
+// One issue the detector or this read reports about the *evidence*, not about the execution's state. `page-truncated` and
+// `foreign-execution` describe the read itself: only the newest page was retained, or an entry named another conversation.
+export type ExecutionHealthIssue =
+  | "declared-partial"
+  | "missing-results"
+  | "orphan-results"
+  | "unreadable"
+  | "page-truncated"
+  | "foreign-execution";
+
+export type ExecutionHealthCandidate = {
+  tool: string;
+  outcome: "failed" | "ok";
+  streak: number;
+  threshold: number;
+  firstEntryId: number;
+  crossingEntryId: number;
+  history: "complete" | "incomplete";
+};
+
+export type ExecutionHealthPendingTool = {
+  tool: string;
+  waitingMs?: number;
+  status: "observed" | "hung" | "unknown";
+  thresholdMs?: number;
+};
+
+export type ExecutionHealthFinding = {
+  kind: "slow-inference" | "hung-tool" | "whole-turn-backstop";
+  thresholdMs: number;
+};
+
+export type ExecutionHealth =
+  | { status: "unavailable" }
+  | {
+      status: "observed" | "attention" | "incomplete";
+      // The caller's own observation instant. A pending wait is measured against it, so the pane shows it as an as-of time
+      // rather than as "now".
+      observedAt?: number;
+      entries: number;
+      operations: number;
+      firstEntryId?: number;
+      lastEntryId?: number;
+      // Pi's own last committed model or tool timestamp, not the read clock.
+      lastEvidenceAt?: number;
+      history: { complete: boolean; issues: ExecutionHealthIssue[]; truncated: boolean; foreignEntries: boolean };
+      repetition: {
+        failureThreshold: number;
+        successThreshold: number;
+        totalCandidates: number;
+        candidates: ExecutionHealthCandidate[];
+      };
+      timing: {
+        inference: {
+          requests: number;
+          known: number;
+          unknown: number;
+          totalMs: number;
+          longestMs?: number;
+          slowRequests: number;
+          thresholdMs: number;
+        };
+        tools: {
+          completed: number;
+          known: number;
+          unknown: number;
+          totalMs: number;
+          wallMs: number;
+          overlapMs: number;
+          overlapping: boolean;
+        };
+        pending: ExecutionHealthPendingTool[];
+        pendingTotal: number;
+        // `open: null` is a read that did not retain the turn's own user message, so it cannot say whether the turn
+        // finished. It is not `false`: an absent boundary is unknown, not closed.
+        turn: {
+          open: boolean | null;
+          elapsedMs?: number;
+          lastEvidenceAt?: number;
+          backstop: boolean;
+          thresholdMs: number;
+        };
+        findings: ExecutionHealthFinding[];
+        findingTotal: number;
+        hungToolMs: number;
+      };
+    };
 
 const isCount = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
@@ -422,6 +517,148 @@ function parseTaskLive(raw: unknown): Live | undefined {
         attempt: isCount(raw.attempt) ? raw.attempt : undefined,
       }
     : undefined;
+}
+
+const HEALTH_SCHEMA = "manolo.execution-health-view/v1";
+const HEALTH_STATUS = new Set(["observed", "attention", "incomplete", "unavailable"]);
+const HEALTH_ISSUES = new Set<string>([
+  "declared-partial", "missing-results", "orphan-results", "unreadable", "page-truncated", "foreign-execution",
+]);
+const HEALTH_FINDINGS = new Set<string>(["slow-inference", "hung-tool", "whole-turn-backstop"]);
+const HEALTH_PENDING = new Set<string>(["observed", "hung", "unknown"]);
+
+const healthCount = (value: unknown, positive = false): number | undefined =>
+  isCount(value) && (!positive || value > 0) ? value : undefined;
+
+// The largest instant a `Date` can represent. The pane formats a retained instant with `toISOString()`, which throws
+// outside this range, so a value beyond it is unknown rather than a timestamp that takes the whole detail down while it
+// renders. The worker and the relay bound it too; this is the third gate, on the value the browser actually draws.
+const MAX_HEALTH_TIMESTAMP = 8_640_000_000_000_000;
+
+// A retained entry ID. It is an identity, not a time: it may be any positive integer, and it is never formatted as a date.
+const healthEntryId = (value: unknown): number | undefined =>
+  value === null ? undefined : healthCount(value, true);
+
+// A measured instant the pane may format: positive, an integer, and inside what a `Date` can represent.
+const healthTimestamp = (value: unknown): number | undefined => {
+  const moment = value === null ? undefined : healthCount(value, true);
+  return moment !== undefined && moment <= MAX_HEALTH_TIMESTAMP ? moment : undefined;
+};
+
+// A measured duration. Zero is a real measurement - a tool that returned immediately - so it is kept apart from unknown.
+const healthDuration = (value: unknown): number | undefined => healthCount(value);
+
+function parseExecutionHealth(raw: unknown): ExecutionHealth | undefined {
+  if (!isObject(raw) || raw.schema !== HEALTH_SCHEMA || !HEALTH_STATUS.has(raw.status as string)) return undefined;
+  const status = raw.status as ExecutionHealth["status"];
+  if (status === "unavailable") return { status };
+  const { history, repetition, timing } = raw;
+  if (!isObject(history) || typeof history.complete !== "boolean" || typeof history.truncated !== "boolean" ||
+      typeof history.foreignEntries !== "boolean" || !Array.isArray(history.issues)) return undefined;
+  const issues = history.issues.filter((issue): issue is ExecutionHealthIssue =>
+    typeof issue === "string" && HEALTH_ISSUES.has(issue));
+  if (issues.length !== history.issues.length) return undefined;
+  if (!isObject(repetition) || !Array.isArray(repetition.candidates) ||
+      !isObject(timing) || !isObject(timing.inference) || !isObject(timing.tools) || !isObject(timing.turn) ||
+      !Array.isArray(timing.pending) || !Array.isArray(timing.findings)) return undefined;
+  const entries = healthCount(raw.entries);
+  const operations = healthCount(raw.operations);
+  const firstEntryId = healthEntryId(raw.firstEntryId);
+  const lastEntryId = healthEntryId(raw.lastEntryId);
+  const lastEvidenceAt = healthTimestamp(raw.lastEvidenceAt);
+  const observedAt = healthTimestamp(raw.observedAt);
+  const failureThreshold = healthCount(repetition.failureThreshold, true);
+  const successThreshold = healthCount(repetition.successThreshold, true);
+  const totalCandidates = healthCount(repetition.totalCandidates);
+  const candidates = repetition.candidates.flatMap((candidate): ExecutionHealthCandidate[] => {
+    if (!isObject(candidate) || typeof candidate.tool !== "string" || candidate.tool.length === 0 ||
+        !["failed", "ok"].includes(candidate.outcome as string) ||
+        !["complete", "incomplete"].includes(candidate.history as string)) return [];
+    const streak = healthCount(candidate.streak, true);
+    const threshold = healthCount(candidate.threshold, true);
+    const first = healthCount(candidate.firstEntryId, true);
+    const crossing = healthCount(candidate.crossingEntryId, true);
+    return streak !== undefined && threshold !== undefined && first !== undefined && crossing !== undefined
+      ? [{ tool: candidate.tool, outcome: candidate.outcome as "failed" | "ok", streak, threshold,
+          firstEntryId: first, crossingEntryId: crossing, history: candidate.history as "complete" | "incomplete" }]
+      : [];
+  });
+  if (candidates.length !== repetition.candidates.length) return undefined;
+  const pending = timing.pending.flatMap((call): ExecutionHealthPendingTool[] => {
+    if (!isObject(call) || typeof call.tool !== "string" || call.tool.length === 0 ||
+        !HEALTH_PENDING.has(call.status as string)) return [];
+    const waitingMs = call.waitingMs === null ? undefined : healthCount(call.waitingMs);
+    const thresholdMs = call.thresholdMs === undefined ? undefined : healthCount(call.thresholdMs, true);
+    if (call.waitingMs !== null && waitingMs === undefined) return [];
+    if (call.thresholdMs !== undefined && thresholdMs === undefined) return [];
+    return [{ tool: call.tool, waitingMs, status: call.status as ExecutionHealthPendingTool["status"],
+      ...(thresholdMs !== undefined && { thresholdMs }) }];
+  });
+  if (pending.length !== timing.pending.length) return undefined;
+  const findings = timing.findings.flatMap((finding): ExecutionHealthFinding[] => {
+    if (!isObject(finding) || !HEALTH_FINDINGS.has(finding.kind as string)) return [];
+    const thresholdMs = healthCount(finding.thresholdMs, true);
+    return thresholdMs !== undefined
+      ? [{ kind: finding.kind as ExecutionHealthFinding["kind"], thresholdMs }] : [];
+  });
+  if (findings.length !== timing.findings.length) return undefined;
+  const inference = timing.inference;
+  const tools = timing.tools;
+  const turn = timing.turn;
+  if (typeof tools.overlapping !== "boolean" || (typeof turn.open !== "boolean" && turn.open !== null) ||
+      typeof turn.backstop !== "boolean") {
+    return undefined;
+  }
+  const inferenceRow = {
+    requests: healthCount(inference.requests), known: healthCount(inference.known), unknown: healthCount(inference.unknown),
+    totalMs: healthCount(inference.totalMs), slowRequests: healthCount(inference.slowRequests),
+    thresholdMs: healthCount(inference.thresholdMs, true), longestMs: healthDuration(inference.longestMs),
+  };
+  const toolsRow = {
+    completed: healthCount(tools.completed), known: healthCount(tools.known), unknown: healthCount(tools.unknown),
+    totalMs: healthCount(tools.totalMs), wallMs: healthCount(tools.wallMs), overlapMs: healthCount(tools.overlapMs),
+  };
+  const pendingTotal = healthCount(timing.pendingTotal);
+  const findingTotal = healthCount(timing.findingTotal);
+  const hungToolMs = healthCount(timing.hungToolMs, true);
+  const turnElapsed = healthDuration(turn.elapsedMs);
+  const turnEvidence = healthTimestamp(turn.lastEvidenceAt);
+  const turnThreshold = healthCount(turn.thresholdMs, true);
+  if (entries === undefined || operations === undefined || failureThreshold === undefined ||
+      successThreshold === undefined || totalCandidates === undefined || pendingTotal === undefined ||
+      findingTotal === undefined || hungToolMs === undefined || turnThreshold === undefined ||
+      totalCandidates < candidates.length || pendingTotal < pending.length || findingTotal < findings.length ||
+      operations > entries ||
+      [inferenceRow.requests, inferenceRow.known, inferenceRow.unknown, inferenceRow.totalMs, inferenceRow.slowRequests,
+        inferenceRow.thresholdMs, toolsRow.completed, toolsRow.known, toolsRow.unknown, toolsRow.totalMs,
+        toolsRow.wallMs, toolsRow.overlapMs].some((value) => value === undefined)) return undefined;
+  return {
+    status, ...(observedAt !== undefined && { observedAt }), entries, operations,
+    ...(firstEntryId !== undefined && { firstEntryId }),
+    ...(lastEntryId !== undefined && { lastEntryId }),
+    ...(lastEvidenceAt !== undefined && { lastEvidenceAt }),
+    history: { complete: history.complete, issues, truncated: history.truncated, foreignEntries: history.foreignEntries },
+    repetition: { failureThreshold, successThreshold, totalCandidates, candidates },
+    timing: {
+      inference: {
+        requests: inferenceRow.requests!, known: inferenceRow.known!, unknown: inferenceRow.unknown!,
+        totalMs: inferenceRow.totalMs!, slowRequests: inferenceRow.slowRequests!,
+        thresholdMs: inferenceRow.thresholdMs!, ...(inferenceRow.longestMs !== undefined && { longestMs: inferenceRow.longestMs }),
+      },
+      tools: {
+        completed: toolsRow.completed!, known: toolsRow.known!, unknown: toolsRow.unknown!,
+        totalMs: toolsRow.totalMs!, wallMs: toolsRow.wallMs!, overlapMs: toolsRow.overlapMs!,
+        overlapping: tools.overlapping,
+      },
+      pending, pendingTotal,
+      turn: {
+        open: turn.open, backstop: turn.backstop, thresholdMs: turnThreshold,
+        ...(turnElapsed !== undefined && { elapsedMs: turnElapsed }),
+        ...(turnEvidence !== undefined && { lastEvidenceAt: turnEvidence }),
+      },
+      findings, findingTotal, hungToolMs,
+    },
+  };
 }
 
 function parseUsage(raw: unknown): TokenUsage | undefined {
@@ -502,12 +739,16 @@ export function parseTaskExecution(payload: unknown): TaskExecution {
     window: isCount(payload.context.window) ? payload.context.window : undefined,
     compacting: payload.context.compacting === true,
   } : undefined;
+  const health = parseExecutionHealth(payload.health);
+  const evidence = parseExecutionEvidence(payload.evidence);
   return {
     entries, context,
     truncated: payload.truncated === true,
     usage: parseUsage(payload.usage),
     model: nonEmptyText(payload.model),
     thinkingLevel: nonEmptyText(payload.thinkingLevel),
+    ...(health !== undefined && { health }),
+    ...(evidence !== undefined && { evidence }),
   };
 }
 

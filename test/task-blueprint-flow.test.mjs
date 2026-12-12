@@ -239,6 +239,16 @@ test('Blueprint snapshots pin profiles and tools; model/reasoning reach the requ
   assert.ok(correctedDetails.usage.output > 0);
   assert.ok(correctedDetails.entries.filter(entry => entry.step?.usage).length >= 2);
   assert.equal(correctedDetails.truncated, false);
+  // #104's health half rides this same authorized read: it is computed over the retained page, scoped to this execution,
+  // and carries no transcript text. A real Task with no repeated operation has no candidate - which is not a health verdict.
+  assert.equal(correctedDetails.health?.schema, 'manolo.execution-health-view/v1');
+  assert.equal(correctedDetails.health.history.complete, true);
+  assert.equal(correctedDetails.health.history.truncated, false);
+  assert.equal(correctedDetails.health.repetition.totalCandidates, 0);
+  assert.ok(correctedDetails.health.timing.inference.requests >= 2);
+  assert.ok(Number.isSafeInteger(correctedDetails.health.lastEntryId) && correctedDetails.health.lastEntryId > 0);
+  assert.equal(JSON.stringify(correctedDetails.health).includes('"args"'), false);
+  assert.equal(JSON.stringify(correctedDetails.health).includes('"output"'), false);
   assert.equal(correctedDetails.entries.filter(entry => entry.role === 'user').length, 2,
     'the transcript covers both admitted submissions in the same conversation');
   assert.ok(correctedDetails.entries.some(entry => entry.tools?.some(tool => tool.name === 'finish' && tool.status === 'ok')));

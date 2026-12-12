@@ -294,17 +294,40 @@ export function repetitionCandidateId(executionId, signature, entryId) {
   return sha256(JSON.stringify([EXECUTION_HEALTH_SCHEMA, executionId, signature, entryId]));
 }
 
+// One code per reason the sequence cannot be read as a whole. A caller that renders the history labels these rather than
+// parsing `reason`, which is prose written for a human and may carry a caller-supplied sentence.
+const HISTORY_ISSUES = Object.freeze({
+  declaredPartial: 'declared-partial',
+  missingResults: 'missing-results',
+  orphanResults: 'orphan-results',
+  unreadable: 'unreadable',
+});
+
+export const EXECUTION_HISTORY_ISSUES = Object.freeze(Object.values(HISTORY_ISSUES));
+
 function historyOf(scanned, declaredComplete, reason) {
   const issues = [];
-  if (declaredComplete === false) issues.push(reason ?? 'the caller declared this history partial');
-  if (scanned.missingResults > 0) {
-    issues.push(`${scanned.missingResults} tool call(s) have no retained result while a later round exists`);
+  const reasons = [];
+  if (declaredComplete === false) {
+    issues.push(HISTORY_ISSUES.declaredPartial);
+    reasons.push(reason ?? 'the caller declared this history partial');
   }
-  if (scanned.orphanResults > 0) issues.push(`${scanned.orphanResults} tool result(s) have no retained tool call`);
-  if (scanned.unreadable > 0) issues.push(`${scanned.unreadable} retained entry or tool block could not be read as an operation`);
+  if (scanned.missingResults > 0) {
+    issues.push(HISTORY_ISSUES.missingResults);
+    reasons.push(`${scanned.missingResults} tool call(s) have no retained result while a later round exists`);
+  }
+  if (scanned.orphanResults > 0) {
+    issues.push(HISTORY_ISSUES.orphanResults);
+    reasons.push(`${scanned.orphanResults} tool result(s) have no retained tool call`);
+  }
+  if (scanned.unreadable > 0) {
+    issues.push(HISTORY_ISSUES.unreadable);
+    reasons.push(`${scanned.unreadable} retained entry or tool block could not be read as an operation`);
+  }
   return {
     complete: issues.length === 0,
-    ...(issues.length > 0 && { reason: issues.join('; ') }),
+    issues,
+    ...(reasons.length > 0 && { reason: reasons.join('; ') }),
   };
 }
 

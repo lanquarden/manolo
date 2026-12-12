@@ -13,6 +13,10 @@
 // state, and carries the refusal the tool persisted - code, rule, measured values and the typed moves that remain - as the
 // text of one definition list inside that row (`components/tool-activity.tsx`). It is not a control and not a second route:
 // the facts ride in the same authorized read, and a row whose facts do not validate is the failed call it always was.
+//
+// The Evidence disclosure at the end is the same read's other half: the authorized, redacted composition, fingerprints,
+// attempt facts and budget, parsed by `features/tasks/evidence.ts` and drawn by `features/tasks/execution-evidence.tsx`.
+// It adds no read, no route and no timer; when the payload carries no evidence it says unmeasured rather than nothing.
 
 import { ChevronRight } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -22,6 +26,8 @@ import { foldActivity, nextToolHistory, type ToolHistory } from "@/features/acti
 import { scrollEndSoon } from "@/features/activity/scroll";
 import type { Live } from "@/features/chat/api";
 import { stepText } from "@/features/chat/format";
+import { ExecutionEvidence as ExecutionEvidenceView } from "@/features/tasks/execution-evidence";
+import { ExecutionHealthPanel } from "@/features/tasks/execution-health";
 import { failure, requestStatus } from "@/features/tasks/failure";
 import {
   readTaskExecution,
@@ -110,6 +116,9 @@ export function TaskExecution({
   // aborts the read in flight and disarms the tick.
   const documentShown = useDocumentVisible();
   const shown = visible && documentShown;
+  // A retained pane may reappear after access has changed. Drop its private detail while hidden,
+  // before the next visible render, and wait for that activation's own authorized response.
+  if (!shown && state.status !== "closed") setState({ status: "closed" });
 
   useEffect(() => {
     if (!open || !shown) return;
@@ -118,8 +127,9 @@ export function TaskExecution({
     async function read() {
       if (controller.signal.aborted) return;
       await readTaskExecution(task.id, controller.signal, workspaceRequest, (result) => {
-        // Keep a useful transcript on a transient background failure.
-        setState((current) => (result.status === "ready" || current.status !== "ready" ? result : current));
+        // A temporary outage can keep the last transcript. A denied or missing detail cannot.
+        const denied = result.status === "error" && [401, 403, 404].includes(requestStatus(result.error) ?? 0);
+        setState((current) => (result.status === "ready" || denied || current.status !== "ready" ? result : current));
       });
       // The tick belongs to a page on screen: the effect's cleanup aborts and clears it when the document or pane hides,
       // and this is the second line of the same defence for a tick that fires as it does.
@@ -156,7 +166,7 @@ export function TaskExecution({
     : undefined;
 
   let status = "";
-  if (open && state.status === "loading") {
+  if (open && (state.status === "loading" || state.status === "closed")) {
     status = "Loading detailed transcript…";
   } else if (open && state.status === "error") {
     const message = requestStatus(state.error) === 404
@@ -171,7 +181,7 @@ export function TaskExecution({
 
   // The retained history replaces the short fallback when it has content; while it loads, fails or is empty, the short
   // transcript is what the owner can still read.
-  const showShort = shortTranscript.length > 0 && (!transcript || transcript.entries.length === 0);
+  const showShort = shown && state.status !== "error" && shortTranscript.length > 0 && (!transcript || transcript.entries.length === 0);
 
   return (
     <details
@@ -187,7 +197,7 @@ export function TaskExecution({
         setOpen(next);
         // The panes of this pane are scrolled to their ends by the native listener above, when the browser opened it. The
         // summary keeps the focus the owner gave it: nothing here calls `focus()`.
-        if (next) setState((current) => (current.status === "closed" ? { status: "loading" } : current));
+        setState({ status: next ? "loading" : "closed" });
       }}
       open={open}
     >
@@ -226,6 +236,10 @@ export function TaskExecution({
         <p className="min-h-4 text-xs text-muted-foreground" role="status">
           {status}
         </p>
+        {/* #96/#104: the health half of the same authorized read. It is its own component so the transcript, the prompt
+            evidence and this diagnostic can land without one of them rewriting the other. Absent on a worker that predates
+            it, and the component states that instead of drawing "no finding". */}
+        {transcript?.health ? <ExecutionHealthPanel health={transcript.health} /> : null}
         {/* Live activity first: the current round is what is happening now, in the same line the Chat transcript draws. */}
         {activity ? <ActivityLine activity={activity} /> : null}
         {transcript && transcript.entries.length > 0 ? (
@@ -259,6 +273,7 @@ export function TaskExecution({
             ))}
           </ol>
         ) : null}
+        {transcript ? <ExecutionEvidenceView evidence={transcript.evidence} /> : null}
       </div>
     </details>
   );

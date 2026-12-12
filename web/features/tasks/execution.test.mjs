@@ -72,6 +72,15 @@ test('a refused call keeps its retained facts, and only a whole contract on an e
   assert.match(tools[3].output, /not a contract/);
 });
 
+test('execution evidence belongs to the same response as the transcript, never a previous read', () => {
+  const evidence = { version: 1, availability: 'unavailable', reason: 'not_recorded', legacy: true, prompt: 'private' };
+  const result = parseTaskExecution({ entries: [], evidence });
+  assert.equal(result.evidence.reason, 'not_recorded');
+  assert.equal(result.evidence.legacy, true);
+  assert.equal('prompt' in result.evidence, false);
+  assert.equal(parseTaskExecution({ entries: [] }).evidence, undefined);
+});
+
 test('an empty transcript is valid but a malformed response is not', () => {
   assert.deepEqual(parseTaskExecution({ entries: [] }).entries, []);
   assert.throws(() => parseTaskExecution({ transcript: [] }), /Unexpected task transcript/);
@@ -155,4 +164,87 @@ test('current failures settle as errors, and a fresh read can recover', async ()
   assert.deepEqual(await result(async () => { throw error; }), { status: 'error', error });
   assert.equal((await result(async () => ({}))).status, 'error');
   assert.equal((await result(async () => ({ entries: [] }))).status, 'ready');
+});
+
+const health = (overrides = {}) => ({
+  schema: 'manolo.execution-health-view/v1',
+  status: 'attention',
+  observedAt: 1_700_000_000_000,
+  entries: 8,
+  operations: 3,
+  firstEntryId: 1,
+  lastEntryId: 8,
+  lastEvidenceAt: 1_700_000_000_000,
+  history: { complete: true, issues: [], truncated: false, foreignEntries: false },
+  repetition: {
+    failureThreshold: 3, successThreshold: 10, totalCandidates: 1,
+    candidates: [{ tool: 'probe', outcome: 'failed', streak: 3, threshold: 3, firstEntryId: 3, crossingEntryId: 7, history: 'complete' }],
+  },
+  timing: {
+    inference: { requests: 4, known: 4, unknown: 0, totalMs: 4_500, longestMs: 2_000, slowRequests: 0, thresholdMs: 600_000 },
+    tools: { completed: 3, known: 3, unknown: 0, totalMs: 300, wallMs: 300, overlapMs: 0, overlapping: false },
+    pending: [], pendingTotal: 0,
+    turn: { open: false, elapsedMs: 20_500, lastEvidenceAt: 1_700_000_000_000, backstop: false, thresholdMs: 7_200_000 },
+    findings: [], findingTotal: 0, hungToolMs: 3_600_000,
+  },
+  ...overrides,
+});
+
+test('the execution health projection is parsed only when every field survives, and legacy absence stays absence', () => {
+  const parsed = parseTaskExecution({ entries: [], health: health() });
+  assert.equal(parsed.health.status, 'attention');
+  assert.deepEqual(parsed.health.repetition.candidates[0], {
+    tool: 'probe', outcome: 'failed', streak: 3, threshold: 3, firstEntryId: 3, crossingEntryId: 7, history: 'complete',
+  });
+  assert.equal(parsed.health.timing.inference.longestMs, 2_000);
+  // An older worker, or a relay that dropped the field, is not "no finding": the field is absent and the pane says so.
+  assert.equal(parseTaskExecution({ entries: [] }).health, undefined);
+  assert.deepEqual(parseTaskExecution({ entries: [], health: { schema: 'manolo.execution-health-view/v1', status: 'unavailable' } }).health, { status: 'unavailable' });
+  // A projection that does not survive is dropped whole, not half-rendered.
+  for (const broken of [null, [], { status: 'invented' },
+    health({ history: { complete: true, issues: ['invented-issue'], truncated: false, foreignEntries: false } }),
+    health({ entries: -1 }),
+    health({ operations: 9 }),
+    health({ repetition: { ...health().repetition, totalCandidates: 0 } }),
+    health({ timing: { ...health().timing, pending: [{ tool: 'probe', status: 'running', waitingMs: null }] } }),
+    health({ timing: { ...health().timing, findings: [{ kind: 'stall', thresholdMs: 1 }] } }),
+    health({ timing: { ...health().timing, turn: { ...health().timing.turn, open: 'maybe' } } }),
+  ]) {
+    assert.equal(parseTaskExecution({ entries: [], health: broken }).health, undefined, JSON.stringify(broken));
+  }
+});
+
+test('a measured zero survives as zero, and an instant the pane cannot format is unknown rather than fatal', () => {
+  const measured = parseTaskExecution({ entries: [], health: health({ timing: {
+    ...health().timing,
+    inference: { ...health().timing.inference, longestMs: 0 },
+    turn: { ...health().timing.turn, elapsedMs: 0 },
+  } }) });
+  assert.equal(measured.health.timing.turn.elapsedMs, 0, 'a zero-length turn is a measurement, not an absence');
+  assert.equal(measured.health.timing.inference.longestMs, 0, 'a request that returned within the millisecond measured 0ms');
+
+  // `Number.MAX_SAFE_INTEGER` is not an instant a `Date` can represent: `new Date(value).toISOString()` throws and used to
+  // take the whole pane down. Every timestamp this parser emits has to be drawable, and the rest of the read survives.
+  const unformattable = parseTaskExecution({ entries: [], health: health({
+    observedAt: Number.MAX_SAFE_INTEGER,
+    lastEvidenceAt: Number.MAX_SAFE_INTEGER,
+    timing: { ...health().timing, turn: { ...health().timing.turn, lastEvidenceAt: Number.MAX_SAFE_INTEGER } },
+  }) });
+  assert.equal(unformattable.health.status, 'attention');
+  assert.equal(unformattable.health.observedAt, undefined);
+  assert.equal(unformattable.health.lastEvidenceAt, undefined);
+  assert.equal(unformattable.health.timing.turn.lastEvidenceAt, undefined);
+  for (const instant of [unformattable.health.observedAt, unformattable.health.lastEvidenceAt,
+    unformattable.health.timing.turn.lastEvidenceAt, measured.health.lastEvidenceAt]) {
+    if (instant === undefined) continue;
+    assert.doesNotThrow(() => new Date(instant).toISOString(), `${instant} must be a formattable instant`);
+  }
+});
+
+test('a turn whose start the read did not retain stays unknown instead of closed', () => {
+  const unknown = parseTaskExecution({ entries: [], health: health({ timing: {
+    ...health().timing, turn: { ...health().timing.turn, open: null, elapsedMs: null, lastEvidenceAt: null },
+  } }) });
+  assert.equal(unknown.health.timing.turn.open, null);
+  assert.equal(unknown.health.timing.turn.elapsedMs, undefined);
 });

@@ -23,7 +23,10 @@ import {
   MAX_TASK_LIST, MAX_TASK_ITEMS, MAX_TASK_PROGRESS, MAX_LIVE_STREAM, tailText,
 } from './view-limits.mjs';
 import { OWNER_WORKSPACE_LIMITS, OWNER_WORKSPACE_PREFIX, OWNER_WORKSPACE_VERSION } from './owner-workspace-contract.mjs';
+import { boundedPromptEvidence } from './prompt-evidence-view.mjs';
 import { refusalFacts, refusalRuleSupported } from './refusals.mjs';
+import { EXECUTION_HISTORY_ISSUES } from './execution-health.mjs';
+import { EXECUTION_HEALTH_VIEW_SCHEMA, HEALTH_VIEW_HISTORY_ISSUES, MAX_HEALTH_TIMESTAMP } from './execution-health-view.mjs';
 import {
   STREAM_HEARTBEAT_MS, STREAM_ROTATE_MS, WORKSPACE_EVENTS_PATH, mintEpoch,
 } from './workspace-events-contract.mjs';
@@ -794,12 +797,125 @@ function relayTaskDetail(payload) {
   if (!task) throw fail(503);
   const transcript = Array.isArray(payload.transcript) ? relayConversation(payload.transcript) : [];
   const live = task.status === 'running' ? relayLive(payload.live) : undefined;
+  const evidence = boundedPromptEvidence(payload?.evidence);
   // A live projection can be more than a tool round: between generations it carries the streaming reasoning or text, which
   // is exactly the gap the Task detail used to show as nothing. A retry is one of those fields - the first generation can be
   // rate-limited before it streams anything - so it crosses here like the Chat route's own live, or the Task detail could
   // never say it is waiting on one. Bound to the same fields the Chat route serves.
   return { task, ...(transcript.length > 0 && { transcript }),
-    ...(live && (live.tools?.length || live.thinking || live.text || live.retry) && { live }) };
+    ...(live && (live.tools?.length || live.thinking || live.text || live.retry) && { live }),
+    // The execution's prompt evidence, rebuilt through the producer's own allowlist so the browser-facing shape is
+    // enforced on both sides of the wire. A field this build cannot validate is dropped: it is additive detail, and it
+    // must never take the Task itself off the screen.
+    ...(evidence !== undefined && { evidence }) };
+}
+
+// #104's health projection, forwarded from the worker that computed it over this exact execution's retained entries. Like
+// the Inbox's resolved list this is an additive field, so a worker that predates it, or a projection that does not survive
+// these checks, leaves the field absent instead of failing the transcript around it: the transcript is the owner's record,
+// the health detail is advisory. No free-form report text crosses: a candidate carries its tool name and entry IDs, a
+// pending call its tool and measured wait, and an incomplete history its codes. The board, a lease and a slot never appear.
+const HEALTH_VIEW_STATUS = new Set(['observed', 'attention', 'incomplete', 'unavailable']);
+const HEALTH_VIEW_ISSUES = new Set([...EXECUTION_HISTORY_ISSUES, ...HEALTH_VIEW_HISTORY_ISSUES]);
+const HEALTH_VIEW_OUTCOMES = new Set(['failed', 'ok']);
+const HEALTH_VIEW_PENDING = new Set(['observed', 'hung', 'unknown']);
+const HEALTH_VIEW_FINDINGS = new Set(['slow-inference', 'hung-tool', 'whole-turn-backstop']);
+const healthCount = (value, { positive = false } = {}) => Number.isSafeInteger(value) && (positive ? value > 0 : value >= 0);
+// The workspace formats a retained instant with `toISOString()`, which throws outside what a `Date` can represent. The
+// projection already refuses such a value; this is the second gate, so a worker that predates that bound cannot hand the
+// browser a timestamp its own renderer fails on.
+const healthDate = value => healthCount(value, { positive: true }) && value <= MAX_HEALTH_TIMESTAMP;
+const healthName = value => (typeof value === 'string' && value.length > 0
+  ? value.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 64) : undefined);
+const healthEntry = value => (healthCount(value, { positive: true }) ? value : undefined);
+const healthHistory = value => (value === 'complete' || value === 'incomplete' ? value : undefined);
+function relayExecutionHealth(raw) {
+  if (!isObject(raw) || raw.schema !== EXECUTION_HEALTH_VIEW_SCHEMA || !HEALTH_VIEW_STATUS.has(raw.status)) return undefined;
+  // The worker's own projection failure is a state of its own, not a missing field: it says the evidence could not be read.
+  if (raw.status === 'unavailable') return { schema: EXECUTION_HEALTH_VIEW_SCHEMA, status: 'unavailable' };
+  const { history, repetition, timing } = raw;
+  if (!isObject(history) || typeof history.complete !== 'boolean' || typeof history.truncated !== 'boolean' ||
+      typeof history.foreignEntries !== 'boolean' || !Array.isArray(history.issues)) return undefined;
+  if (history.issues.length > 6 || !history.issues.every(issue => HEALTH_VIEW_ISSUES.has(issue))) return undefined;
+  const issues = history.issues;
+  if (!isObject(repetition) || !isObject(timing)) return undefined;
+  if (!Array.isArray(repetition.candidates) || !Array.isArray(timing.pending) || !Array.isArray(timing.findings)) return undefined;
+  // Every list is capped, and a worker that sends more than the projection itself allows is not truncated here: the field is
+  // refused, because a silently shortened list would read as the whole evidence.
+  if (repetition.candidates.length > 5 || timing.pending.length > 5 || timing.findings.length > 5) return undefined;
+  const bad = Symbol('bad');
+  const int = (value, positive = false) => (healthCount(value, { positive }) ? value : bad);
+  const nullableInt = (value, positive = false) => (value === null ? null : int(value, positive));
+  const nullableDate = value => (value === null ? null : (healthDate(value) ? value : bad));
+  const candidates = repetition.candidates.map(candidate => {
+    if (!isObject(candidate) || healthName(candidate.tool) === undefined ||
+        !HEALTH_VIEW_OUTCOMES.has(candidate.outcome) || !healthHistory(candidate.history)) return bad;
+    const streak = int(candidate.streak, true);
+    const threshold = int(candidate.threshold, true);
+    const firstEntryId = int(candidate.firstEntryId, true);
+    const crossingEntryId = int(candidate.crossingEntryId, true);
+    if ([streak, threshold, firstEntryId, crossingEntryId].includes(bad)) return bad;
+    return { tool: healthName(candidate.tool), outcome: candidate.outcome, streak, threshold, firstEntryId, crossingEntryId,
+      history: candidate.history };
+  });
+  if (candidates.includes(bad)) return undefined;
+  const { inference, tools, turn } = timing;
+  if (!isObject(inference) || !isObject(tools) || !isObject(turn) ||
+      typeof tools.overlapping !== 'boolean' || (typeof turn.open !== 'boolean' && turn.open !== null) ||
+      typeof turn.backstop !== 'boolean') return undefined;
+  const pending = timing.pending.map(call => {
+    if (!isObject(call) || healthName(call.tool) === undefined || !HEALTH_VIEW_PENDING.has(call.status)) return bad;
+    const waitingMs = nullableInt(call.waitingMs);
+    const thresholdMs = call.thresholdMs === undefined ? undefined : int(call.thresholdMs, true);
+    if (waitingMs === bad || thresholdMs === bad) return bad;
+    return { tool: healthName(call.tool), waitingMs, status: call.status, ...(thresholdMs !== undefined && { thresholdMs }) };
+  });
+  if (pending.includes(bad)) return undefined;
+  const findings = timing.findings.map(finding => (isObject(finding) && HEALTH_VIEW_FINDINGS.has(finding.kind)
+    ? { kind: finding.kind, thresholdMs: int(finding.thresholdMs, true) } : bad));
+  if (findings.some(finding => finding === bad || finding.thresholdMs === bad)) return undefined;
+  const entries = int(raw.entries);
+  const operations = int(raw.operations);
+  const totalCandidates = int(repetition.totalCandidates);
+  const pendingTotal = int(timing.pendingTotal);
+  const findingTotal = int(timing.findingTotal);
+  const failureThreshold = int(repetition.failureThreshold, true);
+  const successThreshold = int(repetition.successThreshold, true);
+  const inferenceRow = {
+    requests: int(inference.requests), known: int(inference.known), unknown: int(inference.unknown),
+    totalMs: int(inference.totalMs), longestMs: nullableInt(inference.longestMs), slowRequests: int(inference.slowRequests),
+    thresholdMs: int(inference.thresholdMs, true),
+  };
+  const toolsRow = {
+    completed: int(tools.completed), known: int(tools.known), unknown: int(tools.unknown),
+    totalMs: int(tools.totalMs), wallMs: int(tools.wallMs), overlapMs: int(tools.overlapMs),
+  };
+  const turnRow = {
+    elapsedMs: nullableInt(turn.elapsedMs), lastEvidenceAt: nullableDate(turn.lastEvidenceAt),
+    thresholdMs: int(turn.thresholdMs, true),
+  };
+  const observedAt = nullableDate(raw.observedAt);
+  const firstEntryId = nullableInt(raw.firstEntryId, true);
+  const lastEntryId = nullableInt(raw.lastEntryId, true);
+  const lastEvidenceAt = nullableDate(raw.lastEvidenceAt);
+  const hungToolMs = int(timing.hungToolMs, true);
+  const rows = [entries, operations, totalCandidates, pendingTotal, findingTotal, failureThreshold, successThreshold,
+    ...Object.values(inferenceRow), ...Object.values(toolsRow), ...Object.values(turnRow),
+    observedAt, firstEntryId, lastEntryId, lastEvidenceAt, hungToolMs];
+  if (rows.includes(bad) || entries < 0 || operations < 0 || operations > entries ||
+      totalCandidates < candidates.length || pendingTotal < pending.length || findingTotal < findings.length) return undefined;
+  return {
+    schema: EXECUTION_HEALTH_VIEW_SCHEMA, status: raw.status, observedAt,
+    entries, operations, firstEntryId, lastEntryId, lastEvidenceAt,
+    history: { complete: history.complete, issues, truncated: history.truncated, foreignEntries: history.foreignEntries },
+    repetition: { failureThreshold, successThreshold, totalCandidates, candidates },
+    timing: {
+      inference: inferenceRow, tools: { ...toolsRow, overlapping: tools.overlapping },
+      pending, pendingTotal,
+      turn: { open: turn.open, backstop: turn.backstop, ...turnRow },
+      findings, findingTotal, hungToolMs,
+    },
+  };
 }
 
 function relayTaskTranscript(payload) {
@@ -812,7 +928,11 @@ function relayTaskTranscript(payload) {
       ...(entry.role === 'assistant' && entry.step && { step: entry.step }) }];
   });
   const { usage, context, model, thinkingLevel } = payload;
-  return { entries, truncated: payload.truncated === true, usage, context, model, thinkingLevel };
+  const evidence = boundedPromptEvidence(payload.evidence);
+  const health = relayExecutionHealth(payload.health);
+  return { entries, truncated: payload.truncated === true, usage, context, model, thinkingLevel,
+    ...(evidence !== undefined && { evidence }),
+    ...(health !== undefined && { health }) };
 }
 
 // The Sessions projection for the owner's own agent. The worker holds the work-session store and resolves each session's
@@ -900,7 +1020,7 @@ function respondImage(res, { type, data }) {
 // it travels in the body so the worker files its row - and answers every client-facing read - under that ID. `clientId` is
 // always the ID of the turn this relay admitted, never a field a client supplied; a caller whose owner is a messaging
 // transport principal derives `id` from that principal and names the durable job's own ID as `clientId`.
-async function worker(agent, id, input, owner, clientId = id) {
+async function worker(agent, id, input, owner, clientId = id, inspect = false) {
   const { url, token } = config.agents.get(agent);
   if (!isOwnerId(owner)) throw new TypeError('A turn needs the owner the relay established');
   await speaks(agent);
@@ -908,9 +1028,11 @@ async function worker(agent, id, input, owner, clientId = id) {
   // The two addresses are the two IDs: a submission names the relay-scoped key Pi admits the turn under, and a read names
   // the client-visible ID its owner knows. A caller with one ID uses it for both.
   const target = input ? id : clientId;
+  // Ordinary status polls and messaging adapters need no durable evidence read.
+  const query = !input && inspect ? '?evidence=1' : '';
   let result;
   try {
-    result = await fetch(`${url}/v1/turns/${target}`, {
+    result = await fetch(`${url}/v1/turns/${target}${query}`, {
       method: input ? 'PUT' : 'GET', redirect: 'error',
       headers: {
         authorization: `Bearer ${token}`,
@@ -935,10 +1057,15 @@ async function worker(agent, id, input, owner, clientId = id) {
   let turn;
   try { turn = await result.json(); } catch { throw fail(503); }
   if (!['pending', 'done', 'failed'].includes(turn?.status)) throw fail(503);
+  // The turn's execution detail carries its prompt evidence too, rebuilt through the producer's own allowlist. A field this
+  // build cannot validate is dropped rather than failing the whole turn: the execution is the answer, the evidence is
+  // additive detail about it.
+  const evidence = inspect ? boundedPromptEvidence(turn.evidence) : undefined;
+  const detail = evidence !== undefined ? { evidence } : {};
   if (turn.status === 'done' && typeof turn.text === 'string') {
     const tools = relayTools(turn.tools, 'result');
     const usage = relayTurnTokens(turn.usage);
-    return { status: 'done', text: turn.text.slice(0, 16000), ...(tools.length > 0 && { tools }), ...(usage && { usage }) };
+    return { status: 'done', text: turn.text.slice(0, 16000), ...(tools.length > 0 && { tools }), ...(usage && { usage }), ...detail };
   }
   if (turn.status === 'pending') {
     const live = relayLive(turn.live);
@@ -947,10 +1074,11 @@ async function worker(agent, id, input, owner, clientId = id) {
       // The worker reports the activity of the turn in its own projection; it is queued until the turn has output.
       ...(turn.activity === 'running' || turn.activity === 'queued' ? { activity: turn.activity } : {}),
       ...(live !== undefined && { live }),
+      ...detail,
     };
   }
   const usage = relayTurnTokens(turn.usage);
-  return { status: 'failed', text: 'This turn could not be completed.', ...(usage && { usage }) };
+  return { status: 'failed', text: 'This turn could not be completed.', ...(usage && { usage }), ...detail };
 }
 
 const escapeHtml = value => value.replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
@@ -1654,7 +1782,10 @@ async function web(req, res, path, search = '') {
     return respondImage(res, await workerImage(owner, `/v1/turns/${image[1]}/images/${Number(image[2])}`));
   }
   const turn = /^\/api\/turns\/([A-Za-z0-9_-]{1,128})$/.exec(path);
-  if (req.method === 'GET' && turn) return respond(res, 200, await worker(owner.agent, turn[1], undefined, owner.name));
+  if (req.method === 'GET' && turn) {
+    const inspect = new URLSearchParams(search).get('evidence') === '1';
+    return respond(res, 200, await worker(owner.agent, turn[1], undefined, owner.name, turn[1], inspect));
+  }
   if (req.method === 'POST' || req.method === 'PUT') {
     if (req.headers['x-manolo-request'] !== '1') throw fail(403);
     const taskCancel = /^\/api\/tasks\/([0-9a-f]{32})\/cancel$/.exec(path);
