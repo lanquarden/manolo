@@ -69,6 +69,26 @@ export type TaskSummary = {
   // Direct children in this scope (`active` = queued, running or waiting). A known zero travels for an orchestrator.
   childCount?: number;
   activeChildCount?: number;
+  // Why an eligible Task is not being admitted right now, and what would release it, as the worker derived it from the
+  // admission policy it actually applies (issue #99). It is absent - never defaulted - when the row holds a slot, is
+  // blocked on something the owner must read, is scheduled for a later time, or when the worker configured no capacity.
+  waiting?: TaskWaiting;
+};
+
+// The closed set a waiting note can name. `capacity` is the worker's total bound, `profile` is the row's own model-profile
+// bucket, and `retry` is only the row's next admission horizon (a refusal that has since been cleared leaves that behind,
+// so it claims nothing about the bound).
+export type TaskWaitingReason = "capacity" | "profile" | "retry";
+export type TaskWaiting = {
+  reason: TaskWaitingReason;
+  // The reservations the bound compares, and the bound itself. Present only when the worker sent both as counts; a note
+  // that names a reason without them is still the reason, and is never given numbers it did not carry.
+  used?: number;
+  limit?: number;
+  // The model-profile bucket that is full, for `profile`. It is a profile id the worker's own limits name, never a Task.
+  profile?: string;
+  // When this row's next admission attempt is due, when that horizon is still ahead of the read.
+  retryAt?: string;
 };
 
 export type TaskItemStatus = "open" | "answered" | "declined" | "cancelled" | "fenced";
@@ -171,6 +191,7 @@ export function parseTask(raw: unknown): TaskSummary | undefined {
     childCount !== undefined && isCount(raw.activeChildCount) && raw.activeChildCount <= childCount
       ? raw.activeChildCount
       : undefined;
+  const waiting = parseWaiting(raw.waiting);
   return {
     id,
     title: nonEmptyText(raw.title)?.trim() ? (raw.title as string) : "Untitled task",
@@ -198,6 +219,7 @@ export function parseTask(raw: unknown): TaskSummary | undefined {
       childCount,
       ...(activeChildCount !== undefined && { activeChildCount }),
     }),
+    ...(waiting && { waiting }),
   };
 }
 
@@ -328,6 +350,41 @@ type TaskExecution = {
 
 const isCount = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+const WAITING_REASONS: readonly TaskWaitingReason[] = ["capacity", "profile", "retry"];
+const WAITING_PROFILE = /^[a-z][a-z0-9-]{0,31}$/;
+
+// The waiting note, as the second line of defence: forwarded only as a complete note. An unknown reason, a `capacity` or
+// `profile` note without both counts (or, for a profile, without its bucket), and a `retry` note whose time does not parse
+// are each dropped whole - because the reason *is* the claim those fields make, and a note this module cannot word would
+// otherwise become an explanation nobody wrote. A row with no note keeps none.
+function parseWaiting(raw: unknown): TaskWaiting | undefined {
+  if (!isObject(raw)) return undefined;
+  const reason =
+    typeof raw.reason === "string" && (WAITING_REASONS as readonly string[]).includes(raw.reason)
+      ? (raw.reason as TaskWaitingReason)
+      : undefined;
+  if (!reason) return undefined;
+  const used = isCount(raw.used) ? raw.used : undefined;
+  const limit = isCount(raw.limit) && raw.limit >= 1 ? raw.limit : undefined;
+  const profile =
+    typeof raw.profile === "string" && WAITING_PROFILE.test(raw.profile) ? raw.profile : undefined;
+  const retryAt =
+    typeof raw.retryAt === "string" && raw.retryAt.length <= 40 && !Number.isNaN(Date.parse(raw.retryAt))
+      ? raw.retryAt
+      : undefined;
+  if (reason === "capacity") {
+    return used !== undefined && limit !== undefined
+      ? { reason, used, limit, ...(retryAt !== undefined && { retryAt }) }
+      : undefined;
+  }
+  if (reason === "profile") {
+    return used !== undefined && limit !== undefined && profile !== undefined
+      ? { reason, used, limit, profile, ...(retryAt !== undefined && { retryAt }) }
+      : undefined;
+  }
+  return retryAt === undefined ? undefined : { reason, retryAt };
+}
 
 function parseTaskLive(raw: unknown): Live | undefined {
   if (!isObject(raw)) return undefined;
@@ -951,7 +1008,10 @@ export function sameTaskRow(left: TaskSummary, right: TaskSummary): boolean {
     left.inboxItem?.title === right.inboxItem?.title && left.inboxItem?.status === right.inboxItem?.status &&
     left.parentTaskId === right.parentTaskId && left.parentTaskTitle === right.parentTaskTitle &&
     left.isOrchestrator === right.isOrchestrator && left.childCount === right.childCount &&
-    left.activeChildCount === right.activeChildCount;
+    left.activeChildCount === right.activeChildCount &&
+    left.waiting?.reason === right.waiting?.reason && left.waiting?.used === right.waiting?.used &&
+    left.waiting?.limit === right.waiting?.limit && left.waiting?.profile === right.waiting?.profile &&
+    left.waiting?.retryAt === right.waiting?.retryAt;
 }
 
 // The meta lines a Task row and its detail share. `Latest:` is only for a list row: a detail's `progress` is the full note
@@ -962,6 +1022,69 @@ export type TaskMetaTask = Omit<TaskSummary, "progress"> & {
   activeItem?: TaskItem;
   items?: TaskItem[];
 };
+
+// Why an eligible Task is not being admitted, and what would release it (issue #99). The worker derives this from the
+// admission policy it really applies - the same reservations `claim` compares - so this line repeats a fact it read, and
+// never a refusal it remembers: a freed slot or an elapsed horizon makes the worker stop sending the note, and the line
+// goes with it. Two claims are kept apart on purpose. `capacity` and `profile` are statements about a bound that is full
+// *now*, and the only release either can name is work ending. `retry` is not a bound at all - it is the row's own next
+// admission time, which a refusal that has since been cleared also leaves behind - so it names that time and nothing more.
+// A note this module cannot word (no readable retry time and no bound) produces no line rather than a vague one.
+function waitingUsage(waiting: TaskWaiting): string | undefined {
+  const { used, limit } = waiting;
+  if (used === undefined || limit === undefined) return undefined;
+  // A lowered bound leaves more reservations than it now allows, so "4 of 3" would read as a defect; the count is stated
+  // as two facts instead of a ratio that no longer holds.
+  return used > limit ? `${used} in use, ${limit} allowed` : `${used} of ${limit} in use`;
+}
+
+export function taskWaitingLine(task: Pick<TaskMetaTask, "waiting">): string | undefined {
+  const waiting = task.waiting;
+  if (!waiting) return undefined;
+  const usage = waitingUsage(waiting);
+  const retry = waiting.retryAt ? formatTime(waiting.retryAt) : "";
+  const retryClause = retry ? ` The next admission attempt is at ${retry}.` : "";
+  if (waiting.reason === "capacity") {
+    return `Waiting for an execution slot${usage ? ` (${usage})` : ""}; one is released when a running Task finishes or is stopped.${retryClause}`;
+  }
+  if (waiting.reason === "profile") {
+    const bucket = waiting.profile ? `the ${waiting.profile} profile slot` : "a profile slot";
+    return `Waiting for ${bucket}${usage ? ` (${usage})` : ""}; one is released when a Task on that profile finishes or is stopped.${retryClause}`;
+  }
+  return retry ? `The next admission attempt is at ${retry}.` : undefined;
+}
+
+// The earliest instant at which a row the pane holds re-derives into different words. Both such instants are times the
+// worker compares and never writes, so no revision moves when they pass and a pane that kept the list would keep wording
+// a fact that has already changed:
+//
+//   * a note's `retryAt` - the next admission attempt the ledger named, which stops being named once it passes;
+//   * a scheduled row's `notBefore` - the instant it becomes eligible, which drops the schedule and can add a note of the
+//     bound it is then waiting behind.
+//
+// This is the one read the pane schedules, and it is a time a visible row itself names - not a poll. A time this clock
+// already passed is still returned: the pane waits a second and re-derives it, which is what a slow read or a skewed
+// clock needs, and the value only changes when the ledger sends a different one, so that read cannot become a loop.
+export function nextRefreshAt(
+  tasks: readonly Pick<TaskSummary, "waiting" | "scheduled" | "notBefore">[],
+): number | undefined {
+  let earliest: number | undefined;
+  const consider = (at: number) => {
+    if (earliest === undefined || at < earliest) earliest = at;
+  };
+  for (const task of tasks) {
+    const retryAt = task.waiting?.retryAt;
+    if (retryAt) {
+      const at = Date.parse(retryAt);
+      if (!Number.isNaN(at)) consider(at);
+    }
+    if (task.scheduled && task.notBefore) {
+      const at = Date.parse(task.notBefore);
+      if (!Number.isNaN(at)) consider(at);
+    }
+  }
+  return earliest;
+}
 
 // The fact lines a row's expanded Quick view and a detail share. Status, activity, outcome and failure are not repeated
 // here: the badge and the activity summary own those words. `revisions` adds the two content-addressed hashes the owner
@@ -980,6 +1103,10 @@ export function taskFactLines(task: TaskMetaTask, { revisions = false }: { revis
   // The direct-child totals the ledger measured, and nothing more: a row without them says nothing about children.
   const children = taskChildrenLine(task);
   if (children) lines.push(children);
+  // Why this row is not being admitted, and what releases it, is a fact about the row the list already carries - so it sits
+  // with the other facts, on both the Tasks and the Activity view and in the detail, and costs no read.
+  const waiting = taskWaitingLine(task);
+  if (waiting) lines.push(waiting);
   if (task.scheduled && task.notBefore) lines.push(`Scheduled for ${formatTime(task.notBefore)}`);
   if (task.createdAt) {
     const created = formatTime(task.createdAt);
@@ -1005,6 +1132,8 @@ export function taskMetaLines(task: TaskMetaTask, { status = true }: { status?: 
   const lines = status ? [`Status: ${TASK_STATUS_LABEL[task.status] ?? "Unknown"}`] : [];
   lines.push(`Blueprint: ${blueprintLabel(task)}`);
   if (task.profile) lines.push(`Profile: ${task.profile.id} · ${profileLabel(task.profile)}`);
+  const waiting = taskWaitingLine(task);
+  if (waiting) lines.push(waiting);
   if (task.scheduled && task.notBefore) lines.push(`Scheduled for ${formatTime(task.notBefore)}`);
   if (task.blocked) lines.push(`Blocked: ${task.blocked}`);
   if (typeof task.progress === "string" && task.progress) lines.push(`Latest: ${task.progress}`);

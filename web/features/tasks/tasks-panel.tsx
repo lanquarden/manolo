@@ -46,6 +46,7 @@ import {
 import {
   activeFilterApplied,
   filterActiveTasks,
+  nextRefreshAt,
   parseTaskDetail,
   TASK_ID,
   taskTree,
@@ -851,6 +852,27 @@ export function TasksPanel({
   // rows, the pages and the selected detail belonged to a session this tab can no longer read with.
   const activeShown = ended ? undefined : active;
   const historyShown = ended ? undefined : history;
+
+  // Two facts a row derives expire without a write: a waiting note's next admission time, and a schedule's own arrival. The
+  // ledger compares both on every read and nothing moves when either passes, so a healthy stream never announces it. One
+  // read at the earliest instant the pane holds is what keeps the line from outliving its time - and what makes a
+  // scheduled row's arrival, and the note it may then be behind, appear at all. An instant that moved is a commit and
+  // arrives as an invalidation, and this is not a poll: no timer is armed while no visible row names a time.
+  const refreshAt = nextRefreshAt(activeShown ?? []);
+  useEffect(() => {
+    if (!shown || ended || refreshAt === undefined) return;
+    let stopped = false;
+    // A second past the instant, so the clock the worker derived it from has certainly reached it when the read leaves.
+    const timer = setTimeout(() => {
+      if (stopped || !shownRef.current) return;
+      void loadTasks({ background: true });
+    }, Math.max(0, refreshAt - Date.now()) + 1_000);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [ended, loadTasks, shown, refreshAt]);
+
   // The cursor on screen answers the query on screen, in the transition it was asked for. A query that changed - even while
   // this pane was hidden, and even back to what it was - has no cursor to offer until its own first page answers, and a
   // background poll may not merge into the pages of another query.
@@ -1325,7 +1347,7 @@ export function TasksPanel({
           )}
         </div>
         {selectedId !== undefined ? (
-          <div className="min-h-0 min-w-0 overflow-y-auto pe-1">
+          <div className="min-h-0 min-w-0 overflow-y-auto pe-1" data-task-detail-pane="true">
             <TaskDetailView
               backLabel={mode === "activity" ? "Back to activity" : undefined}
               canceling={canceling}

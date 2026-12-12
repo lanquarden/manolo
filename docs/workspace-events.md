@@ -123,8 +123,12 @@ One coordinator per tab, in `web/features/workspace/events.ts`, created by the s
   current within one fallback interval - and the baseline itself joins the owed ladder, so it is retried in a second rather
   than waiting up to a minute for the stream's next rotation. While `live`, **no** routine Tasks list, Task detail, Inbox or
   counts read is scheduled: a commit produces a frame, and the frame produces at most one batch of reads per **500 ms** (with
-  one trailing batch). The shell exposes the coordinator's state as `data-freshness` on the workspace root, which is what
-  the browser fixture asserts against.
+  one trailing batch). The one read the calendar can earn is a time a visible row names and the ledger will not write again
+  when it passes: a waiting note's `waiting.retryAt`, and a scheduled row's `notBefore`, whose arrival is when the row
+  stops being scheduled and the note it then sits behind appears. The Tasks panel arms one timer for the earliest such
+  instant and reads once then. It is not a poll - no timer exists while no visible row names a time, and a time that moved
+  is a commit that arrives as a frame. The shell exposes the coordinator's state as `data-freshness` on the workspace
+  root, which is what the browser fixture asserts against.
 - **The revision vector decides, not the calendar.** The tab remembers the epoch and the vector its data *applied*, and it
   records that vector only when the readers report their read was **applied** - a failed read is not coverage. Coverage is
   kept **per topic, per epoch, and monotone**: a read raised no topic's covered revision in an epoch this tab has left, a

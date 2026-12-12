@@ -116,6 +116,8 @@ const fullRow = () => ({
   // The hierarchy's fields, all of them, so the declared row is asserted whole: a verified parent, its title, the pinned
   // orchestrator flag and the two direct-child totals.
   parentTaskId: id(), parentTaskTitle: 'T'.repeat(200), isOrchestrator: true, childCount: 6, activeChildCount: 3,
+  // The waiting note (#99), whole as well: the reason, both counts and the horizon it also carries.
+  waiting: { reason: 'capacity', used: 2, limit: 4, retryAt: new Date(T0).toISOString() },
 });
 
 // The contract is the shared declaration, so it is asserted directly: one version, a reserved prefix, a derived

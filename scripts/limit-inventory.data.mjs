@@ -144,6 +144,13 @@ export const CLASSIFIED = {
     rationale: 'A parent may have at most the bound\'s children queued or running at once. The count is read and the child written inside one immediate transaction, so two creates in the same turn cannot both pass it. It bounds the worker\'s own concurrent child executions, which is capacity rather than authorisation; waiting children are excluded because a child parked on a person\'s answer consumes no run.',
     wayOut: 'create_task refuses with code fan_out_cap and the two legal moves: wait for one to finish with wait_for_children, or do that work in this Task yourself. A caller that needs a different number passes maxActiveChildren once at the openTaskStore boundary; a worker-wide change is the capacity decision tracked by #99, not a per-call retry.',
   },
+  'src/owner-workspace-contract.mjs::OWNER_WORKSPACE_LIMITS.slots': {
+    class: 'physical-resource',
+    kind: 'projection-budget',
+    owner: 'Owner workspace contract (the delegated Task row and the relay row view)',
+    rationale: 'Bounds the two execution-slot counts in a Task row\'s waiting note (#99): how many reservations a bound compares, and the bound itself. The numbers are the worker\'s own positive integers read once at its open, so this is the largest count a row can honestly carry; both projections drop a value above it instead of forwarding a number no worker could have applied.',
+    wayOut: 'Execution slot counts must be safe integers, just as at worker startup. A larger wire representation would require a change to both admission and display.',
+  },
   'src/view-limits.mjs::MAX_TASK_TITLE': {
     class: 'physical-resource',
     kind: 'display-cap',

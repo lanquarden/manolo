@@ -39,6 +39,11 @@ const TASK_ID = /^[0-9a-f]{32}$/;
 const isTaskId = value => typeof value === 'string' && TASK_ID.test(value);
 const TASK_CURSOR = /^[0-9]{1,16}$/;
 const ITEM_STATUSES = Object.freeze(['open', 'answered', 'declined', 'cancelled', 'fenced']);
+// The waiting reasons (issue #99) are a closed set, because the workspace words each one differently and a value it does
+// not know must not become a made-up hold. The bucket id is the shape the worker's own profile limits use.
+const WAITING_REASONS = Object.freeze(['capacity', 'profile', 'retry']);
+const PROFILE_ID = /^[a-z][a-z0-9-]{0,31}$/;
+const isCount = value => Number.isSafeInteger(value) && value >= 0 && value <= LIMITS.slots;
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const clipText = (value, limit) => typeof value === 'string' ? value.slice(0, limit) : undefined;
 
@@ -56,6 +61,29 @@ export function parseTaskListQuery(query) {
   const cursor = query.get('cursor') ?? undefined;
   if (cursor !== undefined && !TASK_CURSOR.test(cursor)) throw statusError(400, 'invalid cursor');
   return { status, blueprint, text, cursor };
+}
+
+// Why an eligible Task is not being admitted, as the ledger derived it for this read. It is forwarded only as a complete
+// note: a reason is checked against the closed vocabulary, `capacity` and `profile` must carry both counts (and a bucket
+// must be a profile id), and `retry` must carry a parseable time - because each of those *is* the claim the reason makes.
+// A note that cannot prove its own reason is dropped whole rather than printed as somebody's explanation, and a row that
+// carried no `waiting` at all keeps none, which is what a legacy worker answers.
+function waitingRow(waiting) {
+  if (!isObject(waiting) || !WAITING_REASONS.includes(waiting.reason)) return undefined;
+  const used = isCount(waiting.used) ? waiting.used : undefined;
+  const limit = isCount(waiting.limit) && waiting.limit >= 1 ? waiting.limit : undefined;
+  const bucket = typeof waiting.profile === 'string' && PROFILE_ID.test(waiting.profile) ? waiting.profile : undefined;
+  const retryAt = typeof waiting.retryAt === 'string' && waiting.retryAt.length <= LIMITS.timestamp &&
+    !Number.isNaN(Date.parse(waiting.retryAt)) ? waiting.retryAt : undefined;
+  if (waiting.reason === 'capacity') {
+    if (used === undefined || limit === undefined) return undefined;
+    return { reason: 'capacity', used, limit, ...(retryAt !== undefined && { retryAt }) };
+  }
+  if (waiting.reason === 'profile') {
+    if (used === undefined || limit === undefined || bucket === undefined) return undefined;
+    return { reason: 'profile', profile: bucket, used, limit, ...(retryAt !== undefined && { retryAt }) };
+  }
+  return waiting.reason === 'retry' && retryAt !== undefined ? { reason: 'retry', retryAt } : undefined;
 }
 
 // One Inbox item as a Task row carries it. `taskId` belongs to the Inbox list's shape rather than to a Task's own item
@@ -115,6 +143,9 @@ export function taskListRow(row) {
       ...(Number.isSafeInteger(row.activeChildCount) && row.activeChildCount >= 0 && row.activeChildCount <= row.childCount &&
         { activeChildCount: row.activeChildCount }),
     }),
+    // The one fact that explains a wait: why this eligible row is not being admitted, and what would release it. It is
+    // optional like every flag above, so an older worker's row is complete without it.
+    ...(() => { const waiting = waitingRow(row.waiting); return waiting === undefined ? {} : { waiting }; })(),
   };
 }
 
