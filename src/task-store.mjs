@@ -40,6 +40,9 @@ const MAX_RESOLVED_ITEMS = 10;
 // an execution whose submission is genuinely gone is reclaimed, and even then only Pi's own abort answer may authorise a
 // new submission. A value this long outlives a slow tool call without ever being the thing that decides.
 const CLAIM_LEASE_MS = 120_000;
+// How many eligible candidates one capacity-aware claim reads at a time while it looks past profile buckets that are full.
+// It bounds one read, not the queue: an eligible Task behind any number of full buckets is still found by the next batch.
+const CLAIM_CANDIDATE_BATCH = 32;
 // How many children of one parent may be *active* - queued or running - at once (the fan-out cap). Delegation is one level
 // deep by construction, so what this closes is the shape the ledger could not previously refuse: a parent that creates its
 // children one at a time and waits after each. The cap is a refusal at creation, never a queue nobody is told about - the
@@ -48,6 +51,20 @@ const CLAIM_LEASE_MS = 120_000;
 // counting it would let one slow question freeze a whole fan-out. It is the `maxActiveChildren` option of
 // `openTaskStore`, defaulting here, so a caller that needs a different number says so once, at the boundary.
 export const MAX_ACTIVE_CHILDREN = 2;
+// Execution slots are a different question from fan-out: the cap above is how much one parent may fan out, and this is how
+// many background Task executions this worker runs at once across every Conversation and every joined Board (issue #99).
+// Consent to a plan is not a reservation of one slot per entry, so the plan may be filed whole while `claim` admits only
+// what fits. It is off unless the boundary says so (`openTaskStore(db, { maxRunningTasks })`), and it is deliberately not
+// the profile breaker: a cooling profile still skips at dispatch, one probe at expiry, exactly as before. A profile limit
+// (`maxRunningTasksByProfile`) reserves room inside the total under the precedence
+// `capacityBucket` reads, with `DEFAULT_PROFILE_BUCKET` covering unprofiled and unnamed rows.
+//
+// A slot is a *row fact*, `slot_held`, not a count derived from status: a claim takes it, a park, a finish, a lost
+// execution, a confirmed submission withdrawal and a confirmed stop give it back, and a cancellation keeps it only when the
+// stop may still be for something live. Reserving it explicitly is what lets a confirmed withdrawn cooldown hand its slot
+// back without pretending the execution ended, and what makes reacquisition atomic before a retry or a legacy assignment's
+// resolved profile is charged to the right bucket.
+const CAPACITY_RETRY_MS = 5_000;
 // How long a child its parent left behind may still be live before `orphans()` reports it as past its deadline. It is a
 // threshold for one read and nothing else: no Task is failed, cancelled or re-driven because of it, and a longer-lived
 // child is not wrong - it is *reported*, which is what the ledger could not do before.
@@ -153,6 +170,50 @@ const pinnedSnapshot = text => {
   if (!text) return undefined;
   try { return JSON.parse(text); } catch { return undefined; }
 };
+// Execution capacity (issue #99): the bucket a row is charged to. The profile the dispatch actually resolved and reported
+// (`resolved_profile`) wins, because a legacy assignment may carry no snapshot at all; failing that, the Task's own pin and
+// then its pinned Blueprint's profile - the same precedence the dispatch resolves - so a Task that inherits a profile is
+// charged to it instead of to "unprofiled". A row with none of the three, and every profile the caller did not name, is
+// charged to the default bucket. A snapshot is read, never repaired: text that does not parse pins nothing and therefore
+// names no profile.
+export const DEFAULT_PROFILE_BUCKET = 'default';
+const capacityBucket = (row, profileLimits) => {
+  const pinned = pinnedSnapshot(row.profile_snapshot);
+  const inherited = pinnedSnapshot(row.blueprint_snapshot)?.profile;
+  const resolved = typeof row.resolved_profile === 'string' && row.resolved_profile.length > 0 ? row.resolved_profile : undefined;
+  const id = [resolved, pinned?.id, inherited?.id].find(value => typeof value === 'string' && value.length > 0);
+  return id !== undefined && Object.hasOwn(profileLimits, id) ? id : DEFAULT_PROFILE_BUCKET;
+};
+// The capacity options are a boundary's settings, read once at the open, and a value nobody can apply is a wiring error
+// rather than a limit that silently becomes something else. Both are opt-in: absent, `claim` selects exactly what it
+// selected before this slice. A profile limit is looked up by the profile id the row pins (or its Blueprint's), and the
+// `default` entry is the limit every other row shares - unprofiled Tasks included.
+function taskCapacity({ maxRunningTasks, maxRunningTasksByProfile } = {}) {
+  if (maxRunningTasks !== undefined && (!Number.isInteger(maxRunningTasks) || maxRunningTasks < 1)) {
+    throw new TypeError('maxRunningTasks must be a positive integer');
+  }
+  if (maxRunningTasksByProfile === undefined) {
+    return { off: maxRunningTasks === undefined, ...(maxRunningTasks !== undefined && { maxRunningTasks }) };
+  }
+  if (typeof maxRunningTasksByProfile !== 'object' || maxRunningTasksByProfile === null || Array.isArray(maxRunningTasksByProfile)) {
+    throw new TypeError('maxRunningTasksByProfile must be an object of positive integer profile limits');
+  }
+  const profileLimits = {};
+  for (const [key, value] of Object.entries(maxRunningTasksByProfile)) {
+    if (key.length === 0) throw new TypeError('maxRunningTasksByProfile keys must be profile ids or "default"');
+    if (!Number.isInteger(value) || value < 1) {
+      throw new TypeError(`maxRunningTasksByProfile.${key} must be a positive integer`);
+    }
+    profileLimits[key] = value;
+  }
+  const limits = Object.freeze(profileLimits);
+  const named = Object.keys(limits).length > 0;
+  return {
+    off: maxRunningTasks === undefined && !named,
+    ...(maxRunningTasks !== undefined && { maxRunningTasks }),
+    ...(named && { profileLimits: limits }),
+  };
+}
 const iso = ms => new Date(ms).toISOString();
 const plain = (text, max) => {
   const cleaned = String(text).toWellFormed().replace(unsafe, '');
@@ -225,20 +286,26 @@ function detailView(row, items, progress, now) {
   };
 }
 
-export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_ACTIVE_CHILDREN, quotaCooldownMs } = {}) {
+export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_ACTIVE_CHILDREN, quotaCooldownMs,
+  maxRunningTasks, maxRunningTasksByProfile } = {}) {
   // The fan-out cap is a boundary's setting, not a Task's: one number for this pod, read here once so a create cannot see a
   // different one halfway through. A value that is not a positive integer is a wiring error and stops the open, rather than
   // silently becoming a cap nobody expects.
   if (!Number.isInteger(maxActiveChildren) || maxActiveChildren < 1) {
     throw new TypeError('maxActiveChildren must be a positive integer');
   }
+  // The execution-slot options are validated the same way and before anything is written, so a bad number is a failed open
+  // rather than a ledger that silently applied a different policy. No option means the legacy selection, unchanged.
+  const capacity = taskCapacity({ maxRunningTasks, maxRunningTasksByProfile });
+  // Design §11 D6: one busy timeout, set by whoever opens the ledger. `PRAGMA busy_timeout` is per connection, so this
+  // has to run on the handle the store is opening with, before the first write - and `openRevisions` below creates its
+  // table, which is already a write. Setting it later let a second handle opening one file fail with `SQLITE_BUSY`
+  // instead of waiting for the migration that would have made its read correct.
+  db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
   // The freshness feed's durable half: one revision row per owner and topic, committed in the same transaction as the
   // change it describes (`src/workspace-revisions.mjs`). A ledger opened without a `feed` - every direct-store test, and
   // the fixture harness - still records revisions; it just has no listener to tell.
   const revisions = openRevisions(db, { topics: WORKER_WORKSPACE_TOPICS });
-  // Design §11 D6: one busy timeout, set by whoever opens the ledger. `PRAGMA busy_timeout` is per connection, so this
-  // has to run on the handle the store is opening with, before the first write - the migration below is itself a write.
-  db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
   // A ledger written by an earlier build of this slice called its table `tasks`; in a file that also holds Pi's own storage
   // that name is Pi's, so a table of the ledger's shape is moved to its own name first. The shape - `scope`, `origin_turn_id`
   // - is what tells the two apart, and nothing is renamed on a guess.
@@ -286,6 +353,15 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       admitted_submission_id TEXT,
       admission_withdrawn INTEGER NOT NULL DEFAULT 0,
       admission_pending INTEGER NOT NULL DEFAULT 0,
+      -- 1 while this execution holds one of the worker's background execution slots. It is taken by a claim (or an atomic
+      -- reacquisition before a retry) and returned by a park, a finish, a lost execution, a confirmed submission
+      -- withdrawal, a capacity refusal and a confirmed stop. A cancellation keeps it only when the interrupted execution may
+      -- still be live; a parked or queued row never held one.
+      slot_held INTEGER NOT NULL DEFAULT 0,
+      -- The model profile the dispatch resolved for this row, recorded before admission. A legacy assignment may pin only a
+      -- Blueprint id and revision (no snapshot), so this is what charges it to the right per-profile bucket instead of
+      -- silently to the default bucket.
+      resolved_profile TEXT,
       context TEXT,
       claim_at INTEGER,
       claim_expires INTEGER,
@@ -443,20 +519,29 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
   // (`dispatch_*`, `run_fence`, `admission_contract`, `stop_attempts`, `stop_next_at`, `heartbeat_at`) stay declared so a
   // pre-existing row still reads, and nothing writes them again: the obligation they carried is `dueIntents`, the fence is
   // `admitted_submission_id`, and the debt is `dueAbort`.
-  const taskColumns = new Set(db.prepare('PRAGMA table_info(task_ledger)').all().map(column => column.name));
-  const eventColumns = new Set(db.prepare('PRAGMA table_info(task_events)').all().map(column => column.name));
-  const claimColumns = new Set(db.prepare('PRAGMA table_info(task_notice_claims)').all().map(column => column.name));
+  //
+  // The column sets are read by the migration itself, inside its `BEGIN IMMEDIATE`, and never before it. Two handles may open
+  // the same file at once; only the one holding the write lock may decide what is missing, and the other reads the schema
+  // after the winner committed. A set read before the lock could be stale by the time an ALTER runs, and the second open
+  // would then fail on a column the first one had just added.
+  const columnsOf = table => new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(column => column.name));
   // The Inbox item's title and body are its two fields, and a ledger written by an earlier slice called the title `prompt`
   // and had no body column. The rename below is guarded by the column set, so a fresh ledger (which declares `title`) and a
   // migrated one end up with the same physical column, and the item's rows keep their text either way. `body` is added
   // nullable for such a ledger: a row written before bodies were mandatory keeps its title and reads as an item with no
   // body, which is exactly what the workspace shows for it. Nothing is dropped and no Task row is touched.
-  const itemColumns = new Set(db.prepare('PRAGMA table_info(task_inbox_items)').all().map(column => column.name));
   const publisher = bindRevisionPublisher(db, { revisions, feed });
   // Every visible mutation below runs inside this wrapper, so a bump is collected while the transaction is open and
   // announced only after it committed. A rollback, a refusal or a no-op replay announces nothing.
   const transaction = publisher.transaction;
   transaction(() => {
+    const taskColumns = columnsOf('task_ledger');
+    const eventColumns = columnsOf('task_events');
+    const claimColumns = columnsOf('task_notice_claims');
+    const itemColumns = columnsOf('task_inbox_items');
+    // The execution slot is the one migration whose question is "has this ledger ever had the column", so it is decided
+    // from the schema this transaction is about to change, before the ALTER loop adds it.
+    const slotColumnIsNew = !taskColumns.has('slot_held');
     for (const [name, definition] of [
       ['blueprint_snapshot', 'TEXT'],
       ['profile_snapshot', 'TEXT'],
@@ -477,6 +562,8 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       // 1 from the moment an admission is authorised until the identity it placed is recorded. The fence refuses every
       // report in that window, so an admission that replaces a submission can never be settled by the one it replaces.
       ['admission_pending', 'INTEGER NOT NULL DEFAULT 0'],
+      ['slot_held', 'INTEGER NOT NULL DEFAULT 0'],
+      ['resolved_profile', 'TEXT'],
       ['claim_expires', 'INTEGER'],
       ['abort_pending', 'INTEGER NOT NULL DEFAULT 0'],
       ['abort_reason', 'TEXT'],
@@ -560,6 +647,33 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     db.exec(`UPDATE task_ledger SET abort_pending = CASE WHEN execution_id IS NOT NULL AND stop_confirmed_at IS NULL THEN 1 ELSE abort_pending END,
       stop_pending = CASE WHEN execution_id IS NOT NULL AND stop_confirmed_at IS NULL THEN 1 ELSE stop_pending END
       WHERE status='cancelled' AND stop_confirmed_at IS NULL AND execution_id IS NOT NULL AND abort_pending = 0`);
+    // Filling in the execution slot of rows written by an earlier build runs exactly once per ledger: when this migration
+    // adds the column. It is never re-applied to a ledger that already has it, because a slot the current build deliberately
+    // released - a confirmed withdrawal, a capacity refusal at claim time, a dispatch that deferred - must stay released
+    // across a restart. A per-open promotion would hand those rows a slot back on every restart and lease a refusal the
+    // room it is supposed to wait for.
+    //
+    // Two kinds of row are uncertain at that one instant. A *running* row whose stop was not confirmed may still be live,
+    // unless its submission was confirmed withdrawn (no admitted id and no open window). A *cancelled* row that still owes
+    // its abort is the same uncertainty seen through the tombstone: nobody confirmed the execution stopped, so it may still
+    // be live, and the reservation is kept until `dischargeAbort` confirms it and returns the slot. That debt is read from
+    // the debt itself and not from an admitted id, because a legacy row can have lost the id while Pi still holds the run.
+    // A cancelled row with no execution, and a parked, queued or terminal row, was never holding one and gains nothing: a
+    // parked question or queued resume cancelled before its claim cannot reserve room from a historical admission, and the
+    // cancelled-abort statement above is what distinguishes the two (it writes no debt for a row with no execution).
+    //
+    // The withdrawn exception applies to the cancelled branch too, so the upgrade reserves exactly what the running build
+    // would: a submission Pi confirmed was never placed is not live on either side of the tombstone, and the shipped
+    // `cancel` keeps such a row at no slot while still owing (and retrying) its abort. Reserving it here would block a real
+    // queued Task for the whole of an abort round-trip that is answering a submission nobody can be running.
+    if (slotColumnIsNew) {
+      db.exec(`UPDATE task_ledger SET slot_held=1
+        WHERE status='running' AND stop_confirmed_at IS NULL
+          AND NOT (admission_withdrawn=1 AND admitted_submission_id IS NULL AND admission_pending=0)`);
+      db.exec(`UPDATE task_ledger SET slot_held=1
+        WHERE status='cancelled' AND abort_pending=1 AND stop_confirmed_at IS NULL AND execution_id IS NOT NULL
+          AND NOT (admission_withdrawn=1 AND admitted_submission_id IS NULL AND admission_pending=0)`);
+    }
   });
 
   const row = db.prepare('SELECT * FROM task_ledger WHERE id=?');
@@ -583,6 +697,110 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
   // it may not consume the parent's fan-out room.
   const activeChildren = db.prepare(`SELECT count(*) AS count FROM task_ledger
     WHERE scope=? AND parent_session_id=? AND status IN ('queued','running')`);
+  // Execution capacity (issue #99). A *reservation* is a durable row that holds a slot (`slot_held=1`): a running execution
+  // that may be live - including an uncertain live submission, a resume re-driven after a restart, and a cancelled execution
+  // whose stop nobody has confirmed - or a row that was cancelled while its placement was still in flight. The slot is a row
+  // fact rather than a status derivation on purpose: a parked question, a queued obligation, a confirmed withdrawn cooldown
+  // and a confirmed stop all return it, and a parked or queued cancellation does not inherit one from a historical admitted
+  // id. The read is taken inside the claim's immediate transaction, so it counts the commitments of every handle and of the
+  // previous process, never just this one's memory.
+  const reservedRows = db.prepare(`SELECT resolved_profile, profile_snapshot, blueprint_snapshot FROM task_ledger
+    WHERE slot_held=1`);
+  // The legacy selection: one ordered read of the head. `/tests` rely on this ordering, and a store opened without capacity
+  // options must select exactly this row - the new options are a bounded admission, not another scheduler.
+  const headClaim = db.prepare(`SELECT * FROM task_ledger WHERE status='queued' AND not_before<=? AND next_at<=?
+    ORDER BY not_before, rowid LIMIT 1`);
+  // The capacity-aware scan. A full profile bucket is skipped rather than blocking every Task queued behind it, so the
+  // batch continues from the last candidate seen (ordered by the same `not_before, rowid` as the head read) and the first
+  // candidate whose bucket has room is the one claimed.
+  const claimCandidates = db.prepare(`SELECT rowid AS row_id, * FROM task_ledger
+    WHERE status='queued' AND not_before<=? AND next_at<=?
+      AND (? IS NULL OR not_before > ? OR (not_before = ? AND rowid > ?))
+    ORDER BY not_before, rowid LIMIT ?`);
+
+  // The one row a claim may take at `now`, or `undefined` when nothing fits. With no capacity options this is the old head
+  // read. With them, the total is refused before any candidate is read, and the profile scan starts only when a profile is
+  // actually limited - a total-only policy cannot block on a full bucket, so it keeps the head read's own answer and cost.
+  // A limit that is lowered under already-reserved work leaves those executions alone: none is cancelled and none is
+  // deferred, it simply admits nothing new until the reservations fall back inside the new bound.
+  function nextClaim(now) {
+    if (capacity.off) return headClaim.get(now, now);
+    const reserved = reservedRows.all();
+    if (capacity.maxRunningTasks !== undefined && reserved.length >= capacity.maxRunningTasks) return undefined;
+    const limits = capacity.profileLimits;
+    if (limits === undefined) return headClaim.get(now, now);
+    const used = new Map();
+    for (const reservedRow of reserved) {
+      const bucket = capacityBucket(reservedRow, limits);
+      used.set(bucket, (used.get(bucket) ?? 0) + 1);
+    }
+    const hasRoom = row => {
+      const bucket = capacityBucket(row, limits);
+      const limit = limits[bucket];
+      return limit === undefined || (used.get(bucket) ?? 0) < limit;
+    };
+    let afterNotBefore;
+    let afterRowid = 0;
+    for (;;) {
+      const batch = claimCandidates.all(now, now, afterNotBefore ?? null, afterNotBefore ?? null, afterNotBefore ?? null,
+        afterRowid, CLAIM_CANDIDATE_BATCH);
+      if (batch.length === 0) return undefined;
+      for (const candidate of batch) if (hasRoom(candidate)) return candidate;
+      const last = batch[batch.length - 1];
+      afterNotBefore = last.not_before;
+      afterRowid = last.row_id;
+    }
+  }
+
+  // Every other committed slot, excluding one row: an acquisition re-checks the bucket the row is about to be charged to,
+  // and its own current reservation must not count against it. One slot is one row, so `slot_held=1` is already the total.
+  const slotsExcept = db.prepare(`SELECT id, resolved_profile, profile_snapshot, blueprint_snapshot FROM task_ledger
+    WHERE slot_held=1 AND id<>?`);
+
+  // Take an execution slot for one running row, atomically with the read that decides it. This is the same decision `claim`
+  // makes, in the moment a retry or a legacy assignment is about to admit: the total and the profile bucket are checked
+  // against the durable reservations of every handle, the resolved profile is recorded even when the acquisition is refused
+  // (so the next claim charges the right bucket instead of `default`), and a refusal gives the slot back rather than leaving
+  // a claimer parked on it. It returns `{ held: true }` or a refusal with its reason; the caller is expected to defer, and
+  // this write already sets the retry horizon so a refusal cannot become a hot loop even if it does not.
+  function acquireSlotIn({ taskId, executionId, profileId, now = Date.now() }) {
+    const task = row.get(taskId);
+    if (!task || task.status !== 'running' || task.execution_id !== executionId) return { held: false, reason: 'not_current' };
+    const resolved = typeof profileId === 'string' && profileId.length > 0 ? profileId
+      : (typeof task.resolved_profile === 'string' && task.resolved_profile.length > 0 ? task.resolved_profile : undefined);
+    if (resolved !== undefined && resolved !== task.resolved_profile) {
+      db.prepare('UPDATE task_ledger SET resolved_profile=?, updated_at=? WHERE id=?').run(resolved, iso(now), taskId);
+    }
+    if (!capacity.off) {
+      const reserved = slotsExcept.all(taskId);
+      const release = reason => {
+        db.prepare(`UPDATE task_ledger SET slot_held=0, next_at=?, updated_at=?
+          WHERE id=? AND execution_id=? AND status='running'`).run(now + CAPACITY_RETRY_MS, iso(now), taskId, executionId);
+        // A capacity refusal is not an answer about the provider, so a single probe this dispatch took before the refusal is
+        // handed back rather than held for the rest of its lease by a Task that will not run. A Task holding no lease is a
+        // no-op, and the profile-breaker's own rules (one probe, a lease, the deadline clamps) are untouched.
+        if (resolved !== undefined) {
+          try { profiles.settleProbeWithinTransaction({ profileId: resolved, taskId, outcome: 'failed', now }); } catch { /* forfeit on expiry */ }
+        }
+        return { held: false, reason, ...(resolved !== undefined && { profileId: resolved }) };
+      };
+      if (capacity.maxRunningTasks !== undefined && reserved.length >= capacity.maxRunningTasks) {
+        return release('capacity');
+      }
+      const limits = capacity.profileLimits;
+      if (limits !== undefined) {
+        const bucket = capacityBucket({ ...task, resolved_profile: resolved ?? task.resolved_profile }, limits);
+        const limit = limits[bucket];
+        if (limit !== undefined) {
+          const used = reserved.reduce((count, other) => count + (capacityBucket(other, limits) === bucket ? 1 : 0), 0);
+          if (used >= limit) return release('profile');
+        }
+      }
+    }
+    db.prepare(`UPDATE task_ledger SET slot_held=1, updated_at=?
+      WHERE id=? AND execution_id=? AND status='running'`).run(iso(now), taskId, executionId);
+    return { held: true, ...(resolved !== undefined && { profileId: resolved }) };
+  }
   // The roll-up's own reads. They are the ledger's aggregate, not its history: a parent that delegated over and over has
   // a child list nobody bounds, and building one record by loading all of it under a terminal write lock is the cost this
   // avoids. The counts come back as one row per status, the live ids are the twelve the record names (with their own
@@ -1152,7 +1370,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     // and a success carries no code at all.
     const code = outcome === 'failed' ? failureCodeIn(failureCode) : null;
     db.prepare(`UPDATE task_ledger SET status=?, outcome=?, failure=?, failure_code=?, execution_kind='start', resume_item_id=NULL, context=NULL,
-      admission_pending=0, claim_at=NULL, claim_expires=NULL, next_at=0, blocked_reason=NULL, updated_at=? WHERE id=?`)
+      admission_pending=0, slot_held=0, claim_at=NULL, claim_expires=NULL, next_at=0, blocked_reason=NULL, updated_at=? WHERE id=?`)
       .run(outcome, outcome === 'done' ? plain(finalSummary, MAX_SUMMARY) : null,
         outcome === 'failed' ? plain(finalSummary, MAX_SUMMARY) : null, code, iso(now), taskId);
     addEvent.run(taskId, fencedTask.scope, 'outcome',
@@ -1365,6 +1583,10 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     parentEvents,
     // The fan-out cap this store enforces, so the tool that can refuse a create names the same number the ledger applied.
     maxActiveChildren,
+    // The execution-slot policy this store enforces, so a caller can name the same numbers the claim applied. Both are
+    // absent when the boundary asked for neither, which is the legacy behaviour: a claim selects the head row.
+    maxRunningTasks: capacity.maxRunningTasks,
+    maxRunningTasksByProfile: capacity.profileLimits,
 
     // The terminal root outcomes a Conversation may be told about, oldest first (design §6). This is the read half of a
     // Conversation's Task updates: it reuses the outcome row every terminal path already writes, and adds nothing to the
@@ -1798,15 +2020,15 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       return counts;
     },
 
-    // The one place a Task becomes eligible for execution. The claim and the execution identity land together, and so does
-    // the *obligation*: `admitted_submission_id` is cleared here, before anything is admitted, so the fence fails closed for
-    // the whole window, and `next_at=0` makes the row due for `dueIntents` in the same transaction. A crash after this
-    // commit therefore leaves a running row owing one admission under an identity that is already recorded - never a lost
-    // claim and never a second execution.
+    // The one place a Task becomes eligible for execution. The claim, the execution identity and the execution slot land
+    // together, and so does the *obligation*: `admitted_submission_id` is cleared here, before anything is admitted, so the
+    // fence fails closed for the whole window, and `next_at=0` makes the row due for `dueIntents` in the same transaction. A
+    // crash after this commit therefore leaves a running row owing one admission under an identity that is already recorded -
+    // never a lost claim and never a second execution. The slot is taken in this same UPDATE, so a claim that won the
+    // capacity check is a reservation every other handle sees.
     claim(now) {
       return transaction(() => {
-        const next = db.prepare(`SELECT * FROM task_ledger WHERE status='queued' AND not_before<=? AND next_at<=?
-          ORDER BY not_before, rowid LIMIT 1`).get(now, now);
+        const next = nextClaim(now);
         if (!next) return undefined;
         // A retry of a resume keeps its execution identity, so the same child is continued instead of a second one being
         // started. Only a Task without one mints a new ID - and a new execution is a new run, so its restart count starts
@@ -1814,7 +2036,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         const executionId = next.execution_id ?? newId();
         const fresh = next.execution_id == null;
         const changed = db.prepare(`UPDATE task_ledger SET status='running', execution_id=?, claim_at=?, claim_expires=?,
-          admitted_submission_id=NULL, next_at=0, attempts=?, updated_at=?
+          admitted_submission_id=NULL, slot_held=1, next_at=0, attempts=?, updated_at=?
           WHERE id=? AND status='queued' AND not_before<=?`)
           .run(executionId, now, now + CLAIM_LEASE_MS, fresh ? 0 : (next.attempts ?? 0), iso(now), next.id, now);
         if (changed.changes !== 1) return undefined;
@@ -1869,13 +2091,30 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       return admissionTarget(taskId, executionId);
     },
 
+    // Atomic slot reacquisition for a retry or a resolved legacy assignment. The `profileId` is the one the dispatch resolved
+    // for the row (its pin, its Blueprint's profile, or the worker default); it is recorded on the row even when the
+    // acquisition is refused, so `claim` charges that bucket from then on and an unresolvable legacy assignment is never
+    // silently read as `default` after its first dispatch. A refusal releases the row's slot, if any, and sets its retry
+    // horizon.
+    acquireSlot({ taskId, executionId, profileId, now = Date.now() } = {}) {
+      return transaction(() => acquireSlotIn({ taskId, executionId, profileId, now }));
+    },
+
     // Opening the admission window. The clear-first transaction of design §11 D1 happens here, together with the read that
     // authorises it: the old identity is gone before Pi commits, so nothing stale can settle against the new submission,
     // and `admission_pending` makes the window refuse instead of reading as "no admission yet".
-    beginAdmission({ taskId, executionId, now = Date.now() }) {
+    //
+    // The window also reacquires the execution slot atomically: every admission path opens it, including a retry after a
+    // confirmed withdrawal (a cooling profile, an aborted submission) whose slot was handed back. A refusal therefore leaves
+    // the window closed and the row deferred rather than admitting over the bound - the slot check cannot be skipped by a
+    // path that does not go through `claim`. `profileId` is the profile the dispatch resolved, so a legacy assignment is
+    // charged to it and the resolution is durable for the next claim.
+    beginAdmission({ taskId, executionId, profileId, now = Date.now() }) {
       return transaction(() => {
         const target = admissionTarget(taskId, executionId);
         if (!target.allowed) return target;
+        const slot = acquireSlotIn({ taskId, executionId, profileId, now });
+        if (!slot.held) return { allowed: false, reason: 'capacity' };
         db.prepare(`UPDATE task_ledger SET admitted_submission_id=NULL, admission_pending=1, admission_withdrawn=0,
           updated_at=? WHERE id=?`).run(iso(now), taskId);
         return { allowed: true };
@@ -1902,7 +2141,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         const receivedWake = workflowWakeSeq === undefined || workflowWakeSeq === null
           ? undefined : acknowledgeParentOutcome(task, admitted, workflowWakeSeq, now);
         db.prepare(`UPDATE task_ledger SET admitted_submission_id=?, admission_withdrawn=0, admission_pending=0, claim_expires=?,
-          next_at=0, blocked_reason=CASE WHEN ? THEN NULL ELSE blocked_reason END, updated_at=? WHERE id=?`)
+          slot_held=1, next_at=0, blocked_reason=CASE WHEN ? THEN NULL ELSE blocked_reason END, updated_at=? WHERE id=?`)
           .run(admitted, now + CLAIM_LEASE_MS, clearBlock ? 1 : 0, iso(now), taskId);
         // The wake the receipt belongs to is spent with it. A newer freeze is not this acknowledgement's, so it is left for
         // its own admission.
@@ -1952,7 +2191,9 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         if (!task || task.status !== 'running' || task.execution_id !== executionId || !matchesAdmission(task, expectedSubmissionId)) return false;
         const attempts = (task.attempts ?? 0) + 1;
         // A withdrawn submission is not a settlement's business until the restart admission lands.
-        db.prepare(`UPDATE task_ledger SET admitted_submission_id=NULL, admission_withdrawn=1, admission_pending=0, attempts=?,
+        // Pi answered that the submission never landed, so there is no live execution to reserve: the slot goes back and the
+        // retry reacquires it atomically just before its own admission.
+        db.prepare(`UPDATE task_ledger SET admitted_submission_id=NULL, admission_withdrawn=1, admission_pending=0, slot_held=0, attempts=?,
           claim_expires=NULL, next_at=?, updated_at=? WHERE id=?`).run(attempts, now + delay(attempts), iso(now), taskId);
         return true;
       });
@@ -1969,7 +2210,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         expireSteers(task, now);
         const code = failureCodeIn(failureCode);
         db.prepare(`UPDATE task_ledger SET status='failed', outcome=NULL, failure=?, failure_code=?, execution_kind='start', resume_item_id=NULL,
-          admission_pending=0, context=NULL, claim_at=NULL, claim_expires=NULL, next_at=0, blocked_reason=NULL, updated_at=? WHERE id=?`)
+          admission_pending=0, slot_held=0, context=NULL, claim_at=NULL, claim_expires=NULL, next_at=0, blocked_reason=NULL, updated_at=? WHERE id=?`)
           .run(plain(reason, MAX_NOTE), code, iso(now), taskId);
         addEvent.run(taskId, task.scope, 'outcome', `Task “${task.title}” failed: ${plain(reason, MAX_NOTE)}`, iso(now));
         // The children a dead execution started are left exactly as they are; the roll-up is the record that they existed.
@@ -2010,9 +2251,10 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
           admitted_submission_id=CASE WHEN ? THEN NULL ELSE admitted_submission_id END,
           admission_withdrawn=CASE WHEN ? THEN 1 ELSE admission_withdrawn END,
           admission_pending=CASE WHEN ? THEN 0 ELSE admission_pending END,
+          slot_held=CASE WHEN ? THEN 0 ELSE slot_held END,
           claim_expires=CASE WHEN ? THEN NULL ELSE claim_expires END, updated_at=? WHERE id=?`)
           .run(plain(reason, MAX_NOTE), withdraw ? 1 : 0, now + backoff, withdraw ? 1 : 0, withdraw ? 1 : 0, withdraw ? 1 : 0,
-            withdraw ? 1 : 0, iso(now), taskId);
+            withdraw ? 1 : 0, withdraw ? 1 : 0, iso(now), taskId);
         if (first) addEvent.run(taskId, task.scope, eventKind, `Task “${task.title}” is blocked: ${plain(reason, MAX_NOTE)}`, iso(now));
         // A block the owner can read is a visible change; repeating the same reason only moves a local retry horizon (the
         // scheduler's own bookkeeping) and is not announced, so a retrying block cannot become a per-tick frame.
@@ -2081,7 +2323,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         // A parked Task is waiting for a person, and a person may take a day: the lease is released rather than allowed to
         // expire on work nobody is running (design §4 T2).
         db.prepare(`UPDATE task_ledger SET status='waiting', execution_kind='resume', resume_item_id=?, context=?, claim_at=NULL,
-          claim_expires=NULL, next_at=0, updated_at=? WHERE id=?`)
+          claim_expires=NULL, slot_held=0, next_at=0, updated_at=? WHERE id=?`)
           .run(id, null, iso(now), taskId);
         // The notice carries the title only: the body is owner-facing prose, read through its own scoped route, and an
         // event is a routine read of the conversation.
@@ -2408,7 +2650,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         const record = item.get(itemId);
         expireSteers(task, now);
         db.prepare(`UPDATE task_ledger SET status='failed', outcome=NULL, failure=?, failure_code=?, execution_kind='start', resume_item_id=NULL,
-          context=NULL, admission_pending=0, claim_at=NULL, claim_expires=NULL, next_at=0, blocked_reason=NULL, updated_at=? WHERE id=?`)
+          context=NULL, admission_pending=0, slot_held=0, claim_at=NULL, claim_expires=NULL, next_at=0, blocked_reason=NULL, updated_at=? WHERE id=?`)
           .run(plain(reason, MAX_NOTE), failureCodeIn(failureCode), iso(now), taskId);
         addEvent.run(taskId, task.scope, 'outcome',
           `Task “${task.title}” failed: its execution is no longer available.` +
@@ -2465,7 +2707,9 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     // local backoff. A definitive not-found is only ever recorded from Pi's own answer, never inferred from a caught error.
     dischargeAbort({ taskId, reason, now = Date.now() }) {
       return transaction(() => {
-        const changed = db.prepare(`UPDATE task_ledger SET abort_pending=0, stop_confirmed_at=?, abort_reason=?,
+        // Confirming the stop is also what returns a slot the cancellation kept for an execution that might still have been
+        // live: before this write, nobody could say; after it, the execution is stopped and the room is free.
+        const changed = db.prepare(`UPDATE task_ledger SET abort_pending=0, stop_confirmed_at=?, abort_reason=?, slot_held=0,
           updated_at=? WHERE id=? AND status='cancelled' AND abort_pending=1`)
           .run(iso(now), plain(reason, MAX_NOTE), iso(now), taskId);
         // Nothing was owed (a replay, or a row somebody else's discharge already confirmed): no write, no announcement.

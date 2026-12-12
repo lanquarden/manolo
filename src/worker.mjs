@@ -190,6 +190,32 @@ function loadBashEnv(raw = '') {
   return [...new Set(names)];
 }
 
+// These slots are for background Tasks only. Interactive turns never queue behind them, and a slot is not consent.
+function taskSlots(env) {
+  const count = (name, value) => {
+    if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))) {
+      throw new ConfigurationError(`${name} requires positive integer slot counts.`);
+    }
+    return Number(value);
+  };
+  const options = {};
+  if (env.MANOLO_TASK_SLOTS !== undefined) {
+    options.maxRunningTasks = count('MANOLO_TASK_SLOTS', env.MANOLO_TASK_SLOTS);
+  }
+  if (env.MANOLO_TASK_PROFILE_SLOTS !== undefined) {
+    const limits = Object.create(null);
+    for (const pair of env.MANOLO_TASK_PROFILE_SLOTS.split(',')) {
+      const [id, value, extra] = pair.split('=');
+      if (!BLUEPRINT_ID.test(id) || extra !== undefined || Object.hasOwn(limits, id)) {
+        throw new ConfigurationError('MANOLO_TASK_PROFILE_SLOTS requires distinct profile=count pairs.');
+      }
+      limits[id] = count('MANOLO_TASK_PROFILE_SLOTS', value);
+    }
+    options.maxRunningTasksByProfile = limits;
+  }
+  return options;
+}
+
 function loadConfig(env) {
   const { MANOLO_AGENT_ID: agentId, MANOLO_AGENT_TOKEN: token, MANOLO_DATA_DIR: dataDir } = env;
   if (!agentId || !ID.test(agentId)) throw new ConfigurationError('Set a valid MANOLO_AGENT_ID.');
@@ -310,7 +336,7 @@ function loadConfig(env) {
     agentId, token, dataDir, mode, relay, fixtureDelay, instructions, codingTools: codingTools === '1', host: env.HOST ?? '127.0.0.1', port,
     workspaceDir: join(dataDir, 'workspace'), bashEnv: loadBashEnv(env.MANOLO_BASH_ENV), timeoutSeconds, browserCdp, publicUrl,
     codemode: codemode === '1', remoteTargets, owners, admission, device, runtimeAgent, inboxDrainMs, taskTickMs,
-    runtimeExec: rawExec === 'on', contextPrune, board, boardTickMs,
+    runtimeExec: rawExec === 'on', contextPrune, board, boardTickMs, taskSlots: taskSlots(env),
   };
 }
 
@@ -1920,7 +1946,7 @@ async function main() {
     // One feed for the whole process: it carries the epoch a restart changes, and every store that commits a visible change
     // publishes into it after its own transaction commits (`src/workspace-revisions.mjs`).
     feed = createRevisionFeed({ epoch: mintEpoch(), topics: WORKER_WORKSPACE_TOPICS });
-    ledger = openTaskStore(new DatabaseSync(join(cfg.dataDir, 'harness.sqlite')), { feed });
+    ledger = openTaskStore(new DatabaseSync(join(cfg.dataDir, 'harness.sqlite')), { feed, ...cfg.taskSlots });
     // Retention, once per start: a capture nothing attached is dropped after a day, an attached one after the review
     // window, and every asset of a Task row that is gone. The same statement runs on every capture and, at most once an
     // hour, on a picture read, so a crash between them cannot leave the volume growing and an idle pod still shrinks. A
