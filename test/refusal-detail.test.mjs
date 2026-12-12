@@ -233,10 +233,11 @@ test('every rule this worker raises is bound in the producer table, and the tabl
   const source = readFileSync(new URL('../src/task-tools.mjs', import.meta.url), 'utf8');
   const rules = new Set([...source.matchAll(/rule: '([a-z][a-z0-9_.]*)'/g)].map(match => match[1]));
   const declared = new Set(Object.values(REFUSAL_PRODUCERS).flatMap(byCode => Object.values(byCode).flat()));
-  // The one producer whose refusals are never projected: the payload rule keeps a refused body out of every routine read.
-  // Every other rule has to be in the table, so a new boundary cannot ship a refusal an owner can never see without this
-  // failing in the same run - and a rule left in the table after its producer went away fails too.
-  assert.deepEqual([...rules].filter(rule => !declared.has(rule) && !rule.startsWith('post_inbox.')), []);
+  // post_inbox payloads are private. Child waits return errors as visible tool output, not harness diagnostics.
+  // Keep the latter out of the evidence table even if the returned text happens to be a complete contract.
+  const outputOnly = new Set(['wait_for_children.unavailable', 'wait_for_children.authority', 'wait_for_children.round']);
+  for (const rule of outputOnly) assert.ok(!declared.has(rule), `${rule} has no retained diagnostic`);
+  assert.deepEqual([...rules].filter(rule => !declared.has(rule) && !rule.startsWith('post_inbox.') && !outputOnly.has(rule)), []);
   for (const rule of declared) assert.ok(rules.has(rule), `${rule} is bound but no tool in this checkout raises it`);
 });
 
