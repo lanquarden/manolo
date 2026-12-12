@@ -85,7 +85,31 @@ const AUTH = /\b(?:invalid|incorrect|missing)[ _-]?(?:x[ _-]?)?api[ _-]?key\b|\b
 // decision about the content, `503 Service Unavailable: cannot determine context window` is not a size problem, and
 // `429 Too Many Requests: maximum tokens per minute exceeded` is a quota claim about *rate*, not about the window. In each
 // the availability fact is the one that decides the attempt, and pi-ai already knows those words.
-const UNAVAILABILITY = /\b5(?:00|02|03|04|20|24|25)\b|\boverloaded\b|\bservers? (?:are )?(?:currently )?(?:too )?busy\b|\bhigh demand\b|\b(?:service|provider|upstream)[ _-]?(?:is |are )?(?:temporarily |currently )?unavailable\b|\btemporarily unavailable\b|\bat capacity\b|\badmission ceiling\b|\bexceeded request buffer limit\b|\bupstream_stream_read_error\b|\bupstream (?:connect|request failed)\b/i;
+//
+// A 5xx earns the veto only where the sentence presents it as a *status*: after a status marker (`HTTP 503`, `status: 500`,
+// `status_code=502`, `"status":503`, `error code 504`), immediately before the reason phrase that belongs to it (`500
+// Internal Server Error`, `503 Service Unavailable`, `504 Gateway Timeout`), or with a status colon after it (`500: ...`).
+// A bare number is not a status: `retry after 500 seconds` and `retry in 500 ms` both contain `500`, and reading either as
+// `503 Service Unavailable` vetoed the credential, refusal and configuration kinds the same sentence named - so
+// `429 Unauthorized: invalid API key, retry after 500 seconds`, `429 content policy violation: retry in 500 ms` and
+// `429: model_not_found, retry in 500 ms` were all retried as load. The statuses matched are the set pi-ai's own list
+// retries (5xx plus Cloudflare's 520/524/525), so nothing this classifier does not recognize is invented here.
+const SERVER_STATUS = String.raw`5(?:00|02|03|04|20|24|25)`;
+const UNAVAILABILITY = new RegExp([
+  String.raw`\b(?:http(?:/[0-9.]+)?|status(?:[ _-]?code)?|error[ _-]?code|response[ _-]?code)["']?\s*[:=]?\s*${SERVER_STATUS}\b`,
+  String.raw`\b${SERVER_STATUS}\b\s*[-:]?\s*(?:internal server error|bad gateway|service unavailable|gateway time-?out|unknown error|a timeout occurred|ssl handshake failed)\b`,
+  String.raw`\b${SERVER_STATUS}\s*:`,
+  String.raw`\boverloaded\b`,
+  String.raw`\bservers? (?:are )?(?:currently )?(?:too )?busy\b`,
+  String.raw`\bhigh demand\b`,
+  String.raw`\b(?:service|provider|upstream)[ _-]?(?:is |are )?(?:temporarily |currently )?unavailable\b`,
+  String.raw`\btemporarily unavailable\b`,
+  String.raw`\bat capacity\b`,
+  String.raw`\badmission ceiling\b`,
+  String.raw`\bexceeded request buffer limit\b`,
+  String.raw`\bupstream_stream_read_error\b`,
+  String.raw`\bupstream (?:connect|request failed)\b`,
+].join('|'), 'i');
 
 // A failure that repeating cannot change and that names no credential, content or window: the model or route does not exist,
 // or a capability is not offered. Kept to what pi-ai does *not* already call transient or overflow, and to names rather than

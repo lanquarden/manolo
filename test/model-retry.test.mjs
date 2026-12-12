@@ -139,6 +139,32 @@ test('an availability failure vetoes the specific kinds, because a subsystem nam
   }
 });
 
+test('a 5xx is a status only where the sentence presents one', () => {
+  // A real status is matched: after a status marker, with its reason phrase, or with a status colon. Each still vetoes the
+  // specific kinds, which is the whole reason the availability branch exists.
+  for (const text of ['503 Service Unavailable', '500 Internal Server Error', '502 Bad Gateway', '504 Gateway Timeout',
+    'HTTP 503 from upstream', 'status: 503', '{"status":500}', 'status_code=502', 'error code 504', '500: content_filter',
+    '500 Internal Server Error: content_filter']) {
+    assert.deepEqual(classifyGenerationFailure(text), { kind: 'transient', retryable: true, recognizedBy: 'pi-ai' }, text);
+  }
+  // A number that is a duration or a count is not a status, and must not veto the fact the sentence does name. Each of
+  // these was read as available-but-busy by the old bare `\b5(?:00|02|03|04|20|24|25)\b`, so every one was retried as load
+  // - a bad key three times, a refused prompt three times, a missing model three times.
+  for (const [text, kind] of [
+    ['429 Unauthorized: invalid API key, retry after 500 seconds', 'auth'],
+    ['429 content policy violation: retry in 500 ms', 'provider_refusal'],
+    ['429: model_not_found, retry in 500 ms', 'permanent'],
+    ['429 context_length_exceeded, retry in 500 ms', 'context_overflow'],
+    ['400 content_filter, retry after 500 ms', 'provider_refusal'],
+    ['403 Forbidden: blocked by our safety system, retry after 502 seconds', 'provider_refusal'],
+  ]) {
+    assert.deepEqual(classifyGenerationFailure(text), { kind, retryable: false }, text);
+  }
+  // And with nothing else in the sentence, a duration is still only the 429 throttle the sentence leads with.
+  assert.deepEqual(classifyGenerationFailure('429 Too Many Requests: retry after 500 seconds'),
+    { kind: 'transient', retryable: true, recognizedBy: 'pi-ai' });
+});
+
 test('generic provider words do not become a classification', () => {
   // Ordinary transport wording that contains a word the new kinds are built from. `connection refused` is a dropped
   // connection pi-ai retries, and reading it as a provider refusal would stop a retry that would have answered.
