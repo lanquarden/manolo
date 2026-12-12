@@ -89,7 +89,8 @@ switched off for an owned Conversation, no compaction task can make the next req
 
 The owner sees a failed turn, every entry stays in history, and the fact that the request did not fit is recorded on the
 conversation's mark (`context.overflow` in the settings route) and in the failed turn's own error text, instead of being
-left for a failed turn to explain.
+left for a failed turn to explain. The attempt's own preparation also carries the refusal ([prompt
+evidence](prompt-evidence.md)), which reads this mark through `refuses()` and is never a second authority for it.
 
 Pi Durable 1.6.1 gives a hook no way to fail its task before the provider is called: `beforeRequest` may only replace the
 messages of the attempt, and an ordinary throw is reported against the extension and the request is sent as Pi rendered

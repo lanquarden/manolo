@@ -300,6 +300,12 @@ export function installConversationContext(registry, { config = readConversation
       storage = openStorage;
     },
     wrapModels,
+    /**
+     * Whether this installation's own mark answers `request` with an overflow instead of sending it. The cut remains the
+     * only authority on that decision - the adapter asks this before forwarding, and answers from the same mark it would
+     * decide with - so a transport observation can name a refusal without becoming a second decision about it.
+     */
+    refuses: request => rejectionOf(request, rejected) !== undefined,
     completedRuns,
     /**
      * The admission seam: mark this Conversation for the cut, and take Pi's summarizing compaction out of its way, in the

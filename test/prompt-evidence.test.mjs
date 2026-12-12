@@ -17,9 +17,10 @@ import { key } from '../src/relay-config.mjs';
 import { readConversationContextConfig } from '../src/conversation-context.mjs';
 import { installConversationContext } from '../src/conversation-context-extension.mjs';
 import {
-  PROMPT_EVIDENCE_BOUNDS, PROMPT_EVIDENCE_STATUS, PromptEvidence, appendPromptEvidence, installPromptEvidence,
-  promptFingerprint,
+  PROMPT_ATTEMPT_FACT, PROMPT_EVIDENCE_BOUNDS, PROMPT_EVIDENCE_STATUS, PromptEvidence, appendAttemptFact,
+  appendPromptEvidence, installPromptEvidence, observeDispatch, promptFingerprint,
 } from '../src/prompt-evidence.mjs';
+import { withRetryableInterruptions } from '../src/model-retry.mjs';
 import { installTasks, TASK_CHILD_RULES } from '../src/task-tools.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
 import { Sessions, turnService } from '../src/worker.mjs';
@@ -48,6 +49,8 @@ const MODELS = {
   wide: { contextWindow: 500_000, maxTokens: 16_384 },
   // A 500k window with a 480k answer ceiling: 20k of usable input, so a request can overflow it.
   edge: { contextWindow: 500_000, maxTokens: 480_000 },
+  // Below the cut policy's own eligibility floor, so Pi's summarizing compaction still runs for this Conversation.
+  small: { contextWindow: 400_000, maxTokens: 8_192 },
 };
 
 const ref = id => ({ provider: 'manolo-fixture', modelId: id });
@@ -80,12 +83,12 @@ function defaultAnswer({ messages }) {
   return fauxAssistantMessage('Fixture answer.');
 }
 
-async function createPod(t) {
+async function createPod(t, { unconfigured = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'manolo-prompt-evidence-'));
   const path = join(dir, 'pi.sqlite');
   const registry = createRegistry();
   const pod = {
-    dir, path, registry, requests: [], answer: defaultAnswer, aim: 'wide', drift: undefined,
+    dir, path, registry, requests: [], answer: defaultAnswer, aim: 'wide', drift: undefined, unconfigured,
     blueprint: 'Fixture blueprint instructions.', profiles: new Map(), harness: undefined, turns: undefined, seen: [],
   };
   registry.install(defineExtension({
@@ -109,7 +112,12 @@ async function createPod(t) {
     };
   }
   pod.models = createModels();
-  pod.models.setProvider(provider);
+  // Registered the way the worker registers it: every provider enters through `withRetryableInterruptions`, which is also
+  // where a prepared attempt's dispatch is proven. A credential that never resolves is registered the same way and simply
+  // never enters the provider object.
+  pod.models.setProvider(withRetryableInterruptions(pod.unconfigured === true
+    ? { ...provider, auth: { apiKey: { name: 'Fixture key', resolve: async () => undefined } } }
+    : provider));
   pod.model = ref('wide');
   for (const id of Object.keys(MODELS)) pod.profiles.set(id, { model: ref(id) });
   pod.contextPrune = installConversationContext(registry, { config: SCALED });
@@ -146,13 +154,16 @@ async function createPod(t) {
   pod.open = async () => {
     pod.storage = await openNodeSqliteStorage(path);
     pod.harness = await Harness.open(pod.storage, {
-      registry, models: pod.contextPrune.wrapModels(pod.models),
+      registry, models: pod.promptEvidence.wrapTransport(pod.contextPrune.wrapModels(pod.models), {
+        refuses: pod.contextPrune.refuses,
+      }),
       settings: () => ({
         extensions: registry.snapshot().installed(),
         followUpMode: 'one-at-a-time',
         afterFailedRun: 'continue',
         stream: { timeoutMs: 60_000, cacheRetention: 'none' },
         retry: { enabled: true, maxRetries: 3, baseDelayMs: 20, maxAgentDelayMs: 80 },
+        ...(pod.compaction !== undefined && { compaction: pod.compaction }),
       }),
     }, context);
     pod.contextPrune.attach(pod.harness, pod.storage);
@@ -188,7 +199,13 @@ async function turn(pod, text, { sessionId = session, fields = {} } = {}) {
   const seenSpy = pod.seen.length;
   await pod.turns.put(id, { sessionId, text, ...fields });
   const conversationId = await conversationOf(pod, sessionId);
-  for (let waited = 0; waited < 500 && pod.requests.length === seen; waited += 1) await sleep(10);
+  for (let waited = 0; waited < 500 && pod.requests.length === seen; waited += 1) {
+    // Stop on a settled turn as well as on a request: a turn that failed before the transport (an unresolvable
+    // credential) never adds one, and waiting the whole budget for it buys nothing.
+    const settled = (await pod.turns.get(id))?.status;
+    if (settled !== undefined && !['queued', 'placed', 'running'].includes(settled)) break;
+    await sleep(10);
+  }
   await idle(pod, conversationId);
   return { id, conversationId, requests: pod.requests.slice(seen), observations: pod.seen.slice(seenSpy) };
 }
@@ -487,20 +504,26 @@ test('a retried attempt keeps one link, and a second tool round links to the sam
   };
   const retried = await turn(pod, 'TURN-001 ask the fixture');
   assert.equal(retried.requests.length, 2, 'one retry of the same attempt');
-  const doc = await evidence(pod, retried.conversationId);
+  const doc = await untilAttempts(pod, retried.conversationId, 2);
   assert.equal(doc.records.length, 1);
   assert.equal(doc.links.length, 1, 'the retry is the same generation, so it extends the same link');
   assert.equal(doc.links[0].taskId, retried.observations[0].taskId);
+  assert.deepEqual(doc.links[0].attempts.map(entry => entry.attempt), [1, 2], 'both real attempts stay observable');
 
   // A tool round is a second model request in the same conversation: a new link over the same composition.
   pod.answer = answer;
   const round = await turn(pod, 'TURN-002 fixture:echo');
   assert.equal(round.requests.length, 2, 'the round and the answer after it');
-  const after = await evidence(pod, round.conversationId);
+  const after = await until(async () => {
+    const read = await evidence(pod, round.conversationId);
+    return read.links.length === 3 && read.links.every(link => (link.attempts?.length ?? 0) >= 1) ? read : undefined;
+  }, 'a dispatch per model request');
   assert.equal(after.records.length, 1, 'the tool round declares the same prompt and tools');
   assert.equal(after.links.length, 3, 'each model request links, and none duplicates an earlier identity');
   assert.equal(new Set(after.links.map(link => link.taskId)).size, 3);
   assert.deepEqual(after.links.map(link => link.record), [after.records[0].id, after.records[0].id, after.records[0].id]);
+  // Each of the three generations carries its own attempt's dispatch, including the tool round's two generations.
+  assert.deepEqual(after.links.map(link => link.attempts.map(entry => entry.attempt)), [[1, 2], [1], [1]]);
 });
 
 test('a changed instruction keeps both references, and an unchanged replay keeps its original record', { timeout: 60_000 }, async t => {
@@ -530,11 +553,15 @@ test('a changed instruction keeps both references, and an unchanged replay keeps
   pod.harness = undefined;
   await pod.open();
   const third = await turn(pod, 'TURN-003 after a restart');
-  const restarted = await evidence(pod, first.conversationId);
+  const restarted = await untilAttempts(pod, first.conversationId, 1, 2);
   assert.equal(restarted.records.length, 2, 'the restart mints no composition');
   assert.equal(restarted.links.length, 3);
   assert.equal(restarted.links[2].record, changed.records[1].id, 'and links the same record it recorded before');
   assert.equal(restarted.links[2].record, fingerprintOf(third.requests[0]).id);
+  // The facts written before the restart survived it, and the request after it earned its own attempt.
+  assert.deepEqual(restarted.links[0].attempts.map(entry => entry.attempt), [1]);
+  assert.equal(restarted.links[0].attempts[0].dispatched !== undefined, true);
+  assert.deepEqual(Object.keys(restarted.links[2].attempts[0]).sort(), ['attempt', 'dispatched']);
 });
 
 test('a Conversation past the record bound keeps every link attached to a live record', { timeout: 120_000 }, async t => {
@@ -627,11 +654,393 @@ test('a request refused before the transport keeps its prepared link and is neve
   }
   await idle(pod, conversationId);
   assert.equal(pod.requests.length, seen, 'the provider was never asked');
-  const after = await evidence(pod, conversationId);
+  const after = await until(async () => {
+    const read = await evidence(pod, conversationId);
+    return read.links.at(-1)?.attempts?.length === 1 ? read : undefined;
+  }, 'the refusal fact');
   assert.equal(after.records.length, before.records.length, 'the refused attempt carried the same composition');
   assert.equal(after.links.length, before.links.length + 1, 'a link is written for the prepared request');
   assert.equal(after.links.at(-1).status, PROMPT_EVIDENCE_STATUS.prepared, 'prepared is not served');
   assert.equal(JSON.stringify(after).includes(PROMPT_EVIDENCE_STATUS.served), false);
+  // Refused, and never called dispatched: the cut answered the request and no provider object was entered.
+  const [refusal] = after.links.at(-1).attempts;
+  assert.equal(refusal.attempt, 1);
+  assert.equal(typeof refusal.refused.at, 'number');
+  assert.equal(refusal.dispatched, undefined, 'a refused request enters no provider');
+  assert.equal(JSON.stringify(after.links.at(-1).attempts).includes('Context window'), false, 'no error text is stored');
+  // The earlier, sent requests keep their own dispatched fact: a refusal is one attempt, not a status of the link.
+  assert.deepEqual(after.links.slice(0, -1).map(link => link.attempts.map(entry => entry.attempt)), [[1], [1]]);
+  assert.ok(after.links.slice(0, -1).every(link => link.attempts[0].dispatched !== undefined));
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// The transport facts: a dispatch, a retry, a credential that never resolved, a rewrite, an abort.
+// ---------------------------------------------------------------------------------------------------------------
+
+// The facts are committed off the task's own line, so a test reads the document until its fact lands. A function
+// declaration, because tests above its position in the file use it too.
+async function untilAttempts(pod, conversationId, count, index = -1) {
+  return until(async () => {
+    const read = await evidence(pod, conversationId);
+    return read?.links?.at(index)?.attempts?.length === count ? read : undefined;
+  }, `${count} attempt fact(s)`);
+}
+
+test('a prepared attempt names the provider dispatch it reached, and nothing more', { timeout: 60_000 }, async t => {
+  const pod = await createPod(t);
+  const current = await turn(pod, 'TURN-001 ask the fixture');
+  assert.equal(current.requests.length, 1);
+  const doc = await untilAttempts(pod, current.conversationId, 1);
+  assert.equal(doc.links.length, 1);
+  const [link] = doc.links;
+  // The link is still `prepared`; the fact belongs to the attempt, because a link spans every attempt of one generation.
+  assert.equal(link.status, PROMPT_EVIDENCE_STATUS.prepared);
+  assert.deepEqual(link.attempts, [{ attempt: 1, dispatched: { at: link.attempts[0].dispatched.at } }]);
+  assert.equal(typeof link.attempts[0].dispatched.at, 'number');
+  assert.equal(JSON.stringify(link.attempts).includes('Fixture'), false, 'an attempt carries no prompt text');
+  // The dispatch the fact names is the request the provider's own entry received.
+  assert.equal(link.record, fingerprintOf(current.requests[0]).id);
+});
+
+test('a retry records both attempts on the one link they share', { timeout: 60_000 }, async t => {
+  const pod = await createPod(t);
+  const answer = pod.answer;
+  let failed = false;
+  pod.answer = (input, options, model) => {
+    if (!failed) {
+      failed = true;
+      return fauxAssistantMessage('', { stopReason: 'error', errorMessage: '429 Too Many Requests: the model is at capacity' });
+    }
+    return answer(input, options, model);
+  };
+  const retried = await turn(pod, 'TURN-001 ask the fixture');
+  assert.equal(retried.requests.length, 2, 'one retry of the same attempt');
+  const doc = await untilAttempts(pod, retried.conversationId, 2);
+  assert.equal(doc.records.length, 1, 'the retry changed no composition');
+  assert.equal(doc.links.length, 1, 'and is the same generation, so the same link');
+  assert.deepEqual(doc.links[0].attempts.map(entry => entry.attempt), [1, 2], 'each attempt names its own number');
+  assert.ok(doc.links[0].attempts.every(entry => entry.dispatched !== undefined && entry.refused === undefined));
+  assert.ok(doc.links[0].attempts[0].dispatched.at <= doc.links[0].attempts[1].dispatched.at);
+});
+
+test('a credential that never resolved is unmeasured, not dispatched', { timeout: 60_000 }, async t => {
+  const pod = await createPod(t, { unconfigured: true });
+  const current = await turn(pod, 'TURN-001 ask the fixture');
+  assert.equal(current.requests.length, 0, 'the provider object was never entered');
+  const prepared = await evidence(pod, current.conversationId);
+  assert.equal(prepared.links.length, 1, 'the request was prepared and linked');
+  assert.equal(prepared.links[0].status, PROMPT_EVIDENCE_STATUS.prepared);
+  // A forwarded request is not a dispatch: the write would have landed by now, and there is none to read.
+  await sleep(300);
+  const after = await evidence(pod, current.conversationId);
+  assert.equal(after.links[0].attempts, undefined);
+  assert.equal(JSON.stringify(after).includes(PROMPT_ATTEMPT_FACT.dispatched), false);
+});
+
+test('a rewrite after the evidence hook leaves the attempt unmeasured rather than misattributed', { timeout: 60_000 }, async t => {
+  const pod = await createPod(t);
+  // Installed after the evidence hook, so it is handed the same request and clones the leading message: the composition
+  // the transport carries is no longer the one the evidence hook hashed, and no ticket can be bound to it.
+  pod.registry.install(defineExtension({
+    name: 'prompt-evidence-rewrite',
+    hooks: [hook(GenerationTask, {
+      beforeRequest({ messages }) {
+        const text = pod.rewrite;
+        if (text === undefined) return undefined;
+        pod.rewrite = undefined;
+        return { messages: [{ ...messages[0], content: text, sections: undefined }, ...messages.slice(1)] };
+      },
+    })],
+  }));
+  pod.rewrite = 'Rewritten persona instructions.';
+  const current = await turn(pod, 'TURN-001 ask the fixture');
+  assert.equal(current.requests.length, 1, 'the rewritten request was sent');
+  await sleep(300);
+  const doc = await evidence(pod, current.conversationId);
+  assert.equal(doc.links.length, 1, 'the prepared composition keeps its link');
+  assert.notEqual(doc.links[0].record, fingerprintOf(current.requests[0]).id, 'the sent request is another composition');
+  assert.equal(doc.links[0].attempts, undefined, 'hash-only attribution, no attempt fact');
+});
+
+test('an aborted attempt is dispatched and claims no more', { timeout: 60_000 }, async t => {
+  const pod = await createPod(t);
+  pod.answer = async () => {
+    await sleep(400);
+    return fauxAssistantMessage('late answer');
+  };
+  const seen = pod.requests.length;
+  await pod.turns.put('turn-abort', { sessionId: session, text: 'TURN-001 ask the fixture' });
+  const conversationId = await conversationOf(pod);
+  for (let waited = 0; waited < 500 && pod.requests.length === seen; waited += 1) await sleep(10);
+  assert.equal(pod.requests.length, seen + 1, 'the provider was entered before the abort');
+  const conversation = await pod.harness.conversation(conversationId, context);
+  await conversation.abort(context);
+  await idle(pod, conversationId);
+  const doc = await untilAttempts(pod, conversationId, 1);
+  assert.deepEqual(Object.keys(doc.links[0].attempts[0]).sort(), ['attempt', 'dispatched']);
+  assert.notEqual((await pod.turns.get('turn-abort'))?.status, 'done', 'the aborted turn produced no answer');
+});
+
+test('two identical requests in flight keep their own attempt facts', { timeout: 90_000 }, async t => {
+  const pod = await createPod(t);
+  const second = key('web-session', 'owner', `${agent}-parallel`);
+  // Both requests carry byte-identical compositions, and both are in flight against the one provider at once.
+  pod.answer = async () => {
+    await sleep(150);
+    return fauxAssistantMessage('fixture answer');
+  };
+  const seen = pod.requests.length;
+  await pod.turns.put('turn-a', { sessionId: session, text: 'TURN-001 ask the fixture' });
+  await pod.turns.put('turn-b', { sessionId: second, text: 'TURN-001 ask the fixture' });
+  for (let waited = 0; waited < 1000 && pod.requests.length < seen + 2; waited += 1) await sleep(10);
+  assert.equal(pod.requests.length, seen + 2, 'both requests reached the provider');
+  const left = await conversationOf(pod, session);
+  const right = await conversationOf(pod, second);
+  assert.notEqual(left, right);
+  await idle(pod, left);
+  await idle(pod, right);
+  const first = await untilAttempts(pod, left, 1);
+  const other = await untilAttempts(pod, right, 1);
+  // Identical compositions, so one record in each conversation and the same identity: the split is the Attempt, not the text.
+  assert.equal(first.records[0].id, other.records[0].id, 'the two requests are the same composition');
+  assert.equal(first.links.length, 1);
+  assert.equal(other.links.length, 1);
+  assert.notEqual(first.links[0].taskId, other.links[0].taskId, 'each fact names its own generation');
+  assert.equal(first.links[0].attempts.length, 1);
+  assert.equal(other.links[0].attempts.length, 1);
+  assert.equal(first.links[0].attempts[0].attempt, 1);
+  assert.equal(other.links[0].attempts[0].attempt, 1);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// The fact is one-shot: a shared leading message and a compaction mint nothing.
+// ---------------------------------------------------------------------------------------------------------------
+
+test('a shared leading message and a compaction mint no false dispatch', { timeout: 120_000 }, async t => {
+  const pod = await createPod(t);
+  // A window below the cut's policy, so Pi's own summarizing compaction is not declined for this conversation.
+  pod.aim = 'small';
+  // Pi's own compaction policy at a small scale, so a two-turn transcript has a prefix to summarize.
+  pod.compaction = { enabled: true, keepRecentTokens: 40, reserveTokens: 40, backgroundTokens: 0 };
+  const first = await turn(pod, 'TURN-001 ask the fixture');
+  const second = await turn(pod, 'TURN-001 ask the fixture again');
+  // The hazard this design exists for: Pi reuses one leading message object across every request in the Conversation, so
+  // a fact keyed on that object's identity alone would be last-writer-wins. The ticket is taken once per request.
+  assert.equal(second.requests[0].messages[0], first.requests[0].messages[0], 'one leading message object, two requests');
+  const before = await until(async () => {
+    const read = await evidence(pod, first.conversationId);
+    return read.links.length === 2 && read.links.every(link => link.attempts?.length === 1) ? read : undefined;
+  }, 'one dispatch per generation');
+  assert.notEqual(before.links[0].taskId, before.links[1].taskId, 'two generations, two links');
+  // A compaction is a `CompactionTask` with its own system prompt: it reaches the provider with no ticket at all.
+  const seen = pod.requests.length;
+  await (await pod.harness.conversation(first.conversationId, context)).compact(undefined, context);
+  for (let waited = 0; waited < 1000 && pod.requests.length === seen; waited += 1) await sleep(10);
+  assert.equal(pod.requests.length, seen + 1, 'the compaction entered a provider');
+  assert.notEqual(fingerprintOf(pod.requests.at(-1)).id, before.links[0].record, 'with a different composition');
+  await sleep(300);
+  const after = await evidence(pod, first.conversationId);
+  assert.deepEqual(after.links.map(link => link.attempts), before.links.map(link => link.attempts),
+    'the compaction added no attempt fact to any link');
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// The document rule for a transport fact, without a pod.
+// ---------------------------------------------------------------------------------------------------------------
+
+test('a transport fact touches only the one link it matches, in a bounded attempt list', () => {
+  const wide = pin('wide');
+  const thinking = { ...pin('wide'), thinking: 'high' };
+  const first = composition(1);
+  const second = composition(2);
+  let doc = appendPromptEvidence({ records: [], links: [] }, { taskId: 'generation-1', observed: first, model: wide, at: 1 });
+  doc = appendPromptEvidence(doc, { taskId: 'generation-2', observed: second, model: wide, at: 2 });
+  const wire = { provider: 'manolo-fixture', modelId: 'wide', api: 'faux' };
+  const fact = (overrides = {}) => appendAttemptFact(doc, {
+    taskId: 'generation-1', record: first.id, model: wire, attempt: 1, fact: PROMPT_ATTEMPT_FACT.refused, at: 10, ...overrides,
+  });
+  const refused = fact();
+  assert.deepEqual(refused.links[0].attempts, [{ attempt: 1, refused: { at: 10 } }]);
+  assert.deepEqual(refused.links[1].attempts, undefined, 'the other generation is untouched');
+  assert.deepEqual(refused.links[1], doc.links[1], 'and unconverted: a fact rewrites no link it does not match');
+  // A legacy link keeps everything it had; the fact is added beside it.
+  doc = refused;
+  assert.equal(doc.links[0].status, PROMPT_EVIDENCE_STATUS.prepared);
+  assert.equal(doc.links[0].record, first.id);
+  assert.equal(doc.links[0].at, 1, 'the link\'s own fields are kept');
+  // The same fact twice writes nothing; a second attempt is a second entry; a dispatch joins the attempt it belongs to.
+  assert.equal(fact(), undefined);
+  assert.deepEqual(fact({ attempt: 2, fact: PROMPT_ATTEMPT_FACT.dispatched, at: 11 }).links[0].attempts,
+    [{ attempt: 1, refused: { at: 10 } }, { attempt: 2, dispatched: { at: 11 } }]);
+  // Nothing matches: another generation, another composition, another model, a non-existent link, a bad attempt number.
+  assert.equal(fact({ taskId: 'generation-9' }), undefined);
+  assert.equal(fact({ record: second.id }), undefined);
+  assert.equal(fact({ model: { provider: 'manolo-fixture', modelId: 'edge', api: 'faux' } }), undefined);
+  assert.equal(fact({ record: 'no-such-record' }), undefined);
+  assert.equal(fact({ attempt: 0 }), undefined);
+  assert.equal(fact({ attempt: 1.5 }), undefined);
+  assert.equal(fact({ fact: PROMPT_EVIDENCE_STATUS.served }), undefined, 'served is never a transport fact');
+  // Two links that differ only in a pin field the boundary cannot see are ambiguous: neither is written.
+  const ambiguous = appendPromptEvidence(
+    appendPromptEvidence({ records: [], links: [] }, { taskId: 'generation-1', observed: first, model: wide, at: 1 }),
+    { taskId: 'generation-1', observed: first, model: thinking, at: 2 });
+  assert.equal(ambiguous.links.length, 2);
+  assert.equal(appendAttemptFact(ambiguous, {
+    taskId: 'generation-1', record: first.id, model: wire, attempt: 1, fact: PROMPT_ATTEMPT_FACT.dispatched, at: 3,
+  }), undefined);
+  // The attempt list is bounded and keeps the highest attempt numbers; a fact past the bound is absent, never merged.
+  let many = doc;
+  for (let attempt = 3; attempt <= 12; attempt += 1) {
+    many = appendAttemptFact(many, {
+      taskId: 'generation-1', record: first.id, model: wire, attempt, fact: PROMPT_ATTEMPT_FACT.dispatched, at: attempt,
+    });
+  }
+  assert.deepEqual(many.links[0].attempts.map(entry => entry.attempt),
+    Array.from({ length: PROMPT_EVIDENCE_BOUNDS.attempts }, (_, index) => 13 - PROMPT_EVIDENCE_BOUNDS.attempts + index));
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// The hand-off itself: hook A, the transport adapter and the provider entry driven directly.
+//
+// A pod never interleaves two preparations on one leading message, which is exactly why the fail-closed rule cannot be
+// proven by a pod test. These cases call the installed hook with a synthetic hook API, a synthetic Harness and a synthetic
+// `Models`, so two preparations can share one leading object on purpose, across one installation and across two.
+// ---------------------------------------------------------------------------------------------------------------
+
+const SYNTHETIC_MODEL = { provider: 'manolo-fixture', modelId: 'wide', id: 'wide', api: 'faux', contextWindow: 500_000, maxTokens: 16_384 };
+const leading = (content = 'Rules.') => ({ role: 'system', content, timestamp: 1, sections: { instructions: 'Blueprints.' } });
+const requestOf = first => ({ messages: [first, { role: 'user', content: 'hello', timestamp: 2 }] });
+
+function syntheticInstall({ conversationId = 1 } = {}) {
+  const docs = new Map();
+  const doc = id => {
+    if (!docs.has(id)) docs.set(id, { records: [], links: [] });
+    return docs.get(id);
+  };
+  // The mark the cut would put on a request it refuses, keyed on the leading message's identity exactly as the cut does.
+  const refused = new WeakSet();
+  const calls = [];
+  const models = {
+    getModel: () => SYNTHETIC_MODEL,
+    streamSimple(model, request, options) {
+      calls.push({ request });
+      // Local stand-in for the cut's adapter: a marked request is answered, so no provider entry happens for it.
+      if (refused.has(request.messages[0])) return { kind: 'refused' };
+      // What `withRetryableInterruptions` does at the provider entry.
+      observeDispatch(model, request, options);
+      return { kind: 'stream' };
+    },
+  };
+  const records = installPromptEvidence(createRegistry());
+  records.attach({ commit: async change => change({ doc: async (_definition, id) => doc(id) }) });
+  const api = (attempt, { taskId = 'generation-1', conversation = conversationId } = {}) => ({
+    taskId,
+    conversationId: conversation,
+    models,
+    now: () => 1_000 + attempt,
+    async getTask() {
+      return { state: { checkpoint: { attempt, model: { provider: 'manolo-fixture', modelId: 'wide' }, thinkingLevel: 'off' } } };
+    },
+    async snapshot() { return undefined; },
+  });
+  return {
+    records,
+    doc,
+    refused,
+    calls,
+    // Hook A, as the Harness would call it: the installed handler, the messages, the attempt's own hook API.
+    prepare: (request, attempt, options) => records.extension.hooks[0].handlers.beforeRequest({ messages: request.messages }, api(attempt, options), context),
+    // The transport adapter and then the provider entry, as the two seams are composed in the worker.
+    dispatch: request => records.wrapTransport(models, { refuses: request => refused.has(request.messages[0]) })
+      .streamSimple(SYNTHETIC_MODEL, request, {}),
+  };
+}
+
+// The fact commits are off the hook's own line, so a case waits for the fold to land.
+const settle = () => sleep(20);
+
+test('two preparations on one leading object fail closed instead of naming the wrong attempt', async () => {
+  const install = syntheticInstall();
+  const request = requestOf(leading());
+  // Two attempts of one generation, the same composition and the same pin - a retry whose first dispatch is still in
+  // flight. Nothing in the request distinguishes them at the transport, so an overwritten slot would name attempt 2 for
+  // attempt 1's dispatch.
+  await install.prepare(request, 1);
+  await install.prepare(request, 2);
+  assert.equal(install.doc(1).links.length, 1, 'both preparations are the same link');
+  install.dispatch(request);
+  await settle();
+  assert.equal(install.calls.length, 1, 'the request was forwarded exactly as it would have been');
+  assert.equal(install.doc(1).links[0].attempts, undefined, 'neither attempt is named');
+  // The ambiguity is latched: a later preparation on the same leading object writes no ticket either, so no later take
+  // can name a fact that might belong to one of the two.
+  await install.prepare(request, 3);
+  install.dispatch(request);
+  await settle();
+  assert.equal(install.calls.length, 2);
+  assert.equal(install.doc(1).links[0].attempts, undefined);
+});
+
+test('a sequential preparation on the same leading object still names every attempt', async () => {
+  const install = syntheticInstall();
+  const request = requestOf(leading());
+  // The shape the pod produces: prepare, dispatch, prepare, dispatch. Pi reuses the leading object, so this must keep
+  // working or retries and tool rounds would lose their evidence.
+  for (const attempt of [1, 2, 3]) {
+    await install.prepare(request, attempt);
+    install.dispatch(request);
+    await settle();
+  }
+  assert.equal(install.calls.length, 3);
+  const attempts = install.doc(1).links[0].attempts;
+  assert.deepEqual(attempts.map(entry => entry.attempt), [1, 2, 3]);
+  assert.ok(attempts.every(entry => entry.dispatched !== undefined && entry.refused === undefined));
+});
+
+test('a refused preflight is still refused, with the leading identity the cut marks', async () => {
+  const install = syntheticInstall();
+  const first = leading();
+  const request = requestOf(first);
+  // The cut marks the request it refuses by the identity of its leading message; nothing here may copy or replace it.
+  install.refused.add(first);
+  await install.prepare(request, 1);
+  install.dispatch(request);
+  await settle();
+  assert.equal(request.messages[0], first, 'the leading message is the same object it was prepared with');
+  assert.equal(install.calls.length, 1);
+  const attempts = install.doc(1).links[0].attempts;
+  assert.deepEqual(attempts.map(entry => entry.attempt), [1]);
+  assert.equal(typeof attempts[0].refused.at, 'number');
+  assert.equal(attempts[0].dispatched, undefined, 'a refused request enters no provider');
+});
+
+test('the hand-off is per installation, so a shared leading object carries no fact across harnesses', async () => {
+  const left = syntheticInstall({ conversationId: 1 });
+  const right = syntheticInstall({ conversationId: 2 });
+  const request = requestOf(leading());
+  // One leading object, two installations and two harnesses: the pathological sharing this design must not turn into a
+  // cross-worker fact.
+  await left.prepare(request, 1, { taskId: 'generation-left' });
+  await right.prepare(request, 1, { taskId: 'generation-right' });
+  right.dispatch(request);
+  await settle();
+  assert.equal(right.doc(2).links.length, 1);
+  assert.equal(right.doc(2).links[0].attempts.length, 1, 'the installation that forwarded the request names its own');
+  assert.equal(right.doc(2).links[0].taskId, 'generation-right');
+  assert.equal(left.doc(1).links[0].attempts, undefined, 'nothing from the other installation landed here');
+  assert.equal(left.doc(1).links[0].taskId, 'generation-left');
+  // The left installation's own preparation is still live; a second preparation on the same object is ambiguous, so the
+  // left hand-off fails closed rather than naming either attempt.
+  await left.prepare(request, 2, { taskId: 'generation-left' });
+  left.dispatch(request);
+  await settle();
+  assert.equal(left.doc(1).links[0].attempts, undefined);
+  // The right installation is unaffected: its own next attempt still names its own attempt on the link it already has.
+  await right.prepare(request, 2, { taskId: 'generation-right' });
+  right.dispatch(request);
+  await settle();
+  assert.equal(right.doc(2).links.length, 1, 'one generation, one link');
+  assert.deepEqual(right.doc(2).links[0].attempts.map(entry => entry.attempt), [1, 2]);
 });
 
 test('a link is pinned to the attempt it was prepared with, not to a rewritten agent document', { timeout: 60_000 }, async t => {

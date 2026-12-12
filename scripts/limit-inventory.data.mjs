@@ -36,6 +36,11 @@ export const CLASSIFIED = {
     rationale: 'Cap the submission references attached to one generation.',
     wayOut: 'Consult authorized durable run evidence for the full input list.',
   },
+  'src/prompt-evidence.mjs::PROMPT_EVIDENCE_BOUNDS.attempts': {
+    class: 'physical-resource', kind: 'retention-budget', owner: 'Worker prompt evidence',
+    rationale: 'Bound the transport facts kept for one generation, above Pi\'s own four-attempt retry budget.',
+    wayOut: 'Read an attempt past the bound as unmeasured; never infer that a missing fact means no dispatch.',
+  },
   'src/task-store.mjs::CLAIM_CANDIDATE_BATCH': {
     class: 'physical-resource', kind: 'query-page-size', owner: 'Worker Task ledger',
     rationale: 'Bound each page of claim candidates in memory while scanning past full profile buckets.',

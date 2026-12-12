@@ -34,11 +34,37 @@
 // this module hashes are the ones the transport receives. That equality is asserted against the provider's own view of
 // every case in `test/prompt-evidence.test.mjs` rather than assumed here.
 //
-// Prepared, not served. The record is committed before the attempt reaches the provider, so it says what the request was
-// prepared with and never that a model read it: a crash between this commit and the transport, a request the cut refuses
-// to send, or a write that failed leaves exactly one of two honest readings - `prepared`, or no evidence at all
-// (`unmeasured`). Nothing in this module ever writes `served`; a transport-boundary observation that could establish it
-// is a separate change and belongs where the request is dispatched, not here.
+// Prepared, and then the two transport facts that can be proven about the attempt. The record is committed before the
+// attempt reaches the provider, so it says what the request was prepared with and never that a model read it: a crash
+// between this commit and the transport, or a write that failed, leaves exactly one of two honest readings - `prepared`,
+// or no evidence at all (`unmeasured`). Two boundaries can then prove one fact each about an attempt, and they are stored
+// on the link as `attempts`, not as a new status or a new document:
+//
+//   - `refused`: the cut's own `Models` adapter answered the request with its overflow instead of forwarding it, so no
+//     provider was asked. It is the cut's mark that says so (`refuses()`), and this module only names the event.
+//   - `dispatched`: the provider object's stream was entered for that request, so the provider was asked. A request the
+//     host `Models` adapter merely forwarded is *not* a dispatch - an unresolvable credential fails between the adapter
+//     and the provider and enters nothing - and neither is an HTTP response, which only a per-transport hook could see and
+//     several transports (bedrock, the fixture) do not offer. `received`, billing and `served` are not written at all:
+//     entering the provider is the strongest fact universal to every API this worker can be configured with.
+//
+// Anything else is absence, and absence reads `unmeasured`: an attempt that was prepared and then neither refused nor
+// dispatched (a credential failure, a crash, an attempt whose evidence commit failed), an attempt more than
+// `attempts` retries back, and every attempt of a legacy link written before this fact existed. An aborted attempt is
+// `dispatched` with no further fact: the terminal message is not observed here, so nothing is inferred from its absence.
+//
+// Binding an observation to the exact request. Hook A writes one ticket per attempt; the adapter takes it for the request
+// it is about to forward (recomputing the composition and comparing the pinned provider and model, then deleting it, so a
+// request that does not match can never be attributed to it) and hands the same ticket to the provider entry on that
+// request's own `options`. The provider entry never looks anything up by content or by message identity, so two identical
+// requests in flight, a retry, a compaction and a shared first message cannot be confused with each other; the message
+// object is only the one-shot A-to-adapter channel, because Pi reuses it across every request in a Conversation and the
+// adapter deletes it from its view as it is taken. That channel is owned by one installation (`createHandOff`), so another
+// installation can neither take nor overwrite it, and two preparations that share one leading object while the first is
+// still unclaimed fail closed: the object is poisoned and every attempt bound to it reads `unmeasured`, because the
+// transport cannot tell which preparation it is serving and the composition and pin can be identical. Cloning the leading
+// message to make the channel unique is not an option - `src/conversation-context-extension.mjs` keys its refusal mark on
+// that identity, and a copy would let a refused preflight be sent.
 //
 // The document holds digests, never the bytes they cover: no prompt text, no section text, no section or tool name, no
 // workspace path, no provider payload, no credential. The base layer, each section and each declaration are digested, so
@@ -48,15 +74,16 @@
 // Pi's summarising compaction runs as a `CompactionTask` with its own system prompt and is not a generation request, so it
 // is not fingerprinted here (the cut already declines it for the conversations this product owns).
 import { createHash } from 'node:crypto';
+import { BACKGROUND_CONTEXT as background } from '@earendil-works/chord/context';
 import { getCurrentSystemMessage, getCurrentSystemPrompt, getCurrentTools, toToolDeclaration } from '@earendil-works/pi-ai/utils/transcript';
 import { AgentDoc, GenerationTask, LiveDoc, defineDoc, defineExtension, hook } from '@earendil-works/pi-durable';
 
 export const PROMPT_EVIDENCE_EXTENSION = 'manolo-prompt-evidence';
 
 /**
- * The closed vocabulary of an evidence link. Only `prepared` is written by this module. `served` is reserved for a
- * transport-boundary observation that does not exist yet, and `unmeasured` is the absence of a link - never an empty
- * list read as a pass, and never `prepared` read as `served`.
+ * The closed vocabulary of an evidence link. Only `prepared` is written by this module. `served` stays reserved and is
+ * never written - the transport facts are per attempt (`PROMPT_ATTEMPT_FACT`) because a link covers every attempt of one
+ * generation - and `unmeasured` is the absence of a link, never an empty list read as a pass.
  */
 export const PROMPT_EVIDENCE_STATUS = Object.freeze({
   prepared: 'prepared',
@@ -65,10 +92,22 @@ export const PROMPT_EVIDENCE_STATUS = Object.freeze({
 });
 
 /**
+ * The two transport facts this module can prove about one attempt, and the only vocabulary it writes besides `prepared`.
+ * `refused` means the cut answered the request instead of sending it; `dispatched` means the provider object's stream was
+ * entered. Both, either, or neither may be present on an attempt; neither is `unmeasured`.
+ */
+export const PROMPT_ATTEMPT_FACT = Object.freeze({
+  refused: 'refused',
+  dispatched: 'dispatched',
+});
+
+/**
  * One Conversation's prompt evidence. `records` is content-addressed, append-once per distinct composition and ordered
  * most-recently-used last; `links` names the model requests that used a record, keyed by Pi's own generation identity and
- * the composition and pin it was prepared with. Latest-only, like the pod's other conversation state: a fork starts from
- * the initial value, and Pi never rewinds this with the agent.
+ * the composition and pin it was prepared with. A link may also carry `attempts`, the transport facts of that generation's
+ * own attempts; a link written before this fact existed simply has none, and is read as prepared and otherwise unmeasured.
+ * Latest-only, like the pod's other conversation state: a fork starts from the initial value, and Pi never rewinds this
+ * with the agent.
  */
 export const PromptEvidence = defineDoc({
   kind: 'manolo.prompt-evidence',
@@ -83,8 +122,10 @@ export const PromptEvidence = defineDoc({
 // Bounds, so one long conversation cannot grow the document without limit. A composition changes when the pinned text or
 // the tool declarations do, which is rare; the links are per model request and roll over oldest-first, and every link
 // whose record rolled out is dropped with it. `tools` and `sections` bound the *stored* digests only: everything past
-// them is still covered by one aggregate digest, so the bound shortens the record and never blinds it.
-export const PROMPT_EVIDENCE_BOUNDS = Object.freeze({ records: 8, links: 32, tools: 32, sections: 32, inputs: 8 });
+// them is still covered by one aggregate digest, so the bound shortens the record and never blinds it. `attempts` bounds
+// the transport facts of one generation: Pi's own retry budget is four attempts, and a fact past the bound is absent
+// rather than folded onto another attempt.
+export const PROMPT_EVIDENCE_BOUNDS = Object.freeze({ records: 8, links: 32, tools: 32, sections: 32, inputs: 8, attempts: 8 });
 
 const sha256 = value => createHash('sha256').update(value, 'utf8').digest('hex');
 
@@ -200,18 +241,78 @@ function modelPin(reference, thinking, models) {
  * The pin this attempt was prepared under: its own committed generation checkpoint, which is what the request was built and
  * dispatched with. The conversation's live agent document is only a fallback for a record that carries no pin, because an
  * admission after preparation may already have rewritten it - reading it first is what could label a link with a model the
- * request was never prepared with.
+ * request was never prepared with. `attempt` is the checkpoint's own attempt number and has no fallback: a retry is a
+ * different attempt, and a ticket that could not name one would attribute a transport fact to the wrong one.
  */
 async function attemptPin(api, context) {
   const checkpoint = (await api.getTask(api.taskId, context))?.state?.checkpoint;
-  if (checkpoint?.model !== undefined) return modelPin(checkpoint.model, checkpoint.thinkingLevel, api.models);
+  const attempt = Number.isSafeInteger(checkpoint?.attempt) ? checkpoint.attempt : undefined;
+  if (checkpoint?.model !== undefined) return { attempt, model: modelPin(checkpoint.model, checkpoint.thinkingLevel, api.models) };
   const agent = await api.snapshot(AgentDoc, api.conversationId, context);
-  return modelPin(agent?.model, agent?.thinkingLevel, api.models);
+  return { attempt, model: modelPin(agent?.model, agent?.thinkingLevel, api.models) };
 }
 
 const identity = value => (value === undefined || value === null || value === '' ? undefined : String(value));
 
 const samePin = (left, right) => canonical(left ?? null) === canonical(right ?? null);
+
+/**
+ * The provider and model a dispatch is bound by, taken from either the link's pin or the model object the transport holds.
+ * The API is compared only when both sides carry one: a pin resolved from a catalog that no longer lists the model has no
+ * API, and guessing it is what could match a link the request was not prepared under.
+ */
+const wireIdentity = model => {
+  const provider = identity(model?.provider);
+  const modelId = identity(model?.modelId ?? model?.id);
+  if (provider === undefined || modelId === undefined) return undefined;
+  return { provider, modelId, ...(model?.api !== undefined && { api: String(model.api) }) };
+};
+
+const sameWire = (left, right) => left !== undefined && right !== undefined
+  && left.provider === right.provider && left.modelId === right.modelId
+  && (left.api === undefined || right.api === undefined || left.api === right.api);
+
+// The adapter-to-provider channel: one symbol on the request's own options object, which `Models` copies into the options
+// it hands the provider. A request-specific object, so a provider entry can never read evidence written by another request.
+const DISPATCH_TICKET = Symbol('manolo.prompt-evidence.dispatch');
+
+/**
+ * The prepared-request hand-off one installation owns. Hook A writes a ticket, the host `Models` adapter takes it once, and
+ * the ticket then travels to the provider entry on the request's own options.
+ *
+ * The state is per installation and keyed on the leading message object, because Pi reuses one such object across every
+ * request in a Conversation (measured in `test/prompt-evidence.test.mjs`). Two consequences are deliberate:
+ *
+ *   - **Owned, not global.** A second installation of this module in the same process has its own WeakMap, so it can
+ *     neither take nor overwrite this installation's ticket. A shared leading object crossing installations therefore
+ *     never carries a fact from one harness to another.
+ *   - **Fail closed on a duplicate.** A live ticket still in the slot when another preparation writes means two attempts
+ *     share one leading object, and the transport cannot tell which preparation a take belongs to - not from the
+ *     composition, and not from the pin, which can be identical. The object is then poisoned for its lifetime: the ticket
+ *     is dropped, no later preparation writes one, and no take names a fact. The alternative is naming the wrong attempt,
+ *     which this evidence exists to make impossible. The cost is bounded to evidence - the attempt reads `unmeasured` -
+ *     and never to dispatch.
+ */
+function createHandOff() {
+  // Leading message object -> `{ ticket }` or `{ poisoned: true }`; weak, so it dies with the conversation.
+  const handoff = new WeakMap();
+  return {
+    /** Write this attempt's ticket, unless the leading object already carries one or was ambiguous. */
+    stamp(first, ticket) {
+      const state = handoff.get(first);
+      if (state === undefined) handoff.set(first, { ticket });
+      else if (state.ticket === undefined) return;
+      else handoff.set(first, { poisoned: true });
+    },
+    /** Take the ticket for the request about to be forwarded, once; nothing at all when the object is ambiguous. */
+    take(first) {
+      const state = handoff.get(first);
+      if (state?.ticket === undefined) return undefined;
+      handoff.delete(first);
+      return state.ticket;
+    },
+  };
+}
 
 /**
  * Fold one observed request into a conversation's evidence and return the next `records` and `links`. Pure, so the hook's
@@ -256,12 +357,141 @@ function recorded(links, taskId, record, model) {
 }
 
 /**
+ * Fold one transport fact into the attempt it belongs to and return the next `links`, or `undefined` when nothing changes.
+ * Pure, so the two observers' commits and the unit tests share one rule:
+ *
+ *   - only an existing link is touched: a fact never creates a record or a link, so a late commit cannot resurrect an
+ *     evicted one, and a link that is gone keeps its fact nowhere. Records are never rewritten here.
+ *   - a link matches on its own generation, composition and provider/model, and only when exactly one does. Two links that
+ *     differ only in a pin field this boundary cannot see are ambiguous, and an ambiguous fact is not written at all.
+ *   - attempts are keyed by Pi's own attempt number, so a re-observation writes nothing and a retry adds one. The list is
+ *     bounded and keeps the highest attempt numbers; a fact past the bound is absent, never folded into another attempt.
+ */
+export function appendAttemptFact(current, { taskId, record, model, attempt, fact, at }) {
+  if (fact !== PROMPT_ATTEMPT_FACT.refused && fact !== PROMPT_ATTEMPT_FACT.dispatched) return undefined;
+  const generation = identity(taskId);
+  const composition = identity(record);
+  if (generation === undefined || composition === undefined || model === undefined) return undefined;
+  if (!Number.isSafeInteger(attempt) || attempt < 1) return undefined;
+  const links = Array.isArray(current?.links) ? current.links : [];
+  const matches = links.filter(link => link.taskId === generation && link.record === composition
+    && sameWire(wireIdentity(link.model), model));
+  if (matches.length !== 1) return undefined;
+  const target = matches[0];
+  const attempts = Array.isArray(target.attempts) ? target.attempts.map(entry => ({ ...entry })) : [];
+  const index = attempts.findIndex(entry => entry?.attempt === attempt);
+  const entry = index < 0 ? { attempt } : attempts[index];
+  if (entry[fact] !== undefined) return undefined;
+  entry[fact] = { at };
+  if (index < 0) attempts.push(entry);
+  else attempts[index] = entry;
+  attempts.sort((left, right) => left.attempt - right.attempt);
+  const kept = attempts.slice(-PROMPT_EVIDENCE_BOUNDS.attempts);
+  return { links: links.map(link => (link === target ? { ...link, attempts: kept } : link)) };
+}
+
+/**
+ * The transport adapter for one installation: it is composed outside the cut's own adapter, and it only observes. A ticket
+ * is taken once, for the request it was prepared for - its composition re-computed and its pinned provider and model
+ * compared, so a request the cut rewrote, another conversation's request, or a compaction can never be attributed to it.
+ * A refused request is recorded from the cut's own mark and forwarded unchanged so the cut still answers it; a forwarded
+ * request carries the ticket to the provider entry on this call's own options and is not itself a fact. The observation
+ * may not throw or change a request: every failure leaves the attempt unmeasured, and the dispatch is forwarded exactly as
+ * it arrived - including its leading message, whose identity is the cut's own refusal mark.
+ */
+function wrapTransport(models, handoff, { refuses } = {}) {
+  const take = (model, request) => {
+    const messages = request?.messages;
+    if (!Array.isArray(messages) || messages.length === 0) return undefined;
+    const ticket = handoff.take(messages[0]);
+    if (ticket === undefined) return undefined;
+    if (promptFingerprint(messages).id !== ticket.record) return undefined;
+    if (!sameWire(ticket.wire, wireIdentity(model))) return undefined;
+    return ticket;
+  };
+  return new Proxy(models, {
+    get(target, property) {
+      if (property !== 'streamSimple' && property !== 'stream' && property !== 'completeSimple') {
+        const value = Reflect.get(target, property, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      }
+      return (model, request, options) => {
+        let ticket;
+        let refused = false;
+        try {
+          ticket = take(model, request);
+          // The cut is the only authority on its own refusal; this adapter only names the event it already decided.
+          refused = ticket !== undefined && refuses?.(request) === true;
+        }
+        catch {
+          // A ticket that cannot be validated is no ticket: the dispatch is left exactly as it was.
+          ticket = undefined;
+        }
+        // Forwarded only after the observation, so a throwing host is never asked twice.
+        if (ticket === undefined) return target[property](model, request, options);
+        if (refused) {
+          void ticket.note(PROMPT_ATTEMPT_FACT.refused);
+          return target[property](model, request, options);
+        }
+        return target[property](model, request, { ...options, [DISPATCH_TICKET]: ticket });
+      };
+    },
+  });
+}
+
+/**
+ * The provider entry: every provider this worker registers is wrapped by `withRetryableInterruptions`, so this is the one
+ * place a request enters a provider object - after the credential resolved, after the adapter was chosen, and for the
+ * fixture as well. It reads the ticket the transport adapter left on this call's own options, takes it once, and re-checks
+ * the composition and the provider/model before naming the attempt `dispatched`. No ticket is no fact: a compaction, a
+ * directly dispatched request and an attempt whose credential never resolved all leave the attempt unmeasured.
+ */
+export function observeDispatch(model, request, options) {
+  try {
+    const ticket = options?.[DISPATCH_TICKET];
+    if (ticket === undefined) return;
+    // Taken once, so a second entry point on the same options object cannot name the attempt twice. If the options object
+    // cannot be written, the fold below is idempotent and the repeated fact is still the same fact.
+    try { delete options[DISPATCH_TICKET]; } catch { /* the fact stays idempotent */ }
+    if (!sameWire(ticket.wire, wireIdentity(model))) return;
+    if (promptFingerprint(request?.messages ?? []).id !== ticket.record) return;
+    void ticket.note(PROMPT_ATTEMPT_FACT.dispatched);
+  }
+  catch {
+    // A fact that could not be recorded is absent, which is what `unmeasured` means - never a failure of the request.
+  }
+}
+
+/**
  * Install the evidence hook in the worker's default selection. It carries no tool, writes nothing a request depends on,
  * and never changes the messages it is shown: every path out of it is `undefined`, so a failure is missing evidence and
  * never a different request.
  */
 export function installPromptEvidence(registry) {
   let harness;
+  const handoff = createHandOff();
+
+  /**
+   * Commit one transport fact for one attempt through the background context: the two observers run off the task's own
+   * line and have no hook API. The commit re-reads the document and folds into an existing link only, so a late write can
+   * neither create a record nor bring an evicted one back, and a document that moved underneath it simply gets nothing.
+   */
+  async function noteTransportFact({ taskId, conversationId, record, wire, attempt, fact }) {
+    if (!harness) return;
+    try {
+      await harness.commit(async tx => {
+        const doc = await tx.doc(PromptEvidence, conversationId);
+        // The fact's own time is the observer's clock: the two boundaries run off the task's line and have no hook API.
+        const next = appendAttemptFact(doc, { taskId, record, model: wire, attempt, fact, at: Date.now() });
+        if (next === undefined) return;
+        doc.links = next.links;
+      }, background);
+    }
+    catch {
+      // The attempt stays unmeasured; the turn is unaffected.
+    }
+  }
+
   const extension = defineExtension({
     name: PROMPT_EVIDENCE_EXTENSION,
     hooks: [
@@ -274,8 +504,19 @@ export function installPromptEvidence(registry) {
             // A hook's ordinary throw is reported and the request is sent as Pi rendered it, so nothing below may decide
             // anything about the request itself.
             const observed = promptFingerprint(messages);
+            const { attempt, model } = await attemptPin(api, context);
+            const wire = wireIdentity(model);
+            // The ticket is written for every attempt that can name one, before the commit that may be skipped: a retry
+            // reuses the link it already has, and the transport fact is still this attempt's own. A leading object that
+            // already carries a ticket is a duplicate preparation, and the hand-off refuses both rather than guess.
+            if (attempt !== undefined && wire !== undefined && Array.isArray(messages) && messages.length > 0) {
+              const conversationId = api.conversationId;
+              handoff.stamp(messages[0], {
+                taskId, record: observed.id, wire, attempt,
+                note: fact => noteTransportFact({ taskId, conversationId, record: observed.id, wire, attempt, fact }),
+              });
+            }
             const run = (await api.snapshot(LiveDoc, api.conversationId, context))?.run;
-            const model = await attemptPin(api, context);
             // Retries, tool rounds and a restart of the same request are the same evidence: a link with this generation,
             // composition and pin is already there, so the commit is skipped. Any of the three differing is a new link.
             if (recorded((await api.snapshot(PromptEvidence, api.conversationId, context))?.links, taskId, observed.id, model)) {
@@ -309,5 +550,10 @@ export function installPromptEvidence(registry) {
     extension,
     /** Attach the open Harness (the evidence is committed through the session, as the cut's hook does). */
     attach(openHarness) { harness = openHarness; },
+    /**
+     * The transport adapter for this installation, owned by this installation's own hand-off: another installation's
+     * ticket is neither taken nor overwritten here.
+     */
+    wrapTransport: (models, options) => wrapTransport(models, handoff, options),
   };
 }

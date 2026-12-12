@@ -1,4 +1,5 @@
 import { createAssistantMessageEventStream, isContextOverflow, isRetryableAssistantError } from '@earendil-works/pi-ai';
+import { observeDispatch } from './prompt-evidence.mjs';
 
 // Which model-generation failures earn another attempt, and how Pi is told about the ones it does not already know.
 //
@@ -387,6 +388,12 @@ export function cooldownUntil(errorMessage, now = Date.now()) {
  */
 export function withRetryableInterruptions(provider) {
   const wrap = name => typeof provider[name] !== 'function' ? provider[name]
-    : (...args) => classifiedStream(provider[name](...args), args[0]);
+    : (...args) => {
+      // The one boundary every request enters a provider object at, so it is also where a prepared attempt's
+      // `dispatched` fact is proven (see `src/prompt-evidence.mjs`). It reads only the ticket the transport adapter left
+      // on this call's own options and writes nothing the request depends on: no ticket, no fact.
+      observeDispatch(args[0], args[1], args[2]);
+      return classifiedStream(provider[name](...args), args[0]);
+    };
   return { ...provider, stream: wrap('stream'), streamSimple: wrap('streamSimple') };
 }
