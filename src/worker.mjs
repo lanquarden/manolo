@@ -23,6 +23,7 @@ import { installToolGuard } from './tool-guard.mjs';
 import { SHELL_GUIDANCE, installRtkRewrite } from './rtk-rewrite.mjs';
 import { ConversationContext, installConversationContext } from './conversation-context-extension.mjs';
 import { readConversationContextConfig } from './conversation-context.mjs';
+import { installPromptEvidence } from './prompt-evidence.mjs';
 import { bindMemini, installMemini, MEMINI_EXTENSION } from './memini.mjs';
 import { createMeminiClient, readMeminiConfig } from './memini-client.mjs';
 import { createSubscriptionUsage } from './subscription-usage.mjs';
@@ -1832,6 +1833,10 @@ async function main() {
   // summarizing them (GLOSSARY: Context cut). Installed before `Harness.open()` and left in the worker's default
   // selection; it affects only the conversations the turn admission marks.
   const contextPrune = installConversationContext(registry, { config: cfg.contextPrune });
+  // What each model request was prepared to carry - the replayed system prompt and the canonical tool declarations, as
+  // hashes - linked to its own generation. Installed directly after the cut, so it observes the request the cut produced;
+  // it never rewrites the request and adds no tool.
+  const promptEvidence = installPromptEvidence(registry);
   // The shell never receives a credential, whatever the operator lists. The Board token is on this list for the same reason
   // as the others - it is a bearer credential, even though it can only write lifecycle rows - and the loop that uses it
   // reads it from config rather than from the environment a shell could see.
@@ -2081,6 +2086,8 @@ async function main() {
   // before the listener admits a turn, and therefore before any run can reach a request. It reads the conversation's
   // settled submissions from the same storage to prove which entries start a completed run.
   contextPrune.attach(harness, storage);
+  // The prompt evidence is committed through the same session, attached before the listener admits a turn.
+  promptEvidence.attach(harness);
 
   const readSkillSection = async (selection, input) => {
     const revision = globalContext.activeRevision();

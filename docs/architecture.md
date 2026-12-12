@@ -28,6 +28,7 @@ open tools, or send an automatic reply. The chart's sample edge is
 | Telegram attachments: file id, bounds, sniff, chunks, workspace write | [telegram-image.mjs](../src/telegram-image.mjs), [telegram-document.mjs](../src/telegram-document.mjs) |
 | Durable conversations and dashboard revisions | [worker.mjs](../src/worker.mjs), [dashboard.mjs](../src/dashboard.mjs) |
 | The Conversation context cut | [conversation-context.mjs](../src/conversation-context.mjs), [conversation-context-extension.mjs](../src/conversation-context-extension.mjs), [notes](conversation-context.md) |
+| Prompt evidence: per-layer hashes of the composed request, linked to its generation and pinned model | [prompt-evidence.mjs](../src/prompt-evidence.mjs) |
 | Shared Chromium | [browser-proxy.mjs](../src/browser-proxy.mjs), [browser-tools.mjs](../src/browser-tools.mjs) |
 | MCP file, registry, and OAuth | [mcp-config.mjs](../src/mcp-config.mjs), [mcp.mjs](../src/mcp.mjs), [mcp-oauth.mjs](../src/mcp-oauth.mjs) |
 | pi-env workspace targets | [remote-env.mjs](../src/remote-env.mjs) |

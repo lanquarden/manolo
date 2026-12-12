@@ -11,6 +11,31 @@
 // baseline key that disappears is a warning because pruning it changes no behaviour.
 
 export const CLASSIFIED = {
+  'src/prompt-evidence.mjs::PROMPT_EVIDENCE_BOUNDS.records': {
+    class: 'physical-resource', kind: 'retention-budget', owner: 'Worker prompt evidence',
+    rationale: 'Keep the most recent distinct compositions per conversation without unbounded document growth.',
+    wayOut: 'Treat evicted evidence as unavailable; adjust the retention policy with a storage test.',
+  },
+  'src/prompt-evidence.mjs::PROMPT_EVIDENCE_BOUNDS.links': {
+    class: 'physical-resource', kind: 'retention-budget', owner: 'Worker prompt evidence',
+    rationale: 'Bound the generation references stored when one composition is reused.',
+    wayOut: 'Use retained generation records; never infer that a missing link means no request ran.',
+  },
+  'src/prompt-evidence.mjs::PROMPT_EVIDENCE_BOUNDS.tools': {
+    class: 'physical-resource', kind: 'retention-budget', owner: 'Worker prompt evidence',
+    rationale: 'Bound per-tool digests, independently of the full tool declaration fingerprint.',
+    wayOut: 'Compare the complete declaration hash and count when the per-tool list is truncated.',
+  },
+  'src/prompt-evidence.mjs::PROMPT_EVIDENCE_BOUNDS.sections': {
+    class: 'physical-resource', kind: 'retention-budget', owner: 'Worker prompt evidence',
+    rationale: 'Bound the attribution detail independently of the composed prompt.',
+    wayOut: 'Use the entire prompt digest for equality, not just the retained section hashes.',
+  },
+  'src/prompt-evidence.mjs::PROMPT_EVIDENCE_BOUNDS.inputs': {
+    class: 'physical-resource', kind: 'retention-budget', owner: 'Worker prompt evidence',
+    rationale: 'Cap the submission references attached to one generation.',
+    wayOut: 'Consult authorized durable run evidence for the full input list.',
+  },
   'src/task-tools.mjs::MAX_TITLE': {
     class: 'physical-resource',
     kind: 'display-cap',
