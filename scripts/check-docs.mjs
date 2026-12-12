@@ -5,7 +5,7 @@
 // The index is the authority. `AGENTS.md` tells an agent to read this checker rather than a second list, so the rules and
 // the exclusions live here once:
 //
-//   - A *documentation page* is every `*.md` under `docs/` and `pilots/`. Each must be reachable from the index, directly
+//   - A *documentation page* is every `*.md` under `docs/`, `primitives/` and `pilots/`. Reach it from the index directly
 //     or through another page the index reaches, so a nested page is listed by its own folder's guide rather than by the
 //     top-level index. `README.md`, `AGENTS.md` and `GLOSSARY.md` sit outside those roots and must still be linked.
 //   - Excluded from the page requirement: `.agents/`, `assets/`, `examples/`, `fixtures/`, `web/`, `deploy/`, `tools/`.
@@ -32,7 +32,7 @@ import { dirname, join, posix } from 'node:path';
 export const RULES = {
   index: 'docs/README.md',
   // Every page under these roots must be reachable from the index.
-  roots: ['docs', 'pilots'],
+  roots: ['docs', 'primitives', 'pilots'],
   // Pages outside the roots that the index still has to link.
   requiredLinks: ['README.md', 'AGENTS.md', 'GLOSSARY.md'],
   // Markdown that owes no index entry, with the reason: fixture or Blueprint data, screenshots, or code-adjacent notes.
