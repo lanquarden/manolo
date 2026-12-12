@@ -323,12 +323,68 @@ function EvaluationFacts({ evaluation }: { evaluation: EvidenceEvaluation | unde
   );
 }
 
-export function ExecutionEvidence({ evidence }: { evidence: ExecutionEvidence | undefined }) {
+// Where this body's facts came from. The Task detail is the default because it is the surface that reads one execution's
+// composition beside its transcript; a Conversation turn passes its own sentence rather than restating the Task's.
+const TASK_SOURCE = "Read from the same authorized Task detail as the transcript. Only the owner of this agent receives it, " +
+  "and a field the record does not carry is unmeasured rather than zero.";
+
+// The facts, without a disclosure of their own. `ExecutionEvidence` wraps this in a `<details>` for the Task detail; a
+// surface that already owns the disclosure (a Conversation turn) renders the body directly rather than nesting two.
+export function ExecutionEvidenceBody({
+  evidence,
+  source = TASK_SOURCE,
+}: {
+  evidence: ExecutionEvidence | undefined;
+  source?: ReactNode;
+}) {
   const reading = evidenceReading(evidence);
   const request = currentRequest(evidence);
   const composition = compositionFor(evidence, request);
   const before = previousRequest(evidence, request);
   const previousComposition = compositionFor(evidence, before);
+  return (
+    <div className="flex min-w-0 flex-col gap-3 px-2 py-2 text-sm" data-execution-evidence-body="true">
+      <p className="min-w-0 break-words text-xs text-muted-foreground">{reading.note}</p>
+      {evidence && composition && request ? (
+        <>
+          <section className="flex min-w-0 flex-col gap-1.5" data-evidence-composition="true">
+            <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Composition</h4>
+            <CompositionFacts composition={composition} />
+          </section>
+          <section className="flex min-w-0 flex-col gap-1" data-evidence-change="true">
+            <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Change</h4>
+            <ChangeFacts
+              current={composition}
+              previous={previousComposition}
+              previousRequest={before}
+            />
+          </section>
+          <section className="flex min-w-0 flex-col gap-1" data-evidence-requests="true">
+            <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Requests and attempts</h4>
+            <Requests requests={evidence.requests} />
+            <p className="break-words text-xs text-muted-foreground">
+              Prepared means the composition was committed before any provider was involved. Refused means the context cut
+              answered the attempt, so no provider was asked. Dispatched means the provider object was entered; it does not
+              say a model read or answered the request.
+            </p>
+          </section>
+        </>
+      ) : null}
+      <section className="flex min-w-0 flex-col gap-1.5" data-evidence-evaluation="true">
+        <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Evaluation</h4>
+        <EvaluationFacts evaluation={evidence?.evaluation} />
+      </section>
+      <p className="break-words text-xs text-muted-foreground">{source}</p>
+    </div>
+  );
+}
+
+// The Task detail's own disclosure: a closed `<details>` whose summary is the compact reading, and whose body is the facts
+// above. A Conversation turn reuses `ExecutionEvidenceBody` under its own disclosure instead.
+export function ExecutionEvidence({ evidence }: { evidence: ExecutionEvidence | undefined }) {
+  const reading = evidenceReading(evidence);
+  const request = currentRequest(evidence);
+  const composition = compositionFor(evidence, request);
   const budget = request?.budget;
   const evaluation = evidence?.evaluation
     ? `${evaluationTypeLabel(evidence.evaluation.type)} · ${evidence.evaluation.status ?? "unmeasured"}`
@@ -355,41 +411,8 @@ export function ExecutionEvidence({ evidence }: { evidence: ExecutionEvidence | 
           <span>{evaluation}</span>
         </span>
       </summary>
-      <div className="flex min-w-0 flex-col gap-3 border-t px-2 py-2 text-sm">
-        <p className="min-w-0 break-words text-xs text-muted-foreground">{reading.note}</p>
-        {evidence && composition && request ? (
-          <>
-            <section className="flex min-w-0 flex-col gap-1.5" data-evidence-composition="true">
-              <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Composition</h4>
-              <CompositionFacts composition={composition} />
-            </section>
-            <section className="flex min-w-0 flex-col gap-1" data-evidence-change="true">
-              <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Change</h4>
-              <ChangeFacts
-                current={composition}
-                previous={previousComposition}
-                previousRequest={before}
-              />
-            </section>
-            <section className="flex min-w-0 flex-col gap-1" data-evidence-requests="true">
-              <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Requests and attempts</h4>
-              <Requests requests={evidence.requests} />
-              <p className="break-words text-xs text-muted-foreground">
-                Prepared means the composition was committed before any provider was involved. Refused means the context cut
-                answered the attempt, so no provider was asked. Dispatched means the provider object was entered; it does not
-                say a model read or answered the request.
-              </p>
-            </section>
-          </>
-        ) : null}
-        <section className="flex min-w-0 flex-col gap-1.5" data-evidence-evaluation="true">
-          <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Evaluation</h4>
-          <EvaluationFacts evaluation={evidence?.evaluation} />
-        </section>
-        <p className="break-words text-xs text-muted-foreground">
-          Read from the same authorized Task detail as the transcript. Only the owner of this agent receives it, and a field
-          the record does not carry is unmeasured rather than zero.
-        </p>
+      <div className="border-t">
+        <ExecutionEvidenceBody evidence={evidence} />
       </div>
     </details>
   );

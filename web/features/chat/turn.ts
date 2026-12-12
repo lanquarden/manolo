@@ -17,7 +17,9 @@ export type Turn = {
   images?: PromptImage[];
   createdAt?: string;
   status: "pending" | "done" | "failed";
-  // A local optimistic or restored row is not evidence that the relay admitted it.
+  // Whether the relay has answered for this turn, whichever read carried the answer: a history row, a POST's own reply or a
+  // later poll. A restored local draft and a row only this screen settled carry nothing, and a row that carries nothing may not
+  // ask the relay for the turn's evidence.
   relayConfirmed?: true;
   activity?: "queued" | "running";
   reply?: string;
@@ -93,10 +95,15 @@ function pendingPatch(turn: Turn | undefined, next: { activity?: Turn["activity"
 
 // What one answer about a turn changes. A pending answer keeps the last live output it saw, because a status-only update
 // (an older relay, or a poll between two stream frames) must not blank the transcript it is still polling.
+//
+// Every reply here is the relay answering for this exact turn - the POST's own answer as much as a later poll - so a settled
+// one is also the moment the row becomes one the relay holds. That is what the Evidence disclosure is gated on below; without
+// it the first turn of a session, answered `done` by its submit, would be the one turn that could never offer its evidence.
 export function replyPatch(turn: Turn, result: TurnReply): TurnPatch {
   if (result.status === "done") {
     return {
       status: "done",
+      relayConfirmed: true,
       reply: result.text ?? "",
       tools: result.tools,
       // The worker's own settled aggregate for this turn. An answer that carries none leaves whatever the screen already
@@ -114,6 +121,7 @@ export function replyPatch(turn: Turn, result: TurnReply): TurnPatch {
   if (result.status === "failed") {
     return {
       status: "failed",
+      relayConfirmed: true,
       reply: result.text,
       tools: result.tools,
       ...(result.usage !== undefined && { tokens: result.usage }),
@@ -179,6 +187,14 @@ export function mergeHistory(turns: Turn[], rows: HistoryTurn[]): Turn[] {
       : read);
   }
   return [...merged, ...local.values()].slice(-HISTORY_LIMIT);
+}
+
+// Whether a row may offer this turn's own evidence. Both facts are required and neither alone is enough: the relay must have
+// answered for the turn - a local row this screen settled by itself, such as the `failed` row a status-check 404 leaves, is a
+// turn the relay has no record of, and asking it for evidence only earns a refusal - and the turn must have settled, because a
+// running turn has no composition, attempt or budget to read yet.
+export function evidenceOffered(turn: Turn): boolean {
+  return turn.relayConfirmed === true && turn.status !== "pending";
 }
 
 // A pending row, if the transcript holds one. The composer stays closed until it settles, so only one turn is in flight.

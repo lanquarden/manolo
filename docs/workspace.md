@@ -33,6 +33,18 @@ the relay.
   Finished replies render Markdown and [Mermaid diagrams](https://github.com/obsidianmd/pele).
   Raw HTML isn't interpreted, and remote images appear as text and links.
   Change the palette from the sidebar: dark, Solarized Light, or Solarized Dark.
+- A finished turn carries a closed **Evidence** disclosure, and only a turn the
+  relay has confirmed: a row this screen settled by itself (a status check that
+  found no record) has none. Opening it makes one read of that turn's own
+  authorized detail (`GET /api/turns/:id?evidence=1`) and
+  shows the composition and tool fingerprints, the model pin, each request's
+  prepared/refused/dispatched reading and the prompt budget - digests and
+  numbers, never prompt text. Nothing is read until it is opened, reopening
+  reads again, and hiding the Chat panel or the page drops the reading rather
+  than keeping it, so coming back is a fresh read. A refused read (a missing
+  turn, an ended sign-in, an unavailable worker) shows its reason and no
+  evidence. See
+  [prompt evidence](prompt-evidence.md#the-authorized-view-104).
 
 ## Conversations
 
