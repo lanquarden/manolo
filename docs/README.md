@@ -40,6 +40,7 @@ not resolve, when a documented page is reachable from nowhere, when a shipped ro
 - [Workspace UI updates](workspace-updates.md) — preview a PR, activate a signed build, or promote it.
 - [In-place worker updates](worker-updates.md) — stage, activate, and roll back development worker code.
 - [Architecture](architecture.md) — component boundaries, source map, and design notes.
+- [Execution health](execution-health.md) — the read-only repetition diagnostic: real retained Pi operations and outcomes, one candidate per streak, and no wake.
 - [Reflection dataset](tasks/reflection.md) — read a Task ledger read-only into per-Task aggregates, rollups and orchestration smells.
 - [Tasks redesign: browser evidence](tasks-redesign/README.md) — synthetic screenshots of the shipped workspace, and the tests that assert the behaviour.
 

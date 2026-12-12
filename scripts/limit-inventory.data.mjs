@@ -171,6 +171,22 @@ export const CLASSIFIED = {
     rationale: 'The relay refuses an owner answer longer than this before it reaches the turn store. It is a second declaration of the same number as src/view-limits.mjs MAX_TASK_INPUT rather than an import, so it is inventoried and classified separately.',
     wayOut: 'Shorten the answer; the full prose belongs in a report body. Raising the bound means changing the view limit and this declaration together, a reviewed edit rather than a per-call retry.',
   },
+  'src/execution-health.mjs::REPEAT_FAILURE_THRESHOLD': {
+    class: 'discretionary',
+    kind: 'repetition-threshold',
+    not: 'a wake trigger, a cancellation rule or a claim that three failures prove a stuck execution.',
+    owner: 'Execution health repetition diagnostic (read-only, src/execution-health.mjs)',
+    rationale: 'A streak is consecutive identical normalized operation+outcome pairs in one execution. Three failed pairs is the point where the local diagnostic offers one candidate for that streak. It starts no wake, cancellation, hold, retry or admission, and any different completed operation resets the streak. The number is a judgment about when a repetition is worth a person\'s attention, not a provider, transport or capacity fact.',
+    wayOut: 'A maintainer changes the constant and the gate in test/execution-health.test.mjs deliberately. The CLI has no per-run override, so a report cannot be silenced by passing a different number.',
+  },
+  'src/execution-health.mjs::REPEAT_SUCCESS_THRESHOLD': {
+    class: 'discretionary',
+    kind: 'repetition-threshold',
+    not: 'a claim that ten successful calls are wasted work, or an instruction to stop the execution.',
+    owner: 'Execution health repetition diagnostic (read-only, src/execution-health.mjs)',
+    rationale: 'Ten consecutive identical successful operation+outcome pairs is the success-side counterpart of the failure threshold: the diagnostic offers one candidate per streak and does nothing else. A successful result whose retained content changes breaks the streak, so an idempotent read that keeps returning the same answer is the case this exists to show.',
+    wayOut: 'A maintainer changes the constant and the gate in test/execution-health.test.mjs deliberately; the CLI accepts no threshold argument.',
+  },
 };
 
 // Known bounds the name pattern cannot see. Each is a deliberate, named exception with the reason it exists.
@@ -178,6 +194,8 @@ export const INCLUDE = [
   { key: 'src/task-store.mjs::CLAIM_CANDIDATE_BATCH', reason: 'claim query page size without a magnitude word' },
   { key: 'src/task-tools.mjs::WAKE_OUTCOME', reason: 'the child outcome line in a wake message; the name carries no magnitude word' },
   { key: 'src/task-tools.mjs::WAKE_PROVENANCE', reason: 'the review and handoff provenance in a wake message; the name carries no magnitude word' },
+  { key: 'src/execution-health.mjs::REPEAT_FAILURE_THRESHOLD', reason: 'the failed-repetition threshold for the read-only #96 diagnostic; it carries no magnitude word and is inventoried explicitly so the number is reviewable' },
+  { key: 'src/execution-health.mjs::REPEAT_SUCCESS_THRESHOLD', reason: 'the successful-repetition threshold for the read-only #96 diagnostic; it carries no magnitude word and is inventoried explicitly so the number is reviewable' },
 ];
 
 // Pattern matches that are not bounds. Each needs a reason, and the check reports an exclusion whose key is gone.
