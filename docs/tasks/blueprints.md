@@ -300,6 +300,13 @@ content, so verification covers it; a snapshot sealed before the field existed c
 unpinned create is sealed exactly as before. A legacy text Blueprint has no sealed snapshot, so its Task row keeps the
 catalog revision itself as `blueprint.revision`.
 
+Two real workers with incompatible catalogs are covered end to end, not only against one store:
+[`test/two-worker-blueprint-catalog.test.mjs`](../../test/two-worker-blueprint-catalog.test.mjs) files Tasks through each
+worker's own `create_task`, publishes a revision through the owner API, and asserts that a cross-catalog or stale revision is
+refused with no Task row or workspace written while a replay answers the committed Task and the pinned Task still runs its
+own instructions, profile and tools. Two concurrent Tasks from one conversation under different Blueprints keep that one
+identity and their own workspaces, which the same file proves.
+
 The owner-authorized detail read reports all three facts it can prove: the Blueprint id, the resolved revision, and - only
 when the sealed snapshot recorded one - the requested `catalogRevision`, beside the pinned profile's id, model and
 reasoning level. It is the same read behind the workspace's Task detail and the worker's `get_task`. The list projection
