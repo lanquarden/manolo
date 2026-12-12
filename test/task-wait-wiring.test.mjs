@@ -38,7 +38,11 @@ const until = async (check, label, ms = 5_000) => {
   }
   assert.fail(`Timed out: ${label}`);
 };
-const text = result => JSON.parse(result.output[0].text);
+// A wait refusal is a retained producer diagnostic, not printed output: `refusalResult` leaves `output` empty and Pi
+// renders the one contract from the diagnostic. A success keeps its own output, so both shapes are read here.
+const contractText = result => result.output?.[0]?.text
+  ?? result.diagnostics?.find(diagnostic => diagnostic.code === 'refusal')?.message;
+const text = result => JSON.parse(contractText(result));
 const CORRECTIVE = /without calling finish/;
 
 async function orchestratorTask(pod) {
@@ -136,7 +140,7 @@ test('a pod with no wake path installs no wait tool, and a round that shares the
   // wrote nothing.
   pod.docs.set(`pi.live:${parent.conversationId}`, { tools: [{ taskId: 'wait-call' }, { taskId: 'other-call' }] });
   const again = await pod.tasks.wait.execute({}, toolApi(pod, parent.conversationId, 'wait-call'), {});
-  assert.equal(again.output[0].text, refused.output[0].text);
+  assert.equal(contractText(again), contractText(refused));
   assert.equal(pod.store.waits.getChildWait(parent.taskId), undefined);
 });
 
@@ -210,7 +214,7 @@ test('a wait refused before its round is settled names the responsible fact and 
   assert.equal(pod.store.waits.getChildWait(parent.taskId), undefined, 'a refused wait arms nothing');
   assert.equal(pod.row(parent.taskId).status, 'running', 'and the run keeps its own turn');
   // The identical call again answers the identical contract: stable retry behavior, with no second wait written.
-  assert.equal((await wait()).output[0].text, nothing.output[0].text);
+  assert.equal(contractText(await wait()), contractText(nothing));
 
   // A finish already accepted has no child wait to arm over it, and offers no action because the Task is concluding.
   pod.store.db.prepare('UPDATE task_ledger SET finish_accepted_at=? WHERE id=?').run(new Date(pod.clock.now).toISOString(), parent.taskId);
@@ -259,7 +263,7 @@ test('a round that is not this wait\u2019s own is named apart from a shared roun
     observed: { roundCalls: 0 }, passes: [], actions: [],
     error: 'This round records no tool call, so this wait did not yield.',
   });
-  assert.equal((await wait()).output[0].text, absent.output[0].text, 'a retry is comparable and still arms nothing');
+  assert.equal(contractText(await wait()), contractText(absent), 'a retry is comparable and still arms nothing');
   assert.equal(pod.store.waits.getChildWait(parent.taskId), undefined);
 });
 
@@ -329,7 +333,7 @@ test('the ledger\u2019s admission fences are named apart from a worker fault and
     // row (a terminal Task, a deleted row), so that state is not comparably re-asked - the first answer already stated it.
     if (!entry.atArm) {
       const again = await pod.tasks.wait.execute({}, toolApi(pod, parent.conversationId, 'wait-call'), {});
-      assert.equal(again.output[0].text, refused.output[0].text, `${entry.label}: the same fence answers the same bytes`);
+      assert.equal(contractText(again), contractText(refused), `${entry.label}: the same fence answers the same bytes`);
     }
   }
 });
