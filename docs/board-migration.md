@@ -212,14 +212,13 @@ That set is the kit's own `OPTIONAL` constant, verified at 0.75.0 rather than in
 text names only some of those groups. The decision is made in the per-check catch, so a 501 skips the one check that raised
 it and the optional group's other checks still run; it is not a group-level switch.
 
-A 501 on any other group is a **failure**. `core`, `paging`, `watchers` and `sync` must work. The kit also records two
-named refusals as skips: a watcher registration answered `watchers_need_project` is "only a deployment registers watchers
-here", and a grant naming an unsupported principal kind (`unsupported_principal`) is "this board takes no GitHub or OIDC
-principals in a grant". Every other error fails the run, including a 501 outside the optional set and a board that was
-meant to keep a feature but answers something other than 501. `ok` is true only when nothing failed; it does not mean everything was
-exercised.
+There is no general 501 exemption for `core`, `paging`, `watchers` or `sync`. Individual checks can still return a
+skip before the group-level handler sees an error. For example, the `core` newest-events poll treats 501
+`not_supported` as a skip. The kit also handles specific refusals such as `watchers_need_project` on registration
+and `unsupported_principal` on a grant. A blanket 501 for watchers or sync fails conformance. Inspect each check:
+`ok` means nothing failed, not that every capability was exercised.
 
-| Group | 501 tolerated | What it exercises | Relevance to #94 / #101 |
+| Group | Generic 501 skip | What it exercises | Relevance to #94 / #101 |
 | --- | --- | --- | --- |
 | `core` | no | Discovery, IDs and cursors, replies and threads, edit/reaction/label versioning, cursor paging, events, tombstones, channels, actors, errors, who wrote what, profile naming. | The baseline every candidate board must pass. |
 | `paging` | no | Newest page and `older` walk, `before` with `after` refused. | Reading a busy shared channel. |
