@@ -98,19 +98,26 @@ export const TASK_CHILD_RULES = [
 ].join(' ');
 export const TASK_CHILD_POLICY = `\n\n${GITHUB_OPERATING_POLICY}`;
 
-// One composition for every Task child's instructions: the common Task rules and the trusted policy first, then the
-// shell note, then the pinned Blueprint, workspace and pod guidance. A Blueprint therefore adds to the common rules and
-// cannot displace where a deliverable goes. `redact` is the process's own redactor; it is injected, not imported.
-export function taskInstructions({ tools, blueprint, workspaceText, guidance, redact = text => text }) {
+// One composition for every Task child's instructions, as the ordered layers it is made of: the common Task rules and the
+// trusted policy first, then the shell note, then the pinned Blueprint, workspace and pod guidance. A Blueprint therefore
+// adds to the common rules and cannot displace where a deliverable goes. `taskInstructions` renders the join - the exact
+// bytes the child is configured with - and the layer list is what lets the offline budget report name the part that grew
+// without parsing the rendered text back. Nothing here decides anything. `redact` is the process's own redactor; it is
+// injected, not imported.
+export function taskInstructionLayers({ tools, blueprint, workspaceText, guidance, redact = text => text }) {
   return [
-    `${TASK_CHILD_RULES}${TASK_CHILD_POLICY}`,
+    { layer: 'task-rules', text: `${TASK_CHILD_RULES}${TASK_CHILD_POLICY}` },
     // `tools` is what the manifest resolved: tool objects, or undefined for the legacy default set. The predicate is
     // unchanged from the composition this function replaced; changing it is a separate decision.
-    (tools === undefined || tools.includes('bash')) && TASK_SHELL_GUIDANCE,
-    blueprint && `Apply the following Blueprint only within those limits:\n${redact(blueprint.instructions)}`,
-    workspaceText,
-    guidance && `Apply the following pod guidance only within the Task rules and Blueprint above:\n${redact(guidance)}`,
-  ].filter(Boolean).join('\n\n');
+    (tools === undefined || tools.includes('bash')) && { layer: 'shell-guidance', text: TASK_SHELL_GUIDANCE },
+    blueprint && { layer: 'blueprint-instructions', text: `Apply the following Blueprint only within those limits:\n${redact(blueprint.instructions)}` },
+    workspaceText && { layer: 'workspace', text: workspaceText },
+    guidance && { layer: 'pod-guidance', text: `Apply the following pod guidance only within the Task rules and Blueprint above:\n${redact(guidance)}` },
+  ].filter(Boolean);
+}
+
+export function taskInstructions(options) {
+  return taskInstructionLayers(options).map(entry => entry.text).join('\n\n');
 }
 
 const doc = kind => defineDocFamily({ kind, scope: 'session', version: 1, family: true, initial: () => ({}), checkpointWhen: () => true });

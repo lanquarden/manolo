@@ -29,6 +29,8 @@ open tools, or send an automatic reply. The chart's sample edge is
 | Durable conversations and dashboard revisions | [worker.mjs](../src/worker.mjs), [dashboard.mjs](../src/dashboard.mjs) |
 | The Conversation context cut | [conversation-context.mjs](../src/conversation-context.mjs), [conversation-context-extension.mjs](../src/conversation-context-extension.mjs), [notes](conversation-context.md) |
 | Prompt evidence: per-layer hashes of the composed request, linked to its generation and pinned model | [prompt-evidence.mjs](../src/prompt-evidence.mjs) |
+| Prompt composition: the ordered instruction layers of a Conversation, a room and a Task child | [prompt-composition.mjs](../src/prompt-composition.mjs), [task-tools.mjs](../src/task-tools.mjs) |
+| Prompt budget: the window, reserve, promised history, instructions, tools and trim target of each composition, reported offline | [prompt-budget.mjs](../src/prompt-budget.mjs), [check](../scripts/check-prompt-budget.mjs), [fixtures](../fixtures/prompt-budget/compositions.mjs) |
 | Shared Chromium | [browser-proxy.mjs](../src/browser-proxy.mjs), [browser-tools.mjs](../src/browser-tools.mjs) |
 | MCP file, registry, and OAuth | [mcp-config.mjs](../src/mcp-config.mjs), [mcp.mjs](../src/mcp.mjs), [mcp-oauth.mjs](../src/mcp-oauth.mjs) |
 | pi-env workspace targets | [remote-env.mjs](../src/remote-env.mjs) |

@@ -121,6 +121,33 @@ The `settings` route reports, for the model the conversation actually pinned:
 - `context.overflow` - `true` when the last request even the maximal cut could not fit;
 - `context.compacting` - `true` while a summarizing compaction is running, which is why the cut is not enabled yet.
 
+## The prompt budget report
+
+A request's window is fixed by the model, so the prompt can only spend it: the instructions section and the tool
+declarations are paid for on every request, and the remainder is the history the conversation can promise. `scripts/check-prompt-budget.mjs`
+measures that split for each composition the product serves - a private Conversation, a room, a Task child - and is a step
+of `npm run check` (`node scripts/check-prompt-budget.mjs --json` prints the same report as JSON).
+
+It runs offline. The instructions come from the production composition functions and the declarations from a real Pi
+registry - a real `Harness` resolves each composition exactly as the worker configures it - but nothing is dispatched, the
+storage is in memory, and the fixture provider throws if a stream is ever reached. A CI run therefore makes no provider
+call and creates no Inbox item. Every number is an `estimateTextTokens` estimate over the section and declaration bytes Pi
+would serve, never billed usage.
+
+Per composition the report names the model window, the output reserve and where it came from, the usable input, the
+instructions and tools with per-layer token counts, the history the composition leaves promised against the floor its
+reviewed ceiling allows, and the trim target the policy would act on. Two policies are reported, because they are two
+shipped behaviours: the cut above measures the Conversation marks (50%/10% of usable), while a Task execution and any
+Conversation outside 500k-1M keep Pi's compaction (`reserveTokens`, `backgroundTokens`, `keepRecentTokens`).
+
+Codemode is opt-in and adds a prompt section and tool of its own, which these compositions do not install: a worker
+serving codemode carries a section the report does not count, and it says so rather than estimating it.
+
+A composition fails the check when it spends more than the ceiling reviewed for it, when its fixed layers alone exceed the
+cut's low-water mark - they are carried by the cut's own marker and can never be evicted, so no cut could reach the target -
+or when there is no catalog window to derive a budget from. Each failure names the layers, largest first, that together
+account for the excess. The fixtures and their reviewed ceilings live in [`fixtures/prompt-budget/compositions.mjs`](../fixtures/prompt-budget/compositions.mjs).
+
 ## Where it lives
 
 - [`src/conversation-context.mjs`](../src/conversation-context.mjs) — the pure policy: eligibility, the marks, the run
