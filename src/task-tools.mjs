@@ -574,17 +574,42 @@ export function installTasks(registry, {
       }, 400);
     }
     const { faults, passes, observed } = createFaults(args);
-    // The revision keeps its own code, as it always had: it is the one parameter whose value decides a Task's recipe, and the
-    // move that resolves it is naming the exact revision, not correcting a shape. A null, a number or an oversized value is
-    // refused here, before Pi's coercion could turn it into an absent property or a schema error that quotes the call.
+    // The revision keeps its own code and its own rule, as it always had: it is the one parameter whose value decides a Task's
+    // recipe, and the move that resolves it is naming the exact revision, not correcting a shape. A null, a number or an
+    // oversized value is refused here, before Pi's coercion could turn it into an absent property or a schema error that
+    // quotes the call.
     if (args.blueprintRevision !== undefined
       && (typeof args.blueprintRevision !== 'string' || args.blueprintRevision.length > 128)) {
+      // One call can be wrong in more than one place, and the revision is only one of the fields it sent. The pin fault keeps
+      // the stable code and the first sentence - a reader that only knew the old prose still finds it - and every other fault
+      // of the same call travels beside it, so a caller is told the whole call once instead of finding the next mistake after
+      // it fixes this one. `blueprintRevision` itself is reported once: the pin's own fault replaces the generic text-field
+      // measurement it would otherwise duplicate (an oversized string is the one overlap).
+      const pin = {
+        parameter: 'blueprintRevision', code: 'not_sha256_text',
+        error: 'blueprintRevision must be one 64-character lowercase hexadecimal SHA-256 catalog revision.',
+      };
+      const rest = faults.filter(fault => fault.parameter !== 'blueprintRevision');
+      const reported = [...rest, pin];
+      const parameters = [...new Set(reported.flatMap(fault => fault.parameter ?? []))];
+      // `shapeOf` is the measure this pin's own rule took (`value.length`, the same UTF-16 bound the check above applies), and
+      // it is the one the refusal published before the repair answered every field. The generic loop's code-point measure of
+      // an oversized value is not published beside it.
+      const measured = shapeOf(args.blueprintRevision);
       throw createRefusal({
-        code: 'invalid_blueprint_revision', rule: 'create_task.blueprint_revision', parameters: ['blueprintRevision'],
-        faults: [{ parameter: 'blueprintRevision', code: 'not_sha256_text', error: 'blueprintRevision must be one 64-character lowercase hexadecimal SHA-256 catalog revision.' }],
-        observed: shapeOf(args.blueprintRevision), passes: [],
-        actions: [{ type: 'retry', parameters: ['blueprintRevision'] }, { type: 'ask_owner', about: ['blueprintRevision'] }],
-        error: 'blueprintRevision must be one 64-character lowercase hexadecimal SHA-256 catalog revision; null, an object, an array, a number, or a value longer than 128 characters is not one. Nothing was created; name the exact catalog revision of the Blueprint you require, or ask the owner for it, before retrying.',
+        code: 'invalid_blueprint_revision', rule: 'create_task.blueprint_revision', parameters,
+        faults: reported,
+        observed: {
+          ...observed,
+          blueprintRevisionShape: measured.shape,
+          ...(measured.length !== undefined && { blueprintRevisionLength: measured.length }),
+        },
+        passes: passes.filter(name => name !== 'blueprintRevision'),
+        actions: [{ type: 'retry', parameters }, { type: 'ask_owner', about: ['blueprintRevision'] }],
+        error: [
+          'blueprintRevision must be one 64-character lowercase hexadecimal SHA-256 catalog revision; null, an object, an array, a number, or a value longer than 128 characters is not one. Nothing was created; name the exact catalog revision of the Blueprint you require, or ask the owner for it, before retrying.',
+          ...rest.map(fault => fault.error),
+        ].join(' '),
       }, 400);
     }
     if (faults.length === 0) return args;

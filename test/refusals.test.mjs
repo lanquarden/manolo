@@ -566,6 +566,26 @@ test('a malformed create_task call is refused by this tool, never by the harness
   assert.deepEqual(emptyBody.passes, ['task']);
   assert.equal(rows(pod.store), 3, 'the third Task is the only row any refused call wrote');
 
+  // The same boundary for the one refusal with a code of its own: a wrong-shaped pin beside a wrong-shaped title keeps
+  // `invalid_blueprint_revision`, reports both faults, and still echoes nothing. The harness is the real one, so this proves
+  // Pi hands both through the repair rather than re-validating and quoting the call. It runs before the admitted case below,
+  // because a queued child is what the scheduler claims next.
+  const pinAt = toolResultsFor(pod.seen, 'create_task').length;
+  await startTask(pod, {
+    title: 'pin beside a bad title',
+    input: toolDirective('create_task', { title: { marker: MARK }, task: `A private ${MARK} brief.`, blueprintRevision: null }),
+    tools: orchestratorTools, orchestrator: true,
+  });
+  const pin = parseRefusal(await until(() => toolResultsFor(pod.seen, 'create_task').at(pinAt), 'the pin refusal'));
+  assert.equal(pin.code, 'invalid_blueprint_revision');
+  assert.deepEqual(pin.faults.map(fault => [fault.parameter, fault.code]), [
+    ['title', 'not_text'], ['blueprintRevision', 'not_sha256_text'],
+  ]);
+  assert.deepEqual(pin.parameters, ['title', 'blueprintRevision']);
+  assert.deepEqual(pin.passes, ['task']);
+  assert.equal(pin.error.includes(MARK), false, 'the pin refusal repeats no part of the call either');
+  assert.equal(rows(pod.store), 4, 'the refused pin wrote its outer Task and no child');
+
   // The repair refuses only what the schema would have refused: a well-formed call through the same boundary is admitted.
   const before = toolResultsFor(pod.seen, 'create_task').length;
   await startTask(pod, {
@@ -578,7 +598,110 @@ test('a malformed create_task call is refused by this tool, never by the harness
   )).text);
   assert.equal(created.status, 'queued');
   assert.equal(pod.store.task(created.id).blueprint_id, 'general');
-  assert.equal(rows(pod.store), 5, 'a refused call creates nothing while an admitted one creates exactly its child');
+  assert.equal(rows(pod.store), 6, 'a refused call creates nothing while an admitted one creates exactly its child');
+});
+
+// The pin refusal is the one refusal at this boundary with a code of its own, and it used to be answered before the rest of
+// the call was read: `prepareCreateArguments({title: {}, blueprintRevision: null})` named the pin and dropped the title and
+// the missing required field, so a caller fixed one fault only to be refused again for the next. The code stays stable - it
+// is the one a caller already matches on - and every other fault of the same call travels beside it, once each.
+test('a pin refusal keeps its stable code and reports every other fault of the same call', async t => {
+  const pod = await createTaskPod(t, { profiles: PROFILES, models });
+  const tool = createTaskTool(pod);
+
+  // A null pin is Pi's "property absent" for an optional field, which would silently pin the revision in force; beside it,
+  // the title is an object, the required `task` is missing, and one key is undeclared. Every one of those is reported.
+  const { body, error } = await refused(
+    () => tool.prepareArguments({ title: { marker: MARK }, blueprintRevision: null, pullRequest: MARK }),
+    'a null pin beside three other faults',
+  );
+  assert.equal(body.code, 'invalid_blueprint_revision');
+  assert.equal(body.rule, 'create_task.blueprint_revision');
+  assert.deepEqual(body.faults.map(fault => [fault.parameter ?? null, fault.code]), [
+    [null, 'unknown_argument'], ['title', 'not_text'], ['task', 'missing'], ['blueprintRevision', 'not_sha256_text'],
+  ]);
+  assert.deepEqual(body.parameters, ['title', 'task', 'blueprintRevision'], 'a parameter is named once');
+  assert.deepEqual(body.observed, {
+    titleShape: 'object', taskShape: 'undefined', blueprintRevisionShape: 'null',
+  });
+  assert.deepEqual(body.passes, [], 'nothing in this call already passed');
+  assert.deepEqual(body.actions, [
+    { type: 'retry', parameters: ['title', 'task', 'blueprintRevision'] },
+    { type: 'ask_owner', about: ['blueprintRevision'] },
+  ]);
+  // The stable sentence is still the first one, so a reader that only knew the old prose keeps it; the rest follows it.
+  assert.match(body.error, /^blueprintRevision must be one 64-character lowercase hexadecimal SHA-256 catalog revision;/);
+  assert.match(body.error, /title must be plain text\./);
+  assert.match(body.error, /task is required\./);
+  assert.equal(error.message.includes(MARK), false, 'no part of the call is echoed');
+
+  // The pin alone is exactly the refusal it always was: one parameter, the two moves, and what the call already got right.
+  const pinOnly = await refused(
+    () => tool.prepareArguments({ title: 'ok', task: 'work', blueprintRevision: null }),
+    'a null pin alone',
+  );
+  assert.deepEqual(pinOnly.body.parameters, ['blueprintRevision']);
+  assert.deepEqual(pinOnly.body.observed, { blueprintRevisionShape: 'null' });
+  assert.deepEqual(pinOnly.body.passes, ['title', 'task']);
+  assert.deepEqual(pinOnly.body.actions, [
+    { type: 'retry', parameters: ['blueprintRevision'] }, { type: 'ask_owner', about: ['blueprintRevision'] },
+  ]);
+
+  // An oversized value is the one overlap: the generic text field refuses it on its own bound too. The pin's fault is the
+  // one reported, its UTF-16 length is the measure published, and the revision is not also listed among the passes.
+  const oversized = await refused(
+    () => tool.prepareArguments({ title: 'ok', task: 'work', blueprintRevision: 'a'.repeat(140) }),
+    'an oversized pin',
+  );
+  assert.deepEqual(oversized.body.faults.map(fault => [fault.parameter, fault.code]), [['blueprintRevision', 'not_sha256_text']]);
+  assert.deepEqual(oversized.body.observed, { blueprintRevisionShape: 'string', blueprintRevisionLength: 140 });
+  assert.deepEqual(oversized.body.passes, ['title', 'task']);
+
+  // A number is refused as a pin even though Pi would coerce it as text, so it is a fault and never a pass.
+  const numeric = await refused(
+    () => tool.prepareArguments({ title: 'ok', task: 'work', blueprintRevision: 5 }),
+    'a numeric pin',
+  );
+  assert.deepEqual(numeric.body.observed, { blueprintRevisionShape: 'number' });
+  assert.deepEqual(numeric.body.passes, ['title', 'task']);
+  assert.equal(rows(pod.store), 0, 'not one refused call wrote a Task');
+});
+
+test('a notBefore this tool cannot read is refused by its own scheduling rule, not by the repair', async t => {
+  const pod = await createTaskPod(t, { profiles: PROFILES, models });
+  const parent = await admittedOrchestrator(pod);
+  const tool = createTaskTool(pod);
+  const created = rows(pod.store);
+
+  // The repair reads `notBefore` as text, so text it cannot schedule is answered by `create_task.schedule` with its own code.
+  // `Date.parse` is the reader: it rejects "tomorrow", and it accepts forms that are not ISO date-time text at all - a bare
+  // date, `Jan 1 2030`, `2030/01/01` - so this is a compatibility validator, not an ISO one. The documentation says so, and
+  // the accepted forms stay accepted rather than being narrowed here.
+  const unreadable = await refused(
+    () => tool.execute({ title: 'later', task: 'work', notBefore: 'tomorrow' }, toolApi(pod, parent.conversationId, 'when-1'), {}),
+    'an unreadable instant',
+  );
+  assert.equal(unreadable.body.code, 'invalid_not_before');
+  assert.equal(unreadable.body.rule, 'create_task.schedule');
+  assert.deepEqual(unreadable.body.faults.map(fault => [fault.parameter, fault.code]), [['notBefore', 'not_iso8601']]);
+  assert.deepEqual(unreadable.body.parameters, ['notBefore']);
+  assert.deepEqual(unreadable.body.passes, ['title', 'task']);
+  assert.deepEqual(unreadable.body.actions, [{ type: 'retry', parameters: ['notBefore'] }]);
+  assert.equal(rows(pod.store), created, 'an unreadable instant writes nothing');
+
+  // A form `Date.parse` accepts is admitted, and a past instant stays past - already due, not refused. A time beyond the
+  // 366-day horizon is clamped to it rather than rejected.
+  const loose = await tool.execute(
+    { title: 'loose', task: 'work', notBefore: 'Jan 1 2030' }, toolApi(pod, parent.conversationId, 'when-2'), {},
+  );
+  const looseRow = pod.store.task(JSON.parse(loose.output[0].text).id);
+  assert.equal(looseRow.not_before, T0 + 366 * 24 * 60 * 60_000, 'a form the reader accepts is scheduled, clamped to the horizon');
+  const past = await tool.execute(
+    { title: 'past', task: 'work', notBefore: '2020-01-01T00:00:00.000Z' }, toolApi(pod, parent.conversationId, 'when-3'), {},
+  );
+  const pastRow = pod.store.task(JSON.parse(past.output[0].text).id);
+  assert.equal(pastRow.not_before, Date.parse('2020-01-01T00:00:00.000Z'), 'a past instant stays past');
+  assert.equal(pastRow.status, 'queued', 'and is already due rather than refused');
 });
 
 test('a refused text argument publishes the length its own bound counts, not the UTF-16 units', async t => {

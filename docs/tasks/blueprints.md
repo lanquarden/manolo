@@ -303,12 +303,14 @@ The tool boundary is the harness's, not only `execute()`'s. Pi repairs a model's
 its coercion turns `null` for an optional property into an absent one, which would silently pin whatever revision is in
 force. `create_task` therefore inspects `blueprintRevision` at the repair boundary and refuses null, an object, an array, a
 number, or an oversized value with `invalid_blueprint_revision`; a wrong-shaped value is never echoed back along with the
-rest of the call's private arguments, as a schema validation error would.
+rest of the call's private arguments, as a schema validation error would. That code and its first sentence are stable, and a
+call that is also wrong somewhere else is told both at once: the pin's fault travels with every other safe fault of the same
+call, each parameter named once, the measure of the pin's own bound, and what did already pass.
 
 Every other declared argument is answered at that same boundary, because Pi's schema refusal quotes the whole call
 ("Received arguments:" and the argument object) and that text is persisted as the tool result's content and as its
 `invalid_arguments` diagnostic. A title that is an object, an empty title, a misspelled key, a `profile` that is not one of
-the ids this tool lists, or a `notBefore` that is not ISO text is refused by `create_task` itself, with
+the ids this tool lists, or a `notBefore` that is not plain text is refused by `create_task` itself, with
 `invalid_arguments`, the rule `create_task.arguments` and every safe fault of that one call at once. The repair repeats the
 checks the schema declares - it never widens them, and the schema still refuses anything the repair returns - and it
 refuses only what the schema could not coerce into place or would have refused on length alone, so a call that used to be
@@ -317,6 +319,16 @@ is the caller's text too. If this worker cannot read its own Blueprint or
 profile catalog - an unreadable local revision, a pointer to bytes it cannot load - the create is refused with
 `blueprint_catalog_unavailable` and nothing is substituted. That message names no volume, path, or offline repair step;
 those are operator facts, not model-visible ones.
+
+**`notBefore` is read by `Date.parse`, so its accepted syntax is wider than ISO date-time text.** The repair checks only
+that it is plain text within the field's 40-character bound; the instant itself is decided by the scheduling check in
+`execute()`. ISO date-time text (`2026-12-31T16:00:00.000Z`) is the form this documentation and the Tasks view show, and it
+is the form to send. The reader also accepts a bare date (`2030-01-01`) and forms such as `Jan 1 2030` or `2030/01/01`,
+because those are what it has always accepted and a call that was admitted keeps being admitted: this is a compatibility
+reader, not a narrower one. A string it cannot read (`tomorrow`) is refused by `create_task`'s own scheduling check with
+`invalid_not_before` and the rule `create_task.schedule`, never by Pi's echo of the call. An instant already past is not
+refused - the Task is queued and already due - and one beyond a 366-day horizon is clamped to that horizon rather than
+rejected.
 
 Discovery follows the same boundary. The worker's own `create_task` tool description lists each Task Blueprint it can offer
 as an id with its catalog revision, so a caller already authorized to create Tasks can name exactly what it asked for. That
