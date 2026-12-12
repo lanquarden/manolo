@@ -22,13 +22,16 @@ cd pilots/board
 npm ci                 # the pilot's own lockfile for @vercel/board
 npm run pilot          # 57 checks, ~33 s (includes a real 30 s lease expiry)
 npm run conformance    # both upstream kit runs, ~8 s
+npm run recovery       # opt-in #100 slice: 79 checks, ~2 s, no root install needed
 ```
 
 `npm run pilot -- --json` prints one JSON summary; `--keep` leaves the temporary Board directories
 for inspection. `npm run conformance -- --report-dir /tmp/board-reports` writes the two kit reports.
-Both commands exit non-zero on any failure. Two installs are required: the pilot has its own
-lockfile, and the private-work check opens the real Task ledger from the root `src/` (with
-`markdown-it` from the root install).
+`npm run recovery [-- --json] [-- --keep]` runs the lost-completion-acknowledgement slice described
+below; it is opt-in and neither `npm run check` nor the pilot run invokes it. All commands exit
+non-zero on any failure. Two installs are required for the pilot: the pilot has its own lockfile, and
+the private-work check opens the real Task ledger from the root `src/` (with `markdown-it` from the
+root install). `npm run recovery` needs only the pilot's own install.
 
 ## What the pilot proves
 
@@ -86,6 +89,165 @@ fails if any is. Sync and watchers pass on the local backend.
 
 The kit writes to its own `conformance` channel and deletes what it posted. `sync` and external
 integrations were not configured, which the issue allows.
+
+## Lost completion acknowledgement (#100, first slice)
+
+`npm run recovery` is an opt-in fault-injection run for **one** #100 boundary: a verified result was
+committed locally, the outcome of publication was lost, and the pod has to repair without a second
+effect. It is deliberately narrow. No worker, scheduler, chart, projection or workspace code calls it;
+nothing here dispatches an execution, admits a submission, or reads a Board row as the authority for a
+Manolo Task. The other #100 boundaries (filing → linking, claim → admission, decision → unblock →
+resume, outcome → conversation delivery) are not in this slice.
+
+| Fact | Value |
+| --- | --- |
+| Helper | `completion-receipts.mjs`: one durable SQLite receipt per completion operation, plus `reconcile()` |
+| Receipt store | Its own temporary SQLite file — never the Board's `local.db`, never the Task ledger |
+| Test | `recovery.mjs`, over the same loopback `startBoard` the pilot uses |
+| Result payload | A fixed synthetic fixture, `SYNTHETIC_RESULT_BODY`. Nothing executed, and no Manolo verification stands behind it |
+| Invoked by | Nothing automatic. `npm run recovery` only; not `npm run check`, not `npm run pilot` |
+| Side effects | Temporary directories and caller-supplied tokens only. No production secret, route, cluster or live action |
+
+### Two identities, and what a publication must bind
+
+```
+resultCommitment = sha256({v, submission, body})          // the exact admitted submission and result bytes
+operationId      = sha256({v, board, task, epoch, result}) // the stable operation identity
+```
+
+The operation identity is scoped by exactly **(board, task, claim epoch, submission/result
+commitment)**. `board` is a caller-supplied stable identifier, never the Board's URL: the pilot's board
+binds a new ephemeral loopback port every time it starts, and an operation that moved with the port
+could not be reconciled after a restart.
+
+`reconcile()` is given only the claim's **public metadata** (`epoch`, `actor`, `until`); the token stays
+in the caller-supplied publish closure, so no function here accepts one and a token cannot reach a
+receipt row or a log line. The test proves that by scanning the receipt file, its WAL, every row and
+every attempt row for the run's token, and by counting the reads and writes each case actually makes.
+
+A publication therefore requires all of the following, and a refusal in any of them sends nothing:
+
+- the supplied **board identity** equals the receipt's, and the authoritative read is the receipt's own
+  **task id** — a read of another task can never settle this operation;
+- the **receipt epoch, the lease epoch and the authoritative task epoch are all equal**: an older
+  receipt with a real newer lease, and a newer receipt with a real older lease, are both refused;
+- the lease names **this operation's actor**, and the authoritative claim is held by that actor;
+- the lease expiry is a **string that parses to a finite future instant**, and the authoritative claim's
+  own expiry is readable and in the future (`NaN` is not a date, and a minimum is not an expiry);
+- a **durable CAS** reserves the one attempt first, so a concurrent or re-entrant reconcile finds it
+  reserved and writes nothing.
+
+The reservation is a **token, not a flag**. `claimPublication` writes a `publishing` marker together with
+an opaque reservation token and returns it to the caller that will publish; leaving `publishing` is one
+transaction that re-reads the row as it is now and requires that token. So a second reconcile cannot
+settle a receipt an attempt is still writing — not on its own lease refusal, not on a Board outage, and
+not on proof it read while the write was out — and it returns `publish-in-flight` instead. Every handle
+opened on the same receipt file in one process shares that live-reservation registry, so two handles
+behave like two calls rather than like two strangers. Only the attempt that took the reservation
+releases it.
+
+Reasons and notes are a **closed vocabulary**: a fixed template per reason, interpolating only validated
+integers and the helper's own state names. A thrown message, a Board error code, a lease field or a
+reader's failure is never stored, returned or logged — a thrown string can carry a secret. The store
+itself refuses a reason outside the vocabulary, and the test plants `test-token-marker` in a thrown
+message, a Board error code and a reader failure and finds it in none of them.
+
+Receipt states are monotone: `prepared` and `unresolved` may enter `publishing`, `publishing` may only
+conclude, and a settled receipt never moves again. `publishing` is written durably *before* the write is
+sent, so a crash mid-publication is visible. A receipt left `publishing` by a crash is repaired by
+reading only, and never publishes in the same call.
+
+A publication is also only **accepted when the Board's answer names this task**: an accepted answer about
+another task is `unresolved`/`publication-mismatch`, and the read that follows it must be this task's
+completed result with these exact bytes, or the outcome stays `unresolved`/`accepted-unverified`. When
+the write is accepted and the bytes match but the Board's completion event names **another actor** — or
+several events disagree — the receipt stays `unresolved` (`attribution-conflict`, `attribution-ambiguous`)
+rather than `published-unattributed`: a contradictory record is not the documented absence of one.
+
+### Why text is not authorship
+
+The published bytes are the fixture plus a correlation marker, `[pilot-op <operationId>]`. A marker is
+copyable, so the marker alone never proves this pod wrote anything. `reconcile()` therefore asks two
+questions and needs both answers for `published`:
+
+1. Is the Board's authoritative result **at this operation's epoch** byte-identical to the commitment?
+2. Does the Board's own `task.completed` event for that epoch name **this operation's actor** as the
+   completer? (Upstream `0.75.0` records `payload.by`, `payload.epoch` and `payload.result` on that event.)
+
+A matching result without a corroborating event is `published-unattributed`: the exact bytes are there,
+authorship is not established, the note says so, and nothing is republished. A different epoch or
+different bytes is `superseded`.
+
+### What the run proves
+
+Every case counts the completion POSTs that actually left the process and reads the Board's own event
+stream, so "one effect" is an observation rather than a claim.
+
+| Fault injected | Observed |
+| --- | --- |
+| Crash before publication: receipt committed, then the store handle and publishing process are gone | 0 completion POSTs while crashed; the receipt survives with one operation identity; a replayed `prepare` is the same operation; recovery without a live claim writes nothing and says a new claim cannot publish this operation; with the live claim exactly **1** POST, `published`, one `task.completed` whose `by.actor` is `pilot:user:ada`; further reconciles write nothing |
+| Board outage at reconcile time | the Board is really unreachable; `unresolved`, **0** completion POSTs, repeatedly; the receipt keeps its commitment; after the Board restarts on the same data the operation identity is unchanged, exactly **1** POST publishes it, and the next reconcile writes nothing |
+| Lost acknowledgement after commit, then a cold client restart | the POST committed (the Board reads back completed) and the reply was lost: `unresolved`, **1** POST total; a new receipt handle and a new Board client then repair it to `published` with **0** POSTs, so the case ends with one write, one completion event and one result |
+| Foreign claim, different result | a second epoch settles the task: the stale lease publishes nothing locally (**0** POSTs) while the Board's own fence refuses the direct stale write with `claim_lost` and leaves the newer claim untouched; the receipt becomes `superseded` with 0 writes and this operation's bytes are absent |
+| Foreign claim, byte-identical result | the new claimant completes with this operation's exact published bytes: the Board holds them and its event names `pilot:user:grace` at epoch 2, and the receipt is `superseded`, not `published`, with 0 writes — identical visible text does not become our authorship |
+| Own write committed, completion event not readable | the Board holds our exact bytes at our epoch but the completion event is not visible to the reader: `published-unattributed` with the uncertainty stated and **0** further writes |
+| A real newer lease against an older receipt (and the reverse) | both are refused (`lease-epoch-mismatch`), **0** POSTs, and the task stays the second person's live claim |
+| Nine malformed leases: unparseable, missing and numeric expiry, expired lease, fractional/string/zero epoch, missing actor, no lease | each is refused with its own reason, **0** POSTs across all nine, and no malformed value is stored |
+| Foreign board identity, no board identity, a read of another task | `board-identity-mismatch`, `board-identity-missing`, `task-identity-mismatch`; **0** completions on either task |
+| Interrupted publication, then a re-entrant reconcile | the durable `publishing` marker survives a cold restart: the first reconcile repairs by read only (**0** POSTs), the next publishes once; a reconcile that arrives while an attempt is live returns `publish-in-flight` without a single read or write, and the two overlapping calls produce exactly **1** write and **1** completion |
+| Monotonicity | a published receipt refuses to regress to an earlier state, and a settled receipt is not re-read or re-written |
+
+### Deterministic guard cases
+
+`test/board-completion-receipts.test.mjs` runs in `npm run check` and needs neither a Board nor a clock.
+Every interleaving is decided by an explicit gate, so each case is the same on every run:
+
+| Case | What it settles |
+| --- | --- |
+| A competitor settles a receipt an attempt is still writing | the reproduction of the duplicate: one competitor's lease refusal once cleared a live reservation and a third call sent a **second** write. Now the refusal, the competitor's Board outage and the competitor's proof are all refused (`publish-in-flight`), the durable marker and its reservation survive, and the case ends with **1** write |
+| Two independent handles on one receipt file | the second handle sees the live reservation rather than a crash, cannot publish, cannot settle it through `record`, and writes nothing; after the publisher concludes it reads `settled` |
+| An interrupted attempt, a century later | the marker is repaired by reading (`interrupted-publication`, **0** writes) and the next reconcile publishes once — the same answer at any `now`, because no elapsed time is treated as proof of death |
+| A publication answered for another task | `publication-mismatch` and `unresolved`, never `published`; an authoritative read of another task is `accepted-unverified` |
+| A completion event naming another actor, or two that disagree | `attribution-conflict` / `attribution-ambiguous` and `unresolved`; no readable attribution at all is still `published-unattributed` |
+| A settle that loses the race to a settled receipt | reports the settled state instead of throwing an illegal-transition error |
+
+Observed total for the run: **79 checks passed, 0 failed, 9 completion POSTs, 67 POSTs**. Eight of the
+nine completion POSTs are effects; the ninth is the deliberately refused stale write the fence rejects.
+The helper's own `posted` count is an attempt count, not a measurement — one attempt in the guard cases
+threw before its closure reached the network — which is why every claim about "how many writes" here
+comes from the client counter and every claim about "one effect" from the Board's event stream.
+
+### Limitations and what this does not prove
+
+- **The fixture is not an execution.** No Manolo admission, submission, workspace or artifact check
+  stands behind `SYNTHETIC_RESULT_BODY`; a real slice has to bind a verified `finish` and its exact
+  commit instead.
+- **The receipt is not a second copy of Board state.** It records this pod's intent, its own attempts
+  and its own conclusion. The Board keeps the task, the epoch, the result and the completer.
+- **Authorship rests on the Board's event attribution.** `payload.by.actor` is the Board's record of
+  the authenticated principal that completed the task. If the event stream is compacted, cut by a
+  cursor or unreadable, the run reports `published-unattributed` rather than inferring authorship.
+- **A lost acknowledgement is only repairable by a read.** The helper never retries a publication whose
+  outcome it does not know; if the Board cannot be read at that moment, the receipt stays `unresolved`
+  and the next reconcile decides. A caller that ignores `unresolved` and republishes would reintroduce
+  the duplicate this slice removes, and that guard lives in the caller, not in the helper.
+- **A crash does not hand back a claim token.** Recovery without a live claim fails closed, and the
+  advice is deliberate: a new claim is a new epoch and cannot publish an older receipt, so the honest
+  choices are to leave the Board's state as authority or to publish under the original claim through the
+  explicit transfer (#54). Re-claiming and re-using the old operation is exactly the stale write this
+  slice refuses.
+- **Single process, two reconcilers; not two processes.** The durable marker, its reservation token and
+  the store's per-file live-reservation registry coordinate reconcilers inside one process, including
+  several handles on the same file. Two *processes* sharing one receipt file are still not coordinated:
+  the second sees the durable marker as interrupted and repairs by reading. That repair is safe for the
+  effects (it sends nothing and publishes in a later call), and it is deliberate that no expiry, timeout
+  or age is treated as proof that the other writer is dead — a clock cannot fence a write.
+- **The receipt file is disposable pilot state.** Its state set now includes `publishing` and its rows
+  carry a publication reservation, so a file written by the previous revision must be recreated rather
+  than migrated.
+- **Not exercised:** a real process kill (both crash cases are a store and client restart in one
+  process), renewal scheduling, Board Inbox delivery, the #89 projection, multi-worker arcs and any
+  workspace view. `local()` is single-process SQLite, so "durable" here means one file on one volume.
 
 ## Principal → actor mapping, and eligibility
 
@@ -179,4 +341,7 @@ backend or a new protocol.
 | `private-work.mjs` | The pod's own Task ledger on a temporary SQLite file, used by the outage, persistence and rollback checks |
 | `pilot.mjs` | The 57 checks above, with `--json` and `--keep` |
 | `conformance.mjs` | Both kit runs, group/skip/failure summary, optional JSON reports |
+| `completion-receipts.mjs` | The #100 slice's narrow helper: durable completion receipts, stable operation identity, `reconcile()` |
+| `recovery.mjs` | The opt-in lost-completion-acknowledgement fault-injection run, with `--json` and `--keep` |
+| `test/board-completion-receipts.test.mjs` | The helper's deterministic guard cases: one write under competing settlements, two handles on one file, and the post-write checks. Part of `npm run check` |
 | `package.json`, `package-lock.json` | `@vercel/board` `0.75.0`, exact and independently locked |
