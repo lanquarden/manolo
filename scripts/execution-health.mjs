@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { executionHealthReport } from '../src/execution-health.mjs';
+import { executionHealthReport, executionTimingReport } from '../src/execution-health.mjs';
 
 // #96, the repetition slice, as a local diagnostic over a worker's real retained Pi store. It opens the SQLite file
 // read-only, reads the `entries` table the worker itself writes, and hands the decoded records to
@@ -188,28 +188,113 @@ export function renderReport(report) {
   return lines.join('\n');
 }
 
+// Timing is a separate report with a separate observation: it never feeds the repetition detector, and the repetition
+// report never reads a clock. A pending call or an open turn is measured only against the explicit `--as-of` instant; with
+// no such instant it is printed as unknown instead of being filled in from the diagnostic's own read time.
+function durationText(value) {
+  if (value === null || value === undefined) return 'unknown';
+  if (value < 1_000) return `${value}ms`;
+  if (value < 60_000) return `${(value / 1_000).toFixed(1)}s`;
+  const minutes = Math.floor(value / 60_000);
+  const seconds = Math.round((value % 60_000) / 1_000);
+  return `${minutes}m${String(seconds).padStart(2, '0')}s`;
+}
+
+export function renderTimingReport(report) {
+  const lines = [];
+  lines.push('Execution health: timing diagnostic (read-only; no wake, cancellation, hold or lease clock)');
+  lines.push('source: Pi Durable store (read-only)');
+  lines.push('observation: ' + (report.observation.asOf === null
+    ? 'none supplied; pending and open-turn elapsed are unknown'
+    : `as of ${new Date(report.observation.asOf).toISOString()}`));
+  const { summary } = report;
+  lines.push(`${summary.executions} execution(s), ${summary.entries} retained entries, ${summary.requests} assistant request(s), ` +
+    `${summary.completedTools} completed tool(s), ${summary.findings} finding(s), ${summary.incompleteExecutions} execution(s) with incomplete history`);
+  for (const execution of report.executions) {
+    const inference = execution.inference;
+    const tools = execution.tools;
+    const turn = execution.turn.last;
+    lines.push(`  ${execution.executionId}: ${execution.entries} entries, history ${execution.history.complete ? 'complete' : `INCOMPLETE (${execution.history.reason})`}`);
+    lines.push(`    inference: ${inference.requests} request(s), ${inference.unknown} unknown, total ${durationText(inference.totalMs)}, ` +
+      `longest ${durationText(inference.longestMs)}, ${inference.slowRequests} slow (threshold ${durationText(inference.thresholdMs)})`);
+    lines.push(`    tools: ${tools.completed} completed (${tools.unknown} with no measured runtime), run ${durationText(tools.totalMs)}, ` +
+      `wall ${durationText(tools.wallMs)}, overlap ${durationText(tools.overlapMs)}` +
+      `${tools.contradictions > 0 ? `, ${tools.contradictions} contradicted` : ''}`);
+    if (turn === null) {
+      lines.push(`    turn: unknown (${execution.turn.reason})`);
+    } else {
+      lines.push(`    turn: ${turn.open ? 'open' : 'closed'}, elapsed ${durationText(turn.elapsedMs)} from entry ${turn.startEntryId}` +
+        `, last evidence ${turn.lastEvidenceAt === null ? 'unknown' : new Date(turn.lastEvidenceAt).toISOString()}` +
+        `, backstop ${turn.backstop === null ? 'unknown' : turn.backstop ? 'crossed' : 'not crossed'}` +
+        `${turn.reason === undefined ? '' : ` (${turn.reason})`}`);
+    }
+    for (const call of execution.pending) {
+      lines.push(`    pending ${call.tool} at entry ${call.callEntryId}: ${call.status}, waited ${durationText(call.waitingMs)}` +
+        `${call.reason === undefined ? '' : ` (${call.reason})`}`);
+    }
+    for (const finding of execution.findings) {
+      const detail = finding.kind === 'slow-inference'
+        ? `request(s) ${finding.evidence.requests}, longest ${durationText(finding.evidence.longestMs)}`
+        : finding.kind === 'hung-tool'
+          ? `${finding.evidence.tool} at entry ${finding.evidence.callEntryId}, waited ${durationText(finding.evidence.waitingMs)}`
+          : `turn from entry ${finding.evidence.startEntryId}, elapsed ${durationText(finding.evidence.elapsedMs)}, ${finding.evidence.open ? 'open' : 'closed'}`;
+      lines.push(`    finding ${finding.kind} (threshold ${durationText(finding.thresholdMs)}): ${detail}`);
+    }
+    if (execution.findings.some(finding => finding.history === 'incomplete')) {
+      lines.push(`    history incomplete: ${execution.historyReason}`);
+    }
+  }
+  if (report.findings.length === 0) {
+    lines.push('No timing finding was observed. That is not proof of health: see the history line and the thresholds in docs/execution-health.md.');
+  } else {
+    lines.push('A finding is an observed measurement. It was not sent, it cancelled nothing and it holds no slot.');
+  }
+  return lines.join('\n');
+}
+
 const USAGE = [
-  'Usage: node scripts/execution-health.mjs --db <path> [--json] [--conversation <id>]...',
+  'Usage: node scripts/execution-health.mjs --db <path> [--json] [--conversation <id>]... [--timing [--as-of <ISO>]]',
   '',
   '  --db <path>           the worker\'s harness.sqlite, opened read-only',
   '  --conversation <id>   restrict to one Pi conversation ID; repeat for more',
   '  --json                machine-readable report (the default is the human summary)',
+  '  --timing              report inference, tool and whole-turn timing instead of repetitions',
+  '  --as-of <ISO>         the observation instant for pending and open-turn elapsed, e.g. 2026-01-02T03:04:05Z',
   '',
-  'Reads the retained Pi entries and reports repetition candidates. It writes no row, ledger or',
-  'state file, sends no wake, cancels nothing and changes no admission, inference, dispatch or',
-  'slot behaviour.',
+  'Reads the retained Pi entries and reports repetition candidates, or with --timing the',
+  'timing findings. It writes no row, ledger or state file, sends no wake, cancels nothing',
+  'and changes no admission, inference, dispatch or slot behaviour.',
 ].join('\n');
 
+function observationTime(value) {
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(value)) {
+    throw new ExecutionEvidenceError('--as-of needs a UTC ISO 8601 instant such as 2026-01-02T03:04:05Z');
+  }
+  const parsed = Date.parse(value);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new ExecutionEvidenceError('--as-of is not a valid instant');
+  }
+  return parsed;
+}
+
 function parseArgs(argv) {
-  const options = { db: undefined, json: false, conversations: [], help: false };
+  const options = { db: undefined, json: false, conversations: [], timing: false, asOf: undefined, help: false };
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
     if (argument === '--help' || argument === '-h') { options.help = true; continue; }
     if (argument === '--json') { options.json = true; continue; }
+    if (argument === '--timing') { options.timing = true; continue; }
     if (argument === '--db') {
       const value = argv[index + 1];
       if (!value || value.startsWith('--')) throw new ExecutionEvidenceError('--db needs a path');
       options.db = value;
+      index += 1;
+      continue;
+    }
+    if (argument === '--as-of') {
+      const value = argv[index + 1];
+      if (!value || value.startsWith('--')) throw new ExecutionEvidenceError('--as-of needs a UTC ISO 8601 instant');
+      options.asOf = observationTime(value);
       index += 1;
       continue;
     }
@@ -222,6 +307,7 @@ function parseArgs(argv) {
     }
     throw new ExecutionEvidenceError('unknown argument; see --help');
   }
+  if (options.asOf !== undefined && !options.timing) throw new ExecutionEvidenceError('--as-of applies only to --timing');
   return options;
 }
 
@@ -230,6 +316,11 @@ export function run(argv) {
   if (options.help) return { code: 0, output: USAGE };
   if (!options.db) throw new ExecutionEvidenceError('--db is required');
   const executions = readRetainedExecutions(options.db, { conversations: options.conversations });
+  if (options.timing) {
+    const report = { ...executionTimingReport(executions, { asOf: options.asOf }), source: { readOnly: true } };
+    if (options.json) return { code: 0, output: JSON.stringify(report, null, 2) };
+    return { code: 0, output: renderTimingReport(report) };
+  }
   const report = { ...executionHealthReport(executions), source: { readOnly: true } };
   if (options.json) return { code: 0, output: JSON.stringify(report, null, 2) };
   return { code: 0, output: renderReport(report) };
