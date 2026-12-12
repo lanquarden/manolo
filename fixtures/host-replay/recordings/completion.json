@@ -1,0 +1,130 @@
+{
+  "schema": "manolo.host-replay/v1",
+  "scenario": "completion",
+  "reviewed": {
+    "reviewer": "manolo maintainers",
+    "date": "2026-02-10",
+    "note": "Synthetic. A Task child checks its work with a stubbed shell, then sends a bare final. The host must spend exactly one corrective turn and accept the finish."
+  },
+  "turns": [
+    {
+      "id": "turn-completion-1",
+      "text": "Add the changelog entry for the fixture release."
+    }
+  ],
+  "lanes": {
+    "conversation": [
+      {
+        "text": "I filed that as a Task.",
+        "toolCalls": [
+          {
+            "tool": "create_task",
+            "arguments": {
+              "title": "Add the changelog entry",
+              "task": "Add the changelog entry for the fixture release and verify it."
+            },
+            "replay": "host"
+          }
+        ]
+      },
+      {
+        "text": "The Task is queued; I will report when it finishes."
+      }
+    ],
+    "task": [
+      {
+        "text": "Checking the changelog renders.",
+        "toolCalls": [
+          {
+            "tool": "bash",
+            "arguments": {
+              "command": "node -e \"process.exit(0)\""
+            },
+            "replay": "stub"
+          }
+        ]
+      },
+      {
+        "text": "I recorded the progress note.",
+        "toolCalls": [
+          {
+            "tool": "report_progress",
+            "arguments": {
+              "note": "Changelog entry added and checked."
+            },
+            "replay": "host"
+          }
+        ]
+      },
+      {
+        "text": "The changelog entry is added and verified."
+      },
+      {
+        "text": "Calling finish with the verification I ran.",
+        "toolCalls": [
+          {
+            "tool": "finish",
+            "arguments": {
+              "summary": "Added the changelog entry and verified it renders."
+            },
+            "replay": "host"
+          }
+        ]
+      },
+      {
+        "text": "The changelog entry is recorded and the Task is complete."
+      }
+    ]
+  },
+  "stubs": [
+    {
+      "tool": "bash",
+      "description": "Run a shell command in the workspace. Replayed from recorded output: the command is not executed.",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "command"
+        ],
+        "properties": {
+          "command": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000
+          },
+          "timeout": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1800
+          }
+        }
+      },
+      "result": {
+        "output": "changelog ok",
+        "exitCode": 0
+      }
+    }
+  ],
+  "dispatch": true,
+  "expect": {
+    "turns": 1,
+    "modelRequests": {
+      "conversation": 2,
+      "task": 5
+    },
+    "toolCalls": {
+      "create_task": 1,
+      "bash": 1,
+      "post_inbox": 0,
+      "finish": 1,
+      "report_progress": 1
+    },
+    "tasks": 1,
+    "duplicateTasks": 0,
+    "inboxItems": 0,
+    "inboxResponses": 0,
+    "correctiveTurns": 1,
+    "unexpectedFailures": 0,
+    "taskStatus": "done"
+  }
+}
