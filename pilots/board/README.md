@@ -21,6 +21,7 @@ npm ci                 # the private-work check imports the root src/task-store.
 cd pilots/board
 npm ci                 # the pilot's own lockfile for @vercel/board
 npm run pilot          # 57 checks, ~33 s (includes a real 30 s lease expiry)
+npm run assignment     # #98 metadata on a real Board: 86 checks, ~1 s, pilot install only
 npm run conformance    # both upstream kit runs, ~8 s
 npm run recovery       # opt-in #100 slice: 79 checks, ~2 s, no root install needed
 npm run filing         # opt-in #100 slice: 89 checks, ~2 s, no root install needed
@@ -33,7 +34,9 @@ below; `npm run filing [-- --json] [-- --keep]` runs the filing-to-linking slice
 neither `npm run check` nor the pilot run invokes them. All commands exit
 non-zero on any failure. Two installs are required for the pilot: the pilot has its own lockfile, and
 the private-work check opens the real Task ledger from the root `src/` (with `markdown-it` from the
-root install). `npm run recovery` and `npm run filing` need only the pilot's own install.
+root install). `npm run recovery` and `npm run filing` need only the pilot's own install. `npm run assignment` also needs
+only the pilot's install: it imports the pure metadata module and the loopback host, never the root
+`src/`. It is opt-in: neither `npm run check` nor `npm run pilot` invokes it.
 
 ## What the pilot proves
 
@@ -368,6 +371,82 @@ is a crash: it is repaired by reading the key first. `linked` and `conflict` are
 - **The receipt file is disposable pilot state.** A file written by an earlier revision must be
   recreated rather than migrated.
 
+## Assignment metadata on a shared task (#98, isolated)
+
+`npm run assignment` publishes a versioned assignment block on a real Board task and reads it back.
+It is a separate run: 86 checks, about a second, and it needs only the pilot's own install. It does
+not import the shipped Blueprint loader or Task ledger, it has no admission decision and no
+runner, and no value it did not verify against a trusted allowlist reaches the Board.
+
+| Fact | Value |
+| --- | --- |
+| Block | `manolo.assignment@1`, registered with `POST /schemas`; only version 1 is read |
+| Fields | `version`, `agent`, `actor`, `assignment{blueprint, catalogRevision, revision}`, `model{profile, model, thinkingLevel?}` |
+| Label | `manolo.blueprint=<blueprint>` on the task root; `GET /tasks?label=manolo.blueprint=<id>` filters |
+| Trusted | The local pin: `resolveFixturePin()` builds the catalog revision, the resolved revision and the model from the fixture catalog, and `verifyPinnedAssignment()` is what makes it trusted - agent and actor in the public identity allowlist, Blueprint, revisions, profile and model equal to the catalog's own resolution |
+| Reported | The Board block: shown with `consistent`, `divergent`, `unsupported`, `invalid`, `other-agent` or `missing`; it never becomes the pin |
+| Not published | Instructions, prompts, tool names, repository/workspace paths, file hashes and credentials. The pilot recipes carry planted markers; every Board read is scanned for them. A value that is off-catalog or shaped like a credential is refused before any request is made |
+| Not admitted | There is no admission decision here. Verification says a pin agrees with a trusted catalog and identity allowlist; it is not an admitted execution, and #99 capacity, #100 fencing and a runner are out of this slice |
+
+The facts stay apart. The **lead** is the Board's own claim (`epoch`, actor, `until`), because the
+Board owns claims in this pilot. The **agent** is the person, the **actor** is that person's profile
+the assignment names (`ada+impl`), and the **assignment** is the Blueprint with its catalog and
+resolved revisions beside the resolved **model** profile. A takeover moves the lead and leaves the
+pinned assignment alone. Two Tasks under different Blueprints keep one agent identity and their own
+revisions and model; the catalogs also give them different tools and workspace bindings, but only
+the revisions and model are published, so the shared view proves the assignment difference, not the
+tool sets.
+
+What the run observes:
+
+| Attempt | Observed |
+| --- | --- |
+| Two tasks, two Blueprint labels, one agent | both `201`, one owner; the `impl` and `review` filters each return their own task |
+| Two members and one non-member | members read and filter; `mallory` lists 0, reads `404 message_not_found`, is refused a new thread `403 forbidden` |
+| The published block | reads back byte-identical to the pin content, with five allowlisted top-level keys and no private marker anywhere the Board answers |
+| A member edits the Blueprint label | the filter follows the label; the display reports `label divergent`; the trusted Blueprint, pin digest and verification do not move |
+| A member posts a forged block with a recomputed digest | accepted by the Board, read as `divergent` on revision, model and author; the trusted facts do not move. The same pin through this pod's writer is refused `pinned_revision_unavailable` |
+| A pin with only the model swapped and its digest recomputed | refused `pinned_model_mismatch` on the exact field, with the catalog's observed value (never the untrusted requested value); a swapped profile or thinking level is refused the same way |
+| A credential-shaped model id, including `provider/sk-...` | refused `invalid_field` before any request; an off-catalog model id is refused `pinned_model_mismatch`, so a value the patterns never anticipated is still not published |
+| Another person copies the exact block | `divergent` on `author` alone, even though every byte matches |
+| A `lead`/claim field, a v1 block claiming version 2, a path field | `400 invalid_block`; no message is written |
+| A v2 block from a newer worker | `manolo.assignment@2` can be registered and written; this build reports it `unsupported` and does not read it as v1 |
+| A longer fence around a block | stored as text with no `blocks` |
+| Refiling metadata with the same Board id | the same message, not a second report |
+| Two workers with different recipes | the first worker's pin is refused `pinned_revision_unavailable` on the second; a requested old catalog revision is `blueprint_revision_mismatch`; nothing is substituted |
+| A bundle or profile edited after pinning | the pinned revision is refused and the Task does not drift; a new filing pins a new revision |
+| A grammar-valid identity outside the allowlist | `agent_not_trusted`, with the value not echoed; a verification with no allowlist is `identity_allowlist_missing` |
+| A real Board claim and a verified pin | the claim and the pin stay separate facts, and verification returns no execution, runner or admitted flag |
+| A tampered pin, a malformed requested revision | `pin_integrity_failed`, `invalid_blueprint_revision`; neither returns a pin |
+
+Limitations, stated rather than papered over:
+
+- **This is not the shipped loader or ledger.** `src/work-blueprints.mjs` and `src/task-store.mjs` are
+  untouched and not imported; the pilot's catalog hashing, resolution and pin are fixtures that
+  stand in for the pin a worker already holds, and its revision formula is the pilot's - never
+  compare one to a shipped revision. Wiring anything here into a worker is #98 work after
+  #99/#100, not this pilot.
+- **The Board block is a member-writable report.** The Board's JSON Schema checks shape, not truth,
+  and has no `pattern` keyword, so nothing stops a member writing a structurally valid block with
+  arbitrary text in a string field. This pod's writer refuses every value that does not agree with
+  its trusted catalog and identity allowlist, the reader refuses invalid or unsupported values, and
+  neither changes the pin.
+- **The digest is integrity, not provenance.** A digest over the pin's own bytes can be recomputed
+  by anyone who edits them; it catches a partial or accidental edit and proves nothing about who
+  wrote the pin. Trust comes only from `verifyPinnedAssignment()` matching the pin to the catalog
+  and identity allowlist the pod controls, and the run proves that a swapped model with a
+  recomputed digest is refused.
+- **Verification is not admission.** Nothing here admits or dispatches: there is no admission
+  decision, no operator switch and no runner. #99 capacity, #100 receipts and fencing, and a real
+  runner are out of this slice.
+- **One page, no field-level secrecy.** The report is read from the messages the Board returns for
+  a thread; an old block beyond that page reads as `missing`, which is conservative but not
+  complete. Every channel member sees every block, so private data must never be written, not
+  merely hidden.
+- **One process, one local Board.** There is no real restart, HA or second worker process; "two
+  workers" is two catalogs in one run. Version 2 is registered only to prove it is refused, not as
+  future support.
+
 ## Principal → actor mapping, and eligibility
 
 - A bearer token is verified by the host verifier and becomes `{ id: 'pilot:user:<name>', kind:
@@ -429,7 +508,9 @@ backend or a new protocol.
 ## Rollout and rollback
 
 1. **Read/coordination only (this pilot).** People and agents may read shared tasks and reply; a
-   claim marks leadership. No Manolo admission, scheduler or worker consumes Board state.
+   claim marks leadership. Assignment metadata is published as a report and filtered by label; it
+   never feeds admission. No Manolo admission, scheduler or worker consumes Board state. Stopping
+   publication is the rollback, because every pin lives in the pod.
 2. **Execution stays off.** Enabling it requires #98 (pinned Blueprint on the task), #99 (bounded
    slots) and #100 (receipts and fencing), and an explicit operator change. No double dispatch can
    occur while nothing reads the Board for admission.
@@ -464,5 +545,7 @@ backend or a new protocol.
 | `recovery.mjs` | The opt-in lost-completion-acknowledgement fault-injection run, with `--json` and `--keep` |
 | `filing-receipts.mjs` | The #100 filing slice's narrow helper: durable filing receipts, the qualified native key, `reconcileFiling()` |
 | `filing-recovery.mjs` | The opt-in filing-to-linking fault-injection run, including a real separate-process crash, with `--json` and `--keep` |
+| `assignment-metadata.mjs` | The #98 report: the closed v1 block and label, the fixture pin and the catalog/identity verification, and the trusted-versus-reported display |
+| `assignment.mjs` | The 86-check #98 run: real Board publishes, filters, denials, forgeries, two-worker refusals and the no-admission scan, with `--json` and `--keep` |
 | `test/board-completion-receipts.test.mjs` | The helper's deterministic guard cases: one write under competing settlements, two handles on one file, and the post-write checks. Part of `npm run check` |
 | `package.json`, `package-lock.json` | `@vercel/board` `0.75.0`, exact and independently locked |
