@@ -1,18 +1,26 @@
 # Execution health
 
-This page owns the repetition slice of [#96](https://github.com/lanquarden/manolo/issues/96): a read-only diagnostic over
-the Pi operations and outcomes a worker already retained. It reports a **candidate** when one execution repeats the same
-normalized operation and outcome consecutively. It sends nothing, cancels nothing, holds nothing and changes no admission,
-inference, dispatch or capacity behaviour. The stall detector, the classifier precedence and the recovery ladder are
-separate slices and are not claimed here.
+This page owns two read-only slices of [#96](https://github.com/lanquarden/manolo/issues/96): a **repetition**
+diagnostic over the Pi operations and outcomes a worker already retained, and a **timing** diagnostic over the durations Pi
+itself measured. Neither sends anything, cancels anything, holds anything or changes any admission, inference, dispatch or
+capacity behaviour. The stall detector's recovery ladder, holds and classifier precedence are separate slices and are not
+claimed here.
+
+- [Repetition](#what-it-reads-and-what-that-evidence-is) reports one candidate when one execution repeats the same
+  normalized operation and outcome consecutively.
+- [Timing](#timing) separates uninterrupted inference from legitimate overlapping tools, reports a pending tool and the
+  whole turn against explicit bounds, and reports `unknown` when Pi retained no trustworthy measurement. A lease is never an
+  input.
 
 ## What ships
 
 | Piece | Where |
 | --- | --- |
-| Pure detector, normalization and candidate identity | [`src/execution-health.mjs`](../src/execution-health.mjs) |
+| Repetition detector, normalization and candidate identity | [`src/execution-health.mjs`](../src/execution-health.mjs) |
+| Timing projection, clocks and findings | [`src/execution-health.mjs`](../src/execution-health.mjs) |
 | Read-only local diagnostic and replay command | [`scripts/execution-health.mjs`](../scripts/execution-health.mjs) |
-| Behaviour tests over real retained Pi entries | [`test/execution-health.test.mjs`](../test/execution-health.test.mjs) |
+| Repetition behaviour tests over real retained Pi entries | [`test/execution-health.test.mjs`](../test/execution-health.test.mjs) |
+| Timing behaviour tests over synthetic shapes and a real retained store | [`test/execution-timing.test.mjs`](../test/execution-timing.test.mjs) |
 
 The thresholds are named in the [limit inventory](../scripts/limit-inventory.mjs) as explicit, classified bounds. There is
 no worker wiring, no route, no migration and no state file.
@@ -92,17 +100,109 @@ the first one was the execution's first occurrence.
 
 If the evidence cannot support a complete sequence, the execution and every candidate from it are labelled `incomplete`:
 
-- a tool call with no retained result while later entries exist;
+- a tool call with no retained result while a later round exists (a later assistant response, user message or context
+  reset);
 - a tool result with no retained call;
 - an unreadable record, tool block or duplicate entry ID;
 - a Pi fork (whose parent's entries this reader does not follow) or an execution with no conversation record in the store.
 
 An observed streak is still reported, because the completed operations are real; the report does not claim it is final,
 complete or the first occurrence. A pending call at the very end is not an incomplete history; it simply has no outcome yet.
-An empty report is never evidence of health.
+Neither is a call whose only newer entries are results for sibling calls in the same round: parallel tool use commits those
+results after the assistant entry that issued every call, and that is not later progress. Only a later round proves the
+unresolved call missing. An empty report is never evidence of health.
 
 `executionHealthReport` refuses duplicate execution IDs. Two records for one execution would duplicate every candidate
 identity while looking like two independent observations.
+
+## Timing
+
+The timing projection reads the same entries in the same read-only snapshot and answers a different question: where did the
+elapsed time go? It keeps three clocks apart, because collapsing them is what makes a legitimate long tool look like a stuck
+execution.
+
+### The signals Pi retained
+
+Only two measurements are used, and both are Pi's own:
+
+- an assistant message's `timestamp` is when the request started, and its `durationMs` is the response time measured with a
+  monotonic clock;
+- a tool result's `timestamp` is when the result was created, and its `durationMs` is the tool's runtime, also measured with
+  a monotonic clock.
+
+A turn starts at a `pi.user` entry's message timestamp. A compaction summary also carries a user message, but it continues
+the turn it belongs to, so it is not a new turn boundary. Nothing is derived from entry IDs, the time of the read, the gap
+between one commit and the next, or a lease. An absent, malformed, fractional or out-of-range measurement is `unknown`; it is
+never rounded, clamped or replaced with an invented timestamp.
+
+### Inference, tools and the turn
+
+**Inference** is one uninterrupted assistant request. The report carries the request count, how many have a measured
+duration, the total, the longest request and its entry ID. A request at or above `SLOW_INFERENCE_MS` (10 minutes) produces
+one `slow-inference` finding. Parallel tools do not pause, extend or reset this clock: they run after the response ended and
+are not part of that request. A long wall time made of many short requests is not a slow request.
+
+**Tools** are completed call/result pairs. The report carries the completed count, how many have a measured runtime, the sum
+of runtimes, the union of their measured intervals (`wall`), their overlap, and the longest call. An interval is
+`[timestamp - durationMs, timestamp]`, so two tools that genuinely ran in parallel show `overlapMs` and a wall time shorter
+than the sum. That is a **legitimate overlap**, not a stall and not inference. A completed call with no measured runtime is
+counted in `unknown` and excluded from the sum and the union; a long completed call is just a long call, and raises no
+finding of its own.
+
+**A pending tool** is a call with no retained result. Its only trustworthy start is the assistant response's measured end
+(the call cannot have been issued earlier), so that instant is reported as `startedAt`. The wait is measured only against an
+explicit `--as-of` observation time:
+
+- with no observation time, `waitingMs` is `null` and the status is `unknown`;
+- if the response retained no measured duration, or the observation time precedes the call start, the status is `unknown`
+  with the reason recorded;
+- otherwise the wait is the observation time minus the response end, and a wait at or above `HUNG_TOOL_MS` (one hour) is a
+  `hung-tool` finding.
+
+One hour is deliberately larger than the worker's own 1800 s bash ceiling, so a legitimate long command cannot cross it; a
+call still outstanding after an hour is worth a person's attention. The wait includes any scheduling delay between the
+response and the tool's first instruction, so it is an upper bound on runtime and a lower bound on how long the execution has
+been waiting. It is a diagnostic, never a cancellation.
+
+A sibling's result does not end the round. When one assistant response issues several calls, Pi commits results after that
+assistant entry; a result for the fast call therefore cannot make the slow call missing. The unresolved call stays pending,
+and with an explicit observation time it can become the hung-tool finding that would otherwise disappear. Only a later round
+- an assistant response, a user message or a context reset - proves the round ended and the missing result is a gap in the
+history instead.
+
+**Impossible intervals are not evidence.** Two committed timestamps can contradict each other: a result cannot be created
+before the response that issued its call ended, and a measured runtime cannot begin before that call was issued. Such a pair
+keeps its outcome and is still counted as completed, but its timing is reported as a contradiction and excluded from the
+wall, overlap and longest readings. A would-be overlap between a contradicted interval and a valid one is therefore not
+claimed. With no issue time to check against, only an interval before the epoch is treated as impossible. This is
+conservative on purpose: a timing diagnostic would rather report no overlap than invent one from clocks that disagree.
+
+**The turn** runs from its `pi.user` message to its last committed evidence (an assistant response end or a result). A closed
+turn does not grow with idle time: a short turn from hours ago stays short. A turn is open when a call is pending or the
+latest assistant response still has `stopReason: "toolUse"`. An open turn is measured to the explicit `--as-of` instant; with
+no such instant its elapsed time is reported only to its last committed evidence, and the backstop is `unknown` unless that
+observed time already crosses it. `WHOLE_TURN_BACKSTOP_MS` (two hours) is the loose outer bound: four legitimate 30-minute
+commands cross the turn backstop while none of them crosses the tool bound or the inference bound.
+
+### A lease is not a clock
+
+The projection accepts retained entries and an optional observation time, and nothing else that can move. It has no lease
+parameter, and `leaseInput: false` is in every report. A renewal committed between two entries is an unknown kind and
+contributes no measurement; an execution record that carries a lease field is read through the same field-less projection.
+A renewal therefore cannot reset the turn clock, extend the inference clock or advance a pending wait, and an expired lease
+cannot create work, because this process performs no work at all. Replaying the same evidence yields the same report.
+
+### Findings and what they are not
+
+A timing report carries `findings` of three kinds: `slow-inference`, `hung-tool` and `whole-turn-backstop`. Each carries the
+threshold, the measured evidence and whether the execution's history was complete. Findings have no durable candidate ID and
+no delivered state: they are recomputed from the retained evidence on every read, and no row, receipt or wake records them.
+That is the same boundary as the repetition slice: an observation is not consent, a decision or an instruction to stop.
+
+A timing finding is reported `incomplete` whenever the same history is incomplete for a repetition: a missing result after
+a later round, an orphan result, an unreadable record or a forked conversation. A pending call at the very end is not
+incomplete; it is the case the hung-tool observation exists for. Neither is a call left pending while only sibling results
+have been committed.
 
 ## Run it
 
@@ -110,13 +210,18 @@ identity while looking like two independent observations.
 node scripts/execution-health.mjs --db /data/harness.sqlite
 node scripts/execution-health.mjs --db /data/harness.sqlite --json
 node scripts/execution-health.mjs --db /data/harness.sqlite --conversation 3
+node scripts/execution-health.mjs --db /data/harness.sqlite --timing --as-of 2026-01-02T03:04:05Z
+node scripts/execution-health.mjs --db /data/harness.sqlite --timing --json
 ```
 
-The default output is the human summary; `--json` is the full report; `--conversation` restricts to one Pi conversation
-ID and may be repeated. A conversation filter with no retained entries is a source error, not an empty clean report. The
-command exits `0` when the evidence was read, whether or not it found a candidate, and `1` only for a source or usage
-error. A candidate does not fail a pipeline and cannot be delivered by this process. The text line shortens the candidate
-ID to 12 characters for reading; `--json` carries the full 64-character ID a caller uses for dedupe.
+The default output is the repetition summary; `--json` is the full report; `--conversation` restricts to one Pi conversation
+ID and may be repeated. `--timing` selects the timing report instead, and `--as-of` supplies its observation time as a UTC
+ISO 8601 instant. `--as-of` is rejected without `--timing`, and there is no implicit "now": a pending call or an open turn
+without an explicit instant is reported as unknown. A conversation filter with no retained entries is a source error, not an
+empty clean report. Both modes exit `0` when the evidence was read, whether or not they found a candidate or a finding, and
+`1` only for a source or usage error; neither can fail a pipeline or deliver a notice. The repetition text shortens the
+candidate ID to 12 characters for reading; `--json` carries the full 64-character ID a caller uses for dedupe. Timing text
+prints every execution's inference, tool and turn lines; timing findings have no ID to shorten.
 
 The source must be a Pi Durable store using the default table names. A prefixed store is refused with a source error instead
 of being read with a guessed table name. For a stable point-in-time snapshot, stop the worker or run the diagnostic against
@@ -152,12 +257,17 @@ A candidate is an observed repetition. It was not sent, it cancelled nothing and
 | --- | --- |
 | An observed streak of 3 identical failed pairs, or 10 identical successful pairs, in one execution | **Delivered** as one candidate in the local report |
 | A stable candidate ID for a caller to dedupe a replay or restart | **Delivered** |
-| A wake, notice, Inbox item or message | **Not delivered.** There is no sender in this slice |
-| Cancellation, a Task hold, a retry or a new execution slot | **Not delivered.** The diagnostic has no side effects |
+| Measured per-request inference, per-tool runtime and overlap, and the whole-turn window | **Delivered** as readings in the timing report |
+| A `slow-inference`, `hung-tool` or `whole-turn-backstop` observation | **Delivered** as a finding when the measured value crosses its threshold |
+| An explicit `unknown` for a pending wait or turn length with no trustworthy measurement | **Delivered** with the reason and no invented timestamp |
+| A wake, notice, Inbox item or message | **Not delivered.** There is no sender in either slice |
+| Cancellation, a Task hold, a retry or a new execution slot | **Not delivered.** Both diagnostics have no side effects |
+| A lease input, a lease clock or a lease-driven duplicate | **None.** Neither report reads a lease |
 | Task health, last progress, attempts, failure class or permitted recovery actions (#104) | **Not delivered here** |
 | A change to slot, inference, admission or dispatch behaviour | **None** |
 
-A candidate is a diagnostic observation. It is not consent, not a decision and not an instruction to stop anything.
+A candidate or a finding is a diagnostic observation. It is not consent, not a decision and not an instruction to stop
+anything.
 
 ## Thresholds
 
@@ -165,10 +275,13 @@ A candidate is a diagnostic observation. It is not consent, not a decision and n
 | --- | --- | --- |
 | `REPEAT_FAILURE_THRESHOLD` | 3 | `discretionary`, `repetition-threshold` |
 | `REPEAT_SUCCESS_THRESHOLD` | 10 | `discretionary`, `repetition-threshold` |
+| `SLOW_INFERENCE_MS` | 10 minutes | `discretionary`, `timing-threshold` |
+| `HUNG_TOOL_MS` | 1 hour | `discretionary`, `timing-threshold` |
+| `WHOLE_TURN_BACKSTOP_MS` | 2 hours | `discretionary`, `timing-threshold` |
 
-Both are recorded in [`scripts/limit-inventory.data.mjs`](../scripts/limit-inventory.data.mjs) as explicit includes, because
-their names carry no magnitude word, and both are classified there with an owner, rationale and way out. Changing either is
-a reviewed edit to the constant and to the gate in the behaviour test; the command accepts no threshold argument, so a
+All five are recorded in [`scripts/limit-inventory.data.mjs`](../scripts/limit-inventory.data.mjs) as explicit includes,
+because their names carry no magnitude word, and all are classified there with an owner, rationale and way out. Changing one
+is a reviewed edit to the constant and to its gate in the behaviour test; neither command accepts a threshold argument, so a
 report cannot be silenced by passing a different number.
 
 ## Evidence limits
@@ -176,24 +289,51 @@ report cannot be silenced by passing a different number.
 - The fingerprints are one-way and content-based, not semantic. A loop whose result text varies, or whose arguments differ
   only in a volatile field, will not be flagged.
 - Only one worker store at a time is read. There is no cross-store or global repetition count.
+- Timing is only as complete as Pi's retained measurements. A legacy assistant response without `durationMs` contributes no
+  inference duration, and a pending call whose response has no measured end has an unknown wait. The report counts these as
+  `unknown` rather than reconstructing them.
+- Tool overlap is claimed only between intervals with both a measured runtime and a result timestamp. A tool with an unknown
+  runtime is excluded from `totalMs`, `wallMs` and `overlapMs`, so those are readings over what Pi retained. A tool whose own
+  timestamps contradict each other is counted in `contradictions` and excluded from the confident readings even when its
+  duration was measured.
+- A pending call stays pending across sibling results in its own round. It becomes a missing-result gap only when a later
+  assistant response, user message or context reset proves the round ended.
+- The pending-call start is the response end, not the tool's first instruction. The wait therefore includes scheduling delay
+  and is not a claim about the tool's own runtime.
+- An open turn without an explicit `--as-of` is measured only to its last committed evidence; no read clock is substituted.
+  A closed turn never grows with idle time.
 - This is not the model-failure classifier and does not classify quota, capacity, auth, refusal or overflow. Those remain
   in [`src/model-retry.mjs`](../src/model-retry.mjs) and its tests.
-- The report proves an observed repetition in the retained evidence. It does not prove why the operation repeated, whether
-  the execution is stuck, or that a person should interrupt it.
+- The report proves an observed repetition or a measured duration in the retained evidence. It does not prove why a
+  repetition happened, that a pending tool is stuck, or that a person should interrupt it.
 
 ## Verify
 
 ```sh
 node --test --test-force-exit test/execution-health.test.mjs
+node --test --test-force-exit test/execution-timing.test.mjs
+node --test --test-force-exit test/limit-inventory.test.mjs
 ```
 
-The tests drive a real Pi Durable Harness on a real SQLite store and then read it back through this diagnostic. They gate:
-two failures not crossing and the third producing one candidate; nine successes not crossing and the tenth producing one;
-`alpha/beta/alpha/alpha` resetting and two conversations not merging; replay and a real restart keeping one candidate ID
-while a later streak gets a new one; a retained result removed from a copy being reported as incomplete rather than as
-a clean or final streak; a forked conversation being labelled incomplete; and the pure detector's own guards for a
+The repetition tests drive a real Pi Durable Harness on a real SQLite store and then read it back through this diagnostic.
+They gate: two failures not crossing and the third producing one candidate; nine successes not crossing and the tenth
+producing one; `alpha/beta/alpha/alpha` resetting and two conversations not merging; replay and a real restart keeping one
+candidate ID while a later streak gets a new one; a retained result removed from a copy being reported as incomplete rather
+than as a clean or final streak; a forked conversation being labelled incomplete; and the pure detector's own guards for a
 declared-partial history, an orphan result and a duplicate entry ID. Synthetic reader regressions cover malformed assistant
-and result content (no operation, no empty outcome, no complete streak), duplicate execution IDs, a targeted read that
-must not parse an unrelated corrupt entry or conversation, the `locked` and `schema` source errors, the bounded busy wait,
-and the absence of paths and parser snippets from errors and reports. They also assert that the JSON and text reports carry
-no argument or result text and that a second read-only pass leaves the store and its directory unchanged.
+and result content (no operation, no empty outcome, no complete streak), duplicate execution IDs, a targeted read that must
+not parse an unrelated corrupt entry or conversation, the `locked` and `schema` source errors, the bounded busy wait, and the
+absence of paths and parser snippets from errors and reports. They also assert that the JSON and text reports carry no
+argument or result text and that a second read-only pass leaves the store and its directory unchanged.
+
+The timing tests gate: two parallel 600 s tools reported as 1,200 s of runtime, 601 s of wall time and 599 s of overlap while
+inference stays at 8 s; a request one millisecond below the inference bound not firing and the exact bound firing once; a
+pending call unknown without an observation time, observed one millisecond below the tool bound and hung at the bound; a
+legacy response with no measured duration staying unknown instead of deriving a start; a legitimate 30-minute command
+crossing no bound while four of them cross only the whole-turn backstop; a lease renewal and a lease field leaving every
+measured clock unchanged; replay yielding an identical report; and an observation time that changes a pending wait without
+re-dating inference or the turn. They also gate the round boundary: a sibling result keeps the slow call pending and hung at a
+later observation time, while a later assistant response, user message or context reset makes it missing instead. Contradicted
+tool timestamps are excluded from overlap: an interval that begins before its own call was issued cannot create a confident
+overlap. Finally they drive a real Harness with a 300 ms probe to assert Pi's measured runtime, real overlap, and the same
+report after a restart, then exercise the CLI's timing mode and its `--as-of` validation.

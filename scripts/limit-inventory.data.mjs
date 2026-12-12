@@ -197,6 +197,30 @@ export const CLASSIFIED = {
     rationale: 'Ten consecutive identical successful operation+outcome pairs is the success-side counterpart of the failure threshold: the diagnostic offers one candidate per streak and does nothing else. A successful result whose retained content changes breaks the streak, so an idempotent read that keeps returning the same answer is the case this exists to show.',
     wayOut: 'A maintainer changes the constant and the gate in test/execution-health.test.mjs deliberately; the CLI accepts no threshold argument.',
   },
+  'src/execution-health.mjs::SLOW_INFERENCE_MS': {
+    class: 'discretionary',
+    kind: 'timing-threshold',
+    not: 'a provider timeout, a request deadline or a claim that a slower request failed. Nothing is aborted by it.',
+    owner: 'Execution health timing diagnostic (read-only, src/execution-health.mjs)',
+    rationale: 'One uninterrupted assistant request measured by Pi at or above ten minutes is worth showing beside the turn. The number is a judgment: reasoning models are legitimately slow, and parallel tools are separate measurements that neither pause nor extend this clock. The report offers one bounded finding per execution and does nothing else.',
+    wayOut: 'A maintainer changes the constant and the boundary gate in test/execution-timing.test.mjs deliberately. The CLI has no per-run threshold override, so a report cannot be silenced by passing a different number.',
+  },
+  'src/execution-health.mjs::HUNG_TOOL_MS': {
+    class: 'discretionary',
+    kind: 'timing-threshold',
+    not: 'a cancellation rule, a hold, or proof that a tool is stuck. The worker\'s own bash ceiling is 1800 s, so a legitimate long command sits well below it.',
+    owner: 'Execution health timing diagnostic (read-only, src/execution-health.mjs)',
+    rationale: 'A tool call with no committed result is a hang candidate after an hour since its response ended. The start is the assistant response\'s measured end, which is the only trustworthy lower bound Pi\'s entries support; without an explicit --as-of observation time the wait is unknown and no finding is emitted.',
+    wayOut: 'Rerun the diagnostic with an explicit observation time after inspecting the running call. A maintainer changes the constant and its boundary gate in test/execution-timing.test.mjs; no run can lower it.',
+  },
+  'src/execution-health.mjs::WHOLE_TURN_BACKSTOP_MS': {
+    class: 'discretionary',
+    kind: 'timing-threshold',
+    not: 'an inference or tool bound, or a schedule. It exists so many legitimate operations in one turn still have an outer observation.',
+    owner: 'Execution health timing diagnostic (read-only, src/execution-health.mjs)',
+    rationale: 'Two hours from the turn\'s own user message to its last committed evidence (or, for an open turn, to the caller\'s explicit observation time) is a loose outer backstop. It is deliberately larger than the tool bound and much larger than any single request, so it cannot turn a legitimate long execution into a per-operation finding.',
+    wayOut: 'A maintainer changes the constant and the serial-turn gate in test/execution-timing.test.mjs. The diagnostic reports the turn; it never stops, cancels or holds it.',
+  },
 };
 
 // Known bounds the name pattern cannot see. Each is a deliberate, named exception with the reason it exists.
@@ -206,6 +230,9 @@ export const INCLUDE = [
   { key: 'src/task-tools.mjs::WAKE_PROVENANCE', reason: 'the review and handoff provenance in a wake message; the name carries no magnitude word' },
   { key: 'src/execution-health.mjs::REPEAT_FAILURE_THRESHOLD', reason: 'the failed-repetition threshold for the read-only #96 diagnostic; it carries no magnitude word and is inventoried explicitly so the number is reviewable' },
   { key: 'src/execution-health.mjs::REPEAT_SUCCESS_THRESHOLD', reason: 'the successful-repetition threshold for the read-only #96 diagnostic; it carries no magnitude word and is inventoried explicitly so the number is reviewable' },
+  { key: 'src/execution-health.mjs::SLOW_INFERENCE_MS', reason: 'the uninterrupted-inference threshold for the read-only #96 timing diagnostic; it is a named time-policy constant outside the magnitude pattern and is inventoried explicitly so the number is reviewable' },
+  { key: 'src/execution-health.mjs::HUNG_TOOL_MS', reason: 'the pending-tool threshold for the read-only #96 timing diagnostic; it is a named time-policy constant outside the magnitude pattern and is inventoried explicitly so the number is reviewable' },
+  { key: 'src/execution-health.mjs::WHOLE_TURN_BACKSTOP_MS', reason: 'the whole-turn outer threshold for the read-only #96 timing diagnostic; it is a named time-policy constant outside the magnitude pattern and is inventoried explicitly so the number is reviewable' },
 ];
 
 // Pattern matches that are not bounds. Each needs a reason, and the check reports an exclusion whose key is gone.

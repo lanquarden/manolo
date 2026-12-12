@@ -264,7 +264,7 @@ test('incomplete history is labelled instead of being read as a clean or final s
   assert.equal(complete.candidates[0].history, 'complete');
   assert.equal(complete.executions[0].history.complete, true);
 
-  // The store is closed, so a copy is a snapshot. Remove one retained result: the call stays and later entries remain, so
+  // The store is closed, so a copy is a snapshot. Remove one retained result: the call stays and later rounds remain, so
   // the reader can see that its outcome was lost rather than that the call never happened.
   await pod.close();
   const partial = join(pod.dir, 'partial.sqlite');
@@ -280,11 +280,11 @@ test('incomplete history is labelled instead of being read as a clean or final s
   const report = await readReport(partial);
   const execution = report.executions[0];
   assert.equal(execution.history.complete, false);
-  assert.match(execution.history.reason, /no retained result while later entries exist/);
+  assert.match(execution.history.reason, /no retained result while a later round exists/);
   assert.equal(execution.operations, 4, 'the four remaining results are still read');
   assert.equal(report.candidates.length, 1);
   assert.equal(report.candidates[0].history, 'incomplete');
-  assert.match(report.candidates[0].historyReason, /no retained result while later entries exist/);
+  assert.match(report.candidates[0].historyReason, /no retained result while a later round exists/);
 
   // A forked Pi conversation inherits its parent's entries. Manolo does not fork today, but the reader must not present the
   // child's own rows as the whole execution, so a fork is labelled incomplete instead of read as a clean history.
