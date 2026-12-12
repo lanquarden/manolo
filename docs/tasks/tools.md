@@ -198,10 +198,9 @@ What is deliberately not shown, and why:
 
 - A refused `post_inbox` call: the payload rule keeps a refused body out of every routine projection, so no facts are
   published for it even though its refusal is a real contract.
-- A refusal a tool returns as its answer instead of throwing. The yield tool is the current case: in this checkout
-  `wait_for_children` answers a refusal as a plain `{error}` JSON text with `isError: true`, and the not-yet-shipped Wait
-  and post-yield boundaries return typed contracts the same way - as visible text - with no diagnostic behind them. Text
-  alone is not evidence here, so neither is projected. Publishing them needs a producer change, not a reader guess: a refusal
+- A refusal returned only as tool output. For example, `wait_for_children` can return an error as JSON text with
+  `isError: true` but no diagnostic. The pane does not treat that text as evidence, even if it matches the refusal schema.
+  Publishing these facts needs a producer change, not a reader guess: a refusal
   an owner should read in this pane has to be recorded in the result's diagnostic (or carried in a typed field the contract
   declares), and its tool, code and rule added to `REFUSAL_PRODUCERS` in the same commit.
 
