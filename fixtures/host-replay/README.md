@@ -3,7 +3,8 @@
 An offline replay drives **this** host — the real Pi Durable Harness, the real turn admission, the real Task
 orchestrator/worker tools and the real ledger — with recorded model outputs and stubbed effects. It gates the host, not the
 model: the answers are the recording, so a replay can never show that a prompt produces a better answer. That question
-belongs to the separate behavioral evaluation lane (#90 scope 5), which this directory does not implement.
+belongs to the separate behavioral evaluation lane (#90 scope 5), which this directory does not implement; see
+[docs/behavioral-evaluation.md](../../docs/behavioral-evaluation.md).
 
 `test/host-replay.test.mjs` runs these scenarios through `replay-host.mjs`.
 
