@@ -24,5 +24,8 @@
     "discord.js": "14.28.1",
     "markdown-it": "14.1.0",
     "pele": "1.13.0"
+  },
+  "devDependencies": {
+    "acorn": "8.19.0"
   }
 }

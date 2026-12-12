@@ -173,6 +173,18 @@ test('a shipped tool without a coverage row fails, and a row for a tool the cont
   assert.match(message(problems, 'unmapped-tool'), /cancel_task is Shipped but has no row/);
 });
 
+test('skipped, todo and commented tests are not shipped behavior evidence', async t => {
+  for (const declaration of [
+    "test('the tool contract is exercised', { skip: true }, () => {});",
+    "test('the tool contract is exercised', { todo: 'pending' }, () => {});",
+    "/*\ntest('the tool contract is exercised', () => {});\n*/",
+    "test('the tool contract is exercised');",
+  ]) {
+    const root = await tree(t, clean({ 'test/tool-contract.test.mjs': declaration }));
+    assert.ok(find((await checkDocs(root)).problems, 'missing-test'), declaration);
+  }
+});
+
 test('a coverage row with a missing file, a renamed test, or only a filename is not evidence of behavior', async t => {
   const root = await tree(t, clean({
     'docs/tasks/tools.md': '# Task tools\n\n| Tool | Status | Contract |\n| --- | --- | --- |\n| `create_task` | **Shipped** | Queue one. |\n| `cancel_task` | **Shipped** | Cancel one. |\n| `steer_task` | **Shipped** | Steer one. |\n| `finish` | **Shipped** | Finish one. |\n\n## Shipped tool coverage\n\n| Tool | Behavior test | Named test |\n| --- | --- | --- |\n| `create_task` | [`test/tool-contract.test.mjs`](../../test/tool-contract.test.mjs) | `the tool contract is exercised` |\n| `cancel_task` | [`test/tool-contract.test.mjs`](../../test/tool-contract.test.mjs) | `a test that was renamed away` |\n| `steer_task` | [`test/tool-contract.test.mjs`](../../test/tool-contract.test.mjs) | `test/tool-contract.test.mjs` |\n| `finish` | [`test/gone.test.mjs`](../../test/gone.test.mjs) | `a test in a file that moved` |\n',

@@ -48,7 +48,7 @@ const HEADING = /^(#{1,6})\s+(.*)$/;
 const INLINE_LINK = /!?\[[^\]]*\]\(([^()\s]*(?:\([^()]*\)[^()\s]*)*)(?:\s+"[^"]*")?\)/g;
 const IMPORT = /(?:from\s+|import\s*\(\s*|import\s+)['"]([^'"]+)['"]/g;
 const TEST_PATH = /^test\/.*\.test\.mjs$/;
-const TEST_CALL = /(?:^|\n)[ \t]*test\(\s*/g; // `test.skip(` and `test.todo(` are not declarations of a test that runs.
+import { parse } from 'acorn';
 
 // GitHub's heading slug: lowercase, punctuation dropped, spaces to hyphens, repeats suffixed `-1`, `-2`. Only the forms
 // this repository writes are handled - a heading with an explicit `{#id}` is not used and would need its own rule.
@@ -123,56 +123,18 @@ export function headingsIn(text) {
   return anchors;
 }
 
-// A JavaScript string literal at `start`, decoded far enough for a test title: quotes, the simple escapes, `\uXXXX` and
-// `\xXX`. Node's test names are single- or double-quoted in this repository; a template literal is accepted the same way.
-function readString(source, start) {
-  const quote = source[start];
-  if (quote !== "'" && quote !== '"' && quote !== '`') return null;
-  const simple = { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', v: '\v', 0: '\0' };
-  let value = '';
-  for (let index = start + 1; index < source.length; index += 1) {
-    const char = source[index];
-    if (char === quote) return { value, end: index + 1 };
-    if (char !== '\\') {
-      value += char;
-      continue;
-    }
-    const escape = source[index + 1];
-    index += 1;
-    if (escape === undefined) return null;
-    if (escape === '\n') continue;
-    if (escape === '\r') {
-      if (source[index + 1] === '\n') index += 1;
-      continue;
-    }
-    if (escape === 'u') {
-      const hex = source.slice(index + 1, index + 5);
-      if (!/^[0-9a-fA-F]{4}$/.test(hex)) return null;
-      value += String.fromCharCode(parseInt(hex, 16));
-      index += 4;
-      continue;
-    }
-    if (escape === 'x') {
-      const hex = source.slice(index + 1, index + 3);
-      if (!/^[0-9a-fA-F]{2}$/.test(hex)) return null;
-      value += String.fromCharCode(parseInt(hex, 16));
-      index += 2;
-      continue;
-    }
-    value += simple[escape] ?? escape;
-  }
-  return null;
-}
-
-// The titles of the top-level tests a file declares. Comparing the decoded literal keeps an escaped apostrophe in a title
-// from becoming a different test than the one the docs name.
+// Evidence must be a top-level test with a static title and a body. Do not execute documentation targets.
+// Accept only plain options without skip/todo: a spread or computed key could conceal a skipped test.
 export function testTitles(source) {
   const titles = new Set();
-  TEST_CALL.lastIndex = 0;
-  let match;
-  while ((match = TEST_CALL.exec(source)) !== null) {
-    const read = readString(source, match.index + match[0].length);
-    if (read !== null) titles.add(read.value);
+  for (const { expression: call } of parse(source, { ecmaVersion: 'latest', sourceType: 'module' }).body) {
+    if (call?.type !== 'CallExpression' || call.callee.type !== 'Identifier' || call.callee.name !== 'test') continue;
+    const args = call.arguments;
+    if (args.length !== 2 && args.length !== 3) continue;
+    if (!['ArrowFunctionExpression', 'FunctionExpression'].includes(args.at(-1).type)) continue;
+    if (args.length === 3 && (args[1].type !== 'ObjectExpression' || args[1].properties.some(property =>
+      property.type !== 'Property' || property.computed || ['skip', 'todo'].includes(property.key.name ?? property.key.value)))) continue;
+    if (typeof args[0].value === 'string') titles.add(args[0].value);
   }
   return titles;
 }
