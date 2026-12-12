@@ -23,7 +23,8 @@ import { installToolGuard } from './tool-guard.mjs';
 import { installRtkRewrite } from './rtk-rewrite.mjs';
 import { ConversationContext, installConversationContext } from './conversation-context-extension.mjs';
 import { readConversationContextConfig } from './conversation-context.mjs';
-import { installPromptEvidence } from './prompt-evidence.mjs';
+import { PromptEvidence, installPromptEvidence } from './prompt-evidence.mjs';
+import { PROMPT_EVIDENCE_VIEW_REASON, promptEvidenceUnavailable, promptEvidenceView } from './prompt-evidence-view.mjs';
 import {
   WORKER_RULES, conversationInstructions, roomInstructions, shellInstructions, turnGuidance,
 } from './prompt-composition.mjs';
@@ -532,6 +533,26 @@ export function turnService(harness, model, thinkingLevel, instructions, redact,
       const turn = await harness.snapshot(Turns, id, context);
       if (!turn) throw new RequestError(404, 'turn not found');
       return status(id, turn);
+    },
+    // The turn's own prompt evidence, projected for the authorized owner detail (#104): a quick branch has an execution
+    // without a Task, so this is where its composition and attempt facts are read. It is scoped to the turn's own placed
+    // submission - another turn of the same session, a steered input and an earlier run all carry a different one and are
+    // not shown - and every failure is an explicit reading rather than an empty list.
+    async promptEvidence(id, { terminal = false } = {}) {
+      let turn;
+      try { turn = await harness.snapshot(Turns, id, context); }
+      catch { return promptEvidenceUnavailable(PROMPT_EVIDENCE_VIEW_REASON.unreadable); }
+      if (!turn) throw new RequestError(404, 'turn not found');
+      if (turn.conversationId === undefined || turn.conversationId === null) {
+        return promptEvidenceUnavailable(PROMPT_EVIDENCE_VIEW_REASON.noExecution);
+      }
+      if (turn.submissionId === undefined || turn.submissionId === null) {
+        return promptEvidenceUnavailable(PROMPT_EVIDENCE_VIEW_REASON.noSubmission);
+      }
+      let doc;
+      try { doc = await harness.snapshot(PromptEvidence, turn.conversationId, context); }
+      catch { return promptEvidenceUnavailable(PROMPT_EVIDENCE_VIEW_REASON.unreadable); }
+      return promptEvidenceView({ doc, submissions: [turn.submissionId], legacy: terminal === true });
     },
     // The observer receives only Pi's committed identity and notice receipt, including on a replay. The optional claim
     // runs only for a fresh admission, inside the same Pi mutation that decides whether the turn exists.
@@ -1143,7 +1164,9 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       // error bodies are the relay's, unchanged: this is a move, not a new API.
       if (await workerDevice.anonymous(req, res, path)) return;
       const mcpMatch = MCP_PATH.exec(req.url);
-      const match = TURN_PATH.exec(req.url);
+      // Matched against the path, not the raw URL, because the execution detail takes one optional query (`evidence=1`) the
+      // relay adds for its own read. A turn's other routes keep their own patterns unchanged.
+      const match = TURN_PATH.exec(path);
       const live = TURN_LIVE_PATH.exec(req.url);
       const turnUsage = TURN_USAGE_PATH.exec(req.url);
       const chatSettings = req.url === '/v1/chat/settings';
@@ -1482,7 +1505,12 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
           }
           const detail = ledger.get(scope, taskId);
           if (!detail) throw new RequestError(404, 'task not found');
-          if (query.get('details') === '1') return reply(res, 200, await tasks.detailedTranscript(taskId));
+          if (query.get('details') === '1') {
+            // The execution view and its prompt evidence are one read of the same execution: the composition a model was
+            // prepared with belongs to the transcript it produced, and a second route would let the two disagree.
+            const [detailed, evidence] = await Promise.all([tasks.detailedTranscript(taskId), tasks.promptEvidence(taskId)]);
+            return reply(res, 200, { ...detailed, evidence });
+          }
           if (query.has('image')) {
             const ref = /^([1-9][0-9]{0,15})\.(0|[1-9][0-9]{0,5})$/.exec(query.get('image'));
             if (!ref || !Number.isSafeInteger(Number(ref[1]))) throw new RequestError(404, 'image not found');
@@ -1494,13 +1522,15 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
             });
             return res.end(blob.data);
           }
-          const transcript = await tasks.transcript(taskId, {
-            showLive: query.get('live') === '1' && detail.status === 'running',
-          }).catch(() => undefined);
+          const [transcript, evidence] = await Promise.all([
+            tasks.transcript(taskId, { showLive: query.get('live') === '1' && detail.status === 'running' }).catch(() => undefined),
+            tasks.promptEvidence(taskId),
+          ]);
           return reply(res, 200, {
             task: detail,
             ...(transcript?.transcript && { transcript: transcript.transcript }),
             ...(transcript?.live && { live: transcript.live }),
+            evidence,
           });
         }
         if (req.method !== 'POST') {
@@ -1782,7 +1812,19 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         // totals this reply showed. A turn that is still pending reports no total, because it has not finished spending.
         if (result.status !== 'pending') await captureUsage(owner, match[1]);
         const view = store.turn({ owner, agent: agentId, id: match[1], includeActivity: true }) ?? {};
-        reply(res, 200, { ...view, ...(result.status === 'pending' && result.live !== undefined && { live: result.live }) });
+        // The execution detail can carry its prompt evidence, so a Conversation turn's detail and its composition are one
+        // answer about one submission. It is named by the turn Pi admitted (the scoped key the `Turns` document is filed
+        // under), and it is scoped to that turn's own placed submission inside the turn service. It is a read of its own
+        // because this route is also polled while a turn streams: the evidence costs a durable read and is stable while the
+        // turn runs, so a caller asks for it once it is looking at the execution, not on every poll.
+        const wantsEvidence = new URLSearchParams(new URL(req.url, 'http://local.invalid').search).get('evidence') === '1';
+        const evidence = wantsEvidence
+          ? await turns.promptEvidence(store.piTurn(row), { terminal: result.status !== 'pending' }) : undefined;
+        return reply(res, 200, {
+          ...view,
+          ...(result.status === 'pending' && result.live !== undefined && { live: result.live }),
+          ...(evidence !== undefined && { evidence }),
+        });
       } else {
         res.setHeader('allow', 'GET, PUT');
         throw new RequestError(405, 'method not allowed');

@@ -41,6 +41,31 @@ export const CLASSIFIED = {
     rationale: 'Bound the transport facts kept for one generation, above Pi\'s own four-attempt retry budget.',
     wayOut: 'Read an attempt past the bound as unmeasured; never infer that a missing fact means no dispatch.',
   },
+  'src/prompt-evidence-view.mjs::PROMPT_EVIDENCE_VIEW_LIMITS.provider': {
+    class: 'external-fact', kind: 'display-budget', owner: 'Worker prompt evidence view',
+    rationale: 'Bound a provider name copied from the model catalog into the owner-facing evidence document.',
+    wayOut: 'The pin is display metadata; read the full provider from the catalog, never from this projection.',
+  },
+  'src/prompt-evidence-view.mjs::PROMPT_EVIDENCE_VIEW_LIMITS.modelId': {
+    class: 'external-fact', kind: 'display-budget', owner: 'Worker prompt evidence view',
+    rationale: 'Bound a catalog model id copied into the owner-facing evidence document.',
+    wayOut: 'The pin is display metadata; read the full model id from the catalog, never from this projection.',
+  },
+  'src/prompt-evidence-view.mjs::PROMPT_EVIDENCE_VIEW_LIMITS.api': {
+    class: 'external-fact', kind: 'display-budget', owner: 'Worker prompt evidence view',
+    rationale: 'Bound the transport API name a pinned model resolved to; it is the catalog\'s own vocabulary.',
+    wayOut: 'Drop the field; the provider/model pair is the pin\'s identity and the API is attribution.',
+  },
+  'src/prompt-evidence-view.mjs::PROMPT_EVIDENCE_VIEW_LIMITS.thinking': {
+    class: 'external-fact', kind: 'display-budget', owner: 'Worker prompt evidence view',
+    rationale: 'Bound the reasoning level label carried with a pin; the levels are the model catalog\'s own names.',
+    wayOut: 'Drop the field; the level is attribution and is never re-parsed from this projection.',
+  },
+  'src/prompt-evidence-view.mjs::PROMPT_EVIDENCE_VIEW_LIMITS.bytes': {
+    class: 'physical-resource', kind: 'transport-budget', owner: 'Worker prompt evidence view',
+    rationale: 'Keep one execution detail answer small beside a maximal transcript under the relay\'s 1 MiB answer cap.',
+    wayOut: 'Read the composition list on its own; never raise this to make one detail carry more evidence.',
+  },
   'src/task-store.mjs::CLAIM_CANDIDATE_BATCH': {
     class: 'physical-resource', kind: 'query-page-size', owner: 'Worker Task ledger',
     rationale: 'Bound each page of claim candidates in memory while scanning past full profile buckets.',
@@ -248,6 +273,31 @@ export const CLASSIFIED = {
     owner: 'On-demand behavioral evaluation provider request (src/behavioral-eval.mjs)',
     rationale: 'One scenario asks for one first move, so a 4096-token ceiling is enough for a routing call, a question or a finish summary while keeping an accidental live run bounded. The CLI caps it again at the model catalog ceiling.',
     wayOut: 'Pass --max-output-tokens for a reviewed larger ceiling, or probe the provider outside this lane; a truncated answer is reported unmeasured rather than read as a behavior change.',
+  },
+  'src/execution-health-view.mjs::MAX_HEALTH_CANDIDATES': {
+    class: 'physical-resource', kind: 'projection-budget', owner: 'Task detail execution-health projection (read-only, src/execution-health-view.mjs)',
+    rationale: 'The health half of one authorized Task detail read carries at most this many repetition candidates. The total travels beside the list, so a bounded projection never reads as the whole evidence, and the same cap is re-checked by the relay before it forwards the field.',
+    wayOut: 'Open the local execution-health diagnostic over the worker store for the complete candidate list; the Task detail is a summary, not the ledger of candidates.',
+  },
+  'src/execution-health-view.mjs::MAX_HEALTH_PENDING': {
+    class: 'physical-resource', kind: 'projection-budget', owner: 'Task detail execution-health projection (read-only, src/execution-health-view.mjs)',
+    rationale: 'Bound the pending calls one execution projection carries. A pending call is a diagnostic observation with a tool name and a measured wait, never a command or output, and the total is forwarded so a capped list is visible as capped.',
+    wayOut: 'Read the retained transcript for every call; the health projection intentionally carries only the newest pending calls.',
+  },
+  'src/execution-health-view.mjs::MAX_HEALTH_FINDINGS': {
+    class: 'physical-resource', kind: 'projection-budget', owner: 'Task detail execution-health projection (read-only, src/execution-health-view.mjs)',
+    rationale: 'Bound the timing findings one execution projection carries; each is a kind and its threshold, so a long execution cannot grow the detail without limit. The total travels beside the list.',
+    wayOut: 'Run the execution-timing diagnostic over the worker store for the complete finding list; the pane states when it shows only the newest.',
+  },
+  'src/execution-health-view.mjs::MAX_HEALTH_TOOL_NAME': {
+    class: 'physical-resource', kind: 'one-line-display-budget', owner: 'Task detail execution-health projection (read-only, src/execution-health-view.mjs)',
+    rationale: 'A tool name is the only free-form string in the projection and it names the row a reader already sees in the transcript. It is clipped here and re-bounded by the relay, so a tool cannot use its name to grow the detail or write a second line into it.',
+    wayOut: 'Read the call’s transcript row for its own name and arguments; the health projection keeps the evidence line short.',
+  },
+  'src/execution-health-view.mjs::MAX_HEALTH_TIMESTAMP': {
+    class: 'external-fact', kind: 'wire-bound', owner: 'Task detail execution-health projection (read-only, src/execution-health-view.mjs)',
+    rationale: 'The largest instant an ECMAScript Date can represent. The workspace draws a retained timestamp through toISOString(), which throws outside it, so the projection refuses such a value and the relay checks the same bound before the browser sees it. It is a fact about the language’s date range, not a judgment about an execution.',
+    wayOut: 'Read the retained entry pointer instead of the instant; an unnamed time is drawn as unknown, never clamped to a nearby date.',
   },
 };
 

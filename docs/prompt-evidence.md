@@ -2,8 +2,8 @@
 
 This page owns the prepared-request half of [#90](https://github.com/lanquarden/manolo/issues/90) and the two facts that
 close it to the provider: what a model request was composed of, what budget it was prepared under, whether the request
-was refused before a provider was asked, and whether it entered one. It stores digests, six budget numbers and attempt
-facts, never prompt text. The authorized view ([#104](https://github.com/lanquarden/manolo/issues/104)), the offline
+was refused before a provider was asked, and whether it entered one. It stores digests, budget estimates and attempt
+facts, never prompt text. The authorized view ([#104](https://github.com/lanquarden/manolo/issues/104)) is described below. The offline
 per-layer budget report ([prompt budget](../src/prompt-budget.mjs)), [host replay](../fixtures/host-replay/README.md) and
 [behavioural evaluation](behavioral-evaluation.md) are separate slices and are not claimed here.
 
@@ -18,6 +18,8 @@ per-layer budget report ([prompt budget](../src/prompt-budget.mjs)), [host repla
 | The cut's own refusal mark, asked rather than re-decided | [`src/conversation-context-extension.mjs`](../src/conversation-context-extension.mjs) |
 | Behaviour tests over a real Harness and synthetic providers | [`test/prompt-evidence.test.mjs`](../test/prompt-evidence.test.mjs) |
 | The fail-closed hand-off, driven with a synthetic hook API, transport and provider entry | [`test/prompt-evidence.test.mjs`](../test/prompt-evidence.test.mjs) |
+| The authorized, redacted execution view: matching, layers, diffs, pins, attempt readings and the budget allowlist | [`src/prompt-evidence-view.mjs`](../src/prompt-evidence-view.mjs) |
+| The view over a real worker: bearer auth, owner isolation, legacy, and a real Task and Conversation turn | [`test/prompt-evidence-view.test.mjs`](../test/prompt-evidence-view.test.mjs) |
 
 The bounds are named in the [limit inventory](../scripts/limit-inventory.data.mjs) as classified limits: eight
 compositions and thirty-two links per Conversation, eight attempts per generation.
@@ -150,3 +152,66 @@ provider that was never asked: only `refused` says a provider was not asked. `di
 normal, honest record of an attempt whose terminal outcome belongs to the turn's own execution, not to this evidence. A
 link with no `budget` was prepared without a derivable budget, which is not the same as a budget of zero: the trim target
 is read as unmeasured, and `history` is never inferred from its absence.
+
+### The authorized view (#104)
+
+A detail surface reads one execution's evidence as an `evidence` field on the read it already makes — the Task execution
+detail (`GET /v1/tasks/:id?details=1`, and the Task detail itself) and a Conversation turn's own detail
+(`GET /api/turns/:id?evidence=1` → `GET /v1/turns/:id?evidence=1`). Ordinary polls omit it. There is no second transcript store and no separate route, and the authorization is the existing
+one: the relay asserts the owner, the worker derives that owner's scope, and the evidence is read through
+[`src/prompt-evidence-view.mjs`](../src/prompt-evidence-view.mjs) only after the Task or turn was authorized.
+
+The projection is strict about *which* requests it shows. A link is included only when the run it was prepared in carried a
+placed submission this execution names — for a Task, the submissions proven to belong to the execution the ledger is
+driving: the one Pi admitted for it, the ledger's own fence for the same execution, and the ones its execution record
+retained as superseded inside that same execution (below); for a turn, the submission the turn was admitted under — so
+another run of the same conversation, another turn, another owner's Task, a room's other principals and the shared Board
+are excluded by construction. The Task binding is checked rather than assumed: the retained execution must name the Task's
+own immutable conversation and the current `execution_id`, or the reading is `not_current`. The same binding gates the other
+three views of that one execution read - the transcript, its health projection and a transcript image - so a retained
+`TaskExecution` document that does not name the bound session and the execution the ledger is driving publishes none of
+them. A document with no matching link
+is `not_recorded`, and on a terminal execution that reading is also marked `legacy`: an execution from before this evidence
+existed and one whose document rolled out of its bound read the same way, and neither is an empty list that a surface could
+show as "there was nothing to send".
+
+A correction or a continuation is still the same execution. A corrective turn, the continuation of a blocked execution and a
+child-outcome wake each replace that execution's `submissionId` while keeping its `execution_id`, and the requests the run
+really made would otherwise lose their link the moment the run was corrected — the evidence document still holds them, and
+the detail would show only the newest turn. So the commit that replaces the identity also appends the identity it replaces to
+a bounded `evidenceSubmissions` list on the execution's own record, and the Task read treats those as submissions this
+execution proves. Three limits are the contract rather than a validation:
+
+- **Only this execution's history.** The list is written from the identity the record already carried — never from a request,
+a turn or a link — and it carries the `execution_id` it belongs to. A list that does not name the exact execution the ledger
+is driving is a previous execution's proof and is ignored, and the admission is still authorized by the current submission
+and the ledger's fence alone; retaining a prior identity only adds evidence the execution already made, never access.
+- **Bounded by the evidence document.** The list keeps the most recent `links` submissions (thirty-two, `PROMPT_EVIDENCE_BOUNDS`)
+because a request older than that capacity has no link left to show: it adds no bound of its own to the inventory.
+- **Never on the wire.** The retained identities live on the durable execution record, which no route projects; the evidence
+document still carries no submission id, and neither does the detail that renders it. A cleared fence (the admission window
+before a replacement is placed) and a worker restart both leave the list readable, so a Task does not appear to have never
+asked for the work it was corrected on.
+
+`requests` is one entry per model request (oldest first, bounded by the same thirty-two-link bound), each carrying its
+composition, the model pin it was prepared under, `status: 'prepared'`, `reading`/`attempts` over the closed vocabulary
+`dispatched`, `refused` and `unknown` (absence is `unknown`, never a pass), and — when it differs from the request before it
+in this execution — a `diff`. The transition belongs to the request and not to the composition: a sequence A → B → A is
+three requests and two transitions, and deduplicating compositions would lose the return to A. `compositions` holds one
+entry per distinct composition this execution used (at most eight) with the prompt and tool fingerprints, the base-layer
+digest and the per-section and per-declaration digests, and no timestamp of its own: the durable record's `at` is
+conversation-wide, and the only clock on the wire is the request's. Every field is picked explicitly and clipped, a
+model-pin string carrying control characters or a bidi override is dropped rather than rendered, the whole document is
+bounded at 64 KiB on both sides of the wire, and the relay re-runs the same `boundedPromptEvidence` allowlist on what the
+worker sent — beside a transcript that may already use most of its 1 MiB answer cap.
+
+The runtime budget (#90's producer) is carried per request as `requests[i].budget` and is projected through that same
+allowlist, including a re-check of its own arithmetic (`usable = window - reserve`, `fixed = instructions + tools`,
+`history = usable - fixed`); a negative `history` is an overrun and is forwarded as one. A request with no budget is
+unmeasured, never zero. Which trim policy a conversation reports is the producer's reading of the live installation — a
+conversation the cut owns reports `context-cut`, including an eligible room, and one it does not own reports Pi's own
+compaction target — and this view never re-derives it from the model, the audience or the conversation kind.
+
+Quick branches are not claimed here: [#102](https://github.com/lanquarden/manolo/issues/102) has not shipped, so a
+Conversation turn is a turn and not a fork with an execution of its own. When it lands, a branch's execution document
+names its own submission and reuses this document unchanged.

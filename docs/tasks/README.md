@@ -37,7 +37,13 @@ conversation and is recorded in the worker's SQLite ledger.
   revision, the catalog revision a create requested when it recorded one, and
   the pinned profile and model. Choose **Execution → Details** for retained
   messages and tool calls, including across resumes and model-context
-  compaction.
+  compaction, and for the read-only health line: history completeness, last
+  progress, model requests, tools, pending calls, a repetition streak and any
+  timing finding over that same authorized read. It is a diagnostic, so it
+  offers no wake, cancellation, hold or recovery control, and it says when the
+  evidence is partial or unavailable rather than drawing "healthy".
+  Open **Evidence** to inspect retained prompt and tool fingerprints, model
+  request budgets and dispatch attempts without revealing prompt text.
 - A Task that is eligible but not being admitted says why, and what releases
   it: the worker's execution slots in use against the bound, or the model
   profile bucket it is short of, or the time of its next admission attempt.
@@ -149,6 +155,7 @@ shipped tool in the Orchestrator row below has its own named behavior test in th
 | Blueprint bundles, snapshot pinning, profiles, finish gate, Task worktrees | [`src/work-blueprints.mjs`](../../src/work-blueprints.mjs), [`src/task-tools.mjs`](../../src/task-tools.mjs), [`src/task-git.mjs`](../../src/task-git.mjs), [design](blueprints.md) | [`test/blueprint-bundles.test.mjs`](../../test/blueprint-bundles.test.mjs), [`test/task-git.test.mjs`](../../test/task-git.test.mjs), [`test/two-worker-blueprint-catalog.test.mjs`](../../test/two-worker-blueprint-catalog.test.mjs) |
 | GitHub operating policy and structured handoff validation | [`src/github-policy.mjs`](../../src/github-policy.mjs), [policy](github-policy.md) | [`test/github-policy.test.mjs`](../../test/github-policy.test.mjs) |
 | Tasks view: active tree, history filters, detail, chat notices, the Activity feed, and one direct link per detail | [`web/features/tasks/tasks-panel.tsx`](../../web/features/tasks/tasks-panel.tsx), [`web/components/chat.tsx`](../../web/components/chat.tsx), [`web/app/task-target.ts`](../../web/app/task-target.ts) | [`test/tasks-hierarchy-browser.test.mjs`](../../test/tasks-hierarchy-browser.test.mjs), [`test/tasks-hierarchy-projection.test.mjs`](../../test/tasks-hierarchy-projection.test.mjs), [`test/next-workspace.test.mjs`](../../test/next-workspace.test.mjs) |
+| The Execution pane's read-only health detail: history completeness, last progress, model requests, tools, pending calls, repetition streak and timing findings from the same authorized execution read, with a bounded allowlist and no control | [`src/execution-health.mjs`](../../src/execution-health.mjs), [`src/execution-health-view.mjs`](../../src/execution-health-view.mjs), [`src/relay.mjs`](../../src/relay.mjs), [`web/features/tasks/execution-health.tsx`](../../web/features/tasks/execution-health.tsx), [what it reads](../execution-health.md#the-task-details-health-projection) | [`test/execution-health-view.test.mjs`](../../test/execution-health-view.test.mjs), [`test/execution-health-relay.test.mjs`](../../test/execution-health-relay.test.mjs), [`test/task-execution-read-binding.test.mjs`](../../test/task-execution-read-binding.test.mjs), [`test/task-execution-health-browser.test.mjs`](../../test/task-execution-health-browser.test.mjs) |
 | A retained tool refusal in the Task detail's Execution pane: its code, rule, measured values and typed moves as text, and nothing that is not exactly one contract | [`src/refusals.mjs`](../../src/refusals.mjs), [`src/tool-transcript.mjs`](../../src/tool-transcript.mjs), [`src/relay.mjs`](../../src/relay.mjs), [`web/lib/refusal.ts`](../../web/lib/refusal.ts), [what an owner reads](tools.md#a-refusal-an-owner-can-read) | [`test/refusal-detail.test.mjs`](../../test/refusal-detail.test.mjs), [`test/task-refusal-browser.test.mjs`](../../test/task-refusal-browser.test.mjs) |
 | Inbox Markdown bodies, image references, and the scoped read | [`src/inbox-body.mjs`](../../src/inbox-body.mjs), [`web/features/inbox/inbox-body.tsx`](../../web/features/inbox/inbox-body.tsx), [authoring](tools.md#write-an-inbox-item) | [`test/inbox-body.test.mjs`](../../test/inbox-body.test.mjs), [`test/inbox-body-relay.test.mjs`](../../test/inbox-body-relay.test.mjs) |
 | Quota circuit breaker: a profile in cooldown is skipped at admission, one probe at expiry, clamped on write and on read, and counted from the ledger | [`src/profile-health.mjs`](../../src/profile-health.mjs), [`src/model-retry.mjs`](../../src/model-retry.mjs), [the breaker](#a-profile-that-is-cooling-is-skipped-not-retried) | [`test/task-profile-cooldown.test.mjs`](../../test/task-profile-cooldown.test.mjs), [`test/model-retry.test.mjs`](../../test/model-retry.test.mjs) |
@@ -557,8 +564,8 @@ Not implemented in this slice, and not implied by the UI:
   sandbox and can use the pod's binaries and credentials.
 - Execution-health recovery (#96). The shipped [repetition and timing diagnostics](../execution-health.md) are read-only:
 they report an observed streak, a measured slow request, a pending tool or a long whole turn, and send no wake, cancellation,
-hold or retry. There is no automatic stall detector, no hold state and no recovery ladder in this slice; neither diagnostic
-reads a lease.
+hold or retry. The Task detail renders the supported half of that evidence. There is no automatic stall detector, no hold
+state, no failure class and no recovery ladder in this slice; neither diagnostic reads a lease.
 
 ## Checked models
 

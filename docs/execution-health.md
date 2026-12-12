@@ -3,8 +3,8 @@
 This page owns two read-only slices of [#96](https://github.com/lanquarden/manolo/issues/96): a **repetition**
 diagnostic over the Pi operations and outcomes a worker already retained, and a **timing** diagnostic over the durations Pi
 itself measured. Neither sends anything, cancels anything, holds anything or changes any admission, inference, dispatch or
-capacity behaviour. The stall detector's recovery ladder, holds and classifier precedence are separate slices and are not
-claimed here.
+capacity behaviour. The same projection is the health half of the Task detail's authorized execution read (#104). The stall
+detector's recovery ladder, holds and classifier precedence are separate slices and are not claimed here.
 
 - [Repetition](#what-it-reads-and-what-that-evidence-is) reports one candidate when one execution repeats the same
   normalized operation and outcome consecutively.
@@ -19,11 +19,15 @@ claimed here.
 | Repetition detector, normalization and candidate identity | [`src/execution-health.mjs`](../src/execution-health.mjs) |
 | Timing projection, clocks and findings | [`src/execution-health.mjs`](../src/execution-health.mjs) |
 | Read-only local diagnostic and replay command | [`scripts/execution-health.mjs`](../scripts/execution-health.mjs) |
+| The bounded projection the Task detail renders | [`src/execution-health-view.mjs`](../src/execution-health-view.mjs) |
+| The Task detail's own health panel | [`web/features/tasks/execution-health.tsx`](../web/features/tasks/execution-health.tsx) |
 | Repetition behaviour tests over real retained Pi entries | [`test/execution-health.test.mjs`](../test/execution-health.test.mjs) |
 | Timing behaviour tests over synthetic shapes and a real retained store | [`test/execution-timing.test.mjs`](../test/execution-timing.test.mjs) |
+| Projection, page and raw-content tests over real retained entries | [`test/execution-health-view.test.mjs`](../test/execution-health-view.test.mjs) |
 
 The thresholds are named in the [limit inventory](../scripts/limit-inventory.mjs) as explicit, classified bounds. There is
-no worker wiring, no route, no migration and no state file.
+no separate route, migration or state file: the Task detail already holds the owner-authorized execution read, and the
+health projection is computed over the same retained page.
 
 ## What it reads, and what that evidence is
 
@@ -251,6 +255,45 @@ source: Pi Durable store (read-only)
 A candidate is an observed repetition. It was not sent, it cancelled nothing and it holds no slot.
 ```
 
+## The Task detail's health projection
+
+The Task detail's Execution pane already reads one owner-authorized execution through `GET /api/tasks/{id}?details=1`.
+That read now also projects the retained page through [`src/execution-health-view.mjs`](../src/execution-health-view.mjs),
+so #104's health drill-down needs no second transcript, route or store scan. The list route does not compute health.
+
+The projection is deliberately narrower than the diagnostic reports:
+
+- **Scoped.** It runs on the conversation the Task's own admission recorded, and the ledger has to agree before the page is
+  read at all: the retained execution must name the Task's immutable bound session and the execution the ledger is driving,
+  or the read is refused (`not_current` beside it, `unavailable` for the health half) instead of projecting a previous
+  execution's retention. An entry whose `conversationId` is a different conversation is excluded from detection and from the
+  transcript rows projected beside it - a fork or a wiring mistake cannot lend its tool name, its arguments, its wait or its
+  hung finding to this execution - and the read is marked partial with `foreign-execution` rather than reading as a complete
+  history.
+- **Bounded.** The detail page is 200 retained entries; when `page.next` exists, the history is incomplete with
+  `page-truncated`. Candidates, pending calls and findings are each capped (5), and the total travels beside the list.
+- **Allowlisted.** No arguments, result text, diagnostics, paths, prompts or conversation ID cross the wire. A candidate
+  carries its tool name, outcome status, streak, threshold and two retained entry IDs; a pending call carries its tool and
+  measured wait; an incomplete history carries codes (`declared-partial`, `missing-results`, `orphan-results`,
+  `unreadable`, `page-truncated`, `foreign-execution`), not prose. The tool name is the one free-form string, so it goes
+  through the worker's own secret redactor before it is bounded - the same redactor the transcript row beside it uses, so a
+  name the transcript hides cannot survive in the panel drawn next to it.
+- **Read-only.** The pane renders facts only: no control, no wake, cancellation, hold, retry or new slot.
+- **Honest about absence.** A worker that predates the field, or a relay that drops a projection that does not validate,
+  leaves `health` absent; the worker's own projection failure is `unavailable`. Neither is drawn as "no finding". A turn
+  whose own `pi.user` message is not on the page - a long turn truncated at the page bound is the usual way - is
+  `open: null`, drawn as an unknown state together with an unmeasured length, never as a closed turn. A retained instant
+  outside what a `Date` can represent is unknown too, rather than a value the pane's own formatter throws on. A normal
+  execution with no crossing says "No repetition candidate observed over this evidence. That is not proof of health."
+
+The relay validates and re-bounds the field before forwarding it; a malformed health projection is dropped while the
+transcript it rode in on still answers. The relay applies the same instant bound the projection does, so a worker that
+predates it cannot hand the browser a timestamp its own renderer fails on. The pane states only the supported evidence:
+health, history, last progress, model requests, tools, pending calls, repetition streak and timing findings. Failure class,
+holds and permitted recovery actions are not produced by this slice and the pane says so instead of inventing them. The
+browser path is covered by [`test/task-execution-health-browser.test.mjs`](../test/task-execution-health-browser.test.mjs),
+the relay's gate by [`test/execution-health-relay.test.mjs`](../test/execution-health-relay.test.mjs).
+
 ## Candidate and delivered
 
 | Claim | Status |
@@ -263,7 +306,9 @@ A candidate is an observed repetition. It was not sent, it cancelled nothing and
 | A wake, notice, Inbox item or message | **Not delivered.** There is no sender in either slice |
 | Cancellation, a Task hold, a retry or a new execution slot | **Not delivered.** Both diagnostics have no side effects |
 | A lease input, a lease clock or a lease-driven duplicate | **None.** Neither report reads a lease |
-| Task health, last progress, attempts, failure class or permitted recovery actions (#104) | **Not delivered here** |
+| Task health, history, last progress, model requests, tools, pending calls, repetition streak and timing findings (#104) | **Delivered** as the Task detail's bounded health projection over the supported evidence |
+| Failure class, holds and permitted recovery actions (#104) | **Not delivered.** The diagnostic produces no hold, no failure class and no recovery move, and the pane says so |
+| An attempt count, a lease input, a Board hold or a Board disclosure on the health read | **None.** The projection carries the streak's identical attempts and no lease, Board or slot fact |
 | A change to slot, inference, admission or dispatch behaviour | **None** |
 
 A candidate or a finding is a diagnostic observation. It is not consent, not a decision and not an instruction to stop
@@ -312,7 +357,11 @@ report cannot be silenced by passing a different number.
 ```sh
 node --test --test-force-exit test/execution-health.test.mjs
 node --test --test-force-exit test/execution-timing.test.mjs
+node --test --test-force-exit test/execution-health-view.test.mjs
+node --test --test-force-exit test/task-execution-read-binding.test.mjs
 node --test --test-force-exit test/limit-inventory.test.mjs
+# browser path, against a built export
+MANOLO_NEXT_WORKSPACE_DIR=web/out node --test --test-force-exit test/task-execution-health-browser.test.mjs
 ```
 
 The repetition tests drive a real Pi Durable Harness on a real SQLite store and then read it back through this diagnostic.
@@ -325,6 +374,17 @@ and result content (no operation, no empty outcome, no complete streak), duplica
 not parse an unrelated corrupt entry or conversation, the `locked` and `schema` source errors, the bounded busy wait, and the
 absence of paths and parser snippets from errors and reports. They also assert that the JSON and text reports carry no
 argument or result text and that a second read-only pass leaves the store and its directory unchanged.
+
+The view tests gate the detail projection: a real Harness's three identical failures become one candidate over the same
+descending page the Task detail reads; a truncated page and a foreign-conversation entry are labelled incomplete rather than
+dropped or merged; a pending call is unknown without an observation time and hung only against an explicit one; an empty page
+is `unavailable`; a malformed record is incomplete; the candidate cap travels with its total; and no argument, result text,
+input, path or conversation ID crosses the projection. The binding tests drive the actual Task module over a real ledger and
+an in-memory Harness shape: a retained execution that names another conversation, or another execution, publishes no
+transcript, no health projection, no image and no evidence, and the conversation is never opened; a bound page keeps its own
+rows while a foreign entry is excluded from both the transcript and the detection and the read is marked partial. The browser test opens the built workspace against the real relay and
+asserts the supported evidence is text with no control, an `unavailable` projection says so, a malformed one is absent, and
+the same read without the owner's session is a 401 carrying none of it.
 
 The timing tests gate: two parallel 600 s tools reported as 1,200 s of runtime, 601 s of wall time and 599 s of overlap while
 inference stays at 8 s; a request one millisecond below the inference bound not firing and the exact bound firing once; a

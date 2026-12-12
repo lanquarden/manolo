@@ -16,9 +16,12 @@ import {
 } from './task-steer.mjs';
 import { generationRetry, liveStream, toolActivity } from './live-tool-activity.mjs';
 import { conversationTranscript, validToolImage } from './tool-transcript.mjs';
+import { executionHealthView, EXECUTION_HEALTH_VIEW_SCHEMA, foreignExecutionEntry } from './execution-health-view.mjs';
 import { refusal, refusalError, refusalResult } from './refusals.mjs';
 import { conversationUsage, modelLabel } from './model-usage.mjs';
 import { placedUserInput } from './run-inputs.mjs';
+import { PROMPT_EVIDENCE_BOUNDS, PromptEvidence } from './prompt-evidence.mjs';
+import { PROMPT_EVIDENCE_VIEW_REASON, promptEvidenceUnavailable, promptEvidenceView } from './prompt-evidence-view.mjs';
 import { bindMemini, markMeminiTaskInput, MEMINI_EXTENSION } from './memini.mjs';
 import { SHELL_GUIDANCE } from './rtk-rewrite.mjs';
 import { BLUEPRINT_ID, blueprintSnapshot, sealBlueprintSnapshot, verifyBlueprintSnapshot, verifyProfileSnapshot } from './work-blueprints.mjs';
@@ -168,6 +171,51 @@ export const childWaitKey = ({ taskId, executionId, submissionId, callId }) =>
 // A session id is as opaque as a submission id, and the ledger normalises both to text. Every comparison here uses the same
 // form, so a numeric Pi id names the session the ledger recorded as `12`.
 const sessionIdentity = submissionIdentity;
+
+// The submissions this execution has already run under. A corrective turn, a continuation of a blocked execution and a
+// child-outcome wake each replace the execution's own `submissionId` in the same execution, and the requests the run really
+// made would otherwise lose their link the moment the run was corrected: the evidence document still holds those links, and
+// this list is the execution's own proof that the run they name was this execution's. It is written only from the identity
+// the record already carried - never from a request, a turn or another execution - its `executionId` is what makes a list
+// from a previous execution unusable, and it is bounded by the evidence document's own link capacity because an older
+// request has no link left to show. `supersededSubmission` is called in the same commit that replaces the identity, so the
+// two can never disagree.
+function supersededSubmission(execution, replaced) {
+  const id = submissionIdentity(replaced);
+  if (id === undefined) return;
+  const kept = execution.evidenceSubmissions?.executionId === execution.executionId
+    && Array.isArray(execution.evidenceSubmissions.submissions) ? execution.evidenceSubmissions.submissions : [];
+  const submissions = [...kept.filter(value => value !== id), id].slice(-PROMPT_EVIDENCE_BOUNDS.links);
+  execution.evidenceSubmissions = { executionId: execution.executionId, submissions };
+}
+
+// The prior submissions this execution's own record proves, for the authorized evidence view only. The list is read only
+// when it names the exact execution this record holds and the ledger is driving that same execution; a record whose
+// `executionId` moved on is a previous execution's list and is not carried forward. It is also the one place a superseded
+// identity survives a cleared ledger fence and a restart, which is why it lives on the durable execution record.
+function supersededSubmissions(execution, row) {
+  const kept = execution?.evidenceSubmissions;
+  if (!kept || execution.executionId === undefined || kept.executionId !== execution.executionId) return [];
+  if (row?.execution_id !== execution.executionId) return [];
+  return Array.isArray(kept.submissions) ? kept.submissions.filter(value => submissionIdentity(value) !== undefined) : [];
+}
+
+// The binding every authorized execution read shares (#104): the transcript, its health projection, the prompt evidence and
+// a transcript image are one read of the same execution, so they cannot each decide for themselves whose retention they may
+// show. A TaskExecution document is retained by Pi, not by the ledger, so the document alone does not authorize a read: a
+// stale one from a previous execution, or one whose conversation is not the session this Task was bound to, would publish
+// somebody else's transcript, tool rows and health. The Task's own row names both - the immutable session the Task was bound
+// to, and the execution the ledger is driving - and the document has to carry and agree with each. A row or execution that
+// lacks either bound identity (a Task created before the column, a claim that crashed before binding, or an unkeyed document)
+// authorizes no conversation at all, which is the same `not_current` reading the evidence view already gives it.
+function boundToLedger(execution, row) {
+  if (!row || !execution) return false;
+  const boundSession = sessionIdentity(row.task_session_id);
+  if (boundSession === undefined || boundSession !== sessionIdentity(execution.conversationId)) return false;
+  const boundExecution = sessionIdentity(row.execution_id);
+  if (boundExecution === undefined || boundExecution !== sessionIdentity(execution.executionId)) return false;
+  return true;
+}
 
 // `store` is the ledger (this module never opens one itself), `scopeOfTurn` resolves a turn the pod holds to the owner and
 // scope a Task belongs to, and `scopeOfOwner` derives the same scope from an owner a browser route asserted. Both are
@@ -2081,6 +2129,7 @@ export function installTasks(registry, {
         });
         await configure(tx, before.conversationId, { compaction: null });
         execution.correctives = 1;
+        supersededSubmission(execution, execution.submissionId);
         execution.submissionId = id;
         execution.run = next;
         execution.state = 'running';
@@ -2201,6 +2250,7 @@ export function installTasks(registry, {
         if (memini?.enabled && itemId && note) await markMeminiTaskInput(tx, submissionId, record.conversationId);
         await configure(tx, record.conversationId, { compaction: null });
         record.continuations = next;
+        supersededSubmission(record, record.submissionId);
         record.submissionId = submissionId;
         record.run = nextRun;
         record.state = 'running';
@@ -2699,6 +2749,10 @@ export function installTasks(registry, {
       await configure(tx, conversationId, { compaction: null });
       delete execution.itemId;
       delete execution.result;
+      // A new execution's evidence is its own: a list written by the execution this one replaces is dropped with the
+      // identity it retained, so nothing proven about another execution is ever read back for this one. A restart of the
+      // same execution (after a submission that Pi never placed) keeps it, because that execution is still the same one.
+      if (execution.executionId !== executionId) delete execution.evidenceSubmissions;
       Object.assign(execution, {
         taskId: task.id, executionId, conversationId, submissionId: admitted, state: 'running', run: 1,
         title: boundedPlain(redact(task.title), MAX_TITLE), input: text,
@@ -2968,6 +3022,7 @@ export function installTasks(registry, {
       await configure(tx, conversationId, { compaction: null });
       // The run `wakeSeq` and the new submission are committed with Pi's admission, so the two facts a retry needs - "this
       // wake was admitted" and "under this submission" - can never disagree.
+      supersededSubmission(execution, execution.submissionId);
       Object.assign(execution, {
         taskId, executionId, conversationId, submissionId: admitted, state: 'running', wakeSeq: seq,
         run: (execution.run ?? 1) + 1,
@@ -3270,6 +3325,9 @@ export function installTasks(registry, {
   async function transcript(taskId, { showLive = false } = {}) {
     const execution = await harness.snapshot(TaskExecution, taskId, context);
     if (!execution) return undefined;
+    // The short read is the same authorized execution read as the detail's: a stale execution document must not hand it the
+    // input, the result or the live stream of a conversation this Task is not bound to.
+    if (!boundToLedger(execution, store.task(taskId))) return undefined;
     // A generation Pi is retrying is neither a tool round nor an outcome, and a Task that shows only 'running' while it
     // backs off is exactly what a reader cannot tell from a hung one. So the retry Pi persisted is projected here too,
     // with the reason classified the same way the retry decision was, and the deadline it will try again at.
@@ -3303,20 +3361,85 @@ export function installTasks(registry, {
 
   async function detailedTranscript(taskId) {
     const execution = await harness.snapshot(TaskExecution, taskId, context);
-    const conversation = execution?.conversationId && await harness.conversation(execution.conversationId, context);
+    // The binding is checked before the conversation is opened, not after: a stale execution document must not read a page
+    // at all, and the health projection beside the transcript must not be computed from it. The evidence read of the same
+    // detail names the reason (`not_current`); here there is simply no row to publish, and the health half is `unavailable`
+    // rather than a complete-looking history of somebody else's retention.
+    if (!execution || !boundToLedger(execution, store.task(taskId))) {
+      return { entries: [], truncated: false, health: { schema: EXECUTION_HEALTH_VIEW_SCHEMA, status: 'unavailable' } };
+    }
+    const conversation = execution.conversationId && await harness.conversation(execution.conversationId, context);
     if (!conversation) return { entries: [], truncated: false };
     // One conversation belongs to one execution, including its corrective and continuation submissions.
     const [page, agent] = await Promise.all([
       conversation.entries({ order: 'descending' }, 200, undefined, context), conversation.agent(context),
     ]);
+    // Only the rows this conversation retained. Pi hands the page back for one conversation, but an entry that names a
+    // different one is not this execution's row: the health projection already excludes it from detection, and the
+    // transcript beside it must not publish its tool name, arguments or result either. The dropped row is stated as a
+    // partial read instead of silently vanishing, so a page without a foreign entry still reads as the whole page.
+    const retained = page.items.filter(entry => !foreignExecutionEntry(entry, conversation.id));
+    const foreignEntries = retained.length !== page.items.length;
     const metrics = await conversationUsage(harness, conversation, models, agent.model, context);
-    return { ...conversationTranscript(page, redact), ...metrics,
+    // #104 adds the health half of this same authorized read. It is a pure projection of the page above - no second store
+    // read, no route, no scan on the Task list - and it is strictly this execution's conversation. A projection failure is
+    // reported as `unavailable` instead of taking the transcript down: the health detail is advisory, the transcript is not.
+    let health;
+    try {
+      health = executionHealthView({
+        conversationId: conversation.id, entries: page.items, truncated: Boolean(page.next), asOf: Date.now(),
+        // The same redactor the transcript rows beside it use: the projection's tool names are the one free-form field that
+        // crosses, and a secret the transcript hides must not reappear in the health panel.
+        redact,
+      });
+    } catch {
+      health = { schema: EXECUTION_HEALTH_VIEW_SCHEMA, status: 'unavailable' };
+    }
+    const transcript = conversationTranscript({ ...page, items: retained }, redact);
+    return { ...transcript, truncated: transcript.truncated || foreignEntries, ...metrics, health,
       ...(agent.model && { model: redact(modelLabel(agent.model)), thinkingLevel: agent.thinkingLevel }) };
+  }
+
+  // The execution's own prompt evidence, projected for the authorized owner detail (#104). It is scoped to the submissions
+  // this execution proves: the one it runs under now, the ledger's own fence for the same execution, and the ones its record
+  // retained as superseded inside this same execution. A run of the same conversation that this Task did not make - a run
+  // admitted under another execution, another Task's conversation, a turn of the owner's chat - carries none of those and is
+  // not shown. Every failure is an explicit reading (no execution yet, no submission recorded, nothing retained, unreadable),
+  // never an empty list, so a detail can say why it has no composition instead of implying there was nothing to send.
+  async function promptEvidence(taskId) {
+    let execution;
+    try { execution = await harness.snapshot(TaskExecution, taskId, context); }
+    catch { return promptEvidenceUnavailable(PROMPT_EVIDENCE_VIEW_REASON.unreadable); }
+    if (!execution?.conversationId) return promptEvidenceUnavailable(PROMPT_EVIDENCE_VIEW_REASON.noExecution);
+    const row = store.task(taskId);
+    // The binding is the ledger's, not a guess from the IDs in the request: the Task's own immutable conversation and the
+    // execution the ledger is driving have to be the ones the retained execution names. A stale TaskExecution document
+    // from a previous execution, or one for another Task's conversation, is `not_current` rather than somebody else's
+    // compositions. The ledger row is read by the same route that already authorized this Task against the owner's scope.
+    if (!boundToLedger(execution, row)) return promptEvidenceUnavailable(PROMPT_EVIDENCE_VIEW_REASON.notCurrent);
+    // Every submission proven to belong to *this* execution: the one Pi admitted for it, the ledger's own fence for the same
+    // execution when a transition has already moved one of them, and the identities its own record retained when a
+    // corrective, a continuation or a wake replaced the current one inside this same execution. Neither is derived from the
+    // request, and a submission the ledger has not recorded for this execution is simply not here. Retaining the superseded
+    // ones is what keeps a corrected or continued run readable: the evidence document still holds those requests, and hiding
+    // them behind the newest submission would make an execution look like it never asked for the work it was corrected on.
+    const submissions = [...new Set([execution.submissionId, row.admitted_submission_id, ...supersededSubmissions(execution, row)]
+      .map(value => submissionIdentity(value))
+      .filter(value => value !== undefined))];
+    if (submissions.length === 0) return promptEvidenceUnavailable(PROMPT_EVIDENCE_VIEW_REASON.noSubmission);
+    let doc;
+    try { doc = await harness.snapshot(PromptEvidence, execution.conversationId, context); }
+    catch { return promptEvidenceUnavailable(PROMPT_EVIDENCE_VIEW_REASON.unreadable); }
+    // A settled execution that retained nothing is the legacy/eviction reading, not an execution that has not asked yet.
+    return promptEvidenceView({ doc, submissions, legacy: TERMINAL_TASK.has(execution.state) });
   }
 
   async function transcriptImage(taskId, entryId, index) {
     const execution = await harness.snapshot(TaskExecution, taskId, context);
     if (!execution?.conversationId) return undefined;
+    // The image is the same authorized execution read as the transcript row that links it, so the same ledger binding has
+    // to hold: an entry ID alone must not open an image out of a conversation this Task is not bound to.
+    if (!boundToLedger(execution, store.task(taskId))) return undefined;
     const entry = await harness.commit(tx => tx.entry(ToolResultEntry, entryId), context);
     if (entry?.conversationId !== execution.conversationId) return undefined;
     const block = entry.model?.[0]?.content?.[index];
@@ -3339,6 +3462,7 @@ export function installTasks(registry, {
     abort: abortTask,
     transcript,
     detailedTranscript,
+    promptEvidence,
     transcriptImage,
     // The submission a turn was admitted under, which is what the notice projection is keyed by. Read from Pi's own record:
     // a turn whose submission cannot be named leaves its notices owed rather than stamping a guess. Pi's own ids are opaque
