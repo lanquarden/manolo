@@ -62,7 +62,8 @@ The checks prove shape, not judgement. These hold by reasoning and review:
 
 1. Read the row above. Find the shipped claim you are about to change in [What ships](docs/tasks/README.md#what-ships).
 2. Change the behaviour and the test that asserts it in the same commit. A test that only names the symbol is not
-   evidence; the row links the test that reaches the implementation.
+   evidence; the row links the test that reaches the implementation, and a shipped tool names its
+   [behavior test](docs/tasks/tools.md#shipped-tool-coverage).
 3. Update the page in the same commit. If the change is a decision that has not shipped, write it as a design record and
    say which parts did ship - a design note must never read as the running system.
 4. Run `npm run check`. Fix every reported step; steps run independently, so one run shows all of them.
@@ -83,5 +84,6 @@ neighbours still make sense.
   pointer one line.
 
 `node scripts/check-docs.mjs` enforces all of it - reachability in both directions, link and heading targets, source line
-anchors, the word budget and the shipped-table evidence - and `scripts/check-docs.mjs` is the authority on the rules when
+anchors, the word budget, the shipped-table evidence and one named behavior test per shipped tool - and
+`scripts/check-docs.mjs` is the authority on the rules when
 this page and the checker disagree. The rules and their exclusions live in that file, not here.

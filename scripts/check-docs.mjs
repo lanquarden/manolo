@@ -20,6 +20,10 @@
 //     asserts it. A row needs at least one `test/**.test.mjs` link, and one of its tests must import - directly or through
 //     a `fixtures/` module - at least one of the row's implementation files. A browser test cannot import a compiled
 //     component, so naming the implementation file inside the test source counts as that weaker mapping.
+//   - The tool contract (`docs/tasks/tools.md`) marks each tool **Shipped** or **Proposed**. Every shipped tool also needs
+//     exactly one row in "Shipped tool coverage" that links a test file and names a test declared in that file. A tool
+//     without a row, a row for a tool the contract does not ship, a missing file, a missing or renamed test, and a cell
+//     that is only a filename are all failures: importing a module is not evidence that a named behavior ran.
 //
 // Usage: `node scripts/check-docs.mjs [--root <dir>]`. Exits 2 with one diagnostic per problem, 0 when clean.
 import { readdir, readFile, stat } from 'node:fs/promises';
@@ -35,6 +39,7 @@ export const RULES = {
   excluded: ['.agents', '.github', 'assets', 'deploy', 'examples', 'fixtures', 'node_modules', 'tools', 'web'],
   budget: { file: 'AGENTS.md', words: 1200 },
   coverage: { file: 'docs/tasks/README.md', heading: 'What ships' },
+  toolCoverage: { file: 'docs/tasks/tools.md', heading: 'Shipped tool coverage' },
 };
 
 const SKIP_DIRS = new Set(['.git', ...RULES.excluded]);
@@ -43,6 +48,7 @@ const HEADING = /^(#{1,6})\s+(.*)$/;
 const INLINE_LINK = /!?\[[^\]]*\]\(([^()\s]*(?:\([^()]*\)[^()\s]*)*)(?:\s+"[^"]*")?\)/g;
 const IMPORT = /(?:from\s+|import\s*\(\s*|import\s+)['"]([^'"]+)['"]/g;
 const TEST_PATH = /^test\/.*\.test\.mjs$/;
+const TEST_CALL = /(?:^|\n)[ \t]*test\(\s*/g; // `test.skip(` and `test.todo(` are not declarations of a test that runs.
 
 // GitHub's heading slug: lowercase, punctuation dropped, spaces to hyphens, repeats suffixed `-1`, `-2`. Only the forms
 // this repository writes are handled - a heading with an explicit `{#id}` is not used and would need its own rule.
@@ -115,6 +121,82 @@ export function headingsIn(text) {
     if (seen > 0) anchors.set(`${base}-${seen}`, 1);
   }
   return anchors;
+}
+
+// A JavaScript string literal at `start`, decoded far enough for a test title: quotes, the simple escapes, `\uXXXX` and
+// `\xXX`. Node's test names are single- or double-quoted in this repository; a template literal is accepted the same way.
+function readString(source, start) {
+  const quote = source[start];
+  if (quote !== "'" && quote !== '"' && quote !== '`') return null;
+  const simple = { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', v: '\v', 0: '\0' };
+  let value = '';
+  for (let index = start + 1; index < source.length; index += 1) {
+    const char = source[index];
+    if (char === quote) return { value, end: index + 1 };
+    if (char !== '\\') {
+      value += char;
+      continue;
+    }
+    const escape = source[index + 1];
+    index += 1;
+    if (escape === undefined) return null;
+    if (escape === '\n') continue;
+    if (escape === '\r') {
+      if (source[index + 1] === '\n') index += 1;
+      continue;
+    }
+    if (escape === 'u') {
+      const hex = source.slice(index + 1, index + 5);
+      if (!/^[0-9a-fA-F]{4}$/.test(hex)) return null;
+      value += String.fromCharCode(parseInt(hex, 16));
+      index += 4;
+      continue;
+    }
+    if (escape === 'x') {
+      const hex = source.slice(index + 1, index + 3);
+      if (!/^[0-9a-fA-F]{2}$/.test(hex)) return null;
+      value += String.fromCharCode(parseInt(hex, 16));
+      index += 2;
+      continue;
+    }
+    value += simple[escape] ?? escape;
+  }
+  return null;
+}
+
+// The titles of the top-level tests a file declares. Comparing the decoded literal keeps an escaped apostrophe in a title
+// from becoming a different test than the one the docs name.
+export function testTitles(source) {
+  const titles = new Set();
+  TEST_CALL.lastIndex = 0;
+  let match;
+  while ((match = TEST_CALL.exec(source)) !== null) {
+    const read = readString(source, match.index + match[0].length);
+    if (read !== null) titles.add(read.value);
+  }
+  return titles;
+}
+
+// The tool names in one table cell. A contract row may ship two related tools (`list_tasks` / `get_task`), so both are
+// separate claims even when one row describes them together.
+export function toolNames(cell) {
+  return cell
+    .replace(/\[[^\]]*\]\([^)]*\)/g, ' ')
+    .split(/[\/,]/)
+    .map(part => part.replace(/[`*]/g, '').trim())
+    .filter(part => /^[a-z][a-z0-9_]*$/.test(part));
+}
+
+// Every tool the contract marks Shipped, read from the status column rather than from a second list in this file.
+export function shippedTools(text) {
+  const shipped = new Set();
+  for (const line of lines(text)) {
+    if (!/^\s*\|/.test(line)) continue;
+    const cells = line.split('|').slice(1, -1).map(cell => cell.trim());
+    if (cells.length < 2 || !/^Shipped\b/i.test(cells[1].replace(/\*/g, ''))) continue;
+    for (const name of toolNames(cells[0])) shipped.add(name);
+  }
+  return shipped;
 }
 
 export function wordCount(text) {
@@ -240,7 +322,7 @@ export function tableAfter(text, headingSlug) {
  */
 export async function checkDocs(root) {
   const problems = [];
-  const report = { pages: 0, links: 0, external: 0, rows: 0, words: 0 };
+  const report = { pages: 0, links: 0, external: 0, rows: 0, tools: 0, words: 0 };
   const problem = (code, file, line, message) => problems.push({ code, file, line, message });
 
   const indexSource = await readFile(join(root, RULES.index), 'utf8');
@@ -381,6 +463,72 @@ export async function checkDocs(root) {
     }
   }
 
+  // The tool contract: every shipped tool names the test that asserts its behavior. A row for a tool the contract no longer
+  // ships, a test file that moved, a test title that was renamed, and a cell that is only a filename all fail here. The
+  // named test is the evidence; an import or a mention of the file is not.
+  const toolFile = RULES.toolCoverage.file;
+  const toolText = await source(toolFile).catch(() => null);
+  if (toolText !== null) {
+    const shipped = shippedTools(toolText);
+    const mappings = tableAfter(toolText, slugify(RULES.toolCoverage.heading));
+    if (mappings.length === 0 && shipped.size > 0) {
+      problem('missing-table', toolFile, 1, `no table under the "${RULES.toolCoverage.heading}" heading, so no shipped tool names its test`);
+    }
+    const mapped = new Set();
+    for (const row of mappings) {
+      const label = (row.cells[0] ?? '').replace(/\s+/g, ' ').slice(0, 60);
+      const names = toolNames(row.cells[0] ?? '');
+      if (names.length !== 1) {
+        problem('invalid-tool-mapping', toolFile, row.line, `row "${label}" must name exactly one tool, not ${names.length}`);
+        continue;
+      }
+      const [tool] = names;
+      if (!shipped.has(tool)) {
+        problem('unknown-tool', toolFile, row.line, `row "${label}" names ${tool}, which the tool contract does not mark Shipped`);
+        continue;
+      }
+      if (mapped.has(tool)) {
+        problem('duplicate-tool-mapping', toolFile, row.line, `row "${label}" maps ${tool} a second time`);
+        continue;
+      }
+      mapped.add(tool);
+      const tests = [];
+      for (const link of linksIn(row.cells[1] ?? '')) {
+        const { path } = splitTarget(link.target);
+        if (path === '' || /^[a-z][a-z0-9+.-]*:/i.test(path)) continue;
+        const resolved = resolveLink(toolFile, path);
+        if (resolved !== null) tests.push(resolved);
+      }
+      const test = tests.find(target => TEST_PATH.test(target));
+      if (!test) {
+        problem('no-test-evidence', toolFile, row.line, `row "${label}" links no test/**.test.mjs file`);
+        continue;
+      }
+      if (!await exists(root, test)) {
+        problem('stale-test-reference', toolFile, row.line, `row "${label}" links ${test}, which does not exist`);
+        continue;
+      }
+      const title = (row.cells[2] ?? '').replace(/`/g, '').trim();
+      if (!title) {
+        problem('missing-test-name', toolFile, row.line, `row "${label}" names no test; put the test's title in the third column`);
+        continue;
+      }
+      if (/[\\/]|\.test\.mjs/.test(title)) {
+        problem('filename-only-evidence', toolFile, row.line, `row "${label}" names a filename, not a test title`);
+        continue;
+      }
+      if (!testTitles(await source(test)).has(title)) {
+        problem('missing-test', toolFile, row.line, `row "${label}" names no test titled "${title}" in ${test}`);
+      }
+    }
+    for (const tool of shipped) {
+      if (!mapped.has(tool)) {
+        problem('unmapped-tool', toolFile, 1, `${tool} is Shipped but has no row in "${RULES.toolCoverage.heading}" naming a behavior test`);
+      }
+    }
+    report.tools = mapped.size;
+  }
+
   return { problems, report };
 }
 
@@ -397,7 +545,7 @@ async function main(argv) {
   const { root } = parseArgs(argv);
   const { problems, report } = await checkDocs(root);
   if (problems.length === 0) {
-    process.stdout.write(`docs ok: ${report.pages} pages reachable from ${RULES.index}, ${report.links} links checked (${report.external} external), ${report.rows} shipped rows mapped to tests, ${RULES.budget.file} ${report.words}/${RULES.budget.words} words.\n`);
+    process.stdout.write(`docs ok: ${report.pages} pages reachable from ${RULES.index}, ${report.links} links checked (${report.external} external), ${report.rows} shipped rows mapped to tests, ${report.tools} shipped tools mapped to named tests, ${RULES.budget.file} ${report.words}/${RULES.budget.words} words.\n`);
     return 0;
   }
   for (const entry of problems) {

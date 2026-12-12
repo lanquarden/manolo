@@ -44,10 +44,10 @@ This is the agreed lifecycle, written once so the shipped parts read in context.
   notification destination, not the execution owner.
 - Creation pins the blueprint revision and queues the Task. “Run now” is eligibility now, not a second dispatch route. A
   future not-before time keeps a Task from being eligible in this build. **Dependencies between Tasks are designed, not
-  shipped** - they are under [Deferred](#deferred), and the ledger has no dependency column: when they land, an unresolved
-  dependency will keep a Task from being eligible, a dependent Task will normally require upstream success, and an
-  explicit **any terminal outcome** dependency will also accept failure or cancellation. Waiting for input is never a
-  terminal outcome.
+  shipped** - they are under [Deferred](#deferred), and the ledger has no dependency column. An earlier design note
+  recorded an unresolved dependency keeping a Task from being eligible, a dependent Task normally requiring upstream
+  success, and an explicit **any terminal outcome** dependency also accepting failure or cancellation. That is history,
+  not a commitment in this build. Waiting for input is never a terminal outcome.
 - One parent Task may hold **two** children that are queued or running at once (`MAX_ACTIVE_CHILDREN` in
   [`src/task-store.mjs`](../../src/task-store.mjs), settable once per store as `openTaskStore(db, { maxActiveChildren })`).
   The create past the cap is refused with `fan_out_cap`, inside the transaction that would have written the row, and
@@ -84,7 +84,9 @@ This is the agreed lifecycle, written once so the shipped parts read in context.
 
 One durable path, end to end, for flagged web conversations. Every row is implemented, every row names the test that
 asserts it, and `node scripts/check-docs.mjs` (part of `npm run check`) fails when a linked test or implementation file is
-missing, when a line anchor points past the end of a file, or when none of a row's tests reach its implementation.
+missing, when a line anchor points past the end of a file, or when none of a row's tests reach its implementation. Each
+shipped tool in the Orchestrator row below has its own named behavior test in the
+[shipped tool coverage](tools.md#shipped-tool-coverage) table, which the same check enforces.
 
 | Piece | Implementation | Test |
 | --- | --- | --- |

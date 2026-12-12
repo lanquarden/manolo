@@ -164,12 +164,25 @@ function parseArgs(argv) {
     const argument = argv[index];
     if (argument === '--list') options.list = true;
     else if (argument === '--strict') options.strict = true;
-    else if (argument === '--only') options.only = (argv[++index] ?? '').split(',').map(name => name.trim()).filter(Boolean);
-    else if (argument.startsWith('--only=')) options.only = argument.slice('--only='.length).split(',').map(name => name.trim()).filter(Boolean);
+    else if (argument === '--only') options.only = stepNames(argv[++index]);
+    else if (argument.startsWith('--only=')) options.only = stepNames(argument.slice('--only='.length));
     else throw new Error(`Unknown argument ${argument}. Try --list.`);
   }
   return options;
 }
+
+// `--only` selects the steps to run; an empty selection would report "all steps passed" after running nothing, so it is
+// refused here rather than becoming a green run with no evidence.
+function stepNames(value) {
+  const names = (value ?? '').split(',').map(name => name.trim()).filter(Boolean);
+  if (names.length === 0) throw new Error('--only needs at least one step name, for example --only docs,tests.');
+  return names;
+}
+
+// Whether a run is green: any failed step, or - under `--strict`, which CI uses - any step skipped for a missing
+// prerequisite. A required check that did not run cannot pass by being absent.
+export const exitCode = (results, strict = false) =>
+  results.some(result => result.outcome === 'failed') || (strict && results.some(result => result.outcome === 'skipped')) ? 1 : 0;
 
 /**
  * Run the steps and return one result per step. `steps` is injectable so the runner's own behaviour - independent
@@ -177,10 +190,12 @@ function parseArgs(argv) {
  */
 export async function runChecks(steps = STEPS, { only, strict = false, log = () => {} } = {}) {
   if (only !== undefined) {
+    if (only.length === 0) throw new Error('--only needs at least one step name, for example --only docs,tests.');
     const unknown = only.filter(name => !steps.some(step => step.name === name));
     if (unknown.length > 0) throw new Error(`Unknown step(s): ${unknown.join(', ')}. Known steps: ${steps.map(step => step.name).join(', ')}.`);
   }
   const selected = only === undefined ? steps : steps.filter(step => only.includes(step.name));
+  if (selected.length === 0) throw new Error('No checks were selected, so a green result would prove nothing.');
   const results = [];
   for (const step of selected) {
     const started = Date.now();
@@ -231,9 +246,7 @@ async function main(argv) {
   }
   const results = await runChecks(STEPS, { only: options.only, strict: options.strict });
   process.stdout.write(`${summarize(results, options.strict)}\n`);
-  const failed = results.some(result => result.outcome === 'failed');
-  const skipped = results.some(result => result.outcome === 'skipped');
-  return failed || (options.strict && skipped) ? 1 : 0;
+  return exitCode(results, options.strict);
 }
 
 if (import.meta.main) {

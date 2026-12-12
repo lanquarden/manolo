@@ -10,8 +10,9 @@ owns it. The sections say which kind of page each link is:
   still a proposal, and [Deferred](tasks/README.md#deferred) is the list of what does not exist yet.
 
 `node scripts/check-docs.mjs` - part of `npm run check` - fails when a page here is missing, when a link or heading does
-not resolve, when a documented page is reachable from nowhere, or when a shipped row in
-[What ships](tasks/README.md#what-ships) does not map to the test that asserts it.
+not resolve, when a documented page is reachable from nowhere, when a shipped row in
+[What ships](tasks/README.md#what-ships) does not map to the test that asserts it, or when a shipped tool in the
+[tool contract](tasks/tools.md#shipped-tool-coverage) does not name a behavior test that exists.
 
 ## Use Manolo
 

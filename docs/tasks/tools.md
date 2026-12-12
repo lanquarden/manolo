@@ -164,3 +164,23 @@ persistent worktree on `task/<task id>`; every other Task gets its own scratch d
   retry of an already committed operation may read its receipt without changing state.
 - Default authority split: Tasks **propose** follow-ups; the Conversation, or an Orchestrator Task inside it, **creates**
   them within the user's scope. Recurring schedules and event triggers stay with the Conversation.
+
+## Shipped tool coverage
+
+Every tool marked **Shipped** above names the test that asserts its behavior. `node scripts/check-docs.mjs` fails when a
+shipped tool has no row, when a row names a tool the contract no longer ships, when the test file or the named test is
+missing or renamed, and when a row offers only a filename instead of a test title. The test title is the exact title
+declared in that file.
+
+| Tool | Behavior test | Named test |
+| --- | --- | --- |
+| `create_task` | [`test/task-orchestrator-runtime.test.mjs`](../../test/task-orchestrator-runtime.test.mjs) | `a root Conversation launch records the Conversation it came from and replays as one create` |
+| `wait_for_children` | [`test/task-wait-wiring.test.mjs`](../../test/task-wait-wiring.test.mjs) | `an exact wait turn parks its settled run instead of spending a corrective` |
+| `steer_task` | [`test/task-steer-pod.test.mjs`](../../test/task-steer-pod.test.mjs) | `the authorization matrix: the Conversation owns the Tasks it created, a Task only its direct children` |
+| `list_tasks` | [`test/task-tool-surface.test.mjs`](../../test/task-tool-surface.test.mjs) | `list_tasks answers this scope newest first and filters by status and text` |
+| `get_task` | [`test/task-tool-surface.test.mjs`](../../test/task-tool-surface.test.mjs) | `get_task reads one Task and refuses an id this conversation does not hold` |
+| `cancel_task` | [`test/task-cancel-tool.test.mjs`](../../test/task-cancel-tool.test.mjs) | `cancel_task answers a tombstone, repeats it, and refuses unknown and other-terminal Tasks` |
+| `subscription_usage` | [`test/worker.test.mjs`](../../test/worker.test.mjs) | `subscription_usage is offered only to orchestrating turns and reads quota through the real tool` |
+| `report_progress` | [`test/task-tool-surface.test.mjs`](../../test/task-tool-surface.test.mjs) | `report_progress records one note for the Task's current execution` |
+| `post_inbox` | [`test/inbox-authoring.test.mjs`](../../test/inbox-authoring.test.mjs) | `a Task child parks with a title and body, the owner answers, and the same execution resumes with the response` |
+| `finish` | [`test/task-failure-codes.test.mjs`](../../test/task-failure-codes.test.mjs) | `a finish the ledger refused fails as finish_rejected, and one never called fails as missing_finish` |

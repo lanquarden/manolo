@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
-import { STEPS, runChecks, skippedAlthoughInstalled, summarize } from '../scripts/check.mjs';
+import { STEPS, exitCode, runChecks, skippedAlthoughInstalled, summarize } from '../scripts/check.mjs';
 
 // The check command's own behaviour: independent steps, an explicit skip for a missing prerequisite, a summary that names
 // every step, and one exit signal. The step list is injected here so these cases do not run the real suite; the last case
@@ -60,6 +60,25 @@ test('strict mode turns the same skip into a failure, which is how CI refuses a 
 
 test('an unknown step name is refused instead of silently running everything', async () => {
   await assert.rejects(() => runChecks([step('docs', pass)], { only: ['docs', 'web-lint2'], log: quietLog }), /Unknown step\(s\): web-lint2\. Known steps: docs\./);
+});
+
+test('an empty --only is refused instead of reporting a clean run with no checks', async () => {
+  await assert.rejects(() => runChecks([step('docs', pass)], { only: [], log: quietLog }), /--only needs at least one step name/);
+  await assert.rejects(() => runChecks([], { log: quietLog }), /No checks were selected/);
+  for (const args of [['--only', ''], ['--only='], ['--only', ' , ']]) {
+    const result = spawnSync(process.execPath, [join(repoRoot, 'scripts/check.mjs'), ...args], { encoding: 'utf8' });
+    assert.equal(result.status, 1, `${args.join(' ')} must not pass`);
+    assert.match(result.stderr, /--only needs at least one step name/);
+  }
+});
+
+test('a required check skipped for a missing prerequisite is not a success in strict mode', async () => {
+  const results = await runChecks([
+    step('web', pass, { prerequisite: { path: 'web/node_modules-does-not-exist', command: 'npm --prefix web ci' } }),
+  ], { strict: true, log: quietLog });
+  assert.equal(results[0].outcome, 'skipped');
+  assert.equal(exitCode(results, true), 1, 'CI runs --strict, so a prerequisite that did not run cannot pass');
+  assert.equal(exitCode(results, false), 0, 'the local run names the gap instead of pretending it passed');
 });
 
 test('--only keeps the requested steps in their declared order', async () => {
