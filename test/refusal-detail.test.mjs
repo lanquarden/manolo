@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -12,7 +12,8 @@ import { installTasks } from '../src/task-tools.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
 import { sealBlueprintSnapshot } from '../src/work-blueprints.mjs';
 import {
-  MAX_REFUSAL_FACTS, MAX_REFUSAL_SOURCE, REFUSAL_PRODUCERS, refusal, refusalFacts, refusalRuleFor, refusalRuleSupported,
+  MAX_REFUSAL_FACTS, MAX_REFUSAL_SOURCE, REFUSAL_DIAGNOSTIC, REFUSAL_PRODUCERS, refusal, refusalFacts, refusalResult,
+  refusalRuleFor, refusalRuleSupported,
 } from '../src/refusals.mjs';
 import { REFUSED_PAYLOAD_DETAIL, toolTranscript } from '../src/tool-transcript.mjs';
 
@@ -30,7 +31,16 @@ import { REFUSED_PAYLOAD_DETAIL, toolTranscript } from '../src/tool-transcript.m
 
 const durable = name => import(pathToFileURL(join(import.meta.dirname, `../node_modules/@earendil-works/pi-durable/dist/${name}`)));
 const { BACKGROUND_CONTEXT: context } = await import(pathToFileURL(join(import.meta.dirname, '../node_modules/@earendil-works/chord/dist/context/index.js')));
-const { Harness, createRegistry } = await durable('index.js');
+const { Harness, createRegistry, defineDocFamily } = await durable('index.js');
+
+// The pod's own Task documents, read and arranged from here as probes: a refused execution is made to yield before the tool
+// runs, exactly as a real park would have left the record.
+const TaskRunProbe = defineDocFamily({
+  kind: 'manolo.task-run', scope: 'session', version: 1, family: true, initial: () => ({}), checkpointWhen: () => true,
+});
+const TaskExecutionProbe = defineDocFamily({
+  kind: 'manolo.task-execution', scope: 'session', version: 1, family: true, initial: () => ({}), checkpointWhen: () => true,
+});
 
 const MARK = 'K7REFUSALREAD';
 
@@ -56,9 +66,18 @@ const sample = () => refusal({
   error: 'title must be plain text. notBefore must be an ISO instant or a date.',
 });
 
-// How the harness persists a thrown refusal: its own rendered diagnostics block as the message's text, and the same message
-// alone in the structured diagnostics it stores beside it.
+// How the harness persists a refusal: its own rendered diagnostics block as the message's text, and the same message alone
+// in the structured diagnostics it stores beside it. A thrown refusal and one returned through `refusalResult` are the same
+// bytes, because Pi renders a result's diagnostics into the model's text exactly as it renders a throw's.
 const persisted = contract => `<harness>\n[error] ${JSON.stringify(contract)}\n</harness>`;
+
+// The wait boundary's contract, as the tool writes it through `refusalResult`.
+const waitSample = () => refusal({
+  code: 'wait_round_shared', rule: 'wait_for_children.round', parameters: [],
+  faults: [{ code: 'round_shared', error: 'wait_for_children must be the only tool call of this round for this Task.' }],
+  observed: { roundCalls: 2 }, passes: [], actions: [{ type: 'retry' }],
+  error: 'wait_for_children must be the only tool call of this round for this Task.',
+});
 
 const call = (name, arguments_) => ({
   kind: 'pi.assistant', id: 1,
@@ -133,6 +152,67 @@ test('a retained contract is read back whole, and anything less is not a refusal
 
   // A redactor that throws leaves no facts at all rather than unredacted ones.
   assert.equal(refusalFacts(JSON.stringify(one), () => { throw new Error('redactor failed'); }), undefined);
+});
+
+test('a returned refusal is one typed diagnostic, and Pi renders it into the model text exactly once', () => {
+  const one = waitSample();
+  const result = refusalResult(one);
+  assert.deepEqual(Object.keys(result), ['output', 'isError', 'diagnostics'], 'the producer names only the two channels');
+  assert.deepEqual(result.output, [], 'there is no second copy of the contract for the model to read');
+  assert.equal(result.isError, true, 'a refusal is a failed call');
+  assert.deepEqual(result.diagnostics, [{ severity: 'error', code: REFUSAL_DIAGNOSTIC, message: JSON.stringify(one) }]);
+  assert.deepEqual(refusalFacts(result.diagnostics[0].message), one, 'the diagnostic carries the whole contract');
+
+  // The render Pi builds from a result's diagnostics, reproduced from its own template: the one contract, once.
+  const rendered = persisted(one);
+  assert.equal(rendered, `<harness>\n[error] ${JSON.stringify(one)}\n</harness>`);
+  assert.equal(rendered.split(JSON.stringify(one)).length - 1, 1, 'the contract appears exactly once, not as output beside it');
+
+  // The helper is a producer, not a permissive parser: a spec the contract would reject never becomes a result.
+  assert.throws(() => refusalResult({ ...one, rule: 'Wait Rule' }), TypeError);
+  assert.throws(() => refusalResult({ ...one, observed: { note: `A ${MARK} sentence` } }), TypeError);
+  assert.throws(() => refusalResult({ ...one, actions: [{ type: 'grant_admin' }] }), TypeError);
+});
+
+test('a returned wait or post-yield refusal binds to its own producer, tool and rule', () => {
+  const one = waitSample();
+  const result = refusalResult(one);
+  const returned = (name, contract = one, code = REFUSAL_DIAGNOSTIC) => toolTranscript(
+    [call(name, {}), answered(persisted(contract), [{ severity: 'error', code, message: JSON.stringify(contract) }], name)],
+    text => text, { refusals: true },
+  )[0];
+
+  // The producer's own result: the whole contract is published, and neither the model's text nor the diagnostic repeats it.
+  const row = returned('wait_for_children');
+  assert.equal(row.status, 'error');
+  assert.deepEqual(row.refusal, one);
+  assert.equal(row.output, undefined);
+  assert.equal(row.diagnostics, undefined);
+  assert.equal(JSON.stringify(row).split(JSON.stringify(one)).length - 1, 1, 'the owner reads one contract, not a copy beside it');
+
+  // Another tool cannot borrow the wait producer's code or contract, and a wait cannot borrow another tool's rule.
+  assert.equal(returned('read').refusal, undefined, 'a read call cannot retain a wait rule');
+  assert.equal(returned('report_progress').refusal, undefined, 'a progress call cannot retain a wait rule');
+  const foreignRule = refusal({ ...JSON.parse(JSON.stringify(one)), rule: 'finish.yield', code: 'execution_yielded' });
+  assert.equal(returned('wait_for_children', foreignRule).refusal, undefined, 'a wait cannot retain a finish rule');
+  const wrongCode = returned('wait_for_children', one, 'tool_error');
+  assert.equal(wrongCode.refusal, undefined, 'the producer code is exact, not a hint');
+  assert.equal(wrongCode.output, persisted(one), 'an unbound record keeps the text it had');
+
+  // The two post-yield denials are bound, and post_inbox's yield stays out of the retained table with its private body.
+  const progress = refusal({
+    code: 'execution_yielded', rule: 'report_progress.yield', parameters: [],
+    faults: [{ code: 'already_yielded', error: 'This execution already yielded; no progress was recorded.' }],
+    observed: {}, passes: ['note'], actions: [], error: 'This execution already yielded; no progress was recorded.',
+  });
+  assert.equal(returned('report_progress', progress).refusal?.rule, 'report_progress.yield');
+  assert.equal(refusalRuleFor('finish', REFUSAL_DIAGNOSTIC, 'finish.yield'), true);
+  assert.equal(refusalRuleFor('finish', REFUSAL_DIAGNOSTIC, 'report_progress.yield'), false);
+  assert.equal(refusalRuleFor('report_progress', REFUSAL_DIAGNOSTIC, 'finish.yield'), false);
+  assert.equal(refusalRuleFor('wait_for_children', REFUSAL_DIAGNOSTIC, 'wait_for_children.children'), true);
+  assert.equal(refusalRuleFor('wait_for_children', REFUSAL_DIAGNOSTIC, 'wait_for_children.admission'), true);
+  assert.equal(refusalRuleSupported('post_inbox', 'post_inbox.yield'), false);
+  assert.equal(refusalRuleFor('post_inbox', REFUSAL_DIAGNOSTIC, 'post_inbox.yield'), false);
 });
 
 test('a contract larger than the projection bound is not published in pieces', () => {
@@ -233,11 +313,8 @@ test('every rule this worker raises is bound in the producer table, and the tabl
   const source = readFileSync(new URL('../src/task-tools.mjs', import.meta.url), 'utf8');
   const rules = new Set([...source.matchAll(/rule: '([a-z][a-z0-9_.]*)'/g)].map(match => match[1]));
   const declared = new Set(Object.values(REFUSAL_PRODUCERS).flatMap(byCode => Object.values(byCode).flat()));
-  // post_inbox payloads are private. Child waits return errors as visible tool output, not harness diagnostics.
-  // Keep the latter out of the evidence table even if the returned text happens to be a complete contract.
-  const outputOnly = new Set(['wait_for_children.unavailable', 'wait_for_children.authority', 'wait_for_children.round']);
-  for (const rule of outputOnly) assert.ok(!declared.has(rule), `${rule} has no retained diagnostic`);
-  assert.deepEqual([...rules].filter(rule => !declared.has(rule) && !rule.startsWith('post_inbox.') && !outputOnly.has(rule)), []);
+  // post_inbox payloads are private, so its rules stay out of the evidence table even though they are real contracts.
+  assert.deepEqual([...rules].filter(rule => !declared.has(rule) && !rule.startsWith('post_inbox.')), []);
   for (const rule of declared) assert.ok(rules.has(rule), `${rule} is bound but no tool in this checkout raises it`);
 });
 
@@ -316,9 +393,12 @@ async function openPod(dir) {
   };
 }
 
-const orchestrator = id => sealBlueprintSnapshot({
-  id, role: 'task', description: 'probe', instructions: 'Probe.', files: [], tools: ['create_task', 'finish'],
-  orchestrator: true,
+const orchestrator = (id, tools = ['create_task', 'finish']) => sealBlueprintSnapshot({
+  id, role: 'task', description: 'probe', instructions: 'Probe.', files: [], tools, orchestrator: true,
+});
+
+const workerSnapshot = (id, tools) => sealBlueprintSnapshot({
+  id, role: 'task', description: 'probe', instructions: 'Probe.', files: [], tools,
 });
 
 async function startTask(pod, { title, input, snapshot }) {
@@ -336,6 +416,32 @@ const terminal = (ledger, id) => until(() => {
   const task = ledger.get('scope', id);
   return ['done', 'failed', 'cancelled'].includes(task?.status) && task;
 }, `terminal Task ${id}`);
+
+// Every distinct result the fixture model was handed, keyed by its own bytes: a captured stream repeats the whole
+// conversation on each later request, and this is the one render the model actually read.
+const resultsFor = (seen, name) => {
+  const unique = new Map();
+  for (const messages of seen) {
+    for (const message of messages) {
+      if (message?.role !== 'toolResult' || message.toolName !== name) continue;
+      const text = (message.content ?? []).filter(block => block.type === 'text').map(block => block.text).join('\n');
+      if (!unique.has(text)) unique.set(text, message);
+    }
+  }
+  return [...unique.values()];
+};
+
+// The one contract in a rendered refusal, read from Pi's own block rather than from a structured field: this is what the
+// model saw, and the whole point is that it is there once.
+const renderedContract = message => {
+  const texts = (message.content ?? []).filter(block => block.type === 'text');
+  assert.equal(texts.length, 1, 'one rendered block, with no separate output text beside it');
+  const line = texts[0].text.split('\n').find(row => row.startsWith('[error] '));
+  assert.ok(line, 'the model was handed the refusal');
+  const contract = JSON.parse(line.slice('[error] '.length));
+  assert.equal(texts[0].text, `<harness>\n[error] ${JSON.stringify(contract)}\n</harness>`);
+  return contract;
+};
 
 test('a real refusal survives the Task detail read and a restart, and another Task on the pod shows none of it', { timeout: 60_000 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'manolo-refusal-detail-'));
@@ -401,4 +507,96 @@ test('a real refusal survives the Task detail read and a restart, and another Ta
   assert.equal(JSON.stringify(after), before, 'the facts are the same rows after the restart, byte for byte');
   assert.equal(afterEmpty.refusal?.rule, 'create_task.catalog', 'the tool_error refusal survives the restart too');
   assert.equal(rows(await read(quietId)).some(tool => tool.refusal !== undefined), false);
+});
+
+test('a returned wait and post-yield refusal is retained once, read by the Task detail, and survives a restart', { timeout: 90_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'manolo-returned-refusal-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  let pod = await openPod(dir);
+  t.after(async () => { await pod.close().catch(() => {}); });
+  const readRows = async id => (await pod.tasks.detailedTranscript(id)).entries.flatMap(entry => entry.tools ?? []);
+
+  // A return, not a throw: an Orchestrator with the wait tool and no child work. The ledger's own fence answers, the run
+  // keeps its turn, and the fixture then finishes the Task normally.
+  const waitId = await startTask(pod, {
+    title: 'refused wait', input: toolDirective('wait_for_children', {}),
+    snapshot: orchestrator('wait-orchestrator', ['wait_for_children', 'finish']),
+  });
+  assert.equal((await terminal(pod.ledger, waitId)).status, 'done', 'a refused wait does not fail the Task');
+  const waitSeen = resultsFor(pod.seen, 'wait_for_children');
+  assert.equal(waitSeen.length, 1, 'the wait refusal is rendered once');
+  assert.equal(waitSeen[0].isError, true);
+  const waitContract = renderedContract(waitSeen[0]);
+  assert.deepEqual([waitContract.code, waitContract.rule, waitContract.actions],
+    ['wait_nothing_to_wait_for', 'wait_for_children.children', [{ type: 'do_in_this_task' }]]);
+
+  // Two returns after a yield: hold the generation at a gate, commit the marker the Inbox park writes, then release it.
+  // The fixture asks for a progress note and then a finish, and both are refused without writing anything.
+  const gate = join(dir, 'gate');
+  const yieldId = await startTask(pod, {
+    title: 'post-yield denials',
+    input: `fixture:gate:${gate}\n${toolDirective('report_progress', { note: 'a note that is never recorded' })}`,
+    snapshot: workerSnapshot('yield-worker', ['report_progress', 'finish']),
+  });
+  const execution = await until(() => pod.harness.snapshot(TaskExecutionProbe, yieldId, context), 'the admitted execution');
+  await pod.harness.commit(async tx => {
+    const run = await tx.doc(TaskRunProbe, execution.conversationId, null);
+    run.yielded = yieldId;
+  }, context);
+  writeFileSync(gate, '');
+  await until(async () => {
+    const names = (await readRows(yieldId)).filter(tool => tool.refusal).map(tool => tool.name);
+    return names.includes('report_progress') && names.includes('finish');
+  }, 'the two post-yield refusals');
+  pod.ledger.cancel('scope', yieldId, Date.now());
+  await terminal(pod.ledger, yieldId);
+
+  const progressSeen = resultsFor(pod.seen, 'report_progress');
+  // The wait Task's own finish succeeded; only the denied finish is the row under test.
+  const finishSeen = resultsFor(pod.seen, 'finish').filter(message => message.isError);
+  assert.equal(progressSeen.length, 1, 'the progress denial is rendered once');
+  assert.equal(finishSeen.length, 1, 'the finish denial is rendered once');
+  const progressContract = renderedContract(progressSeen[0]);
+  const finishContract = renderedContract(finishSeen[0]);
+  assert.deepEqual([progressContract.code, progressContract.rule, progressContract.actions],
+    ['execution_yielded', 'report_progress.yield', []]);
+  assert.deepEqual([finishContract.code, finishContract.rule, finishContract.actions],
+    ['execution_yielded', 'finish.yield', []]);
+
+  // The authorized read: the same facts, and no copy of the model's text or the diagnostic that carried it.
+  const waitRow = (await readRows(waitId)).find(tool => tool.name === 'wait_for_children');
+  assert.deepEqual(waitRow.refusal, waitContract);
+  assert.equal(waitRow.output, undefined);
+  assert.equal(waitRow.diagnostics, undefined);
+  const yieldRows = await readRows(yieldId);
+  const progressRow = yieldRows.find(tool => tool.name === 'report_progress');
+  const finishRow = yieldRows.find(tool => tool.name === 'finish');
+  assert.deepEqual(progressRow.refusal, progressContract);
+  assert.deepEqual(finishRow.refusal, finishContract);
+  assert.equal(progressRow.output, undefined);
+  assert.equal(finishRow.output, undefined);
+  assert.equal(progressRow.diagnostics, undefined);
+  assert.equal(finishRow.diagnostics, undefined);
+
+  // Another Task on the same pod made the same kind of call successfully: it has no refusal row.
+  const quietId = await startTask(pod, {
+    title: 'a successful note', input: toolDirective('report_progress', { note: 'recorded' }),
+    snapshot: workerSnapshot('quiet-worker', ['report_progress', 'finish']),
+  });
+  await terminal(pod.ledger, quietId);
+  const quiet = await readRows(quietId);
+  assert.equal(quiet.some(tool => tool.refusal !== undefined), false, 'a successful producer call publishes no facts');
+
+  // The restart: the same two files, a new harness and a new task module attached to them.
+  const before = { wait: JSON.stringify(waitRow), progress: JSON.stringify(progressRow), finish: JSON.stringify(finishRow) };
+  await pod.close();
+  pod = await openPod(dir);
+  const afterWait = (await readRows(waitId)).find(tool => tool.name === 'wait_for_children');
+  const afterYieldRows = await readRows(yieldId);
+  const afterProgress = afterYieldRows.find(tool => tool.name === 'report_progress');
+  const afterFinish = afterYieldRows.find(tool => tool.name === 'finish');
+  assert.equal(JSON.stringify(afterWait), before.wait, 'the wait refusal survives the restart byte for byte');
+  assert.equal(JSON.stringify(afterProgress), before.progress, 'the progress refusal survives the restart byte for byte');
+  assert.equal(JSON.stringify(afterFinish), before.finish, 'the finish refusal survives the restart byte for byte');
+  assert.equal((await readRows(quietId)).some(tool => tool.refusal !== undefined), false);
 });

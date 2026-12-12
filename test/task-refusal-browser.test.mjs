@@ -46,6 +46,20 @@ const forged = {
   code: 'INVALID', rule: 'not a rule', parameters: 'title', faults: [{ code: 'x', error: `A ${MARK} fault.` }],
   observed: { title: { nested: MARK } }, passes: [], actions: [{ type: 'grant_admin' }], error: `A ${MARK} sentence.`,
 };
+// The wait and post-yield boundaries now return their refusals through the same producer helper, so the relay's
+// tool-to-rule binding is exercised for them too, not only for create_task.
+const waitFacts = {
+  code: 'wait_round_shared', rule: 'wait_for_children.round', parameters: [],
+  faults: [{ code: 'round_shared', error: 'wait_for_children must be the only tool call of this round for this Task.' }],
+  observed: { roundCalls: 2 }, passes: [], actions: [{ type: 'retry' }],
+  error: 'wait_for_children must be the only tool call of this round for this Task.',
+};
+const yieldFacts = {
+  code: 'execution_yielded', rule: 'report_progress.yield', parameters: [],
+  faults: [{ code: 'already_yielded', error: 'This execution already yielded; no progress was recorded.' }],
+  observed: {}, passes: ['note'], actions: [],
+  error: 'This execution already yielded; no progress was recorded.',
+};
 
 function fixture() {
   const row = {
@@ -79,6 +93,9 @@ function fixture() {
                 { name: 'read', status: 'error', output: 'file notes.json is not readable.', refusal: facts },
                 // Not a contract at all: dropped too, and the failed call as it was.
                 { name: 'create_task', status: 'error', output: `<harness>\n[error] ${MARK} raw\n</harness>`, refusal: forged },
+                // The two returned producer refusals this slice converts: a wait round and a post-yield progress denial.
+                { name: 'wait_for_children', status: 'error', args: '{}', durationMs: 3, refusal: waitFacts },
+                { name: 'report_progress', status: 'error', args: JSON.stringify({ note: 'a note' }), durationMs: 2, refusal: yieldFacts },
               ],
             },
           ],
@@ -154,6 +171,8 @@ test('a retained refusal is shown as typed facts in the Task detail, and nothing
   assert.equal(rows[1].output, 'file notes.json is not readable.', 'the failed read keeps its own error');
   assert.equal(rows[2].refusal, undefined, 'the relay drops a refusal that is not one of ours');
   assert.match(rows[2].output, /K7BROWSERREFUSAL raw/, 'the failed call keeps the text it had');
+  assert.deepEqual(rows[3].refusal, waitFacts, 'the wait rule is bound in the producer table the relay sees');
+  assert.deepEqual(rows[4].refusal, yieldFacts, 'the post-yield rule is bound too');
 
   const { command, run } = await workspaceChromium(t);
   await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
@@ -180,7 +199,7 @@ test('a retained refusal is shown as typed facts in the Task detail, and nothing
   await run(`${execution}.open = true; ${execution}.dispatchEvent(new Event('toggle'))`);
   await wait(`Boolean(${execution}.querySelector('[data-status="error"]'))`, 'the retained transcript did not render');
   const cards = `[...${execution}.querySelectorAll('details[data-status="error"]')]`;
-  assert.equal(await run(`(${cards}).length`), 3, 'all three failed calls are still shown');
+  assert.equal(await run(`(${cards}).length`), 5, 'all five failed calls are still shown');
   // Unfold the round and the two cards inside it: a closed disclosure renders no text, and this is the pane an owner opens.
   await run(`[...${execution}.querySelectorAll('details')].forEach(node => { node.open = true; })`);
   await wait(`(${cards})[0].getClientRects().length > 0`, 'the refused card did not unfold');
@@ -210,4 +229,22 @@ test('a retained refusal is shown as typed facts in the Task detail, and nothing
   assert.equal(await run(`Boolean(${cards}[2].querySelector('[aria-label="Refusal"]'))`), false,
     'a row that is not one of our refusals is never half-rendered');
   assert.match(await run(`(${cards}[2]).innerText`), /K7BROWSERREFUSAL raw/);
+
+  // The wait and post-yield rows are the returned producer path this slice adds: the relay forwards the whole contract and
+  // the pane renders the same typed facts, with no control.
+  const waitRefusal = `${cards}[3].querySelector('[aria-label="Refusal"]')`;
+  await wait(`Boolean(${waitRefusal})`, 'the retained wait refusal did not render');
+  const waitText = await run(`${waitRefusal}.innerText`);
+  assert.match(waitText, /wait_round_shared/);
+  assert.match(waitText, /wait_for_children\.round/);
+  assert.match(waitText, /roundCalls: 2/);
+  assert.match(waitText, /Retry the call\./);
+  assert.equal(await run(`(${waitRefusal}).querySelectorAll('button, a, input, select, textarea').length`), 0);
+  const yieldRefusal = `${cards}[4].querySelector('[aria-label="Refusal"]')`;
+  await wait(`Boolean(${yieldRefusal})`, 'the retained post-yield refusal did not render');
+  const yieldText = await run(`${yieldRefusal}.innerText`);
+  assert.match(yieldText, /execution_yielded/);
+  assert.match(yieldText, /report_progress\.yield/);
+  assert.match(yieldText, /This execution already yielded; no progress was recorded\./);
+  assert.equal(await run(`(${yieldRefusal}).querySelectorAll('button, a, input, select, textarea').length`), 0);
 });

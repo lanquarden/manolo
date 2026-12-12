@@ -16,7 +16,7 @@ import {
 } from './task-steer.mjs';
 import { generationRetry, liveStream, toolActivity } from './live-tool-activity.mjs';
 import { conversationTranscript, validToolImage } from './tool-transcript.mjs';
-import { refusal, refusalError } from './refusals.mjs';
+import { refusal, refusalError, refusalResult } from './refusals.mjs';
 import { conversationUsage, modelLabel } from './model-usage.mjs';
 import { placedUserInput } from './run-inputs.mjs';
 import { bindMemini, markMeminiTaskInput, MEMINI_EXTENSION } from './memini.mjs';
@@ -1185,22 +1185,23 @@ export function installTasks(registry, {
   // sentence, because that sentence is the accurate fact, and none is answered with "retry" - an identical call from the same
   // execution meets the same fence. Only a Task with nothing left to wait for is offered the work it does have.
   const WAIT_FENCES = [
-    ['Task not found', 'wait_task_not_found', 'task_not_found', 'wait_for_children.admission'],
-    ['Task is already terminal', 'wait_task_finished', 'task_finished', 'wait_for_children.admission'],
-    ['Execution is not running', 'wait_execution_not_running', 'execution_not_running', 'wait_for_children.admission'],
-    ['Execution is no longer current', 'wait_execution_stale', 'execution_stale', 'wait_for_children.admission'],
-    ['This execution has no admission to wait on', 'wait_admission_withdrawn', 'admission_withdrawn', 'wait_for_children.admission'],
-    ['An admission is in progress for this execution', 'wait_admission_pending', 'admission_pending', 'wait_for_children.admission'],
-    ['This execution has not admitted a submission yet', 'wait_admission_missing', 'admission_missing', 'wait_for_children.admission'],
-    ['This child wait does not name the admitted submission', 'wait_submission_mismatch', 'submission_mismatch', 'wait_for_children.admission'],
-    ['Only an orchestrator Task can wait on child work', 'wait_not_orchestrator', 'not_a_task', 'wait_for_children.authority'],
-    ['Finish was accepted; this execution cannot arm a child wait', 'wait_finish_accepted', 'finish_accepted', 'wait_for_children.admission'],
-    ['This child wait key belongs to another execution', 'wait_other_execution', 'other_execution', 'wait_for_children.admission'],
-    ['A child wait is already armed for this Task', 'wait_already_armed', 'already_armed', 'wait_for_children.admission'],
-    [
-      'This Task has no unfinished child Task and no pending event to wait for',
-      'wait_nothing_to_wait_for', 'nothing_to_wait_for', 'wait_for_children.children', [{ type: 'do_in_this_task' }],
-    ],
+    { sentence: 'Task not found', code: 'wait_task_not_found', fault: 'task_not_found', rule: 'wait_for_children.admission' },
+    { sentence: 'Task is already terminal', code: 'wait_task_finished', fault: 'task_finished', rule: 'wait_for_children.admission' },
+    { sentence: 'Execution is not running', code: 'wait_execution_not_running', fault: 'execution_not_running', rule: 'wait_for_children.admission' },
+    { sentence: 'Execution is no longer current', code: 'wait_execution_stale', fault: 'execution_stale', rule: 'wait_for_children.admission' },
+    { sentence: 'This execution has no admission to wait on', code: 'wait_admission_withdrawn', fault: 'admission_withdrawn', rule: 'wait_for_children.admission' },
+    { sentence: 'An admission is in progress for this execution', code: 'wait_admission_pending', fault: 'admission_pending', rule: 'wait_for_children.admission' },
+    { sentence: 'This execution has not admitted a submission yet', code: 'wait_admission_missing', fault: 'admission_missing', rule: 'wait_for_children.admission' },
+    { sentence: 'This child wait does not name the admitted submission', code: 'wait_submission_mismatch', fault: 'submission_mismatch', rule: 'wait_for_children.admission' },
+    { sentence: 'Only an orchestrator Task can wait on child work', code: 'wait_not_orchestrator', fault: 'not_a_task', rule: 'wait_for_children.authority' },
+    { sentence: 'Finish was accepted; this execution cannot arm a child wait', code: 'wait_finish_accepted', fault: 'finish_accepted', rule: 'wait_for_children.admission' },
+    { sentence: 'This child wait key belongs to another execution', code: 'wait_other_execution', fault: 'other_execution', rule: 'wait_for_children.admission' },
+    { sentence: 'A child wait is already armed for this Task', code: 'wait_already_armed', fault: 'already_armed', rule: 'wait_for_children.admission' },
+    {
+      sentence: 'This Task has no unfinished child Task and no pending event to wait for',
+      code: 'wait_nothing_to_wait_for', fault: 'nothing_to_wait_for', rule: 'wait_for_children.children',
+      actions: [{ type: 'do_in_this_task' }],
+    },
   ];
   // A fence is a decision and travels with its own sentence. Anything else is a worker fault - a storage fault, a lock, a bad
   // argument this process itself passed - and its text can carry a path, a secret or a statement no model can act on, so the
@@ -1209,9 +1210,9 @@ export function installTasks(registry, {
   const WAIT_AUTHORITY_SENTENCES = ['Tasks are not available for this execution.', 'Tasks are not available for this turn.'];
   function waitArmRefusal(error) {
     const raw = typeof error?.message === 'string' ? error.message : '';
-    const fence = WAIT_FENCES.find(([sentence]) => raw.startsWith(sentence));
+    const fence = WAIT_FENCES.find(entry => raw.startsWith(entry.sentence));
     if (fence) {
-      const [sentence, code, fault, rule, actions = []] = fence;
+      const { sentence, code, fault, rule, actions = [] } = fence;
       return waitRefusal({ code, rule, fault, error: sentence, actions });
     }
     return waitRefusal({
@@ -1247,27 +1248,27 @@ export function installTasks(registry, {
         // The authority's own two sentences are the decision; any other failure inside this read is a worker fault whose text
         // may carry a path or a secret, so it becomes this boundary's fixed sentence.
         const raw = typeof error?.message === 'string' ? error.message : '';
-        return toolResult(waitRefusal({
+        return refusalResult(waitRefusal({
           code: 'wait_authority_unavailable', rule: 'wait_for_children.authority', fault: 'unavailable',
           error: WAIT_AUTHORITY_SENTENCES.some(sentence => raw.startsWith(sentence)) ? raw : WAIT_SENTENCES.authority_unavailable,
           observed: {}, passes: [], actions: [],
-        }), true);
+        }));
       }
       if (authority.roundShape !== undefined) {
         const { code, fault, actions } = WAIT_ROUNDS[authority.roundShape];
-        return toolResult(waitRefusal({
+        return refusalResult(waitRefusal({
           code, rule: 'wait_for_children.round', fault,
           error: WAIT_SENTENCES[`round_${authority.roundShape}`],
           observed: { roundCalls: authority.roundCalls }, passes: [], actions,
-        }), true);
+        }));
       }
       // A caller without a Task's own delegation has not got this tool to use: no action is offered, because following one
       // must never turn a capability it has not got into authority it has.
       if (authority.kind !== 'task') {
-        return toolResult(waitRefusal({
+        return refusalResult(waitRefusal({
           code: 'wait_not_orchestrator', rule: 'wait_for_children.authority', fault: 'not_a_task',
           error: WAIT_SENTENCES.not_orchestrator, observed: { callerKind: authority.kind }, passes: [], actions: [],
-        }), true);
+        }));
       }
       let armed;
       try {
@@ -1282,7 +1283,7 @@ export function installTasks(registry, {
       } catch (error) {
         // A Task with nothing to wait for, or one whose admission moved, is refused by the ledger. The refusal is the tool's
         // answer: the run keeps its own turn instead of parking behind an event nobody will produce.
-        return toolResult(waitArmRefusal(error), true);
+        return refusalResult(waitArmRefusal(error));
       }
       return {
         ...toolResult({
@@ -1301,7 +1302,7 @@ export function installTasks(registry, {
   // code, the rule of the tool that was called, and no action - the only move left is the owner's answer that wakes this
   // execution, and offering another would suggest a capability it has not got. The sentence is the one each tool always
   // gave, and a refused call writes nothing.
-  const yieldedRefusal = (rule, error, passes) => refusal({
+  const yieldedRefusal = ({ rule, error, passes }) => refusal({
     code: 'execution_yielded', rule, parameters: [], faults: [{ code: 'already_yielded', error }],
     observed: {}, passes, actions: [], error,
   });
@@ -1315,7 +1316,9 @@ export function installTasks(registry, {
       if (!note) throw new Error('A non-empty progress note is required.');
       const run = await api.commit(tx => readRun(api, tx), ctx);
       if (run.yielded !== undefined) {
-        return toolResult(yieldedRefusal('report_progress.yield', 'This execution already yielded; no progress was recorded.', ['note']), true);
+        return refusalResult(yieldedRefusal({
+          rule: 'report_progress.yield', error: 'This execution already yielded; no progress was recorded.', passes: ['note'],
+        }));
       }
       try {
         // A note is a report from one submission, so it names the admission it belongs to, exactly like a park or a finish.
@@ -1542,7 +1545,9 @@ export function installTasks(registry, {
       // The yield boundary, as a typed refusal: this execution already parked, so nothing it could do now is legal until
       // the owner's answer wakes it. There is no action to offer, and inventing one would suggest a capability it has not got.
       if (run.yielded !== undefined && run.yielded !== api.taskId) {
-        return toolResult(yieldedRefusal('post_inbox.yield', 'This execution already yielded; no Inbox item was opened.', ['kind', 'title', 'body']), true);
+        return toolResult(yieldedRefusal({
+          rule: 'post_inbox.yield', error: 'This execution already yielded; no Inbox item was opened.', passes: ['kind', 'title', 'body'],
+        }), true);
       }
       // A body's pictures come from this Task's own workspace, and the workspace root is the Task's recorded one - never this
       // pod's own working directory, which every Task shares. The lookup is read-only and cheap; the files themselves are read
@@ -1632,8 +1637,10 @@ export function installTasks(registry, {
       const run = await api.commit(tx => readRun(api, tx), ctx);
       if (run.yielded !== undefined) {
         // The summary's own non-empty check runs after this fence, so an empty one is never reported as having passed.
-        return toolResult(yieldedRefusal('finish.yield', 'This execution already yielded; finish is not available until the owner responds.',
-          summary ? ['summary'] : []), true);
+        return refusalResult(yieldedRefusal({
+          rule: 'finish.yield', error: 'This execution already yielded; finish is not available until the owner responds.',
+          passes: summary ? ['summary'] : [],
+        }));
       }
       const execution = await harness.snapshot(TaskExecution, run.taskId, context);
       if (!execution || execution.executionId !== run.executionId) {

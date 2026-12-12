@@ -168,6 +168,29 @@ export function refusalError(spec, statusCode = 400) {
   return Object.assign(new Error(JSON.stringify(contract)), { statusCode, code: contract.code, refusal: contract });
 }
 
+// --- returning one on a tool result ------------------------------------------------------------------------------------
+//
+// A tool may answer a refusal instead of throwing one. Pi puts a returned result's `diagnostics` beside the fact that the
+// call failed, persists that list as structured data, and renders it back to the model once as its `<harness>` block - so
+// the contract is the diagnostic's message and the result carries no second copy of it in `output`. That is the whole
+// reason this helper exists: a refusal merely printed as output left the authorized read nothing to bind to, while a
+// refusal both printed and recorded would show the model the same facts twice. The code names this producer path exactly,
+// so a reader can require it rather than infer a decision from visible text.
+export const REFUSAL_DIAGNOSTIC = 'refusal';
+
+/**
+ * One refusal as a tool result: failed, with the whole contract as its single error diagnostic and no separate output.
+ * Pi's own render is what turns that diagnostic into the model-visible text, exactly once.
+ */
+export function refusalResult(spec) {
+  const contract = refusal(spec);
+  return {
+    output: [],
+    isError: true,
+    diagnostics: [{ severity: 'error', code: REFUSAL_DIAGNOSTIC, message: JSON.stringify(contract) }],
+  };
+}
+
 // Read a contract back from an Error this module built (or a message a transport preserved). Anything else is undefined,
 // so a caller that only knows the old sentence is never handed a half-parsed object.
 export function refusalOf(error) {
@@ -213,14 +236,16 @@ const isObject = value => typeof value === 'object' && value !== null && !Array.
 // name, the name Pi stored on its result, the diagnostic code the harness records for the path that raised it, and a rule
 // a producer in this workspace actually writes for that tool.
 //
-// The table is exact, never a prefix and never a wildcard. Each entry names the tool, then the harness code, then the rules
-// that tool raises on that path. `prepareArguments` throws are recorded as `invalid_arguments`; a throw inside `execute` is
-// recorded as `tool_error`. A producer that is not in this table is not published - the row is the generic failure it
-// already was - so a new boundary adds its tool and rules here in the same commit that adds the refusal, and no reader has
-// to guess whether a `foo.arguments` rule came from `foo`.
+// The table is exact, never a prefix and never a wildcard. Each entry names the tool, then the diagnostic code, then the
+// rules that tool raises on that path. `prepareArguments` throws are recorded as `invalid_arguments`; a throw inside
+// `execute` is recorded as `tool_error`; and a result built by `refusalResult` carries `REFUSAL_DIAGNOSTIC`. A producer
+// that is not in this table is not published - the row is the generic failure it already was - so a new boundary adds its
+// tool and rules here in the same commit that adds the refusal, and no reader has to guess whether a `foo.arguments` rule
+// came from `foo`.
 //
 // `post_inbox` is deliberately absent: every call that carries a body is refused the payload projection before this is
-// consulted (`tool-transcript.mjs`), because a refusal is persisted beside the private text it is about.
+// consulted (`tool-transcript.mjs`), because a refusal is persisted beside the private text it is about. Its yield refusal
+// is still returned as visible output rather than a retained diagnostic, so it stays private for the same reason.
 export const REFUSAL_PRODUCERS = Object.freeze({
   create_task: Object.freeze({
     invalid_arguments: Object.freeze(['create_task.arguments', 'create_task.blueprint_revision']),
@@ -229,6 +254,18 @@ export const REFUSAL_PRODUCERS = Object.freeze({
       'create_task.fan_out', 'create_task.schedule', 'create_task.profile_availability',
     ]),
   }),
+  // A wait answers every refusal through `refusalResult`, so all of its decision paths are retained under the one
+  // producer code. The rules are the ledger's own fences and this boundary's round and authority checks, never a rule it
+  // merely repeated from another tool.
+  wait_for_children: Object.freeze({
+    [REFUSAL_DIAGNOSTIC]: Object.freeze([
+      'wait_for_children.round', 'wait_for_children.authority', 'wait_for_children.admission',
+      'wait_for_children.children', 'wait_for_children.unavailable',
+    ]),
+  }),
+  // The two post-yield denials that are not a payload call. `post_inbox.yield` is absent on purpose: it is still output-only.
+  report_progress: Object.freeze({ [REFUSAL_DIAGNOSTIC]: Object.freeze(['report_progress.yield']) }),
+  finish: Object.freeze({ [REFUSAL_DIAGNOSTIC]: Object.freeze(['finish.yield']) }),
 });
 
 const producerRules = tool => typeof tool === 'string' && Object.hasOwn(REFUSAL_PRODUCERS, tool) ? REFUSAL_PRODUCERS[tool] : undefined;
