@@ -313,8 +313,16 @@ test('create_task requires the exact requested Blueprint revision and refuses wi
   // the instructions it declined to run.
   const stale = await refused(ids[1], { title: 'stale pin', task: 'do the work', blueprint: 'general', blueprintRevision: v1.revision });
   assert.equal(stale.body.code, 'blueprint_revision_mismatch');
-  assert.equal(stale.body.parameter, 'blueprintRevision');
-  assert.deepEqual([stale.body.blueprint, stale.body.requestedRevision, stale.body.availableRevision], ['general', v1.revision, v2.revision]);
+  // The contract's own shape: one stable code, the rule responsible, the affected parameter, the safe facts as measured
+  // input and the typed moves that remain. The old sentence is unchanged beside them.
+  assert.deepEqual(Object.keys(stale.body), ['code', 'rule', 'parameters', 'faults', 'observed', 'passes', 'actions', 'error']);
+  assert.equal(stale.body.rule, 'create_task.blueprint_revision');
+  assert.deepEqual(stale.body.parameters, ['blueprintRevision']);
+  assert.deepEqual([stale.body.observed.blueprint, stale.body.observed.requestedRevision, stale.body.observed.availableRevision], ['general', v1.revision, v2.revision]);
+  assert.deepEqual(stale.body.passes, ['blueprint']);
+  assert.deepEqual(stale.body.actions.map(action => action.type), ['retry', 'inspect', 'ask_owner']);
+  assert.deepEqual(stale.body.actions[0].parameters, ['blueprintRevision']);
+  assert.equal(stale.body.faults[0].code, 'revision_not_in_force');
   assert.doesNotMatch(stale.error.message, /Version (one|two) instructions/);
   assert.match(stale.error.message, new RegExp(`blueprintRevision ${v2.revision}`));
   // The remedy is the exact catalog revision or an authorized change, never dropping or swapping a required one.

@@ -275,10 +275,10 @@ serve is refused as a blocked Task with the same execution identity, never subst
 **A requested revision is a constraint on a new create.** `create_task` accepts an optional `blueprintRevision` alongside
 `blueprint`. The worker resolves both against the catalog in force and admits the create only when that id exists and its
 content-addressed revision is exactly the requested one; otherwise it writes no Task and substitutes nothing. A malformed
-revision and a revision without an id are refused the same way. The refusal carries a stable code -
-`invalid_blueprint_revision`, `blueprint_revision_requires_blueprint`, or `blueprint_revision_mismatch` - the blueprint id,
-the requested revision and, for a mismatch, the revision in force. Those are content-addressed hashes of the recipe, and the
-refusal never echoes instruction text, a file path, or a credential. A resolved request is pinned like any other create: the
+revision and a revision without an id are refused the same way. The refusal keeps its stable code -
+`invalid_blueprint_revision`, `blueprint_revision_requires_blueprint`, or `blueprint_revision_mismatch` - and carries the
+blueprint id, the requested revision and, for a mismatch, the revision in force as `observed` facts.
+Those are content-addressed hashes of the recipe, and the refusal never echoes instruction text, a file path, or a credential. A resolved request is pinned like any other create: the
 Task's own snapshot is what dispatch reads, so a later publish or restore cannot move it.
 
 **The catalog revision and the resolved digest are two different hashes.** `blueprintRevision` names the revision of the
@@ -303,7 +303,17 @@ The tool boundary is the harness's, not only `execute()`'s. Pi repairs a model's
 its coercion turns `null` for an optional property into an absent one, which would silently pin whatever revision is in
 force. `create_task` therefore inspects `blueprintRevision` at the repair boundary and refuses null, an object, an array, a
 number, or an oversized value with `invalid_blueprint_revision`; a wrong-shaped value is never echoed back along with the
-rest of the call's private arguments, as a schema validation error would. If this worker cannot read its own Blueprint or
+rest of the call's private arguments, as a schema validation error would.
+
+Every other declared argument is answered at that same boundary, because Pi's schema refusal quotes the whole call
+("Received arguments:" and the argument object) and that text is persisted as the tool result's content and as its
+`invalid_arguments` diagnostic. A title that is an object, an empty title, a misspelled key, a `profile` that is not one of
+the ids this tool lists, or a `notBefore` that is not ISO text is refused by `create_task` itself, with
+`invalid_arguments`, the rule `create_task.arguments` and every safe fault of that one call at once. The repair repeats the
+checks the schema declares - it never widens them, and the schema still refuses anything the repair returns - and it
+refuses only what the schema could not coerce into place or would have refused on length alone, so a call that used to be
+admitted is still admitted. The refusal publishes shapes and lengths, never values, and never names an undeclared key: a key
+is the caller's text too. If this worker cannot read its own Blueprint or
 profile catalog - an unreadable local revision, a pointer to bytes it cannot load - the create is refused with
 `blueprint_catalog_unavailable` and nothing is substituted. That message names no volume, path, or offline repair step;
 those are operator facts, not model-visible ones.

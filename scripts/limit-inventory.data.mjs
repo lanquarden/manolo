@@ -41,6 +41,21 @@ export const CLASSIFIED = {
     rationale: 'Bound each page of claim candidates in memory while scanning past full profile buckets.',
     wayOut: 'Continue to the next page; tune the batch with a test that places eligible work beyond a full page.',
   },
+  'src/refusals.mjs::MAX_ERROR': {
+    class: 'physical-resource', kind: 'model-input-budget', owner: 'Worker tool refusals',
+    rationale: 'Bound the explanation supplied to the model for a refusal or one fault.',
+    wayOut: 'Keep the explanation short and put recovery options in typed actions.',
+  },
+  'src/refusals.mjs::MAX_FACT': {
+    class: 'physical-resource', kind: 'model-input-budget', owner: 'Worker tool refusals',
+    rationale: 'Bound each string measure carried by a refusal.',
+    wayOut: 'Supply safe counts or a compact redacted description instead of input text.',
+  },
+  'src/refusals.mjs::MAX_ITEMS': {
+    class: 'physical-resource', kind: 'model-input-budget', owner: 'Worker tool refusals',
+    rationale: 'Limit the number of values inside an observed fact.',
+    wayOut: 'Use a count or a smaller representative set of authorized values.',
+  },
   'src/task-tools.mjs::MAX_TITLE': {
     class: 'physical-resource',
     kind: 'display-cap',
