@@ -271,7 +271,7 @@ export function TaskDetailView({
       {outsideResults ? (
         <p className="text-xs text-muted-foreground">Outside current results.</p>
       ) : null}
-      {task ? <TaskMeta task={task} variant="facts" /> : null}
+      {task ? <TaskMeta task={task} variant="facts" revisions /> : null}
       {task && activity ? (
         <section
           aria-label="Current activity"

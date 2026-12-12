@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -289,10 +290,18 @@ test('create_task requires the exact requested Blueprint revision and refuses wi
   assert.equal(first.blueprint.catalogRevision, v1.revision);
   assert.notEqual(first.blueprint.revision, first.blueprint.catalogRevision);
   assert.equal(firstPin.catalogRevision, v1.revision);
-  // The authorized read of that Task exposes the safe id and pinned revision and none of the private recipe text.
+  // The authorized read of that Task exposes the safe id, both hashes and the pinned profile, and none of the private
+  // recipe text. `revision` is the resolved snapshot digest, `catalogRevision` is the revision the create asked for.
   const firstView = pod.store.get('scope', first.id);
-  assert.deepEqual(firstView.blueprint, { id: 'general', revision: firstRow.blueprint_revision });
+  assert.deepEqual(firstView.blueprint, {
+    id: 'general', revision: firstRow.blueprint_revision, catalogRevision: v1.revision,
+  });
+  assert.notEqual(firstView.blueprint.revision, firstView.blueprint.catalogRevision);
+  assert.deepEqual(firstView.profile, { id: 'deep', model: 'fixture-deep', thinkingLevel: 'high' });
   assert.doesNotMatch(JSON.stringify(firstView), /Version one instructions/);
+  // The list projection of the same Task keeps the resolved revision alone: a requested revision is a detail fact.
+  assert.deepEqual(pod.store.list('scope').find(row => row.id === first.id).blueprint,
+    { id: 'general', revision: firstRow.blueprint_revision });
 
   // The owner publishes an incompatible bundle: both Blueprints change profile and the instruction text changes.
   const published = source.publish({ revision: source.activeRevision(), files: publishedBundleFiles(files) });
@@ -533,6 +542,62 @@ test('the create answer separates the catalog revision from the resolved snapsho
   const sealed = sealBlueprintSnapshot({ ...blueprintSnapshot(v1), catalogRevision: v1.revision });
   assert.equal(verifyBlueprintSnapshot(sealed).catalogRevision, v1.revision);
   assert.throws(() => verifyBlueprintSnapshot({ ...sealed, catalogRevision: '0'.repeat(64) }), /revision does not match/);
+});
+
+// The owner-authorized Task detail is the one read that reports a **requested** catalog revision. It is a fact of the
+// sealed snapshot, so it exists only for a create that named one: an unpinned create and a legacy Blueprint report their
+// resolved revision and nothing else, and no reader can mistake one hash for the other.
+test('the Task detail reports a requested catalog revision beside the resolved digest, and infers one for nobody else', async t => {
+  const { source, models } = await pinningSource(t);
+  const v1 = source.current().blueprints.get('general');
+  const pod = await createTaskPod(t, {
+    blueprints: () => source.current().blueprints,
+    profiles: () => source.current().profiles,
+    models,
+    blueprintReason: id => source.unavailableReason(id),
+  });
+  const { tool, api } = createTaskTool(pod, ['read-1', 'read-2']);
+  const create = async (callId, args) => JSON.parse((await tool.execute(args, api(callId), {})).output[0].text);
+
+  // A requested pin: the detail separates the two hashes and names the pinned profile values.
+  const pinned = await create('read-1', { title: 'requested', task: 'do the work', blueprint: 'general', blueprintRevision: v1.revision });
+  const pinnedDetail = pod.store.get('scope', pinned.id);
+  assert.deepEqual(pinnedDetail.blueprint, {
+    id: 'general', revision: pod.row(pinned.id).blueprint_revision, catalogRevision: v1.revision,
+  });
+  assert.notEqual(pinnedDetail.blueprint.revision, pinnedDetail.blueprint.catalogRevision);
+  assert.deepEqual(pinnedDetail.profile, { id: 'deep', model: 'fixture-deep', thinkingLevel: 'high' });
+
+  // An unpinned create answers with the catalog revision in force, but records none: the detail shows the resolved digest
+  // alone rather than inferring a request from the answer metadata it never sealed.
+  const unpinned = await create('read-2', { title: 'unpinned', task: 'do the work', blueprint: 'general' });
+  assert.equal(unpinned.blueprint.catalogRevision, v1.revision, 'the create answer still names the catalog revision');
+  const unpinnedDetail = pod.store.get('scope', unpinned.id);
+  assert.deepEqual(unpinnedDetail.blueprint, { id: 'general', revision: unpinned.blueprint.revision });
+  assert.equal(Object.hasOwn(unpinnedDetail.blueprint, 'catalogRevision'), false);
+
+  // A legacy text Blueprint has no sealed snapshot at all: the row keeps the catalog revision as its revision and the
+  // detail adds no second hash.
+  const legacyRevision = createHash('sha256').update(JSON.stringify(['legacy', 'Legacy Task', 'Work locally.'])).digest('hex');
+  const legacy = pod.store.create({
+    owner: 'owner', agent: 'agent', scope: 'scope', originTurnId: 'turn', title: 'legacy', input: 'do the work',
+    blueprint: { id: 'legacy', revision: legacyRevision }, finishRequired: true,
+  });
+  assert.deepEqual(pod.store.get('scope', legacy.id).blueprint, { id: 'legacy', revision: legacyRevision });
+
+  // A row whose snapshot was tampered with carries no valid revision, so the detail drops it instead of printing it.
+  pod.store.db.prepare('UPDATE task_ledger SET blueprint_snapshot=? WHERE id=?').run(
+    JSON.stringify({ ...JSON.parse(pod.row(pinned.id).blueprint_snapshot), catalogRevision: 'not-a-content-hash' }), pinned.id,
+  );
+  assert.deepEqual(pod.store.get('scope', pinned.id).blueprint, { id: 'general', revision: pod.row(pinned.id).blueprint_revision });
+
+  // The detail is the owner's scope alone: another scope sees no row, not a redacted one.
+  assert.equal(pod.store.get('other-scope', pinned.id), undefined);
+  assert.equal(pod.store.get('other-scope', legacy.id), undefined);
+  // Nothing of the sealed recipe crossed any read: no instructions, tool names, files or paths.
+  for (const detail of [pinnedDetail, unpinnedDetail]) {
+    assert.doesNotMatch(JSON.stringify(detail), /Version one instructions|IDENTITY\.md|\/synthetic-private/);
+  }
 });
 
 // A filesystem failure while reading the worker's own catalog is an operator fact, never a model-visible one. It must not

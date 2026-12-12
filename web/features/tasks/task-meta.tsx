@@ -5,11 +5,22 @@ import { taskFactLines, taskMetaLines, type TaskMetaTask } from "@/features/task
 //
 // `facts` leaves out the status line, the activity, the outcome and the failure: the row's badge and its activity summary
 // already say those, once. The full block stays for any caller that has no badge beside it.
-export function TaskMeta({ task, variant = "full" }: { task: TaskMetaTask; variant?: "full" | "facts" }) {
-  const lines = variant === "facts" ? taskFactLines(task) : taskMetaLines(task);
+//
+// `revisions` is the owner detail's read, not a row's: it adds the resolved Blueprint revision and the catalog revision a
+// pin requested, both of which only the detail route carries. A Quick view built from a list row keeps them out.
+export function TaskMeta({
+  task,
+  variant = "full",
+  revisions = false,
+}: {
+  task: TaskMetaTask;
+  variant?: "full" | "facts";
+  revisions?: boolean;
+}) {
+  const lines = variant === "facts" ? taskFactLines(task, { revisions }) : taskMetaLines(task);
   if (lines.length === 0) return null;
   return (
-    <div className="flex flex-col gap-0.5 text-xs text-muted-foreground">
+    <div className="flex flex-col gap-0.5 text-xs text-muted-foreground" data-task-facts="true">
       {lines.map((line) => (
         <p className="whitespace-pre-wrap break-words" key={line}>
           {line}

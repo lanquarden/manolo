@@ -214,6 +214,9 @@ function taskCapacity({ maxRunningTasks, maxRunningTasksByProfile } = {}) {
     ...(named && { profileLimits: limits }),
   };
 }
+// A content-addressed revision is exactly 64 lowercase hex digits. The owner detail reports the snapshot's optional
+// `catalogRevision` only when it is one this ledger sealed, never a value a malformed row could carry into a read.
+const SHA256 = /^[0-9a-f]{64}$/;
 const iso = ms => new Date(ms).toISOString();
 const plain = (text, max) => {
   const cleaned = String(text).toWellFormed().replace(unsafe, '');
@@ -272,13 +275,24 @@ const itemView = item => ({
   createdAt: item.created_at,
 });
 
+// The owner-authorized detail read. It adds the one fact a list row must not have to carry: the **requested** catalog
+// revision, read from the sealed snapshot that recorded it, beside the row's resolved revision (`blueprint.revision`) and
+// the pinned profile values the list already shows. The requested value is never inferred from the row - an unpinned create
+// seals no `catalogRevision`, and a legacy Blueprint has no snapshot at all, so both report their revision and nothing more.
+// Nothing else of the snapshot crosses this read: the instructions, the tool list, the repository binding and the file
+// hashes stay in the ledger.
 function detailView(row, items, progress, now) {
   const views = items.map(itemView);
   // Items arrive newest first. The active item is the newest open one, so a Task that paused twice shows the item the
   // owner can still act on; otherwise it is the newest item, answered, declined or cancelled.
   const active = views.find(item => item.status === 'open') ?? views[0];
+  const view = taskView(row, now);
+  const requested = pinnedSnapshot(row.blueprint_snapshot)?.catalogRevision;
   return {
-    ...taskView(row, now),
+    ...view,
+    ...(view.blueprint && typeof requested === 'string' && SHA256.test(requested) && {
+      blueprint: { ...view.blueprint, catalogRevision: requested },
+    }),
     input: row.input,
     items: views,
     ...(active && { activeItem: active }),

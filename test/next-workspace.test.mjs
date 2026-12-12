@@ -1113,6 +1113,12 @@ test('the Next Conversations browser and optional desktop use the real relay rou
 // The worker fixture the two Tasks History checks share: a running Task with live tool rows, one History row per terminal
 // state (one title that looks like markup, one long enough to truncate), a paged History, and a transcript that records
 // every explicit `details=1` read so "a collapsed row reads nothing" is a real assertion.
+//
+// One History row carries what a create that asked for a catalog revision records: the sealed snapshot's resolved digest as
+// the row's revision, the requested catalog revision beside it, and the profile the snapshot pinned. The list route never
+// forwards the requested one, so it is the detail read that has to show it.
+const MOVING_RESOLVED = '9'.repeat(64);
+const MOVING_REQUESTED = '8'.repeat(64);
 function tasksFixture({ delegated = false } = {}) {
   const state = {
     history: [
@@ -1121,7 +1127,8 @@ function tasksFixture({ delegated = false } = {}) {
       { id: '2'.repeat(32), title: 'Lease <b>draft</b>', status: 'failed', scheduled: false,
         createdAt: '2026-01-02T08:00:00.000Z', failure: 'The model request failed.' },
       { id: '3'.repeat(32), title: 'Moving date', status: 'cancelled', scheduled: false, abortPending: true,
-        blueprint: { id: 'moving' }, createdAt: '2026-01-03T08:00:00.000Z' },
+        blueprint: { id: 'moving', revision: MOVING_RESOLVED, catalogRevision: MOVING_REQUESTED },
+        profile: { id: 'fast', model: 'fixture-fast', thinkingLevel: 'low' }, createdAt: '2026-01-03T08:00:00.000Z' },
       { id: '4'.repeat(32), status: 'done', scheduled: false, blueprint: { id: 'review' },
         title: 'Quarterly revenue reconciliation for the household accounts, the two rentals and the shared utilities',
         createdAt: '2026-01-04T08:00:00.000Z', updatedAt: '2026-01-05T08:00:00.000Z' },
@@ -1371,6 +1378,12 @@ test('Next Tasks keeps compact Quick-view rows, real filters and paging, and a d
   assert.ok(fixture.reads.lists.length > readsBeforePoll, 'the refresh has to be a real list read');
   assert.equal(await run(`${historyRows}[2] === window.focusedRow`), true, 'the read rebuilt the focused row');
   assert.equal(await run(`window.focusedRow.querySelector('details[data-quick-view]').open`), true, 'the read closed the Quick view the owner opened');
+  // A Quick view reads the row's one recorded revision: the requested catalog revision is a detail fact the list never
+  // carries, so the row says nothing about one rather than guessing.
+  const quickFacts = await run(`window.focusedRow.querySelector('details[data-quick-view] [data-task-facts]').innerText`);
+  assert.match(quickFacts, /Blueprint: moving/);
+  assert.equal(/Blueprint revision|catalog revision/.test(quickFacts), false,
+    `a list row Quick view claimed a revision it cannot have: ${quickFacts}`);
   assert.equal(await run(`document.activeElement === ${quickSummary('window.focusedRow')}`), true,
     'the read moved focus away from the row');
   assert.deepEqual(fixture.reads.details, []);
@@ -1382,6 +1395,14 @@ test('Next Tasks keeps compact Quick-view rows, real filters and paging, and a d
   assert.match(await run(`document.querySelector('#tasks-panel [data-detail-state]').textContent`), /Cancelled/);
   assert.ok(await run(`document.querySelector('#tasks-panel [aria-label="Recorded activity"]').innerText.includes('Task created')`),
     'the detail did not show recorded activity');
+  // The detail is the owner's read of both hashes: the resolved revision the row recorded and the catalog revision the
+  // create asked for, beside the pinned profile. The Quick view of a History row above printed neither.
+  const detailFacts = await run(`[...document.querySelectorAll('#tasks-panel [data-task-facts]')]
+    .filter(node => !node.closest('details[data-quick-view]')).map(node => node.innerText).join(' | ')`);
+  for (const line of ['Blueprint: moving', `Blueprint revision: ${MOVING_RESOLVED}`,
+    `Requested catalog revision: ${MOVING_REQUESTED}`, 'Profile: fast · fixture-fast · low']) {
+    assert.ok(detailFacts.includes(line), `the Task detail is missing ${line}: ${detailFacts}`);
+  }
   assert.equal(await run(`Boolean(document.querySelector('#tasks-panel details[data-execution]'))`), true,
     'the detail has no single Execution disclosure');
   assert.equal(await run(`document.querySelectorAll('#tasks-panel details[data-execution]').length`), 1,
