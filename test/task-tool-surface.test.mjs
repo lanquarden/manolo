@@ -40,6 +40,21 @@ test('get_task reads one Task and refuses an id this conversation does not hold'
   const read = text(await get.execute({ id }, api, {}));
   assert.deepEqual([read.id, read.title, read.status], [id, 'Read me', 'queued']);
 
+  // A create that named a catalog revision sealed it, and the read reports it beside the resolved revision: two hashes,
+  // both from the ledger. A row that recorded none reports its resolved revision alone rather than inferring a second.
+  const resolved = 'b'.repeat(64);
+  const requested = 'c'.repeat(64);
+  const pinned = pod.createTask({ title: 'Pinned read',
+    blueprint: { id: 'review', revision: resolved, catalogRevision: requested },
+    blueprintSnapshot: { id: 'review', revision: resolved, catalogRevision: requested } });
+  const pinnedRead = text(await get.execute({ id: pinned }, api, {}));
+  assert.deepEqual(pinnedRead.blueprint, { id: 'review', revision: resolved, catalogRevision: requested });
+  assert.notEqual(pinnedRead.blueprint.revision, pinnedRead.blueprint.catalogRevision);
+  const plain = pod.createTask({ title: 'Plain read', blueprint: { id: 'review', revision: resolved } });
+  const plainRead = text(await get.execute({ id: plain }, api, {}));
+  assert.deepEqual(plainRead.blueprint, { id: 'review', revision: resolved });
+  assert.equal(Object.hasOwn(plainRead.blueprint, 'catalogRevision'), false);
+
   const missing = await get.execute({ id: 'f'.repeat(32) }, api, {});
   assert.equal(missing.isError, true);
   assert.match(text(missing).error, /No such task/);

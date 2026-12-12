@@ -291,6 +291,14 @@ content, so verification covers it; a snapshot sealed before the field existed c
 unpinned create is sealed exactly as before. A legacy text Blueprint has no sealed snapshot, so its Task row keeps the
 catalog revision itself as `blueprint.revision`.
 
+The owner-authorized detail read reports all three facts it can prove: the Blueprint id, the resolved revision, and - only
+when the sealed snapshot recorded one - the requested `catalogRevision`, beside the pinned profile's id, model and
+reasoning level. It is the same read behind the workspace's Task detail and the worker's `get_task`. The list projection
+carries the resolved revision and the pinned profile and never the requested one, so a list can filter and a quick view can
+name the Blueprint without claiming which revision was asked for. Nothing of the snapshot itself crosses either read: no
+instruction text, tool names, repository binding, file hashes or paths. A UI that speaks to an older worker simply has no
+requested revision to show and must not infer one from the resolved hash.
+
 The tool boundary is the harness's, not only `execute()`'s. Pi repairs a model's arguments before the schema sees them, and
 its coercion turns `null` for an optional property into an absent one, which would silently pin whatever revision is in
 force. `create_task` therefore inspects `blueprintRevision` at the repair boundary and refuses null, an object, an array, a

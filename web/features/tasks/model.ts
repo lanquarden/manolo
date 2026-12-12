@@ -24,7 +24,15 @@ export const TASK_STATUS_LABEL: Record<TaskStatus, string> = {
 
 export const TASK_TERMINAL: ReadonlySet<TaskStatus> = new Set(["done", "failed", "cancelled"]);
 
-export type TaskBlueprint = { id: string; revision?: string };
+export type TaskBlueprint = {
+  id: string;
+  // The row's resolved revision. For a pinned create it is the sealed snapshot's own digest, which also covers the
+  // resolved profile values; a legacy text Blueprint keeps its catalog revision here.
+  revision?: string;
+  // The catalog revision a pin asked for, recorded in the sealed snapshot only when the create named one. A detail read
+  // reports it beside the resolved revision; a list row does not carry it, and an unpinned or legacy Task has none.
+  catalogRevision?: string;
+};
 export type TaskProfile = { id: string; model: string; thinkingLevel?: string };
 
 // The row-level inbox summary a list carries, and the full item a detail carries. Both name the item by its title: the body
@@ -125,9 +133,16 @@ export function parseTask(raw: unknown): TaskSummary | undefined {
       ? (raw.status as TaskStatus)
       : undefined;
   if (!id || !status) return undefined;
+  const requestedRevision = isObject(raw.blueprint) ? nonEmptyText(raw.blueprint.catalogRevision) : undefined;
   const blueprint =
     isObject(raw.blueprint) && typeof raw.blueprint.id === "string"
-      ? { id: raw.blueprint.id, revision: nonEmptyText(raw.blueprint.revision) }
+      ? {
+          id: raw.blueprint.id,
+          revision: nonEmptyText(raw.blueprint.revision),
+          // Only the detail route sends this, and only for a create that named a catalog revision: absent means the Task
+          // never recorded one, never "the same as the resolved revision".
+          ...(requestedRevision && { catalogRevision: requestedRevision }),
+        }
       : undefined;
   const profile =
     isObject(raw.profile) && typeof raw.profile.id === "string" && typeof raw.profile.model === "string"
@@ -942,9 +957,16 @@ export type TaskMetaTask = Omit<TaskSummary, "progress"> & {
 };
 
 // The fact lines a row's expanded Quick view and a detail share. Status, activity, outcome and failure are not repeated
-// here: the badge and the activity summary own those words.
-export function taskFactLines(task: TaskMetaTask): string[] {
+// here: the badge and the activity summary own those words. `revisions` adds the two content-addressed hashes the owner
+// detail reads: the row's resolved revision and, when the sealed snapshot recorded one, the catalog revision a pin
+// requested. They are separate facts - the resolved digest also covers the pinned profile - so neither stands in for the
+// other, and a Quick view built from a list row leaves both out because the list carries no requested revision.
+export function taskFactLines(task: TaskMetaTask, { revisions = false }: { revisions?: boolean } = {}): string[] {
   const lines = [`Blueprint: ${blueprintLabel(task)}`];
+  if (revisions && task.blueprint?.revision) lines.push(`Blueprint revision: ${task.blueprint.revision}`);
+  if (revisions && task.blueprint?.catalogRevision) {
+    lines.push(`Requested catalog revision: ${task.blueprint.catalogRevision}`);
+  }
   // The pinned Blueprint's own kind, and only when it is one: an ordinary Task is the default and needs no line.
   if (task.isOrchestrator) lines.push("Kind: Orchestrator");
   if (task.profile) lines.push(`Profile: ${task.profile.id} · ${profileLabel(task.profile)}`);

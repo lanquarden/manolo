@@ -659,10 +659,17 @@ function taskRowView(row, detail = false) {
     }),
   };
   if (!detail) return summary;
+  // The requested catalog revision is detail-only, exactly as the worker serves it: the sealed snapshot records it only when
+  // the create named one, and the list projection has no field for it. It is bounded and validated like every other
+  // forwarded value, so a malformed hash is dropped rather than half-sent, and it never stands in for the resolved revision.
+  const requested = row.blueprint?.catalogRevision;
+  const blueprint = summary.blueprint && typeof requested === 'string' && /^[0-9a-f]{64}$/.test(requested)
+    ? { ...summary.blueprint, catalogRevision: requested } : summary.blueprint;
   const items = Array.isArray(row.items) ? row.items.slice(0, MAX_TASK_ITEMS).map(taskItemView).filter(Boolean) : [];
   const activeItem = taskItemView(row.activeItem);
   return {
     ...summary,
+    ...(blueprint && { blueprint }),
     input: clipText(row.input, MAX_TASK_INPUT) ?? '',
     items,
     ...(activeItem && { activeItem }),

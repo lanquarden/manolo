@@ -156,6 +156,11 @@ test('the contract declares the versioned route and the exact browser row', () =
   assert.equal(row.progress.length, 500);
   assert.equal(row.outcome.length, 2500);
   assert.equal(row.blueprint.revision.length, 64);
+  // The requested catalog revision is a detail fact. The delegated list row is the resolved revision alone, so a worker that
+  // sent an extra field cannot widen this shape for every reader of the shared list.
+  assert.deepEqual(Object.keys(row.blueprint), ['id', 'revision']);
+  assert.equal(taskListRow({ ...fullRow(), blueprint: { ...fullRow().blueprint, catalogRevision: 'c'.repeat(64) } })
+    .blueprint.catalogRevision, undefined);
   assert.equal(row.originTurnId.length, 128);
   assert.equal(row.inboxItem.title.length, 120);
   // The item is its title and its state: the body is a read of its own, and no preview shape survives on the row.

@@ -18,8 +18,11 @@ conversation and is recorded in the worker's SQLite ledger.
 - **Tasks** shows active work grouped by state and Blueprint. **History**
   contains terminal Tasks with status, Blueprint, and text filters.
 - Open a Task to see progress, a blocked reason if any, the Inbox item, and
-  the outcome. Choose **Execution → Details** for retained messages and tool
-  calls, including across resumes and model-context compaction.
+  the outcome. The facts at the top name the Blueprint and its resolved
+  revision, the catalog revision a create requested when it recorded one, and
+  the pinned profile and model. Choose **Execution → Details** for retained
+  messages and tool calls, including across resumes and model-context
+  compaction.
 - A Task's detail is a link: `/?task=<taskId>`, the ledger's own Task ID.
   Opening a Task from Chat, the Inbox or the list writes it, so a copied URL, a
   reload and a Back traversal all land on the same authorized detail, and the
@@ -542,7 +545,7 @@ installed elsewhere):
 | Task waits for a web Inbox answer/review and resumes by Task ID | **Shipped.** `post_inbox` parks the child execution; the web response queues the same Task and resumes the same child conversation by execution ID. The legacy parent question still queues a continuation turn in the original chat. | [`post_inbox`](../../src/task-tools.mjs#L230), [`respond`](../../src/task-store.mjs#L355), [`resume`](../../src/task-tools.mjs#L432) |
 | Messaging Orchestrator relays the Task's Inbox item in the originating thread | **Missing.** Message jobs deliver ordinary replies; Task notices reach the web conversation only. | [`src/relay.mjs`](../../src/relay.mjs#L973) |
 | Task scheduler gates claims, applies dependencies, cancels work, admits triggers | **Partial.** Claims, not-before eligibility, one execution at a time, fencing and cancellation ship. Dependencies and triggers do not. | [`claim`](../../src/task-store.mjs#L243), [`runTask`](../../src/relay.mjs#L1065) |
-| Tasks view groups work by blueprint with execution history | **Shipped** as an additive tab: Scheduled/Queued/Running/Waiting for input, blueprint subgroups, and a History page that the ledger filters and pages by status, blueprint and text. Task detail shows the newest open item first, progress, transcript, outcome, and whether the worker stop is confirmed. Sessions stays for legacy work. | [`web/features/tasks/tasks-panel.tsx`](../../web/features/tasks/tasks-panel.tsx) |
+| Tasks view groups work by blueprint with execution history | **Shipped** as an additive tab: Scheduled/Queued/Running/Waiting for input, blueprint subgroups, and a History page that the ledger filters and pages by status, blueprint and text. Task detail shows the newest open item first, the Blueprint id with its resolved revision (and the catalog revision a create requested), the pinned profile and model, progress, transcript, outcome, and whether the worker stop is confirmed. Sessions stays for legacy work. | [`web/features/tasks/tasks-panel.tsx`](../../web/features/tasks/tasks-panel.tsx) |
 | Task outcome reaches the conversation without model polling | **Shipped** as one native `manolo.task-update` steer into the originating Conversation, admitted by the pod's own outbox and receipted against the Pi submission; Inbox questions and reports stay one-shot notices in the next orchestrator turn. | [`taskUpdate`](../../src/worker.mjs#L660), [`pumpConversationOutcomes`](../../src/task-loop.mjs#L113), [`pendingNotices`](../../src/task-store.mjs#L1566) |
 | The owner or a parent Task redirects a non-terminal Task | **Shipped.** `steer_task` writes one durable `task_steers` row (monotonic per-Task sequence, dedupe, owner-outranks-parent ordering) and the text reaches the Task at a safe boundary: an input admitted with `whenBusy: 'steer'` into its live run, or the next fresh turn (start, wake, continuation, corrective). One row has one carrier: a turn reserves what it composes, so a steer is never both delivered live and re-injected into the run it starts, and `applied` is written once. A steer cannot change tools, repository, Blueprint, model, budget or merge/deploy authority, never answers an Inbox item, and expires with a stated count if the Task ends first. | [`src/task-tools.mjs`](../../src/task-tools.mjs), [`src/task-steer.mjs`](../../src/task-steer.mjs), [`task_steers`](../../src/task-store.mjs), [tests](../../test/task-steer-pod.test.mjs) |
 
