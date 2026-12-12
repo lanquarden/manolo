@@ -180,9 +180,18 @@ the turn it came from; the legacy `delegate_work` path keeps its own parent-turn
 **The wait is the yield.** `wait_for_children` ends the current Pi run; it does not itself park the Task or release the
 lease. Once Pi reports that exact run settled, the watcher either parks the Task as `waiting` and releases the lease, or
 queues the same execution immediately when a child outcome is already owed. It must be the round's sole tool call; a
-round that shares it with another call is refused rather than raced into a park. The wake freezes one FIFO event
-sequence at that moment, not while the Task is parked, so a lost acknowledgement re-drives the same wake instead of
-consuming the next event.
+round that shares it with another call is refused rather than raced into a park, and every refusal is the same typed
+contract the other Task tools answer with - a stable code, the rule responsible, the measured round, and only the moves
+this caller actually has. The round's shape is named apart: a genuinely shared round is `wait_round_shared` with its call
+count and the same call again as its one move, while one recorded slot that names another call (`wait_round_foreign`) and
+no recorded call at all (`wait_round_absent`) have no move, because an identical retry meets them unchanged. The ledger's
+admission fences - a Task this ledger no longer has or has finished, an execution that is not running or has moved, an
+admission pending, withdrawn or absent, a submission that is not the admitted one, an accepted finish, a wait already
+armed, another execution's key, a caller that is not an Orchestrator Task - carry the ledger's own sentence and offer no
+retry. `wait_nothing_to_wait_for` is the one fence that offers a move: the work itself. A storage or lock fault answers
+`wait_unavailable` with this boundary's fixed sentence, never the failing error's text, and offers retry. A refused wait
+arms nothing. The wake freezes one FIFO event sequence at that moment, not while the Task is parked, so a lost
+acknowledgement re-drives the same wake instead of consuming the next event.
 
 **A child outcome resumes the same Task and session.** The wake keeps the orchestrator's execution identity and its
 `task-<task id>-<execution id>-wake-<seq>` request id, so a restart continues the same child conversation with the same
