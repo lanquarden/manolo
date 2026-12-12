@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -11,7 +11,9 @@ import { createWorkerModels } from '../src/worker-runtime.mjs';
 import { installTasks } from '../src/task-tools.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
 import { sealBlueprintSnapshot } from '../src/work-blueprints.mjs';
-import { MAX_REFUSAL_FACTS, MAX_REFUSAL_SOURCE, refusal, refusalFacts } from '../src/refusals.mjs';
+import {
+  MAX_REFUSAL_FACTS, MAX_REFUSAL_SOURCE, REFUSAL_PRODUCERS, refusal, refusalFacts, refusalRuleFor, refusalRuleSupported,
+} from '../src/refusals.mjs';
 import { REFUSED_PAYLOAD_DETAIL, toolTranscript } from '../src/tool-transcript.mjs';
 
 // #91/#104: one retained refusal, read back where an owner opens it. A refused call's `src/refusals.mjs` contract is
@@ -63,18 +65,12 @@ const call = (name, arguments_) => ({
   model: [{ role: 'assistant', content: [{ type: 'toolCall', id: 'call-1', name, arguments: arguments_ }] }],
 });
 // A refused call as Pi stores it from one contract, and a call that answered something else entirely.
-const result = contract => ({
+const result = contract => answered(persisted(contract),
+  [{ severity: 'error', code: 'invalid_arguments', message: JSON.stringify(contract) }]);
+const answered = (text, diagnostics = [], resultName = 'create_task') => ({
   kind: 'pi.tool-result', id: 2,
   model: [{
-    role: 'toolResult', toolCallId: 'call-1', toolName: 'create_task', isError: true, durationMs: 4,
-    content: [{ type: 'text', text: persisted(contract) }],
-  }],
-  data: { diagnostics: [{ severity: 'error', code: 'invalid_arguments', message: JSON.stringify(contract) }] },
-});
-const answered = (text, diagnostics = []) => ({
-  kind: 'pi.tool-result', id: 2,
-  model: [{
-    role: 'toolResult', toolCallId: 'call-1', toolName: 'create_task', isError: true, durationMs: 4,
+    role: 'toolResult', toolCallId: 'call-1', toolName: resultName, isError: true, durationMs: 4,
     content: [{ type: 'text', text }],
   }],
   data: { diagnostics },
@@ -177,6 +173,71 @@ test('the retained Task detail shows the facts instead of the text and the diagn
   assert.equal(plain.refusal, undefined);
   assert.equal(plain.output, persisted(legacy));
   assert.deepEqual(plain.diagnostics, [{ severity: 'error', code: 'tool_error', message: legacy }]);
+});
+
+test('a contract binds to the call it belongs to: another tool, another code or another rule is not a refusal', () => {
+  const one = sample();
+  const withRule = rule => refusal({ ...JSON.parse(JSON.stringify(one)), rule });
+  // The found defect: a tool records its own diagnostic whose message is a perfectly valid contract. The tool identity is
+  // what decides first, so the row keeps the generic error it recorded and publishes no facts about a rule it never ran.
+  const [readRow] = toolTranscript([call('read', { path: 'notes.json' }),
+    answered('file notes.json is not readable.', [{ severity: 'error', code: 'file_unreadable', message: JSON.stringify(one) }], 'read')],
+  text => text, { refusals: true });
+  assert.equal(readRow.refusal, undefined, 'a read call cannot retain a create_task rule');
+  assert.equal(readRow.output, 'file notes.json is not readable.', 'the generic error is preserved');
+  assert.deepEqual(readRow.diagnostics.map(note => note.code), ['file_unreadable'], 'the tool’s own diagnostic is preserved as one');
+  // The same from a call no tool was offered for: the harness answers it itself, and that answer is not this workspace's rule.
+  const [unknownRow] = toolTranscript([call('no_such_tool', one),
+    answered('unknown tool', [{ severity: 'error', code: 'invalid_arguments', message: JSON.stringify(one) }], 'no_such_tool')],
+  text => text, { refusals: true });
+  assert.equal(unknownRow.refusal, undefined);
+  assert.equal(unknownRow.output, 'unknown tool');
+
+  // A call the round never offered is answered by the harness itself (`tool_unavailable`), so even a result that names
+  // `create_task` is not that tool's decision.
+  const [unoffered] = toolTranscript([call('create_task', {}),
+    answered('Tool create_task is not available', [{ severity: 'error', code: 'tool_unavailable', message: JSON.stringify(one) }])],
+  text => text, { refusals: true });
+  assert.equal(unoffered.refusal, undefined);
+
+  // A name the two records disagree about is not evidence of either: Pi writes the result's name from the call, so a
+  // mismatch means this result is not the answer to this call.
+  const [mismatched] = toolTranscript([call('create_task', {}),
+    answered(persisted(one), [{ severity: 'error', code: 'invalid_arguments', message: JSON.stringify(one) }], 'read')],
+  text => text, { refusals: true });
+  assert.equal(mismatched.refusal, undefined);
+  assert.match(mismatched.output, /^<harness>/);
+
+  // The harness code the raising path uses is part of the binding: `profile_availability` is raised inside `execute`
+  // (`tool_error`), so the same rule recorded as a pre-validation `invalid_arguments` is not this call's refusal.
+  const [wrongCode] = toolTranscript([call('create_task', {}),
+    answered('not reached', [{ severity: 'error', code: 'invalid_arguments', message: JSON.stringify(withRule('create_task.profile_availability')) }])],
+  text => text, { refusals: true });
+  assert.equal(wrongCode.refusal, undefined);
+  const [rightCode] = toolTranscript([call('create_task', {}),
+    answered('not reached', [{ severity: 'error', code: 'tool_error', message: JSON.stringify(withRule('create_task.profile_availability')) }])],
+  text => text, { refusals: true });
+  assert.equal(rightCode.refusal?.rule, 'create_task.profile_availability');
+
+  // A rule no producer writes is not accepted by prefix either: the table is exact, and a prototype key is not a tool.
+  const [invented] = toolTranscript([call('create_task', {}),
+    answered('not reached', [{ severity: 'error', code: 'tool_error', message: JSON.stringify(withRule('create_task.secret')) }])],
+  text => text, { refusals: true });
+  assert.equal(invented.refusal, undefined);
+  assert.equal(refusalRuleFor('constructor', 'tool_error', 'create_task.arguments'), false);
+  assert.equal(refusalRuleSupported('create_task', 'constructor'), false);
+  assert.equal(refusalRuleSupported('read', 'create_task.arguments'), false);
+});
+
+test('every rule this worker raises is bound in the producer table, and the table holds no rule it does not raise', () => {
+  const source = readFileSync(new URL('../src/task-tools.mjs', import.meta.url), 'utf8');
+  const rules = new Set([...source.matchAll(/rule: '([a-z][a-z0-9_.]*)'/g)].map(match => match[1]));
+  const declared = new Set(Object.values(REFUSAL_PRODUCERS).flatMap(byCode => Object.values(byCode).flat()));
+  // The one producer whose refusals are never projected: the payload rule keeps a refused body out of every routine read.
+  // Every other rule has to be in the table, so a new boundary cannot ship a refusal an owner can never see without this
+  // failing in the same run - and a rule left in the table after its producer went away fails too.
+  assert.deepEqual([...rules].filter(rule => !declared.has(rule) && !rule.startsWith('post_inbox.')), []);
+  for (const rule of declared) assert.ok(rules.has(rule), `${rule} is bound but no tool in this checkout raises it`);
 });
 
 test('a contract a tool merely printed is not a decision this worker made', () => {
@@ -291,6 +352,15 @@ test('a real refusal survives the Task detail read and a restart, and another Ta
   });
   assert.equal((await terminal(pod.ledger, refusedId)).status, 'done', 'a refused call does not fail the Task');
 
+  // A refusal raised inside the tool's own execution is recorded by the harness as `tool_error`, and that is the other
+  // row of the binding: the same tool, a rule only `execute` raises. A catalog the pod does not hold is refused there.
+  const emptyId = await startTask(pod, {
+    title: 'unknown catalog blueprint',
+    input: toolDirective('create_task', { title: 'Child', task: 'Do the work.', blueprint: 'no-such-blueprint' }),
+    snapshot,
+  });
+  assert.equal((await terminal(pod.ledger, emptyId)).status, 'done', 'a refused call does not fail the Task');
+
   // A second Task on the same pod never made a refused call: its own detail must not carry one.
   const quietId = await startTask(pod, { title: 'quiet task', input: 'fixture:finish', snapshot });
   await terminal(pod.ledger, quietId);
@@ -310,6 +380,13 @@ test('a real refusal survives the Task detail read and a restart, and another Ta
   assert.equal(JSON.stringify(refused.refusal).includes(MARK), false, 'the private brief is in none of the refusal’s facts');
   assert.equal(refused.output, undefined, 'the model’s JSON is not repeated in the owner’s row');
   assert.equal(refused.diagnostics, undefined);
+  // The `tool_error` path, from the same real harness: a rule bound to the code that raised it, and no echo of the call.
+  const empty = rows(await read(emptyId)).find(tool => tool.name === 'create_task');
+  assert.equal(empty.status, 'error');
+  assert.equal(empty.refusal?.code, 'unknown_blueprint');
+  assert.equal(empty.refusal?.rule, 'create_task.catalog');
+  assert.equal(empty.output, undefined);
+
   // The other Task on the same pod finished through its own `finish` call: no row of it carries a refusal.
   assert.deepEqual(rows(await read(quietId)).map(tool => tool.name), ['finish'], 'another Task on the same pod shows no refusal');
   assert.equal(rows(await read(quietId)).some(tool => tool.refusal !== undefined), false);
@@ -319,6 +396,8 @@ test('a real refusal survives the Task detail read and a restart, and another Ta
   await pod.close();
   pod = await openPod(dir);
   const after = rows(await read(refusedId)).find(tool => tool.name === 'create_task');
+  const afterEmpty = rows(await read(emptyId)).find(tool => tool.name === 'create_task');
   assert.equal(JSON.stringify(after), before, 'the facts are the same rows after the restart, byte for byte');
+  assert.equal(afterEmpty.refusal?.rule, 'create_task.catalog', 'the tool_error refusal survives the restart too');
   assert.equal(rows(await read(quietId)).some(tool => tool.refusal !== undefined), false);
 });

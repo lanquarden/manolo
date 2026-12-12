@@ -1,6 +1,6 @@
 import { AssistantEntry, CompactionEntry, ToolResultEntry, UserEntry } from '@earendil-works/pi-durable';
 import { stepUsage } from './model-usage.mjs';
-import { refusalFacts } from './refusals.mjs';
+import { retainedRefusal } from './refusals.mjs';
 import {
   MAX_TURN_TOOLS, MAX_TOOL_DIAGNOSTICS, MAX_TOOL_IMAGES, MAX_TOOL_IMAGE_BASE64, MAX_TURN_IMAGE_BASE64, TOOL_IMAGE_TYPE,
 } from './view-limits.mjs';
@@ -61,16 +61,18 @@ export function clip(text, limit) {
   return text.length > limit ? `${text.slice(0, limit)}…` : text;
 }
 
-// The refusal a refused call retained, if it retained one, and only from the field that makes it this worker's decision.
-// Pi records a tool's error as one structured diagnostic whose message is the tool's own error text, and that is what this
-// reads. A contract printed inside a tool's *output* is somebody else's text - a command's stderr, a file's contents, a
-// provider's sentence - so it is never shown as a rule this workspace applied. Whatever is read here passes
-// `src/refusals.mjs`: a legacy sentence, another build's JSON, an untyped action or a sentence posing as a measurement is
-// not a contract, publishes nothing, and leaves the row as the failed call it already was.
-function retainedRefusal(diagnostics, redact) {
+// The refusal a refused call retained, if it retained one, and only from the evidence that binds it to *that* call. Two
+// identities must agree before anything is read - the call's own name and the name Pi stored on its result, which is written
+// from the call - and then `src/refusals.mjs` decides: a whole contract, recorded as this tool's own `error` diagnostic on
+// the code its raising path uses, carrying a rule this tool actually writes. A diagnostic another tool recorded, a forged
+// message on an unoffered call, a malformed or unbindable record: none of them is a refusal, so the row keeps the generic
+// error it already had instead of publishing somebody else's facts.
+function callRefusal(callName, message, diagnostics, redact) {
+  if (typeof callName !== 'string' || message.toolName !== callName) return undefined;
   for (const diagnostic of diagnostics) {
-    if (diagnostic?.severity !== 'error' || typeof diagnostic.message !== 'string' || !diagnostic.message.startsWith('{')) continue;
-    const facts = refusalFacts(diagnostic.message, redact);
+    if (diagnostic?.severity !== 'error' || typeof diagnostic.code !== 'string') continue;
+    if (typeof diagnostic.message !== 'string' || !diagnostic.message.startsWith('{')) continue;
+    const facts = retainedRefusal(diagnostic.message, { tool: callName, code: diagnostic.code, redact });
     if (facts) return facts;
   }
   return undefined;
@@ -85,6 +87,7 @@ function retainedRefusal(diagnostics, redact) {
 export function toolTranscript(entries, redact, { onCall, imageFor, maxTools = MAX_TURN_TOOLS, refusals = false } = {}) {
   const tools = [];
   const byCall = new Map();
+  const callNames = new Map();
   const payloadCalls = new Set();
   let imageBudget = MAX_TURN_IMAGE_BASE64;
   for (const entry of entries) {
@@ -96,6 +99,7 @@ export function toolTranscript(entries, redact, { onCall, imageFor, maxTools = M
         tools.push(tool);
         onCall?.(entry, tool, block.id);
         byCall.set(block.id, tool);
+        callNames.set(block.id, block.name);
         if (carriesPayload(block.name, block.arguments, block.argumentsError)) payloadCalls.add(block.id);
       }
       continue;
@@ -122,7 +126,7 @@ export function toolTranscript(entries, redact, { onCall, imageFor, maxTools = M
     // by `src/refusals.mjs`, read from the diagnostic (this worker's own decision, never a tool's printed output); a row that
     // is not exactly one of our contracts keeps today's text and diagnostics.
     const structured = Array.isArray(entry.data?.diagnostics) ? entry.data.diagnostics : [];
-    const refusal = refusals && message.isError ? retainedRefusal(structured, redact) : undefined;
+    const refusal = refusals && message.isError ? callRefusal(callNames.get(message.toolCallId), message, structured, redact) : undefined;
     if (refusal) {
       tool.refusal = refusal;
       continue;

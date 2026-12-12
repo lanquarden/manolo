@@ -74,7 +74,10 @@ function fixture() {
               tools: [
                 // The worker's own projection: the facts, the call's timing, and no copy of the persisted text.
                 { name: 'create_task', status: 'error', args: JSON.stringify({ title: 'Notes' }), durationMs: 12, refusal: facts },
-                // Not a contract: the relay must drop it and leave the failed call as it was.
+                // A whole contract on the wrong call: `read` raises no `create_task` rule, so the relay drops it and the
+                // failed call keeps its own text.
+                { name: 'read', status: 'error', output: 'file notes.json is not readable.', refusal: facts },
+                // Not a contract at all: dropped too, and the failed call as it was.
                 { name: 'create_task', status: 'error', output: `<harness>\n[error] ${MARK} raw\n</harness>`, refusal: forged },
               ],
             },
@@ -147,8 +150,10 @@ test('a retained refusal is shown as typed facts in the Task detail, and nothing
   const rows = served.entries.flatMap((entry) => entry.tools ?? []);
   assert.deepEqual(rows[0].refusal, facts, 'the relay forwards a whole contract unchanged');
   assert.equal(rows[0].output, undefined);
-  assert.equal(rows[1].refusal, undefined, 'the relay drops a refusal that is not one of ours');
-  assert.match(rows[1].output, /K7BROWSERREFUSAL raw/, 'the failed call keeps the text it had');
+  assert.equal(rows[1].refusal, undefined, 'the relay drops a contract bound to another tool');
+  assert.equal(rows[1].output, 'file notes.json is not readable.', 'the failed read keeps its own error');
+  assert.equal(rows[2].refusal, undefined, 'the relay drops a refusal that is not one of ours');
+  assert.match(rows[2].output, /K7BROWSERREFUSAL raw/, 'the failed call keeps the text it had');
 
   const { command, run } = await workspaceChromium(t);
   await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
@@ -175,7 +180,7 @@ test('a retained refusal is shown as typed facts in the Task detail, and nothing
   await run(`${execution}.open = true; ${execution}.dispatchEvent(new Event('toggle'))`);
   await wait(`Boolean(${execution}.querySelector('[data-status="error"]'))`, 'the retained transcript did not render');
   const cards = `[...${execution}.querySelectorAll('details[data-status="error"]')]`;
-  assert.equal(await run(`(${cards}).length`), 2, 'both refused calls are still shown');
+  assert.equal(await run(`(${cards}).length`), 3, 'all three failed calls are still shown');
   // Unfold the round and the two cards inside it: a closed disclosure renders no text, and this is the pane an owner opens.
   await run(`[...${execution}.querySelectorAll('details')].forEach(node => { node.open = true; })`);
   await wait(`(${cards})[0].getClientRects().length > 0`, 'the refused card did not unfold');
@@ -197,8 +202,12 @@ test('a retained refusal is shown as typed facts in the Task detail, and nothing
   assert.equal(await run(`document.body.innerText.includes('"code":')`), false, 'the persisted contract JSON is not rendered');
   assert.equal(await run(`(${refusal}).innerText.includes('<harness>')`), false, 'the refusal card never shows the harness block');
 
-  // The second is not a contract: no facts, and the failed call as it was.
+  // The second is a whole contract on the wrong call, and the third is not a contract at all: neither is rendered as facts,
+  // and each keeps the failed call it was.
   assert.equal(await run(`Boolean(${cards}[1].querySelector('[aria-label="Refusal"]'))`), false,
+    'a contract bound to another tool is not rendered as this call’s refusal');
+  assert.match(await run(`(${cards}[1]).innerText`), /file notes\.json is not readable\./);
+  assert.equal(await run(`Boolean(${cards}[2].querySelector('[aria-label="Refusal"]'))`), false,
     'a row that is not one of our refusals is never half-rendered');
-  assert.match(await run(`(${cards}[1]).innerText`), /K7BROWSERREFUSAL raw/);
+  assert.match(await run(`(${cards}[2]).innerText`), /K7BROWSERREFUSAL raw/);
 });

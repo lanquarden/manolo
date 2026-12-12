@@ -179,12 +179,31 @@ the error text with the tool result and the transcript is a read of that record 
 - The model's JSON and the `invalid_arguments` diagnostic that repeats it are **not** shown beside the facts. A refused
   `post_inbox` call is the one exception that shows no facts at all: its body is exactly the private text a refusal must not
   repeat, so the row keeps its fixed note.
-- A row is read as a refusal only when the error the harness recorded for that call is exactly the whole contract - not
-  when a contract merely appears in a tool's output, which is somebody else's text. A legacy sentence, a hand-edited row,
-  another build's JSON, an untyped action or a sentence posing as a measured value is not one, and the row keeps the
-  failed-call text it already had. A contract above the projection bound (4 KiB of JSON) is not published in pieces either.
+- A row is read as a refusal only when the evidence binds to **that call**: the call's own name and the name Pi stored on
+  its result must agree, the diagnostic must be the harness's `error` for the path that raised it (`invalid_arguments` for a
+  `prepareArguments` throw, `tool_error` for one inside `execute`), and the rule must be one the exact producer table
+  (`REFUSAL_PRODUCERS` in `src/refusals.mjs`) lists for that tool on that path - never a prefix, a wildcard or a name a
+  caller made up. A contract another tool recorded, a harness answer to a tool that was never offered, a mismatched call id
+  or name, or a malformed record is not a refusal: the row keeps its own generic error and diagnostics, and the model's JSON
+  is not repeated beside them. A legacy sentence, another build's JSON, an untyped action or a sentence posing as a measured
+  value fails the same way, and a contract above the projection bound (4 KiB of JSON) is not published in pieces either.
+  The relay applies the same reader and the tool-to-rule binding it can see; the browser applies the shape, because a second
+  copy of the producer table there would be a second source of truth to drift. A diagnostic that fails this binding is never
+  turned into facts, and it is not hidden either: it stays in the row as the tool's own diagnostic text, redacted and bounded
+  like every other one, so the generic error is preserved without being dressed up as a refusal.
 - The read is the ordinary Task detail route (`/api/tasks/{id}?details=1`), so it carries the owner session and the worker's
   own Task scope. Nothing here is a new route, a new scope or a new authority.
+
+What is deliberately not shown, and why:
+
+- A refused `post_inbox` call: the payload rule keeps a refused body out of every routine projection, so no facts are
+  published for it even though its refusal is a real contract.
+- A refusal a tool returns as its answer instead of throwing. The yield tool is the current case: in this checkout
+  `wait_for_children` answers a refusal as a plain `{error}` JSON text with `isError: true`, and the not-yet-shipped Wait
+  and post-yield boundaries return typed contracts the same way - as visible text - with no diagnostic behind them. Text
+  alone is not evidence here, so neither is projected. Publishing them needs a producer change, not a reader guess: a refusal
+  an owner should read in this pane has to be recorded in the result's diagnostic (or carried in a typed field the contract
+  declares), and its tool, code and rule added to `REFUSAL_PRODUCERS` in the same commit.
 
 ## Shipped tool coverage
 

@@ -205,6 +205,50 @@ export const MAX_REFUSAL_SOURCE = 16 * 1024;
 const CONTRACT_KEYS = Object.freeze(['code', 'rule', 'parameters', 'faults', 'observed', 'passes', 'actions', 'error']);
 const isObject = value => typeof value === 'object' && value !== null && !Array.isArray(value);
 
+// --- who may retain one -------------------------------------------------------------------------------------------------
+//
+// A diagnostic of the right shape is not evidence that *this* call was refused. A tool records its own diagnostics and may
+// put any message there, an unoffered call is answered by the harness with an `invalid_arguments` of its own, and neither
+// is a decision of the tool the row belongs to. So a contract is published only when everything agrees: the call's own
+// name, the name Pi stored on its result, the diagnostic code the harness records for the path that raised it, and a rule
+// a producer in this workspace actually writes for that tool.
+//
+// The table is exact, never a prefix and never a wildcard. Each entry names the tool, then the harness code, then the rules
+// that tool raises on that path. `prepareArguments` throws are recorded as `invalid_arguments`; a throw inside `execute` is
+// recorded as `tool_error`. A producer that is not in this table is not published - the row is the generic failure it
+// already was - so a new boundary adds its tool and rules here in the same commit that adds the refusal, and no reader has
+// to guess whether a `foo.arguments` rule came from `foo`.
+//
+// `post_inbox` is deliberately absent: every call that carries a body is refused the payload projection before this is
+// consulted (`tool-transcript.mjs`), because a refusal is persisted beside the private text it is about.
+export const REFUSAL_PRODUCERS = Object.freeze({
+  create_task: Object.freeze({
+    invalid_arguments: Object.freeze(['create_task.arguments', 'create_task.blueprint_revision']),
+    tool_error: Object.freeze([
+      'create_task.arguments', 'create_task.blueprint_revision', 'create_task.catalog',
+      'create_task.fan_out', 'create_task.schedule', 'create_task.profile_availability',
+    ]),
+  }),
+});
+
+const producerRules = tool => typeof tool === 'string' && Object.hasOwn(REFUSAL_PRODUCERS, tool) ? REFUSAL_PRODUCERS[tool] : undefined;
+
+/** Whether `tool` raises `rule` on the harness code `code` - the exact binding a retained diagnostic must satisfy. */
+export function refusalRuleFor(tool, code, rule) {
+  const byCode = producerRules(tool);
+  const rules = byCode !== undefined && typeof code === 'string' && Object.hasOwn(byCode, code) ? byCode[code] : undefined;
+  return Array.isArray(rules) && rules.includes(rule);
+}
+
+/**
+ * Whether `tool` raises `rule` on any of its paths. This is the weaker check for a reader that cannot see the harness code
+ * (the relay's Task transcript), so it still refuses a rule this tool never writes; the worker applies the exact one.
+ */
+export function refusalRuleSupported(tool, rule) {
+  const byCode = producerRules(tool);
+  return byCode !== undefined && Object.values(byCode).some(rules => rules.includes(rule));
+}
+
 // Every string in the projection passes the caller's redactor, because the ids a refusal measured - a profile, a Blueprint,
 // a revision - are still this worker's own text, and redaction is the rule every owner-visible projection follows. A
 // redactor that throws leaves no facts rather than unredacted ones.
@@ -242,4 +286,15 @@ export function refusalFacts(value, redact = plain => plain) {
   try { facts = redacted(contract, redact); } catch { return undefined; }
   const bytes = Buffer.byteLength(JSON.stringify(facts), 'utf8');
   return bytes > MAX_REFUSAL_FACTS ? undefined : facts;
+}
+
+/**
+ * A whole contract, bound to the call it is claimed to belong to: `tool` is the call's own name and `code` the harness code
+ * on its error diagnostic. Anything else - a contract another tool recorded, a rule this tool does not raise on this path,
+ * a malformed record - is `undefined`, so the caller keeps the generic error it already had.
+ */
+export function retainedRefusal(value, { tool, code, redact = plain => plain } = {}) {
+  const facts = refusalFacts(value, redact);
+  if (!facts) return undefined;
+  return refusalRuleFor(tool, code, facts.rule) ? facts : undefined;
 }
