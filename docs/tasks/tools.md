@@ -165,6 +165,45 @@ persistent worktree on `task/<task id>`; every other Task gets its own scratch d
 - Default authority split: Tasks **propose** follow-ups; the Conversation, or an Orchestrator Task inside it, **creates**
   them within the user's scope. Recurring schedules and event triggers stay with the Conversation.
 
+## A refusal an owner can read
+
+A tool refusal is one [contract](../../src/refusals.mjs): a stable code, the rule responsible, the parameters and faults it
+is about, the measured or redacted shape of what arrived, what already passed, and the typed moves that remain. The model
+reads it as the tool's error. An owner reads the same facts in the Task detail's **Execution** pane, because Pi persists
+the error text with the tool result and the transcript is a read of that record - there is no second store.
+
+- The pane shows the code, rule, faults, measured values, what passed and the available actions as **text only**. Every
+  action is a move the refused caller already had (retry the same call, retry after an instant, choose an offered value,
+  wait, do the work in this Task, ask the owner, read a tool description), and nothing in the pane is a control: a suggested
+  action can never turn an unavailable capability into an authorized one.
+- The model's JSON and the `invalid_arguments` diagnostic that repeats it are **not** shown beside the facts. A refused
+  `post_inbox` call is the one exception that shows no facts at all: its body is exactly the private text a refusal must not
+  repeat, so the row keeps its fixed note.
+- A row is read as a refusal only when the evidence binds to **that call**: the call's own name and the name Pi stored on
+  its result must agree, the diagnostic must be the harness's `error` for the path that raised it (`invalid_arguments` for a
+  `prepareArguments` throw, `tool_error` for one inside `execute`), and the rule must be one the exact producer table
+  (`REFUSAL_PRODUCERS` in `src/refusals.mjs`) lists for that tool on that path - never a prefix, a wildcard or a name a
+  caller made up. A contract another tool recorded, a harness answer to a tool that was never offered, a mismatched call id
+  or name, or a malformed record is not a refusal: the row keeps its own generic error and diagnostics, and the model's JSON
+  is not repeated beside them. A legacy sentence, another build's JSON, an untyped action or a sentence posing as a measured
+  value fails the same way, and a contract above the projection bound (4 KiB of JSON) is not published in pieces either.
+  The relay applies the same reader and the tool-to-rule binding it can see; the browser applies the shape, because a second
+  copy of the producer table there would be a second source of truth to drift. A diagnostic that fails this binding is never
+  turned into facts, and it is not hidden either: it stays in the row as the tool's own diagnostic text, redacted and bounded
+  like every other one, so the generic error is preserved without being dressed up as a refusal.
+- The read is the ordinary Task detail route (`/api/tasks/{id}?details=1`), so it carries the owner session and the worker's
+  own Task scope. Nothing here is a new route, a new scope or a new authority.
+
+What is deliberately not shown, and why:
+
+- A refused `post_inbox` call: the payload rule keeps a refused body out of every routine projection, so no facts are
+  published for it even though its refusal is a real contract.
+- A refusal returned only as tool output. For example, `wait_for_children` can return an error as JSON text with
+  `isError: true` but no diagnostic. The pane does not treat that text as evidence, even if it matches the refusal schema.
+  Publishing these facts needs a producer change, not a reader guess: a refusal
+  an owner should read in this pane has to be recorded in the result's diagnostic (or carried in a typed field the contract
+  declares), and its tool, code and rule added to `REFUSAL_PRODUCERS` in the same commit.
+
 ## Shipped tool coverage
 
 Every tool marked **Shipped** above names the test that asserts its behavior. `node scripts/check-docs.mjs` fails when a

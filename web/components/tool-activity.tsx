@@ -3,6 +3,7 @@
 import { ChevronRight, CornerDownRight } from "lucide-react";
 import { StatusCue, StatusMark } from "@/components/status-cue";
 import { Elapsed } from "@/features/activity/line";
+import type { RefusalAction, RefusalFacts } from "@/lib/refusal";
 import { roundCue } from "@/lib/status";
 
 type ToolActivityItem = {
@@ -16,6 +17,9 @@ type ToolActivityItem = {
   droppedLines?: number;
   droppedBytes?: number;
   diagnostics?: { message: string; severity?: string }[];
+  // A refused call's retained facts (`features/tasks/model.ts`). Only the Task detail carries one, so a Chat tool row is the
+  // shape it always was.
+  refusal?: RefusalFacts;
 };
 
 const statusLabel = (status: string) => {
@@ -112,7 +116,8 @@ function ToolCard<T extends ToolActivityItem>({
         {Number.isFinite(tool.durationMs) ? <p className="text-muted-foreground">{tool.durationMs} ms</p> : null}
         {tool.args ? <CodeBlock label="Tool arguments" text={tool.args} /> : null}
         {tool.diff ? <CodeBlock label="Tool diff" text={tool.diff} /> : null}
-        {tool.output ? <CodeBlock label="Tool output" text={tool.output} /> : null}
+        {/* A refusal speaks for itself: its sentence and its facts, never the model's JSON beside them. */}
+        {tool.refusal ? <RefusalCard refusal={tool.refusal} /> : tool.output ? <CodeBlock label="Tool output" text={tool.output} /> : null}
         {tool.droppedLines ? <p className="text-muted-foreground">{tool.droppedLines} earlier lines dropped.</p> : null}
         {!tool.droppedLines && tool.droppedBytes ? <p className="text-muted-foreground">{tool.droppedBytes} earlier bytes dropped.</p> : null}
         {tool.diagnostics?.length ? (
@@ -156,4 +161,97 @@ function CodeBlock({ label, text }: { label: string; text: string }) {
       {text}
     </pre>
   );
+}
+
+// One refused call's retained facts, as a definition list and nothing else: no control, no link and no action the browser
+// could take on the caller's behalf. `src/refusals.mjs` types every move as something the refused model may do next, and
+// showing it is all this pane is allowed to do with it - the owner's controls stay where they are (`tasks-panel.tsx`).
+function RefusalCard({ refusal }: { refusal: RefusalFacts }) {
+  const observed = Object.entries(refusal.observed);
+  const actions = refusal.actions.map(actionText);
+  return (
+    <div aria-label="Refusal" className="flex min-w-0 flex-col gap-1 rounded border border-destructive/40 p-2">
+      <p className="whitespace-pre-wrap wrap-anywhere">{refusal.error}</p>
+      <dl className="grid min-w-0 grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-muted-foreground">
+        <dt>Code</dt>
+        <dd className="min-w-0 font-mono wrap-anywhere">{refusal.code}</dd>
+        <dt>Rule</dt>
+        <dd className="min-w-0 font-mono wrap-anywhere">{refusal.rule}</dd>
+        {refusal.parameters.length > 0 ? (
+          <>
+            <dt>Parameters</dt>
+            <dd className="min-w-0">{refusal.parameters.join(", ")}</dd>
+          </>
+        ) : null}
+        {refusal.faults.length > 0 ? (
+          <>
+            <dt>Faults</dt>
+            <dd className="min-w-0">
+              <ul className="flex flex-col gap-0.5">
+                {refusal.faults.map((fault, position) => (
+                  <li key={position}>
+                    {fault.parameter ? `${fault.parameter}: ` : ""}
+                    {fault.error ?? fault.code}
+                  </li>
+                ))}
+              </ul>
+            </dd>
+          </>
+        ) : null}
+        {observed.length > 0 ? (
+          <>
+            <dt>Measured</dt>
+            <dd className="min-w-0">
+              <ul className="flex flex-col gap-0.5">
+                {observed.map(([name, value]) => (
+                  <li key={name}>
+                    <span className="font-mono">{name}</span>: {Array.isArray(value) ? value.join(", ") : String(value)}
+                  </li>
+                ))}
+              </ul>
+            </dd>
+          </>
+        ) : null}
+        {refusal.passes.length > 0 ? (
+          <>
+            <dt>Passed</dt>
+            <dd className="min-w-0">{refusal.passes.join(", ")}</dd>
+          </>
+        ) : null}
+        {actions.length > 0 ? (
+          <>
+            <dt>Can do</dt>
+            <dd className="min-w-0">
+              <ul className="flex flex-col gap-0.5">
+                {actions.map((action, position) => <li key={position}>{action}</li>)}
+              </ul>
+            </dd>
+          </>
+        ) : null}
+      </dl>
+    </div>
+  );
+}
+
+// The typed move, said in words. Each one is a move the refused caller already has: retry the same call (correcting the
+// named parameters), retry after an instant, choose one of the values its own tool offers, wait on children, do the work in
+// this Task, ask the owner, or read the description of the tool that offers it. No wording here adds a move that was not
+// offered, and none is a control.
+function actionText(action: RefusalAction): string {
+  switch (action.type) {
+    case "retry":
+      return action.parameters?.length ? `Retry the call, correcting ${action.parameters.join(", ")}.` : "Retry the call.";
+    case "retry_after":
+      return `Retry after ${action.at}.`;
+    case "use_offered":
+      return `Use one of the values the tool offers for ${action.parameter}: ${action.values.join(", ")}.`;
+    case "wait_for_children":
+      return "Wait for the child Tasks to finish.";
+    case "do_in_this_task":
+      return "Do the work in this Task.";
+    case "ask_owner":
+      return action.about?.length ? `Ask the owner about ${action.about.join(", ")}.` : "Ask the owner.";
+    case "inspect":
+      return `Read the description of ${action.target}.`;
+  }
 }

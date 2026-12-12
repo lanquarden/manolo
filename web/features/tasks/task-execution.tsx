@@ -9,7 +9,10 @@
 //
 // What it shows: the short Task/Manolo transcript from the detail is an immediate fallback while the retained history loads
 // or fails. When the retained history arrives it replaces that fallback rather than repeating it. The summary carries the
-// compact `↑ · ↓ · context` facts; the body deliberately does not repeat them.
+// compact `↑ · ↓ · context` facts; the body deliberately does not repeat them. A refused call keeps its row and its error
+// state, and carries the refusal the tool persisted - code, rule, measured values and the typed moves that remain - as the
+// text of one definition list inside that row (`components/tool-activity.tsx`). It is not a control and not a second route:
+// the facts ride in the same authorized read, and a row whose facts do not validate is the failed call it always was.
 
 import { ChevronRight } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
