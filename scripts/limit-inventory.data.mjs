@@ -226,6 +226,22 @@ export const CLASSIFIED = {
     rationale: 'Two hours from the turn\'s own user message to its last committed evidence (or, for an open turn, to the caller\'s explicit observation time) is a loose outer backstop. It is deliberately larger than the tool bound and much larger than any single request, so it cannot turn a legitimate long execution into a per-operation finding.',
     wayOut: 'A maintainer changes the constant and the serial-turn gate in test/execution-timing.test.mjs. The diagnostic reports the turn; it never stops, cancels or holds it.',
   },
+  'src/behavioral-eval.mjs::MAX_PROMPT_CHARS': {
+    class: 'physical-resource',
+    kind: 'input-budget',
+    not: 'a behavioral threshold, a model limit or a claim that a longer ambiguous prompt is invalid. It bounds one synthetic scenario prompt, not what an owner may send.',
+    owner: 'On-demand behavioral evaluation fixture validation (src/behavioral-eval.mjs)',
+    rationale: 'A scenario prompt is a synthetic first move sent to a live provider; four thousand characters is long enough to describe routing, clarification or completion and short enough that a fixture cannot become a pasted transcript or an unbounded paid request.',
+    wayOut: 'Write a shorter synthetic scenario, or raise the bound deliberately with the fixture test in test/behavioral-eval.test.mjs; a real private recording belongs outside the repository and is passed with --scenarios.',
+  },
+  'src/behavioral-eval.mjs::DEFAULT_MAX_OUTPUT_TOKENS': {
+    class: 'physical-resource',
+    kind: 'response-budget',
+    not: 'a model context window or a promise about what the provider bills. The request still needs an explicit --max-output-tokens to differ from it.',
+    owner: 'On-demand behavioral evaluation provider request (src/behavioral-eval.mjs)',
+    rationale: 'One scenario asks for one first move, so a 4096-token ceiling is enough for a routing call, a question or a finish summary while keeping an accidental live run bounded. The CLI caps it again at the model catalog ceiling.',
+    wayOut: 'Pass --max-output-tokens for a reviewed larger ceiling, or probe the provider outside this lane; a truncated answer is reported unmeasured rather than read as a behavior change.',
+  },
 };
 
 // Known bounds the name pattern cannot see. Each is a deliberate, named exception with the reason it exists.

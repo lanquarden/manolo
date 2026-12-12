@@ -4,8 +4,8 @@ This page owns the prepared-request half of [#90](https://github.com/lanquarden/
 close it to the provider: what a model request was composed of, whether the request was refused before a provider was
 asked, and whether it entered one. It stores digests and attempt facts, never prompt text. The authorized view
 ([#104](https://github.com/lanquarden/manolo/issues/104)), the offline budget report
-([prompt budget](../src/prompt-budget.mjs)), host replay and behavioural evaluation are separate slices and are not
-claimed here.
+([prompt budget](../src/prompt-budget.mjs)), [host replay](../fixtures/host-replay/README.md) and
+[behavioural evaluation](behavioral-evaluation.md) are separate slices and are not claimed here.
 
 ## What ships
 
