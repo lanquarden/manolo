@@ -500,6 +500,9 @@ Not implemented in this slice, and not implied by the UI:
   squash-merge its own green, head-pinned pull request; no app code watches CI, merges, or verifies the merge.
 - Security isolation between Tasks. A worktree and a scratch directory are working arrangements; `bash` is not a
   sandbox and can use the pod's binaries and credentials.
+- Execution-health stalls, Task holds and bounded recovery (#96). The shipped
+  [repetition diagnostic](../execution-health.md) is read-only: it reports an observed streak and sends no wake,
+  cancellation, hold or retry. There is no stall detector, no hold state and no recovery ladder in this slice.
 
 ## Checked models
 
