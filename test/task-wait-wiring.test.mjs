@@ -230,24 +230,140 @@ test('a wait refused before its round is settled names the responsible fact and 
   assert.match(text(unavailable).error, /not available for this turn/);
 });
 
-test('a ledger failure at the arm is redacted before it can reach the model, and retrying is all it claims', async t => {
-  const pod = await createTaskPod(t, {
-    parentEvents: readyTransport(), redact: text => text.replaceAll('/srv/secret', '[redacted]'),
+test('a round that is not this wait\u2019s own is named apart from a shared round, and offers no retry', async t => {
+  const pod = await createTaskPod(t, { parentEvents: readyTransport() });
+  const parent = await orchestratorTask(pod);
+  const wait = () => pod.tasks.wait.execute({}, toolApi(pod, parent.conversationId, 'wait-call'), {});
+
+  // One recorded slot that names a different call. This is not a shared round - the old sentence would be false - and the
+  // same call again finds the same slot, so no action is offered.
+  pod.docs.set(`pi.live:${parent.conversationId}`, { tools: [{ taskId: 'someone-else' }] });
+  const foreign = await wait();
+  assert.equal(foreign.isError, true);
+  assert.deepEqual(text(foreign), {
+    code: 'wait_round_foreign', rule: 'wait_for_children.round', parameters: [],
+    faults: [{ code: 'round_foreign', error: 'This wait is not the tool call this round records, so it did not yield.' }],
+    observed: { roundCalls: 1 }, passes: [], actions: [],
+    error: 'This wait is not the tool call this round records, so it did not yield.',
   });
+  assert.equal(pod.store.waits.getChildWait(parent.taskId), undefined, 'a foreign slot arms nothing');
+  assert.equal(pod.row(parent.taskId).status, 'running');
+
+  // No recorded call at all is its own fact, with the same absence of a move. The identical call answers identical bytes.
+  pod.docs.set(`pi.live:${parent.conversationId}`, { tools: [] });
+  const absent = await wait();
+  assert.equal(absent.isError, true);
+  assert.deepEqual(text(absent), {
+    code: 'wait_round_absent', rule: 'wait_for_children.round', parameters: [],
+    faults: [{ code: 'round_absent', error: 'This round records no tool call, so this wait did not yield.' }],
+    observed: { roundCalls: 0 }, passes: [], actions: [],
+    error: 'This round records no tool call, so this wait did not yield.',
+  });
+  assert.equal((await wait()).output[0].text, absent.output[0].text, 'a retry is comparable and still arms nothing');
+  assert.equal(pod.store.waits.getChildWait(parent.taskId), undefined);
+});
+
+test('the ledger\u2019s admission fences are named apart from a worker fault and are never told to retry', async t => {
+  // Every case is the real ledger fence `runningExact` raises, read through the real `armChildWait`. A fence that
+  // `parentAuthority` also reads is raised after it, at the arm itself, the way a concurrent admission or cancel would.
+  const cases = [
+    {
+      label: 'an admission in flight', code: 'wait_admission_pending', fault: 'admission_pending',
+      sentence: 'An admission is in progress for this execution',
+      mutate: (pod, parent) => pod.store.db.prepare('UPDATE task_ledger SET admission_pending=1 WHERE id=?').run(parent.taskId),
+    },
+    {
+      label: 'a withdrawn admission', code: 'wait_admission_withdrawn', fault: 'admission_withdrawn',
+      sentence: 'This execution has no admission to wait on',
+      mutate: (pod, parent) => pod.store.db.prepare('UPDATE task_ledger SET admission_withdrawn=1 WHERE id=?').run(parent.taskId),
+    },
+    {
+      label: 'no admitted submission', code: 'wait_admission_missing', fault: 'admission_missing',
+      sentence: 'This execution has not admitted a submission yet', atArm: true,
+      mutate: (pod, parent) => pod.store.db.prepare('UPDATE task_ledger SET admitted_submission_id=NULL WHERE id=?').run(parent.taskId),
+    },
+    {
+      label: 'a submission that is not the admitted one', code: 'wait_submission_mismatch', fault: 'submission_mismatch',
+      sentence: 'This child wait does not name the admitted submission', atArm: true,
+      mutate: (pod, parent) => pod.store.db.prepare('UPDATE task_ledger SET admitted_submission_id=? WHERE id=?')
+        .run('another-submission', parent.taskId),
+    },
+    {
+      label: 'an execution that is not running', code: 'wait_execution_not_running', fault: 'execution_not_running',
+      sentence: 'Execution is not running', atArm: true,
+      mutate: (pod, parent) => pod.store.db.prepare('UPDATE task_ledger SET status=? WHERE id=?').run('waiting', parent.taskId),
+    },
+    {
+      label: 'a moved execution', code: 'wait_execution_stale', fault: 'execution_stale',
+      sentence: 'Execution is no longer current', atArm: true,
+      mutate: (pod, parent) => pod.store.db.prepare('UPDATE task_ledger SET execution_id=? WHERE id=?').run('0'.repeat(32), parent.taskId),
+    },
+    {
+      label: 'a terminal Task', code: 'wait_task_finished', fault: 'task_finished',
+      sentence: 'Task is already terminal', atArm: true,
+      mutate: (pod, parent) => pod.store.db.prepare('UPDATE task_ledger SET status=? WHERE id=?').run('done', parent.taskId),
+    },
+    {
+      label: 'a Task this ledger no longer has', code: 'wait_task_not_found', fault: 'task_not_found',
+      sentence: 'Task not found', atArm: true,
+      mutate: (pod, parent) => pod.store.db.prepare('DELETE FROM task_ledger WHERE id=?').run(parent.taskId),
+    },
+  ];
+  for (const entry of cases) {
+    const pod = await createTaskPod(t, { parentEvents: readyTransport() });
+    const parent = await orchestratorTask(pod);
+    pod.docs.set(`pi.live:${parent.conversationId}`, { tools: [{ taskId: 'wait-call' }] });
+    if (entry.atArm) {
+      const arm = pod.store.waits.armChildWait;
+      pod.store.waits.armChildWait = args => { entry.mutate(pod, parent); return arm(args); };
+    } else {
+      entry.mutate(pod, parent);
+    }
+    const refused = await pod.tasks.wait.execute({}, toolApi(pod, parent.conversationId, 'wait-call'), {});
+    assert.equal(refused.isError, true, entry.label);
+    const body = text(refused);
+    assert.deepEqual([body.code, body.rule, body.faults, body.observed, body.actions],
+      [entry.code, 'wait_for_children.admission', [{ code: entry.fault, error: entry.sentence }], {}, []], entry.label);
+    assert.equal(pod.store.waits.getChildWait(parent.taskId), undefined, `${entry.label}: a fence arms nothing`);
+    // A fence the run is still inside answers the identical bytes to the identical call. A fence raised at the arm moved the
+    // row (a terminal Task, a deleted row), so that state is not comparably re-asked - the first answer already stated it.
+    if (!entry.atArm) {
+      const again = await pod.tasks.wait.execute({}, toolApi(pod, parent.conversationId, 'wait-call'), {});
+      assert.equal(again.output[0].text, refused.output[0].text, `${entry.label}: the same fence answers the same bytes`);
+    }
+  }
+});
+
+test('a worker fault at the arm publishes a fixed sentence and never the failing error\u2019s own text', async t => {
+  const pod = await createTaskPod(t, { parentEvents: readyTransport() });
   const parent = await orchestratorTask(pod);
   pod.docs.set(`pi.live:${parent.conversationId}`, { tools: [{ taskId: 'wait-call' }] });
-  // The ledger's own fences are named codes; anything else is a worker fault, and a path or a secret in it is this pod's
-  // own redaction's business before the sentence reaches a model.
+  // Not a decision about this Task: a storage fault, a lock or a constraint this process itself tripped. Its text can carry
+  // a path, a secret or a statement no model can act on, so only this boundary's fixed sentence travels, and the retry is
+  // the one move a live pod can still offer.
   const arm = pod.store.waits.armChildWait;
-  pod.store.waits.armChildWait = () => { throw new Error('EACCES: the wait row at /srv/secret/waits.sqlite is locked'); };
+  pod.store.waits.armChildWait = () => {
+    throw new Error("CHECK constraint failed: /srv/secret/waits.sqlite status IN ('queued','running')");
+  };
   const refused = await pod.tasks.wait.execute({}, toolApi(pod, parent.conversationId, 'wait-call'), {});
   pod.store.waits.armChildWait = arm;
   assert.equal(refused.isError, true);
-  assert.deepEqual([text(refused).code, text(refused).rule], ['wait_unavailable', 'wait_for_children.admission']);
-  assert.deepEqual(text(refused).actions, [{ type: 'retry' }], 'the arm wrote nothing, so the same call is still available');
-  assert.match(text(refused).error, /EACCES/);
-  assert.equal(text(refused).error.includes('/srv/secret'), false, 'a filesystem location never reaches the model');
+  assert.deepEqual(text(refused), {
+    code: 'wait_unavailable', rule: 'wait_for_children.unavailable', parameters: [],
+    faults: [{ code: 'unavailable', error: 'This Task cannot wait on child work.' }],
+    observed: {}, passes: [], actions: [{ type: 'retry' }],
+    error: 'This Task cannot wait on child work.',
+  });
   assert.equal(pod.store.waits.getChildWait(parent.taskId), undefined, 'a refused arm writes nothing');
+
+  // The authority read has the same rule: its own two sentences are decisions, and an infrastructure failure there is this
+  // boundary's fixed sentence rather than the failing error's text.
+  const commit = pod.harness.commit;
+  const api = { conversationId: parent.conversationId, taskId: 'wait-call', commit: () => { throw new Error('EACCES: /srv/secret/run.sqlite'); }, now: () => pod.clock.now };
+  const unreadable = await pod.tasks.wait.execute({}, api, {});
+  pod.harness.commit = commit;
+  assert.deepEqual([text(unreadable).code, text(unreadable).faults, text(unreadable).actions],
+    ['wait_authority_unavailable', [{ code: 'unavailable', error: 'This execution cannot wait on child work.' }], []]);
 });
 
 test('the wait extension is exposed for exclusion and never selectable by an ordinary Task', async t => {

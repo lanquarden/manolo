@@ -1156,10 +1156,14 @@ export function installTasks(registry, {
 
   // Every model-visible reason a wait can be refused, in the one contract of `src/refusals.mjs`: the stable code, the rule
   // responsible, the measured round or caller, and the moves that remain - never a move this waiting Task has not got. The
-  // sentence is the one this tool always gave, so a reader that only knew the prose keeps it, and `actions` is empty where
+  // sentence is the one this tool always gave where that sentence is still the accurate fact, and `actions` is empty where
   // the only move is the owner's answer or another execution's own progress rather than an invented capability.
   const WAIT_SENTENCES = {
     round_shared: 'wait_for_children must be the only tool call of this round for this Task.',
+    // One recorded slot that names another call, or none at all, is not a shared round: the sentence above would be false,
+    // and the same call again finds the same round, so neither is answered with a retry.
+    round_foreign: 'This wait is not the tool call this round records, so it did not yield.',
+    round_absent: 'This round records no tool call, so this wait did not yield.',
     not_orchestrator: 'Only an Orchestrator Task can wait on child work.',
     authority_unavailable: 'This execution cannot wait on child work.',
     arm_unavailable: 'This Task cannot wait on child work.',
@@ -1167,38 +1171,52 @@ export function installTasks(registry, {
   const waitRefusal = ({ code, rule, fault, error, observed = {}, passes = [], actions = [] }) => refusal({
     code, rule, parameters: [], faults: [{ code: fault, error }], observed, passes, actions, error,
   });
-  // The ledger's own arm fences, each mapped to its stable code so a caller can tell "nothing to wait for" from "your
-  // admission moved" without parsing the sentence. The arm writes nothing when it refuses, so a retried identical call is a
-  // new attempt at the same arm and never a second wait: only the round's own shape decides that, and retrying there is the
-  // same call once it is alone.
-  const WAIT_ARM_REFUSALS = [
-    ['This Task has no unfinished child Task and no pending event to wait for', {
-      code: 'wait_nothing_to_wait_for', rule: 'wait_for_children.children', fault: 'nothing_to_wait_for',
-      actions: [{ type: 'do_in_this_task' }],
-    }],
-    ['Only an orchestrator Task can wait on child work', {
-      code: 'wait_not_orchestrator', rule: 'wait_for_children.authority', fault: 'not_a_task',
-    }],
-    ['Finish was accepted; this execution cannot arm a child wait', {
-      code: 'wait_finish_accepted', rule: 'wait_for_children.admission', fault: 'finish_accepted',
-    }],
-    ['A child wait is already armed for this Task', {
-      code: 'wait_already_armed', rule: 'wait_for_children.admission', fault: 'already_armed',
-    }],
-    ['This child wait key belongs to another execution', {
-      code: 'wait_other_execution', rule: 'wait_for_children.admission', fault: 'other_execution',
-    }],
+  // The round's own shape, which is a fact about this call rather than about the Task. A round with two or more recorded
+  // calls is genuinely shared, and the same call again - alone in a later round - is the move that can arm. One slot that
+  // names a different call, and no slot at all, are different facts about this wait, and an identical retry meets them
+  // unchanged, so they name themselves and offer no action.
+  const WAIT_ROUNDS = {
+    shared: { code: 'wait_round_shared', fault: 'round_shared', actions: [{ type: 'retry' }] },
+    foreign: { code: 'wait_round_foreign', fault: 'round_foreign', actions: [] },
+    absent: { code: 'wait_round_absent', fault: 'round_absent', actions: [] },
+  };
+  // The ledger's own admission fences: a decision about this execution (terminal, asleep, moved, an admission pending,
+  // withdrawn or absent, a submission that is not the admitted one), never a transient fault. Each keeps the ledger's own
+  // sentence, because that sentence is the accurate fact, and none is answered with "retry" - an identical call from the same
+  // execution meets the same fence. Only a Task with nothing left to wait for is offered the work it does have.
+  const WAIT_FENCES = [
+    ['Task not found', 'wait_task_not_found', 'task_not_found', 'wait_for_children.admission'],
+    ['Task is already terminal', 'wait_task_finished', 'task_finished', 'wait_for_children.admission'],
+    ['Execution is not running', 'wait_execution_not_running', 'execution_not_running', 'wait_for_children.admission'],
+    ['Execution is no longer current', 'wait_execution_stale', 'execution_stale', 'wait_for_children.admission'],
+    ['This execution has no admission to wait on', 'wait_admission_withdrawn', 'admission_withdrawn', 'wait_for_children.admission'],
+    ['An admission is in progress for this execution', 'wait_admission_pending', 'admission_pending', 'wait_for_children.admission'],
+    ['This execution has not admitted a submission yet', 'wait_admission_missing', 'admission_missing', 'wait_for_children.admission'],
+    ['This child wait does not name the admitted submission', 'wait_submission_mismatch', 'submission_mismatch', 'wait_for_children.admission'],
+    ['Only an orchestrator Task can wait on child work', 'wait_not_orchestrator', 'not_a_task', 'wait_for_children.authority'],
+    ['Finish was accepted; this execution cannot arm a child wait', 'wait_finish_accepted', 'finish_accepted', 'wait_for_children.admission'],
+    ['This child wait key belongs to another execution', 'wait_other_execution', 'other_execution', 'wait_for_children.admission'],
+    ['A child wait is already armed for this Task', 'wait_already_armed', 'already_armed', 'wait_for_children.admission'],
+    [
+      'This Task has no unfinished child Task and no pending event to wait for',
+      'wait_nothing_to_wait_for', 'nothing_to_wait_for', 'wait_for_children.children', [{ type: 'do_in_this_task' }],
+    ],
   ];
-  // The ledger's sentence is code-owned text, so it travels unchanged; anything else is a worker fault, and only its
-  // redacted sentence may reach a model, with no claim about what was or was not armed.
+  // A fence is a decision and travels with its own sentence. Anything else is a worker fault - a storage fault, a lock, a bad
+  // argument this process itself passed - and its text can carry a path, a secret or a statement no model can act on, so the
+  // fixed sentence is published instead and the contract claims nothing about what was or was not armed. A retry is the one
+  // move a live pod can still offer there, and it is not offered to a fence.
+  const WAIT_AUTHORITY_SENTENCES = ['Tasks are not available for this execution.', 'Tasks are not available for this turn.'];
   function waitArmRefusal(error) {
     const raw = typeof error?.message === 'string' ? error.message : '';
-    const known = WAIT_ARM_REFUSALS.find(([sentence]) => raw.startsWith(sentence));
-    if (known) return waitRefusal({ ...known[1], error: known[0] });
-    const message = safeMessage(error, WAIT_SENTENCES.arm_unavailable);
+    const fence = WAIT_FENCES.find(([sentence]) => raw.startsWith(sentence));
+    if (fence) {
+      const [sentence, code, fault, rule, actions = []] = fence;
+      return waitRefusal({ code, rule, fault, error: sentence, actions });
+    }
     return waitRefusal({
-      code: 'wait_unavailable', rule: 'wait_for_children.admission', fault: 'unavailable', error: message,
-      actions: [{ type: 'retry' }],
+      code: 'wait_unavailable', rule: 'wait_for_children.unavailable', fault: 'unavailable',
+      error: WAIT_SENTENCES.arm_unavailable, actions: [{ type: 'retry' }],
     });
   }
 
@@ -1212,28 +1230,35 @@ export function installTasks(registry, {
     async execute(_args, api, ctx) {
       // The call is this run's own only when the live document names exactly this one slot: `terminate` ends a run when every
       // result of its round asks for it, so a round shared with another call is never a yield. The authority is then the
-      // delegation's - read from the ledger row and Pi's own admission, never from an argument the model supplies. A shared
-      // round is answered as a fact of this call, so it is named with the round's own measured call count and the one move
-      // that can arm: the same call again, alone.
+      // delegation's - read from the ledger row and Pi's own admission, never from an argument the model supplies. Each of
+      // the round's three shapes is returned as a fact of this call, so they are named apart and only the genuinely shared
+      // round carries the move that can arm.
       let authority;
       try {
         authority = await api.commit(async tx => {
           const live = await tx.doc(LiveDoc, api.conversationId);
           const slots = Array.isArray(live?.tools) ? live.tools : [];
-          if (slots.length !== 1 || slots[0]?.taskId !== api.taskId) return { sharedRound: slots.length };
+          if (slots.length === 0) return { roundShape: 'absent', roundCalls: 0 };
+          if (slots.length > 1) return { roundShape: 'shared', roundCalls: slots.length };
+          if (slots[0]?.taskId !== api.taskId) return { roundShape: 'foreign', roundCalls: 1 };
           return parentAuthority(tx, api);
         }, ctx);
       } catch (error) {
+        // The authority's own two sentences are the decision; any other failure inside this read is a worker fault whose text
+        // may carry a path or a secret, so it becomes this boundary's fixed sentence.
+        const raw = typeof error?.message === 'string' ? error.message : '';
         return toolResult(waitRefusal({
           code: 'wait_authority_unavailable', rule: 'wait_for_children.authority', fault: 'unavailable',
-          error: safeMessage(error, WAIT_SENTENCES.authority_unavailable), observed: {}, passes: [], actions: [],
+          error: WAIT_AUTHORITY_SENTENCES.some(sentence => raw.startsWith(sentence)) ? raw : WAIT_SENTENCES.authority_unavailable,
+          observed: {}, passes: [], actions: [],
         }), true);
       }
-      if (authority.sharedRound !== undefined) {
+      if (authority.roundShape !== undefined) {
+        const { code, fault, actions } = WAIT_ROUNDS[authority.roundShape];
         return toolResult(waitRefusal({
-          code: 'wait_round_shared', rule: 'wait_for_children.round', fault: 'round_shared',
-          error: WAIT_SENTENCES.round_shared, observed: { roundCalls: authority.sharedRound }, passes: [],
-          actions: [{ type: 'retry' }],
+          code, rule: 'wait_for_children.round', fault,
+          error: WAIT_SENTENCES[`round_${authority.roundShape}`],
+          observed: { roundCalls: authority.roundCalls }, passes: [], actions,
         }), true);
       }
       // A caller without a Task's own delegation has not got this tool to use: no action is offered, because following one
@@ -1606,7 +1631,9 @@ export function installTasks(registry, {
       summary = boundedPlain(redact(summary), MAX_RESULT).trim();
       const run = await api.commit(tx => readRun(api, tx), ctx);
       if (run.yielded !== undefined) {
-        return toolResult(yieldedRefusal('finish.yield', 'This execution already yielded; finish is not available until the owner responds.', ['summary']), true);
+        // The summary's own non-empty check runs after this fence, so an empty one is never reported as having passed.
+        return toolResult(yieldedRefusal('finish.yield', 'This execution already yielded; finish is not available until the owner responds.',
+          summary ? ['summary'] : []), true);
       }
       const execution = await harness.snapshot(TaskExecution, run.taskId, context);
       if (!execution || execution.executionId !== run.executionId) {

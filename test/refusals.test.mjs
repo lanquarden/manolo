@@ -279,14 +279,14 @@ test('a post_inbox call after the yield is refused with no available action and 
 // move - and must write nothing. These cases run the real Pi harness on the real ledger: the fixture holds its first
 // generation at a gate file, so the marker is committed before any tool of the execution runs, and the model is handed the
 // refusal as its tool result.
-const postYieldPod = async (t, marker) => {
+const postYieldPod = async (t, marker, directive = toolDirective('report_progress', { note: marker })) => {
   const dir = mkdtempSync(join(tmpdir(), 'manolo-post-yield-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const gate = join(dir, 'gate');
   const pod = await openHarnessPod(t);
   const task = await startTask(pod, {
     title: `post yield ${marker}`,
-    input: `fixture:gate:${gate}\n${toolDirective('report_progress', { note: marker })}`,
+    input: `fixture:gate:${gate}\n${directive}`,
   });
   assert.equal(task.outcome, 'admitted');
   const execution = await until(() => pod.harness.snapshot(TaskExecutionProbe, task.id, context), 'the admitted execution');
@@ -339,6 +339,17 @@ test('a Task tool called after this execution yielded is refused as a contract a
   assert.equal(second.pod.store.meta(second.task.id).finishAccepted, false);
   second.pod.store.cancel('scope', second.task.id, Date.now());
   assert.equal((await terminal(second.pod.store, second.task.id)).status, 'cancelled');
+
+  // A summary that is only whitespace has not passed its own non-empty check at this fence, so the refusal must not report it
+  // as having passed - the yield is the first thing checked, and the fields beside it stay honest about what already passed.
+  const whitespace = await postYieldPod(t, MARK, toolDirective('finish', { summary: '   ' }));
+  await until(() => toolResultsFor(whitespace.pod.seen, 'finish')[0], 'the whitespace-summary finish refusal');
+  const blank = parseRefusal(toolResultsFor(whitespace.pod.seen, 'finish')[0]);
+  assert.deepEqual([blank.code, blank.rule, blank.passes, blank.faults.map(fault => fault.code)],
+    ['execution_yielded', 'finish.yield', [], ['already_yielded']]);
+  assert.deepEqual(blank.actions, []);
+  whitespace.pod.store.cancel('scope', whitespace.task.id, Date.now());
+  assert.equal((await terminal(whitespace.pod.store, whitespace.task.id)).status, 'cancelled');
 });
 
 // The park's refusals, through the real ledger. The tool used to fold every non-400 status into one sentence and one code: a
