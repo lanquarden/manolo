@@ -419,13 +419,17 @@ test("a link opens the row it names, survives a reload and a same-document navig
   const hash = `task:${seeded.answered.itemId}`;
   await command("Page.navigate", { url: `${base}/?inbox=${hash}` });
   await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, "the reloaded workspace did not load");
-  await wait(`${selected} === ${JSON.stringify(hash)}`, "the reload did not open the linked row");
-  // A resolved row lives behind the group's disclosure, and the link opens it: the row is selected *and* visible.
-  assert.equal(await run(`document.querySelector('[data-resolved]').open`), true, "the resolved group was opened for the link");
+  // A resolved row lives behind the group's disclosure, and the link opens it: the row is selected *and* shown. Those are two
+  // commits - the row is selected by the render that first holds the cards, and the group is opened by the effect that render
+  // schedules - so the wait asks for both. Asking for the selection alone and then reading `open` once loses that race.
+  await wait(`${selected} === ${JSON.stringify(hash)} && Boolean(document.querySelector('[data-resolved]')?.open)`,
+    "the reload did not open the linked row inside the resolved group");
+  // ...and the row it names is not merely in the group's list: it is on screen, which is the one thing the group being open
+  // is for.
   assert.equal(await run(`(() => {
     const row = document.querySelector('[data-queue-row][aria-current="true"]');
-    return Boolean(row.closest('[data-resolved]'));
-  })()`), true, "the selected row is the resolved one the link named");
+    return Boolean(row.closest('[data-resolved]')) && row.checkVisibility({ checkVisibilityCSS: true });
+  })()`), true, "the selected row is the resolved one the link named, and it is shown");
 
   // A same-document navigation re-reads the address bar: the shell owns the tab, so a pushed state plus `popstate` moves it.
   await run(`(() => {
