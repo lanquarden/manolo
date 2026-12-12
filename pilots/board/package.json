@@ -1,0 +1,17 @@
+{
+  "name": "manolo-board-pilot",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Read/coordination-only pilot of the upstream @vercel/board backend (#101). Not part of the Manolo runtime.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "conformance": "node conformance.mjs",
+    "pilot": "node pilot.mjs"
+  },
+  "dependencies": {
+    "@vercel/board": "0.75.0"
+  }
+}

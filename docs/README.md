@@ -57,3 +57,4 @@ Read these to understand why a decision was made. They are not the running syste
 
 - [Device API](../pilots/DEVICE.md) and [paired Linux runtimes](../pilots/RUNTIME.md)
 - [Telegram over XMPP](../pilots/slidge/TELEGRAM.md) and [Slidge-WhatsApp](../pilots/slidge/README.md)
+- [Board pilot](../pilots/board/README.md) — read and coordination only on the pinned upstream Board.
