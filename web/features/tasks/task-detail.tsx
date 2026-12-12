@@ -55,6 +55,8 @@ export type TaskDetailViewProps = {
   /** Whether the selected Task is still one of the rows the current list shows. */
   outsideResults?: boolean;
   headingRef: RefObject<HTMLHeadingElement | null>;
+  /** The surface Back returns to. The Tasks scopes are the default; the Activity feed names its own tab. */
+  backLabel?: string;
   onBack: () => void;
   onCancel: () => void;
   onNotice: (message: string) => void;
@@ -105,6 +107,7 @@ export function TaskDetailView({
   canceling,
   outsideResults = false,
   headingRef,
+  backLabel = "Back to tasks",
   onBack,
   onCancel,
   onNotice,
@@ -246,7 +249,7 @@ export function TaskDetailView({
     <div className="flex min-h-0 flex-col gap-3">
       <div>
         <Button className="min-h-9 max-[47rem]:min-h-[44px]" onClick={onBack} size="sm" type="button" variant="ghost">
-          Back to tasks
+          {backLabel}
         </Button>
       </div>
       <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">

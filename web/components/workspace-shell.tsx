@@ -1,8 +1,8 @@
 "use client";
 
 import {
-  AppWindow, Boxes, FileText, Inbox, LayoutGrid, ListTodo, Menu, MessageCircleQuestion, MessageSquare, MessagesSquare,
-  Pause, Play, UserRound, X,
+  Activity, AppWindow, Boxes, FileText, Inbox, LayoutGrid, ListTodo, Menu, MessageCircleQuestion, MessageSquare,
+  MessagesSquare, Pause, Play, UserRound, X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { KeyboardEvent } from "react";
@@ -22,7 +22,7 @@ import { ConversationsPanel, type ConversationSelection } from "@/features/conve
 import type { ConversationSummary } from "@/features/conversations/model";
 import { createSessionListReader, indexSessions, INITIAL_SESSION_LIST, type SessionSummary } from "@/features/sessions/session-list";
 import { requestSessions } from "@/features/sessions/sessions-api";
-import { TasksPanel } from "@/features/tasks/tasks-panel";
+import { TasksPanel, type TaskSurfaceMode } from "@/features/tasks/tasks-panel";
 import { createCountsReader, INITIAL_COUNTS, type CountsSnapshot } from "@/features/workspace/counts";
 import { requestWorkspaceCounts } from "@/features/workspace/counts-api";
 import {
@@ -52,6 +52,9 @@ const views = [
   { key: "chat", label: "Chat", icon: MessageSquare },
   { key: "conversations", label: "Conversations", icon: MessagesSquare },
   { key: "tasks", label: "Tasks", icon: ListTodo },
+  // The same panel as Tasks, on its other view: private Task activity, newest update first. Not a second list or a second
+  // read - the tab moves the one Tasks surface between its scopes and its feed.
+  { key: "activity", label: "Activity", icon: Activity },
   { key: "dashboard", label: "Dashboard", icon: LayoutGrid },
   { key: "browser", label: "Browser", icon: AppWindow },
   { key: "inbox", label: "Inbox", icon: Inbox },
@@ -226,7 +229,9 @@ export function WorkspaceShell() {
         setTaskPanel(current => ({ id: key, nav: current.nav + 1 }));
       }
       setRetained(current => (current.tasks ? current : { ...current, tasks: true }));
-      setView("tasks");
+      // The surface stays: Tasks and Activity are one panel, so a Task link opened from the Activity feed returns to the
+      // feed rather than moving the owner to the other tab. Anywhere else, a Task detail is the Tasks tab's.
+      setView(current => (current === "activity" ? "activity" : "tasks"));
     };
     const readAddress = () => {
       const key = taskKey(window.location.search);
@@ -491,8 +496,11 @@ export function WorkspaceShell() {
     writeTaskLink(id, "push");
     if (!already) setTaskPanel(current => ({ id, nav: current.nav + 1 }));
     setRetained(current => (current.tasks ? current : { ...current, tasks: true }));
-    setView("tasks");
-    (mobile ? menuButton.current : tabs.current.tasks)?.focus();
+    // The same panel answers this press on either view, so the owner keeps the tab they were on: pressing a Task link from
+    // the Activity feed opens the detail there, and only a press from another surface moves them to Tasks.
+    const surface = view === "activity" ? "activity" : "tasks";
+    setView(current => (current === "activity" ? "activity" : "tasks"));
+    (mobile ? menuButton.current : tabs.current[surface])?.focus();
   }
 
   // The address names the Task detail on screen, or none when the panel went back to its list. Only the `task` parameter is
@@ -530,6 +538,12 @@ export function WorkspaceShell() {
     tabs.current[next.key]?.focus();
   }
 
+  // Tasks and Activity are two views of one panel. The rail's two tabs move the same surface between its scopes and its
+  // activity feed, so the list read, the selected detail, its running read, Cancel and the freshness subscription stay one
+  // of each: the second tab costs no request. The panel rendered belongs to the selected tab, so a Task link, a reload and a
+  // Back traversal all land on the surface the chain names.
+  const taskSurface: TaskSurfaceMode = view === "activity" ? "activity" : "tasks";
+
   const rail = (
     <aside className="workspace-rail" aria-label="Workspace">
       <div className="workspace-brand"><WorkspaceBrandMark /><div><strong>Manolo</strong><span>Household workspace</span></div>
@@ -544,8 +558,11 @@ export function WorkspaceShell() {
           const { badges, description } = key === "tasks" || key === "inbox"
             ? sidebarBadges(key, countsShown.counts)
             : { badges: [], description: "" };
+          // Tasks and Activity control the one panel that is on screen: the pair's selected view, which is the section
+          // rendered below. A tab never names a panel that does not exist.
+          const controls = `${key === "tasks" || key === "activity" ? taskSurface : key}-panel`;
           return <button key={key} type="button" role="tab"
-            id={`${key}-tab`} aria-controls={`${key}-panel`} aria-selected={view === key} tabIndex={view === key ? 0 : -1}
+            id={`${key}-tab`} aria-controls={controls} aria-selected={view === key} tabIndex={view === key ? 0 : -1}
             ref={element => { tabs.current[key] = element; }} onClick={() => {
               selectTab(key);
               menu.current?.close();
@@ -622,22 +639,32 @@ export function WorkspaceShell() {
       {/* The one owner of the review drafts of the owner's open Task items: the Inbox and the Tasks detail both show the same
           item, so the notes typed about it live above both panels rather than in either one. */}
       <ReviewDraftProvider>
-        {available.map(({ key, label }) => <section key={key} id={`${key}-panel`} role="tabpanel"
-          aria-labelledby={`${key}-tab`} tabIndex={view === key ? 0 : -1} hidden={view !== key}
-          className={key === "tasks" || key === "inbox" ? "workspace-panel workspace-panel-own-header" : "workspace-panel"}>
-          {key === "chat" ? <Chat refreshToken={chatRefresh} onOpenTask={openTask} sessionsByTurn={sessionsByTurn}
-            onOpenSession={openChatSession} onRefreshSessionsForTurn={refreshSessionsForTurn} /> : view === key || retained[key] ? <>
-            {key !== "tasks" && key !== "inbox" && <header className="workspace-toolbar"><h1>{label}</h1></header>}
-            <div className="workspace-view" data-view={key}>
-              {key === "conversations" ? <ConversationsPanel active={view === "conversations"} selected={selectedConversation}
-                onOpen={chooseConversation} onBack={() => setSelectedConversation(null)} />
-                : key === "tasks" ? <TasksPanel visible={view === "tasks"} events={eventFeed} taskRequest={taskPanel}
-                  onTaskShown={taskShown} />
-                  : key === "dashboard" ? <DashboardPanel active={view === "dashboard"} /> : key === "browser" ? <BrowserPanel />
-                    : key === "inbox" ? <InboxPanel events={eventFeed} visible={view === "inbox"} inboxTarget={inboxLink.target} inboxTargetNav={inboxLink.nav} onOpenTask={openTask} onOpenChat={openChat} onCountsChanged={refreshCounts} /> : <CapabilitiesPanel />}
-            </div>
-          </> : null}
-        </section>)}
+        {available.map(({ key, label }) => {
+          // The Tasks section is also the Activity tab's: the pair is one panel on one of two views, so Activity has no
+          // section of its own to mount. The section on screen carries the selected view's name, which is what the tab
+          // that controls it points at; the other tab of the pair points here too, because this is the panel it draws.
+          const paired = key === "tasks" || key === "activity";
+          if (key === "activity") return null;
+          const panelKey = paired ? taskSurface : key;
+          const panelShown = paired ? view === "tasks" || view === "activity" : view === key;
+          const panelLoaded = paired ? retained.tasks === true || retained.activity === true : retained[key] === true;
+          return <section key={key} id={`${panelKey}-panel`} role="tabpanel"
+            aria-labelledby={`${panelKey}-tab`} tabIndex={panelShown ? 0 : -1} hidden={!panelShown}
+            className={key === "tasks" || key === "inbox" ? "workspace-panel workspace-panel-own-header" : "workspace-panel"}>
+            {key === "chat" ? <Chat refreshToken={chatRefresh} onOpenTask={openTask} sessionsByTurn={sessionsByTurn}
+              onOpenSession={openChatSession} onRefreshSessionsForTurn={refreshSessionsForTurn} /> : panelShown || panelLoaded ? <>
+              {key !== "tasks" && key !== "inbox" && <header className="workspace-toolbar"><h1>{label}</h1></header>}
+              <div className="workspace-view" data-view={panelKey}>
+                {key === "conversations" ? <ConversationsPanel active={view === "conversations"} selected={selectedConversation}
+                  onOpen={chooseConversation} onBack={() => setSelectedConversation(null)} />
+                  : key === "tasks" ? <TasksPanel events={eventFeed} mode={taskSurface} taskRequest={taskPanel}
+                    onTaskShown={taskShown} visible={panelShown} />
+                    : key === "dashboard" ? <DashboardPanel active={view === "dashboard"} /> : key === "browser" ? <BrowserPanel />
+                      : key === "inbox" ? <InboxPanel events={eventFeed} visible={view === "inbox"} inboxTarget={inboxLink.target} inboxTargetNav={inboxLink.nav} onOpenTask={openTask} onOpenChat={openChat} onCountsChanged={refreshCounts} /> : <CapabilitiesPanel />}
+              </div>
+            </> : null}
+          </section>;
+        })}
       </ReviewDraftProvider>
     </main>
   </div>;
