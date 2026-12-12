@@ -86,8 +86,10 @@ test('--only keeps the requested steps in their declared order', async () => {
   assert.deepEqual(results.map(result => result.step.name), ['a', 'c']);
 });
 
-test('the shipped step list is the list CI runs: docs, the suite with its guards, then the web workspace', () => {
-  assert.deepEqual(STEPS.map(entry => entry.name), ['docs', 'tests', 'web-lint', 'web-typecheck', 'web-export']);
+test('the shipped step list is the list CI runs: docs, the suite with its guards, the prompt budget, then the web workspace', () => {
+  assert.deepEqual(STEPS.map(entry => entry.name), ['docs', 'tests', 'budget', 'web-lint', 'web-typecheck', 'web-export']);
+  const budget = STEPS.find(entry => entry.name === 'budget');
+  assert.deepEqual(budget.command, [process.execPath, 'scripts/check-prompt-budget.mjs']);
   const tests = STEPS.find(entry => entry.name === 'tests');
   // The flags the CI job has always used, now the same ones `npm run check` uses.
   for (const flag of ['--test-timeout=120000', '--test-force-exit', '--test-reporter=tap']) assert.ok(tests.command.includes(flag), flag);
@@ -103,7 +105,7 @@ test('the shipped step list is the list CI runs: docs, the suite with its guards
 test('the command exits nonzero on a real failure and lists the steps', () => {
   const listed = spawnSync(process.execPath, [join(repoRoot, 'scripts/check.mjs'), '--list'], { encoding: 'utf8' });
   assert.equal(listed.status, 0);
-  for (const name of ['docs', 'tests', 'web-lint', 'web-typecheck', 'web-export']) assert.match(listed.stdout, new RegExp(`^${name}`, 'm'));
+  for (const name of ['docs', 'tests', 'budget', 'web-lint', 'web-typecheck', 'web-export']) assert.match(listed.stdout, new RegExp(`^${name}`, 'm'));
 
   const unknown = spawnSync(process.execPath, [join(repoRoot, 'scripts/check.mjs'), '--only', 'nope'], { encoding: 'utf8' });
   assert.equal(unknown.status, 1);

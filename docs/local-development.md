@@ -42,7 +42,10 @@ a step that was skipped for a missing prerequisite. A failing step does not
 cancel the rest, so one run reports every failure it can reach.
 
 `npm test` runs the suite alone, which is what to use while iterating on one
-test file. [`mise.toml`](../mise.toml) pins Node 24 and the Chrome headless
+test file. The `budget` step runs
+[`scripts/check-prompt-budget.mjs`](../scripts/check-prompt-budget.mjs),
+which reports the prompt budget of every composition offline; run it with `--json`
+to read the numbers while changing a prompt. [`mise.toml`](../mise.toml) pins Node 24 and the Chrome headless
 shell the workspace tests drive. `mise exec` puts both on the path and sets
 `CHROMIUM_BIN`; without Chrome those cases skip, which `npm run check`
 reports and CI treats as a failure.

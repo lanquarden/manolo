@@ -137,6 +137,11 @@ export const STEPS = [
     run: runTests,
   },
   {
+    name: 'budget',
+    summary: 'the offline prompt budget report: the window, reserve, promised history, instructions, tools and trim target of every composition',
+    command: [process.execPath, 'scripts/check-prompt-budget.mjs'],
+  },
+  {
     name: 'web-lint',
     summary: 'the Next.js workspace lint',
     command: ['npm', '--prefix', 'web', 'run', 'lint'],
