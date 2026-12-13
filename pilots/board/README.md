@@ -26,6 +26,7 @@ npm run conformance    # both upstream kit runs, ~8 s
 npm run recovery       # opt-in #100 slice: 79 checks, ~2 s, no root install needed
 npm run filing         # opt-in #100 slice: 89 checks, ~2 s, no root install needed
 npm run admission      # opt-in #100 slice C: 77 checks, ~33 s (real 30 s lease expiry + Pi Durable)
+npm run plans          # opt-in #95/#97 slice D: 17 checks, ~1 s (declarative plan compiler + 5-impl benchmark)
 ```
 
 `npm run pilot -- --json` prints one JSON summary; `--keep` leaves the temporary Board directories
@@ -493,6 +494,23 @@ Limitations, stated rather than papered over:
   workers" is two catalogs in one run. Version 2 is registered only to prove it is refused, not as
   future support.
 
+## Declarative plans and `#97` 5-implementation benchmark (#95, isolated)
+
+`npm run plans` runs `plan-pilot.mjs` against real `@vercel/board` `0.75.0` over loopback HTTP,
+real `openTaskStore` (`src/task-store.mjs` with `#99` `maxRunningTasks: 2`), real
+`@earendil-works/pi-durable` (`Harness`, `openNodeSqliteStorage`, `fauxProvider`), and the pure
+validator/compiler in `src/plan-declaration.mjs` (see [Declarative plans](../../docs/plans.md)). No
+worker runtime (`src/worker.mjs`, `src/relay.mjs`, Helm charts) is modified, and no shared dispatch
+is enabled.
+
+| Scenario | Verified |
+| --- | --- |
+| Pre-write validation & access | Oversized (`>100`), cyclic, unconsented, unauthorized, and non-member (`403`) plans create **0** Board tasks |
+| Batch idempotency | Lost acknowledgement after `POST /tasks/batch` replays identically under the same `idempotencyKey` and `payloadDigest` (11 tasks, 0 duplicates), while changed payload under the same key is refused locally (`409 idempotency_payload_mismatch`) and by the Board (`409 duplicate_id`) |
+| `#97` 5-implementation benchmark | One 11-task batch (`impl-1..5`, `review-1..5`, `integration`, with `#98` assignment blocks) runs under `maxRunningTasks: 2` (`maxObservedRunning === 2`, 3 roots reporting `#99` capacity wait) and advances every dependency, review binding, and condition edge with **0 supervisory model calls** |
+| Outcome gate & remediation | `no_go` and `unstated` verdicts block `integration` with **1** deterministic scoped exception (`releaseIntegration: false`, zero merge/deploy authority), while corrected commits trigger fresh reviews and release `integration` (still granting zero merge/deploy authority) |
+| Fail-closed bindings & failed prereq | Missing handoff, moved branch tip, wrong repository, duplicate `(sourceKey, commit)` replay, and failed prerequisite on the Board all fail closed cleanly |
+
 ## Principal → actor mapping, and eligibility
 
 - A bearer token is verified by the host verifier and becomes `{ id: 'pilot:user:<name>', kind:
@@ -595,5 +613,6 @@ backend or a new protocol.
 | `admission-recovery.mjs` | The opt-in Slice C fault-injection run across Boundaries 1–3, with `--json` and `--keep` |
 | `assignment-metadata.mjs` | The #98 report: the closed v1 block and label, the fixture pin and the catalog/identity verification, and the trusted-versus-reported display |
 | `assignment.mjs` | The 86-check #98 run: real Board publishes, filters, denials, forgeries, two-worker refusals and the no-admission scan, with `--json` and `--keep` |
+| `plan-pilot.mjs` | The opt-in Slice D (#95/#97) run: pure plan validation/compilation, batch idempotency, `#97` 5-implementation benchmark (`maxRunningTasks: 2`, 0 supervisory turns), outcome gates, and fail-closed bindings, with `--json` and `--keep` |
 | `test/board-completion-receipts.test.mjs` | The helper's deterministic guard cases: one write under competing settlements, two handles on one file, and the post-write checks. Part of `npm run check` |
 | `package.json`, `package-lock.json` | `@vercel/board` `0.75.0`, exact and independently locked |

@@ -44,6 +44,7 @@ not resolve, when a documented page is reachable from nowhere, when a shipped ro
 - [Behavioral evaluation](behavioral-evaluation.md) — ask the model fresh routing, clarification and completion scenarios against the current host prompt, on demand, and compare the first move to a reviewed baseline.
 - [Execution health](execution-health.md) — the read-only diagnostics: real retained Pi operations and outcomes become one repetition candidate per streak, and Pi's own measured durations become inference, tool and whole-turn timing with no lease clock.
 - [Reflection dataset](tasks/reflection.md) — read a Task ledger read-only into per-Task aggregates, rollups and orchestration smells.
+- [Declarative plans](plans.md) — pure plan validator, Board batch compiler, and deterministic outcome gates (#95), plus the isolated #97 5-implementation benchmark.
 - [Tasks redesign: browser evidence](tasks-redesign/README.md) — synthetic screenshots of the shipped workspace, and the tests that assert the behaviour.
 
 ## Design records and history
