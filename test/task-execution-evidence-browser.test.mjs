@@ -12,6 +12,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { RELAY_ENV, workerEnv } from '../fixtures/admission.mjs';
 import { workspaceChromium } from '../fixtures/workspace-chromium.mjs';
+import { EVAL_EVIDENCE_SCHEMA, recordBehavioralEvaluation } from '../src/eval-evidence.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
 
 // #104/#90's owner-visible prompt evidence, end to end: the real worker that composed and dispatched the requests, the real
@@ -280,4 +281,113 @@ test('real dispatched attempts, prompt digests and the runtime budget render and
   // A second authorized read after the reload is byte-identical: the evidence is retained, not recomputed from a clock.
   const [, readAgain] = await read(taskId);
   assert.deepEqual(readAgain.evidence, evidence, 'a reloaded page and a second read see the same durable evidence');
+});
+
+test('matched behavioral evaluation renders in #104 on the built export and drifted digests fall back to Unmeasured', { timeout: 120_000, skip }, async (t) => {
+  assert.ok(existsSync(join(builtDir, 'index.html')), `MANOLO_NEXT_WORKSPACE_DIR (${builtDir}) has no index.html; build web/out first`);
+  const dir = await mkdtemp(join(tmpdir(), 'manolo-eval-browser-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+
+  const input = `${MARK}\nfixture:finish`;
+  const setup = openTaskStore(new DatabaseSync(join(dir, 'harness.sqlite')));
+  let taskId;
+  try {
+    taskId = setup.create({
+      key: 'eval-browser', owner: OWNER, agent: AGENT, scope, originTurnId: 'origin-turn',
+      title: 'Eval browser task', input, finishRequired: true, now: Date.now(), notBefore: Date.now(),
+    }).id;
+  } finally { setup.db.close(); }
+
+  const worker = spawnWorker(t, dir);
+  const workerBase = await worker.base();
+  const relayData = join(dir, 'relay');
+  const config = join(dir, 'relay.json');
+  await writeFile(config, JSON.stringify({
+    agents: { [AGENT]: { url: workerBase, tokenEnv: 'PRIMARY_TOKEN' } },
+    owners: { [OWNER]: { agent: AGENT, passwordEnv: 'OWNER_PASSWORD' } }, routes: [], inbox: [],
+  }));
+  const relay = spawnRelay(t, { config, dataDir: relayData, workspace: builtDir });
+  const web = await relay.base();
+
+  const db = new DatabaseSync(join(dir, 'harness.sqlite'), { readOnly: true });
+  t.after(() => db.close());
+  await until(() => db.prepare('SELECT status FROM task_ledger WHERE id=?').get(taskId).status === 'done', 'the Task finished', 90_000);
+
+  const response = await fetch(`${web}/api/tasks/${taskId}?details=1`, { headers: { authorization }, signal: AbortSignal.timeout(10_000) });
+  assert.equal(response.status, 200);
+  const initial = await response.json();
+  assert.equal(initial.evidence.evaluation, undefined);
+
+  const req = initial.evidence.requests.at(-1);
+  const comp = initial.evidence.compositions.find(item => item.id === req.composition);
+  await recordBehavioralEvaluation({
+    dataDir: dir,
+    at: 1_737_000_050_000,
+    baseline: 'reviewed-v1',
+    report: {
+      schema: 'manolo.behavioral-eval/report/v1',
+      status: 'pass',
+      model: { provider: req.model.provider, modelId: req.model.modelId, ...(req.model.thinking && { thinkingLevel: req.model.thinking }) },
+      profile: 'default',
+      baseline: { schema: 'manolo.behavioral-eval/baseline/v1' },
+      counts: { pass: 5, fail: 0, unmeasured: 0 },
+      scenariosTotal: 5,
+      compositions: {
+        task: { instructionsSha256: comp.prompt.sha256, toolsSha256: comp.tools.sha256 },
+      },
+    },
+  });
+
+  const { command, run } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  await command('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+  const wait = async (expression, label, tries = 240) => {
+    for (let attempt = 0; attempt < tries; attempt++) {
+      if (await run(expression)) return;
+      await sleep(50);
+    }
+    const seen = await run(`(() => document.body.innerText.slice(-1200))()`).catch(() => '');
+    assert.fail(`${label}; on screen: ${seen}`);
+  };
+  const openEvidence = async (label) => {
+    await command('Page.navigate', { url: `${web}/?task=${taskId}` });
+    await wait(`Boolean(document.querySelector('#tasks-panel [data-execution]'))`, `${label}: the Task detail did not render`);
+    const execution = `document.querySelector('#tasks-panel [data-execution]')`;
+    await run(`${execution}.open = true; ${execution}.dispatchEvent(new Event('toggle'))`);
+    await wait(`(${execution}).open === true`, `${label}: the Execution pane did not open`);
+    await wait(`Boolean(${execution}.querySelector('[data-execution-evidence]'))`, `${label}: the Evidence disclosure is absent`);
+    const panel = `${execution}.querySelector('[data-execution-evidence]')`;
+    await run(`${panel}.open = true; ${panel}.dispatchEvent(new Event('toggle'))`);
+    await wait(`Boolean(${panel}.querySelector('[data-evidence-composition]'))`, `${label}: the composition did not render`);
+    return panel;
+  };
+
+  const matchedPanel = await openEvidence('matched evaluation');
+  assert.equal(await run(`${matchedPanel}.querySelector('[data-evaluation-state]')?.getAttribute('data-evaluation-state')`), 'recorded');
+  const matchedText = await run(`${matchedPanel}.innerText`);
+  assert.match(matchedText, /Behavioural evaluation · pass/);
+  assert.match(matchedText, /5 pass, 0 fail, 0 unmeasured/);
+  assert.match(matchedText, /reviewed-v1/);
+  assert.ok(matchedText.includes(`${req.model.provider}/${req.model.modelId}`));
+  assert.equal(matchedText.includes(MARK), false, 'raw prompt marker must not appear in evidence');
+  assert.equal(matchedText.includes('executing one durable Task'), false, 'raw prompt instructions must not appear');
+
+  // Drift the recorded digest in eval-evidence.json and reload: #104 must fail closed to Unmeasured.
+  await writeFile(join(dir, 'eval-evidence.json'), JSON.stringify({
+    schema: EVAL_EVIDENCE_SCHEMA,
+    entries: [{
+      type: 'behavioral',
+      surface: 'task',
+      promptSha256: '0'.repeat(64),
+      toolsSha256: '0'.repeat(64),
+      status: 'pass',
+      model: { provider: req.model.provider, modelId: req.model.modelId },
+    }],
+  }), 'utf8');
+
+  const driftedPanel = await openEvidence('drifted evaluation');
+  assert.equal(await run(`${driftedPanel}.querySelector('[data-evaluation-state]')?.getAttribute('data-evaluation-state')`), 'unmeasured');
+  const driftedText = await run(`${driftedPanel}.innerText`);
+  assert.match(driftedText, /Unmeasured/);
+  assert.match(driftedText, /No evaluation was run for this execution/);
 });

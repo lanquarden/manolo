@@ -38,6 +38,7 @@ import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
 import { createModels, fauxProvider } from '@earendil-works/pi-ai';
 import { normalizeContext, toToolDeclaration } from '@earendil-works/pi-ai/utils/transcript';
 import { Harness, MemoryStorage, configure, createRegistry, defineDocFamily } from '@earendil-works/pi-durable';
+import { canonicalJson, promptFingerprint } from './prompt-evidence.mjs';
 import { conversationInstructions, shellInstructions, turnGuidance } from './prompt-composition.mjs';
 import { openTaskStore } from './task-store.mjs';
 import { installTasks, taskInstructions } from './task-tools.mjs';
@@ -251,13 +252,35 @@ function openCompositionHost({ blueprints = new Map(), profiles = new Map() } = 
   };
 }
 
-function fingerprintOf(agent) {
+async function renderSystemMessage(agent, { conversationId, harness } = {}) {
+  const desired = {};
+  const sections = Array.isArray(agent.sections) && agent.sections.length > 0
+    ? agent.sections
+    : (agent.instructions !== undefined ? [{ key: 'instructions', render: () => agent.instructions }] : []);
+  const input = { conversationId, agent, shown: {}, read: harness };
+  for (const section of sections) {
+    const text = await section.render(input, context);
+    if (text === undefined) continue;
+    desired[section.key] = section.tag === false ? text : `<${section.key}>\n${text}\n</${section.key}>`;
+  }
+  return {
+    role: 'system',
+    content: '',
+    ...(Object.keys(desired).length > 0 && { sections: desired }),
+    toolsAdded: agent.tools.map(toToolDeclaration),
+    timestamp: 0,
+  };
+}
+
+async function fingerprintOf(agent, scope) {
   const declarations = agent.tools.map(toToolDeclaration);
-  const canonical = JSON.stringify(declarations);
+  const canonical = canonicalJson(declarations);
+  const evidence = promptFingerprint([await renderSystemMessage(agent, scope)]);
   return {
     instructionsSha256: sha256(agent.instructions),
     instructionsBytes: Buffer.byteLength(agent.instructions, 'utf8'),
-    toolsSha256: sha256(canonical),
+    promptSha256: evidence.prompt.sha256,
+    toolsSha256: evidence.tools.sha256,
     toolsBytes: Buffer.byteLength(canonical, 'utf8'),
     tools: declarations.map(declaration => declaration.name),
   };
@@ -324,7 +347,7 @@ export async function composeHostCompositions({ blueprints = new Map(), profiles
       composed[entry.surface] = {
         instructions: agent.instructions,
         tools: agent.tools,
-        fingerprint: fingerprintOf(agent),
+        fingerprint: await fingerprintOf(agent, { conversationId: conversation.id, harness }),
       };
     }
   } finally {
@@ -485,7 +508,7 @@ function scorer(outcome, expected) {
 function sameModelProfile(left, right) {
   return left.provider === right.provider
     && left.modelId === right.modelId
-    && (left.thinkingLevel ?? null) === (right.thinkingLevel ?? null);
+    && (left.thinkingLevel ?? 'off') === (right.thinkingLevel ?? 'off');
 }
 
 /**
@@ -780,7 +803,8 @@ export function renderBehavioralReport(report) {
   lines.push(`  compared    ${report.baseline.model.provider}/${report.baseline.model.modelId}`
     + `${report.baseline.model.thinkingLevel ? ` (thinking ${report.baseline.model.thinkingLevel})` : ''}, profile ${report.baseline.profile}`);
   for (const [surface, fingerprint] of Object.entries(report.compositions)) {
-    lines.push(`  ${surface.padEnd(11)} instructions ${fingerprint.instructionsSha256.slice(0, 16)} (${fingerprint.instructionsBytes} B), `
+    const promptDigest = fingerprint.promptSha256 ?? fingerprint.instructionsSha256;
+    lines.push(`  ${surface.padEnd(11)} prompt ${promptDigest.slice(0, 16)}, instructions ${fingerprint.instructionsSha256.slice(0, 16)} (${fingerprint.instructionsBytes} B), `
       + `tools ${fingerprint.toolsSha256.slice(0, 16)} (${fingerprint.tools.length})`);
   }
   lines.push('');

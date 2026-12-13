@@ -73,6 +73,9 @@ export const PROMPT_EVIDENCE_VIEW_LIMITS = Object.freeze({
   modelId: 128,
   api: 32,
   thinking: 32,
+  evaluationModel: 160,
+  evaluationBaseline: 160,
+  evaluationDetail: 160,
   // The whole document, measured on what a caller sent *and* on what this module would answer. Every field is bounded on
   // its own, so the second check is a formality by construction; the first is not, because a worker from another build (or
   // a damaged document) can offer a field whose list is longer than the producer would ever write, and re-projecting it is
@@ -80,6 +83,9 @@ export const PROMPT_EVIDENCE_VIEW_LIMITS = Object.freeze({
   // transcript already uses a large part of.
   bytes: 64 * 1024,
 });
+
+export const EVALUATION_TYPES = Object.freeze(['behavioral', 'host-replay']);
+export const EVALUATION_STATUSES = Object.freeze(['pass', 'fail', 'unmeasured']);
 
 const REASONS = Object.values(PROMPT_EVIDENCE_VIEW_REASON);
 const HEX = /^[0-9a-f]{64}$/;
@@ -91,6 +97,44 @@ const isObject = value => value !== null && typeof value === 'object' && !Array.
 const UNSAFE = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]|\p{Bidi_Control}/u;
 const clip = (value, limit) => (typeof value === 'string' && value.length > 0 && value.toWellFormed() === value
   && !UNSAFE.test(value) ? value.slice(0, limit) : undefined);
+const cleanText = (value, limit) => (typeof value === 'string' ? clip(value.trim(), limit) : undefined);
+const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/;
+
+function evaluationEpoch(value) {
+  if (Number.isSafeInteger(value) && value > 0 && !Number.isNaN(new Date(value).getTime())) return value;
+  if (typeof value === 'string' && ISO_TIMESTAMP.test(value) && !UNSAFE.test(value)) {
+    const parsed = Date.parse(value);
+    if (Number.isSafeInteger(parsed) && parsed > 0 && !Number.isNaN(new Date(parsed).getTime())) return parsed;
+  }
+  return undefined;
+}
+
+/**
+ * Rebuild an optional evaluation reading from unknown input using the closed allowlist. Only `'behavioral'` and
+ * `'host-replay'` types and `'pass'`/`'fail'`/`'unmeasured'` statuses are accepted; `model` is kept only for
+ * `'behavioral'`, and anything malformed or unsafe is dropped.
+ */
+export function boundedEvaluation(value) {
+  if (!isObject(value)) return undefined;
+  if (!EVALUATION_TYPES.includes(value.type)) return undefined;
+  if (!EVALUATION_STATUSES.includes(value.status)) return undefined;
+  const scenarios = Number.isSafeInteger(value.scenarios) && value.scenarios > 0 ? value.scenarios : undefined;
+  const model = value.type === 'behavioral'
+    ? cleanText(value.model, PROMPT_EVIDENCE_VIEW_LIMITS.evaluationModel)
+    : undefined;
+  const baseline = cleanText(value.baseline, PROMPT_EVIDENCE_VIEW_LIMITS.evaluationBaseline);
+  const at = evaluationEpoch(value.at);
+  const detail = cleanText(value.detail, PROMPT_EVIDENCE_VIEW_LIMITS.evaluationDetail);
+  return {
+    type: value.type,
+    status: value.status,
+    ...(scenarios !== undefined && { scenarios }),
+    ...(model !== undefined && { model }),
+    ...(baseline !== undefined && { baseline }),
+    ...(at !== undefined && { at }),
+    ...(detail !== undefined && { detail }),
+  };
+}
 
 /** The explicit "nothing to show, and here is why" document. `legacy` is only meaningful with `not_recorded`. */
 export function promptEvidenceUnavailable(reason, { legacy = false } = {}) {
@@ -324,11 +368,29 @@ export function boundedPromptEvidence(value) {
     .filter(request => records.has(request.composition))
     .slice(-PROMPT_EVIDENCE_BOUNDS.links);
   if (compositions.length === 0 || requests.length === 0) return undefined;
-  const document = { version: PROMPT_EVIDENCE_VIEW_VERSION, availability: 'available', compositions, requests };
+  const evaluation = boundedEvaluation(value.evaluation);
+  const document = {
+    version: PROMPT_EVIDENCE_VIEW_VERSION,
+    availability: 'available',
+    compositions,
+    requests,
+    ...(evaluation !== undefined && { evaluation }),
+  };
   // The bounds above make this a formality; it stays because the relay's 1 MiB answer cap is shared with an execution
   // transcript that already uses a large part of it, and an additive detail must never be what pushes a detail over.
   if (Buffer.byteLength(JSON.stringify(document), 'utf8') > PROMPT_EVIDENCE_VIEW_LIMITS.bytes) return undefined;
   return document;
+}
+
+/**
+ * Attach a matched evaluation reading to an available evidence view through the same bounded wire allowlist. Never
+ * attaches an evaluation to an `unavailable` document, and falls back to the view unchanged if the result does not fit.
+ */
+export function attachPromptEvaluation(view, evaluation) {
+  if (!isObject(view) || view.availability !== 'available') return view;
+  const bounded = boundedEvaluation(evaluation);
+  if (bounded === undefined) return view;
+  return boundedPromptEvidence({ ...view, evaluation: bounded }) ?? view;
 }
 
 /**

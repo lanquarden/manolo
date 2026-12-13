@@ -18,7 +18,8 @@ per-layer budget report ([prompt budget](../src/prompt-budget.mjs)), [host repla
 | The cut's own refusal mark, asked rather than re-decided | [`src/conversation-context-extension.mjs`](../src/conversation-context-extension.mjs) |
 | Behaviour tests over a real Harness and synthetic providers | [`test/prompt-evidence.test.mjs`](../test/prompt-evidence.test.mjs) |
 | The fail-closed hand-off, driven with a synthetic hook API, transport and provider entry | [`test/prompt-evidence.test.mjs`](../test/prompt-evidence.test.mjs) |
-| The authorized, redacted execution view: matching, layers, diffs, pins, attempt readings and the budget allowlist | [`src/prompt-evidence-view.mjs`](../src/prompt-evidence-view.mjs) |
+| The authorized, redacted execution view: matching, layers, diffs, pins, attempt readings, the budget allowlist and evaluation allowlist | [`src/prompt-evidence-view.mjs`](../src/prompt-evidence-view.mjs) |
+| Recorded evaluation store and strict composition/model matching (`behavioral` and `host-replay`) | [`src/eval-evidence.mjs`](../src/eval-evidence.mjs) |
 | The Chat turn's on-demand Evidence disclosure, its fail-closed states and the parsed reading | [`web/features/chat/turn-evidence.tsx`](../web/features/chat/turn-evidence.tsx), [`web/features/chat/evidence.ts`](../web/features/chat/evidence.ts) |
 | The disclosure over the built export: no read before the open, the row's own turn ID, refusal and revocation, desktop and phone | [`test/turn-evidence-browser.test.mjs`](../test/turn-evidence-browser.test.mjs) |
 | The view over a real worker: bearer auth, owner isolation, legacy, and a real Task and Conversation turn | [`test/prompt-evidence-view.test.mjs`](../test/prompt-evidence-view.test.mjs) |
@@ -232,6 +233,25 @@ allowlist, including a re-check of its own arithmetic (`usable = window - reserv
 unmeasured, never zero. Which trim policy a conversation reports is the producer's reading of the live installation — a
 conversation the cut owns reports `context-cut`, including an eligible room, and one it does not own reports Pi's own
 compaction target — and this view never re-derives it from the model, the audience or the conversation kind.
+
+When an operator has recorded reviewed evaluation summaries (`eval-evidence.json` in `MANOLO_DATA_DIR`, or
+`MANOLO_EVAL_EVIDENCE_PATH`), [`src/eval-evidence.mjs`](../src/eval-evidence.mjs) matches them fail-closed to an
+`available` execution view's active request (`requests.at(-1)`):
+
+- **Exact composition and surface.** Both `prompt.sha256` (hashed over the rendered `GenerationTask` system message,
+  including `<instructions>\n...\n</instructions>` and any extension sections) and `tools.sha256` must match on the
+  corresponding surface (`task` for a Task execution, `conversation` for a Conversation turn). Executions with different
+  rendered prompts — such as per-Task dynamic `workspaceText`, per-turn `turnGuidance` additions, or `replay-host`
+  stubbed configurations — do not match a baseline composition and fail closed to **Unmeasured**.
+- **Exact model pin for behavioural runs.** A `behavioral` entry must also match the active request's pinned `provider`,
+  `modelId`, and thinking level (defaulting unset thinking level to `off`, matching Pi Durable). A `host-replay` entry
+  never carries a `model` claim and is never relabelled as `behavioral`; when both match, `behavioral` is preferred.
+- **Fail-closed on absence or drift.** A missing, unreadable, oversized, or corrupted store, or any composition or model
+  drift, omits `evaluation` so `#104` renders **Unmeasured** rather than guessing or carrying forward stale results.
+- **Closed wire allowlist.** `boundedEvaluation` inside `boundedPromptEvidence` permits only `type` in
+  `{ 'behavioral', 'host-replay' }`, `status` in `{ 'pass', 'fail', 'unmeasured' }`, positive integer `scenarios`,
+  epoch-millisecond `at`, and bounded control/bidi-free strings for `baseline`, `detail`, and (for `behavioral` only)
+  `model`. Raw prompts, assistant answers, and recordings never enter the store or the wire view.
 
 Quick branches are not claimed here: [#102](https://github.com/lanquarden/manolo/issues/102) has not shipped, so a
 Conversation turn is a turn and not a fork with an execution of its own. When it lands, a branch's execution document

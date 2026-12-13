@@ -15,8 +15,12 @@ import { openTaskStore } from '../src/task-store.mjs';
 import { PROMPT_EVIDENCE_BOUNDS, requestBudget } from '../src/prompt-evidence.mjs';
 import {
   PROMPT_EVIDENCE_READING, PROMPT_EVIDENCE_VIEW_LIMITS, PROMPT_EVIDENCE_VIEW_REASON, PROMPT_EVIDENCE_VIEW_VERSION,
-  boundedPromptEvidence, promptEvidenceUnavailable, promptEvidenceView,
+  attachPromptEvaluation, boundedEvaluation, boundedPromptEvidence, promptEvidenceUnavailable, promptEvidenceView,
 } from '../src/prompt-evidence-view.mjs';
+import {
+  EVAL_EVIDENCE_SCHEMA, MAX_EVAL_ENTRIES, createEvaluationLookup, matchEvaluation, readEvaluationStore,
+  recordBehavioralEvaluation, recordHostReplayEvaluation, writeEvaluationEntries,
+} from '../src/eval-evidence.mjs';
 import { RELAY_ENV, turnHeaders, workerEnv } from '../fixtures/admission.mjs';
 import { createTaskPod } from '../fixtures/task-pod-harness.mjs';
 
@@ -833,4 +837,361 @@ test('the relay passes the evidence through its existing details and drops only 
   pod.state.mode = 'down';
   assert.equal((await relayRead(base, `/api/tasks/${relayTaskId}?details=1`))[0], 503);
   assert.equal((await relayRead(base, '/api/turns/turn-1'))[0], 503);
+});
+
+test('boundedEvaluation enforces a closed type/status allowlist, strips host-replay models, and rejects unsafe text', () => {
+  const iso = '2026-01-15T12:00:00.000Z';
+  const expectedEpoch = Date.parse(iso);
+  const behavioral = boundedEvaluation({
+    type: 'behavioral',
+    status: 'pass',
+    scenarios: 5,
+    model: ` ${'m'.repeat(300)} `,
+    baseline: ` ${'b'.repeat(300)} `,
+    at: iso,
+    detail: ` ${'d'.repeat(300)} `,
+    prompt: 'RAW PROMPT MUST BE DROPPED',
+  });
+  assert.deepEqual(behavioral, {
+    type: 'behavioral',
+    status: 'pass',
+    scenarios: 5,
+    model: 'm'.repeat(PROMPT_EVIDENCE_VIEW_LIMITS.evaluationModel),
+    baseline: 'b'.repeat(PROMPT_EVIDENCE_VIEW_LIMITS.evaluationBaseline),
+    at: expectedEpoch,
+    detail: 'd'.repeat(PROMPT_EVIDENCE_VIEW_LIMITS.evaluationDetail),
+  });
+  assert.equal(Object.hasOwn(behavioral, 'prompt'), false);
+
+  const replay = boundedEvaluation({
+    type: 'host-replay',
+    status: 'fail',
+    scenarios: 3,
+    model: 'should-never-appear',
+    baseline: 'completion',
+    at: expectedEpoch,
+    detail: '2 pass, 1 fail (3 scenarios)',
+  });
+  assert.equal(replay.type, 'host-replay');
+  assert.equal(replay.status, 'fail');
+  assert.equal(replay.model, undefined, 'host-replay never carries a model evaluation claim');
+
+  // Unknown type, invalid status, non-object, and unavailable documents fail closed.
+  assert.equal(boundedEvaluation({ type: 'llm-judge', status: 'pass' }), undefined);
+  assert.equal(boundedEvaluation({ type: 'behavioral', status: 'approved' }), undefined);
+  assert.equal(boundedEvaluation({ type: 'behavioral' }), undefined);
+  assert.equal(boundedEvaluation(null), undefined);
+
+  // Control characters, bidi overrides, and unpaired surrogates are dropped rather than forwarded.
+  const unsafe = boundedEvaluation({
+    type: 'behavioral',
+    status: 'unmeasured',
+    scenarios: 0,
+    model: 'bad\u202emodel',
+    baseline: 'line1\nline2',
+    detail: 'ok\u0007',
+    at: -5,
+  });
+  assert.deepEqual(unsafe, { type: 'behavioral', status: 'unmeasured' });
+
+  // boundedPromptEvidence forwards a valid evaluation on available views and drops it on unavailable views.
+  const baseView = promptEvidenceView({
+    doc: { records: [record(hex('a'))], links: [link(hex('a'), ['submission-1'])] },
+    submissions: ['submission-1'],
+  });
+  const withEval = attachPromptEvaluation(baseView, behavioral);
+  assert.deepEqual(withEval.evaluation, behavioral);
+  assert.deepEqual(boundedPromptEvidence(withEval), withEval);
+  const droppedBadEval = boundedPromptEvidence({ ...baseView, evaluation: { type: 'invented', status: 'pass' } });
+  assert.equal(droppedBadEval.evaluation, undefined);
+  const unavailableWithEval = boundedPromptEvidence({
+    ...promptEvidenceUnavailable('not_recorded'),
+    evaluation: behavioral,
+  });
+  assert.equal(unavailableWithEval.evaluation, undefined);
+});
+
+test('eval-evidence store matches strictly by surface, digests, and behavioral model pin, and fails closed on drift or corruption', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'manolo-eval-evidence-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const storePath = join(dir, 'eval-evidence.json');
+
+  const comp = record(hex('a'), { prompt: 'PROMPT-BODY', tools: ['read', 'finish'] });
+  const doc = {
+    records: [comp],
+    links: [link(comp.id, ['sub-1'], {
+      provider: 'opencode-go',
+      modelId: 'deepseek-v4.1-flash',
+      extra: { model: { provider: 'opencode-go', modelId: 'deepseek-v4.1-flash', thinking: 'high' } },
+    })],
+  };
+  const taskView = promptEvidenceView({ doc, submissions: ['sub-1'] });
+  const lookup = createEvaluationLookup({ path: storePath });
+
+  // Missing file fails closed cleanly.
+  assert.equal(readEvaluationStore({ path: storePath }), undefined);
+  assert.equal(lookup({ view: taskView, surface: 'task' }), undefined);
+
+  // Record a host-replay reading for task surface.
+  await recordHostReplayEvaluation({
+    path: storePath,
+    at: 1_737_000_000_000,
+    report: {
+      scenario: 'completion',
+      networkCalls: 0,
+      unrecordedRequests: [],
+      unconsumedOutputs: [],
+      unaccountedResults: [],
+      toolFailures: [],
+      counts: { unexpectedFailures: 0 },
+      compositions: {
+        task: { promptSha256: comp.prompt.sha256, toolsSha256: comp.tools.sha256 },
+      },
+    },
+  });
+  const replayMatch = lookup({ view: taskView, surface: 'task' });
+  assert.equal(replayMatch?.type, 'host-replay');
+  assert.equal(replayMatch?.status, 'pass');
+  assert.equal(replayMatch?.model, undefined);
+  // Conversation surface does not match a task-only evaluation.
+  assert.equal(lookup({ view: taskView, surface: 'conversation' }), undefined);
+
+  // Record a behavioral reading on a DIFFERENT model: must not match and must NOT relabel host-replay as behavioral!
+  await recordBehavioralEvaluation({
+    path: storePath,
+    at: 1_737_000_001_000,
+    report: {
+      schema: 'manolo.behavioral-eval/report/v1',
+      status: 'pass',
+      evaluatedAt: '2026-01-15T12:00:00.000Z',
+      model: { provider: 'opencode-go', modelId: 'other-model', thinkingLevel: 'high' },
+      profile: 'default',
+      baseline: { schema: 'manolo.behavioral-eval/baseline/v1' },
+      counts: { pass: 5, fail: 0, unmeasured: 0 },
+      scenariosTotal: 5,
+      compositions: {
+        task: { instructionsSha256: comp.prompt.sha256, toolsSha256: comp.tools.sha256 },
+      },
+    },
+  });
+  assert.equal(lookup({ view: taskView, surface: 'task' })?.type, 'host-replay');
+
+  // Now record a behavioral reading matching the exact composition AND pinned model/thinking: behavioral is preferred!
+  await recordBehavioralEvaluation({
+    path: storePath,
+    at: 1_737_000_002_000,
+    report: {
+      schema: 'manolo.behavioral-eval/report/v1',
+      status: 'pass',
+      evaluatedAt: '2026-01-15T12:05:00.000Z',
+      model: { provider: 'opencode-go', modelId: 'deepseek-v4.1-flash', thinkingLevel: 'high' },
+      profile: 'default',
+      baseline: { schema: 'manolo.behavioral-eval/baseline/v1' },
+      counts: { pass: 5, fail: 0, unmeasured: 0 },
+      scenariosTotal: 5,
+      compositions: {
+        task: { instructionsSha256: comp.prompt.sha256, toolsSha256: comp.tools.sha256 },
+      },
+    },
+  });
+  const behavioralMatch = lookup({ view: taskView, surface: 'task' });
+  assert.equal(behavioralMatch?.type, 'behavioral');
+  assert.equal(behavioralMatch?.status, 'pass');
+  assert.equal(behavioralMatch?.scenarios, 5);
+  assert.equal(behavioralMatch?.model, 'opencode-go/deepseek-v4.1-flash (thinking high)');
+  assert.equal(behavioralMatch?.at, 1_737_000_002_000);
+
+  // Thinking level drift rejects behavioral match (falls back to host-replay).
+  const lowThinkingView = promptEvidenceView({
+    doc: {
+      records: [comp],
+      links: [link(comp.id, ['sub-1'], {
+        extra: { model: { provider: 'opencode-go', modelId: 'deepseek-v4.1-flash', thinking: 'low' } },
+      })],
+    },
+    submissions: ['sub-1'],
+  });
+  assert.equal(lookup({ view: lowThinkingView, surface: 'task' })?.type, 'host-replay');
+
+  // Default thinking='off' on Pi Durable matches omitted or 'off' thinkingLevel, and never matches 'high'.
+  const offThinkingView = promptEvidenceView({
+    doc: {
+      records: [comp],
+      links: [link(comp.id, ['sub-1'], {
+        extra: { model: { provider: 'opencode-go', modelId: 'deepseek-v4.1-flash', thinking: 'off' } },
+      })],
+    },
+    submissions: ['sub-1'],
+  });
+  assert.equal(lookup({ view: offThinkingView, surface: 'task' })?.type, 'host-replay');
+  await recordBehavioralEvaluation({
+    path: storePath,
+    at: 1_737_000_003_000,
+    report: {
+      schema: 'manolo.behavioral-eval/report/v1',
+      status: 'pass',
+      model: { provider: 'opencode-go', modelId: 'deepseek-v4.1-flash' },
+      profile: 'default',
+      baseline: { schema: 'manolo.behavioral-eval/baseline/v1' },
+      counts: { pass: 5, fail: 0, unmeasured: 0 },
+      scenariosTotal: 5,
+      compositions: {
+        task: { promptSha256: comp.prompt.sha256, toolsSha256: comp.tools.sha256 },
+      },
+    },
+  });
+  assert.equal(lookup({ view: offThinkingView, surface: 'task' })?.type, 'behavioral');
+
+  // Prompt or tools digest drift returns undefined (Unmeasured).
+  const driftedPrompt = record(hex('b'), { prompt: 'DRIFTED', tools: ['read', 'finish'] });
+  const driftedPromptView = promptEvidenceView({
+    doc: { records: [driftedPrompt], links: [link(driftedPrompt.id, ['sub-1'], { provider: 'opencode-go', modelId: 'deepseek-v4.1-flash' })] },
+    submissions: ['sub-1'],
+  });
+  assert.equal(lookup({ view: driftedPromptView, surface: 'task' }), undefined);
+
+  // A failed host replay is never recorded as pass.
+  const failedPath = join(dir, 'failed-replay.json');
+  await recordHostReplayEvaluation({
+    path: failedPath,
+    report: {
+      scenario: 'broken',
+      networkCalls: 1,
+      unrecordedRequests: [],
+      unconsumedOutputs: [],
+      unaccountedResults: [],
+      toolFailures: [],
+      counts: { unexpectedFailures: 0 },
+      compositions: { task: { promptSha256: comp.prompt.sha256, toolsSha256: comp.tools.sha256 } },
+    },
+  });
+  assert.equal(createEvaluationLookup({ path: failedPath })({ view: taskView, surface: 'task' })?.status, 'fail');
+
+  // Corrupt JSON, wrong schema, and oversized files fail closed.
+  const corruptPath = join(dir, 'corrupt.json');
+  await writeFile(corruptPath, '{not-json', 'utf8');
+  assert.equal(readEvaluationStore({ path: corruptPath }), undefined);
+  await writeFile(corruptPath, JSON.stringify({ schema: 'wrong/v0', entries: [] }), 'utf8');
+  assert.equal(readEvaluationStore({ path: corruptPath }), undefined);
+  await writeFile(corruptPath, ' '.repeat(300 * 1024), 'utf8');
+  assert.equal(readEvaluationStore({ path: corruptPath }), undefined);
+
+  // Retention bound caps entries at MAX_EVAL_ENTRIES.
+  const boundedPath = join(dir, 'bounded.json');
+  const bulk = Array.from({ length: MAX_EVAL_ENTRIES + 10 }, (_, index) => ({
+    type: 'host-replay',
+    surface: 'task',
+    promptSha256: sha(`p-${index}`),
+    toolsSha256: sha(`t-${index}`),
+    status: 'pass',
+    at: 1_737_000_000_000 + index,
+  }));
+  const written = await writeEvaluationEntries({ path: boundedPath, entries: bulk });
+  assert.equal(written.entries.length, MAX_EVAL_ENTRIES);
+  assert.equal(readEvaluationStore({ path: boundedPath }).schema, EVAL_EVIDENCE_SCHEMA);
+  assert.equal(matchEvaluation({ store: readEvaluationStore({ path: boundedPath }), view: taskView, surface: 'task' }), undefined);
+});
+
+test('the deployed worker reads MANOLO_DATA_DIR/eval-evidence.json for Task and Conversation turn evidence and fails closed on drift', { timeout: 120_000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'manolo-eval-worker-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  const taskInput = 'SECRET-EVAL-PROMPT\nfixture:finish';
+  const filedAt = Date.now() - 60_000;
+
+  const setup = openTaskStore(new DatabaseSync(join(dir, 'harness.sqlite')));
+  let taskId;
+  try {
+    taskId = setup.create({
+      key: 'eval-worker-task', owner, agent: agentId, scope: sessionKey, originTurnId: 'origin-turn',
+      title: 'Eval task', input: taskInput, finishRequired: true, now: filedAt, notBefore: filedAt,
+    }).id;
+  } finally { setup.db.close(); }
+
+  const worker = launch(t, dir);
+  const base = await worker.base();
+  const db = new DatabaseSync(join(dir, 'harness.sqlite'), { readOnly: true });
+  t.after(() => db.close());
+  await until(() => db.prepare('SELECT status FROM task_ledger WHERE id=?').get(taskId).status === 'done',
+    'the Task finished', 60_000);
+
+  const turn = await converse(base, 'eval-turn-1', 'SECRET-TURN-PROMPT');
+  assert.equal(turn.status, 'done');
+  assert.equal(turn.evidence.evaluation, undefined, 'unrecorded evaluation starts unmeasured');
+
+  const [, taskDetail] = await json(await call(base, `/v1/tasks/${taskId}?details=1`));
+  assert.equal(taskDetail.evidence.evaluation, undefined);
+
+  const taskReq = taskDetail.evidence.requests.at(-1);
+  const taskComp = taskDetail.evidence.compositions.find(c => c.id === taskReq.composition);
+  const turnReq = turn.evidence.requests.at(-1);
+  const turnComp = turn.evidence.compositions.find(c => c.id === turnReq.composition);
+
+  // Record a behavioral evaluation matching the Task's exact composition & model, and a host-replay matching the Turn.
+  await recordBehavioralEvaluation({
+    dataDir: dir,
+    at: 1_737_000_010_000,
+    report: {
+      schema: 'manolo.behavioral-eval/report/v1',
+      status: 'pass',
+      model: { provider: taskReq.model.provider, modelId: taskReq.model.modelId, ...(taskReq.model.thinking && { thinkingLevel: taskReq.model.thinking }) },
+      profile: 'default',
+      baseline: { schema: 'manolo.behavioral-eval/baseline/v1' },
+      counts: { pass: 5, fail: 0, unmeasured: 0 },
+      scenariosTotal: 5,
+      compositions: {
+        task: { instructionsSha256: taskComp.prompt.sha256, toolsSha256: taskComp.tools.sha256 },
+      },
+    },
+  });
+  await recordHostReplayEvaluation({
+    dataDir: dir,
+    at: 1_737_000_020_000,
+    report: {
+      scenario: 'turn-replay',
+      networkCalls: 0,
+      unrecordedRequests: [],
+      unconsumedOutputs: [],
+      unaccountedResults: [],
+      toolFailures: [],
+      counts: { unexpectedFailures: 0 },
+      compositions: {
+        conversation: { promptSha256: turnComp.prompt.sha256, toolsSha256: turnComp.tools.sha256 },
+      },
+    },
+  });
+
+  const [, taskAfter] = await json(await call(base, `/v1/tasks/${taskId}?details=1`));
+  assert.equal(taskAfter.evidence.evaluation?.type, 'behavioral');
+  assert.equal(taskAfter.evidence.evaluation?.status, 'pass');
+  assert.equal(taskAfter.evidence.evaluation?.scenarios, 5);
+  const expectedModel = taskReq.model.thinking
+    ? `${taskReq.model.provider}/${taskReq.model.modelId} (thinking ${taskReq.model.thinking})`
+    : `${taskReq.model.provider}/${taskReq.model.modelId}`;
+  assert.equal(taskAfter.evidence.evaluation?.model, expectedModel);
+  const [, plainTaskAfter] = await json(await call(base, `/v1/tasks/${taskId}`));
+  assert.deepEqual(plainTaskAfter.evidence.evaluation, taskAfter.evidence.evaluation);
+  assert.equal(JSON.stringify(taskAfter.evidence).includes('SECRET-EVAL-PROMPT'), false);
+
+  const [, turnAfter] = await json(await call(base, '/v1/turns/eval-turn-1?evidence=1'));
+  assert.equal(turnAfter.evidence.evaluation?.type, 'host-replay');
+  assert.equal(turnAfter.evidence.evaluation?.status, 'pass');
+  assert.equal(turnAfter.evidence.evaluation?.model, undefined);
+  assert.equal(JSON.stringify(turnAfter.evidence).includes('SECRET-TURN-PROMPT'), false);
+
+  // Overwrite store with drifted composition digests: both surfaces fail closed to undefined (Unmeasured).
+  await writeFile(join(dir, 'eval-evidence.json'), JSON.stringify({
+    schema: EVAL_EVIDENCE_SCHEMA,
+    entries: [{
+      type: 'behavioral',
+      surface: 'task',
+      promptSha256: hex('0'),
+      toolsSha256: hex('0'),
+      status: 'pass',
+      model: { provider: taskReq.model.provider, modelId: taskReq.model.modelId },
+    }],
+  }), 'utf8');
+  const [, taskDrifted] = await json(await call(base, `/v1/tasks/${taskId}?details=1`));
+  assert.equal(taskDrifted.evidence.evaluation, undefined);
+  const [, turnDrifted] = await json(await call(base, '/v1/turns/eval-turn-1?evidence=1'));
+  assert.equal(turnDrifted.evidence.evaluation, undefined);
 });
