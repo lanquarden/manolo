@@ -21,7 +21,8 @@ npm ci                 # the private-work check imports the root src/task-store.
 cd pilots/board
 npm ci                 # the pilot's own lockfile for @vercel/board
 npm run pilot          # 57 checks, ~33 s (includes a real 30 s lease expiry)
-npm run assignment     # #98 metadata on a real Board: 86 checks, ~1 s, pilot install only
+npm run assignment     # #98 metadata on a real Board: 88 checks, ~1 s, pilot install only
+npm run card           # #98 rendered card and filter in Chromium: 64 checks, ~2 s, pilot install + Chromium
 npm run conformance    # both upstream kit runs, ~8 s
 npm run recovery       # opt-in #100 slice: 79 checks, ~2 s, no root install needed
 npm run filing         # opt-in #100 slice: 89 checks, ~2 s, no root install needed
@@ -44,7 +45,9 @@ non-zero on any failure. Two installs are required for the pilot: the pilot has 
 the private-work check opens the real Task ledger from the root `src/` (with `markdown-it` from the
 root install). `npm run recovery` and `npm run filing` need only the pilot's own install. `npm run assignment` also needs
 only the pilot's install: it imports the pure metadata module and the loopback host, never the root
-`src/`. It is opt-in: neither `npm run check` nor `npm run pilot` invokes it. `npm run fairness` needs both
+`src/`. It is opt-in: neither `npm run check` nor `npm run pilot` invokes it. `npm run card` needs the
+pilot's install, `chromium` and the root `fixtures/workspace-chromium.mjs` (plain Node, no root npm
+install); it is opt-in the same way. `npm run fairness` needs both
 installs, because it opens the real Task ledger and drives real Pi Durable; it is opt-in in the same way,
 and `test/board-fairness.test.mjs` proves its decision procedure without a Board, a store or a clock.
 
@@ -561,7 +564,7 @@ decision step in every scenario is counted, not one phase's.
 ## Assignment metadata on a shared task (#98, isolated)
 
 `npm run assignment` publishes a versioned assignment block on a real Board task and reads it back.
-It is a separate run: 86 checks, about a second, and it needs only the pilot's own install. It does
+It is a separate run: 88 checks, about a second, and it needs only the pilot's own install. It does
 not import the shipped Blueprint loader or Task ledger, it has no admission decision and no
 runner, and no value it did not verify against a trusted allowlist reaches the Board.
 
@@ -633,6 +636,75 @@ Limitations, stated rather than papered over:
 - **One process, one local Board.** There is no real restart, HA or second worker process; "two
   workers" is two catalogs in one run. Version 2 is registered only to prove it is refused, not as
   future support.
+
+## Rendered card and filter (#98, isolated)
+
+`npm run card` drives a real Chromium over `card-viewer.mjs`: one read-only page per principal that
+re-reads the pinned Board with that principal's token on every load. The API run above proves the
+filter query and the display fields; this run is the rendered evidence for the issue's card and
+filter acceptance: what a person sees when they filter, open a card, follow its thread, or are
+refused. It starts three loopback viewers (owner, contributor, non-member), one Board and one
+browser, and every one is stopped by the run. No token reaches the browser, no page carries a write
+route, and no process outlives the command.
+
+| Fact | Value |
+| --- | --- |
+| Viewer | One `node:http` server per principal on an ephemeral `127.0.0.1` port; server-rendered HTML, no client script, no Board client dependency, no write route |
+| Every read | A page load calls the Board's own `GET /tasks` or `GET /messages/:id` with that principal's token, so the Board's grants decide the answer; the browser never calls the Board (asserted from Chromium's request list) |
+| Owner card | Board state and lead; requested label, assignment and Board profile; agent, Board actor, resolved Blueprint, catalog and resolved revision, inference profile, model, thinking level and verified pin; the Board report's status; requested-versus-resolved agreement |
+| Contributor card | No local pin, so the validated v1 block is shown as **reported**, with its author and a check against that viewer's own catalog; it is never called resolved |
+| Links | The only hrefs are the same-authorized thread and its back-link. Blueprint detail, execution and trace are rendered as text with `data-unavailable`; no URL from Board content becomes an anchor |
+| Refusals | An off-catalog pin renders `pinned_revision_unavailable` with no revision, model or pin; a non-member or unknown id gets a denial page with no task text; an invalid filter is `400`; every non-GET is `405` and makes no Board request |
+| Credentials | Tokens stay in the viewer process; no page HTML, URL or rendered text carries one, and no private recipe marker is rendered |
+
+The run's 64 checks, all read from the rendered DOM except where a Board read is named:
+
+| Scope | Observed |
+| --- | --- |
+| Owner | Card opens in Chromium with `claimed` state, the `ada+impl` lead at epoch 1, requested `impl` label and Board assignment, and requested Board profile `impl` shown apart from model profile `standard` |
+| Owner | Agent `pilot:user:ada`, Board actor `pilot:user:ada+impl` and resolved Blueprint `impl` are three separate rows; the pinned revisions, `manolo-default` and thinking level `medium` match the fixture pin |
+| Owner | The Board report is `consistent` and the pin is verified; requested and resolved Blueprint read `agree (impl)` |
+| Owner | The review task keeps the same agent, with Board actor `+review`, Blueprint `review`, model profile `deep`, model `manolo-review`, and a different resolved revision |
+| Contributor | Both filters render exactly one task from a real Board label read; the list renders both |
+| Contributor | The card shows requested Board facts and the reported agent, actor, Blueprint, revisions, profile and model, with `agrees with this viewer’s catalog`; it is labelled reported-only and holds no pin |
+| Contributor | The thread renders the root, the assignment block author and the reply; it shows reported values, not a resolved pin |
+| Hostile content | A member's `<script>` text and a trace-shaped URL are rendered escaped, with no script or frame in the page and no new anchor |
+| Freshness | A member relabels the task through the Board; the same viewer port follows the label on the next load, the owner card reports `differ (requested review, resolved impl)` with the pin unchanged, and restoring the label restores the filter |
+| Blocks | An unsupported `manolo.assignment@2` block, an invalid `manolo.assignment@1` block (passing Board schema but failing `validateAssignmentMetadata`), and a multi-block message all return HTTP `200` on `/card/:id/thread` with fail-closed notes (`data-block-unsupported`, `data-block-invalid`) and never render unvalidated fields |
+| Refusal | A pin from another catalog is refused in the rendered card (`pinned_revision_unavailable`) and no resolved row is rendered |
+| Denial | The non-member's list and filter are empty; the card URL is a denial page with the Board's `message_not_found` and no task text or assignment; unauthorized (`401`), forbidden (`403`) and unreachable (`503`) list/filter reads return non-200 HTTP statuses with fail-closed bodies |
+| Forgery | `/card/9999`, a traversal-shaped id and a filter carrying private text all fail closed; the private text is not echoed; an unexpected Board task id produces no `/card/<id>` href |
+| Write | `POST`, `PUT`, `PATCH` and `DELETE` are all `405` and the thread's reply count is unchanged |
+| Privacy | 20 page loads carried no token or private marker; every browser request was a loopback viewer `GET`; the viewer imports `node:http` and the pure metadata module only |
+| Revocation | Grace reads the card, then the operator revokes her grant: the same port is denied on the next load and the filter is empty, with no cached metadata |
+
+Why the upstream inspector is not the card: at the pinned `0.75.0`,
+`dist/inspect.d.mts` exports `inspector({ board, basePath })`, and `dist/inspect.mjs` proxies every
+request as that one board handle, naming a profile per request. `inspector/blocks.tsx` renders a
+block as its schema and fields, and turns a string that is exactly a URL into an anchor. It is a real
+UI, but it has no local pin, no requested-versus-resolved assignment and no contributor catalog
+check, so it cannot render what this issue asks for; pairing it with a second assignment page would
+be two UIs and two credential paths. The viewer instead reuses the shipped pilot's
+`composeAssignmentDisplay()` over the same real Board.
+
+Limitations, stated rather than papered over:
+
+- **This is not a shipped UI, and it is not wired to the worker, relay or workspace.** No route,
+  chart, root module or Next page changed, and no live worker, Task ledger, execution or trace is
+  read. The pin is the pilot's fixture pin.
+- **The viewer is not an authentication boundary.** One process per principal stands in for the
+  relay's already-authenticated session; the loopback port is the session binding and there is no
+  login. Anyone who can reach the port acts as that one principal, whose Board token the process
+  holds. It is a rendering proof, not a production read model.
+- **A contributor sees report, not resolution.** Without a local pin the card can only check the
+  member-writable block against the viewer's catalog. That check is agreement, not provenance, and
+  the Board report is not authority.
+- **The viewer's authorization is the Board's.** It adds no field-level secrecy: every channel member
+  who can read the thread can read the block, which is why private data must never be published.
+- **Links that do not exist are documented, not faked.** Blueprint detail, execution and trace have
+  no read path here, so the card says so in text; a URL in a message is never promoted to a link.
+- **One Board, one browser, one process per view.** No HA, restart, second worker process or
+  browser matrix; Chromium is required, and the run is opt-in and never part of `npm run check`.
 
 ## Declarative plans and `#97` 5-implementation benchmark (#95, isolated)
 
@@ -779,7 +851,9 @@ backend or a new protocol.
 | `admission-receipts.mjs` | The #100 Slice C helper: claim-to-admission receipts, deterministic Pi `requestId`, live fencing, worker-ownership enforcement, delivery & outage receipts |
 | `admission-recovery.mjs` | The opt-in Slice C fault-injection run across Boundaries 1–3, with `--json` and `--keep` |
 | `assignment-metadata.mjs` | The #98 report: the closed v1 block and label, the fixture pin and the catalog/identity verification, and the trusted-versus-reported display |
-| `assignment.mjs` | The 86-check #98 run: real Board publishes, filters, denials, forgeries, two-worker refusals and the no-admission scan, with `--json` and `--keep` |
+| `assignment.mjs` | The 88-check #98 run: real Board publishes, filters, denials, forgeries, two-worker refusals and the no-admission scan, with `--json` and `--keep` |
+| `card-viewer.mjs` | The #98 rendered view: one read-only loopback page per principal, a fresh Board read per load, the card/thread/filter and the refusal pages |
+| `card-browser.mjs` | The 64-check rendered run: real Chromium over three viewers, a hostile reply, relabel freshness, unsupported/invalid assignment blocks, a refused pin, denial, forgery, write refusal and revocation, with `--json` and `--keep` |
 | `plan-pilot.mjs` | The opt-in Slice D (#95/#97) run plus #99 capacity admission: pure plan validation/compilation, batch idempotency, `#97` 5-implementation benchmark (`maxRunningTasks: 2`, 0 supervisory turns), a 6-entry plan admitted under racing connections and a cold reopen, outcome gates, and fail-closed bindings, with `--json`, `--keep` and `--evidence PATH` |
 | `plan-evidence.mjs` | The snapshot's closed-shape renderer and exclusive read-only writer: bounded Markdown, validated values, refusal codes, and `writePlanEvidence()` |
 | `board-fairness.mjs` | The #99 slice's decision procedure: the qualified keys, the durable rotation cursor and filings, and the capacity-first `createFairRotator().step()` |

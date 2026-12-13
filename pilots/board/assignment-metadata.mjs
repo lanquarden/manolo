@@ -395,6 +395,32 @@ export function verifyPinnedAssignment(pin, catalog, identities) {
 // --- reading what the Board reports --------------------------------------------------------
 
 /**
+ * The validated v1 blocks on these messages, with the verified principal that posted each one.
+ * Shape and version are re-checked here rather than taken from the Board.
+ */
+export function readAssignmentReports(messages) {
+  const reports = []
+  let unsupported = 0
+  let invalid = 0
+  for (const message of messages ?? []) {
+    for (const block of message?.blocks ?? []) {
+      if (block?.schema !== SCHEMA_NAME) continue
+      if (!SUPPORTED_VERSIONS.includes(block.version)) {
+        unsupported += 1
+        continue
+      }
+      const checked = validateAssignmentMetadata(block.data)
+      if (!checked.ok) {
+        invalid += 1
+        continue
+      }
+      reports.push(freeze({ value: checked.value, principal: message?.by?.principal ?? null }))
+    }
+  }
+  return freeze({ reports, unsupported, invalid })
+}
+
+/**
  * Reads the supported v1 blocks that name this pin's agent. Anything else is reported, never
  * merged: an unsupported version, an invalid block, another agent's own block, and a block whose
  * author is not this agent's person. A report is `consistent` only when every fact matches and
@@ -403,29 +429,9 @@ export function verifyPinnedAssignment(pin, catalog, identities) {
 export function inspectReportedAssignments(messages, pin) {
   const trusted = assignmentBlockData(pin)
   const author = trusted.agent
-  const seen = []
-  const unsupported = []
-  const invalid = []
-  let otherAgent = 0
-  for (const message of messages ?? []) {
-    for (const block of message?.blocks ?? []) {
-      if (block?.schema !== SCHEMA_NAME) continue
-      if (!SUPPORTED_VERSIONS.includes(block.version)) {
-        unsupported.push(block.version)
-        continue
-      }
-      const checked = validateAssignmentMetadata(block.data)
-      if (!checked.ok) {
-        invalid.push(checked.code)
-        continue
-      }
-      if (checked.value.agent !== author) {
-        otherAgent += 1
-        continue
-      }
-      seen.push({ value: checked.value, principal: message?.by?.principal ?? null })
-    }
-  }
+  const { reports, unsupported, invalid } = readAssignmentReports(messages)
+  const seen = reports.filter((report) => report.value.agent === author)
+  const otherAgent = reports.length - seen.length
   const divergentFields = new Set()
   for (const report of seen) {
     if (report.principal !== author) divergentFields.add('author')
@@ -435,15 +441,15 @@ export function inspectReportedAssignments(messages, pin) {
   }
   const status = seen.length > 0
     ? (divergentFields.size > 0 ? 'divergent' : 'consistent')
-    : unsupported.length > 0 ? 'unsupported'
-      : invalid.length > 0 ? 'invalid'
+    : unsupported > 0 ? 'unsupported'
+      : invalid > 0 ? 'invalid'
         : otherAgent > 0 ? 'other-agent' : 'missing'
   return freeze({
     status,
     count: seen.length,
     otherAgent,
-    unsupported: unsupported.length,
-    invalid: invalid.length,
+    unsupported,
+    invalid,
     fields: [...divergentFields].sort(),
   })
 }
