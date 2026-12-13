@@ -1,11 +1,13 @@
-// Isolated #102 first-acceptance pilot: fork branches beside a live Conversation.
+// Isolated #102 first- and second-acceptance pilot: fork branches beside a live Conversation.
 //
 // Proves, with real @earendil-works/pi-durable forks over SQLite:
 //   - a branch is created only at the exact placed entry of its originating turn; queued input fails closed;
 //   - the association between originating turn, placed entry, fork and execution is durable across reopen;
 //   - two branches and a new main-line turn run concurrently, and cancelling one leaves the others untouched;
 //   - a duplicate completion publishes exactly one host-recorded trace link;
-//   - cancellation racing publication has one outcome: no publication, or one retained publication.
+//   - cancellation racing publication has one outcome: no publication, or one retained publication;
+//   - the real evaluateOutcomeConditions() gates a routine review with zero model calls, and routes one scoped
+//     exception for a rejected review, deduplicated by qualified work and outcome revision across restart.
 //
 // It reuses the pod's `manolo.task-execution` document family and Pi's `ConversationTranscript` reader. It does not
 // touch a worker, relay, route, schema, chart or the root package. Everything is temporary and opt-in:
@@ -32,6 +34,7 @@ import {
   defineTool,
 } from '@earendil-works/pi-durable'
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node'
+import { PLAN_VERSION, REVIEW_VERDICTS, REVIEW_VERDICT_UNSTATED, evaluateOutcomeConditions } from '../../src/plan-declaration.mjs'
 
 const args = new Set(process.argv.slice(2))
 const keep = args.has('--keep')
@@ -57,6 +60,29 @@ const TaskExecution = defineDocFamily({
 // A host-recorded trace link, appended to the originating Conversation. It carries no model message, so it is
 // bookkeeping and never a branch instruction.
 const BranchTrace = defineEntry('manolo.branch-trace')
+
+// The second acceptance criterion's durable dedupe record. One document per qualified work plus outcome revision;
+// the document stores the exception entry the first delivery committed, so a replay returns it instead of appending.
+const PlanExceptionDelivery = defineDocFamily({
+  kind: 'manolo.plan-exception-delivery',
+  scope: 'session',
+  version: 1,
+  family: true,
+  initial: () => ({}),
+  checkpointWhen: () => true,
+})
+
+// A scoped exception routed to the originating Conversation. Host-recorded, no model message, and report-only.
+const PlanException = defineEntry('manolo.plan-exception')
+
+// No automatic replanning. A rejected gate reports; it never starts another branch, plan or model turn by itself.
+const AUTOMATIC_REPLAN_BUDGET = 0
+const ROUTINE_STEP = Object.freeze({
+  key: 'integration',
+  needs: Object.freeze(['review-1']),
+  requires: Object.freeze({ 'review-1.verdict': Object.freeze(['go', 'go_with_nits']) }),
+})
+const PLAN_DIGEST = sha({ version: PLAN_VERSION, step: ROUTINE_STEP })
 
 const parentTool = defineTool({
   name: 'parent_secret',
@@ -145,6 +171,7 @@ function createProvider() {
   const calls = []
   const entered = new Set()
   const gates = new Map()
+  const reviewVerdicts = new Map()
 
   const respond = async (transcript, options, _state, model) => {
     const text = lastUserText(transcript.messages)
@@ -156,6 +183,12 @@ function createProvider() {
     entered.add(marker)
     const gate = gates.get(marker)
     if (gate) await abortable(gate.promise, options?.signal)
+    const verdict = reviewVerdicts.get(marker)
+    if (verdict) {
+      return fauxAssistantMessage(
+        `${marker} review complete\n\n\`\`\`json\n${JSON.stringify({ kind: 'manolo.review', verdict })}\n\`\`\``,
+      )
+    }
     return fauxAssistantMessage(`${marker} answer`)
   }
 
@@ -165,7 +198,7 @@ function createProvider() {
       return faux.provider[method](model, transcript, options)
     }
   }
-  return { provider, calls, entered, gates }
+  return { provider, calls, entered, gates, reviewVerdicts }
 }
 
 async function openHarness(file, provider) {
@@ -344,6 +377,126 @@ async function publishBranch(harness, { branchId, outcomeRevision, summary, befo
   }, context)
 }
 
+// Qualified work is what an exception is about. Board, plan instance and step are the explicit work identity, and the
+// originating place is the scope it is reported to. Two plan instances at the same origin with an identical structure
+// and revision are still different work and must not collide in the dedupe scope.
+function qualifyPlanWork({ board, planInstanceKey, stepKey, conversationId, originRequestId, originEntryId }) {
+  return sha(['manolo.plan.work', board, planInstanceKey, stepKey, conversationId, originRequestId, originEntryId])
+}
+
+// The verdict is read from the branch's persisted settled answer entry, never from the prompt or a latest turn. Only a
+// fenced `manolo.review` block with an allowlisted verdict counts; a missing, malformed or unknown verdict is unstated.
+const REVIEW_BLOCK = /```json\s*([\s\S]*?)```/
+
+function verdictOfReviewText(text) {
+  const match = REVIEW_BLOCK.exec(text)
+  if (!match) return REVIEW_VERDICT_UNSTATED
+  let payload
+  try {
+    payload = JSON.parse(match[1])
+  } catch {
+    return REVIEW_VERDICT_UNSTATED
+  }
+  if (payload?.kind !== 'manolo.review' || typeof payload.verdict !== 'string') return REVIEW_VERDICT_UNSTATED
+  return REVIEW_VERDICTS.includes(payload.verdict) ? payload.verdict : REVIEW_VERDICT_UNSTATED
+}
+
+async function settledReviewVerdict(conversation, answerEntryId) {
+  const entries = await readTranscript(conversation)
+  const answer = entries.find(entry => entry.id === answerEntryId)
+  if (!answer) throw new Error(`Settled answer entry ${answerEntryId} is missing`)
+  return verdictOfReviewText(entryText(answer))
+}
+
+function rejectionHolds(evaluation) {
+  return evaluation.ok === false && evaluation.released === false &&
+    evaluation.exception?.kind === 'scoped_outcome_exception'
+}
+
+// Route a rejected gate to its originating Conversation exactly once per (qualified work, outcome revision). The
+// exception is a plain report: it carries no authority, cannot release the gate and starts no automatic replan.
+async function deliverScopedException(harness, {
+  board, planInstanceKey, conversationId, originRequestId, originEntryId, planDigest, stepKey, evaluation, outcomeRevision,
+}) {
+  if (evaluation?.ok !== false || evaluation.exception === null) return { status: 'no-exception' }
+  const exception = evaluation.exception
+  if (exception.kind !== 'scoped_outcome_exception') throw new Error('Not a scoped outcome exception')
+  const qualifiedWork = qualifyPlanWork({
+    board, planInstanceKey, stepKey, conversationId, originRequestId, originEntryId,
+  })
+  const revision = String(outcomeRevision)
+  const dedupeKey = sha(['manolo.plan.exception', qualifiedWork, revision])
+  const deliveryId = sha(['manolo.plan.exception.delivery', dedupeKey])
+  return harness.commit(async tx => {
+    const submission = await tx.submissionByRequest(conversationId, originRequestId)
+    if (!submission) throw new Error('Originating submission is missing')
+    if (submission.status === 'queued' || submission.entry !== originEntryId) {
+      throw new Error('Originating entry is not the placed entry')
+    }
+    const record = await tx.doc(PlanExceptionDelivery, deliveryId, null)
+    if (record.entryId !== undefined) {
+      if (record.exceptionId !== exception.id) {
+        throw new Error('Conflicting exception descriptor for the same work and revision')
+      }
+      record.deliveries = (record.deliveries ?? 1) + 1
+      return {
+        status: 'deduplicated', entryId: record.entryId, qualifiedWork, dedupeKey,
+        outcomeRevision: revision, exceptionId: exception.id, deliveries: record.deliveries,
+      }
+    }
+    const entry = await tx.appendEntry(PlanException, conversationId, {
+      data: {
+        deliveryId,
+        dedupeKey,
+        qualifiedWork,
+        board,
+        planInstanceKey,
+        planDigest,
+        planVersion: PLAN_VERSION,
+        outcomeRevision: revision,
+        origin: { conversationId, turnRequestId: originRequestId, entryId: originEntryId },
+        exception: {
+          id: exception.id,
+          kind: exception.kind,
+          stepKey: exception.stepKey,
+          code: evaluation.code,
+          blockingKeys: [...exception.blockingKeys],
+          reasons: exception.reasons.map(reason => ({
+            targetKey: reason.targetKey, condition: reason.condition, code: reason.code, observed: reason.observed,
+          })),
+          terminal: false,
+          releaseIntegration: false,
+          grantsMergeAuthority: false,
+          grantsDeployAuthority: false,
+        },
+        authority: { merge: false, deploy: false },
+        replan: { automaticReplans: 0, budget: AUTOMATIC_REPLAN_BUDGET, reportOnly: true },
+        deliveredAt: Date.now(),
+      },
+    })
+    Object.assign(record, {
+      deliveryId,
+      dedupeKey,
+      qualifiedWork,
+      board,
+      planInstanceKey,
+      planDigest,
+      outcomeRevision: revision,
+      conversationId,
+      entryId: entry.id,
+      exceptionId: exception.id,
+      automaticReplans: 0,
+      replanBudget: AUTOMATIC_REPLAN_BUDGET,
+      deliveries: 1,
+      deliveredAt: Date.now(),
+    })
+    return {
+      status: 'created', entryId: entry.id, qualifiedWork, dedupeKey, outcomeRevision: revision,
+      exceptionId: exception.id, deliveries: 1,
+    }
+  }, context)
+}
+
 async function readTranscript(conversation) {
   const transcript = new ConversationTranscript(
     (query, limit, ctx) => conversation.entries(query, limit, undefined, ctx),
@@ -366,6 +519,15 @@ function entryText(entry) {
 async function traceCount(harness, parent) {
   const entries = await readTranscript(parent)
   return entries.filter(entry => entry.kind === BranchTrace.kind).length
+}
+
+async function committedEntries(conversation) {
+  const page = await conversation.entries({}, 100, undefined, context)
+  return page.items
+}
+
+async function planExceptionCount(_harness, conversation) {
+  return (await committedEntries(conversation)).filter(entry => entry.kind === PlanException.kind).length
 }
 
 async function scratchDir(name) {
@@ -647,9 +809,212 @@ async function cancellationRaceScenario() {
   }
 }
 
+// #102 second acceptance: a routine gate costs no inference, a rejected review routes exactly one scoped exception,
+// the dedupe is durable and scoped by qualified work plus outcome revision, replanning is bounded at zero, and the
+// exception grants no authority, cannot release the gate and carries no private branch history.
+async function outcomeGateScenario() {
+  const dir = await scratchDir('outcome-gate')
+  const file = join(dir, 'pi.sqlite')
+  const firstProvider = createProvider()
+  let harness = await openHarness(file, firstProvider.provider)
+  let routineParent
+  let rejectParent
+  let rejectBranch
+  let rejectRun
+  let originEntry
+  let firstEvaluation
+  let firstDelivery
+  try {
+    // Routine review: a real branch settles a structured `go` answer, and the real deterministic gate releases the
+    // edge. No exception is written and the gate evaluation adds no model call.
+    routineParent = await newParent(harness)
+    const routineOrigin = await routineParent.submit({ type: 'input', content: 'ROOT:PLAN-ROUTINE', requestId: 'turn-plan-routine' }, context)
+    await routineOrigin.wait(context)
+    const routinePlaced = await harness.commit(tx => tx.submissionByRequest(routineParent.id, 'turn-plan-routine'), context)
+    firstProvider.reviewVerdicts.set('BRANCH:REVIEW-GO', 'go')
+    const goBranch = await createBranch(harness, routineParent, { originRequestId: 'turn-plan-routine', key: 'review-go', label: 'review-go' })
+    const goRun = await submitBranch(harness, goBranch, { prompt: 'BRANCH:REVIEW-GO review the change', label: 'review-go' })
+    const goSettled = await waitSubmission(harness, goRun.submissionId)
+    const goVerdict = await settledReviewVerdict(goBranch.conversation, goSettled.answer)
+    check('plan', 'a completed branch settles the structured review verdict read from its answer entry',
+      goSettled.status === 'done' && goVerdict === 'go', `${goSettled.status}/${goVerdict}`)
+    const beforeRoutineCalls = firstProvider.calls.length
+    const routine = evaluateOutcomeConditions(ROUTINE_STEP, { 'review-1': { status: 'done', verdict: goVerdict } })
+    const routineRefused = await deliverScopedException(harness, {
+      board: 'board-a',
+      planInstanceKey: 'plan-a',
+      conversationId: routineParent.id,
+      originRequestId: 'turn-plan-routine',
+      originEntryId: routinePlaced.entry,
+      planDigest: PLAN_DIGEST,
+      stepKey: ROUTINE_STEP.key,
+      evaluation: routine,
+      outcomeRevision: 1,
+    })
+    check('plan', 'a routine successful review releases the plan edge with no exception',
+      routine.ok === true && routine.released === true && routine.exception === null)
+    check('plan', 'a routine successful plan edge adds zero model calls',
+      firstProvider.calls.length === beforeRoutineCalls,
+      `${beforeRoutineCalls} -> ${firstProvider.calls.length}`)
+    check('plan', 'a routine gate emits no exception entry',
+      routineRefused.status === 'no-exception' && await planExceptionCount(harness, routineParent) === 0,
+      routineRefused.status)
+    check('plan', 'replacing the settled answer with go falsifies the rejection check',
+      rejectionHolds(routine) === false)
+    const unknownVerdict = verdictOfReviewText('```json\n{"kind":"manolo.review","verdict":"looks-fine"}\n```')
+    const unstatedGate = evaluateOutcomeConditions(ROUTINE_STEP, { 'review-1': { status: 'done', verdict: unknownVerdict } })
+    check('plan', 'an unrecognized verdict becomes unstated and blocks the edge',
+      unknownVerdict === REVIEW_VERDICT_UNSTATED && rejectionHolds(unstatedGate), unknownVerdict)
+
+    // Rejected review: the no_go verdict is read from the branch's persisted settled answer entry, not a constant.
+    rejectParent = await newParent(harness)
+    const rejectOrigin = await rejectParent.submit({ type: 'input', content: 'ROOT:PLAN-REJECT', requestId: 'turn-plan-reject' }, context)
+    await rejectOrigin.wait(context)
+    const rejectPlaced = await harness.commit(tx => tx.submissionByRequest(rejectParent.id, 'turn-plan-reject'), context)
+    originEntry = rejectPlaced.entry
+    firstProvider.reviewVerdicts.set('BRANCH:REVIEW-NO-GO', 'no_go')
+    rejectBranch = await createBranch(harness, rejectParent, { originRequestId: 'turn-plan-reject', key: 'review-no-go', label: 'review-no-go' })
+    rejectRun = await submitBranch(harness, rejectBranch, { prompt: 'BRANCH:REVIEW-NO-GO review the change', label: 'review-no-go' })
+    const rejectSettled = await waitSubmission(harness, rejectRun.submissionId)
+    await markBranch(harness, rejectBranch.branchId, { status: 'completed', answerEntryId: rejectSettled.answer })
+    const rejectVerdict = await settledReviewVerdict(rejectBranch.conversation, rejectSettled.answer)
+    check('plan', 'the rejected review verdict comes from the persisted settled answer entry',
+      rejectSettled.status === 'done' && rejectVerdict === 'no_go', `${rejectSettled.status}/${rejectVerdict}`)
+
+    firstEvaluation = evaluateOutcomeConditions(ROUTINE_STEP, { 'review-1': { status: 'done', verdict: rejectVerdict } })
+    check('plan', 'the no_go answer blocks the edge while the go answer releases it',
+      rejectionHolds(routine) === false && rejectionHolds(firstEvaluation) === true, firstEvaluation.code)
+
+    const beforeExceptionCalls = firstProvider.calls.length
+    const beforeExceptionConversations = await conversationCount(harness)
+    const deliver = (revision, evaluation = firstEvaluation, scope = { board: 'board-a', planInstanceKey: 'plan-a' }) =>
+      deliverScopedException(harness, {
+        board: scope.board,
+        planInstanceKey: scope.planInstanceKey,
+        conversationId: rejectParent.id,
+        originRequestId: 'turn-plan-reject',
+        originEntryId: originEntry,
+        planDigest: PLAN_DIGEST,
+        stepKey: ROUTINE_STEP.key,
+        evaluation,
+        outcomeRevision: revision,
+      })
+    const [deliveryOne, deliveryTwo] = await Promise.all([deliver(1), deliver(1)])
+    firstDelivery = deliveryOne.status === 'created' ? deliveryOne : deliveryTwo
+    check('exception', 'a rejected review routes exactly one exception to the originating Conversation',
+      await planExceptionCount(harness, rejectParent) === 1 && firstDelivery.status === 'created')
+    check('exception', 'duplicate delivery of the same work and revision commits one entry',
+      deliveryOne.entryId === deliveryTwo.entryId &&
+      [deliveryOne.status, deliveryTwo.status].includes('deduplicated'),
+      `${deliveryOne.entryId}/${deliveryTwo.entryId} ${deliveryOne.status}/${deliveryTwo.status}`)
+
+    const entries = await committedEntries(rejectParent)
+    const exceptionEntry = entries.find(entry => entry.kind === PlanException.kind)
+    check('exception', 'the exception is anchored to the exact originating placed entry',
+      exceptionEntry?.data?.origin?.conversationId === rejectParent.id &&
+      exceptionEntry?.data?.origin?.turnRequestId === 'turn-plan-reject' &&
+      exceptionEntry?.data?.origin?.entryId === originEntry &&
+      exceptionEntry?.data?.exception?.id === firstEvaluation.exception.id,
+      JSON.stringify(exceptionEntry?.data?.origin))
+    check('exception', 'the host exception entry carries no model message and no private review text',
+      exceptionEntry?.model === undefined &&
+      !JSON.stringify(exceptionEntry?.data).includes('review complete') &&
+      !JSON.stringify(exceptionEntry?.data).includes('manolo.review') &&
+      !JSON.stringify(exceptionEntry?.data).includes('REVIEW-NO-GO'))
+
+    const conflicting = evaluateOutcomeConditions(ROUTINE_STEP, { 'review-1': { status: 'failed', verdict: 'no_go' } })
+    let conflict
+    try {
+      await deliver(1, conflicting)
+    } catch (error) {
+      conflict = error
+    }
+    check('exception', 'a conflicting descriptor for the same work and revision is rejected',
+      /Conflicting exception descriptor/.test(String(conflict?.message)) &&
+      await planExceptionCount(harness, rejectParent) === 1,
+      String(conflict?.message))
+
+    const planTwo = await deliver(1, firstEvaluation, { board: 'board-a', planInstanceKey: 'plan-b' })
+    const afterPlanTwo = await planExceptionCount(harness, rejectParent)
+    const boardTwo = await deliver(1, firstEvaluation, { board: 'board-b', planInstanceKey: 'plan-a' })
+    check('collision', 'two plan instances at the same conversation, turn and revision do not collide',
+      planTwo.exceptionId === firstEvaluation.exception.id && planTwo.status === 'created' &&
+      planTwo.entryId !== firstDelivery.entryId && planTwo.qualifiedWork !== firstDelivery.qualifiedWork &&
+      afterPlanTwo === 2,
+      `${firstDelivery.entryId}/${planTwo.entryId} count ${afterPlanTwo} work ${planTwo.qualifiedWork === firstDelivery.qualifiedWork}`)
+    check('collision', 'the same plan instance on another board is distinct work',
+      boardTwo.status === 'created' && boardTwo.entryId !== firstDelivery.entryId &&
+      boardTwo.entryId !== planTwo.entryId && await planExceptionCount(harness, rejectParent) === 3)
+
+    const reread = evaluateOutcomeConditions(ROUTINE_STEP, { 'review-1': { status: 'done', verdict: 'no_go' } })
+    check('boundary', 'the exception does not override the gate or release the edge',
+      reread.ok === false && reread.released === false && reread.exception.id === firstEvaluation.exception.id &&
+      exceptionEntry?.data?.exception?.releaseIntegration === false)
+    check('boundary', 'the exception grants no merge or deploy authority',
+      exceptionEntry?.data?.authority?.merge === false && exceptionEntry?.data?.authority?.deploy === false &&
+      exceptionEntry?.data?.exception?.grantsMergeAuthority === false &&
+      exceptionEntry?.data?.exception?.grantsDeployAuthority === false)
+    check('boundary', 'the exception is report-only with an explicit zero automatic replan budget',
+      exceptionEntry?.data?.replan?.reportOnly === true &&
+      exceptionEntry?.data?.replan?.automaticReplans === 0 &&
+      exceptionEntry?.data?.replan?.budget === AUTOMATIC_REPLAN_BUDGET && AUTOMATIC_REPLAN_BUDGET === 0)
+    check('boundary', 'the exception path starts no branch, plan or model call',
+      firstProvider.calls.length === beforeExceptionCalls &&
+      await conversationCount(harness) === beforeExceptionConversations &&
+      (await submissionStatus(harness, rejectRun.submissionId)).status === 'done',
+      `${beforeExceptionCalls} -> ${firstProvider.calls.length}`)
+  } finally {
+    await harness.close(context)
+  }
+
+  // Restart: the dedupe record is durable, a revision change is a new exception, and a replayed delivery cannot bring
+  // a conflicting descriptor back through the same work and revision.
+  const secondProvider = createProvider()
+  harness = await openHarness(file, secondProvider.provider)
+  try {
+    const reopenedRejectParent = await harness.conversation(rejectParent.id, context)
+    const reopenDeliver = (revision, evaluation = firstEvaluation, scope = { board: 'board-a', planInstanceKey: 'plan-a' }) =>
+      deliverScopedException(harness, {
+        board: scope.board,
+        planInstanceKey: scope.planInstanceKey,
+        conversationId: rejectParent.id,
+        originRequestId: 'turn-plan-reject',
+        originEntryId: originEntry,
+        planDigest: PLAN_DIGEST,
+        stepKey: ROUTINE_STEP.key,
+        evaluation,
+        outcomeRevision: revision,
+      })
+    const replay = await reopenDeliver(1)
+    check('restart', 'a replayed delivery after restart returns the committed exception entry',
+      replay.status === 'deduplicated' && replay.entryId === firstDelivery.entryId &&
+      await planExceptionCount(harness, reopenedRejectParent) === 3)
+    check('restart', 'the restarted replay adds no model call', secondProvider.calls.length === 0, secondProvider.calls.length)
+
+    const conflictAfterRestart = await reopenDeliver(1, evaluateOutcomeConditions(ROUTINE_STEP, {
+      'review-1': { status: 'failed', verdict: 'no_go' },
+    })).then(() => undefined, error => error)
+    check('restart', 'a restarted replay with a conflicting descriptor is rejected',
+      /Conflicting exception descriptor/.test(String(conflictAfterRestart?.message)) &&
+      await planExceptionCount(harness, reopenedRejectParent) === 3)
+
+    const revisionTwo = await reopenDeliver(2)
+    check('exception', 'a new outcome revision for the same work is a second, distinct exception',
+      revisionTwo.status === 'created' && revisionTwo.entryId !== firstDelivery.entryId &&
+      await planExceptionCount(harness, reopenedRejectParent) === 4)
+    const replayOne = await reopenDeliver(1)
+    check('exception', 'the earlier revision still deduplicates after a later revision exists',
+      replayOne.status === 'deduplicated' && replayOne.entryId === firstDelivery.entryId &&
+      await planExceptionCount(harness, reopenedRejectParent) === 4)
+  } finally {
+    await harness.close(context)
+  }
+}
+
 await scenario('queued origin, two concurrent branches, isolated cancellation', concurrentScenario)
 await scenario('restart and idempotent publication', restartAndPublicationScenario)
 await scenario('cancellation racing publication', cancellationRaceScenario)
+await scenario('routine and rejected outcome gates with one durable scoped exception', outcomeGateScenario)
 
 if (!keep) {
   await Promise.all(scratch.map(dir => rm(dir, { recursive: true, force: true })))
