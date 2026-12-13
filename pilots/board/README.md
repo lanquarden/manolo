@@ -31,6 +31,7 @@ npm run plans          # opt-in #95/#97 slice D: 19 checks, ~1 s (declarative pl
 npm run fairness       # opt-in #99 slice: 82 checks, ~1 s (two real Boards, one worker, Pi Durable)
 npm run decision       # opt-in #100/#92 slice: 64 checks, ~1 s (real Board + real ledger, under `timeout`)
 npm run hold           # opt-in #96/#100 slice: 25 checks, ~2 s (Board execution-hold + #99 capacity + Pi fencing)
+npm run cancel         # opt-in #100 slice: 18 checks, ~1 s (cancellation-vs-finish race on real Board + ledger)
 ```
 
 Every `npm run decision` execution is wrapped in `timeout -k 5s 60s`, and its output goes to a log file,
@@ -61,7 +62,9 @@ and `test/board-fairness.test.mjs` proves its decision procedure without a Board
 `npm run decision` also needs both installs - it imports `src/task-store.mjs` for the parked Task, its
 offer and its first-wins receipt - and it is opt-in in exactly the same way. `npm run hold` also needs
 both installs - it imports `src/task-store.mjs`, `src/execution-health.mjs` and `@earendil-works/pi-durable` -
-and is opt-in under `timeout -k 5s 60s` in the same way. If `pilots/board/node_modules`
+and is opt-in under `timeout -k 5s 60s` in the same way. `npm run cancel` also needs both installs - it
+imports `src/task-store.mjs` over the real Board - and is opt-in under `timeout -k 5s 60s` in the same
+way. If `pilots/board/node_modules`
 is a symlink to another checkout, remove it with `unlink` and run `npm ci` here; a shared pilot install is
 not evidence about this revision.
 
@@ -535,6 +538,30 @@ under `timeout -k 5s 60s`. It drives the real pinned `@vercel/board` `0.75.0` ov
 | Live Pi submission after lease expiry | Expired local lease while prior Pi submission is still live fences replacement admission (`prior-execution-live`) even after Board hold lift, and admits once only after the prior Pi submission settles |
 | Injected-failure lifecycle | A throw inside `try` still closes the Board listener (`listening === false`), SQLite handles, Pi Harness, and timers in `finally`, leaving zero open event-loop resources |
 
+## Cancellation vs finish race (`#100`, isolated)
+
+`npm run cancel` is an opt-in fault-injection run for the **terminal outcome (`finish` vs `cancel`) -> Board publication** boundary under `timeout -k 5s 60s`. It drives the real pinned `@vercel/board` `0.75.0` over loopback HTTP and the real `openTaskStore` (`src/task-store.mjs`). No shared dispatch is enabled, and `src/` and `web/` are untouched.
+
+| Fact | Value |
+| --- | --- |
+| Helper | `cancel-finish-receipts.mjs`: `openCancelFinishReceipts()`, `outcomeOperationIdentity()`, `outcomeCommitment()`, `ledgerOutcomeFromTask()`, `operatorChoicesFor()`, `reconcileOutcome()` |
+| Single-winner fence | `outcome_operations` `UNIQUE(board, board_task_id, task_id, execution_id)` enforces at most one winning outcome (`finish` OR `cancel`); the opposing outcome fails closed with `409` (`outcome-conflict`) while keeping both the winner and rejected attempt visible in `outcome_attempts` |
+| Commit & external-effect invariants | Verified `finish` binds exact hex `commitSha` and `baseSha` (`COMMIT_PATTERN`, never branch tips); `cancel` after an external git commit preserves `externalEffectCommitted: true`, `commitSha`, and `abortPending` without claiming the external commit was undone |
+| Receipt store | Its own temporary SQLite file (`outcomes.sqlite`) — never the Board's `local.db`, never `tasks.sqlite` |
+| Closed `operatorChoices` | `retry-reconcile`, `inspect-board-outcome`, `keep-ledger-outcome`, `reclaim-board-task`, `verify-external-effect` — state-aware (omitting `keep-ledger-outcome` and `reclaim-board-task` while `publishing`) with `observed_board_epoch` persisted so `store.read().operatorChoices` matches `reconcileOutcome()` |
+| Deterministic unit tests | `test/board-cancel-finish-receipts.test.mjs` (runs in `npm run check`, no Board or clock required) |
+| Invoked by | Nothing automatic. `npm run cancel` only; not `npm run check`, not `npm run pilot` |
+
+### What the run proves
+
+| Scenario | Observed |
+| --- | --- |
+| Finish wins race against Cancel | Two concurrent handles race `finish` (with verified `commitSha`/`baseSha`) and `cancel` against `src/task-store.mjs`; `finish` wins atomically, `cancel` is refused (`409`), `outcome_operations` locks `finish` and rejects `cancel` (`409 outcome-conflict`), Board receives 1 completion write (`0` cancel writes), and `outcome_attempts` shows both the winner and the rejected attempt |
+| Cancel wins with already-committed external effect | `cancel` wins atomically on the ledger (`status: cancelled`, `abortPending: true`); late `acceptFinish` and receipt `finish` prepare fail closed (`409`); Board receives 1 cancellation write (`0` finish writes) while `externalEffectCommitted: true`, `commitSha`, and `abortPending` stay visible |
+| Crash mid-`publishing` & lost ack | A crash mid-`publishing` before Board commit cleans the stale marker and publishes once (`proved-by-write`, 1 write); a lost ack after Board commit settles `outcome-publish-unknown` without leaking planted secrets and recovers via `proved-by-read` (`0` duplicate writes), rejecting competing outcomes (`409`) |
+| Stale claim, Board conflict & outage `operatorChoices` | Board outage fails closed (`board-unreachable`, `0` writes) and recovers after restart on a new ephemeral port with the same `operationId`; conflicting Board terminal states (`finish` vs `canceled`, `cancel` vs `completed`) fail closed (`409 outcome-conflict-on-board`, `0` writes); lost claim (`claim-lost`) and foreign completion (`outcome-foreign`) persist `observed_board_epoch` and agree with `store.read().operatorChoices` |
+| Injected-failure lifecycle | A throw inside `try` still closes the Board listener (`listening === false`), SQLite handles, and timers in `finally`, leaving zero open event-loop resources |
+
 ## Two-Board fairness (#99, isolated)
 
 `npm run fairness` runs **one worker against two real Boards** and proves the thing #99 asks that a
@@ -973,4 +1000,7 @@ backend or a new protocol.
 | `hold-receipts.mjs` | The #96/#100 isolated hold-recovery helper: `openHoldReceipts()`, `reconcileHoldRelease()`, `admitAfterRelease()`, closed `operatorChoicesFor()` |
 | `hold-recovery.mjs` | The opt-in #96/#100 hold-recovery fault-injection run across 7 scenarios (real Board, real ledger, real Pi Durable), with `--json` and `--keep` |
 | `test/board-hold-receipts.test.mjs` | Deterministic unit suite for `hold-receipts.mjs`: identity, commitment, closed `operatorChoices`, stale `publishing` crash recovery, multi-handle isolation, `#99` capacity deferral, live-Pi fencing, and single-admission guard. Part of `npm run check` |
+| `cancel-finish-receipts.mjs` | The #100 isolated cancellation-vs-finish helper: `openCancelFinishReceipts()`, `outcomeOperationIdentity()`, `outcomeCommitment()`, `reconcileOutcome()`, closed `operatorChoicesFor()` |
+| `cancel-finish-recovery.mjs` | The opt-in #100 cancellation-vs-finish fault-injection run across 5 scenarios (real Board + real Task ledger), with `--json` and `--keep` |
+| `test/board-cancel-finish-receipts.test.mjs` | Deterministic unit suite for `cancel-finish-receipts.mjs`: single-winner `409` enforcement both ways, visible `outcome_attempts`, external-effect visibility, commit/base validation, stale `publishing` recovery, multi-handle isolation, concurrent `Promise.all` races, and persisted `operatorChoices` alignment. Part of `npm run check` |
 | `package.json`, `package-lock.json` | `@vercel/board` `0.75.0`, exact and independently locked |
