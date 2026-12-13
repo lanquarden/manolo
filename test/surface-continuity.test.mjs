@@ -14,13 +14,16 @@ import { createDiscordTransport, envelopeFrom } from '../src/discord.mjs';
 import { key, routeKey } from '../src/relay-config.mjs';
 import { openRelayStore } from '../src/relay-store.mjs';
 import {
+  CONTINUITY_CONTEXT_LOST_TEXT,
   CONTINUITY_SURFACES,
   MAX_CONTINUITY_AGE_MS,
   MAX_CONTINUITY_CONTEXT_CHARS,
   MAX_CONTINUITY_RECENT_WINDOW_MS,
   MAX_CONTINUITY_RECORDS,
+  MAX_CONTINUITY_REFERENCE_CHARS,
   MAX_CONTINUITY_SUMMARY_CHARS,
   formatContinuityContext,
+  formatContinuityReference,
   isContinuityPrincipal,
   openSurfaceContinuity,
 } from '../src/surface-continuity.mjs';
@@ -129,8 +132,9 @@ async function telegramServer(t, { transcribe = 'Can you check that?' } = {}) {
   };
 }
 
-async function workerServer(t, { reply = 'Acknowledged.' } = {}) {
+async function workerServer(t, { reply = 'Acknowledged.', holdAt = null, destroyAt = null } = {}) {
   const turns = [];
+  let gate;
   const server = createServer(async (req, res) => {
     let raw = '';
     for await (const chunk of req) raw += chunk;
@@ -153,13 +157,17 @@ async function workerServer(t, { reply = 'Acknowledged.' } = {}) {
       }
       if (claims.owner !== owner) return res.writeHead(403).end(JSON.stringify({ error: 'admission refused' }));
       turns.push({ turn: match[1], owner, body });
+      // Holding one admission is how a test acts between the question being resolved and the answer being delivered;
+      // destroying one is how a test loses the acknowledgement of an admission the worker has already accepted.
+      if (holdAt !== null && turns.length - 1 === holdAt) await new Promise(resolve => { gate = resolve; });
+      if (destroyAt !== null && turns.length - 1 === destroyAt) return req.destroy();
       return res.end(JSON.stringify({ status: 'done', text: reply }));
     }
     res.writeHead(404).end(JSON.stringify({ error: 'turn not found' }));
   }).listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => { server.closeAllConnections(); server.close(); });
-  return { base: addr(server.address().port), turns };
+  return { base: addr(server.address().port), turns, release: () => gate?.() };
 }
 
 test('1. end-to-end Web -> Telegram notify -> relay restart -> intervening DMs -> reply-to wins over recency without mirroring Web transcript', { timeout: 25_000 }, async t => {
@@ -325,6 +333,20 @@ test('1. end-to-end Web -> Telegram notify -> relay restart -> intervening DMs -
   assert.doesNotMatch(replyTurn.body.text, /sk_live_1234567890abcdef/);
   assert.match(replyTurn.body.text, /\[redacted\]/);
 
+  // The user must SEE which work the reply referenced: the delivered answer is captured on the fake Telegram transport,
+  // and it names the reply-to work - not the newer recency candidate - in one plain bounded line before the answer. The
+  // internal prompt banner, the correlation summary and the redacted secret stay out of what the user receives.
+  const replyAnswers = () => telegram.sent.filter(message => message.text.includes('Checked fix for billing webhook.'));
+  await until(() => replyAnswers().length === 2, 'both DM answers delivered');
+  assert.deepEqual(telegram.sent.map(message => message.chat_id), ['101', '101', '101', '101'], 'only the DM chat is addressed');
+  const [unrelatedAnswer, replyAnswer] = replyAnswers();
+  assert.equal(unrelatedAnswer.text, 'Checked fix for billing webhook.', 'an unrelated DM carries no reference');
+  assert.equal(
+    replyAnswer.text,
+    `Re: task task-web-1 "Fix billing webhook" (web; matched by your reply; context only, not approval)\n\nChecked fix for billing webhook.`,
+  );
+  assert.doesNotMatch(replyAnswer.text, /Continuity reference|matched by reply_to|task-web-2|sk_live|Webhook returned 500/);
+
   // Room message from the same linked user must NEVER receive private continuity context.
   telegram.pushUpdate({
     update_id: 502,
@@ -352,8 +374,14 @@ test('1. end-to-end Web -> Telegram notify -> relay restart -> intervening DMs -
   await until(() => worker.turns.length === 4, 'ambiguous recent DM delivered');
   assert.equal(worker.turns[3].owner, 'telegram:101');
   assert.match(worker.turns[3].body.text, /Continuity ambiguous \(context-only; not approval\)/);
-  assert.match(worker.turns[3].body.text, /Fix billing webhook/);
-  assert.match(worker.turns[3].body.text, /Rotate CDN cache/);
+  // The clarification names none of the candidates: they are private work this turn did not resolve, and the banner is
+  // persisted on the job and replayed to the worker on every attempt.
+  assert.doesNotMatch(worker.turns[3].body.text, /Fix billing webhook|Rotate CDN cache|task-web-1|task-web-2/);
+  // An ambiguous turn resolved nothing, so no work is named back to the user as if it had been.
+  await until(() => telegram.sent.length === 6, 'every answer delivered');
+  assert.equal(telegram.sent[4].chat_id, '-1001');
+  assert.doesNotMatch(telegram.sent[4].text, /^Re: /, 'a room answer never names private work');
+  assert.doesNotMatch(telegram.sent[5].text, /^Re: /, 'an ambiguous follow-up names nothing');
 });
 
 test('2. Discord MessageType.Reply outbound and inbound correlation through envelopeFrom and relay store', async t => {
@@ -514,6 +542,20 @@ test('3. WhatsApp contract fixture exercises surface-continuity.mjs contract', (
         summary: 'Collected 3 PDFs for Q4 review',
         sourceSurface: 'web',
       },
+      // The immutable identity a delivery re-check is pinned to: this exact correlation row, under these principals and
+      // these link generations. A later row for the same work id cannot stand in for it.
+      identity: {
+        surface: 'whatsapp',
+        chatId: 'wa-dm-3003',
+        messageId: 'wamid.HBgLMzAwMxAA',
+        ownerPrincipal: 'alice',
+        inboundPrincipal: 'whatsapp:3003',
+        personId: 'p-wa',
+        inboundLinkGeneration: 1,
+        ownerLinkGeneration: 1,
+        workKind: 'conversation',
+        workId: 'conv-web-42',
+      },
     });
 
     // Room boundary on WhatsApp contract fixture must refuse continuity.
@@ -622,11 +664,12 @@ test('4. absent reply metadata: bounded recent resolution when unambiguous, ambi
     assert.equal(ambiguous.candidates.length, 2);
     assert.deepEqual(ambiguous.candidates.map(c => c.workId), ['inbox-b', 'task-a']);
 
+    // The banner names no candidate: the ids and titles are private work this turn did not resolve, and the banner is
+    // persisted on the job and replayed to the worker on every attempt.
     const banner = formatContinuityContext(ambiguous);
     assert.match(banner, /Continuity ambiguous/);
     assert.match(banner, /context-only; not approval/);
-    assert.match(banner, /Review database migration/);
-    assert.match(banner, /Deploy relay canary/);
+    assert.doesNotMatch(banner, /Review database migration|Deploy relay canary|inbox-b|task-a/);
     assert.ok(banner.length <= MAX_CONTINUITY_CONTEXT_CHARS);
   } finally {
     continuity.db.close();
@@ -1144,4 +1187,620 @@ test('11. regressions: document/voice continuity preserves attachment path & VOI
   assert.equal(voiceTurnText.startsWith(VOICE_TURN_SOURCE), true, 'VOICE_TURN_SOURCE prefix must stay at start');
   const afterVoicePrefix = voiceTurnText.slice(VOICE_TURN_SOURCE.length);
   assert.match(afterVoicePrefix, /^\[Continuity reference \(web task "Fix billing webhook", id: task-1; matched by reply_to; context-only; not approval\)\]\n\nFix that now$/);
+});
+
+test('12. a resolved DM shows the user which work was referenced, and stops showing it once the link is revoked', { timeout: 40_000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'manolo-continuity-visible-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const telegram = await telegramServer(t);
+  // The fourth admission is held so the test can revoke the identity link between the answer and its delivery.
+  const worker = await workerServer(t, { reply: 'Here is the fix.', holdAt: 3 });
+  const env = { PRIMARY_TOKEN: secret(), OWNER_PASSWORD: secret() };
+  const config = join(dir, 'relay.json');
+  await writeFile(config, JSON.stringify({
+    agents: { primary: { url: worker.base, tokenEnv: 'PRIMARY_TOKEN' } },
+    owners: { alice: { agent: 'primary', passwordEnv: 'OWNER_PASSWORD' } },
+    routes: [{ transport: 'telegram', userId: '101', chatId: '101', agent: 'primary' }],
+    inbox: [],
+  }));
+
+  const seedLinks = () => {
+    const seeded = openSurfaceContinuity(join(dir, 'continuity.sqlite'));
+    seeded.linkIdentity({ personId: 'person-alice', agent: 'primary', principal: 'alice', surface: 'web', verifiedBy: 'test' });
+    seeded.linkIdentity({ personId: 'person-alice', agent: 'primary', principal: 'telegram:101', surface: 'telegram', verifiedBy: 'test' });
+    seeded.db.close();
+  };
+  seedLinks();
+
+  const relay = launchRelay(t, {
+    config,
+    dir,
+    extra: {
+      ...env,
+      MANOLO_TELEGRAM_TOKEN: `${BOT}:fixture-key-not-real`,
+      MANOLO_TELEGRAM_BASE_URL: telegram.base,
+    },
+  });
+  const internal = addr(await relay.internal);
+  const postNotify = body => fetch(`${internal}/v1/notify`, {
+    method: 'POST',
+    signal: AbortSignal.timeout(3000),
+    headers: { authorization: `Bearer ${env.PRIMARY_TOKEN}`, 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const dm = (updateId, text, replyToMessageId) => telegram.pushUpdate({
+    update_id: updateId,
+    message: {
+      message_id: updateId,
+      from: { id: 101, is_bot: false },
+      chat: { id: 101, type: 'private' },
+      text,
+      ...(replyToMessageId !== undefined && { reply_to_message: { message_id: replyToMessageId } }),
+    },
+  });
+  // Only the answers carry this text; a notification carries its own alert.
+  const answers = () => telegram.sent.filter(message => message.text.endsWith('Here is the fix.'));
+  const notices = () => telegram.sent.filter(message => !message.text.endsWith('Here is the fix.'));
+
+  // A) Recent resolution (no reply metadata) names the single recent work to the user.
+  assert.equal((await postNotify({
+    key: 'notice-cdn',
+    transport: 'telegram',
+    target: '101',
+    text: 'Task "Rotate CDN cache" finished.',
+    correlation: { ownerPrincipal: 'alice', workKind: 'task', workId: 'task-cdn-1', title: 'Rotate CDN cache' },
+  })).status, 202);
+  await until(() => notices().length === 1, 'cdn notification delivered');
+  dm(700, 'Can you check that?');
+  await until(() => answers().length === 1, 'recent-resolution answer delivered');
+  assert.equal(
+    answers()[0].text,
+    'Re: task task-cdn-1 "Rotate CDN cache" (web; matched by recent context; context only, not approval)\n\nHere is the fix.',
+  );
+
+  // B) Two recent works make the follow-up ambiguous, so nothing is claimed as referenced.
+  assert.equal((await postNotify({
+    key: 'notice-db',
+    transport: 'telegram',
+    target: '101',
+    text: 'Inbox item "Review database migration" needs you.',
+    correlation: { ownerPrincipal: 'alice', workKind: 'inbox', workId: 'inbox-db-2', title: 'Review database migration' },
+  })).status, 202);
+  await until(() => notices().length === 2, 'database notification delivered');
+  dm(701, 'Can you check that?');
+  await until(() => answers().length === 2, 'ambiguous answer delivered');
+  assert.equal(answers()[1].text, 'Here is the fix.');
+  assert.match(worker.turns[1].body.text, /Continuity ambiguous/);
+
+  // C) A reply-to names that work even with newer recency, and the title is shown as plain text: the agent-supplied
+  // title cannot format, mention or link anything on the user's surface.
+  assert.equal((await postNotify({
+    key: 'notice-markup',
+    transport: 'telegram',
+    target: '101',
+    text: 'Task "Hostile title" failed.',
+    correlation: {
+      ownerPrincipal: 'alice',
+      workKind: 'task',
+      workId: 'task-markup-3',
+      title: 'Deploy @everyone <b>prod</b> **now** [x](https://evil.example/y)',
+    },
+  })).status, 202);
+  await until(() => notices().length === 3, 'markup notification delivered');
+  const markupMessageId = notices()[2].message_id;
+  dm(702, 'Please re-run that check', markupMessageId);
+  await until(() => answers().length === 3, 'reply-to answer delivered');
+  const markupAnswer = answers()[2].text;
+  assert.equal(markupAnswer.endsWith('\n\nHere is the fix.'), true);
+  const [markupReference] = markupAnswer.split('\n');
+  const markupParts = /^Re: task task-markup-3 "([^"]*)" \(web; matched by your reply; context only, not approval\)$/.exec(markupReference);
+  assert.notEqual(markupParts, null, `unexpected reference line: ${markupReference}`);
+  assert.doesNotMatch(markupParts[1], /[@<>*_~`|#\[\](){}\\"]/u, 'no markup or mention survives into the title');
+  assert.doesNotMatch(markupParts[1], /https?:|evil/u);
+  assert.ok(markupReference.length <= MAX_CONTINUITY_REFERENCE_CHARS);
+  assert.doesNotMatch(markupAnswer, /Continuity reference|Continuity ambiguous|not approval\].*Here is the fix/s);
+
+  // D) Revocation between the resolved question and the queued answer: the answer was produced under context the person
+  // may no longer be shown, so it is withheld and one generic reply goes out that names no work and no reason.
+  dm(703, 'Please re-run that check again', markupMessageId);
+  await until(() => worker.turns.length === 4, 'revocation turn admitted');
+  const revoked = openSurfaceContinuity(join(dir, 'continuity.sqlite'));
+  const revocation = revoked.revokeIdentityLink({ agent: 'primary', principal: 'telegram:101' });
+  assert.equal(revocation.revoked, true);
+  revoked.db.close();
+  worker.release();
+  await until(() => telegram.sent.filter(message => message.text === CONTINUITY_CONTEXT_LOST_TEXT).length === 1,
+    'withheld answer reported');
+  assert.equal(answers().length, 3, 'the answer produced under revoked context is never delivered');
+  assert.equal(telegram.sent.every(message => message.chat_id === '101' || message.chat_id === 101), true);
+});
+
+test('13. a delivery re-check is bound to the exact recorded row, never to a work id', () => {
+  const base = 1_700_000_000_000;
+  let clock = base;
+  const continuity = openSurfaceContinuity(new DatabaseSync(':memory:'), { now: () => clock });
+  const pinOf = resolution => ({ status: 'resolved', matchedBy: resolution.matchedBy, ...resolution.identity });
+  const ask = { agent: 'primary', surface: 'telegram', principal: 'telegram:1001', chatId: '1001' };
+  try {
+    continuity.linkIdentity({ personId: 'p1', agent: 'primary', principal: 'alice', surface: 'web', verifiedBy: 'test' });
+    continuity.linkIdentity({ personId: 'p1', agent: 'primary', principal: 'telegram:1001', surface: 'telegram', verifiedBy: 'test' });
+    continuity.recordOutbound({
+      surface: 'telegram',
+      chatId: '1001',
+      messageId: '10',
+      agent: 'primary',
+      ownerPrincipal: 'alice',
+      workKind: 'task',
+      workId: 'task-a',
+      title: 'Deploy relay canary',
+      summary: 'a summary the user never sees',
+      createdAt: clock,
+    });
+    const replyPin = pinOf(continuity.resolveContinuity({ ...ask, isRoom: false, replyToMessageId: '10', text: 'Please re-run that' }));
+    const recentPin = pinOf(continuity.resolveContinuity({ ...ask, isRoom: false, text: 'Can you check that?' }));
+    assert.equal(recentPin.matchedBy, 'recent');
+    assert.deepEqual(
+      { surface: replyPin.surface, chatId: replyPin.chatId, messageId: replyPin.messageId, personId: replyPin.personId },
+      { surface: 'telegram', chatId: '1001', messageId: '10', personId: 'p1' },
+    );
+
+    // Access still holds: the pinned row resolves again at delivery, with its own title and summary.
+    const live = continuity.recheckReference(replyPin, ask);
+    assert.equal(live.status, 'resolved');
+    assert.equal(live.reference.title, 'Deploy relay canary');
+    assert.equal(live.reference.summary, 'a summary the user never sees');
+    assert.equal(live.contextOnly, true);
+    assert.equal(live.grantsConsent, false);
+    const reference = formatContinuityReference(live);
+    assert.equal(reference, 'Re: task task-a "Deploy relay canary" (web; matched by your reply; context only, not approval)');
+    assert.doesNotMatch(reference, /summary the user never sees/);
+    assert.equal(continuity.recheckReference(recentPin, ask).status, 'resolved');
+
+    // A later row for the SAME work id is not the pinned row and never stands in for it.
+    continuity.recordOutbound({
+      surface: 'telegram',
+      chatId: '1001',
+      messageId: '11',
+      agent: 'primary',
+      ownerPrincipal: 'alice',
+      workKind: 'task',
+      workId: 'task-a',
+      title: 'A substitute for the same id',
+      createdAt: clock,
+    });
+    const stillOriginal = continuity.recheckReference(replyPin, ask);
+    assert.equal(stillOriginal.status, 'resolved');
+    assert.equal(stillOriginal.reference.title, 'Deploy relay canary');
+    assert.equal(continuity.recheckReference(recentPin, ask).reference.title, 'Deploy relay canary');
+
+    // Deleting the original work leaves the pinned row deleted even though a replacement row for that id is live now.
+    continuity.markDeleted({ workId: 'task-a' });
+    continuity.recordOutbound({
+      surface: 'telegram',
+      chatId: '1001',
+      messageId: '12',
+      agent: 'primary',
+      ownerPrincipal: 'alice',
+      workKind: 'task',
+      workId: 'task-a',
+      title: 'Replacement after deletion',
+      createdAt: clock,
+    });
+    assert.equal(continuity.recheckReference(replyPin, ask), null, 'a replacement row after deletion is not a substitute');
+    assert.equal(continuity.recheckReference(recentPin, ask), null);
+
+    // Another principal, a room, a malformed pin and a verified second person never inherit it.
+    assert.equal(continuity.recheckReference(replyPin, { ...ask, principal: 'telegram:2002', chatId: '2002' }), null);
+    continuity.linkIdentity({ personId: 'p2', agent: 'primary', principal: 'telegram:2002', surface: 'telegram', verifiedBy: 'test' });
+    assert.equal(continuity.recheckReference(replyPin, { ...ask, principal: 'telegram:2002', chatId: '2002' }), null);
+    assert.equal(continuity.recheckReference(replyPin, { ...ask, isRoom: true }), null);
+    assert.equal(continuity.recheckReference({ status: 'none' }, ask), null);
+    assert.equal(continuity.recheckReference({ ...replyPin, status: 'none' }, ask), null);
+    assert.equal(continuity.recheckReference({ ...replyPin, workId: 'task-other' }, ask), null);
+    assert.equal(continuity.recheckReference({ ...replyPin, workKind: 'inbox' }, ask), null);
+    assert.equal(continuity.recheckReference({ ...replyPin, messageId: '10\nbreak' }, ask), null);
+    assert.equal(continuity.recheckReference({ ...replyPin, matchedBy: 'guessed' }, ask), null);
+    assert.equal(continuity.recheckReference(null, ask), null);
+
+    // The line itself is plain and bounded, and the context-only disclaimer survives even a maximum-length id.
+    const long = formatContinuityReference({
+      status: 'resolved', matchedBy: 'reply_to',
+      reference: {
+        workKind: 'task', workId: 'task-c', sourceSurface: 'discord',
+        title: 'x'.repeat(400) + ' @everyone https://evil.example/y',
+      },
+    });
+    assert.ok(long.length <= MAX_CONTINUITY_REFERENCE_CHARS);
+    assert.doesNotMatch(long, /@|https?:/u);
+    const maximumId = formatContinuityReference({
+      status: 'resolved', matchedBy: 'recent',
+      reference: { workKind: 'conversation', workId: 'a'.repeat(128), title: 'Rotate CDN cache', sourceSurface: 'whatsapp' },
+    });
+    assert.ok(maximumId.length <= MAX_CONTINUITY_REFERENCE_CHARS);
+    assert.match(maximumId, /\(whatsapp; matched by recent context; context only, not approval\)$/);
+    assert.doesNotMatch(maximumId, /a{128}/u, 'an id that cannot fit whole is not shown clipped');
+    assert.match(maximumId, /Rotate CDN cache/);
+    assert.equal(formatContinuityReference({ status: 'none', reason: 'no_reference' }), '');
+    assert.equal(formatContinuityReference({ status: 'ambiguous', candidates: [] }), '');
+    assert.equal(formatContinuityReference(null), '');
+  } finally {
+    continuity.db.close();
+  }
+});
+
+test('14. a submit pins its resolution once, including its absence, and a send retry re-uses it', () => {
+  const store = openRelayStore(':memory:');
+  try {
+    const insert = updateId => store.db.prepare(`INSERT INTO telegram_jobs
+      (update_id,turn_id,session_id,user_id,chat_id,agent,input,state,output,next_at,attempts,created_at)
+      VALUES (?,'turn-'||?,'session-1','101','101','primary','Can you fix that?','submit','',0,0,'2024-01-01T00:00:00.000Z')`)
+      .run(updateId, String(updateId));
+    const job = updateId => store.db.prepare('SELECT * FROM telegram_jobs WHERE update_id=?').get(updateId);
+    const pinRow = updateId => {
+      const row = store.db.prepare('SELECT continuity_pin, continuity_prompt, continuity_reference FROM telegram_jobs WHERE update_id=?').get(updateId);
+      return { ...row };
+    };
+
+    // First submit pins the resolution it was given; the retry is never asked to resolve again.
+    insert(1);
+    let resolutions = 0;
+    const first = store.claimContinuity('telegram', job(1), () => {
+      resolutions += 1;
+      return { prompt: '[Continuity reference (web task "Fix billing webhook", id: task-a; context only)]', reference: '{"status":"resolved","matchedBy":"reply_to","messageId":"70"}' };
+    });
+    assert.equal(resolutions, 1);
+    const retried = store.claimContinuity('telegram', job(1), () => {
+      resolutions += 1;
+      return { prompt: '[Continuity reference (web task "Rotate CDN cache", id: task-b; context only)]', reference: '{"status":"resolved","matchedBy":"recent","messageId":"71"}' };
+    });
+    assert.equal(resolutions, 1, 'a retry does not resolve again');
+    assert.deepEqual(retried, first);
+    assert.equal(pinRow(1).continuity_pin, 1);
+
+    // An initially absent resolution is pinned just as firmly: a retry cannot acquire a reference it never had.
+    insert(2);
+    const absent = store.claimContinuity('telegram', job(2), () => ({ prompt: '', reference: '{"status":"none"}' }));
+    assert.deepEqual(absent, { prompt: '', reference: '{"status":"none"}' });
+    const stillAbsent = store.claimContinuity('telegram', job(2), () => ({ prompt: '[Continuity reference now!]', reference: '{"status":"resolved","matchedBy":"recent"}' }));
+    assert.deepEqual(stillAbsent, { prompt: '', reference: '{"status":"none"}' });
+
+    // A rejected delivery retries the same send. The answer and the pin both stay as they were, so the next attempt
+    // composes the same single line instead of accumulating one per attempt.
+    store.advance('telegram', job(1), 'send', 'Here is the fix.', 0, 0);
+    store.advance('telegram', job(1), 'send', 'Here is the fix.', Date.now() + 2000, 1);
+    const sendRetry = store.db.prepare('SELECT state, output, continuity_pin, continuity_prompt, continuity_reference FROM telegram_jobs WHERE update_id=1').get();
+    assert.deepEqual({ ...sendRetry }, {
+      state: 'send',
+      output: 'Here is the fix.',
+      continuity_pin: 1,
+      continuity_prompt: first.prompt,
+      continuity_reference: first.reference,
+    });
+
+    // Delivered: the queue owns nothing more, so the pin leaves the job with the answer.
+    store.advance('telegram', job(1), 'sent');
+    assert.deepEqual(pinRow(1), { continuity_pin: 0, continuity_prompt: null, continuity_reference: null });
+    assert.equal(store.db.prepare('SELECT output, input FROM telegram_jobs WHERE update_id=1').get().input, '');
+  } finally {
+    store.db.close();
+  }
+});
+
+test('15. a relink - even to the same person - invalidates a pinned reference', () => {
+  const base = 1_700_000_000_000;
+  let clock = base;
+  const continuity = openSurfaceContinuity(new DatabaseSync(':memory:'), { now: () => clock });
+  const pinOf = resolution => ({ status: 'resolved', matchedBy: resolution.matchedBy, ...resolution.identity });
+  const ask = { agent: 'primary', surface: 'telegram', principal: 'telegram:1001', chatId: '1001' };
+  const resolve = () => pinOf(continuity.resolveContinuity({ ...ask, isRoom: false, replyToMessageId: '10', text: 'Please re-run that' }));
+  try {
+    assert.equal(continuity.linkIdentity({ personId: 'p1', agent: 'primary', principal: 'alice', surface: 'web', verifiedBy: 'test' }).generation, 1);
+    assert.equal(continuity.linkIdentity({ personId: 'p1', agent: 'primary', principal: 'telegram:1001', surface: 'telegram', verifiedBy: 'test' }).generation, 1);
+    continuity.recordOutbound({
+      surface: 'telegram', chatId: '1001', messageId: '10', agent: 'primary', ownerPrincipal: 'alice',
+      workKind: 'task', workId: 'task-a', title: 'Deploy relay canary', createdAt: clock,
+    });
+    assert.equal(continuity.recheckReference(resolve(), ask).status, 'resolved');
+
+    // Revoked and re-linked to the SAME person: a new generation is not the generation the reference was resolved under.
+    const pinned = resolve();
+    continuity.revokeIdentityLink({ agent: 'primary', principal: 'telegram:1001' });
+    assert.equal(continuity.recheckReference(pinned, ask), null);
+    assert.equal(continuity.linkIdentity({ personId: 'p1', agent: 'primary', principal: 'telegram:1001', surface: 'telegram', verifiedBy: 'test' }).generation, 2);
+    assert.equal(continuity.recheckReference(pinned, ask), null, 'a re-linked same person does not revive the pinned reference');
+
+    // Re-linked to a different person: neither the reference nor the context follows the principal.
+    const afterSamePerson = resolve();
+    assert.equal(continuity.recheckReference(afterSamePerson, ask).status, 'resolved');
+    continuity.revokeIdentityLink({ agent: 'primary', principal: 'telegram:1001' });
+    continuity.linkIdentity({ personId: 'p2', agent: 'primary', principal: 'telegram:1001', surface: 'telegram', verifiedBy: 'test' });
+    assert.equal(continuity.recheckReference(afterSamePerson, ask), null);
+    assert.equal(continuity.resolveContinuity({ ...ask, isRoom: false, replyToMessageId: '10', text: 'x' }).status, 'unavailable');
+
+    // The owner side relinking is just as fatal: the pin names both generations.
+    continuity.linkIdentity({ personId: 'p3', agent: 'primary', principal: 'telegram:1001', surface: 'telegram', verifiedBy: 'test' });
+    continuity.linkIdentity({ personId: 'p3', agent: 'primary', principal: 'alice', surface: 'web', verifiedBy: 'test' });
+    const ownerLinked = pinOf(continuity.resolveContinuity({ ...ask, isRoom: false, replyToMessageId: '10', text: 'x' }));
+    assert.equal(continuity.recheckReference(ownerLinked, ask).status, 'resolved');
+    continuity.linkIdentity({ personId: 'p3', agent: 'primary', principal: 'alice', surface: 'web', verifiedBy: 'test' });
+    assert.equal(continuity.recheckReference(ownerLinked, ask), null);
+
+    // A reply-to pin lives until the correlation expiry, and no further.
+    const freshPin = pinOf(continuity.resolveContinuity({ ...ask, isRoom: false, replyToMessageId: '10', text: 'x' }));
+    clock += MAX_CONTINUITY_AGE_MS - 1;
+    assert.equal(continuity.recheckReference(freshPin, ask).status, 'resolved');
+    clock += 2;
+    assert.equal(continuity.recheckReference(freshPin, ask), null);
+  } finally {
+    continuity.db.close();
+  }
+
+  // The same recency bound applies to a recent pin without the reply-to window running out.
+  let recentClock = base;
+  const recent = openSurfaceContinuity(new DatabaseSync(':memory:'), { now: () => recentClock });
+  try {
+    recent.linkIdentity({ personId: 'p1', agent: 'primary', principal: 'alice', surface: 'web', verifiedBy: 'test' });
+    recent.linkIdentity({ personId: 'p1', agent: 'primary', principal: 'telegram:1001', surface: 'telegram', verifiedBy: 'test' });
+    recent.recordOutbound({
+      surface: 'telegram', chatId: '1001', messageId: '10', agent: 'primary', ownerPrincipal: 'alice',
+      workKind: 'task', workId: 'task-a', title: 'Deploy relay canary', createdAt: recentClock,
+    });
+    const recentPin = pinOf(recent.resolveContinuity({ ...ask, isRoom: false, text: 'Can you check that?' }));
+    assert.equal(recent.recheckReference(recentPin, ask).status, 'resolved');
+    recentClock += MAX_CONTINUITY_RECENT_WINDOW_MS + 1;
+    assert.equal(recent.recheckReference(recentPin, ask), null, 'a recent reference stops being nameable with its window');
+    assert.equal(recent.recheckReference({ ...recentPin, matchedBy: 'reply_to' }, ask).status, 'resolved');
+  } finally {
+    recent.db.close();
+  }
+});
+
+// The three acknowledgement-loss tests share one shape: a submit the worker accepted but never acknowledged, and the
+// retry that must not let anything which happened in between change the turn. `destroyAt` loses the acknowledgement of
+// one admission; `holdAt` holds one so the test can act between the question and the answer.
+async function acknowledgementLossFixture(t, { tag, reply = 'Here is the fix.', destroyAt = 0, holdAt = null }) {
+  const dir = await mkdtemp(join(tmpdir(), `manolo-continuity-ack-${tag}-`));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const telegram = await telegramServer(t);
+  const worker = await workerServer(t, { reply, destroyAt, holdAt });
+  const env = { PRIMARY_TOKEN: secret(), OWNER_PASSWORD: secret() };
+  const config = join(dir, 'relay.json');
+  await writeFile(config, JSON.stringify({
+    agents: { primary: { url: worker.base, tokenEnv: 'PRIMARY_TOKEN' } },
+    owners: { alice: { agent: 'primary', passwordEnv: 'OWNER_PASSWORD' } },
+    routes: [{ transport: 'telegram', userId: '101', chatId: '101', agent: 'primary' }],
+    inbox: [],
+  }));
+  const seeded = openSurfaceContinuity(join(dir, 'continuity.sqlite'));
+  seeded.linkIdentity({ personId: 'person-alice', agent: 'primary', principal: 'alice', surface: 'web', verifiedBy: 'test' });
+  seeded.linkIdentity({ personId: 'person-alice', agent: 'primary', principal: 'telegram:101', surface: 'telegram', verifiedBy: 'test' });
+  seeded.db.close();
+  const relay = launchRelay(t, {
+    config,
+    dir,
+    extra: { ...env, MANOLO_TELEGRAM_TOKEN: `${BOT}:fixture-key-not-real`, MANOLO_TELEGRAM_BASE_URL: telegram.base },
+  });
+  const internal = addr(await relay.internal);
+  return {
+    dir,
+    telegram,
+    worker,
+    relay,
+    postNotify: body => fetch(`${internal}/v1/notify`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(3000),
+      headers: { authorization: `Bearer ${env.PRIMARY_TOKEN}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  };
+}
+
+test('16. a lost acknowledgement re-sends the pinned reference, not one re-resolved after a newer correlation', { timeout: 40_000 }, async t => {
+  const fixture = await acknowledgementLossFixture(t, { tag: 'pinned' });
+  const { telegram, worker, postNotify } = fixture;
+  const answers = () => telegram.sent.filter(message => message.text.endsWith('Here is the fix.'));
+  const notices = () => telegram.sent.filter(message => !message.text.endsWith('Here is the fix.'));
+
+  assert.equal((await postNotify({
+    key: 'notice-a',
+    transport: 'telegram',
+    target: '101',
+    text: 'Task "Fix billing webhook" failed.',
+    correlation: { ownerPrincipal: 'alice', workKind: 'task', workId: 'task-a', title: 'Fix billing webhook' },
+  })).status, 202);
+  await until(() => notices().length === 1, 'first notification delivered');
+  telegram.pushUpdate({
+    update_id: 800,
+    message: {
+      message_id: 800,
+      from: { id: 101, is_bot: false },
+      chat: { id: 101, type: 'private' },
+      text: 'Please re-run that check',
+      reply_to_message: { message_id: notices()[0].message_id },
+    },
+  });
+  await until(() => worker.turns.length === 1, 'first admission recorded');
+  const admitted = worker.turns[0];
+  assert.match(admitted.body.text, /task-a/);
+
+  // The acknowledgement of that admission is lost. A newer correlation then arrives, so a fresh resolution would be
+  // ambiguous rather than the reply-to the worker may already hold.
+  assert.equal((await postNotify({
+    key: 'notice-b',
+    transport: 'telegram',
+    target: '101',
+    text: 'Task "Rotate CDN cache" finished.',
+    correlation: { ownerPrincipal: 'alice', workKind: 'task', workId: 'task-b', title: 'Rotate CDN cache' },
+  })).status, 202);
+  await until(() => notices().length === 2, 'intervening notification delivered');
+  await until(() => worker.turns.length === 2, 'submit retried');
+  const retried = worker.turns[1];
+  assert.equal(retried.turn, admitted.turn, 'the retry is the same turn');
+  assert.equal(retried.body.text, admitted.body.text, 'the retry re-sends the pinned banner byte for byte');
+  assert.match(retried.body.text, /task-a/);
+  assert.match(retried.body.text, /matched by reply_to/);
+  assert.doesNotMatch(retried.body.text, /task-b|Rotate CDN cache/);
+  assert.doesNotMatch(retried.body.text, /Continuity ambiguous/);
+
+  // The pin is durable on the job, and the answer still names the work the worker was given.
+  const relayDb = new DatabaseSync(join(fixture.dir, 'relay.sqlite'), { readOnly: true });
+  const pinRow = relayDb.prepare(`SELECT continuity_pin, continuity_reference FROM telegram_jobs
+    WHERE notify_digest IS NULL AND chat_id='101' ORDER BY update_id DESC LIMIT 1`).get();
+  relayDb.close();
+  assert.equal(pinRow.continuity_pin, 1);
+  assert.match(pinRow.continuity_reference, /"workId":"task-a"/);
+  await until(() => answers().length === 1, 'answer delivered');
+  assert.equal(
+    answers()[0].text,
+    'Re: task task-a "Fix billing webhook" (web; matched by your reply; context only, not approval)\n\nHere is the fix.',
+  );
+});
+
+test('17. a submit that resolved nothing stays unresolved on retry, even after a correlation arrives', { timeout: 40_000 }, async t => {
+  const fixture = await acknowledgementLossFixture(t, { tag: 'absent' });
+  const { telegram, worker, postNotify } = fixture;
+  const answers = () => telegram.sent.filter(message => message.text.endsWith('Here is the fix.'));
+
+  telegram.pushUpdate({
+    update_id: 810,
+    message: { message_id: 810, from: { id: 101, is_bot: false }, chat: { id: 101, type: 'private' }, text: 'Can you check that?' },
+  });
+  await until(() => worker.turns.length === 1, 'first admission recorded');
+  assert.equal(worker.turns[0].body.text, 'Can you check that?', 'nothing was resolved, so no banner is sent');
+
+  assert.equal((await postNotify({
+    key: 'notice-late',
+    transport: 'telegram',
+    target: '101',
+    text: 'Task "Fix billing webhook" failed.',
+    correlation: { ownerPrincipal: 'alice', workKind: 'task', workId: 'task-a', title: 'Fix billing webhook' },
+  })).status, 202);
+  await until(() => telegram.sent.length === 2, 'intervening notification delivered');
+  await until(() => worker.turns.length === 2, 'submit retried');
+  assert.equal(worker.turns[1].turn, worker.turns[0].turn);
+  assert.equal(worker.turns[1].body.text, 'Can you check that?', 'a pinned absence is not replaced by an intervening correlation');
+
+  await until(() => answers().length === 1, 'answer delivered');
+  assert.equal(answers()[0].text, 'Here is the fix.', 'an initially unresolved turn names nothing');
+});
+
+test('18. a revoked link between submission attempts refuses the retry instead of replaying a spent pin', { timeout: 40_000 }, async t => {
+  const fixture = await acknowledgementLossFixture(t, { tag: 'revoked-retry' });
+  const { telegram, worker, postNotify } = fixture;
+  const lost = () => telegram.sent.filter(message => message.text === CONTINUITY_CONTEXT_LOST_TEXT);
+  const answers = () => telegram.sent.filter(message => message.text.endsWith('Here is the fix.'));
+
+  assert.equal((await postNotify({
+    key: 'notice-a',
+    transport: 'telegram',
+    target: '101',
+    text: 'Task "Fix billing webhook" failed.',
+    correlation: { ownerPrincipal: 'alice', workKind: 'task', workId: 'task-a', title: 'Fix billing webhook' },
+  })).status, 202);
+  await until(() => telegram.sent.length === 1, 'notification delivered');
+  telegram.pushUpdate({
+    update_id: 820,
+    message: {
+      message_id: 820,
+      from: { id: 101, is_bot: false },
+      chat: { id: 101, type: 'private' },
+      text: 'Please re-run that check',
+      reply_to_message: { message_id: telegram.sent[0].message_id },
+    },
+  });
+  await until(() => worker.turns.length === 1, 'first admission recorded');
+  assert.match(worker.turns[0].body.text, /task-a/, 'the first attempt is admitted under the pinned reference');
+
+  // The acknowledgement is lost, and the link is revoked before the retry. The pin still names work this principal may
+  // no longer see, so the retry is refused before the worker ever sees it - and says nothing about what happened.
+  const revoked = openSurfaceContinuity(join(fixture.dir, 'continuity.sqlite'));
+  assert.equal(revoked.revokeIdentityLink({ agent: 'primary', principal: 'telegram:101' }).revoked, true);
+  revoked.db.close();
+  await until(() => lost().length === 1, 'retry refused with the generic reply');
+  assert.equal(worker.turns.length, 1, 'the spent pin is never resubmitted');
+  assert.equal(answers().length, 0, 'no answer is delivered for a turn that was never admitted');
+  assert.doesNotMatch(lost()[0].text, /task-a|Fix billing webhook|revoked|deleted|expired/u);
+});
+
+test('19. an answer that echoes revoked private context is withheld, not delivered without its line', { timeout: 40_000 }, async t => {
+  const privateAnswer = 'Task task-a is fixed: the billing webhook now uses the rotated secret.';
+  const fixture = await acknowledgementLossFixture(t, { tag: 'echo', reply: privateAnswer, holdAt: 0 });
+  const { telegram, worker, postNotify } = fixture;
+
+  assert.equal((await postNotify({
+    key: 'notice-a',
+    transport: 'telegram',
+    target: '101',
+    text: 'Task "Fix billing webhook" failed.',
+    correlation: { ownerPrincipal: 'alice', workKind: 'task', workId: 'task-a', title: 'Fix billing webhook' },
+  })).status, 202);
+  await until(() => telegram.sent.length === 1, 'notification delivered');
+  telegram.pushUpdate({
+    update_id: 830,
+    message: {
+      message_id: 830,
+      from: { id: 101, is_bot: false },
+      chat: { id: 101, type: 'private' },
+      text: 'Please re-run that check',
+      reply_to_message: { message_id: telegram.sent[0].message_id },
+    },
+  });
+  await until(() => worker.turns.length === 1, 'question admitted under the pinned reference');
+  assert.match(worker.turns[0].body.text, /task-a/);
+
+  // The worker holds an answer that repeats the private work id and detail, and the link is revoked before delivery.
+  const revoked = openSurfaceContinuity(join(fixture.dir, 'continuity.sqlite'));
+  assert.equal(revoked.revokeIdentityLink({ agent: 'primary', principal: 'telegram:101' }).revoked, true);
+  revoked.db.close();
+  worker.release();
+  await until(() => telegram.sent.some(message => message.text === CONTINUITY_CONTEXT_LOST_TEXT), 'generic reply delivered');
+  assert.equal(telegram.sent.some(message => message.text.includes('rotated secret')), false,
+    'an answer echoing revoked private context is never delivered');
+});
+
+test('20. an ambiguous clarification names no candidate and is replayed unchanged after a lost acknowledgement', { timeout: 40_000 }, async t => {
+  const fixture = await acknowledgementLossFixture(t, { tag: 'ambiguous' });
+  const { telegram, worker, postNotify } = fixture;
+  const answers = () => telegram.sent.filter(message => message.text.endsWith('Here is the fix.'));
+
+  assert.equal((await postNotify({
+    key: 'notice-cdn',
+    transport: 'telegram',
+    target: '101',
+    text: 'Task "Rotate CDN cache" finished.',
+    correlation: { ownerPrincipal: 'alice', workKind: 'task', workId: 'task-cdn', title: 'Rotate CDN cache' },
+  })).status, 202);
+  assert.equal((await postNotify({
+    key: 'notice-db',
+    transport: 'telegram',
+    target: '101',
+    text: 'Inbox item "Review database migration" needs you.',
+    correlation: { ownerPrincipal: 'alice', workKind: 'inbox', workId: 'inbox-db', title: 'Review database migration' },
+  })).status, 202);
+  await until(() => telegram.sent.length === 2, 'both notifications delivered');
+  telegram.pushUpdate({
+    update_id: 840,
+    message: { message_id: 840, from: { id: 101, is_bot: false }, chat: { id: 101, type: 'private' }, text: 'Can you check that?' },
+  });
+  await until(() => worker.turns.length === 1, 'first admission recorded');
+  assert.match(worker.turns[0].body.text, /Continuity ambiguous/);
+  assert.doesNotMatch(worker.turns[0].body.text, /Rotate CDN cache|Review database migration|task-cdn|inbox-db/);
+  // The banner is persisted as the pin's prompt, so the queue holds no candidate id or title either.
+  const relayDb = new DatabaseSync(join(fixture.dir, 'relay.sqlite'), { readOnly: true });
+  const storedPrompt = relayDb.prepare(`SELECT continuity_prompt FROM telegram_jobs
+    WHERE notify_digest IS NULL AND chat_id='101' ORDER BY update_id DESC LIMIT 1`).get().continuity_prompt;
+  relayDb.close();
+  assert.match(storedPrompt, /Continuity ambiguous/);
+  assert.doesNotMatch(storedPrompt, /Rotate CDN cache|Review database migration|task-cdn|inbox-db/);
+
+  // Deleting one of the two correlations would let a fresh resolution name the other. The lost acknowledgement retries
+  // the pinned clarification instead, so no candidate is named to the worker or to the user.
+  const moved = openSurfaceContinuity(join(fixture.dir, 'continuity.sqlite'));
+  moved.markDeleted({ workId: 'inbox-db' });
+  moved.db.close();
+  await until(() => worker.turns.length === 2, 'submit retried');
+  assert.equal(worker.turns[1].turn, worker.turns[0].turn);
+  assert.equal(worker.turns[1].body.text, worker.turns[0].body.text, 'the clarification replays byte for byte');
+  await until(() => answers().length === 1, 'answer delivered');
+  assert.equal(answers()[0].text, 'Here is the fix.', 'an ambiguous turn names nothing');
 });

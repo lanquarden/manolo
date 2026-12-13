@@ -405,6 +405,11 @@ export const CLASSIFIED = {
     rationale: 'Bounds the context-only continuity banner prepended to an inbound DM turn before admission signing.',
     wayOut: 'Keep referenced titles concise; full transcripts are never copied into the banner.',
   },
+  'src/surface-continuity.mjs::MAX_CONTINUITY_REFERENCE_CHARS': {
+    class: 'physical-resource', kind: 'message-budget', owner: 'Cross-surface continuity store (src/surface-continuity.mjs)',
+    rationale: 'Bounds the single plain line that names the referenced work back to the user on their own DM surface, so the visible reference stays one bounded sentence and never competes with the answer.',
+    wayOut: 'Reply directly to the specific notification to name it precisely; a long title is clipped inside the same budget rather than the line growing.',
+  },
   'src/surface-continuity.mjs::MAX_CANDIDATES': {
     class: 'discretionary', kind: 'display-cap', owner: 'Cross-surface continuity store (src/surface-continuity.mjs)',
     rationale: 'Caps the number of candidate titles/IDs returned in an ambiguous-continuity clarification note.',
