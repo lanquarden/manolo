@@ -82,9 +82,9 @@ transcripts, SQLite reopen and the Task ledger (`openTaskStore`) are real.
 | race | Publication committed before cancellation survives; a later replay does not add a second trace | retained, 1 trace entry |
 | handoff | The caller holds a usable receipt while the branch work is still blocked | `placed` submission with a placed entry; the work is still `placed` |
 | handoff | The receipt names the request, the branch submission, the execution, the fork and the originating placed entry | all agree |
-| handoff | Acknowledging the handoff adds no classification or supervisory call: the only new call is the work itself | 1 -> 2, the new call is `BRANCH:HANDOFF` |
-| handoff | Reading the receipt from a fresh commit makes no model call | 0 added |
-| handoff | Handoff receipt latency is measured separately from the blocked work | receipt 2 ms, work 12 ms |
+| handoff | Acknowledging the handoff added no classification call: the only new call on the path is the work itself | none at the receipt, one work call in total |
+| handoff | A second fresh read, bracketed once the work call is entered and gated, returns the identical receipt and adds no model call | identical, 0 calls |
+| handoff | The ordering is causal, not a comparison of durations: the receipt is read while the submission is `placed` and the work is gated, and settlement exists only after release | receipt 2 ms at `placed`/gated, work 12 ms to `done` |
 | handoff | The branch work is one model call and the handoff path added none | 1 work call |
 | handoff | The receipt re-reads identically after a restart, with no model call | same submission, entry and execution; 0 calls |
 | capacity | The real #99 ledger claims its one slot and refuses the next claim | claimed, then `undefined` |

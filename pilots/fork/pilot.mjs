@@ -1100,8 +1100,9 @@ async function handoffReceiptScenario() {
     await origin.wait(context)
 
     // The branch's own work is blocked on this gate for the whole handoff, so a receipt returned early cannot be hiding a
-    // completed turn.
+    // completed turn. `workGateHeld` is the pilot's own record of that, read at the acknowledgement.
     const workGate = deferred()
+    let workGateHeld = true
     provider.gates.set('BRANCH:HANDOFF', workGate)
 
     const callsBeforeRequest = provider.calls.length
@@ -1113,14 +1114,27 @@ async function handoffReceiptScenario() {
     })
     const receiptAt = Date.now()
     metrics.handoffReceiptMs.handoff = receiptAt - requestAt
-    await until(() => provider.entered.has('BRANCH:HANDOFF'), 'the branch work to start')
+    // Sampled at the acknowledgement itself, before anything else can run: the receipt is what the caller was given, so
+    // this is the call count that acknowledgement can be charged with.
     const callsAtReceipt = provider.calls.length
     const callsAddedBeforeReceipt = provider.calls.slice(callsBeforeRequest)
 
+    // The work is provably still live: its model call has entered the provider, the gate it waits on is still held and
+    // the submission is still `placed`. A second fresh read is bracketed only now, once the work call is already entered
+    // and gated, so no concurrent call can be mistaken for one the read made.
+    await until(() => provider.entered.has('BRANCH:HANDOFF'), 'the branch work to start')
+    const placedWhileGated = await submissionStatus(harness, run.submissionId)
+    const gatedAtReceipt = workGateHeld
+    const callsBeforeSecondRead = provider.calls.length
+    const reread = await readBranchReceipt(harness, {
+      branchId: branch.branchId, conversationId: branch.conversation.id, requestId: run.requestId,
+    })
+    const callsAfterSecondRead = provider.calls.length
+
     check('handoff', 'the caller holds a usable receipt while the branch work is still blocked',
       receipt.usable === true && receipt.submissionStatus === 'placed' && receipt.placedEntryId !== undefined &&
-      (await submissionStatus(harness, run.submissionId)).status === 'placed',
-      `${receipt.submissionStatus} placed entry ${receipt.placedEntryId}`)
+      placedWhileGated.status === 'placed' && gatedAtReceipt === true,
+      `${receipt.submissionStatus} placed entry ${receipt.placedEntryId}, work still ${placedWhileGated.status}`)
     check('handoff', 'the receipt agrees with the durable branch association',
       receipt.submissionId === run.submissionId && receipt.requestId === run.requestId &&
       receipt.executionId === branch.executionId && receipt.originEntryId === branch.originEntry &&
@@ -1129,16 +1143,23 @@ async function handoffReceiptScenario() {
     check('handoff', 'acknowledging the handoff added no classification call: the only new call is the branch work itself',
       callsAddedBeforeReceipt.length <= 1 && callsAddedBeforeReceipt.every(call => call.marker === 'BRANCH:HANDOFF'),
       `${callsBeforeRequest} -> ${callsAtReceipt} ${JSON.stringify(callsAddedBeforeReceipt.map(call => call.marker))}`)
-    check('handoff', 'reading the receipt from a fresh commit made no model call',
-      provider.calls.length === callsAtReceipt, `${callsAtReceipt} -> ${provider.calls.length}`)
+    check('handoff', 'a second fresh read while the work is still gated returns the identical receipt and adds no model call',
+      JSON.stringify(reread) === JSON.stringify(receipt) && callsAfterSecondRead === callsBeforeSecondRead,
+      `${callsBeforeSecondRead} -> ${callsAfterSecondRead}, identical ${JSON.stringify(reread) === JSON.stringify(receipt)}`)
 
+    workGateHeld = false
     workGate.resolve()
     const settled = await waitSubmission(harness, run.submissionId)
-    metrics.branchWorkMs[run.requestId] = Date.now() - run.started
+    const settledAt = Date.now()
+    metrics.branchWorkMs[run.requestId] = settledAt - run.started
     const workCalls = provider.calls.filter(call => call.marker === 'BRANCH:HANDOFF')
-    check('handoff', 'the handoff receipt is measurably shorter than the blocked work',
-      metrics.handoffReceiptMs.handoff < metrics.branchWorkMs[run.requestId],
-      `receipt ${metrics.handoffReceiptMs.handoff} ms, work ${metrics.branchWorkMs[run.requestId]} ms`)
+    // The ordering is causal, not a comparison of two durations that start at different points: the receipt was read
+    // while the submission was `placed` and the work was gated, and settlement exists only after the gate was released.
+    check('handoff', 'the receipt was obtained while the work was gated, and settlement followed only after release',
+      gatedAtReceipt === true && placedWhileGated.status === 'placed' && settled.status === 'done' &&
+      settledAt > receiptAt,
+      `receipt ${metrics.handoffReceiptMs.handoff} ms at ${placedWhileGated.status}/gated, ` +
+      `work ${metrics.branchWorkMs[run.requestId]} ms to ${settled.status}`)
     check('handoff', 'the branch work itself is one model call and the handoff added none',
       settled.status === 'done' && workCalls.length === 1 && provider.calls.length === callsBeforeRequest + 1,
       `${workCalls.length} work calls, ${provider.calls.length - callsBeforeRequest} added`)
