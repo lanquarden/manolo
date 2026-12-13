@@ -1,26 +1,29 @@
-# Fork branch pilot — #102 first acceptance
+# Fork branch pilot — #102 first and second acceptance
 
 [Back to the documentation index](../../docs/README.md) · [Pilot runs from the repository root](#run-it)
 
-This is an isolated prototype of the first acceptance criterion of
+This is an isolated prototype of the first two acceptance criteria of
 [#102](https://github.com/lanquarden/manolo/issues/102): two Pi Durable fork branches and a new main-line turn proceed
-concurrently, and cancelling one branch leaves the others untouched. It is **not** the running system. Nothing here is
-wired into a worker, relay, workspace route, deployment chart or the root package.
+concurrently, and cancelling one branch leaves the others untouched; a routine plan edge advances with no model call,
+and a rejected review routes exactly one scoped exception. It is **not** the running system. Nothing here is wired into
+a worker, relay, workspace route, deployment chart or the root package.
 
-The pilot reuses two existing Pi Durable mechanisms instead of proposing a new execution table:
+The pilot reuses existing mechanisms instead of proposing a new execution table:
 
 | Existing mechanism | Use here |
 | --- | --- |
 | The pod's `manolo.task-execution` document family | One branch record carries originating turn, placed entry, fork conversation, execution identity and publication state |
 | Pi's `ConversationTranscript` reader | Reads the originating Conversation and each branch transcript as a renderer sees them |
 | Pi Durable `Tx.forkConversation()` | A real history fork at one concrete visible entry, not a copy of a latest turn |
+| The real `src/plan-declaration.mjs` `evaluateOutcomeConditions()` | Gates a review outcome deterministically, with no worker, scheduler or model call |
+| A `manolo.plan-exception-delivery` document per (qualified work, outcome revision) | Durable dedupe record for exactly one routed exception |
 
 ## Run it
 
 From the repository root, with the root dependencies installed:
 
 ```sh
-node pilots/fork/pilot.mjs          # 43 checks, temporary SQLite under /tmp, removed on exit
+node pilots/fork/pilot.mjs          # 62 checks, temporary SQLite under /tmp, removed on exit
 node pilots/fork/pilot.mjs --json   # one JSON summary
 node pilots/fork/pilot.mjs --keep   # leave the temporary SQLite directories for inspection
 ```
@@ -48,6 +51,18 @@ transcripts and SQLite reopen are real `@earendil-works/pi-durable` behaviour.
 | transcript | The parent still retains the later turn and its answer | both present in the parent transcript |
 | transcript | Branch A keeps A's work and not B's; B produced no answer; the main transcript has no branch content | as stated |
 | routing | Branch creation made no extra classification or supervisory model call | 5 model calls before, 5 after |
+| plan | A routine successful review releases the edge through the real `evaluateOutcomeConditions()` | `ok`/`released`, `exception: null` |
+| plan | A routine gate adds no model call and writes no exception | 1 call before, 1 after; 0 exception entries |
+| plan | A rejected review from a completed real branch blocks the edge | `no_go`, `verdict_rejected`, one descriptor |
+| exception | A rejected review routes exactly one exception to the originating Conversation | 1 entry, anchored to the placed entry |
+| exception | Duplicate delivery of the same work and revision commits one entry | same entry ID, second call deduplicated |
+| exception | An exception is a host entry with no model message and no branch history | no model, no `BRANCH:PRIVATE` text |
+| boundary | The exception cannot override the gate, release the edge or grant authority | re-evaluated `ok: false`; merge/deploy false |
+| boundary | Automatic replanning is bounded at zero and the exception is report-only | `automaticReplans: 0`, budget `0` |
+| boundary | Routing the exception starts no branch, plan or model call | call and conversation counts unchanged |
+| restart | A replayed delivery after a process restart returns the committed entry | deduplicated, same entry ID, 0 calls |
+| exception | A new outcome revision for the same work is a second distinct exception | 2 entries, each revision once |
+| collision | Identical failure descriptors on distinct work are distinct exceptions | equal descriptor ID, different dedupe key and entry |
 | restart | A completed branch and its association survive a process restart | answer and record readable |
 | publication | Two duplicate completion publications commit one host-recorded trace entry | same entry ID, second call deduplicated |
 | publication | The trace entry links the originating turn to the branch transcript, and the link opens that transcript | entry data and read both agree |
@@ -56,8 +71,9 @@ transcripts and SQLite reopen are real `@earendil-works/pi-durable` behaviour.
 | race | Publication committed before cancellation survives; a later replay does not add a second trace | retained, 1 trace entry |
 
 The trace entry is a host-only `manolo.branch-trace` entry appended to the originating Conversation. It carries no model
-message, so it is bookkeeping for the transcript reader and not new instructions. Private branch history stays in the
-branch conversation; this pilot has no Board write path at all.
+message, so it is bookkeeping for the transcript reader and not new instructions. A routed exception is likewise a
+host-only `manolo.plan-exception` entry with no model message. Private branch history stays in the branch conversation;
+this pilot has no Board write path at all.
 
 ## Storage guarantees demonstrated
 
@@ -69,10 +85,16 @@ branch conversation; this pilot has no Board write path at all.
   key and entry ID, so a lost acknowledgement is repaired by replaying the same key rather than by appending again.
 - Cancellation is a separate committed fact. If it commits before publication, publication refuses. If publication
   already committed, cancellation cannot remove the trace entry; a replay still returns the first trace link.
+- One `manolo.plan-exception-delivery` document is keyed by qualified work and outcome revision. The commit that
+  appends the exception also stores its entry ID, so a duplicate, replayed or restarted delivery returns the committed
+  exception instead of writing another. Work with an identical deterministic descriptor but a different originating
+  place is a different document and a different exception.
+- The exception entry carries the descriptor, the origin and a zero replan budget. It carries no authority and no
+  private branch content, so failing closed never means publishing the branch's history.
 
 ## Gaps this slice does not close
 
-These are deliberate. The pilot is evidence for the first acceptance criterion, not a proposal for the remaining
+These are deliberate. The pilot is evidence for the first two acceptance criteria, not a proposal for the remaining
 criteria.
 
 - **A quick branch is not a Task.** No Task, plan (#95), Inbox decision (#92), Steer, Board projection or shared
@@ -85,9 +107,12 @@ criteria.
 - **Branch creation is idempotent within one process only.** The deterministic branch key and document lookup prevent a
   second branch in the same Session, but two processes creating the same branch concurrently are not fenced by Pi. The
   prototype proves duplicate *publication*, not duplicate fork creation.
-- **Acceptance 2 is not measured.** A routine successful plan causing no supervisory inference, and a rejected review
-  causing exactly one scoped exception, need the #95 plan runner and a review outcome. This run only shows that branch
-  creation itself adds no extra model call.
+- **Exception dedupe is fenced within one Session.** Concurrent duplicate delivery in one process and a replay after
+  restart collapse to one entry, but two processes racing the same delivery document are not fenced by Pi here.
+- **Acceptance 2 is measured, not shipped.** The review outcome is a fixed `no_go` fed to the real
+  `evaluateOutcomeConditions()`; there is no review tool, plan runner, Board filing or scheduler here. The branch that
+  produced the outcome is real, but its answer is faux-model text. "Qualified work" (originating place, plan digest,
+  step) and the zero replan budget are pilot definitions, not a production schema.
 - **Acceptance 3 is not measured.** The run reports branch handoff time (fork and association commit) separately from
   branch work time (submission to settlement), but it does not prove handoff receipt latency, acknowledgement without a
   classification call, or obedience to #99. Those need the real delivery path.
@@ -104,5 +129,5 @@ criteria.
 
 | File | Role |
 | --- | --- |
-| [`pilot.mjs`](pilot.mjs) | The whole runnable pilot: real forks, two concurrent branches, isolated cancellation, restart, publication and race checks |
+| [`pilot.mjs`](pilot.mjs) | The whole runnable pilot: real forks, two concurrent branches, isolated cancellation, restart, publication, race checks and the routine/rejected outcome gates |
 | [`README.md`](README.md) | This page |
