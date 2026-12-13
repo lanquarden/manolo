@@ -26,7 +26,10 @@ import { OWNER_WORKSPACE_LIMITS, OWNER_WORKSPACE_PREFIX, OWNER_WORKSPACE_VERSION
 import { boundedPromptEvidence } from './prompt-evidence-view.mjs';
 import { refusalFacts, refusalRuleSupported } from './refusals.mjs';
 import { EXECUTION_HISTORY_ISSUES } from './execution-health.mjs';
-import { EXECUTION_HEALTH_VIEW_SCHEMA, HEALTH_VIEW_HISTORY_ISSUES, MAX_HEALTH_TIMESTAMP } from './execution-health-view.mjs';
+import {
+  EXECUTION_HEALTH_VIEW_SCHEMA, HEALTH_VIEW_HISTORY_ISSUES, HEALTH_VIEW_HOLD_CODES,
+  HEALTH_VIEW_PERMITTED_ACTIONS, MAX_HEALTH_TIMESTAMP,
+} from './execution-health-view.mjs';
 import {
   STREAM_HEARTBEAT_MS, STREAM_ROTATE_MS, WORKSPACE_EVENTS_PATH, mintEpoch,
 } from './workspace-events-contract.mjs';
@@ -656,11 +659,30 @@ function taskWaitingView(waiting) {
   }
   return retryAt === undefined ? undefined : { reason: 'retry', retryAt };
 }
+const HOLD_CODE_SET = new Set(HEALTH_VIEW_HOLD_CODES);
+const PERMITTED_ACTION_SET = new Set(HEALTH_VIEW_PERMITTED_ACTIONS);
+const HOLD_FAILURE_CLASS = /^[a-z][a-z0-9_]{0,39}$/;
+function relayTaskHold(hold) {
+  if (!isObject(hold) || !HOLD_CODE_SET.has(hold.code)) return undefined;
+  if (typeof hold.failureClass !== 'string' || !HOLD_FAILURE_CLASS.test(hold.failureClass)) return undefined;
+  if (!Number.isSafeInteger(hold.attempts) || hold.attempts < 0) return undefined;
+  const at = clipText(hold.at, 40);
+  if (at === undefined || Number.isNaN(Date.parse(at))) return undefined;
+  const reason = clipText(hold.reason, MAX_TASK_NOTE);
+  if (reason === undefined) return undefined;
+  return { code: hold.code, reason, at, failureClass: hold.failureClass, attempts: hold.attempts };
+}
+function relayPermittedActions(raw, hold) {
+  if (!hold || !Array.isArray(raw)) return undefined;
+  const actions = [...new Set(raw.filter(action => typeof action === 'string' && PERMITTED_ACTION_SET.has(action)))];
+  return actions.length > 0 ? actions : undefined;
+}
 // One Task row: the fields the workspace renders, and nothing a template would have to guard.
 function taskRowView(row, detail = false) {
   if (!isObject(row) || !isTaskId(row.id) || typeof row.title !== 'string' ||
       !TASK_STATUSES.includes(row.status) || typeof row.createdAt !== 'string') return;
   const inboxItem = taskItemView(row.inboxItem);
+  const hold = relayTaskHold(row.hold);
   const summary = {
     id: row.id, title: row.title.slice(0, MAX_TASK_TITLE), status: row.status, scheduled: row.scheduled === true,
     notBefore: clipText(row.notBefore, 40) ?? null, createdAt: row.createdAt.slice(0, 40),
@@ -673,6 +695,7 @@ function taskRowView(row, detail = false) {
     ...(row.handoff && typeof row.handoff === 'object' && { handoff: row.handoff }),
     ...(row.finish && typeof row.finish === 'object' && { finish: row.finish }),
     ...(typeof row.blocked === 'string' && { blocked: row.blocked.slice(0, MAX_TASK_NOTE) }),
+    ...(hold !== undefined && { hold }),
     ...(row.requiresPullRequest === true && { requiresPullRequest: true }),
     ...(typeof row.originTurnId === 'string' && { originTurnId: row.originTurnId.slice(0, 128) }),
     ...(typeof row.outcome === 'string' && { outcome: row.outcome.slice(0, MAX_TASK_SUMMARY) }),
@@ -706,8 +729,10 @@ function taskRowView(row, detail = false) {
     ? { ...summary.blueprint, catalogRevision: requested } : summary.blueprint;
   const items = Array.isArray(row.items) ? row.items.slice(0, MAX_TASK_ITEMS).map(taskItemView).filter(Boolean) : [];
   const activeItem = taskItemView(row.activeItem);
+  const permittedActions = relayPermittedActions(row.permittedActions, hold);
   return {
     ...summary,
+    ...(permittedActions !== undefined && { permittedActions }),
     ...(blueprint && { blueprint }),
     input: clipText(row.input, MAX_TASK_INPUT) ?? '',
     items,
@@ -831,8 +856,27 @@ const healthEntry = value => (healthCount(value, { positive: true }) ? value : u
 const healthHistory = value => (value === 'complete' || value === 'incomplete' ? value : undefined);
 function relayExecutionHealth(raw) {
   if (!isObject(raw) || raw.schema !== EXECUTION_HEALTH_VIEW_SCHEMA || !HEALTH_VIEW_STATUS.has(raw.status)) return undefined;
+  let hold;
+  if (raw.hold !== undefined) {
+    hold = relayTaskHold(raw.hold);
+    if (hold === undefined) return undefined;
+  }
+  let permittedActions;
+  if (raw.permittedActions !== undefined) {
+    if (!hold || !Array.isArray(raw.permittedActions) || raw.permittedActions.length === 0 ||
+        !raw.permittedActions.every(action => typeof action === 'string' && PERMITTED_ACTION_SET.has(action))) {
+      return undefined;
+    }
+    permittedActions = [...new Set(raw.permittedActions)];
+  }
   // The worker's own projection failure is a state of its own, not a missing field: it says the evidence could not be read.
-  if (raw.status === 'unavailable') return { schema: EXECUTION_HEALTH_VIEW_SCHEMA, status: 'unavailable' };
+  if (raw.status === 'unavailable') {
+    return {
+      schema: EXECUTION_HEALTH_VIEW_SCHEMA, status: 'unavailable',
+      ...(hold !== undefined && { hold }),
+      ...(permittedActions !== undefined && { permittedActions }),
+    };
+  }
   const { history, repetition, timing } = raw;
   if (!isObject(history) || typeof history.complete !== 'boolean' || typeof history.truncated !== 'boolean' ||
       typeof history.foreignEntries !== 'boolean' || !Array.isArray(history.issues)) return undefined;
@@ -915,6 +959,8 @@ function relayExecutionHealth(raw) {
       turn: { open: turn.open, backstop: turn.backstop, ...turnRow },
       findings, findingTotal, hungToolMs,
     },
+    ...(hold !== undefined && { hold }),
+    ...(permittedActions !== undefined && { permittedActions }),
   };
 }
 
@@ -1200,7 +1246,12 @@ async function workerApi(agent, path, { method = 'GET', body, maxBytes = 256 * 1
   try {
     result = JSON.parse((await readBounded(response, maxBytes, AbortSignal.timeout(timeout))).toString('utf8'));
   } catch { throw fail(503); }
-  if (!response.ok) throw fail(response.status >= 400 && response.status < 500 ? response.status : 503);
+  if (!response.ok) {
+    const status = response.status >= 400 && response.status < 500 ? response.status : 503;
+    const code = status === 409 && typeof result?.code === 'string' && /^[a-z0-9_]{1,40}$/.test(result.code)
+      ? result.code : undefined;
+    throw fail(status, code ? { error: 'Request rejected', code } : undefined);
+  }
   return result;
 }
 
@@ -1796,6 +1847,16 @@ async function web(req, res, path, search = '') {
       return respond(res, 200, await workerApi(owner.agent, `/v1/tasks/${taskCancel[1]}/cancel`, {
         method: 'POST', owner: owner.name, maxBytes: 131_072, timeout: 8000,
       }));
+    }
+    const taskReleaseHold = /^\/api\/tasks\/([0-9a-f]{32})\/release-hold$/.exec(path);
+    if (req.method === 'POST' && taskReleaseHold) {
+      if (!workSessionsEnabled(owner.agent)) throw fail(404);
+      const released = await workerApi(owner.agent, `/v1/tasks/${taskReleaseHold[1]}/release-hold`, {
+        method: 'POST', owner: owner.name, maxBytes: 131_072, timeout: 8000,
+      });
+      const projected = taskRowView(released);
+      if (!projected) throw fail(503);
+      return respond(res, 200, projected);
     }
     const taskRespond = /^\/api\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/respond$/.exec(path);
     if (req.method === 'POST' && taskRespond) {

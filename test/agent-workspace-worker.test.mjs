@@ -118,6 +118,10 @@ const fullRow = () => ({
   parentTaskId: id(), parentTaskTitle: 'T'.repeat(200), isOrchestrator: true, childCount: 6, activeChildCount: 3,
   // The waiting note (#99), whole as well: the reason, both counts and the horizon it also carries.
   waiting: { reason: 'capacity', used: 2, limit: 4, retryAt: new Date(T0).toISOString() },
+  hold: {
+    code: 'repeated_refusal_hold', reason: 'H'.repeat(900), at: new Date(T0).toISOString(),
+    failureClass: 'provider_refusal', attempts: 3,
+  },
 });
 
 // The contract is the shared declaration, so it is asserted directly: one version, a reserved prefix, a derived

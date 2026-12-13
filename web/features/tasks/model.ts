@@ -42,6 +42,24 @@ export type TaskProfile = { id: string; model: string; thinkingLevel?: string };
 // is a read of its own, made only while the item is on screen (`features/inbox/inbox-body.tsx`).
 export type TaskInboxSummary = { id: string; kind: string; title: string; status: string };
 
+export const TASK_HOLD_CODES = [
+  "repeated_refusal_hold",
+  "unexpected_stop_hold",
+  "context_overflow_hold",
+] as const;
+export type TaskHoldCode = (typeof TASK_HOLD_CODES)[number];
+
+export const TASK_PERMITTED_ACTIONS = ["release_hold", "cancel"] as const;
+export type TaskPermittedAction = (typeof TASK_PERMITTED_ACTIONS)[number];
+
+export type TaskHold = {
+  code: TaskHoldCode;
+  reason: string;
+  at?: string;
+  failureClass?: string;
+  attempts?: number;
+};
+
 export type TaskSummary = {
   id: string;
   title: string;
@@ -58,6 +76,7 @@ export type TaskSummary = {
   // The newest progress note, as a list row carries it. A detail replaces this field with the full note array.
   progress?: string;
   blocked?: string;
+  hold?: TaskHold;
   inboxItem?: TaskInboxSummary;
   abortPending?: boolean;
   stopConfirmedAt?: string;
@@ -119,6 +138,7 @@ export type TaskDetail = Omit<TaskSummary, "progress"> & {
   items: TaskItem[];
   activeItem?: TaskItem;
   progress: ProgressNote[];
+  permittedActions?: TaskPermittedAction[];
   live?: Live;
 };
 
@@ -194,6 +214,8 @@ export function parseTask(raw: unknown): TaskSummary | undefined {
       ? raw.activeChildCount
       : undefined;
   const waiting = parseWaiting(raw.waiting);
+  const parsedHold = status === "waiting" ? parseTaskHold(raw.hold) : { ok: true as const, value: undefined };
+  const hold = parsedHold.ok ? parsedHold.value : undefined;
   return {
     id,
     title: nonEmptyText(raw.title)?.trim() ? (raw.title as string) : "Untitled task",
@@ -209,6 +231,7 @@ export function parseTask(raw: unknown): TaskSummary | undefined {
     failure: historicalText(raw.failure),
     progress: historicalText(raw.progress),
     blocked: nonEmptyText(raw.blocked),
+    ...(hold && { hold }),
     inboxItem,
     abortPending: raw.abortPending === true,
     stopConfirmedAt: historicalText(raw.stopConfirmedAt),
@@ -300,6 +323,10 @@ export function parseTaskDetail(payload: unknown): { task: TaskDetail; transcrip
       )
     : [];
   const live = base.status === "running" ? parseTaskLive(payload.live) : undefined;
+  const parsedActions = parsePermittedActions((payload.task as Record<string, unknown>).permittedActions);
+  const permittedActions = base.status === "waiting" && base.hold && parsedActions.ok
+    ? parsedActions.value
+    : undefined;
   // The list's newest-note string is replaced by the full note array; `taskMetaLines` reads either shape safely.
   return {
     task: {
@@ -310,6 +337,7 @@ export function parseTaskDetail(payload: unknown): { task: TaskDetail; transcrip
       items,
       activeItem,
       progress,
+      ...(permittedActions && permittedActions.length > 0 && { permittedActions }),
       ...(live && { live }),
     },
     transcript,
@@ -441,10 +469,58 @@ export type ExecutionHealth =
         findingTotal: number;
         hungToolMs: number;
       };
+      hold?: TaskHold;
+      permittedActions?: TaskPermittedAction[];
     };
 
 const isCount = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+function parseTaskHold(raw: unknown): { ok: true; value: TaskHold | undefined } | { ok: false } {
+  if (raw === undefined) return { ok: true, value: undefined };
+  if (!isObject(raw)) return { ok: false };
+  const code =
+    typeof raw.code === "string" && (TASK_HOLD_CODES as readonly string[]).includes(raw.code)
+      ? (raw.code as TaskHoldCode)
+      : undefined;
+  const reason = nonEmptyText(raw.reason);
+  if (!code || !reason) return { ok: false };
+  if (raw.at !== undefined && (typeof raw.at !== "string" || Number.isNaN(Date.parse(raw.at)))) {
+    return { ok: false };
+  }
+  if (raw.failureClass !== undefined && typeof raw.failureClass !== "string") {
+    return { ok: false };
+  }
+  if (raw.attempts !== undefined && !isCount(raw.attempts)) {
+    return { ok: false };
+  }
+  const at = typeof raw.at === "string" && raw.at.length > 0 ? raw.at : undefined;
+  const failureClass = typeof raw.failureClass === "string" && raw.failureClass.length > 0 ? raw.failureClass : undefined;
+  const attempts = raw.attempts !== undefined ? (raw.attempts as number) : undefined;
+  return {
+    ok: true,
+    value: {
+      code,
+      reason,
+      ...(at !== undefined && { at }),
+      ...(failureClass !== undefined && { failureClass }),
+      ...(attempts !== undefined && { attempts }),
+    },
+  };
+}
+
+function parsePermittedActions(raw: unknown): { ok: true; value: TaskPermittedAction[] | undefined } | { ok: false } {
+  if (raw === undefined) return { ok: true, value: undefined };
+  if (!Array.isArray(raw) || raw.length > TASK_PERMITTED_ACTIONS.length) return { ok: false };
+  const seen = new Set<TaskPermittedAction>();
+  for (const item of raw) {
+    if (typeof item !== "string" || !(TASK_PERMITTED_ACTIONS as readonly string[]).includes(item)) {
+      return { ok: false };
+    }
+    seen.add(item as TaskPermittedAction);
+  }
+  return { ok: true, value: [...seen] };
+}
 
 const WAITING_REASONS: readonly TaskWaitingReason[] = ["capacity", "profile", "retry"];
 const WAITING_PROFILE = /^[a-z][a-z0-9-]{0,31}$/;
@@ -632,6 +708,10 @@ function parseExecutionHealth(raw: unknown): ExecutionHealth | undefined {
       [inferenceRow.requests, inferenceRow.known, inferenceRow.unknown, inferenceRow.totalMs, inferenceRow.slowRequests,
         inferenceRow.thresholdMs, toolsRow.completed, toolsRow.known, toolsRow.unknown, toolsRow.totalMs,
         toolsRow.wallMs, toolsRow.overlapMs].some((value) => value === undefined)) return undefined;
+  const parsedHold = parseTaskHold(raw.hold);
+  const parsedActions = parsePermittedActions(raw.permittedActions);
+  if (!parsedHold.ok || !parsedActions.ok) return undefined;
+  if (!parsedHold.value && parsedActions.value && parsedActions.value.length > 0) return undefined;
   return {
     status, ...(observedAt !== undefined && { observedAt }), entries, operations,
     ...(firstEntryId !== undefined && { firstEntryId }),
@@ -658,6 +738,8 @@ function parseExecutionHealth(raw: unknown): ExecutionHealth | undefined {
       },
       findings, findingTotal, hungToolMs,
     },
+    ...(parsedHold.value !== undefined && { hold: parsedHold.value }),
+    ...(parsedHold.value !== undefined && parsedActions.value !== undefined && { permittedActions: parsedActions.value }),
   };
 }
 
@@ -809,8 +891,14 @@ function ownerItem(
   return task.inboxItem?.status === "open" ? task.inboxItem : undefined;
 }
 
+export function holdCodeLabel(code: TaskHoldCode): string {
+  if (code === "repeated_refusal_hold") return "Repeated provider refusal";
+  if (code === "unexpected_stop_hold") return "Unexpected stop";
+  return "Context overflow";
+}
+
 export function taskState(
-  task: Pick<TaskSummary, "status" | "scheduled" | "blocked" | "inboxItem"> & { activeItem?: TaskItem }
+  task: Pick<TaskSummary, "status" | "scheduled" | "blocked" | "hold" | "inboxItem"> & { activeItem?: TaskItem }
 ): TaskStateInfo {
   if (task.status === "queued") {
     return { label: task.scheduled ? "Scheduled" : "Queued", status: "queued", blocked: false };
@@ -819,6 +907,7 @@ export function taskState(
     return { label: "Running", status: "running", blocked: Boolean(task.blocked) };
   }
   if (task.status === "waiting") {
+    if (task.hold) return { label: "Held", status: "waiting", blocked: false };
     return { label: ownerItem(task) ? "Waiting for input" : "Waiting", status: "waiting", blocked: false };
   }
   return { label: TASK_STATUS_LABEL[task.status] ?? "Unknown", status: task.status, blocked: false };
@@ -830,6 +919,7 @@ export type TaskActivitySource =
   | "outcome"
   | "failure"
   | "cancellation"
+  | "hold"
   | "blocker"
   | "owner"
   | "schedule"
@@ -882,6 +972,14 @@ export function taskQuickActivity(task: TaskMetaTask): TaskActivity {
       return { source: "cancellation", label: "Cancellation", text: `Worker stopped ${formatTime(task.stopConfirmedAt)}` };
     }
     return { source: "cancellation", label: "Cancellation", text: "Cancelled before dispatch" };
+  }
+  if (task.status === "waiting" && task.hold) {
+    const classPart = task.hold.failureClass ? ` (${task.hold.failureClass})` : "";
+    return {
+      source: "hold",
+      label: `Held${classPart}`,
+      text: task.hold.reason,
+    };
   }
   // A recoverable blocker is not a failed Task: the row still says Running, and the reason is what it needs.
   if (task.blocked) return { source: "blocker", label: "Blocker", text: task.blocked };
@@ -1243,7 +1341,11 @@ export function sameTaskRow(left: TaskSummary, right: TaskSummary): boolean {
     left.profile?.id === right.profile?.id && left.profile?.model === right.profile?.model &&
     left.profile?.thinkingLevel === right.profile?.thinkingLevel &&
     left.outcome === right.outcome && left.failure === right.failure && left.progress === right.progress &&
-    left.blocked === right.blocked && left.abortPending === right.abortPending &&
+    left.blocked === right.blocked &&
+    left.hold?.code === right.hold?.code && left.hold?.reason === right.hold?.reason &&
+    left.hold?.at === right.hold?.at && left.hold?.failureClass === right.hold?.failureClass &&
+    left.hold?.attempts === right.hold?.attempts &&
+    left.abortPending === right.abortPending &&
     left.stopConfirmedAt === right.stopConfirmedAt &&
     left.inboxItem?.id === right.inboxItem?.id && left.inboxItem?.kind === right.inboxItem?.kind &&
     left.inboxItem?.title === right.inboxItem?.title && left.inboxItem?.status === right.inboxItem?.status &&
@@ -1348,6 +1450,16 @@ export function taskFactLines(task: TaskMetaTask, { revisions = false }: { revis
   // with the other facts, on both the Tasks and the Activity view and in the detail, and costs no read.
   const waiting = taskWaitingLine(task);
   if (waiting) lines.push(waiting);
+  if (task.status === "waiting" && task.hold) {
+    const details = [holdCodeLabel(task.hold.code)];
+    if (task.hold.failureClass) details.push(`class ${task.hold.failureClass}`);
+    if (task.hold.attempts !== undefined) details.push(`${task.hold.attempts} attempts`);
+    lines.push(`Hold: ${details.join(" · ")}`);
+    if (task.hold.at) {
+      const heldAt = formatTime(task.hold.at);
+      if (heldAt) lines.push(`Held ${heldAt}`);
+    }
+  }
   if (task.scheduled && task.notBefore) lines.push(`Scheduled for ${formatTime(task.notBefore)}`);
   if (task.createdAt) {
     const created = formatTime(task.createdAt);
@@ -1377,6 +1489,9 @@ export function taskMetaLines(task: TaskMetaTask, { status = true }: { status?: 
   if (waiting) lines.push(waiting);
   if (task.scheduled && task.notBefore) lines.push(`Scheduled for ${formatTime(task.notBefore)}`);
   if (task.blocked) lines.push(`Blocked: ${task.blocked}`);
+  if (task.status === "waiting" && task.hold) {
+    lines.push(`Hold: ${holdCodeLabel(task.hold.code)} — ${task.hold.reason}`);
+  }
   if (typeof task.progress === "string" && task.progress) lines.push(`Latest: ${task.progress}`);
   const waitingFor = task.status === "waiting" ? ownerItem(task) : undefined;
   if (waitingFor) {

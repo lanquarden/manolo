@@ -5,10 +5,12 @@ import {
   AssistantEntry, configure, defineDoc, defineDocFamily, defineExtension, defineSignal, defineTool, hook, LiveDoc, ToolResultEntry, ToolTask,
 } from '@earendil-works/pi-durable';
 import { getSupportedThinkingLevels } from '@earendil-works/pi-ai';
+import { estimateMessageTokens } from '@earendil-works/pi-ai/utils/estimate';
 import { GITHUB_OPERATING_POLICY, githubRepository, validatePullRequestEvidence } from './github-policy.mjs';
 import { normaliseInboxBody, redactInboxBody } from './inbox-body.mjs';
 import { readTaskWorkspaceImage } from './inbox-image-file.mjs';
-import { submissionIdentity, FAILURE_CODES, REVIEW_VERDICTS } from './task-store.mjs';
+import { submissionIdentity, FAILURE_CODES, HOLD_CODES, PERMITTED_HOLD_ACTIONS, REVIEW_VERDICTS } from './task-store.mjs';
+import { ContextCutBaseline, ContextCutEntry } from './conversation-context-extension.mjs';
 import { classifyGenerationFailure, cooldownUntil, coolsProfile } from './model-retry.mjs';
 import {
   MAX_PENDING_STEERS, MAX_STEER_TEXT, STEER_PRIORITIES, defaultDedupeKey, normaliseSteerText, steerContent, steeredText, taskSteerEntry,
@@ -37,6 +39,15 @@ const MAX_NOTE = 500;
 const MAX_RESULT = 2500;
 const MAX_TRANSCRIPT = 16_000;
 const MAX_CONTINUATIONS = 5;
+// Bounded recovery limits (#96): at most 1 safe context recovery on 1st context_overflow, 1 bounded recovery attempt
+// on 1st unexpected stop, and 2 bounded retries on consecutive identical provider_refusal before entering a durable hold.
+export const MAX_CONTEXT_RECOVERIES = 1;
+export const MAX_UNEXPECTED_STOP_RETRIES = 1;
+export const MAX_REFUSAL_RETRIES = 2;
+const HOLD_RELEASE_TEXT = 'The owner released the hold on this Task. Continue this Task in the same execution; call the finish tool when the work is complete and verified.';
+const REFUSAL_RETRY_TEXT = 'The previous model request was refused by the provider content or safety policy. Adjust your approach without repeating the refused content; if the Task needs owner input or cannot proceed, use post_inbox or finish and explain.';
+const UNEXPECTED_STOP_TEXT = 'The previous attempt stopped unexpectedly before completing. Inspect the workspace and Task state, continue without repeating already-committed side effects, and call finish when complete and verified.';
+const OVERFLOW_RECOVERY_TEXT = 'The previous model request exceeded the model context window. Older history was safely trimmed while keeping your Task instructions and goal. Continue concisely without repeating large outputs, and call finish when complete and verified.';
 const TASK_SHELL_GUIDANCE = SHELL_GUIDANCE;
 // A Task these tools no longer steer, ask or report for. It is the ledger's terminal set, read here only to refuse early:
 // the ledger itself is the authority that refuses a write to a terminal row.
@@ -198,6 +209,76 @@ function supersededSubmissions(execution, row) {
   if (!kept || execution.executionId === undefined || kept.executionId !== execution.executionId) return [];
   if (row?.execution_id !== execution.executionId) return [];
   return Array.isArray(kept.submissions) ? kept.submissions.filter(value => submissionIdentity(value) !== undefined) : [];
+}
+
+const MANOLO_MARKER_TEXT = /\[manolo [a-z][a-z0-9_]{0,39}: [^\]]*\]/g;
+// Normalize provider refusal text before hashing into a streak signature so Manolo's own markers and whitespace
+// jitter never split identical consecutive refusals into distinct counts, and raw provider text stays out of state.
+function normalizeRefusalSignature(raw) {
+  const cleaned = String(raw ?? '')
+    .replace(MANOLO_MARKER_TEXT, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+  return createHash('sha256').update(cleaned).digest('hex');
+}
+
+// Compute a safe `head` cut over a Task conversation's committed context view without discarding system instructions.
+// Selects a boundary (a `pi.assistant` or clean `pi.user` entry) that sheds at least half of non-system tokens (or the
+// newest boundary that sheds any non-system entry), collecting all dropped system messages in order for the head marker.
+function planSafeTaskContextCut(view) {
+  const entries = view?.entries ?? [];
+  const contributions = view?.contributions ?? [];
+  if (entries.length < 2) return undefined;
+  const start = view.head === undefined ? 0 : 1;
+  const pendingCalls = new Set();
+  const candidates = [];
+  const costs = contributions.map(messages => messages.reduce(
+    (sum, message) => (message.role === 'system' ? sum : sum + estimateMessageTokens(message)), 0,
+  ));
+  let totalTokens = 0;
+  for (const cost of costs) totalTokens += cost;
+
+  let droppedTokens = 0;
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index];
+    if (index > start && entry.id > (view.head?.head ?? 0) &&
+        (entry.kind === 'pi.assistant' || (entry.kind === 'pi.user' && pendingCalls.size === 0)) &&
+        droppedTokens > 0) {
+      candidates.push({ index, id: entry.id, droppedTokens });
+    }
+    droppedTokens += costs[index] ?? 0;
+    for (const message of contributions[index] ?? []) {
+      if (message.role === 'assistant') {
+        for (const block of message.content ?? []) {
+          if (block.type === 'toolCall' && typeof block.id === 'string') pendingCalls.add(block.id);
+        }
+      } else if (message.role === 'toolResult' && typeof message.toolCallId === 'string') {
+        pendingCalls.delete(message.toolCallId);
+      }
+    }
+  }
+  if (candidates.length === 0) return undefined;
+  const chosen = candidates.find(candidate => candidate.droppedTokens >= totalTokens * 0.5) ?? candidates.at(-1);
+  const carrier = [];
+  const seen = new Set();
+  let droppedOriginalGoal = false;
+  for (let position = 0; position < chosen.index; position += 1) {
+    if (entries[position]?.kind === 'pi.user') droppedOriginalGoal = true;
+    for (const message of contributions[position] ?? []) {
+      if (message.role !== 'system' || seen.has(message)) continue;
+      seen.add(message);
+      carrier.push(message);
+    }
+  }
+  return {
+    head: chosen.id,
+    index: chosen.index,
+    carrier,
+    droppedOriginalGoal,
+    before: totalTokens,
+    after: Math.max(0, totalTokens - chosen.droppedTokens),
+  };
 }
 
 // The binding every authorized execution read shares (#104): the transcript, its health projection, the prompt evidence and
@@ -2080,6 +2161,266 @@ export function installTasks(registry, {
     }, context);
   }
 
+  // Check whether any successful non-error tool result committed after `baselineEntryId` (material progress since last failure).
+  async function progressSince(conversationId, baselineEntryId = 0) {
+    if (!conversationId) return { latestEntryId: baselineEntryId ?? 0, progressed: false };
+    try {
+      const conversation = await harness.conversation(conversationId, context);
+      if (!conversation) return { latestEntryId: baselineEntryId ?? 0, progressed: false };
+      const page = await conversation.entries({ order: 'descending' }, 50, undefined, context);
+      const latestEntryId = page.items[0]?.id ?? baselineEntryId ?? 0;
+      const progressed = page.items.some(entry =>
+        entry.id > (baselineEntryId ?? 0) &&
+        entry.kind === 'pi.tool-result' &&
+        Array.isArray(entry.model) &&
+        entry.model.some(msg => msg?.role === 'toolResult' && msg.isError === false));
+      return { latestEntryId, progressed };
+    } catch {
+      return { latestEntryId: baselineEntryId ?? 0, progressed: false };
+    }
+  }
+
+  // Enter a durable hold (#96): persist the hold record on TaskExecution, release the #99 slot in the ledger, and never
+  // silently retry. Only an explicit owner releaseHold or cancel leaves this state.
+  async function enterHold({ taskId, executionId, submissionId, code, reason, failureClass, attempts, updateExecution }) {
+    const at = new Date(now()).toISOString();
+    const holdReason = boundedPlain(redact(reason), MAX_NOTE);
+    const committed = await harness.commit(async tx => {
+      const record = await tx.doc(TaskExecution, taskId, null);
+      if (!isLiveOwner(record, executionId, submissionId) || record.finishAccepted) return false;
+      record.state = 'held';
+      record.hold = { code, reason: holdReason, at, failureClass, attempts };
+      record.lastFailureClass = failureClass;
+      delete record.pendingRecovery;
+      if (typeof updateExecution === 'function') updateExecution(record);
+      if (record.conversationId) {
+        const run = await tx.doc(TaskRun, record.conversationId, null);
+        if (run.executionId === executionId && run.state !== 'cancelled') run.state = 'held';
+      }
+      return true;
+    }, context).catch(() => false);
+    if (!committed) return false;
+    try {
+      store.hold({
+        taskId, executionId, submissionId, code, reason: holdReason, failureClass, attempts,
+        key: idempotency('hold', taskId, executionId, submissionId, code), now: now(),
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function applyRecoveryState(record, recovery) {
+    if (!recovery) return;
+    if (recovery.kind === 'unexpected_stop') {
+      record.unexpectedStops = recovery.count;
+      record.lastFailureClass = 'unexpected_stop';
+      delete record.refusalStreak;
+    } else if (recovery.kind === 'context_overflow') {
+      record.contextRecoveries = recovery.count;
+      record.lastFailureClass = 'context_overflow';
+      delete record.refusalStreak;
+    } else if (recovery.kind === 'provider_refusal') {
+      record.refusalStreak = { signature: recovery.signature, count: recovery.count };
+      record.lastFailureClass = 'provider_refusal';
+    }
+  }
+
+  // Admit one bounded recovery turn inside the existing bound conversation. When `cutPlan` is supplied (1st
+  // context_overflow of the active hold epoch), commits the durable `ContextCutEntry` head marker once admission opens
+  // so older turns are shed while system instructions and the Task's goal remain intact. Durable counters only advance
+  // inside the admitting commit itself — never inside a deferred `pendingRecovery` park.
+  async function admitBoundedRecovery({
+    taskId, executionId, expectedSubmissionId, content, cutPlan, recovery, latestEntryId,
+  }) {
+    const before = await harness.snapshot(TaskExecution, taskId, context);
+    if (!isLiveOwner(before, executionId, expectedSubmissionId) || before.finishAccepted || !before.conversationId) {
+      return undefined;
+    }
+    const conversation = await harness.conversation(before.conversationId, context);
+    if (!conversation) return undefined;
+
+    const parkPending = async () => {
+      await harness.commit(async tx => {
+        const record = await tx.doc(TaskExecution, taskId, null);
+        if (!isLiveOwner(record, executionId, expectedSubmissionId) || record.finishAccepted) return;
+        record.pendingRecovery = {
+          content,
+          ...(recovery !== undefined && { recovery }),
+          ...(cutPlan?.head !== undefined && { cutPlan }),
+          ...(latestEntryId !== undefined && { baselineEntryId: latestEntryId }),
+        };
+      }, context).catch(() => {});
+    };
+
+    const authorised = store.beginAdmission({ taskId, executionId, now: now() });
+    if (!authorised.allowed) {
+      if (authorised.reason === 'capacity') {
+        // Capacity was lowered mid-run: park recovery spec (without mutating counters) and withdraw submission so
+        // dueIntents resumes it once a #99 slot opens.
+        await parkPending();
+        store.reclaimResubmit({ taskId, executionId, expectedSubmissionId, now: now() });
+        return { outcome: 'deferred' };
+      }
+      return undefined;
+    }
+
+    // Apply the safe context cut once admission is authorized and before admitting the trimmed recovery prompt.
+    if (cutPlan?.head !== undefined) {
+      try {
+        await harness.commit(async tx => {
+          const record = await tx.doc(TaskExecution, taskId, null);
+          if (!isLiveOwner(record, executionId, expectedSubmissionId) || record.finishAccepted) return false;
+          if ((record.contextRecoveries ?? 0) >= MAX_CONTEXT_RECOVERIES) return false;
+          const holdEpoch = Number(record.holdEpoch ?? 0);
+          const head = await tx.latestHeadMarker(before.conversationId);
+          if (head?.head === cutPlan.head || (head?.data?.taskRecovery === true && Number(head?.data?.holdEpoch ?? 0) === holdEpoch)) {
+            return false;
+          }
+          await tx.appendEntry(ContextCutEntry, before.conversationId, {
+            head: cutPlan.head,
+            model: cutPlan.carrier,
+            data: { cut: true, taskRecovery: true, holdEpoch, head: cutPlan.head, before: cutPlan.before, estimate: cutPlan.after },
+          });
+          await tx.appendEntry(ContextCutBaseline, before.conversationId, { model: [] });
+          return true;
+        }, context);
+      } catch {
+        await parkPending();
+        store.reclaimResubmit({ taskId, executionId, expectedSubmissionId: undefined, now: now() });
+        return { outcome: 'deferred' };
+      }
+    }
+
+    const nextSeq = (before.recoverySeq ?? 0) + 1;
+    const requestId = `task-${taskId}-${executionId}-recovery-${nextSeq}`;
+    let placed;
+    try {
+      placed = await harness.commit(async tx => {
+        const execution = await tx.doc(TaskExecution, taskId, null);
+        if (!isLiveOwner(execution, executionId, expectedSubmissionId) || execution.finishAccepted) return undefined;
+        if ((execution.recoverySeq ?? 0) + 1 !== nextSeq) return undefined;
+        const run = await tx.doc(TaskRun, before.conversationId, null);
+        if (run.yielded !== undefined || run.state === 'cancelled') return undefined;
+        if (!store.admissionTarget({ taskId, executionId }).allowed) return undefined;
+        const steers = composeSteers(taskId, requestId);
+        const id = await conversation.admit(tx, {
+          type: 'input', content: steeredText(content, steers), requestId, whenBusy: 'reject',
+        });
+        await configure(tx, before.conversationId, { compaction: null });
+        supersededSubmission(execution, execution.submissionId);
+        execution.submissionId = id;
+        execution.run = (execution.run ?? 1) + 1;
+        execution.recoverySeq = nextSeq;
+        execution.state = 'running';
+        if (latestEntryId !== undefined) execution.recoveryBaselineEntryId = latestEntryId;
+        delete execution.pendingRecovery;
+        applyRecoveryState(execution, recovery);
+        Object.assign(run, { taskId, executionId, state: 'running' });
+        delete run.yielded;
+        delete run.itemId;
+        return { submissionId: id };
+      }, context);
+    } catch {
+      releaseSteers(taskId, requestId);
+      if (store.admissionTarget({ taskId, executionId }).allowed) {
+        await parkPending();
+        store.reclaimResubmit({ taskId, executionId, expectedSubmissionId: undefined, now: now() });
+        return { outcome: 'deferred' };
+      }
+      return undefined;
+    }
+    if (!placed) {
+      releaseSteers(taskId, requestId);
+      const after = await harness.snapshot(TaskExecution, taskId, context).catch(() => undefined);
+      if (after && isLiveOwner(after, executionId, expectedSubmissionId) && !after.finishAccepted &&
+          store.admissionTarget({ taskId, executionId }).allowed) {
+        await parkPending();
+        store.reclaimResubmit({ taskId, executionId, expectedSubmissionId: undefined, now: now() });
+        return { outcome: 'deferred' };
+      }
+      return undefined;
+    }
+    store.recordAdmission({ taskId, executionId, submissionId: placed.submissionId, now: now() });
+    claimSteers(taskId, placed.submissionId, requestId);
+    return { outcome: 'admitted', submissionId: placed.submissionId };
+  }
+
+  // Resume an explicitly released held Task (`hold_epoch` > `record.holdEpoch`),
+  // resetting the bounded recovery counters for the new attempt while preserving conversation history and receipts.
+  async function resumeHeldExecution(task, executionId, existing) {
+    const taskId = task.id;
+    const holdEpoch = Number(task.hold_epoch ?? 0);
+    if (!existing?.conversationId || existing.executionId !== executionId) return undefined;
+    if (holdEpoch <= Number(existing.holdEpoch ?? 0)) return 'refused';
+    const conversation = await harness.conversation(existing.conversationId, context);
+    if (!conversation) return 'retry';
+    const authorised = store.beginAdmission({ taskId, executionId, now: now() });
+    if (!authorised.allowed) {
+      if (authorised.reason === 'cancelled') return 'cancelled';
+      if (authorised.reason === 'finished') return 'finished';
+      if (authorised.reason === 'capacity') return 'retry';
+      return 'refused';
+    }
+    const requestId = `task-${taskId}-${executionId}-release-${holdEpoch}`;
+    let placed;
+    try {
+      placed = await harness.commit(async tx => {
+        const record = await tx.doc(TaskExecution, taskId, null);
+        if (record.executionId !== executionId || record.state === 'cancelled') return { refused: 'task_cancelled' };
+        if (Number(record.holdEpoch ?? 0) >= holdEpoch) {
+          if (holdEpoch > 0 && Number(record.holdEpoch ?? 0) === holdEpoch && record.state === 'running' && record.submissionId) {
+            return { submissionId: record.submissionId };
+          }
+          return { refused: 'not_held_release' };
+        }
+        const run = await tx.doc(TaskRun, existing.conversationId, null);
+        if (run.yielded !== undefined) return { refused: 'not_current' };
+        const target = store.admissionTarget({ taskId, executionId });
+        if (!target.allowed) return { refused: target.reason === 'cancelled' ? 'task_cancelled' : 'not_current' };
+        const steers = composeSteers(taskId, requestId);
+        const admitted = await conversation.admit(tx, {
+          type: 'input', requestId, whenBusy: 'reject',
+          content: steeredText(HOLD_RELEASE_TEXT, steers),
+        });
+        await configure(tx, existing.conversationId, { compaction: null });
+        supersededSubmission(record, record.submissionId);
+        record.submissionId = admitted;
+        record.run = (record.run ?? 1) + 1;
+        record.state = 'running';
+        record.holdEpoch = holdEpoch;
+        record.contextRecoveries = 0;
+        record.unexpectedStops = 0;
+        delete record.refusalStreak;
+        delete record.lastFailureClass;
+        delete record.hold;
+        delete record.pendingRecovery;
+        delete record.recoveryBaselineEntryId;
+        Object.assign(run, { taskId, executionId, state: 'running' });
+        delete run.yielded;
+        delete run.itemId;
+        return { submissionId: admitted };
+      }, context);
+    } catch (error) {
+      releaseSteers(taskId, requestId);
+      throw error;
+    }
+    if (placed?.refused) {
+      releaseSteers(taskId, requestId);
+      if (placed.refused === 'task_cancelled') return 'cancelled';
+      return 'refused';
+    }
+    if (!placed?.submissionId) {
+      releaseSteers(taskId, requestId);
+      return 'retry';
+    }
+    store.recordAdmission({ taskId, executionId, submissionId: placed.submissionId, clearBlock: true, now: now() });
+    claimSteers(taskId, placed.submissionId, requestId);
+    watch(taskId, executionId, placed.submissionId);
+    return 'admitted';
+  }
+
   // The corrective is the only instruction a bare final earns, so it has to name every legal move the Task actually has.
   // The ledger's own answer here is the pinned snapshot: an Orchestrator whose remaining work is a child's outcome cannot
   // finish while that child runs, so it is told about the yield too. Every other Task keeps the finish-only text.
@@ -2369,9 +2710,97 @@ export function installTasks(registry, {
           // The classifier reads the provider's own sentence in memory (`raw`), before the clip that shapes the text a
           // reader sees: a terminal phrase past the clip (`... quota exceeded`) would otherwise classify as `unknown`
           // while the run was a quota exhaustion. Only the enum and the redacted, clipped sentence are persisted.
-          const raw = settled.reason === 'model_error' && typeof settled.detail === 'string' ? settled.detail : '';
-          const kind = classifyGenerationFailure(raw).kind;
+          const isModelError = settled.reason === 'model_error';
+          const raw = isModelError && typeof settled.detail === 'string' ? settled.detail : '';
           const detail = raw ? boundedPlain(redact(raw), MAX_RESULT - 24) : '';
+          const userDetail = detail
+            ? boundedPlain(detail.replace(MANOLO_MARKER_TEXT, ' ').replace(/\s+/g, ' ').trim(), MAX_RESULT - 48)
+            : '';
+          const isUnexpectedStop = !isModelError || !raw.trim() || raw.trim() === 'The model stream ended without a terminal event.';
+          if (isUnexpectedStop) {
+            const stopReason = typeof settled.reason === 'string' && settled.reason ? settled.reason : 'unexpected_stop';
+            const stopCount = (execution.unexpectedStops ?? 0) + 1;
+            const stopDetail = detail || `The Task execution stopped unexpectedly (${stopReason}).`;
+            if (stopCount <= MAX_UNEXPECTED_STOP_RETRIES) {
+              const { latestEntryId } = await progressSince(execution.conversationId, execution.recoveryBaselineEntryId);
+              const next = await admitBoundedRecovery({
+                taskId, executionId, expectedSubmissionId: current, content: UNEXPECTED_STOP_TEXT, latestEntryId,
+                recovery: { kind: 'unexpected_stop', count: stopCount },
+              }).catch(() => undefined);
+              if (next?.outcome === 'admitted') {
+                watch(taskId, executionId, next.submissionId);
+                return;
+              }
+              if (next?.outcome === 'deferred') return;
+            }
+            await enterHold({
+              taskId, executionId, submissionId: current, code: HOLD_CODES.unexpectedStop,
+              reason: stopDetail, failureClass: 'unexpected_stop', attempts: stopCount,
+              updateExecution(record) { record.unexpectedStops = stopCount; delete record.refusalStreak; },
+            });
+            return;
+          }
+
+          const kind = classifyGenerationFailure(raw).kind;
+
+          if (kind === 'context_overflow') {
+            const used = execution.contextRecoveries ?? 0;
+            if (used < MAX_CONTEXT_RECOVERIES) {
+              const conv = execution.conversationId ? await harness.conversation(execution.conversationId, context) : undefined;
+              const view = conv ? await conv.context(context).catch(() => undefined) : undefined;
+              const cutPlan = view ? planSafeTaskContextCut(view) : undefined;
+              const row = store.task(taskId);
+              const goalPrefix = row && (cutPlan?.droppedOriginalGoal || !execution.conversationId)
+                ? `${executionText({ title: boundedPlain(redact(row.title), MAX_TITLE), input: boundedPlain(redact(row.input), MAX_TASK) })}\n\n`
+                : '';
+              const { latestEntryId } = await progressSince(execution.conversationId, execution.recoveryBaselineEntryId);
+              const next = await admitBoundedRecovery({
+                taskId, executionId, expectedSubmissionId: current,
+                content: `${goalPrefix}${OVERFLOW_RECOVERY_TEXT}`,
+                cutPlan, latestEntryId,
+                recovery: { kind: 'context_overflow', count: used + 1 },
+              }).catch(() => undefined);
+              if (next?.outcome === 'admitted') {
+                watch(taskId, executionId, next.submissionId);
+                return;
+              }
+              if (next?.outcome === 'deferred') return;
+            }
+            await enterHold({
+              taskId, executionId, submissionId: current, code: HOLD_CODES.contextOverflow,
+              reason: userDetail ? `Context overflow persisted after safe recovery: ${userDetail}` : 'Context overflow persisted after safe recovery.',
+              failureClass: 'context_overflow', attempts: used + 1,
+              updateExecution(record) { record.lastFailureClass = 'context_overflow'; delete record.refusalStreak; },
+            });
+            return;
+          }
+
+          if (kind === 'provider_refusal') {
+            const { latestEntryId, progressed } = await progressSince(execution.conversationId, execution.recoveryBaselineEntryId);
+            const signature = normalizeRefusalSignature(raw);
+            const prevCount = !progressed && execution.refusalStreak?.signature === signature
+              ? execution.refusalStreak.count : 0;
+            const count = prevCount + 1;
+            if (count <= MAX_REFUSAL_RETRIES) {
+              const next = await admitBoundedRecovery({
+                taskId, executionId, expectedSubmissionId: current, content: REFUSAL_RETRY_TEXT, latestEntryId,
+                recovery: { kind: 'provider_refusal', signature, count },
+              }).catch(() => undefined);
+              if (next?.outcome === 'admitted') {
+                watch(taskId, executionId, next.submissionId);
+                return;
+              }
+              if (next?.outcome === 'deferred') return;
+            }
+            await enterHold({
+              taskId, executionId, submissionId: current, code: HOLD_CODES.repeatedRefusal,
+              reason: userDetail ? `Provider refused repeatedly: ${userDetail}` : 'Provider refused this request repeatedly.',
+              failureClass: 'provider_refusal', attempts: count,
+              updateExecution(record) { record.refusalStreak = { signature, count }; },
+            });
+            return;
+          }
+
           // The category is the classifier's own kind (`quota_exhausted`, `capacity_cooldown`, `transient`, `permanent`,
           // `unknown`), recorded beside the provider's sentence so a failure can be counted without reading it. Two of
           // those kinds are also an *admission* fact: a confirmed exhausted allowance and a provider-named cooldown mean
@@ -2709,7 +3138,12 @@ export function installTasks(registry, {
     // The taskId appears only while this Task has restarted: the initial requestId is the one Pi may already hold, and a
     // restart is a genuinely new submission because Pi answered that the first was never placed.
     const restarted = (task.attempts ?? 0) > 0;
-    const requestId = restarted ? `task-${task.id}-${executionId}-restart-${task.attempts}` : `task-${task.id}-${executionId}`;
+    const holdEpoch = Number(task.hold_epoch ?? 0);
+    const requestId = restarted
+      ? `task-${task.id}-${executionId}-restart-${task.attempts}`
+      : holdEpoch > 0
+        ? `task-${task.id}-${executionId}-release-${holdEpoch}`
+        : `task-${task.id}-${executionId}`;
     // The admission is authorised by the ledger and by nothing else, in the same read that opens its window. A cancellation
     // that committed before this is refused here however stale the dispatch is, and the identity of the submission this
     // replaces is cleared first, so the fence refuses every report for the whole window (design §4 T6, §11 D1). Pi's own
@@ -2755,6 +3189,7 @@ export function installTasks(registry, {
       if (execution.executionId !== executionId) delete execution.evidenceSubmissions;
       Object.assign(execution, {
         taskId: task.id, executionId, conversationId, submissionId: admitted, state: 'running', run: 1,
+        holdEpoch: Number(task.hold_epoch ?? 0),
         title: boundedPlain(redact(task.title), MAX_TITLE), input: text,
         finishRequired: task.finish_required === 1,
         ...(task.review_snapshot && { review: JSON.parse(task.review_snapshot) }),
@@ -3147,6 +3582,44 @@ export function installTasks(registry, {
         store.block({ taskId, executionId, reason: continued.message ?? 'The Task execution is blocked; restore its workspace.', withdraw: true, now: now() });
         return { outcome: 'blocked' };
       }
+      if (current?.executionId === executionId && Number(target.task.hold_epoch ?? 0) > Number(current.holdEpoch ?? 0)) {
+        const outcome = await resumeHeldExecution(target.task, executionId, current);
+        if (outcome) return { outcome };
+      }
+      if (current?.state === 'held') {
+        if (current.hold && current.submissionId) {
+          try {
+            const held = store.hold({
+              taskId, executionId, submissionId: current.submissionId,
+              code: current.hold.code, reason: current.hold.reason,
+              failureClass: current.hold.failureClass, attempts: current.hold.attempts,
+              key: idempotency('hold', taskId, executionId, current.submissionId, current.hold.code), now: now(),
+            });
+            if (held) return { outcome: 'held' };
+          } catch {
+            // Do not silently resume a held Task when hold_epoch did not advance.
+          }
+        }
+        store.deferIntent({ taskId, executionId, ms: START_BACKOFF_MS, now: now() });
+        return { outcome: 'refused' };
+      }
+      if (current?.pendingRecovery !== undefined && current.conversationId) {
+        const next = await admitBoundedRecovery({
+          taskId, executionId, expectedSubmissionId: current.submissionId,
+          content: current.pendingRecovery.content,
+          recovery: current.pendingRecovery.recovery,
+          cutPlan: current.pendingRecovery.cutPlan,
+          latestEntryId: current.pendingRecovery.baselineEntryId,
+        }).catch(() => undefined);
+        if (next?.outcome === 'admitted') {
+          watch(taskId, executionId, next.submissionId);
+          return { outcome: 'admitted' };
+        }
+        if (next?.outcome !== 'deferred') {
+          store.deferIntent({ taskId, executionId, ms: START_BACKOFF_MS, now: now() });
+        }
+        return { outcome: 'retry' };
+      }
       if (task.execution_kind === 'resume' && task.resume_item_id) return { outcome: await deliverResume(task, executionId) };
       // The execution exists and its submission does too: the ledger lost the stamp, not the child. Reattach instead of
       // admitting a second submission for the same execution. A start that reserved steer rows and died before its claim
@@ -3203,6 +3676,18 @@ export function installTasks(registry, {
         reason: record.blockedReason ?? record.blockIntent?.message ?? 'The Task workspace is unavailable.',
       });
       return { outcome: blocked ? 'blocked' : 'retry' };
+    }
+    if (record?.state === 'held' && record.hold && Number(task.hold_epoch ?? 0) === Number(record.holdEpoch ?? 0)) {
+      try {
+        store.hold({
+          taskId, executionId, submissionId, code: record.hold.code, reason: record.hold.reason,
+          failureClass: record.hold.failureClass, attempts: record.hold.attempts,
+          key: idempotency('hold', taskId, executionId, submissionId, record.hold.code), now: now(),
+        });
+        return { outcome: 'held' };
+      } catch {
+        return { outcome: 'retry' };
+      }
     }
     // The execution may have admitted a submission after the ledger's stamp was lost. Pi's own record is what it holds, so
     // the ledger is reconciled to it - the run belongs to the execution record (design §8).
@@ -3365,7 +3850,8 @@ export function installTasks(registry, {
     // at all, and the health projection beside the transcript must not be computed from it. The evidence read of the same
     // detail names the reason (`not_current`); here there is simply no row to publish, and the health half is `unavailable`
     // rather than a complete-looking history of somebody else's retention.
-    if (!execution || !boundToLedger(execution, store.task(taskId))) {
+    const row = store.task(taskId);
+    if (!execution || !boundToLedger(execution, row)) {
       return { entries: [], truncated: false, health: { schema: EXECUTION_HEALTH_VIEW_SCHEMA, status: 'unavailable' } };
     }
     const conversation = execution.conversationId && await harness.conversation(execution.conversationId, context);
@@ -3381,6 +3867,16 @@ export function installTasks(registry, {
     const retained = page.items.filter(entry => !foreignExecutionEntry(entry, conversation.id));
     const foreignEntries = retained.length !== page.items.length;
     const metrics = await conversationUsage(harness, conversation, models, agent.model, context);
+    const hold = row?.status === 'waiting' && row.hold_code
+      ? {
+          code: row.hold_code,
+          reason: row.hold_reason ?? '',
+          at: row.hold_at ?? row.updated_at,
+          failureClass: row.hold_failure_class ?? 'unknown',
+          attempts: Number.isSafeInteger(row.hold_attempts) ? row.hold_attempts : 0,
+        }
+      : undefined;
+    const permittedActions = hold ? [...PERMITTED_HOLD_ACTIONS] : undefined;
     // #104 adds the health half of this same authorized read. It is a pure projection of the page above - no second store
     // read, no route, no scan on the Task list - and it is strictly this execution's conversation. A projection failure is
     // reported as `unavailable` instead of taking the transcript down: the health detail is advisory, the transcript is not.
@@ -3391,6 +3887,7 @@ export function installTasks(registry, {
         // The same redactor the transcript rows beside it use: the projection's tool names are the one free-form field that
         // crosses, and a secret the transcript hides must not reappear in the health panel.
         redact,
+        ...(hold && { hold, permittedActions }),
       });
     } catch {
       health = { schema: EXECUTION_HEALTH_VIEW_SCHEMA, status: 'unavailable' };

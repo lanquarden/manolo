@@ -83,10 +83,18 @@ export function TaskExecution({
   task,
   shortTranscript,
   visible,
+  canceling = false,
+  releasingHold = false,
+  onCancel,
+  onReleaseHold,
 }: {
   task: TaskDetail;
   shortTranscript: TranscriptEntry[];
   visible: boolean;
+  canceling?: boolean;
+  releasingHold?: boolean;
+  onCancel?: () => void;
+  onReleaseHold?: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const [state, setState] = useState<ExecutionState>({ status: "closed" });
@@ -140,7 +148,7 @@ export function TaskExecution({
       controller.abort();
       clearTimeout(timer);
     };
-  }, [open, running, shown, task.id]);
+  }, [open, running, shown, task.hold?.code, task.id, task.status]);
 
   const liveTools = task.live?.tools ?? [];
   const history = useRetainedHistory(task.id, task.live);
@@ -239,7 +247,15 @@ export function TaskExecution({
         {/* #96/#104: the health half of the same authorized read. It is its own component so the transcript, the prompt
             evidence and this diagnostic can land without one of them rewriting the other. Absent on a worker that predates
             it, and the component states that instead of drawing "no finding". */}
-        {transcript?.health ? <ExecutionHealthPanel health={transcript.health} /> : null}
+        {transcript?.health ? (
+          <ExecutionHealthPanel
+            canceling={canceling}
+            health={transcript.health}
+            onCancel={onCancel}
+            onReleaseHold={onReleaseHold}
+            releasingHold={releasingHold}
+          />
+        ) : null}
         {/* Live activity first: the current round is what is happening now, in the same line the Chat transcript draws. */}
         {activity ? <ActivityLine activity={activity} /> : null}
         {transcript && transcript.entries.length > 0 ? (

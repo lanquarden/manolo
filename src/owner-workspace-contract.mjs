@@ -115,6 +115,8 @@ export const OWNER_WORKSPACE_TASK_ROW_FIELDS = Object.freeze([
   // The waiting note (issue #99): why an eligible Task is not being admitted and what releases it. Optional like the flags
   // above - a working worker with no configured capacity, and every older worker, sends no such field.
   'waiting',
+  // Durable hold (#96): optional summary when a Task is held after bounded recovery exhaustion.
+  'hold',
 ]);
 
 // One frozen declaration, and a fingerprint derived from it: any edit to the shape changes the fingerprint, which is what

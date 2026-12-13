@@ -197,6 +197,8 @@ export function TasksPanel({
   // refusal is read on the Task it was pressed on and on no other one.
   const [cancelPending, setCancelPending] = useState<CancelAttempt | undefined>(undefined);
   const [cancelNotices, setCancelNotices] = useState<Record<string, string>>({});
+  const [releasePending, setReleasePending] = useState<CancelAttempt | undefined>(undefined);
+  const [releaseNotices, setReleaseNotices] = useState<Record<string, string>>({});
 
   // Request ordering: the newest read wins, so a slow page cannot overwrite a newer filter or a background poll.
   const listSeq = useRef(0);
@@ -213,6 +215,8 @@ export function TasksPanel({
   const appendAbort = useRef<AbortController | null>(null);
   const cancelPendingRef = useRef<CancelAttempt | undefined>(undefined);
   const cancelSeq = useRef(0);
+  const releasePendingRef = useRef<CancelAttempt | undefined>(undefined);
+  const releaseSeq = useRef(0);
   // Which transition of the query on screen this pane is on. A cursor is a position in one answer to one query, so it is
   // only offered - and an append only issued - while the pages holding it were read for this transition. Without it,
   // A -> B -> A with both first pages still in flight hands back the cursor A had before B, and its append outranks the
@@ -799,7 +803,7 @@ export function TasksPanel({
     // The Task that pressed it, and one press at a time for that Task: a second press while its own POST is in flight is
     // not a second attempt.
     const id = selectedIdRef.current;
-    if (!id || cancelPendingRef.current?.taskId === id) return;
+    if (!id || cancelPendingRef.current?.taskId === id || releasePendingRef.current?.taskId === id) return;
     const attempt: CancelAttempt = { taskId: id, attempt: ++cancelSeq.current };
     cancelPendingRef.current = attempt;
     setCancelPending(attempt);
@@ -807,6 +811,12 @@ export function TasksPanel({
     // before the answer arrives, and a receipt is not a fact about the Task they are reading.
     const note = (message: string) => {
       setCancelNotices((current) => (current[id] === message ? current : { ...current, [id]: message }));
+      setReleaseNotices((current) => {
+        if (!(id in current)) return current;
+        const next = { ...current };
+        delete next[id];
+        return next;
+      });
     };
     try {
       const tombstone = await workspaceRequest<{ abortPending?: boolean }>(
@@ -835,6 +845,43 @@ export function TasksPanel({
       if (cancelPendingRef.current === attempt) {
         cancelPendingRef.current = undefined;
         setCancelPending(undefined);
+      }
+    }
+  }, [loadTasks]);
+
+  const releaseHoldTask = useCallback(async () => {
+    const id = selectedIdRef.current;
+    if (!id || releasePendingRef.current?.taskId === id || cancelPendingRef.current?.taskId === id) return;
+    const attempt: CancelAttempt = { taskId: id, attempt: ++releaseSeq.current };
+    releasePendingRef.current = attempt;
+    setReleasePending(attempt);
+    const note = (message: string) => {
+      setReleaseNotices((current) => (current[id] === message ? current : { ...current, [id]: message }));
+      setCancelNotices((current) => {
+        if (!(id in current)) return current;
+        const next = { ...current };
+        delete next[id];
+        return next;
+      });
+    };
+    try {
+      await workspaceRequest<unknown>(
+        `${TASKS_PATH}/${encodeURIComponent(id)}/release-hold`,
+        { method: "POST", body: {} }
+      );
+      note("Hold released. Task is queued for admission.");
+      setDetail((current) =>
+        current && current.id === id
+          ? { ...current, status: "queued", hold: undefined, permittedActions: undefined }
+          : current
+      );
+      void loadTasks();
+    } catch (error) {
+      note(`${failure(error)} Use “Refresh” to check the current state.`);
+    } finally {
+      if (releasePendingRef.current === attempt) {
+        releasePendingRef.current = undefined;
+        setReleasePending(undefined);
       }
     }
   }, [loadTasks]);
@@ -886,9 +933,13 @@ export function TasksPanel({
   // that names the Task, never from "the detail this pane shows": the owner can move while a POST is in flight, and the
   // detail they moved to is not waiting on anything.
   const canceling = selectedId !== undefined && cancelPending?.taskId === selectedId;
+  const releasingHold = selectedId !== undefined && releasePending?.taskId === selectedId;
   const cancelStatus = canceling
     ? "Cancelling…"
     : (selectedId !== undefined ? cancelNotices[selectedId] : undefined) ?? "";
+  const releaseStatus = releasingHold
+    ? "Releasing hold…"
+    : (selectedId !== undefined ? releaseNotices[selectedId] : undefined) ?? "";
   // The append on screen: Load more is "Loading…" only while the append offered for the query and transition now shown is
   // unanswered. An append for a transition that has ended is aborted, so this can never be held by a read nobody wants.
   const appendShown = appendRequest !== undefined && !ended && appendRequest.query === listQuery &&
@@ -1366,6 +1417,9 @@ export function TasksPanel({
                 void cancelTask();
               }}
               onNotice={setDetailStatus}
+              onReleaseHold={() => {
+                void releaseHoldTask();
+              }}
               onSettled={(attempt) => {
                 // The form holds its lock until this resolves: the read that decides whether the item is still open is what
                 // re-enables anything, not the end of the POST. It answers whether that read **landed**, which is what the form
@@ -1375,9 +1429,10 @@ export function TasksPanel({
                 return Promise.resolve(loadTasks({ attempt }));
               }}
               outsideResults={resultsLoaded && !selectedInResults}
-              // A notice belongs to the Task that produced it: this Task's own cancellation attempt, then this detail's own
-              // read and form notices.
-              status={ended ? SIGN_IN_EXPIRED : cancelStatus || detailStatus || detailReadError}
+              releasingHold={releasingHold}
+              // A notice belongs to the Task that produced it: this Task's own cancellation or hold-release attempt, then
+              // this detail's own read and form notices.
+              status={ended ? SIGN_IN_EXPIRED : cancelStatus || releaseStatus || detailStatus || detailReadError}
               task={detailShown}
               transcript={transcriptShown}
               visible={visible}

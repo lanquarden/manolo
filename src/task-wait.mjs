@@ -93,7 +93,7 @@ export function createChildWaits({ db, pendingEvent = () => undefined, publisher
   const scanAfter = db.prepare(`SELECT w.rowid AS rowid, w.*, t.scope AS scope FROM task_child_waits w
     JOIN task_ledger t ON t.id = w.task_id
     WHERE w.state='waiting' AND t.status='waiting' AND t.execution_id = w.execution_id
-      AND t.resume_item_id IS NULL AND t.finish_accepted_at IS NULL
+      AND t.resume_item_id IS NULL AND t.hold_code IS NULL AND t.finish_accepted_at IS NULL
       AND w.rowid > ?
     ORDER BY w.rowid LIMIT ?`);
   const unsavedChildren = db.prepare(`SELECT count(*) AS count FROM task_ledger
@@ -142,7 +142,7 @@ export function createChildWaits({ db, pendingEvent = () => undefined, publisher
     const stamp = new Date(now).toISOString();
     const changed = db.prepare(`UPDATE task_ledger SET status='queued', workflow_wake_seq=?, claim_at=NULL, claim_expires=NULL,
       next_at=0, resume_item_id=NULL, execution_kind='start', updated_at=?
-      WHERE id=? AND status IN ('running','waiting') AND execution_id=? AND resume_item_id IS NULL`)
+      WHERE id=? AND status IN ('running','waiting') AND execution_id=? AND resume_item_id IS NULL AND hold_code IS NULL`)
       .run(seq, stamp, task.id, record.execution_id);
     if (changed.changes !== 1) throw bad(409, 'Task is no longer eligible to wake');
     db.prepare(`UPDATE task_child_waits SET state='woken', wake_seq=?, updated_at=? WHERE task_id=?`)
@@ -216,6 +216,9 @@ export function createChildWaits({ db, pendingEvent = () => undefined, publisher
         }
         if (openInbox.get(taskId)) {
           throw bad(409, 'This Task has an open Inbox item; a child wait cannot wake it');
+        }
+        if (task.hold_code) {
+          throw bad(409, 'This Task is held; a child wait cannot wake it');
         }
         // A `waiting` row that is not this wait's own park belongs to somebody else - a stale armed row, a resume intent -
         // and silence about its origin is never permission to overwrite it.

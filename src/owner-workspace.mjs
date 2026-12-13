@@ -102,6 +102,19 @@ function itemRow(item) {
   };
 }
 
+const HOLD_CODES = new Set(['repeated_refusal_hold', 'unexpected_stop_hold', 'context_overflow_hold']);
+const HOLD_FAILURE_CLASS = /^[a-z][a-z0-9_]{0,39}$/;
+function holdRow(hold) {
+  if (!isObject(hold) || !HOLD_CODES.has(hold.code)) return undefined;
+  if (typeof hold.failureClass !== 'string' || !HOLD_FAILURE_CLASS.test(hold.failureClass)) return undefined;
+  if (!isCount(hold.attempts)) return undefined;
+  const at = clipText(hold.at, LIMITS.timestamp);
+  if (at === undefined || Number.isNaN(Date.parse(at))) return undefined;
+  const reason = clipText(hold.reason, LIMITS.note);
+  if (reason === undefined) return undefined;
+  return { code: hold.code, reason, at, failureClass: hold.failureClass, attempts: hold.attempts };
+}
+
 // One Task row of the browser's list: the fields the workspace renders, bounded, and nothing else. A row that is not a
 // Task this API can describe is dropped rather than half-sent, so a version skew cannot hand a template a value it would
 // dereference.
@@ -146,6 +159,7 @@ export function taskListRow(row) {
     // The one fact that explains a wait: why this eligible row is not being admitted, and what would release it. It is
     // optional like every flag above, so an older worker's row is complete without it.
     ...(() => { const waiting = waitingRow(row.waiting); return waiting === undefined ? {} : { waiting }; })(),
+    ...(() => { const hold = holdRow(row.hold); return hold === undefined ? {} : { hold }; })(),
   };
 }
 

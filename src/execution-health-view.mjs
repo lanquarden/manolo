@@ -1,3 +1,4 @@
+import { MAX_TASK_NOTE } from './view-limits.mjs';
 import {
   REPEAT_FAILURE_THRESHOLD,
   REPEAT_SUCCESS_THRESHOLD,
@@ -39,6 +40,9 @@ export const MAX_HEALTH_TIMESTAMP = 8_640_000_000_000_000;
 // The two codes this view adds to the detector's own history issues. They describe the *read*, not the execution: the
 // workspace asked only for the newest page, or Pi handed back an entry that names a different conversation.
 export const HEALTH_VIEW_HISTORY_ISSUES = Object.freeze(['page-truncated', 'foreign-execution']);
+export const HEALTH_VIEW_HOLD_CODES = Object.freeze(['repeated_refusal_hold', 'unexpected_stop_hold', 'context_overflow_hold']);
+export const HEALTH_VIEW_PERMITTED_ACTIONS = Object.freeze(['release_hold', 'cancel']);
+const FAILURE_CLASS_TOKEN = /^[a-z][a-z0-9_]{0,39}$/;
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -90,12 +94,37 @@ function pendingView(call, redact) {
   };
 }
 
+function holdProjection(raw, redact) {
+  if (!isObject(raw) || !HEALTH_VIEW_HOLD_CODES.includes(raw.code)) return undefined;
+  if (typeof raw.failureClass !== 'string' || !FAILURE_CLASS_TOKEN.test(raw.failureClass)) return undefined;
+  if (typeof raw.at !== 'string' || raw.at.length === 0 || raw.at.length > 40 || Number.isNaN(Date.parse(raw.at))) return undefined;
+  if (!Number.isSafeInteger(raw.attempts) || raw.attempts < 0) return undefined;
+  const rawReason = typeof raw.reason === 'string' ? raw.reason : '';
+  const redacted = redact(rawReason);
+  const text = typeof redacted === 'string' ? redacted : String(redacted ?? '');
+  const reason = text.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, MAX_TASK_NOTE);
+  if (!reason) return undefined;
+  return {
+    code: raw.code,
+    reason,
+    at: raw.at,
+    failureClass: raw.failureClass,
+    attempts: raw.attempts,
+  };
+}
+
+function permittedActionsProjection(raw, hasHold) {
+  if (!hasHold || !Array.isArray(raw)) return undefined;
+  const actions = [...new Set(raw.filter(action => typeof action === 'string' && HEALTH_VIEW_PERMITTED_ACTIONS.includes(action)))];
+  return actions.length > 0 ? actions : undefined;
+}
+
 // `entries` is the detail's own retained page, in any order: the detector orders by Pi's entry IDs. `truncated` says the
 // page did not hold every entry, which makes a streak observed on it a lower bound rather than the execution's whole
 // history. `asOf` is the caller's explicit observation time; without one the pending and open-turn waits stay unknown
 // instead of being measured against a clock this function would have to invent. `redact` is the worker's own secret
 // redactor, applied to the one free-form field that crosses.
-export function executionHealthView({ conversationId, entries, truncated = false, asOf, redact = identity } = {}) {
+export function executionHealthView({ conversationId, entries, truncated = false, asOf, redact = identity, hold, permittedActions } = {}) {
   if (!Number.isSafeInteger(conversationId) || conversationId <= 0) {
     throw new TypeError('an execution health view needs a positive conversation ID');
   }
@@ -133,8 +162,10 @@ export function executionHealthView({ conversationId, entries, truncated = false
     kind: finding.kind,
     thresholdMs: count(finding.thresholdMs),
   }));
+  const normalizedHold = hold === undefined ? undefined : holdProjection(hold, redact);
+  const normalizedActions = permittedActionsProjection(permittedActions, normalizedHold !== undefined);
   const historyIssues = [...new Set([...issues, ...repetition.history.issues])];
-  const attention = repetition.candidates.length > 0 || timing.findings.length > 0;
+  const attention = repetition.candidates.length > 0 || timing.findings.length > 0 || normalizedHold !== undefined;
   const status = repetition.entries === 0
     ? 'unavailable'
     : !repetition.history.complete
@@ -197,5 +228,7 @@ export function executionHealthView({ conversationId, entries, truncated = false
       findingTotal: timing.findings.length,
       hungToolMs: HUNG_TOOL_MS,
     },
+    ...(normalizedHold && { hold: normalizedHold }),
+    ...(normalizedActions && { permittedActions: normalizedActions }),
   };
 }
