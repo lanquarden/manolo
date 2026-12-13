@@ -306,8 +306,8 @@ async function openPod(dir, { maxRunningTasks = 1, holdGate = null, onHoldEntere
       this.localStore = undefined
     },
   }
-  await pod.open()
   track(`pod ${dir}`, () => pod.close(), group)
+  await pod.open()
   return pod
 }
 

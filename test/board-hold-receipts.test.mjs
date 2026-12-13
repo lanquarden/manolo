@@ -639,3 +639,287 @@ test('board-refused, accepted-unverified, hold-epoch-mismatch, unblock-predates-
     assert.ok(res.operatorChoices.some((c) => c.action === 'cancel-obligation'))
   }
 })
+
+test('leaveAdmit on a second handle cannot wipe another handle admitting reservation', async (t) => {
+  const { receipts: handleA, file, operationId } = await store(t)
+  const handleB = openHoldReceipts(file)
+  t.after(() => handleB.close())
+
+  assert.equal(handleA.enterAdmit(operationId), true)
+  assert.equal(handleA.inFlightAdmit(operationId), true)
+  assert.equal(handleB.enterAdmit(operationId), false)
+
+  // Calling leaveAdmit on non-owning handleB must be a no-op.
+  handleB.leaveAdmit(operationId)
+  assert.equal(handleA.inFlightAdmit(operationId), true)
+  assert.equal(handleB.inFlightAdmit(operationId), true)
+  assert.equal(handleB.enterAdmit(operationId), false)
+
+  handleA.leaveAdmit(operationId)
+  assert.equal(handleA.inFlightAdmit(operationId), false)
+  assert.equal(handleB.enterAdmit(operationId), true)
+  handleB.leaveAdmit(operationId)
+})
+
+test('admitAfterRelease handles non-capacity refusal and thrown admit without false admitted:1 or PK lock leak', async (t) => {
+  const { receipts, operationId } = await store(t)
+  const state = { task: boardTask(), events: [] }
+  await reconcileHoldRelease(receipts, operationId, {
+    board: BOARD,
+    readTask: async () => ({ ...state.task }),
+    readEvents: async () => [...state.events],
+    readRelease: async () => releaseRecord(),
+    unblock: async () => {
+      state.task = boardTask({ blocked: null })
+      state.events = [unblockEvent()]
+      return { status: 200 }
+    },
+  })
+
+  const common = {
+    board: BOARD,
+    readTask: async () => ({ ...state.task }),
+    readEvents: async () => [...state.events],
+    readRelease: async () => releaseRecord(),
+    readQueue: async () => ({ status: 'queued', holdCode: null, holdEpoch: HOLD_EPOCH, executionId: EXEC }),
+    isPiRunning: async () => false,
+    hasCapacity: async () => true,
+  }
+
+  // Non-capacity refusal -> rolls back PK lock and reports admitted: 0
+  const refused = await admitAfterRelease(receipts, operationId, {
+    ...common,
+    admit: async () => ({ admitted: false, reason: 'busy' }),
+  })
+  assert.equal(refused.reason, 'admission-refused')
+  assert.equal(refused.admitted, 0)
+  assert.equal(receipts.admitted(operationId), false)
+  assert.ok(refused.operatorChoices.some((c) => c.action === 'verify-prior-execution'))
+
+  // Thrown admit -> keeps PK lock fail-closed and reports admission-outcome-unknown with admitted: 0
+  const thrown = await admitAfterRelease(receipts, operationId, {
+    ...common,
+    admit: async () => { throw new Error('pi connection dropped') },
+  })
+  assert.equal(thrown.reason, 'admission-outcome-unknown')
+  assert.equal(thrown.admitted, 0)
+  assert.equal(receipts.admitted(operationId), true)
+  assert.ok(thrown.operatorChoices.some((c) => c.action === 'verify-prior-execution'))
+
+  // Follow-up admitAfterRelease sees already-admitted (no duplicate execution!)
+  const replay = await admitAfterRelease(receipts, operationId, {
+    ...common,
+    admit: async () => { throw new Error('must not retry after unknown admission outcome') },
+  })
+  assert.equal(replay.reason, 'already-admitted')
+  assert.equal(replay.admitted, 0)
+})
+
+test('stale publishing crash + Board outage omits cancel-obligation from operatorChoices and never exposes unsafe cancel', async (t) => {
+  const { receipts, file, operationId } = await store(t)
+  const token = receipts.claim(operationId)
+  assert.equal(typeof token, 'string')
+  receipts.close()
+
+  const reopened = openHoldReceipts(file)
+  t.after(() => reopened.close())
+  assert.equal(reopened.read(operationId).state, 'publishing')
+
+  const outage = await reconcileHoldRelease(reopened, operationId, {
+    board: BOARD,
+    readTask: async () => { throw new Error('board down') },
+    readEvents: async () => [],
+    readRelease: async () => releaseRecord(),
+    unblock: async () => { throw new Error('must not unblock during outage') },
+  })
+  assert.equal(outage.state, 'publishing')
+  assert.equal(outage.reason, 'board-unreachable')
+  assert.deepEqual(outage.operatorChoices.map((c) => c.action), ['retry-reconcile', 'inspect-board-hold'])
+  assert.equal(outage.operatorChoices.some((c) => c.action === 'cancel-obligation'), false)
+
+  // Every reason evaluated under `publishing` omits `cancel-obligation`.
+  for (const reason of HOLD_REASONS) {
+    const choices = operatorChoicesFor({ state: 'publishing', reason, operationId, holdEpoch: 1, boardEpoch: 1 })
+    assert.equal(choices.some((c) => c.action === 'cancel-obligation'), false, `publishing/${reason} must omit cancel-obligation`)
+  }
+  // When prepared/unresolved exposes cancel-obligation, receipts.cancel(opId) executes without throwing.
+  const { receipts: r2, operationId: op2 } = await store(t)
+  const outagePrepared = await reconcileHoldRelease(r2, op2, {
+    board: BOARD,
+    readTask: async () => { throw new Error('board down') },
+    readEvents: async () => [],
+    readRelease: async () => releaseRecord(),
+    unblock: async () => ({ status: 200 }),
+  })
+  assert.ok(outagePrepared.operatorChoices.some((c) => c.action === 'cancel-obligation'))
+  assert.equal(r2.cancel(op2).state, 'cancelled')
+})
+
+test('concurrent Promise.all reconcileHoldRelease calls settle cleanly without crashing', async (t) => {
+  // Case A: task already unblocked on Board (!task.blocked)
+  {
+    const { receipts, operationId } = await store(t)
+    const [a, b] = await Promise.all([
+      reconcileHoldRelease(receipts, operationId, {
+        board: BOARD,
+        readTask: async () => boardTask({ blocked: null }),
+        readEvents: async () => [unblockEvent()],
+        readRelease: async () => releaseRecord(),
+        unblock: async () => { throw new Error('must not write') },
+      }),
+      reconcileHoldRelease(receipts, operationId, {
+        board: BOARD,
+        readTask: async () => boardTask({ blocked: null }),
+        readEvents: async () => [unblockEvent()],
+        readRelease: async () => releaseRecord(),
+        unblock: async () => { throw new Error('must not write') },
+      }),
+    ])
+    assert.equal(a.state, 'published')
+    assert.equal(b.state, 'published')
+    assert.deepEqual([a.reason, b.reason].sort(), ['proved-by-read', 'settled'])
+  }
+
+  // Case B: task.blocked intact -> one unblocks, the other sees publish-in-flight or settled
+  {
+    const { receipts, operationId } = await store(t)
+    const state = { task: boardTask(), events: [], unblocks: 0 }
+    let releaseUnblock
+    const gate = new Promise((resolve) => { releaseUnblock = resolve })
+    const p1 = reconcileHoldRelease(receipts, operationId, {
+      board: BOARD,
+      readTask: async () => ({ ...state.task }),
+      readEvents: async () => [...state.events],
+      readRelease: async () => releaseRecord(),
+      unblock: async () => {
+        await gate
+        state.unblocks += 1
+        state.task = boardTask({ blocked: null })
+        state.events = [unblockEvent()]
+        return { status: 200 }
+      },
+    })
+    const p2 = reconcileHoldRelease(receipts, operationId, {
+      board: BOARD,
+      readTask: async () => ({ ...state.task }),
+      readEvents: async () => [...state.events],
+      readRelease: async () => releaseRecord(),
+      unblock: async () => {
+        state.unblocks += 1
+        return { status: 200 }
+      },
+    })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    releaseUnblock()
+    const [r1, r2] = await Promise.all([p1, p2])
+    assert.equal(state.unblocks, 1)
+    assert.equal(r1.state, 'published')
+    assert.equal(r2.reason, 'publish-in-flight')
+    assert.equal(r2.posted, 0)
+  }
+})
+
+test('persisted store.read().operatorChoices agrees with reconcileHoldRelease().operatorChoices on epoch mismatch', async (t) => {
+  // hold-epoch-mismatch
+  {
+    const { receipts, file, operationId } = await store(t)
+    const res = await reconcileHoldRelease(receipts, operationId, {
+      board: BOARD,
+      readTask: async () => boardTask({ epoch: 4 }),
+      readEvents: async () => [],
+      readRelease: async () => releaseRecord(),
+      unblock: async () => { throw new Error('must not unblock') },
+    })
+    assert.equal(res.reason, 'hold-epoch-mismatch')
+    assert.equal(res.operatorChoices[0].boardEpoch, 4)
+    assert.deepEqual(receipts.read(operationId).operatorChoices, res.operatorChoices)
+
+    receipts.close()
+    const reopened = openHoldReceipts(file)
+    t.after(() => reopened.close())
+    assert.deepEqual(reopened.read(operationId).operatorChoices, res.operatorChoices)
+  }
+
+  // unblock-epoch-mismatch
+  {
+    const { receipts, operationId } = await store(t)
+    const res = await reconcileHoldRelease(receipts, operationId, {
+      board: BOARD,
+      readTask: async () => boardTask({ blocked: null }),
+      readEvents: async () => [unblockEvent({ message: { task: { epoch: 7 } } })],
+      readRelease: async () => releaseRecord(),
+      unblock: async () => { throw new Error('must not unblock') },
+    })
+    assert.equal(res.reason, 'unblock-epoch-mismatch')
+    assert.equal(res.operatorChoices[0].boardEpoch, 7)
+    assert.deepEqual(receipts.read(operationId).operatorChoices, res.operatorChoices)
+  }
+})
+
+test('multi-cycle holds on the same Board task reconcile latest epoch cleanly without false unblock-ambiguous', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'manolo-hold-multicycle-'))
+  const file = join(dir, 'holds.sqlite')
+  const receipts = openHoldReceipts(file)
+  t.after(async () => {
+    receipts.close()
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  // Cycle 1 prepared at t=1000, unblocked at boardEpoch 1, t=2000
+  const op1 = receipts.prepare({
+    board: BOARD, boardTaskId: BOARD_TASK, taskId: TASK, executionId: EXEC,
+    holdEpoch: 1, failureClass: FAILURE_CLASS, releaseActor: RELEASE_ACTOR, releaseReason: RELEASE_REASON,
+    reconciler: RECONCILER, boardEpoch: 1, now: 1000,
+  })
+  const cycle1Event = {
+    type: 'task.unblocked',
+    payload: { id: BOARD_TASK, by: { actor: RECONCILER } },
+    message: { task: { epoch: 1 } },
+    createdAt: new Date(2000).toISOString(),
+  }
+
+  // Cycle 2 prepared at t=5000 on the same Board task at boardEpoch 2, unblocked at t=6000
+  const op2 = receipts.prepare({
+    board: BOARD, boardTaskId: BOARD_TASK, taskId: TASK, executionId: EXEC,
+    holdEpoch: 2, failureClass: FAILURE_CLASS, releaseActor: RELEASE_ACTOR, releaseReason: RELEASE_REASON,
+    reconciler: RECONCILER, boardEpoch: 2, now: 5000,
+  })
+  const cycle2Event = {
+    type: 'task.unblocked',
+    payload: { id: BOARD_TASK, by: { actor: RECONCILER } },
+    message: { task: { epoch: 2 } },
+    createdAt: new Date(6000).toISOString(),
+  }
+
+  const res = await reconcileHoldRelease(receipts, op2.operationId, {
+    board: BOARD,
+    readTask: async () => boardTask({ epoch: 2, blocked: null }),
+    readEvents: async () => [cycle1Event, cycle2Event],
+    readRelease: async () => releaseRecord({ holdEpoch: 2 }),
+    unblock: async () => { throw new Error('must recover by reading') },
+    now: 7000,
+  })
+  assert.equal(res.state, 'published')
+  assert.equal(res.reason, 'proved-by-read')
+  assert.equal(res.posted, 0)
+  assert.notEqual(op1.operationId, op2.operationId)
+
+  // Two unblocks at the SAME bound boardEpoch still fail closed as unblock-ambiguous.
+  const op3 = receipts.prepare({
+    board: BOARD, boardTaskId: BOARD_TASK, taskId: TASK, executionId: EXEC,
+    holdEpoch: 3, failureClass: FAILURE_CLASS, releaseActor: RELEASE_ACTOR, releaseReason: RELEASE_REASON,
+    reconciler: RECONCILER, boardEpoch: 3, now: 8000,
+  })
+  const dupA = { type: 'task.unblocked', payload: { id: BOARD_TASK, by: { actor: RECONCILER } }, message: { task: { epoch: 3 } }, createdAt: new Date(8500).toISOString() }
+  const dupB = { type: 'task.unblocked', payload: { id: BOARD_TASK, by: { actor: RECONCILER } }, message: { task: { epoch: 3 } }, createdAt: new Date(8600).toISOString() }
+  const ambig = await reconcileHoldRelease(receipts, op3.operationId, {
+    board: BOARD,
+    readTask: async () => boardTask({ epoch: 3, blocked: null }),
+    readEvents: async () => [cycle1Event, cycle2Event, dupA, dupB],
+    readRelease: async () => releaseRecord({ holdEpoch: 3 }),
+    unblock: async () => { throw new Error('must not write') },
+    now: 9000,
+  })
+  assert.equal(ambig.state, 'unresolved')
+  assert.equal(ambig.reason, 'unblock-ambiguous')
+})

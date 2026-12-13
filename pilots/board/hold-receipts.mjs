@@ -94,6 +94,8 @@ const CHOICES_BY_REASON = Object.freeze({
   'prior-execution-live': ['verify-prior-execution', 'abort-prior-execution', 'keep-held'],
   'task-not-queued': ['inspect-board-hold', 'cancel-obligation'],
   'admit-before-reconcile': ['retry-reconcile', 'inspect-board-hold', 'keep-held'],
+  'admission-refused': ['verify-prior-execution', 'inspect-board-hold', 'keep-held'],
+  'admission-outcome-unknown': ['verify-prior-execution', 'inspect-board-hold', 'keep-held'],
 })
 
 // Closed reason vocabulary. Notes are fixed templates interpolating only validated integers and closed
@@ -129,6 +131,8 @@ const NOTES = {
   'capacity-full': () => 'local #99 capacity is full; the obligation stays cleanly queued with zero slots leaked and no duplicate unblock',
   'task-not-queued': () => 'the Task ledger is no longer queued at this exact hold epoch and execution identity; nothing was admitted',
   'already-admitted': () => 'this hold-release operation already admitted its one replacement execution; nothing was admitted again',
+  'admission-refused': () => 'local replacement admission was refused without starting an execution; the admission guard was released',
+  'admission-outcome-unknown': () => 'replacement admission ended without a usable outcome, so an execution may already be placed; kept fail-closed until verified',
   admitted: () => 'hold release reconciled on the Board, prior execution inactive, #99 capacity available, and one execution admitted',
 }
 
@@ -213,7 +217,19 @@ export function holdReleaseOperationIdentity({ board, boardTaskId, taskId, execu
  * hold-release outcome, bound to exact `(operationId, holdEpoch, boardEpoch)` with zero untrusted text.
  */
 export function operatorChoicesFor(result) {
-  const actions = CHOICES_BY_REASON[result?.reason]
+  const state = result?.state
+  if (state === 'cancelled' || state === 'superseded') return []
+  let actions
+  if (state === 'publishing') {
+    if (result?.reason === 'board-unreachable') {
+      actions = ['retry-reconcile', 'inspect-board-hold']
+    } else {
+      const base = CHOICES_BY_REASON[result?.reason]
+      actions = base ? base.filter((action) => action !== 'cancel-obligation') : undefined
+    }
+  } else {
+    actions = CHOICES_BY_REASON[result?.reason]
+  }
   if (!actions || actions.length === 0) return []
   const operationId = isSha256Hex(result?.operationId) ? result.operationId : null
   const holdEpoch = isEpoch(result?.holdEpoch) ? result.holdEpoch : null
@@ -255,6 +271,7 @@ export function openHoldReceipts(file) {
     hold_commitment TEXT NOT NULL,
     reconciler TEXT NOT NULL,
     board_epoch INTEGER NOT NULL CHECK (board_epoch >= 1),
+    observed_board_epoch INTEGER,
     state TEXT NOT NULL CHECK (state IN ('prepared','publishing','published','unresolved','superseded','cancelled')),
     reason TEXT,
     note TEXT,
@@ -292,13 +309,13 @@ export function openHoldReceipts(file) {
      hold_commitment,reconciler,board_epoch,state,reason,note,operator_choices,created_at,updated_at)
     VALUES(?,?,?,?,?,?,?,?,?,?,?,'prepared','prepared',?,NULL,?,?)`)
   const addAttempt = db.prepare('INSERT INTO hold_attempts(operation_id,kind,outcome,reason,created_at) VALUES(?,?,?,?,?)')
-  const reserve = db.prepare(`UPDATE ${table} SET state='publishing', reason=NULL, note=NULL, operator_choices=NULL, reserve=?, updated_at=?
+  const reserve = db.prepare(`UPDATE ${table} SET state='publishing', reason=NULL, note=NULL, operator_choices=NULL, observed_board_epoch=NULL, reserve=?, updated_at=?
     WHERE operation_id=? AND state IN ('prepared','unresolved')`)
-  const markUnresolved = db.prepare(`UPDATE ${table} SET state='unresolved', reason=?, note=?, operator_choices=?, updated_at=?
+  const markUnresolved = db.prepare(`UPDATE ${table} SET state='unresolved', reason=?, note=?, operator_choices=?, observed_board_epoch=?, updated_at=?
     WHERE operation_id=? AND state IN ('prepared','unresolved')`)
-  const settleRow = db.prepare(`UPDATE ${table} SET state=?, reason=?, note=?, operator_choices=?, reserve=NULL, updated_at=?
+  const settleRow = db.prepare(`UPDATE ${table} SET state=?, reason=?, note=?, operator_choices=?, observed_board_epoch=?, reserve=NULL, updated_at=?
     WHERE operation_id=? AND reserve IS ?`)
-  const cancelRow = db.prepare(`UPDATE ${table} SET state='cancelled', reason='cancelled', note=?, operator_choices=NULL, reserve=NULL, updated_at=?
+  const cancelRow = db.prepare(`UPDATE ${table} SET state='cancelled', reason='cancelled', note=?, operator_choices=NULL, observed_board_epoch=NULL, reserve=NULL, updated_at=?
     WHERE operation_id=? AND state IN ('prepared','unresolved')`)
   const listRows = db.prepare(`SELECT * FROM ${table} ORDER BY created_at, operation_id`)
   const attempts = db.prepare('SELECT kind,outcome,reason,created_at FROM hold_attempts WHERE operation_id=? ORDER BY seq')
@@ -320,21 +337,49 @@ export function openHoldReceipts(file) {
   const ownedAdmitting = new Set()
   let closed = false
 
-  const storedChoicesFor = (reason, operationId, holdEpoch, boardEpoch) => {
-    const structured = operatorChoicesFor({ reason, operationId, holdEpoch, boardEpoch })
+  const storedChoicesFor = (state, reason, operationId, holdEpoch, boardEpoch) => {
+    const structured = operatorChoicesFor({ state, reason, operationId, holdEpoch, boardEpoch })
     return structured.length > 0 ? JSON.stringify(structured.map((choice) => choice.action)) : null
+  }
+
+  const parseStoredActions = (raw) => {
+    if (!raw) return null
+    try {
+      const parsed = JSON.parse(raw)
+      if (!Array.isArray(parsed)) return null
+      return parsed.filter((action) => HOLD_OPERATOR_ACTIONS.includes(action))
+    } catch {
+      return null
+    }
   }
 
   const view = (row) => {
     if (row === undefined) return undefined
-    const choices = row.reason
-      ? operatorChoicesFor({
+    const choiceBoardEpoch = isEpoch(row.observed_board_epoch) ? row.observed_board_epoch : row.board_epoch
+    const persistedActions = parseStoredActions(row.operator_choices)
+    let choices = []
+    if (row.state !== 'cancelled' && row.state !== 'superseded') {
+      if (persistedActions && persistedActions.length > 0) {
+        const filtered = row.state === 'publishing'
+          ? persistedActions.filter((action) => action !== 'cancel-obligation')
+          : persistedActions
+        choices = filtered.map((action) => ({
+          action,
+          label: CHOICE_LABELS[action],
+          operationId: isSha256Hex(row.operation_id) ? row.operation_id : null,
+          holdEpoch: isEpoch(row.hold_epoch) ? row.hold_epoch : null,
+          boardEpoch: isEpoch(choiceBoardEpoch) ? choiceBoardEpoch : null,
+        }))
+      } else if (row.reason) {
+        choices = operatorChoicesFor({
+          state: row.state,
           reason: row.reason,
           operationId: row.operation_id,
           holdEpoch: row.hold_epoch,
-          boardEpoch: row.board_epoch,
+          boardEpoch: choiceBoardEpoch,
         })
-      : []
+      }
+    }
     return {
       operationId: row.operation_id,
       board: row.board,
@@ -347,6 +392,7 @@ export function openHoldReceipts(file) {
       holdCommitment: row.hold_commitment,
       reconciler: row.reconciler,
       boardEpoch: row.board_epoch,
+      ...(isEpoch(row.observed_board_epoch) ? { observedBoardEpoch: row.observed_board_epoch } : {}),
       state: row.state,
       reason: row.reason ?? undefined,
       note: row.note ?? undefined,
@@ -441,10 +487,10 @@ export function openHoldReceipts(file) {
       if (!Object.hasOwn(NOTES, reason)) throw new Error('unknown hold-release reason code')
       if (existing.state !== 'prepared' && existing.state !== 'unresolved') return view(existing)
       if (live.has(operationId)) return view(existing)
-      const effectiveEpoch = epoch ?? existing.board_epoch
+      const effectiveEpoch = isEpoch(epoch) ? epoch : existing.board_epoch
       const note = noteFor(reason, { state: 'unresolved', epoch: effectiveEpoch })
-      const choicesJson = storedChoicesFor(reason, operationId, existing.hold_epoch, effectiveEpoch)
-      markUnresolved.run(reason, note, choicesJson, iso(now), operationId)
+      const choicesJson = storedChoicesFor('unresolved', reason, operationId, existing.hold_epoch, effectiveEpoch)
+      markUnresolved.run(reason, note, choicesJson, effectiveEpoch, iso(now), operationId)
       record(operationId, 'reconcile', 'unresolved', reason, now)
       return view(getOperation.get(operationId))
     },
@@ -468,12 +514,12 @@ export function openHoldReceipts(file) {
       } else if (token !== undefined) {
         throw new Error('a receipt that is not publishing takes no reservation')
       }
-      const effectiveEpoch = epoch ?? existing.board_epoch
+      const effectiveEpoch = isEpoch(epoch) ? epoch : existing.board_epoch
       const note = noteFor(reason, { state, epoch: effectiveEpoch })
       const choicesJson = state === 'unresolved'
-        ? storedChoicesFor(reason, operationId, existing.hold_epoch, effectiveEpoch)
+        ? storedChoicesFor(state, reason, operationId, existing.hold_epoch, effectiveEpoch)
         : null
-      settleRow.run(state, reason, note, choicesJson, iso(now), operationId, existing.reserve ?? null)
+      settleRow.run(state, reason, note, choicesJson, state === 'unresolved' ? effectiveEpoch : null, iso(now), operationId, existing.reserve ?? null)
       live.delete(operationId)
       owned.delete(operationId)
       record(operationId, 'settle', state, reason, now)
@@ -505,21 +551,32 @@ export function openHoldReceipts(file) {
     },
 
     leaveAdmit(operationId) {
-      admitting.delete(operationId)
+      if (!ownedAdmitting.has(operationId)) return
       ownedAdmitting.delete(operationId)
+      admitting.delete(operationId)
     },
 
-    /** Primary-key single-admission guard. Returns true at most once unless explicitly rolled back on capacity-full. */
+    /** Primary-key single-admission guard. Returns true at most once unless explicitly rolled back on definite non-admission. */
     admitOnce(operationId, { taskId, executionId, holdEpoch, now = Date.now() }) {
       const changed = insertAdmission.run(operationId, String(taskId), String(executionId), holdEpoch, iso(now))
       if (changed.changes === 1) record(operationId, 'admit', 'admitted', 'admitted', now)
       return changed.changes === 1
     },
 
-    /** Rolls back `hold_admissions` ONLY on definite non-admission due to #99 capacity-full. */
+    /** Rolls back `hold_admissions` ONLY on definite non-admission (`capacity-full` or explicit refusal). */
+    rollbackAdmission(operationId, { reason = 'capacity-full', outcome = 'deferred', now = Date.now() } = {}) {
+      if (!Object.hasOwn(NOTES, reason)) throw new Error('unknown hold-release reason code')
+      const changed = deleteAdmission.run(operationId)
+      if (changed.changes === 1) record(operationId, 'admit', outcome, reason, now)
+    },
+
     rollbackCapacityDeferral(operationId, { now = Date.now() } = {}) {
       const changed = deleteAdmission.run(operationId)
       if (changed.changes === 1) record(operationId, 'admit', 'deferred', 'capacity-full', now)
+    },
+
+    recordAdmissionAttempt(operationId, { outcome = 'unknown', reason = 'admission-outcome-unknown', now = Date.now() } = {}) {
+      record(operationId, 'admit', outcome, reason, now)
     },
 
     admitted(operationId) {
@@ -561,7 +618,7 @@ const out = (operationId, state, reason, record, extra = {}) => {
     note: noteFor(reason, { state, epoch }),
     posted,
     admitted,
-    operatorChoices: operatorChoicesFor({ reason, operationId, holdEpoch, boardEpoch }),
+    operatorChoices: operatorChoicesFor({ state, reason, operationId, holdEpoch, boardEpoch }),
   }
 }
 
@@ -581,24 +638,38 @@ function releaseMatches(record, release) {
 }
 
 /**
- * The Board's own unblock evidence: exactly one `task.unblocked` for this Board task, by this
- * operation's reconciler, at the Board epoch this receipt binds, and not older than the receipt.
+ * The Board's own unblock evidence: for multi-cycle holds on the same Board task, evaluate events at
+ * the bound `record.boardEpoch` first so prior hold cycles do not cause false `unblock-ambiguous`.
  */
 function unblockEvidence(events, record) {
-  const list = (Array.isArray(events) ? events : [])
+  const all = (Array.isArray(events) ? events : [])
     .filter((event) => event?.type === 'task.unblocked' && String(event?.payload?.id) === String(record.boardTaskId))
-  if (list.length === 0) return { ok: false, reason: 'unblock-unattributed' }
-  if (list.length > 1) return { ok: false, reason: 'unblock-ambiguous' }
-  const event = list[0]
-  if (event.payload?.by?.actor !== record.reconciler) return { ok: false, reason: 'unblock-foreign' }
-  const epoch = event.message?.task?.epoch
-  if (Number(epoch) !== record.boardEpoch) return { ok: false, reason: 'unblock-epoch-mismatch', epoch: Number(epoch) || 0 }
-  const at = Date.parse(event.createdAt)
-  const prepared = Date.parse(record.createdAt)
-  if (!Number.isFinite(at) || !Number.isFinite(prepared) || at < prepared) {
-    return { ok: false, reason: 'unblock-predates-release' }
+  if (all.length === 0) return { ok: false, reason: 'unblock-unattributed' }
+
+  const atBoundEpoch = all.filter((event) => Number(event?.message?.task?.epoch) === record.boardEpoch)
+  if (atBoundEpoch.length > 1) return { ok: false, reason: 'unblock-ambiguous' }
+  if (atBoundEpoch.length === 1) {
+    const event = atBoundEpoch[0]
+    if (event.payload?.by?.actor !== record.reconciler) return { ok: false, reason: 'unblock-foreign' }
+    const at = Date.parse(event.createdAt)
+    const prepared = Date.parse(record.createdAt)
+    if (!Number.isFinite(at) || !Number.isFinite(prepared) || at < prepared) {
+      return { ok: false, reason: 'unblock-predates-release' }
+    }
+    return { ok: true }
   }
-  return { ok: true }
+
+  const prepared = Date.parse(record.createdAt)
+  const recent = all.filter((event) => {
+    const at = Date.parse(event?.createdAt)
+    return Number.isFinite(at) && Number.isFinite(prepared) && at >= prepared
+  })
+  if (recent.length > 1) return { ok: false, reason: 'unblock-ambiguous' }
+  if (recent.length === 1) {
+    const epoch = Number(recent[0]?.message?.task?.epoch) || 0
+    return { ok: false, reason: 'unblock-epoch-mismatch', epoch }
+  }
+  return { ok: false, reason: 'unblock-predates-release' }
 }
 
 /**
@@ -607,116 +678,140 @@ function unblockEvidence(events, record) {
  * durable reservation token, and only to the exact `execution-hold` this receipt names.
  */
 export async function reconcileHoldRelease(store, operationId, { board, readTask, readEvents, readRelease, unblock, now = Date.now() } = {}) {
-  const record = store.read(operationId)
-  if (!record) return out(operationId, 'missing', 'no-operation', null)
+  const recheck = () => {
+    const latest = store.read(operationId)
+    if (!latest) return { done: true, result: out(operationId, 'missing', 'no-operation', null) }
+    if (SETTLED.has(latest.state)) return { done: true, result: out(operationId, latest.state, 'settled', latest) }
+    return { done: false, latest }
+  }
+
+  const initial = recheck()
+  if (initial.done) return initial.result
+  const record = initial.latest
   if (!isText(board) || URL_OR_HOSTPORT.test(board)) return out(operationId, record.state, 'board-identity-missing', record)
   if (board !== record.board) return out(operationId, record.state, 'board-identity-mismatch', record)
-  if (SETTLED.has(record.state)) return out(operationId, record.state, 'settled', record)
 
   let release
   try { release = await readRelease?.() } catch { release = undefined }
-  if (!release) return out(operationId, record.state, 'hold-release-missing', record)
-  if (!releaseMatches(record, release)) return out(operationId, record.state, 'hold-release-mismatch', record)
+  const afterRelease = recheck()
+  if (afterRelease.done) return afterRelease.result
+  const curAfterRelease = afterRelease.latest
+  if (!release) return out(operationId, curAfterRelease.state, 'hold-release-missing', curAfterRelease)
+  if (!releaseMatches(curAfterRelease, release)) return out(operationId, curAfterRelease.state, 'hold-release-mismatch', curAfterRelease)
 
   let task
-  try { task = await readTask?.(record.boardTaskId) } catch { task = undefined }
-  if (!task) {
-    const updated = record.state === 'publishing'
-      ? record
-      : store.recordUnresolved(operationId, { reason: 'board-unreachable', now })
-    return out(operationId, updated?.state ?? record.state, 'board-unreachable', record)
+  try { task = await readTask?.(curAfterRelease.boardTaskId) } catch { task = undefined }
+  const afterTask = recheck()
+  if (afterTask.done) return afterTask.result
+  const current = afterTask.latest
+  if (current.state === 'publishing' && store.inFlight(operationId)) {
+    return out(operationId, 'publishing', 'publish-in-flight', current)
   }
-  if (String(task.id) !== String(record.boardTaskId)) return out(operationId, record.state, 'task-identity-mismatch', record)
+  if (!task) {
+    if (current.state === 'publishing') {
+      return out(operationId, 'publishing', 'board-unreachable', current)
+    }
+    const updated = store.recordUnresolved(operationId, { reason: 'board-unreachable', now })
+    return out(operationId, updated?.state ?? current.state, 'board-unreachable', updated ?? current)
+  }
+  if (String(task.id) !== String(current.boardTaskId)) {
+    return out(operationId, current.state, 'task-identity-mismatch', current)
+  }
 
   if (!task.blocked) {
-    if (record.state === 'publishing' && store.inFlight(operationId)) {
-      return out(operationId, 'publishing', 'publish-in-flight', record)
-    }
     let events
     try { events = await readEvents?.() } catch {
-      const updated = record.state === 'publishing'
-        ? record
-        : store.recordUnresolved(operationId, { reason: 'board-unreachable', now })
-      return out(operationId, updated?.state ?? record.state, 'board-unreachable', record)
+      const onErr = recheck()
+      if (onErr.done) return onErr.result
+      const latestErr = onErr.latest
+      if (latestErr.state === 'publishing' && store.inFlight(operationId)) {
+        return out(operationId, 'publishing', 'publish-in-flight', latestErr)
+      }
+      if (latestErr.state === 'publishing') {
+        return out(operationId, 'publishing', 'board-unreachable', latestErr)
+      }
+      const updated = store.recordUnresolved(operationId, { reason: 'board-unreachable', now })
+      return out(operationId, updated?.state ?? latestErr.state, 'board-unreachable', updated ?? latestErr)
     }
-    const proof = unblockEvidence(events, record)
+    const afterEvents = recheck()
+    if (afterEvents.done) return afterEvents.result
+    const latest = afterEvents.latest
+    if (latest.state === 'publishing' && store.inFlight(operationId)) {
+      return out(operationId, 'publishing', 'publish-in-flight', latest)
+    }
+    const proof = unblockEvidence(events, latest)
     if (!proof.ok) {
-      store.settle(operationId, undefined, { state: 'unresolved', reason: proof.reason, epoch: proof.epoch ?? record.boardEpoch, now })
-      return out(operationId, 'unresolved', proof.reason, record, { epoch: proof.epoch ?? record.boardEpoch, boardEpoch: proof.epoch ?? record.boardEpoch })
+      const effectiveEpoch = isEpoch(proof.epoch) ? proof.epoch : latest.boardEpoch
+      store.settle(operationId, undefined, { state: 'unresolved', reason: proof.reason, epoch: effectiveEpoch, now })
+      return out(operationId, 'unresolved', proof.reason, latest, { epoch: effectiveEpoch, boardEpoch: effectiveEpoch })
     }
     store.settle(operationId, undefined, { state: 'published', reason: 'proved-by-read', now })
-    return out(operationId, 'published', 'proved-by-read', record)
+    return out(operationId, 'published', 'proved-by-read', latest)
   }
 
   let expectedReason
   try {
-    expectedReason = holdReasonFor(record.taskId, record.executionId, record.failureClass)
+    expectedReason = holdReasonFor(current.taskId, current.executionId, current.failureClass)
   } catch {
-    return out(operationId, record.state, 'hold-mismatch', record)
+    return out(operationId, current.state, 'hold-mismatch', current)
   }
   if (task.blocked.kind !== HOLD_KIND || task.blocked.reason !== expectedReason) {
-    if (record.state !== 'publishing' || !store.inFlight(operationId)) {
-      store.settle(operationId, undefined, { state: 'unresolved', reason: 'hold-mismatch', now })
-      return out(operationId, 'unresolved', 'hold-mismatch', record)
-    }
-    return out(operationId, record.state, 'hold-mismatch', record)
+    store.settle(operationId, undefined, { state: 'unresolved', reason: 'hold-mismatch', now })
+    return out(operationId, 'unresolved', 'hold-mismatch', current)
   }
-  if (Number(task.epoch) !== record.boardEpoch) {
+  if (Number(task.epoch) !== current.boardEpoch) {
     const observedEpoch = Number(task.epoch) || 0
-    if (record.state !== 'publishing' || !store.inFlight(operationId)) {
-      store.settle(operationId, undefined, { state: 'unresolved', reason: 'hold-epoch-mismatch', epoch: observedEpoch, now })
-      return out(operationId, 'unresolved', 'hold-epoch-mismatch', record, { epoch: observedEpoch, boardEpoch: observedEpoch || record.boardEpoch })
-    }
-    return out(operationId, record.state, 'hold-epoch-mismatch', record, { epoch: observedEpoch })
+    const effectiveEpoch = isEpoch(observedEpoch) ? observedEpoch : current.boardEpoch
+    store.settle(operationId, undefined, { state: 'unresolved', reason: 'hold-epoch-mismatch', epoch: effectiveEpoch, now })
+    return out(operationId, 'unresolved', 'hold-epoch-mismatch', current, { epoch: observedEpoch, boardEpoch: effectiveEpoch })
   }
 
-  // Stale `publishing` crash recovery when `task.blocked` is still intact: only settle the crash
-  // marker when no live reservation exists in this process, then proceed to re-claim and unblock once.
-  if (record.state === 'publishing') {
-    if (store.inFlight(operationId)) return out(operationId, 'publishing', 'publish-in-flight', record)
-    const current = store.read(operationId)
-    if (current && SETTLED.has(current.state)) return out(operationId, current.state, 'settled', current)
-    if (current?.state === 'publishing') {
-      store.settle(operationId, undefined, { state: 'unresolved', reason: 'unblock-outcome-unknown', now })
-    }
+  // Stale `publishing` crash recovery when `task.blocked` is still intact: settle the crash marker
+  // when no live reservation exists in this process, then proceed to re-claim and unblock once.
+  if (current.state === 'publishing') {
+    store.settle(operationId, undefined, { state: 'unresolved', reason: 'unblock-outcome-unknown', now })
   }
 
   const token = store.claim(operationId, now)
-  if (!token) return out(operationId, store.read(operationId).state, 'publish-in-flight', record)
+  if (!token) {
+    const raced = recheck()
+    if (raced.done) return raced.result
+    return out(operationId, raced.latest.state, 'publish-in-flight', raced.latest)
+  }
 
   let answer
   try {
-    answer = await unblock?.(record)
+    answer = await unblock?.(current)
   } catch {
     store.settle(operationId, token, { state: 'unresolved', reason: 'unblock-outcome-unknown', now })
-    return out(operationId, 'unresolved', 'unblock-outcome-unknown', record, { posted: 1 })
+    return out(operationId, 'unresolved', 'unblock-outcome-unknown', current, { posted: 1 })
   }
   if (!answer || answer.status >= 400) {
     store.settle(operationId, token, { state: 'unresolved', reason: 'board-refused', now })
-    return out(operationId, 'unresolved', 'board-refused', record, { posted: 1 })
+    return out(operationId, 'unresolved', 'board-refused', current, { posted: 1 })
   }
 
   let after
   let events
   try {
-    after = await readTask?.(record.boardTaskId)
+    after = await readTask?.(current.boardTaskId)
     events = await readEvents?.()
   } catch {
     store.settle(operationId, token, { state: 'unresolved', reason: 'accepted-unverified', now })
-    return out(operationId, 'unresolved', 'accepted-unverified', record, { posted: 1 })
+    return out(operationId, 'unresolved', 'accepted-unverified', current, { posted: 1 })
   }
-  const proof = after && !after.blocked && String(after.id) === String(record.boardTaskId)
-    ? unblockEvidence(events, record)
+  const proof = after && !after.blocked && String(after.id) === String(current.boardTaskId)
+    ? unblockEvidence(events, current)
     : { ok: false, reason: 'accepted-unverified' }
   if (!proof.ok) {
     const reason = proof.reason ?? 'accepted-unverified'
-    const epoch = proof.epoch ?? record.boardEpoch
-    store.settle(operationId, token, { state: 'unresolved', reason, epoch, now })
-    return out(operationId, 'unresolved', reason, record, { epoch, boardEpoch: epoch, posted: 1 })
+    const effectiveEpoch = isEpoch(proof.epoch) ? proof.epoch : current.boardEpoch
+    store.settle(operationId, token, { state: 'unresolved', reason, epoch: effectiveEpoch, now })
+    return out(operationId, 'unresolved', reason, current, { epoch: effectiveEpoch, boardEpoch: effectiveEpoch, posted: 1 })
   }
 
   store.settle(operationId, token, { state: 'published', reason: 'proved-by-unblock', now })
-  return out(operationId, 'published', 'proved-by-unblock', record, { posted: 1 })
+  return out(operationId, 'published', 'proved-by-unblock', current, { posted: 1 })
 }
 
 /**
@@ -741,6 +836,7 @@ export async function admitAfterRelease(store, operationId, {
   if (!record) return out(operationId, 'missing', 'no-operation', null)
   if (!isText(board) || URL_OR_HOSTPORT.test(board)) return out(operationId, record.state, 'board-identity-missing', record)
   if (board !== record.board) return out(operationId, record.state, 'board-identity-mismatch', record)
+  if (SETTLED.has(record.state) && record.state !== 'published') return out(operationId, record.state, 'settled', record)
   if (record.state !== 'published') return out(operationId, record.state, 'admit-before-reconcile', record)
   if (store.admitted(operationId)) return out(operationId, record.state, 'already-admitted', record)
   if (!store.enterAdmit(operationId)) return out(operationId, record.state, 'admit-in-flight', record)
@@ -763,7 +859,8 @@ export async function admitAfterRelease(store, operationId, {
     try { events = await readEvents?.() } catch { return out(operationId, record.state, 'board-unreachable', record) }
     const proof = unblockEvidence(events, record)
     if (!proof.ok) {
-      return out(operationId, record.state, proof.reason, record, { epoch: proof.epoch ?? record.boardEpoch })
+      const effectiveEpoch = isEpoch(proof.epoch) ? proof.epoch : record.boardEpoch
+      return out(operationId, record.state, proof.reason, record, { epoch: effectiveEpoch, boardEpoch: effectiveEpoch })
     }
 
     let queue
@@ -805,12 +902,17 @@ export async function admitAfterRelease(store, operationId, {
     try {
       answer = await admit?.(record)
     } catch {
-      // An unknown failure after admitOnce keeps the admission guard so a potential Pi commit cannot duplicate.
-      return out(operationId, record.state, 'admitted', record, { admitted: 1 })
+      // Keep hold_admissions PK row on unknown failure so a potentially committed execution is never duplicated.
+      store.recordAdmissionAttempt(operationId, { outcome: 'unknown', reason: 'admission-outcome-unknown', now })
+      return out(operationId, record.state, 'admission-outcome-unknown', record, { admitted: 0 })
     }
-    if (answer && typeof answer === 'object' && answer.admitted === false && answer.reason === 'capacity-full') {
-      store.rollbackCapacityDeferral(operationId, { now })
-      return out(operationId, record.state, 'capacity-full', record)
+    if (answer && typeof answer === 'object' && answer.admitted === false) {
+      if (answer.reason === 'capacity-full') {
+        store.rollbackAdmission(operationId, { reason: 'capacity-full', outcome: 'deferred', now })
+        return out(operationId, record.state, 'capacity-full', record, { admitted: 0 })
+      }
+      store.rollbackAdmission(operationId, { reason: 'admission-refused', outcome: 'refused', now })
+      return out(operationId, record.state, 'admission-refused', record, { admitted: 0 })
     }
     return out(operationId, record.state, 'admitted', record, { admitted: 1 })
   } finally {
