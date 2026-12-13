@@ -314,6 +314,11 @@ never invoke them. Before running one:
   decision → unblock → resume: one first-wins ledger receipt, at most one unblock by the owner at the bound hold
   epoch, and one resume. A reply, a schema block or an unblock is never consent, and the run asserts that rather
   than assuming it.
+- The `#96`/`#100` shared hold recovery slice is `npm run hold` (real Board, real Task ledger, and real Pi Durable,
+  ~2 s, under `timeout -k 5s 60s`). It proves one Board `execution-hold` with zero local `#99` slots held,
+  owner `releaseHold` → Board unblock → `#99` capacity admission gate, live-Pi fencing after lease expiry, and
+  fail-closed Board outage/conflict recovery exposing closed structured `operatorChoices` instead of silent infinite
+  retries. It is an isolated pilot slice only; no worker runtime path imports it.
 
 Rollback is per boundary and requires no data migration:
 

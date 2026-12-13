@@ -17,7 +17,8 @@
     "admission": "node admission-recovery.mjs",
     "plans": "node plan-pilot.mjs",
     "fairness": "node fairness.mjs",
-    "decision": "timeout -k 5s 60s node decision-recovery.mjs"
+    "decision": "timeout -k 5s 60s node decision-recovery.mjs",
+    "hold": "timeout -k 5s 60s node hold-recovery.mjs"
   },
   "dependencies": {
     "@vercel/board": "0.75.0"
