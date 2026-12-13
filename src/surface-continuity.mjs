@@ -14,6 +14,11 @@ export const MAX_CONTINUITY_SUMMARY_CHARS = 240;
 export const MAX_CONTINUITY_CONTEXT_CHARS = 600;
 export const MAX_CONTINUITY_REFERENCE_CHARS = 160;
 
+// The one reply a turn's person gets when the context that turn was pinned to can no longer be verified. It names no work,
+// no title and no reason: a revocation, a relink, a deletion, an expiry and a replaced row all read the same to the user,
+// because telling them which one happened is itself a disclosure about work they may no longer see.
+export const CONTINUITY_CONTEXT_LOST_TEXT = 'I could not use the earlier context for this message, so I did not act on it. Please send your request again with the details you want me to use.';
+
 const IDENTIFIER = /^[A-Za-z0-9_-]{1,128}$/;
 const WORK_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 const TRANSPORT_CONTINUITY_PRINCIPAL = /^(?:telegram|discord|whatsapp):[A-Za-z0-9_-]{1,128}$/;
@@ -165,12 +170,10 @@ export function formatContinuityContext(resolution) {
     return clipSafe(line, MAX_CONTINUITY_CONTEXT_CHARS);
   }
   if (resolution.status === 'ambiguous') {
-    const candidates = Array.isArray(resolution.candidates) ? resolution.candidates : [];
-    const list = candidates
-      .slice(0, MAX_CANDIDATES)
-      .map(candidate => `${candidate.workKind} "${candidate.title}" [${candidate.workId}]`)
-      .join('; ');
-    const note = `[Continuity ambiguous (context-only; not approval): multiple recent references found (${list}). Ask the user to clarify which one they mean before acting.]`;
+    // The candidate ids and their agent-supplied titles are private work this turn did not resolve, and this banner is
+    // persisted on the job and replayed to the worker on every attempt. So it names none of them, and cannot go stale:
+    // the clarification is the whole instruction, and it says the same thing before and after any correlation moves.
+    const note = '[Continuity ambiguous (context-only; not approval): more than one recent reference may match, and none is named here. Ask the user which one they mean before acting.]';
     return clipSafe(note, MAX_CONTINUITY_CONTEXT_CHARS);
   }
   if (resolution.status === 'unavailable') {

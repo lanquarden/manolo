@@ -14,6 +14,7 @@ import { createDiscordTransport, envelopeFrom } from '../src/discord.mjs';
 import { key, routeKey } from '../src/relay-config.mjs';
 import { openRelayStore } from '../src/relay-store.mjs';
 import {
+  CONTINUITY_CONTEXT_LOST_TEXT,
   CONTINUITY_SURFACES,
   MAX_CONTINUITY_AGE_MS,
   MAX_CONTINUITY_CONTEXT_CHARS,
@@ -373,8 +374,9 @@ test('1. end-to-end Web -> Telegram notify -> relay restart -> intervening DMs -
   await until(() => worker.turns.length === 4, 'ambiguous recent DM delivered');
   assert.equal(worker.turns[3].owner, 'telegram:101');
   assert.match(worker.turns[3].body.text, /Continuity ambiguous \(context-only; not approval\)/);
-  assert.match(worker.turns[3].body.text, /Fix billing webhook/);
-  assert.match(worker.turns[3].body.text, /Rotate CDN cache/);
+  // The clarification names none of the candidates: they are private work this turn did not resolve, and the banner is
+  // persisted on the job and replayed to the worker on every attempt.
+  assert.doesNotMatch(worker.turns[3].body.text, /Fix billing webhook|Rotate CDN cache|task-web-1|task-web-2/);
   // An ambiguous turn resolved nothing, so no work is named back to the user as if it had been.
   await until(() => telegram.sent.length === 6, 'every answer delivered');
   assert.equal(telegram.sent[4].chat_id, '-1001');
@@ -662,11 +664,12 @@ test('4. absent reply metadata: bounded recent resolution when unambiguous, ambi
     assert.equal(ambiguous.candidates.length, 2);
     assert.deepEqual(ambiguous.candidates.map(c => c.workId), ['inbox-b', 'task-a']);
 
+    // The banner names no candidate: the ids and titles are private work this turn did not resolve, and the banner is
+    // persisted on the job and replayed to the worker on every attempt.
     const banner = formatContinuityContext(ambiguous);
     assert.match(banner, /Continuity ambiguous/);
     assert.match(banner, /context-only; not approval/);
-    assert.match(banner, /Review database migration/);
-    assert.match(banner, /Deploy relay canary/);
+    assert.doesNotMatch(banner, /Review database migration|Deploy relay canary|inbox-b|task-a/);
     assert.ok(banner.length <= MAX_CONTINUITY_CONTEXT_CHARS);
   } finally {
     continuity.db.close();
@@ -1297,8 +1300,8 @@ test('12. a resolved DM shows the user which work was referenced, and stops show
   assert.ok(markupReference.length <= MAX_CONTINUITY_REFERENCE_CHARS);
   assert.doesNotMatch(markupAnswer, /Continuity reference|Continuity ambiguous|not approval\].*Here is the fix/s);
 
-  // D) Revocation between the resolved question and the queued answer: the answer is still delivered, exactly as the
-  // agent wrote it, and no longer names the work the person may no longer be shown.
+  // D) Revocation between the resolved question and the queued answer: the answer was produced under context the person
+  // may no longer be shown, so it is withheld and one generic reply goes out that names no work and no reason.
   dm(703, 'Please re-run that check again', markupMessageId);
   await until(() => worker.turns.length === 4, 'revocation turn admitted');
   const revoked = openSurfaceContinuity(join(dir, 'continuity.sqlite'));
@@ -1306,8 +1309,9 @@ test('12. a resolved DM shows the user which work was referenced, and stops show
   assert.equal(revocation.revoked, true);
   revoked.db.close();
   worker.release();
-  await until(() => answers().length === 4, 'answer delivered after revocation');
-  assert.equal(answers()[3].text, 'Here is the fix.', 'a revoked link earns no reference line');
+  await until(() => telegram.sent.filter(message => message.text === CONTINUITY_CONTEXT_LOST_TEXT).length === 1,
+    'withheld answer reported');
+  assert.equal(answers().length, 3, 'the answer produced under revoked context is never delivered');
   assert.equal(telegram.sent.every(message => message.chat_id === '101' || message.chat_id === 101), true);
 });
 
@@ -1551,13 +1555,14 @@ test('15. a relink - even to the same person - invalidates a pinned reference', 
   }
 });
 
-// The two acknowledgement-loss tests share one shape: a submit that the worker accepted but never acknowledged, a
-// correlation that only appears afterwards, and the retry that must not let that correlation change the turn.
-async function acknowledgementLossFixture(t, { tag }) {
+// The three acknowledgement-loss tests share one shape: a submit the worker accepted but never acknowledged, and the
+// retry that must not let anything which happened in between change the turn. `destroyAt` loses the acknowledgement of
+// one admission; `holdAt` holds one so the test can act between the question and the answer.
+async function acknowledgementLossFixture(t, { tag, reply = 'Here is the fix.', destroyAt = 0, holdAt = null }) {
   const dir = await mkdtemp(join(tmpdir(), `manolo-continuity-ack-${tag}-`));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const telegram = await telegramServer(t);
-  const worker = await workerServer(t, { reply: 'Here is the fix.', destroyAt: 0 });
+  const worker = await workerServer(t, { reply, destroyAt, holdAt });
   const env = { PRIMARY_TOKEN: secret(), OWNER_PASSWORD: secret() };
   const config = join(dir, 'relay.json');
   await writeFile(config, JSON.stringify({
@@ -1677,4 +1682,125 @@ test('17. a submit that resolved nothing stays unresolved on retry, even after a
 
   await until(() => answers().length === 1, 'answer delivered');
   assert.equal(answers()[0].text, 'Here is the fix.', 'an initially unresolved turn names nothing');
+});
+
+test('18. a revoked link between submission attempts refuses the retry instead of replaying a spent pin', { timeout: 40_000 }, async t => {
+  const fixture = await acknowledgementLossFixture(t, { tag: 'revoked-retry' });
+  const { telegram, worker, postNotify } = fixture;
+  const lost = () => telegram.sent.filter(message => message.text === CONTINUITY_CONTEXT_LOST_TEXT);
+  const answers = () => telegram.sent.filter(message => message.text.endsWith('Here is the fix.'));
+
+  assert.equal((await postNotify({
+    key: 'notice-a',
+    transport: 'telegram',
+    target: '101',
+    text: 'Task "Fix billing webhook" failed.',
+    correlation: { ownerPrincipal: 'alice', workKind: 'task', workId: 'task-a', title: 'Fix billing webhook' },
+  })).status, 202);
+  await until(() => telegram.sent.length === 1, 'notification delivered');
+  telegram.pushUpdate({
+    update_id: 820,
+    message: {
+      message_id: 820,
+      from: { id: 101, is_bot: false },
+      chat: { id: 101, type: 'private' },
+      text: 'Please re-run that check',
+      reply_to_message: { message_id: telegram.sent[0].message_id },
+    },
+  });
+  await until(() => worker.turns.length === 1, 'first admission recorded');
+  assert.match(worker.turns[0].body.text, /task-a/, 'the first attempt is admitted under the pinned reference');
+
+  // The acknowledgement is lost, and the link is revoked before the retry. The pin still names work this principal may
+  // no longer see, so the retry is refused before the worker ever sees it - and says nothing about what happened.
+  const revoked = openSurfaceContinuity(join(fixture.dir, 'continuity.sqlite'));
+  assert.equal(revoked.revokeIdentityLink({ agent: 'primary', principal: 'telegram:101' }).revoked, true);
+  revoked.db.close();
+  await until(() => lost().length === 1, 'retry refused with the generic reply');
+  assert.equal(worker.turns.length, 1, 'the spent pin is never resubmitted');
+  assert.equal(answers().length, 0, 'no answer is delivered for a turn that was never admitted');
+  assert.doesNotMatch(lost()[0].text, /task-a|Fix billing webhook|revoked|deleted|expired/u);
+});
+
+test('19. an answer that echoes revoked private context is withheld, not delivered without its line', { timeout: 40_000 }, async t => {
+  const privateAnswer = 'Task task-a is fixed: the billing webhook now uses the rotated secret.';
+  const fixture = await acknowledgementLossFixture(t, { tag: 'echo', reply: privateAnswer, holdAt: 0 });
+  const { telegram, worker, postNotify } = fixture;
+
+  assert.equal((await postNotify({
+    key: 'notice-a',
+    transport: 'telegram',
+    target: '101',
+    text: 'Task "Fix billing webhook" failed.',
+    correlation: { ownerPrincipal: 'alice', workKind: 'task', workId: 'task-a', title: 'Fix billing webhook' },
+  })).status, 202);
+  await until(() => telegram.sent.length === 1, 'notification delivered');
+  telegram.pushUpdate({
+    update_id: 830,
+    message: {
+      message_id: 830,
+      from: { id: 101, is_bot: false },
+      chat: { id: 101, type: 'private' },
+      text: 'Please re-run that check',
+      reply_to_message: { message_id: telegram.sent[0].message_id },
+    },
+  });
+  await until(() => worker.turns.length === 1, 'question admitted under the pinned reference');
+  assert.match(worker.turns[0].body.text, /task-a/);
+
+  // The worker holds an answer that repeats the private work id and detail, and the link is revoked before delivery.
+  const revoked = openSurfaceContinuity(join(fixture.dir, 'continuity.sqlite'));
+  assert.equal(revoked.revokeIdentityLink({ agent: 'primary', principal: 'telegram:101' }).revoked, true);
+  revoked.db.close();
+  worker.release();
+  await until(() => telegram.sent.some(message => message.text === CONTINUITY_CONTEXT_LOST_TEXT), 'generic reply delivered');
+  assert.equal(telegram.sent.some(message => message.text.includes('rotated secret')), false,
+    'an answer echoing revoked private context is never delivered');
+});
+
+test('20. an ambiguous clarification names no candidate and is replayed unchanged after a lost acknowledgement', { timeout: 40_000 }, async t => {
+  const fixture = await acknowledgementLossFixture(t, { tag: 'ambiguous' });
+  const { telegram, worker, postNotify } = fixture;
+  const answers = () => telegram.sent.filter(message => message.text.endsWith('Here is the fix.'));
+
+  assert.equal((await postNotify({
+    key: 'notice-cdn',
+    transport: 'telegram',
+    target: '101',
+    text: 'Task "Rotate CDN cache" finished.',
+    correlation: { ownerPrincipal: 'alice', workKind: 'task', workId: 'task-cdn', title: 'Rotate CDN cache' },
+  })).status, 202);
+  assert.equal((await postNotify({
+    key: 'notice-db',
+    transport: 'telegram',
+    target: '101',
+    text: 'Inbox item "Review database migration" needs you.',
+    correlation: { ownerPrincipal: 'alice', workKind: 'inbox', workId: 'inbox-db', title: 'Review database migration' },
+  })).status, 202);
+  await until(() => telegram.sent.length === 2, 'both notifications delivered');
+  telegram.pushUpdate({
+    update_id: 840,
+    message: { message_id: 840, from: { id: 101, is_bot: false }, chat: { id: 101, type: 'private' }, text: 'Can you check that?' },
+  });
+  await until(() => worker.turns.length === 1, 'first admission recorded');
+  assert.match(worker.turns[0].body.text, /Continuity ambiguous/);
+  assert.doesNotMatch(worker.turns[0].body.text, /Rotate CDN cache|Review database migration|task-cdn|inbox-db/);
+  // The banner is persisted as the pin's prompt, so the queue holds no candidate id or title either.
+  const relayDb = new DatabaseSync(join(fixture.dir, 'relay.sqlite'), { readOnly: true });
+  const storedPrompt = relayDb.prepare(`SELECT continuity_prompt FROM telegram_jobs
+    WHERE notify_digest IS NULL AND chat_id='101' ORDER BY update_id DESC LIMIT 1`).get().continuity_prompt;
+  relayDb.close();
+  assert.match(storedPrompt, /Continuity ambiguous/);
+  assert.doesNotMatch(storedPrompt, /Rotate CDN cache|Review database migration|task-cdn|inbox-db/);
+
+  // Deleting one of the two correlations would let a fresh resolution name the other. The lost acknowledgement retries
+  // the pinned clarification instead, so no candidate is named to the worker or to the user.
+  const moved = openSurfaceContinuity(join(fixture.dir, 'continuity.sqlite'));
+  moved.markDeleted({ workId: 'inbox-db' });
+  moved.db.close();
+  await until(() => worker.turns.length === 2, 'submit retried');
+  assert.equal(worker.turns[1].turn, worker.turns[0].turn);
+  assert.equal(worker.turns[1].body.text, worker.turns[0].body.text, 'the clarification replays byte for byte');
+  await until(() => answers().length === 1, 'answer delivered');
+  assert.equal(answers()[0].text, 'Here is the fix.', 'an ambiguous turn names nothing');
 });

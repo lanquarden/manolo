@@ -45,7 +45,9 @@ When an agent sends a DM notification via `POST /v1/notify` with optional `corre
       for active linked principals within `MAX_CONTINUITY_RECENT_WINDOW_MS` (30 minutes), non-deleted and non-expired.
       - Exactly 1 distinct recent work reference on a follow-up message -> `{ status: 'resolved', matchedBy: 'recent' }`.
       - More than 1 distinct recent work reference -> `{ status: 'ambiguous', reason: 'multiple_recent_references', candidates }`,
-        prompting clarification instead of guessing.
+        prompting clarification instead of guessing. The `candidates` are what the store considered, not what anyone is
+        told: the banner sent to the agent names no candidate and no work id, so a replayed attempt cannot disclose
+        private work the turn never resolved.
       - Zero valid recent references -> `{ status: 'none', reason: 'no_reference' }` (or `'expired'` if only expired
         entries exist).
 
@@ -71,11 +73,14 @@ Re: task task-web-1 "Fix billing webhook" (web; matched by your reply; context o
   generation of both the inbound and the owner link, so revoking a link, re-linking the same person and re-linking a
   different person all fail closed; a reference resolved without a cross-surface link is only ever shown to the same
   principal that owns the work.
-- **Shown, then re-checked.** The line is composed at delivery, not at submission, so it survives a relay restart and a
-  queue retry: re-delivering the same answer renders the same single line. Revocation, deletion and expiry between the
-  question and the delivery yield **no** line; the answer is still delivered exactly as the agent wrote it. A `recent`
-  line also stops being shown once the correlation leaves `MAX_CONTINUITY_RECENT_WINDOW_MS`, so a long-delayed delivery
-  cannot revive context the store no longer treats as recent.
+- **Shown, then re-checked, and withheld when the context is gone.** The line is composed at delivery, not at submission,
+  so it survives a relay restart and a queue retry: re-delivering the same answer renders the same single line. A
+  revocation, relink, deletion or expiry between the question and the delivery does not merely drop the line - the whole
+  answer was produced under context this principal may no longer be given, so it is withheld and one generic reply goes
+  out instead (`CONTINUITY_CONTEXT_LOST_TEXT`), which names no work, no title and no reason. A turn that resolved nothing
+  has no context to lose and is delivered as the agent wrote it. A `recent` line also stops being shown once the
+  correlation leaves `MAX_CONTINUITY_RECENT_WINDOW_MS`, so a long-delayed delivery cannot revive context the store no
+  longer treats as recent.
 - **Plain, never someone else's markup.** The title comes from agent-supplied `correlation.title` and is reduced to plain
   text before it is shown: control characters, invisible joiners, URLs and every character that starts formatting, a
   mention or a link on Telegram, Discord or WhatsApp are removed. `formatContinuityReference(...)` is a pure function of
@@ -95,9 +100,15 @@ succeeds while the job is unpinned. The banner it sends and the identity it late
 claim, and a job that resolved nothing pins that absence explicitly (`{"status":"none"}`).
 
 A submit retried after a lost acknowledgement - the worker admitted the turn but the relay never saw the answer -
-reuses the pin verbatim instead of resolving again. It cannot switch to a correlation that arrived in between, cannot
-invent a reference for a turn that resolved nothing, and re-sends a byte-identical banner so the replay is the same
-turn the worker may already hold. Once the turn is terminal the pin is cleared with the rest of the job.
+reuses the pin verbatim instead of resolving again. It cannot switch to a correlation that arrived in between, and it
+re-sends a byte-identical banner so the replay is the same turn the worker may already hold.
+
+That replay is conditional on the pin still standing. The pin is re-checked with `recheckReference(...)` immediately
+before **every** admission - after any attachment has been fetched, which is the one await between the claim and the
+worker - and again before the answer is delivered. A turn that resolved nothing pins `{"status":"none"}` and is
+admitted as written. A resolved pin that no longer re-checks is never resubmitted in an altered form: the turn is not
+admitted, no answer derived from it is delivered, and the person receives `CONTINUITY_CONTEXT_LOST_TEXT` instead. Once
+the turn is terminal the pin is cleared with the rest of the job.
 
 ## Retention and budget limits
 

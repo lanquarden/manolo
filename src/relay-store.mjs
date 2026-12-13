@@ -77,15 +77,16 @@ export function openRelayStore(path, { feed } = {}) {
     if (!columns.has('reply_to_message_id')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN reply_to_message_id INTEGER');
     if (!columns.has('notify_correlation')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN notify_correlation TEXT');
     if (!columns.has('outbound_message_id')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN outbound_message_id TEXT');
-    // What this inbound turn was resolved to, if anything, recorded when the turn was submitted so the answer can name it
-    // to the user later - after a restart, and after the reference itself has been re-checked. It is identity only (kind,
-    // id, how it matched); the title and any summary are read back from continuity.sqlite at delivery time and never
-    // copied into the relay's queue.
+    // What this inbound turn was pinned to, if anything: the immutable identity of the recorded correlation row (surface,
+    // chat, message, owner and inbound principal, person and the generation of each identity link) plus how it matched, or
+    // `{"status":"none"}` for a turn that resolved nothing. The work title and summary are not part of it; they are read
+    // back from continuity.sqlite when the resolved banner is formatted, and only the pinned identities are re-checked.
     if (!columns.has('continuity_reference')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN continuity_reference TEXT');
     // The resolution a submit was *given*, pinned once before the first admission and reused verbatim on every retry, so
     // a lost acknowledgement cannot make a retry answer a different reference than the turn the worker may already hold.
     // `continuity_pin` is the claim (NULL-resolution included), and `continuity_prompt` is the exact banner the worker was
-    // sent, which is the only way a replay can be byte-identical after the continuity store moved on.
+    // sent - the only way a replay can be byte-identical after the continuity store moved on. That copy does carry the
+    // resolved title while the job lives; it is cleared with the pin when the job is terminal.
     if (!columns.has('continuity_pin')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN continuity_pin INTEGER NOT NULL DEFAULT 0');
     if (!columns.has('continuity_prompt')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN continuity_prompt TEXT');
     const discordColumns = new Set(db.prepare('PRAGMA table_info(discord_jobs)').all().map(row => row.name));
@@ -254,8 +255,8 @@ export function openRelayStore(path, { feed } = {}) {
       const outboundMessageId = state === 'sent' && options?.outboundMessageId != null
         ? String(options.outboundMessageId) : undefined;
       // A finished job keeps its file ids for nothing: the attachment is spent, and the column is the only place a stale
-      // reference to somebody's picture could outlive the turn. A resolved work reference is cleared with it: a delivered
-      // answer owns nothing, and the continuity store - not the queue - is where a reference may still be re-checked.
+      // reference to somebody's picture could outlive the turn. The continuity pin goes with them: a delivered answer owns
+      // nothing, and once the job is terminal the continuity store is the only authority left on the reference.
       const cleanup = terminal
         ? ", input=''" + (transport === 'telegram' ? ', voice_file_id=NULL, reply_message_id=NULL, voice_reply=0, image_file_id=NULL, image_mime=NULL, image_size=NULL, document_file_id=NULL, document_size=NULL' : '') + ', continuity_reference=NULL, continuity_prompt=NULL, continuity_pin=0'
         : '';

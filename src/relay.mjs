@@ -55,8 +55,8 @@ import { BLUEPRINT_WIRE_LIMIT, MAX_REVISIONS, validateBlueprintFiles } from './b
 import { WORKSPACE_NEXT_WIRE_LIMIT, WORKSPACE_PATH } from './workspace-release.mjs';
 import { BLUEPRINT_ID, TASK_CATALOG_LIMIT, TASK_PROFILE_LIMIT } from './work-blueprints.mjs';
 import {
-  CONTINUITY_WORK_KINDS, formatContinuityContext, formatContinuityReference, isContinuityPrincipal,
-  normalizeContinuityPlain, openSurfaceContinuity, UNSAFE_CONTINUITY_CONTROLS,
+  CONTINUITY_CONTEXT_LOST_TEXT, CONTINUITY_WORK_KINDS, formatContinuityContext, formatContinuityReference,
+  isContinuityPrincipal, normalizeContinuityPlain, openSurfaceContinuity, UNSAFE_CONTINUITY_CONTROLS,
 } from './surface-continuity.mjs';
 
 const webHost = process.env.HOST ?? '127.0.0.1';
@@ -2195,13 +2195,19 @@ function parseNotifyCorrelation(raw, isRoom, agent) {
 }
 
 const isFinal = err => err.permanent || (err.statusCode >= 400 && err.statusCode < 500 && ![408, 429].includes(err.statusCode));
-// A queued reply may be delivered long after the question, and to a principal whose link has since been revoked. The row
-// says what was resolved; the continuity store decides whether that exact row, under those links, may still be named.
-function deliverableContinuityReference(stored, { agent, surface, principal, chatId }) {
-  if (!stored) return null;
+// A queued turn may be admitted, or delivered, long after the question, and to a principal whose link has since been
+// revoked. The job holds the pin the turn was given; the continuity store decides whether that exact row, under those
+// links, still stands. `spent` is not `none`: a turn that never resolved anything owes the user the answer it produced,
+// while a turn whose resolution is gone owes them nothing derived from it.
+function pinnedContinuity(stored, { agent, surface, principal, chatId }) {
+  if (typeof stored !== 'string' || !stored) return { status: 'none', reference: null };
   let pin;
-  try { pin = JSON.parse(stored); } catch { return null; }
-  return continuity.recheckReference(pin, { agent, surface, principal, chatId });
+  try { pin = JSON.parse(stored); } catch { return { status: 'spent', reference: null }; }
+  if (!pin || typeof pin !== 'object') return { status: 'spent', reference: null };
+  if (pin.status === 'none') return { status: 'none', reference: null };
+  if (pin.status !== 'resolved') return { status: 'spent', reference: null };
+  const reference = continuity.recheckReference(pin, { agent, surface, principal, chatId });
+  return reference ? { status: 'live', reference } : { status: 'spent', reference: null };
 }
 
 // The durable, immutable half of a resolution: which correlation row, whose work, for which person under which link
@@ -2236,6 +2242,11 @@ async function runMessage(transport, adapter, job) {
   let continuityReference = typeof job.continuity_reference === 'string' && job.continuity_reference
     ? job.continuity_reference
     : '';
+  // The same re-check answers two moments: the admission of a submit, and the delivery of an answer. Both read the job's
+  // pin rather than resolving again, so neither can pick up a reference the turn was not given.
+  const continuityCheck = () => pinnedContinuity(continuityReference, {
+    agent, surface: transport, principal: owner, chatId: String(chatId),
+  });
   const room = isRoom ? config.rooms.get(chatId) : undefined;
   const allowed = notify
     // An outbound notification owes no turn, has no author to admit, and has nothing to reply to: the destination is
@@ -2260,16 +2271,19 @@ async function runMessage(transport, adapter, job) {
       return store.transcribed(job, text);
     }
     if (job.state === 'send') {
-      // A resolved reference is shown to the user only after it is re-checked, not remembered: a revoked link, a deleted
-      // work item or an expired correlation between the question and this delivery yields no line at all. Only a DM the
-      // resolution applied to is eligible - a notification has no reference and a room never had one.
-      const reference = notify || isRoom ? '' : formatContinuityReference(deliverableContinuityReference(continuityReference, {
-        agent, surface: transport, principal: owner, chatId: String(chatId),
-      }));
-      const delivery = { chatId, userId, eventId: job.event_id, text: reference ? `${reference}\n\n${job.output}` : job.output,
+      // The pin is re-checked before anything derived from it leaves the relay. A reference that no longer re-checks -
+      // revoked, relinked, deleted, expired, or replaced by another row carrying the same id - does not merely lose its
+      // visible line: the answer itself was produced under context this principal may no longer be given, so it is
+      // withheld and one generic reply goes out instead. A turn that resolved nothing has no context to lose and is
+      // delivered exactly as the agent wrote it.
+      const pinned = notify || isRoom ? { status: 'none', reference: null } : continuityCheck();
+      const output = pinned.status === 'spent' ? CONTINUITY_CONTEXT_LOST_TEXT : job.output;
+      const reference = formatContinuityReference(pinned.reference);
+      const delivery = { chatId, userId, eventId: job.event_id, text: reference ? `${reference}\n\n${output}` : output,
         ...(job.reply_message_id != null && { messageId: job.reply_message_id }),
       };
-      const sent = job.voice_reply
+      // A withheld answer is not spoken either: the generic reply is text on every surface.
+      const sent = job.voice_reply && pinned.status !== 'spent'
         ? await adapter.sendVoice(delivery, stop.signal)
         : await adapter.send(delivery, stop.signal);
       const outboundMessageId = sent?.messageId != null ? String(sent.messageId) : undefined;
@@ -2347,6 +2361,14 @@ async function runMessage(transport, adapter, job) {
           ? joined
           : `${banner}\n\n${userText.slice(0, MAX_TURN_INPUT - banner.length - 2).replace(/[\uD800-\uDBFF]$/u, '')}`;
       }
+    }
+    // The pin is re-checked immediately before every admission, after any attachment was fetched: that fetch is the one
+    // await between the claim and the worker, and it is exactly the window a revocation can land in. A resolved context
+    // that is gone by now is not resubmitted in any altered form - the turn is never admitted, and the generic reply
+    // goes out instead. A retry after a lost acknowledgement therefore either replays the identical pinned turn or
+    // replays none of it.
+    if (job.state === 'submit' && !isRoom && continuityCheck().status === 'spent') {
+      return advance('send', CONTINUITY_CONTEXT_LOST_TEXT);
     }
     // A messaging turn names the same two IDs a web turn does (design §4 "Two turn ids"). The durable job's id is the turn
     // the transport thread shows, so it is the client-visible ID; the relay-scoped key the worker admits it under is
