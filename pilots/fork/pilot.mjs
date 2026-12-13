@@ -411,6 +411,19 @@ async function concurrentScenario() {
     const placed = await harness.commit(tx => tx.submissionByRequest(parent.id, 'turn-queued'), context)
     check('origin', 'the queued input becomes done with its own placed user entry', placed?.status === 'done' && placed.entry !== undefined, placed?.status)
 
+    // A distinctive settled turn after the origin and before any fork. A branch forked at the latest entry instead of
+    // the placed origin would inherit this turn and its answer; the exact fork must not.
+    const later = await parent.submit({ type: 'input', content: 'MAIN:LATER', requestId: 'turn-later' }, context)
+    const laterSettled = await later.wait(context)
+    const parentBeforeFork = await readTranscript(parent)
+    const originAt = parentBeforeFork.findIndex(entry => entry.id === placed.entry)
+    const originPrefix = parentBeforeFork.slice(0, originAt + 1)
+    const laterAt = parentBeforeFork.findIndex(entry => entry.id === laterSettled.entry)
+    const laterAnswerAt = parentBeforeFork.findIndex(entry => entry.id === laterSettled.answer)
+    check('origin', 'the parent settles a distinctive later turn after the origin and before any fork',
+      laterSettled.status === 'done' && originAt >= 0 && laterAt > originAt && laterAnswerAt > originAt,
+      `${laterSettled.status} origin ${originAt}, later ${laterAt}, answer ${laterAnswerAt}`)
+
     const branchA = await createBranch(harness, parent, { originRequestId: 'turn-queued', key: 'A', label: 'A' })
     const branchB = await createBranch(harness, parent, { originRequestId: 'turn-queued', key: 'B', label: 'B' })
     check('origin', 'two branches fork at the exact placed entry of the originating turn',
@@ -469,8 +482,20 @@ async function concurrentScenario() {
     const parentEntries = await readTranscript(parent)
     const transcriptA = await readTranscript(branchA.conversation)
     const transcriptB = await readTranscript(branchB.conversation)
-    check('transcript', 'the fork transcript starts from the exact originating entry',
-      transcriptA.some(entry => entry.id === placed.entry && entryText(entry).includes('MAIN:QUEUED')))
+    const parentIds = new Set(parentBeforeFork.map(entry => entry.id))
+    const inheritedA = transcriptA.filter(entry => parentIds.has(entry.id))
+    const inheritedIds = inheritedA.map(entry => entry.id)
+    const expectedIds = originPrefix.map(entry => entry.id)
+    check('transcript', 'the branch inherited exactly the parent prefix through the placed entry',
+      JSON.stringify(inheritedIds) === JSON.stringify(expectedIds) && inheritedIds.at(-1) === placed.entry,
+      `${JSON.stringify(inheritedIds)} expected ${JSON.stringify(expectedIds)}`)
+    const laterTexts = parentBeforeFork.slice(originAt + 1).map(entryText).filter(text => text.length > 0)
+    check('transcript', 'the later settled parent turn and answer are absent from the branch',
+      laterTexts.length > 0 && !transcriptA.some(entry => laterTexts.some(text => entryText(entry).includes(text))),
+      JSON.stringify(laterTexts))
+    check('transcript', 'the parent still retains the later turn and its answer',
+      parentEntries.some(entry => entryText(entry).includes('MAIN:LATER')) &&
+      parentEntries.some(entry => entryText(entry).includes('MAIN:LATER answer')))
     check('transcript', 'branch A keeps its own work and not branch B work',
       transcriptA.some(entry => entryText(entry).includes('BRANCH:A')) && !transcriptA.some(entry => entryText(entry).includes('BRANCH:B')))
     check('transcript', 'branch B never received an answer', !transcriptB.some(entry => entryText(entry).includes('BRANCH:B answer')))

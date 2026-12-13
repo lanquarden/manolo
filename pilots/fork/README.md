@@ -20,7 +20,7 @@ The pilot reuses two existing Pi Durable mechanisms instead of proposing a new e
 From the repository root, with the root dependencies installed:
 
 ```sh
-node pilots/fork/pilot.mjs          # 40 checks, temporary SQLite under /tmp, removed on exit
+node pilots/fork/pilot.mjs          # 43 checks, temporary SQLite under /tmp, removed on exit
 node pilots/fork/pilot.mjs --json   # one JSON summary
 node pilots/fork/pilot.mjs --keep   # leave the temporary SQLite directories for inspection
 ```
@@ -35,7 +35,7 @@ transcripts and SQLite reopen are real `@earendil-works/pi-durable` behaviour.
 | --- | --- | --- |
 | origin | An input admitted behind a busy Conversation is `queued` | `queued` |
 | origin | Branching from that queued input fails closed: no execution document, no conversation, no fork | `queued`, 1 conversation before and after |
-| origin | After the exact input is placed, the branch forks at that submitted entry | entry 14, the entry that placed `turn-queued` |
+| origin | A distinctive parent turn settles after the origin and before any fork; the branch still forks at the submitted origin entry | origin entry 14, later turn after it |
 | association | The record names the originating turn, placed entry, fork conversation and execution ID | all four agree |
 | association | The association survives closing and reopening the SQLite Session | same turn, entry, fork and execution |
 | authority | The fork starts with the parent's stored agent, then the branch explicitly sets its own model, instructions, tools and extensions | `tools: []`, parent extension removed, branch model and instructions |
@@ -44,7 +44,8 @@ transcripts and SQLite reopen are real `@earendil-works/pi-durable` behaviour.
 | concurrency | Two branches are placed and running, then a new main-line turn completes while both remain running | main `done`; both branches `placed` |
 | isolation | Cancelling one branch ends only that branch | `unanswered/aborted`; other branch still `placed` |
 | isolation | The other branch and the main turn complete afterwards | branch A `done`, main `done` |
-| transcript | The fork transcript starts at the exact placed entry, not at an unrelated latest entry | origin entry present with its own text |
+| transcript | The branch inherited exactly the parent prefix through the placed entry, not the later answer or turn | inherited IDs `[8,11,13,14]`, no `MAIN:LATER` text |
+| transcript | The parent still retains the later turn and its answer | both present in the parent transcript |
 | transcript | Branch A keeps A's work and not B's; B produced no answer; the main transcript has no branch content | as stated |
 | routing | Branch creation made no extra classification or supervisory model call | 5 model calls before, 5 after |
 | restart | A completed branch and its association survive a process restart | answer and record readable |
