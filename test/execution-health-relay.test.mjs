@@ -161,4 +161,24 @@ test('the relay forwards a bounded health projection and drops only what it cann
   assert.equal(detail.health, undefined);
   const anonymous = await fetch(new URL(`/api/tasks/${TASK}?details=1`, base), { signal: AbortSignal.timeout(10_000) });
   assert.equal(anonymous.status, 401);
+
+  // Slice B: valid hold + permittedActions are forwarded by the relay; malformed hold or permittedActions without hold drop whole health.
+  const hold = {
+    code: 'repeated_refusal_hold',
+    reason: 'Three identical safety refusals.',
+    at: '2026-01-01T00:05:00.000Z',
+    failureClass: 'provider_refusal',
+    attempts: 3,
+  };
+  pod.state.health = projection({ hold, permittedActions: ['release_hold', 'cancel'] });
+  const [heldStatus, heldBody] = await read(base, `/api/tasks/${TASK}?details=1`);
+  assert.equal(heldStatus, 200);
+  assert.deepEqual(heldBody.health.hold, hold);
+  assert.deepEqual(heldBody.health.permittedActions, ['release_hold', 'cancel']);
+
+  pod.state.health = projection({ hold: { code: 'unknown_hold', reason: 'bad' } });
+  assert.equal((await read(base, `/api/tasks/${TASK}?details=1`))[1].health, undefined);
+
+  pod.state.health = projection({ permittedActions: ['release_hold'] });
+  assert.equal((await read(base, `/api/tasks/${TASK}?details=1`))[1].health, undefined);
 });

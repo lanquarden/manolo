@@ -109,9 +109,9 @@ const WORK_PATH = /^\/v1\/work-sessions\/([A-Za-z0-9_-]{1,128})(?:\/([0-9a-f]{64
 const TASK_COLLECTION = '/v1/tasks';
 const TASK_EVENTS_PATH = '/v1/tasks/events';
 const TASK_INBOX_PATH = '/v1/tasks/inbox';
-// A Task's owner routes: the Task itself, its cancel, and the answer to one of its Inbox items. An item's title is read in
+// A Task's owner routes: the Task itself, its cancel, its release-hold, and the answer to one of its Inbox items. An item's title is read in
 // the Inbox list and its body through the delegated owner API, so there is no per-item payload route here.
-const TASK_OWNER_PATH = /^\/v1\/tasks\/([0-9a-f]{32})(?:\/(cancel|inbox\/([0-9a-f]{32})\/respond))?$/;
+const TASK_OWNER_PATH = /^\/v1\/tasks\/([0-9a-f]{32})(?:\/(cancel|release-hold|inbox\/([0-9a-f]{32})\/respond))?$/;
 // The History filter vocabulary lives with the delegated owner API's parser (`src/owner-workspace.mjs`) now that both
 // routes accept the same query, so nothing here restates it.
 const MAX_TASK_INPUT = 4000;
@@ -165,9 +165,10 @@ async function liveTranscript(tx, live, redact) {
 }
 
 class RequestError extends Error {
-  constructor(status, message) {
+  constructor(status, message, code) {
     super(message);
     this.status = status;
+    if (code !== undefined) this.code = code;
   }
 }
 
@@ -1554,6 +1555,17 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
           ).catch(() => {});
           return reply(res, 200, result.task);
         }
+        if (action === 'release-hold') {
+          let result;
+          try {
+            result = ledger.releaseHold({ taskId, scope });
+          } catch (error) {
+            if (error?.statusCode === 404) throw new RequestError(404, 'task not found');
+            if (error?.statusCode === 409) throw new RequestError(409, 'task is not held', error?.code ?? 'not_held');
+            throw new RequestError(error?.statusCode ?? 400, 'task request rejected');
+          }
+          return reply(res, 200, result.task);
+        }
         // `{answer}` or `{decline:true}`, and nothing else. The receipt is the record: a replay returns it, and a different
         // judgement of a closed item is a conflict.
         const body = await readJsonBody(req, MAX_TASK_BODY_BYTES);
@@ -1832,7 +1844,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
     } catch (error) {
       if (res.destroyed) return;
       if (!req.readableEnded) res.setHeader('connection', 'close');
-      if (error instanceof RequestError) reply(res, error.status, { error: error.message });
+      if (error instanceof RequestError) reply(res, error.status, { error: error.message, ...(error.code && { code: error.code }) });
       else {
         console.error('Manolo worker request failed.');
         reply(res, 500, { error: 'worker request failed' });

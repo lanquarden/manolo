@@ -30,6 +30,7 @@ import { TaskStateBadge } from "@/features/tasks/task-row";
 import {
   deliveryCue,
   formatTime,
+  holdCodeLabel,
   inboxItemLink,
   TASK_TERMINAL,
   taskQuickActivity,
@@ -52,6 +53,7 @@ export type TaskDetailViewProps = {
   status: string;
   visible: boolean;
   canceling: boolean;
+  releasingHold?: boolean;
   /** Whether the selected Task is still one of the rows the current list shows. */
   outsideResults?: boolean;
   headingRef: RefObject<HTMLHeadingElement | null>;
@@ -59,6 +61,7 @@ export type TaskDetailViewProps = {
   backLabel?: string;
   onBack: () => void;
   onCancel: () => void;
+  onReleaseHold?: () => void;
   onNotice: (message: string) => void;
   // The authoritative re-read after a response. It is awaited by the form, which holds its own lock and the shared
   // per-item one until this read lands - see `TaskItemForm`. It is handed the attempt that wrote, so this read can open
@@ -105,11 +108,13 @@ export function TaskDetailView({
   status,
   visible,
   canceling,
+  releasingHold = false,
   outsideResults = false,
   headingRef,
   backLabel = "Back to tasks",
   onBack,
   onCancel,
+  onReleaseHold,
   onNotice,
   onSettled,
 }: TaskDetailViewProps) {
@@ -134,7 +139,12 @@ export function TaskDetailView({
   // start of the POST and a refusal that re-enables the same control are answered from this one record.
   const cancelPendingTarget = useRef<HTMLElement | null>(null);
   const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
+  const releaseHeldFocus = useRef(false);
+  const releasePendingTarget = useRef<HTMLElement | null>(null);
+  const releaseButtonRef = useRef<HTMLButtonElement | null>(null);
+  const actionPending = canceling || releasingHold;
   const terminal = task ? TASK_TERMINAL.has(task.status) : false;
+  const held = task?.status === "waiting" ? task.hold : undefined;
   const active = task?.activeItem;
   // The same review the Inbox card holds, from the workspace's one record: this item's general note and numbered notes are
   // the ones typed in either place, and neither view loses them when the other re-reads.
@@ -234,6 +244,43 @@ export function TaskDetailView({
   }, [canceling]);
 
   useEffect(() => {
+    if (!releasingHold || !releaseHeldFocus.current) return;
+    const current = document.activeElement;
+    const heldByTheDisable = current === null || current === releaseButtonRef.current || current === document.body ||
+      current === document.documentElement || !current.isConnected;
+    if (!heldByTheDisable) {
+      releasePendingTarget.current = null;
+      releaseHeldFocus.current = false;
+      return;
+    }
+    headingRef.current?.focus();
+    releasePendingTarget.current = headingRef.current;
+  }, [headingRef, releasingHold]);
+
+  useEffect(() => {
+    if (releasingHold || releasePendingTarget.current === null) return;
+    const target = releasePendingTarget.current;
+    releasePendingTarget.current = null;
+    releaseHeldFocus.current = false;
+    const current = document.activeElement;
+    const lost = current === null || current === document.body || current === document.documentElement ||
+      !current.isConnected;
+    if (current === target || lost) {
+      if (releaseButtonRef.current) releaseButtonRef.current.focus();
+      else headingRef.current?.focus();
+    }
+  }, [headingRef, releasingHold]);
+
+  useEffect(() => {
+    if (held || !releaseHeldFocus.current) return;
+    releaseHeldFocus.current = false;
+    const current = document.activeElement;
+    if (current === null || current === document.body || current === document.documentElement || !current.isConnected) {
+      headingRef.current?.focus();
+    }
+  }, [headingRef, held]);
+
+  useEffect(() => {
     if (!terminal || !cancelHeldFocus.current) return;
     cancelHeldFocus.current = false;
     // The button, and the block that held it, are already out of the document: focus is on the body, on the root, or on a
@@ -290,6 +337,52 @@ export function TaskDetailView({
       {/* Three records, named apart: the answer was recorded, the Task is queued, the child has (or has not) received it. */}
       {task && cue && activity?.source !== "delivery" ? (
         <p className="text-xs text-muted-foreground" data-delivery-cue="true">{cue}</p>
+      ) : null}
+      {task && held ? (
+        <section
+          aria-label="Durable hold"
+          className="flex flex-col gap-2 rounded-lg border bg-background px-2.5 py-2 text-sm"
+          data-task-hold={held.code}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <strong className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+              Durable hold · {holdCodeLabel(held.code)}
+            </strong>
+            {held.failureClass ? (
+              <span className="text-xs font-mono text-muted-foreground" data-hold-failure-class="true">
+                {held.failureClass}
+              </span>
+            ) : null}
+          </div>
+          <p className="whitespace-pre-wrap break-words text-sm">{held.reason}</p>
+          <p className="text-xs text-muted-foreground">
+            No execution slot is held while this Task waits for recovery.
+            {held.attempts !== undefined ? ` · ${held.attempts} attempts` : ""}
+            {held.at && formatTime(held.at) ? ` · Held ${formatTime(held.at)}` : ""}
+          </p>
+          {task.permittedActions?.includes("release_hold") && onReleaseHold ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                className="max-[47rem]:h-[44px]"
+                data-hold-action="release_hold"
+                disabled={actionPending}
+                onClick={() => {
+                  releaseHeldFocus.current = true;
+                  onReleaseHold();
+                }}
+                onFocus={() => {
+                  releaseHeldFocus.current = true;
+                }}
+                ref={releaseButtonRef}
+                size="sm"
+                type="button"
+                variant="outline"
+              >
+                {releasingHold ? "Releasing hold…" : "Release hold"}
+              </Button>
+            </div>
+          ) : null}
+        </section>
       ) : null}
       {task && active ? (
         <section className="flex flex-col gap-2" aria-labelledby={inboxHeadingId}>
@@ -360,7 +453,7 @@ export function TaskDetailView({
                           }
                         : undefined
                     }
-                    disabled={canceling || TASK_TERMINAL.has(task.status) || reviewPending}
+                    disabled={actionPending || TASK_TERMINAL.has(task.status) || reviewPending}
                     draft={review}
                     identity={activeKey ?? active.id}
                     key={`review:${active.id}`}
@@ -384,7 +477,7 @@ export function TaskDetailView({
               {bodyView}
               {active.status === "open" ? (
                 <TaskItemForm
-                  disabled={canceling || TASK_TERMINAL.has(task.status) || reviewPending}
+                  disabled={actionPending || TASK_TERMINAL.has(task.status) || reviewPending}
                   item={active}
                   key={active.id}
                   onAttemptEnd={(attempt) => reviewDrafts.endSending(attempt)}
@@ -454,7 +547,15 @@ export function TaskDetailView({
           <h3 className="text-sm font-semibold outline-none" id={executionHeadingId} tabIndex={-1}>
             Execution
           </h3>
-          <TaskExecution shortTranscript={transcript} task={task} visible={visible} />
+          <TaskExecution
+            canceling={canceling}
+            onCancel={onCancel}
+            onReleaseHold={onReleaseHold}
+            releasingHold={releasingHold}
+            shortTranscript={transcript}
+            task={task}
+            visible={visible}
+          />
         </section>
       ) : null}
       {task && !TASK_TERMINAL.has(task.status) ? (
@@ -462,7 +563,7 @@ export function TaskDetailView({
           {/* No modal: the button is the confirmation, and the note says what cancellation does not settle. */}
           <Button
             className="max-[47rem]:h-[44px]"
-            disabled={canceling}
+            disabled={actionPending}
             onClick={() => {
               // The activation itself is what removes this control, so it is what arms the focus hand-off below. `onBlur`
               // cannot: the disabled state blurs the button on its way out, whether the owner used the keyboard or a mouse.

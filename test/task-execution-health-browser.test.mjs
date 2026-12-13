@@ -27,7 +27,16 @@ const authorization = `Basic ${Buffer.from(`owner:${PASSWORD}`).toString('base64
 const HEALTHY = 'a'.repeat(32);
 const UNAVAILABLE = 'b'.repeat(32);
 const MALFORMED = 'c'.repeat(32);
+const HELD = 'd'.repeat(32);
 const MARK = 'K7HEALTHMARKER';
+
+const heldRecord = {
+  code: 'repeated_refusal_hold',
+  reason: 'Three identical safety refusals.',
+  at: '2026-01-01T08:05:00.000Z',
+  failureClass: 'provider_refusal',
+  attempts: 3,
+};
 
 const health = {
   schema: 'manolo.execution-health-view/v1',
@@ -73,22 +82,45 @@ function fixture() {
   const row = (id, title) => ({
     id, title, status: 'done', scheduled: false, createdAt: '2026-01-01T08:00:00.000Z', outcome: `Done ${title}.`,
   });
+  let heldTask = {
+    id: HELD, title: 'Held detail', status: 'waiting', scheduled: false,
+    createdAt: '2026-01-01T08:00:00.000Z', updatedAt: '2026-01-01T08:05:00.000Z',
+    hold: heldRecord,
+  };
+  let releaseCalls = 0;
   const rows = [row(HEALTHY, 'Healthy detail'), row(UNAVAILABLE, 'Unavailable detail'), row(MALFORMED, 'Malformed detail')];
   function handler(req, res) {
     const url = new URL(req.url, 'http://127.0.0.1');
     let payload;
+    let statusCode;
     const reply = () => {
-      res.writeHead(payload === undefined ? 404 : 200, { 'content-type': 'application/json' });
+      const code = statusCode ?? (payload === undefined ? 404 : 200);
+      res.writeHead(code, { 'content-type': 'application/json' });
       res.end(JSON.stringify(payload ?? { error: 'not_found' }));
     };
     if (req.headers['x-manolo-owner'] !== 'owner') return reply();
     if (url.pathname === '/v1/conversations') payload = { turns: [] };
     else if (url.pathname === '/v1/sessions') payload = { sessions: [] };
     else if (url.pathname === '/v1/tasks/events') payload = { events: [] };
-    else if (url.pathname === '/v1/tasks') payload = { active: [], history: rows, blueprints: ['general'] };
+    else if (url.pathname === '/v1/tasks') payload = { active: [heldTask], history: rows, blueprints: ['general'] };
     else {
+      const releaseMatch = /^\/v1\/tasks\/([0-9a-f]{32})\/release-hold$/.exec(url.pathname);
+      if (releaseMatch && req.method === 'POST') {
+        if (releaseMatch[1] === HELD && heldTask.hold) {
+          releaseCalls += 1;
+          heldTask = {
+            id: HELD, title: 'Held detail', status: 'queued', scheduled: false,
+            createdAt: heldTask.createdAt, updatedAt: '2026-01-01T08:06:00.000Z',
+          };
+          payload = { ...heldTask };
+        } else {
+          statusCode = 409;
+          payload = { error: 'Task is not in a hold state.', code: 'not_held' };
+        }
+        return reply();
+      }
       const id = /^\/v1\/tasks\/([0-9a-f]{32})$/.exec(url.pathname)?.[1];
-      const target = rows.find(entry => entry.id === id);
+      const target = id === HELD ? heldTask : rows.find(entry => entry.id === id);
       if (target) {
         if (url.searchParams.get('details') === '1') {
           payload = {
@@ -99,17 +131,28 @@ function fixture() {
               { entryId: 8, role: 'assistant', text: 'Finished.' },
             ],
             ...(id === HEALTHY && { health }),
+            ...(id === HELD && {
+              health: target.hold
+                ? { ...health, hold: target.hold, permittedActions: ['release_hold', 'cancel'] }
+                : health,
+            }),
             ...(id === UNAVAILABLE && { health: { schema: 'manolo.execution-health-view/v1', status: 'unavailable' } }),
             ...(id === MALFORMED && { health: malformed }),
           };
         } else {
-          payload = { task: { ...target, input: 'Run the fixture', items: [], progress: [] }, transcript: [] };
+          payload = {
+            task: {
+              ...target, input: 'Run the fixture', items: [], progress: [],
+              ...(target.hold && { permittedActions: ['release_hold', 'cancel'] }),
+            },
+            transcript: [],
+          };
         }
       }
     }
     return reply();
   }
-  return handler;
+  return { handler, getReleaseCalls: () => releaseCalls };
 }
 
 function spawnRelay(config, dataDir, dir) {
@@ -156,7 +199,8 @@ const skip = !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/
 
 test('execution health renders supported evidence only, and an unavailable or malformed projection is stated', { timeout: 90_000, skip }, async (t) => {
   assert.ok(existsSync(join(builtDir, 'index.html')), `MANOLO_NEXT_WORKSPACE_DIR (${builtDir}) has no index.html; build web/out first`);
-  const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture() });
+  const service = fixture();
+  const { base } = await startRelay(t, { dir: builtDir, workerRoute: service.handler });
   const read = (id) => fetch(`${base}/api/tasks/${id}?details=1`, { headers: { authorization } });
 
   // The same read without the owner's session is the relay's own refusal and carries no health.
@@ -213,10 +257,27 @@ test('execution health renders supported evidence only, and an unavailable or ma
   assert.match(text, /Model requests\s+4 \(0 with no measured duration\)/);
   assert.match(text, /probe failed · crossed at 3 identical attempts \(bound 3\)/);
   assert.match(text, /A tool call is still waiting/);
-  assert.match(text, /Failure class, holds and recovery actions are not reported by this read\./);
-  // Facts, never a control: a diagnostic cannot start, stop, hold or retry anything.
+  assert.match(text, /No active hold\. A repetition or timing observation is evidence, not a decision/);
+  // Facts, never a control when unheld: a diagnostic cannot start, stop, hold or retry anything.
   assert.equal(await run(`(${panel}).querySelectorAll('button, a, input, select, textarea').length`), 0);
   assert.equal(await run(`(${panel}).innerText.includes('${MARK}')`), false);
+
+  // Held Task (#96/#104): renders hold status, failure class, reason, permitted Release hold / Cancel actions, and
+  // releasing the hold calls POST /api/tasks/:id/release-hold and refreshes cleanly.
+  await openExecution(HELD, 'held');
+  const heldPanel = `document.querySelector('#tasks-panel [data-execution-health="attention"]')`;
+  await wait(`Boolean(document.querySelector('#tasks-panel [data-health-hold="repeated_refusal_hold"]'))`, 'held health section did not render');
+  const heldText = await run(`${heldPanel}.innerText`);
+  assert.match(heldText, /Held · Repeated provider refusal/);
+  assert.match(heldText, /provider_refusal/);
+  assert.match(heldText, /Three identical safety refusals\./);
+  assert.equal(await run(`Boolean(document.querySelector('#tasks-panel [data-task-hold="repeated_refusal_hold"]'))`), true);
+  assert.equal(await run(`(${heldPanel}).querySelectorAll('[data-hold-action]').length`), 2);
+  await run(`(${heldPanel}).querySelector('[data-hold-action="release_hold"]').click()`);
+  await wait(`document.querySelector('#tasks-panel [data-detail-state]')?.innerText.includes('Queued')`, 'released task did not transition to Queued');
+  await wait(`!document.querySelector('#tasks-panel [data-health-hold]')`, 'health hold block did not clear after release');
+  assert.equal(service.getReleaseCalls(), 1);
+  assert.equal(await run(`Boolean(document.querySelector('#tasks-panel [data-task-hold]'))`), false);
 
   await openExecution(UNAVAILABLE, 'unavailable');
   const unavailable = `document.querySelector('#tasks-panel [data-execution-health="unavailable"]')`;

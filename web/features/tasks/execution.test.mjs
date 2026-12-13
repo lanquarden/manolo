@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { parseTaskExecution, readTaskExecution, taskExecutionImagePath } from './model.ts';
+import {
+  parseTask,
+  parseTaskDetail,
+  parseTaskExecution,
+  readTaskExecution,
+  sameTaskRow,
+  taskExecutionImagePath,
+  taskQuickActivity,
+  taskState,
+} from './model.ts';
 
 const TASK_A = 'a'.repeat(32);
 const TASK_B = 'b'.repeat(32);
@@ -247,4 +256,47 @@ test('a turn whose start the read did not retain stays unknown instead of closed
   } }) });
   assert.equal(unknown.health.timing.turn.open, null);
   assert.equal(unknown.health.timing.turn.elapsedMs, undefined);
+});
+
+test('held task rows, detail permittedActions, and execution health holds survive valid shapes and drop malformed ones', () => {
+  const hold = {
+    code: 'repeated_refusal_hold',
+    reason: 'Three identical safety refusals.',
+    at: '2026-12-13T00:00:00.000Z',
+    failureClass: 'provider_refusal',
+    attempts: 3,
+  };
+  const summary = parseTask({ id: TASK_A, title: 'Held', status: 'waiting', scheduled: false, hold });
+  assert.deepEqual(summary.hold, hold);
+  assert.deepEqual(taskState(summary), { label: 'Held', status: 'waiting', blocked: false });
+  assert.equal(taskQuickActivity(summary).label, 'Held (provider_refusal)');
+  assert.equal(sameTaskRow(summary, parseTask({ id: TASK_A, title: 'Held', status: 'waiting', scheduled: false, hold })), true);
+  assert.equal(sameTaskRow(summary, parseTask({
+    id: TASK_A, title: 'Held', status: 'waiting', scheduled: false,
+    hold: { ...hold, code: 'unexpected_stop_hold' },
+  })), false);
+
+  // A non-waiting row never renders a hold.
+  assert.equal(parseTask({ id: TASK_A, title: 'Queued', status: 'queued', scheduled: false, hold }).hold, undefined);
+
+  const detail = parseTaskDetail({
+    task: {
+      id: TASK_A, title: 'Held', status: 'waiting', scheduled: false, hold,
+      permittedActions: ['release_hold', 'cancel'], input: 'probe', items: [], progress: [],
+    },
+    transcript: [],
+  });
+  assert.deepEqual(detail.task.permittedActions, ['release_hold', 'cancel']);
+
+  // Malformed hold or permittedActions without a hold drops the health projection whole.
+  assert.equal(parseTaskExecution({ entries: [], health: health({ hold: { code: 'unknown', reason: 'x' } }) }).health, undefined);
+  assert.equal(parseTaskExecution({ entries: [], health: health({ permittedActions: ['release_hold'] }) }).health, undefined);
+  assert.equal(parseTaskExecution({ entries: [], health: health({ hold, permittedActions: ['invented'] }) }).health, undefined);
+
+  const healthyHeld = parseTaskExecution({
+    entries: [],
+    health: health({ hold, permittedActions: ['release_hold', 'cancel'] }),
+  });
+  assert.deepEqual(healthyHeld.health.hold, hold);
+  assert.deepEqual(healthyHeld.health.permittedActions, ['release_hold', 'cancel']);
 });

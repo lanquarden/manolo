@@ -222,7 +222,7 @@ test('a gateway wrapper does not buy a retry for a failure that cannot change, a
   // the third is the same kind of wrapper around the one sentence only this module recognizes, where the retry is right.
   const cases = [
     { message: 'Provider returned error: insufficient permissions for this model', kind: 'auth', requests: 1 },
-    { message: 'Provider returned error: blocked by our safety system', kind: 'provider_refusal', requests: 1 },
+    { message: 'Provider returned error: unsupported model', kind: 'permanent', requests: 1 },
     { message: `malformed upstream response: ${STREAM_INTERRUPTED}`, kind: 'transient', requests: 4 },
   ];
   for (const sample of cases) {

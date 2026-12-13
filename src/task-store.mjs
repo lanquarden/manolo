@@ -89,6 +89,15 @@ export const FAILURE_CODES = Object.freeze({
   workspaceLost: 'workspace_lost',
   executionLost: 'execution_lost',
 });
+// Durable hold codes (#96 bounded recovery): a Task enters `waiting` with `hold_code` set and `slot_held=0` so it
+// never consumes execution capacity and never silently retries until the owner explicitly releases the hold or cancels.
+export const HOLD_CODES = Object.freeze({
+  repeatedRefusal: 'repeated_refusal_hold',
+  unexpectedStop: 'unexpected_stop_hold',
+  contextOverflow: 'context_overflow_hold',
+});
+const VALID_HOLD_CODES = new Set(Object.values(HOLD_CODES));
+export const PERMITTED_HOLD_ACTIONS = Object.freeze(['release_hold', 'cancel']);
 // The column's shape - and the shape of every code above and every kind `classifyGenerationFailure` returns.
 const FAILURE_CODE = /^[a-z][a-z0-9_]{0,39}$/;
 // A review's verdict is a closed set, because `review_verdict` exists to be counted rather than read: a reviewer that says
@@ -227,9 +236,21 @@ const plain = (text, max) => {
 // attempts (design §11 D4).
 const delay = attempts => Math.min(2 ** Math.min(attempts, 8) * 1000, 120_000);
 
+function holdView(row) {
+  if (row.status !== 'waiting' || !row.hold_code) return undefined;
+  return {
+    code: row.hold_code,
+    reason: row.hold_reason ?? '',
+    at: row.hold_at ?? row.updated_at,
+    failureClass: row.hold_failure_class ?? 'unknown',
+    attempts: Number.isSafeInteger(row.hold_attempts) ? row.hold_attempts : 0,
+  };
+}
+
 // A Task is "scheduled" while it is queued and its not-before time is still ahead. That is a view of one row, not a
 // second state: the scheduler only ever claims `queued` rows whose time has come.
 export function taskView(row, now = Date.now()) {
+  const hold = holdView(row);
   return {
     id: row.id,
     title: row.title,
@@ -248,6 +269,7 @@ export function taskView(row, now = Date.now()) {
     ...(row.handoff_evidence && { handoff: JSON.parse(row.handoff_evidence) }),
     ...(row.finish_accepted_at && { finish: { acceptedAt: row.finish_accepted_at, summary: row.finish_summary ?? null } }),
     ...(row.blocked_reason && { blocked: row.blocked_reason }),
+    ...(hold && { hold }),
     ...(row.requires_pr === 1 && { requiresPullRequest: true }),
     originTurnId: row.origin_turn_id,
     // The session this Task was created from: the owner's Conversation for a Task the owner asked for, and the parent
@@ -290,6 +312,7 @@ function detailView(row, items, progress, now) {
   const requested = pinnedSnapshot(row.blueprint_snapshot)?.catalogRevision;
   return {
     ...view,
+    ...(view.hold && { permittedActions: [...PERMITTED_HOLD_ACTIONS] }),
     ...(view.blueprint && typeof requested === 'string' && SHA256.test(requested) && {
       blueprint: { ...view.blueprint, catalogRevision: requested },
     }),
@@ -389,6 +412,12 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       outcome TEXT,
       failure TEXT,
       failure_code TEXT,
+      hold_code TEXT,
+      hold_reason TEXT,
+      hold_at TEXT,
+      hold_failure_class TEXT,
+      hold_attempts INTEGER,
+      hold_epoch INTEGER NOT NULL DEFAULT 0,
       rollup TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
@@ -610,6 +639,14 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       // The FIFO parent event a child wait froze when it woke. Null until a wake selects one; a later wake overwrites it
       // only when a genuinely newer wait wakes, which is what keeps a retry on the same event identity.
       ['workflow_wake_seq', 'INTEGER'],
+      // Durable hold (#96): nullable columns when a Task enters a bounded hold without consuming slots; hold_epoch
+      // increments on each explicit releaseHold so the runtime resets its bounded recovery counters once per release.
+      ['hold_code', 'TEXT'],
+      ['hold_reason', 'TEXT'],
+      ['hold_at', 'TEXT'],
+      ['hold_failure_class', 'TEXT'],
+      ['hold_attempts', 'INTEGER'],
+      ['hold_epoch', 'INTEGER NOT NULL DEFAULT 0'],
     ]) {
       if (!taskColumns.has(name)) db.exec(`ALTER TABLE task_ledger ADD COLUMN ${name} ${definition}`);
     }
@@ -795,13 +832,13 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
   }
   // The legacy selection: one ordered read of the head. `/tests` rely on this ordering, and a store opened without capacity
   // options must select exactly this row - the new options are a bounded admission, not another scheduler.
-  const headClaim = db.prepare(`SELECT * FROM task_ledger WHERE status='queued' AND not_before<=? AND next_at<=?
+  const headClaim = db.prepare(`SELECT * FROM task_ledger WHERE status='queued' AND hold_code IS NULL AND not_before<=? AND next_at<=?
     ORDER BY not_before, rowid LIMIT 1`);
   // The capacity-aware scan. A full profile bucket is skipped rather than blocking every Task queued behind it, so the
   // batch continues from the last candidate seen (ordered by the same `not_before, rowid` as the head read) and the first
   // candidate whose bucket has room is the one claimed.
   const claimCandidates = db.prepare(`SELECT rowid AS row_id, * FROM task_ledger
-    WHERE status='queued' AND not_before<=? AND next_at<=?
+    WHERE status='queued' AND hold_code IS NULL AND not_before<=? AND next_at<=?
       AND (? IS NULL OR not_before > ? OR (not_before = ? AND rowid > ?))
     ORDER BY not_before, rowid LIMIT ?`);
 
@@ -1475,6 +1512,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     // and a success carries no code at all.
     const code = outcome === 'failed' ? failureCodeIn(failureCode) : null;
     db.prepare(`UPDATE task_ledger SET status=?, outcome=?, failure=?, failure_code=?, execution_kind='start', resume_item_id=NULL, context=NULL,
+      hold_code=NULL, hold_reason=NULL, hold_at=NULL, hold_failure_class=NULL, hold_attempts=NULL,
       admission_pending=0, slot_held=0, claim_at=NULL, claim_expires=NULL, next_at=0, blocked_reason=NULL, updated_at=? WHERE id=?`)
       .run(outcome, outcome === 'done' ? plain(finalSummary, MAX_SUMMARY) : null,
         outcome === 'failed' ? plain(finalSummary, MAX_SUMMARY) : null, code, iso(now), taskId);
@@ -1536,6 +1574,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     // note is written for the row itself, so a parent's cancellation and each descendant each state their own count.
     expireSteers(task, now);
     db.prepare(`UPDATE task_ledger SET status='cancelled', execution_kind='start', resume_item_id=NULL, context=NULL,
+      hold_code=NULL, hold_reason=NULL, hold_at=NULL, hold_failure_class=NULL, hold_attempts=NULL,
       admission_pending=0, claim_at=NULL, claim_expires=NULL, next_at=0, blocked_reason=NULL,
       abort_pending=?, updated_at=? WHERE id=?`).run(owed, iso(now), task.id);
     return { owed, closedItem: open !== undefined };
@@ -2148,7 +2187,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         const fresh = next.execution_id == null;
         const changed = db.prepare(`UPDATE task_ledger SET status='running', execution_id=?, claim_at=?, claim_expires=?,
           admitted_submission_id=NULL, slot_held=1, next_at=0, attempts=?, updated_at=?
-          WHERE id=? AND status='queued' AND not_before<=?`)
+          WHERE id=? AND status='queued' AND hold_code IS NULL AND not_before<=?`)
           .run(executionId, now, now + CLAIM_LEASE_MS, fresh ? 0 : (next.attempts ?? 0), iso(now), next.id, now);
         if (changed.changes !== 1) return undefined;
         // Queued -> running is what the Active list and the running count show, and it is the row's own recorded owner whose
@@ -2327,6 +2366,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         expireSteers(task, now);
         const code = failureCodeIn(failureCode);
         db.prepare(`UPDATE task_ledger SET status='failed', outcome=NULL, failure=?, failure_code=?, execution_kind='start', resume_item_id=NULL,
+          hold_code=NULL, hold_reason=NULL, hold_at=NULL, hold_failure_class=NULL, hold_attempts=NULL,
           admission_pending=0, slot_held=0, context=NULL, claim_at=NULL, claim_expires=NULL, next_at=0, blocked_reason=NULL, updated_at=? WHERE id=?`)
           .run(plain(reason, MAX_NOTE), code, iso(now), taskId);
         addEvent.run(taskId, task.scope, 'outcome', `Task “${task.title}” failed: ${plain(reason, MAX_NOTE)}`, iso(now));
@@ -2713,6 +2753,69 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       return transaction(() => settleIn({ taskId, executionId, outcome, summary, deliveredItems, key, submissionId, now, failureCode, cooldown, probe }));
     },
 
+    // Durable hold (#96): pause an execution after its bounded recovery ladder exhausts without cancelling it,
+    // failing it, or holding a #99 execution slot. Only an explicit `releaseHold` or `cancel` leaves this state.
+    hold({ taskId, executionId, submissionId, code, reason, failureClass, attempts = 1, key, now = Date.now() } = {}) {
+      return transaction(() => {
+        if (key) {
+          const previous = receipt(key, taskId, 'hold');
+          if (previous) return previous;
+        }
+        const task = fenced(taskId, executionId);
+        submissionFence(task, submissionId);
+        if (task.finish_accepted_at) throw bad(409, 'Finish was accepted; this execution cannot be held');
+        if (typeof code !== 'string' || !VALID_HOLD_CODES.has(code)) {
+          throw bad(400, 'Invalid hold code');
+        }
+        const failureCode = failureCodeIn(failureClass ?? 'unknown');
+        const count = Number.isSafeInteger(attempts) && attempts >= 0 ? attempts : 0;
+        const holdReason = plain(reason ?? 'Task held after bounded recovery attempts.', MAX_NOTE);
+        const holdAt = iso(now);
+        db.prepare(`UPDATE task_ledger SET status='waiting', hold_code=?, hold_reason=?, hold_at=?, hold_failure_class=?,
+          hold_attempts=?, execution_kind='start', resume_item_id=NULL, context=NULL,
+          admitted_submission_id=NULL, admission_withdrawn=1, admission_pending=0, slot_held=0,
+          claim_at=NULL, claim_expires=NULL, next_at=0, blocked_reason=NULL, updated_at=? WHERE id=?`)
+          .run(code, holdReason, holdAt, failureCode, count, holdAt, taskId);
+        addEvent.run(taskId, task.scope, 'blocked', `Task “${task.title}” is held (${code}): ${holdReason}`, holdAt);
+        db.prepare('INSERT INTO task_progress(task_id,execution_id,note,created_at) VALUES(?,?,?,?)')
+          .run(taskId, executionId, plain(`Held (${code}): ${holdReason}`, MAX_NOTE), holdAt);
+        publisher.bump(task.owner, TASKS_TOPIC);
+        if (task.slot_held === 1) announceWaiting(task.owner);
+        const result = { status: 'waiting', hold: holdView(row.get(taskId)) };
+        return key ? remember(key, taskId, 'hold', result, now) : result;
+      });
+    },
+
+    // Explicit owner recovery action: move a held Task back to `queued` with `slot_held=0` so re-admission obeys #99
+    // capacity limits, increment `hold_epoch` so the runtime resets its bounded recovery counters for the next attempt,
+    // and preserve execution identity, bound conversation, durable history, and receipts.
+    releaseHold({ taskId, scope, now = Date.now() } = {}) {
+      if (typeof taskId !== 'string' || taskId.length === 0 || typeof scope !== 'string' || scope.length === 0) {
+        throw bad(400, 'A Task and its scope are required');
+      }
+      return transaction(() => {
+        const task = scoped.get(taskId, scope);
+        if (!task) throw bad(404, 'Task not found');
+        if (task.status !== 'waiting' || !task.hold_code) {
+          throw Object.assign(bad(409, 'This Task is not currently held'), { code: 'not_held' });
+        }
+        const releasedAt = iso(now);
+        db.prepare(`UPDATE task_ledger SET status='queued', hold_code=NULL, hold_reason=NULL, hold_at=NULL,
+          hold_failure_class=NULL, hold_attempts=NULL, hold_epoch=COALESCE(hold_epoch, 0) + 1,
+          execution_kind='start', resume_item_id=NULL, context=NULL,
+          admitted_submission_id=NULL, admission_withdrawn=1, admission_pending=0, slot_held=0,
+          claim_at=NULL, claim_expires=NULL, next_at=0, not_before=0, blocked_reason=NULL, updated_at=? WHERE id=?`)
+          .run(releasedAt, taskId);
+        db.prepare('INSERT INTO task_progress(task_id,execution_id,note,created_at) VALUES(?,?,?,?)')
+          .run(taskId, sessionIdentity(task.execution_id) ?? '', 'Hold released by owner; Task queued to resume.', releasedAt);
+        addEvent.run(taskId, task.scope, 'response', `Task “${task.title}” hold was released and is queued to resume.`, releasedAt);
+        publisher.bump(task.owner, TASKS_TOPIC);
+        announceWaiting(task.owner);
+        const updated = row.get(taskId);
+        return { task: taskView(updated, now), holdEpoch: Number(updated.hold_epoch ?? 0) };
+      });
+    },
+
     // A response is the one authoritative transition from waiting to eligible. It closes the item, queues the SAME Task
     // for a resume of the SAME child execution, and records the notice in one SQLite transaction. It never inserts a
     // chat turn. An identical retry returns the recorded receipt; a conflicting one is refused.
@@ -2732,7 +2835,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
           return receiptFor();
         }
         if (task.finish_accepted_at) throw bad(409, 'Finish was accepted; this Inbox item can no longer advance the Task');
-        if (task.status !== 'waiting' || task.resume_item_id !== itemId) throw bad(409, 'This Inbox item is not open for response');
+        if (task.status !== 'waiting' || task.hold_code || task.resume_item_id !== itemId) throw bad(409, 'This Inbox item is not open for response');
         // The fan-out cap is a rule about how many of a parent's children are *active*, and an answer queues a child that
         // was parked, so this is the same increase a create would be - checked here, inside the transaction that would
         // make it, before the item is closed. A parent that has ended is not fanning out any more (its children are its
@@ -2776,6 +2879,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         const record = item.get(itemId);
         expireSteers(task, now);
         db.prepare(`UPDATE task_ledger SET status='failed', outcome=NULL, failure=?, failure_code=?, execution_kind='start', resume_item_id=NULL,
+          hold_code=NULL, hold_reason=NULL, hold_at=NULL, hold_failure_class=NULL, hold_attempts=NULL,
           context=NULL, admission_pending=0, slot_held=0, claim_at=NULL, claim_expires=NULL, next_at=0, blocked_reason=NULL, updated_at=? WHERE id=?`)
           .run(plain(reason, MAX_NOTE), failureCodeIn(failureCode), iso(now), taskId);
         addEvent.run(taskId, task.scope, 'outcome',
@@ -3012,6 +3116,8 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         submissionId: task.admitted_submission_id ?? null, attempts: task.attempts ?? 0,
         finishAccepted: Boolean(task.finish_accepted_at), finishSummary: task.finish_summary ?? null,
         failureCode: task.failure_code ?? null,
+        holdCode: task.status === 'waiting' ? (task.hold_code ?? null) : null,
+        holdEpoch: Number(task.hold_epoch ?? 0),
         blocked: task.blocked_reason ?? null, handoff: task.handoff_evidence ? JSON.parse(task.handoff_evidence) : null,
         review: task.review_snapshot ? JSON.parse(task.review_snapshot) : null,
         requiresPullRequest: task.requires_pr === 1, finishRequired: task.finish_required === 1,

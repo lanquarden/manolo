@@ -277,3 +277,56 @@ test('real retained entries through the detail page project one candidate and ca
     assert.equal(serialized.includes(raw), false, `${raw} must not appear in the health projection`);
   }
 });
+
+test('Slice B: execution health view projects redacted hold state and permittedActions only when held', () => {
+  const held = view(failures(['alpha', 'alpha', 'alpha']), {
+    asOf: T0 + 30_000,
+    redact: value => value.replaceAll('secret', '[redacted]'),
+    hold: {
+      code: 'repeated_refusal_hold',
+      reason: 'Refused with secret token inside reason.',
+      at: '2026-02-01T09:01:00.000Z',
+      failureClass: 'provider_refusal',
+      attempts: 3,
+    },
+    permittedActions: ['release_hold', 'cancel'],
+  });
+  assert.equal(held.status, 'attention');
+  assert.deepEqual(held.hold, {
+    code: 'repeated_refusal_hold',
+    reason: 'Refused with [redacted] token inside reason.',
+    at: '2026-02-01T09:01:00.000Z',
+    failureClass: 'provider_refusal',
+    attempts: 3,
+  });
+  assert.deepEqual(held.permittedActions, ['release_hold', 'cancel']);
+  assert.equal(JSON.stringify(held).includes('secret'), false);
+
+  // Even without tool candidates, an active hold marks status as attention.
+  const quietHeld = view([user(1)], {
+    asOf: T0 + 30_000,
+    hold: {
+      code: 'unexpected_stop_hold',
+      reason: 'Stopped twice.',
+      at: '2026-02-01T09:02:00.000Z',
+      failureClass: 'unexpected_stop',
+      attempts: 2,
+    },
+    permittedActions: ['release_hold', 'cancel', 'invented_action'],
+  });
+  assert.equal(quietHeld.status, 'attention');
+  assert.deepEqual(quietHeld.permittedActions, ['release_hold', 'cancel']);
+
+  // Incomplete hold missing timestamp or invalid hold code is dropped, and non-held never emits permittedActions.
+  const missingAt = view([user(1)], {
+    asOf: T0 + 30_000,
+    hold: { code: 'unexpected_stop_hold', reason: 'Stopped twice.', failureClass: 'unexpected_stop', attempts: 2 },
+    permittedActions: ['release_hold', 'cancel'],
+  });
+  assert.equal(missingAt.hold, undefined);
+  assert.equal(missingAt.permittedActions, undefined);
+
+  const healthy = view([user(1)], { asOf: T0 + 30_000, permittedActions: ['release_hold'] });
+  assert.equal(healthy.hold, undefined);
+  assert.equal(healthy.permittedActions, undefined);
+});

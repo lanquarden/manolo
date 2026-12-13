@@ -1,10 +1,12 @@
 # Execution health
 
-This page owns two read-only slices of [#96](https://github.com/lanquarden/manolo/issues/96): a **repetition**
+This page owns two read-only diagnostic slices of [#96](https://github.com/lanquarden/manolo/issues/96) — a **repetition**
 diagnostic over the Pi operations and outcomes a worker already retained, and a **timing** diagnostic over the durations Pi
-itself measured. Neither sends anything, cancels anything, holds anything or changes any admission, inference, dispatch or
-capacity behaviour. The same projection is the health half of the Task detail's authorized execution read (#104). The stall
-detector's recovery ladder, holds and classifier precedence are separate slices and are not claimed here.
+itself measured — together with the **bounded failure recovery and durable hold** slice (#96 Slice B) and its
+[#104](https://github.com/lanquarden/manolo/issues/104) health projection. Neither diagnostic writes a scheduler decision on its
+own; bounded failure recovery acts strictly on terminal/error settlements of a Task submission (`provider_refusal`,
+`unexpected_stop`, `context_overflow`), releases execution capacity (`#99`) on durable hold, and exposes active hold
+state, failure class and permitted owner actions (`release_hold`, `cancel`) on the single authorized #104 read.
 
 - [Repetition](#what-it-reads-and-what-that-evidence-is) reports one candidate when one execution repeats the same
   normalized operation and outcome consecutively.
@@ -21,9 +23,11 @@ detector's recovery ladder, holds and classifier precedence are separate slices 
 | Read-only local diagnostic and replay command | [`scripts/execution-health.mjs`](../scripts/execution-health.mjs) |
 | The bounded projection the Task detail renders | [`src/execution-health-view.mjs`](../src/execution-health-view.mjs) |
 | The Task detail's own health panel | [`web/features/tasks/execution-health.tsx`](../web/features/tasks/execution-health.tsx) |
+| Bounded failure recovery, durable holds without slots, and release-hold routes | [`src/task-tools.mjs`](../src/task-tools.mjs), [`src/task-store.mjs`](../src/task-store.mjs), [`src/worker.mjs`](../src/worker.mjs), [`src/relay.mjs`](../src/relay.mjs) |
 | Repetition behaviour tests over real retained Pi entries | [`test/execution-health.test.mjs`](../test/execution-health.test.mjs) |
 | Timing behaviour tests over synthetic shapes and a real retained store | [`test/execution-timing.test.mjs`](../test/execution-timing.test.mjs) |
 | Projection, page and raw-content tests over real retained entries | [`test/execution-health-view.test.mjs`](../test/execution-health-view.test.mjs) |
+| Bounded recovery, durable holds, slot release and #104 route tests | [`test/task-hold-recovery.test.mjs`](../test/task-hold-recovery.test.mjs) |
 
 The thresholds are named in the [limit inventory](../scripts/limit-inventory.mjs) as explicit, classified bounds. There is
 no separate route, migration or state file: the Task detail already holds the owner-authorized execution read, and the
@@ -278,7 +282,11 @@ The projection is deliberately narrower than the diagnostic reports:
   `unreadable`, `page-truncated`, `foreign-execution`), not prose. The tool name is the one free-form string, so it goes
   through the worker's own secret redactor before it is bounded - the same redactor the transcript row beside it uses, so a
   name the transcript hides cannot survive in the panel drawn next to it.
-- **Read-only.** The pane renders facts only: no control, no wake, cancellation, hold, retry or new slot.
+- **Zero controls when unheld; explicit owner actions only when held.** When no durable hold is active, the pane renders
+  facts only with zero interactive controls, no wake, retry or new slot. When the ledger holds a Task (`status = 'waiting'`
+  and `hold_code` set, with `slot_held = 0`), the projection includes `hold` (`code`, `reason`, `at`, `failureClass`,
+  `attempts`) and `permittedActions` (`['release_hold', 'cancel']`) for the authorized owner, and renders **Release hold**
+  (`POST /api/tasks/:id/release-hold`) and **Cancel task** (`POST /api/tasks/:id/cancel`).
 - **Honest about absence.** A worker that predates the field, or a relay that drops a projection that does not validate,
   leaves `health` absent; the worker's own projection failure is `unavailable`. Neither is drawn as "no finding". A turn
   whose own `pi.user` message is not on the page - a long turn truncated at the page bound is the usual way - is
@@ -286,13 +294,14 @@ The projection is deliberately narrower than the diagnostic reports:
   outside what a `Date` can represent is unknown too, rather than a value the pane's own formatter throws on. A normal
   execution with no crossing says "No repetition candidate observed over this evidence. That is not proof of health."
 
-The relay validates and re-bounds the field before forwarding it; a malformed health projection is dropped while the
-transcript it rode in on still answers. The relay applies the same instant bound the projection does, so a worker that
-predates it cannot hand the browser a timestamp its own renderer fails on. The pane states only the supported evidence:
-health, history, last progress, model requests, tools, pending calls, repetition streak and timing findings. Failure class,
-holds and permitted recovery actions are not produced by this slice and the pane says so instead of inventing them. The
-browser path is covered by [`test/task-execution-health-browser.test.mjs`](../test/task-execution-health-browser.test.mjs),
-the relay's gate by [`test/execution-health-relay.test.mjs`](../test/execution-health-relay.test.mjs).
+The relay validates and re-bounds the field before forwarding it; a malformed health projection (or a malformed `hold` or
+`permittedActions`) is dropped while the transcript it rode in on still answers. The relay applies the same instant bound
+the projection does, so a worker that predates it cannot hand the browser a timestamp its own renderer fails on. When
+unheld, the pane states only the supported evidence and says no hold is active; when held, it displays the hold reason,
+failure class, attempt count and permitted recovery actions. The browser path is covered by
+[`test/task-execution-health-browser.test.mjs`](../test/task-execution-health-browser.test.mjs), the relay's gate by
+[`test/execution-health-relay.test.mjs`](../test/execution-health-relay.test.mjs), and bounded recovery plus
+`release-hold` by [`test/task-hold-recovery.test.mjs`](../test/task-hold-recovery.test.mjs).
 
 ## Candidate and delivered
 
@@ -307,7 +316,8 @@ the relay's gate by [`test/execution-health-relay.test.mjs`](../test/execution-h
 | Cancellation, a Task hold, a retry or a new execution slot | **Not delivered.** Both diagnostics have no side effects |
 | A lease input, a lease clock or a lease-driven duplicate | **None.** Neither report reads a lease |
 | Task health, history, last progress, model requests, tools, pending calls, repetition streak and timing findings (#104) | **Delivered** as the Task detail's bounded health projection over the supported evidence |
-| Failure class, holds and permitted recovery actions (#104) | **Not delivered.** The diagnostic produces no hold, no failure class and no recovery move, and the pane says so |
+| Failure class, durable holds without `#99` slots, and permitted recovery actions (`release_hold`, `cancel`) (#96/#104) | **Delivered** for bounded failure recovery (`repeated_refusal_hold`, `unexpected_stop_hold`, `context_overflow_hold`); omitted when unheld |
+| Automatic hold/abort directly from repetition or timing diagnostics | **Not delivered.** Diagnostics remain pure evidence without side effects |
 | An attempt count, a lease input, a Board hold or a Board disclosure on the health read | **None.** The projection carries the streak's identical attempts and no lease, Board or slot fact |
 | A change to slot, inference, admission or dispatch behaviour | **None** |
 
@@ -358,6 +368,8 @@ report cannot be silenced by passing a different number.
 node --test --test-force-exit test/execution-health.test.mjs
 node --test --test-force-exit test/execution-timing.test.mjs
 node --test --test-force-exit test/execution-health-view.test.mjs
+node --test --test-force-exit test/execution-health-relay.test.mjs
+node --test --test-force-exit test/task-hold-recovery.test.mjs
 node --test --test-force-exit test/task-execution-read-binding.test.mjs
 node --test --test-force-exit test/limit-inventory.test.mjs
 # browser path, against a built export
