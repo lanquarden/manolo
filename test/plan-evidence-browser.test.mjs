@@ -165,12 +165,23 @@ test(
     const bodyPath = `${base}/api/agent-workspace/v2/inbox/${seeded.taskId}/body?item=${seeded.itemId}`;
 
     const { command, run } = await workspaceChromium(t);
+    // A drawing failure is not a slow read. The Inbox renderer is the vendored markdown-it, so a source it cannot parse throws
+    // in the page and the workspace replaces itself with its error page: without this, that reads as "the row never opened"
+    // twenty seconds later, which names nothing an owner could act on. The recorder is installed in the page before the first
+    // read lands and only ever *reports*: it turns a timeout into the exception the browser actually raised.
+    const watchPageErrors = () => run(`(() => {
+      window.__planEvidenceErrors = [];
+      addEventListener('error', event => window.__planEvidenceErrors.push(String(event.error?.stack || event.message || 'error')));
+      addEventListener('unhandledrejection', event => window.__planEvidenceErrors.push('rejection: ' + String(event.reason?.stack || event.reason)));
+      return true;
+    })()`);
     const wait = async (js, label, attempts = 400) => {
       for (let attempt = 0; attempt < attempts; attempt += 1) {
         if (await run(js)) return;
         await sleep(50);
       }
-      assert.fail(label);
+      const raised = await run('(window.__planEvidenceErrors ?? []).slice(0, 2).join(" | ")');
+      assert.fail(raised ? `${label}: the page raised ${raised}` : label);
     };
 
     // 1. The owner reads the report: the resolved row opens, its body is drawn, and it is drawn as a record.
@@ -182,6 +193,7 @@ test(
     assert.equal(ownerPayload.body.markdown, snapshot, 'the stored body is the snapshot byte for byte');
 
     await command('Page.navigate', { url: `${base}/?inbox=task:${seeded.itemId}` });
+    await watchPageErrors();
     await wait('Boolean(document.querySelector(\'[data-testid="next-workspace-ready"]\'))', 'the workspace did not load');
     await wait('Boolean(document.querySelector(\'#inbox-panel [data-reader-item]\'))', 'the resolved report did not open');
     await wait(
