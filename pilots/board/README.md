@@ -27,7 +27,7 @@ npm run recovery       # opt-in #100 slice: 79 checks, ~2 s, no root install nee
 npm run filing         # opt-in #100 slice: 89 checks, ~2 s, no root install needed
 npm run admission      # opt-in #100 slice C: 77 checks, ~33 s (real 30 s lease expiry + Pi Durable)
 npm run plans          # opt-in #95/#97 slice D: 19 checks, ~1 s (declarative plan compiler + 5-impl benchmark)
-npm run fairness       # opt-in #99 slice: 71 checks, ~1 s (two real Boards, one worker, Pi Durable)
+npm run fairness       # opt-in #99 slice: 78 checks, ~1 s (two real Boards, one worker, Pi Durable)
 ```
 
 `npm run pilot -- --json` prints one JSON summary; `--keep` leaves the temporary Board directories
@@ -440,7 +440,7 @@ leadership of a synthetic task.
 | Worker | real `openTaskStore` (`src/task-store.mjs`) with `maxRunningTasks: 3`, and real `@earendil-works/pi-durable` (`Harness` + `fauxProvider`): every admitted execution and the interactive turn is a real durable submission |
 | Capacity | **every** live reservation the store counts: Task rows with `slot_held=1` and unsettled `branch_reservations` (#155). Phase 1 fills the worker with three real branch reservations and shows the store refusing a Task claim beside them |
 | Board-visible result | synthetic pilot text, posted with the claim's own epoch and token so the task really reaches `completed`; nothing was executed and no artifact was verified |
-| Fairness state | `fairness.sqlite` in the pod's temporary directory - never the Board's `local.db`, never `tasks.sqlite`: rotation cursor, per-Board turns/claims/outages/releases/uncertain, one row per obligation with its attempt, and the unresolved/abandoned-lead records |
+| Fairness state | `fairness.sqlite` in the pod's temporary directory - never the Board's `local.db`, never `tasks.sqlite`: rotation cursor, per-Board turns/claims/outages/releases/uncertain, one row per obligation with its attempt, the unresolved/abandoned-lead records, and the pending handback with the claim epoch it owes back |
 | Invoked by | nothing automatic. `npm run fairness` only; not `npm run check`, not `npm run pilot` |
 | Side effects | temporary directories and loopback requests only. No production secret, route, cluster or live action |
 
@@ -468,17 +468,23 @@ one *live* attempt at a time, and one admitted execution.
 2. **The worker's own queue first.** A private or owner-filed Task is served before the rotation reaches a
    Board, so a busy shared Board cannot starve local work. An attempt the ledger has abandoned is never
    served as local work.
-3. **A cancellation that failed stops admission.** If the ledger would not cancel an abandoned attempt, the
-   row may still be claimable, so the policy reads no Board and claims nothing until it is really terminal -
-   the "safely stop and reconcile" half of the release rule, reported as `blocked`.
+3. **A cancellation that failed stops admission, and it keeps the lead.** If the ledger would not cancel an
+   abandoned attempt - refused, or threw - the row may still be claimable, so the policy reads no Board,
+   claims nothing and **releases nothing** until it is really terminal. The handback is recorded as pending
+   with the epoch it owes back, reported as `abandon-failed` and, while it is open, `blocked`.
 4. **One rotation, one claim.** The step scans the joined Boards from the durable cursor, reads any
    unresolved claim from the previous turn, claims at most one Board, and skips a Board that answers
    "nothing eligible", "unreadable" or "unreachable" *inside the same step*. The cursor moves past the served
-   Board, so sustained load alternates rather than draining the first one.
+   Board, so sustained load alternates rather than draining the first one. A lost claim reply rotates too: an
+   obligation whose claim is still unresolved is skipped *per obligation*, and the cursor moves past that
+   Board, so one Board that keeps failing cannot take every turn.
 5. **A Board claim never outlives its slot, and the local Task never outlives the lead.** If the local claim
    is refused - or a queued row that got there first takes the slot - the attempt is **cancelled in the real
-   ledger first** and the Board lead is released second. The cancelled row is terminal, so no later
-   `store.claim()` can dispatch it, and the next attempt is a new local Task under a new epoch.
+   ledger first** and the Board lead is released second, and only when that cancellation is confirmed. The
+   cancelled row is terminal, so no later `store.claim()` can dispatch it, and the next attempt is a new
+   local Task under a new epoch. Reconciliation retries the pending handback in the same order - cancel,
+   confirm, release - so the local fence always closes before the lead goes back, and a release whose reply
+   was lost is reported as `release-uncertain` and never counted as a release.
 6. **An uncertain claim is reported, never executed and never released.** `claimTask` throwing means the
    Board may or may not have committed; the policy files nothing, executes nothing and releases nothing,
    because it has no token to name. The next turn reads the Board: an uncommitted request clears to `ready`
@@ -497,6 +503,8 @@ one *live* attempt at a time, and one admitted execution.
 | contention | A private obligation takes the last slot between this step's Board claim and its own filing | `released/local-capacity` in ~9 ms: the attempt is `cancelled` **before** the release, the Board task reads `ready` again, the cancelled row holds no slot, and a bare `store.claim()` afterwards returns nothing; the obligation returns at epoch 2 as attempt 2 and only that attempt is admitted |
 | uncertainty, before commit | `claimTask` throws with nothing committed | `claim-uncertain`, 0 filings, 0 releases; reconciliation reads `ready`; the task is then claimed once at epoch 1 |
 | uncertainty, after commit | `claimTask` commits and the reply is lost | `claim-uncertain`, no local Task, no execution, 0 releases; reconciliation reports the **abandoned lead** at epoch 1; the Board really holds it; the operator release returns it to `ready`, and the task is claimed at epoch 2 |
+| repeated claim failure | Board A never answers a claim, twice, while B has eligible work | two steps, both `claimed` on B in the **same step** that A failed: A is passed over, one unresolved obligation is kept (not one per turn), A records 0 claims and no local Task; once A answers it is served at epoch 1 |
+| refused cancellation | The real ledger refuses to cancel the attempt that lost the slot race | `abandon-failed` with **0** releases: the Board task still reads `claimed`, the pending handback names epoch 1 and `local-capacity`, the next step is `blocked` with 0 Board reads; after the slot is freed, reconciliation cancels first and releases once, so the task reads `ready`, the release is counted once, and a second reconcile releases nothing |
 | read, then a real outage | The Board answers the eligibility read and its server is closed before the claim is sent | `claim-uncertain`, 0 filings, 0 releases, no submission; reconciling while it is still down stays `unreadable`; once it restarts on the same data the read says `ready`, the uncertainty clears without a release, and the task is claimed once at epoch 1 |
 | interactive | One real turn on a separate Conversation while 3/3 slots are held | `done` in a few ms (bound 10 s), no slot, no filing, no Board read or claim |
 | private work | A private Task filed while 3/3 slots are held | filed and reads `waiting.reason = capacity` in ~1 ms; claimed **first**, as `source:'local'`, the moment a slot frees |
@@ -510,8 +518,8 @@ added per scenario. The run asserts `boardGrants = ledgerClaims + boardReleases`
 either admitted somewhere or released somewhere; the attempts that never became a grant are the Board that
 went away, and they are reported as such rather than folded into a claim count.
 
-Observed total: **71 checks passed, 0 failed**, `steps=54 boardGrants=37 boardClaimAttempts=38
-ledgerClaims=35 boardReleases=2 uncertainGrants=1 abandonedLeads=1 maxRunning=3 branchesReserved=3`. Every
+Observed total: **78 checks passed, 0 failed**, `steps=59 boardGrants=41 boardClaimAttempts=42
+ledgerClaims=38 boardReleases=3 uncertainGrants=1 abandonedLeads=1 maxRunning=3 branchesReserved=3`. Every
 decision step in every scenario is counted, not one phase's.
 
 ### Limitations, stated rather than papered over
@@ -527,7 +535,11 @@ decision step in every scenario is counted, not one phase's.
   real second worker. The read-then-outage case, by contrast, is a real closed server, not a mocked throw.
 - **An uncertain claim can be stranded.** When the Board committed and the reply was lost, this pod has no
   token, so it can neither execute nor release that lead; it reports it and waits for its lease to expire or
-  for an operator. The run's operator release is exactly that path, and the autonomy the pilot does not
+  for an operator. A pending handback whose release keeps failing blocks admission the same way: it is
+  reported, and only confirming the cancellation and the release closes it.
+- **A release is only as good as its reply.** The run counts a release when the Board answers 200; a release
+  whose reply was lost is recorded as `release-uncertain` and an unresolved lead rather than as a success,
+  and nothing retries it at a later turn. The run's operator release is exactly that path, and the autonomy the pilot does not
   claim is a re-acquisition without expiry.
 - **The released path needs one more production decision.** Cancelling the local Task is the shipped
   operation, but a real worker would also want to record why an obligation was abandoned where an operator
@@ -767,7 +779,7 @@ backend or a new protocol.
 | `plan-evidence.mjs` | The snapshot's closed-shape renderer and exclusive read-only writer: bounded Markdown, validated values, refusal codes, and `writePlanEvidence()` |
 | `board-fairness.mjs` | The #99 slice's decision procedure: the qualified keys, the durable rotation cursor and filings, and the capacity-first `createFairRotator().step()` |
 | `fairness.mjs` | The opt-in #99 two-Board run: capacity before claim, sustained alternating load, private work and an interactive turn, a cold reopen, and one Board's outage, with `--json` and `--keep` |
-| `test/board-fairness.test.mjs` | The decision procedure's clock-free guard cases: capacity before read (including a branch-filled worker), strict rotation, skip-on-empty/outage, local-first, cancel-before-release with no stale row, displacement, a failed cancellation blocking admission, an attempt started by another handle, both lost-reply cases, and the persisted cursor. Part of `npm run check` |
+| `test/board-fairness.test.mjs` | The decision procedure's clock-free guard cases: capacity before read (including a branch-filled worker), strict rotation, skip-on-empty/outage, local-first, cancel-before-release with no stale row, displacement, a failed or throwing cancellation keeping the lead with no release, the rotation past a Board that keeps failing, the per-obligation skip of an unresolved claim, an unconfirmed release counted as none, an attempt started by another handle, both lost-reply cases, and the persisted cursor. Part of `npm run check` |
 | `test/board-plan-evidence.test.mjs` | The snapshot's guard cases: every step, all 7 accepted bindings and their verdicts, the real Inbox body gate, planted markers absent, unsafe values refused with no file, `not observed` honesty, the 16 KiB cap, and the `0444` exclusive write. Part of `npm run check` |
 | `test/board-completion-receipts.test.mjs` | The helper's deterministic guard cases: one write under competing settlements, two handles on one file, and the post-write checks. Part of `npm run check` |
 | `package.json`, `package-lock.json` | `@vercel/board` `0.75.0`, exact and independently locked |

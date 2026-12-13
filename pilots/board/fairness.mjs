@@ -1013,7 +1013,103 @@ async function contentionAndUncertainty() {
     await finish(pod, claimedOf(finalClaim))
     await boardB.completeTask(finalClaim.boardTaskId, 'result after the abandoned lead')
 
-    // 5. Board evidence at the end, and the claim arithmetic: one grant was lost to the reply that never came.
+    // 5. A Board that keeps losing its claim reply cannot starve the other, and a repeated failure is not re-asked on
+    //    every turn: the rotation passes the failure and serves the other Board inside the same step.
+    await boardA.createTasks(1, 'a-flaky')
+    await boardB.createTasks(2, 'b-rotation')
+    let injectedFailures = 0
+    const alwaysFlaky = {
+      boardId: BOARD_A,
+      readEligible: () => boardA.readEligible(),
+      claimTask: async () => {
+        injectedFailures += 1
+        boardA.counters.claimFailures += 1
+        throw new Error('injected: Board A never answers a claim')
+      },
+      releaseTask: (boardTaskId, claim) => boardA.releaseTask(boardTaskId, claim),
+      readTask: (boardTaskId) => boardA.readTask(boardTaskId),
+    }
+    pod.ledger.setCursor(BOARD_A)
+    const claimsBeforeFailing = pod.ledger.board(BOARD_A).claims
+    const rotation = createFairRotator({ boards: [alwaysFlaky, boardB], worker: workerOf(pod), ledger: pod.ledger })
+    const servedWhileFailing = []
+    for (let turn = 0; turn < 2; turn += 1) {
+      const outcome = await step(rotation)
+      servedWhileFailing.push(`${outcome.status}:${outcome.boardId}`)
+      if (outcome.status === 'claimed') {
+        await admit(pod, claimedOf(outcome))
+        await finish(pod, claimedOf(outcome))
+        await boardB.completeTask(outcome.boardTaskId, 'result while the other Board kept failing')
+      }
+    }
+    check(scope, 'a Board whose claim keeps failing is passed over in the same step, so the other Board still advances',
+      servedWhileFailing.length === 2 && servedWhileFailing.every((entry) => entry === `claimed:${BOARD_B}`) && injectedFailures === 2,
+      `${servedWhileFailing.join(',')} failures=${injectedFailures}`)
+    check(scope, 'repeated failures leave one unresolved obligation, never a local Task or a Board claim',
+      pod.ledger.uncertainAll().length === 1 && pod.ledger.board(BOARD_A).claims === claimsBeforeFailing
+      && pod.taskSlots() === 0,
+      `uncertain=${pod.ledger.uncertainAll().length} claimsA=${pod.ledger.board(BOARD_A).claims - claimsBeforeFailing} slots=${pod.taskSlots()}`)
+    const recoveredBoard = { ...alwaysFlaky, claimTask: (boardTaskId) => boardA.claimTask(boardTaskId) }
+    const recovered = await step(createFairRotator({ boards: [recoveredBoard, boardB], worker: workerOf(pod), ledger: pod.ledger }))
+    check(scope, 'once it answers again the Board that kept failing is served, at epoch 1 and attempt 1',
+      recovered.status === 'claimed' && recovered.boardId === BOARD_A && recovered.attempt === 1 && recovered.epoch === 1
+      && pod.ledger.uncertainAll().length === 0,
+      `${recovered.status} ${recovered.boardId} epoch=${recovered.epoch} attempt=${recovered.attempt} uncertain=${pod.ledger.uncertainAll().length}`)
+    if (recovered.status === 'claimed') {
+      await admit(pod, claimedOf(recovered))
+      await finish(pod, claimedOf(recovered))
+      await boardA.completeTask(recovered.boardTaskId, 'result after the repeated failures')
+    }
+
+    // 6. A cancellation the real ledger refuses keeps the Board lead: the release happens only once the local fence
+    //    is closed, so no idle claim is left behind a Task nobody can stop.
+    await boardA.createTasks(1, 'a-fence')
+    let holder
+    const unstopped = workerOf(pod, {
+      beforeFile: () => {
+        if (holder !== undefined) return
+        pod.store.create({
+          owner: OWNER, agent: AGENT, scope: PRIVATE_SCOPE, originTurnId: 'fence-holder',
+          title: 'Private obligation that holds the only slot', input: 'holds the slot', key: 'fence-holder-1', now: Date.now(),
+        })
+        holder = pod.store.claim(Date.now())
+      },
+    })
+    const releasesBeforeFence = boardA.counters.releases
+    const ledgerReleasesBeforeFence = pod.ledger.board(BOARD_A).releases
+    const heldBack = await step(createFairRotator({
+      boards: [boardA], ledger: pod.ledger,
+      worker: { ...unstopped, abandon: async () => ({ ok: false, status: 'refused' }) },
+    }))
+    const stillHeld = heldBack.boardTaskId === undefined ? undefined : await boardA.readTask(heldBack.boardTaskId)
+    check(scope, 'a cancellation the real ledger refuses keeps the lead instead of handing it back',
+      heldBack.status === 'abandon-failed' && heldBack.boardReleases === 0 && heldBack.released === false
+      && boardA.counters.releases === releasesBeforeFence && stillHeld?.state === 'claimed'
+      && pod.ledger.abandonPending().length === 1,
+      `${heldBack.status} releases=${heldBack.boardReleases}/${boardA.counters.releases} state=${stillHeld?.state} pending=${pod.ledger.abandonPending().length}`)
+    // The slot the holder took is given back, so the blocked turn is decided by the open fence and not by capacity.
+    await admit(pod, { id: holder.id, execution_id: holder.execution_id })
+    await finish(pod, { id: holder.id, execution_id: holder.execution_id })
+    const blockedWhileOpen = await step(createFairRotator({
+      boards: [boardA], ledger: pod.ledger, worker: { ...unstopped, abandon: async () => ({ ok: false, status: 'refused' }) },
+    }))
+    check(scope, 'the pending handback names the epoch it owes back, and admission stops while the fence is open',
+      pod.ledger.abandonPending()[0]?.claim_epoch === 1 && pod.ledger.abandonPending()[0]?.reason === 'local-capacity'
+      && blockedWhileOpen.status === 'blocked' && blockedWhileOpen.boardReads === 0,
+      `epoch=${pod.ledger.abandonPending()[0]?.claim_epoch} reason=${pod.ledger.abandonPending()[0]?.reason} status=${blockedWhileOpen.status} reads=${blockedWhileOpen.boardReads}`)
+    const fenced = await createFairRotator({ boards: [boardA], worker: workerOf(pod), ledger: pod.ledger }).reconcile()
+    const afterFence = heldBack.boardTaskId === undefined ? undefined : await boardA.readTask(heldBack.boardTaskId)
+    check(scope, 'confirming the cancellation hands the lead back once: the fence closes before the release',
+      fenced.abandonPending.length === 0 && pod.row(heldBack.localTaskId).status === 'cancelled'
+      && afterFence?.state === 'ready' && boardA.counters.releases === releasesBeforeFence + 1
+      && pod.ledger.board(BOARD_A).releases === ledgerReleasesBeforeFence + 1,
+      `pending=${fenced.abandonPending.length} cancelled=${pod.row(heldBack.localTaskId).status} state=${afterFence?.state} releases=${boardA.counters.releases}`)
+    const reconciledAgain = await createFairRotator({ boards: [boardA], worker: workerOf(pod), ledger: pod.ledger }).reconcile()
+    check(scope, 'a closed fence is not released twice, and the run ends with no slot held',
+      reconciledAgain.abandonPending.length === 0 && boardA.counters.releases === releasesBeforeFence + 1
+      && pod.taskSlots() === 0, `releases=${boardA.counters.releases} slots=${pod.taskSlots()}`)
+
+    // 7. Board evidence at the end, and the claim arithmetic: one grant was lost to the reply that never came.
     check(scope, 'no idle claim survives the run: no Board task is left claimed and no slot is held',
       (await boardA.tasksInState('claimed')).length === 0 && (await boardB.tasksInState('claimed')).length === 0
       && pod.taskSlots() === 0, `slots=${pod.taskSlots()}`)

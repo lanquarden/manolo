@@ -28,9 +28,11 @@
 // this policy, and not by a bare `store.claim()` either.
 //
 // Fair rotation is a cursor, not a preference: after a served Board the cursor moves to the next one, and a
-// Board that answers "nothing eligible" or "unreachable" is skipped inside the *same* step so one Board's
-// silence cannot block the other. The cursor, the counters, the attempt state and any unresolved claim are
-// durable, so a restart resumes where it stopped instead of restarting at the first Board.
+// Board that answers "nothing eligible", "unreachable" or "my claim reply is lost" is skipped inside the
+// *same* step so one Board's silence or one repeated failure cannot block the other. An obligation with an
+// unresolved claim is skipped per obligation too, so the same lost reply is never re-asked on every turn.
+// The cursor, the counters, the attempt state and any unresolved claim are durable, so a restart resumes
+// where it stopped instead of restarting at the first Board.
 import { DatabaseSync } from 'node:sqlite'
 
 /** A caller-supplied board identifier: colon-free so a qualified key stays splittable. */
@@ -41,7 +43,7 @@ const OBLIGATION = /^board-task:[A-Za-z0-9_.@-]{1,64}:[A-Za-z0-9_.@-]{1,64}$/
 // The outcomes a Board turn can record. A closed set, because these are counted, not read as prose.
 export const BOARD_OUTCOMES = Object.freeze([
   'eligible', 'empty', 'outage', 'unreadable', 'claim-refused', 'claim-uncertain',
-  'released-local-capacity', 'released-displaced', 'reconciled',
+  'released-local-capacity', 'released-displaced', 'release-uncertain', 'reconciled',
 ])
 
 // One obligation's filing is in exactly one state: `filed` (a local Task exists, not admitted yet), `admitted`
@@ -120,7 +122,10 @@ export function openFairnessLedger(file) {
       obligation_key TEXT PRIMARY KEY,
       board_id TEXT NOT NULL,
       board_task_id TEXT NOT NULL,
-      local_task_id TEXT NOT NULL
+      local_task_id TEXT NOT NULL,
+      claim_epoch INTEGER,
+      claim_token TEXT,
+      reason TEXT
     );
     CREATE TABLE IF NOT EXISTS board_abandoned (
       obligation_key TEXT PRIMARY KEY,
@@ -158,8 +163,9 @@ export function openFairnessLedger(file) {
   const uncertainByKey = db.prepare('SELECT * FROM board_uncertain WHERE obligation_key=?')
   const uncertainClear = db.prepare('DELETE FROM board_uncertain WHERE obligation_key=?')
   const uncertainAll = db.prepare('SELECT * FROM board_uncertain ORDER BY obligation_key LIMIT 256')
-  const pendingInsert = db.prepare(`INSERT INTO board_abandon_pending (obligation_key, board_id, board_task_id, local_task_id)
-    VALUES (?, ?, ?, ?) ON CONFLICT(obligation_key) DO UPDATE SET local_task_id=excluded.local_task_id`)
+  const pendingInsert = db.prepare(`INSERT INTO board_abandon_pending (obligation_key, board_id, board_task_id, local_task_id, claim_epoch, claim_token, reason)
+    VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(obligation_key) DO UPDATE SET local_task_id=excluded.local_task_id,
+      claim_epoch=excluded.claim_epoch, claim_token=excluded.claim_token, reason=excluded.reason`)
   const pendingAll = db.prepare('SELECT * FROM board_abandon_pending ORDER BY obligation_key LIMIT 256')
   const pendingClear = db.prepare('DELETE FROM board_abandon_pending WHERE obligation_key=?')
   const abandonedInsert = db.prepare(`INSERT INTO board_abandoned (obligation_key, board_id, board_task_id, claim_epoch, observed)
@@ -277,9 +283,11 @@ export function openFairnessLedger(file) {
     },
     // A cancellation that did not take. The row may still be claimable in the ledger, so the worker stops admitting
     // anything until it is cancelled or an operator resolves it: a lead with no cancellable Task is not a slot, and a
-    // queued row nobody can stop is not work this policy may dispatch.
-    noteAbandonPending({ obligation, boardId, boardTaskId, localTaskId }) {
-      pendingInsert.run(obligation, boardId, boardTaskId, String(localTaskId))
+    // queued row nobody can stop is not work this policy may dispatch. The claim it holds is recorded with it, because
+    // the lead is owed back to that epoch the moment the cancellation is confirmed - and never before.
+    noteAbandonPending({ obligation, boardId, boardTaskId, localTaskId, claimEpoch = null, claimToken = null, reason = null }) {
+      pendingInsert.run(obligation, boardId, boardTaskId, String(localTaskId),
+        Number.isSafeInteger(claimEpoch) ? claimEpoch : null, claimToken === null ? null : String(claimToken), reason)
     },
     abandonPending() {
       return pendingAll.all().map((row) => ({ ...row }))
@@ -330,6 +338,8 @@ export function openFairnessLedger(file) {
  *                                       aborted attempt cancelled, and the displaced Task reported as running
  *   {'released'}                        the local claim refused; the attempt was cancelled *before* the lead
  *                                       was handed back, and nothing is runnable
+ *   {'release-unknown'}                 the local Task is terminal but the Board's release was not confirmed: the
+ *                                       lead is reported with its epoch and no release is counted
  *   {'claim-uncertain'}                 the Board claim threw; no local Task, no execution, no release
  *   {'abandon-failed'} / {'blocked'}    the ledger would not cancel an attempt / one is still outstanding: admission
  *                                       stops until it is terminal instead of risking a stale dispatch
@@ -368,21 +378,61 @@ export function createFairRotator({ boards, worker, ledger } = {}) {
     }
   }
 
-  // A cancellation that failed is retried here; the worker admits nothing while one is outstanding.
-  async function retryPendingAbandons() {
-    let remaining = ledger.abandonPending()
-    for (const entry of remaining) {
-      let stopped = false
-      try {
-        const answer = await worker.abandon(entry.local_task_id)
-        stopped = answer?.ok === true
-      } catch {
-        stopped = false
-      }
-      if (stopped) ledger.clearAbandonPending(entry.obligation_key)
+  // The local cancellation, or a definite "not cancelled": a ledger that throws has not stopped the Task, so it is
+  // not evidence that the row is terminal.
+  async function cancelQuietly(localTaskId) {
+    try {
+      return await worker.abandon(localTaskId)
+    } catch (error) {
+      return { ok: false, status: 'threw', error: String(error?.message ?? error) }
     }
-    remaining = ledger.abandonPending()
-    return remaining
+  }
+
+  // One handback, in the only order that is safe: the local Task is confirmed terminal *first*, so no later claim can
+  // dispatch it, and only then is the lead named back to the Board. A cancellation that failed or threw keeps the lead,
+  // keeps a pending record so admission stops, and reports - it never releases. A release that was not confirmed is
+  // reported as an unresolved lead with its epoch, and is never counted as a release.
+  async function handBack({ board, boardTaskId, claim, obligation, localTaskId, reason }) {
+    const cancelled = await cancelQuietly(localTaskId)
+    ledger.abandonAttempt(obligation)
+    const claimEpoch = Number.isSafeInteger(claim?.epoch) && claim.epoch > 0 ? claim.epoch : null
+    if (cancelled?.ok !== true) {
+      ledger.noteAbandonPending({ obligation, boardId: board.boardId, boardTaskId, localTaskId, claimEpoch, claimToken: claim?.token ?? null, reason })
+      return { cancelled, released: false, boardReleases: 0, pending: true }
+    }
+    const released = await releaseQuietly(board, boardTaskId, claim)
+    if (released !== true) {
+      ledger.noteOutcome(board.boardId, 'release-uncertain')
+      ledger.noteAbandonedLead({ obligation, boardId: board.boardId, boardTaskId, claimEpoch, observed: 'release-unknown' })
+      return { cancelled, released: false, boardReleases: 0, releaseUnknown: true }
+    }
+    ledger.noteRelease(board.boardId, reason === 'displaced' ? 'released-displaced' : 'released-local-capacity')
+    return { cancelled, released: true, boardReleases: 1 }
+  }
+
+  // A pending handback is retried here, and it completes in the same safety order: cancel, confirm, and only then
+  // release, clearing the pending record last. `step()` and `reconcile()` both run this before they read a Board, so a
+  // Board is never read while a local fence is still open.
+  async function retryPendingAbandons() {
+    for (const entry of ledger.abandonPending()) {
+      const board = boards.find((candidate) => candidate.boardId === entry.board_id)
+      if (board === undefined) continue
+      if (entry.claim_epoch === null) {
+        // A pending row that names no claim owes no Board handback - a real handback always records its epoch. Here
+        // the local fence is the whole story: confirming the cancellation closes it.
+        const cancelled = await cancelQuietly(entry.local_task_id)
+        ledger.abandonAttempt(entry.obligation_key)
+        if (cancelled?.ok === true) ledger.clearAbandonPending(entry.obligation_key)
+        continue
+      }
+      const claim = { epoch: entry.claim_epoch, token: entry.claim_token ?? undefined }
+      const handed = await handBack({
+        board, boardTaskId: entry.board_task_id, claim, obligation: entry.obligation_key,
+        localTaskId: entry.local_task_id, reason: entry.reason,
+      })
+      if (handed.released === true) ledger.clearAbandonPending(entry.obligation_key)
+    }
+    return ledger.abandonPending()
   }
 
   // Every unresolved claim, read back. A Board that cannot be read leaves the entry in place: an unanswered read
@@ -453,9 +503,12 @@ export function createFairRotator({ boards, worker, ledger } = {}) {
       }
 
       // 3. One rotation, at most one claim. A Board that is empty, unreachable or refuses is skipped inside this
-      //    same step, so the next Board still gets served.
+      //    same step, so the next Board still gets served. A lost claim reply rotates too: the unresolved obligation is
+      //    not asked for again on every turn, and the next Board gets this step.
       const start = ledger.cursor(boardIds)
+      const next = (offset) => boardIds[(start + offset + 1) % boardIds.length]
       let unreadable = 0
+      let uncertainTurn = null
       for (let offset = 0; offset < boards.length; offset += 1) {
         const board = boards[(start + offset) % boards.length]
         ledger.noteTurn(board.boardId)
@@ -476,8 +529,27 @@ export function createFairRotator({ boards, worker, ledger } = {}) {
           continue
         }
         const candidate = eligible.find((task) => typeof task?.boardTaskId === 'string'
+          && ledger.uncertainFor(obligationKey({ boardId: board.boardId, boardTaskId: task.boardTaskId })) === undefined
           && ledger.claimable(obligationKey({ boardId: board.boardId, boardTaskId: task.boardTaskId })))
         if (!candidate) {
+          // An obligation whose claim is still unresolved is skipped per obligation, not just by the cursor: asking the
+          // same Board for it again cannot answer the open question, and would burn every turn on one lost reply. It is
+          // still reported, so the caller sees why this Board was passed over.
+          const unresolved = eligible.find((task) => typeof task?.boardTaskId === 'string'
+            && ledger.uncertainFor(obligationKey({ boardId: board.boardId, boardTaskId: task.boardTaskId })) !== undefined)
+          if (unresolved !== undefined) {
+            ledger.noteOutcome(board.boardId, 'claim-uncertain')
+            turns.push({ boardId: board.boardId, outcome: 'claim-uncertain' })
+            uncertainTurn ??= {
+              boardId: board.boardId,
+              boardTaskId: unresolved.boardTaskId,
+              obligation: obligationKey({ boardId: board.boardId, boardTaskId: unresolved.boardTaskId }),
+              boardClaims: 0,
+              unresolved: true,
+            }
+            ledger.setCursor(next(offset))
+            continue
+          }
           ledger.noteOutcome(board.boardId, 'empty')
           turns.push({ boardId: board.boardId, outcome: 'empty' })
           continue
@@ -491,11 +563,14 @@ export function createFairRotator({ boards, worker, ledger } = {}) {
           boardClaim = await board.claimTask(candidate.boardTaskId)
         } catch {
           // The reply was lost: the request may or may not have been committed. Nothing local is filed and nothing
-          // is released, because a claim this pod cannot name is not one it can hand back. It is reported, and the
-          // next turn reads the Board before claiming again.
+          // is released, because a claim this pod cannot name is not one it can hand back. It is reported, the
+          // obligation is left unresolved, and the rotation moves past this Board so a repeated failure here cannot
+          // starve the others.
           ledger.noteUncertain({ obligation, boardId: board.boardId, boardTaskId: candidate.boardTaskId })
           turns[turns.length - 1] = { boardId: board.boardId, outcome: 'claim-uncertain' }
-          return { status: 'claim-uncertain', boardId: board.boardId, boardTaskId: candidate.boardTaskId, obligation, boardReads: turns.length, boardClaims: 0, turns }
+          uncertainTurn ??= { boardId: board.boardId, boardTaskId: candidate.boardTaskId, obligation, boardClaims: 0 }
+          ledger.setCursor(next(offset))
+          continue
         }
         if (boardClaim?.ok !== true) {
           ledger.noteOutcome(board.boardId, 'claim-refused')
@@ -509,14 +584,22 @@ export function createFairRotator({ boards, worker, ledger } = {}) {
           // release call, and pretending it never happened would leave an idle lead behind a missing local slot.
           ledger.noteUncertain({ obligation, boardId: board.boardId, boardTaskId: candidate.boardTaskId })
           turns[turns.length - 1] = { boardId: board.boardId, outcome: 'claim-uncertain' }
-          return { status: 'claim-uncertain', boardId: board.boardId, boardTaskId: candidate.boardTaskId, obligation, boardReads: turns.length, boardClaims: 1, turns }
+          uncertainTurn ??= { boardId: board.boardId, boardTaskId: candidate.boardTaskId, obligation, boardClaims: 1 }
+          ledger.setCursor(next(offset))
+          continue
         }
 
         const attempt = ledger.beginAttempt({ obligation, boardId: board.boardId, boardTaskId: candidate.boardTaskId })
         if (!attempt.started) {
           // Another handle started an attempt for this obligation between the eligibility read and this write. The
-          // Board lead is handed back without a local Task, because the attempt that exists is not this one.
+          // Board lead is handed back without a local Task, because the attempt that exists is not this one - and it
+          // is counted as a release only when the Board says it took it.
           const released = await releaseQuietly(board, candidate.boardTaskId, claim)
+          if (released !== true) {
+            ledger.noteOutcome(board.boardId, 'release-uncertain')
+            ledger.noteAbandonedLead({ obligation, boardId: board.boardId, boardTaskId: candidate.boardTaskId, claimEpoch: claimedEpoch, observed: 'release-unknown' })
+            return { status: 'release-unknown', reason: 'attempt-in-flight', boardId: board.boardId, boardTaskId: candidate.boardTaskId, obligation, boardReleases: 0, released: false, boardReads: turns.length, boardClaims: 1, turns }
+          }
           ledger.noteRelease(board.boardId, 'released-displaced')
           return { status: 'released', reason: 'attempt-in-flight', boardId: board.boardId, boardTaskId: candidate.boardTaskId, obligation, boardReleases: 1, released }
         }
@@ -527,41 +610,44 @@ export function createFairRotator({ boards, worker, ledger } = {}) {
 
         // The Board claim must not outlive the slot it was taken for, and the local Task must not outlive the lead.
         // Cancel the Task first - in the real ledger that is terminal, so no later `claim()` can pick it up - and
-        // only then hand the lead back.
+        // only then hand the lead back. A cancellation that did not take keeps the lead: releasing it while the row
+        // may still be claimable would leave an idle Board lead behind a dispatchable local Task.
         if (!local) {
-          const cancelled = await worker.abandon(row.id)
-          ledger.abandonAttempt(obligation)
-          const released = await releaseQuietly(board, candidate.boardTaskId, claim)
-          ledger.noteRelease(board.boardId, 'released-local-capacity')
-          // A Task the ledger would not cancel may still be claimable. The lead goes back either way, and admission
-          // stops until the row is really terminal - reported, never executed.
-          if (cancelled?.ok !== true) {
-            ledger.noteAbandonPending({ obligation, boardId: board.boardId, boardTaskId: candidate.boardTaskId, localTaskId: row.id })
+          const handed = await handBack({ board, boardTaskId: candidate.boardTaskId, claim, obligation, localTaskId: row.id, reason: 'local-capacity' })
+          if (handed.pending === true) {
             return {
               status: 'abandon-failed', boardId: board.boardId, boardTaskId: candidate.boardTaskId, obligation, localTaskId: row.id,
-              cancelled, boardReleases: 1, released, boardReads: turns.length, boardClaims: 1, turns,
+              cancelled: handed.cancelled, boardReleases: 0, released: false, boardReads: turns.length, boardClaims: 1, turns,
+            }
+          }
+          if (handed.releaseUnknown === true) {
+            return {
+              status: 'release-unknown', reason: 'local-capacity', boardId: board.boardId, boardTaskId: candidate.boardTaskId, obligation,
+              localTaskId: row.id, cancelled: handed.cancelled, boardReleases: 0, released: false, boardReads: turns.length, boardClaims: 1, turns,
             }
           }
           return {
             status: 'released', reason: 'local-capacity', boardId: board.boardId, boardTaskId: candidate.boardTaskId, obligation,
-            localTaskId: row.id, cancelled, boardReleases: 1, released, boardReads: turns.length, boardClaims: 1, turns,
+            localTaskId: row.id, cancelled: handed.cancelled, boardReleases: 1, released: true, boardReads: turns.length, boardClaims: 1, turns,
           }
         }
         if (local.id !== row.id) {
-          const cancelled = await worker.abandon(row.id)
-          ledger.abandonAttempt(obligation)
-          const released = await releaseQuietly(board, candidate.boardTaskId, claim)
-          ledger.noteRelease(board.boardId, 'released-displaced')
-          if (cancelled?.ok !== true) {
-            ledger.noteAbandonPending({ obligation, boardId: board.boardId, boardTaskId: candidate.boardTaskId, localTaskId: row.id })
+          const handed = await handBack({ board, boardTaskId: candidate.boardTaskId, claim, obligation, localTaskId: row.id, reason: 'displaced' })
+          if (handed.pending === true) {
             return {
               status: 'abandon-failed', boardId: board.boardId, boardTaskId: candidate.boardTaskId, obligation, localTaskId: row.id,
-              cancelled, boardReleases: 1, released, boardReads: turns.length, boardClaims: 1, turns,
+              cancelled: handed.cancelled, boardReleases: 0, released: false, boardReads: turns.length, boardClaims: 1, turns,
+            }
+          }
+          if (handed.releaseUnknown === true) {
+            return {
+              status: 'release-unknown', reason: 'displaced', boardId: board.boardId, boardTaskId: candidate.boardTaskId, obligation,
+              localTaskId: row.id, cancelled: handed.cancelled, boardReleases: 0, released: false, boardReads: turns.length, boardClaims: 1, turns,
             }
           }
           return {
             status: 'claimed', source: 'displaced', boardId: board.boardId, boardTaskId: candidate.boardTaskId, obligation,
-            localTaskId: local.id, executionId: local.execution_id, displacedTaskId: row.id, cancelled, boardReleases: 1, released,
+            localTaskId: local.id, executionId: local.execution_id, displacedTaskId: row.id, cancelled: handed.cancelled, boardReleases: 1, released: true,
             boardReads: turns.length, boardClaims: 1, turns, reconciled,
           }
         }
@@ -575,6 +661,9 @@ export function createFairRotator({ boards, worker, ledger } = {}) {
           localTaskId: local.id, executionId: local.execution_id, attempt: attempt.attempt,
           boardReads: turns.length, boardClaims: 1, turns, reconciled,
         }
+      }
+      if (uncertainTurn !== null) {
+        return { status: 'claim-uncertain', ...uncertainTurn, boardReads: turns.length, turns }
       }
       return { status: unreadable === boards.length ? 'outage' : 'idle', boardReads: turns.length, boardClaims: 0, turns }
     },

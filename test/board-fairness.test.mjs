@@ -507,6 +507,195 @@ test('the cursor, the counters, the attempts, the unresolved claim and the aband
   }
 })
 
+test('a Board whose claim keeps failing is skipped per obligation and the rotation still serves the other one', async () => {
+  await withLedger(async (ledger) => {
+    // The worst case: the claim throws and the read afterwards says the task is still ready, so the failure repeats on
+    // every turn and no durable state can settle it. A's task is never claimable-for-us, but B must still advance.
+    const boardA = fakeBoard(A, [])
+    const boardB = fakeBoard(B, [])
+    boardA.eligible = ['1']
+    boardB.eligible = ['1', '2', '3']
+    boardA.claimThrows = true
+    const worker = fakeWorker({ free: 2 })
+    const rotator = createFairRotator({ boards: [boardA, boardB], worker, ledger })
+
+    const served = []
+    for (let step = 0; step < 3; step += 1) {
+      worker.free = 2
+      worker.used = 0
+      const outcome = await rotator.step()
+      // The lost reply on A does not end the step: A is passed over inside it and B is claimed in the same turn.
+      assert.equal(outcome.status, 'claimed', `step ${step}`)
+      assert.equal(outcome.boardId, B)
+      assert.deepEqual(outcome.turns.map((turn) => `${turn.boardId}:${turn.outcome}`), [`${A}:claim-uncertain`, `${B}:eligible`])
+      served.push(outcome.boardId)
+      assert.equal(ledger.board(A).uncertain, step + 1, 'the repeated failure is counted, not hidden')
+    }
+    assert.deepEqual(served, [B, B, B], 'A failing three times costs B nothing')
+    assert.equal(boardA.claims, 3, 'A is asked once per turn, never in a retry loop')
+    assert.equal(boardA.claimed.length, 0)
+    assert.equal(boardB.claimed.length, 3)
+    assert.equal(ledger.board(A).claims, 0)
+    assert.equal(ledger.board(B).claims, 3)
+    assert.equal(ledger.uncertainAll().length, 1, 'one unresolved obligation, not one per failed turn')
+
+    // A answers again: the rotation comes back to it and the task is claimed at its first local attempt.
+    boardA.claimThrows = false
+    boardA.tasks.set('1', { id: '1', state: 'ready', epoch: 0 })
+    worker.free = 2
+    worker.used = 0
+    const recovered = await rotator.step()
+    assert.equal(recovered.status, 'claimed')
+    assert.equal(recovered.boardId, A)
+    assert.equal(recovered.attempt, 1)
+    assert.equal(ledger.uncertainAll().length, 0)
+  })
+})
+
+test('an unresolved claim it cannot read back is skipped per obligation, so the same lost reply is not re-asked', async () => {
+  await withLedger(async (ledger) => {
+    const boardA = fakeBoard(A, [])
+    boardA.eligible = ['1']
+    boardA.claimThrows = true
+    // The read that would resolve the claim is unanswered too, so the entry stays unresolved for the next turn.
+    boardA.readTask = async () => {
+      throw new Error('unreachable')
+    }
+    const worker = fakeWorker({ free: 2 })
+    const rotator = createFairRotator({ boards: [boardA], worker, ledger })
+    const first = await rotator.step()
+    assert.equal(first.status, 'claim-uncertain')
+    assert.equal(boardA.claims, 1)
+
+    const second = await rotator.step()
+    assert.equal(second.status, 'claim-uncertain', 'the open question is reported, not retried')
+    assert.equal(second.boardClaims, 0, 'no claim request for an obligation whose claim is still unknown')
+    assert.equal(second.unresolved, true)
+    assert.deepEqual(second.turns.map((turn) => turn.outcome), ['claim-uncertain'])
+    assert.equal(boardA.claims, 1, 'the Board is not asked the same question twice')
+    assert.equal(ledger.uncertainAll().length, 1)
+    assert.equal(worker.rows.size, 0, 'an unanswered claim never becomes a local execution')
+  })
+})
+
+test('a failed or throwing cancellation keeps the lead: nothing is released until the local fence is closed', async () => {
+  // 1. The capacity path: the Board grants the lead, the local slot is gone, and the ledger will not cancel the row.
+  await withLedger(async (ledger) => {
+    const boardA = fakeBoard(A, [['1']])
+    const worker = fakeWorker({ free: 1 })
+    const order = []
+    worker.trace = order
+    boardA.trace = order
+    const realAbandon = worker.abandon
+    const rotator = createFairRotator({ boards: [boardA], worker, ledger })
+    worker.claimRefuses = true
+    worker.abandon = async (taskId) => {
+      order.push(`cancel:${taskId}`)
+      return { ok: false, status: 'refused' }
+    }
+    const failed = await rotator.step()
+    assert.equal(failed.status, 'abandon-failed')
+    assert.equal(failed.released, false)
+    assert.equal(failed.boardReleases, 0, 'a failed cancellation releases nothing')
+    assert.equal(boardA.releases, 0)
+    assert.equal(ledger.board(A).releases, 0)
+    assert.equal(order.includes('release'), false, 'the lead was never handed back')
+    assert.equal((await boardA.readTask(failed.boardTaskId)).state, 'claimed', 'the Board still holds this pod\'s lead')
+    const pending = ledger.abandonPending()
+    assert.equal(pending.length, 1)
+    assert.equal(pending[0].claim_epoch, 1, 'the pending handback names the epoch it owes back')
+    assert.equal(pending[0].reason, 'local-capacity')
+
+    // Admission stops while the fence is open, and the row it could not stop is never dispatched.
+    const blocked = await rotator.step()
+    assert.equal(blocked.status, 'blocked')
+    assert.equal(blocked.boardReads, 0)
+    assert.equal(boardA.claims, 1)
+    assert.equal(worker.claimed.length, 0)
+
+    // A cancellation that throws is not a stopped Task either.
+    order.length = 0
+    worker.abandon = async (taskId) => {
+      order.push(`cancel:${taskId}`)
+      throw new Error('ledger refused the write')
+    }
+    const threw = await rotator.reconcile()
+    assert.deepEqual(threw.abandonPending, [failed.obligation], 'a throwing cancellation keeps the pending record')
+    assert.equal(boardA.releases, 0)
+    assert.equal(order.includes('release'), false)
+
+    // The fence closes on a later turn: cancel first, then - and only then - the Board release.
+    order.length = 0
+    worker.abandon = realAbandon
+    const reconciled = await rotator.reconcile()
+    assert.deepEqual(reconciled.abandonPending, [])
+    assert.deepEqual(order, ['cancel', 'release'], 'the local Task is terminal before the lead goes back')
+    assert.equal(boardA.releases, 1)
+    assert.equal(ledger.board(A).releases, 1)
+    assert.equal((await boardA.readTask(failed.boardTaskId)).state, 'ready')
+    assert.equal(worker.cancelled.includes('local-1'), true)
+
+    // The released obligation comes back as a new epoch and a new attempt.
+    worker.claimRefuses = false
+    worker.free = 1
+    boardA.eligible = ['1']
+    const retried = await rotator.step()
+    assert.equal(retried.status, 'claimed')
+    assert.equal(retried.epoch, 2)
+    assert.equal(retried.attempt, 2)
+    assert.notEqual(retried.localTaskId, failed.localTaskId)
+  })
+
+  // 2. The displacement path: a queued row wins the slot, and the attempt cannot be cancelled either.
+  await withLedger(async (ledger) => {
+    const boardA = fakeBoard(A, [['1']])
+    const worker = fakeWorker({ free: 2 })
+    const realAbandon = worker.abandon
+    const rotator = createFairRotator({ boards: [boardA], worker, ledger })
+    worker.runnable.push({ id: 'local-winner', key: 'winner', status: 'queued' })
+    worker.claimTarget = 'local-winner'
+    worker.abandon = async () => ({ ok: false, status: 'refused' })
+    const failed = await rotator.step()
+    assert.equal(failed.status, 'abandon-failed')
+    assert.equal(failed.boardReleases, 0, 'a failed cancellation releases nothing')
+    assert.equal(boardA.releases, 0)
+    assert.equal((await boardA.readTask(failed.boardTaskId)).state, 'claimed')
+    assert.equal(ledger.abandonPending().length, 1)
+    assert.equal(ledger.abandonPending()[0].reason, 'displaced')
+    assert.equal(worker.claimed.includes('local-winner'), true, 'the Task that won the slot is reported, not cancelled')
+
+    worker.abandon = realAbandon
+    const reconciled = await rotator.reconcile()
+    assert.deepEqual(reconciled.abandonPending, [])
+    assert.equal(boardA.releases, 1, 'the handback completes once the local fence is closed')
+    assert.equal((await boardA.readTask(failed.boardTaskId)).state, 'ready')
+    assert.deepEqual(worker.cancelled, [failed.localTaskId], 'only this attempt was cancelled')
+  })
+
+  // 3. A release whose reply was lost is reported as an unresolved lead and is never counted as a release.
+  await withLedger(async (ledger) => {
+    const boardA = fakeBoard(A, [['1']])
+    boardA.releaseTask = async () => {
+      throw new Error('release reply lost')
+    }
+    const worker = fakeWorker({ free: 1 })
+    const rotator = createFairRotator({ boards: [boardA], worker, ledger })
+    worker.claimRefuses = true
+    const unknown = await rotator.step()
+    assert.equal(unknown.status, 'release-unknown')
+    assert.equal(unknown.released, false)
+    assert.equal(unknown.boardReleases, 0, 'an unconfirmed release is not a release')
+    assert.equal(ledger.board(A).releases, 0)
+    assert.equal(ledger.board(A).last_outcome, 'release-uncertain')
+    assert.equal(ledger.abandonPending().length, 0, 'the local fence was closed')
+    assert.deepEqual(worker.cancelled, ['local-1'], 'the local Task really is terminal')
+    const leads = ledger.abandonedLeads()
+    assert.equal(leads.length, 1)
+    assert.equal(leads[0].claim_epoch, 1)
+    assert.equal(leads[0].observed, 'release-unknown')
+  })
+})
+
 test('the rotator refuses a shape it cannot reason about', () => {
   assert.throws(() => createFairRotator({ boards: [], worker: fakeWorker(), ledger: {} }), TypeError)
   assert.throws(() => createFairRotator({ boards: [fakeBoard(A), fakeBoard(A)], worker: fakeWorker(), ledger: {} }), TypeError)
