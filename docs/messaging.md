@@ -130,6 +130,7 @@ window reduces duplicates but does not guarantee exactly-once delivery.
 
 DM notifications can carry bounded work correlation metadata so replies on
 Telegram or Discord reference the originating Web work without mirroring
-private transcripts or relaxing principal isolation. See
-[Cross-surface continuity](surface-continuity.md) for verified identity linking,
+private transcripts or relaxing principal isolation. A resolved DM answer
+begins with one plain line naming the referenced work, re-checked at delivery.
+See [Cross-surface continuity](surface-continuity.md) for verified identity linking,
 revocation, reply-to precedence, retention limits, and room boundaries.

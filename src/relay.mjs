@@ -55,7 +55,7 @@ import { BLUEPRINT_WIRE_LIMIT, MAX_REVISIONS, validateBlueprintFiles } from './b
 import { WORKSPACE_NEXT_WIRE_LIMIT, WORKSPACE_PATH } from './workspace-release.mjs';
 import { BLUEPRINT_ID, TASK_CATALOG_LIMIT, TASK_PROFILE_LIMIT } from './work-blueprints.mjs';
 import {
-  CONTINUITY_WORK_KINDS, formatContinuityContext, isContinuityPrincipal,
+  CONTINUITY_WORK_KINDS, formatContinuityContext, formatContinuityReference, isContinuityPrincipal,
   normalizeContinuityPlain, openSurfaceContinuity, UNSAFE_CONTINUITY_CONTROLS,
 } from './surface-continuity.mjs';
 
@@ -2195,6 +2195,24 @@ function parseNotifyCorrelation(raw, isRoom, agent) {
 }
 
 const isFinal = err => err.permanent || (err.statusCode >= 400 && err.statusCode < 500 && ![408, 429].includes(err.statusCode));
+// A queued reply may be delivered long after the question, and to a principal whose link has since been revoked. The row
+// says what was resolved; the continuity store decides whether it may still be named to this person in this chat.
+function deliverableContinuityReference(stored, { agent, surface, principal, chatId }) {
+  if (!stored) return null;
+  let parsed;
+  try { parsed = JSON.parse(stored); } catch { return null; }
+  if (!parsed || typeof parsed !== 'object') return null;
+  return continuity.recheckReference({
+    agent,
+    surface,
+    principal,
+    chatId,
+    workKind: parsed.workKind,
+    workId: parsed.workId,
+    matchedBy: parsed.matchedBy,
+    ...(parsed.replyToMessageId !== undefined && { replyToMessageId: parsed.replyToMessageId }),
+  });
+}
 // The relay's own Inbox-answer turns. A browser cannot submit one: its submission is refused before admission.
 const INBOX_CONTINUATION = /^inbox-answer-[0-9a-f]{64}$/;
 const retryAt = attempts => Date.now() + Math.min(2 ** Math.min(attempts, 9) * 1000, 300_000);
@@ -2214,6 +2232,11 @@ async function runMessage(transport, adapter, job) {
   const notify = job.notify_digest != null;
   // Recheck durable jobs against the current config before worker admission and before every delivery.
   const isRoom = transport === 'telegram' && job.room_mentioned != null;
+  // What this turn resolved earlier in the queue, re-read from the job: a reply is delivered in a later pass than the turn
+  // that answered it, so the job row is the only durable place to remember the reference across a restart.
+  let continuityReference = typeof job.continuity_reference === 'string' && job.continuity_reference
+    ? job.continuity_reference
+    : '';
   const room = isRoom ? config.rooms.get(chatId) : undefined;
   const allowed = notify
     // An outbound notification owes no turn, has no author to admit, and has nothing to reply to: the destination is
@@ -2238,7 +2261,13 @@ async function runMessage(transport, adapter, job) {
       return store.transcribed(job, text);
     }
     if (job.state === 'send') {
-      const delivery = { chatId, userId, eventId: job.event_id, text: job.output,
+      // A resolved reference is shown to the user only after it is re-checked, not remembered: a revoked link, a deleted
+      // work item or an expired correlation between the question and this delivery yields no line at all. Only a DM the
+      // resolution applied to is eligible - a notification has no reference and a room never had one.
+      const reference = notify || isRoom ? '' : formatContinuityReference(deliverableContinuityReference(continuityReference, {
+        agent, surface: transport, principal: owner, chatId: String(chatId),
+      }));
+      const delivery = { chatId, userId, eventId: job.event_id, text: reference ? `${reference}\n\n${job.output}` : job.output,
         ...(job.reply_message_id != null && { messageId: job.reply_message_id }),
       };
       const sent = job.voice_reply
@@ -2277,8 +2306,8 @@ async function runMessage(transport, adapter, job) {
     // generated from the update id and the bytes' own signature, so a retry is the same file rather than a second copy.
     const hasVoicePrefix = !job.document_file_id && typeof job.input === 'string' && job.input.startsWith(VOICE_TURN_SOURCE);
     const userText = hasVoicePrefix ? job.input.slice(VOICE_TURN_SOURCE.length) : job.input;
-    const banner = !isRoom && job.state === 'submit'
-      ? formatContinuityContext(continuity.resolveContinuity({
+    const resolution = !isRoom && job.state === 'submit'
+      ? continuity.resolveContinuity({
         agent,
         surface: transport,
         principal: owner,
@@ -2286,8 +2315,21 @@ async function runMessage(transport, adapter, job) {
         isRoom: false,
         ...(job.reply_to_message_id != null && { replyToMessageId: job.reply_to_message_id }),
         text: userText,
-      }))
-      : '';
+      })
+      : null;
+    const banner = resolution ? formatContinuityContext(resolution) : '';
+    // A resolved reference is remembered as identity alone - which work, how it matched, and the message it replied to.
+    // Naming it to the user happens at delivery, from the continuity store and under a fresh access check, so this row
+    // can neither carry a title nor outlive a revocation.
+    if (resolution?.status === 'resolved' && resolution.reference) {
+      continuityReference = JSON.stringify({
+        workKind: resolution.reference.workKind,
+        workId: resolution.reference.workId,
+        matchedBy: resolution.matchedBy,
+        ...(job.reply_to_message_id != null && { replyToMessageId: String(job.reply_to_message_id) }),
+      });
+      store.setContinuityReference(transport, job, continuityReference);
+    }
     let text = job.input;
     let documents;
     if (job.document_file_id && job.state === 'submit') {

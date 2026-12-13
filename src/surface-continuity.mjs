@@ -12,6 +12,7 @@ export const MAX_CONTINUITY_RECENT_WINDOW_MS = 30 * 60_000;
 export const MAX_CONTINUITY_RECORDS = 500;
 export const MAX_CONTINUITY_SUMMARY_CHARS = 240;
 export const MAX_CONTINUITY_CONTEXT_CHARS = 600;
+export const MAX_CONTINUITY_REFERENCE_CHARS = 160;
 
 const IDENTIFIER = /^[A-Za-z0-9_-]{1,128}$/;
 const WORK_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
@@ -19,6 +20,13 @@ const TRANSPORT_CONTINUITY_PRINCIPAL = /^(?:telegram|discord|whatsapp):[A-Za-z0-
 export const UNSAFE_CONTINUITY_CONTROLS = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
 const CONTROL_CHARS_GLOBAL = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
 const COLLAPSE_SPACE = /\s+/g;
+// Invisible joiners and directional marks survive no surface's renderer, and they are how a plain string starts looking
+// like formatted text. A visible reference is plain text on the user's surface, so they are stripped before anything else.
+const INVISIBLE_MARKS = /[\u200b-\u200d\u2060-\u2064\ufeff]/gu;
+// Every character that starts formatting, a mention or a link on Telegram (Markdown/HTML), Discord (Markdown) or WhatsApp.
+// A title is agent-supplied correlation text, so it is not trusted to be plain: it is reduced to plain before it is shown.
+const MARKUP_AND_MENTION = /[<>&*_~`|@#"()[\]{}\\]+/gu;
+const LINK_TEXT = /\bhttps?:\/\/\S+/giu;
 const MAX_CANDIDATES = 5;
 
 const SECRET_PATTERNS = [
@@ -174,6 +182,40 @@ export function formatContinuityContext(resolution) {
     return clipSafe(`[Continuity unavailable (${resolution.reason}): ${detail}; context-only; not approval]`, MAX_CONTINUITY_CONTEXT_CHARS);
   }
   return '';
+}
+
+/**
+ * Reduce an agent-supplied title to characters that cannot format, mention or link anything on any surface. This is what
+ * makes the visible reference plain text rather than a rendering of someone else's markup.
+ */
+function plainVisibleTitle(value) {
+  if (typeof value !== 'string') return '';
+  const stripped = value.toWellFormed()
+    .replace(CONTROL_CHARS_GLOBAL, ' ')
+    .replace(INVISIBLE_MARKS, '')
+    .replace(LINK_TEXT, ' ')
+    .replace(MARKUP_AND_MENTION, ' ');
+  return stripped.replace(COLLAPSE_SPACE, ' ').trim();
+}
+
+/**
+ * Format the short, deterministic, plain line the *user* sees when their message was resolved to earlier work. It names
+ * the work and how it was matched, never the prompt banner, the summary, a transcript or an approval. It is a pure
+ * function of the resolution, so re-delivering a queued reply renders the same line rather than a second one.
+ */
+export function formatContinuityReference(resolution) {
+  if (!resolution || resolution.status !== 'resolved' || !resolution.reference) return '';
+  const ref = resolution.reference;
+  const kind = CONTINUITY_WORK_KINDS.includes(ref.workKind) ? ref.workKind : 'work';
+  const id = typeof ref.workId === 'string' && WORK_ID.test(ref.workId) ? ref.workId : '';
+  const source = CONTINUITY_SURFACES.includes(ref.sourceSurface) ? ref.sourceSurface : 'another surface';
+  const how = resolution.matchedBy === 'recent' ? 'recent context' : 'your reply';
+  const head = id ? `Re: ${kind} ${id}` : `Re: ${kind}`;
+  const tail = ` (${source}; matched by ${how}; context only, not approval)`;
+  // The title gets only what the reference budget leaves, so the whole line is one bounded plain sentence.
+  const room = MAX_CONTINUITY_REFERENCE_CHARS - head.length - tail.length - 3;
+  const title = room >= 8 ? clipSafe(plainVisibleTitle(ref.title), room).trim() : '';
+  return clipSafe(`${head}${title ? ` "${title}"` : ''}${tail}`, MAX_CONTINUITY_REFERENCE_CHARS);
 }
 
 /**
@@ -520,6 +562,75 @@ export function openSurfaceContinuity(pathOrDb, {
     return activeLinkStmt.get(validAgent, principal) !== undefined;
   }
 
+  /**
+   * Re-check, at delivery time, that a reference resolved earlier is still one this principal may be shown. A queued reply
+   * can be delivered after a restart, so the only safe rule is that the link, the row's state and its expiry are read
+   * again now: a revoked link, a deleted work item or an expired correlation yields nothing rather than a stale line.
+   */
+  function recheckReference({
+    agent,
+    surface,
+    principal,
+    chatId,
+    workKind,
+    workId,
+    matchedBy = 'reply_to',
+    replyToMessageId,
+    isRoom = false,
+    now: nowOverride,
+  }) {
+    if (isRoom === true) return null;
+    if (matchedBy !== 'reply_to' && matchedBy !== 'recent') return null;
+    if (!CONTINUITY_WORK_KINDS.includes(workKind)) return null;
+    if (typeof workId !== 'string' || !WORK_ID.test(workId)) return null;
+    let validAgent;
+    let validSurface;
+    let validPrincipal;
+    let validChatId;
+    try {
+      validAgent = assertIdentifier(agent, 'agent');
+      validSurface = assertSurface(surface);
+      validPrincipal = assertPrincipal(principal, validSurface);
+      validChatId = assertSafeTextId(chatId, 'chatId');
+    } catch {
+      return null;
+    }
+    const currentNow = parseTimestampMs(nowOverride, now());
+    const usable = row => row.agent === validAgent && row.audience === 'dm' &&
+      row.work_kind === workKind && row.work_id === workId &&
+      row.deleted_at === null && currentNow <= row.expires_at &&
+      isAuthorizedPair(validAgent, validPrincipal, row.owner_principal);
+
+    if (replyToMessageId !== undefined && replyToMessageId !== null) {
+      let msgId;
+      try { msgId = assertSafeTextId(replyToMessageId, 'replyToMessageId'); } catch { return null; }
+      const row = lookupReplyToStmt.get(validSurface, validChatId, msgId);
+      if (!row) return null;
+      const auth = usable(row);
+      if (!auth.authorized) return null;
+      return {
+        status: 'resolved',
+        matchedBy,
+        contextOnly: true,
+        grantsConsent: false,
+        reference: toReference(row, auth.ownerLink),
+      };
+    }
+    for (const row of listAgentDmStmt.all(validAgent)) {
+      if (row.work_kind !== workKind || row.work_id !== workId) continue;
+      const auth = usable(row);
+      if (!auth.authorized) continue;
+      return {
+        status: 'resolved',
+        matchedBy,
+        contextOnly: true,
+        grantsConsent: false,
+        reference: toReference(row, auth.ownerLink),
+      };
+    }
+    return null;
+  }
+
   return {
     db,
     hasActiveLink,
@@ -528,5 +639,6 @@ export function openSurfaceContinuity(pathOrDb, {
     recordOutbound,
     markDeleted,
     resolveContinuity,
+    recheckReference,
   };
 }

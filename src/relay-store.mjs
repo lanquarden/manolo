@@ -77,12 +77,18 @@ export function openRelayStore(path, { feed } = {}) {
     if (!columns.has('reply_to_message_id')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN reply_to_message_id INTEGER');
     if (!columns.has('notify_correlation')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN notify_correlation TEXT');
     if (!columns.has('outbound_message_id')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN outbound_message_id TEXT');
+    // What this inbound turn was resolved to, if anything, recorded when the turn was submitted so the answer can name it
+    // to the user later - after a restart, and after the reference itself has been re-checked. It is identity only (kind,
+    // id, how it matched); the title and any summary are read back from continuity.sqlite at delivery time and never
+    // copied into the relay's queue.
+    if (!columns.has('continuity_reference')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN continuity_reference TEXT');
     const discordColumns = new Set(db.prepare('PRAGMA table_info(discord_jobs)').all().map(row => row.name));
     if (!discordColumns.has('notify_digest')) db.exec('ALTER TABLE discord_jobs ADD COLUMN notify_digest TEXT');
     if (!discordColumns.has('created_at')) db.exec('ALTER TABLE discord_jobs ADD COLUMN created_at TEXT');
     if (!discordColumns.has('reply_to_message_id')) db.exec('ALTER TABLE discord_jobs ADD COLUMN reply_to_message_id TEXT');
     if (!discordColumns.has('notify_correlation')) db.exec('ALTER TABLE discord_jobs ADD COLUMN notify_correlation TEXT');
     if (!discordColumns.has('outbound_message_id')) db.exec('ALTER TABLE discord_jobs ADD COLUMN outbound_message_id TEXT');
+    if (!discordColumns.has('continuity_reference')) db.exec('ALTER TABLE discord_jobs ADD COLUMN continuity_reference TEXT');
     // The Conversations browser reads one agent's rows in queue time order. These indexes are created after the column is
     // known to exist, so opening a store written before this column was added is a migration and not an error.
     db.exec(`CREATE INDEX IF NOT EXISTS telegram_agent ON telegram_jobs(agent, created_at);
@@ -240,9 +246,10 @@ export function openRelayStore(path, { feed } = {}) {
       const outboundMessageId = state === 'sent' && options?.outboundMessageId != null
         ? String(options.outboundMessageId) : undefined;
       // A finished job keeps its file ids for nothing: the attachment is spent, and the column is the only place a stale
-      // reference to somebody's picture could outlive the turn.
+      // reference to somebody's picture could outlive the turn. A resolved work reference is cleared with it: a delivered
+      // answer owns nothing, and the continuity store - not the queue - is where a reference may still be re-checked.
       const cleanup = terminal
-        ? ", input=''" + (transport === 'telegram' ? ', voice_file_id=NULL, reply_message_id=NULL, voice_reply=0, image_file_id=NULL, image_mime=NULL, image_size=NULL, document_file_id=NULL, document_size=NULL' : '')
+        ? ", input=''" + (transport === 'telegram' ? ', voice_file_id=NULL, reply_message_id=NULL, voice_reply=0, image_file_id=NULL, image_mime=NULL, image_size=NULL, document_file_id=NULL, document_size=NULL' : '') + ', continuity_reference=NULL'
         : '';
       if (outboundMessageId !== undefined) {
         db.prepare(`UPDATE ${table} SET state=?, output=?, next_at=?, attempts=?, outbound_message_id=?${cleanup} WHERE ${column}=?`)
@@ -251,6 +258,11 @@ export function openRelayStore(path, { feed } = {}) {
         db.prepare(`UPDATE ${table} SET state=?, output=?, next_at=?, attempts=?${cleanup} WHERE ${column}=?`)
           .run(state, terminal ? null : output, next, attempts, id);
       }
+    },
+    setContinuityReference(transport, job, value) {
+      const [table, column, id] = transport === 'telegram'
+        ? ['telegram_jobs', 'update_id', job.update_id] : ['discord_jobs', 'seq', job.seq];
+      db.prepare(`UPDATE ${table} SET continuity_reference=? WHERE ${column}=?`).run(value, id);
     },
     webSession,
     // The note log's revision, for the relay's stream: a read, so a frame is never made dirty by being observed.
