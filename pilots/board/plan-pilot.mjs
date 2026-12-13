@@ -20,6 +20,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { Worker } from 'node:worker_threads'
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context'
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from '@earendil-works/pi-ai'
 import { Harness, configure, createRegistry, defineDocFamily, defineExtension, defineTool } from '@earendil-works/pi-durable'
@@ -191,6 +192,64 @@ function deferred() {
   let resolve
   const promise = new Promise((r) => { resolve = r })
   return { promise, resolve }
+}
+
+// One connection per worker thread over the pilot's own ledger file. The connections are opened one at a time (an open is a
+// migration write), then every worker claims on the same signal, so the claims genuinely race. This is the same shape
+// `test/task-capacity.test.mjs` uses; here the rows come from a plan that was actually filed on the Board.
+async function raceCapacityClaims({ path, connections, rounds, now }) {
+  const source = `
+    const { parentPort, workerData } = require('node:worker_threads');
+    const { DatabaseSync } = require('node:sqlite');
+    (async () => {
+      const { openTaskStore } = await import(workerData.storeUrl);
+      const store = openTaskStore(new DatabaseSync(workerData.path), workerData.options);
+      parentPort.postMessage({ ready: true });
+      parentPort.once('message', () => {
+        try {
+          const claimed = [];
+          for (let round = 0; round < workerData.rounds; round += 1) {
+            const task = store.claim(workerData.now);
+            if (task) claimed.push(task.id);
+          }
+          store.db.close();
+          parentPort.postMessage({ claimed });
+        } catch (error) {
+          parentPort.postMessage({ error: String((error && error.stack) || error) });
+        }
+      });
+    })().catch(error => parentPort.postMessage({ error: String((error && error.stack) || error) }));
+  `
+  const open = () => new Promise((resolve, reject) => {
+    const worker = new Worker(source, {
+      eval: true,
+      workerData: {
+        storeUrl: new URL('../../src/task-store.mjs', import.meta.url).href,
+        path,
+        options: { maxRunningTasks: MAX_RUNNING },
+        now,
+        rounds,
+      },
+    })
+    worker.once('error', reject)
+    worker.once('exit', (code) => { if (code !== 0) reject(new Error(`capacity claim worker exited ${code}`)) })
+    worker.once('message', message => resolve({ worker, message }))
+  })
+  const opened = []
+  for (let index = 0; index < connections; index += 1) {
+    const { worker, message } = await open()
+    if (message?.ready !== true) throw new Error(`capacity claim worker did not open: ${message?.error ?? 'no ready message'}`)
+    opened.push(worker)
+  }
+  const settled = await Promise.all(opened.map(worker => new Promise((resolve, reject) => {
+    worker.once('message', resolve)
+    worker.once('error', reject)
+    worker.postMessage('claim')
+  })))
+  return {
+    errors: settled.filter(result => result.error !== undefined).map(result => result.error),
+    claimed: settled.flatMap(result => result.claimed ?? []),
+  }
 }
 
 function connectBoard(running) {
@@ -1049,6 +1108,165 @@ await scenario('s4-fail-closed-bindings-and-failed-prereq', async () => {
       blocked: depEval.blocked,
     })
   } finally {
+    await running.close()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Scenario 5 (#99 evidence gap): an authorized plan larger than capacity files on the Board, but consent is not a
+// reservation. Only the ready roots become local rows, a blocked dependent never materializes, racing independent
+// connections admit exactly the configured bound, a cold reopen loses no reservation and admits nothing, a full worker
+// issues no Board claim, and freeing one slot admits exactly one more - never one execution per plan entry.
+// ---------------------------------------------------------------------------
+await scenario('s5-authorized-plan-capacity-restart', async () => {
+  const dir = await scratchDir('s5')
+  const boardDir = join(dir, 'board')
+  const path = join(dir, 'tasks.sqlite')
+  await mkdir(boardDir, { recursive: true })
+  const running = await startBoard({ dir: boardDir, tokens: newTokens(['ada', 'grace']) })
+  let db = new DatabaseSync(path)
+  let store = openTaskStore(db, { maxRunningTasks: MAX_RUNNING })
+  try {
+    const client = connectBoard(running)
+    await setupChannel(client.call)
+    const roots = [1, 2, 3, 4, 5].map(i => `cap-impl-${i}`)
+    const plan = {
+      board: BOARD,
+      idempotencyKey: 'capacity-admission-plan-1',
+      tasks: [
+        ...roots.map((key, i) => ({
+          key, blueprint: 'impl', assignment: `Capacity root ${i + 1}`, for: 'pilot:user:ada+impl',
+        })),
+        {
+          key: 'cap-integration', blueprint: 'integrate', assignment: 'Integrate capacity roots',
+          for: 'pilot:user:ada+integrate', needs: roots,
+        },
+      ],
+    }
+    const compiled = compilePlanBatch(plan, makeTrustedOptions())
+    const filed = compiled.ok ? await client.call('ada', 'POST', '/tasks/batch', compiled.batch) : { status: 0, json: {} }
+    const boardIds = new Map(compiled.ok ? compiled.batch.tasks.map((task, i) => [task.key, filed.json?.tasks?.[i]?.id]) : [])
+    check('s5-capacity', 'an authorized 6-entry plan (> capacity 2) compiles and one Board batch files every entry',
+      compiled.ok && compiled.batch.tasks.length === 6
+      && (filed.status === 200 || filed.status === 201) && filed.json?.tasks?.length === 6
+      && [...boardIds.values()].every(id => typeof id === 'string'),
+      `compiled=${compiled.ok ? 'ok' : compiled.code}, status=${filed.status}, filed=${filed.json?.tasks?.length}`)
+    if (!compiled.ok || (filed.status !== 200 && filed.status !== 201)) return
+
+    // A Board claim is leadership, not an execution credential: claim and fail one root before any local row exists.
+    const failedClaim = await client.call('ada', 'POST', `/tasks/${boardIds.get('cap-impl-1')}/claim`, { lease: 300 }, { 'x-board-profile': 'impl' })
+    const failed = await client.call('ada', 'POST', `/tasks/${boardIds.get('cap-impl-1')}/fail`, {
+      epoch: failedClaim.json?.claim?.epoch, token: failedClaim.json?.claim?.token, reason: 'capacity pilot: prerequisite failed',
+    }, { 'x-board-profile': 'impl' })
+    const boardStates = {}
+    for (const [key, id] of boardIds) boardStates[key] = (await client.readTask(id)).state
+    const deps = evaluateDependencies(compiled, boardStates)
+    check('s5-capacity', 'a failed prerequisite blocks the dependent on the real Board while a Board claim alone creates no local execution',
+      failedClaim.status === 200 && failed.status === 200 && boardStates['cap-impl-1'] === 'failed'
+      && boardStates['cap-integration'] === 'waiting'
+      && deps.ready.length === 4 && deps.blocked.length === 1
+      && deps.blocked[0].key === 'cap-integration' && deps.blocked[0].reason === 'prerequisite_failed'
+      && Number(db.prepare('SELECT COUNT(*) AS n FROM task_ledger').get().n) === 0,
+      `claim=${failedClaim.status}, fail=${failed.status}, ready=${deps.ready?.length}, blocked=${deps.blocked?.[0]?.reason}, localRows=${db.prepare('SELECT COUNT(*) AS n FROM task_ledger').get().n}`)
+
+    // Filing the plan is not materializing it: only the four released roots become queued rows. The blocked dependent has
+    // no row, no claim and no execution; it is re-evaluated from observed Board state, never from the request.
+    const createdAt = Date.now() - 10_000
+    for (const [index, key] of deps.ready.entries()) {
+      store.create({
+        owner: ADA,
+        agent: ADA,
+        scope: SCOPE_ADA,
+        originTurnId: `capacity-${key}`,
+        title: key,
+        input: compiled.steps[key].assignment,
+        blueprint: { id: compiled.steps[key].blueprint, role: 'task', revision: compiled.steps[key].revision },
+        profile: { id: 'standard', model: 'pilot-model', thinkingLevel: 'medium' },
+        key: `capacity-create-${key}`,
+        now: createdAt + index,
+      })
+    }
+    const materialized = Number(db.prepare('SELECT COUNT(*) AS n FROM task_ledger').get().n)
+    const dependentRows = Number(db.prepare("SELECT COUNT(*) AS n FROM task_ledger WHERE title='cap-integration'").get().n)
+    check('s5-capacity', 'only the 4 released roots materialize as local rows; the blocked dependent never gets an execution',
+      materialized === 4 && dependentRows === 0, `rows=${materialized}, dependentRows=${dependentRows}`)
+
+    const usedSlots = () => Number(db.prepare('SELECT COUNT(*) AS n FROM task_ledger WHERE slot_held=1').get().n)
+    const reservations = () => db.prepare('SELECT id, execution_id FROM task_ledger WHERE slot_held=1 ORDER BY id').all()
+    const firstRace = await raceCapacityClaims({ path, connections: 4, rounds: 12, now: Date.now() })
+    const firstReservations = reservations()
+    const executionsAfterRace = Number(db.prepare('SELECT COUNT(*) AS n FROM task_ledger WHERE execution_id IS NOT NULL').get().n)
+    const queuedWithCapacity = store.list(SCOPE_ADA, { status: 'queued' }, Date.now()).filter(task => task.waiting?.reason === 'capacity')
+    check('s5-capacity', '4 independent connections racing 12 claims each admit exactly 2, with distinct Task and execution identities',
+      firstRace.errors.length === 0 && firstRace.claimed.length === 2
+      && new Set(firstRace.claimed).size === 2 && usedSlots() === 2
+      && firstReservations.length === 2 && executionsAfterRace === 2
+      && new Set(firstReservations.map(row => row.execution_id)).size === 2
+      && queuedWithCapacity.length === 2
+      && firstRace.claimed.every(id => firstReservations.some(row => row.id === id)),
+      `errors=${firstRace.errors.length}, claimed=${firstRace.claimed.length}, slots=${usedSlots()}, executions=${executionsAfterRace}, capacityWait=${queuedWithCapacity.length}`)
+
+    // Capacity before anything: the same gate used below refuses before any Board read or claim while the worker is full.
+    const capacityFirstAdmit = async (key) => {
+      const used = usedSlots()
+      if (used >= MAX_RUNNING) return { status: 'capacity', used, limit: MAX_RUNNING }
+      const boardClaim = await client.call('ada', 'POST', `/tasks/${boardIds.get(key)}/claim`, { lease: 300 }, { 'x-board-profile': 'impl' })
+      if (boardClaim.status !== 200) return { status: 'board-refused', code: boardClaim.status }
+      const localClaim = store.claim(Date.now())
+      return { status: localClaim?.title === key ? 'admitted' : 'mismatched', boardClaim, localClaim }
+    }
+    const claimedTitles = new Set(db.prepare('SELECT title FROM task_ledger WHERE slot_held=1').all().map(row => row.title))
+    const nextKey = deps.ready.find(key => !claimedTitles.has(key))
+    const claimsBeforeFull = client.counter.claims
+    const fullGate = await capacityFirstAdmit(nextKey)
+    const nextBoardState = await client.readTask(boardIds.get(nextKey))
+    check('s5-capacity', 'a full worker refuses the next ready step without issuing a Board claim, leaving that task ready',
+      fullGate.status === 'capacity' && usedSlots() === MAX_RUNNING
+      && client.counter.claims === claimsBeforeFull && nextBoardState.state === 'ready',
+      `gate=${fullGate.status}, used=${usedSlots()}/${MAX_RUNNING}, boardClaims=${client.counter.claims - claimsBeforeFull}, task=${nextBoardState.state}`)
+
+    // A cold reopen on the same file: the commitments are rows, not memory. The same 2 reservations survive, and racing
+    // connections still admit nothing.
+    db.close()
+    db = new DatabaseSync(path)
+    store = openTaskStore(db, { maxRunningTasks: MAX_RUNNING })
+    const reopenedReservations = reservations()
+    const reopenedRace = await raceCapacityClaims({ path, connections: 4, rounds: 6, now: Date.now() })
+    check('s5-capacity', 'a cold reopen keeps the exact 2 reservations and every further concurrent claim is refused',
+      JSON.stringify(reopenedReservations) === JSON.stringify(firstReservations)
+      && reopenedRace.errors.length === 0 && reopenedRace.claimed.length === 0
+      && usedSlots() === MAX_RUNNING && store.maxRunningTasks === MAX_RUNNING,
+      `reservations=${reopenedReservations.length}, raceClaims=${reopenedRace.claimed.length}, slots=${usedSlots()}/${MAX_RUNNING}`)
+
+    // Free exactly one slot, then let the capacity-first gate make exactly one Board claim and one local claim.
+    const freed = reopenedReservations[0]
+    const freedTitle = db.prepare('SELECT title FROM task_ledger WHERE id=?').get(freed.id).title
+    store.cancel(SCOPE_ADA, freed.id, Date.now())
+    const discharged = store.dischargeAbort({ taskId: freed.id, reason: 'capacity pilot: rotate', now: Date.now() })
+    const claimsBeforeFree = client.counter.claims
+    const released = discharged === true && usedSlots() === MAX_RUNNING - 1
+    const admission = released ? await capacityFirstAdmit(nextKey) : { status: 'not-released' }
+    const admittedBoardState = admission.status === 'admitted' ? (await client.readTask(boardIds.get(nextKey))).state : 'unread'
+    check('s5-capacity', 'after one confirmed release the gate makes exactly one Board claim and one local claim, restoring the bound',
+      released && admission.status === 'admitted'
+      && client.counter.claims === claimsBeforeFree + 1 && usedSlots() === MAX_RUNNING
+      && admittedBoardState === 'claimed' && freedTitle !== nextKey,
+      `released=${released}, admission=${admission.status}, boardClaims=${client.counter.claims - claimsBeforeFree}, slots=${usedSlots()}/${MAX_RUNNING}, board=${admittedBoardState}`)
+
+    // The blocked dependent is still blocked, still has no row, and the executions created are 3 - not one per plan entry.
+    const finalBoardStates = {}
+    for (const [key, id] of boardIds) finalBoardStates[key] = (await client.readTask(id)).state
+    const finalDeps = evaluateDependencies(compiled, finalBoardStates)
+    const executionRows = Number(db.prepare('SELECT COUNT(*) AS n FROM task_ledger WHERE execution_id IS NOT NULL').get().n)
+    const distinctExecutions = Number(db.prepare('SELECT COUNT(DISTINCT execution_id) AS n FROM task_ledger WHERE execution_id IS NOT NULL').get().n)
+    const dependentStillAbsent = Number(db.prepare("SELECT COUNT(*) AS n FROM task_ledger WHERE title='cap-integration'").get().n)
+    check('s5-capacity', 'no execution is created per entry (3 executions for a 6-entry plan) and the blocked dependent still never materialized',
+      executionRows === 3 && distinctExecutions === 3 && dependentStillAbsent === 0
+      && finalDeps.byKey['cap-integration'].reason === 'prerequisite_failed'
+      && finalBoardStates['cap-integration'] === 'waiting',
+      `executions=${executionRows}/${distinctExecutions} distinct, planEntries=${compiled.batch.tasks.length}, dependentRows=${dependentStillAbsent}, reason=${finalDeps.byKey['cap-integration'].reason}`)
+  } finally {
+    try { db.close() } catch {}
     await running.close()
   }
 })
