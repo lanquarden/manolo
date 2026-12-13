@@ -50,6 +50,9 @@ import { GLOBAL_CONTEXT_WIRE_LIMIT, validateGlobalFiles } from './global-context
 import { BLUEPRINT_WIRE_LIMIT, MAX_REVISIONS, validateBlueprintFiles } from './blueprint-store.mjs';
 import { WORKSPACE_NEXT_WIRE_LIMIT, WORKSPACE_PATH } from './workspace-release.mjs';
 import { BLUEPRINT_ID, TASK_CATALOG_LIMIT, TASK_PROFILE_LIMIT } from './work-blueprints.mjs';
+import {
+  CONTINUITY_WORK_KINDS, formatContinuityContext, isContinuityPrincipal, openSurfaceContinuity,
+} from './surface-continuity.mjs';
 
 const webHost = process.env.HOST ?? '127.0.0.1';
 const internalHost = process.env.MANOLO_INTERNAL_HOST ?? '127.0.0.1';
@@ -181,6 +184,7 @@ try { writerLock.exec('BEGIN EXCLUSIVE'); } catch { throw new Error('Relay data 
 // that tells a stale cursor to take a fresh baseline.
 const relayFeed = createRevisionFeed({ epoch: mintEpoch() });
 const store = openRelayStore(join(dataDir, 'relay.sqlite'), { feed: relayFeed });
+const continuity = openSurfaceContinuity(join(dataDir, 'continuity.sqlite'));
 // The relay-scoped turn key: `:id` on the worker's turn route, the turn the admission token binds, and the key of the
 // worker's own row. It is derived here and never rendered to the browser, which keeps the ID it generated instead.
 const webTurnKey = (owner, id) => key('web', owner.name, owner.agent, id);
@@ -1948,12 +1952,19 @@ async function internal(req, res, path) {
   // an enqueue is a no-op, and the same key with a different payload is refused instead of becoming a second message.
   if (req.method === 'POST' && path === '/v1/notify') {
     const body = await readJson(req);
-    if (!ownFields(body, 'key', 'transport', 'target', 'text') || typeof body.key !== 'string' || !ID.test(body.key) ||
+    const allowedNotifyKeys = new Set(['key', 'transport', 'target', 'text', 'correlation']);
+    if (!Object.keys(body).every(field => allowedNotifyKeys.has(field)) ||
+        !['key', 'transport', 'target', 'text'].every(field => Object.hasOwn(body, field)) ||
+        typeof body.key !== 'string' || !ID.test(body.key) ||
         typeof body.transport !== 'string' || !config.transports.has(body.transport) ||
         typeof body.target !== 'string' || !ID.test(body.target) || !isText(body.text)) throw fail(400);
     const destination = notifyDestinations.get(`${body.transport}:${body.target}`);
     if (!destination || destination.agent !== agent) throw fail(400);
-    const digest = createHash('sha256').update(JSON.stringify([body.transport, body.target, body.text])).digest('hex');
+    const correlation = parseNotifyCorrelation(body.correlation, destination.room);
+    const digestPayload = correlation
+      ? [body.transport, body.target, body.text, correlation]
+      : [body.transport, body.target, body.text];
+    const digest = createHash('sha256').update(JSON.stringify(digestPayload)).digest('hex');
     // The same durable queue the messaging loop drains, addressed the way that loop addresses one of this agent's
     // destinations. The text never reaches a log line here or anywhere below.
     const sessionId = destination.room
@@ -1963,6 +1974,7 @@ async function internal(req, res, path) {
     return respond(res, 202, { ok: true, ...store.enqueueNotification({
       agent, transport: destination.transport, key: body.key, digest, text: body.text,
       sessionId, userId: destination.userId, chatId: destination.chatId, bot: discordScope, room: destination.room,
+      correlation,
     }) });
   }
   if (req.method === 'POST' && path === '/v1/inbox/question') {
@@ -2063,6 +2075,33 @@ async function pollTelegram() {
   }
 }
 
+const CORRELATION_FIELDS = new Set(['ownerPrincipal', 'workKind', 'workId', 'conversationRef', 'title', 'summary']);
+function parseNotifyCorrelation(raw, isRoom) {
+  if (raw === undefined) return null;
+  if (isRoom || !isObject(raw)) throw fail(400);
+  if (!Object.keys(raw).every(field => CORRELATION_FIELDS.has(field)) ||
+      !['ownerPrincipal', 'workKind', 'workId', 'title'].every(field => Object.hasOwn(raw, field))) {
+    throw fail(400);
+  }
+  if (typeof raw.ownerPrincipal !== 'string' || !isContinuityPrincipal(raw.ownerPrincipal)) throw fail(400);
+  if (!CONTINUITY_WORK_KINDS.includes(raw.workKind)) throw fail(400);
+  if (typeof raw.workId !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(raw.workId)) throw fail(400);
+  if (raw.conversationRef !== undefined && (typeof raw.conversationRef !== 'string' ||
+      !raw.conversationRef.trim() || raw.conversationRef.length > 128 || /[\u0000-\u001f\u007f]/.test(raw.conversationRef))) {
+    throw fail(400);
+  }
+  if (typeof raw.title !== 'string' || !raw.title.trim() || raw.title.length > 240) throw fail(400);
+  if (raw.summary !== undefined && (typeof raw.summary !== 'string' || raw.summary.length > 1000)) throw fail(400);
+  return {
+    ownerPrincipal: raw.ownerPrincipal,
+    workKind: raw.workKind,
+    workId: raw.workId,
+    ...(raw.conversationRef !== undefined && { conversationRef: raw.conversationRef.trim() }),
+    title: raw.title.trim(),
+    ...(raw.summary !== undefined && { summary: raw.summary }),
+  };
+}
+
 const isFinal = err => err.permanent || (err.statusCode >= 400 && err.statusCode < 500 && ![408, 429].includes(err.statusCode));
 // The relay's own Inbox-answer turns. A browser cannot submit one: its submission is refused before admission.
 const INBOX_CONTINUATION = /^inbox-answer-[0-9a-f]{64}$/;
@@ -2110,9 +2149,27 @@ async function runMessage(transport, adapter, job) {
       const delivery = { chatId, userId, eventId: job.event_id, text: job.output,
         ...(job.reply_message_id != null && { messageId: job.reply_message_id }),
       };
-      if (job.voice_reply) await adapter.sendVoice(delivery, stop.signal);
-      else await adapter.send(delivery, stop.signal);
-      return advance('sent');
+      const sent = job.voice_reply
+        ? await adapter.sendVoice(delivery, stop.signal)
+        : await adapter.send(delivery, stop.signal);
+      const outboundMessageId = sent?.messageId != null ? String(sent.messageId) : undefined;
+      if (notify && !isRoom && job.notify_correlation && outboundMessageId) {
+        const correlation = JSON.parse(job.notify_correlation);
+        continuity.recordOutbound({
+          surface: transport,
+          chatId: String(chatId),
+          messageId: outboundMessageId,
+          agent,
+          ownerPrincipal: correlation.ownerPrincipal,
+          workKind: correlation.workKind,
+          workId: correlation.workId,
+          ...(correlation.conversationRef !== undefined && { conversationRef: correlation.conversationRef }),
+          title: correlation.title,
+          ...(correlation.summary !== undefined && { summary: correlation.summary }),
+          audience: 'dm',
+        });
+      }
+      return advance('sent', outboundMessageId ? { outboundMessageId } : undefined);
     }
     // A queued picture is fetched here and nowhere else: the job holds a file id, so an attachment survives a restart without
     // the queue ever storing an image. A submission is replayed under the same turn id on retry, and the worker's admission
@@ -2130,6 +2187,24 @@ async function runMessage(transport, adapter, job) {
       const relativePath = documentRelativePath(name);
       text = documentTurnText(job.input, relativePath);
       documents = [{ name, data: bytes.toString('base64') }];
+    }
+    if (!isRoom && job.state === 'submit') {
+      const resolution = continuity.resolveContinuity({
+        agent,
+        surface: transport,
+        principal: owner,
+        chatId: String(chatId),
+        isRoom: false,
+        ...(job.reply_to_message_id != null && { replyToMessageId: job.reply_to_message_id }),
+        text,
+      });
+      const banner = formatContinuityContext(resolution);
+      if (banner) {
+        const joined = `${banner}\n\n${text}`;
+        text = joined.length <= MAX_TURN_INPUT
+          ? joined
+          : `${banner}\n\n${text.slice(0, MAX_TURN_INPUT - banner.length - 2).replace(/[\uD800-\uDBFF]$/u, '')}`;
+      }
     }
     // A messaging turn names the same two IDs a web turn does (design §4 "Two turn ids"). The durable job's id is the turn
     // the transport thread shows, so it is the client-visible ID; the relay-scoped key the worker admits it under is
@@ -2224,6 +2299,7 @@ for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, async () => {
   workspaceEvents.closeAll('drain');
   const forced = setTimeout(() => process.exit(1), 10000).unref();
   await Promise.allSettled([...loops, ...listeners.map(server => new Promise(resolve => server.close(resolve)))]);
+  continuity.db.close();
   store.db.close();
   writerLock.close();
   clearTimeout(forced);

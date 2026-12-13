@@ -26,6 +26,7 @@ not resolve, when a documented page is reachable from nowhere, when a shipped ro
 
 - [Kubernetes deployment](deployment.md) — images, secrets, canary checks, and pod troubleshooting.
 - [Messaging](messaging.md) — Telegram DMs, attachments, and rooms, plus Discord DMs.
+- [Cross-surface continuity](surface-continuity.md) — verified identity links, reply-to correlation, strict principal isolation, and bounded recency across Web, Telegram, Discord, and WhatsApp (contract fixture).
 - [Worker tools and integrations](worker-tools.md) — shell and file access, Chromium, MCP, and SSH workspace targets.
 - [Board Task projection](board-projection.md) — mirror one owner's Task lifecycle to a self-hosted Board, off by default.
 - [Global context](global-context.md) — manage an agent's `AGENTS.md` and skills.

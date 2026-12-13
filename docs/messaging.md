@@ -125,3 +125,11 @@ intent for bot DMs. Guild and group conversations are not supported.
 Admitted replies survive relay restart. Gateway resumption is best effort;
 messages the relay never received aren't backfilled. Discord's short nonce
 window reduces duplicates but does not guarantee exactly-once delivery.
+
+## Cross-surface continuity
+
+DM notifications can carry bounded work correlation metadata so replies on
+Telegram or Discord reference the originating Web work without mirroring
+private transcripts or relaxing principal isolation. See
+[Cross-surface continuity](surface-continuity.md) for verified identity linking,
+revocation, reply-to precedence, retention limits, and room boundaries.
