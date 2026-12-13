@@ -1,6 +1,6 @@
 # Declarative plans, Board batch compiler, and outcome gates (#95)
 
-This page documents the shipped pure validator/compiler contract in [`src/plan-declaration.mjs`](../src/plan-declaration.mjs), the isolated `#97` 5-implementation benchmark in [`pilots/board/plan-pilot.mjs`](../pilots/board/plan-pilot.mjs), and its opt-in read-only evidence snapshot in [`pilots/board/plan-evidence.mjs`](../pilots/board/plan-evidence.mjs).
+This page documents the shipped pure validator/compiler contract in [`src/plan-declaration.mjs`](../src/plan-declaration.mjs), the isolated `#97` 5-implementation benchmark and `#99` capacity-admission run in [`pilots/board/plan-pilot.mjs`](../pilots/board/plan-pilot.mjs), and its opt-in read-only evidence snapshot in [`pilots/board/plan-evidence.mjs`](../pilots/board/plan-evidence.mjs).
 
 > **Scope and non-claims:** Production worker runtime plan dispatch, `src/worker.mjs` / `src/relay.mjs` integration, shared Board dispatch, and the `#104` workspace plan view are **not** shipped in this slice and remain deferred. Nothing in `src/plan-declaration.mjs` touches SQLite, the network, or worker admission, and nothing grants merge or deploy authority.
 
@@ -10,7 +10,7 @@ This page documents the shipped pure validator/compiler contract in [`src/plan-d
 | --- | --- | --- |
 | Pure plan validator, `#98` pin resolver, deterministic Board batch compiler, and outcome gates | [`src/plan-declaration.mjs`](../src/plan-declaration.mjs) | [`test/plan-declaration.test.mjs`](../test/plan-declaration.test.mjs) |
 | Named plan limits (`MAX_PLAN_TASKS`, `MAX_PLAN_NEEDS`, `MAX_PLAN_ASSIGNMENT`, `MAX_PLAN_IDEMPOTENCY_KEY`) | [`scripts/limit-inventory.data.mjs`](../scripts/limit-inventory.data.mjs) | [`test/limit-inventory.test.mjs`](../test/limit-inventory.test.mjs) |
-| Isolated Board pilot & `#97` 5-implementation benchmark (`npm --prefix pilots/board run plans`) | [`pilots/board/plan-pilot.mjs`](../pilots/board/plan-pilot.mjs) | Loopback `@vercel/board` `0.75.0`, `openTaskStore` (`maxRunningTasks: 2`), Pi Durable `fauxProvider` |
+| Isolated Board pilot & `#97` benchmark + `#99` capacity admission (`npm --prefix pilots/board run plans`) | [`pilots/board/plan-pilot.mjs`](../pilots/board/plan-pilot.mjs) | Loopback `@vercel/board` `0.75.0`, `openTaskStore` (`maxRunningTasks: 2`), Pi Durable `fauxProvider` |
 | Opt-in read-only evidence snapshot (`npm --prefix pilots/board run plans -- --evidence PATH`) | [`pilots/board/plan-evidence.mjs`](../pilots/board/plan-evidence.mjs) | [`test/board-plan-evidence.test.mjs`](../test/board-plan-evidence.test.mjs) |
 
 ## Declarative plan v1 contract
@@ -66,6 +66,7 @@ Three pure evaluators advance plan edges and enforce immutable bindings without 
 - Invalid or unauthorized plans create **0** Board tasks;
 - Lost batch acknowledgement replays identically without duplicates, while mutated payloads under the same key are refused;
 - A single 11-task `#97` plan (`impl-1..5`, `review-1..5`, `integration`) runs with `#99` bounded concurrency (`maxObservedRunning === 2` against `maxRunningTasks: 2`, leaving 3 queued roots with `waiting.reason === 'capacity'`) and **0 supervisory model calls** (`supervisoryModelCalls === 0`);
+- An authorized 6-entry plan with one failed prerequisite files atomically on the real Board, but only the 4 released roots become local rows: the blocked dependent never materializes an execution. Four independent connections racing 12 claims each admit exactly **2**; a cold reopen on the same SQLite file keeps the same 2 reservations and admits **0**; while full the gate issues **0** Board claims; one confirmed release then admits exactly one more (Board claim and local claim, back to 2 of 2), for **3** ledger execution identities rather than one per entry. No Pi submission is placed for these claims, so the run proves admission, not dispatch;
 - `no_go` and `unstated` review verdicts block `integration` with **1** deterministic scoped exception despite `@vercel/board` marking `integration` `ready`, while corrected work at new commits triggers fresh reviews and then releases `integration` (still with zero merge/deploy authority);
 - Missing handoff, moved branch tip, wrong repository, replayed review dedupe, and failed prerequisites on the real Board all fail closed cleanly.
 
