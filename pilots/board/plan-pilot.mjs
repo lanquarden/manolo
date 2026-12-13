@@ -236,19 +236,25 @@ async function raceCapacityClaims({ path, connections, rounds, now }) {
     worker.once('message', message => resolve({ worker, message }))
   })
   const opened = []
-  for (let index = 0; index < connections; index += 1) {
-    const { worker, message } = await open()
-    if (message?.ready !== true) throw new Error(`capacity claim worker did not open: ${message?.error ?? 'no ready message'}`)
-    opened.push(worker)
-  }
-  const settled = await Promise.all(opened.map(worker => new Promise((resolve, reject) => {
-    worker.once('message', resolve)
-    worker.once('error', reject)
-    worker.postMessage('claim')
-  })))
-  return {
-    errors: settled.filter(result => result.error !== undefined).map(result => result.error),
-    claimed: settled.flatMap(result => result.claimed ?? []),
+  try {
+    for (let index = 0; index < connections; index += 1) {
+      const { worker, message } = await open()
+      opened.push(worker)
+      if (message?.ready !== true) throw new Error(`capacity claim worker did not open: ${message?.error ?? 'no ready message'}`)
+    }
+    const settled = await Promise.all(opened.map(worker => new Promise((resolve, reject) => {
+      worker.once('message', resolve)
+      worker.once('error', reject)
+      worker.once('exit', code => reject(new Error(`capacity claim worker exited before reporting: ${code}`)))
+      worker.postMessage('claim')
+    })))
+    return {
+      errors: settled.filter(result => result.error !== undefined).map(result => result.error),
+      claimed: settled.flatMap(result => result.claimed ?? []),
+    }
+  } finally {
+    // A later open can fail while earlier workers are still waiting at the start barrier.
+    await Promise.allSettled(opened.map(worker => worker.terminate()))
   }
 }
 
@@ -1191,7 +1197,9 @@ await scenario('s5-authorized-plan-capacity-restart', async () => {
     check('s5-capacity', 'only the 4 released roots materialize as local rows; the blocked dependent never gets an execution',
       materialized === 4 && dependentRows === 0, `rows=${materialized}, dependentRows=${dependentRows}`)
 
-    const usedSlots = () => Number(db.prepare('SELECT COUNT(*) AS n FROM task_ledger WHERE slot_held=1').get().n)
+    const usedSlots = () => Number(db.prepare(`SELECT
+      (SELECT COUNT(*) FROM task_ledger WHERE slot_held=1) +
+      (SELECT COUNT(*) FROM branch_reservations WHERE settled_at IS NULL) AS n`).get().n)
     const reservations = () => db.prepare('SELECT id, execution_id FROM task_ledger WHERE slot_held=1 ORDER BY id').all()
     const firstRace = await raceCapacityClaims({ path, connections: 4, rounds: 12, now: Date.now() })
     const firstReservations = reservations()
