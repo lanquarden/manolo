@@ -49,12 +49,56 @@ function seed(dir) {
     key: "park-typed-1",
     now: T0 + 100,
   });
+
+  // Seed a second Task whose typed-choice REPORT is already resolved so we can verify
+  // Inbox's Resolved group displays DecisionReceipt for resolved reports and clears on 403.
+  const reportTask = store.create({
+    owner: "owner",
+    agent: AGENT,
+    scope,
+    originTurnId: "turn-origin-report",
+    input: "Review release report",
+    title: "Release report",
+    finishRequired: false,
+    key: "seed-typed-report",
+    now: T0 + 200,
+  });
+  const reportClaimed = store.claim(T0 + 201);
+  assert.equal(reportClaimed.id, reportTask.id);
+  store.recordAdmission({
+    taskId: reportTask.id,
+    executionId: reportClaimed.execution_id,
+    submissionId: "submission-typed-report",
+    now: T0 + 202,
+  });
+  const reportParked = store.park({
+    taskId: reportTask.id,
+    executionId: reportClaimed.execution_id,
+    submissionId: "submission-typed-report",
+    kind: "report",
+    title: "Sign off staging verification report",
+    body: "## Staging Report\n\nAll smoke checks passed.",
+    choices: [
+      { id: "approve_ship", label: "Approve and ship", recommended: true },
+      { id: "hold_fix", label: "Hold for another pass" },
+    ],
+    key: "park-typed-report",
+    now: T0 + 210,
+  });
+  const reportReceipt = store.respond(scope, reportParked.itemId, "Looks solid.", T0 + 220, {
+    choiceId: "approve_ship",
+    offerRevision: reportParked.offerRevision,
+    actor: "owner",
+  });
   store.db.close();
   return {
     taskId: task.id,
     executionId: claimed.execution_id,
     itemId: parked.itemId,
     offerRevision: parked.offerRevision,
+    reportItemId: reportParked.itemId,
+    reportReceiptId: reportReceipt.receiptId,
+    reportOfferRevision: reportParked.offerRevision,
   };
 }
 
@@ -176,5 +220,42 @@ test(
     assert.equal(receiptDom.revisionShort, `Offer ${seeded.offerRevision.slice(0, 12)}`);
     assert.match(receiptDom.receiptId, /^[0-9a-f]{32}$/);
     assert.equal(receiptDom.receiptLine, `Receipt ${receiptDom.receiptId}`);
+
+    // 4. Open resolved REPORT item in Inbox and verify Inbox renders its DecisionReceipt, then force 403 and ensure Inbox clears stale state.
+    await command("Page.navigate", { url: `${relay.base}/?inbox=task:${seeded.reportItemId}` });
+    await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, "workspace did not reload for resolved report");
+    await wait(`Boolean(document.querySelector('#inbox-panel [data-decision-receipt="true"]'))`, "resolved report decision receipt did not render in Inbox");
+    const inboxReportReceipt = await run(`(() => {
+      const box = document.querySelector('#inbox-panel [data-decision-receipt="true"]');
+      return {
+        text: box?.textContent ?? '',
+        receiptId: box?.dataset.receiptId ?? '',
+      };
+    })()`);
+    assert.match(inboxReportReceipt.text, /Approve and ship \(approve_ship\)/);
+    assert.match(inboxReportReceipt.text, /Actor: owner \(human\)/);
+    assert.match(inboxReportReceipt.text, new RegExp(`Offer ${seeded.reportOfferRevision.slice(0, 12)}`));
+    assert.equal(inboxReportReceipt.receiptId, seeded.reportReceiptId);
+
+    // Triggering a 403 on GET /api/inbox clears stale offers and decision receipts from the DOM.
+    await run(`(() => {
+      const origFetch = window.fetch.bind(window);
+      window.fetch = async (input, init) => {
+        const url = typeof input === 'string' ? input : input?.url ?? '';
+        if (url.endsWith('/api/inbox') || url.includes('/api/inbox?')) {
+          return new Response(JSON.stringify({ error: 'Forbidden' }), {
+            status: 403,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return origFetch(input, init);
+      };
+      return true;
+    })()`);
+    await run(`([...document.querySelectorAll('#inbox-panel button')].find(b => b.textContent.includes('Refresh')))?.click()`);
+    await wait(
+      `document.querySelectorAll('#inbox-panel [data-decision-receipt="true"]').length === 0 && document.querySelectorAll('#inbox-panel [data-choice-group="true"]').length === 0`,
+      "403 Inbox error should clear stale offers and decision receipts",
+    );
   },
 );

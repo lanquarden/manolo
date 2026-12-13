@@ -155,6 +155,13 @@ test('post_inbox validates 2-3 unique choices with exactly 1 recommended, reject
     readSignal: async (_def, key) => (signals.has(key) ? { kind: 'delivered', value: signals.get(key) } : undefined),
   };
 
+  // Model-callable post_inbox must reject audience so a Task child can never lock out the Task owner.
+  assert.throws(
+    () => postInbox.prepareArguments({ ...baseArgs, audience: ['other'] }),
+    err => err.statusCode === 400 && err.code === 'invalid_arguments' && /unknown_argument|unknown argument/i.test(JSON.stringify(err)),
+  );
+  assert.equal(Object.hasOwn(postInbox.parameters.properties, 'audience'), false);
+
   // If redaction makes a choice label exceed MAX_CHOICE_LABEL, execute refuses cleanly without parking.
   const tooLongAfterRedact = await postInbox.execute({
     ...baseArgs,
@@ -236,10 +243,24 @@ test('immutable offerRevision binding and explicit supersession/withdrawal refus
     });
     assert.equal(parked.offerRevision, expectedRev);
 
-    // Wrong offerRevision is refused 409 offer_revision_mismatch.
+    // Wrong offerRevision OR omitting offerRevision on a typed-choice offer (both submit and decline) is refused 409 offer_revision_mismatch.
     assert.throws(
       () => store.respond('scope', parked.itemId, null, T0 + 20, {
         offerRevision: '0'.repeat(64),
+        actor: 'owner',
+      }),
+      err => err.statusCode === 409 && err.code === 'offer_revision_mismatch',
+    );
+    assert.throws(
+      () => store.respond('scope', parked.itemId, undefined, T0 + 21, {
+        choiceId: 'use_blue',
+        actor: 'owner',
+      }),
+      err => err.statusCode === 409 && err.code === 'offer_revision_mismatch',
+    );
+    assert.throws(
+      () => store.respond('scope', parked.itemId, null, T0 + 22, {
+        decline: true,
         actor: 'owner',
       }),
       err => err.statusCode === 409 && err.code === 'offer_revision_mismatch',
@@ -389,7 +410,10 @@ test('atomic first-valid-response-wins, idempotent retry, audience/membership, a
 
     // Missing or invalid choiceId on a typed-choice item is refused 400.
     assert.throws(
-      () => store.respond('scope', parked.itemId, 'Free text only', T0 + 36, { actor: 'owner' }),
+      () => store.respond('scope', parked.itemId, 'Free text only', T0 + 36, {
+        offerRevision: parked.offerRevision,
+        actor: 'owner',
+      }),
       err => err.statusCode === 400,
     );
     assert.throws(
@@ -620,7 +644,7 @@ test('relay and worker enforce exact-action x-manolo-approval signing and projec
   const password = randomBytes(24).toString('hex');
   const basic = `Basic ${Buffer.from(`owner:${password}`).toString('base64')}`;
 
-  // Seed a Task with a typed-choice Inbox item in the worker's SQLite ledger.
+  // Seed both a typed-choice Task and a choice-less Task in the worker's SQLite ledger.
   const store = openTaskStore(new DatabaseSync(join(workerData, 'harness.sqlite')));
   const scope = createHash('sha256').update(JSON.stringify(['web-session', 'owner', 'canary'])).digest('hex');
   const task = store.create({
@@ -645,6 +669,28 @@ test('relay and worker enforce exact-action x-manolo-approval signing and projec
     key: 'http-park-1',
     submissionId: 'sub-http-1',
     now: T0 + 100,
+  });
+  const plainTask = store.create({
+    owner: 'owner',
+    agent: 'canary',
+    scope,
+    originTurnId: 'turn-origin-2',
+    title: 'Plain question',
+    input: 'Answer plain question',
+    key: 'http-create-plain',
+    now: T0 + 1,
+  });
+  const plainClaimed = store.claim(T0 + 1);
+  store.recordAdmission({ taskId: plainTask.id, executionId: plainClaimed.execution_id, submissionId: 'sub-http-plain', now: T0 + 1 });
+  const plainParked = store.park({
+    taskId: plainTask.id,
+    executionId: plainClaimed.execution_id,
+    kind: 'question',
+    title: 'Plain prompt?',
+    body: 'Answer plainly.',
+    key: 'http-park-plain',
+    submissionId: 'sub-http-plain',
+    now: T0 + 101,
   });
   store.db.close();
 
@@ -706,7 +752,7 @@ test('relay and worker enforce exact-action x-manolo-approval signing and projec
   const relayPort = await relay.port(/web listening on .*:(\d+)/);
   const relayBase = `http://127.0.0.1:${relayPort}`;
 
-  // 1. Direct worker calls with missing, tampered-digest, or forged-actor approval are refused 403.
+  // 1. Direct worker calls without x-manolo-approval (on both typed-choice AND choice-less items), or with tampered-digest/forged-actor approval, are refused 403.
   const respondPath = `/v1/tasks/${task.id}/inbox/${parked.itemId}/respond`;
   const missingApproval = await fetch(`${workerBase}${respondPath}`, {
     method: 'POST',
@@ -714,6 +760,13 @@ test('relay and worker enforce exact-action x-manolo-approval signing and projec
     body: JSON.stringify({ choiceId: 'use_blue', offerRevision: parked.offerRevision }),
   });
   assert.equal(missingApproval.status, 403);
+
+  const missingPlainApproval = await fetch(`${workerBase}/v1/tasks/${plainTask.id}/inbox/${plainParked.itemId}/respond`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${agentToken}`, [OWNER_HEADER]: 'owner', 'content-type': 'application/json' },
+    body: JSON.stringify({ answer: 'Plain response without approval' }),
+  });
+  assert.equal(missingPlainApproval.status, 403);
 
   const wrongDigestToken = authority.mintApproval({
     owner: 'owner',
@@ -769,11 +822,38 @@ test('relay and worker enforce exact-action x-manolo-approval signing and projec
   const inboxRes = await fetch(`${relayBase}/api/inbox`, { headers: { authorization: basic } });
   assert.equal(inboxRes.status, 200);
   const parsedInbox = parseInbox(await inboxRes.json());
-  assert.equal(parsedInbox.taskItems.length, 1);
-  assert.deepEqual(parsedInbox.taskItems[0].choices, parked.choices);
-  assert.equal(parsedInbox.taskItems[0].offerRevision, parked.offerRevision);
+  assert.equal(parsedInbox.taskItems.length, 2);
+  const typedRow = parsedInbox.taskItems.find(item => item.id === parked.itemId);
+  assert.ok(typedRow);
+  assert.deepEqual(typedRow.choices, parked.choices);
+  assert.equal(typedRow.offerRevision, parked.offerRevision);
 
-  // 3. Stale offerRevision through relay is refused 409 offer_revision_mismatch.
+  // 3. Omitting offerRevision, sending malformed offerRevision, or stale offerRevision through relay is refused.
+  const missingRevChoice = await fetch(`${relayBase}/api/tasks/${task.id}/inbox/${parked.itemId}/respond`, {
+    method: 'POST',
+    headers: { authorization: basic, 'x-manolo-request': '1', 'content-type': 'application/json' },
+    body: JSON.stringify({ choiceId: 'use_blue' }),
+  });
+  const missingRevChoiceBody = await missingRevChoice.json().catch(() => ({}));
+  assert.equal(missingRevChoice.status, 409, JSON.stringify(missingRevChoiceBody));
+  assert.equal(missingRevChoiceBody.code, 'offer_revision_mismatch');
+
+  const missingRevDecline = await fetch(`${relayBase}/api/tasks/${task.id}/inbox/${parked.itemId}/respond`, {
+    method: 'POST',
+    headers: { authorization: basic, 'x-manolo-request': '1', 'content-type': 'application/json' },
+    body: JSON.stringify({ decline: true }),
+  });
+  const missingRevDeclineBody = await missingRevDecline.json().catch(() => ({}));
+  assert.equal(missingRevDecline.status, 409, JSON.stringify(missingRevDeclineBody));
+  assert.equal(missingRevDeclineBody.code, 'offer_revision_mismatch');
+
+  const malformedRev = await fetch(`${relayBase}/api/tasks/${task.id}/inbox/${parked.itemId}/respond`, {
+    method: 'POST',
+    headers: { authorization: basic, 'x-manolo-request': '1', 'content-type': 'application/json' },
+    body: JSON.stringify({ choiceId: 'use_blue', offerRevision: 'not-a-hex-digest' }),
+  });
+  assert.equal(malformedRev.status, 400);
+
   const staleRes = await fetch(`${relayBase}/api/tasks/${task.id}/inbox/${parked.itemId}/respond`, {
     method: 'POST',
     headers: { authorization: basic, 'x-manolo-request': '1', 'content-type': 'application/json' },
@@ -815,7 +895,7 @@ test('relay and worker enforce exact-action x-manolo-approval signing and projec
 
   // 6. Resolved Inbox list via relay also carries decision receipt.
   const resolvedInbox = parseInbox(await (await fetch(`${relayBase}/api/inbox`, { headers: { authorization: basic } })).json());
-  assert.equal(resolvedInbox.taskItems.length, 0);
+  assert.equal(resolvedInbox.taskItems.length, 1);
   assert.equal(resolvedInbox.resolvedTaskItems.length, 1);
   assert.equal(resolvedInbox.resolvedTaskItems[0].decision.receiptId, receipt.receiptId);
 });

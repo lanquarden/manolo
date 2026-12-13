@@ -164,7 +164,7 @@ export function normalizeRespondPayload(body, { maxAnswer = 4000 } = {}) {
 
   let offerRevision;
   if (body.offerRevision !== undefined) {
-    if (typeof body.offerRevision !== 'string' || body.offerRevision.length === 0 || body.offerRevision.length > 128) {
+    if (!isValidOfferRevision(body.offerRevision)) {
       return undefined;
     }
     offerRevision = body.offerRevision;

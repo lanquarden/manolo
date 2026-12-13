@@ -328,30 +328,6 @@ function ReaderItem({
               verify={onVerify}
             />
           ) : null}
-          {!open && card.decision ? (
-            <div
-              className="flex flex-col gap-1 rounded-md border bg-background px-2.5 py-2 text-xs"
-              data-decision-receipt="true"
-              data-receipt-id={card.decision.receiptId}
-            >
-              <p className="font-medium text-foreground">
-                {card.decision.choiceId
-                  ? `Decision: ${card.choices?.find((choice) => choice.id === card.decision?.choiceId)?.label ?? card.decision.choiceId} (${card.decision.choiceId})`
-                  : card.status === "declined"
-                    ? "Decision: Declined"
-                    : "Decision recorded"}
-              </p>
-              <p className="flex flex-wrap items-center gap-x-2 text-muted-foreground">
-                <span>{`Actor: ${card.decision.actor} (${card.decision.actorKind})`}</span>
-                {(card.decision.offerRevision ?? card.offerRevision) ? (
-                  <span className="font-mono">
-                    {`Offer ${(card.decision.offerRevision ?? card.offerRevision ?? "").slice(0, 12)}`}
-                  </span>
-                ) : null}
-                <span className="font-mono">{`Receipt ${card.decision.receiptId}`}</span>
-              </p>
-            </div>
-          ) : null}
           {!open && card.continuationTurnId && onOpenChat ? (
             <Button onClick={onOpenChat} size="sm" type="button" variant="outline">
               Refresh and view in Chat
@@ -359,6 +335,30 @@ function ReaderItem({
           ) : null}
         </>
       )}
+      {!open && card.decision ? (
+        <div
+          className="flex flex-col gap-1 rounded-md border bg-background px-2.5 py-2 text-xs"
+          data-decision-receipt="true"
+          data-receipt-id={card.decision.receiptId}
+        >
+          <p className="font-medium text-foreground">
+            {card.decision.choiceId
+              ? `Decision: ${card.choices?.find((choice) => choice.id === card.decision?.choiceId)?.label ?? card.decision.choiceId} (${card.decision.choiceId})`
+              : card.status === "declined"
+                ? "Decision: Declined"
+                : "Decision recorded"}
+          </p>
+          <p className="flex flex-wrap items-center gap-x-2 text-muted-foreground">
+            <span>{`Actor: ${card.decision.actor} (${card.decision.actorKind})`}</span>
+            {(card.decision.offerRevision ?? card.offerRevision) ? (
+              <span className="font-mono">
+                {`Offer ${(card.decision.offerRevision ?? card.offerRevision ?? "").slice(0, 12)}`}
+              </span>
+            ) : null}
+            <span className="font-mono">{`Receipt ${card.decision.receiptId}`}</span>
+          </p>
+        </div>
+      ) : null}
       <p className="min-h-4 text-xs text-muted-foreground" role="status">
         {notice}
       </p>
@@ -516,6 +516,14 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
   }, [onCountsChanged, pruneReviewDraft, endReviewRead]);
 
   const applyInboxError = useCallback((error: unknown) => {
+    const httpStatus = requestStatus(error);
+    if (httpStatus === 401 || httpStatus === 403 || isSignInExpired(error)) {
+      setNotes([]);
+      setQuestions(undefined);
+      setTaskItems(undefined);
+      setResolvedTaskItems(undefined);
+      setInboxRead(false);
+    }
     // An ended sign-in is not something a refresh can fix, so it is named once instead of being wrapped in a retry hint.
     setStatus(isSignInExpired(error) ? SIGN_IN_EXPIRED : `${failure(error)} Use “Refresh inbox” to try again.`);
     setLoading(false);

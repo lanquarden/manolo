@@ -3149,7 +3149,11 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         if (record.status === 'fenced' || record.superseded_by !== null) {
           throw Object.assign(bad(409, 'This offer has been superseded or withdrawn'), { code: 'offer_superseded' });
         }
-        if (opts?.offerRevision !== undefined && record.offer_revision !== opts.offerRevision) {
+        if (hasChoices && record.offer_revision !== null) {
+          if (opts?.offerRevision !== record.offer_revision) {
+            throw Object.assign(bad(409, 'Offer revision mismatch'), { code: 'offer_revision_mismatch' });
+          }
+        } else if (opts?.offerRevision !== undefined && record.offer_revision !== opts.offerRevision) {
           throw Object.assign(bad(409, 'Offer revision mismatch'), { code: 'offer_revision_mismatch' });
         }
 

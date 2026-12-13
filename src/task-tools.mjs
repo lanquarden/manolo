@@ -11,8 +11,7 @@ import { normaliseInboxBody, redactInboxBody } from './inbox-body.mjs';
 import { readTaskWorkspaceImage } from './inbox-image-file.mjs';
 import { submissionIdentity, FAILURE_CODES, HOLD_CODES, PERMITTED_HOLD_ACTIONS, REVIEW_VERDICTS } from './task-store.mjs';
 import {
-  MAX_CHOICE_LABEL, MAX_INBOX_CHOICES, MAX_OFFER_AUDIENCE, MIN_INBOX_CHOICES,
-  validateInboxChoices, validateOfferAudience,
+  MAX_CHOICE_LABEL, MAX_INBOX_CHOICES, MIN_INBOX_CHOICES, validateInboxChoices,
 } from './inbox-decision.mjs';
 import { ContextCutBaseline, ContextCutEntry } from './conversation-context-extension.mjs';
 import { classifyGenerationFailure, cooldownUntil, coolsProfile } from './model-retry.mjs';
@@ -1500,7 +1499,7 @@ export function installTasks(registry, {
   // persisted as the tool result's content *and* its `invalid_arguments` diagnostic, so it would reach the settled
   // transcript and the live tool row of an owner's routine read. Every field below is code-owned - the refused key names
   // are never echoed, because a key is the caller's text too.
-  const INBOX_ARGUMENTS = ['kind', 'title', 'body', 'choices', 'audience'];
+  const INBOX_ARGUMENTS = ['kind', 'title', 'body', 'choices'];
   const INBOX_KINDS = ['question', 'report'];
 
   // `prepareArguments` is the harness's supported pre-validation hook: it runs before the schema is checked, and a throw
@@ -1542,11 +1541,6 @@ export function installTasks(registry, {
       const checked = validateInboxChoices(args.choices);
       if (checked.ok) passes.push('choices');
       else faults.push({ parameter: 'choices', code: 'invalid_choices', error: checked.error });
-    }
-    if (args.audience !== undefined) {
-      const checked = validateOfferAudience(args.audience);
-      if (checked.ok) passes.push('audience');
-      else faults.push({ parameter: 'audience', code: 'invalid_audience', error: checked.error });
     }
     if (faults.length === 0) return args;
     // Every fault is reported, each one by its own parameter name and code. The top-level sentence joins them so a caller
@@ -1666,15 +1660,9 @@ export function installTasks(registry, {
           additionalProperties: false,
         },
       },
-      audience: {
-        type: 'array',
-        minItems: 1,
-        maxItems: MAX_OFFER_AUDIENCE,
-        items: { type: 'string', minLength: 1, maxLength: 128 },
-      },
     }, ['kind', 'title', 'body']),
     prepareArguments: prepareInboxArguments,
-    async execute({ kind, title, body, choices, audience }, api, ctx) {
+    async execute({ kind, title, body, choices }, api, ctx) {
       // Redaction can lengthen the title; apply the same bound to what will actually be stored.
       title = String(redact(title)).toWellFormed().replace(unsafe, '').trim();
       if (!title) {
@@ -1763,7 +1751,6 @@ export function installTasks(registry, {
         parked = store.park({
           taskId: run.taskId, executionId: run.executionId, kind, title, body: markdown, readImage,
           ...(normalizedChoices !== undefined && { choices: normalizedChoices }),
-          ...(audience !== undefined && { audience }),
           submissionId: execution?.submissionId,
           key: idempotency('inbox', run.taskId, api.taskId), now: now(),
         });

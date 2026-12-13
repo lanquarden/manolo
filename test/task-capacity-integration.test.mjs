@@ -10,7 +10,9 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { openTaskStore } from '../src/task-store.mjs';
-import { turnHeaders, workerEnv } from '../fixtures/admission.mjs';
+import { APPROVAL_HEADER } from '../src/authority.mjs';
+import { inboxDecisionDigest } from '../src/inbox-decision.mjs';
+import { authority, turnHeaders, workerEnv } from '../fixtures/admission.mjs';
 
 // #99 end to end, on a local fixture worker: `src/worker.mjs` in fixture mode, its real Pi Durable store on a file, and the
 // real Task ledger the scheduler claims from. Nothing here is the ledger-only capacity fixture any more - the bound is read
@@ -90,13 +92,14 @@ function launch(t, dir, options = {}) {
   };
 }
 
-function call(base, path, { method = 'GET', body } = {}) {
+function call(base, path, { method = 'GET', body, headers } = {}) {
   return fetch(`${base}${path}`, {
     method, signal: AbortSignal.timeout(10_000),
     headers: {
       authorization: `Bearer ${token}`, ...(body !== undefined && { 'content-type': 'application/json' }),
       // The owner a relay would have asserted for every request below; the Task routes take it from here.
       'x-manolo-owner': owner,
+      ...headers,
     },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
@@ -200,10 +203,35 @@ test('the private Task slot bounds work while a newer Conversation turn is serve
 
   // The owner answers the parked Task while the bound is full. The answer is recorded once - the receipt is the row - the
   // Task is queued to resume, and nothing is admitted: the slot is still held by the execution inside its gate.
-  const respond = body => call(base, `/v1/tasks/${created.parked}/inbox/${question.id}/respond`, { method: 'POST', body });
+  const respond = body => {
+    const approval = authority.mintApproval({
+      owner,
+      agent: agentId,
+      action: 'inbox.respond',
+      digest: inboxDecisionDigest({
+        taskId: created.parked,
+        itemId: question.id,
+        offerRevision: body?.offerRevision ?? null,
+        action: body?.decline === true ? 'decline' : 'answer',
+        choiceId: body?.choiceId ?? null,
+        answer: body?.decline === true ? null : (body?.answer ?? null),
+      }),
+    });
+    return call(base, `/v1/tasks/${created.parked}/inbox/${question.id}/respond`, {
+      method: 'POST',
+      body,
+      headers: { [APPROVAL_HEADER]: approval },
+    });
+  };
   const [answered, receipt] = await json(await respond({ answer: 'Tuesday' }));
   assert.equal(answered, 200);
-  assert.deepEqual(receipt, { itemId: question.id, taskId: created.parked, status: 'answered', taskStatus: 'queued' });
+  assert.equal(receipt.itemId, question.id);
+  assert.equal(receipt.taskId, created.parked);
+  assert.equal(receipt.status, 'answered');
+  assert.equal(receipt.taskStatus, 'queued');
+  assert.equal(receipt.actor, owner);
+  assert.equal(receipt.actorKind, 'human');
+  assert.ok(receipt.receiptId);
   assert.deepEqual(await json(await respond({ answer: 'Tuesday' })), [200, receipt], 'a retry is the same receipt, not a second answer');
   assert.equal((await respond({ answer: 'Wednesday' })).status, 409, 'a different judgement of a closed item is refused');
 

@@ -239,7 +239,7 @@ test('a real harness reports every post_inbox fault at once, opens nothing, echo
   assert.deepEqual(body.passes, []);
   assert.deepEqual(body.actions, [{ type: 'retry', parameters: ['kind', 'title', 'body'] }]);
   // The sentence a caller already knew is still there, joined with the other faults' own sentences.
-  assert.match(body.error, /post_inbox has an unknown argument; allowed arguments are kind, title, body, choices, audience\./);
+  assert.match(body.error, /post_inbox has an unknown argument; allowed arguments are kind, title, body, choices\./);
   assert.match(body.error, /kind must be one of question, report\./);
   assert.match(body.error, /title must not be empty\./);
   assert.match(body.error, /body must not be empty\./);
