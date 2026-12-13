@@ -410,7 +410,7 @@ async function lostUnblockAck(board) {
   spot.ledger.store.respond(SCOPE, spot.itemId, null, Date.now(), {
     actor: 'grace', actorKind: 'human', choiceId: 'canary_10', offerRevision: spot.offerRevision,
   })
-  let receipts = openDecisionReceipts(receiptsFile)
+  let receipts = openReceipts(receiptsFile)
   const operation = prepareOperation(receipts, spot.ledger, spot, held.taskId, held.holdEpoch)
   const sent = await reconcile(receipts, operation.operationId, {
     board: BOARD, readTask: () => board.readTask(held.taskId), readEvents: () => board.readEvents(),

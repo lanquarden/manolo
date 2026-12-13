@@ -150,8 +150,9 @@ export function decisionFromItem(item, { taskId, itemId }) {
 }
 
 /**
- * Live publication reservations, keyed by receipt file and then by operation. Two handles opened on the
- * same file in one process share the registry, so neither mistakes the other's live attempt for a crash.
+ * Live publication reservations, keyed by receipt file. Each entry holds `{ ops: Set<operationId>, handles }`
+ * so every open handle on the same file in one process shares the live set, closing one handle only drops
+ * the operations it claimed (`owned`), and the entry is removed only when the last handle closes.
  * It is deliberately not a cross-process lock: nothing here infers death from elapsed time.
  */
 const liveReservations = new Map()
@@ -226,8 +227,14 @@ export function openDecisionReceipts(file) {
   const insertResume = db.prepare(`INSERT OR IGNORE INTO decision_resumes(operation_id,task_id,item_id,receipt_id,created_at)
     VALUES(?,?,?,?,?)`)
   const key = resolve(file)
-  if (!liveReservations.has(key)) liveReservations.set(key, new Set())
-  const live = liveReservations.get(key)
+  let entry = liveReservations.get(key)
+  if (!entry) {
+    entry = { ops: new Set(), handles: 0 }
+    liveReservations.set(key, entry)
+  }
+  entry.handles += 1
+  const live = entry.ops
+  const owned = new Set()
   let closed = false
   const view = (row) => row === undefined ? undefined : {
     operationId: row.operation_id,
@@ -316,6 +323,7 @@ export function openDecisionReceipts(file) {
       const changed = reserve.run(token, iso(now), operationId)
       if (changed.changes !== 1) return null
       live.add(operationId)
+      owned.add(operationId)
       record(operationId, 'publish', 'reserved', 'reserved', now)
       return token
     },
@@ -334,6 +342,7 @@ export function openDecisionReceipts(file) {
       const note = noteFor(reason, { state, epoch: epoch ?? existing.board_epoch })
       settleRow.run(state, reason, note, iso(now), operationId, existing.reserve ?? null)
       live.delete(operationId)
+      owned.delete(operationId)
       record(operationId, 'settle', state, reason, now)
       return view(getOperation.get(operationId))
     },
@@ -353,7 +362,10 @@ export function openDecisionReceipts(file) {
     close() {
       if (closed) return
       closed = true
-      for (const token of [...live]) live.delete(token)
+      for (const opId of owned) live.delete(opId)
+      owned.clear()
+      entry.handles -= 1
+      if (entry.handles === 0 && live.size === 0) liveReservations.delete(key)
       try { db.close() } catch { /* already closed */ }
     },
   }
@@ -434,6 +446,15 @@ export async function reconcile(store, operationId, { board, readTask, readEvent
   if (task.blocked.kind !== HOLD_KIND) return out(store, operationId, record.state, 'hold-mismatch')
   if (task.blocked.reason !== holdReasonFor(record.itemId, record.offerRevision)) return out(store, operationId, record.state, 'hold-mismatch')
   if (Number(task.epoch) !== record.boardEpoch) return out(store, operationId, record.state, 'hold-epoch-mismatch', { epoch: Number(task.epoch) || 0 })
+
+  if (record.state === 'publishing') {
+    if (store.inFlight(operationId)) return out(store, operationId, 'publishing', 'publish-in-flight')
+    const current = store.read(operationId)
+    if (current && SETTLED.has(current.state)) return out(store, operationId, current.state, 'settled')
+    if (current?.state === 'publishing') {
+      store.settle(operationId, undefined, { state: 'unresolved', reason: 'unblock-outcome-unknown' })
+    }
+  }
 
   const token = store.claim(operationId)
   if (!token) return out(store, operationId, store.read(operationId).state, 'publish-in-flight')

@@ -18,10 +18,6 @@ A change is done when `npm run check` is clean on your commit. Verify each accep
 describes, and report the command and its result as evidence - not the tests you chose, and not that the code "should"
 work.
 
-The `pilots/board` slices are opt-in and never run by `npm run check`: install both trees, replace a symlinked
-`pilots/board/node_modules` with a fresh `npm ci`, and run under `timeout -k 5s 60s` with output in a file, not a tail
-pipe. A leaked listener once outlived its own passing checks.
-
 ## Invariants the checks cannot prove
 
 The checks prove shape, not judgement. These hold by reasoning and review:

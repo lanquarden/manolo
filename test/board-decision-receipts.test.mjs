@@ -299,3 +299,80 @@ test('no untrusted thrown text reaches the receipt, its note or its attempt log'
   assert.ok(!JSON.stringify(receipts.attempts(operationId)).includes(secret));
   assert.ok(!JSON.stringify(receipts.list()).includes(secret));
 });
+
+test('a stale publishing crash marker with the hold still intact settles to unknown and recovers with one unblock', async (t) => {
+  const { receipts, file, operationId } = await store(t);
+  const token = receipts.claim(operationId);
+  assert.equal(typeof token, 'string');
+  assert.equal(receipts.read(operationId).state, 'publishing');
+  // Simulate process crash before settle().
+  receipts.close();
+
+  const recovered = openDecisionReceipts(file);
+  t.after(() => recovered.close());
+  assert.equal(recovered.read(operationId).state, 'publishing');
+  assert.equal(recovered.inFlight(operationId), false);
+
+  const state = { task: boardTask(), events: [], unblocks: 0 };
+  const result = await reconcile(recovered, operationId, {
+    board: BOARD,
+    readTask: async () => ({ ...state.task }),
+    readEvents: async () => [...state.events],
+    readDecision: async () => decision(),
+    unblock: async () => {
+      state.unblocks += 1;
+      state.task = boardTask({ blocked: null });
+      state.events = [unblockEvent()];
+      return { status: 200 };
+    },
+  });
+  assert.equal(result.state, 'published');
+  assert.equal(result.reason, 'proved-by-unblock');
+  assert.equal(result.posted, 1);
+  assert.equal(state.unblocks, 1);
+  assert.equal(recovered.read(operationId).state, 'published');
+  assert.deepEqual(attempts(recovered, operationId), [
+    'prepare:prepared',
+    'publish:reserved',
+    'settle:unresolved',
+    'publish:reserved',
+    'settle:published',
+  ]);
+  assert.equal(recovered.attempts(operationId)[2].reason, 'unblock-outcome-unknown');
+});
+
+test('closing a second handle preserves another handle live reservation until the owner settles and closes', async (t) => {
+  const { receipts: handleA, file, operationId } = await store(t);
+  const handleB = openDecisionReceipts(file);
+  t.after(() => handleB.close());
+
+  const token = handleA.claim(operationId);
+  assert.equal(typeof token, 'string');
+  assert.equal(handleA.inFlight(operationId), true);
+
+  handleB.close();
+  assert.equal(handleA.inFlight(operationId), true);
+
+  const handleC = openDecisionReceipts(file);
+  t.after(() => handleC.close());
+  assert.equal(handleC.inFlight(operationId), true);
+
+  const raced = await reconcile(handleC, operationId, {
+    board: BOARD,
+    readTask: async () => boardTask(),
+    readEvents: async () => [],
+    readDecision: async () => decision(),
+    unblock: async () => { throw new Error('must not publish while another handle owns the reservation'); },
+  });
+  assert.equal(raced.state, 'publishing');
+  assert.equal(raced.reason, 'publish-in-flight');
+  assert.equal(raced.posted, 0);
+
+  const settled = handleA.settle(operationId, token, { state: 'published', reason: 'proved-by-unblock' });
+  assert.equal(settled.state, 'published');
+  assert.equal(handleA.inFlight(operationId), false);
+  assert.equal(handleC.inFlight(operationId), false);
+
+  handleA.close();
+  handleC.close();
+});
