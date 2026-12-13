@@ -887,17 +887,18 @@ export function evaluateDependencies(planOrCompiled, taskStates = {}) {
   });
 }
 
-function normalizeRepositorySpec(repo) {
+function normalizeRepositorySpec(repo, { allowLocalRemote = false } = {}) {
+  const disallowedLocal = text => !allowLocalRemote && (text.startsWith('/') || /^file:/i.test(text));
   if (typeof repo === 'string') {
     const trimmed = cleanSafeText(repo, 256, { allowSlash: true });
-    if (!trimmed || trimmed.startsWith('/') || /^file:/i.test(trimmed) || trimmed.includes('..')) return null;
+    if (!trimmed || disallowedLocal(trimmed) || trimmed.includes('..')) return null;
     return { repository: trimmed };
   }
   if (isPlainObject(repo)) {
     const remoteOrName = repo.remote ?? repo.repository ?? repo.name;
     if (typeof remoteOrName !== 'string') return null;
     const trimmed = cleanSafeText(remoteOrName, 256, { allowSlash: true });
-    if (!trimmed || trimmed.startsWith('/') || /^file:/i.test(trimmed) || trimmed.includes('..')) return null;
+    if (!trimmed || disallowedLocal(trimmed) || trimmed.includes('..')) return null;
     const base = repo.base === undefined ? undefined : cleanSafeText(repo.base, 128, { allowSlash: true });
     if (repo.base !== undefined && (!base || (!COMMIT_PATTERN.test(base) && !isSafeBranch(base)))) return null;
     const baseSha = repo.baseSha === undefined ? undefined : cleanSafeText(repo.baseSha, 64, { allowSlash: false });
@@ -922,6 +923,7 @@ export function materializeReviewBinding({
   sourceKey,
   handoff,
   expectedRepository,
+  allowPinnedLocalRemote = false,
   existingReviews = [],
   observedBranchTip,
   liveHead,
@@ -937,7 +939,13 @@ export function materializeReviewBinding({
       return refuse('unsafe_handoff_field', { sourceKey, field: forbiddenField });
     }
   }
-  const repoSpec = normalizeRepositorySpec(handoff.repository);
+  const expectedText = typeof expectedRepository === 'string'
+    ? expectedRepository
+    : (isPlainObject(expectedRepository) ? (expectedRepository.remote ?? expectedRepository.repository ?? expectedRepository.name) : undefined);
+  const allowLocalRemote = allowPinnedLocalRemote === true
+    && typeof expectedText === 'string'
+    && (expectedText.startsWith('/') || /^file:/i.test(expectedText));
+  const repoSpec = normalizeRepositorySpec(handoff.repository, { allowLocalRemote });
   if (!repoSpec) {
     return refuse('invalid_handoff_repository', { sourceKey });
   }
@@ -949,7 +957,7 @@ export function materializeReviewBinding({
   }
 
   if (expectedRepository !== undefined) {
-    const expected = normalizeRepositorySpec(expectedRepository);
+    const expected = normalizeRepositorySpec(expectedRepository, { allowLocalRemote });
     if (!expected) return refuse('invalid_expected_repository', { sourceKey });
     if (repoSpec.repository !== expected.repository) {
       return refuse('repository_mismatch', {
@@ -1258,7 +1266,19 @@ export function boundedTaskPlan(raw) {
 
     let gateReason;
     if (isObject(entry.gateReason) && typeof entry.gateReason.code === 'string' && PLAN_TOKEN.test(entry.gateReason.code)) {
-      const message = cleanSafeText(entry.gateReason.message, MAX_TASK_NOTE);
+      const rawMsg = typeof entry.gateReason.message === 'string' ? entry.gateReason.message : '';
+      let clippedMsg = rawMsg;
+      if (rawMsg.isWellFormed()) {
+        const trimmed = rawMsg.replace(/\r\n?/g, '\n').trim();
+        if (trimmed.length > MAX_TASK_NOTE) {
+          let cut = trimmed.slice(0, MAX_TASK_NOTE - 1);
+          if (!cut.isWellFormed()) cut = cut.slice(0, -1);
+          clippedMsg = `${cut.trimEnd()}…`;
+        } else {
+          clippedMsg = trimmed;
+        }
+      }
+      const message = cleanSafeText(clippedMsg, MAX_TASK_NOTE);
       if (message) {
         const blockingKeys = Array.isArray(entry.gateReason.blockingKeys)
           ? entry.gateReason.blockingKeys.slice(0, MAX_PLAN_NEEDS).filter(k => isSafePlanKey(k))

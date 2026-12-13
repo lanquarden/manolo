@@ -9,7 +9,9 @@ import type { KeyboardEvent } from "react";
 import { Chat } from "@/components/chat";
 import { Button } from "@/components/ui/button";
 import { WorkspaceBrandMark } from "@/components/workspace-brand-mark";
-import { capabilitiesLink, capabilitiesTarget } from "@/app/capabilities-target";
+import {
+  BLUEPRINT_PARAM, capabilitiesLink, capabilitiesTarget, REVISION_PARAM, SECTION_PARAM,
+} from "@/app/capabilities-target";
 import { inboxKey, inboxLinkRequest, INBOX_LINK_EVENT } from "@/app/inbox-target";
 import { executionLinks, namesExecution } from "@/app/execution-link";
 import { isSessionId, sessionKey, sessionLink } from "@/app/session-target";
@@ -521,9 +523,29 @@ export function WorkspaceShell() {
     }
   }
 
+  function stripCapabilitiesParams(search: string): string {
+    const params = new URLSearchParams(search);
+    let changed = false;
+    for (const key of [SECTION_PARAM, BLUEPRINT_PARAM, REVISION_PARAM]) {
+      if (params.has(key)) {
+        params.delete(key);
+        changed = true;
+      }
+    }
+    if (!changed) return search;
+    const query = params.toString();
+    return query ? `?${query}` : "";
+  }
+
   function selectTab(next: View) {
     // Choosing a tab is the owner moving on: a Task link's previous surface is not waiting behind the next history event.
     taskReturnView.current = undefined;
+    if (next !== "capabilities" && capabilitiesTarget(window.location.search) !== undefined) {
+      const cleaned = stripCapabilitiesParams(window.location.search);
+      if (cleaned !== window.location.search) {
+        window.history.replaceState(window.history.state, "", `${window.location.pathname}${cleaned}${window.location.hash}`);
+      }
+    }
     // The desktop is a live stream: leaving its tab releases it, as the legacy page did, so it is never retained.
     if (next !== "browser") setRetained(current => (current[next] ? current : { ...current, [next]: true }));
     setView(next);
@@ -636,7 +658,8 @@ export function WorkspaceShell() {
   // touched: an Inbox key beside it is the link the owner arrived on. `push` for a detail just opened, so the surface it was
   // opened from is one Back away; `replace` for one the panel closed itself, which is not a navigation the owner asked for.
   function writeTaskLink(id: string | undefined, mode: "push" | "replace") {
-    const search = taskLink(window.location.search, id);
+    const baseSearch = taskLink(window.location.search, id);
+    const search = id !== undefined ? stripCapabilitiesParams(baseSearch) : baseSearch;
     const links = markAnswered(search, "task");
     if (search === window.location.search) return;
     // The app router's own history state is carried across untouched: without its mark a traversal is a full page reload, and

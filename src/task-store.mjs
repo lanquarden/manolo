@@ -23,7 +23,7 @@ import {
 import {
   digestOf, evaluateDependencies, evaluateOutcomeConditions, materializeReviewBinding, validatePlanDeclaration,
 } from './plan-declaration.mjs';
-import { sealBlueprintSnapshot, verifyBlueprintSnapshot } from './work-blueprints.mjs';
+import { blueprintSnapshot as buildBlueprintSnapshot, sealBlueprintSnapshot, verifyBlueprintSnapshot } from './work-blueprints.mjs';
 
 export { TASK_STATUSES, REVIEW_VERDICTS, REVIEW_VERDICT_UNSTATED } from './view-limits.mjs';
 
@@ -986,10 +986,9 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
   const pendingPlanIds = db.prepare(`SELECT DISTINCT p.plan_id FROM task_plans p
     JOIN task_plan_steps s ON s.plan_id = p.plan_id
     JOIN task_ledger t ON t.id = s.task_id
-    WHERE s.gate_state IN ('waiting_dependencies','blocked_dependency','blocked_condition')
+    WHERE s.gate_state = 'waiting_dependencies'
        OR (t.status IN ('done','failed','cancelled') AND s.gate_state <> 'terminal')
-    ORDER BY p.created_at, p.rowid
-    LIMIT 32`);
+    ORDER BY p.created_at, p.rowid`);
 
   const parseJsonObj = text => {
     if (!text) return undefined;
@@ -1034,34 +1033,87 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     };
   }
 
+  const clipPlanMessage = text => {
+    if (typeof text !== 'string') return '';
+    const normalized = text.replace(/\r\n?/g, '\n').replace(unsafe, '').trim();
+    if (normalized.length <= MAX_NOTE) return normalized;
+    let cut = normalized.slice(0, MAX_NOTE - 1);
+    if (!cut.isWellFormed()) cut = cut.slice(0, -1);
+    return `${cut.trimEnd()}…`;
+  };
+
   function resolvePlanBlueprintSnapshot(step, recipe, pin, profileSnapshot, options) {
     const provided = mapCollectionLookup(options?.blueprintSnapshots, step.blueprint);
     if (provided !== undefined && provided !== null) {
-      const candidate = {
-        ...provided,
-        ...(profileSnapshot && { profile: profileSnapshot }),
-        ...(pin.catalogRevision && { catalogRevision: pin.catalogRevision }),
-      };
-      return sealBlueprintSnapshot(verifyBlueprintSnapshot(sealBlueprintSnapshot(candidate)));
+      try {
+        const candidate = {
+          ...provided,
+          ...(profileSnapshot && { profile: profileSnapshot }),
+          ...(pin.catalogRevision && { catalogRevision: pin.catalogRevision }),
+        };
+        return verifyBlueprintSnapshot(sealBlueprintSnapshot(candidate));
+      } catch (err) {
+        throw Object.assign(bad(400, err?.message || `Blueprint "${step.blueprint}" has an invalid pinned snapshot.`), {
+          code: 'invalid_blueprint',
+        });
+      }
     }
-    if (!recipe || typeof recipe !== 'object') return null;
+    if (!recipe || typeof recipe !== 'object') {
+      throw Object.assign(bad(400, `Unknown Blueprint "${step.blueprint}" in plan catalog.`), {
+        code: 'invalid_blueprint',
+      });
+    }
     try {
-      const repo = recipe.repositoryConfig ?? (recipe.repository && typeof recipe.repository === 'object' && typeof recipe.repository.name === 'string'
-        ? recipe.repository : undefined);
-      const candidate = sealBlueprintSnapshot({
+      const hasRepoObj = recipe.repository && typeof recipe.repository === 'object';
+      const repositoryConfig = recipe.repositoryConfig ?? (hasRepoObj
+        ? {
+            name: typeof recipe.repository.name === 'string' ? recipe.repository.name : step.blueprint,
+            remote: recipe.repository.remote ?? recipe.repository.repository,
+            base: recipe.repository.base,
+            ...(recipe.repository.handoff !== undefined && { handoff: recipe.repository.handoff }),
+          }
+        : undefined);
+      const normalizedBlueprint = {
         id: step.blueprint,
-        role: 'task',
+        role: recipe.role ?? 'task',
+        revision: typeof recipe.revision === 'string' && SHA256.test(recipe.revision)
+          ? recipe.revision
+          : digestOf({
+              id: step.blueprint,
+              description: recipe.description,
+              instructions: recipe.instructions,
+              tools: recipe.tools,
+              profile: recipe.profile,
+              repositoryConfig,
+              files: recipe.files,
+            }),
         description: typeof recipe.description === 'string' ? recipe.description : step.blueprint,
-        instructions: typeof recipe.instructions === 'string' ? recipe.instructions : '',
-        tools: Array.isArray(recipe.tools) ? recipe.tools : null,
+        instructions: recipe.instructions,
+        tools: recipe.tools === undefined ? null : recipe.tools,
+        ...(profileSnapshot ? { profile: profileSnapshot } : (typeof recipe.profile === 'object' && recipe.profile !== null ? { profile: recipe.profile } : {})),
+        ...(repositoryConfig !== undefined && { repositoryConfig }),
+        files: recipe.files === undefined ? [] : recipe.files,
+        ...(recipe.legacy !== undefined && { legacy: recipe.legacy }),
+        ...(recipe.orchestrator !== undefined && { orchestrator: recipe.orchestrator }),
+        ...(recipe.memoryNamespace !== undefined && { memoryNamespace: recipe.memoryNamespace }),
+        ...(recipe.globalContext !== undefined && { globalContext: recipe.globalContext }),
+      };
+      const base = buildBlueprintSnapshot(
+        normalizedBlueprint,
+        ...(normalizedBlueprint.globalContext === true
+          ? [{ globalContextRevision: options?.globalContextRevision ?? null }]
+          : []),
+      );
+      const sealed = sealBlueprintSnapshot({
+        ...base,
         ...(profileSnapshot && { profile: profileSnapshot }),
-        ...(repo && { repository: repo }),
-        files: Array.isArray(recipe.files) ? recipe.files : [],
         ...(pin.catalogRevision && { catalogRevision: pin.catalogRevision }),
       });
-      return verifyBlueprintSnapshot(candidate);
-    } catch {
-      return null;
+      return verifyBlueprintSnapshot(sealed);
+    } catch (err) {
+      throw Object.assign(bad(400, err?.message || `Blueprint "${step.blueprint}" cannot produce a valid pinned snapshot.`), {
+        code: 'invalid_blueprint',
+      });
     }
   }
 
@@ -1078,16 +1130,16 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
 
   function formatDependencyReason(depInfo) {
     if (depInfo.reason === 'prerequisite_failed') {
-      return `Blocked because prerequisite step(s) failed: ${depInfo.failedNeeds.join(', ')}.`;
+      return clipPlanMessage(`Blocked because prerequisite step(s) failed: ${depInfo.failedNeeds.join(', ')}.`);
     }
     if (depInfo.reason === 'prerequisite_cancelled') {
-      return `Blocked because prerequisite step(s) were cancelled: ${depInfo.cancelledNeeds.join(', ')}.`;
+      return clipPlanMessage(`Blocked because prerequisite step(s) were cancelled: ${depInfo.cancelledNeeds.join(', ')}.`);
     }
     if (depInfo.reason === 'cross_board_dependency') {
-      return `Blocked by cross-Board dependency: ${depInfo.crossBoardNeeds.join(', ')}.`;
+      return clipPlanMessage(`Blocked by cross-Board dependency: ${depInfo.crossBoardNeeds.join(', ')}.`);
     }
     const deps = (depInfo.pendingNeeds ?? []).map(entry => `${entry.key} (${entry.status})`).join(', ');
-    return `Waiting for prerequisite step(s): ${deps}.`;
+    return clipPlanMessage(`Waiting for prerequisite step(s): ${deps}.`);
   }
 
   function formatOutcomeReason(failures, requires) {
@@ -1104,7 +1156,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       }
       return `${failure.condition} failed (${failure.code}: ${failure.observed})`;
     });
-    return `Blocked on outcome condition(s): ${parts.join('; ')}.`;
+    return clipPlanMessage(`Blocked on outcome condition(s): ${parts.join('; ')}.`);
   }
 
   function mapBindingFailure(binding, sourceKey) {
@@ -1127,7 +1179,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     }
     return {
       code,
-      message,
+      message: clipPlanMessage(message),
       blockingKeys: [sourceKey],
       sourceKey,
       ...(binding.code !== code && { evaluatorCode: binding.code }),
@@ -1303,12 +1355,53 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         const ownSnap = pinnedSnapshot(step.task_blueprint_snapshot);
         const sourceSnap = pinnedSnapshot(sourceTask?.blueprint_snapshot);
         const expectedRepoObj = storedExpected ?? ownSnap?.repository ?? sourceSnap?.repository;
-        const repoName = rawHandoff?.repository ?? rawHandoff?.handoff;
-        const expectedRepoForBinding = expectedRepoObj?.handoff && rawHandoff?.handoff
+        const expectedCandidates = typeof expectedRepoObj === 'string'
+          ? (expectedRepoObj.trim() ? [expectedRepoObj] : [])
+          : expectedRepoObj
+            ? [expectedRepoObj.handoff, expectedRepoObj.remote, expectedRepoObj.repository]
+                .filter(v => typeof v === 'string' && v.trim().length > 0)
+            : [];
+        if (expectedCandidates.length === 0 && expectedRepoObj && typeof expectedRepoObj.name === 'string' && expectedRepoObj.name.trim().length > 0) {
+          expectedCandidates.push(expectedRepoObj.name);
+        }
+        if (expectedCandidates.length === 0) {
+          const reasonObj = {
+            code: 'missing_repository_binding',
+            message: clipPlanMessage(`Cannot bind review handoff from "${sourceKey}": neither the review nor the source Blueprint pins a repository binding.`),
+            blockingKeys: [sourceKey],
+            sourceKey,
+          };
+          const encodedReason = JSON.stringify(reasonObj);
+          if (step.gate_state !== 'blocked_condition' || step.gate_reason !== encodedReason) {
+            updateGate.run('blocked_condition', encodedReason, planId, step.step_key);
+            updated += 1;
+          }
+          blocked.push({ stepKey: step.step_key, taskId: step.task_id, reason: reasonObj });
+          continue;
+        }
+        const rawHandoffRemote = typeof rawHandoff?.handoff === 'string' && rawHandoff.handoff.length > 0
+          ? rawHandoff.handoff : undefined;
+        const rawRepoField = typeof rawHandoff?.repository === 'string' && rawHandoff.repository.length > 0
+          ? rawHandoff.repository : undefined;
+        let observedRepo = rawRepoField ?? rawHandoffRemote;
+        let expectedRepoForBinding = expectedRepoObj?.handoff && rawHandoffRemote
           ? expectedRepoObj.handoff
-          : (expectedRepoObj?.remote ?? expectedRepoObj?.repository ?? expectedRepoObj?.name ?? (typeof expectedRepoObj === 'string' ? expectedRepoObj : undefined));
+          : (expectedRepoObj?.remote ?? expectedRepoObj?.repository ?? expectedCandidates[0]);
+        if (rawHandoffRemote && expectedRepoObj?.handoff && rawHandoffRemote !== expectedRepoObj.handoff) {
+          observedRepo = rawHandoffRemote;
+          expectedRepoForBinding = expectedRepoObj.handoff;
+        } else if (rawRepoField && !expectedCandidates.includes(rawRepoField)) {
+          observedRepo = rawRepoField;
+          expectedRepoForBinding = expectedRepoObj?.remote ?? expectedCandidates[0];
+        } else {
+          const matchedObserved = [rawHandoffRemote, rawRepoField].find(v => v !== undefined && expectedCandidates.includes(v));
+          if (matchedObserved !== undefined) {
+            observedRepo = matchedObserved;
+            expectedRepoForBinding = matchedObserved;
+          }
+        }
         const normalizedHandoff = rawHandoff
-          ? { ...rawHandoff, ...(repoName !== undefined ? { repository: repoName } : {}) }
+          ? { ...rawHandoff, ...(observedRepo !== undefined ? { repository: observedRepo } : {}) }
           : null;
         const existingForCommit = sourceTask && typeof rawHandoff?.commit === 'string'
           ? existingReviews.all(plan.scope, sourceTask.id, rawHandoff.commit)
@@ -1318,7 +1411,8 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         const binding = materializeReviewBinding({
           sourceKey,
           handoff: normalizedHandoff,
-          ...(expectedRepoForBinding !== undefined && { expectedRepository: expectedRepoForBinding }),
+          expectedRepository: expectedRepoForBinding,
+          allowPinnedLocalRemote: true,
           existingReviews: existingForCommit,
         });
         if (!binding.ok) {
@@ -4628,17 +4722,21 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
           gate_state,gate_reason,bound_handoff_json)
           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)`);
 
-        const taskStatusByKey = new Map();
-        for (const step of validated.plan.tasks) {
-          taskStatusByKey.set(step.key, step.needs.length === 0 ? 'queued' : 'waiting');
-        }
-
-        validated.plan.tasks.forEach((step, index) => {
+        const preparedSteps = validated.plan.tasks.map((step, index) => {
           const pin = validated.pins[step.key];
           const recipe = mapCollectionLookup(options.catalog?.blueprints, step.blueprint);
           const profileSnapshot = resolvePlanProfileSnapshot(recipe, pin, options.catalog);
           const blueprintSnapshot = resolvePlanBlueprintSnapshot(step, recipe, pin, profileSnapshot, options);
           const expectedRepository = expectedRepositoryForStep(step, stepByKey, options.catalog);
+          return { index, step, pin, profileSnapshot, blueprintSnapshot, expectedRepository };
+        });
+
+        const taskStatusByKey = new Map();
+        for (const step of validated.plan.tasks) {
+          taskStatusByKey.set(step.key, step.needs.length === 0 ? 'queued' : 'waiting');
+        }
+
+        for (const { index, step, pin, profileSnapshot, blueprintSnapshot, expectedRepository } of preparedSteps) {
           const taskId = newId();
           const status = taskStatusByKey.get(step.key);
           const isRoot = step.needs.length === 0;
@@ -4646,7 +4744,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
           const pending = isRoot ? [] : step.needs.map(dep => ({ key: dep, status: taskStatusByKey.get(dep) ?? 'queued' }));
           const gateReason = isRoot ? null : JSON.stringify({
             code: 'prerequisite_pending',
-            message: `Waiting for prerequisite step(s): ${pending.map(p => `${p.key} (${p.status})`).join(', ')}.`,
+            message: clipPlanMessage(`Waiting for prerequisite step(s): ${pending.map(p => `${p.key} (${p.status})`).join(', ')}.`),
             blockingKeys: [...step.needs],
             pending,
           });
@@ -4661,8 +4759,8 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
             plain(step.assignment, MAX_INPUT),
             parentSession ?? null,
             step.blueprint,
-            blueprintSnapshot ? blueprintSnapshot.revision : pin.revision,
-            blueprintSnapshot ? JSON.stringify(blueprintSnapshot) : null,
+            blueprintSnapshot.revision,
+            JSON.stringify(blueprintSnapshot),
             profileSnapshot ? JSON.stringify(profileSnapshot) : null,
             0,
             status,
@@ -4678,7 +4776,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
             taskId,
             step.blueprint,
             pin.catalogRevision ?? null,
-            pin.revision,
+            blueprintSnapshot.revision,
             expectedRepository,
             JSON.stringify(step.needs),
             JSON.stringify(step.inputs),
@@ -4686,7 +4784,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
             gateState,
             gateReason,
           );
-        });
+        }
 
         db.prepare(`INSERT INTO task_plans(plan_id,scope,owner,agent,origin_turn_id,board,channel,idempotency_key,
           declaration_hash,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
