@@ -288,7 +288,7 @@ export function InboxReader({
           ref={queue}
         >
           {ordered.length === 0 ? (
-            <p className="text-xs text-muted-foreground">{empty ?? "Nothing is waiting for a response."}</p>
+            empty === "" ? null : <p className="text-xs text-muted-foreground">{empty ?? "Nothing is waiting for a response."}</p>
           ) : (
             <ul className="flex flex-col gap-1" data-queue="">
               {ordered.map(row)}

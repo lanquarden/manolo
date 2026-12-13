@@ -1557,6 +1557,12 @@ test('multi-owner worker + relay HTTP enforces audience 403, race 409, replay id
   assert.equal(t2OwnerDetail.task.activeItem, undefined);
   assert.equal((await fetch(`${coownerRelay}/api/tasks/${t1.id}`, { headers: { authorization: coownerAuth } })).status, 404);
 
+  // /api/tasks/events must not leak excluded inbox item titles even for the Task owner.
+  const ownerEventsRes = await fetch(`${ownerRelay}/api/tasks/events`, { headers: { authorization: ownerAuth } });
+  assert.equal(ownerEventsRes.status, 200);
+  const ownerEventsJson = await ownerEventsRes.json();
+  assert.equal(JSON.stringify(ownerEventsJson).includes('Only coowner may see this'), false);
+
   // Authorized body + asset reads succeed for coowner on Task 2.
   const coBody = await fetch(`${coownerRelay}/api/agent-workspace/v2/inbox/${t2.id}/body?item=${p2.itemId}`, {
     headers: { authorization: coownerAuth },
@@ -1633,13 +1639,36 @@ test('multi-owner worker + relay HTTP enforces audience 403, race 409, replay id
   });
   await workerProc.port(/Manolo worker listening on (\d+)/);
 
-  assert.equal((await fetch(`${coownerRelay}/api/inbox`, { headers: { authorization: coownerAuth } })).status, 403);
-  assert.equal((await fetch(`${coownerRelay}/api/workspace/counts`, { headers: { authorization: coownerAuth } })).status, 403);
-  assert.equal((await fetch(`${coownerRelay}/api/tasks/${t2.id}/inbox/${p2.itemId}/respond`, {
+  const revInbox = await fetch(`${coownerRelay}/api/inbox`, { headers: { authorization: coownerAuth } });
+  assert.equal(revInbox.status, 403);
+  assert.equal((await revInbox.json()).code, 'membership_revoked');
+
+  const revCounts = await fetch(`${coownerRelay}/api/workspace/counts`, { headers: { authorization: coownerAuth } });
+  assert.equal(revCounts.status, 403);
+  assert.equal((await revCounts.json()).code, 'membership_revoked');
+
+  const revEvents = await fetch(`${coownerRelay}/api/tasks/events`, { headers: { authorization: coownerAuth } });
+  assert.equal(revEvents.status, 403);
+  assert.equal((await revEvents.json()).code, 'membership_revoked');
+
+  const revV2Counts = await fetch(`${coownerRelay}/api/agent-workspace/v2/counts`, { headers: { authorization: coownerAuth } });
+  assert.equal(revV2Counts.status, 403);
+  assert.equal((await revV2Counts.json()).code, 'membership_revoked');
+
+  const revV2Body = await fetch(`${coownerRelay}/api/agent-workspace/v2/inbox/${t2.id}/body?item=${p2.itemId}`, {
+    headers: { authorization: coownerAuth },
+  });
+  assert.equal(revV2Body.status, 403);
+  assert.equal((await revV2Body.json()).code, 'membership_revoked');
+
+  const revRespond = await fetch(`${coownerRelay}/api/tasks/${t2.id}/inbox/${p2.itemId}/respond`, {
     method: 'POST',
     headers: { authorization: coownerAuth, 'x-manolo-request': '1', 'content-type': 'application/json' },
     body: JSON.stringify({ choiceId: 'use_blue', offerRevision: p2.offerRevision }),
-  })).status, 403);
+  });
+  assert.equal(revRespond.status, 403);
+  assert.equal((await revRespond.json()).code, 'membership_revoked');
+
   assert.equal((await fetch(`${workerBase}/v2/owner-workspace/inbox/${t2.id}/body?item=${p2.itemId}`, {
     headers: { authorization: `Bearer ${agentToken}`, [OWNER_HEADER]: 'coowner' },
   })).status, 403);
@@ -1653,4 +1682,99 @@ test('multi-owner worker + relay HTTP enforces audience 403, race 409, replay id
   assert.equal(outageInbox.status, 503);
   const outageCounts = await fetch(`${ownerRelay}/api/workspace/counts`, { headers: { authorization: ownerAuth } });
   assert.equal(outageCounts.status, 503);
+});
+
+test('empty or malformed offer_audience DB rows fail closed across list, counts, detail, body, and respond', t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const store = openTaskStore(db);
+  const scopeOwner = 'web:owner:canary:main';
+  const scopeCoowner = 'web:coowner:canary:main';
+  const task = store.create({
+    owner: 'owner', agent: 'canary', scope: scopeOwner, originTurnId: 'turn-empty-aud',
+    title: 'Fail closed task', input: 'Check empty audience', key: 'empty-aud-1', now: T0,
+  });
+  const claim = store.claim(T0);
+  store.recordAdmission({ taskId: task.id, executionId: claim.execution_id, submissionId: 'sub-empty-1', now: T0 });
+  const parkedEmpty = store.park({
+    taskId: task.id, executionId: claim.execution_id, submissionId: 'sub-empty-1',
+    kind: 'question', title: 'Empty audience item', body: 'Secret body', choices: TWO_CHOICES,
+    audience: ['owner'], key: 'park-empty-1', now: T0 + 1,
+  });
+  db.prepare(`UPDATE task_inbox_items SET offer_audience = '[]' WHERE id = ?`).run(parkedEmpty.itemId);
+
+  assert.deepEqual(store.openItems(scopeOwner, { viewer: 'owner' }), []);
+  assert.deepEqual(store.openItems(scopeOwner), []);
+  assert.deepEqual(store.openItems(scopeCoowner, { viewer: 'coowner' }), []);
+  assert.deepEqual(store.openItemCounts(scopeOwner, { viewer: 'owner' }), { questions: 0, reports: 0 });
+  assert.deepEqual(store.openItemCounts(scopeOwner), { questions: 0, reports: 0 });
+  assert.deepEqual(store.get(scopeOwner, task.id, T0 + 2, { viewer: 'owner' }).items, []);
+  assert.deepEqual(store.get(scopeOwner, task.id, T0 + 2).items, []);
+
+  assert.throws(
+    () => store.inboxBody(scopeOwner, task.id, parkedEmpty.itemId, { viewer: 'owner' }),
+    err => err?.statusCode === 403 && err?.code === 'unauthorized_actor',
+  );
+  assert.throws(
+    () => store.inboxBody(scopeOwner, task.id, parkedEmpty.itemId),
+    err => err?.statusCode === 403 && err?.code === 'unauthorized_actor',
+  );
+  assert.throws(
+    () => store.respond(scopeOwner, parkedEmpty.itemId, undefined, T0 + 3, {
+      choiceId: 'use_blue', offerRevision: parkedEmpty.offerRevision,
+      actor: 'owner', actorKind: 'human', activeOwners: ['owner', 'coowner'],
+    }),
+    err => err?.statusCode === 403 && err?.code === 'unauthorized_actor',
+  );
+
+  db.prepare(`UPDATE task_inbox_items SET offer_audience = 'not-valid-json' WHERE id = ?`).run(parkedEmpty.itemId);
+  assert.deepEqual(store.openItems(scopeOwner, { viewer: 'owner' }), []);
+  assert.throws(
+    () => store.inboxBody(scopeOwner, task.id, parkedEmpty.itemId, { viewer: 'owner' }),
+    err => err?.statusCode === 403 && err?.code === 'unauthorized_actor',
+  );
+});
+
+test('excluded Task owner does not receive Inbox item title leaks via notices, pendingNotices, or claimNotices', t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const store = openTaskStore(db);
+  const scopeOwner = 'web:owner:canary:main';
+  const task = store.create({
+    owner: 'owner', agent: 'canary', scope: scopeOwner, originTurnId: 'turn-notice-leak',
+    title: 'Coowner gated task', input: 'Run audit', key: 'notice-leak-1', now: T0,
+  });
+  const claim = store.claim(T0);
+  store.recordAdmission({ taskId: task.id, executionId: claim.execution_id, submissionId: 'sub-notice-1', now: T0 });
+  const parked = store.park({
+    taskId: task.id, executionId: claim.execution_id, submissionId: 'sub-notice-1',
+    kind: 'question', title: 'TOP_SECRET_ITEM_TITLE', body: 'Hidden body', choices: TWO_CHOICES,
+    audience: ['coowner'], key: 'park-notice-1', now: T0 + 1,
+  });
+  store.supersedeOffer({
+    scope: scopeOwner, taskId: task.id, itemId: parked.itemId,
+    executionId: claim.execution_id, submissionId: 'sub-notice-1',
+    kind: 'question', title: 'TOP_SECRET_SUP_TITLE', body: 'Hidden body 2', choices: TWO_CHOICES,
+    audience: ['coowner'], key: 'sup-notice-1', now: T0 + 2,
+  });
+
+  const ownerNotices = store.notices(scopeOwner, { viewer: 'owner', activeOwners: ['owner', 'coowner'] });
+  const defaultNotices = store.notices(scopeOwner);
+  for (const list of [ownerNotices, defaultNotices]) {
+    assert.equal(list.some(e => e.text.includes('TOP_SECRET_ITEM_TITLE')), false);
+    assert.equal(list.some(e => e.text.includes('TOP_SECRET_SUP_TITLE')), false);
+  }
+
+  const pendingOwner = store.pendingNotices(scopeOwner, { viewer: 'owner', activeOwners: ['owner', 'coowner'] });
+  const pendingDefault = store.pendingNotices(scopeOwner);
+  for (const list of [pendingOwner, pendingDefault]) {
+    assert.equal(list.some(e => e.text.includes('TOP_SECRET_ITEM_TITLE')), false);
+    assert.equal(list.some(e => e.text.includes('TOP_SECRET_SUP_TITLE')), false);
+  }
+
+  const claimed = store.claimNotices(scopeOwner, {
+    turn: 'turn-owner-claim', beforeAdmission: true, now: T0 + 3,
+    viewer: 'owner', activeOwners: ['owner', 'coowner'],
+  });
+  assert.deepEqual(claimed, []);
 });

@@ -304,18 +304,51 @@ const parseJsonArray = text => {
   } catch { return undefined; }
 };
 
-const effectiveAudience = (item, taskOwner) => parseJsonArray(item.offer_audience) ?? [taskOwner];
+// Parse `task_inbox_items.offer_audience`:
+// - null / undefined (legacy row): `undefined` -> defaults to `[taskOwner]`, same-scope only.
+// - Non-null column value: empty `'[]'` or malformed JSON returns `[]` and FAILS CLOSED (matches no viewer),
+//   never falling back to `[taskOwner]`.
+const parseAudienceColumn = text => {
+  if (text === null || text === undefined) return undefined;
+  try {
+    const parsed = JSON.parse(text);
+    if (!Array.isArray(parsed)) return [];
+    const valid = parsed.filter(entry => typeof entry === 'string' && entry.length > 0);
+    return valid.length > 0 ? valid : [];
+  } catch {
+    return [];
+  }
+};
+
+const effectiveAudience = (item, taskOwner) => parseAudienceColumn(item.offer_audience) ?? [taskOwner];
 const hasNonDefaultExplicitAudience = (item, taskOwner) => {
-  const explicit = parseJsonArray(item.offer_audience);
-  if (!explicit) return false;
+  const explicit = parseAudienceColumn(item.offer_audience);
+  if (explicit === undefined) return false;
   return !(explicit.length === 1 && explicit[0] === taskOwner);
 };
 const isViewerAllowedInScope = (item, taskScope, taskOwner, scope, viewer) => {
-  const explicit = parseJsonArray(item.offer_audience);
+  const explicit = parseAudienceColumn(item.offer_audience);
   const audience = explicit ?? [taskOwner];
   if (!audience.includes(viewer)) return false;
   if (taskScope === scope) return true;
-  return explicit !== null;
+  return Array.isArray(explicit) && explicit.length > 0;
+};
+const isDefaultUnrestrictedRow = item => {
+  const explicit = parseAudienceColumn(item.offer_audience);
+  return explicit === undefined || explicit.length > 0;
+};
+const isNoticeVisibleToViewer = (event, scope, viewer) => {
+  if (event.kind !== 'inbox' || !event.item_id) return true;
+  if (!event.matched_item_id || typeof event.task_scope !== 'string' || typeof event.task_owner !== 'string') return false;
+  const effectiveViewer = viewer ?? event.task_owner;
+  if (typeof effectiveViewer !== 'string' || effectiveViewer.length === 0) return false;
+  return isViewerAllowedInScope(
+    { offer_audience: event.offer_audience },
+    event.task_scope,
+    event.task_owner,
+    scope,
+    effectiveViewer,
+  );
 };
 
 function assertActiveMember(viewer, activeOwners) {
@@ -331,14 +364,20 @@ function assertActiveMember(viewer, activeOwners) {
 }
 
 function assertItemAudienceAccess({ scope, itemRow, taskScope, taskOwner, viewer, activeOwners }) {
-  if (viewer === undefined) return taskScope === scope;
+  if (viewer === undefined) {
+    const explicit = parseAudienceColumn(itemRow.offer_audience);
+    if (Array.isArray(explicit) && explicit.length === 0) {
+      throw Object.assign(bad(403, 'Viewer is not in the offer audience'), { code: 'unauthorized_actor' });
+    }
+    return taskScope === scope;
+  }
   assertActiveMember(viewer, activeOwners);
-  const explicit = parseJsonArray(itemRow.offer_audience);
+  const explicit = parseAudienceColumn(itemRow.offer_audience);
   const audience = explicit ?? [taskOwner];
   const inScope = taskScope === scope;
   const inAudience = audience.includes(viewer);
   if (inScope && inAudience) return true;
-  if (!inScope && explicit !== undefined && inAudience) return true;
+  if (!inScope && Array.isArray(explicit) && explicit.length > 0 && inAudience) return true;
   if (inScope || hasNonDefaultExplicitAudience(itemRow, taskOwner)) {
     throw Object.assign(bad(403, 'Viewer is not in the offer audience'), { code: 'unauthorized_actor' });
   }
@@ -365,7 +404,7 @@ const itemDecision = (item, receiptRow) => {
 // item and never the Markdown body, which is read through its own scoped route (`inboxBody`).
 const itemView = (item, receiptsById) => {
   const choices = parseJsonArray(item.choices_json);
-  const offerAudience = parseJsonArray(item.offer_audience);
+  const offerAudience = parseAudienceColumn(item.offer_audience);
   const receiptRow = item.receipt_id && receiptsById ? receiptsById.get(item.receipt_id) : undefined;
   const decision = itemDecision(item, receiptRow);
   return {
@@ -377,7 +416,7 @@ const itemView = (item, receiptsById) => {
     ...(choices && { choices }),
     ...(item.offer_revision && { offerRevision: item.offer_revision }),
     ...(item.offer_author && { offerAuthor: item.offer_author }),
-    ...(offerAudience && { offerAudience }),
+    ...(Array.isArray(offerAudience) && offerAudience.length > 0 && { offerAudience }),
     ...(item.superseded_by && { supersededBy: item.superseded_by }),
     ...(decision && { decision }),
   };
@@ -628,7 +667,8 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       created_at TEXT NOT NULL,
       delivered_at TEXT,
       turn_id TEXT,
-      submission_id TEXT
+      submission_id TEXT,
+      item_id TEXT
     );
     CREATE INDEX IF NOT EXISTS task_events_scope ON task_events(scope, delivered_at, seq);
     -- The parent-outcome receipt: one child terminal task_events row received by its parent Task, and the exact Pi wake
@@ -812,6 +852,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         AND (review_source_id IS NULL OR review_commit IS NULL)`);
     db.exec('CREATE UNIQUE INDEX IF NOT EXISTS task_ledger_task_session ON task_ledger(task_session_id) WHERE task_session_id IS NOT NULL');
     if (!eventColumns.has('submission_id')) db.exec('ALTER TABLE task_events ADD COLUMN submission_id TEXT');
+    if (!eventColumns.has('item_id')) db.exec('ALTER TABLE task_events ADD COLUMN item_id TEXT');
     // -1 is migration debt, not a delivery decision. Startup backfills these rows from Pi before accepting new turns.
     // Keep the marker across a death during migration; all new claims write their own classification explicitly.
     if (!claimColumns.has('before_admission')) db.exec('ALTER TABLE task_notice_claims ADD COLUMN before_admission INTEGER NOT NULL DEFAULT -1');
@@ -1212,6 +1253,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
   const operation = db.prepare('SELECT task_id, kind, receipt FROM task_operations WHERE key=?');
   const addOperation = db.prepare('INSERT INTO task_operations(key,task_id,kind,receipt,created_at) VALUES(?,?,?,?,?)');
   const addEvent = db.prepare('INSERT INTO task_events(task_id,scope,kind,text,created_at) VALUES(?,?,?,?,?)');
+  const addInboxEvent = db.prepare('INSERT INTO task_events(task_id,scope,kind,text,created_at,item_id) VALUES(?,?,?,?,?,?)');
   // The parent-outcome reads. The lineage is the ledger's own: a child names its parent's Pi conversation as its
   // `parent_session_id`, so only a terminal child of *this* parent in the same scope/owner/agent can be offered. The receipt
   // is the consumption marker; `delivered_at` is deliberately not consulted, because that is the owner chat's own notice.
@@ -2283,7 +2325,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       if (!task) return undefined;
       const allItems = itemList.all(id, MAX_ITEMS);
       const visibleItems = viewer === undefined
-        ? allItems
+        ? allItems.filter(isDefaultUnrestrictedRow)
         : allItems.filter(entry => effectiveAudience(entry, task.owner).includes(viewer));
       const receiptsById = new Map(
         db.prepare('SELECT * FROM task_inbox_receipts WHERE task_id=?').all(id).map(entry => [entry.receipt_id, entry]),
@@ -2303,8 +2345,10 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       const rows = viewer === undefined
         ? db.prepare(`SELECT i.id, i.task_id, i.kind, i.title, i.created_at, i.choices_json, i.offer_revision, i.offer_author,
             i.offer_audience, t.title AS task_title, t.scope AS task_scope, t.owner AS task_owner FROM task_inbox_items i
-            JOIN task_ledger t ON t.id=i.task_id WHERE t.scope=? AND i.status='open' ORDER BY i.rowid DESC LIMIT ?`)
-            .all(scope, MAX_ITEMS)
+            JOIN task_ledger t ON t.id=i.task_id WHERE t.scope=? AND i.status='open' ORDER BY i.rowid DESC`)
+            .all(scope)
+            .filter(isDefaultUnrestrictedRow)
+            .slice(0, MAX_ITEMS)
         : db.prepare(`SELECT i.id, i.task_id, i.kind, i.title, i.created_at, i.choices_json, i.offer_revision, i.offer_author,
             i.offer_audience, t.title AS task_title, t.scope AS task_scope, t.owner AS task_owner FROM task_inbox_items i
             JOIN task_ledger t ON t.id=i.task_id WHERE (t.scope=? OR i.offer_audience IS NOT NULL) AND i.status='open'
@@ -2314,14 +2358,14 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
             .slice(0, MAX_ITEMS);
       return rows.map(item => {
         const choices = parseJsonArray(item.choices_json);
-        const offerAudience = parseJsonArray(item.offer_audience);
+        const offerAudience = parseAudienceColumn(item.offer_audience);
         return {
           id: item.id, taskId: item.task_id, taskTitle: item.task_title, kind: item.kind, title: item.title,
           createdAt: item.created_at,
           ...(choices && { choices }),
           ...(item.offer_revision && { offerRevision: item.offer_revision }),
           ...(item.offer_author && { offerAuthor: item.offer_author }),
-          ...(offerAudience && { offerAudience }),
+          ...(Array.isArray(offerAudience) && offerAudience.length > 0 && { offerAudience }),
         };
       });
     },
@@ -2338,8 +2382,10 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
             JOIN task_ledger t ON t.id=i.task_id
             LEFT JOIN task_inbox_receipts r ON r.receipt_id=i.receipt_id
             WHERE t.scope=? AND i.status<>'open'
-            ORDER BY COALESCE(i.responded_at, i.created_at) DESC, i.rowid DESC LIMIT ?`)
-            .all(scope, MAX_RESOLVED_ITEMS)
+            ORDER BY COALESCE(i.responded_at, i.created_at) DESC, i.rowid DESC`)
+            .all(scope)
+            .filter(isDefaultUnrestrictedRow)
+            .slice(0, MAX_RESOLVED_ITEMS)
         : db.prepare(`SELECT i.id, i.task_id, i.kind, i.title, i.status, i.created_at, i.responded_at,
             i.choices_json, i.offer_revision, i.offer_author, i.offer_audience, i.choice_id, i.responder_actor, i.responder_kind,
             i.receipt_id, i.superseded_by, r.execution_id AS receipt_execution_id,
@@ -2353,7 +2399,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
             .slice(0, MAX_RESOLVED_ITEMS);
       return rows.map(item => {
         const choices = parseJsonArray(item.choices_json);
-        const offerAudience = parseJsonArray(item.offer_audience);
+        const offerAudience = parseAudienceColumn(item.offer_audience);
         const decision = itemDecision(item, item.receipt_execution_id ? { execution_id: item.receipt_execution_id } : undefined);
         return {
           id: item.id, taskId: item.task_id, taskTitle: item.task_title, kind: item.kind, title: item.title,
@@ -2361,7 +2407,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
           ...(choices && { choices }),
           ...(item.offer_revision && { offerRevision: item.offer_revision }),
           ...(item.offer_author && { offerAuthor: item.offer_author }),
-          ...(offerAudience && { offerAudience }),
+          ...(Array.isArray(offerAudience) && offerAudience.length > 0 && { offerAudience }),
           ...(item.superseded_by && { supersededBy: item.superseded_by }),
           ...(decision && { decision }),
         };
@@ -2436,8 +2482,12 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       if (viewer !== undefined) assertActiveMember(viewer, opts?.activeOwners);
       const counts = { questions: 0, reports: 0 };
       if (viewer === undefined) {
-        for (const row of countOpenItems.all(scope)) {
-          if (row.kind === 'question' || row.kind === 'report') counts[`${row.kind}s`] = Number(row.count ?? 0);
+        const rows = db.prepare(`SELECT i.kind, i.offer_audience
+          FROM task_inbox_items i JOIN task_ledger t ON t.id=i.task_id
+          WHERE t.scope=? AND i.status='open'`).all(scope);
+        for (const row of rows) {
+          if (!isDefaultUnrestrictedRow(row)) continue;
+          if (row.kind === 'question' || row.kind === 'report') counts[`${row.kind}s`] += 1;
         }
         return counts;
       }
@@ -2973,7 +3023,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         const text = kind === 'question'
           ? `Task “${task.title}” is waiting for input: ${storedTitle.slice(0, MAX_NOTE)}`
           : `Task “${task.title}” submitted a report for review: ${storedTitle.slice(0, MAX_NOTE)}`;
-        addEvent.run(taskId, task.scope, 'inbox', text, iso(now));
+        addInboxEvent.run(taskId, task.scope, 'inbox', text, iso(now), id);
         // One parked item is two visible things: the Task left the running list for "waiting for input", and the Inbox gained
         // an open item with a badge count. The question also leaves the slot free, which every waiting reader can see.
         publisher.bump(task.owner, [TASKS_TOPIC, INBOX_TOPIC]);
@@ -3175,7 +3225,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         const text = kind === 'question'
           ? `Task “${task.title}” is waiting for input: ${storedTitle.slice(0, MAX_NOTE)}`
           : `Task “${task.title}” submitted a report for review: ${storedTitle.slice(0, MAX_NOTE)}`;
-        addEvent.run(taskId, task.scope, 'inbox', text, at);
+        addInboxEvent.run(taskId, task.scope, 'inbox', text, at, newItemId);
         publisher.bump(task.owner, [TASKS_TOPIC, INBOX_TOPIC]);
         for (const member of new Set([...effectiveAudience(prior, task.owner), ...normalizedAudience])) {
           if (member !== task.owner) publisher.bump(member, INBOX_TOPIC);
@@ -3790,24 +3840,47 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     // model's, so it applies the partition (a root's terminal outcome travels by the Conversation steer, a descendant's
     // housekeeping is not the model's business) *before* the `LIMIT`: a filtered row can never consume a slot and starve an
     // older notice that genuinely belongs in the prompt.
-    pendingNotices(scope, limit = MAX_NOTICES) {
-      return db.prepare(`SELECT e.seq, e.task_id, e.kind, e.text, e.created_at FROM task_events e
+    pendingNotices(scope, limitOrOpts = MAX_NOTICES, maybeOpts) {
+      const opts = typeof limitOrOpts === 'object' && limitOrOpts !== null ? limitOrOpts : maybeOpts;
+      const limit = typeof limitOrOpts === 'number' ? limitOrOpts : (opts?.limit ?? MAX_NOTICES);
+      const viewer = opts?.viewer;
+      if (viewer !== undefined) assertActiveMember(viewer, opts?.activeOwners);
+      return db.prepare(`SELECT e.seq, e.task_id, e.kind, e.text, e.created_at, e.item_id,
+        i.id AS matched_item_id, i.offer_audience, t.scope AS task_scope, t.owner AS task_owner
+        FROM task_events e
         LEFT JOIN task_ledger t ON t.id = e.task_id
+        LEFT JOIN task_inbox_items i ON i.id = e.item_id
         WHERE e.scope=? AND e.delivered_at IS NULL AND ${selectableNotice('e', 't')}
-        ORDER BY e.seq LIMIT ?`).all(scope, limit);
+        ORDER BY e.seq`).all(scope)
+        .filter(event => isNoticeVisibleToViewer(event, scope, viewer))
+        .slice(0, limit)
+        .map(event => ({
+          seq: event.seq, task_id: event.task_id, kind: event.kind, text: event.text, created_at: event.created_at,
+        }));
     },
 
     // The owner's own read - the Conversation's recorded notices. It keeps a root's terminal outcome (that is the notice
     // the chat already shows) and a descendant's Inbox question/report (the owner has to answer or review it), and hides
     // only the descendant's terminal/blocked/response housekeeping. The bound applies after the filter, so the newest
     // `limit` rows the owner can actually read are the ones returned.
-    notices(scope, limit = 20) {
-      return db.prepare(`SELECT e.seq, e.task_id, e.kind, e.text, e.created_at, e.delivered_at FROM task_events e
+    notices(scope, limitOrOpts = 20, maybeOpts) {
+      const opts = typeof limitOrOpts === 'object' && limitOrOpts !== null ? limitOrOpts : maybeOpts;
+      const limit = typeof limitOrOpts === 'number' ? limitOrOpts : (opts?.limit ?? 20);
+      const viewer = opts?.viewer;
+      if (viewer !== undefined) assertActiveMember(viewer, opts?.activeOwners);
+      return db.prepare(`SELECT e.seq, e.task_id, e.kind, e.text, e.created_at, e.delivered_at, e.item_id,
+        i.id AS matched_item_id, i.offer_audience, t.scope AS task_scope, t.owner AS task_owner
+        FROM task_events e
         LEFT JOIN task_ledger t ON t.id = e.task_id
+        LEFT JOIN task_inbox_items i ON i.id = e.item_id
         WHERE e.scope=? AND ${ownerNotice('e', 't')}
-        ORDER BY e.seq DESC LIMIT ?`).all(scope, limit).reverse().map(event => ({
-        taskId: event.task_id, kind: event.kind, text: event.text, createdAt: event.created_at,
-      }));
+        ORDER BY e.seq DESC`).all(scope)
+        .filter(event => isNoticeVisibleToViewer(event, scope, viewer))
+        .slice(0, limit)
+        .reverse()
+        .map(event => ({
+          taskId: event.task_id, kind: event.kind, text: event.text, createdAt: event.created_at,
+        }));
     },
 
     // What one turn may carry, claimed in the same transaction that selects it (design §6). Selection alone was not enough:
@@ -3827,27 +3900,48 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     // `noticeClaims`), so an older turn's retry can never pick up a claim a later attempt made. That frozen set is returned
     // as it was recorded - the notice partition below is a rule about *new* selection, so a claim made before it existed is
     // still the receipt of what that prompt actually carried.
-    claimNotices(scope, { turn, piTurn = null, beforeAdmission = false, limit = MAX_NOTICES, now = Date.now() } = {}) {
+    claimNotices(scope, { turn, piTurn = null, beforeAdmission = false, limit = MAX_NOTICES, now = Date.now(), viewer, activeOwners } = {}) {
       if (typeof turn !== 'string' || turn.length === 0 || turn.length > 128) throw bad(400, 'A turn is required to claim notices');
+      if (viewer !== undefined) assertActiveMember(viewer, activeOwners);
       // Pi already holds this turn: it carried what its own admission attached, so nothing selected now was ever in it.
       if (beforeAdmission !== true) return [];
       if (piTurn !== null && (typeof piTurn !== 'string' || piTurn.length === 0 || piTurn.length > 128)) {
         throw bad(400, 'Invalid Pi turn for notice claim');
       }
+      const boundedLimit = Math.min(Math.max(limit, 1), MAX_NOTICES);
       return transaction(() => {
-        const claimed = db.prepare(`SELECT e.seq, e.task_id, e.kind, e.text, e.created_at FROM task_notice_claims c
-          JOIN task_events e ON e.seq = c.seq WHERE c.turn = ? AND (c.pi_turn IS NULL OR c.pi_turn = ?) AND c.before_admission = 1
-            AND e.scope = ? AND e.delivered_at IS NULL ORDER BY e.seq LIMIT ?`)
-          .all(turn, piTurn, scope, Math.min(Math.max(limit, 1), MAX_NOTICES));
-        if (claimed.length > 0) return claimed;
-        const claim = db.prepare('INSERT OR IGNORE INTO task_notice_claims(seq, turn, created_at, before_admission, pi_turn) VALUES(?,?,?,1,?)');
-        const offered = db.prepare(`SELECT e.seq, e.task_id, e.kind, e.text, e.created_at FROM task_events e
+        const claimed = db.prepare(`SELECT e.seq, e.task_id, e.kind, e.text, e.created_at, e.item_id,
+          i.id AS matched_item_id, i.offer_audience, t.scope AS task_scope, t.owner AS task_owner
+          FROM task_notice_claims c
+          JOIN task_events e ON e.seq = c.seq
           LEFT JOIN task_ledger t ON t.id = e.task_id
+          LEFT JOIN task_inbox_items i ON i.id = e.item_id
+          WHERE c.turn = ? AND (c.pi_turn IS NULL OR c.pi_turn = ?) AND c.before_admission = 1
+            AND e.scope = ? AND e.delivered_at IS NULL ORDER BY e.seq`)
+          .all(turn, piTurn, scope);
+        if (claimed.length > 0) {
+          return claimed
+            .filter(event => isNoticeVisibleToViewer(event, scope, viewer))
+            .slice(0, boundedLimit)
+            .map(event => ({
+              seq: event.seq, task_id: event.task_id, kind: event.kind, text: event.text, created_at: event.created_at,
+            }));
+        }
+        const claim = db.prepare('INSERT OR IGNORE INTO task_notice_claims(seq, turn, created_at, before_admission, pi_turn) VALUES(?,?,?,1,?)');
+        const offered = db.prepare(`SELECT e.seq, e.task_id, e.kind, e.text, e.created_at, e.item_id,
+          i.id AS matched_item_id, i.offer_audience, t.scope AS task_scope, t.owner AS task_owner
+          FROM task_events e
+          LEFT JOIN task_ledger t ON t.id = e.task_id
+          LEFT JOIN task_inbox_items i ON i.id = e.item_id
           WHERE e.scope=? AND e.delivered_at IS NULL AND ${selectableNotice('e', 't')}
             AND e.seq NOT IN (SELECT seq FROM task_notice_claims)
-          ORDER BY e.seq LIMIT ?`).all(scope, Math.min(Math.max(limit, 1), MAX_NOTICES));
+          ORDER BY e.seq`).all(scope)
+          .filter(event => isNoticeVisibleToViewer(event, scope, viewer))
+          .slice(0, boundedLimit);
         for (const event of offered) claim.run(event.seq, turn, iso(now), piTurn);
-        return offered;
+        return offered.map(event => ({
+          seq: event.seq, task_id: event.task_id, kind: event.kind, text: event.text, created_at: event.created_at,
+        }));
       });
     },
 

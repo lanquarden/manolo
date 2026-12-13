@@ -973,10 +973,10 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
 
   // The relay asserts the owner on every turn request and strips anything a client sends, so this header is only a
   // claim until it matches both the configured owner set and the owner inside the signed token. Never trusted alone.
-  function ownerOf(req) {
+  function ownerOf(req, { code } = {}) {
     const asserted = req.headers[OWNER_HEADER];
     if (typeof asserted !== 'string' || !isPrincipal(asserted)) throw new RequestError(401, 'owner required');
-    if (!owners.has(asserted)) throw new RequestError(403, 'forbidden');
+    if (!owners.has(asserted)) throw new RequestError(403, 'forbidden', code);
     return asserted;
   }
 
@@ -1241,7 +1241,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         // Both halves of the worker's principal model, exactly as the delegated owner API applies them: the bearer token
         // above, and an asserted owner that is a browser owner. The scope is that owner, and neither the request nor the
         // relay can name another one.
-        const owner = ownerOf(req);
+        const owner = ownerOf(req, { code: 'membership_revoked' });
         if (!isBrowserOwner(owner)) throw new RequestError(403, 'forbidden');
         const attached = events.attach({ req, res, scope: owner });
         if (!attached.ok) {
@@ -1362,7 +1362,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         // The delegated owner API: the worker's own state, read through one route a consumer forwards rather than
         // re-projects. Authentication is the ordinary worker bearer token; the owner is asserted by the relay, never chosen
         // by the client; and only a browser owner has a workspace to read - a messaging or device principal has none.
-        const owner = ownerOf(req);
+        const owner = ownerOf(req, { code: 'membership_revoked' });
         if (!isBrowserOwner(owner)) throw new RequestError(403, 'forbidden');
         const query = new URLSearchParams(new URL(req.url, 'http://local.invalid').search);
         const answer = delegatedAnswer(() => ownerWorkspaceApi.read({
@@ -1381,11 +1381,11 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         // owns, both scoped by the owner the relay asserted: the Task counts come from the ledger and the Inbox counts from
         // the ledger's open items plus this owner's open questions. Nothing here counts a bounded fence, so a count is a
         // total for the scope rather than the length of a page.
-        const owner = ownerOf(req);
+        const owner = ownerOf(req, { code: 'membership_revoked' });
         return reply(res, 200, delegatedAnswer(() => ownerWorkspaceApi.read({ route: 'counts', method: 'GET', owner })).body);
       }
       if (inboxPath || inboxRespond || inboxAsk) {
-        const owner = ownerOf(req);
+        const owner = ownerOf(req, { code: 'membership_revoked' });
         if (inboxPath) {
           if (req.method !== 'GET') {
             res.setHeader('allow', 'GET');
@@ -1474,7 +1474,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         // The owner routes of a Task are this pod's own state now (design §9). Each one derives its scope from the owner the
         // relay established, never from the request, and answers the same shape the browser already reads: the relay's six
         // handlers are proxies from here on.
-        const owner = ownerOf(req);
+        const owner = ownerOf(req, { code: 'membership_revoked' });
         const scope = store.sessionKey({ owner, agent: agentId });
         const query = new URLSearchParams(new URL(req.url, 'http://local.invalid').search);
         if (taskItems) {
@@ -1493,7 +1493,9 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
             res.setHeader('allow', 'GET');
             throw new RequestError(405, 'method not allowed');
           }
-          return reply(res, 200, { events: ledger.notices(scope) });
+          return reply(res, 200, delegatedAnswer(() => ({
+            events: ledger.notices(scope, { viewer: owner, activeOwners: owners }),
+          })));
         }
         if (taskCollection) {
           if (req.method !== 'GET') {
@@ -1821,7 +1823,8 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
           claim: () => ({
             turn: turnKey,
             notes: selectNotices(ledger, {
-              workSessions: body.workSessions, sessionId: body.sessionId, turn: turnKey, piTurn: match[1], beforeAdmission: true,
+              workSessions: body.workSessions, sessionId: body.sessionId, turn: turnKey, piTurn: match[1],
+              beforeAdmission: true, viewer: owner, activeOwners: owners,
             }),
           }),
         });

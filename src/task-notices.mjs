@@ -17,11 +17,14 @@ import { submissionIdentity } from './task-store.mjs';
 // that cannot say which turn it is gets nothing, rather than consuming a notice nobody can attribute. `beforeAdmission` is the
 // caller's own verified fact that Pi does not hold the turn yet: a turn Pi already holds was prompted without these notices,
 // so selecting them for it would stamp notices that turn never carried.
-export function selectNotices(ledger, { workSessions, sessionId, turn, piTurn, beforeAdmission = false, now } = {}) {
+export function selectNotices(ledger, { workSessions, sessionId, turn, piTurn, beforeAdmission = false, now, viewer, activeOwners } = {}) {
   if (workSessions !== true || typeof sessionId !== 'string' || sessionId.length === 0) return [];
   if (typeof turn !== 'string' || turn.length === 0) return [];
   if (beforeAdmission !== true) return [];
-  return ledger.claimNotices(sessionId, { turn, piTurn, beforeAdmission, ...(now !== undefined && { now }) });
+  return ledger.claimNotices(sessionId, {
+    turn, piTurn, beforeAdmission, ...(now !== undefined && { now }),
+    ...(viewer !== undefined && { viewer }), ...(activeOwners !== undefined && { activeOwners }),
+  });
 }
 
 // The text and the identities travel together: the text is what the model reads, and only the identities can be stamped, so

@@ -589,11 +589,15 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
       setResolvedTaskItems(undefined);
       setInboxRead(false);
     }
+    if (httpStatus === 403) {
+      countsKey.current = undefined;
+      onCountsChanged?.();
+    }
     setForbiddenMessage(httpStatus === 403 ? failure(error) : undefined);
     // An ended sign-in is not something a refresh can fix, so it is named once instead of being wrapped in a retry hint.
     setStatus(isSignInExpired(error) ? SIGN_IN_EXPIRED : `${failure(error)} Use “Refresh inbox” to try again.`);
     setLoading(false);
-  }, []);
+  }, [onCountsChanged]);
 
   const load = useCallback(async ({ silent = false, background = false, attempt }: { silent?: boolean; background?: boolean; attempt?: ReviewAttemptToken } = {}): Promise<boolean> => {
     // A pane the owner is not looking at issues nothing: the fallback tick, a stream invalidation and the re-read after a
@@ -853,9 +857,11 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
   // What the queue says when it is empty. A relay that does not list questions or items at all says that instead: "nothing to
   // answer" and "this relay does not have that feature" must not look the same.
   const empty =
-    questionsShown === undefined && taskItemsShown === undefined
-      ? "This relay does not list questions or Task items for this workspace."
-      : "Nothing is waiting for a response.";
+    forbiddenMessage && !ended
+      ? ""
+      : questionsShown === undefined && taskItemsShown === undefined
+        ? "This relay does not list questions or Task items for this workspace."
+        : "Nothing is waiting for a response.";
 
   return (
     <section className="flex h-full min-h-0 flex-1 flex-col gap-3">
