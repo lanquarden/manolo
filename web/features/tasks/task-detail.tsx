@@ -24,6 +24,7 @@ import { EMPTY_REVIEW, reviewDraftKey } from "@/features/review/model";
 import { ReviewSurface } from "@/features/review/ReviewSurface";
 import { useReviewDrafts, type ReviewAttemptToken } from "@/features/review/drafts";
 import { useDocumentVisible } from "@/features/workspace/visibility";
+import { fencedLabel, offerAuthorLabel } from "@/features/tasks/offer";
 import { TaskItemForm } from "@/features/tasks/task-item-form";
 import { TaskMeta } from "@/features/tasks/task-meta";
 import { TaskStateBadge } from "@/features/tasks/task-row";
@@ -113,6 +114,7 @@ function DecisionReceipt({ item }: { item: TaskItem }) {
       </p>
       <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-muted-foreground">
         <span data-decision-actor="true">{`Actor: ${decision.actor} (${decision.actorKind})`}</span>
+        {offerAuthorLabel(item) ? <span data-offer-author="true">{offerAuthorLabel(item)}</span> : null}
         {shortRevision ? (
           <span className="font-mono" data-decision-revision="true" title={offerRevision}>
             {`Offer ${shortRevision}`}
@@ -198,6 +200,9 @@ export function TaskDetailView({
   const activeKey = task && active ? reviewDraftKey(task.id, active.id) : undefined;
   const review = activeKey ? reviewDrafts.draft(activeKey) : EMPTY_REVIEW;
   const report = active?.kind === "report";
+  // The offer's author, when it is a typed offer and the pod sent one. Drawn beside the responder the receipt names, never
+  // in place of it: who offered a choice is not who made it.
+  const offerAuthor = active ? offerAuthorLabel(active) : undefined;
   // A report is a compact card until the owner asks for its text: the body read (and the review over it) belongs to that
   // press, and to a document somebody is looking at.
   const reportOpened = active !== undefined && openReportItem === active.id;
@@ -447,7 +452,15 @@ export function TaskDetailView({
               <p className="flex min-w-0 flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">
                 <span>Report</span>
                 <span aria-hidden="true">·</span>
-                <span data-report-state="true">{active.status}</span>
+                <span data-report-state="true">
+                  {active.status === "fenced" ? fencedLabel(active.supersededBy) : active.status}
+                </span>
+                {active.status === "open" && offerAuthor ? (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span data-offer-author="true">{offerAuthor}</span>
+                  </>
+                ) : null}
                 {active.createdAt && formatTime(active.createdAt) ? (
                   <>
                     <span aria-hidden="true">·</span>
@@ -526,7 +539,14 @@ export function TaskDetailView({
           ) : (
             <>
               <p className="break-words text-sm font-medium">{active.title}</p>
-              <p className="text-xs text-muted-foreground">{`Question · ${active.status}`}</p>
+              <p className="text-xs text-muted-foreground" data-question-state="true">
+                {`Question · ${active.status === "fenced" ? fencedLabel(active.supersededBy) : active.status}`}
+              </p>
+              {active.status === "open" && offerAuthor ? (
+                <p className="text-xs text-muted-foreground" data-offer-author="true">
+                  {offerAuthor}
+                </p>
+              ) : null}
               {bodyView}
               {active.status === "open" ? (
                 <TaskItemForm

@@ -55,6 +55,7 @@ import {
   type ReviewReadStamp,
 } from "@/features/review/drafts";
 import { formatTime } from "@/features/tasks/model";
+import { fencedLabel, offerAuthorLabel } from "@/features/tasks/offer";
 import { TaskItemForm } from "@/features/tasks/task-item-form";
 import { DEGRADED_INBOX_POLL_MS, type WorkspaceEventFeed } from "@/features/workspace/events";
 import { useDocumentVisible } from "@/features/workspace/visibility";
@@ -243,7 +244,14 @@ function ReaderItem({
       ) : (
         <span>Asked in Chat</span>
       )}
-      <span>{`· ${open ? CARD_STATE.open : CARD_STATE[card.status]}`}</span>
+      {/* The row's own word for where it stands. A fenced offer says which of the two fenced facts it is, because
+          "Set aside" alone left a withdrawn offer and one replaced by a newer offer reading the same. */}
+      <span data-offer-state="true">
+        {`· ${open ? CARD_STATE.open : card.status === "fenced" ? fencedLabel(card.supersededBy) : CARD_STATE[card.status]}`}
+      </span>
+      {/* Attribution, never agreement: the agent that offered a typed item, beside the Task whose receipt names whoever
+          answered it. Absent on a plain question, whose author is the Task's own agent. */}
+      {offerAuthorLabel(card) ? <span data-offer-author="true">{offerAuthorLabel(card)}</span> : null}
       {card.createdAt ? (
         <time dateTime={card.createdAt}>{formatTime(card.createdAt)}</time>
       ) : null}

@@ -48,6 +48,8 @@ function seed(dir) {
     ],
     key: "park-typed-1",
     now: T0 + 100,
+    // A typed offer's author is its own fact, not the responder: the owner who answers is read off the receipt.
+    author: "scout",
   });
 
   // Seed a second Task whose typed-choice REPORT is already resolved so we can verify
@@ -85,7 +87,57 @@ function seed(dir) {
     key: "park-typed-report",
     now: T0 + 210,
   });
-  const reportReceipt = store.respond(scope, reportParked.itemId, "Looks solid.", T0 + 220, {
+  // Two more Tasks whose only item is fenced, because one status word hides two different facts: an offer the agent withdrew
+  // and an offer a newer one replaced. Neither is an answer, so neither may draw a decision receipt or a control.
+  const fencedTask = (key, title, now) => {
+    const created = store.create({
+      owner: "owner",
+      agent: AGENT,
+      scope,
+      originTurnId: `turn-${key}`,
+      input: title,
+      title,
+      finishRequired: false,
+      key: `seed-${key}`,
+      now,
+    });
+    const claimedTask = store.claim(now + 1);
+    assert.equal(claimedTask.id, created.id);
+    store.recordAdmission({
+      taskId: created.id,
+      executionId: claimedTask.execution_id,
+      submissionId: `submission-${key}`,
+      now: now + 2,
+    });
+    const item = store.park({
+      taskId: created.id,
+      executionId: claimedTask.execution_id,
+      submissionId: `submission-${key}`,
+      kind: "question",
+      title,
+      body: `## ${title}\n\nPick one window.`,
+      key: `park-${key}`,
+      now: now + 3,
+    });
+    return { taskId: created.id, item };
+  };
+  const superseding = fencedTask("fenced-supersede", "Which cutover window should proceed?", T0 + 300);
+  // A fenced row a newer offer replaced carries the replacement's id as its marker. A pod can still serve that row shape, so
+  // the Inbox has to say which of the two fenced facts it is; the marker here is the ledger's own withdrawal write with an
+  // explicit replacement id, not a second supersede path.
+  const replacementItemId = "0123456789abcdef0123456789abcdef";
+  store.withdrawOffer({
+    scope,
+    itemId: superseding.item.itemId,
+    supersededBy: replacementItemId,
+    reason: "A newer offer replaced this one",
+    now: T0 + 310,
+  });
+  const withdrawing = fencedTask("fenced-withdraw", "Which cache should we warm?", T0 + 400);
+  store.withdrawOffer({ scope, itemId: withdrawing.item.itemId, reason: "Context changed", now: T0 + 410 });
+  // The report's answer queues its Task, which the next `claim` would take instead of the Task being seeded, so the decision
+  // is recorded only once every Task that has to be claimed has been parked.
+  const reportReceipt = store.respond(scope, reportParked.itemId, "Looks solid.", T0 + 420, {
     choiceId: "approve_ship",
     offerRevision: reportParked.offerRevision,
     actor: "owner",
@@ -99,6 +151,9 @@ function seed(dir) {
     reportItemId: reportParked.itemId,
     reportReceiptId: reportReceipt.receiptId,
     reportOfferRevision: reportParked.offerRevision,
+    withdrawnItemId: withdrawing.item.itemId,
+    supersededItemId: superseding.item.itemId,
+    replacementItemId,
   };
 }
 
@@ -156,6 +211,18 @@ test(
     );
     assert.deepEqual(initial.recommended, ["canary_10"]);
     assert.equal(initial.submitDisabled, true, "Submit decision must stay disabled until a choice is picked");
+
+    // The offer's author is attribution and nothing else, and it is not the responder: an open card names who offered the
+    // choices and carries no actor line at all, because nobody has answered it yet.
+    const authorDom = await run(`(() => {
+      const item = document.querySelector('#inbox-panel [data-reader-item]');
+      return {
+        author: item?.querySelector('[data-offer-author]')?.textContent ?? '',
+        authorOutsideOffer: document.querySelectorAll('#inbox-panel [data-decision-actor]').length,
+      };
+    })()`);
+    assert.equal(authorDom.author, "Offered by scout");
+    assert.equal(authorDom.authorOutsideOffer, 0, "an unanswered offer names no responder");
 
     // 2. Spy on fetch in-page to verify exact { choiceId, offerRevision, answer } payload, then pick blue_green + note and submit.
     await run(`(() => {
@@ -220,6 +287,11 @@ test(
     assert.equal(receiptDom.revisionShort, `Offer ${seeded.offerRevision.slice(0, 12)}`);
     assert.match(receiptDom.receiptId, /^[0-9a-f]{32}$/);
     assert.equal(receiptDom.receiptLine, `Receipt ${receiptDom.receiptId}`);
+    // The receipt keeps the two people apart: the actor answered it, the author offered it.
+    assert.equal(
+      await run(`document.querySelector('[data-decision-receipt] [data-offer-author]')?.textContent ?? ''`),
+      "Offered by scout",
+    );
 
     // 4. Open resolved REPORT item in Inbox and verify Inbox renders its DecisionReceipt, then force 403 and ensure Inbox clears stale state.
     await command("Page.navigate", { url: `${relay.base}/?inbox=task:${seeded.reportItemId}` });
@@ -236,6 +308,12 @@ test(
     assert.match(inboxReportReceipt.text, /Actor: owner \(human\)/);
     assert.match(inboxReportReceipt.text, new RegExp(`Offer ${seeded.reportOfferRevision.slice(0, 12)}`));
     assert.equal(inboxReportReceipt.receiptId, seeded.reportReceiptId);
+
+    // The resolved report names the agent that offered it above the receipt that names the owner who answered it.
+    assert.equal(
+      await run(`document.querySelector('#inbox-panel [data-reader-item] [data-offer-author]')?.textContent ?? ''`),
+      "Offered by primary",
+    );
 
     // Triggering a 403 on GET /api/inbox clears stale offers and decision receipts from the DOM.
     await run(`(() => {
@@ -257,5 +335,33 @@ test(
       `document.querySelectorAll('#inbox-panel [data-decision-receipt="true"]').length === 0 && document.querySelectorAll('#inbox-panel [data-choice-group="true"]').length === 0`,
       "403 Inbox error should clear stale offers and decision receipts",
     );
+
+    // 5. A fenced offer is one of two different facts under one status, and neither of them is an answer: a withdrawn offer
+    // says so, an offer replaced by a newer one says so, and neither draws a receipt or a control.
+    const readFenced = async (itemId, label) => {
+      await command("Page.navigate", { url: `${relay.base}/?inbox=task:${itemId}` });
+      await wait(
+        `Boolean(document.querySelector('#inbox-panel [data-reader-item] [data-offer-state]'))`,
+        `reader did not open for ${label}`,
+      );
+      return run(`(() => {
+        const item = document.querySelector('#inbox-panel [data-reader-item]');
+        return {
+          state: item?.querySelector('[data-offer-state]')?.textContent ?? '',
+          controls: item?.querySelectorAll('form, [data-choice-group="true"]').length ?? 0,
+          receipts: item?.querySelectorAll('[data-decision-receipt="true"]').length ?? 0,
+        };
+      })()`);
+    };
+    const withdrawnDom = await readFenced(seeded.withdrawnItemId, "a withdrawn offer");
+    assert.match(withdrawnDom.state, /Withdrawn/);
+    assert.doesNotMatch(withdrawnDom.state, /Replaced/);
+    const supersededDom = await readFenced(seeded.supersededItemId, "a superseded offer");
+    assert.match(supersededDom.state, /Replaced by a newer offer/);
+    assert.doesNotMatch(supersededDom.state, /Withdrawn/);
+    for (const row of [withdrawnDom, supersededDom]) {
+      assert.equal(row.controls, 0, "a fenced offer has no response control");
+      assert.equal(row.receipts, 0, "a fenced offer is not a recorded decision");
+    }
   },
 );

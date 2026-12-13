@@ -73,6 +73,11 @@ jobs:
           # `?inbox=<key>` - its row, a reload, a same-document navigation, a repeat press, a location with no link, a history
           # traversal that only keeps a stale link, and the honesty of a key this Inbox does not hold.
           MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test --test-timeout=180000 test/inbox-polish-browser.test.mjs
+          # Typed Inbox decisions in a real browser against a real relay: the choices render with none pre-selected and the
+          # recommended badge shown, Submit stays disabled until a choice is made, the request carries that choice's
+          # `choiceId` and the offer revision it answers, and Task detail displays the recorded decision receipt. Its own
+          # invocation, after the polish suite, so the two never compete for the runner's browser.
+          MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test --test-timeout=180000 test/inbox-typed-decisions-browser.test.mjs
           # The built workspace is driven by the freshness stream: zero routine list/count/Inbox reads while it is healthy,
           # a committed external change visible inside a second, a receipt confirmed inside a quarter of one, and the bounded
           # fallback (with no hidden-tab reads) when the stream is missing. Long by design - it measures cadences - so it gets

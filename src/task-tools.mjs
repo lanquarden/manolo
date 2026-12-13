@@ -2084,7 +2084,12 @@ export function installTasks(registry, {
     const execution = await harness.snapshot(TaskExecution, taskId, context);
     if (!execution || execution.executionId !== executionId) return [];
     const run = execution.conversationId ? await harness.snapshot(TaskRun, execution.conversationId, context) : undefined;
-    const items = [...(execution.deliveredItems ?? []), ...(run?.resumedItem ? [run.resumedItem] : [])];
+    const items = [...(execution.deliveredItems ?? []), ...(run?.resumedItem ? [run.resumedItem] : [])]
+      // Pi's marker names the item the child slept on, which after a replacement is the wait's anchor rather than the
+      // offer the ledger stands behind. The evidence this is used for - which item was delivered, and what `settle`
+      // stamps `delivered_at` on - is the current offer's, so the anchor is resolved through the ledger, never reported
+      // as a delivered item of its own.
+      .map(itemId => store.inboxWaitOffer(itemId)?.id ?? itemId);
     return [...new Set(items.filter(itemId => ID.test(itemId)))].slice(-10);
   }
 
@@ -3325,6 +3330,13 @@ export function installTasks(registry, {
       store.resumeUnavailable({ taskId, executionId, itemId, reason: 'The Inbox item for this resume is missing; the Task was stopped.', now: now() });
       return 'failed';
     }
+    // Two identities meet here and this is the only place they are translated. The ledger's `resume_item_id` names the
+    // **current** offer, which is what a response resolves and what a delivery is receipted against. Pi knows only the
+    // item the parked call slept on: a replacement is a fresh row that inherited that id as `wait_item_id`, and a first
+    // offer is its own anchor. So the run document's park marker and the durable signal key are the anchor, while every
+    // ledger write below - the delivery receipt, the admission that stamps `delivered_at` and clears the resume slot -
+    // names the current offer. Signalling the replacement's id instead would reach no parked call at all.
+    const waitItemId = item.wait_item_id ?? item.id;
     if (item.delivered_at) {
       store.recordAdmission({ taskId, executionId, submissionId: record.submissionId, itemId, now: now() });
       return 'delivered';
@@ -3381,7 +3393,7 @@ export function installTasks(registry, {
     }
     const run = await harness.snapshot(TaskRun, record.conversationId, context);
     const toolTaskId = run?.yielded;
-    if (run?.resumedItem === itemId) {
+    if (run?.resumedItem === waitItemId) {
       // The child already consumed this item; the acknowledgement was lost. This is a delivery, not a missing call.
       await recordDelivery(taskId, executionId, itemId);
       store.recordAdmission({ taskId, executionId, submissionId: record.submissionId, itemId, now: now() });
@@ -3393,7 +3405,7 @@ export function installTasks(registry, {
       store.deferIntent({ taskId, executionId, ms: 1_000, now: now() });
       return 'retry';
     }
-    if (run.itemId !== itemId) {
+    if (run.itemId !== waitItemId) {
       store.resumeUnavailable({ taskId, executionId, itemId, reason: 'The execution is no longer parked on this item; the Task was stopped.', now: now() });
       return 'failed';
     }
@@ -3413,7 +3425,7 @@ export function installTasks(registry, {
     try {
       // Older parked Tasks stored an explicit compaction opt-out. Clear it before the tool wakes the model.
       await harness.commit(tx => configure(tx, record.conversationId, { compaction: null }), context);
-      result = await harness.signal(toolTaskId, TaskInboxResponse, itemId, signalValue, context);
+      result = await harness.signal(toolTaskId, TaskInboxResponse, waitItemId, signalValue, context);
     } catch {
       // Unknown outcome: the same delivery is retried under the same item rather than replacing the execution.
       store.deferIntent({ taskId, executionId, ms: 1_000, now: now() });
@@ -3427,7 +3439,7 @@ export function installTasks(registry, {
     }
     // The signal was refused. The child may have consumed it just before this call, so check the durable marker once.
     const after = await harness.snapshot(TaskRun, record.conversationId, context);
-    if (after?.resumedItem === itemId) {
+    if (after?.resumedItem === waitItemId) {
       await recordDelivery(taskId, executionId, itemId);
       store.recordAdmission({ taskId, executionId, submissionId: record.submissionId, itemId, now: now() });
       return 'delivered';

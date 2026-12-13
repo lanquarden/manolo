@@ -288,6 +288,10 @@ export function taskView(row, now = Date.now()) {
   };
 }
 
+// The `superseded_by` marker a withdrawal writes: the offer was retired rather than replaced, and nothing decided it. A
+// replacement may reopen exactly this wait and only this one, so the withdrawal stays the record it was.
+const WITHDRAWN_OFFER = 'withdrawn';
+
 const parseJsonArray = text => {
   if (!text) return undefined;
   try {
@@ -478,7 +482,8 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       responder_actor TEXT,
       responder_kind TEXT,
       receipt_id TEXT,
-      superseded_by TEXT
+      superseded_by TEXT,
+      wait_item_id TEXT
     );
     CREATE UNIQUE INDEX IF NOT EXISTS task_inbox_open ON task_inbox_items(task_id) WHERE status = 'open';
     CREATE INDEX IF NOT EXISTS task_inbox_task ON task_inbox_items(task_id, created_at);
@@ -754,6 +759,9 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       ['responder_kind', 'TEXT'],
       ['receipt_id', 'TEXT'],
       ['superseded_by', 'TEXT'],
+      // The item a parked child is really sleeping on. A replacement is a fresh row with its own id, so the row it
+      // replaces is the anchor: NULL means "this row is that anchor", which is every offer written before this column.
+      ['wait_item_id', 'TEXT'],
     ]) {
       if (!itemColumns.has(name)) db.exec(`ALTER TABLE task_inbox_items ADD COLUMN ${name} ${definition}`);
     }
@@ -2661,7 +2669,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
           throw Object.assign(bad(409, 'This offer has already been superseded'), { code: 'offer_superseded' });
         }
         if (record.status !== 'open') throw bad(409, 'This Inbox item is already resolved');
-        const marker = typeof supersededBy === 'string' && supersededBy.length > 0 ? supersededBy : 'withdrawn';
+        const marker = typeof supersededBy === 'string' && supersededBy.length > 0 ? supersededBy : WITHDRAWN_OFFER;
         const receiptId = newId();
         const withdrawnAt = iso(now);
         const actor = typeof actorArg === 'string' && actorArg.trim().length > 0
@@ -2689,14 +2697,28 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       });
     },
 
-    // Atomically supersede an open offer with a replacement offer (new itemId + new immutable offerRevision).
+    // Atomically replace an open offer with a fresh one: a new row, a new item id and a new immutable `offerRevision`, so
+    // nothing an earlier offer recorded is ever rewritten. A decision that names the replaced item - with its revision,
+    // with a stale one, or with none at all because a free-text client omits it - is refused 409 `offer_superseded`
+    // because that row is fenced, not because a digest happened to disagree. The row it replaces keeps every word it had:
+    // its status, its decision or withdrawal receipt and its body.
+    //
+    // What does not move is the **wait**: the item id the parked child's durable signal sleeps on, and every replacement of
+    // one wait inherits it as `wait_item_id` (NULL means "this row is the anchor"). The ledger's `resume_item_id` names the
+    // *current* offer, which is what a response resolves and what a delivery is receipted against; `src/task-tools.mjs`
+    // translates between the two at the one boundary where Pi is signalled.
+    //
+    // A replacement is not a decision: it neither answers nor declines the Task, never cancels it, and never queues it, so
+    // the Task is still waiting for the owner. A withdrawn wait is the one non-open row this may reopen - as a fresh row,
+    // leaving the withdrawal and its receipt exactly as they were written.
     supersedeOffer({ scope, taskId, itemId, executionId, submissionId, kind, title, body, choices, audience, author, readImage, key, now = Date.now() }) {
       return transaction(() => {
         if (key) {
           const previous = receipt(key, taskId, 'supersede-offer');
           if (previous) return previous;
         }
-        const task = scope !== undefined ? scoped.get(taskId, scope) : row.get(taskId);
+        // A replacement is a scoped write: it is the owner's scope or it is no Task at all, never an unscoped row.
+        const task = scope === undefined ? undefined : scoped.get(taskId, scope);
         if (!task) throw bad(404, 'Task not found');
         if (TERMINAL.has(task.status)) throw bad(409, 'Task is already terminal');
         if (executionId !== undefined && task.execution_id !== executionId) throw bad(409, 'Execution is no longer current');
@@ -2704,7 +2726,28 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         if (task.finish_accepted_at) throw bad(409, 'Finish was accepted; this execution cannot open another Inbox item');
         const prior = item.get(itemId);
         if (!prior || prior.task_id !== task.id) throw bad(404, 'Inbox item not found');
-        if (prior.status !== 'open') throw Object.assign(bad(409, 'This offer is no longer open'), { code: 'offer_superseded' });
+        // A withdrawn offer is the one non-open row a replacement may reopen; any other closed row is a decision or an
+        // earlier replacement, and neither is replaced.
+        const recovering = prior.status === 'fenced' && prior.superseded_by === WITHDRAWN_OFFER;
+        if (prior.status === 'fenced' && !recovering) {
+          throw Object.assign(bad(409, 'This offer has already been superseded'), { code: 'offer_superseded' });
+        }
+        if (prior.status !== 'open' && !recovering) throw Object.assign(bad(409, 'This offer is no longer open'), { code: 'offer_superseded' });
+        if (recovering) {
+          // One replacement, and only for the exact withdrawn wait of this execution: the Task is still waiting on it,
+          // the wait anchor is free (a withdrawal clears `resume_item_id`), nothing newer was offered, and no other open
+          // item competes for the one-open-item rule.
+          if (task.status !== 'waiting' || task.execution_kind !== 'resume' || task.hold_code) {
+            throw Object.assign(bad(409, 'This withdrawn offer no longer owns the Task’s wait'), { code: 'offer_superseded' });
+          }
+          if (task.resume_item_id !== null && task.resume_item_id !== prior.id) {
+            throw Object.assign(bad(409, 'This withdrawn offer no longer owns the Task’s wait'), { code: 'offer_superseded' });
+          }
+          if (openItem.get(task.id)) throw Object.assign(bad(409, 'This task already has an open Inbox item'), { code: 'offer_superseded' });
+          const newest = db.prepare('SELECT id FROM task_inbox_items WHERE task_id=? ORDER BY rowid DESC LIMIT 1').get(task.id);
+          if (newest?.id !== prior.id) throw Object.assign(bad(409, 'A newer Inbox item exists for this Task'), { code: 'offer_superseded' });
+        }
+        if (kind !== 'question' && kind !== 'report') throw bad(400, 'kind must be question or report');
         if (typeof title !== 'string') throw bad(400, 'title must be text');
         const storedTitle = title.toWellFormed().replace(unsafe, '');
         if (storedTitle.trim().length === 0) throw bad(400, 'title must not be empty');
@@ -2719,6 +2762,9 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         if (!audCheck.ok) throw bad(400, audCheck.error);
         const normalizedAudience = audCheck.audience;
         const offerAuthor = typeof author === 'string' && author.trim().length > 0 ? author.trim() : task.agent;
+        // The wait this offer belongs to: inherited from the offer it replaces, so a chain A -> B -> C is one wait with one
+        // anchor (A), and a first offer is its own anchor (NULL).
+        const waitItemId = prior.wait_item_id ?? prior.id;
         const newItemId = newId();
         const bodyText = typeof body === 'string' ? body : body?.markdown;
         if (bodyText === undefined) throw bad(400, 'body is required.');
@@ -2751,19 +2797,24 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
           author: offerAuthor,
         });
         const at = iso(now);
-        const fenceReceiptId = newId();
-        const fenceActor = prior.offer_author ?? task.agent;
-        db.prepare(`UPDATE task_inbox_items SET status='fenced', superseded_by=?, receipt_id=?, responder_actor=?, responder_kind=?,
-          responded_at=? WHERE id=? AND status='open'`)
-          .run(newItemId, fenceReceiptId, fenceActor, 'agent', at, prior.id);
-        db.prepare(`INSERT INTO task_inbox_receipts(receipt_id, item_id, task_id, execution_id, offer_revision, status, choice_id,
-          response, actor, actor_kind, approval_digest, created_at) VALUES(?,?,?,?,?, 'fenced', NULL, NULL, ?, 'agent', NULL, ?)`)
-          .run(fenceReceiptId, prior.id, task.id, task.execution_id ?? null, prior.offer_revision ?? null, fenceActor, at);
-        db.prepare(`INSERT INTO task_inbox_items(id,task_id,kind,title,status,created_at,body,choices_json,offer_revision,offer_author,offer_audience)
-          VALUES(?,?,?,?, 'open', ?,?,?,?,?,?)`)
+        // Only an open offer is fenced by this call. A withdrawn one already holds its immutable receipt: that row is not
+        // written again, so the record of the withdrawal survives the replacement.
+        if (!recovering) {
+          const fenceReceiptId = newId();
+          const fenceActor = prior.offer_author ?? task.agent;
+          const fenced = db.prepare(`UPDATE task_inbox_items SET status='fenced', superseded_by=?, receipt_id=?, responder_actor=?,
+            responder_kind=?, responded_at=? WHERE id=? AND status='open'`)
+            .run(newItemId, fenceReceiptId, fenceActor, 'agent', at, prior.id);
+          if (fenced.changes !== 1) throw Object.assign(bad(409, 'This offer is no longer open'), { code: 'offer_superseded' });
+          db.prepare(`INSERT INTO task_inbox_receipts(receipt_id, item_id, task_id, execution_id, offer_revision, status, choice_id,
+            response, actor, actor_kind, approval_digest, created_at) VALUES(?,?,?,?,?, 'fenced', NULL, NULL, ?, 'agent', NULL, ?)`)
+            .run(fenceReceiptId, prior.id, task.id, task.execution_id ?? null, prior.offer_revision ?? null, fenceActor, at);
+        }
+        db.prepare(`INSERT INTO task_inbox_items(id,task_id,kind,title,status,created_at,body,choices_json,offer_revision,offer_author,offer_audience,wait_item_id)
+          VALUES(?,?,?,?, 'open', ?,?,?,?,?,?,?)`)
           .run(newItemId, taskId, kind, storedTitle, at, storedBody,
             normalizedChoices ? JSON.stringify(normalizedChoices) : null,
-            offerRevision, offerAuthor, JSON.stringify(normalizedAudience));
+            offerRevision, offerAuthor, JSON.stringify(normalizedAudience), waitItemId);
         db.prepare(`UPDATE task_ledger SET status='waiting', execution_kind='resume', resume_item_id=?, context=NULL, claim_at=NULL,
           claim_expires=NULL, slot_held=0, next_at=0, updated_at=? WHERE id=?`)
           .run(newItemId, at, taskId);
@@ -2778,6 +2829,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
           status: 'open',
           offerRevision,
           supersededItemId: prior.id,
+          ...(recovering && { recoveredFrom: WITHDRAWN_OFFER }),
           ...(normalizedChoices && { choices: normalizedChoices }),
         };
         return key ? remember(key, taskId, 'supersede-offer', out, now) : out;
@@ -3518,6 +3570,18 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
 
     inboxItem(itemId) {
       return item.get(itemId);
+    },
+
+    // The offer the ledger stands behind for one Pi-side wait: given any item id of a wait's chain - the anchor a parked
+    // child sleeps on, or a replacement that inherited it - this is the newest row of that chain, which is the current
+    // offer. A withdrawn wait with no replacement resolves to itself, so a caller can never be handed an id a decision
+    // could not name. Store-only, like `supersedeOffer`: no route and no tool reads it.
+    inboxWaitOffer(itemId) {
+      const record = item.get(itemId);
+      if (!record) return undefined;
+      const anchor = record.wait_item_id ?? record.id;
+      return db.prepare(`SELECT * FROM task_inbox_items WHERE task_id=? AND (id=? OR wait_item_id=?)
+        ORDER BY rowid DESC LIMIT 1`).get(record.task_id, anchor, anchor) ?? record;
     },
 
     inboxReceipts(itemId) {

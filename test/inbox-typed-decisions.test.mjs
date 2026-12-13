@@ -65,6 +65,22 @@ function createAdmittedTask(store, {
   return { taskId: task.id, executionId, submissionId };
 }
 
+// A Task admitted in a ledger that already holds earlier work: claims are drained until this Task is the one claimed, so a
+// test that needs a second or third admitted Task does not depend on what is queued ahead of it.
+function admitAnotherTask(store, { owner = 'owner', agent = 'canary', scope = 'scope', key, now = T0 } = {}) {
+  const task = store.create({ owner, agent, scope, originTurnId: 'turn-origin', title: `Task ${key}`, input: 'Do it', now, key });
+  let claimed;
+  for (let step = 0; step < 16 && !claimed; step += 1) {
+    const candidate = store.claim(now + step);
+    if (candidate === undefined) break;
+    if (candidate.id === task.id) claimed = candidate;
+  }
+  assert.equal(claimed?.id, task.id, 'the new Task is the one claimed');
+  const submissionId = `submission-${key}`;
+  store.recordAdmission({ taskId: task.id, executionId: claimed.execution_id, submissionId, now });
+  return { taskId: task.id, executionId: claimed.execution_id, submissionId };
+}
+
 async function until(check, label, timeout = 15_000) {
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
@@ -267,7 +283,8 @@ test('immutable offerRevision binding and explicit supersession/withdrawal refus
     );
     assert.equal(store.inboxItem(parked.itemId).status, 'open');
 
-    // Supersede the open offer with a changed offer; old item is fenced and old revision is refused 409.
+    // Supersede the open offer with an updated one: a fresh immutable row, so the replaced offer keeps every field it was
+    // recorded with and the revision it carried is refused from then on.
     const replacement = store.supersedeOffer({
       scope: 'scope',
       taskId: first.taskId,
@@ -279,12 +296,27 @@ test('immutable offerRevision binding and explicit supersession/withdrawal refus
       key: 'sup-offer-1',
       now: T0 + 30,
     });
-    assert.notEqual(replacement.itemId, parked.itemId);
+    assert.notEqual(replacement.itemId, parked.itemId, 'a replacement is a fresh row, never a rewritten offer');
+    assert.equal(replacement.supersededItemId, parked.itemId);
     assert.notEqual(replacement.offerRevision, parked.offerRevision);
-    assert.equal(store.inboxItem(parked.itemId).status, 'fenced');
-    assert.equal(store.inboxItem(parked.itemId).superseded_by, replacement.itemId);
+    const replacedRow = store.inboxItem(parked.itemId);
+    assert.equal(replacedRow.status, 'fenced');
+    assert.equal(replacedRow.superseded_by, replacement.itemId);
+    assert.equal(replacedRow.title, 'Pick target', 'the replaced offer keeps its own words');
+    assert.equal(replacedRow.offer_revision, parked.offerRevision, 'and the revision it was made with');
+    assert.deepEqual(store.inboxReceipts(parked.itemId).map(row => row.status), ['fenced']);
+    const freshRow = store.inboxItem(replacement.itemId);
+    assert.equal(freshRow.status, 'open');
+    assert.equal(freshRow.title, 'Pick updated target');
+    assert.equal(freshRow.offer_revision, replacement.offerRevision);
+    // The wait never moved: the replacement is a new row that inherited the item the parked child sleeps on, and the
+    // ledger's resume anchor names the offer a decision currently resolves.
+    assert.equal(freshRow.wait_item_id, parked.itemId);
+    assert.equal(store.task(first.taskId).resume_item_id, replacement.itemId);
+    assert.equal(store.task(first.taskId).status, 'waiting');
 
-    // Responding to old itemId OR passing old offerRevision to new itemId is refused 409.
+    // A decision that names the replaced item is refused whatever it carries - the old revision, a decline, or the free
+    // text of a client that predates offers - because that row is fenced and nothing rewrites it.
     assert.throws(
       () => store.respond('scope', parked.itemId, undefined, T0 + 40, {
         choiceId: 'use_blue',
@@ -294,12 +326,29 @@ test('immutable offerRevision binding and explicit supersession/withdrawal refus
       err => err.statusCode === 409 && err.code === 'offer_superseded',
     );
     assert.throws(
-      () => store.respond('scope', replacement.itemId, undefined, T0 + 41, {
+      () => store.respond('scope', parked.itemId, null, T0 + 41, { decline: true, actor: 'owner' }),
+      err => err.statusCode === 409 && err.code === 'offer_superseded',
+    );
+    assert.throws(
+      () => store.respond('scope', parked.itemId, 'Ship the old plan', T0 + 42, { actor: 'owner' }),
+      err => err.statusCode === 409 && err.code === 'offer_superseded',
+    );
+    // The replacement's own revision is the only one that answers it.
+    assert.throws(
+      () => store.respond('scope', replacement.itemId, undefined, T0 + 43, {
         choiceId: 'opt_b',
         offerRevision: parked.offerRevision,
         actor: 'owner',
       }),
       err => err.statusCode === 409 && err.code === 'offer_revision_mismatch',
+    );
+    // A replaced (as opposed to withdrawn) offer is closed for good: it is not replaced a second time.
+    assert.throws(
+      () => store.supersedeOffer({
+        scope: 'scope', taskId: first.taskId, itemId: parked.itemId, kind: 'question',
+        title: 'Again', body: 'Again', choices: TWO_CHOICES, key: 'sup-offer-again', now: T0 + 44,
+      }),
+      err => err.statusCode === 409 && err.code === 'offer_superseded',
     );
 
     // Responding with the replacement's current offerRevision succeeds.
@@ -340,6 +389,239 @@ test('immutable offerRevision binding and explicit supersession/withdrawal refus
       }),
       err => err.statusCode === 409 && err.code === 'offer_superseded',
     );
+  } finally {
+    db.close();
+  }
+});
+
+test('a withdrawn wait keeps its anchor: fresh immutable replacements, stale replies refused, one resume on consent', () => {
+  const db = new DatabaseSync(':memory:');
+  const store = openTaskStore(db);
+  try {
+    const ctx = createAdmittedTask(store, { key: 'withdraw-recover', now: T0 + 400 });
+    const parked = store.park({
+      ...ctx, kind: 'question', title: 'Which target?', body: 'Pick.', choices: TWO_CHOICES, key: 'park-wr', now: T0 + 401,
+    });
+    const withdrawnRevision = parked.offerRevision;
+    const withdrawn = store.withdrawOffer({
+      scope: 'scope', itemId: parked.itemId, reason: 'Context changed', now: T0 + 402,
+    });
+    assert.equal(withdrawn.supersededBy, 'withdrawn');
+    // A withdrawal is not approval and not a decision: the Task still waits, nothing resumes, and no answer is invented.
+    const withDrawnTask = store.task(ctx.taskId);
+    assert.equal(withDrawnTask.status, 'waiting');
+    assert.equal(withDrawnTask.context, null);
+    assert.equal(withDrawnTask.resume_item_id, null);
+    assert.equal(store.claim(T0 + 403), undefined, 'a withdrawn wait is not claimable work');
+    assert.deepEqual(store.inboxReceipts(parked.itemId).map(row => row.status), ['fenced']);
+    assert.equal(store.inboxWaitOffer(parked.itemId).id, parked.itemId, 'a withdrawn wait with no replacement is itself');
+
+    const replacementArgs = {
+      scope: 'scope', taskId: ctx.taskId, itemId: parked.itemId, executionId: ctx.executionId,
+      submissionId: ctx.submissionId, kind: 'question', title: 'Which target now?',
+      body: 'Pick the current one.', choices: THREE_CHOICES, key: 'recover-1', now: T0 + 410,
+    };
+    const replacement = store.supersedeOffer(replacementArgs);
+    assert.equal(replacement.recoveredFrom, 'withdrawn');
+    assert.notEqual(replacement.offerRevision, withdrawnRevision);
+    // The replacement is a fresh row, and the wait it belongs to is the one the parked child sleeps on: it inherits that
+    // item as its anchor, while the ledger's resume anchor names the current offer.
+    assert.notEqual(replacement.itemId, parked.itemId, 'the replacement is a fresh row, not a rewritten offer');
+    assert.equal(replacement.supersededItemId, parked.itemId);
+    const freshOffer = store.inboxItem(replacement.itemId);
+    assert.equal(freshOffer.status, 'open');
+    assert.equal(freshOffer.title, 'Which target now?');
+    assert.equal(freshOffer.offer_revision, replacement.offerRevision);
+    assert.equal(freshOffer.wait_item_id, parked.itemId, 'the replacement inherits the wait the child is parked on');
+    const recoveredLedger = store.task(ctx.taskId);
+    assert.equal(recoveredLedger.status, 'waiting', 'issuing an offer is not a decision');
+    assert.equal(recoveredLedger.execution_kind, 'resume');
+    assert.equal(recoveredLedger.resume_item_id, replacement.itemId, 'the ledger names the current offer');
+    assert.equal(store.claim(T0 + 411), undefined, 'a replacement offers input; it does not resume the Task');
+
+    // The withdrawal is history: no field of that row was rewritten and the replacement added no receipt to it.
+    const withdrawnRow = store.inboxItem(parked.itemId);
+    assert.equal(withdrawnRow.status, 'fenced');
+    assert.equal(withdrawnRow.superseded_by, 'withdrawn');
+    assert.equal(withdrawnRow.receipt_id, withdrawn.receiptId);
+    assert.equal(withdrawnRow.title, 'Which target?');
+    assert.equal(withdrawnRow.offer_revision, withdrawnRevision);
+    assert.equal(withdrawnRow.responder_actor, 'canary', 'the withdrawal keeps the actor that retired it');
+    assert.equal(withdrawnRow.responder_kind, 'agent');
+    const receipts = store.inboxReceipts(parked.itemId);
+    assert.equal(receipts.length, 1);
+    assert.equal(receipts[0].receipt_id, withdrawn.receiptId);
+    assert.equal(receipts[0].status, 'fenced');
+    assert.equal(receipts[0].response, 'Context changed');
+    assert.equal(receipts[0].offer_revision, withdrawnRevision);
+
+    // A reply that names the withdrawn offer is stale whatever it carries - its revision, a decline, or the free text of a
+    // client that predates offers - and it changes nothing.
+    for (const [label, answer, opts] of [
+      ['the withdrawn revision', undefined, { choiceId: 'use_blue', offerRevision: withdrawnRevision, actor: 'owner' }],
+      ['a decline', null, { decline: true, actor: 'owner' }],
+      ['free text', 'Go with the old plan', { actor: 'owner' }],
+    ]) {
+      assert.throws(
+        () => store.respond('scope', parked.itemId, answer, T0 + 420, opts),
+        err => err.statusCode === 409 && err.code === 'offer_superseded',
+        label,
+      );
+    }
+    assert.equal(store.inboxItem(parked.itemId).status, 'fenced');
+    assert.equal(store.inboxItem(replacement.itemId).status, 'open');
+
+    // A replay of the replacement is its receipt: same item, same revision, nothing written.
+    assert.deepEqual(store.supersedeOffer({ ...replacementArgs, now: T0 + 421 }), replacement);
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM task_inbox_items WHERE task_id=?').get(ctx.taskId).c, 2);
+
+    // A second replacement (A -> B -> C) is another fresh row: one wait, one anchor inherited through the chain, one open
+    // item, and every replaced offer keeps its own immutable record.
+    const secondArgs = {
+      ...replacementArgs, itemId: replacement.itemId, title: 'Which target, finally?', key: 'recover-2', now: T0 + 422,
+    };
+    const second = store.supersedeOffer(secondArgs);
+    assert.notEqual(second.itemId, replacement.itemId);
+    assert.equal(store.inboxItem(second.itemId).wait_item_id, parked.itemId, 'the whole chain is one wait');
+    assert.equal(store.inboxItem(replacement.itemId).status, 'fenced');
+    assert.equal(store.inboxItem(replacement.itemId).superseded_by, second.itemId);
+    assert.deepEqual(store.inboxReceipts(replacement.itemId).map(row => row.status), ['fenced']);
+    assert.equal(store.task(ctx.taskId).resume_item_id, second.itemId);
+    // The ledger's own translation of that one wait: every id in the chain resolves to the offer it stands behind, which is
+    // what a delivery records and what Pi's park marker is read as.
+    assert.equal(store.inboxWaitOffer(parked.itemId).id, second.itemId);
+    assert.equal(store.inboxWaitOffer(replacement.itemId).id, second.itemId);
+    assert.equal(store.inboxWaitOffer(second.itemId).id, second.itemId);
+    // Neither earlier offer answers the current one: B's revision is stale on C, and B's row is closed.
+    assert.throws(
+      () => store.respond('scope', second.itemId, undefined, T0 + 423, {
+        choiceId: 'opt_b', offerRevision: replacement.offerRevision, actor: 'owner',
+      }),
+      err => err.statusCode === 409 && err.code === 'offer_revision_mismatch',
+    );
+    assert.throws(
+      () => store.respond('scope', replacement.itemId, 'Approved B', T0 + 424, {
+        choiceId: 'opt_b', offerRevision: replacement.offerRevision, actor: 'owner',
+      }),
+      err => err.statusCode === 409 && err.code === 'offer_superseded',
+    );
+    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM task_inbox_items WHERE task_id=? AND status='open'").get(ctx.taskId).c, 1);
+
+    // Consent is the owner's answer to the current offer, and it resumes the same execution exactly once.
+    const accepted = store.respond('scope', second.itemId, 'Approved C', T0 + 430, {
+      choiceId: 'opt_c', offerRevision: second.offerRevision, actor: 'owner', actorKind: 'human',
+    });
+    assert.equal(accepted.status, 'answered');
+    assert.equal(accepted.choiceId, 'opt_c');
+    const claimed = store.claim(T0 + 431);
+    assert.equal(claimed.id, ctx.taskId);
+    assert.equal(claimed.execution_id, ctx.executionId);
+    assert.equal(claimed.execution_kind, 'resume');
+    assert.equal(claimed.resume_item_id, second.itemId, 'the resume delivers to the offer that was answered');
+    assert.equal(store.claim(T0 + 432), undefined, 'one answer is one resume');
+    // The delivery is receipted against the offer the ledger stood behind; the offers it replaced were never delivered.
+    assert.equal(store.recordAdmission({
+      taskId: ctx.taskId, executionId: ctx.executionId, submissionId: 'sub-wr-resume', itemId: second.itemId, now: T0 + 433,
+    }), true);
+    assert.equal(store.inboxItem(second.itemId).delivered_at !== null, true);
+    assert.equal(store.inboxItem(replacement.itemId).delivered_at, null);
+    assert.equal(store.inboxItem(parked.itemId).delivered_at, null);
+
+    // Scope and identity are the ledger's: a foreign or missing scope, or another execution, cannot replace anything.
+    const other = admitAnotherTask(store, { key: 'withdraw-cancel', now: T0 + 500 });
+    const otherParked = store.park({
+      ...other, kind: 'report', title: 'Cancel me', body: 'A report.', choices: TWO_CHOICES, key: 'park-cancel', now: T0 + 501,
+    });
+    store.withdrawOffer({ scope: 'scope', itemId: otherParked.itemId, reason: 'Superseded by hand', now: T0 + 502 });
+    const otherArgs = {
+      scope: 'scope', taskId: other.taskId, itemId: otherParked.itemId, executionId: other.executionId,
+      submissionId: other.submissionId, kind: 'report', title: 'Cancel me, again', body: 'A report.', choices: TWO_CHOICES,
+      key: 'recover-cancel', now: T0 + 510,
+    };
+    assert.throws(() => store.supersedeOffer({ ...otherArgs, scope: 'other-scope' }), err => err.statusCode === 404);
+    assert.throws(() => store.supersedeOffer({ ...otherArgs, scope: undefined }), err => err.statusCode === 404);
+    assert.throws(
+      () => store.supersedeOffer({ ...otherArgs, executionId: 'f'.repeat(32) }),
+      err => err.statusCode === 409,
+    );
+    assert.equal(store.inboxItem(otherParked.itemId).status, 'fenced', 'a refused replacement leaves the withdrawal alone');
+
+    // Cancellation is the owner's decision, and a cancelled Task is not reopened by a replacement.
+    store.cancel('scope', other.taskId, T0 + 520);
+    assert.throws(
+      () => store.supersedeOffer({ ...otherArgs, now: T0 + 521 }),
+      err => err.statusCode === 409,
+    );
+    assert.equal(store.inboxItem(otherParked.itemId).status, 'fenced');
+    assert.equal(store.inboxReceipts(otherParked.itemId).length, 1);
+    assert.equal(store.task(other.taskId).status, 'cancelled');
+  } finally {
+    db.close();
+  }
+});
+
+test('a choice-less offer keeps free-text decisions optional in revision, and a supplied revision must match', () => {
+  const db = new DatabaseSync(':memory:');
+  const store = openTaskStore(db);
+  try {
+    const ctx = createAdmittedTask(store, { key: 'free-text', now: T0 + 600 });
+    const parked = store.park({
+      ...ctx, kind: 'report', title: 'Review this', body: 'A report.', key: 'park-free', now: T0 + 601,
+    });
+    assert.equal(parked.choices, undefined);
+    assert.match(parked.offerRevision, /^[0-9a-f]{64}$/);
+    // The revision is optional for a free-text decision: a client that predates offers still answers.
+    const answered = store.respond('scope', parked.itemId, 'Looks right', T0 + 602, { actor: 'owner', actorKind: 'human' });
+    assert.equal(answered.status, 'answered');
+    assert.equal(store.inboxReceipts(parked.itemId)[0].offer_revision, parked.offerRevision);
+
+    const second = admitAnotherTask(store, { key: 'free-text-2', now: T0 + 610 });
+    const secondParked = store.park({
+      ...second, kind: 'report', title: 'Review that', body: 'Another report.', key: 'park-free-2', now: T0 + 611,
+    });
+    // A supplied revision is still binding on any offer, choice-less included.
+    assert.throws(
+      () => store.respond('scope', secondParked.itemId, 'Looks right', T0 + 612, {
+        actor: 'owner', actorKind: 'human', offerRevision: '0'.repeat(64),
+      }),
+      err => err.statusCode === 409 && err.code === 'offer_revision_mismatch',
+    );
+    assert.equal(store.inboxItem(secondParked.itemId).status, 'open');
+    const matched = store.respond('scope', secondParked.itemId, 'Looks right', T0 + 613, {
+      actor: 'owner', actorKind: 'human', offerRevision: secondParked.offerRevision,
+    });
+    assert.equal(matched.status, 'answered');
+    assert.equal(matched.offerRevision, secondParked.offerRevision);
+
+    // The optional revision is safe only because a replaced offer is a closed row: a revision-less answer has no digest to
+    // disagree with, so the row itself is what refuses it. A client that predates offers answering the offer it was shown,
+    // after a replacement, is refused - not silently applied to the newer one.
+    const third = admitAnotherTask(store, { key: 'free-text-3', now: T0 + 620 });
+    const originalOffer = store.park({
+      ...third, kind: 'report', title: 'Review the first draft', body: 'A first report.', key: 'park-free-orig', now: T0 + 621,
+    });
+    const changedOffer = store.supersedeOffer({
+      scope: 'scope', taskId: third.taskId, itemId: originalOffer.itemId, kind: 'report',
+      title: 'Review the second draft', body: 'A second report.', key: 'supersede-free', now: T0 + 622,
+    });
+    assert.notEqual(changedOffer.itemId, originalOffer.itemId);
+    assert.equal(store.inboxItem(changedOffer.itemId).wait_item_id, originalOffer.itemId);
+    assert.throws(
+      () => store.respond('scope', originalOffer.itemId, 'The first draft is fine', T0 + 623, { actor: 'owner', actorKind: 'human' }),
+      err => err.statusCode === 409 && err.code === 'offer_superseded',
+      'a revision-less answer to the replaced free-text offer is refused',
+    );
+    assert.throws(
+      () => store.respond('scope', originalOffer.itemId, null, T0 + 624, { decline: true, actor: 'owner', actorKind: 'human' }),
+      err => err.statusCode === 409 && err.code === 'offer_superseded',
+      'and so is a revision-less decline',
+    );
+    assert.equal(store.inboxItem(changedOffer.itemId).status, 'open');
+    const changed = store.respond('scope', changedOffer.itemId, 'The second draft is better', T0 + 625, {
+      actor: 'owner', actorKind: 'human',
+    });
+    assert.equal(changed.status, 'answered');
+    assert.equal(changed.offerRevision, changedOffer.offerRevision);
   } finally {
     db.close();
   }
