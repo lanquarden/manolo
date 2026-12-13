@@ -1,0 +1,1125 @@
+import { createHash } from 'node:crypto';
+import { REVIEW_VERDICTS, REVIEW_VERDICT_UNSTATED } from './task-store.mjs';
+import { isSafeBranch } from './work-blueprints.mjs';
+
+export { REVIEW_VERDICTS, REVIEW_VERDICT_UNSTATED };
+
+// Pure declarative plan validator, Board batch compiler, and deterministic outcome gates (#95).
+//
+// Nothing in this module touches SQLite, the worker scheduler, or the network, and nothing grants
+// merge, deploy, or execution authority. Validation runs before any write so an invalid,
+// oversized, cyclic, unpinned, or unauthorized plan produces zero Board tasks.
+
+export const PLAN_VERSION = 1;
+export const MAX_PLAN_TASKS = 100;
+export const MAX_PLAN_NEEDS = 20;
+export const MAX_PLAN_ASSIGNMENT = 4000;
+export const MAX_PLAN_IDEMPOTENCY_KEY = 128;
+
+export const PLAN_ASSIGNMENT_SCHEMA_NAME = 'manolo.assignment';
+export const PLAN_ASSIGNMENT_SCHEMA_VERSION = 1;
+
+export const ALLOWED_INPUT_BINDINGS = Object.freeze(['reviewOf']);
+export const DEFAULT_ACCEPTED_VERDICTS = Object.freeze(['go', 'go_with_nits']);
+
+const PLAN_KEY_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/;
+const PLAN_BOARD_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+const CHANNEL_PATTERN = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
+const BLUEPRINT_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
+const PROFILE_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
+const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
+const ACTOR_PATTERN = /^[a-z][a-z0-9_-]{0,31}:[a-z][a-z0-9_-]{0,31}:[a-z][a-z0-9_-]{0,63}(?:\+[a-z][a-z0-9_-]{0,31})?$/;
+const SHA256_PATTERN = /^[0-9a-f]{64}$/;
+const COMMIT_PATTERN = /^[0-9a-f]{40,64}$/;
+const INPUT_HANDOFF_REF = /^([a-z][a-z0-9_-]{0,63})\.handoff$/;
+const REQUIRES_VERDICT_KEY = /^([a-z][a-z0-9_-]{0,63})\.verdict$/;
+const THINKING_LEVELS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+
+// Reject private paths, planted secrets, control characters, and bidi overrides from reaching
+// Board payloads or bindings.
+const UNSAFE_VALUE = /PRIVATE-|\/home\/|(?:^|\/)\.\.(?:\/|$)|(?:^|[^A-Za-z0-9])sk-[A-Za-z0-9]|Bearer\s|[\u0000-\u0008\u000b-\u001f\u007f-\u009f]|\p{Bidi_Control}/u;
+const STORABLE_UNSAFE = /[\u0000\ud800-\udfff]/;
+
+const PLAN_TOP_FIELDS = new Set(['version', 'board', 'channel', 'idempotencyKey', 'agent', 'actor', 'tasks']);
+const PLAN_TASK_FIELDS = new Set([
+  'key',
+  'blueprint',
+  'catalogRevision',
+  'blueprintRevision',
+  'assignment',
+  'for',
+  'actor',
+  'needs',
+  'inputs',
+  'requires',
+  'labels',
+]);
+const DONE_STATES = new Set(['done', 'completed']);
+const FAILED_STATES = new Set(['failed']);
+const CANCELLED_STATES = new Set(['cancelled', 'canceled']);
+
+const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const isPlainObject = value => {
+  if (!isObject(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+};
+
+const freeze = value => {
+  if (Array.isArray(value)) return Object.freeze(value.map(freeze));
+  if (isObject(value)) {
+    return Object.freeze(Object.fromEntries(Object.entries(value).map(([k, v]) => [k, freeze(v)])));
+  }
+  return value;
+};
+
+export function canonical(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'undefined';
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  const keys = Object.keys(value).filter(k => value[k] !== undefined).sort();
+  return `{${keys.map(k => `${JSON.stringify(k)}:${canonical(value[k])}`).join(',')}}`;
+}
+
+export function digestOf(value) {
+  return createHash('sha256').update(canonical(value), 'utf8').digest('hex');
+}
+
+function sha256Text(text) {
+  return createHash('sha256').update(String(text), 'utf8').digest('hex');
+}
+
+const refuse = (code, facts = {}) => freeze({ ok: false, code, ...facts });
+
+function cleanSafeText(value, max, { allowSlash = true } = {}) {
+  if (typeof value !== 'string' || !value.isWellFormed() || STORABLE_UNSAFE.test(value)) return null;
+  const normalized = value.replace(/\r\n?/g, '\n').trim();
+  if (!normalized || normalized.length > max || UNSAFE_VALUE.test(normalized)) return null;
+  if (!allowSlash && (normalized.includes('..') || normalized.includes('//') || normalized.startsWith('/') || normalized.endsWith('/'))) {
+    return null;
+  }
+  return normalized;
+}
+
+function isValidChannel(value) {
+  if (typeof value !== 'string' || value.length < 1 || value.length > 128) return false;
+  if (value.startsWith('/') || value.endsWith('/') || value.includes('//') || value.includes('..')) return false;
+  return CHANNEL_PATTERN.test(value) && !UNSAFE_VALUE.test(value);
+}
+
+function isValidBoard(value) {
+  if (typeof value !== 'string' || value.length < 1 || value.length > 128) return false;
+  if (value.startsWith('/') || value.endsWith('/') || value.includes('//') || value.includes('..')) return false;
+  return PLAN_BOARD_PATTERN.test(value) && !UNSAFE_VALUE.test(value);
+}
+
+function mapLookup(collection, key) {
+  if (!collection || typeof key !== 'string') return undefined;
+  if (collection instanceof Map) return collection.get(key);
+  if (isObject(collection) && Object.hasOwn(collection, key)) return collection[key];
+  return undefined;
+}
+
+function catalogEntries(catalog) {
+  const blueprints = catalog?.blueprints;
+  const profiles = catalog?.profiles;
+  if (!blueprints || (!(blueprints instanceof Map) && !isObject(blueprints))) return null;
+  return { blueprints, profiles };
+}
+
+function resolveProfileSpec(recipe, profiles) {
+  if (isObject(recipe.profile)) {
+    return recipe.profile;
+  }
+  if (typeof recipe.profile === 'string') {
+    const lookedUp = mapLookup(profiles, recipe.profile);
+    if (!isObject(lookedUp)) return null;
+    return { id: lookedUp.id ?? recipe.profile, ...lookedUp };
+  }
+  return null;
+}
+
+function computeCatalogRevision(id, recipe) {
+  if (typeof recipe.catalogRevision === 'string' && SHA256_PATTERN.test(recipe.catalogRevision)) {
+    return recipe.catalogRevision;
+  }
+  if (typeof recipe.revision === 'string' && SHA256_PATTERN.test(recipe.revision)) {
+    return recipe.revision;
+  }
+  return digestOf({
+    id,
+    description: recipe.description ?? '',
+    instructions: recipe.instructions ?? '',
+    tools: recipe.tools ?? null,
+    repository: recipe.repository ?? null,
+    workspace: recipe.workspace ?? null,
+    profile: typeof recipe.profile === 'string' ? recipe.profile : recipe.profile?.id ?? null,
+  });
+}
+
+function computeResolvedRevision(id, catalogRevision, profile) {
+  return digestOf({
+    id,
+    catalogRevision,
+    profile: {
+      id: profile.id,
+      description: profile.description ?? '',
+      provider: profile.provider ?? null,
+      model: profile.model,
+      thinkingLevel: profile.thinkingLevel ?? null,
+    },
+  });
+}
+
+/**
+ * Resolves and pins a Blueprint against a trusted catalog (#98 revisions).
+ * Rejects unknown blueprints, unavailable profiles, credential-shaped model IDs,
+ * and requested revision mismatches without substituting anything.
+ */
+export function resolveCatalogPin(catalog, {
+  blueprint,
+  catalogRevision,
+  blueprintRevision,
+  agent,
+  actor,
+  identities,
+} = {}) {
+  if (typeof blueprint !== 'string' || !BLUEPRINT_PATTERN.test(blueprint) || UNSAFE_VALUE.test(blueprint)) {
+    return refuse('invalid_blueprint', { blueprint: typeof blueprint === 'string' ? blueprint.slice(0, 32) : null });
+  }
+  const parsed = catalogEntries(catalog);
+  if (!parsed) return refuse('catalog_missing');
+  const recipe = mapLookup(parsed.blueprints, blueprint);
+  if (!isObject(recipe)) return refuse('unknown_blueprint', { blueprint });
+
+  const observedCatalogRevision = computeCatalogRevision(blueprint, recipe);
+  const requestedCatalogRevision = catalogRevision ?? blueprintRevision;
+  if (requestedCatalogRevision !== undefined) {
+    if (typeof requestedCatalogRevision !== 'string' || !SHA256_PATTERN.test(requestedCatalogRevision)) {
+      return refuse('invalid_blueprint_revision', { blueprint });
+    }
+    if (requestedCatalogRevision !== observedCatalogRevision) {
+      return refuse('blueprint_revision_mismatch', {
+        blueprint,
+        requested: requestedCatalogRevision,
+        observed: observedCatalogRevision,
+      });
+    }
+  }
+
+  const profileSpec = resolveProfileSpec(recipe, parsed.profiles);
+  if (!isObject(profileSpec)) {
+    return refuse('profile_unavailable', { blueprint, profile: typeof recipe.profile === 'string' ? recipe.profile : 'invalid' });
+  }
+  const profileId = profileSpec.id ?? (typeof recipe.profile === 'string' ? recipe.profile : undefined);
+  if (typeof profileId !== 'string' || !PROFILE_PATTERN.test(profileId) || UNSAFE_VALUE.test(profileId)) {
+    return refuse('profile_unavailable', { blueprint, profile: 'invalid' });
+  }
+  const model = profileSpec.model;
+  if (typeof model !== 'string' || !MODEL_PATTERN.test(model) || UNSAFE_VALUE.test(model)
+      || model.includes('..') || model.includes('//') || model.startsWith('/') || model.endsWith('/')) {
+    return refuse('invalid_model', { blueprint, profile: profileId });
+  }
+  const thinkingLevel = profileSpec.thinkingLevel;
+  if (thinkingLevel !== undefined && (typeof thinkingLevel !== 'string' || !THINKING_LEVELS.has(thinkingLevel))) {
+    return refuse('invalid_thinking_level', { blueprint, profile: profileId });
+  }
+
+  const resolvedRevision = computeResolvedRevision(blueprint, observedCatalogRevision, {
+    id: profileId,
+    description: profileSpec.description ?? '',
+    provider: profileSpec.provider,
+    model,
+    thinkingLevel,
+  });
+
+  if (identities !== undefined) {
+    const agents = identities?.agents;
+    const actors = identities?.actors;
+    if (!Array.isArray(agents) || !Array.isArray(actors)) return refuse('identity_allowlist_missing');
+    if (agent !== undefined && !agents.includes(agent)) return refuse('agent_not_trusted');
+    if (actor !== undefined && !actors.includes(actor)) return refuse('actor_not_trusted');
+  }
+  if (agent !== undefined && (typeof agent !== 'string' || !ACTOR_PATTERN.test(agent) || UNSAFE_VALUE.test(agent))) {
+    return refuse('invalid_agent');
+  }
+  if (actor !== undefined) {
+    if (typeof actor !== 'string' || !ACTOR_PATTERN.test(actor) || UNSAFE_VALUE.test(actor)) {
+      return refuse('invalid_actor');
+    }
+    if (agent !== undefined && actor !== agent && !actor.startsWith(`${agent}+`)) {
+      return refuse('actor_agent_mismatch');
+    }
+  }
+
+  const modelPin = {
+    profile: profileId,
+    model,
+    ...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
+  };
+  const assignmentPin = agent !== undefined && actor !== undefined
+    ? {
+        version: PLAN_ASSIGNMENT_SCHEMA_VERSION,
+        agent,
+        actor,
+        assignment: { blueprint, catalogRevision: observedCatalogRevision, revision: resolvedRevision },
+        model: modelPin,
+      }
+    : null;
+
+  return freeze({
+    ok: true,
+    pin: {
+      blueprint,
+      catalogRevision: observedCatalogRevision,
+      revision: resolvedRevision,
+      model: modelPin,
+      ...(assignmentPin ? { assignmentBlock: assignmentPin, digest: digestOf(assignmentPin) } : {}),
+    },
+  });
+}
+
+function checkAuthorization(plan, options) {
+  if (!isObject(options) || !catalogEntries(options.catalog)) {
+    return refuse('catalog_missing');
+  }
+  if (!isPlainObject(options.access)) {
+    return refuse('board_access_missing', { statusCode: 403 });
+  }
+  if (options.access.authorized !== true || options.access.canPost === false || options.access.canLabel === false) {
+    return refuse('board_access_denied', { statusCode: 403 });
+  }
+  if (options.access.board !== undefined && options.access.board !== plan.board) {
+    return refuse('board_access_mismatch', { statusCode: 403 });
+  }
+  if (options.access.principal !== undefined && options.identities?.agents) {
+    const allowedAgents = Array.isArray(options.identities.agents) ? options.identities.agents : [];
+    if (!allowedAgents.includes(options.access.principal)) {
+      return refuse('principal_not_trusted', { statusCode: 403 });
+    }
+  }
+  if (!isPlainObject(options.consent)) {
+    return refuse('plan_consent_missing', { statusCode: 403 });
+  }
+  if (options.consent.granted !== true) {
+    return refuse('plan_consent_denied', { statusCode: 403 });
+  }
+  if (options.consent.board !== undefined && options.consent.board !== plan.board) {
+    return refuse('plan_consent_mismatch', { statusCode: 403 });
+  }
+  return { ok: true };
+}
+
+function validatePolicy(policy) {
+  if (policy === undefined) return { ok: true, maxTasks: MAX_PLAN_TASKS, maxNeedsPerTask: MAX_PLAN_NEEDS };
+  if (!isPlainObject(policy)) return refuse('invalid_policy');
+  let maxTasks = MAX_PLAN_TASKS;
+  if (policy.maxTasks !== undefined) {
+    if (!Number.isSafeInteger(policy.maxTasks) || policy.maxTasks < 1 || policy.maxTasks > MAX_PLAN_TASKS) {
+      return refuse('invalid_policy', { field: 'maxTasks' });
+    }
+    maxTasks = policy.maxTasks;
+  }
+  let maxNeedsPerTask = MAX_PLAN_NEEDS;
+  if (policy.maxNeedsPerTask !== undefined) {
+    if (!Number.isSafeInteger(policy.maxNeedsPerTask) || policy.maxNeedsPerTask < 1 || policy.maxNeedsPerTask > MAX_PLAN_NEEDS) {
+      return refuse('invalid_policy', { field: 'maxNeedsPerTask' });
+    }
+    maxNeedsPerTask = policy.maxNeedsPerTask;
+  }
+  let allowedBlueprints = null;
+  if (policy.allowedBlueprints !== undefined) {
+    if (!Array.isArray(policy.allowedBlueprints) && !(policy.allowedBlueprints instanceof Set)) {
+      return refuse('invalid_policy', { field: 'allowedBlueprints' });
+    }
+    allowedBlueprints = new Set(policy.allowedBlueprints);
+  }
+  return { ok: true, maxTasks, maxNeedsPerTask, allowedBlueprints };
+}
+
+function validateLabels(rawLabels, key) {
+  if (rawLabels === undefined) return { ok: true, labels: {} };
+  if (!isPlainObject(rawLabels)) return refuse('invalid_labels', { key });
+  const labels = {};
+  for (const [labelKey, labelValue] of Object.entries(rawLabels)) {
+    if (labelKey.startsWith('board.')) return refuse('reserved_label', { key, label: labelKey });
+    if (typeof labelKey !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(labelKey) || UNSAFE_VALUE.test(labelKey)) {
+      return refuse('invalid_labels', { key, label: labelKey });
+    }
+    if (typeof labelValue !== 'string' || labelValue.length < 1 || labelValue.length > 128
+        || STORABLE_UNSAFE.test(labelValue) || UNSAFE_VALUE.test(labelValue)) {
+      return refuse('invalid_labels', { key, label: labelKey });
+    }
+    labels[labelKey] = labelValue;
+  }
+  return { ok: true, labels };
+}
+
+function topologicalOrder(tasks) {
+  const keys = tasks.map(t => t.key);
+  const inDegree = new Map(keys.map(k => [k, 0]));
+  const dependents = new Map(keys.map(k => [k, []]));
+  for (const task of tasks) {
+    for (const dep of task.needs) {
+      inDegree.set(task.key, inDegree.get(task.key) + 1);
+      dependents.get(dep).push(task.key);
+    }
+  }
+  const queue = keys.filter(k => inDegree.get(k) === 0);
+  const order = [];
+  while (queue.length > 0) {
+    const current = queue.shift();
+    order.push(current);
+    for (const next of dependents.get(current)) {
+      const remaining = inDegree.get(next) - 1;
+      inDegree.set(next, remaining);
+      if (remaining === 0) queue.push(next);
+    }
+  }
+  if (order.length !== keys.length) {
+    const cycleKeys = keys.filter(k => inDegree.get(k) > 0);
+    return { ok: false, cycleKeys };
+  }
+  return { ok: true, order };
+}
+
+/**
+ * Validates a full Manolo declarative plan before any Board write.
+ * Enforces size bounds (MAX_PLAN_TASKS = 100), board/key/blueprint/assignment validation,
+ * #98 catalog revision pinning, same-Board cycle-free needs[], typed inputs allowlist,
+ * closed requires conditions, and board access + consent.
+ */
+export function validatePlanDeclaration(plan, options = {}) {
+  if (!isPlainObject(plan)) return refuse('invalid_plan');
+  for (const field of Object.keys(plan)) {
+    if (!PLAN_TOP_FIELDS.has(field)) return refuse('unknown_plan_field', { field });
+  }
+  if (plan.version !== undefined && plan.version !== PLAN_VERSION) {
+    return refuse('unsupported_plan_version', { version: plan.version });
+  }
+  if (!isValidBoard(plan.board)) {
+    return refuse('invalid_board');
+  }
+
+  const channel = plan.channel ?? options.channel ?? plan.board;
+  if (!isValidChannel(channel)) {
+    return refuse('invalid_channel');
+  }
+
+  if (typeof plan.idempotencyKey !== 'string' || plan.idempotencyKey.length < 1
+      || plan.idempotencyKey.length > MAX_PLAN_IDEMPOTENCY_KEY
+      || /\s/.test(plan.idempotencyKey)
+      || STORABLE_UNSAFE.test(plan.idempotencyKey)
+      || UNSAFE_VALUE.test(plan.idempotencyKey)) {
+    return refuse('invalid_idempotency_key');
+  }
+
+  const auth = checkAuthorization(plan, options);
+  if (!auth.ok) return auth;
+
+  const policy = validatePolicy(options.policy);
+  if (!policy.ok) return policy;
+
+  if (!Array.isArray(plan.tasks) || plan.tasks.length < 1) {
+    return refuse('empty_plan_tasks');
+  }
+  if (plan.tasks.length > MAX_PLAN_TASKS || plan.tasks.length > policy.maxTasks) {
+    const max = Math.min(MAX_PLAN_TASKS, policy.maxTasks);
+    return refuse('plan_too_large', { count: plan.tasks.length, max });
+  }
+  if (options.consent.maxTasks !== undefined) {
+    if (!Number.isSafeInteger(options.consent.maxTasks) || options.consent.maxTasks < 1) {
+      return refuse('invalid_consent_bound');
+    }
+    if (plan.tasks.length > options.consent.maxTasks) {
+      return refuse('plan_consent_bound_exceeded', { count: plan.tasks.length, max: options.consent.maxTasks });
+    }
+  }
+
+  const seenKeys = new Set();
+  const rawByKey = new Map();
+  for (let index = 0; index < plan.tasks.length; index += 1) {
+    const raw = plan.tasks[index];
+    if (!isPlainObject(raw)) return refuse('invalid_task_entry', { index });
+    for (const field of Object.keys(raw)) {
+      if (!PLAN_TASK_FIELDS.has(field)) return refuse('unknown_task_field', { index, field });
+    }
+    if (typeof raw.key !== 'string' || !PLAN_KEY_PATTERN.test(raw.key) || UNSAFE_VALUE.test(raw.key)) {
+      return refuse('invalid_task_key', { index });
+    }
+    if (seenKeys.has(raw.key)) {
+      return refuse('duplicate_task_key', { key: raw.key });
+    }
+    seenKeys.add(raw.key);
+    rawByKey.set(raw.key, raw);
+  }
+
+  const normalizedTasks = [];
+  const pins = {};
+
+  for (const raw of plan.tasks) {
+    const key = raw.key;
+    if (policy.allowedBlueprints && !policy.allowedBlueprints.has(raw.blueprint)) {
+      return refuse('blueprint_not_allowed', { key, blueprint: raw.blueprint });
+    }
+
+    const agent = plan.agent ?? options.agent ?? options.access.principal;
+    const actor = raw.for ?? raw.actor ?? plan.actor ?? options.actor;
+    const pinned = resolveCatalogPin(options.catalog, {
+      blueprint: raw.blueprint,
+      catalogRevision: raw.catalogRevision,
+      blueprintRevision: raw.blueprintRevision,
+      ...(agent !== undefined ? { agent } : {}),
+      ...(actor !== undefined ? { actor } : {}),
+      ...(options.identities !== undefined ? { identities: options.identities } : {}),
+    });
+    if (!pinned.ok) return refuse(pinned.code, { key, ...pinned });
+
+    const assignment = cleanSafeText(raw.assignment, MAX_PLAN_ASSIGNMENT);
+    if (assignment === null) {
+      return refuse('invalid_assignment', { key });
+    }
+
+    const labelCheck = validateLabels(raw.labels, key);
+    if (!labelCheck.ok) return labelCheck;
+
+    const needsRaw = raw.needs ?? [];
+    if (!Array.isArray(needsRaw)) return refuse('invalid_needs', { key });
+    if (needsRaw.length > policy.maxNeedsPerTask) {
+      return refuse('too_many_dependencies', { key, count: needsRaw.length, max: policy.maxNeedsPerTask });
+    }
+    const needSet = new Set();
+    const needs = [];
+    for (const dep of needsRaw) {
+      if (typeof dep !== 'string' || !PLAN_KEY_PATTERN.test(dep)) {
+        return refuse('invalid_dependency_reference', { key });
+      }
+      if (dep === key) return refuse('self_dependency', { key });
+      if (!seenKeys.has(dep)) return refuse('unknown_dependency', { key, dependency: dep });
+      if (needSet.has(dep)) return refuse('duplicate_dependency', { key, dependency: dep });
+      needSet.add(dep);
+      needs.push(dep);
+    }
+
+    // Inputs allowlist: only `reviewOf: "<key>.handoff"` where `<key>` is in `needs`.
+    const inputs = {};
+    if (raw.inputs !== undefined) {
+      if (!isPlainObject(raw.inputs)) return refuse('invalid_inputs', { key });
+      for (const [inputKey, inputValue] of Object.entries(raw.inputs)) {
+        if (!ALLOWED_INPUT_BINDINGS.includes(inputKey)) {
+          return refuse('unknown_input_binding', { key, binding: inputKey });
+        }
+        if (typeof inputValue !== 'string' || UNSAFE_VALUE.test(inputValue) || inputValue.includes('/') || inputValue.includes('\\')) {
+          return refuse('invalid_input_binding', { key, binding: inputKey });
+        }
+        const match = INPUT_HANDOFF_REF.exec(inputValue);
+        if (!match) {
+          return refuse('invalid_input_binding', { key, binding: inputKey });
+        }
+        const sourceKey = match[1];
+        if (sourceKey === key) return refuse('self_dependency', { key });
+        if (!needSet.has(sourceKey)) {
+          return refuse('input_not_in_needs', { key, binding: inputKey, sourceKey });
+        }
+        inputs[inputKey] = `${sourceKey}.handoff`;
+      }
+    }
+
+    // Requires allowlist: only `<depKey>.verdict` against closed REVIEW_VERDICTS (never `unstated`).
+    const requires = {};
+    if (raw.requires !== undefined) {
+      if (!isPlainObject(raw.requires)) return refuse('invalid_requires', { key });
+      for (const [reqKey, reqValue] of Object.entries(raw.requires)) {
+        const match = REQUIRES_VERDICT_KEY.exec(reqKey);
+        if (!match) {
+          return refuse('unknown_requires_key', { key, condition: reqKey });
+        }
+        const depKey = match[1];
+        if (!needSet.has(depKey)) {
+          return refuse('requires_not_in_needs', { key, condition: reqKey, dependency: depKey });
+        }
+        if (!Array.isArray(reqValue) || reqValue.length === 0) {
+          return refuse('invalid_requires_value', { key, condition: reqKey });
+        }
+        const allowedSet = new Set();
+        for (const candidate of reqValue) {
+          if (typeof candidate !== 'string' || !REVIEW_VERDICTS.includes(candidate)) {
+            return refuse('invalid_requires_value', { key, condition: reqKey });
+          }
+          allowedSet.add(candidate);
+        }
+        requires[reqKey] = [...allowedSet].sort();
+      }
+    }
+
+    pins[key] = pinned.pin;
+    normalizedTasks.push({
+      key,
+      blueprint: pinned.pin.blueprint,
+      catalogRevision: pinned.pin.catalogRevision,
+      blueprintRevision: pinned.pin.revision,
+      model: pinned.pin.model,
+      assignment,
+      ...(actor !== undefined ? { for: actor } : {}),
+      labels: labelCheck.labels,
+      needs,
+      inputs,
+      requires,
+    });
+  }
+
+  const topo = topologicalOrder(normalizedTasks);
+  if (!topo.ok) {
+    return refuse('dependency_cycle', { cycleKeys: topo.cycleKeys });
+  }
+
+  return freeze({
+    ok: true,
+    version: PLAN_VERSION,
+    board: plan.board,
+    channel,
+    idempotencyKey: plan.idempotencyKey,
+    order: topo.order,
+    plan: {
+      version: PLAN_VERSION,
+      board: plan.board,
+      channel,
+      idempotencyKey: plan.idempotencyKey,
+      tasks: normalizedTasks,
+    },
+    pins,
+  });
+}
+
+function formatAssignmentBlock(assignmentBlock) {
+  return `\`\`\`json#${PLAN_ASSIGNMENT_SCHEMA_NAME}@${PLAN_ASSIGNMENT_SCHEMA_VERSION}\n${JSON.stringify(assignmentBlock)}\n\`\`\``;
+}
+
+/**
+ * Compiles a validated plan declaration into ONE atomic `@vercel/board` `POST /tasks/batch` payload
+ * with per-entry `needs`, pinned `#98` assignment metadata, deterministic `batchId`, and a
+ * canonical `payloadDigest` so identical retries replay idempotently and mutated payloads under the
+ * same key are refused before any write.
+ */
+export function compilePlanBatch(plan, options = {}) {
+  const validated = validatePlanDeclaration(plan, options);
+  if (!validated.ok) return validated;
+
+  const principal = options.access?.principal;
+  const embedBlock = options.embedAssignmentBlock === true;
+  const assignmentBlocks = {};
+  const steps = {};
+  const batchTasks = [];
+
+  for (const task of validated.plan.tasks) {
+    const pin = validated.pins[task.key];
+    const assignmentBlock = pin.assignmentBlock ?? null;
+    if (assignmentBlock) {
+      assignmentBlocks[task.key] = {
+        data: assignmentBlock,
+        digest: pin.digest,
+        text: formatAssignmentBlock(assignmentBlock),
+      };
+    }
+
+    const labels = {
+      ...task.labels,
+      'manolo.blueprint': task.blueprint,
+      'manolo.plan_key': task.key,
+    };
+
+    const text = embedBlock && assignmentBlock
+      ? `${task.assignment}\n\n${formatAssignmentBlock(assignmentBlock)}`
+      : task.assignment;
+
+    batchTasks.push({
+      key: task.key,
+      text,
+      labels,
+      ...(task.needs.length > 0 ? { needs: task.needs.map(dep => ({ key: dep })) } : {}),
+      ...(task.for !== undefined ? { for: task.for } : {}),
+    });
+
+    steps[task.key] = {
+      key: task.key,
+      blueprint: task.blueprint,
+      catalogRevision: task.catalogRevision,
+      revision: task.blueprintRevision,
+      model: task.model,
+      assignment: task.assignment,
+      ...(task.for !== undefined ? { for: task.for } : {}),
+      needs: task.needs,
+      inputs: task.inputs,
+      requires: task.requires,
+      labels,
+      ...(assignmentBlock ? { assignmentBlock } : {}),
+    };
+  }
+
+  const payloadDigest = digestOf({
+    v: PLAN_VERSION,
+    board: validated.board,
+    channel: validated.channel,
+    tasks: batchTasks,
+    steps: Object.values(steps).map(s => ({
+      key: s.key,
+      blueprint: s.blueprint,
+      catalogRevision: s.catalogRevision,
+      revision: s.revision,
+      model: s.model,
+      needs: s.needs,
+      inputs: s.inputs,
+      requires: s.requires,
+    })),
+  });
+
+  const batchId = principal
+    ? `key:${principal}:${sha256Text(canonical({ v: PLAN_VERSION, board: validated.board, principal, idempotencyKey: validated.idempotencyKey })).slice(0, 32)}`
+    : `plan:${sha256Text(canonical({ v: PLAN_VERSION, board: validated.board, idempotencyKey: validated.idempotencyKey })).slice(0, 32)}`;
+
+  const recorded = mapLookup(options.recordedBatches, validated.idempotencyKey)
+    ?? mapLookup(options.recordedBatches, batchId);
+  if (recorded !== undefined) {
+    const replayCheck = verifyBatchReplay({ idempotencyKey: validated.idempotencyKey, batchId, payloadDigest }, recorded);
+    if (!replayCheck.ok) return replayCheck;
+  }
+
+  return freeze({
+    ok: true,
+    idempotentReplay: Boolean(recorded),
+    version: PLAN_VERSION,
+    board: validated.board,
+    channel: validated.channel,
+    idempotencyKey: validated.idempotencyKey,
+    batchId,
+    payloadDigest,
+    order: validated.order,
+    batch: {
+      channel: validated.channel,
+      id: batchId,
+      request: payloadDigest,
+      tasks: batchTasks,
+    },
+    steps,
+    assignmentBlocks,
+  });
+}
+
+/**
+ * Checks whether a retry under the same idempotencyKey carries the exact compiled payload digest.
+ * Identical key + identical digest replays safely; identical key + changed digest fails closed.
+ */
+export function verifyBatchReplay(compiled, recorded) {
+  if (!isObject(compiled) || typeof compiled.payloadDigest !== 'string') {
+    return refuse('invalid_compiled_batch');
+  }
+  if (!isObject(recorded)) {
+    return refuse('recorded_batch_missing');
+  }
+  if (recorded.batchId !== undefined && compiled.batchId !== undefined && recorded.batchId !== compiled.batchId) {
+    return refuse('idempotency_key_mismatch', { statusCode: 409 });
+  }
+  if (recorded.payloadDigest !== compiled.payloadDigest) {
+    return refuse('idempotency_payload_mismatch', {
+      statusCode: 409,
+      idempotencyKey: compiled.idempotencyKey,
+      expectedDigest: recorded.payloadDigest,
+      observedDigest: compiled.payloadDigest,
+    });
+  }
+  return freeze({ ok: true, idempotentReplay: true, batchId: compiled.batchId, payloadDigest: compiled.payloadDigest });
+}
+
+function readTaskState(taskStates, key) {
+  const entry = mapLookup(taskStates, key);
+  if (typeof entry === 'string') return { status: entry };
+  if (isObject(entry)) {
+    return {
+      status: entry.status ?? entry.state ?? 'unknown',
+      ...(entry.board !== undefined ? { board: entry.board } : {}),
+    };
+  }
+  return { status: 'missing' };
+}
+
+/**
+ * Evaluates success-only same-Board dependency edges without any model turn.
+ * Only `done`/`completed` releases a dependency; `failed`, `cancelled`, pending, or cross-Board
+ * entries block progression with an explicit reason.
+ */
+export function evaluateDependencies(planOrCompiled, taskStates = {}) {
+  const board = planOrCompiled?.board;
+  const rawSteps = Array.isArray(planOrCompiled?.tasks)
+    ? planOrCompiled.tasks
+    : isObject(planOrCompiled?.steps)
+      ? Object.values(planOrCompiled.steps)
+      : null;
+  if (!isValidBoard(board) || !rawSteps) {
+    return refuse('invalid_plan');
+  }
+
+  const ready = [];
+  const waiting = [];
+  const blocked = [];
+  const byKey = {};
+
+  for (const step of rawSteps) {
+    const key = step.key;
+    const own = readTaskState(taskStates, key);
+    if (DONE_STATES.has(own.status) || FAILED_STATES.has(own.status) || CANCELLED_STATES.has(own.status)) {
+      byKey[key] = {
+        key,
+        released: false,
+        status: 'terminal',
+        ownStatus: own.status,
+        reason: 'already_terminal',
+        satisfiedNeeds: [],
+        pendingNeeds: [],
+        failedNeeds: [],
+        cancelledNeeds: [],
+        crossBoardNeeds: [],
+      };
+      continue;
+    }
+
+    const satisfiedNeeds = [];
+    const pendingNeeds = [];
+    const failedNeeds = [];
+    const cancelledNeeds = [];
+    const crossBoardNeeds = [];
+
+    for (const depKey of step.needs ?? []) {
+      const dep = readTaskState(taskStates, depKey);
+      if (dep.board !== undefined && dep.board !== board) {
+        crossBoardNeeds.push(depKey);
+      } else if (DONE_STATES.has(dep.status)) {
+        satisfiedNeeds.push(depKey);
+      } else if (FAILED_STATES.has(dep.status)) {
+        failedNeeds.push(depKey);
+      } else if (CANCELLED_STATES.has(dep.status)) {
+        cancelledNeeds.push(depKey);
+      } else {
+        pendingNeeds.push({ key: depKey, status: dep.status });
+      }
+    }
+
+    let status = 'ready';
+    let released = true;
+    let reason = 'dependencies_satisfied';
+    if (crossBoardNeeds.length > 0) {
+      status = 'blocked';
+      released = false;
+      reason = 'cross_board_dependency';
+      blocked.push({ key, reason, dependencies: crossBoardNeeds });
+    } else if (failedNeeds.length > 0) {
+      status = 'blocked';
+      released = false;
+      reason = 'prerequisite_failed';
+      blocked.push({ key, reason, dependencies: failedNeeds });
+    } else if (cancelledNeeds.length > 0) {
+      status = 'blocked';
+      released = false;
+      reason = 'prerequisite_cancelled';
+      blocked.push({ key, reason, dependencies: cancelledNeeds });
+    } else if (pendingNeeds.length > 0) {
+      status = 'waiting';
+      released = false;
+      reason = 'prerequisite_pending';
+      waiting.push({ key, reason, dependencies: pendingNeeds });
+    } else {
+      ready.push(key);
+    }
+
+    byKey[key] = {
+      key,
+      released,
+      status,
+      ownStatus: own.status,
+      reason,
+      satisfiedNeeds,
+      pendingNeeds,
+      failedNeeds,
+      cancelledNeeds,
+      crossBoardNeeds,
+    };
+  }
+
+  return freeze({
+    ok: true,
+    board,
+    ready,
+    waiting,
+    blocked,
+    byKey,
+  });
+}
+
+function normalizeRepositorySpec(repo) {
+  if (typeof repo === 'string') {
+    const trimmed = cleanSafeText(repo, 256, { allowSlash: true });
+    if (!trimmed || trimmed.startsWith('/') || trimmed.startsWith('file://') || trimmed.includes('..')) return null;
+    return { repository: trimmed };
+  }
+  if (isPlainObject(repo)) {
+    const remoteOrName = repo.remote ?? repo.repository ?? repo.name;
+    if (typeof remoteOrName !== 'string') return null;
+    const trimmed = cleanSafeText(remoteOrName, 256, { allowSlash: true });
+    if (!trimmed || trimmed.startsWith('/') || trimmed.startsWith('file://') || trimmed.includes('..')) return null;
+    const base = repo.base === undefined ? undefined : cleanSafeText(repo.base, 128, { allowSlash: true });
+    if (repo.base !== undefined && (!base || (!COMMIT_PATTERN.test(base) && !isSafeBranch(base)))) return null;
+    return { repository: trimmed, ...(base !== undefined ? { base } : {}) };
+  }
+  return null;
+}
+
+/**
+ * Verifies an immutable `{ repository, base, commit }` handoff binding for a review step.
+ * Fails closed on missing handoff, private workspace paths, mutable branch refs, moved branch tip,
+ * wrong repository, or duplicate `(sourceKey, commit)` replay; allows a fresh review when corrected
+ * work produces a new commit.
+ */
+export function materializeReviewBinding({
+  sourceKey,
+  handoff,
+  expectedRepository,
+  existingReviews = [],
+  observedBranchTip,
+  liveHead,
+} = {}) {
+  if (typeof sourceKey !== 'string' || !PLAN_KEY_PATTERN.test(sourceKey) || UNSAFE_VALUE.test(sourceKey)) {
+    return refuse('invalid_source_key');
+  }
+  if (!isPlainObject(handoff)) {
+    return refuse('handoff_missing', { sourceKey });
+  }
+  for (const forbiddenField of ['workspacePath', 'path', 'worktree', 'localPath']) {
+    if (Object.hasOwn(handoff, forbiddenField)) {
+      return refuse('unsafe_handoff_field', { sourceKey, field: forbiddenField });
+    }
+  }
+  const repoSpec = normalizeRepositorySpec(handoff.repository);
+  if (!repoSpec) {
+    return refuse('invalid_handoff_repository', { sourceKey });
+  }
+  if (typeof handoff.base !== 'string' || UNSAFE_VALUE.test(handoff.base)
+      || (!COMMIT_PATTERN.test(handoff.base) && !isSafeBranch(handoff.base))) {
+    return refuse('invalid_handoff_base', { sourceKey });
+  }
+  if (typeof handoff.commit !== 'string' || !COMMIT_PATTERN.test(handoff.commit)) {
+    return refuse('invalid_handoff_commit', { sourceKey });
+  }
+
+  if (expectedRepository !== undefined) {
+    const expected = normalizeRepositorySpec(expectedRepository);
+    if (!expected) return refuse('invalid_expected_repository', { sourceKey });
+    if (repoSpec.repository !== expected.repository) {
+      return refuse('repository_mismatch', {
+        sourceKey,
+        expected: expected.repository,
+        observed: repoSpec.repository,
+      });
+    }
+    if (expected.base !== undefined && handoff.base !== expected.base) {
+      return refuse('base_mismatch', {
+        sourceKey,
+        expected: expected.base,
+        observed: handoff.base,
+      });
+    }
+  }
+
+  const tip = observedBranchTip ?? liveHead ?? handoff.branchTip ?? handoff.liveHead;
+  if (tip !== undefined) {
+    if (typeof tip !== 'string' || !COMMIT_PATTERN.test(tip) || tip !== handoff.commit) {
+      return refuse('branch_tip_moved', {
+        sourceKey,
+        commit: handoff.commit,
+        observedTip: typeof tip === 'string' && COMMIT_PATTERN.test(tip) ? tip : 'invalid',
+      });
+    }
+  }
+
+  for (const existing of existingReviews ?? []) {
+    if (!isObject(existing)) continue;
+    if (existing.sourceKey !== sourceKey || existing.commit !== handoff.commit) continue;
+    if (FAILED_STATES.has(existing.status) || CANCELLED_STATES.has(existing.status)) continue;
+    return refuse('duplicate_review_replay', {
+      sourceKey,
+      commit: handoff.commit,
+      ...(typeof existing.reviewKey === 'string' ? { existingReview: existing.reviewKey } : {}),
+    });
+  }
+
+  return freeze({
+    ok: true,
+    binding: {
+      sourceKey,
+      repository: repoSpec.repository,
+      base: handoff.base,
+      commit: handoff.commit,
+      immutable: true,
+    },
+  });
+}
+
+/**
+ * Evaluates closed typed outcome conditions (such as `<review>.verdict in ['go', 'go_with_nits']`)
+ * for a downstream step like `integration`. Fails closed on unknown condition keys, missing
+ * verdicts, `unstated`, or `no_go`, emitting a single deterministic scoped exception descriptor and
+ * never granting merge or deploy authority.
+ */
+export function evaluateOutcomeConditions(step, upstreamOutcomes = {}) {
+  if (!isObject(step) || typeof step.key !== 'string' || !PLAN_KEY_PATTERN.test(step.key)) {
+    return refuse('invalid_step');
+  }
+  const needs = Array.isArray(step.needs) ? step.needs : [];
+  const needSet = new Set(needs);
+  const requires = step.requires ?? {};
+  if (!isPlainObject(requires)) {
+    return refuse('invalid_requires', { stepKey: step.key });
+  }
+
+  const failures = [];
+  const satisfiedConditions = [];
+  const blockingKeys = new Set();
+
+  for (const depKey of needs) {
+    const outcome = mapLookup(upstreamOutcomes, depKey);
+    const status = typeof outcome === 'string' ? 'done' : outcome?.status ?? outcome?.state ?? 'missing';
+    if (!DONE_STATES.has(status)) {
+      blockingKeys.add(depKey);
+      failures.push({
+        targetKey: depKey,
+        condition: `${depKey}.status`,
+        code: FAILED_STATES.has(status)
+          ? 'prerequisite_failed'
+          : CANCELLED_STATES.has(status)
+            ? 'prerequisite_cancelled'
+            : 'prerequisite_incomplete',
+        observed: status,
+      });
+    }
+  }
+
+  for (const [condKey, rawAllowed] of Object.entries(requires)) {
+    const match = REQUIRES_VERDICT_KEY.exec(condKey);
+    if (!match) {
+      failures.push({
+        targetKey: step.key,
+        condition: condKey,
+        code: 'unknown_requires_key',
+        observed: 'unsupported',
+      });
+      continue;
+    }
+    const depKey = match[1];
+    if (!needSet.has(depKey)) {
+      failures.push({
+        targetKey: depKey,
+        condition: condKey,
+        code: 'requires_not_in_needs',
+        observed: 'unlisted_dependency',
+      });
+      continue;
+    }
+    if (!Array.isArray(rawAllowed) || rawAllowed.length === 0 || rawAllowed.some(v => !REVIEW_VERDICTS.includes(v))) {
+      failures.push({
+        targetKey: depKey,
+        condition: condKey,
+        code: 'invalid_requires_value',
+        observed: 'invalid_allowlist',
+      });
+      continue;
+    }
+
+    const outcome = mapLookup(upstreamOutcomes, depKey);
+    const verdict = typeof outcome === 'string'
+      ? outcome
+      : (outcome?.verdict ?? outcome?.reviewVerdict);
+
+    if (verdict === undefined || verdict === null || verdict === '') {
+      blockingKeys.add(depKey);
+      failures.push({
+        targetKey: depKey,
+        condition: condKey,
+        code: 'missing_verdict',
+        observed: 'missing',
+      });
+      continue;
+    }
+    if (verdict === REVIEW_VERDICT_UNSTATED) {
+      blockingKeys.add(depKey);
+      failures.push({
+        targetKey: depKey,
+        condition: condKey,
+        code: 'unstated_verdict',
+        observed: REVIEW_VERDICT_UNSTATED,
+      });
+      continue;
+    }
+    if (!REVIEW_VERDICTS.includes(verdict)) {
+      blockingKeys.add(depKey);
+      failures.push({
+        targetKey: depKey,
+        condition: condKey,
+        code: 'unknown_verdict',
+        observed: 'unknown',
+      });
+      continue;
+    }
+    if (!rawAllowed.includes(verdict)) {
+      blockingKeys.add(depKey);
+      failures.push({
+        targetKey: depKey,
+        condition: condKey,
+        code: 'verdict_rejected',
+        observed: verdict,
+      });
+      continue;
+    }
+    satisfiedConditions.push({
+      targetKey: depKey,
+      condition: condKey,
+      verdict,
+    });
+  }
+
+  const authority = freeze({ merge: false, deploy: false });
+
+  if (failures.length > 0) {
+    failures.sort((a, b) => (a.targetKey < b.targetKey ? -1 : a.targetKey > b.targetKey ? 1 : a.code.localeCompare(b.code)));
+    const exceptionDigest = digestOf({
+      v: PLAN_VERSION,
+      stepKey: step.key,
+      failures: failures.map(f => ({ targetKey: f.targetKey, condition: f.condition, code: f.code, observed: f.observed })),
+    }).slice(0, 32);
+
+    return freeze({
+      ok: false,
+      released: false,
+      stepKey: step.key,
+      code: failures.length === 1 ? failures[0].code : 'outcome_conditions_failed',
+      authority,
+      failures,
+      exception: {
+        id: `plan-exc:${step.key}:${exceptionDigest}`,
+        kind: 'scoped_outcome_exception',
+        stepKey: step.key,
+        blockingKeys: [...blockingKeys].sort(),
+        reasons: failures,
+        terminal: false,
+        releaseIntegration: false,
+        grantsMergeAuthority: false,
+        grantsDeployAuthority: false,
+      },
+    });
+  }
+
+  return freeze({
+    ok: true,
+    released: true,
+    stepKey: step.key,
+    authority,
+    satisfiedConditions,
+    exception: null,
+  });
+}

@@ -13,7 +13,8 @@
     "pilot": "node pilot.mjs",
     "recovery": "node recovery.mjs",
     "filing": "node filing-recovery.mjs",
-    "admission": "node admission-recovery.mjs"
+    "admission": "node admission-recovery.mjs",
+    "plans": "node plan-pilot.mjs"
   },
   "dependencies": {
     "@vercel/board": "0.75.0"

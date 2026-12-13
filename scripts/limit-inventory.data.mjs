@@ -348,6 +348,38 @@ export const CLASSIFIED = {
     rationale: 'The largest instant an ECMAScript Date can represent. The workspace draws a retained timestamp through toISOString(), which throws outside it, so the projection refuses such a value and the relay checks the same bound before the browser sees it. It is a fact about the language’s date range, not a judgment about an execution.',
     wayOut: 'Read the retained entry pointer instead of the instant; an unnamed time is drawn as unknown, never clamped to a nearby date.',
   },
+  'src/plan-declaration.mjs::MAX_PLAN_TASKS': {
+    class: 'consent',
+    kind: 'plan-size-bound',
+    not: 'an execution-slot reservation (#99) or an admission grant; a filed plan still admits only within worker capacity.',
+    owner: 'Declarative plan validator & Board batch compiler (src/plan-declaration.mjs, #95)',
+    rationale: 'Caps one declarative plan batch at 100 entries before any Board write, matching @vercel/board POST /tasks/batch (TASK_BATCH_MAX) and bounding the work an owner consents to in a single plan.',
+    wayOut: 'Split larger work across explicit separate plans; oversized declarations are refused with plan_too_large before writing.',
+  },
+  'src/plan-declaration.mjs::MAX_PLAN_NEEDS': {
+    class: 'external-fact',
+    kind: 'dependency-fan-in-bound',
+    not: 'a plan-size bound or a cycle check limit.',
+    owner: 'Declarative plan validator & Board batch compiler (src/plan-declaration.mjs, #95)',
+    rationale: 'Matches the @vercel/board local backend cap of 20 same-Board dependencies per task so invalid fan-in is refused before any write.',
+    wayOut: 'Group wide fan-in behind an intermediate step or split into bounded stages.',
+  },
+  'src/plan-declaration.mjs::MAX_PLAN_ASSIGNMENT': {
+    class: 'physical-resource',
+    kind: 'model-input-budget',
+    not: 'a transcript or artifact budget.',
+    owner: 'Declarative plan validator & Board batch compiler (src/plan-declaration.mjs, #95)',
+    rationale: 'Bounds each compiled step assignment text to 4000 characters so the Task ledger and the Board 10,000-character root message limit still fit #98 assignment metadata.',
+    wayOut: 'Keep step assignments concise and place detailed specifications in repository or workspace files.',
+  },
+  'src/plan-declaration.mjs::MAX_PLAN_IDEMPOTENCY_KEY': {
+    class: 'physical-resource',
+    kind: 'idempotency-key-budget',
+    not: 'a Board batch ID length limit (200 chars); the derived batch ID hashes the key.',
+    owner: 'Declarative plan validator & Board batch compiler (src/plan-declaration.mjs, #95)',
+    rationale: 'Bounds the caller-supplied plan idempotencyKey to 128 printable characters, matching src/inbox-store.mjs MAX_IDEMPOTENCY_KEY.',
+    wayOut: 'Pass a compact opaque key or hash up to 128 characters.',
+  },
 };
 
 // Known bounds the name pattern cannot see. Each is a deliberate, named exception with the reason it exists.
