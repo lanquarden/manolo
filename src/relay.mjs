@@ -6,6 +6,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { LIVE_TOOL_STATUSES, liveOutput } from './live-tool-output.mjs';
 import { ADMISSION_HEADER, APPROVAL_HEADER, OWNER_HEADER, createAdmission } from './authority.mjs';
+import {
+  MAX_CHOICE_LABEL, MAX_INBOX_CHOICES, MIN_INBOX_CHOICES,
+  inboxDecisionDigest, isValidChoiceId, isValidOfferRevision, normalizeRespondPayload,
+} from './inbox-decision.mjs';
 import { createConversationBrowser } from './conversations.mjs';
 import { dashboardApprovalDigest, dashboardConfirmation, dashboardView } from './dashboard.mjs';
 import { DESKTOP_PATH, isDesktopPath, proxyDesktop, readBrowserUrls, upgradeDesktop } from './browser-proxy.mjs';
@@ -627,8 +631,48 @@ const isTaskId = value => typeof value === 'string' && /^[0-9a-f]{32}$/.test(val
 // 503 like every other projection here.
 const isTaskItem = item => isObject(item) && isTaskId(item.id) && ['question', 'report'].includes(item.kind) &&
   typeof item.title === 'string';
+function relayChoices(raw) {
+  if (!Array.isArray(raw) || raw.length < MIN_INBOX_CHOICES || raw.length > MAX_INBOX_CHOICES) return undefined;
+  const seen = new Set();
+  const choices = [];
+  let recommendedCount = 0;
+  for (const entry of raw) {
+    if (!isObject(entry) || !isValidChoiceId(entry.id) || seen.has(entry.id)) return undefined;
+    if (typeof entry.label !== 'string' || entry.label.trim().length === 0) return undefined;
+    seen.add(entry.id);
+    const recommended = entry.recommended === true;
+    if (recommended) recommendedCount += 1;
+    choices.push({ id: entry.id, label: entry.label.slice(0, MAX_CHOICE_LABEL), ...(recommended && { recommended: true }) });
+  }
+  return recommendedCount === 1 ? choices : undefined;
+}
+function relayDecision(raw) {
+  if (!isObject(raw) || typeof raw.receiptId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(raw.receiptId)) return undefined;
+  const choiceId = raw.choiceId !== undefined ? (isValidChoiceId(raw.choiceId) ? raw.choiceId : undefined) : undefined;
+  if (raw.choiceId !== undefined && choiceId === undefined) return undefined;
+  const actor = clipText(raw.actor, 128);
+  const actorKind = raw.actorKind === 'human' || raw.actorKind === 'agent' ? raw.actorKind : undefined;
+  if (actor === undefined || actorKind === undefined) return undefined;
+  const offerRevision = isValidOfferRevision(raw.offerRevision) ? raw.offerRevision : undefined;
+  const respondedAt = clipText(raw.respondedAt, 40);
+  const executionId = isTaskId(raw.executionId) ? raw.executionId : undefined;
+  return {
+    ...(choiceId !== undefined && { choiceId }),
+    actor,
+    actorKind,
+    receiptId: raw.receiptId,
+    ...(offerRevision !== undefined && { offerRevision }),
+    ...(respondedAt !== undefined && { respondedAt }),
+    ...(executionId !== undefined && { executionId }),
+  };
+}
 const taskItemView = item => {
   if (!isTaskItem(item) || !['open', 'answered', 'declined', 'cancelled', 'fenced'].includes(item.status)) return;
+  const choices = relayChoices(item.choices);
+  const offerRevision = isValidOfferRevision(item.offerRevision) ? item.offerRevision : undefined;
+  const offerAuthor = clipText(item.offerAuthor, 128);
+  const supersededBy = clipText(item.supersededBy, 64);
+  const decision = relayDecision(item.decision);
   // `taskId` is part of the Inbox list's shape, not of a Task's own item rows, so it is passed through when the worker sends
   // it and never required here. The Inbox projection validates it separately.
   return {
@@ -638,6 +682,11 @@ const taskItemView = item => {
     ...(clipText(item.respondedAt, 40) !== undefined && { respondedAt: item.respondedAt.slice(0, 40) }),
     ...(clipText(item.deliveredAt, 40) !== undefined && { deliveredAt: item.deliveredAt.slice(0, 40) }),
     ...(clipText(item.createdAt, 40) !== undefined && { createdAt: item.createdAt.slice(0, 40) }),
+    ...(choices && { choices }),
+    ...(offerRevision && { offerRevision }),
+    ...(offerAuthor && { offerAuthor }),
+    ...(supersededBy && { supersededBy }),
+    ...(decision && { decision }),
   };
 };
 // The waiting note (issue #99) is a closed vocabulary with bounded values, forwarded only as a complete note: `capacity`
@@ -754,11 +803,17 @@ function relayTaskItems(payload) {
   if (!payload || typeof payload !== 'object' || !Array.isArray(payload.items)) throw fail(503);
   return payload.items.slice(0, MAX_TASK_ITEMS).flatMap(item => {
     if (!isTaskItem(item) || !isTaskId(item.taskId) || typeof item.createdAt !== 'string') return [];
+    const choices = relayChoices(item.choices);
+    const offerRevision = isValidOfferRevision(item.offerRevision) ? item.offerRevision : undefined;
+    const offerAuthor = clipText(item.offerAuthor, 128);
     // `taskTitle` is the Task the item belongs to and `title` the item itself: two different lines, never one field doing
     // both jobs. The body of the item is a read of its own and is never part of this list.
     return [{
       id: item.id, taskId: item.taskId, taskTitle: clipText(item.taskTitle, MAX_TASK_TITLE) ?? '',
       kind: item.kind, title: item.title.slice(0, MAX_TASK_TITLE), createdAt: item.createdAt.slice(0, 40),
+      ...(choices && { choices }),
+      ...(offerRevision && { offerRevision }),
+      ...(offerAuthor && { offerAuthor }),
     }];
   });
 }
@@ -776,11 +831,21 @@ function relayResolvedTaskItems(payload) {
     if (!isTaskItem(item) || !isTaskId(item.taskId) || typeof item.createdAt !== 'string') return [];
     if (!['answered', 'declined', 'cancelled', 'fenced'].includes(item.status)) return [];
     const respondedAt = clipText(item.respondedAt, 40);
+    const choices = relayChoices(item.choices);
+    const offerRevision = isValidOfferRevision(item.offerRevision) ? item.offerRevision : undefined;
+    const offerAuthor = clipText(item.offerAuthor, 128);
+    const supersededBy = clipText(item.supersededBy, 64);
+    const decision = relayDecision(item.decision);
     return [{
       id: item.id, taskId: item.taskId, taskTitle: clipText(item.taskTitle, MAX_TASK_TITLE) ?? '',
       kind: item.kind, title: item.title.slice(0, MAX_TASK_TITLE), status: item.status,
       createdAt: item.createdAt.slice(0, 40),
       ...(respondedAt !== undefined && { respondedAt }),
+      ...(choices && { choices }),
+      ...(offerRevision && { offerRevision }),
+      ...(offerAuthor && { offerAuthor }),
+      ...(supersededBy && { supersededBy }),
+      ...(decision && { decision }),
     }];
   });
 }
@@ -1866,14 +1931,25 @@ async function web(req, res, path, search = '') {
     const taskRespond = /^\/api\/tasks\/([0-9a-f]{32})\/inbox\/([0-9a-f]{32})\/respond$/.exec(path);
     if (req.method === 'POST' && taskRespond) {
       if (!workSessionsEnabled(owner.agent)) throw fail(404);
-      const body = await readJson(req);
-      const answer = body && ownFields(body, 'answer') && typeof body.answer === 'string' && body.answer.trim().length > 0 &&
-        body.answer.length <= 4000 ? body.answer
-        : body && ownFields(body, 'decline') && body.decline === true ? null : undefined;
-      if (answer === undefined) throw fail(400);
+      const parsed = normalizeRespondPayload(await readJson(req), { maxAnswer: MAX_TASK_INPUT });
+      if (!parsed) throw fail(400);
+      const digest = inboxDecisionDigest({
+        taskId: taskRespond[1],
+        itemId: taskRespond[2],
+        offerRevision: parsed.offerRevision ?? null,
+        action: parsed.action,
+        choiceId: parsed.choiceId ?? null,
+        answer: parsed.answer,
+      });
+      const approval = admission.mintApproval({
+        owner: owner.name,
+        agent: owner.agent,
+        action: 'inbox.respond',
+        digest,
+      });
       // The receipt is the pod's: a replay returns the recorded one and a different judgement of a closed item is a conflict.
       return respond(res, 200, await workerApi(owner.agent, `/v1/tasks/${taskRespond[1]}/inbox/${taskRespond[2]}/respond`, {
-        method: 'POST', owner: owner.name, body: answer === null ? { decline: true } : { answer }, maxBytes: 131_072, timeout: 8000,
+        method: 'POST', owner: owner.name, body: parsed.forwarded, approval, maxBytes: 131_072, timeout: 8000,
       }));
     }
     const question = /^\/api\/inbox\/questions\/([0-9a-f]{64})\/respond$/.exec(path);

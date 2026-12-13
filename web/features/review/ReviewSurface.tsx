@@ -55,7 +55,7 @@ import {
 import { anchorOfSelection, measureSelection, readBlocks, wholeBlockAnchor, type MeasuredSelection } from "@/features/review/blocks";
 import type { ReviewAttemptClaim, ReviewAttemptToken } from "@/features/review/drafts";
 import { TaskItemForm } from "@/features/tasks/task-item-form";
-import type { TaskItemKind } from "@/features/tasks/model";
+import type { TaskItemChoice, TaskItemKind } from "@/features/tasks/model";
 
 // Declining is the owner's explicit "nothing to send". A comment is text the same route would discard, so the Decline
 // control names it instead of taking the comments down with the decline.
@@ -64,7 +64,7 @@ export const REVIEW_DECLINE_BLOCKED =
 
 export type ReviewDecision = {
   taskId: string;
-  item: { id: string; kind: TaskItemKind; title: string };
+  item: { id: string; kind: TaskItemKind; title: string; choices?: TaskItemChoice[]; offerRevision?: string };
   onResponded: (declined: boolean) => void;
   // The item's one send, in three token-named steps (see `features/review/drafts.tsx`): the acquire is atomic, and the
   // settle and the release act on the attempt they name and on no other.
@@ -638,11 +638,17 @@ export function ReviewSurface({
       </section>
       {decision ? (
         <div className="sticky bottom-0 z-10 flex flex-col gap-2 border-t border-border bg-card px-1 py-2" data-decision-bar="">
-          <p className="text-xs text-muted-foreground">
-            {composed.comments === 0
-              ? "Nothing to send yet: comment on a passage, or write a general note."
-              : `${composed.comments} comment${composed.comments === 1 ? "" : "s"} in this review.`}
-          </p>
+          {!decision.item.choices ? (
+            <p className="text-xs text-muted-foreground">
+              {composed.comments === 0
+                ? "Nothing to send yet: comment on a passage, or write a general note."
+                : `${composed.comments} comment${composed.comments === 1 ? "" : "s"} in this review.`}
+            </p>
+          ) : composed.comments > 0 ? (
+            <p className="text-xs text-muted-foreground">
+              {`${composed.comments} comment${composed.comments === 1 ? "" : "s"} attached to this decision.`}
+            </p>
+          ) : null}
           <TaskItemForm
             answerText={composed.text}
             declineBlocked={composed.comments > 0 ? REVIEW_DECLINE_BLOCKED : undefined}

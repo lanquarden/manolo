@@ -268,7 +268,13 @@ function ReaderItem({
           decision={
             open && (taskId ?? "") !== ""
               ? {
-                  item: { id: card.id, kind: card.kind, title: card.title },
+                  item: {
+                    id: card.id,
+                    kind: card.kind,
+                    title: card.title,
+                    ...(card.choices && { choices: card.choices }),
+                    ...(card.offerRevision && { offerRevision: card.offerRevision }),
+                  },
                   onAttemptEnd: onReviewEnd,
                   onAttemptSettled: onReviewSettled,
                   onAttemptStart: onReviewStart,
@@ -304,7 +310,13 @@ function ReaderItem({
           {open && card.source === "task" ? (
             <TaskItemForm
               disabled={disabled}
-              item={{ id: card.id, kind: card.kind, title: card.title }}
+              item={{
+                id: card.id,
+                kind: card.kind,
+                title: card.title,
+                ...(card.choices && { choices: card.choices }),
+                ...(card.offerRevision && { offerRevision: card.offerRevision }),
+              }}
               onAttemptEnd={onReviewEnd}
               onAttemptSettled={onReviewSettled}
               onAttemptStart={onReviewStart}
@@ -315,6 +327,30 @@ function ReaderItem({
               value={answer}
               verify={onVerify}
             />
+          ) : null}
+          {!open && card.decision ? (
+            <div
+              className="flex flex-col gap-1 rounded-md border bg-background px-2.5 py-2 text-xs"
+              data-decision-receipt="true"
+              data-receipt-id={card.decision.receiptId}
+            >
+              <p className="font-medium text-foreground">
+                {card.decision.choiceId
+                  ? `Decision: ${card.choices?.find((choice) => choice.id === card.decision?.choiceId)?.label ?? card.decision.choiceId} (${card.decision.choiceId})`
+                  : card.status === "declined"
+                    ? "Decision: Declined"
+                    : "Decision recorded"}
+              </p>
+              <p className="flex flex-wrap items-center gap-x-2 text-muted-foreground">
+                <span>{`Actor: ${card.decision.actor} (${card.decision.actorKind})`}</span>
+                {(card.decision.offerRevision ?? card.offerRevision) ? (
+                  <span className="font-mono">
+                    {`Offer ${(card.decision.offerRevision ?? card.offerRevision ?? "").slice(0, 12)}`}
+                  </span>
+                ) : null}
+                <span className="font-mono">{`Receipt ${card.decision.receiptId}`}</span>
+              </p>
+            </div>
           ) : null}
           {!open && card.continuationTurnId && onOpenChat ? (
             <Button onClick={onOpenChat} size="sm" type="button" variant="outline">

@@ -1,4 +1,5 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import { computeOfferRevision, validateInboxChoices, validateOfferAudience } from './inbox-decision.mjs';
 import { githubRepository, validatePullRequestEvidence } from './github-policy.mjs';
 import {
   INBOX_BODY_VERSION, MAX_INBOX_BODY_BYTES, MAX_INBOX_BODY_IMAGES, MAX_INBOX_BODY_PAYLOAD, MAX_INBOX_BODY_SOURCE,
@@ -287,15 +288,49 @@ export function taskView(row, now = Date.now()) {
   };
 }
 
+const parseJsonArray = text => {
+  if (!text) return undefined;
+  try {
+    const parsed = JSON.parse(text);
+    return Array.isArray(parsed) && parsed.length > 0 ? parsed : undefined;
+  } catch { return undefined; }
+};
+
+const itemDecision = (item, receiptRow) => {
+  if (!item.receipt_id || !['answered', 'declined'].includes(item.status)) return undefined;
+  const actor = item.responder_actor ?? receiptRow?.actor;
+  const actorKind = item.responder_kind ?? receiptRow?.actor_kind;
+  const executionId = receiptRow?.execution_id ?? undefined;
+  return {
+    ...(item.choice_id ? { choiceId: item.choice_id } : {}),
+    ...(actor ? { actor } : {}),
+    ...(actorKind ? { actorKind } : {}),
+    receiptId: item.receipt_id,
+    ...(item.offer_revision ? { offerRevision: item.offer_revision } : {}),
+    ...(item.responded_at ? { respondedAt: item.responded_at } : {}),
+    ...(executionId ? { executionId } : {}),
+  };
+};
+
 // An item's row view is its title and its receipt: a Task detail lists every item, so a routine read carries the one-line
 // item and never the Markdown body, which is read through its own scoped route (`inboxBody`).
-const itemView = item => ({
-  id: item.id, kind: item.kind, title: item.title, status: item.status,
-  ...(item.response !== null && { response: item.response }),
-  ...(item.responded_at && { respondedAt: item.responded_at }),
-  ...(item.delivered_at && { deliveredAt: item.delivered_at }),
-  createdAt: item.created_at,
-});
+const itemView = (item, receiptsById) => {
+  const choices = parseJsonArray(item.choices_json);
+  const receiptRow = item.receipt_id && receiptsById ? receiptsById.get(item.receipt_id) : undefined;
+  const decision = itemDecision(item, receiptRow);
+  return {
+    id: item.id, kind: item.kind, title: item.title, status: item.status,
+    ...(item.response !== null && { response: item.response }),
+    ...(item.responded_at && { respondedAt: item.responded_at }),
+    ...(item.delivered_at && { deliveredAt: item.delivered_at }),
+    createdAt: item.created_at,
+    ...(choices && { choices }),
+    ...(item.offer_revision && { offerRevision: item.offer_revision }),
+    ...(item.offer_author && { offerAuthor: item.offer_author }),
+    ...(item.superseded_by && { supersededBy: item.superseded_by }),
+    ...(decision && { decision }),
+  };
+};
 
 // The owner-authorized detail read. It adds the one fact a list row must not have to carry: the **requested** catalog
 // revision, read from the sealed snapshot that recorded it, beside the row's resolved revision (`blueprint.revision`) and
@@ -303,8 +338,8 @@ const itemView = item => ({
 // seals no `catalogRevision`, and a legacy Blueprint has no snapshot at all, so both report their revision and nothing more.
 // Nothing else of the snapshot crosses this read: the instructions, the tool list, the repository binding and the file
 // hashes stay in the ledger.
-function detailView(row, items, progress, now) {
-  const views = items.map(itemView);
+function detailView(row, items, progress, now, receiptsById) {
+  const views = items.map(item => itemView(item, receiptsById));
   // Items arrive newest first. The active item is the newest open one, so a Task that paused twice shows the item the
   // owner can still act on; otherwise it is the newest item, answered, declined or cancelled.
   const active = views.find(item => item.status === 'open') ?? views[0];
@@ -434,10 +469,36 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       responded_at TEXT,
       delivered_at TEXT,
       created_at TEXT NOT NULL,
-      body TEXT NOT NULL
+      body TEXT NOT NULL,
+      choices_json TEXT,
+      offer_revision TEXT,
+      offer_author TEXT,
+      offer_audience TEXT,
+      choice_id TEXT,
+      responder_actor TEXT,
+      responder_kind TEXT,
+      receipt_id TEXT,
+      superseded_by TEXT
     );
     CREATE UNIQUE INDEX IF NOT EXISTS task_inbox_open ON task_inbox_items(task_id) WHERE status = 'open';
     CREATE INDEX IF NOT EXISTS task_inbox_task ON task_inbox_items(task_id, created_at);
+    -- Append-only durable receipt ledger for typed Inbox decisions and offer withdrawals/supersessions (#92).
+    CREATE TABLE IF NOT EXISTS task_inbox_receipts (
+      receipt_id TEXT PRIMARY KEY NOT NULL,
+      item_id TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      execution_id TEXT,
+      offer_revision TEXT,
+      status TEXT NOT NULL CHECK(status IN ('answered','declined','fenced','cancelled')),
+      choice_id TEXT,
+      response TEXT,
+      actor TEXT NOT NULL,
+      actor_kind TEXT NOT NULL CHECK(actor_kind IN ('human','agent')),
+      approval_digest TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS task_inbox_receipts_item ON task_inbox_receipts(item_id, created_at);
+    CREATE INDEX IF NOT EXISTS task_inbox_receipts_task ON task_inbox_receipts(task_id, created_at);
     -- A body's pictures. The bytes live here, never in the item's JSON: a routine Inbox read, a Task detail and the
     -- body payload itself carry only the asset id, and this row is what a scoped read resolves it against. Its task_id
     -- is the binding that matters: an asset belongs to exactly one Task, and the item that names it must belong to the
@@ -683,6 +744,19 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       db.exec("ALTER TABLE task_inbox_items ADD COLUMN title TEXT NOT NULL DEFAULT ''");
     }
     if (!itemColumns.has('body')) db.exec('ALTER TABLE task_inbox_items ADD COLUMN body TEXT');
+    for (const [name, definition] of [
+      ['choices_json', 'TEXT'],
+      ['offer_revision', 'TEXT'],
+      ['offer_author', 'TEXT'],
+      ['offer_audience', 'TEXT'],
+      ['choice_id', 'TEXT'],
+      ['responder_actor', 'TEXT'],
+      ['responder_kind', 'TEXT'],
+      ['receipt_id', 'TEXT'],
+      ['superseded_by', 'TEXT'],
+    ]) {
+      if (!itemColumns.has(name)) db.exec(`ALTER TABLE task_inbox_items ADD COLUMN ${name} ${definition}`);
+    }
     // A ledger written by an earlier candidate can hold a resume that was already delivered: the response reached the
     // child, the slot was cleared, but `execution_kind` stayed 'resume' with no item left to deliver. The loop would read
     // that as an empty resume and fail the Task. The recorded delivery on this Task's own item is the durable evidence, so
@@ -2068,7 +2142,10 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     get(scope, id, now = Date.now()) {
       const task = scoped.get(id, scope);
       if (!task) return undefined;
-      const view = detailView(task, itemList.all(id, MAX_ITEMS), progressList.all(id, MAX_PROGRESS), now);
+      const receiptsById = new Map(
+        db.prepare('SELECT * FROM task_inbox_receipts WHERE task_id=?').all(id).map(entry => [entry.receipt_id, entry]),
+      );
+      const view = detailView(task, itemList.all(id, MAX_ITEMS), progressList.all(id, MAX_PROGRESS), now, receiptsById);
       // The detail carries the same waiting derivation a list row does, from the same policy and the same instant: the
       // owner reads one reason for a wait, not a list's reason and a detail's silence.
       const waiting = waitingFor(task, capacityUsage(), now);
@@ -2078,12 +2155,19 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     // Open Inbox items of one conversation, for the web Inbox. Only the owner's own scope is visible, and the Markdown body
     // never travels with the list: it is a read of its own (`inboxBody`), so this list and the sidebar counts stay small.
     openItems(scope) {
-      return db.prepare(`SELECT i.id, i.task_id, i.kind, i.title, i.created_at, t.title AS task_title FROM task_inbox_items i
+      return db.prepare(`SELECT i.id, i.task_id, i.kind, i.title, i.created_at, i.choices_json, i.offer_revision, i.offer_author,
+        t.title AS task_title FROM task_inbox_items i
         JOIN task_ledger t ON t.id=i.task_id WHERE t.scope=? AND i.status='open' ORDER BY i.rowid DESC LIMIT ?`)
-        .all(scope, MAX_ITEMS).map(item => ({
-          id: item.id, taskId: item.task_id, taskTitle: item.task_title, kind: item.kind, title: item.title,
-          createdAt: item.created_at,
-        }));
+        .all(scope, MAX_ITEMS).map(item => {
+          const choices = parseJsonArray(item.choices_json);
+          return {
+            id: item.id, taskId: item.task_id, taskTitle: item.task_title, kind: item.kind, title: item.title,
+            createdAt: item.created_at,
+            ...(choices && { choices }),
+            ...(item.offer_revision && { offerRevision: item.offer_revision }),
+            ...(item.offer_author && { offerAuthor: item.offer_author }),
+          };
+        });
     },
 
     // The Inbox's closed half: the items this owner's Tasks have already had answered, declined or cancelled. It is a read of
@@ -2100,13 +2184,26 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     // neither the plan nor the time, so this schema is left without one rather than carrying a write cost nothing reads.
     resolvedItems(scope) {
       return db.prepare(`SELECT i.id, i.task_id, i.kind, i.title, i.status, i.created_at, i.responded_at,
+        i.choices_json, i.offer_revision, i.offer_author, i.choice_id, i.responder_actor, i.responder_kind, i.receipt_id, i.superseded_by,
+        r.execution_id AS receipt_execution_id,
         t.title AS task_title FROM task_inbox_items i
-        JOIN task_ledger t ON t.id=i.task_id WHERE t.scope=? AND i.status<>'open'
+        JOIN task_ledger t ON t.id=i.task_id
+        LEFT JOIN task_inbox_receipts r ON r.receipt_id=i.receipt_id
+        WHERE t.scope=? AND i.status<>'open'
         ORDER BY COALESCE(i.responded_at, i.created_at) DESC, i.rowid DESC LIMIT ?`)
-        .all(scope, MAX_RESOLVED_ITEMS).map(item => ({
-          id: item.id, taskId: item.task_id, taskTitle: item.task_title, kind: item.kind, title: item.title,
-          status: item.status, createdAt: item.created_at, respondedAt: item.responded_at,
-        }));
+        .all(scope, MAX_RESOLVED_ITEMS).map(item => {
+          const choices = parseJsonArray(item.choices_json);
+          const decision = itemDecision(item, item.receipt_execution_id ? { execution_id: item.receipt_execution_id } : undefined);
+          return {
+            id: item.id, taskId: item.task_id, taskTitle: item.task_title, kind: item.kind, title: item.title,
+            status: item.status, createdAt: item.created_at, respondedAt: item.responded_at,
+            ...(choices && { choices }),
+            ...(item.offer_revision && { offerRevision: item.offer_revision }),
+            ...(item.offer_author && { offerAuthor: item.offer_author }),
+            ...(item.superseded_by && { supersededBy: item.superseded_by }),
+            ...(decision && { decision }),
+          };
+        });
     },
 
     // One item's Markdown body, under the three-way reference of this owner's scope, this Task and this item. An item that
@@ -2439,7 +2536,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     // park the ledger is about to refuse. Every read, every raster gate and the whole picture budget are checked before the
     // item row exists, and the row, its assets and its body are one transaction: a body that is refused leaves no item and
     // no picture behind.
-    park({ taskId, executionId, kind, title, body, readImage, key, submissionId, now = Date.now() }) {
+    park({ taskId, executionId, kind, title, body, choices, audience, author, readImage, key, submissionId, now = Date.now() }) {
       return transaction(() => {
         const previous = receipt(key, taskId, 'inbox');
         if (previous) return previous;
@@ -2455,6 +2552,16 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         const storedTitle = title.toWellFormed().replace(unsafe, '');
         if (storedTitle.trim().length === 0) throw bad(400, 'title must not be empty');
         if (storedTitle.length > MAX_TITLE) throw bad(400, `title must be ${MAX_TITLE} characters or fewer`);
+        let normalizedChoices;
+        if (choices !== undefined) {
+          const check = validateInboxChoices(choices);
+          if (!check.ok) throw bad(400, check.error);
+          normalizedChoices = check.choices;
+        }
+        const audCheck = validateOfferAudience(audience, task.owner);
+        if (!audCheck.ok) throw bad(400, audCheck.error);
+        const normalizedAudience = audCheck.audience;
+        const offerAuthor = typeof author === 'string' && author.trim().length > 0 ? author.trim() : task.agent;
         const id = newId();
         // The Markdown body, re-validated here as the ledger's own gate and mandatory for every new item. Its pictures are
         // read now, once each, from this Task's own workspace through the reader the caller injected; the results are the
@@ -2481,8 +2588,23 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         if (Buffer.byteLength(storedBody, 'utf8') > MAX_INBOX_BODY_PAYLOAD) {
           throw bad(400, `body is larger than the ${MAX_INBOX_BODY_PAYLOAD}-byte body payload limit once its images are stored.`);
         }
-        db.prepare('INSERT INTO task_inbox_items(id,task_id,kind,title,status,created_at,body) VALUES(?,?,?,?, \'open\', ?,?)')
-          .run(id, taskId, kind, storedTitle, iso(now), storedBody);
+        const bodyDigest = createHash('sha256').update(storedBody, 'utf8').digest('hex');
+        const offerRevision = computeOfferRevision({
+          taskId,
+          itemId: id,
+          executionId,
+          kind,
+          title: storedTitle,
+          bodyDigest,
+          choices: normalizedChoices ?? null,
+          audience: normalizedAudience,
+          author: offerAuthor,
+        });
+        db.prepare(`INSERT INTO task_inbox_items(id,task_id,kind,title,status,created_at,body,choices_json,offer_revision,offer_author,offer_audience)
+          VALUES(?,?,?,?, 'open', ?,?,?,?,?,?)`)
+          .run(id, taskId, kind, storedTitle, iso(now), storedBody,
+            normalizedChoices ? JSON.stringify(normalizedChoices) : null,
+            offerRevision, offerAuthor, JSON.stringify(normalizedAudience));
         // The body is now the item's, so its pictures survive the unattached retention pass until the review window ends:
         // each was bound to this item at insert, before the row exists, and the whole thing is one transaction.
         // A parked Task is waiting for a person, and a person may take a day: the lease is released rather than allowed to
@@ -2500,7 +2622,165 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         // an open item with a badge count. The question also leaves the slot free, which every waiting reader can see.
         publisher.bump(task.owner, [TASKS_TOPIC, INBOX_TOPIC]);
         announceWaiting(task.owner);
-        return remember(key, taskId, 'inbox', { itemId: id, status: 'open' }, now);
+        return remember(key, taskId, 'inbox', {
+          itemId: id,
+          status: 'open',
+          offerRevision,
+          ...(normalizedChoices && { choices: normalizedChoices }),
+        }, now);
+      });
+    },
+
+    // Explicitly withdraw or supersede an open offer so stale responses against its offerRevision are refused 409.
+    withdrawOffer(scopeOrOpts, itemIdArg, nowArg = Date.now(), optsArg) {
+      const argObj = typeof scopeOrOpts === 'object' && scopeOrOpts !== null ? scopeOrOpts : undefined;
+      const scope = argObj ? argObj.scope : scopeOrOpts;
+      const itemId = argObj ? argObj.itemId : itemIdArg;
+      const taskId = argObj ? argObj.taskId : optsArg?.taskId;
+      const supersededBy = argObj ? argObj.supersededBy : optsArg?.supersededBy;
+      const reason = argObj ? argObj.reason : optsArg?.reason;
+      const actorArg = argObj ? argObj.actor : optsArg?.actor;
+      const actorKindArg = argObj ? argObj.actorKind : optsArg?.actorKind;
+      const now = argObj ? (argObj.now ?? Date.now()) : (typeof nowArg === 'number' ? nowArg : Date.now());
+      return transaction(() => {
+        const record = item.get(itemId);
+        if (!record) throw bad(404, 'Inbox item not found');
+        const task = scope !== undefined ? scoped.get(record.task_id, scope) : row.get(record.task_id);
+        if (!task || (taskId !== undefined && task.id !== taskId)) throw bad(404, 'Inbox item not found');
+        if (record.status === 'fenced') {
+          if (!supersededBy || record.superseded_by === supersededBy) {
+            return {
+              itemId,
+              taskId: task.id,
+              status: 'fenced',
+              ...(record.offer_revision && { offerRevision: record.offer_revision }),
+              ...(record.superseded_by && { supersededBy: record.superseded_by }),
+              ...(record.receipt_id && { receiptId: record.receipt_id }),
+            };
+          }
+          throw Object.assign(bad(409, 'This offer has already been superseded'), { code: 'offer_superseded' });
+        }
+        if (record.status !== 'open') throw bad(409, 'This Inbox item is already resolved');
+        const marker = typeof supersededBy === 'string' && supersededBy.length > 0 ? supersededBy : 'withdrawn';
+        const receiptId = newId();
+        const withdrawnAt = iso(now);
+        const actor = typeof actorArg === 'string' && actorArg.trim().length > 0
+          ? actorArg.trim()
+          : (record.offer_author ?? task.agent);
+        const actorKind = actorKindArg === 'human' || actorKindArg === 'agent' ? actorKindArg : 'agent';
+        const note = typeof reason === 'string' && reason.trim().length > 0 ? plain(reason, MAX_NOTE) : null;
+        db.prepare(`UPDATE task_inbox_items SET status='fenced', superseded_by=?, receipt_id=?, responder_actor=?, responder_kind=?,
+          responded_at=? WHERE id=? AND status='open'`)
+          .run(marker, receiptId, actor, actorKind, withdrawnAt, itemId);
+        db.prepare(`INSERT INTO task_inbox_receipts(receipt_id, item_id, task_id, execution_id, offer_revision, status, choice_id,
+          response, actor, actor_kind, approval_digest, created_at) VALUES(?,?,?,?,?, 'fenced', NULL, ?, ?, ?, NULL, ?)`)
+          .run(receiptId, itemId, task.id, task.execution_id ?? null, record.offer_revision ?? null, note, actor, actorKind, withdrawnAt);
+        db.prepare(`UPDATE task_ledger SET resume_item_id = CASE WHEN resume_item_id=? THEN NULL ELSE resume_item_id END,
+          updated_at=? WHERE id=?`).run(itemId, withdrawnAt, task.id);
+        publisher.bump(task.owner, [TASKS_TOPIC, INBOX_TOPIC]);
+        return {
+          itemId,
+          taskId: task.id,
+          status: 'fenced',
+          ...(record.offer_revision && { offerRevision: record.offer_revision }),
+          supersededBy: marker,
+          receiptId,
+        };
+      });
+    },
+
+    // Atomically supersede an open offer with a replacement offer (new itemId + new immutable offerRevision).
+    supersedeOffer({ scope, taskId, itemId, executionId, submissionId, kind, title, body, choices, audience, author, readImage, key, now = Date.now() }) {
+      return transaction(() => {
+        if (key) {
+          const previous = receipt(key, taskId, 'supersede-offer');
+          if (previous) return previous;
+        }
+        const task = scope !== undefined ? scoped.get(taskId, scope) : row.get(taskId);
+        if (!task) throw bad(404, 'Task not found');
+        if (TERMINAL.has(task.status)) throw bad(409, 'Task is already terminal');
+        if (executionId !== undefined && task.execution_id !== executionId) throw bad(409, 'Execution is no longer current');
+        if (submissionId !== undefined) submissionFence(task, submissionId);
+        if (task.finish_accepted_at) throw bad(409, 'Finish was accepted; this execution cannot open another Inbox item');
+        const prior = item.get(itemId);
+        if (!prior || prior.task_id !== task.id) throw bad(404, 'Inbox item not found');
+        if (prior.status !== 'open') throw Object.assign(bad(409, 'This offer is no longer open'), { code: 'offer_superseded' });
+        if (typeof title !== 'string') throw bad(400, 'title must be text');
+        const storedTitle = title.toWellFormed().replace(unsafe, '');
+        if (storedTitle.trim().length === 0) throw bad(400, 'title must not be empty');
+        if (storedTitle.length > MAX_TITLE) throw bad(400, `title must be ${MAX_TITLE} characters or fewer`);
+        let normalizedChoices;
+        if (choices !== undefined) {
+          const check = validateInboxChoices(choices);
+          if (!check.ok) throw bad(400, check.error);
+          normalizedChoices = check.choices;
+        }
+        const audCheck = validateOfferAudience(audience, task.owner);
+        if (!audCheck.ok) throw bad(400, audCheck.error);
+        const normalizedAudience = audCheck.audience;
+        const offerAuthor = typeof author === 'string' && author.trim().length > 0 ? author.trim() : task.agent;
+        const newItemId = newId();
+        const bodyText = typeof body === 'string' ? body : body?.markdown;
+        if (bodyText === undefined) throw bad(400, 'body is required.');
+        const preparedBody = normaliseInboxBody(bodyText);
+        const bodyImages = [];
+        for (const image of preparedBody.images) {
+          if (typeof readImage !== 'function') throw bad(400, 'An image in body could not be read from this Task workspace.');
+          const read = readImage(image.source);
+          const bytes = Buffer.isBuffer(read) ? read : read?.bytes;
+          const asset = normalisePreviewAsset({ bytes });
+          const storedAsset = insertPreviewAsset({ taskId, asset, now, attachedItemId: newItemId });
+          bodyImages.push({ source: image.source, asset: storedAsset.assetId });
+        }
+        const storedBody = JSON.stringify({
+          version: INBOX_BODY_VERSION, markdown: preparedBody.markdown, images: bodyImages,
+        });
+        if (Buffer.byteLength(storedBody, 'utf8') > MAX_INBOX_BODY_PAYLOAD) {
+          throw bad(400, `body is larger than the ${MAX_INBOX_BODY_PAYLOAD}-byte body payload limit once its images are stored.`);
+        }
+        const bodyDigest = createHash('sha256').update(storedBody, 'utf8').digest('hex');
+        const offerRevision = computeOfferRevision({
+          taskId,
+          itemId: newItemId,
+          executionId: task.execution_id ?? executionId ?? null,
+          kind,
+          title: storedTitle,
+          bodyDigest,
+          choices: normalizedChoices ?? null,
+          audience: normalizedAudience,
+          author: offerAuthor,
+        });
+        const at = iso(now);
+        const fenceReceiptId = newId();
+        const fenceActor = prior.offer_author ?? task.agent;
+        db.prepare(`UPDATE task_inbox_items SET status='fenced', superseded_by=?, receipt_id=?, responder_actor=?, responder_kind=?,
+          responded_at=? WHERE id=? AND status='open'`)
+          .run(newItemId, fenceReceiptId, fenceActor, 'agent', at, prior.id);
+        db.prepare(`INSERT INTO task_inbox_receipts(receipt_id, item_id, task_id, execution_id, offer_revision, status, choice_id,
+          response, actor, actor_kind, approval_digest, created_at) VALUES(?,?,?,?,?, 'fenced', NULL, NULL, ?, 'agent', NULL, ?)`)
+          .run(fenceReceiptId, prior.id, task.id, task.execution_id ?? null, prior.offer_revision ?? null, fenceActor, at);
+        db.prepare(`INSERT INTO task_inbox_items(id,task_id,kind,title,status,created_at,body,choices_json,offer_revision,offer_author,offer_audience)
+          VALUES(?,?,?,?, 'open', ?,?,?,?,?,?)`)
+          .run(newItemId, taskId, kind, storedTitle, at, storedBody,
+            normalizedChoices ? JSON.stringify(normalizedChoices) : null,
+            offerRevision, offerAuthor, JSON.stringify(normalizedAudience));
+        db.prepare(`UPDATE task_ledger SET status='waiting', execution_kind='resume', resume_item_id=?, context=NULL, claim_at=NULL,
+          claim_expires=NULL, slot_held=0, next_at=0, updated_at=? WHERE id=?`)
+          .run(newItemId, at, taskId);
+        const text = kind === 'question'
+          ? `Task “${task.title}” is waiting for input: ${storedTitle.slice(0, MAX_NOTE)}`
+          : `Task “${task.title}” submitted a report for review: ${storedTitle.slice(0, MAX_NOTE)}`;
+        addEvent.run(taskId, task.scope, 'inbox', text, at);
+        publisher.bump(task.owner, [TASKS_TOPIC, INBOX_TOPIC]);
+        announceWaiting(task.owner);
+        const out = {
+          itemId: newItemId,
+          status: 'open',
+          offerRevision,
+          supersededItemId: prior.id,
+          ...(normalizedChoices && { choices: normalizedChoices }),
+        };
+        return key ? remember(key, taskId, 'supersede-offer', out, now) : out;
       });
     },
 
@@ -2817,22 +3097,113 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     },
 
     // A response is the one authoritative transition from waiting to eligible. It closes the item, queues the SAME Task
-    // for a resume of the SAME child execution, and records the notice in one SQLite transaction. It never inserts a
-    // chat turn. An identical retry returns the recorded receipt; a conflicting one is refused.
-    respond(scope, itemId, answer, now = Date.now()) {
+    // for a resume of the SAME child execution, and records the notice + append-only receipt in one SQLite transaction. It
+    // never inserts a chat turn. An identical retry returns the recorded receipt; a conflicting one is refused.
+    respond(scope, itemId, answer, now = Date.now(), opts) {
+      if (typeof now === 'object' && now !== null && opts === undefined) {
+        opts = now;
+        now = Date.now();
+      }
       return transaction(() => {
         const record = item.get(itemId);
         if (!record) throw bad(404, 'Inbox item not found');
         const task = scoped.get(record.task_id, scope);
         if (!task) throw bad(404, 'Inbox item not found');
-        const response = answer === null ? null : plain(answer, MAX_INPUT);
-        const status = answer === null ? 'declined' : 'answered';
-        // The receipt records what this response did, so an identical retry returns the same values even after the
-        // scheduler has claimed the Task again.
-        const receiptFor = () => ({ itemId, taskId: task.id, status, taskStatus: 'queued' });
+
+        const hasOpts = opts !== undefined;
+        const choices = parseJsonArray(record.choices_json);
+        const hasChoices = Boolean(choices);
+        const actor = opts?.actor ?? task.owner;
+        const actorKind = opts?.actorKind ?? 'human';
+        if (actorKind !== 'human' && actorKind !== 'agent') throw bad(400, 'Invalid responder kind');
+        if (typeof actor !== 'string' || actor.trim().length === 0) {
+          throw Object.assign(bad(403, 'Unauthorized responder'), { code: 'unauthorized_actor' });
+        }
+        // NEVER allow agent self-approval — a Task/agent actor cannot approve its own offer.
+        if (actorKind === 'agent' && (actor === record.offer_author || actor === task.agent || actor === task.id)) {
+          throw Object.assign(bad(403, 'An agent cannot approve its own offer'), { code: 'self_approval_forbidden' });
+        }
+        const audience = parseJsonArray(record.offer_audience) ?? [task.owner];
+        if (!audience.includes(actor)) {
+          throw Object.assign(bad(403, 'Responder is not in the offer audience'), { code: 'unauthorized_actor' });
+        }
+        if (opts?.activeOwners !== undefined) {
+          const active = opts.activeOwners instanceof Set ? opts.activeOwners : new Set(opts.activeOwners);
+          if (!active.has(actor)) {
+            throw Object.assign(bad(403, 'Responder membership has been revoked'), { code: 'membership_revoked' });
+          }
+        }
+
+        const requestedChoiceId = opts?.choiceId;
+        if (opts?.decline === true && requestedChoiceId !== undefined) {
+          throw bad(400, 'Cannot combine decline with choiceId');
+        }
+        const status = opts?.decline === true
+          ? 'declined'
+          : requestedChoiceId !== undefined
+            ? 'answered'
+            : answer === null
+              ? 'declined'
+              : 'answered';
+
+        if (record.status === 'fenced' || record.superseded_by !== null) {
+          throw Object.assign(bad(409, 'This offer has been superseded or withdrawn'), { code: 'offer_superseded' });
+        }
+        if (opts?.offerRevision !== undefined && record.offer_revision !== opts.offerRevision) {
+          throw Object.assign(bad(409, 'Offer revision mismatch'), { code: 'offer_revision_mismatch' });
+        }
+
+        let chosenChoice;
+        let response;
+        if (status === 'declined') {
+          if (requestedChoiceId !== undefined) throw bad(400, 'Cannot combine decline with choiceId');
+          response = null;
+        } else if (hasChoices) {
+          if (typeof requestedChoiceId !== 'string' || requestedChoiceId.length === 0) {
+            throw bad(400, 'A valid choiceId is required for this item');
+          }
+          chosenChoice = choices.find(entry => entry.id === requestedChoiceId);
+          if (!chosenChoice) throw bad(400, 'Unknown choiceId for this offer');
+          response = answer === undefined || answer === null || String(answer).trim().length === 0
+            ? null
+            : plain(answer, MAX_INPUT);
+        } else {
+          if (requestedChoiceId !== undefined) throw bad(400, 'Choices are not offered on this item');
+          if (typeof answer !== 'string' || answer.trim().length === 0) {
+            throw bad(400, 'A non-empty answer is required');
+          }
+          response = plain(answer, MAX_INPUT);
+        }
+
+        const receiptFor = (receiptId, respondedAt) => (hasChoices || hasOpts
+          ? {
+            itemId,
+            taskId: task.id,
+            status,
+            taskStatus: 'queued',
+            receiptId,
+            ...(record.offer_revision && { offerRevision: record.offer_revision }),
+            ...(requestedChoiceId !== undefined && { choiceId: requestedChoiceId }),
+            actor,
+            actorKind,
+            respondedAt,
+          }
+          : { itemId, taskId: task.id, status, taskStatus: 'queued' });
+
         if (record.status !== 'open') {
-          if (record.status !== status || record.response !== response) throw bad(409, 'This Inbox item is already resolved');
-          return receiptFor();
+          const recordedActor = record.responder_actor ?? task.owner;
+          const recordedKind = record.responder_kind ?? 'human';
+          const recordedChoice = record.choice_id ?? undefined;
+          if (
+            record.status === status &&
+            record.response === response &&
+            recordedChoice === requestedChoiceId &&
+            recordedActor === actor &&
+            recordedKind === actorKind
+          ) {
+            return receiptFor(record.receipt_id, record.responded_at);
+          }
+          throw bad(409, 'This Inbox item is already resolved');
         }
         if (task.finish_accepted_at) throw bad(409, 'Finish was accepted; this Inbox item can no longer advance the Task');
         if (task.status !== 'waiting' || task.hold_code || task.resume_item_id !== itemId) throw bad(409, 'This Inbox item is not open for response');
@@ -2852,20 +3223,36 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
             );
           }
         }
-        const changed = db.prepare(`UPDATE task_inbox_items SET status=?, response=?, responded_at=? WHERE id=? AND status='open'`)
-          .run(status, response, iso(now), itemId);
+        const receiptId = newId();
+        const respondedAt = iso(now);
+        const approvalDigest = typeof opts?.approvalDigest === 'string' && opts.approvalDigest.length > 0
+          ? opts.approvalDigest : null;
+        const changed = db.prepare(`UPDATE task_inbox_items SET status=?, response=?, choice_id=?, responder_actor=?,
+          responder_kind=?, receipt_id=?, responded_at=? WHERE id=? AND status='open'`)
+          .run(status, response, requestedChoiceId ?? null, actor, actorKind, receiptId, respondedAt, itemId);
         if (changed.changes !== 1) throw bad(409, 'This Inbox item is already resolved');
-        const context = response === null
-          ? `The owner declined the ${record.kind} “${record.title}”. Continue without that input, or finish and explain what is blocked.`
-          : `The owner answered the ${record.kind} “${record.title}”:\n${response}`;
+        db.prepare(`INSERT INTO task_inbox_receipts(receipt_id, item_id, task_id, execution_id, offer_revision, status, choice_id,
+          response, actor, actor_kind, approval_digest, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`)
+          .run(receiptId, itemId, task.id, task.execution_id ?? null, record.offer_revision ?? null, status,
+            requestedChoiceId ?? null, response, actor, actorKind, approvalDigest, respondedAt);
+        let context;
+        if (status === 'declined') {
+          context = `The owner declined the ${record.kind} “${record.title}”. Continue without that input, or finish and explain what is blocked.`;
+        } else if (chosenChoice) {
+          context = response === null
+            ? `The owner selected choice "${chosenChoice.label}" (${chosenChoice.id}) for the ${record.kind} “${record.title}”.`
+            : `The owner selected choice "${chosenChoice.label}" (${chosenChoice.id}) for the ${record.kind} “${record.title}”:\n${response}`;
+        } else {
+          context = `The owner answered the ${record.kind} “${record.title}”:\n${response}`;
+        }
         db.prepare(`UPDATE task_ledger SET status='queued', execution_kind='resume', resume_item_id=?, context=?, next_at=0,
-          updated_at=? WHERE id=?`).run(itemId, plain(context, MAX_CONTEXT), iso(now), task.id);
+          slot_held=0, updated_at=? WHERE id=?`).run(itemId, plain(context, MAX_CONTEXT), respondedAt, task.id);
         addEvent.run(task.id, task.scope, 'response',
-          `Task “${task.title}” received your ${status === 'declined' ? 'decline' : 'answer'} and is queued to resume.`, iso(now));
+          `Task “${task.title}” received your ${status === 'declined' ? 'decline' : 'answer'} and is queued to resume.`, respondedAt);
         // The item closed (Inbox) and the Task is queued to resume on the same execution (Tasks). Both are visible, and a
         // conflicting or repeated response returned above without reaching this line.
         publisher.bump(task.owner, [TASKS_TOPIC, INBOX_TOPIC]);
-        return receiptFor();
+        return receiptFor(receiptId, respondedAt);
       });
     },
 
@@ -3127,6 +3514,10 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
 
     inboxItem(itemId) {
       return item.get(itemId);
+    },
+
+    inboxReceipts(itemId) {
+      return db.prepare('SELECT * FROM task_inbox_receipts WHERE item_id=? ORDER BY created_at, rowid').all(itemId);
     },
   };
 }

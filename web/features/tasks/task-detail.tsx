@@ -37,6 +37,7 @@ import {
   taskTimeline,
   TIMELINE_INITIAL_ROWS,
   type TaskDetail,
+  type TaskItem,
   type TaskTimelineEntry,
   type TranscriptEntry,
 } from "@/features/tasks/model";
@@ -85,6 +86,51 @@ function JumpLink({ target, children }: { target: string; children: ReactNode })
     >
       {children}
     </a>
+  );
+}
+
+function DecisionReceipt({ item }: { item: TaskItem }) {
+  const decision = item.decision;
+  if (!decision) return null;
+  const matchedChoice = decision.choiceId
+    ? item.choices?.find((choice) => choice.id === decision.choiceId)
+    : undefined;
+  const offerRevision = decision.offerRevision ?? item.offerRevision;
+  const shortRevision = offerRevision ? offerRevision.slice(0, 12) : undefined;
+  return (
+    <div
+      className="flex flex-col gap-1 rounded-md border bg-background px-2.5 py-2 text-xs"
+      data-decision-receipt="true"
+      data-receipt-id={decision.receiptId}
+      {...(offerRevision ? { "data-offer-revision": offerRevision } : {})}
+    >
+      <p className="font-medium text-foreground">
+        {decision.choiceId
+          ? `Decision: ${matchedChoice ? `${matchedChoice.label} (${decision.choiceId})` : decision.choiceId}`
+          : item.status === "declined"
+            ? "Decision: Declined"
+            : "Decision recorded"}
+      </p>
+      <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-muted-foreground">
+        <span data-decision-actor="true">{`Actor: ${decision.actor} (${decision.actorKind})`}</span>
+        {shortRevision ? (
+          <span className="font-mono" data-decision-revision="true" title={offerRevision}>
+            {`Offer ${shortRevision}`}
+          </span>
+        ) : null}
+        <span className="font-mono" data-decision-receipt-id="true">
+          {`Receipt ${decision.receiptId}`}
+        </span>
+        {decision.executionId ? (
+          <span className="font-mono" data-decision-execution="true">
+            {`Exec ${decision.executionId.slice(0, 12)}`}
+          </span>
+        ) : null}
+      </p>
+      {typeof item.response === "string" && item.response.length > 0 ? (
+        <p className="whitespace-pre-wrap break-words text-sm text-foreground">{item.response}</p>
+      ) : null}
+    </div>
   );
 }
 
@@ -413,6 +459,7 @@ export function TaskDetailView({
               </p>
               {/* The body is not printed in this pane. Reading and reviewing it stays here, one press away, over the one
                   shared draft store - so nothing typed is lost by folding it. */}
+              {active.status !== "open" && active.decision ? <DecisionReceipt item={active} /> : null}
               <div>
                 <button
                   aria-controls={reportBodyId}
@@ -438,7 +485,13 @@ export function TaskDetailView({
                     decision={
                       active.status === "open"
                         ? {
-                            item: { id: active.id, kind: active.kind, title: active.title },
+                            item: {
+                              id: active.id,
+                              kind: active.kind,
+                              title: active.title,
+                              ...(active.choices && { choices: active.choices }),
+                              ...(active.offerRevision && { offerRevision: active.offerRevision }),
+                            },
                             onResponded: () => {
                               // The response is recorded, so this item's draft is forgotten rather than shown against the item
                               // the Task opens next. The re-read is `verify` below, awaited before the form opens again - one
@@ -490,6 +543,8 @@ export function TaskDetailView({
                   taskId={task.id}
                   verify={onSettled}
                 />
+              ) : active.decision ? (
+                <DecisionReceipt item={active} />
               ) : typeof active.response === "string" ? (
                 <p className="whitespace-pre-wrap break-words text-sm text-muted-foreground">
                   {`Your response: ${active.response}`}

@@ -44,6 +44,7 @@ import {
   validDocumentData,
 } from './telegram-document.mjs';
 import { ADMISSION_HEADER, APPROVAL_HEADER, OWNER_HEADER, createAdmission } from './authority.mjs';
+import { inboxDecisionDigest, normalizeRespondPayload } from './inbox-decision.mjs';
 import { isBrowserOwner, isPrincipal } from './principal.mjs';
 import { createDashboard, dashboardApprovalDigest, dashboardConfirmation } from './dashboard.mjs';
 import { COMPONENT, healthz } from './protocol.mjs';
@@ -1575,17 +1576,60 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
           }
           return reply(res, 200, result.task);
         }
-        // `{answer}` or `{decline:true}`, and nothing else. The receipt is the record: a replay returns it, and a different
-        // judgement of a closed item is a conflict.
+        // `{answer}`, `{decline:true}`, or `{choiceId, offerRevision?, answer?}` with exact-action approval verification.
         const body = await readJsonBody(req, MAX_TASK_BODY_BYTES);
-        const answer = ownFields(body, 'answer') && typeof body.answer === 'string' && body.answer.trim().length > 0 &&
-          body.answer.length <= MAX_TASK_INPUT ? body.answer
-          : ownFields(body, 'decline') && body.decline === true ? null : undefined;
-        if (answer === undefined) throw new RequestError(400, 'invalid answer');
+        const parsed = normalizeRespondPayload(body, { maxAnswer: MAX_TASK_INPUT });
+        if (!parsed) throw new RequestError(400, 'invalid answer');
+        const hasApproval = req.headers[APPROVAL_HEADER] !== undefined;
+        const digest = inboxDecisionDigest({
+          taskId,
+          itemId,
+          offerRevision: parsed.offerRevision ?? null,
+          action: parsed.action,
+          choiceId: parsed.choiceId ?? null,
+          answer: parsed.answer,
+        });
+        if (hasApproval) {
+          try {
+            admission.verifyApproval({
+              token: req.headers[APPROVAL_HEADER],
+              action: 'inbox.respond',
+              owner,
+              agent: agentId,
+              digest,
+            });
+          } catch (error) {
+            if (Number.isInteger(error?.statusCode)) throw new RequestError(error.statusCode, 'task request rejected');
+            throw error;
+          }
+        } else {
+          const targetTask = ledger.task(taskId);
+          const targetItem = ledger.inboxItem(itemId);
+          if (!targetTask || targetTask.scope !== scope || !targetItem || targetItem.task_id !== taskId) {
+            throw new RequestError(404, 'task request rejected');
+          }
+          if (targetItem.choices_json !== null || parsed.choiceId !== undefined || parsed.offerRevision !== undefined) {
+            throw new RequestError(403, 'task request rejected');
+          }
+        }
         try {
-          return reply(res, 200, ledger.respond(scope, itemId, answer));
+          return reply(
+            res,
+            200,
+            hasApproval
+              ? ledger.respond(scope, itemId, parsed.answer, Date.now(), {
+                decline: parsed.action === 'decline',
+                choiceId: parsed.choiceId,
+                offerRevision: parsed.offerRevision,
+                actor: owner,
+                actorKind: 'human',
+                approvalDigest: digest,
+                activeOwners: owners,
+              })
+              : ledger.respond(scope, itemId, parsed.answer),
+          );
         } catch (error) {
-          if (Number.isInteger(error?.statusCode)) throw new RequestError(error.statusCode, 'task request rejected');
+          if (Number.isInteger(error?.statusCode)) throw new RequestError(error.statusCode, 'task request rejected', error?.code);
           throw error;
         }
       }
