@@ -73,12 +73,20 @@ export async function until(check, label, timeout = 30_000) {
 /**
  * The page-side stopwatch: one evaluate that polls a rendered condition and answers the instant it held, on the same system
  * clock Node reads. The condition is asserted false before it starts, so a match cannot be a stale truth.
+ *
+ * `armed` settles once that loop is running in the page, and `matched` answers with the instant it held. A watch can then be
+ * started *before* the event whose latency it measures and proven running: a watch started after the event races the render
+ * it is meant to catch, and can find the condition already true with nothing measured.
  */
 export function renderWatch(run) {
   return async (condition, label, timeoutMs = 8_000) => {
     assert.equal(await run(`Boolean(${condition})`), false, `${label}: the condition must not already hold`);
     const started = Date.now();
-    const matchedAt = await run(`(async () => {
+    const slot = `__renderWatch:${label}`;
+    // Cleared and then set by the loop's first statement, so `armed` cannot pass on an earlier watch's flag.
+    await run(`window[${JSON.stringify(slot)}] = 0`);
+    const matched = run(`(async () => {
+      window[${JSON.stringify(slot)}] = 1;
       const deadline = Date.now() + ${timeoutMs};
       while (Date.now() < deadline) {
         if (${condition}) return Date.now();
@@ -86,8 +94,16 @@ export function renderWatch(run) {
       }
       return 0;
     })()`);
-    assert.ok(matchedAt > 0, `${label}: the condition never held (${timeoutMs} ms)`);
-    return { matchedAt, issue: started };
+    const armed = until(() => run(`window[${JSON.stringify(slot)}] === 1`), `${label}: the watch is armed`);
+    return {
+      armed,
+      matched: (async () => {
+        await armed;
+        const matchedAt = await matched;
+        assert.ok(matchedAt > 0, `${label}: the condition never held (${timeoutMs} ms)`);
+        return { matchedAt, issue: started };
+      })(),
+    };
   };
 }
 

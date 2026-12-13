@@ -330,20 +330,27 @@ test("a hidden but running page issues nothing, and showing it again catches up 
   // Showing it again is a recheck, not a resume: one catch-up read of what it shows, the stream reattached, and the change
   // it could not hear about rendered - without a reload.
   const showFrom = requestsOf(sessionId).length;
-  const shownAt = Date.now();
-  await command("Emulation.setFocusEmulationEnabled", { enabled: true });
-  await until(() => run(`document.visibilityState === 'visible'`), "the page is on screen again", 5_000);
   // One scope is shown at a time: a cancelled Task's rendered change in its Active list is that its row is gone.
   const leftActive = title => `(() => {
     const active = document.querySelector('[aria-label="Active tasks"]');
     if (!active) return false;
     return !active.innerText.includes(${JSON.stringify(title)});
   })()`;
+  // Armed, and proven running, before the document is shown: registration after the flip races the catch-up render this
+  // measures, and a fast re-render can already have removed the rows the watch asserts are still there.
   const watchRender = watch(run);
-  const firstRow = watchRender(leftActive("Hidden sample 1"), "Hidden sample 1 left the Active list", 10_000);
-  const secondRow = watchRender(leftActive("Hidden sample 2"), "Hidden sample 2 left the Active list", 10_000);
-  const rendered = await firstRow;
-  await secondRow;
+  const firstRow = await watchRender(leftActive("Hidden sample 1"), "Hidden sample 1 left the Active list", 10_000);
+  const secondRow = await watchRender(leftActive("Hidden sample 2"), "Hidden sample 2 left the Active list", 10_000);
+  await Promise.all([firstRow.armed, secondRow.armed]);
+  assert.equal(await run(`Boolean((() => {
+    const active = document.querySelector('[aria-label="Active tasks"]');
+    return active && active.innerText.includes('Hidden sample 1') && active.innerText.includes('Hidden sample 2');
+  })())`), true, "both rows were still in the Active list when the watches were armed");
+  const shownAt = Date.now();
+  await command("Emulation.setFocusEmulationEnabled", { enabled: true });
+  await until(() => run(`document.visibilityState === 'visible'`), "the page is on screen again", 5_000);
+  const rendered = await firstRow.matched;
+  await secondRow.matched;
   const renderedAfterMs = rendered.matchedAt - shownAt;
   await until(() => run(`document.querySelector('.workspace-shell')?.dataset.freshness === 'live'`),
     "the tab is live again", 20_000);
