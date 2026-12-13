@@ -1013,6 +1013,35 @@ test('eval-evidence store matches strictly by surface, digests, and behavioral m
   });
   assert.equal(lookup({ view: lowThinkingView, surface: 'task' })?.type, 'host-replay');
 
+  // Default thinking='off' on Pi Durable matches omitted or 'off' thinkingLevel, and never matches 'high'.
+  const offThinkingView = promptEvidenceView({
+    doc: {
+      records: [comp],
+      links: [link(comp.id, ['sub-1'], {
+        extra: { model: { provider: 'opencode-go', modelId: 'deepseek-v4.1-flash', thinking: 'off' } },
+      })],
+    },
+    submissions: ['sub-1'],
+  });
+  assert.equal(lookup({ view: offThinkingView, surface: 'task' })?.type, 'host-replay');
+  await recordBehavioralEvaluation({
+    path: storePath,
+    at: 1_737_000_003_000,
+    report: {
+      schema: 'manolo.behavioral-eval/report/v1',
+      status: 'pass',
+      model: { provider: 'opencode-go', modelId: 'deepseek-v4.1-flash' },
+      profile: 'default',
+      baseline: { schema: 'manolo.behavioral-eval/baseline/v1' },
+      counts: { pass: 5, fail: 0, unmeasured: 0 },
+      scenariosTotal: 5,
+      compositions: {
+        task: { promptSha256: comp.prompt.sha256, toolsSha256: comp.tools.sha256 },
+      },
+    },
+  });
+  assert.equal(lookup({ view: offThinkingView, surface: 'task' })?.type, 'behavioral');
+
   // Prompt or tools digest drift returns undefined (Unmeasured).
   const driftedPrompt = record(hex('b'), { prompt: 'DRIFTED', tools: ['read', 'finish'] });
   const driftedPromptView = promptEvidenceView({

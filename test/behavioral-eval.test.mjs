@@ -4,16 +4,24 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
+import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
 import { createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from '@earendil-works/pi-ai';
-import { normalizeContext, toToolDeclaration } from '@earendil-works/pi-ai/utils/transcript';
+import { toToolDeclaration } from '@earendil-works/pi-ai/utils/transcript';
+import { Harness, MemoryStorage, configure, createRegistry, defineDocFamily } from '@earendil-works/pi-durable';
 import {
   BehavioralEvalError, DEFAULT_BASELINE, DEFAULT_SCENARIOS, DEFAULT_PROFILE, behavioralExitCode, callProblems, classifyOutcome,
   composeHostCompositions, loadBaseline, loadScenarios, planBehavioralEvaluation, renderBehavioralReport,
   resolveProfileSelection, runBehavioralEvaluation, scenarioFingerprint, validateBaseline, validateScenarios,
 } from '../src/behavioral-eval.mjs';
-import { promptFingerprint } from '../src/prompt-evidence.mjs';
-import { readEvaluationStore, recordBehavioralEvaluation } from '../src/eval-evidence.mjs';
-import { TASK_WORKER_TOOLS } from '../src/task-tools.mjs';
+import { PromptEvidence, installPromptEvidence } from '../src/prompt-evidence.mjs';
+import { attachPromptEvaluation, promptEvidenceView } from '../src/prompt-evidence-view.mjs';
+import { createEvaluationLookup, readEvaluationStore, recordBehavioralEvaluation } from '../src/eval-evidence.mjs';
+import { openTaskStore } from '../src/task-store.mjs';
+import { TASK_WORKER_TOOLS, installTasks } from '../src/task-tools.mjs';
+import { installCodingTools } from '../src/worker-runtime.mjs';
+import { installRtkRewrite } from '../src/rtk-rewrite.mjs';
+import { installWorkSessions } from '../src/work-sessions.mjs';
 import { loadDeclaredCatalog, main as evaluateBehaviorMain, parseArgs, requireLiveOptIn } from '../scripts/evaluate-behavior.mjs';
 
 // #90 scope 5, the behavioral evaluation lane: fresh provider answers classified against a reviewed baseline. The prompt is
@@ -578,21 +586,115 @@ test('the shipped fixtures are the reviewed synthetic set, not a recording', asy
   for (const scenario of rawScenarios.scenarios) assert.ok(rawBaseline.scenarios[scenario.id], `${scenario.id} has a baseline`);
 });
 
-test('composition fingerprints match prompt-evidence SHA-256 digests and --record stays opt-in and honest offline', async t => {
-  for (const surface of ['conversation', 'task']) {
-    const comp = compositions[surface];
-    const messages = normalizeContext({ systemPrompt: comp.instructions, tools: comp.tools, messages: [] }).messages;
-    const fp = promptFingerprint(messages);
-    assert.equal(comp.fingerprint.instructionsSha256, fp.prompt.sha256, `${surface} prompt sha256 matches prompt-evidence`);
-    assert.equal(comp.fingerprint.toolsSha256, fp.tools.sha256, `${surface} tools sha256 matches prompt-evidence`);
+test('composed behavioral fingerprints match real Pi Durable GenerationTask PromptEvidence and default thinking=off', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'manolo-behavioral-harness-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const { models } = syntheticModels(() => fauxAssistantMessage('ok'));
+  const registry = createRegistry();
+  const promptEvidence = installPromptEvidence(registry);
+  installCodingTools(registry, {});
+  installRtkRewrite(registry, {});
+  const ledger = openTaskStore(new DatabaseSync(':memory:'));
+  t.after(() => ledger.db.close());
+  const Turns = defineDocFamily({ kind: 'manolo.turns', scope: 'session', version: 1, family: true, initial: () => ({}), checkpointWhen: () => true });
+  const baseModel = { provider: PROVIDER, modelId: MODEL };
+  const tasks = installTasks(registry, {
+    store: ledger, cfg: { agentId: 'behavioral-eval' }, model: baseModel, models, Turns,
+    profiles: new Map(), blueprints: new Map(), redact: text => text, now: () => 0, parentEvents: false,
+    scopeOfTurn: () => ({ owner: 'behavioral-eval', scope: 'behavioral-eval' }),
+    scopeOfOwner: owner => ({ owner, scope: 'behavioral-eval' }),
+  });
+  const workSessions = installWorkSessions(registry, {
+    cfg: { agentId: 'behavioral-eval' }, model: baseModel, Turns, redact: text => text, childTools: () => [],
+  });
+  const optIn = new Set([workSessions.extension.name, tasks.orchestrator.name, tasks.worker.name,
+    ...(tasks.waitExtension ? [tasks.waitExtension.name] : [])]);
+  const harness = await Harness.open(new MemoryStorage(), {
+    registry,
+    models: promptEvidence.wrapTransport(models),
+    settings: () => ({ extensions: registry.snapshot().installed().filter(extension => !optIn.has(extension.name)) }),
+  }, context);
+  t.after(() => harness.close(context).catch(() => {}));
+  promptEvidence.attach(harness);
+  harness.resume();
+
+  const runSurface = async ({ instructions, tools, extensions }) => {
+    const conversation = await harness.createConversation({ ownership: { kind: 'ownerless' } }, context);
+    const submissionId = await harness.commit(async tx => {
+      await configure(tx, conversation.id, {
+        model: baseModel,
+        // Omit thinkingLevel just like worker.mjs when MANOLO_THINKING_LEVEL is unset; Pi Durable defaults to 'off'.
+        instructions,
+        extensions,
+        ...(tools !== undefined && { tools, modelTools: tools }),
+      });
+      return conversation.admit(tx, { type: 'input', content: 'Run check.', requestId: `req-${conversation.id}` });
+    }, context);
+    const submission = await harness.submission(submissionId, context);
+    const settled = await submission.wait(context);
+    assert.equal(settled.status, 'done');
+    const doc = await harness.snapshot(PromptEvidence, conversation.id, context);
+    return promptEvidenceView({ doc, submissions: [submissionId] });
+  };
+
+  const convView = await runSurface({
+    instructions: compositions.conversation.instructions,
+    tools: null,
+    extensions: { add: [workSessions.extension, tasks.orchestrator] },
+  });
+  const taskView = await runSurface({
+    instructions: compositions.task.instructions,
+    tools: undefined,
+    extensions: { add: [tasks.worker] },
+  });
+  const driftedTaskView = await runSurface({
+    instructions: `${compositions.task.instructions}\n\nTask workspace: /tmp/dynamic-worktree`,
+    tools: undefined,
+    extensions: { add: [tasks.worker] },
+  });
+
+  // Real GenerationTask renders <instructions>\n...\n</instructions>, which differs from raw instructionsSha256
+  // and matches composeHostCompositions()'s promptSha256 + toolsSha256 byte-for-byte.
+  for (const [surface, view] of [['conversation', convView], ['task', taskView]]) {
+    const comp = view.compositions[0];
+    const expected = compositions[surface].fingerprint;
+    assert.notEqual(comp.prompt.sha256, expected.instructionsSha256);
+    assert.equal(comp.prompt.sha256, expected.promptSha256, `${surface} prompt.sha256 matches rendered GenerationTask`);
+    assert.equal(comp.tools.sha256, expected.toolsSha256, `${surface} tools.sha256 matches GenerationTask`);
+    assert.equal(view.requests[0].model.thinking, 'off');
   }
+
+  // Run and record behavioral evaluation with thinkingLevel normalized to 'off' (as evaluate-behavior.mjs does).
+  const offBaseline = structuredClone(shipped.baseline);
+  offBaseline.model = { provider: PROVIDER, modelId: MODEL, thinkingLevel: 'off' };
+  const { models: evalModels } = syntheticModels(PASSING, { thinking: false });
+  const report = await runBehavioralEvaluation({
+    scenarios: shipped.scenarios, baseline: offBaseline, compositions,
+    models: evalModels, model: offBaseline.model, profile: DEFAULT_PROFILE,
+  });
+  assert.equal(report.status, 'pass');
+
+  const storePath = join(dir, 'eval-evidence.json');
+  await recordBehavioralEvaluation({ path: storePath, report });
+  const lookup = createEvaluationLookup({ path: storePath });
+
+  const matchedConv = attachPromptEvaluation(convView, lookup({ view: convView, surface: 'conversation' }));
+  assert.equal(matchedConv.evaluation?.type, 'behavioral');
+  assert.equal(matchedConv.evaluation?.status, 'pass');
+
+  const matchedTask = attachPromptEvaluation(taskView, lookup({ view: taskView, surface: 'task' }));
+  assert.equal(matchedTask.evaluation?.type, 'behavioral');
+  assert.equal(matchedTask.evaluation?.status, 'pass');
+
+  // Dynamic workspace instructions differ from the baseline composition, so it fails closed to Unmeasured.
+  const driftedTask = attachPromptEvaluation(driftedTaskView, lookup({ view: driftedTaskView, surface: 'task' }));
+  assert.equal(driftedTask.evaluation, undefined);
 
   assert.equal(parseArgs(['--record', '/tmp/eval.json']).record, '/tmp/eval.json');
   assert.throws(() => parseArgs(['--record']), /--record needs a value/);
 
-  const dir = await mkdtemp(join(tmpdir(), 'manolo-behavioral-record-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const defaultStore = join(dir, 'eval-evidence.json');
+  const defaultStore = join(dir, 'default-eval-evidence.json');
   const explicitStore = join(dir, 'recorded.json');
 
   // Offline run without --record writes nothing to MANOLO_DATA_DIR and returns exit 2 (unmeasured).
@@ -620,9 +722,9 @@ test('composition fingerprints match prompt-evidence SHA-256 digests and --recor
   assert.ok(offlineStore.entries.every(entry => entry.type === 'behavioral' && entry.status === 'unmeasured'));
 
   // Recording a passing synthetic live run stores redacted digests and never raw prompts/answers.
-  const { report } = await runWith();
+  const { report: liveReport } = await runWith();
   const liveStorePath = join(dir, 'live-recorded.json');
-  await recordBehavioralEvaluation({ path: liveStorePath, report });
+  await recordBehavioralEvaluation({ path: liveStorePath, report: liveReport });
   const rawStored = await readFile(liveStorePath, 'utf8');
   const liveStore = readEvaluationStore({ path: liveStorePath });
   assert.equal(liveStore.entries.length, 2);

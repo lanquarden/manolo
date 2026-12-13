@@ -205,12 +205,15 @@ export async function recordBehavioralEvaluation({ path, dataDir, report, baseli
   for (const surface of SURFACES) {
     const fingerprint = report.compositions[surface];
     if (!isObject(fingerprint)) continue;
-    if (typeof fingerprint.instructionsSha256 !== 'string' || !HEX.test(fingerprint.instructionsSha256)) continue;
+    const promptSha256 = typeof fingerprint.promptSha256 === 'string' && HEX.test(fingerprint.promptSha256)
+      ? fingerprint.promptSha256
+      : fingerprint.instructionsSha256;
+    if (typeof promptSha256 !== 'string' || !HEX.test(promptSha256)) continue;
     if (typeof fingerprint.toolsSha256 !== 'string' || !HEX.test(fingerprint.toolsSha256)) continue;
     entries.push({
       type: 'behavioral',
       surface,
-      promptSha256: fingerprint.instructionsSha256,
+      promptSha256,
       toolsSha256: fingerprint.toolsSha256,
       status: report.status,
       ...(scenarios !== undefined && { scenarios }),
@@ -309,7 +312,7 @@ function modelMatches(entryModel, requestModel) {
   if (!entryModel || !requestModel) return false;
   if (entryModel.provider !== requestModel.provider) return false;
   if (entryModel.modelId !== requestModel.modelId) return false;
-  return (entryModel.thinkingLevel ?? undefined) === (requestModel.thinking ?? undefined);
+  return (entryModel.thinkingLevel ?? 'off') === (requestModel.thinking ?? 'off');
 }
 
 function toWireEvaluation(entry) {

@@ -107,12 +107,15 @@ MANOLO_PROVIDER=opencode-go MANOLO_MODEL=deepseek-v4.1-flash MANOLO_THINKING_LEV
 
 Useful options: `--scenarios <file>`, `--baseline <file>`, `--profile <name>`, `--max-output-tokens <n>`, `--record <file>` and `--json`.
 `--profile` defaults to the baseline's own label. `default` resolves to the worker's base selection; any other label must
-be declared by the readable Blueprint catalog and resolve to the run's exact model and thinking level, or the command
-refuses. The live run spends one provider request per scenario; `--max-output-tokens` bounds each response (default 4096,
-capped by the model's own ceiling). `--record <file>` optionally persists only the redacted summary and canonical
-composition digests (`prompt.sha256` and `tools.sha256` matching [`src/prompt-evidence.mjs`](../src/prompt-evidence.mjs))
-to an evaluation evidence store so `#104` can surface it when the running composition and pinned model match; nothing is
-written unless `--record` is passed explicitly, and an offline run still records `unmeasured`.
+be declared by the readable Blueprint catalog and resolve to the run's exact model and thinking level (with an unset
+`MANOLO_THINKING_LEVEL` normalizing to `off`, matching Pi Durable's `GenerationTask`), or the command refuses. The live run
+spends one provider request per scenario; `--max-output-tokens` bounds each response (default 4096, capped by the model's
+own ceiling). `--record <file>` optionally persists only the redacted summary and canonical composition digests
+(`promptSha256` over the rendered `GenerationTask` system message `<instructions>\n...\n</instructions>` and `toolsSha256`
+matching [`src/prompt-evidence.mjs`](../src/prompt-evidence.mjs)) to an evaluation evidence store so `#104` can surface it
+when the running composition and pinned model match; nothing is written unless `--record` is passed explicitly, and an
+offline run still records `unmeasured`. Executions whose rendered prompt differs (such as per-Task dynamic `workspaceText`,
+per-turn `turnGuidance` notices, or `replay-host` stub differences) intentionally fail closed to `Unmeasured`.
 
 Exit codes:
 

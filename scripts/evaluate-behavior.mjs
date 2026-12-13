@@ -100,7 +100,7 @@ export async function main(argv = process.argv.slice(2), { env = process.env } =
   const model = {
     provider: runtime.model.provider,
     modelId: runtime.model.modelId,
-    ...(runtime.thinkingLevel && { thinkingLevel: runtime.thinkingLevel }),
+    thinkingLevel: runtime.thinkingLevel ?? 'off',
   };
   const report = await runBehavioralEvaluation({
     scenarios, baseline, compositions, models: runtime.models, model, profile, profiles: catalog.profiles,
