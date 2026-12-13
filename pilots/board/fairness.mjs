@@ -1109,7 +1109,67 @@ async function contentionAndUncertainty() {
       reconciledAgain.abandonPending.length === 0 && boardA.counters.releases === releasesBeforeFence + 1
       && pod.taskSlots() === 0, `releases=${boardA.counters.releases} slots=${pod.taskSlots()}`)
 
-    // 7. Board evidence at the end, and the claim arithmetic: one grant was lost to the reply that never came.
+    // 7. The cancellation finally takes, but the release commits and its reply is lost: the local fence is closed, the
+    //    lead is recorded as unresolved, and the pending handback must close - otherwise every later turn re-sends a
+    //    release the Board already committed and admits nothing behind it.
+    let secondHolder
+    const unstoppedAgain = workerOf(pod, {
+      beforeFile: () => {
+        if (secondHolder !== undefined) return
+        pod.store.create({
+          owner: OWNER, agent: AGENT, scope: PRIVATE_SCOPE, originTurnId: 'lost-ack-holder',
+          title: 'Private obligation that holds the only slot', input: 'holds the slot', key: 'lost-ack-holder-1', now: Date.now(),
+        })
+        secondHolder = pod.store.claim(Date.now())
+      },
+    })
+    const refusedAgain = await step(createFairRotator({
+      boards: [boardA], ledger: pod.ledger,
+      worker: { ...unstoppedAgain, abandon: async () => ({ ok: false, status: 'refused' }) },
+    }))
+    check(scope, 'the second refused cancellation is recorded with the epoch it owes back',
+      refusedAgain.status === 'abandon-failed' && pod.ledger.abandonPending().length === 1
+      && pod.ledger.abandonPending()[0].claim_epoch === refusedAgain.epoch,
+      `${refusedAgain.status} epoch=${refusedAgain.epoch} pending=${pod.ledger.abandonPending()[0]?.claim_epoch}`)
+    await admit(pod, { id: secondHolder.id, execution_id: secondHolder.execution_id })
+    await finish(pod, { id: secondHolder.id, execution_id: secondHolder.execution_id })
+    const releasesBeforeLostAck = boardA.counters.releases
+    const ledgerReleasesBeforeLostAck = pod.ledger.board(BOARD_A).releases
+    const lostAckBoard = {
+      boardId: BOARD_A,
+      readEligible: () => boardA.readEligible(),
+      claimTask: (boardTaskId) => boardA.claimTask(boardTaskId),
+      releaseTask: async (boardTaskId, claim) => {
+        await boardA.releaseTask(boardTaskId, claim)
+        throw new Error('injected: release reply lost after commit')
+      },
+      readTask: (boardTaskId) => boardA.readTask(boardTaskId),
+    }
+    const lostAck = await createFairRotator({ boards: [lostAckBoard], worker: workerOf(pod), ledger: pod.ledger }).reconcile()
+    const lostAckLead = pod.ledger.abandonedLeads().find((lead) => lead.observed === 'release-unknown')
+    const lostAckTask = refusedAgain.boardTaskId === undefined ? undefined : await boardA.readTask(refusedAgain.boardTaskId)
+    check(scope, 'a lost release reply closes the pending handback without counting a release',
+      lostAck.abandonPending.length === 0 && pod.row(refusedAgain.localTaskId).status === 'cancelled'
+      && boardA.counters.releases === releasesBeforeLostAck + 1
+      && pod.ledger.board(BOARD_A).releases === ledgerReleasesBeforeLostAck
+      && pod.ledger.board(BOARD_A).last_outcome === 'release-uncertain',
+      `pending=${lostAck.abandonPending.length} cancelled=${pod.row(refusedAgain.localTaskId).status} boardReleases=${boardA.counters.releases} ledgerReleases=${pod.ledger.board(BOARD_A).releases}`)
+    check(scope, 'the unresolved release is kept as a lead at its former epoch, with no slot and no execution',
+      lostAckLead?.claim_epoch === refusedAgain.epoch && lostAckTask?.state === 'ready' && pod.taskSlots() === 0,
+      `epoch=${lostAckLead?.claim_epoch}/${refusedAgain.epoch} state=${lostAckTask?.state} slots=${pod.taskSlots()}`)
+    const releasesAfterLostAck = boardA.counters.releases
+    const resumed = await step(createFairRotator({ boards: [boardA], worker: workerOf(pod), ledger: pod.ledger }))
+    check(scope, 'admission resumes instead of re-sending the committed release, and the former epoch is not replayed',
+      resumed.status === 'claimed' && resumed.epoch === refusedAgain.epoch + 1 && resumed.attempt === refusedAgain.attempt + 1
+      && boardA.counters.releases === releasesAfterLostAck,
+      `${resumed.status} epoch=${resumed.epoch} attempt=${resumed.attempt} releases=${boardA.counters.releases}`)
+    if (resumed.status === 'claimed') {
+      await admit(pod, claimedOf(resumed))
+      await finish(pod, claimedOf(resumed))
+      await boardA.completeTask(resumed.boardTaskId, 'result after the lost release reply')
+    }
+
+    // 8. Board evidence at the end, and the claim arithmetic: one grant was lost to the reply that never came.
     check(scope, 'no idle claim survives the run: no Board task is left claimed and no slot is held',
       (await boardA.tasksInState('claimed')).length === 0 && (await boardB.tasksInState('claimed')).length === 0
       && pod.taskSlots() === 0, `slots=${pod.taskSlots()}`)
@@ -1119,8 +1179,8 @@ async function contentionAndUncertainty() {
     const releaseCount = boardA.counters.releases + boardB.counters.releases
     check(scope, 'the claim arithmetic is whole: every Board grant is either a ledger claim or a release',
       boardGrants === ledgerClaims + releaseCount && boardB.counters.claimFailures === 2
-      && pod.ledger.abandonedLeads().length === 1,
-      `grants=${boardGrants} ledger=${ledgerClaims} releases=${releaseCount} uncertainty=1 injectedFailures=${boardB.counters.claimFailures}`)
+      && pod.ledger.abandonedLeads().length === 2,
+      `grants=${boardGrants} ledger=${ledgerClaims} releases=${releaseCount} uncertainty=1 injectedFailures=${boardB.counters.claimFailures} unresolvedLeads=${pod.ledger.abandonedLeads().length}`)
   } finally {
     await pod?.close()
     await shutdownBoards()

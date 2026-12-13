@@ -308,7 +308,9 @@ export function openFairnessLedger(file) {
         ? { board_id: boardId, turns: 0, claims: 0, outages: 0, releases: 0, uncertain: 0 }
         : { ...row }
     },
-    // One read of everything this file holds, for a recovery comparison and for the run's evidence.
+    // One read of everything this file holds, for a recovery comparison and for the run's evidence. The pending
+    // handback is included without its claim token: the snapshot is printed, and the token is only ever used by the
+    // retry that names the release.
     snapshot(boardIds = undefined) {
       return {
         cursorBoard: readMeta.get('cursor_board')?.value ?? null,
@@ -316,7 +318,7 @@ export function openFairnessLedger(file) {
         boards: allTurns.all().map((row) => ({ ...row })),
         filings: this.filings(),
         uncertain: this.uncertainAll(),
-        abandonPending: this.abandonPending(),
+        abandonPending: this.abandonPending().map(({ claim_token: _claimToken, ...entry }) => entry),
         abandonedLeads: this.abandonedLeads(),
       }
     },
@@ -411,8 +413,10 @@ export function createFairRotator({ boards, worker, ledger } = {}) {
   }
 
   // A pending handback is retried here, and it completes in the same safety order: cancel, confirm, and only then
-  // release, clearing the pending record last. `step()` and `reconcile()` both run this before they read a Board, so a
-  // Board is never read while a local fence is still open.
+  // release. `step()` and `reconcile()` both run this before they read a Board, so a Board is never read while a local
+  // fence is still open. The record is cleared as soon as the local fence is closed and the outcome is durable: a
+  // confirmed release, or an unconfirmed one already recorded as an unresolved lead. Keeping it in the second case would
+  // re-send a release the Board may have committed on every turn and block every admission behind it.
   async function retryPendingAbandons() {
     for (const entry of ledger.abandonPending()) {
       const board = boards.find((candidate) => candidate.boardId === entry.board_id)
@@ -430,7 +434,9 @@ export function createFairRotator({ boards, worker, ledger } = {}) {
         board, boardTaskId: entry.board_task_id, claim, obligation: entry.obligation_key,
         localTaskId: entry.local_task_id, reason: entry.reason,
       })
-      if (handed.released === true) ledger.clearAbandonPending(entry.obligation_key)
+      // `releaseUnknown` means the Task was confirmed terminal and the lead is already recorded as unresolved, so the
+      // fence is closed even though no release is counted.
+      if (handed.released === true || handed.releaseUnknown === true) ledger.clearAbandonPending(entry.obligation_key)
     }
     return ledger.abandonPending()
   }
@@ -617,13 +623,13 @@ export function createFairRotator({ boards, worker, ledger } = {}) {
           if (handed.pending === true) {
             return {
               status: 'abandon-failed', boardId: board.boardId, boardTaskId: candidate.boardTaskId, obligation, localTaskId: row.id,
-              cancelled: handed.cancelled, boardReleases: 0, released: false, boardReads: turns.length, boardClaims: 1, turns,
+              epoch: claimedEpoch, attempt: attempt.attempt, cancelled: handed.cancelled, boardReleases: 0, released: false, boardReads: turns.length, boardClaims: 1, turns,
             }
           }
           if (handed.releaseUnknown === true) {
             return {
               status: 'release-unknown', reason: 'local-capacity', boardId: board.boardId, boardTaskId: candidate.boardTaskId, obligation,
-              localTaskId: row.id, cancelled: handed.cancelled, boardReleases: 0, released: false, boardReads: turns.length, boardClaims: 1, turns,
+              localTaskId: row.id, epoch: claimedEpoch, attempt: attempt.attempt, cancelled: handed.cancelled, boardReleases: 0, released: false, boardReads: turns.length, boardClaims: 1, turns,
             }
           }
           return {
@@ -636,13 +642,13 @@ export function createFairRotator({ boards, worker, ledger } = {}) {
           if (handed.pending === true) {
             return {
               status: 'abandon-failed', boardId: board.boardId, boardTaskId: candidate.boardTaskId, obligation, localTaskId: row.id,
-              cancelled: handed.cancelled, boardReleases: 0, released: false, boardReads: turns.length, boardClaims: 1, turns,
+              epoch: claimedEpoch, attempt: attempt.attempt, cancelled: handed.cancelled, boardReleases: 0, released: false, boardReads: turns.length, boardClaims: 1, turns,
             }
           }
           if (handed.releaseUnknown === true) {
             return {
               status: 'release-unknown', reason: 'displaced', boardId: board.boardId, boardTaskId: candidate.boardTaskId, obligation,
-              localTaskId: row.id, cancelled: handed.cancelled, boardReleases: 0, released: false, boardReads: turns.length, boardClaims: 1, turns,
+              localTaskId: row.id, epoch: claimedEpoch, attempt: attempt.attempt, cancelled: handed.cancelled, boardReleases: 0, released: false, boardReads: turns.length, boardClaims: 1, turns,
             }
           }
           return {
