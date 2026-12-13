@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { REVIEW_VERDICTS, REVIEW_VERDICT_UNSTATED } from './task-store.mjs';
+import { MAX_TASK_NOTE, REVIEW_VERDICTS, REVIEW_VERDICT_UNSTATED, TASK_STATUSES } from './view-limits.mjs';
 import { isSafeBranch } from './work-blueprints.mjs';
 
 export { REVIEW_VERDICTS, REVIEW_VERDICT_UNSTATED };
@@ -1174,4 +1174,149 @@ export function evaluateOutcomeConditions(step, upstreamOutcomes = {}) {
     satisfiedConditions,
     exception: null,
   });
+}
+
+const PLAN_GATE_STATES = new Set(['ready', 'waiting_dependencies', 'blocked_dependency', 'blocked_condition', 'released', 'terminal']);
+const PLAN_TASK_ID = /^[0-9a-f]{32}$/;
+const PLAN_TOKEN = /^[a-z][a-z0-9_]{0,63}$/;
+
+/**
+ * Validates and bounds an authorized `plan` projection for `#104` Task detail across worker and relay boundaries.
+ * Returns `undefined` when absent or malformed rather than forwarding partial or unverified fields.
+ */
+export function boundedTaskPlan(raw) {
+  if (!isObject(raw)) return undefined;
+  const planId = cleanSafeText(raw.planId, 64, { allowSlash: false });
+  if (!planId || !isValidBoard(raw.board) || !Array.isArray(raw.steps) || raw.steps.length === 0 || raw.steps.length > MAX_PLAN_TASKS) {
+    return undefined;
+  }
+  const stepKey = raw.stepKey === undefined ? undefined : (isSafePlanKey(raw.stepKey) ? raw.stepKey : null);
+  if (stepKey === null) return undefined;
+  const channel = raw.channel === undefined ? undefined : (isValidChannel(raw.channel) ? raw.channel : null);
+  if (channel === null) return undefined;
+  const idempotencyKey = raw.idempotencyKey === undefined
+    ? undefined
+    : cleanSafeText(raw.idempotencyKey, MAX_PLAN_IDEMPOTENCY_KEY);
+  if (raw.idempotencyKey !== undefined && !idempotencyKey) return undefined;
+
+  const steps = [];
+  for (const entry of raw.steps) {
+    if (!isObject(entry) || !isSafePlanKey(entry.key) || typeof entry.taskId !== 'string' || !PLAN_TASK_ID.test(entry.taskId)) {
+      return undefined;
+    }
+    if (typeof entry.status !== 'string' || !TASK_STATUSES.includes(entry.status)) return undefined;
+    if (typeof entry.blueprint !== 'string' || !BLUEPRINT_PATTERN.test(entry.blueprint)) return undefined;
+    if (typeof entry.gateState !== 'string' || !PLAN_GATE_STATES.has(entry.gateState)) return undefined;
+    const needs = Array.isArray(entry.needs)
+      ? entry.needs.slice(0, MAX_PLAN_NEEDS).filter(dep => isSafePlanKey(dep))
+      : [];
+    if (Array.isArray(entry.needs) && needs.length !== Math.min(entry.needs.length, MAX_PLAN_NEEDS)) return undefined;
+
+    const inputs = {};
+    if (isObject(entry.inputs) && typeof entry.inputs.reviewOf === 'string' && INPUT_HANDOFF_REF.test(entry.inputs.reviewOf)) {
+      inputs.reviewOf = entry.inputs.reviewOf;
+    }
+
+    let boundHandoff;
+    if (isObject(entry.boundHandoff)) {
+      const b = entry.boundHandoff;
+      const repo = cleanSafeText(b.repository, 256);
+      if (isSafePlanKey(b.sourceKey) && repo && typeof b.base === 'string' && COMMIT_PATTERN.test(b.base)
+          && typeof b.commit === 'string' && COMMIT_PATTERN.test(b.commit)) {
+        boundHandoff = {
+          sourceKey: b.sourceKey,
+          ...(typeof b.sourceTaskId === 'string' && PLAN_TASK_ID.test(b.sourceTaskId) && { sourceTaskId: b.sourceTaskId }),
+          repository: repo,
+          base: b.base,
+          commit: b.commit,
+          ...(typeof b.branch === 'string' && cleanSafeText(b.branch, 128) && { branch: cleanSafeText(b.branch, 128) }),
+          ...(typeof b.handoff === 'string' && cleanSafeText(b.handoff, 256) && { handoff: cleanSafeText(b.handoff, 256) }),
+        };
+      }
+    }
+
+    const requires = {};
+    if (isObject(entry.requires)) {
+      for (const [condKey, allowed] of Object.entries(entry.requires)) {
+        if (!REQUIRES_VERDICT_KEY.test(condKey) || !Array.isArray(allowed)) continue;
+        const validVerdicts = allowed.filter(v => REVIEW_VERDICTS.includes(v));
+        if (validVerdicts.length > 0) requires[condKey] = validVerdicts;
+      }
+    }
+
+    let observedVerdicts;
+    if (isObject(entry.observedVerdicts)) {
+      const parsedObserved = {};
+      for (const [depKey, v] of Object.entries(entry.observedVerdicts)) {
+        if (!isSafePlanKey(depKey)) continue;
+        if (REVIEW_VERDICTS.includes(v) || v === REVIEW_VERDICT_UNSTATED || v === 'missing') {
+          parsedObserved[depKey] = v;
+        }
+      }
+      if (Object.keys(parsedObserved).length > 0) observedVerdicts = parsedObserved;
+    }
+
+    let gateReason;
+    if (isObject(entry.gateReason) && typeof entry.gateReason.code === 'string' && PLAN_TOKEN.test(entry.gateReason.code)) {
+      const message = cleanSafeText(entry.gateReason.message, MAX_TASK_NOTE);
+      if (message) {
+        const blockingKeys = Array.isArray(entry.gateReason.blockingKeys)
+          ? entry.gateReason.blockingKeys.slice(0, MAX_PLAN_NEEDS).filter(k => isSafePlanKey(k))
+          : undefined;
+        const failures = Array.isArray(entry.gateReason.failures)
+          ? entry.gateReason.failures.slice(0, MAX_PLAN_NEEDS).flatMap(f => {
+              if (!isObject(f) || typeof f.targetKey !== 'string' || !isSafePlanKey(f.targetKey)) return [];
+              if (typeof f.condition !== 'string' || typeof f.code !== 'string' || !PLAN_TOKEN.test(f.code)) return [];
+              const observed = cleanSafeText(String(f.observed ?? ''), 64) ?? 'unknown';
+              const allowed = Array.isArray(f.allowed) ? f.allowed.filter(v => REVIEW_VERDICTS.includes(v)) : undefined;
+              return [{
+                targetKey: f.targetKey,
+                condition: f.condition.slice(0, 80),
+                code: f.code,
+                observed,
+                ...(allowed && allowed.length > 0 && { allowed }),
+              }];
+            })
+          : undefined;
+        gateReason = {
+          code: entry.gateReason.code,
+          message,
+          ...(blockingKeys && blockingKeys.length > 0 && { blockingKeys }),
+          ...(typeof entry.gateReason.exceptionId === 'string' && entry.gateReason.exceptionId.length <= 80
+            && { exceptionId: entry.gateReason.exceptionId }),
+          ...(failures && failures.length > 0 && { failures }),
+          ...(isObject(entry.gateReason.authority) && { authority: { merge: false, deploy: false } }),
+        };
+      }
+    }
+
+    steps.push({
+      key: entry.key,
+      taskId: entry.taskId,
+      status: entry.status,
+      blueprint: entry.blueprint,
+      ...(typeof entry.catalogRevision === 'string' && SHA256_PATTERN.test(entry.catalogRevision) && { catalogRevision: entry.catalogRevision }),
+      ...(typeof entry.blueprintRevision === 'string' && SHA256_PATTERN.test(entry.blueprintRevision) && { blueprintRevision: entry.blueprintRevision }),
+      ...(typeof entry.reviewVerdict === 'string' && (REVIEW_VERDICTS.includes(entry.reviewVerdict) || entry.reviewVerdict === REVIEW_VERDICT_UNSTATED)
+        && { reviewVerdict: entry.reviewVerdict }),
+      needs,
+      inputs,
+      ...(boundHandoff && { boundHandoff }),
+      requires,
+      ...(observedVerdicts && { observedVerdicts }),
+      gateState: entry.gateState,
+      ...(gateReason && { gateReason }),
+    });
+  }
+
+  return {
+    planId,
+    ...(stepKey !== undefined && { stepKey }),
+    board: raw.board,
+    ...(channel !== undefined && { channel }),
+    ...(idempotencyKey !== undefined && { idempotencyKey }),
+    ...(typeof raw.createdAt === 'string' && raw.createdAt.length <= 40 && { createdAt: raw.createdAt }),
+    ...(typeof raw.updatedAt === 'string' && raw.updatedAt.length <= 40 && { updatedAt: raw.updatedAt }),
+    steps,
+  };
 }

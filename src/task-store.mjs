@@ -16,12 +16,16 @@ import { MAX_PENDING_STEERS, MAX_STEER_TEXT, MAX_STEERS_PER_MINUTE, steerSource 
 import { withSavepoint } from './sqlite.mjs';
 import { createProfileHealth } from './profile-health.mjs';
 import {
-  TASK_STATUSES, MAX_TASK_TITLE as MAX_TITLE, MAX_TASK_INPUT as MAX_INPUT,
+  TASK_STATUSES, REVIEW_VERDICTS, REVIEW_VERDICT_UNSTATED, MAX_TASK_TITLE as MAX_TITLE, MAX_TASK_INPUT as MAX_INPUT,
   MAX_TASK_NOTE as MAX_NOTE, MAX_TASK_SUMMARY as MAX_SUMMARY, MAX_TASK_LIST as MAX_LIST,
   MAX_TASK_ITEMS as MAX_ITEMS, MAX_TASK_PROGRESS as MAX_PROGRESS,
 } from './view-limits.mjs';
+import {
+  digestOf, evaluateDependencies, evaluateOutcomeConditions, materializeReviewBinding, validatePlanDeclaration,
+} from './plan-declaration.mjs';
+import { sealBlueprintSnapshot, verifyBlueprintSnapshot } from './work-blueprints.mjs';
 
-export { TASK_STATUSES } from './view-limits.mjs';
+export { TASK_STATUSES, REVIEW_VERDICTS, REVIEW_VERDICT_UNSTATED } from './view-limits.mjs';
 
 // The durable Task ledger, and the only owner of Task state (design §4/S2). The pod holds it: a Task keeps its identity
 // through queuing, one execution at a time, pauses for a person, and a terminal outcome. The scheduler is local
@@ -117,8 +121,6 @@ const FAILURE_CODE = /^[a-z][a-z0-9_]{0,39}$/;
 // reviewer said nothing, and any value this build does not recognise all read as it. That is what makes the column
 // additive in both directions - a legacy row answers a group-by, and an unknown stored value cannot be mistaken for a
 // verdict somebody gave.
-export const REVIEW_VERDICTS = Object.freeze(['go', 'go_with_nits', 'no_go']);
-export const REVIEW_VERDICT_UNSTATED = 'unstated';
 const reviewVerdict = value => (REVIEW_VERDICTS.includes(value) ? value : REVIEW_VERDICT_UNSTATED);
 // A verdict that arrives from a caller must be one of the three: an unrecognised value is refused rather than stored, so a
 // typo cannot become a fourth category. Absence is not an error - it is recorded as `unstated` for a review.
@@ -428,13 +430,13 @@ const itemView = (item, receiptsById) => {
 // seals no `catalogRevision`, and a legacy Blueprint has no snapshot at all, so both report their revision and nothing more.
 // Nothing else of the snapshot crosses this read: the instructions, the tool list, the repository binding and the file
 // hashes stay in the ledger.
-function detailView(row, items, progress, now, receiptsById) {
+function detailView(row, items, progress, now, receiptsById, plan) {
   const views = items.map(item => itemView(item, receiptsById));
   // Items arrive newest first. The active item is the newest open one, so a Task that paused twice shows the item the
   // owner can still act on; otherwise it is the newest item, answered, declined or cancelled.
   const active = views.find(item => item.status === 'open') ?? views[0];
   const view = taskView(row, now);
-  const requested = pinnedSnapshot(row.blueprint_snapshot)?.catalogRevision;
+  const requested = pinnedSnapshot(row.blueprint_snapshot)?.catalogRevision ?? plan?.currentStepCatalogRevision;
   return {
     ...view,
     ...(view.hold && { permittedActions: [...PERMITTED_HOLD_ACTIONS] }),
@@ -445,6 +447,7 @@ function detailView(row, items, progress, now, receiptsById) {
     items: views,
     ...(active && { activeItem: active }),
     progress: progress.map(note => ({ note: note.note, at: note.created_at })),
+    ...(plan && { plan: plan.view }),
   };
 }
 
@@ -737,6 +740,43 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     CREATE UNIQUE INDEX IF NOT EXISTS branch_reservations_submission ON branch_reservations(submission_id)
       WHERE submission_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS branch_reservations_live ON branch_reservations(settled_at);
+    -- Declarative plan headers and steps (#95). Plans are filed atomically with one Task row per step: roots enter
+    -- queued and dependent steps wait in SQLite until deterministic edge/binding/condition reconciliation releases them
+    -- with zero supervisory model turns.
+    CREATE TABLE IF NOT EXISTS task_plans (
+      plan_id TEXT PRIMARY KEY NOT NULL,
+      scope TEXT NOT NULL,
+      owner TEXT NOT NULL,
+      agent TEXT NOT NULL,
+      origin_turn_id TEXT NOT NULL,
+      board TEXT NOT NULL,
+      channel TEXT NOT NULL,
+      idempotency_key TEXT NOT NULL,
+      declaration_hash TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS task_plans_idempotency ON task_plans(scope, idempotency_key);
+    CREATE INDEX IF NOT EXISTS task_plans_scope ON task_plans(scope, created_at);
+    CREATE TABLE IF NOT EXISTS task_plan_steps (
+      plan_id TEXT NOT NULL,
+      step_key TEXT NOT NULL,
+      step_order INTEGER NOT NULL,
+      task_id TEXT NOT NULL,
+      blueprint TEXT NOT NULL,
+      catalog_revision TEXT,
+      blueprint_revision TEXT,
+      expected_repository TEXT,
+      needs_json TEXT NOT NULL,
+      inputs_json TEXT NOT NULL,
+      requires_json TEXT NOT NULL,
+      gate_state TEXT NOT NULL CHECK(gate_state IN ('ready','waiting_dependencies','blocked_dependency','blocked_condition','released','terminal')),
+      gate_reason TEXT,
+      bound_handoff_json TEXT,
+      PRIMARY KEY (plan_id, step_key)
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS task_plan_steps_task ON task_plan_steps(task_id);
+    CREATE INDEX IF NOT EXISTS task_plan_steps_plan ON task_plan_steps(plan_id, step_order);
   `);
 
   // A ledger written by an earlier slice keeps its Tasks. The columns below are additive; the ones the relay's wire needed
@@ -923,10 +963,459 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         WHERE status='cancelled' AND abort_pending=1 AND stop_confirmed_at IS NULL AND execution_id IS NOT NULL
           AND NOT (admission_withdrawn=1 AND admitted_submission_id IS NULL AND admission_pending=0)`);
     }
+    const planStepColumns = columnsOf('task_plan_steps');
+    if (!planStepColumns.has('expected_repository')) {
+      db.exec('ALTER TABLE task_plan_steps ADD COLUMN expected_repository TEXT');
+    }
   });
 
   const row = db.prepare('SELECT * FROM task_ledger WHERE id=?');
   const scoped = db.prepare('SELECT * FROM task_ledger WHERE id=? AND scope=?');
+  const planById = db.prepare('SELECT * FROM task_plans WHERE plan_id=?');
+  const planByScope = db.prepare('SELECT * FROM task_plans WHERE plan_id=? AND scope=?');
+  const planByIdempotency = db.prepare('SELECT * FROM task_plans WHERE scope=? AND idempotency_key=?');
+  const stepsByPlan = db.prepare(`SELECT s.*, t.status AS task_status, t.blueprint_snapshot AS task_blueprint_snapshot,
+      t.handoff_evidence AS task_handoff_evidence, t.review_snapshot AS task_review_snapshot,
+      t.review_verdict AS task_review_verdict, t.resume_item_id AS task_resume_item_id,
+      t.hold_code AS task_hold_code
+    FROM task_plan_steps s
+    JOIN task_ledger t ON t.id = s.task_id
+    WHERE s.plan_id=?
+    ORDER BY s.step_order`);
+  const stepByTaskId = db.prepare('SELECT * FROM task_plan_steps WHERE task_id=?');
+  const pendingPlanIds = db.prepare(`SELECT DISTINCT p.plan_id FROM task_plans p
+    JOIN task_plan_steps s ON s.plan_id = p.plan_id
+    JOIN task_ledger t ON t.id = s.task_id
+    WHERE s.gate_state IN ('waiting_dependencies','blocked_dependency','blocked_condition')
+       OR (t.status IN ('done','failed','cancelled') AND s.gate_state <> 'terminal')
+    ORDER BY p.created_at, p.rowid
+    LIMIT 32`);
+
+  const parseJsonObj = text => {
+    if (!text) return undefined;
+    try {
+      const parsed = JSON.parse(text);
+      return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : undefined;
+    } catch { return undefined; }
+  };
+
+  const parseGateReason = text => {
+    if (!text) return undefined;
+    const obj = parseJsonObj(text);
+    if (obj) return obj;
+    return typeof text === 'string' && text.length > 0 ? { code: 'blocked', message: text } : undefined;
+  };
+
+  const mapCollectionLookup = (collection, key) => {
+    if (!collection || typeof key !== 'string') return undefined;
+    if (collection instanceof Map) return collection.get(key);
+    if (typeof collection === 'object' && Object.hasOwn(collection, key)) return collection[key];
+    return undefined;
+  };
+
+  function resolvePlanProfileSnapshot(recipe, pin, catalog) {
+    const rawProfile = typeof recipe?.profile === 'object' && recipe.profile !== null
+      ? recipe.profile
+      : typeof recipe?.profile === 'string'
+        ? mapCollectionLookup(catalog?.profiles, recipe.profile)
+        : mapCollectionLookup(catalog?.profiles, pin?.model?.profile);
+    const id = pin?.model?.profile ?? rawProfile?.id;
+    const model = pin?.model?.model ?? rawProfile?.model;
+    if (typeof id !== 'string' || typeof model !== 'string') return undefined;
+    const description = typeof rawProfile?.description === 'string' ? rawProfile.description : '';
+    const provider = typeof rawProfile?.provider === 'string' ? rawProfile.provider : undefined;
+    const thinkingLevel = pin?.model?.thinkingLevel ?? (typeof rawProfile?.thinkingLevel === 'string' ? rawProfile.thinkingLevel : undefined);
+    return {
+      id,
+      description,
+      model,
+      ...(provider && { provider }),
+      ...(thinkingLevel && { thinkingLevel }),
+    };
+  }
+
+  function resolvePlanBlueprintSnapshot(step, recipe, pin, profileSnapshot, options) {
+    const provided = mapCollectionLookup(options?.blueprintSnapshots, step.blueprint);
+    if (provided !== undefined && provided !== null) {
+      const candidate = {
+        ...provided,
+        ...(profileSnapshot && { profile: profileSnapshot }),
+        ...(pin.catalogRevision && { catalogRevision: pin.catalogRevision }),
+      };
+      return sealBlueprintSnapshot(verifyBlueprintSnapshot(sealBlueprintSnapshot(candidate)));
+    }
+    if (!recipe || typeof recipe !== 'object') return null;
+    try {
+      const repo = recipe.repositoryConfig ?? (recipe.repository && typeof recipe.repository === 'object' && typeof recipe.repository.name === 'string'
+        ? recipe.repository : undefined);
+      const candidate = sealBlueprintSnapshot({
+        id: step.blueprint,
+        role: 'task',
+        description: typeof recipe.description === 'string' ? recipe.description : step.blueprint,
+        instructions: typeof recipe.instructions === 'string' ? recipe.instructions : '',
+        tools: Array.isArray(recipe.tools) ? recipe.tools : null,
+        ...(profileSnapshot && { profile: profileSnapshot }),
+        ...(repo && { repository: repo }),
+        files: Array.isArray(recipe.files) ? recipe.files : [],
+        ...(pin.catalogRevision && { catalogRevision: pin.catalogRevision }),
+      });
+      return verifyBlueprintSnapshot(candidate);
+    } catch {
+      return null;
+    }
+  }
+
+  function expectedRepositoryForStep(step, stepByKey, catalog) {
+    if (typeof step.inputs?.reviewOf !== 'string') return null;
+    const sourceKey = step.inputs.reviewOf.replace(/\.handoff$/, '');
+    const sourceStep = stepByKey.get(sourceKey);
+    const reviewRecipe = mapCollectionLookup(catalog?.blueprints, step.blueprint);
+    const sourceRecipe = sourceStep ? mapCollectionLookup(catalog?.blueprints, sourceStep.blueprint) : undefined;
+    const repo = reviewRecipe?.repositoryConfig ?? reviewRecipe?.repository ?? sourceRecipe?.repositoryConfig ?? sourceRecipe?.repository;
+    if (repo === undefined || repo === null) return null;
+    return JSON.stringify(repo);
+  }
+
+  function formatDependencyReason(depInfo) {
+    if (depInfo.reason === 'prerequisite_failed') {
+      return `Blocked because prerequisite step(s) failed: ${depInfo.failedNeeds.join(', ')}.`;
+    }
+    if (depInfo.reason === 'prerequisite_cancelled') {
+      return `Blocked because prerequisite step(s) were cancelled: ${depInfo.cancelledNeeds.join(', ')}.`;
+    }
+    if (depInfo.reason === 'cross_board_dependency') {
+      return `Blocked by cross-Board dependency: ${depInfo.crossBoardNeeds.join(', ')}.`;
+    }
+    const deps = (depInfo.pendingNeeds ?? []).map(entry => `${entry.key} (${entry.status})`).join(', ');
+    return `Waiting for prerequisite step(s): ${deps}.`;
+  }
+
+  function formatOutcomeReason(failures, requires) {
+    const parts = failures.map(failure => {
+      const allowed = requires?.[failure.condition];
+      if (failure.code === 'verdict_rejected') {
+        return `${failure.condition} observed "${failure.observed}" (allowed: ${(allowed ?? []).join(', ')})`;
+      }
+      if (failure.code === 'unstated_verdict') {
+        return `${failure.condition} was unstated (allowed: ${(allowed ?? []).join(', ')})`;
+      }
+      if (failure.code === 'missing_verdict') {
+        return `${failure.condition} has no recorded verdict (allowed: ${(allowed ?? []).join(', ')})`;
+      }
+      return `${failure.condition} failed (${failure.code}: ${failure.observed})`;
+    });
+    return `Blocked on outcome condition(s): ${parts.join('; ')}.`;
+  }
+
+  function mapBindingFailure(binding, sourceKey) {
+    const code = ['handoff_missing', 'invalid_handoff_repository', 'invalid_handoff_base', 'invalid_handoff_commit'].includes(binding.code)
+      ? 'missing_handoff'
+      : binding.code === 'repository_mismatch'
+        ? 'wrong_repository'
+        : binding.code;
+    let message;
+    if (code === 'missing_handoff') {
+      message = `Cannot verify immutable handoff from "${sourceKey}": missing repository, base, or commit.`;
+    } else if (code === 'wrong_repository') {
+      message = `Handoff repository mismatch for "${sourceKey}": expected "${binding.expected}", observed "${binding.observed}".`;
+    } else if (code === 'base_mismatch') {
+      message = `Handoff base mismatch for "${sourceKey}": expected "${binding.expected}", observed "${binding.observed}".`;
+    } else if (code === 'duplicate_review_replay') {
+      message = `Commit ${binding.commit} from "${sourceKey}" already has an active or completed review.`;
+    } else {
+      message = `Cannot bind handoff from "${sourceKey}" (${code}).`;
+    }
+    return {
+      code,
+      message,
+      blockingKeys: [sourceKey],
+      sourceKey,
+      ...(binding.code !== code && { evaluatorCode: binding.code }),
+      ...(binding.expected !== undefined && { expected: binding.expected }),
+      ...(binding.observed !== undefined && { observed: binding.observed }),
+    };
+  }
+
+  function readPlanView(scope, planId, focusTaskId) {
+    const plan = planByScope.get(planId, scope);
+    if (!plan) return undefined;
+    const rows = stepsByPlan.all(plan.plan_id);
+    if (rows.length === 0) return undefined;
+    const stepByKey = new Map(rows.map(entry => [entry.step_key, entry]));
+    let focusStep;
+    const steps = rows.map(entry => {
+      if (focusTaskId !== undefined && entry.task_id === focusTaskId) focusStep = entry;
+      const needs = parseJsonArray(entry.needs_json) ?? [];
+      const inputs = parseJsonObj(entry.inputs_json) ?? {};
+      const requires = parseJsonObj(entry.requires_json) ?? {};
+      const boundHandoff = parseJsonObj(entry.bound_handoff_json);
+      const gateReason = parseGateReason(entry.gate_reason);
+      const observedVerdicts = {};
+      for (const condKey of Object.keys(requires)) {
+        const depKey = condKey.endsWith('.verdict') ? condKey.slice(0, -'.verdict'.length) : undefined;
+        if (!depKey) continue;
+        const depRow = stepByKey.get(depKey);
+        if (!depRow) continue;
+        if (depRow.task_status === 'done') {
+          observedVerdicts[depKey] = depRow.task_review_verdict ? reviewVerdict(depRow.task_review_verdict) : 'missing';
+        }
+      }
+      return {
+        key: entry.step_key,
+        taskId: entry.task_id,
+        status: entry.task_status,
+        blueprint: entry.blueprint,
+        ...(entry.catalog_revision && { catalogRevision: entry.catalog_revision }),
+        ...(entry.blueprint_revision && { blueprintRevision: entry.blueprint_revision }),
+        ...(entry.task_review_verdict && { reviewVerdict: reviewVerdict(entry.task_review_verdict) }),
+        needs,
+        inputs,
+        ...(boundHandoff && { boundHandoff }),
+        requires,
+        ...(Object.keys(observedVerdicts).length > 0 && { observedVerdicts }),
+        gateState: entry.gate_state,
+        ...(gateReason && { gateReason }),
+      };
+    });
+    return {
+      currentStepCatalogRevision: focusStep?.catalog_revision ?? undefined,
+      view: {
+        planId: plan.plan_id,
+        ...(focusStep && { stepKey: focusStep.step_key }),
+        board: plan.board,
+        channel: plan.channel,
+        idempotencyKey: plan.idempotency_key,
+        createdAt: plan.created_at,
+        updatedAt: plan.updated_at,
+        steps,
+      },
+    };
+  }
+
+  function planForTaskView(scope, taskId) {
+    const task = scoped.get(taskId, scope);
+    if (!task) return undefined;
+    const step = stepByTaskId.get(taskId);
+    if (!step) return undefined;
+    return readPlanView(scope, step.plan_id, taskId);
+  }
+
+  function reconcilePlanStepsInTransaction(planId, now = Date.now()) {
+    const plan = planById.get(planId);
+    if (!plan) return { updated: 0, released: [], blocked: [] };
+    const steps = stepsByPlan.all(planId);
+    if (steps.length === 0) return { updated: 0, released: [], blocked: [] };
+
+    const stepByKey = new Map(steps.map(s => [s.step_key, s]));
+    const taskStateByKey = new Map(steps.map(s => [s.step_key, s.task_status]));
+    const updateGate = db.prepare('UPDATE task_plan_steps SET gate_state=?, gate_reason=? WHERE plan_id=? AND step_key=?');
+    const releaseStep = db.prepare(`UPDATE task_plan_steps SET gate_state='released', gate_reason=NULL, bound_handoff_json=?
+      WHERE plan_id=? AND step_key=?`);
+    const queueTask = db.prepare(`UPDATE task_ledger SET status='queued', not_before=0, next_at=0, blocked_reason=NULL,
+        review_snapshot=COALESCE(?, review_snapshot),
+        review_source_id=COALESCE(?, review_source_id),
+        review_commit=COALESCE(?, review_commit),
+        updated_at=?
+      WHERE id=? AND status='waiting' AND resume_item_id IS NULL AND hold_code IS NULL`);
+
+    const released = [];
+    const blocked = [];
+    let updated = 0;
+
+    const depInput = {
+      board: plan.board,
+      tasks: steps.map(s => ({ key: s.step_key, needs: parseJsonArray(s.needs_json) ?? [] })),
+    };
+    const taskStates = Object.fromEntries([...taskStateByKey.entries()].map(([k, st]) => [k, { status: st, board: plan.board }]));
+    const depResult = evaluateDependencies(depInput, taskStates);
+    if (!depResult.ok) return { updated: 0, released: [], blocked: [] };
+
+    for (const step of steps) {
+      const ownStatus = taskStateByKey.get(step.step_key);
+      const needs = parseJsonArray(step.needs_json) ?? [];
+      const inputs = parseJsonObj(step.inputs_json) ?? {};
+      const requires = parseJsonObj(step.requires_json) ?? {};
+
+      if (TERMINAL.has(ownStatus)) {
+        if (step.gate_state !== 'terminal' || step.gate_reason !== null) {
+          updateGate.run('terminal', null, planId, step.step_key);
+          updated += 1;
+        }
+        continue;
+      }
+
+      if (needs.length === 0) {
+        if (step.gate_state !== 'ready' || step.gate_reason !== null) {
+          updateGate.run('ready', null, planId, step.step_key);
+          updated += 1;
+        }
+        continue;
+      }
+
+      // Already released from plan gating (now queued/running, or parked on Inbox/hold).
+      const alreadyReleased = ownStatus !== 'waiting'
+        || step.task_resume_item_id !== null
+        || step.task_hold_code !== null;
+      if (alreadyReleased) {
+        if (step.gate_state !== 'released' || step.gate_reason !== null) {
+          updateGate.run('released', null, planId, step.step_key);
+          updated += 1;
+        }
+        continue;
+      }
+
+      const depInfo = depResult.byKey[step.step_key];
+      if (!depInfo.released) {
+        const nextState = (depInfo.reason === 'prerequisite_failed' || depInfo.reason === 'prerequisite_cancelled' || depInfo.reason === 'cross_board_dependency')
+          ? 'blocked_dependency'
+          : 'waiting_dependencies';
+        const blockingKeys = depInfo.reason === 'prerequisite_failed'
+          ? depInfo.failedNeeds
+          : depInfo.reason === 'prerequisite_cancelled'
+            ? depInfo.cancelledNeeds
+            : depInfo.reason === 'cross_board_dependency'
+              ? depInfo.crossBoardNeeds
+              : (depInfo.pendingNeeds ?? []).map(p => p.key);
+        const reasonObj = {
+          code: depInfo.reason,
+          message: formatDependencyReason(depInfo),
+          blockingKeys,
+          ...(depInfo.pendingNeeds?.length > 0 && { pending: depInfo.pendingNeeds }),
+        };
+        const encodedReason = JSON.stringify(reasonObj);
+        if (step.gate_state !== nextState || step.gate_reason !== encodedReason) {
+          updateGate.run(nextState, encodedReason, planId, step.step_key);
+          updated += 1;
+        }
+        if (nextState === 'blocked_dependency') blocked.push({ stepKey: step.step_key, taskId: step.task_id, reason: reasonObj });
+        continue;
+      }
+
+      // All `needs` are `done`. Verify `inputs.reviewOf` handoff if present.
+      let boundHandoff = null;
+      let reviewSnapshot = null;
+      if (typeof inputs.reviewOf === 'string') {
+        const sourceKey = inputs.reviewOf.replace(/\.handoff$/, '');
+        const sourceStep = stepByKey.get(sourceKey);
+        const sourceTask = sourceStep ? row.get(sourceStep.task_id) : undefined;
+        const rawHandoff = parseJsonObj(sourceTask?.handoff_evidence);
+        const storedExpected = parseJsonObj(step.expected_repository);
+        const ownSnap = pinnedSnapshot(step.task_blueprint_snapshot);
+        const sourceSnap = pinnedSnapshot(sourceTask?.blueprint_snapshot);
+        const expectedRepoObj = storedExpected ?? ownSnap?.repository ?? sourceSnap?.repository;
+        const repoName = rawHandoff?.repository ?? rawHandoff?.handoff;
+        const expectedRepoForBinding = expectedRepoObj?.handoff && rawHandoff?.handoff
+          ? expectedRepoObj.handoff
+          : (expectedRepoObj?.remote ?? expectedRepoObj?.repository ?? expectedRepoObj?.name ?? (typeof expectedRepoObj === 'string' ? expectedRepoObj : undefined));
+        const normalizedHandoff = rawHandoff
+          ? { ...rawHandoff, ...(repoName !== undefined ? { repository: repoName } : {}) }
+          : null;
+        const existingForCommit = sourceTask && typeof rawHandoff?.commit === 'string'
+          ? existingReviews.all(plan.scope, sourceTask.id, rawHandoff.commit)
+              .filter(entry => entry.id !== step.task_id)
+              .map(entry => ({ sourceKey, commit: rawHandoff.commit, status: entry.status, reviewKey: entry.id }))
+          : [];
+        const binding = materializeReviewBinding({
+          sourceKey,
+          handoff: normalizedHandoff,
+          ...(expectedRepoForBinding !== undefined && { expectedRepository: expectedRepoForBinding }),
+          existingReviews: existingForCommit,
+        });
+        if (!binding.ok) {
+          const reasonObj = mapBindingFailure(binding, sourceKey);
+          const encodedReason = JSON.stringify(reasonObj);
+          if (step.gate_state !== 'blocked_condition' || step.gate_reason !== encodedReason) {
+            updateGate.run('blocked_condition', encodedReason, planId, step.step_key);
+            updated += 1;
+          }
+          blocked.push({ stepKey: step.step_key, taskId: step.task_id, reason: reasonObj });
+          continue;
+        }
+        boundHandoff = {
+          sourceKey,
+          sourceTaskId: sourceTask.id,
+          repository: binding.binding.repository,
+          base: binding.binding.base,
+          commit: binding.binding.commit,
+          ...(typeof rawHandoff.branch === 'string' && { branch: rawHandoff.branch }),
+          ...(typeof rawHandoff.handoff === 'string' && { handoff: rawHandoff.handoff }),
+        };
+        reviewSnapshot = {
+          sourceTaskId: sourceTask.id,
+          commit: binding.binding.commit,
+          baseSha: binding.binding.base,
+          ...(typeof rawHandoff.branch === 'string' && { branch: rawHandoff.branch }),
+          ...(typeof rawHandoff.handoff === 'string' && { handoff: rawHandoff.handoff }),
+          repository: binding.binding.repository,
+        };
+      }
+
+      // Evaluate closed `requires` verdict conditions via `evaluateOutcomeConditions`.
+      if (Object.keys(requires).length > 0) {
+        const upstreamOutcomes = {};
+        for (const depKey of needs) {
+          const depRow = stepByKey.get(depKey);
+          upstreamOutcomes[depKey] = {
+            status: taskStateByKey.get(depKey) ?? 'missing',
+            ...(depRow?.task_review_verdict ? { verdict: depRow.task_review_verdict } : {}),
+          };
+        }
+        const gate = evaluateOutcomeConditions({ key: step.step_key, needs, requires }, upstreamOutcomes);
+        if (!gate.ok) {
+          const failures = gate.failures.map(f => ({
+            ...f,
+            ...(requires[f.condition] ? { allowed: requires[f.condition] } : {}),
+          }));
+          const reasonObj = {
+            code: gate.code,
+            message: formatOutcomeReason(failures, requires),
+            blockingKeys: gate.exception.blockingKeys,
+            exceptionId: gate.exception.id,
+            failures,
+            authority: gate.authority,
+          };
+          const encodedReason = JSON.stringify(reasonObj);
+          if (step.gate_state !== 'blocked_condition' || step.gate_reason !== encodedReason) {
+            updateGate.run('blocked_condition', encodedReason, planId, step.step_key);
+            updated += 1;
+          }
+          blocked.push({ stepKey: step.step_key, taskId: step.task_id, reason: reasonObj });
+          continue;
+        }
+      }
+
+      // All edges, bindings, and conditions pass -> release step deterministically to queued!
+      const boundJson = boundHandoff ? JSON.stringify(boundHandoff) : null;
+      const reviewJson = reviewSnapshot ? JSON.stringify(reviewSnapshot) : null;
+      const changed = queueTask.run(
+        reviewJson,
+        reviewSnapshot?.sourceTaskId ?? null,
+        reviewSnapshot?.commit ?? null,
+        iso(now),
+        step.task_id,
+      );
+      if (changed.changes === 1) {
+        releaseStep.run(boundJson, planId, step.step_key);
+        taskStateByKey.set(step.step_key, 'queued');
+        released.push({ stepKey: step.step_key, taskId: step.task_id });
+        updated += 1;
+      }
+    }
+
+    if (updated > 0 || released.length > 0) {
+      db.prepare('UPDATE task_plans SET updated_at=? WHERE plan_id=?').run(iso(now), planId);
+      publisher.bump(plan.owner, TASKS_TOPIC);
+      if (released.length > 0) announceWaiting(plan.owner);
+    }
+
+    return { updated, released, blocked };
+  }
+
+  function reconcilePlanForTaskInTransaction(taskId, now = Date.now()) {
+    const step = stepByTaskId.get(taskId);
+    if (!step) return undefined;
+    return reconcilePlanStepsInTransaction(step.plan_id, now);
+  }
   // The three lineage reads. The relation is a column: a child is found by the session it was created from, and a Task's
   // own Pi conversation resolves back to the one row bound to it - never by looking at turns.
   const taskBySession = db.prepare('SELECT * FROM task_ledger WHERE task_session_id=?');
@@ -1772,6 +2261,8 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     if (probe) {
       withSavepoint(db, 'profile_probe', () => profiles.settleProbeWithinTransaction({ profileId: probe, taskId, outcome, now }));
     }
+    // Deterministic plan edge/binding/condition advancement (#95) runs inside the same transaction with 0 model turns.
+    reconcilePlanForTaskInTransaction(taskId, now);
     // The terminal outcome moves the Task from Active to History and the counts with it; an item this settle proved was
     // delivered moves the Inbox too. A replayed settle returned its receipt above, so it never reaches this line. The slot
     // this row held is free now, so every other owner's capacity note is re-read as well.
@@ -2330,7 +2821,8 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       const receiptsById = new Map(
         db.prepare('SELECT * FROM task_inbox_receipts WHERE task_id=?').all(id).map(entry => [entry.receipt_id, entry]),
       );
-      const view = detailView(task, visibleItems, progressList.all(id, MAX_PROGRESS), now, receiptsById);
+      const planInfo = planForTaskView(scope, id);
+      const view = detailView(task, visibleItems, progressList.all(id, MAX_PROGRESS), now, receiptsById, planInfo);
       // The detail carries the same waiting derivation a list row does, from the same policy and the same instant: the
       // owner reads one reason for a wait, not a list's reason and a detail's silence.
       const waiting = waitingFor(task, capacityUsage(), now);
@@ -2875,6 +3367,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         addEvent.run(taskId, task.scope, 'outcome', `Task “${task.title}” failed: ${plain(reason, MAX_NOTE)}`, iso(now));
         // The children a dead execution started are left exactly as they are; the roll-up is the record that they existed.
         writeRollup(task, 'failed');
+        reconcilePlanForTaskInTransaction(taskId, now);
         publisher.bump(task.owner, TASKS_TOPIC);
         announceWaiting(task.owner);
         return true;
@@ -3748,6 +4241,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
           `Task “${task.title}” failed: its execution is no longer available.` +
           (record && record.response !== null ? ' Your response is saved in the Task.' : ''), iso(now));
         writeRollup(task, 'failed');
+        reconcilePlanForTaskInTransaction(taskId, now);
         publisher.bump(task.owner, TASKS_TOPIC);
         announceWaiting(task.owner);
         return true;
@@ -3777,6 +4271,10 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         // it records what the parent had delivered *before* the cascade runs rather than a row of cancellations it caused.
         writeRollup(task, 'cancelled');
         const descendants = cancelDescendants(task, now);
+        reconcilePlanForTaskInTransaction(id, now);
+        for (const childId of descendants.cancelled) {
+          reconcilePlanForTaskInTransaction(childId, now);
+        }
         // The tombstone is the visible terminal state of this Task and of every descendant it stopped; an Inbox item that
         // closed with a tombstone is the Inbox's own change. Both topics move in this commit or the card outlives its badge.
         publisher.bump(task.owner,
@@ -4052,6 +4550,192 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
 
     inboxReceipts(itemId) {
       return db.prepare('SELECT * FROM task_inbox_receipts WHERE item_id=? ORDER BY created_at, rowid').all(itemId);
+    },
+
+    // File a declarative plan atomically (#95): validates via `validatePlanDeclaration` and #98 pins before writing
+    // anything, enforces idempotency per `(scope, idempotencyKey)`, creates root steps `queued` and dependent steps
+    // `waiting` with structured `gate_state: 'waiting_dependencies'`.
+    filePlan(scope, declaration, options = {}) {
+      if (typeof scope !== 'string' || scope.length === 0) {
+        throw bad(400, 'A scope is required to file a plan');
+      }
+      const validated = validatePlanDeclaration(declaration, options);
+      if (!validated.ok) {
+        throw Object.assign(bad(validated.statusCode ?? 400, `Plan validation failed: ${validated.code}`), {
+          code: validated.code,
+          refusal: validated,
+        });
+      }
+      const now = options.now ?? Date.now();
+      const createdAt = iso(now);
+      const owner = options.owner ?? options.access?.principal ?? declaration.agent ?? 'owner';
+      const agent = options.agent ?? declaration.agent ?? options.access?.principal ?? 'agent';
+      const originTurnId = options.originTurnId ?? 'plan';
+      const parentSession = sessionIdentity(options.parentSessionId);
+      if (options.parentSessionId !== undefined && options.parentSessionId !== null && parentSession === undefined) {
+        throw bad(400, 'A parent session id cannot be empty');
+      }
+
+      const declarationHash = digestOf({
+        version: validated.version,
+        board: validated.board,
+        channel: validated.channel,
+        idempotencyKey: validated.idempotencyKey,
+        tasks: validated.plan.tasks.map(t => ({
+          key: t.key,
+          blueprint: t.blueprint,
+          catalogRevision: t.catalogRevision,
+          blueprintRevision: t.blueprintRevision,
+          model: t.model,
+          assignment: t.assignment,
+          ...(t.for !== undefined ? { for: t.for } : {}),
+          labels: t.labels,
+          needs: t.needs,
+          inputs: t.inputs,
+          requires: t.requires,
+        })),
+      });
+
+      return transaction(() => {
+        const existing = planByIdempotency.get(scope, validated.idempotencyKey);
+        if (existing) {
+          if (existing.declaration_hash !== declarationHash) {
+            throw Object.assign(
+              bad(409, `Plan idempotency key "${validated.idempotencyKey}" already exists with a different payload`),
+              {
+                code: 'idempotency_payload_mismatch',
+                idempotencyKey: validated.idempotencyKey,
+                planId: existing.plan_id,
+                expectedDigest: existing.declaration_hash,
+                observedDigest: declarationHash,
+              },
+            );
+          }
+          const replayed = readPlanView(scope, existing.plan_id);
+          return { ...replayed.view, idempotentReplay: true };
+        }
+
+        const planId = newId();
+        const stepByKey = new Map(validated.plan.tasks.map(step => [step.key, step]));
+        const finishRequired = options.finishRequired === false ? 0 : 1;
+
+        const insertTask = db.prepare(`INSERT INTO task_ledger(id,scope,owner,agent,origin_turn_id,title,input,parent_session_id,
+          blueprint_id,blueprint_revision,blueprint_snapshot,profile_snapshot,requires_pr,status,finish_required,
+          not_before,execution_kind,created_at,updated_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'start', ?, ?)`);
+        const insertStep = db.prepare(`INSERT INTO task_plan_steps(plan_id,step_key,step_order,task_id,blueprint,
+          catalog_revision,blueprint_revision,expected_repository,needs_json,inputs_json,requires_json,
+          gate_state,gate_reason,bound_handoff_json)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)`);
+
+        const taskStatusByKey = new Map();
+        for (const step of validated.plan.tasks) {
+          taskStatusByKey.set(step.key, step.needs.length === 0 ? 'queued' : 'waiting');
+        }
+
+        validated.plan.tasks.forEach((step, index) => {
+          const pin = validated.pins[step.key];
+          const recipe = mapCollectionLookup(options.catalog?.blueprints, step.blueprint);
+          const profileSnapshot = resolvePlanProfileSnapshot(recipe, pin, options.catalog);
+          const blueprintSnapshot = resolvePlanBlueprintSnapshot(step, recipe, pin, profileSnapshot, options);
+          const expectedRepository = expectedRepositoryForStep(step, stepByKey, options.catalog);
+          const taskId = newId();
+          const status = taskStatusByKey.get(step.key);
+          const isRoot = step.needs.length === 0;
+          const gateState = isRoot ? 'ready' : 'waiting_dependencies';
+          const pending = isRoot ? [] : step.needs.map(dep => ({ key: dep, status: taskStatusByKey.get(dep) ?? 'queued' }));
+          const gateReason = isRoot ? null : JSON.stringify({
+            code: 'prerequisite_pending',
+            message: `Waiting for prerequisite step(s): ${pending.map(p => `${p.key} (${p.status})`).join(', ')}.`,
+            blockingKeys: [...step.needs],
+            pending,
+          });
+          const title = plain(step.assignment.split('\n')[0] || step.key, MAX_TITLE);
+          insertTask.run(
+            taskId,
+            scope,
+            owner,
+            agent,
+            originTurnId,
+            title,
+            plain(step.assignment, MAX_INPUT),
+            parentSession ?? null,
+            step.blueprint,
+            blueprintSnapshot ? blueprintSnapshot.revision : pin.revision,
+            blueprintSnapshot ? JSON.stringify(blueprintSnapshot) : null,
+            profileSnapshot ? JSON.stringify(profileSnapshot) : null,
+            0,
+            status,
+            finishRequired,
+            0,
+            createdAt,
+            createdAt,
+          );
+          insertStep.run(
+            planId,
+            step.key,
+            index,
+            taskId,
+            step.blueprint,
+            pin.catalogRevision ?? null,
+            pin.revision,
+            expectedRepository,
+            JSON.stringify(step.needs),
+            JSON.stringify(step.inputs),
+            JSON.stringify(step.requires),
+            gateState,
+            gateReason,
+          );
+        });
+
+        db.prepare(`INSERT INTO task_plans(plan_id,scope,owner,agent,origin_turn_id,board,channel,idempotency_key,
+          declaration_hash,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
+          .run(planId, scope, owner, agent, originTurnId, validated.board, validated.channel,
+            validated.idempotencyKey, declarationHash, createdAt, createdAt);
+
+        publisher.bump(owner, TASKS_TOPIC);
+        announceWaiting(owner);
+        const created = readPlanView(scope, planId);
+        return { ...created.view, idempotentReplay: false };
+      });
+    },
+
+    reconcilePlanSteps(target = {}, now = Date.now()) {
+      const opts = typeof target === 'string' ? { planId: target, now } : (target ?? {});
+      const at = opts.now ?? now;
+      return transaction(() => {
+        if (typeof opts.planId === 'string' && opts.planId.length > 0) {
+          if (typeof opts.scope === 'string' && !planByScope.get(opts.planId, opts.scope)) {
+            return { updated: 0, released: [], blocked: [] };
+          }
+          return reconcilePlanStepsInTransaction(opts.planId, at);
+        }
+        if (typeof opts.taskId === 'string' && opts.taskId.length > 0) {
+          if (typeof opts.scope === 'string' && !scoped.get(opts.taskId, opts.scope)) {
+            return { updated: 0, released: [], blocked: [] };
+          }
+          return reconcilePlanForTaskInTransaction(opts.taskId, at) ?? { updated: 0, released: [], blocked: [] };
+        }
+        const rows = pendingPlanIds.all();
+        const aggregate = { updated: 0, released: [], blocked: [] };
+        for (const entry of rows) {
+          const result = reconcilePlanStepsInTransaction(entry.plan_id, at);
+          aggregate.updated += result.updated;
+          aggregate.released.push(...result.released);
+          aggregate.blocked.push(...result.blocked);
+        }
+        return aggregate;
+      });
+    },
+
+    getPlan(scope, planId) {
+      if (typeof scope !== 'string' || typeof planId !== 'string') return undefined;
+      return readPlanView(scope, planId)?.view;
+    },
+
+    planForTask(scope, taskId) {
+      if (typeof scope !== 'string' || typeof taskId !== 'string') return undefined;
+      return planForTaskView(scope, taskId)?.view;
     },
   };
 }

@@ -64,9 +64,32 @@ function ProvenanceLabel({ kind }: { kind: Provenance }) {
  * `<details>`/`<summary>`: one focus stop, Enter and Space toggle it for free, and the browser exposes expanded state, so
  * there is no key handler here and no second implementation to drift.
  */
-function Disclosure({ summary, children, testId }: { summary: ReactNode; children: ReactNode; testId: string }) {
+function Disclosure({
+  summary,
+  children,
+  testId,
+  focusOpen,
+  highlight = false,
+}: {
+  summary: ReactNode;
+  children: ReactNode;
+  testId: string;
+  focusOpen?: number;
+  highlight?: boolean;
+}) {
+  const detailsRef = useRef<HTMLDetailsElement | null>(null);
+  useEffect(() => {
+    if (!focusOpen || !detailsRef.current) return;
+    detailsRef.current.open = true;
+    detailsRef.current.scrollIntoView?.({ block: "nearest" });
+  }, [focusOpen]);
   return (
-    <details className="group rounded-md border bg-card" data-testid={testId}>
+    <details
+      className={`group rounded-md border bg-card ${highlight ? "border-primary/60" : ""}`}
+      data-targeted-blueprint={highlight ? "true" : undefined}
+      data-testid={testId}
+      ref={detailsRef}
+    >
       <summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-2 gap-y-1 rounded-md p-2 outline-none hover:bg-muted/40 focus-visible:ring-[3px] focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden">
         <ChevronRightIcon
           aria-hidden="true"
@@ -128,11 +151,22 @@ function GroupBody({ group }: { group: Group }) {
  * on one line); expanded it is every group that goes into that Blueprint, each with its provenance label, and the list of
  * what this payload cannot show.
  */
-function BlueprintRow({ row, context }: { row: CapabilityBlueprint; context: RowContext }) {
+function BlueprintRow({
+  row,
+  context,
+  target,
+}: {
+  row: CapabilityBlueprint;
+  context: RowContext;
+  target?: { blueprint?: string; revision?: string; nav: number };
+}) {
   const summary = rowSummary(row);
   const body = rowBody(row, context);
+  const isTarget = target?.blueprint === row.id;
   return (
     <Disclosure
+      focusOpen={isTarget ? target.nav : undefined}
+      highlight={isTarget}
       summary={(
         <>
           <span className="min-w-0 flex-1 truncate text-sm font-semibold" title={summary.id}>{summary.id}</span>
@@ -155,6 +189,13 @@ function BlueprintRow({ row, context }: { row: CapabilityBlueprint; context: Row
       )}
       testId={`capability-row-${row.id}`}
     >
+      {isTarget && target?.revision ? (
+        <p className="mb-3 rounded border bg-muted/40 px-2 py-1 text-xs text-muted-foreground" data-targeted-revision={target.revision}>
+          {`Opened from Task pinned revision `}
+          <span className="font-mono text-foreground" title={target.revision}>{target.revision.slice(0, 12)}</span>
+          {". Catalog inventory below reflects this worker's current bundle."}
+        </p>
+      ) : null}
       {body.omitted ? <p className={`${NOTE} break-words`}>{OMITTED_NOTE}</p> : body.groups.map((group) => (
         <GroupBody group={group} key={group.key} />
       ))}
@@ -239,10 +280,23 @@ function WorkerWide({ inventory }: { inventory: CapabilityInventory }) {
   );
 }
 
-function Inventory({ inventory, revision }: { inventory: CapabilityInventory; revision: string | null | undefined }) {
+function Inventory({
+  inventory,
+  revision,
+  target,
+}: {
+  inventory: CapabilityInventory;
+  revision: string | null | undefined;
+  target?: { blueprint?: string; revision?: string; nav: number };
+}) {
   const { conversation, tasks } = inventoryRows(inventory);
   const context: RowContext = { revision, skillCount: inventory.skills.length };
   const counts = `${conversation ? "1 conversation" : "no conversation"} · ${tasks.length} Task Blueprint${tasks.length === 1 ? "" : "s"}`;
+  const targetMissing = Boolean(
+    target?.blueprint &&
+    conversation?.id !== target.blueprint &&
+    !tasks.some((row) => row.id === target.blueprint),
+  );
   return (
     <section aria-labelledby="capability-blueprints-heading" className="rounded-lg border bg-card p-4" data-testid="capability-blueprints">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -280,8 +334,13 @@ function Inventory({ inventory, revision }: { inventory: CapabilityInventory; re
       </div>
 
       <div className="mt-3 flex flex-col gap-2">
+        {targetMissing ? (
+          <p className="rounded-md border border-dashed p-2 text-sm text-muted-foreground" data-testid="capability-blueprint-missing">
+            {`Blueprint “${target?.blueprint}” is not in this worker's current catalog (it may be a legacy Blueprint or removed since this Task pinned it).`}
+          </p>
+        ) : null}
         {conversation ? (
-          <BlueprintRow context={context} row={conversation} />
+          <BlueprintRow context={context} row={conversation} target={target} />
         ) : (
           <p className="rounded-md border border-dashed p-2 text-sm text-muted-foreground" data-testid="capability-conversation-missing">
             {EMPTY.conversation}
@@ -291,13 +350,17 @@ function Inventory({ inventory, revision }: { inventory: CapabilityInventory; re
           <p className="rounded-md border border-dashed p-2 text-sm text-muted-foreground" data-testid="capability-tasks-empty">
             {EMPTY.tasks}
           </p>
-        ) : tasks.map((row) => <BlueprintRow context={context} key={row.id} row={row} />)}
+        ) : tasks.map((row) => <BlueprintRow context={context} key={row.id} row={row} target={target} />)}
       </div>
     </section>
   );
 }
 
-export function CapabilitiesPanel() {
+export function CapabilitiesPanel({
+  target,
+}: {
+  target?: { blueprint?: string; revision?: string; nav: number };
+} = {}) {
   const [inventory, setInventory] = useState<CapabilityInventory | null>(null);
   const [inventoryStatus, setInventoryStatus] = useState("");
   const [inventoryLoading, setInventoryLoading] = useState(true);
@@ -518,7 +581,7 @@ export function CapabilitiesPanel() {
       {/* The inventory reads the bundle; it never writes it. A load failure leaves the editor below exactly as it was.
           `saved` is absent until the Global context read answers, so an unread revision stays `undefined` - unknown to
           this screen - instead of being passed on as `null`, which would claim no revision is saved. */}
-      {inventory ? <Inventory inventory={inventory} revision={saved?.revision} /> : null}
+      {inventory ? <Inventory inventory={inventory} revision={saved?.revision} target={target} /> : null}
       {inventory ? <WorkerWide inventory={inventory} /> : null}
 
       <section aria-labelledby="global-context-heading" className="rounded-lg border bg-card p-4" data-testid="global-context">

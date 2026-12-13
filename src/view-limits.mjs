@@ -27,6 +27,8 @@ export function tailText(value, limit = MAX_LIVE_STREAM) {
 }
 
 export const TASK_STATUSES = Object.freeze(['queued', 'running', 'waiting', 'done', 'failed', 'cancelled']);
+export const REVIEW_VERDICTS = Object.freeze(['go', 'go_with_nits', 'no_go']);
+export const REVIEW_VERDICT_UNSTATED = 'unstated';
 export const MAX_TASK_TITLE = 120;
 export const MAX_TASK_INPUT = 4000;
 export const MAX_TASK_PROMPT = 2000;

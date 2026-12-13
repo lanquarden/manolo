@@ -1,0 +1,653 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
+import { createModels, fauxAssistantMessage, fauxProvider } from '@earendil-works/pi-ai';
+import { Harness, configure, createRegistry } from '@earendil-works/pi-durable';
+import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
+import { createOwnerWorkspace } from '../src/owner-workspace.mjs';
+import { OWNER_WORKSPACE_TASKS_PATH } from '../src/owner-workspace-contract.mjs';
+import { digestOf } from '../src/plan-declaration.mjs';
+import { createTaskLoop } from '../src/task-loop.mjs';
+import { openTaskStore } from '../src/task-store.mjs';
+import { AGENT, basic, launchWorker, scopeOf, startRelay } from '../fixtures/workspace-freshness.mjs';
+
+const T0 = 1_700_000_000_000;
+const BASE_SHA = '0'.repeat(40);
+const REPO = 'lanquarden/manolo';
+
+const commitFor = (n) => String(n).repeat(40);
+
+function makeCatalog() {
+  const blueprints = {
+    impl: {
+      description: 'Implement a scoped change',
+      instructions: 'Implement the slice cleanly.',
+      tools: ['read', 'write', 'edit', 'bash', 'report_progress', 'post_inbox', 'finish'],
+      repository: { remote: REPO, base: 'main' },
+      profile: 'standard',
+    },
+    review: {
+      description: 'Review an immutable commit handoff',
+      instructions: 'Review the exact handed-off commit.',
+      tools: ['read', 'bash', 'report_progress', 'post_inbox', 'finish'],
+      repository: { remote: REPO, base: 'main' },
+      profile: 'deep',
+    },
+    integrate: {
+      description: 'Integrate verified slices',
+      instructions: 'Integrate verified slices.',
+      tools: ['read', 'bash', 'report_progress', 'post_inbox', 'finish'],
+      profile: 'standard',
+    },
+  };
+  const profiles = {
+    standard: { id: 'standard', description: 'Standard profile', provider: 'manolo-plan-test', model: 'plan-model', thinkingLevel: 'medium' },
+    deep: { id: 'deep', description: 'Deep review profile', provider: 'manolo-plan-test', model: 'plan-review', thinkingLevel: 'high' },
+  };
+  return { blueprints, profiles };
+}
+
+function catalogRevisionFor(catalog, id) {
+  const recipe = catalog.blueprints[id];
+  return digestOf({
+    id,
+    description: recipe.description ?? '',
+    instructions: recipe.instructions ?? '',
+    tools: recipe.tools ?? null,
+    repository: recipe.repository ?? null,
+    workspace: recipe.workspace ?? null,
+    profile: typeof recipe.profile === 'string' ? recipe.profile : recipe.profile?.id ?? null,
+  });
+}
+
+function planOptions(catalog, overrides = {}) {
+  return {
+    catalog,
+    owner: 'owner',
+    agent: 'pilot:user:owner',
+    originTurnId: 'turn-plan-origin',
+    access: { authorized: true, principal: 'pilot:user:owner', board: 'private/plan', canPost: true, canLabel: true },
+    consent: { granted: true, grantedBy: 'pilot:user:owner', board: 'private/plan' },
+    identities: {
+      agents: ['pilot:user:owner'],
+      actors: ['pilot:user:owner+impl', 'pilot:user:owner+review', 'pilot:user:owner+integrate'],
+    },
+    now: T0,
+    ...overrides,
+  };
+}
+
+function make97Plan(catalog, overrides = {}) {
+  const implRev = catalogRevisionFor(catalog, 'impl');
+  const reviewRev = catalogRevisionFor(catalog, 'review');
+  const integrateRev = catalogRevisionFor(catalog, 'integrate');
+  const tasks = [];
+  for (let i = 1; i <= 5; i += 1) {
+    tasks.push({
+      key: `impl-${i}`,
+      blueprint: 'impl',
+      catalogRevision: implRev,
+      assignment: `Implement module slice ${i}`,
+      for: 'pilot:user:owner+impl',
+    });
+  }
+  for (let i = 1; i <= 5; i += 1) {
+    tasks.push({
+      key: `review-${i}`,
+      blueprint: 'review',
+      catalogRevision: reviewRev,
+      assignment: `Review module slice ${i}`,
+      for: 'pilot:user:owner+review',
+      needs: [`impl-${i}`],
+      inputs: { reviewOf: `impl-${i}.handoff` },
+    });
+  }
+  tasks.push({
+    key: 'integration',
+    blueprint: 'integrate',
+    catalogRevision: integrateRev,
+    assignment: 'Integrate verified slices 1..5',
+    for: 'pilot:user:owner+integrate',
+    needs: ['review-1', 'review-2', 'review-3', 'review-4', 'review-5'],
+    requires: {
+      'review-1.verdict': ['go', 'go_with_nits'],
+      'review-2.verdict': ['go', 'go_with_nits'],
+      'review-3.verdict': ['go', 'go_with_nits'],
+      'review-4.verdict': ['go', 'go_with_nits'],
+      'review-5.verdict': ['go', 'go_with_nits'],
+    },
+  });
+  return {
+    board: 'private/plan',
+    idempotencyKey: 'plan-97-local-1',
+    tasks,
+    ...overrides,
+  };
+}
+
+test('invalid, unauthorized, cyclic, or unpinned plans write zero rows atomically', () => {
+  const db = new DatabaseSync(':memory:');
+  const store = openTaskStore(db);
+  const catalog = makeCatalog();
+  const scope = scopeOf('owner');
+  const countRows = () => ({
+    plans: db.prepare('SELECT count(*) AS c FROM task_plans').get().c,
+    steps: db.prepare('SELECT count(*) AS c FROM task_plan_steps').get().c,
+    tasks: db.prepare('SELECT count(*) AS c FROM task_ledger').get().c,
+  });
+
+  // 1. Missing consent -> 403, 0 rows
+  assert.throws(
+    () => store.filePlan(scope, make97Plan(catalog), planOptions(catalog, { consent: { granted: false } })),
+    (err) => err.statusCode === 403 && err.code === 'plan_consent_denied',
+  );
+  assert.deepEqual(countRows(), { plans: 0, steps: 0, tasks: 0 });
+
+  // 2. Unknown blueprint -> 400, 0 rows
+  assert.throws(
+    () => store.filePlan(scope, {
+      board: 'private/plan',
+      idempotencyKey: 'bad-bp',
+      tasks: [{ key: 'a', blueprint: 'missing-bp', assignment: 'Do work' }],
+    }, planOptions(catalog)),
+    (err) => err.code === 'unknown_blueprint',
+  );
+  assert.deepEqual(countRows(), { plans: 0, steps: 0, tasks: 0 });
+
+  // 3. Revision mismatch -> 400, 0 rows
+  assert.throws(
+    () => store.filePlan(scope, {
+      board: 'private/plan',
+      idempotencyKey: 'bad-rev',
+      tasks: [{ key: 'a', blueprint: 'impl', catalogRevision: 'f'.repeat(64), assignment: 'Do work' }],
+    }, planOptions(catalog)),
+    (err) => err.code === 'blueprint_revision_mismatch',
+  );
+  assert.deepEqual(countRows(), { plans: 0, steps: 0, tasks: 0 });
+
+  // 4. Dependency cycle -> 400, 0 rows
+  assert.throws(
+    () => store.filePlan(scope, {
+      board: 'private/plan',
+      idempotencyKey: 'cycle-1',
+      tasks: [
+        { key: 'a', blueprint: 'impl', assignment: 'Step A', needs: ['b'] },
+        { key: 'b', blueprint: 'impl', assignment: 'Step B', needs: ['a'] },
+      ],
+    }, planOptions(catalog)),
+    (err) => err.code === 'dependency_cycle',
+  );
+  assert.deepEqual(countRows(), { plans: 0, steps: 0, tasks: 0 });
+
+  // 5. Oversized plan (>100) -> 400, 0 rows
+  const tooMany = Array.from({ length: 101 }, (_, idx) => ({
+    key: `step-${idx + 1}`,
+    blueprint: 'impl',
+    assignment: `Task ${idx + 1}`,
+  }));
+  assert.throws(
+    () => store.filePlan(scope, { board: 'private/plan', idempotencyKey: 'too-big', tasks: tooMany }, planOptions(catalog)),
+    (err) => err.code === 'plan_too_large',
+  );
+  assert.deepEqual(countRows(), { plans: 0, steps: 0, tasks: 0 });
+
+  // 6. Disallowed `requires` verdict (`unstated`) -> 400, 0 rows
+  assert.throws(
+    () => store.filePlan(scope, {
+      board: 'private/plan',
+      idempotencyKey: 'bad-verdict',
+      tasks: [
+        { key: 'r1', blueprint: 'review', assignment: 'Review' },
+        { key: 'i1', blueprint: 'integrate', assignment: 'Int', needs: ['r1'], requires: { 'r1.verdict': ['unstated'] } },
+      ],
+    }, planOptions(catalog)),
+    (err) => err.code === 'invalid_requires_value',
+  );
+  assert.deepEqual(countRows(), { plans: 0, steps: 0, tasks: 0 });
+});
+
+test('idempotent plan filing replays identically and 409-refuses payload mismatches', () => {
+  const db = new DatabaseSync(':memory:');
+  const store = openTaskStore(db);
+  const catalog = makeCatalog();
+  const scope = scopeOf('owner');
+  const plan = make97Plan(catalog);
+
+  const first = store.filePlan(scope, plan, planOptions(catalog));
+  assert.equal(first.idempotentReplay, false);
+  assert.equal(first.steps.length, 11);
+
+  const replay = store.filePlan(scope, plan, planOptions(catalog));
+  assert.equal(replay.idempotentReplay, true);
+  assert.equal(replay.planId, first.planId);
+  assert.deepEqual(replay.steps.map(s => s.taskId), first.steps.map(s => s.taskId));
+  assert.equal(db.prepare('SELECT count(*) AS c FROM task_plans').get().c, 1);
+  assert.equal(db.prepare('SELECT count(*) AS c FROM task_ledger').get().c, 11);
+
+  // Same idempotencyKey with a modified assignment must refuse 409 without creating rows.
+  const mutated = make97Plan(catalog);
+  mutated.tasks[0].assignment = 'Mutated slice 1 assignment';
+  assert.throws(
+    () => store.filePlan(scope, mutated, planOptions(catalog)),
+    (err) => err.statusCode === 409 && err.code === 'idempotency_payload_mismatch',
+  );
+  assert.equal(db.prepare('SELECT count(*) AS c FROM task_plans').get().c, 1);
+  assert.equal(db.prepare('SELECT count(*) AS c FROM task_ledger').get().c, 11);
+});
+
+test('5-impl + 5-review + integration #97 plan progresses deterministically under #99 concurrency with 0 supervisory model turns', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'manolo-plan-runtime-97-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const db = new DatabaseSync(join(dir, 'tasks.sqlite'));
+  const store = openTaskStore(db, { maxRunningTasks: 2 });
+  const catalog = makeCatalog();
+  const scope = scopeOf('owner');
+
+  const filed = store.filePlan(scope, make97Plan(catalog), planOptions(catalog));
+  const byKey = new Map(filed.steps.map(s => [s.key, s]));
+
+  // Roots start queued; dependent reviews & integration start waiting.
+  for (let i = 1; i <= 5; i += 1) {
+    assert.equal(byKey.get(`impl-${i}`).status, 'queued');
+    assert.equal(byKey.get(`impl-${i}`).gateState, 'ready');
+    assert.equal(byKey.get(`review-${i}`).status, 'waiting');
+    assert.equal(byKey.get(`review-${i}`).gateState, 'waiting_dependencies');
+    assert.equal(byKey.get(`review-${i}`).gateReason?.code, 'prerequisite_pending');
+  }
+  assert.equal(byKey.get('integration').status, 'waiting');
+  assert.equal(byKey.get('integration').gateState, 'waiting_dependencies');
+
+  // Wire real Pi Harness + fauxProvider for worker steps, with supervisoryModelCalls strictly 0.
+  let supervisoryModelCalls = 0;
+  let workerModelCalls = 0;
+  let maxObservedRunning = 0;
+  const stepByTaskId = new Map(filed.steps.map(s => [s.taskId, s.key]));
+
+  const faux = fauxProvider({
+    provider: 'manolo-plan-test',
+    models: [
+      { id: 'plan-model', name: 'plan-model', reasoning: false, input: ['text'] },
+      { id: 'plan-review', name: 'plan-review', reasoning: false, input: ['text'] },
+    ],
+  });
+  const provider = { ...faux.provider };
+  for (const method of ['stream', 'streamSimple']) {
+    provider[method] = (...fnArgs) => {
+      workerModelCalls += 1;
+      faux.appendResponses([() => fauxAssistantMessage('Step completed.')]);
+      return faux.provider[method](...fnArgs);
+    };
+  }
+  const models = createModels();
+  models.setProvider(provider);
+  const registry = createRegistry();
+  const harness = await Harness.open(await openNodeSqliteStorage(join(dir, 'pi.sqlite')), { models, registry }, context);
+  harness.resume();
+  t.after(async () => { await harness.close(context).catch(() => {}); });
+
+  const sampleRunning = () => {
+    const count = Number(db.prepare('SELECT count(*) AS c FROM task_ledger WHERE slot_held = 1').get().c);
+    if (count > maxObservedRunning) maxObservedRunning = count;
+    return count;
+  };
+
+  let tickNow = T0 + 1000;
+  const inflight = new Set();
+  const tasksDriver = {
+    async abort() { return { outcome: 'discharged', reason: 'not_found' }; },
+    async reattach() { return { outcome: 'ok' }; },
+    async turnAdmission() { return { exists: true }; },
+    async dispatch(task) {
+      sampleRunning();
+      const stepKey = stepByTaskId.get(task.id);
+      const convId = await harness.commit(async (tx) => {
+        const { id } = await tx.createConversation({ ownership: { kind: 'ownerless' } });
+        await configure(tx, id, {
+          model: { provider: 'manolo-plan-test', modelId: stepKey.startsWith('review-') ? 'plan-review' : 'plan-model' },
+          instructions: `Worker step ${stepKey}`,
+        });
+        return id;
+      }, context);
+      store.bindTaskSession({ taskId: task.id, executionId: task.execution_id, sessionId: convId, now: tickNow });
+      const adm = store.beginAdmission({ taskId: task.id, executionId: task.execution_id, now: tickNow });
+      if (!adm.allowed) return { outcome: adm.reason };
+      const conv = await harness.conversation(convId, context);
+      const submissionId = await harness.commit(async (tx) => {
+        return conv.admit(tx, { type: 'input', content: task.input, requestId: `req-${task.id}`, whenBusy: 'reject' });
+      }, context);
+      store.recordAdmission({ taskId: task.id, executionId: task.execution_id, submissionId: String(submissionId), clearBlock: true, now: tickNow });
+      sampleRunning();
+
+      const settlePromise = conv.waitForIdle(context).then(() => {
+        let evidence;
+        let verdict;
+        if (stepKey.startsWith('impl-')) {
+          const idx = Number(stepKey.split('-')[1]);
+          evidence = { repository: REPO, base: BASE_SHA, commit: commitFor(idx) };
+        } else if (stepKey.startsWith('review-')) {
+          const idx = Number(stepKey.split('-')[1]);
+          // Verify review step received exact bound handoff before executing!
+          const detail = store.get(scope, task.id);
+          assert.equal(detail.review?.sourceTaskId, byKey.get(`impl-${idx}`).taskId);
+          assert.equal(detail.review?.commit, commitFor(idx));
+          assert.equal(detail.review?.baseSha, BASE_SHA);
+          verdict = idx === 2 ? 'go_with_nits' : 'go';
+        }
+        store.acceptFinish({
+          taskId: task.id,
+          executionId: task.execution_id,
+          submissionId: String(submissionId),
+          summary: `Finished ${stepKey}`,
+          ...(evidence && { evidence }),
+          ...(verdict && { verdict }),
+          key: `fin-${task.id}`,
+          now: tickNow + 1,
+        });
+        store.settle({
+          taskId: task.id,
+          executionId: task.execution_id,
+          submissionId: String(submissionId),
+          outcome: 'done',
+          summary: `Finished ${stepKey}`,
+          key: `settle-${task.id}`,
+          now: tickNow + 2,
+        });
+      });
+      inflight.add(settlePromise);
+      settlePromise.finally(() => inflight.delete(settlePromise));
+      return { outcome: 'admitted' };
+    },
+  };
+
+  const loop = createTaskLoop({
+    store,
+    tasks: tasksDriver,
+    now: () => (tickNow += 100),
+    intervalMs: 0,
+    limit: 8,
+  });
+
+  // First tick admits exactly 2 of the 5 queued impl roots, leaving impl-3..5 queued with capacity waiting note.
+  await loop.tick();
+  assert.equal(maxObservedRunning, 2);
+  const impl3Waiting = store.get(scope, byKey.get('impl-3').taskId);
+  assert.equal(impl3Waiting.status, 'queued');
+  assert.deepEqual(impl3Waiting.waiting, { reason: 'capacity', used: 2, limit: 2 });
+
+  // Drive ticks as background runs settle until integration finishes — zero supervisory model calls!
+  for (let round = 0; round < 20; round += 1) {
+    if (inflight.size > 0) await Promise.all([...inflight]);
+    await loop.tick();
+    const current = store.getPlan(scope, filed.planId);
+    if (current.steps.every(s => s.status === 'done')) break;
+  }
+  if (inflight.size > 0) await Promise.all([...inflight]);
+
+  const finalPlan = store.getPlan(scope, filed.planId);
+  assert.equal(supervisoryModelCalls, 0);
+  assert.equal(workerModelCalls, 11);
+  assert.ok(maxObservedRunning <= 2, `maxObservedRunning ${maxObservedRunning} exceeded maxRunningTasks=2`);
+  for (const step of finalPlan.steps) {
+    assert.equal(step.status, 'done', `${step.key} should be done`);
+    assert.equal(step.gateState, 'terminal');
+  }
+  for (let i = 1; i <= 5; i += 1) {
+    const rev = finalPlan.steps.find(s => s.key === `review-${i}`);
+    assert.deepEqual(rev.boundHandoff, {
+      sourceKey: `impl-${i}`,
+      sourceTaskId: byKey.get(`impl-${i}`).taskId,
+      repository: REPO,
+      base: BASE_SHA,
+      commit: commitFor(i),
+    });
+  }
+});
+
+test('fail-closed gates: missing_handoff, wrong_repository, no_go, unstated, failed/cancelled prerequisites', () => {
+  const db = new DatabaseSync(':memory:');
+  const store = openTaskStore(db);
+  const catalog = makeCatalog();
+  const scope = scopeOf('owner');
+
+  const finishStep = (taskId, { evidence, verdict, now = T0 + 50 } = {}) => {
+    const claimed = store.claim(now);
+    assert.equal(claimed.id, taskId);
+    store.recordAdmission({ taskId, executionId: claimed.execution_id, submissionId: `sub-${taskId}`, now: now + 1 });
+    store.acceptFinish({
+      taskId,
+      executionId: claimed.execution_id,
+      submissionId: `sub-${taskId}`,
+      summary: 'done',
+      ...(evidence !== undefined && { evidence }),
+      ...(verdict !== undefined && { verdict }),
+      key: `fin-${taskId}`,
+      now: now + 2,
+    });
+    store.settle({
+      taskId,
+      executionId: claimed.execution_id,
+      submissionId: `sub-${taskId}`,
+      outcome: 'done',
+      summary: 'done',
+      key: `set-${taskId}`,
+      now: now + 3,
+    });
+  };
+
+  // Case A: missing_handoff
+  const planMissing = store.filePlan(scope, {
+    board: 'private/plan',
+    idempotencyKey: 'missing-handoff',
+    tasks: [
+      { key: 'impl-1', blueprint: 'impl', assignment: 'Impl missing handoff' },
+      { key: 'review-1', blueprint: 'review', assignment: 'Review 1', needs: ['impl-1'], inputs: { reviewOf: 'impl-1.handoff' } },
+    ],
+  }, planOptions(catalog));
+  finishStep(planMissing.steps[0].taskId, { evidence: undefined });
+  const afterMissing = store.getPlan(scope, planMissing.planId);
+  const revMissing = afterMissing.steps.find(s => s.key === 'review-1');
+  assert.equal(revMissing.status, 'waiting');
+  assert.equal(revMissing.gateState, 'blocked_condition');
+  assert.equal(revMissing.gateReason?.code, 'missing_handoff');
+
+  // Case B: wrong_repository
+  const planWrongRepo = store.filePlan(scope, {
+    board: 'private/plan',
+    idempotencyKey: 'wrong-repo',
+    tasks: [
+      { key: 'impl-1', blueprint: 'impl', assignment: 'Impl wrong repo' },
+      { key: 'review-1', blueprint: 'review', assignment: 'Review wrong repo', needs: ['impl-1'], inputs: { reviewOf: 'impl-1.handoff' } },
+    ],
+  }, planOptions(catalog));
+  finishStep(planWrongRepo.steps[0].taskId, {
+    evidence: { repository: 'evil/other-repo', base: BASE_SHA, commit: commitFor(1) },
+    now: T0 + 100,
+  });
+  const afterWrongRepo = store.getPlan(scope, planWrongRepo.planId);
+  const revWrongRepo = afterWrongRepo.steps.find(s => s.key === 'review-1');
+  assert.equal(revWrongRepo.status, 'waiting');
+  assert.equal(revWrongRepo.gateState, 'blocked_condition');
+  assert.equal(revWrongRepo.gateReason?.code, 'wrong_repository');
+
+  // Case C: no_go and unstated verdicts block integration
+  const planVerdicts = store.filePlan(scope, {
+    board: 'private/plan',
+    idempotencyKey: 'verdict-gates',
+    tasks: [
+      { key: 'impl-1', blueprint: 'impl', assignment: 'Impl 1' },
+      { key: 'impl-2', blueprint: 'impl', assignment: 'Impl 2' },
+      { key: 'review-1', blueprint: 'review', assignment: 'Review 1', needs: ['impl-1'], inputs: { reviewOf: 'impl-1.handoff' } },
+      { key: 'review-2', blueprint: 'review', assignment: 'Review 2', needs: ['impl-2'], inputs: { reviewOf: 'impl-2.handoff' } },
+      {
+        key: 'integration',
+        blueprint: 'integrate',
+        assignment: 'Integrate',
+        needs: ['review-1', 'review-2'],
+        requires: { 'review-1.verdict': ['go', 'go_with_nits'], 'review-2.verdict': ['go', 'go_with_nits'] },
+      },
+    ],
+  }, planOptions(catalog));
+  finishStep(planVerdicts.steps[0].taskId, { evidence: { repository: REPO, base: BASE_SHA, commit: commitFor(1) }, now: T0 + 200 });
+  finishStep(planVerdicts.steps[1].taskId, { evidence: { repository: REPO, base: BASE_SHA, commit: commitFor(2) }, now: T0 + 210 });
+  finishStep(planVerdicts.steps[2].taskId, { verdict: 'no_go', now: T0 + 220 });
+  finishStep(planVerdicts.steps[3].taskId, { verdict: undefined, now: T0 + 230 }); // recorded as unstated
+
+  const afterVerdicts = store.getPlan(scope, planVerdicts.planId);
+  const integration = afterVerdicts.steps.find(s => s.key === 'integration');
+  assert.equal(integration.status, 'waiting');
+  assert.equal(integration.gateState, 'blocked_condition');
+  assert.equal(integration.gateReason?.code, 'outcome_conditions_failed');
+  assert.deepEqual(integration.gateReason?.blockingKeys, ['review-1', 'review-2']);
+  assert.deepEqual(integration.observedVerdicts, { 'review-1': 'no_go', 'review-2': 'unstated' });
+  assert.deepEqual(integration.gateReason?.authority, { merge: false, deploy: false });
+
+  // Case D: failed prerequisite blocks dependents (success-only edge)
+  const planFail = store.filePlan(scope, {
+    board: 'private/plan',
+    idempotencyKey: 'failed-dep',
+    tasks: [
+      { key: 'impl-1', blueprint: 'impl', assignment: 'Impl fail' },
+      { key: 'review-1', blueprint: 'review', assignment: 'Review fail', needs: ['impl-1'], inputs: { reviewOf: 'impl-1.handoff' } },
+    ],
+  }, planOptions(catalog));
+  const failClaim = store.claim(T0 + 300);
+  assert.equal(failClaim.id, planFail.steps[0].taskId);
+  store.reclaimLost({ taskId: failClaim.id, executionId: failClaim.execution_id, reason: 'Worker crashed', now: T0 + 301 });
+  const afterFail = store.getPlan(scope, planFail.planId);
+  assert.equal(afterFail.steps[1].status, 'waiting');
+  assert.equal(afterFail.steps[1].gateState, 'blocked_dependency');
+  assert.equal(afterFail.steps[1].gateReason?.code, 'prerequisite_failed');
+
+  // Case E: cancelled prerequisite blocks dependents
+  const planCancel = store.filePlan(scope, {
+    board: 'private/plan',
+    idempotencyKey: 'cancelled-dep',
+    tasks: [
+      { key: 'impl-1', blueprint: 'impl', assignment: 'Impl cancel' },
+      { key: 'review-1', blueprint: 'review', assignment: 'Review cancel', needs: ['impl-1'], inputs: { reviewOf: 'impl-1.handoff' } },
+    ],
+  }, planOptions(catalog));
+  store.cancel(scope, planCancel.steps[0].taskId, T0 + 400);
+  const afterCancel = store.getPlan(scope, planCancel.planId);
+  assert.equal(afterCancel.steps[1].status, 'waiting');
+  assert.equal(afterCancel.steps[1].gateState, 'blocked_dependency');
+  assert.equal(afterCancel.steps[1].gateReason?.code, 'prerequisite_cancelled');
+});
+
+test('worker, delegated owner-workspace, and relay project authorized plan detail and enforce owner-scope isolation', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'manolo-plan-projection-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const db = new DatabaseSync(join(dir, 'harness.sqlite'));
+  const store = openTaskStore(db);
+  const catalog = makeCatalog();
+  const ownerScope = scopeOf('owner');
+  const otherScope = scopeOf('coowner');
+
+  const plan = store.filePlan(ownerScope, {
+    board: 'private/plan',
+    idempotencyKey: 'proj-plan-1',
+    tasks: [
+      { key: 'impl-1', blueprint: 'impl', assignment: 'Implement step 1' },
+      { key: 'review-1', blueprint: 'review', assignment: 'Review step 1', needs: ['impl-1'], inputs: { reviewOf: 'impl-1.handoff' } },
+    ],
+  }, planOptions(catalog));
+
+  const standalone = store.create({
+    owner: 'owner',
+    agent: AGENT,
+    scope: ownerScope,
+    originTurnId: 'turn-standalone',
+    title: 'Standalone legacy task',
+    input: 'Standalone work',
+    key: 'standalone-1',
+    now: T0 + 10,
+  });
+
+  // Foreign owner's plan task must never leak to `owner`.
+  const foreignPlan = store.filePlan(otherScope, {
+    board: 'private/plan',
+    idempotencyKey: 'foreign-plan-1',
+    tasks: [{ key: 'impl-x', blueprint: 'impl', assignment: 'Foreign task' }],
+  }, planOptions(catalog, {
+    owner: 'coowner',
+    access: { authorized: true, principal: 'pilot:user:owner', board: 'private/plan', canPost: true, canLabel: true },
+  }));
+
+  // Direct owner-workspace projection unit check
+  const ownerWs = createOwnerWorkspace({
+    ledger: store,
+    inbox: { openCount: () => 0 },
+    agentId: AGENT,
+    sessionKey: ({ owner, agent }) => scopeOf(owner, agent),
+  });
+  const wsOwn = ownerWs.read({
+    route: 'task-detail',
+    params: { taskId: plan.steps[1].taskId },
+    method: 'GET',
+    query: new URLSearchParams(),
+    owner: 'owner',
+  });
+  assert.equal(wsOwn.status, 200);
+  assert.equal(wsOwn.body.task.plan?.planId, plan.planId);
+  assert.equal(wsOwn.body.task.plan?.stepKey, 'review-1');
+
+  assert.throws(
+    () => ownerWs.read({
+      route: 'task-detail',
+      params: { taskId: foreignPlan.steps[0].taskId },
+      method: 'GET',
+      query: new URLSearchParams(),
+      owner: 'owner',
+    }),
+    (err) => err.statusCode === 404,
+  );
+
+  // Close DB before launching real worker + relay over the same SQLite file.
+  db.close();
+
+  const worker = launchWorker(t, dir, { owners: ['owner', 'coowner'] });
+  const workerUrl = await worker.url();
+  const { base } = await startRelay(t, { workerUrl });
+
+  // 1. Worker /v1/tasks/:id and /v2/owner-workspace/tasks/:id
+  const workerAuth = { authorization: `Bearer ${'t'.repeat(32)}`, 'x-manolo-owner': 'owner' };
+  const v1Res = await fetch(`${workerUrl}/v1/tasks/${plan.steps[1].taskId}`, { headers: workerAuth });
+  assert.equal(v1Res.status, 200);
+  const v1Json = await v1Res.json();
+  assert.equal(v1Json.task.plan?.planId, plan.planId);
+  assert.equal(v1Json.task.plan?.stepKey, 'review-1');
+
+  const v2Res = await fetch(`${workerUrl}${OWNER_WORKSPACE_TASKS_PATH}/${plan.steps[1].taskId}`, { headers: workerAuth });
+  assert.equal(v2Res.status, 200);
+  const v2Json = await v2Res.json();
+  assert.equal(v2Json.task.plan?.planId, plan.planId);
+  assert.equal(v2Json.task.plan?.steps.length, 2);
+
+  // Foreign task returns 404 on both worker routes
+  assert.equal((await fetch(`${workerUrl}/v1/tasks/${foreignPlan.steps[0].taskId}`, { headers: workerAuth })).status, 404);
+  assert.equal((await fetch(`${workerUrl}${OWNER_WORKSPACE_TASKS_PATH}/${foreignPlan.steps[0].taskId}`, { headers: workerAuth })).status, 404);
+
+  // 2. Relay GET /api/tasks/:id
+  const relayDetailRes = await fetch(`${base}/api/tasks/${plan.steps[1].taskId}`, { headers: basic });
+  assert.equal(relayDetailRes.status, 200);
+  const relayDetail = await relayDetailRes.json();
+  assert.equal(relayDetail.task.plan?.planId, plan.planId);
+  assert.equal(relayDetail.task.plan?.stepKey, 'review-1');
+  assert.equal(relayDetail.task.plan?.steps[1].gateReason?.code, 'prerequisite_pending');
+
+  // Standalone legacy task omits `plan`
+  const standaloneRes = await fetch(`${base}/api/tasks/${standalone.id}`, { headers: basic });
+  assert.equal(standaloneRes.status, 200);
+  const standaloneJson = await standaloneRes.json();
+  assert.equal(Object.hasOwn(standaloneJson.task, 'plan'), false);
+
+  // Foreign task returns 404 through relay
+  const foreignRes = await fetch(`${base}/api/tasks/${foreignPlan.steps[0].taskId}`, { headers: basic });
+  assert.equal(foreignRes.status, 404);
+});

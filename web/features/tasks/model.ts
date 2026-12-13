@@ -155,6 +155,71 @@ export type TaskItem = {
 
 export type ProgressNote = { note: string; at: string };
 
+export const TASK_PLAN_GATE_STATES = [
+  "ready",
+  "waiting_dependencies",
+  "blocked_dependency",
+  "blocked_condition",
+  "released",
+  "terminal",
+] as const;
+export type TaskPlanGateState = (typeof TASK_PLAN_GATE_STATES)[number];
+
+export type TaskPlanBoundHandoff = {
+  sourceKey: string;
+  sourceTaskId?: string;
+  repository: string;
+  base: string;
+  commit: string;
+  branch?: string;
+  handoff?: string;
+};
+
+export type TaskPlanGateFailure = {
+  targetKey: string;
+  condition: string;
+  code: string;
+  observed: string;
+  allowed?: string[];
+};
+
+export type TaskPlanGateReason = {
+  code: string;
+  message: string;
+  blockingKeys?: string[];
+  exceptionId?: string;
+  failures?: TaskPlanGateFailure[];
+  authority?: { merge: boolean; deploy: boolean };
+};
+
+export type TaskPlanStep = {
+  key: string;
+  taskId: string;
+  status: TaskStatus;
+  blueprint: string;
+  catalogRevision?: string;
+  blueprintRevision?: string;
+  reviewVerdict?: string;
+  needs: string[];
+  inputs: { reviewOf?: string };
+  boundHandoff?: TaskPlanBoundHandoff;
+  requires: Record<string, string[]>;
+  observedVerdicts?: Record<string, string>;
+  gateState: TaskPlanGateState;
+  gateReason?: TaskPlanGateReason;
+};
+
+export type TaskPlan = {
+  planId: string;
+  stepKey?: string;
+  board: string;
+  channel?: string;
+  idempotencyKey?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  steps: TaskPlanStep[];
+};
+
 export type TaskDetail = Omit<TaskSummary, "progress"> & {
   input: string;
   items: TaskItem[];
@@ -162,6 +227,7 @@ export type TaskDetail = Omit<TaskSummary, "progress"> & {
   progress: ProgressNote[];
   permittedActions?: TaskPermittedAction[];
   live?: Live;
+  plan?: TaskPlan;
 };
 
 export type TranscriptEntry = { role: "user" | "assistant"; text: string };
@@ -418,6 +484,7 @@ export function parseTaskDetail(payload: unknown): { task: TaskDetail; transcrip
   const permittedActions = base.status === "waiting" && base.hold && parsedActions.ok
     ? parsedActions.value
     : undefined;
+  const plan = parseTaskPlan((payload.task as Record<string, unknown>).plan);
   // The list's newest-note string is replaced by the full note array; `taskMetaLines` reads either shape safely.
   return {
     task: {
@@ -430,8 +497,151 @@ export function parseTaskDetail(payload: unknown): { task: TaskDetail; transcrip
       progress,
       ...(permittedActions && permittedActions.length > 0 && { permittedActions }),
       ...(live && { live }),
+      ...(plan && { plan }),
     },
     transcript,
+  };
+}
+
+const PLAN_STEP_KEY = /^[a-z][a-z0-9_-]{0,63}$/;
+const PLAN_BLUEPRINT_ID = /^[a-z][a-z0-9-]{0,31}$/;
+const PLAN_COMMIT = /^[0-9a-f]{40,64}$/;
+
+export function parseTaskPlan(raw: unknown): TaskPlan | undefined {
+  if (!isObject(raw)) return undefined;
+  const planId = nonEmptyText(raw.planId);
+  const board = nonEmptyText(raw.board);
+  if (!planId || !board || !Array.isArray(raw.steps) || raw.steps.length === 0) return undefined;
+  const stepKey = typeof raw.stepKey === "string" && PLAN_STEP_KEY.test(raw.stepKey) ? raw.stepKey : undefined;
+  if (raw.stepKey !== undefined && !stepKey) return undefined;
+
+  const steps: TaskPlanStep[] = [];
+  for (const entry of raw.steps) {
+    if (!isObject(entry)) return undefined;
+    const key = typeof entry.key === "string" && PLAN_STEP_KEY.test(entry.key) ? entry.key : undefined;
+    const taskId = typeof entry.taskId === "string" && TASK_ID.test(entry.taskId) ? entry.taskId : undefined;
+    const status = typeof entry.status === "string" && (TASK_STATUSES as readonly string[]).includes(entry.status)
+      ? (entry.status as TaskStatus)
+      : undefined;
+    const blueprint = typeof entry.blueprint === "string" && PLAN_BLUEPRINT_ID.test(entry.blueprint)
+      ? entry.blueprint
+      : undefined;
+    const gateState = typeof entry.gateState === "string" && (TASK_PLAN_GATE_STATES as readonly string[]).includes(entry.gateState)
+      ? (entry.gateState as TaskPlanGateState)
+      : undefined;
+    if (!key || !taskId || !status || !blueprint || !gateState) return undefined;
+
+    const needs = Array.isArray(entry.needs)
+      ? entry.needs.filter((dep): dep is string => typeof dep === "string" && PLAN_STEP_KEY.test(dep))
+      : [];
+    const inputs: { reviewOf?: string } = {};
+    if (isObject(entry.inputs) && typeof entry.inputs.reviewOf === "string" && entry.inputs.reviewOf.length > 0) {
+      inputs.reviewOf = entry.inputs.reviewOf;
+    }
+
+    let boundHandoff: TaskPlanBoundHandoff | undefined;
+    if (isObject(entry.boundHandoff)) {
+      const b = entry.boundHandoff;
+      if (
+        typeof b.sourceKey === "string" && PLAN_STEP_KEY.test(b.sourceKey) &&
+        typeof b.repository === "string" && b.repository.length > 0 &&
+        typeof b.base === "string" && PLAN_COMMIT.test(b.base) &&
+        typeof b.commit === "string" && PLAN_COMMIT.test(b.commit)
+      ) {
+        boundHandoff = {
+          sourceKey: b.sourceKey,
+          ...(typeof b.sourceTaskId === "string" && TASK_ID.test(b.sourceTaskId) && { sourceTaskId: b.sourceTaskId }),
+          repository: b.repository,
+          base: b.base,
+          commit: b.commit,
+          ...(typeof b.branch === "string" && b.branch.length > 0 && { branch: b.branch }),
+          ...(typeof b.handoff === "string" && b.handoff.length > 0 && { handoff: b.handoff }),
+        };
+      }
+    }
+
+    const requires: Record<string, string[]> = {};
+    if (isObject(entry.requires)) {
+      for (const [condKey, allowed] of Object.entries(entry.requires)) {
+        if (!Array.isArray(allowed)) continue;
+        const list = allowed.filter((v): v is string => typeof v === "string" && v.length > 0);
+        if (list.length > 0) requires[condKey] = list;
+      }
+    }
+
+    let observedVerdicts: Record<string, string> | undefined;
+    if (isObject(entry.observedVerdicts)) {
+      const map: Record<string, string> = {};
+      for (const [depKey, v] of Object.entries(entry.observedVerdicts)) {
+        if (PLAN_STEP_KEY.test(depKey) && typeof v === "string" && v.length > 0) map[depKey] = v;
+      }
+      if (Object.keys(map).length > 0) observedVerdicts = map;
+    }
+
+    let gateReason: TaskPlanGateReason | undefined;
+    if (isObject(entry.gateReason)) {
+      const code = nonEmptyText(entry.gateReason.code);
+      const message = nonEmptyText(entry.gateReason.message);
+      if (code && message) {
+        const blockingKeys = Array.isArray(entry.gateReason.blockingKeys)
+          ? entry.gateReason.blockingKeys.filter((k): k is string => typeof k === "string" && PLAN_STEP_KEY.test(k))
+          : undefined;
+        const failures = Array.isArray(entry.gateReason.failures)
+          ? entry.gateReason.failures.flatMap((f): TaskPlanGateFailure[] => {
+              if (!isObject(f)) return [];
+              const targetKey = nonEmptyText(f.targetKey);
+              const condition = nonEmptyText(f.condition);
+              const fCode = nonEmptyText(f.code);
+              const observed = nonEmptyText(f.observed);
+              if (!targetKey || !condition || !fCode || !observed) return [];
+              const allowed = Array.isArray(f.allowed)
+                ? f.allowed.filter((v): v is string => typeof v === "string" && v.length > 0)
+                : undefined;
+              return [{ targetKey, condition, code: fCode, observed, ...(allowed && allowed.length > 0 && { allowed }) }];
+            })
+          : undefined;
+        gateReason = {
+          code,
+          message,
+          ...(blockingKeys && blockingKeys.length > 0 && { blockingKeys }),
+          ...(nonEmptyText(entry.gateReason.exceptionId) && { exceptionId: entry.gateReason.exceptionId as string }),
+          ...(failures && failures.length > 0 && { failures }),
+          ...(isObject(entry.gateReason.authority) && { authority: { merge: false, deploy: false } }),
+        };
+      }
+    }
+
+    steps.push({
+      key,
+      taskId,
+      status,
+      blueprint,
+      ...(typeof entry.catalogRevision === "string" && SHA256_HEX.test(entry.catalogRevision) && {
+        catalogRevision: entry.catalogRevision,
+      }),
+      ...(typeof entry.blueprintRevision === "string" && SHA256_HEX.test(entry.blueprintRevision) && {
+        blueprintRevision: entry.blueprintRevision,
+      }),
+      ...(nonEmptyText(entry.reviewVerdict) && { reviewVerdict: entry.reviewVerdict as string }),
+      needs,
+      inputs,
+      ...(boundHandoff && { boundHandoff }),
+      requires,
+      ...(observedVerdicts && { observedVerdicts }),
+      gateState,
+      ...(gateReason && { gateReason }),
+    });
+  }
+
+  return {
+    planId,
+    ...(stepKey && { stepKey }),
+    board,
+    ...(nonEmptyText(raw.channel) && { channel: raw.channel as string }),
+    ...(nonEmptyText(raw.idempotencyKey) && { idempotencyKey: raw.idempotencyKey as string }),
+    ...(nonEmptyText(raw.createdAt) && { createdAt: raw.createdAt as string }),
+    ...(nonEmptyText(raw.updatedAt) && { updatedAt: raw.updatedAt as string }),
+    steps,
   };
 }
 

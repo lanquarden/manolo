@@ -31,9 +31,10 @@ import {
   OWNER_WORKSPACE_LIMITS as LIMITS, OWNER_WORKSPACE_METHOD, OWNER_WORKSPACE_ITEM_PARAM,
   OWNER_WORKSPACE_TASK_STATUSES,
 } from './owner-workspace-contract.mjs';
+import { boundedTaskPlan } from './plan-declaration.mjs';
 import { PREVIEW_ASSET_MIMES } from './preview-image.mjs';
 import { boundedInboxBody } from './inbox-body.mjs';
-import { TASK_STATUSES } from './view-limits.mjs';
+import { MAX_TASK_ITEMS, MAX_TASK_PROGRESS, TASK_STATUSES } from './view-limits.mjs';
 
 const TASK_ID = /^[0-9a-f]{32}$/;
 const isTaskId = value => typeof value === 'string' && TASK_ID.test(value);
@@ -165,6 +166,48 @@ export function taskListRow(row) {
 
 const rowList = rows => rows.slice(0, LIMITS.tasks).map(taskListRow).filter(Boolean);
 
+function detailItemRow(item) {
+  const base = itemRow(item);
+  if (!base) return undefined;
+  return {
+    ...base,
+    ...(Array.isArray(item.choices) && { choices: item.choices }),
+    ...(typeof item.offerRevision === 'string' && { offerRevision: item.offerRevision }),
+    ...(typeof item.offerAuthor === 'string' && { offerAuthor: item.offerAuthor }),
+    ...(Array.isArray(item.offerAudience) && { offerAudience: item.offerAudience }),
+    ...(typeof item.supersededBy === 'string' && { supersededBy: item.supersededBy }),
+    ...(isObject(item.decision) && { decision: item.decision }),
+  };
+}
+
+export function taskDetailRow(row) {
+  const summary = taskListRow(row);
+  if (!summary) return undefined;
+  const requested = row.blueprint?.catalogRevision;
+  const blueprint = summary.blueprint && typeof requested === 'string' && /^[0-9a-f]{64}$/.test(requested)
+    ? { ...summary.blueprint, catalogRevision: requested } : summary.blueprint;
+  const items = Array.isArray(row.items) ? row.items.slice(0, MAX_TASK_ITEMS).map(detailItemRow).filter(Boolean) : [];
+  const activeItem = detailItemRow(row.activeItem);
+  const progress = Array.isArray(row.progress)
+    ? row.progress.slice(0, MAX_TASK_PROGRESS).flatMap(note => (
+      isObject(note) && typeof note.note === 'string' && typeof note.at === 'string'
+        ? [{ note: note.note.slice(0, LIMITS.note), at: note.at.slice(0, LIMITS.timestamp) }]
+        : []
+    ))
+    : [];
+  const plan = row.plan !== undefined ? boundedTaskPlan(row.plan) : undefined;
+  return {
+    ...summary,
+    ...(Array.isArray(row.permittedActions) && { permittedActions: row.permittedActions }),
+    ...(blueprint && { blueprint }),
+    input: clipText(row.input, LIMITS.input) ?? '',
+    items,
+    ...(activeItem && { activeItem }),
+    progress,
+    ...(plan !== undefined && { plan }),
+  };
+}
+
 /**
  * The delegate itself. It is given the pod's own readers - the Task ledger, the Inbox question store - and the two facts
  * that make a scope: this worker's agent id and the store's own session-key derivation. It reads nothing else and holds
@@ -202,6 +245,15 @@ export function createOwnerWorkspace({ ledger, inbox, agentId, sessionKey, activ
       ...(typeof history.nextCursor === 'string' && TASK_CURSOR.test(history.nextCursor) && { historyCursor: history.nextCursor }),
       blueprints: ledger.blueprints(scope).filter(id => typeof id === 'string' && BLUEPRINT_ID.test(id)).slice(0, LIMITS.blueprints),
     };
+  }
+
+  function taskDetail(owner, params) {
+    const scope = scopeOf(owner);
+    const detail = ledger.get(scope, params.taskId, Date.now(), { viewer: owner, activeOwners });
+    if (!detail) throw statusError(404, 'task not found');
+    const projected = taskDetailRow(detail);
+    if (!projected) throw statusError(404, 'task not found');
+    return { task: projected };
   }
 
   // The item a body or asset read is about. It is the contract's one query parameter, and anything that is not exactly one
@@ -253,6 +305,7 @@ export function createOwnerWorkspace({ ledger, inbox, agentId, sessionKey, activ
       }
       if (route === 'counts') return { status: 200, body: counts(owner) };
       if (route === 'tasks') return { status: 200, body: tasks(owner, query) };
+      if (route === 'task-detail') return { status: 200, body: taskDetail(owner, params) };
       if (route === 'inbox-body') return { status: 200, body: body(owner, params, query) };
       if (route === 'inbox-asset') return { status: 200, body: asset(owner, params, query) };
       return { status: 404, body: { error: 'not found' } };
