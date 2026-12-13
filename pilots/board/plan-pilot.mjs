@@ -9,8 +9,13 @@
 //
 // Zero edits to `src/worker.mjs`, `src/relay.mjs`, or Helm charts, and NO shared dispatch enabled.
 //
-//   node plan-pilot.mjs [--json] [--keep]
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+// `--evidence PATH` additionally writes the observations this run actually made (compiled plan, dependency, binding and
+// gate evaluations, positive and negative) as one bounded, redacted, read-only Markdown snapshot via
+// `./plan-evidence.mjs`. It is Inbox-report-shaped, dispatches nothing, approves nothing and grants no authority; no
+// generated snapshot is committed.
+//
+//   node plan-pilot.mjs [--json] [--keep] [--evidence PATH]
+import { mkdir, mkdtemp, readFile, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -30,11 +35,19 @@ import {
 } from '../../src/plan-declaration.mjs'
 import { openTaskStore } from '../../src/task-store.mjs'
 import { assignmentDefinition } from './assignment-metadata.mjs'
+import { MAX_PLAN_EVIDENCE_BYTES, PLAN_EVIDENCE_MODE, writePlanEvidence } from './plan-evidence.mjs'
 import { newTokens, startBoard } from './server.mjs'
 
-const args = new Set(process.argv.slice(2))
+const argv = process.argv.slice(2)
+const args = new Set(argv)
 const keep = args.has('--keep')
 const asJson = args.has('--json')
+const evidenceFlag = argv.indexOf('--evidence')
+const evidencePath = evidenceFlag === -1 ? undefined : argv[evidenceFlag + 1]
+if (evidenceFlag !== -1 && (evidencePath === undefined || evidencePath.startsWith('--'))) {
+  console.error('plan-pilot: --evidence needs one output path')
+  process.exit(2)
+}
 
 const BOARD = 'private/plan'
 const CHANNEL = 'private/plan'
@@ -107,6 +120,47 @@ const metrics = {
 
 function check(scope, name, ok, detail) {
   results.push({ scope, name, ok: Boolean(ok), ...(detail === undefined ? {} : { detail: String(detail).slice(0, 600) }) })
+}
+
+// Evidence is what the run observed, not what it intended: every field below is filled from a real compiled plan, a real
+// evaluator return value or a real Board read. A section left undefined is rendered as "not observed in this run".
+const observations = {
+  plan: undefined,
+  steps: undefined,
+  dependencies: [],
+  bindings: { accepted: [], refused: [] },
+  gates: [],
+}
+
+// One gate observation: the conditions are the step's own required verdicts, and each one's outcome and code come from
+// the evaluator - `satisfiedConditions` on a released gate, `failures` on a blocked one. A failing gate does not return
+// its satisfied conditions, so for those the observed verdict is the review's own recorded verdict (passing it through
+// only when the evaluator did not list it as a failure), never a re-derivation of whether it passed.
+function gateObservation(caseName, gate, step, outcomes) {
+  const satisfied = new Map((gate.satisfiedConditions ?? []).map((entry) => [entry.condition, entry.verdict]))
+  const failed = new Map((gate.failures ?? []).map((entry) => [entry.condition, entry]))
+  const conditions = Object.entries(step.requires ?? {}).map(([condition, accepted]) => {
+    if (!condition.endsWith('.verdict')) throw new Error(`gate condition is not a verdict condition: ${condition}`)
+    const targetKey = condition.slice(0, -'.verdict'.length)
+    if (satisfied.has(condition)) return { targetKey, accepted, observed: satisfied.get(condition), code: 'satisfied' }
+    const failure = failed.get(condition)
+    if (failure !== undefined) return { targetKey, accepted, observed: failure.observed, code: failure.code }
+    const outcome = outcomes?.[targetKey]
+    const observed = typeof outcome === 'string' ? outcome : outcome?.verdict
+    if (typeof observed !== 'string' || !accepted.includes(observed)) {
+      throw new Error(`gate condition is neither satisfied nor refused by the evaluator: ${condition}`)
+    }
+    return { targetKey, accepted, observed, code: 'satisfied' }
+  })
+  return {
+    case: caseName,
+    stepKey: gate.stepKey,
+    released: gate.released,
+    blockingKeys: gate.exception?.blockingKeys ?? [],
+    ...(gate.exception?.id === undefined ? {} : { exceptionId: gate.exception.id }),
+    authority: gate.authority,
+    conditions,
+  }
 }
 
 async function scenario(name, body) {
@@ -549,6 +603,11 @@ await scenario('s3-97-five-impl-benchmark', async () => {
     const compiled = compilePlanBatch(plan, makeTrustedOptions())
     check('s3-benchmark', 'single #97 plan compiles 5 impl + 5 review + 1 integration = 11 tasks',
       compiled.ok && compiled.batch.tasks.length === 11, `tasks=${compiled.batch?.tasks?.length}`)
+    observations.plan = {
+      board: compiled.board,
+      stepCount: compiled.batch.tasks.length,
+      payloadDigest: compiled.payloadDigest,
+    }
 
     const filed = await client.call('ada', 'POST', '/tasks/batch', compiled.batch)
     check('s3-benchmark', 'one POST /tasks/batch creates all 11 tasks atomically',
@@ -582,6 +641,15 @@ await scenario('s3-97-five-impl-benchmark', async () => {
     check('s3-benchmark', 'Board starts with 5 ready roots, 5 waiting reviews, 1 waiting integration, and 11 #98 assignment blocks',
       implReadyCount === 5 && reviewWaitingCount === 5 && initialBoardStates.integration === 'waiting' && blocksPinned === 11,
       `ready=${implReadyCount}, waitingReviews=${reviewWaitingCount}, int=${initialBoardStates.integration}, pinnedBlocks=${blocksPinned}`)
+
+    // The same Board states, fed to the real evaluator: 5 roots released, 6 steps waiting on a pending prerequisite.
+    const initialDepEval = evaluateDependencies(compiled, initialBoardStates)
+    observations.dependencies.push({
+      case: 'initial',
+      ready: initialDepEval.ready,
+      waiting: initialDepEval.waiting,
+      blocked: initialDepEval.blocked,
+    })
 
     // Demonstrate #99 capacity sovereignty (maxRunningTasks=2 < 5 concurrent roots):
     // Queue all 5 impl tasks locally and run with gates on impl-1 and impl-2 first.
@@ -714,19 +782,26 @@ await scenario('s3-97-five-impl-benchmark', async () => {
       await driveClaimedImpl(idx, next)
     }
 
-    // Verify all 5 review tasks became `ready` on the real Board with 0 supervisory model calls!
-    const reviewStatesAfterImpl = {}
-    for (let i = 1; i <= 5; i += 1) {
-      reviewStatesAfterImpl[`review-${i}`] = (await client.readTask(boardIdByKey.get(`review-${i}`))).state
+    // Verify all 5 review tasks became `ready` on the real Board with 0 supervisory model calls, and feed the *observed*
+    // Board states - not a hand-written map - to the real dependency evaluator.
+    const boardStatesAfterImpl = {}
+    for (const task of compiled.batch.tasks) {
+      boardStatesAfterImpl[task.key] = (await client.readTask(boardIdByKey.get(task.key))).state
     }
-    const depCheck = evaluateDependencies(compiled, {
-      'impl-1': 'done', 'impl-2': 'done', 'impl-3': 'done', 'impl-4': 'done', 'impl-5': 'done',
-      ...Object.fromEntries([1, 2, 3, 4, 5].map((i) => [`review-${i}`, 'queued'])),
-      integration: 'queued',
+    const reviewStatesAfterImpl = Object.fromEntries(
+      [1, 2, 3, 4, 5].map((i) => [`review-${i}`, boardStatesAfterImpl[`review-${i}`]]),
+    )
+    const depCheck = evaluateDependencies(compiled, boardStatesAfterImpl)
+    observations.dependencies.push({
+      case: 'after_implementations',
+      ready: depCheck.ready,
+      waiting: depCheck.waiting,
+      blocked: depCheck.blocked,
     })
     check('s3-edges', 'all 5 reviews become ready on Board & via evaluateDependencies with 0 supervisory model calls',
       [1, 2, 3, 4, 5].every((i) => reviewStatesAfterImpl[`review-${i}`] === 'ready')
-      && depCheck.ready.length === 5 && metrics.supervisoryModelCalls === 0,
+      && depCheck.ready.length === 5 && depCheck.waiting.length === 1 && depCheck.waiting[0].key === 'integration'
+      && metrics.supervisoryModelCalls === 0,
       `boardStates=${JSON.stringify(reviewStatesAfterImpl)}, supervisoryCalls=${metrics.supervisoryModelCalls}`)
 
     // Run 5 exact-commit reviews: review-3 returns `no_go`, review-5 returns `unstated`.
@@ -746,6 +821,7 @@ await scenario('s3-97-five-impl-benchmark', async () => {
         observedBranchTip: handoff.commit,
       })
       if (!binding.ok) throw new Error(`materializeReviewBinding failed for ${reviewKey}: ${binding.code}`)
+      observations.bindings.accepted.push(binding.binding)
 
       const boardTaskId = boardIdByKey.get(reviewKey)
       const boardClaim = await client.call('ada', 'POST', `/tasks/${boardTaskId}/claim`, { lease: 300 }, { 'x-board-profile': 'review' })
@@ -789,6 +865,7 @@ await scenario('s3-97-five-impl-benchmark', async () => {
       && gateBlocked.exception?.grantsMergeAuthority === false
       && gateBlocked.exception?.grantsDeployAuthority === false,
       `boardInt=${boardIntBeforeFix.state}, exc=${gateBlocked.exception?.id}, blocking=${gateBlocked.exception?.blockingKeys?.join(',')}`)
+    observations.gates.push(gateObservation('blocked_verdicts', gateBlocked, compiled.steps.integration, reviewOutcomes))
 
     // Corrected work on impl-3 and impl-5 produces NEW commits; replaying old commits is refused,
     // while new commits trigger fresh reviews that pass and release integration (with no merge/deploy authority).
@@ -836,6 +913,7 @@ await scenario('s3-97-five-impl-benchmark', async () => {
       gateReleased.ok && gateReleased.released === true && gateReleased.exception === null
       && gateReleased.authority.merge === false && gateReleased.authority.deploy === false,
       JSON.stringify(gateReleased.authority))
+    observations.gates.push(gateObservation('released_after_remediation', gateReleased, compiled.steps.integration, reviewOutcomes))
 
     // Run integration in Pi Durable and complete on the Board.
     const intBoardId = boardIdByKey.get('integration')
@@ -853,6 +931,17 @@ await scenario('s3-97-five-impl-benchmark', async () => {
       result: 'integrated:ready-for-owner-merge-review',
     }, { 'x-board-profile': 'integrate' })
     const finalInt = await client.readTask(intBoardId)
+    const finalBoardStates = {}
+    for (const task of compiled.batch.tasks) {
+      finalBoardStates[task.key] = (await client.readTask(boardIdByKey.get(task.key))).state
+    }
+    observations.steps = compiled.batch.tasks.map((task) => ({
+      key: task.key,
+      blueprint: compiled.steps[task.key].blueprint,
+      needs: compiled.steps[task.key].needs ?? [],
+      requires: compiled.steps[task.key].requires ?? {},
+      state: finalBoardStates[task.key],
+    }))
     const dump = await client.boardDump()
     const leaked = MARKERS.filter((m) => dump.includes(m))
 
@@ -861,6 +950,9 @@ await scenario('s3-97-five-impl-benchmark', async () => {
       && metrics.maxObservedRunning <= MAX_RUNNING && metrics.maxObservedRunning === 2
       && metrics.supervisoryModelCalls === 0 && metrics.workerModelCalls >= 13 && leaked.length === 0,
       `maxRunning=${metrics.maxObservedRunning}/${MAX_RUNNING}, supervisory=${metrics.supervisoryModelCalls}, workerCalls=${metrics.workerModelCalls}, leaked=${leaked.length}`)
+    const completedSteps = compiled.batch.tasks.filter((task) => finalBoardStates[task.key] === 'completed').length
+    check('s3-benchmark', 'every step of the #97 plan reached completed on the loopback Board',
+      completedSteps === 11, `completed=${completedSteps}/${compiled.batch.tasks.length}`)
   } finally {
     await pod.close()
     await running.close()
@@ -906,7 +998,16 @@ await scenario('s4-fail-closed-bindings-and-failed-prereq', async () => {
       rMissing.code === 'handoff_missing' && rMutableBase.code === 'invalid_handoff_base' && rMoved.code === 'branch_tip_moved'
       && rRepo.code === 'repository_mismatch' && rDup.code === 'duplicate_review_replay',
       `${rMissing.code}/${rMutableBase.code}/${rMoved.code}/${rRepo.code}/${rDup.code}`)
-
+    for (const [caseName, refusal] of [
+      ['missing_handoff', rMissing],
+      ['mutable_base', rMutableBase],
+      ['moved_tip', rMoved],
+      ['wrong_repository', rRepo],
+      ['duplicate_replay', rDup],
+    ]) {
+      if (refusal.ok) throw new Error(`expected ${caseName} to fail closed`)
+      observations.bindings.refused.push({ case: caseName, code: refusal.code })
+    }
     // Real Board failed prerequisite keeps downstream waiting & unclaimable.
     const compiled = compilePlanBatch({
       board: BOARD,
@@ -933,6 +1034,12 @@ await scenario('s4-fail-closed-bindings-and-failed-prereq', async () => {
       failed.status === 200 && revAfterFail.state === 'waiting' && claimBlocked.json?.task === null
       && depEval.byKey['review-1'].released === false && depEval.byKey['review-1'].reason === 'prerequisite_failed',
       `fail=${failed.status}, revState=${revAfterFail.state}, claimReady=${claimBlocked.json?.task}, depReason=${depEval.byKey['review-1'].reason}`)
+    observations.dependencies.push({
+      case: 'failed_prerequisite',
+      ready: depEval.ready,
+      waiting: depEval.waiting,
+      blocked: depEval.blocked,
+    })
   } finally {
     await running.close()
   }
@@ -942,16 +1049,57 @@ if (!keep) {
   for (const dir of scratch) await rm(dir, { recursive: true, force: true }).catch(() => {})
 }
 
+let evidenceReport
+if (evidencePath !== undefined) {
+  if (observations.plan === undefined || observations.steps === undefined) {
+    check('evidence', 'the --evidence snapshot is written from captured #97 observations', false,
+      'no #97 observations were captured, so nothing was written')
+  } else {
+    try {
+      evidenceReport = await writePlanEvidence(evidencePath, observations)
+      const written = await readFile(evidencePath, 'utf8')
+      const mode = (await stat(evidencePath)).mode & 0o777
+      const evidenceLeaks = MARKERS.filter((marker) => written.includes(marker))
+      check('evidence', 'the --evidence snapshot is read-only, bounded, free of private markers and Inbox-report-shaped',
+        mode === PLAN_EVIDENCE_MODE
+        && evidenceReport.bytes === Buffer.byteLength(written, 'utf8')
+        && evidenceReport.bytes <= MAX_PLAN_EVIDENCE_BYTES
+        && evidenceLeaks.length === 0
+        && written.startsWith('# Pilot snapshot: #97 declarative plan')
+        && written.includes('## Steps, needs and required verdicts')
+        && written.includes('## Dependency evaluations')
+        && written.includes('## Review bindings')
+        && written.includes('## Outcome-gate evaluations')
+        && written.includes('## Non-claims')
+        && !written.includes('![') && !written.includes('](') && !/https?:\/\//.test(written),
+        `path=${evidencePath}, bytes=${evidenceReport.bytes}, mode=${mode.toString(8)}, leaked=${evidenceLeaks.length}`)
+    } catch (error) {
+      check('evidence', 'the --evidence snapshot is written', false, `refused: ${error.code ?? error.message}`)
+    }
+  }
+}
+
 const passed = results.filter((r) => r.ok).length
 const failed = results.filter((r) => !r.ok)
 
 if (asJson) {
-  console.log(JSON.stringify({ ok: failed.length === 0, passed, failed: failed.length, total: results.length, metrics, results }, null, 2))
+  console.log(JSON.stringify({
+    ok: failed.length === 0,
+    passed,
+    failed: failed.length,
+    total: results.length,
+    metrics,
+    ...(evidenceReport === undefined ? {} : { evidence: { path: evidenceReport.path, bytes: evidenceReport.bytes, mode: evidenceReport.mode } }),
+    results,
+  }, null, 2))
 } else {
   for (const r of results) {
     console.log(`${r.ok ? 'PASS' : 'FAIL'} [${r.scope}] ${r.name}${r.detail ? ` — ${r.detail}` : ''}`)
   }
   console.log(`\nplan-pilot: ${passed} passed, ${failed.length} failed (supervisoryModelCalls=${metrics.supervisoryModelCalls}, workerModelCalls=${metrics.workerModelCalls}, maxObservedRunning=${metrics.maxObservedRunning}/${metrics.maxRunningTasks}, totalPlanTasks=${metrics.totalPlanTasks})`)
+  if (evidenceReport !== undefined) {
+    console.log(`evidence: ${evidenceReport.path} (${evidenceReport.bytes} bytes, read-only snapshot; no Task dispatched, no approval recorded)`)
+  }
 }
 
 if (failed.length > 0) process.exit(1)

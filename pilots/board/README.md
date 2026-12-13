@@ -26,11 +26,13 @@ npm run conformance    # both upstream kit runs, ~8 s
 npm run recovery       # opt-in #100 slice: 79 checks, ~2 s, no root install needed
 npm run filing         # opt-in #100 slice: 89 checks, ~2 s, no root install needed
 npm run admission      # opt-in #100 slice C: 77 checks, ~33 s (real 30 s lease expiry + Pi Durable)
-npm run plans          # opt-in #95/#97 slice D: 17 checks, ~1 s (declarative plan compiler + 5-impl benchmark)
+npm run plans          # opt-in #95/#97 slice D: 19 checks, ~1 s (declarative plan compiler + 5-impl benchmark)
 ```
 
 `npm run pilot -- --json` prints one JSON summary; `--keep` leaves the temporary Board directories
 for inspection. `npm run conformance -- --report-dir /tmp/board-reports` writes the two kit reports.
+`npm run plans -- --evidence /tmp/manolo-97-plan.md` additionally writes the run's observations as one
+read-only Markdown snapshot (see [below](#declarative-plans-and-97-5-implementation-benchmark-95-isolated));
 `npm run recovery [-- --json] [-- --keep]` runs the lost-completion-acknowledgement slice described
 below; `npm run filing [-- --json] [-- --keep]` runs the filing-to-linking slice; `npm run admission
 [-- --json] [-- --keep]` runs the claim-to-admission, live Pi fencing, and delivery/outage slice
@@ -510,6 +512,27 @@ is enabled.
 | `#97` 5-implementation benchmark | One 11-task batch (`impl-1..5`, `review-1..5`, `integration`, with `#98` assignment blocks) runs under `maxRunningTasks: 2` (`maxObservedRunning === 2`, 3 roots reporting `#99` capacity wait) and advances every dependency, review binding, and condition edge with **0 supervisory model calls** |
 | Outcome gate & remediation | `no_go` and `unstated` verdicts block `integration` with **1** deterministic scoped exception (`releaseIntegration: false`, zero merge/deploy authority), while corrected commits trigger fresh reviews and release `integration` (still granting zero merge/deploy authority) |
 | Fail-closed bindings & failed prereq | Missing handoff, moved branch tip, wrong repository, duplicate `(sourceKey, commit)` replay, and failed prerequisite on the Board all fail closed cleanly |
+| Evidence snapshot (`--evidence PATH`) | The same run's real compiled plan, three `evaluateDependencies` results, five accepted and five refused review bindings, and both outcome gates become one bounded, redacted, read-only Markdown page that the Inbox body gate accepts; it dispatches nothing and approves nothing |
+
+### Read-only evidence snapshot (`--evidence PATH`)
+
+`npm run plans -- --evidence /tmp/manolo-97-plan.md` writes one Markdown snapshot rendered by
+`plan-evidence.mjs` from what the run observed, and from nothing else. It is opt-in: the default run
+prints stdout only, and no snapshot is committed. The page lists all 11 steps with their `needs[]`
+edges, required `<key>.verdict` conditions and final Board state; the initial, post-implementation and
+failed-prerequisite dependency evaluations; every accepted handoff with its exact repository, base
+and commit plus each refusal's code; and both outcome gates with their blocking keys, observed
+verdicts and `authority: { merge: false, deploy: false }`. An observation the run did not make reads
+`not observed in this run` instead of being filled in.
+
+The helper writes its own prose and validates every interpolated value against a closed shape - plan
+keys, Blueprint names, verdict names, evaluator reason codes, 40-hex commits, `owner/name`
+repositories and the evaluator's `plan-exc:` id. Assignment text, instructions, tool names, labels,
+workspace paths and transcripts are never accepted as inputs, so there is no free text to redact; a
+value that does not fit is a refusal that writes nothing and names only its code. The output is capped
+at 16 KiB of UTF-8 (the `post_inbox` body limit) with no images, links or raw HTML, the file is written
+mode `0444`, and `test/board-plan-evidence.test.mjs` proves the real `normaliseInboxBody` gate accepts
+it. Nothing posts it, and it grants no dispatch, approval, merge or deploy authority.
 
 ## Principal → actor mapping, and eligibility
 
@@ -613,6 +636,8 @@ backend or a new protocol.
 | `admission-recovery.mjs` | The opt-in Slice C fault-injection run across Boundaries 1–3, with `--json` and `--keep` |
 | `assignment-metadata.mjs` | The #98 report: the closed v1 block and label, the fixture pin and the catalog/identity verification, and the trusted-versus-reported display |
 | `assignment.mjs` | The 86-check #98 run: real Board publishes, filters, denials, forgeries, two-worker refusals and the no-admission scan, with `--json` and `--keep` |
-| `plan-pilot.mjs` | The opt-in Slice D (#95/#97) run: pure plan validation/compilation, batch idempotency, `#97` 5-implementation benchmark (`maxRunningTasks: 2`, 0 supervisory turns), outcome gates, and fail-closed bindings, with `--json` and `--keep` |
+| `plan-pilot.mjs` | The opt-in Slice D (#95/#97) run: pure plan validation/compilation, batch idempotency, `#97` 5-implementation benchmark (`maxRunningTasks: 2`, 0 supervisory turns), outcome gates, and fail-closed bindings, with `--json`, `--keep` and `--evidence PATH` |
+| `plan-evidence.mjs` | The snapshot's closed-shape renderer and read-only writer: bounded Markdown, validated values, refusal codes, and `writePlanEvidence()` |
+| `test/board-plan-evidence.test.mjs` | The snapshot's guard cases: every step and handoff on the page, the real Inbox body gate, planted markers absent, unsafe values refused with no file, `not observed` honesty, the 16 KiB cap, and the `0444` write. Part of `npm run check` |
 | `test/board-completion-receipts.test.mjs` | The helper's deterministic guard cases: one write under competing settlements, two handles on one file, and the post-write checks. Part of `npm run check` |
 | `package.json`, `package-lock.json` | `@vercel/board` `0.75.0`, exact and independently locked |

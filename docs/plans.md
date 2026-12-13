@@ -1,6 +1,6 @@
 # Declarative plans, Board batch compiler, and outcome gates (#95)
 
-This page documents the shipped pure validator/compiler contract in [`src/plan-declaration.mjs`](../src/plan-declaration.mjs) and the isolated `#97` 5-implementation benchmark in [`pilots/board/plan-pilot.mjs`](../pilots/board/plan-pilot.mjs).
+This page documents the shipped pure validator/compiler contract in [`src/plan-declaration.mjs`](../src/plan-declaration.mjs), the isolated `#97` 5-implementation benchmark in [`pilots/board/plan-pilot.mjs`](../pilots/board/plan-pilot.mjs), and its opt-in read-only evidence snapshot in [`pilots/board/plan-evidence.mjs`](../pilots/board/plan-evidence.mjs).
 
 > **Scope and non-claims:** Production worker runtime plan dispatch, `src/worker.mjs` / `src/relay.mjs` integration, shared Board dispatch, and the `#104` workspace plan view are **not** shipped in this slice and remain deferred. Nothing in `src/plan-declaration.mjs` touches SQLite, the network, or worker admission, and nothing grants merge or deploy authority.
 
@@ -11,6 +11,7 @@ This page documents the shipped pure validator/compiler contract in [`src/plan-d
 | Pure plan validator, `#98` pin resolver, deterministic Board batch compiler, and outcome gates | [`src/plan-declaration.mjs`](../src/plan-declaration.mjs) | [`test/plan-declaration.test.mjs`](../test/plan-declaration.test.mjs) |
 | Named plan limits (`MAX_PLAN_TASKS`, `MAX_PLAN_NEEDS`, `MAX_PLAN_ASSIGNMENT`, `MAX_PLAN_IDEMPOTENCY_KEY`) | [`scripts/limit-inventory.data.mjs`](../scripts/limit-inventory.data.mjs) | [`test/limit-inventory.test.mjs`](../test/limit-inventory.test.mjs) |
 | Isolated Board pilot & `#97` 5-implementation benchmark (`npm --prefix pilots/board run plans`) | [`pilots/board/plan-pilot.mjs`](../pilots/board/plan-pilot.mjs) | Loopback `@vercel/board` `0.75.0`, `openTaskStore` (`maxRunningTasks: 2`), Pi Durable `fauxProvider` |
+| Opt-in read-only evidence snapshot (`npm --prefix pilots/board run plans -- --evidence PATH`) | [`pilots/board/plan-evidence.mjs`](../pilots/board/plan-evidence.mjs) | [`test/board-plan-evidence.test.mjs`](../test/board-plan-evidence.test.mjs) |
 
 ## Declarative plan v1 contract
 
@@ -68,7 +69,48 @@ Three pure evaluators advance plan edges and enforce immutable bindings without 
 - `no_go` and `unstated` review verdicts block `integration` with **1** deterministic scoped exception despite `@vercel/board` marking `integration` `ready`, while corrected work at new commits triggers fresh reviews and then releases `integration` (still with zero merge/deploy authority);
 - Missing handoff, moved branch tip, wrong repository, replayed review dedupe, and failed prerequisites on the real Board all fail closed cleanly.
 
+## Read-only evidence snapshot (#95/#104 pilot slice)
+
+`npm --prefix pilots/board run plans -- --evidence /tmp/manolo-97-plan.md` writes one Markdown snapshot of the
+observations that run actually made. It is opt-in, it is the only file the pilot produces, and nothing in the worker,
+relay, scheduler, Board projection, web workspace or Helm chart reads it.
+
+The page is rendered by [`pilots/board/plan-evidence.mjs`](../pilots/board/plan-evidence.mjs) from the real compiled plan
+and the real evaluator returns, not from the request that produced them:
+
+- every one of the 11 steps with its Blueprint, its `needs[]` edges, its required `<key>.verdict` conditions, and the
+  Board state observed for it at the end of the run;
+- three real `evaluateDependencies` results: before the run (5 ready, 6 waiting on `prerequisite_pending`), after the five
+  implementations (5 reviews ready, `integration` waiting), and the negative failed-prerequisite case;
+- five accepted `materializeReviewBinding` handoffs with their exact repository, base commit and commit, and the five
+  refusals (`handoff_missing`, `invalid_handoff_base`, `branch_tip_moved`, `repository_mismatch`,
+  `duplicate_review_replay`);
+- both real `evaluateOutcomeConditions` results for `integration`: the blocked gate with its blocking keys (`review-3`,
+  `review-5`), scoped exception id and per-condition observed verdicts (`no_go`, `unstated`), and the released gate after
+  remediation - each reporting its own `authority: { merge: false, deploy: false }`.
+
+Where the run made no observation, the page says `not observed in this run` rather than filling it in.
+
+Three properties are enforced by the helper, not by convention:
+
+- **Redacted by construction.** The helper writes its own prose and validates every interpolated value against a closed
+  shape: plan keys, Blueprint names, verdict names, evaluator reason codes, 40-hex commits, `owner/name` repositories,
+  and the evaluator's own `plan-exc:` id. Assignment text, Blueprint instructions, tool names, labels, workspace paths
+  and transcripts are never accepted as inputs, so there is no free text to redact. An observation that does not fit its
+  shape is a refusal that writes nothing, and the refusal names a code, never the offending value.
+- **Bounded and Inbox-report-shaped.** The Markdown is capped at 16 KiB of UTF-8, the same `MAX_INBOX_BODY_BYTES` limit
+  [`src/inbox-body.mjs`](../src/inbox-body.mjs) enforces for a `post_inbox` body, and it contains no images, links or raw
+  HTML. [`test/board-plan-evidence.test.mjs`](../test/board-plan-evidence.test.mjs) asserts that the real
+  `normaliseInboxBody` gate accepts the rendered snapshot unchanged, so an owner can post it as an Inbox `report` body;
+  nothing in this slice posts it.
+- **Read-only, and not authority.** The file is written mode `0444` (an existing regular file at that path is replaced; a
+  directory or a symlink is refused), the page opens with `# Pilot snapshot: #97 declarative plan` and closes with its
+  non-claims, and it dispatches no Task, admits no execution, approves no review, answers no Inbox item, and grants no
+  merge or deploy authority. No generated snapshot is committed.
+
 ## Not yet shipped
 
 - Worker runtime integration (`src/worker.mjs`, `src/task-loop.mjs`, `src/relay.mjs`, Helm chart configuration) and shared Board dispatch remain disabled and untouched.
-- Workspace `#104` plan graph / dependency inspection UI is deferred to its own slice.
+- Production plan persistence does not exist: the pilot holds its plan in memory for one run, so a restart has no plan to recover and no scheduler step reads a plan.
+- Workspace `#104` plan graph / dependency inspection UI is deferred to its own slice, and it does not read the pilot's evidence snapshot.
+- The evidence snapshot is produced on request only: nothing schedules it, posts it as an Inbox item, or commits it.
