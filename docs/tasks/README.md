@@ -148,6 +148,7 @@ shipped tool in the Orchestrator row below has its own named behavior test in th
 | Piece | Implementation | Test |
 | --- | --- | --- |
 | Task ledger, claim, Inbox items, progress, operation receipts, notice claims | [`src/task-store.mjs`](../../src/task-store.mjs) (the pod's own SQLite database) | [`test/task-flow.test.mjs`](../../test/task-flow.test.mjs), [`test/task-boundaries.test.mjs`](../../test/task-boundaries.test.mjs), [`test/task-capacity.test.mjs`](../../test/task-capacity.test.mjs), [`test/task-capacity-integration.test.mjs`](../../test/task-capacity-integration.test.mjs) |
+| Branch reservations beside the Task ledger: one durable row per branch execution and exact Pi request identity, counted in the same worker and profile bounds, bound to the admitted submission and released only on Pi's confirmed terminal evidence or a definite non-admission | [`src/task-store.mjs`](../../src/task-store.mjs) | [`test/branch-reservations.test.mjs`](../../test/branch-reservations.test.mjs) |
 | Orchestrator tools `create_task`, `list_tasks`, `get_task`, `cancel_task`, `steer_task` | [`src/task-tools.mjs`](../../src/task-tools.mjs#L66) | [`test/task-cancel-tool.test.mjs`](../../test/task-cancel-tool.test.mjs), [`test/steer-authority.test.mjs`](../../test/steer-authority.test.mjs), [`test/task-steer-pod.test.mjs`](../../test/task-steer-pod.test.mjs) |
 | Durable steer queue: `task_steers`, its boundaries, dedupe and supersede | [`src/task-store.mjs`](../../src/task-store.mjs), [`src/task-steer.mjs`](../../src/task-steer.mjs) | [`test/task-steer-store.test.mjs`](../../test/task-steer-store.test.mjs), [`test/task-steer-live.test.mjs`](../../test/task-steer-live.test.mjs) |
 | Worker tools `report_progress`, `post_inbox` and the yield guard | [`src/task-tools.mjs`](../../src/task-tools.mjs#L230), [guard](../../src/task-tools.mjs#L276) | [`test/inbox-authoring.test.mjs`](../../test/inbox-authoring.test.mjs), [`test/tool-guard.test.mjs`](../../test/tool-guard.test.mjs) |
@@ -282,6 +283,29 @@ Scope, stated because it is easy to assume more: these are **this worker's** bac
 never queue behind them. There is no shared, cross-worker or Board-level fairness - two Boards joined to one worker share
 its single bound in ledger order, and a Board does not reserve capacity on the workers of its members. Adding slots later
 admits waiting work; it never re-admits work that already ran.
+
+A branch reservation is the same slot seen from the other side. A fork branch is a real Pi execution that is not a Task,
+so the store keeps one durable **branch reservation** beside `task_ledger` - keyed by the branch execution and the exact
+Pi request identity - and every capacity decision above counts it: the total, the profile bucket, the waiting note and
+the atomic reacquisition read the Task rows and the live branch rows together, in one `BEGIN IMMEDIATE` transaction. The
+row is written *before* Pi is asked to place the request, so a crash in between is a recorded unknown rather than a lost
+slot; the admitted submission is then bound to it. A replay of the same request finds its own row and never submits
+again: a bound duplicate returns its existing receipt, a pending duplicate says the original request must be reconciled
+with Pi and bound before anything else runs, and a settled duplicate is never admitted at all - that request already
+spent its identity, so re-admitting it would launch without holding a slot. A different identity sharing either half, or
+the same request under another profile, is a typed conflict that writes nothing. One Pi submission binds exactly one
+reservation, before and after that reservation settled, so a finished branch's identity cannot be adopted by a later one.
+Nothing expires a reservation and no local reason releases it: the slot returns only when Pi confirms the exact bound
+submission ended, or when Pi confirms the exact request was never admitted (`{kind: 'submission', submissionId, status}`
+for the bound one, `{kind: 'not_admitted', requestId}` for the unbound one). An unbound reservation is never settled by
+naming some submission, an uncertain answer keeps the slot (fail closed), and a cancellation of the branch is not
+evidence that its execution stopped. `pendingBranchReservations()` is the restart read: it names every unsettled row,
+pending and bound alike, so a caller can ask Pi about that exact request or submission, and it schedules nothing. A store
+opened without capacity options leaves branch reservations unbounded, exactly as the legacy claim is.
+
+Scope, again: what ships is this store API and its test. No worker, route or tool calls it, because production has no
+branch execution - the [fork pilot](../../pilots/fork/README.md) is the only caller, and it is where a real Pi submission
+is reserved, bound, restarted and settled.
 
 Older Tasks need no migration of their own: `slot_held` is an additive column and the first open that adds it also
 reserves exactly the rows that may still be live - a `running` row whose stop was not confirmed, and a `cancelled` row
@@ -569,6 +593,9 @@ Not implemented in this slice, and not implied by the UI:
 - Dependencies between Tasks, fork/auto follow-up creation, and the proposed `propose_follow_up` tool. A failed or
   cancelled parent records a roll-up of the children it left (counts and ids) and nothing acts on it: no re-drive, no
   cancellation, and no watchdog.
+- Fork/quick branch execution in production. The store's branch reservation exists and is tested, but no worker dispatch,
+  route or tool admits a branch, so a production branch is not charged because it does not exist; the fork pilot is the
+  only caller.
 - Multiple concurrent executions of one Task, and graph-wide cycle handling. A lease is not evidence of death: an expired
   lease only asks Pi about the submission the ledger recorded, and Pi's own answer decides between reattaching, a restart
   submission after `aborted`, and settling. There is deliberately no replacement child for Inbox input: a definitively

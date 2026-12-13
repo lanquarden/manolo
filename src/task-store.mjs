@@ -66,6 +66,10 @@ export const MAX_ACTIVE_CHILDREN = 2;
 // back without pretending the execution ended, and what makes reacquisition atomic before a retry or a legacy assignment's
 // resolved profile is charged to the right bucket.
 const CAPACITY_RETRY_MS = 5_000;
+// Pi's own terminal submission statuses. A branch reservation is released only by one of these for the exact submission it
+// bound, because a slot handed back by anything else - an expiry, a local cancellation, a guess - would admit work beside an
+// execution nobody has proved ended. Pi reports a stopped submission as `unanswered`; `done` is the answered terminal one.
+const TERMINAL_PI_SUBMISSION = new Set(['done', 'unanswered']);
 // How long a child its parent left behind may still be live before `orphans()` reports it as past its deadline. It is a
 // threshold for one read and nothing else: no Task is failed, cancelled or re-driven because of it, and a longer-lived
 // child is not wrong - it is *reported*, which is what the ledger could not do before.
@@ -622,6 +626,34 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       pi_turn TEXT
     );
     CREATE INDEX IF NOT EXISTS task_notice_claims_turn ON task_notice_claims(turn, seq);
+    -- Branch reservations (issue #99, second slice). A fork branch is a real Pi execution that is not a Task, so it takes one
+    -- of the same worker slots from this table instead of a fabricated ledger row or a second scheduler. The reservation is
+    -- keyed by the stable branch execution and the exact Pi request identity it is about to submit; the submission is bound
+    -- once Pi admits it. A row is live while settled_at IS NULL, and it leaves that state only through settleBranchReservation,
+    -- which requires Pi's own confirmed terminal evidence for the exact submission (or a definite non-admission for the
+    -- exact request). Nothing expires it.
+    CREATE TABLE IF NOT EXISTS branch_reservations (
+      id TEXT PRIMARY KEY NOT NULL,
+      branch_execution_id TEXT NOT NULL,
+      request_id TEXT NOT NULL,
+      resolved_profile TEXT,
+      submission_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      settled_at TEXT,
+      settle_reason TEXT
+    );
+    -- One reservation per branch execution and one per request identity: a replay finds its own row, and a second identity
+    -- sharing either half is refused instead of launching a second run.
+    CREATE UNIQUE INDEX IF NOT EXISTS branch_reservations_execution ON branch_reservations(branch_execution_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS branch_reservations_request ON branch_reservations(request_id);
+    -- One Pi submission belongs to one reservation. The partial index is the durable half of the fence (settled rows keep
+    -- their identity, so a later branch cannot bind a submission that already ran); bindBranchSubmission is the typed half
+    -- that answers a conflict without a write. Pi's ids are unique inside this worker's storage, which is the namespace all
+    -- these rows share, so no extra namespace column is needed here.
+    CREATE UNIQUE INDEX IF NOT EXISTS branch_reservations_submission ON branch_reservations(submission_id)
+      WHERE submission_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS branch_reservations_live ON branch_reservations(settled_at);
   `);
 
   // A ledger written by an earlier slice keeps its Tasks. The columns below are additive; the ones the relay's wire needed
@@ -837,21 +869,60 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
   // and a confirmed stop all return it, and a parked or queued cancellation does not inherit one from a historical admitted
   // id. The read is taken inside the claim's immediate transaction, so it counts the commitments of every handle and of the
   // previous process, never just this one's memory.
+  // The reservations the policy counts are one statement: the Task rows that hold a slot plus the live branch reservations
+  // beside them, in the shape the same bucket reader takes. A branch holds one slot while Pi has not confirmed the exact
+  // submission it bound has ended. One read of both tables is one snapshot, so the total and the buckets a waiting note
+  // shows cannot disagree with each other, and every capacity decision below takes that snapshot inside its immediate
+  // transaction - so a branch and a Task cannot both take the last slot.
   const reservedRows = db.prepare(`SELECT resolved_profile, profile_snapshot, blueprint_snapshot FROM task_ledger
-    WHERE slot_held=1`);
+    WHERE slot_held=1
+    UNION ALL SELECT resolved_profile, NULL, NULL FROM branch_reservations WHERE settled_at IS NULL`);
+  // The branch reservation reads beside them. One row per branch execution, found by either half of its key, and a bounded
+  // read of the live rows that owe an answer before they can be settled - the restart reconciliation reads *what is owed*,
+  // it never schedules anything itself.
+  const branchByExecution = db.prepare('SELECT * FROM branch_reservations WHERE branch_execution_id=?');
+  const branchByRequest = db.prepare('SELECT * FROM branch_reservations WHERE request_id=?');
+  const branchBySubmission = db.prepare('SELECT * FROM branch_reservations WHERE submission_id IS NOT NULL AND submission_id=?');
+  // Every reservation nobody has released: a pending one that has no submission yet and a bound one that has a submission
+  // Pi has not confirmed ended. Both owe an answer before they can be settled, so the restart read returns both.
+  const branchUnsettled = db.prepare(`SELECT * FROM branch_reservations
+    WHERE settled_at IS NULL ORDER BY created_at, rowid`);
+  const branchActiveRows = db.prepare('SELECT resolved_profile FROM branch_reservations WHERE settled_at IS NULL');
+  const addBranchReservation = db.prepare(`INSERT INTO branch_reservations
+    (id, branch_execution_id, request_id, resolved_profile, submission_id, created_at, updated_at)
+    VALUES(?,?,?,?,NULL,?,?)`);
+  // A reservation's projection. `state` is derived, not stored: a row is `pending` until Pi admits the submission it was
+  // made for, `bound` once the exact identity is recorded, and `settled` only after confirmed evidence released it.
+  const branchView = row => row && {
+    id: row.id,
+    branchExecutionId: row.branch_execution_id,
+    requestId: row.request_id,
+    profileId: row.resolved_profile ?? null,
+    submissionId: row.submission_id ?? null,
+    state: row.settled_at !== null ? 'settled' : (row.submission_id === null ? 'pending' : 'bound'),
+    createdAt: row.created_at,
+    settledAt: row.settled_at ?? null,
+    settleReason: row.settle_reason ?? null,
+  };
   // The owners who can be reading a waiting note: one row per owner that has a row the derivation below can explain. A
   // reservation moving is news to every one of them, not only to the owner whose row moved, because the bound every note
   // compares is the worker's. An owner-facing block is left out: that row says nothing, so a capacity note cannot appear
   // beside it. The read is cheap and bounded by the owners of this pod's live Task work, and it never writes.
   const waitingOwners = db.prepare(`SELECT DISTINCT owner FROM task_ledger
     WHERE slot_held=0 AND blocked_reason IS NULL AND status IN ('queued','running')`);
+  // Every durable holder of a worker slot this policy must count: the Task rows that hold one (excluding `excludeTaskId`
+  // when an acquisition re-checks the bucket its own row is about to be charged to) plus every live branch reservation. One
+  // read for the total, the buckets and the waiting derivation, so a note and a refusal can never disagree.
+  const capacityHolders = excludeTaskId => excludeTaskId === undefined
+    ? reservedRows.all()
+    : [...slotsExcept.all(excludeTaskId), ...branchActiveRows.all()];
   // The same reservations, counted by bucket, for the waiting projection below. It is one read of the rows the bound
   // itself compares, so a note about a full worker can never disagree with the claim that refused: `nextClaim` and this
   // both read `slot_held=1` under the same `capacityBucket` precedence. It is empty when the boundary asked for no
   // capacity at all, because then there is no bound to be full.
   function capacityUsage() {
     if (capacity.off) return undefined;
-    const reserved = reservedRows.all();
+    const reserved = capacityHolders();
     const limits = capacity.profileLimits;
     const buckets = new Map();
     if (limits !== undefined) {
@@ -931,7 +1002,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
   // deferred, it simply admits nothing new until the reservations fall back inside the new bound.
   function nextClaim(now) {
     if (capacity.off) return headClaim.get(now, now);
-    const reserved = reservedRows.all();
+    const reserved = capacityHolders();
     if (capacity.maxRunningTasks !== undefined && reserved.length >= capacity.maxRunningTasks) return undefined;
     const limits = capacity.profileLimits;
     if (limits === undefined) return headClaim.get(now, now);
@@ -982,7 +1053,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     // same map the projection uses, so the announcement below follows the bucket and never the column.
     let bucketMoved = false;
     if (!capacity.off) {
-      const reserved = slotsExcept.all(taskId);
+      const reserved = capacityHolders(taskId);
       const release = reason => {
         const heldBefore = task.slot_held === 1;
         db.prepare(`UPDATE task_ledger SET slot_held=0, next_at=?, updated_at=?
@@ -2302,6 +2373,178 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         announceWaiting(next.owner);
         return row.get(next.id);
       });
+    },
+
+    // A branch reservation (issue #99, second slice) taken *before* Pi is asked to place the request. A branch is not a
+    // Task: it holds one of the same worker slots from `branch_reservations`, so a full worker refuses it exactly as it
+    // refuses a Task claim, and a branch that holds the last slot refuses the next Task claim. The key is the stable branch
+    // execution plus the exact Pi request identity the submit will use, so a replay of the same request finds its own row
+    // instead of launching a second run, and either half colliding with a different identity is refused. Capacity is checked
+    // in the same `BEGIN IMMEDIATE` transaction that writes the row, over the Task rows and the other branches alike.
+    reserveBranch({ branchExecutionId, requestId, profileId, now = Date.now() } = {}) {
+      const execution = submissionIdentity(branchExecutionId);
+      const request = submissionIdentity(requestId);
+      if (execution === undefined || request === undefined) {
+        throw bad(400, 'A branch reservation needs a branch execution and a request identity');
+      }
+      const profile = profileId === undefined || profileId === null || profileId === '' ? undefined : String(profileId);
+      return transaction(() => {
+        // A key already on file is answered from the file. The same pair is the same request, so it is a replay and never a
+        // second admission; a different pair sharing either half is a conflicting identity, refused because one slot cannot
+        // belong to two executions and one request identity cannot name two submissions.
+        const existing = branchByExecution.get(execution) ?? branchByRequest.get(request);
+        if (existing) {
+          if (existing.branch_execution_id !== execution) {
+            return { admitted: false, reason: 'conflict', field: 'execution', reservation: branchView(existing) };
+          }
+          if (existing.request_id !== request) {
+            return { admitted: false, reason: 'conflict', field: 'request', reservation: branchView(existing) };
+          }
+          // The same request cannot be admitted under a different profile: the slot it holds is charged to the profile it
+          // was reserved for, and letting a duplicate move it would silently move another reader's waiting note.
+          if ((existing.resolved_profile ?? null) !== (profile ?? null)) {
+            return { admitted: false, reason: 'conflict', field: 'profile', reservation: branchView(existing) };
+          }
+          // A settled reservation has already spent its request. It is never admitted again - otherwise a settled
+          // `not_admitted` replay would launch a submission while holding no slot at all - so the caller is told the row is
+          // settled and must not submit.
+          if (existing.settled_at !== null) {
+            return { admitted: false, reason: 'settled', replay: true, submit: false, reservation: branchView(existing) };
+          }
+          // A live duplicate returns the row that already holds the slot and never submits. A bound one carries the receipt
+          // Pi gave the first admission; a pending one has no submission yet, so the caller reconciles that exact request
+          // with Pi and binds the original instead of launching a second run.
+          return {
+            admitted: true, replay: true, submit: false, ...(existing.submission_id === null && { reason: 'pending' }),
+            reservation: branchView(existing),
+          };
+        }
+        // The bound `claim` applies, in the same order: the worker total first, then the reservation's own profile bucket,
+        // over every durable holder of a slot. A refusal writes nothing, so it is a deferral and not an answer.
+        if (!capacity.off) {
+          const reserved = capacityHolders();
+          if (capacity.maxRunningTasks !== undefined && reserved.length >= capacity.maxRunningTasks) {
+            return { admitted: false, reason: 'capacity', used: reserved.length, limit: capacity.maxRunningTasks };
+          }
+          const limits = capacity.profileLimits;
+          if (limits !== undefined) {
+            const bucket = capacityBucket({ resolved_profile: profile }, limits);
+            const limit = limits[bucket];
+            const used = reserved.reduce((count, other) => count + (capacityBucket(other, limits) === bucket ? 1 : 0), 0);
+            if (limit !== undefined && used >= limit) {
+              return { admitted: false, reason: 'profile', profile: bucket, used, limit };
+            }
+          }
+        }
+        addBranchReservation.run(newId(), execution, request, profile ?? null, iso(now), iso(now));
+        // A branch taking a slot is news to every owner whose row can carry a capacity note, exactly as a Task claim is.
+        announceWaiting();
+        return { admitted: true, replay: false, submit: true, reservation: branchView(branchByExecution.get(execution)) };
+      });
+    },
+
+    // The exact submission Pi admitted for a reserved request, recorded once. The binding is what a settlement may name: an
+    // unbound reservation is an unknown (the request may or may not have been placed) and can only be released by a
+    // definite non-admission. A second, different submission for the same reservation is a conflict and is refused; the same
+    // one is a replay. A submission already bound to *another* reservation is a conflict too, even after that reservation
+    // settled: one Pi submission may hold one branch slot, and the durable unique index is the final authority. Every
+    // conflict is answered before anything is written.
+    bindBranchSubmission({ branchExecutionId, requestId, submissionId, now = Date.now() } = {}) {
+      const execution = submissionIdentity(branchExecutionId);
+      const request = submissionIdentity(requestId);
+      if (execution === undefined || request === undefined) {
+        throw bad(400, 'A branch binding needs a branch execution and a request identity');
+      }
+      const submission = submissionIdentity(submissionId);
+      return transaction(() => {
+        const existing = branchByExecution.get(execution);
+        if (!existing || existing.request_id !== request) return { bound: false, reason: 'unknown' };
+        if (existing.settled_at !== null) return { bound: false, reason: 'settled', reservation: branchView(existing) };
+        // Silence is not an admission: an empty identity cannot be bound and must not be turned into the text "undefined".
+        if (submission === undefined) return { bound: false, reason: 'unknown', reservation: branchView(existing) };
+        if (existing.submission_id !== null) {
+          return existing.submission_id === submission
+            ? { bound: true, replay: true, reservation: branchView(existing) }
+            : { bound: false, reason: 'conflict', field: 'submission', reservation: branchView(existing) };
+        }
+        // The same identity already on another row is not this reservation's submission, whichever state that row is in.
+        const owner = branchBySubmission.get(submission);
+        if (owner && owner.id !== existing.id) {
+          return { bound: false, reason: 'conflict', field: 'submission', reservation: branchView(existing) };
+        }
+        try {
+          db.prepare('UPDATE branch_reservations SET submission_id=?, updated_at=? WHERE id=? AND submission_id IS NULL')
+            .run(submission, iso(now), existing.id);
+        } catch (error) {
+          // The unique index is the final authority: a race between two bindings loses here as a typed conflict rather than
+          // as a raw constraint error, and the losing row keeps no submission.
+          if (/UNIQUE constraint failed/i.test(String(error?.message ?? ''))) {
+            return { bound: false, reason: 'conflict', field: 'submission', reservation: branchView(existing) };
+          }
+          throw error;
+        }
+        return { bound: true, replay: false, reservation: branchView(branchByExecution.get(execution)) };
+      });
+    },
+
+    // The only way a branch returns its slot. `evidence` is Pi's own answer about this exact reservation, never a local
+    // assumption: a bound submission is released by a confirmed terminal status for that exact submission id, and an unbound
+    // request is released only by a definite non-admission of that exact request. Everything else - no evidence, a different
+    // submission, a live status, a local cancellation, an elapsed time - keeps the slot and reports why, so an uncertain
+    // execution never becomes free room. This is not a scheduler and it writes no Task: the row stays readable for the
+    // restart reconciliation.
+    settleBranchReservation({ branchExecutionId, requestId, evidence, now = Date.now() } = {}) {
+      const execution = submissionIdentity(branchExecutionId);
+      const request = submissionIdentity(requestId);
+      if (execution === undefined || request === undefined) {
+        throw bad(400, 'A branch settlement needs a branch execution and a request identity');
+      }
+      return transaction(() => {
+        const existing = branchByExecution.get(execution);
+        if (!existing || existing.request_id !== request) return { released: false, reason: 'unknown' };
+        if (existing.settled_at !== null) return { released: false, reason: 'settled', reservation: branchView(existing) };
+        const record = branchView(existing);
+        if (evidence === null || typeof evidence !== 'object') return { released: false, reason: 'unknown', reservation: record };
+        if (evidence.kind === 'not_admitted') {
+          // Only the request identity can speak for an unbound reservation. A bound one names a submission, and Pi saying the
+          // request never landed cannot describe a submission this row recorded as placed.
+          if (existing.submission_id !== null) return { released: false, reason: 'bound', reservation: record };
+          if (submissionIdentity(evidence.requestId) !== request) return { released: false, reason: 'mismatch', reservation: record };
+          db.prepare(`UPDATE branch_reservations SET settled_at=?, settle_reason='not_admitted', updated_at=?
+            WHERE id=? AND settled_at IS NULL`).run(iso(now), iso(now), existing.id);
+          announceWaiting();
+          return { released: true, reservation: branchView(branchByExecution.get(execution)) };
+        }
+        if (evidence.kind !== 'submission') return { released: false, reason: 'unknown', reservation: record };
+        // Nothing may be settled against a submission this reservation never bound: the submission it names could be some
+        // other execution's.
+        if (existing.submission_id === null) return { released: false, reason: 'unbound', reservation: record };
+        if (submissionIdentity(evidence.submissionId) !== existing.submission_id) {
+          return { released: false, reason: 'mismatch', reservation: record };
+        }
+        if (!TERMINAL_PI_SUBMISSION.has(evidence.status)) {
+          return { released: false, reason: 'not_terminal', reservation: record };
+        }
+        db.prepare(`UPDATE branch_reservations SET settled_at=?, settle_reason=?, updated_at=?
+          WHERE id=? AND settled_at IS NULL`).run(iso(now), plain(String(evidence.status), MAX_NOTE), iso(now), existing.id);
+        announceWaiting();
+        return { released: true, reservation: branchView(branchByExecution.get(execution)) };
+      });
+    },
+
+    // Every reservation nobody has released - pending (no submission bound) and bound (a submission Pi has not confirmed
+    // ended). They are the restart reconciliation's input: the caller asks Pi about the exact request or the exact
+    // submission before deciding anything, and the slot stays held meanwhile. The read is bounded by what this pod's
+    // branches owe; it authorises no admission and launches nothing.
+    pendingBranchReservations() {
+      return branchUnsettled.all().map(branchView);
+    },
+
+    // One reservation by its branch execution, for a caller that already knows the branch. Store-only: no route and no
+    // tool reads it.
+    branchReservation(branchExecutionId) {
+      const execution = submissionIdentity(branchExecutionId);
+      return execution === undefined ? undefined : branchView(branchByExecution.get(execution));
     },
 
     // A Task's own Pi conversation, bound to it once. The runtime calls this after the claim and before the admission, so
