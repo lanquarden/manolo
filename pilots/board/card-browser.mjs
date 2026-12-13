@@ -6,6 +6,7 @@
 // pinned upstream Board with one principal's token on every page load. The assertions read the
 // rendered DOM: the filter result, the task card, the thread, the requested-versus-resolved rows,
 // and the refusal pages. No API JSON is used as the evidence for a rendered claim.
+import { createServer } from 'node:http'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -263,6 +264,65 @@ async function freshnessScenario(browser, viewers, call, tasks) {
   check('freshness', 'restoring the label restores the filter on the next load', restore.status === 200 && await count(browser, 'article[data-task-id]') === 1, `${await count(browser, 'article[data-task-id]')}`)
 }
 
+// --- unsupported v2, invalid v1 and multi-block messages fail closed on the thread ----------
+
+async function blocksScenario(browser, viewers, call, base, tasks) {
+  const filedC = await call('ada', 'POST', '/tasks', { channel: CHANNEL, text: 'check malformed assignment blocks' })
+  const taskC = filedC.json.task
+  const v2Schema = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['version', 'note'],
+    properties: {
+      version: { const: 2 },
+      note: { type: 'string' },
+    },
+  }
+  const registeredV2 = await call('ada', 'POST', '/schemas', {
+    name: SCHEMA_NAME,
+    version: 2,
+    description: 'A newer assignment shape this viewer does not read.',
+    schema: v2Schema,
+  })
+  const v2Post = await call('grace', 'POST', '/messages', {
+    re: taskC.id,
+    text: `\`\`\`json#${SCHEMA_NAME}@2\n${JSON.stringify({ version: 2, note: 'future-v2-marker' })}\n\`\`\``,
+  })
+  const invalidV1Data = {
+    version: 1,
+    agent: 'not-a-pilot-person',
+    actor: 'pilot:user:grace+impl',
+    assignment: {
+      blueprint: 'review',
+      catalogRevision: 'a'.repeat(64),
+      revision: 'b'.repeat(64),
+    },
+    model: {
+      profile: 'deep',
+      model: 'provider/sk-test-token-invalid',
+    },
+  }
+  const invalidV1Post = await call('grace', 'POST', '/messages', {
+    re: taskC.id,
+    text: `\`\`\`json#${SCHEMA_NAME}@1\n${JSON.stringify(invalidV1Data)}\n\`\`\``,
+  })
+  check('blocks', 'v2 schema registers and both v2 and invalid v1 blocks post to the task thread', filedC.status === 201 && [200, 201].includes(registeredV2.status) && v2Post.status === 201 && invalidV1Post.status === 201, `${filedC.status}/${registeredV2.status}/${v2Post.status}/${invalidV1Post.status}`)
+
+  const threadRes = await fetch(`${viewers.grace.url}/card/${taskC.id}/thread`)
+  const threadPage = await visit(browser, viewers.grace, `/card/${taskC.id}/thread`)
+  check('blocks', 'an unsupported v2 block renders a fail-closed note on /card/:id/thread with HTTP 200', threadRes.status === 200 && await count(browser, '[data-block-unsupported="manolo.assignment@2"]') === 1 && !threadPage.html.includes('future-v2-marker'), `status ${threadRes.status}`)
+  check('blocks', 'an invalid v1 block renders a fail-closed note and never renders [data-block="manolo.assignment@1"] or raw fields', threadRes.status === 200 && await count(browser, '[data-block-invalid="invalid_field"]') === 1 && await count(browser, '[data-block="manolo.assignment@1"]') === 0 && !threadPage.html.includes('not-a-pilot-person') && !threadPage.html.includes('sk-test-token-invalid'), `invalid ${await count(browser, '[data-block-invalid]')}, v1 ${await count(browser, '[data-block="manolo.assignment@1"]')}`)
+
+  const filedD = await call('ada', 'POST', '/tasks', { channel: CHANNEL, text: 'check multi-block message rendering' })
+  const taskD = filedD.json.task
+  const validBlock = assignmentBlockText(tasks.impl, { catalog: base, identities: IDENTITIES })
+  const mixedText = `Here is context before blocks\n\n\`\`\`json#${SCHEMA_NAME}@2\n${JSON.stringify({ version: 2, note: 'mixed-v2' })}\n\`\`\`\n\n${validBlock.ok ? validBlock.text : ''}`
+  const mixedPost = await call('ada', 'POST', '/messages', { re: taskD.id, text: mixedText })
+  const mixedRes = await fetch(`${viewers.grace.url}/card/${taskD.id}/thread`)
+  await visit(browser, viewers.grace, `/card/${taskD.id}/thread`)
+  check('blocks', 'a message with both an unsupported v2 block and a valid v1 block renders both cleanly with HTTP 200', filedD.status === 201 && mixedPost.status === 201 && mixedRes.status === 200 && await count(browser, '[data-block-unsupported="manolo.assignment@2"]') === 1 && await count(browser, '[data-block="manolo.assignment@1"]') === 1, `status ${mixedRes.status}`)
+}
+
 // --- a refusal is shown, never a substitution ---------------------------------------------
 
 async function staleScenario(browser, running, base, tasks) {
@@ -289,7 +349,7 @@ async function staleScenario(browser, running, base, tasks) {
 
 // --- denied, forged and write-refused reads fail closed -----------------------------------
 
-async function denyScenario(browser, viewers, running, call, tasks) {
+async function denyScenario(browser, viewers, running, base, call, tasks) {
   const { taskA } = tasks
   const list = await visit(browser, viewers.mallory, '/')
   check('denial', 'a non-member sees an empty shared list and no task text', await count(browser, 'article[data-task-id]') === 0 && await count(browser, '[data-empty="list"]') === 1 && !list.text.includes('implement the change'), `${await count(browser, 'article[data-task-id]')} task(s)`)
@@ -314,6 +374,72 @@ async function denyScenario(browser, viewers, running, call, tasks) {
   const present = forbidden.filter((needle) => source.includes(needle))
   check('write', 'the viewer imports no Board client, has no POST literal and logs nothing', specs.length === 2 && specs.includes('node:http') && specs.includes('./assignment-metadata.mjs') && present.length === 0, `${specs.join(', ')}${present.length ? ` present: ${present.join(', ')}` : ''}`)
   check('write', 'the viewer binds loopback only', /server\.listen\(0, '127\.0\.0\.1'/.test(source) && viewers.grace.address.address === '127.0.0.1', `${viewers.grace.address.address}:${viewers.grace.address.port}`)
+
+  const badTokenViewer = await startCardViewer({
+    url: running.url,
+    token: 'invalid-or-revoked-token',
+    principal: 'pilot:user:grace',
+    channel: CHANNEL,
+    catalog: base,
+    identities: IDENTITIES,
+  })
+  try {
+    const deniedList = await fetch(`${badTokenViewer.url}/`)
+    const deniedListBody = await deniedList.text()
+    const deniedFilter = await fetch(`${badTokenViewer.url}/filter?label=impl`)
+    const deniedFilterBody = await deniedFilter.text()
+    check('denial', 'an unauthorized list or filter read returns non-200 HTTP status with a fail-closed body', deniedList.status === 401 && deniedFilter.status === 401 && deniedListBody.includes('data-denied="board"') && deniedListBody.includes('data-note="fail-closed"') && deniedFilterBody.includes('data-denied="board"') && !deniedListBody.includes('implement the change'), `${deniedList.status}/${deniedFilter.status}`)
+  } finally {
+    await badTokenViewer.close()
+  }
+
+  let stubStatus = 403
+  let stubPayload = { error: { code: 'forbidden' } }
+  const stubBoard = createServer((_request, response) => {
+    response.writeHead(stubStatus, { 'content-type': 'application/json' })
+    response.end(JSON.stringify(stubPayload))
+  })
+  await new Promise((resolve) => stubBoard.listen(0, '127.0.0.1', resolve))
+  const stubPort = stubBoard.address().port
+  const stubViewer = await startCardViewer({
+    url: `http://127.0.0.1:${stubPort}`,
+    token: 'stub-token',
+    principal: 'pilot:user:grace',
+    channel: CHANNEL,
+    catalog: base,
+    identities: IDENTITIES,
+  })
+  try {
+    const forbiddenList = await fetch(`${stubViewer.url}/`)
+    const forbiddenBody = await forbiddenList.text()
+    const forbiddenFilter = await fetch(`${stubViewer.url}/filter?label=impl`)
+    check('denial', 'a 403 Board list or filter refusal returns HTTP 403 with fail-closed body', forbiddenList.status === 403 && forbiddenFilter.status === 403 && forbiddenBody.includes('data-denied="board"') && forbiddenBody.includes('data-denied-code="forbidden"') && forbiddenBody.includes('data-note="fail-closed"'), `${forbiddenList.status}/${forbiddenFilter.status}`)
+
+    stubStatus = 200
+    stubPayload = { tasks: [{ message: { id: '../evil', text: 'unexpected board id' } }] }
+    const badIdList = await fetch(`${stubViewer.url}/`)
+    const badIdBody = await badIdList.text()
+    check('forgery', 'an unexpected Board task id never produces an href breaking out of /card/<id>', badIdList.status === 200 && badIdBody.includes('unexpected board id') && !badIdBody.includes('/card/../evil') && !badIdBody.includes('data-link="card"'), `status ${badIdList.status}`)
+  } finally {
+    await stubViewer.close()
+    await new Promise((resolve) => stubBoard.close(resolve))
+  }
+
+  const outageViewer = await startCardViewer({
+    url: `http://127.0.0.1:${stubPort}`,
+    token: 'stub-token',
+    principal: 'pilot:user:grace',
+    channel: CHANNEL,
+    catalog: base,
+    identities: IDENTITIES,
+  })
+  try {
+    const outageList = await fetch(`${outageViewer.url}/`)
+    const outageBody = await outageList.text()
+    check('denial', 'an unreachable Board list read returns HTTP 503 with fail-closed body', outageList.status === 503 && outageBody.includes('data-denied="board"') && outageBody.includes('data-note="fail-closed"') && !outageBody.includes('data-denied-code="undefined"'), `status ${outageList.status}`)
+  } finally {
+    await outageViewer.close()
+  }
 }
 
 // --- revocation holds on the next page load -----------------------------------------------
@@ -388,8 +514,9 @@ try {
   await scenario('render', () => renderScenario(browser, viewers, tasks))
   await scenario('hostile', () => hostileScenario(browser, viewers, call, tasks))
   await scenario('freshness', () => freshnessScenario(browser, viewers, call, tasks))
+  await scenario('blocks', () => blocksScenario(browser, viewers, call, base, tasks))
   await scenario('stale', () => staleScenario(browser, running, base, tasks))
-  await scenario('deny', () => denyScenario(browser, viewers, running, call, tasks))
+  await scenario('deny', () => denyScenario(browser, viewers, running, base, call, tasks))
   await scenario('privacy', () => privacyScenario(browser, running, viewers))
   await scenario('revoke', () => revokeScenario(browser, viewers, call, tasks))
 } finally {

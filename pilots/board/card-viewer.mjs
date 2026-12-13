@@ -20,7 +20,9 @@ import {
   digestOf,
   readAssignmentReports,
   verifyPinnedAssignment,
+  validateAssignmentMetadata,
   SCHEMA_NAME,
+  SCHEMA_VERSION,
 } from './assignment-metadata.mjs'
 
 /** A Board task/message id this viewer will put in a path, and nothing else. */
@@ -28,6 +30,13 @@ const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/
 /** A Blueprint id, the only filter value this viewer accepts. */
 const BLUEPRINT = /^[a-z][a-z0-9-]{0,31}$/
 const BOARD_TIMEOUT_MS = 5_000
+
+const safeCardId = (id) => {
+  if (typeof id !== 'string' && typeof id !== 'number') return null
+  const value = String(id)
+  return ID.test(value) ? value : null
+}
+const errorStatus = (status) => (status === 0 ? 503 : (status >= 400 && status <= 599 ? status : 502))
 
 const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }
 const esc = (value) => String(value).replace(/[&<>"']/g, (character) => ESCAPES[character])
@@ -173,7 +182,7 @@ export async function startCardViewer({ url, token, principal, channel, pins = {
       return { status: answer.status, body: await answer.json(), code: null }
     } catch {
       // Names only. A failed read must not echo the URL, the request or the credential.
-      return { status: 0, body: null }
+      return { status: 0, body: null, code: null }
     }
   }
 
@@ -190,17 +199,22 @@ export async function startCardViewer({ url, token, principal, channel, pins = {
     title: 'Not visible',
     body: `<h1>Not visible to this principal</h1>
 <p data-denied="board">The Board refused this ${esc(action)} (${status === 0 ? 'unavailable' : `HTTP ${esc(status)}`}).</p>
-${code === null ? '' : `<p>Board reason: <code data-denied-code="${esc(code)}">${esc(code)}</code></p>`}
+${code == null ? '' : `<p>Board reason: <code data-denied-code="${esc(code)}">${esc(code)}</code></p>`}
 <p data-note="fail-closed">No task text, assignment metadata or link is shown.</p>
 <p><a href="/" data-link="list">Back to the shared list</a></p>`,
   })
 
   const summary = (entry) => {
     const root = entry.message ?? {}
+    const cardId = safeCardId(root.id)
     const requested = blueprintFromLabels(root.labels)
     const lead = leadOf(root)
-    return `<article data-task-id="${esc(root.id)}">
-<h2><a href="/card/${esc(root.id)}" data-link="card">${esc(oneLine(root.text ?? ''))}</a></h2>
+    const title = esc(oneLine(root.text ?? ''))
+    const heading = cardId === null
+      ? title
+      : `<a href="/card/${esc(encodeURIComponent(cardId))}" data-link="card">${title}</a>`
+    return `<article${cardId === null ? '' : ` data-task-id="${esc(cardId)}"`}>
+<h2>${heading}</h2>
 <p>state <code data-field="state">${esc(root.task?.state ?? 'unknown')}</code> · Blueprint <code data-field="requested-blueprint">${esc(requested ?? 'none')}</code> · lead <code data-field="lead">${esc(leadText(lead))}</code></p>
 </article>`
   }
@@ -227,9 +241,12 @@ ${filter}${empty}<section>${tasks.map(summary).join('')}</section>`,
   }
 
   const card = (root, messages) => {
-    const id = root.id
+    const cardId = safeCardId(root?.id)
     const requested = blueprintFromLabels(root.labels)
-    const pin = Object.hasOwn(pins, id) ? pins[id] : undefined
+    const pin = cardId !== null && Object.hasOwn(pins, cardId) ? pins[cardId] : undefined
+    const threadLink = cardId === null
+      ? '<p data-unavailable="thread">Thread link unavailable: invalid task id.</p>'
+      : `<p><a href="/card/${esc(encodeURIComponent(cardId))}/thread" data-link="thread">Open the thread</a></p>`
     let assignment
     let note = ''
     if (pin !== undefined) {
@@ -241,7 +258,7 @@ ${filter}${empty}<section>${tasks.map(summary).join('')}</section>`,
           body: `<h1>${esc(oneLine(root.text ?? ''))}</h1>${boardRows(root)}
 <section class="refused"><p data-refused="pin" data-refused-code="${esc(verified.code)}">Assignment refused: <code>${esc(verified.code)}</code>${verified.field ? ` on <code>${esc(verified.field)}</code>` : ''}.</p>
 <p data-note="no-substitution">No resolved revision, model or pin is shown: this view does not substitute the catalog's own value.</p></section>
-<p><a href="/card/${esc(id)}/thread" data-link="thread">Open the thread</a></p>${unavailable}`,
+${threadLink}${unavailable}`,
         })
       }
       assignment = resolvedRows(composeAssignmentDisplay({ root, messages, pin: verified.pin }))
@@ -254,17 +271,21 @@ ${filter}${empty}<section>${tasks.map(summary).join('')}</section>`,
       title: 'Task card',
       body: `<h1 data-field="title">${esc(oneLine(root.text ?? ''))}</h1>${boardRows(root)}${note}${assignment}
 <p data-field="label-agreement">Blueprint label: ${esc(requested ?? 'none')} reported on the task</p>
-<p><a href="/card/${esc(id)}/thread" data-link="thread">Open the thread</a></p>${unavailable}`,
+${threadLink}${unavailable}`,
     })
   }
 
-  const thread = (root, messages) => {
-    const rows = messages.map((message) => {
-      const block = (message.blocks ?? []).find((one) => one?.schema === SCHEMA_NAME)
-      const data = block?.data
-      const body = data === undefined
-        ? `<p class="text" data-message-text>${esc(message.text ?? '')}</p>`
-        : `<dl data-block="${esc(`${block.schema}@${block.version}`)}">
+  const renderAssignmentBlock = (block) => {
+    if (block.version !== SCHEMA_VERSION) {
+      const id = `${block.schema}@${block.version ?? 'unknown'}`
+      return `<p class="note" data-block-unsupported="${esc(id)}">Unsupported assignment block (${esc(id)}).</p>`
+    }
+    const checked = validateAssignmentMetadata(block.data)
+    if (!checked.ok) {
+      return `<p class="note" data-block-invalid="${esc(checked.code)}">Invalid assignment block (${esc(checked.code)}).</p>`
+    }
+    const data = checked.value
+    return `<dl data-block="${esc(`${SCHEMA_NAME}@${SCHEMA_VERSION}`)}">
 <dt>agent (person)</dt><dd data-field="block-agent">${esc(data.agent)}</dd>
 <dt>Board actor (profile)</dt><dd data-field="block-actor">${esc(data.actor)}</dd>
 <dt>Blueprint</dt><dd data-field="block-blueprint">${esc(data.assignment.blueprint)}</dd>
@@ -273,13 +294,25 @@ ${filter}${empty}<section>${tasks.map(summary).join('')}</section>`,
 <dt>inference profile</dt><dd data-field="block-model-profile">${esc(data.model.profile)}</dd>
 <dt>model</dt><dd data-field="block-model">${esc(data.model.model)}</dd>
 </dl>`
+  }
+
+  const thread = (root, messages) => {
+    const cardId = safeCardId(root?.id)
+    const backLink = cardId === null
+      ? '<p data-unavailable="card">Card link unavailable: invalid task id.</p>'
+      : `<p><a href="/card/${esc(encodeURIComponent(cardId))}" data-link="card">Back to the card</a></p>`
+    const rows = messages.map((message) => {
+      const blocks = (message.blocks ?? []).filter((one) => one?.schema === SCHEMA_NAME)
+      const body = blocks.length === 0
+        ? `<p class="text" data-message-text>${esc(message.text ?? '')}</p>`
+        : blocks.map(renderAssignmentBlock).join('')
       return `<article data-message="${esc(message.id)}"><p class="meta">by <code>${esc(message.by?.principal ?? 'unknown')}</code></p>${body}</article>`
     })
     return page({
       ...base,
       title: 'Thread',
       body: `<h1>Thread: ${esc(oneLine(root.text ?? ''))}</h1>
-<p><a href="/card/${esc(root.id)}" data-link="card">Back to the card</a></p>
+${backLink}
 ${rows.join('')}${unavailable}`,
     })
   }
@@ -294,7 +327,13 @@ ${rows.join('')}${unavailable}`,
     }
     const at = new URL(request.url ?? '/', 'http://127.0.0.1')
     const parts = at.pathname.split('/').filter(Boolean)
-    if (parts.length === 0) return send(response, 200, listing(undefined, await taskList()))
+    if (parts.length === 0) {
+      const answer = await taskList()
+      if (answer.status !== 200) {
+        return send(response, errorStatus(answer.status), denied({ status: answer.status, code: answer.code, action: 'list read' }))
+      }
+      return send(response, 200, listing(undefined, answer))
+    }
     if (parts[0] === 'filter' && parts.length === 1) {
       const label = at.searchParams.get('label')
       if (label === null || !BLUEPRINT.test(label)) {
@@ -304,7 +343,11 @@ ${rows.join('')}${unavailable}`,
           body: '<h1>Unsupported filter</h1><p data-refused="filter">Only a Blueprint id filters this pilot view, and the value is not one.</p>',
         }))
       }
-      return send(response, 200, listing(label, await taskList(label)))
+      const answer = await taskList(label)
+      if (answer.status !== 200) {
+        return send(response, errorStatus(answer.status), denied({ status: answer.status, code: answer.code, action: 'filter read' }))
+      }
+      return send(response, 200, listing(label, answer))
     }
     if (parts[0] === 'card' && (parts.length === 2 || (parts.length === 3 && parts[2] === 'thread'))) {
       const id = parts[1]

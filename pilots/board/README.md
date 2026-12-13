@@ -22,7 +22,7 @@ cd pilots/board
 npm ci                 # the pilot's own lockfile for @vercel/board
 npm run pilot          # 57 checks, ~33 s (includes a real 30 s lease expiry)
 npm run assignment     # #98 metadata on a real Board: 88 checks, ~1 s, pilot install only
-npm run card           # #98 rendered card and filter in Chromium: 56 checks, ~2 s, pilot install + Chromium
+npm run card           # #98 rendered card and filter in Chromium: 64 checks, ~2 s, pilot install + Chromium
 npm run conformance    # both upstream kit runs, ~8 s
 npm run recovery       # opt-in #100 slice: 79 checks, ~2 s, no root install needed
 npm run filing         # opt-in #100 slice: 89 checks, ~2 s, no root install needed
@@ -657,7 +657,7 @@ route, and no process outlives the command.
 | Refusals | An off-catalog pin renders `pinned_revision_unavailable` with no revision, model or pin; a non-member or unknown id gets a denial page with no task text; an invalid filter is `400`; every non-GET is `405` and makes no Board request |
 | Credentials | Tokens stay in the viewer process; no page HTML, URL or rendered text carries one, and no private recipe marker is rendered |
 
-The run's 56 checks, all read from the rendered DOM except where a Board read is named:
+The run's 64 checks, all read from the rendered DOM except where a Board read is named:
 
 | Scope | Observed |
 | --- | --- |
@@ -670,11 +670,12 @@ The run's 56 checks, all read from the rendered DOM except where a Board read is
 | Contributor | The thread renders the root, the assignment block author and the reply; it shows reported values, not a resolved pin |
 | Hostile content | A member's `<script>` text and a trace-shaped URL are rendered escaped, with no script or frame in the page and no new anchor |
 | Freshness | A member relabels the task through the Board; the same viewer port follows the label on the next load, the owner card reports `differ (requested review, resolved impl)` with the pin unchanged, and restoring the label restores the filter |
-| Refusal | A pin from another catalog is refused and no resolved row is rendered |
-| Denial | The non-member's list and filter are empty; the card URL is a denial page with the Board's `message_not_found` and no task text or assignment |
-| Forgery | `/card/9999`, a traversal-shaped id and a filter carrying private text all fail closed; the private text is not echoed |
+| Blocks | An unsupported `manolo.assignment@2` block, an invalid `manolo.assignment@1` block (passing Board schema but failing `validateAssignmentMetadata`), and a multi-block message all return HTTP `200` on `/card/:id/thread` with fail-closed notes (`data-block-unsupported`, `data-block-invalid`) and never render unvalidated fields |
+| Refusal | A pin from another catalog is refused in the rendered card (`pinned_revision_unavailable`) and no resolved row is rendered |
+| Denial | The non-member's list and filter are empty; the card URL is a denial page with the Board's `message_not_found` and no task text or assignment; unauthorized (`401`), forbidden (`403`) and unreachable (`503`) list/filter reads return non-200 HTTP statuses with fail-closed bodies |
+| Forgery | `/card/9999`, a traversal-shaped id and a filter carrying private text all fail closed; the private text is not echoed; an unexpected Board task id produces no `/card/<id>` href |
 | Write | `POST`, `PUT`, `PATCH` and `DELETE` are all `405` and the thread's reply count is unchanged |
-| Privacy | 18 page loads carried no token or private marker; every browser request was a loopback viewer `GET`; the viewer imports `node:http` and the pure metadata module only |
+| Privacy | 20 page loads carried no token or private marker; every browser request was a loopback viewer `GET`; the viewer imports `node:http` and the pure metadata module only |
 | Revocation | Grace reads the card, then the operator revokes her grant: the same port is denied on the next load and the filter is empty, with no cached metadata |
 
 Why the upstream inspector is not the card: at the pinned `0.75.0`,
@@ -852,7 +853,7 @@ backend or a new protocol.
 | `assignment-metadata.mjs` | The #98 report: the closed v1 block and label, the fixture pin and the catalog/identity verification, and the trusted-versus-reported display |
 | `assignment.mjs` | The 88-check #98 run: real Board publishes, filters, denials, forgeries, two-worker refusals and the no-admission scan, with `--json` and `--keep` |
 | `card-viewer.mjs` | The #98 rendered view: one read-only loopback page per principal, a fresh Board read per load, the card/thread/filter and the refusal pages |
-| `card-browser.mjs` | The 56-check rendered run: real Chromium over three viewers, a hostile reply, relabel freshness, a refused pin, denial, forgery, write refusal and revocation, with `--json` and `--keep` |
+| `card-browser.mjs` | The 64-check rendered run: real Chromium over three viewers, a hostile reply, relabel freshness, unsupported/invalid assignment blocks, a refused pin, denial, forgery, write refusal and revocation, with `--json` and `--keep` |
 | `plan-pilot.mjs` | The opt-in Slice D (#95/#97) run plus #99 capacity admission: pure plan validation/compilation, batch idempotency, `#97` 5-implementation benchmark (`maxRunningTasks: 2`, 0 supervisory turns), a 6-entry plan admitted under racing connections and a cold reopen, outcome gates, and fail-closed bindings, with `--json`, `--keep` and `--evidence PATH` |
 | `plan-evidence.mjs` | The snapshot's closed-shape renderer and exclusive read-only writer: bounded Markdown, validated values, refusal codes, and `writePlanEvidence()` |
 | `board-fairness.mjs` | The #99 slice's decision procedure: the qualified keys, the durable rotation cursor and filings, and the capacity-first `createFairRotator().step()` |
