@@ -80,6 +80,7 @@ const CHOICES_BY_REASON = Object.freeze({
   'outcome-ambiguous': ['inspect-board-outcome', 'keep-ledger-outcome'],
   'outcome-unattributed': ['inspect-board-outcome', 'keep-ledger-outcome'],
   'outcome-epoch-mismatch': ['inspect-board-outcome', 'keep-ledger-outcome'],
+  'outcome-predates-settlement': ['inspect-board-outcome', 'keep-ledger-outcome'],
   'claim-lost': ['reclaim-board-task', 'inspect-board-outcome', 'keep-ledger-outcome'],
   'ledger-outcome-missing': ['inspect-board-outcome', 'keep-ledger-outcome'],
   'ledger-not-terminal': ['retry-reconcile', 'keep-ledger-outcome'],
@@ -109,6 +110,7 @@ const NOTES = {
   'outcome-ambiguous': () => 'the Board records multiple conflicting terminal events for this task; this operation claims no single effect',
   'outcome-unattributed': () => 'the Board task is terminal, but no readable completion or cancellation event attributes it to this reconciler',
   'outcome-epoch-mismatch': ({ epoch }) => `the Board task is at epoch ${epoch}, not the Board epoch this receipt binds; nothing was written`,
+  'outcome-predates-settlement': () => 'the only matching Board terminal event predates this outcome receipt, so it cannot settle this operation',
   'claim-lost': ({ epoch }) => `the Board claim at epoch ${epoch} was lost or expired before publication; nothing was published and a new claim is needed`,
   'publish-in-flight': () => 'another reconcile holds this receipt publication reservation; this call sent nothing',
   'outcome-publish-unknown': () => 'the outcome publication ended without a usable acknowledgement, so an effect may already be committed; the next reconcile reads the Board first',
@@ -973,31 +975,27 @@ function finishEvidence(task, events, record) {
     .filter((event) => event?.type === 'task.completed' && String(event?.payload?.id) === String(record.boardTaskId))
   if (all.length === 0) return { ok: false, reason: 'outcome-unattributed' }
 
-  const atBoundEpoch = all.filter((event) => Number(event?.payload?.epoch ?? event?.message?.task?.epoch) === record.boardEpoch)
+  const prepared = Date.parse(record.createdAt)
+  const postPrepare = all.filter((event) => {
+    const at = Date.parse(event?.createdAt)
+    return Number.isFinite(at) && Number.isFinite(prepared) && at >= prepared
+  })
+  if (postPrepare.length === 0) {
+    return { ok: false, reason: 'outcome-predates-settlement', epoch: record.boardEpoch }
+  }
+
+  const atBoundEpoch = postPrepare.filter((event) => Number(event?.payload?.epoch ?? event?.message?.task?.epoch) === record.boardEpoch)
   if (atBoundEpoch.length > 1) return { ok: false, reason: 'outcome-ambiguous' }
   if (atBoundEpoch.length === 1) {
     const event = atBoundEpoch[0]
     if (event.payload?.by?.actor !== record.reconciler) return { ok: false, reason: 'outcome-foreign', epoch: record.boardEpoch }
     if (event.payload?.result !== expectedResult) return { ok: false, reason: 'outcome-foreign', epoch: record.boardEpoch }
-    const at = Date.parse(event.createdAt)
-    const prepared = Date.parse(record.createdAt)
-    if (!Number.isFinite(at) || !Number.isFinite(prepared) || at < prepared) {
-      return { ok: false, reason: 'outcome-foreign', epoch: record.boardEpoch }
-    }
     return { ok: true }
   }
 
-  const prepared = Date.parse(record.createdAt)
-  const recent = all.filter((event) => {
-    const at = Date.parse(event?.createdAt)
-    return Number.isFinite(at) && Number.isFinite(prepared) && at >= prepared
-  })
-  if (recent.length > 1) return { ok: false, reason: 'outcome-ambiguous' }
-  if (recent.length === 1) {
-    const epoch = Number(recent[0]?.payload?.epoch ?? recent[0]?.message?.task?.epoch) || 0
-    return { ok: false, reason: 'outcome-epoch-mismatch', epoch }
-  }
-  return { ok: false, reason: 'outcome-foreign', epoch: record.boardEpoch }
+  if (postPrepare.length > 1) return { ok: false, reason: 'outcome-ambiguous' }
+  const epoch = Number(postPrepare[0]?.payload?.epoch ?? postPrepare[0]?.message?.task?.epoch) || 0
+  return { ok: false, reason: 'outcome-epoch-mismatch', epoch: isEpoch(epoch) ? epoch : record.boardEpoch }
 }
 
 function cancelEvidence(task, events, record) {
@@ -1011,22 +1009,40 @@ function cancelEvidence(task, events, record) {
     return { ok: false, reason: 'outcome-foreign', epoch: record.boardEpoch }
   }
   const taskEpoch = Number(task.epoch) || 0
+  if (taskEpoch !== record.boardEpoch) {
+    return { ok: false, reason: 'outcome-epoch-mismatch', epoch: isEpoch(taskEpoch) ? taskEpoch : record.boardEpoch }
+  }
   if (task.reason !== expectedReason) {
-    return { ok: false, reason: 'outcome-foreign', epoch: isEpoch(taskEpoch) ? taskEpoch : record.boardEpoch }
+    return { ok: false, reason: 'outcome-foreign', epoch: taskEpoch }
   }
   const all = (Array.isArray(events) ? events : [])
     .filter((event) => event?.type === 'task.canceled' && String(event?.payload?.id) === String(record.boardTaskId))
   if (all.length === 0) return { ok: false, reason: 'outcome-unattributed' }
-  if (all.length > 1) return { ok: false, reason: 'outcome-ambiguous' }
-  const event = all[0]
-  if (event.payload?.by?.actor !== record.reconciler) return { ok: false, reason: 'outcome-foreign', epoch: isEpoch(taskEpoch) ? taskEpoch : record.boardEpoch }
-  if (event.payload?.reason !== expectedReason) return { ok: false, reason: 'outcome-foreign', epoch: isEpoch(taskEpoch) ? taskEpoch : record.boardEpoch }
-  const at = Date.parse(event.createdAt)
+
   const prepared = Date.parse(record.createdAt)
-  if (!Number.isFinite(at) || !Number.isFinite(prepared) || at < prepared) {
-    return { ok: false, reason: 'outcome-foreign', epoch: isEpoch(taskEpoch) ? taskEpoch : record.boardEpoch }
+  const postPrepare = all.filter((event) => {
+    const at = Date.parse(event?.createdAt)
+    return Number.isFinite(at) && Number.isFinite(prepared) && at >= prepared
+  })
+  if (postPrepare.length === 0) {
+    return { ok: false, reason: 'outcome-predates-settlement', epoch: taskEpoch }
   }
-  return { ok: true }
+
+  const atBoundEpoch = postPrepare.filter((event) => {
+    const eventEpoch = event?.message?.task?.epoch
+    return eventEpoch === undefined || Number(eventEpoch) === record.boardEpoch
+  })
+  if (atBoundEpoch.length > 1) return { ok: false, reason: 'outcome-ambiguous' }
+  if (atBoundEpoch.length === 1) {
+    const event = atBoundEpoch[0]
+    if (event.payload?.by?.actor !== record.reconciler) return { ok: false, reason: 'outcome-foreign', epoch: taskEpoch }
+    if (event.payload?.reason !== expectedReason) return { ok: false, reason: 'outcome-foreign', epoch: taskEpoch }
+    return { ok: true }
+  }
+
+  if (postPrepare.length > 1) return { ok: false, reason: 'outcome-ambiguous' }
+  const eventEpoch = Number(postPrepare[0]?.message?.task?.epoch) || 0
+  return { ok: false, reason: 'outcome-epoch-mismatch', epoch: isEpoch(eventEpoch) ? eventEpoch : taskEpoch }
 }
 
 /**
@@ -1116,14 +1132,14 @@ export async function reconcileOutcome(store, operationId, {
     if (curAfterLedger.state === 'publishing' && store.inFlight(operationId)) {
       return out(operationId, 'publishing', 'publish-in-flight', curAfterLedger, { abortPending })
     }
-    store.settle(operationId, undefined, {
+    const settled = store.settle(operationId, undefined, {
       state: 'superseded',
       reason: 'outcome-conflict',
       attemptKind: 'reconcile',
       attemptOutcome: 'rejected',
       now,
     })
-    return out(operationId, 'superseded', 'outcome-conflict', curAfterLedger, { statusCode: 409, abortPending })
+    return out(operationId, 'superseded', 'outcome-conflict', settled, { statusCode: 409, abortPending })
   }
   if (!outcomeMatches(curAfterLedger, ledger)) {
     return out(operationId, curAfterLedger.state, 'ledger-commitment-mismatch', curAfterLedger, { abortPending })
@@ -1155,7 +1171,7 @@ export async function reconcileOutcome(store, operationId, {
     const conflictingBoard = (current.outcomeKind === 'finish' && task.state !== 'completed')
       || (current.outcomeKind === 'cancel' && task.state !== 'canceled')
     if (conflictingBoard) {
-      store.settle(operationId, undefined, {
+      const settled = store.settle(operationId, undefined, {
         state: 'unresolved',
         reason: 'outcome-conflict-on-board',
         epoch: observedEpoch,
@@ -1163,7 +1179,7 @@ export async function reconcileOutcome(store, operationId, {
         attemptOutcome: 'rejected',
         now,
       })
-      return out(operationId, 'unresolved', 'outcome-conflict-on-board', current, {
+      return out(operationId, 'unresolved', 'outcome-conflict-on-board', settled, {
         epoch: observedEpoch,
         boardEpoch: observedEpoch,
         statusCode: 409,
@@ -1197,15 +1213,15 @@ export async function reconcileOutcome(store, operationId, {
       : cancelEvidence(task, events, latest)
     if (!proof.ok) {
       const effectiveEpoch = isEpoch(proof.epoch) ? proof.epoch : observedEpoch
-      store.settle(operationId, undefined, { state: 'unresolved', reason: proof.reason, epoch: effectiveEpoch, now })
-      return out(operationId, 'unresolved', proof.reason, latest, {
+      const settled = store.settle(operationId, undefined, { state: 'unresolved', reason: proof.reason, epoch: effectiveEpoch, now })
+      return out(operationId, 'unresolved', proof.reason, settled, {
         epoch: effectiveEpoch,
         boardEpoch: effectiveEpoch,
         abortPending,
       })
     }
-    store.settle(operationId, undefined, { state: 'published', reason: 'proved-by-read', now })
-    return out(operationId, 'published', 'proved-by-read', latest, { abortPending })
+    const settled = store.settle(operationId, undefined, { state: 'published', reason: 'proved-by-read', now })
+    return out(operationId, 'published', 'proved-by-read', settled, { abortPending })
   }
 
   // Board task is still open: verify claim/epoch preconditions before reserving publication.
@@ -1218,16 +1234,16 @@ export async function reconcileOutcome(store, operationId, {
       && Number.isFinite(claimUntil)
       && claimUntil > now
     if (!validClaim) {
-      store.settle(operationId, undefined, { state: 'unresolved', reason: 'claim-lost', epoch: observedEpoch, now })
-      return out(operationId, 'unresolved', 'claim-lost', current, {
+      const settled = store.settle(operationId, undefined, { state: 'unresolved', reason: 'claim-lost', epoch: observedEpoch, now })
+      return out(operationId, 'unresolved', 'claim-lost', settled, {
         epoch: observedEpoch,
         boardEpoch: observedEpoch,
         abortPending,
       })
     }
   } else if (Number(task.epoch) !== current.boardEpoch) {
-    store.settle(operationId, undefined, { state: 'unresolved', reason: 'outcome-epoch-mismatch', epoch: observedEpoch, now })
-    return out(operationId, 'unresolved', 'outcome-epoch-mismatch', current, {
+    const settled = store.settle(operationId, undefined, { state: 'unresolved', reason: 'outcome-epoch-mismatch', epoch: observedEpoch, now })
+    return out(operationId, 'unresolved', 'outcome-epoch-mismatch', settled, {
       epoch: observedEpoch,
       boardEpoch: observedEpoch,
       abortPending,
@@ -1245,22 +1261,23 @@ export async function reconcileOutcome(store, operationId, {
     if (raced.done) return raced.result
     return out(operationId, raced.latest.state, 'publish-in-flight', raced.latest, { abortPending })
   }
+  const claimedRecord = store.read(operationId) ?? current
 
-  const payload = current.outcomeKind === 'finish'
-    ? { resultText: publishedTextFor(current.operationId, current.commitSha, current.baseSha) }
+  const payload = claimedRecord.outcomeKind === 'finish'
+    ? { resultText: publishedTextFor(claimedRecord.operationId, claimedRecord.commitSha, claimedRecord.baseSha) }
     : {
-        cancelReason: cancelReasonFor(current.operationId, {
-          commitSha: current.commitSha,
-          externalEffectCommitted: current.externalEffectCommitted,
+        cancelReason: cancelReasonFor(claimedRecord.operationId, {
+          commitSha: claimedRecord.commitSha,
+          externalEffectCommitted: claimedRecord.externalEffectCommitted,
         }),
       }
 
   let answer
   try {
-    answer = await publishOutcome?.(current, payload)
+    answer = await publishOutcome?.(claimedRecord, payload)
   } catch {
-    store.settle(operationId, token, { state: 'unresolved', reason: 'outcome-publish-unknown', now })
-    return out(operationId, 'unresolved', 'outcome-publish-unknown', current, { posted: 1, abortPending })
+    const settled = store.settle(operationId, token, { state: 'unresolved', reason: 'outcome-publish-unknown', now })
+    return out(operationId, 'unresolved', 'outcome-publish-unknown', settled, { posted: 1, abortPending })
   }
 
   if (!answer || answer.status >= 400) {
@@ -1270,8 +1287,8 @@ export async function reconcileOutcome(store, operationId, {
       : answer?.status === 409 && code === 'task_finished'
         ? 'outcome-conflict-on-board'
         : 'board-refused'
-    store.settle(operationId, token, { state: 'unresolved', reason, epoch: current.boardEpoch, now })
-    return out(operationId, 'unresolved', reason, current, {
+    const settled = store.settle(operationId, token, { state: 'unresolved', reason, epoch: claimedRecord.boardEpoch, now })
+    return out(operationId, 'unresolved', reason, settled, {
       posted: 1,
       abortPending,
       ...(reason === 'outcome-conflict-on-board' ? { statusCode: 409 } : {}),
@@ -1281,23 +1298,23 @@ export async function reconcileOutcome(store, operationId, {
   let after
   let events
   try {
-    after = await readTask?.(current.boardTaskId)
+    after = await readTask?.(claimedRecord.boardTaskId)
     events = await readEvents?.()
   } catch {
-    store.settle(operationId, token, { state: 'unresolved', reason: 'accepted-unverified', now })
-    return out(operationId, 'unresolved', 'accepted-unverified', current, { posted: 1, abortPending })
+    const settled = store.settle(operationId, token, { state: 'unresolved', reason: 'accepted-unverified', now })
+    return out(operationId, 'unresolved', 'accepted-unverified', settled, { posted: 1, abortPending })
   }
 
-  const expectedState = current.outcomeKind === 'finish' ? 'completed' : 'canceled'
-  const proof = after && after.state === expectedState && String(after.id) === String(current.boardTaskId)
-    ? (current.outcomeKind === 'finish' ? finishEvidence(after, events, current) : cancelEvidence(after, events, current))
+  const expectedState = claimedRecord.outcomeKind === 'finish' ? 'completed' : 'canceled'
+  const proof = after && after.state === expectedState && String(after.id) === String(claimedRecord.boardTaskId)
+    ? (claimedRecord.outcomeKind === 'finish' ? finishEvidence(after, events, claimedRecord) : cancelEvidence(after, events, claimedRecord))
     : { ok: false, reason: 'accepted-unverified' }
 
   if (!proof.ok) {
     const reason = proof.reason ?? 'accepted-unverified'
-    const effectiveEpoch = isEpoch(proof.epoch) ? proof.epoch : current.boardEpoch
-    store.settle(operationId, token, { state: 'unresolved', reason, epoch: effectiveEpoch, now })
-    return out(operationId, 'unresolved', reason, current, {
+    const effectiveEpoch = isEpoch(proof.epoch) ? proof.epoch : claimedRecord.boardEpoch
+    const settled = store.settle(operationId, token, { state: 'unresolved', reason, epoch: effectiveEpoch, now })
+    return out(operationId, 'unresolved', reason, settled, {
       epoch: effectiveEpoch,
       boardEpoch: effectiveEpoch,
       posted: 1,
@@ -1305,6 +1322,6 @@ export async function reconcileOutcome(store, operationId, {
     })
   }
 
-  store.settle(operationId, token, { state: 'published', reason: 'proved-by-write', now })
-  return out(operationId, 'published', 'proved-by-write', current, { posted: 1, abortPending })
+  const settled = store.settle(operationId, token, { state: 'published', reason: 'proved-by-write', now })
+  return out(operationId, 'published', 'proved-by-write', settled, { posted: 1, abortPending })
 }

@@ -594,3 +594,204 @@ test('multi-handle close() isolation and concurrent Promise.all prepare/reconcil
     assert.equal(attempts.length, 2)
   }
 })
+
+test('cancelEvidence rejects task.epoch and event.message.task.epoch mismatches with outcome-epoch-mismatch', async (t) => {
+  // 1. task.epoch !== record.boardEpoch
+  {
+    const { receipts, operationId } = await makeStore(t, {
+      outcomeKind: 'cancel',
+      externalEffectCommitted: false,
+      commitSha: null,
+      baseSha: null,
+      boardEpoch: 1,
+    })
+    const res = await reconcileOutcome(receipts, operationId, {
+      board: BOARD,
+      readTask: async () => openBoardTask({
+        state: 'canceled',
+        epoch: 3,
+        reason: cancelReasonFor(operationId, { externalEffectCommitted: false }),
+      }),
+      readEvents: async () => [canceledEvent(operationId, { message: { task: { epoch: 3 } } })],
+      readLedgerOutcome: async () => ledgerOutcome({
+        outcomeKind: 'cancel',
+        status: 'cancelled',
+        commitSha: null,
+        baseSha: null,
+        externalEffectCommitted: false,
+        boardEpoch: 1,
+      }),
+      publishOutcome: async () => { throw new Error('must not publish on epoch mismatch') },
+    })
+    assert.equal(res.state, 'unresolved')
+    assert.equal(res.reason, 'outcome-epoch-mismatch')
+    assert.equal(res.posted, 0)
+    assert.equal(res.operatorChoices[0].boardEpoch, 3)
+    assert.deepEqual(receipts.read(operationId).operatorChoices, res.operatorChoices)
+  }
+
+  // 2. task.epoch matches, but event.message.task.epoch disagrees
+  {
+    const { receipts, operationId } = await makeStore(t, {
+      outcomeKind: 'cancel',
+      externalEffectCommitted: false,
+      commitSha: null,
+      baseSha: null,
+      boardEpoch: 1,
+    })
+    const res = await reconcileOutcome(receipts, operationId, {
+      board: BOARD,
+      readTask: async () => openBoardTask({
+        state: 'canceled',
+        epoch: 1,
+        reason: cancelReasonFor(operationId, { externalEffectCommitted: false }),
+      }),
+      readEvents: async () => [canceledEvent(operationId, { message: { task: { epoch: 4 } } })],
+      readLedgerOutcome: async () => ledgerOutcome({
+        outcomeKind: 'cancel',
+        status: 'cancelled',
+        commitSha: null,
+        baseSha: null,
+        externalEffectCommitted: false,
+        boardEpoch: 1,
+      }),
+      publishOutcome: async () => { throw new Error('must not publish') },
+    })
+    assert.equal(res.state, 'unresolved')
+    assert.equal(res.reason, 'outcome-epoch-mismatch')
+    assert.equal(res.operatorChoices[0].boardEpoch, 4)
+    assert.deepEqual(receipts.read(operationId).operatorChoices, res.operatorChoices)
+  }
+})
+
+test('prior-cycle events (at < prepared) are ignored without false outcome-ambiguous, while predate-only fails closed', async (t) => {
+  // 1. Finish: prior-cycle completed event (at=1000) + post-prepare completed event (at=6000) -> proved-by-read
+  {
+    const { receipts, operationId } = await makeStore(t, { now: 5000 })
+    const res = await reconcileOutcome(receipts, operationId, {
+      board: BOARD,
+      readTask: async () => openBoardTask({
+        state: 'completed',
+        epoch: 1,
+        result: publishedTextFor(operationId, COMMIT_SHA, BASE_SHA),
+      }),
+      readEvents: async () => [
+        completedEvent(operationId, { createdAt: new Date(1000).toISOString() }),
+        completedEvent(operationId, { createdAt: new Date(6000).toISOString() }),
+      ],
+      readLedgerOutcome: async () => ledgerOutcome(),
+      publishOutcome: async () => { throw new Error('must recover by read') },
+      now: 7000,
+    })
+    assert.equal(res.state, 'published')
+    assert.equal(res.reason, 'proved-by-read')
+    assert.equal(res.posted, 0)
+  }
+
+  // 2. Cancel: prior-cycle canceled event (at=1000) + post-prepare canceled event (at=6000) -> proved-by-read
+  {
+    const { receipts, operationId } = await makeStore(t, {
+      outcomeKind: 'cancel',
+      externalEffectCommitted: false,
+      commitSha: null,
+      baseSha: null,
+      now: 5000,
+    })
+    const res = await reconcileOutcome(receipts, operationId, {
+      board: BOARD,
+      readTask: async () => openBoardTask({
+        state: 'canceled',
+        epoch: 1,
+        reason: cancelReasonFor(operationId, { externalEffectCommitted: false }),
+      }),
+      readEvents: async () => [
+        canceledEvent(operationId, { createdAt: new Date(1000).toISOString() }),
+        canceledEvent(operationId, { createdAt: new Date(6000).toISOString() }),
+      ],
+      readLedgerOutcome: async () => ledgerOutcome({
+        outcomeKind: 'cancel',
+        status: 'cancelled',
+        commitSha: null,
+        baseSha: null,
+        externalEffectCommitted: false,
+      }),
+      publishOutcome: async () => { throw new Error('must recover by read') },
+      now: 7000,
+    })
+    assert.equal(res.state, 'published')
+    assert.equal(res.reason, 'proved-by-read')
+    assert.equal(res.posted, 0)
+  }
+
+  // 3. Only predating event -> fails closed with outcome-predates-settlement; two post-prepare events -> outcome-ambiguous
+  {
+    const { receipts, operationId } = await makeStore(t, { now: 5000 })
+    const predates = await reconcileOutcome(receipts, operationId, {
+      board: BOARD,
+      readTask: async () => openBoardTask({
+        state: 'completed',
+        epoch: 1,
+        result: publishedTextFor(operationId, COMMIT_SHA, BASE_SHA),
+      }),
+      readEvents: async () => [completedEvent(operationId, { createdAt: new Date(1000).toISOString() })],
+      readLedgerOutcome: async () => ledgerOutcome(),
+      publishOutcome: async () => { throw new Error('must not publish') },
+      now: 7000,
+    })
+    assert.equal(predates.state, 'unresolved')
+    assert.equal(predates.reason, 'outcome-predates-settlement')
+
+    const ambig = await reconcileOutcome(receipts, operationId, {
+      board: BOARD,
+      readTask: async () => openBoardTask({
+        state: 'completed',
+        epoch: 1,
+        result: publishedTextFor(operationId, COMMIT_SHA, BASE_SHA),
+      }),
+      readEvents: async () => [
+        completedEvent(operationId, { createdAt: new Date(6000).toISOString() }),
+        completedEvent(operationId, { createdAt: new Date(6500).toISOString() }),
+      ],
+      readLedgerOutcome: async () => ledgerOutcome(),
+      publishOutcome: async () => { throw new Error('must not publish') },
+      now: 7000,
+    })
+    assert.equal(ambig.state, 'unresolved')
+    assert.equal(ambig.reason, 'outcome-ambiguous')
+  }
+})
+
+test('retry failure after prior observedBoardEpoch mismatch keeps reconcileOutcome().operatorChoices identical to store.read().operatorChoices', async (t) => {
+  const { receipts, file, operationId } = await makeStore(t, { boardEpoch: 1 })
+
+  // Step 1: First reconcile observes epoch 5 -> claim-lost, observedBoardEpoch = 5
+  const first = await reconcileOutcome(receipts, operationId, {
+    board: BOARD,
+    readTask: async () => openBoardTask({ state: 'claimed', epoch: 5 }),
+    readEvents: async () => [],
+    readLedgerOutcome: async () => ledgerOutcome({ boardEpoch: 1 }),
+    publishOutcome: async () => { throw new Error('must not publish on claim-lost') },
+  })
+  assert.equal(first.reason, 'claim-lost')
+  assert.equal(first.operatorChoices[0].boardEpoch, 5)
+  assert.deepEqual(receipts.read(operationId).operatorChoices, first.operatorChoices)
+
+  // Step 2: Retry sees valid claim at epoch 1, reserves, and publishOutcome throws (outcome-publish-unknown)
+  // Both reconcileOutcome() and store.read() MUST agree on boardEpoch: 1 (not stale observedBoardEpoch: 5!).
+  const second = await reconcileOutcome(receipts, operationId, {
+    board: BOARD,
+    readTask: async () => openBoardTask({ state: 'claimed', epoch: 1 }),
+    readEvents: async () => [],
+    readLedgerOutcome: async () => ledgerOutcome({ boardEpoch: 1 }),
+    publishOutcome: async () => { throw new Error('network lost') },
+  })
+  assert.equal(second.state, 'unresolved')
+  assert.equal(second.reason, 'outcome-publish-unknown')
+  assert.equal(second.operatorChoices[0].boardEpoch, 1)
+  assert.deepEqual(receipts.read(operationId).operatorChoices, second.operatorChoices)
+
+  receipts.close()
+  const reopened = openCancelFinishReceipts(file)
+  t.after(() => reopened.close())
+  assert.deepEqual(reopened.read(operationId).operatorChoices, second.operatorChoices)
+})
