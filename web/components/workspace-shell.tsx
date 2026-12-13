@@ -761,7 +761,7 @@ export function WorkspaceShell() {
           return <section key={key} id={`${panelKey}-panel`} role="tabpanel"
             aria-labelledby={`${panelKey}-tab`} tabIndex={panelShown ? 0 : -1} hidden={!panelShown}
             className={key === "tasks" || key === "inbox" ? "workspace-panel workspace-panel-own-header" : "workspace-panel"}>
-            {key === "chat" ? <Chat refreshToken={chatRefresh} onOpenTask={openTask} sessionsByTurn={sessionsByTurn}
+            {key === "chat" ? <Chat refreshToken={chatRefresh} visible={panelShown} onOpenTask={openTask} sessionsByTurn={sessionsByTurn}
               onOpenSession={openChatSession} onRefreshSessionsForTurn={refreshSessionsForTurn} /> : panelShown || panelLoaded ? <>
               {key !== "tasks" && key !== "inbox" && <header className="workspace-toolbar"><h1>{label}</h1></header>}
               <div className="workspace-view" data-view={panelKey}>

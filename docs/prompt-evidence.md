@@ -19,6 +19,8 @@ per-layer budget report ([prompt budget](../src/prompt-budget.mjs)), [host repla
 | Behaviour tests over a real Harness and synthetic providers | [`test/prompt-evidence.test.mjs`](../test/prompt-evidence.test.mjs) |
 | The fail-closed hand-off, driven with a synthetic hook API, transport and provider entry | [`test/prompt-evidence.test.mjs`](../test/prompt-evidence.test.mjs) |
 | The authorized, redacted execution view: matching, layers, diffs, pins, attempt readings and the budget allowlist | [`src/prompt-evidence-view.mjs`](../src/prompt-evidence-view.mjs) |
+| The Chat turn's on-demand Evidence disclosure, its fail-closed states and the parsed reading | [`web/features/chat/turn-evidence.tsx`](../web/features/chat/turn-evidence.tsx), [`web/features/chat/evidence.ts`](../web/features/chat/evidence.ts) |
+| The disclosure over the built export: no read before the open, the row's own turn ID, refusal and revocation, desktop and phone | [`test/turn-evidence-browser.test.mjs`](../test/turn-evidence-browser.test.mjs) |
 | The view over a real worker: bearer auth, owner isolation, legacy, and a real Task and Conversation turn | [`test/prompt-evidence-view.test.mjs`](../test/prompt-evidence-view.test.mjs) |
 
 The bounds are named in the [limit inventory](../scripts/limit-inventory.data.mjs) as classified limits: eight
@@ -160,6 +162,25 @@ detail (`GET /v1/tasks/:id?details=1`, and the Task detail itself) and a Convers
 (`GET /api/turns/:id?evidence=1` → `GET /v1/turns/:id?evidence=1`). Ordinary polls omit it. There is no second transcript store and no separate route, and the authorization is the existing
 one: the relay asserts the owner, the worker derives that owner's scope, and the evidence is read through
 [`src/prompt-evidence-view.mjs`](../src/prompt-evidence-view.mjs) only after the Task or turn was authorized.
+
+Two surfaces read it today. The Task detail's Execution pane renders it from the detail it already has. In Chat, a
+finished Conversation turn carries a closed **Evidence** disclosure
+([`web/features/chat/turn-evidence.tsx`](../web/features/chat/turn-evidence.tsx)) that makes this one read only when the
+owner opens it, for the exact turn ID the row holds - never an ID inferred from a neighbouring message, and never a poll.
+The facts are the same ones the Task detail draws, because it is the same parser and the same body component; closing the
+disclosure drops the reading and reopening asks again, so a revoked session or a refused read shows its reason instead of
+a stale pane.
+
+Two gates decide whether that disclosure exists and what it may keep, because a disclosure that outlives either fact is a
+private reading nobody stands behind:
+
+- **A confirmed, settled turn, and nothing else.** The turn must have settled, and the relay must have answered for it -
+an admission, a history row or a poll, not a row this screen settled by itself. The `failed` row a status-check 404 leaves
+is a turn the relay has no record of; it offers no disclosure, because the only answer such a read could get is a refusal.
+- **Hidden means dropped, not kept.** The shell retains a visited panel behind another tab and the document itself can be
+switched away from, so the disclosure is told which panel is on screen (`visible`, the same prop the Tasks and Inbox panels
+take) and asks the browser whether the document is visible. Hiding either one closes it, aborts a read in flight and discards
+the reading; showing it again reads nothing until the owner opens it, and that open is a new authorized answer.
 
 The projection is strict about *which* requests it shows. A link is included only when the run it was prepared in carried a
 placed submission this execution names — for a Task, the submissions proven to belong to the execution the ledger is

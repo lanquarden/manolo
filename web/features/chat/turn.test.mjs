@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { foldActivity } from '../activity/model.ts';
-import { applyReply, mergeHistory, replyPatch } from './turn.ts';
+import { applyPatch, applyReply, evidenceOffered, mergeHistory, replyPatch } from './turn.ts';
 
 const read = {
   name: 'read',
@@ -149,4 +149,65 @@ test('a reply that settles the turn clears the retained round, so the fold canno
   assert.equal(patch.priorTools, undefined);
   assert.deepEqual(line(polled).rows.map((row) => row.label), ['read']);
   assert.equal(line(polled).settled, true);
+});
+
+// A row may offer the turn's own evidence only when the relay has answered for that turn and it has settled. Both halves
+// matter, and both were wrong at once: `TurnView` offered the disclosure on every non-pending row, so a local row the page
+// itself had settled - the `failed` row a status-check 404 leaves - drew an Evidence control over a turn the relay has no
+// record of, and opening it read `/api/turns/<local id>?evidence=1` for an answer that could only be a refusal.
+const local = (patch = {}) => ({ id: 'local-1a2b', text: 'Send this once', status: 'pending', activity: 'queued', ...patch });
+
+test('an unconfirmed turn offers no evidence, however this screen settled it', () => {
+  const unconfirmed = local();
+  assert.equal(evidenceOffered(unconfirmed), false, 'a local row the relay never answered for has no disclosure');
+
+  // The status-check 404's own patch: the relay holds no such turn, and this screen settles the row so the composer reopens.
+  const notFound = applyPatch([unconfirmed], 'local-1a2b', {
+    status: 'failed',
+    activity: undefined,
+    live: undefined,
+    note: 'Manolo has no record of that turn.',
+  })[0];
+  assert.equal(notFound.status, 'failed');
+  assert.equal(evidenceOffered(notFound), false, 'a locally settled row must not ask the relay for evidence');
+
+  // A submit the sign-in interrupted keeps its own uncertainty note and stays pending; nothing to read on it either way.
+  const expired = applyPatch([unconfirmed], 'local-1a2b', { note: 'The sign-in expired before Manolo confirmed this message.' })[0];
+  assert.equal(evidenceOffered(expired), false);
+
+  // A previously confirmed pending turn settled by a 404 check drops its relay confirmation too, so it offers no evidence.
+  const [confirmedPending] = applyReply([local()], 'local-1a2b', { status: 'pending', activity: 'running' });
+  assert.equal(confirmedPending.relayConfirmed, true);
+  const [evictedPending] = applyPatch([confirmedPending], 'local-1a2b', {
+    status: 'failed',
+    relayConfirmed: undefined,
+    activity: undefined,
+    live: undefined,
+    note: 'Manolo has no record of that turn.',
+  });
+  assert.equal(evictedPending.status, 'failed');
+  assert.equal(evidenceOffered(evictedPending), false);
+});
+
+test('a confirmed, settled turn offers evidence, from whichever read confirmed it', () => {
+  // A history snapshot: the relay's own projection of a finished turn.
+  const [fromHistoryRow] = mergeHistory([], [{
+    id: 'turn-two', text: 'Summarise the build notes', createdAt: '2026-01-01T08:00:00.000Z', status: 'done', reply: 'Three bullets.',
+  }]);
+  assert.equal(fromHistoryRow.relayConfirmed, true);
+  assert.equal(evidenceOffered(fromHistoryRow), true);
+
+  // The POST's own answer settles the turn before any poll runs, so that reply has to confirm the row as well - otherwise
+  // the first turn of a session would be the one finished turn with no disclosure.
+  const [posted] = applyReply([local()], 'local-1a2b', { status: 'done', text: 'Three bullets.' });
+  assert.equal(posted.relayConfirmed, true);
+  assert.equal(evidenceOffered(posted), true);
+
+  // A poll or a status check that settles a turn confirms it on the way, and a confirmed pending row still offers nothing:
+  // its composition, attempts and budget do not exist yet.
+  const [polled] = applyReply([pending()], 'turn-one', { status: 'failed', text: 'The provider refused the request.' });
+  assert.equal(evidenceOffered(polled), true, 'a relay-reported failure is a settled turn with evidence of its own');
+  const [running] = applyReply([local()], 'local-1a2b', { status: 'pending', activity: 'running' });
+  assert.equal(running.relayConfirmed, true);
+  assert.equal(evidenceOffered(running), false, 'a running turn has nothing to read yet');
 });

@@ -1,9 +1,14 @@
 "use client";
 
 // One transcript row and the details an owner can open on it: the prompt (with its images), the answer, the thinking and
-// tool calls the relay streams while a turn runs, and the settled tool log. The turn's own input and output tokens sit on
+// tool calls the relay streams while a turn runs, the settled tool log, and - on a finished turn - an optional Evidence
+// disclosure that reads this turn's own execution detail when it is opened. The turn's own input and output tokens sit on
 // its status line, from the aggregate its worker recorded when the turn settled, so a reload shows them with no disclosure
 // to open and no per-turn request.
+//
+// Nothing here fetches the evidence eagerly: `TurnEvidence` is closed by default, its read happens on the open, and a turn
+// that has not settled - or that the relay has not answered for at all - has no disclosure. A disclosure that is on screen
+// while the Chat panel or the document is hidden drops what it holds, so it is never a reading the owner has left behind.
 //
 // Every value rendered here came from the relay's bounded projection. React escapes it, and no string is parsed as markup:
 // the legacy workspace renders Markdown in a separate module, which this export does not ship.
@@ -15,17 +20,21 @@ import { TURN_IMAGE_PATH, type ToolImage } from "@/features/chat/api";
 import { foldActivity, type ActivityRow } from "@/features/activity/model";
 import type { PromptImage } from "@/features/chat/attachments";
 import { MarkdownText } from "@/features/chat/markdown-text";
-import type { Turn } from "@/features/chat/turn";
+import { evidenceOffered, type Turn } from "@/features/chat/turn";
+import { TurnEvidence } from "@/features/chat/turn-evidence";
 
 export type TurnViewProps = {
   turn: Turn;
+  // Whether the panel that holds this row is the one on screen. The shell keeps a visited panel mounted behind another tab,
+  // so the row is told rather than guessing, and the disclosure it draws drops its reading when this is false.
+  visible: boolean;
   // While a submit, a poll or a check is in flight this screen is already watching the turn, and a status button that
   // cannot act is worse than no button.
   busy: boolean;
   onCheck: (turnId: string) => void;
 };
 
-export function TurnView({ turn, busy, onCheck }: TurnViewProps) {
+export function TurnView({ turn, visible, busy, onCheck }: TurnViewProps) {
   return (
     <div className="flex flex-col gap-3">
       <Message from="user">
@@ -41,6 +50,7 @@ export function TurnView({ turn, busy, onCheck }: TurnViewProps) {
           <p className="text-sm font-semibold">Manolo</p>
           <Answer turn={turn} />
           {turn.note ? <p className="text-xs text-muted-foreground">{turn.note}</p> : null}
+          {evidenceOffered(turn) ? <TurnEvidence turnId={turn.id} visible={visible} /> : null}
           {turn.status === "pending" && !busy ? (
             <Button onClick={() => onCheck(turn.id)} size="sm" type="button" variant="outline">
               Check status

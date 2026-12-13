@@ -88,12 +88,17 @@ const notExpired = () => false;
 
 export function Chat({
   refreshToken = 0,
+  visible = true,
   onOpenTask,
   sessionsByTurn,
   onOpenSession,
   onRefreshSessionsForTurn,
 }: {
   refreshToken?: number;
+  // Whether this panel is the one the owner is looking at. The shell keeps a visited panel mounted behind another tab and
+  // hides it, so a panel that assumed it was on screen kept a reading nobody could see; the default is the same one the Tasks
+  // and Inbox panels use, and a chat rendered on its own is on screen.
+  visible?: boolean;
   sessionsByTurn?: ReadonlyMap<string, readonly SessionSummary[]>;
   onOpenSession?: (summary: SessionSummary) => void;
   onRefreshSessionsForTurn?: (pollWindowMs: number) => void;
@@ -459,6 +464,7 @@ export function Chat({
           setTurns((current) =>
             applyPatch(current, turnId, {
               status: "failed",
+              relayConfirmed: undefined,
               activity: undefined,
               live: undefined,
               note: "Manolo has no record of that turn.",
@@ -539,7 +545,7 @@ export function Chat({
             timeline.map((row) =>
               row.kind === "turn" ? (
                 <div key={row.key} data-turn-id={row.turn.id} className="flex min-w-0 flex-col gap-2">
-                  <TurnView busy={busy} onCheck={checkStatus} turn={row.turn} />
+                  <TurnView busy={busy} onCheck={checkStatus} turn={row.turn} visible={visible} />
                   <ChatSessionLinks related={sessionsByTurn?.get(row.turn.id)} onOpen={onOpenSession} />
                 </div>
               ) : (
