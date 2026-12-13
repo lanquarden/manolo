@@ -164,6 +164,8 @@ shipped tool in the Orchestrator row below has its own named behavior test in th
 | Inbox Markdown bodies, image references, and the scoped read | [`src/inbox-body.mjs`](../../src/inbox-body.mjs), [`web/features/inbox/inbox-body.tsx`](../../web/features/inbox/inbox-body.tsx), [authoring](tools.md#write-an-inbox-item) | [`test/inbox-body.test.mjs`](../../test/inbox-body.test.mjs), [`test/inbox-body-relay.test.mjs`](../../test/inbox-body-relay.test.mjs) |
 | Quota circuit breaker: a profile in cooldown is skipped at admission, one probe at expiry, clamped on write and on read, and counted from the ledger | [`src/profile-health.mjs`](../../src/profile-health.mjs), [`src/model-retry.mjs`](../../src/model-retry.mjs), [the breaker](#a-profile-that-is-cooling-is-skipped-not-retried) | [`test/task-profile-cooldown.test.mjs`](../../test/task-profile-cooldown.test.mjs), [`test/model-retry.test.mjs`](../../test/model-retry.test.mjs) |
 | Authorized execution prompt evidence and evaluation reading (`#104` / `#90`): composition fingerprints, dispatch facts, budget and fail-closed `behavioral`/`host-replay` match | [`src/prompt-evidence.mjs`](../../src/prompt-evidence.mjs), [`src/prompt-evidence-view.mjs`](../../src/prompt-evidence-view.mjs), [`src/eval-evidence.mjs`](../../src/eval-evidence.mjs), [`web/features/tasks/execution-evidence.tsx`](../../web/features/tasks/execution-evidence.tsx), [prompt evidence](../prompt-evidence.md#the-authorized-view-104) | [`test/prompt-evidence.test.mjs`](../../test/prompt-evidence.test.mjs), [`test/prompt-evidence-view.test.mjs`](../../test/prompt-evidence-view.test.mjs), [`test/behavioral-eval.test.mjs`](../../test/behavioral-eval.test.mjs), [`test/task-execution-evidence-browser.test.mjs`](../../test/task-execution-evidence-browser.test.mjs) |
+| Typed Inbox choices, immutable offer revisions, exact-action `inbox.respond` approval signing, durable decision receipts (`task_inbox_receipts`), and `#104` decision receipt display (`#92`) | [`src/inbox-decision.mjs`](../../src/inbox-decision.mjs), [`src/task-store.mjs`](../../src/task-store.mjs), [`src/task-tools.mjs`](../../src/task-tools.mjs), [`src/relay.mjs`](../../src/relay.mjs), [`src/worker.mjs`](../../src/worker.mjs), [`web/features/tasks/task-item-form.tsx`](../../web/features/tasks/task-item-form.tsx), [`web/features/tasks/task-detail.tsx`](../../web/features/tasks/task-detail.tsx) | [`test/inbox-typed-decisions.test.mjs`](../../test/inbox-typed-decisions.test.mjs), [`test/inbox-typed-decisions-browser.test.mjs`](../../test/inbox-typed-decisions-browser.test.mjs) |
+| Store-only offer replacement and withdrawal: `supersedeOffer` replaces an offer with a fresh immutable row whose `wait_item_id` inherits the parked wait, and `withdrawOffer` retires one; a withdrawn wait is reopened only by one replacement for that exact offer on the same waiting execution and submission. **No route and no tool calls either** - they are the ledger's own API, exercised by its tests | [`src/task-store.mjs`](../../src/task-store.mjs), [`src/task-tools.mjs`](../../src/task-tools.mjs) | [`test/inbox-typed-decisions.test.mjs`](../../test/inbox-typed-decisions.test.mjs), [`test/inbox-offer-resume.test.mjs`](../../test/inbox-offer-resume.test.mjs) |
 
 ### Flow, as implemented
 
@@ -210,6 +212,17 @@ shipped tool in the Orchestrator row below has its own named behavior test in th
   a second open item is refused. A park must name the admission it belongs to: there is no unnamed form of it.
 - **Response:** item close, stored response, `queued` resume transition and notice in one transaction. Retries are
   receipts; conflicts are refused.
+- **Offer replacement (store-only):** `supersedeOffer` replaces an open offer with a fresh row - new item id, new body,
+  choices and a new immutable `offerRevision` - so a decision that names the replaced offer is refused
+  `409 offer_superseded` instead of being judged against a digest, and nothing the earlier offer recorded is rewritten.
+  The wait does not move: the replacement inherits the item the parked child's durable signal sleeps on as
+  `wait_item_id` (NULL on a first offer, which is its own anchor), while the ledger's `resume_item_id` names the current
+  offer - what a response resolves and what a delivery is receipted against. `src/task-tools.mjs` translates the two at
+  the one boundary that signals Pi, and nowhere else. A replacement is not a decision: it never answers, declines,
+  cancels or queues anything, so the Task stays `waiting`. `withdrawOffer` retires an open offer the same way and clears
+  the wait anchor, so a withdrawn wait is not claimable, not cancelled and not resumed: it is reopened only by one
+  replacement for that exact offer, on the same waiting execution and submission, while nothing newer exists. Neither has
+  a route or a tool.
 - **Resume delivery:** the item's `delivered_at` is the durable receipt, written by the admission that carried it; the
   execution keeps its own receipt for a replay.
 - **Settle:** fenced by the exact admitted submission identity. `admission_withdrawn` refuses every report for an

@@ -115,6 +115,22 @@ export type TaskWaiting = {
 export type TaskItemStatus = "open" | "answered" | "declined" | "cancelled" | "fenced";
 export type TaskItemKind = "question" | "report";
 
+export type TaskItemChoice = {
+  id: string;
+  label: string;
+  recommended?: boolean;
+};
+
+export type TaskItemDecision = {
+  choiceId?: string;
+  actor: string;
+  actorKind: "human" | "agent";
+  receiptId: string;
+  offerRevision?: string;
+  respondedAt?: string;
+  executionId?: string;
+};
+
 export type TaskItem = {
   id: string;
   taskId?: string;
@@ -129,6 +145,11 @@ export type TaskItem = {
   // a resume actually happened: a claim is not a delivery, and the detail says so until this is present.
   deliveredAt?: string;
   createdAt?: string;
+  choices?: TaskItemChoice[];
+  offerRevision?: string;
+  offerAuthor?: string;
+  supersededBy?: string;
+  decision?: TaskItemDecision;
 };
 
 export type ProgressNote = { note: string; at: string };
@@ -157,6 +178,12 @@ export type TaskRespondReceipt = {
   taskId: string;
   status: "answered" | "declined";
   taskStatus?: string;
+  receiptId?: string;
+  offerRevision?: string;
+  choiceId?: string;
+  actor?: string;
+  actorKind?: "human" | "agent";
+  respondedAt?: string;
 };
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
@@ -248,6 +275,50 @@ export function parseTask(raw: unknown): TaskSummary | undefined {
   };
 }
 
+const CHOICE_ID = /^[a-z0-9][a-z0-9_-]{0,39}$/;
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+export function parseTaskItemChoices(raw: unknown): TaskItemChoice[] | undefined {
+  if (!Array.isArray(raw) || raw.length < 2 || raw.length > 3) return undefined;
+  const seen = new Set<string>();
+  const choices: TaskItemChoice[] = [];
+  let recommendedCount = 0;
+  for (const entry of raw) {
+    if (!isObject(entry) || typeof entry.id !== "string" || !CHOICE_ID.test(entry.id) || seen.has(entry.id)) {
+      return undefined;
+    }
+    if (typeof entry.label !== "string" || entry.label.trim().length === 0) return undefined;
+    seen.add(entry.id);
+    const recommended = entry.recommended === true;
+    if (recommended) recommendedCount += 1;
+    choices.push({ id: entry.id, label: entry.label, ...(recommended && { recommended: true }) });
+  }
+  return recommendedCount === 1 ? choices : undefined;
+}
+
+export function parseTaskItemDecision(raw: unknown): TaskItemDecision | undefined {
+  if (!isObject(raw)) return undefined;
+  const receiptId = nonEmptyText(raw.receiptId);
+  const actor = nonEmptyText(raw.actor);
+  const actorKind = raw.actorKind === "human" || raw.actorKind === "agent" ? raw.actorKind : undefined;
+  if (!receiptId || !actor || !actorKind) return undefined;
+  const choiceId = typeof raw.choiceId === "string" && CHOICE_ID.test(raw.choiceId) ? raw.choiceId : undefined;
+  if (raw.choiceId !== undefined && choiceId === undefined) return undefined;
+  const offerRevision =
+    typeof raw.offerRevision === "string" && SHA256_HEX.test(raw.offerRevision) ? raw.offerRevision : undefined;
+  const respondedAt = nonEmptyText(raw.respondedAt);
+  const executionId = typeof raw.executionId === "string" && TASK_ID.test(raw.executionId) ? raw.executionId : undefined;
+  return {
+    ...(choiceId !== undefined && { choiceId }),
+    actor,
+    actorKind,
+    receiptId,
+    ...(offerRevision !== undefined && { offerRevision }),
+    ...(respondedAt !== undefined && { respondedAt }),
+    ...(executionId !== undefined && { executionId }),
+  };
+}
+
 export function parseTaskItem(raw: unknown): TaskItem | undefined {
   if (!isObject(raw)) return undefined;
   const id = typeof raw.id === "string" && TASK_ID.test(raw.id) ? raw.id : undefined;
@@ -262,6 +333,12 @@ export function parseTaskItem(raw: unknown): TaskItem | undefined {
       ? raw.status
       : undefined;
   if (!id || !kind || !status || typeof raw.title !== "string" || raw.title.trim().length === 0) return undefined;
+  const choices = parseTaskItemChoices(raw.choices);
+  const offerRevision =
+    typeof raw.offerRevision === "string" && SHA256_HEX.test(raw.offerRevision) ? raw.offerRevision : undefined;
+  const offerAuthor = nonEmptyText(raw.offerAuthor);
+  const supersededBy = nonEmptyText(raw.supersededBy);
+  const decision = parseTaskItemDecision(raw.decision);
   return {
     id,
     taskId:
@@ -273,6 +350,11 @@ export function parseTaskItem(raw: unknown): TaskItem | undefined {
     respondedAt: historicalText(raw.respondedAt),
     deliveredAt: historicalText(raw.deliveredAt),
     createdAt: historicalText(raw.createdAt),
+    ...(choices && { choices }),
+    ...(offerRevision && { offerRevision }),
+    ...(offerAuthor && { offerAuthor }),
+    ...(supersededBy && { supersededBy }),
+    ...(decision && { decision }),
   };
 }
 

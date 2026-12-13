@@ -410,6 +410,26 @@ export const CLASSIFIED = {
     rationale: 'Caps the number of candidate titles/IDs returned in an ambiguous-continuity clarification note.',
     wayOut: 'Reply directly to the specific outbound notification message when many notifications are active at once.',
   },
+  'src/inbox-decision.mjs::MIN_INBOX_CHOICES': {
+    class: 'discretionary', kind: 'choice-cardinality-bound', owner: 'Typed Inbox decisions (src/inbox-decision.mjs)',
+    rationale: 'A typed decision offer requires at least two distinct choices so the owner has a real decision rather than a single pre-baked confirmation.',
+    wayOut: 'Omit `choices` for open-ended questions or reports that only need free text or a decline.',
+  },
+  'src/inbox-decision.mjs::MAX_INBOX_CHOICES': {
+    class: 'discretionary', kind: 'choice-cardinality-bound', owner: 'Typed Inbox decisions (src/inbox-decision.mjs)',
+    rationale: 'Caps typed Inbox choices at three concise options so an offer remains scannable and unambiguous in Inbox and Task detail.',
+    wayOut: 'Put detailed comparison options in the Markdown `body` and ask an open-ended question without `choices`, or split large decisions.',
+  },
+  'src/inbox-decision.mjs::MAX_CHOICE_LABEL': {
+    class: 'physical-resource', kind: 'one-line-display-budget', owner: 'Typed Inbox decisions (src/inbox-decision.mjs)',
+    rationale: 'Bounds each choice label to one compact line in the Inbox radio picker, relay projection, and Task detail decision receipt.',
+    wayOut: 'Keep the label short and put option trade-offs in the Markdown `body`.',
+  },
+  'src/inbox-decision.mjs::MAX_OFFER_AUDIENCE': {
+    class: 'physical-resource', kind: 'projection-budget', owner: 'Typed Inbox decisions (src/inbox-decision.mjs)',
+    rationale: 'Bounds the number of authorized principals listed on one Inbox offer’s audience metadata.',
+    wayOut: 'Default to the Task owner principal (`[owner]`) or target a smaller explicit principal list.',
+  },
 };
 
 // Known bounds the name pattern cannot see. Each is a deliberate, named exception with the reason it exists.

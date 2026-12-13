@@ -369,7 +369,7 @@ const TYPE_CHECKS = {
 // The declaration keywords this lane actually grades. A tool that widens its schema with a keyword here is refused at
 // composition time rather than graded as if the extra constraint did not exist.
 const VALIDATED_KEYWORDS = new Set([
-  'type', 'enum', 'properties', 'required', 'additionalProperties', 'items', 'minLength', 'maxLength', 'pattern', 'description',
+  'type', 'enum', 'properties', 'required', 'additionalProperties', 'items', 'minItems', 'maxItems', 'minLength', 'maxLength', 'pattern', 'description',
 ]);
 
 function assertValidatableSchema(schema, tool, path = 'arguments') {
@@ -411,8 +411,16 @@ function schemaProblems(value, schema, tool, path) {
       if (!matches) problems.push(`${tool}: ${path} does not match the declared pattern`);
     }
   }
-  if (Array.isArray(value) && isObject(schema.items)) {
-    value.forEach((item, index) => problems.push(...schemaProblems(item, schema.items, tool, `${path}[${index}]`)));
+  if (Array.isArray(value)) {
+    if (Number.isSafeInteger(schema.minItems) && value.length < schema.minItems) {
+      problems.push(`${tool}: ${path} has fewer than ${schema.minItems} items`);
+    }
+    if (Number.isSafeInteger(schema.maxItems) && value.length > schema.maxItems) {
+      problems.push(`${tool}: ${path} has more than ${schema.maxItems} items`);
+    }
+    if (isObject(schema.items)) {
+      value.forEach((item, index) => problems.push(...schemaProblems(item, schema.items, tool, `${path}[${index}]`)));
+    }
   }
   if (isObject(value)) {
     const properties = isObject(schema.properties) ? schema.properties : {};

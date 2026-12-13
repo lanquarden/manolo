@@ -55,6 +55,7 @@ import {
   type ReviewReadStamp,
 } from "@/features/review/drafts";
 import { formatTime } from "@/features/tasks/model";
+import { fencedLabel, offerAuthorLabel } from "@/features/tasks/offer";
 import { TaskItemForm } from "@/features/tasks/task-item-form";
 import { DEGRADED_INBOX_POLL_MS, type WorkspaceEventFeed } from "@/features/workspace/events";
 import { useDocumentVisible } from "@/features/workspace/visibility";
@@ -243,7 +244,14 @@ function ReaderItem({
       ) : (
         <span>Asked in Chat</span>
       )}
-      <span>{`· ${open ? CARD_STATE.open : CARD_STATE[card.status]}`}</span>
+      {/* The row's own word for where it stands. A fenced offer says which of the two fenced facts it is, because
+          "Set aside" alone left a withdrawn offer and one replaced by a newer offer reading the same. */}
+      <span data-offer-state="true">
+        {`· ${open ? CARD_STATE.open : card.status === "fenced" ? fencedLabel(card.supersededBy) : CARD_STATE[card.status]}`}
+      </span>
+      {/* Attribution, never agreement: the agent that offered a typed item, beside the Task whose receipt names whoever
+          answered it. Absent on a plain question, whose author is the Task's own agent. */}
+      {offerAuthorLabel(card) ? <span data-offer-author="true">{offerAuthorLabel(card)}</span> : null}
       {card.createdAt ? (
         <time dateTime={card.createdAt}>{formatTime(card.createdAt)}</time>
       ) : null}
@@ -268,7 +276,13 @@ function ReaderItem({
           decision={
             open && (taskId ?? "") !== ""
               ? {
-                  item: { id: card.id, kind: card.kind, title: card.title },
+                  item: {
+                    id: card.id,
+                    kind: card.kind,
+                    title: card.title,
+                    ...(card.choices && { choices: card.choices }),
+                    ...(card.offerRevision && { offerRevision: card.offerRevision }),
+                  },
                   onAttemptEnd: onReviewEnd,
                   onAttemptSettled: onReviewSettled,
                   onAttemptStart: onReviewStart,
@@ -304,7 +318,13 @@ function ReaderItem({
           {open && card.source === "task" ? (
             <TaskItemForm
               disabled={disabled}
-              item={{ id: card.id, kind: card.kind, title: card.title }}
+              item={{
+                id: card.id,
+                kind: card.kind,
+                title: card.title,
+                ...(card.choices && { choices: card.choices }),
+                ...(card.offerRevision && { offerRevision: card.offerRevision }),
+              }}
               onAttemptEnd={onReviewEnd}
               onAttemptSettled={onReviewSettled}
               onAttemptStart={onReviewStart}
@@ -323,6 +343,30 @@ function ReaderItem({
           ) : null}
         </>
       )}
+      {!open && card.decision ? (
+        <div
+          className="flex flex-col gap-1 rounded-md border bg-background px-2.5 py-2 text-xs"
+          data-decision-receipt="true"
+          data-receipt-id={card.decision.receiptId}
+        >
+          <p className="font-medium text-foreground">
+            {card.decision.choiceId
+              ? `Decision: ${card.choices?.find((choice) => choice.id === card.decision?.choiceId)?.label ?? card.decision.choiceId} (${card.decision.choiceId})`
+              : card.status === "declined"
+                ? "Decision: Declined"
+                : "Decision recorded"}
+          </p>
+          <p className="flex flex-wrap items-center gap-x-2 text-muted-foreground">
+            <span>{`Actor: ${card.decision.actor} (${card.decision.actorKind})`}</span>
+            {(card.decision.offerRevision ?? card.offerRevision) ? (
+              <span className="font-mono">
+                {`Offer ${(card.decision.offerRevision ?? card.offerRevision ?? "").slice(0, 12)}`}
+              </span>
+            ) : null}
+            <span className="font-mono">{`Receipt ${card.decision.receiptId}`}</span>
+          </p>
+        </div>
+      ) : null}
       <p className="min-h-4 text-xs text-muted-foreground" role="status">
         {notice}
       </p>
@@ -480,6 +524,14 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
   }, [onCountsChanged, pruneReviewDraft, endReviewRead]);
 
   const applyInboxError = useCallback((error: unknown) => {
+    const httpStatus = requestStatus(error);
+    if (httpStatus === 401 || httpStatus === 403 || isSignInExpired(error)) {
+      setNotes([]);
+      setQuestions(undefined);
+      setTaskItems(undefined);
+      setResolvedTaskItems(undefined);
+      setInboxRead(false);
+    }
     // An ended sign-in is not something a refresh can fix, so it is named once instead of being wrapped in a retry hint.
     setStatus(isSignInExpired(error) ? SIGN_IN_EXPIRED : `${failure(error)} Use “Refresh inbox” to try again.`);
     setLoading(false);

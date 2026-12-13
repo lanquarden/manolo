@@ -23,12 +23,14 @@
 // sidebar counts and the queue are made of; a relay that does not send it is a relay without the feature, not an empty
 // group.
 
-import type { TaskItemKind, TaskItemStatus } from "@/features/tasks/model";
+import type { TaskItemChoice, TaskItemDecision, TaskItemKind, TaskItemStatus } from "@/features/tasks/model";
 
 // The same rule the relay and `@/features/tasks/model` apply to a Task ID. Restated here so this module has no runtime import
 // outside itself: `node --test` runs it directly with the type stripping the image's Node provides, and a path alias is not
 // something that can be resolved outside the bundler.
 const TASK_ID = /^[0-9a-f]{32}$/;
+const CHOICE_ID = /^[a-z0-9][a-z0-9_-]{0,39}$/;
+const SHA256_HEX = /^[0-9a-f]{64}$/;
 
 export type AgentNote = { from: string; text: string; createdAt?: string };
 
@@ -64,6 +66,11 @@ export type TaskInboxItem = {
   // Additive, and only on a resolved row: when the ledger recorded the response. Absent on a pod that predates the
   // projection, and absent on an open row, which has not been resolved at all.
   respondedAt?: string;
+  choices?: TaskItemChoice[];
+  offerRevision?: string;
+  offerAuthor?: string;
+  supersededBy?: string;
+  decision?: TaskItemDecision;
 };
 
 export type InboxData = {
@@ -139,6 +146,47 @@ const ITEM_STATUS = (value: unknown): TaskItemStatus | undefined =>
     ? value
     : undefined;
 
+function parseChoices(raw: unknown): TaskItemChoice[] | undefined {
+  if (!Array.isArray(raw) || raw.length < 2 || raw.length > 3) return undefined;
+  const seen = new Set<string>();
+  const choices: TaskItemChoice[] = [];
+  let recommendedCount = 0;
+  for (const entry of raw) {
+    if (!isObject(entry) || typeof entry.id !== "string" || !CHOICE_ID.test(entry.id) || seen.has(entry.id)) {
+      return undefined;
+    }
+    if (typeof entry.label !== "string" || entry.label.trim().length === 0) return undefined;
+    seen.add(entry.id);
+    const recommended = entry.recommended === true;
+    if (recommended) recommendedCount += 1;
+    choices.push({ id: entry.id, label: entry.label, ...(recommended && { recommended: true }) });
+  }
+  return recommendedCount === 1 ? choices : undefined;
+}
+
+function parseDecision(raw: unknown): TaskItemDecision | undefined {
+  if (!isObject(raw)) return undefined;
+  const receiptId = typeof raw.receiptId === "string" && raw.receiptId.length > 0 ? raw.receiptId : undefined;
+  const actor = typeof raw.actor === "string" && raw.actor.length > 0 ? raw.actor : undefined;
+  const actorKind = raw.actorKind === "human" || raw.actorKind === "agent" ? raw.actorKind : undefined;
+  if (!receiptId || !actor || !actorKind) return undefined;
+  const choiceId = typeof raw.choiceId === "string" && CHOICE_ID.test(raw.choiceId) ? raw.choiceId : undefined;
+  if (raw.choiceId !== undefined && choiceId === undefined) return undefined;
+  const offerRevision =
+    typeof raw.offerRevision === "string" && SHA256_HEX.test(raw.offerRevision) ? raw.offerRevision : undefined;
+  const respondedAt = recordedAt(raw.respondedAt);
+  const executionId = typeof raw.executionId === "string" && TASK_ID.test(raw.executionId) ? raw.executionId : undefined;
+  return {
+    ...(choiceId !== undefined && { choiceId }),
+    actor,
+    actorKind,
+    receiptId,
+    ...(offerRevision !== undefined && { offerRevision }),
+    ...(respondedAt !== undefined && { respondedAt }),
+    ...(executionId !== undefined && { executionId }),
+  };
+}
+
 function taskItemRow(row: Record<string, unknown>, status: TaskItemStatus): TaskInboxItem | undefined {
   if (
     typeof row.id !== "string" ||
@@ -151,6 +199,12 @@ function taskItemRow(row: Record<string, unknown>, status: TaskItemStatus): Task
   ) {
     return undefined;
   }
+  const choices = parseChoices(row.choices);
+  const offerRevision =
+    typeof row.offerRevision === "string" && SHA256_HEX.test(row.offerRevision) ? row.offerRevision : undefined;
+  const offerAuthor = typeof row.offerAuthor === "string" && row.offerAuthor.length > 0 ? row.offerAuthor : undefined;
+  const supersededBy = typeof row.supersededBy === "string" && row.supersededBy.length > 0 ? row.supersededBy : undefined;
+  const decision = parseDecision(row.decision);
   return {
     id: row.id,
     taskId: row.taskId,
@@ -160,6 +214,11 @@ function taskItemRow(row: Record<string, unknown>, status: TaskItemStatus): Task
     status,
     createdAt: recordedAt(row.createdAt),
     respondedAt: recordedAt(row.respondedAt),
+    ...(choices && { choices }),
+    ...(offerRevision && { offerRevision }),
+    ...(offerAuthor && { offerAuthor }),
+    ...(supersededBy && { supersededBy }),
+    ...(decision && { decision }),
   };
 }
 
@@ -221,6 +280,11 @@ export type InboxCard = {
   taskId?: string;
   taskTitle?: string;
   continuationTurnId?: string;
+  choices?: TaskItemChoice[];
+  offerRevision?: string;
+  offerAuthor?: string;
+  supersededBy?: string;
+  decision?: TaskItemDecision;
 };
 
 export type InboxCards = { questions: InboxCard[]; reports: InboxCard[] };
@@ -286,6 +350,11 @@ export function buildInboxCards(inbox: {
       respondedAt: item.respondedAt,
       taskId: item.taskId,
       taskTitle: item.taskTitle,
+      ...(item.choices && { choices: item.choices }),
+      ...(item.offerRevision && { offerRevision: item.offerRevision }),
+      ...(item.offerAuthor && { offerAuthor: item.offerAuthor }),
+      ...(item.supersededBy && { supersededBy: item.supersededBy }),
+      ...(item.decision && { decision: item.decision }),
     };
     (item.kind === "report" ? reports : questions).push(card);
   }

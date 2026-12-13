@@ -10,6 +10,9 @@ import { GITHUB_OPERATING_POLICY, githubRepository, validatePullRequestEvidence 
 import { normaliseInboxBody, redactInboxBody } from './inbox-body.mjs';
 import { readTaskWorkspaceImage } from './inbox-image-file.mjs';
 import { submissionIdentity, FAILURE_CODES, HOLD_CODES, PERMITTED_HOLD_ACTIONS, REVIEW_VERDICTS } from './task-store.mjs';
+import {
+  MAX_CHOICE_LABEL, MAX_INBOX_CHOICES, MIN_INBOX_CHOICES, validateInboxChoices,
+} from './inbox-decision.mjs';
 import { ContextCutBaseline, ContextCutEntry } from './conversation-context-extension.mjs';
 import { classifyGenerationFailure, cooldownUntil, coolsProfile } from './model-retry.mjs';
 import {
@@ -146,7 +149,15 @@ const TaskInboxResponse = defineSignal({
   version: 1,
   schema: {
     type: 'object',
-    properties: { status: { enum: ['answered', 'declined'] }, response: { type: 'string', maxLength: MAX_TASK } },
+    properties: {
+      status: { enum: ['answered', 'declined'] },
+      response: { type: 'string', maxLength: MAX_TASK },
+      choiceId: { type: 'string', maxLength: 40 },
+      offerRevision: { type: 'string', maxLength: 64 },
+      receiptId: { type: 'string', maxLength: 64 },
+      actor: { type: 'string', maxLength: 128 },
+      actorKind: { enum: ['human', 'agent'] },
+    },
     required: ['status'],
     additionalProperties: false,
   },
@@ -1488,7 +1499,7 @@ export function installTasks(registry, {
   // persisted as the tool result's content *and* its `invalid_arguments` diagnostic, so it would reach the settled
   // transcript and the live tool row of an owner's routine read. Every field below is code-owned - the refused key names
   // are never echoed, because a key is the caller's text too.
-  const INBOX_ARGUMENTS = ['kind', 'title', 'body'];
+  const INBOX_ARGUMENTS = ['kind', 'title', 'body', 'choices'];
   const INBOX_KINDS = ['question', 'report'];
 
   // `prepareArguments` is the harness's supported pre-validation hook: it runs before the schema is checked, and a throw
@@ -1525,6 +1536,11 @@ export function installTasks(registry, {
     else {
       try { normaliseInboxBody(args.body); passes.push('body'); }
       catch (error) { faults.push({ parameter: 'body', code: 'invalid_body', error: boundedPlain(error.message, 500) }); }
+    }
+    if (args.choices !== undefined) {
+      const checked = validateInboxChoices(args.choices);
+      if (checked.ok) passes.push('choices');
+      else faults.push({ parameter: 'choices', code: 'invalid_choices', error: checked.error });
     }
     if (faults.length === 0) return args;
     // Every fault is reported, each one by its own parameter name and code. The top-level sentence joins them so a caller
@@ -1624,14 +1640,29 @@ export function installTasks(registry, {
 
   const postInbox = defineTool({
     name: 'post_inbox', callers: ['model'], replay: 'safe',
-    description: `Open one typed Inbox item and park this Task until the owner responds. kind "question" asks for an answer; kind "report" asks for a review. Every item has a title and a body. Returns the response when it arrives. This is a yield boundary: end side-effectful work and let the call wait. ${TITLE_GUIDE} ${BODY_GUIDE}`,
+    description: `Open one typed Inbox item and park this Task until the owner responds. kind "question" asks for an answer; kind "report" asks for a review. Every item has a title and a body, plus optional choices (2 or 3 options, exactly 1 with recommended: true). Returns the response when it arrives. This is a yield boundary: end side-effectful work and let the call wait. ${TITLE_GUIDE} ${BODY_GUIDE}`,
     parameters: schema({
       kind: { enum: ['question', 'report'] },
       title: textField(MAX_TITLE),
       body: { type: 'string', minLength: 1, description: BODY_GUIDE },
+      choices: {
+        type: 'array',
+        minItems: MIN_INBOX_CHOICES,
+        maxItems: MAX_INBOX_CHOICES,
+        items: {
+          type: 'object',
+          properties: {
+            id: { type: 'string', minLength: 1, maxLength: 40, pattern: '^[a-z0-9][a-z0-9_-]{0,39}$' },
+            label: { type: 'string', minLength: 1, maxLength: MAX_CHOICE_LABEL },
+            recommended: { type: 'boolean' },
+          },
+          required: ['id', 'label'],
+          additionalProperties: false,
+        },
+      },
     }, ['kind', 'title', 'body']),
     prepareArguments: prepareInboxArguments,
-    async execute({ kind, title, body }, api, ctx) {
+    async execute({ kind, title, body, choices }, api, ctx) {
       // Redaction can lengthen the title; apply the same bound to what will actually be stored.
       title = String(redact(title)).toWellFormed().replace(unsafe, '').trim();
       if (!title) {
@@ -1649,6 +1680,19 @@ export function installTasks(registry, {
           observed: { titleLength: title.length }, passes: ['kind'], actions: [{ type: 'retry', parameters: ['title'] }],
           error: `title must be ${MAX_TITLE} characters or fewer.`,
         }), true);
+      }
+      let normalizedChoices;
+      if (choices !== undefined) {
+        const checked = validateInboxChoices(choices, { redact });
+        if (!checked.ok) {
+          return toolResult(refusal({
+            code: 'invalid_choices', rule: 'post_inbox.choices', parameters: ['choices'],
+            faults: [{ parameter: 'choices', code: 'invalid_choices', error: checked.error }],
+            observed: {}, passes: ['kind', 'title'], actions: [{ type: 'retry', parameters: ['choices'] }],
+            error: checked.error,
+          }), true);
+        }
+        normalizedChoices = checked.choices;
       }
       // The body is mandatory and is validated and redacted here so a refusal names its rule before anything is written. The
       // *redacted* text is what the ledger re-validates and stores, so the image sources a reader resolves are always the
@@ -1706,6 +1750,7 @@ export function installTasks(registry, {
         const execution = await harness.snapshot(TaskExecution, run.taskId, context).catch(() => undefined);
         parked = store.park({
           taskId: run.taskId, executionId: run.executionId, kind, title, body: markdown, readImage,
+          ...(normalizedChoices !== undefined && { choices: normalizedChoices }),
           submissionId: execution?.submissionId,
           key: idempotency('inbox', run.taskId, api.taskId), now: now(),
         });
@@ -1734,8 +1779,27 @@ export function installTasks(registry, {
           record.state = 'running';
         }, ctx);
         return toolResult(value.status === 'declined'
-          ? { itemId, status: 'declined', message: 'The owner declined this item. Continue without that input, or finish and explain what is blocked.' }
-          : { itemId, status: 'answered', response: boundedPlain(redact(value.response ?? ''), MAX_TASK) });
+          ? {
+            itemId,
+            status: 'declined',
+            ...(value.offerRevision && { offerRevision: value.offerRevision }),
+            ...(value.receiptId && { receiptId: value.receiptId }),
+            ...(value.actor && { actor: value.actor }),
+            ...(value.actorKind && { actorKind: value.actorKind }),
+            message: 'The owner declined this item. Continue without that input, or finish and explain what is blocked.',
+          }
+          : {
+            itemId,
+            status: 'answered',
+            ...(value.choiceId && { choiceId: value.choiceId }),
+            ...(value.offerRevision && { offerRevision: value.offerRevision }),
+            ...(value.receiptId && { receiptId: value.receiptId }),
+            ...(value.actor && { actor: value.actor }),
+            ...(value.actorKind && { actorKind: value.actorKind }),
+            ...(value.response !== undefined
+              ? { response: boundedPlain(redact(value.response), MAX_TASK) }
+              : (!value.choiceId ? { response: boundedPlain(redact(''), MAX_TASK) } : {})),
+          });
       }
       // Persist the yield before the park is stored, so a crash rerun cannot open a second item and every other tool in
       // this execution is refused from now on. The park holds no process: the Task is waiting, not running.
@@ -2020,7 +2084,12 @@ export function installTasks(registry, {
     const execution = await harness.snapshot(TaskExecution, taskId, context);
     if (!execution || execution.executionId !== executionId) return [];
     const run = execution.conversationId ? await harness.snapshot(TaskRun, execution.conversationId, context) : undefined;
-    const items = [...(execution.deliveredItems ?? []), ...(run?.resumedItem ? [run.resumedItem] : [])];
+    const items = [...(execution.deliveredItems ?? []), ...(run?.resumedItem ? [run.resumedItem] : [])]
+      // Pi's marker names the item the child slept on, which after a replacement is the wait's anchor rather than the
+      // offer the ledger stands behind. The evidence this is used for - which item was delivered, and what `settle`
+      // stamps `delivered_at` on - is the current offer's, so the anchor is resolved through the ledger, never reported
+      // as a delivered item of its own.
+      .map(itemId => store.inboxWaitOffer(itemId)?.id ?? itemId);
     return [...new Set(items.filter(itemId => ID.test(itemId)))].slice(-10);
   }
 
@@ -3261,6 +3330,13 @@ export function installTasks(registry, {
       store.resumeUnavailable({ taskId, executionId, itemId, reason: 'The Inbox item for this resume is missing; the Task was stopped.', now: now() });
       return 'failed';
     }
+    // Two identities meet here and this is the only place they are translated. The ledger's `resume_item_id` names the
+    // **current** offer, which is what a response resolves and what a delivery is receipted against. Pi knows only the
+    // item the parked call slept on: a replacement is a fresh row that inherited that id as `wait_item_id`, and a first
+    // offer is its own anchor. So the run document's park marker and the durable signal key are the anchor, while every
+    // ledger write below - the delivery receipt, the admission that stamps `delivered_at` and clears the resume slot -
+    // names the current offer. Signalling the replacement's id instead would reach no parked call at all.
+    const waitItemId = item.wait_item_id ?? item.id;
     if (item.delivered_at) {
       store.recordAdmission({ taskId, executionId, submissionId: record.submissionId, itemId, now: now() });
       return 'delivered';
@@ -3272,9 +3348,20 @@ export function installTasks(registry, {
       store.block({ taskId, executionId, reason: error.message ?? 'The Task worktree is missing.', withdraw: true, now: now() });
       return 'blocked';
     }
-    const value = item.status === 'declined'
-      ? 'The owner declined the pending Inbox item.'
-      : `The owner answered the pending Inbox item:\n${boundedPlain(String(item.response ?? ''), MAX_TASK)}`;
+    let value;
+    if (item.status === 'declined') {
+      value = 'The owner declined the pending Inbox item.';
+    } else if (item.choice_id) {
+      let choices;
+      try { choices = item.choices_json ? JSON.parse(item.choices_json) : undefined; } catch { choices = undefined; }
+      const chosen = Array.isArray(choices) ? choices.find(entry => entry.id === item.choice_id) : undefined;
+      const label = chosen ? `"${chosen.label}" (${chosen.id})` : item.choice_id;
+      value = item.response
+        ? `The owner selected choice ${label} for the pending Inbox item:\n${boundedPlain(String(item.response), MAX_TASK)}`
+        : `The owner selected choice ${label} for the pending Inbox item.`;
+    } else {
+      value = `The owner answered the pending Inbox item:\n${boundedPlain(String(item.response ?? ''), MAX_TASK)}`;
+    }
     if (record.state === 'blocked' || record.blockIntent !== undefined) {
       // The workspace was lost while this answer was queued. Restoring it continues the same execution with the answer
       // rather than losing it, and the answer is recorded as delivered by that continuation.
@@ -3306,7 +3393,7 @@ export function installTasks(registry, {
     }
     const run = await harness.snapshot(TaskRun, record.conversationId, context);
     const toolTaskId = run?.yielded;
-    if (run?.resumedItem === itemId) {
+    if (run?.resumedItem === waitItemId) {
       // The child already consumed this item; the acknowledgement was lost. This is a delivery, not a missing call.
       await recordDelivery(taskId, executionId, itemId);
       store.recordAdmission({ taskId, executionId, submissionId: record.submissionId, itemId, now: now() });
@@ -3318,16 +3405,27 @@ export function installTasks(registry, {
       store.deferIntent({ taskId, executionId, ms: 1_000, now: now() });
       return 'retry';
     }
-    if (run.itemId !== itemId) {
+    if (run.itemId !== waitItemId) {
       store.resumeUnavailable({ taskId, executionId, itemId, reason: 'The execution is no longer parked on this item; the Task was stopped.', now: now() });
       return 'failed';
     }
-    const signalValue = item.status === 'declined' ? { status: 'declined' } : { status: 'answered', response: boundedPlain(String(item.response ?? ''), MAX_TASK) };
+    const hasDecisionMetadata = Boolean(item.choice_id || item.receipt_id || item.responder_actor);
+    const signalValue = {
+      status: item.status === 'declined' ? 'declined' : 'answered',
+      ...(item.choice_id && { choiceId: item.choice_id }),
+      ...(item.offer_revision && { offerRevision: item.offer_revision }),
+      ...(item.receipt_id && { receiptId: item.receipt_id }),
+      ...(item.responder_actor && { actor: item.responder_actor }),
+      ...(item.responder_kind && { actorKind: item.responder_kind }),
+      ...(item.status !== 'declined' && (item.response !== null && item.response !== undefined
+        ? { response: boundedPlain(String(item.response), MAX_TASK) }
+        : (!hasDecisionMetadata ? { response: boundedPlain(String(item.response ?? ''), MAX_TASK) } : {}))),
+    };
     let result;
     try {
       // Older parked Tasks stored an explicit compaction opt-out. Clear it before the tool wakes the model.
       await harness.commit(tx => configure(tx, record.conversationId, { compaction: null }), context);
-      result = await harness.signal(toolTaskId, TaskInboxResponse, itemId, signalValue, context);
+      result = await harness.signal(toolTaskId, TaskInboxResponse, waitItemId, signalValue, context);
     } catch {
       // Unknown outcome: the same delivery is retried under the same item rather than replacing the execution.
       store.deferIntent({ taskId, executionId, ms: 1_000, now: now() });
@@ -3341,7 +3439,7 @@ export function installTasks(registry, {
     }
     // The signal was refused. The child may have consumed it just before this call, so check the durable marker once.
     const after = await harness.snapshot(TaskRun, record.conversationId, context);
-    if (after?.resumedItem === itemId) {
+    if (after?.resumedItem === waitItemId) {
       await recordDelivery(taskId, executionId, itemId);
       store.recordAdmission({ taskId, executionId, submissionId: record.submissionId, itemId, now: now() });
       return 'delivered';

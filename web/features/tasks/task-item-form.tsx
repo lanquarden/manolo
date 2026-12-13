@@ -23,7 +23,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { workspaceRequest } from "@/lib/workspace-api";
 import { failure } from "@/features/tasks/failure";
 import type { ReviewAttemptClaim, ReviewAttemptToken } from "@/features/review/drafts";
-import type { TaskItemKind, TaskRespondReceipt } from "@/features/tasks/model";
+import type { TaskItemChoice, TaskItemKind, TaskRespondReceipt } from "@/features/tasks/model";
 
 // The relay refuses a Task answer longer than 4000 UTF-16 units, and the worker input ceiling is the same.
 const TASK_INPUT_LIMIT = 4000;
@@ -42,6 +42,8 @@ export type TaskItemTarget = {
   // The item's heading. The form does not read it; it is carried because a caller holds one row's worth of the item, and a
   // response is bound to the id and kind alone.
   title: string;
+  choices?: TaskItemChoice[];
+  offerRevision?: string;
 };
 
 export type TaskItemFormProps = {
@@ -101,6 +103,9 @@ export function TaskItemForm({
   onAttemptEnd,
 }: TaskItemFormProps) {
   const [ownNote, setOwnNote] = useState("");
+  const offerKey = `${item.id}:${item.offerRevision ?? ""}`;
+  const [selection, setSelection] = useState<{ key: string; choiceId: string }>({ key: offerKey, choiceId: "" });
+  const selectedChoiceId = selection.key === offerKey ? selection.choiceId : "";
   const [busy, setBusy] = useState(false);
   // The guard a click reads is this ref, not `busy` state: two clicks can arrive in the same tick, before React has rendered
   // the disabled control, and the second one must not become a second POST of the same receipt.
@@ -141,6 +146,8 @@ export function TaskItemForm({
   }, []);
   const inputId = useId();
   const isQuestion = item.kind === "question";
+  const choices = item.choices;
+  const hasChoices = Array.isArray(choices) && choices.length > 0;
   const inactive = disabled || busy;
   const controlled = value !== undefined;
   const note = controlled ? value : ownNote;
@@ -186,7 +193,17 @@ export function TaskItemForm({
     let recorded: boolean | undefined;
     requesting.current = true;
     try {
-      const body = decline ? { decline: true } : { answer: responseText };
+      const body = decline
+        ? hasChoices
+          ? { decline: true, ...(item.offerRevision ? { offerRevision: item.offerRevision } : {}) }
+          : { decline: true }
+        : hasChoices
+          ? {
+              choiceId: selectedChoiceId,
+              ...(item.offerRevision ? { offerRevision: item.offerRevision } : {}),
+              ...(responseText ? { answer: responseText } : {}),
+            }
+          : { answer: responseText };
       const receipt = await workspaceRequest<TaskRespondReceipt>(
         `/api/tasks/${encodeURIComponent(taskId)}/inbox/${encodeURIComponent(item.id)}/respond`,
         { method: "POST", body }
@@ -251,10 +268,15 @@ export function TaskItemForm({
     event.preventDefault();
     if (inactive || busyRef.current) return;
     const text = responseText;
-    // Nothing to send is not a response. A question needs an answer, and a report needs a comment or a general note: an empty
-    // review used to be sent as this route's `{decline:true}`, which is a decision the owner never made. Submit is disabled
-    // with nothing to send, and Decline is the only decline.
-    if (!text) {
+    if (hasChoices) {
+      if (!selectedChoiceId) {
+        onNotice("Select a choice before submitting.");
+        return;
+      }
+    } else if (!text) {
+      // Nothing to send is not a response. A question needs an answer, and a report needs a comment or a general note: an empty
+      // review used to be sent as this route's `{decline:true}`, which is a decision the owner never made. Submit is disabled
+      // with nothing to send, and Decline is the only decline.
       onNotice(isQuestion ? "Enter an answer before sending." : "Write what you want changed, or decline the report.");
       return;
     }
@@ -271,9 +293,41 @@ export function TaskItemForm({
 
   return (
     <form className="flex flex-col gap-2" onSubmit={submit}>
+      {hasChoices ? (
+        <fieldset className="flex flex-col gap-1.5" data-choice-group="true" disabled={inactive}>
+          <legend className="mb-1 text-xs font-medium text-muted-foreground">Choose an option</legend>
+          {choices.map((choice) => (
+            <label
+              className="flex cursor-pointer items-center gap-2 rounded-md border px-2.5 py-2 text-sm has-[:checked]:border-primary has-[:checked]:bg-accent/40"
+              data-choice-option={choice.id}
+              key={choice.id}
+            >
+              <input
+                checked={selectedChoiceId === choice.id}
+                className="h-4 w-4 accent-primary"
+                data-choice-input={choice.id}
+                disabled={inactive}
+                name={`choice-${inputId}`}
+                onChange={() => setSelection({ key: offerKey, choiceId: choice.id })}
+                type="radio"
+                value={choice.id}
+              />
+              <span className="min-w-0 flex-1 break-words">{choice.label}</span>
+              {choice.recommended ? (
+                <span
+                  className="shrink-0 rounded-full border border-border px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground"
+                  data-choice-recommended="true"
+                >
+                  Recommended
+                </span>
+              ) : null}
+            </label>
+          ))}
+        </fieldset>
+      ) : null}
       <div className="flex flex-col gap-1">
         <label className="text-xs text-muted-foreground" htmlFor={inputId}>
-          {isQuestion ? "Your answer" : "Review note"}
+          {hasChoices ? "Optional note" : isQuestion ? "Your answer" : "Review note"}
         </label>
         <Textarea
           className="max-h-40 min-h-16 resize-none overflow-y-auto"
@@ -281,7 +335,7 @@ export function TaskItemForm({
           id={inputId}
           maxLength={TASK_INPUT_LIMIT}
           onChange={(event) => setNote(event.target.value)}
-          required={isQuestion}
+          required={isQuestion && !hasChoices}
           rows={2}
           value={note}
         />
@@ -290,8 +344,18 @@ export function TaskItemForm({
         {/* Nothing to send is not a response. A question keeps the control it always had - it refuses in words, so the
             owner is told why - while a report's Submit is disabled until there is a comment or a note, because an empty report
             review used to be posted as a decline nobody chose. */}
-        <Button disabled={inactive || overBy > 0 || (!isQuestion && (responseText.length === 0 || submitBlocked))} size="sm" type="submit">
-          {isQuestion ? "Send answer" : "Submit review"}
+        <Button
+          disabled={
+            inactive ||
+            overBy > 0 ||
+            (hasChoices
+              ? selectedChoiceId.length === 0 || submitBlocked
+              : !isQuestion && (responseText.length === 0 || submitBlocked))
+          }
+          size="sm"
+          type="submit"
+        >
+          {hasChoices ? "Submit decision" : isQuestion ? "Send answer" : "Submit review"}
         </Button>
         <Button
           disabled={inactive}

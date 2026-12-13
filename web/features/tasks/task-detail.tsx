@@ -24,6 +24,7 @@ import { EMPTY_REVIEW, reviewDraftKey } from "@/features/review/model";
 import { ReviewSurface } from "@/features/review/ReviewSurface";
 import { useReviewDrafts, type ReviewAttemptToken } from "@/features/review/drafts";
 import { useDocumentVisible } from "@/features/workspace/visibility";
+import { fencedLabel, offerAuthorLabel } from "@/features/tasks/offer";
 import { TaskItemForm } from "@/features/tasks/task-item-form";
 import { TaskMeta } from "@/features/tasks/task-meta";
 import { TaskStateBadge } from "@/features/tasks/task-row";
@@ -37,6 +38,7 @@ import {
   taskTimeline,
   TIMELINE_INITIAL_ROWS,
   type TaskDetail,
+  type TaskItem,
   type TaskTimelineEntry,
   type TranscriptEntry,
 } from "@/features/tasks/model";
@@ -85,6 +87,52 @@ function JumpLink({ target, children }: { target: string; children: ReactNode })
     >
       {children}
     </a>
+  );
+}
+
+function DecisionReceipt({ item }: { item: TaskItem }) {
+  const decision = item.decision;
+  if (!decision) return null;
+  const matchedChoice = decision.choiceId
+    ? item.choices?.find((choice) => choice.id === decision.choiceId)
+    : undefined;
+  const offerRevision = decision.offerRevision ?? item.offerRevision;
+  const shortRevision = offerRevision ? offerRevision.slice(0, 12) : undefined;
+  return (
+    <div
+      className="flex flex-col gap-1 rounded-md border bg-background px-2.5 py-2 text-xs"
+      data-decision-receipt="true"
+      data-receipt-id={decision.receiptId}
+      {...(offerRevision ? { "data-offer-revision": offerRevision } : {})}
+    >
+      <p className="font-medium text-foreground">
+        {decision.choiceId
+          ? `Decision: ${matchedChoice ? `${matchedChoice.label} (${decision.choiceId})` : decision.choiceId}`
+          : item.status === "declined"
+            ? "Decision: Declined"
+            : "Decision recorded"}
+      </p>
+      <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-muted-foreground">
+        <span data-decision-actor="true">{`Actor: ${decision.actor} (${decision.actorKind})`}</span>
+        {offerAuthorLabel(item) ? <span data-offer-author="true">{offerAuthorLabel(item)}</span> : null}
+        {shortRevision ? (
+          <span className="font-mono" data-decision-revision="true" title={offerRevision}>
+            {`Offer ${shortRevision}`}
+          </span>
+        ) : null}
+        <span className="font-mono" data-decision-receipt-id="true">
+          {`Receipt ${decision.receiptId}`}
+        </span>
+        {decision.executionId ? (
+          <span className="font-mono" data-decision-execution="true">
+            {`Exec ${decision.executionId.slice(0, 12)}`}
+          </span>
+        ) : null}
+      </p>
+      {typeof item.response === "string" && item.response.length > 0 ? (
+        <p className="whitespace-pre-wrap break-words text-sm text-foreground">{item.response}</p>
+      ) : null}
+    </div>
   );
 }
 
@@ -152,6 +200,9 @@ export function TaskDetailView({
   const activeKey = task && active ? reviewDraftKey(task.id, active.id) : undefined;
   const review = activeKey ? reviewDrafts.draft(activeKey) : EMPTY_REVIEW;
   const report = active?.kind === "report";
+  // The offer's author, when it is a typed offer and the pod sent one. Drawn beside the responder the receipt names, never
+  // in place of it: who offered a choice is not who made it.
+  const offerAuthor = active ? offerAuthorLabel(active) : undefined;
   // A report is a compact card until the owner asks for its text: the body read (and the review over it) belongs to that
   // press, and to a document somebody is looking at.
   const reportOpened = active !== undefined && openReportItem === active.id;
@@ -401,7 +452,15 @@ export function TaskDetailView({
               <p className="flex min-w-0 flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">
                 <span>Report</span>
                 <span aria-hidden="true">·</span>
-                <span data-report-state="true">{active.status}</span>
+                <span data-report-state="true">
+                  {active.status === "fenced" ? fencedLabel(active.supersededBy) : active.status}
+                </span>
+                {active.status === "open" && offerAuthor ? (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span data-offer-author="true">{offerAuthor}</span>
+                  </>
+                ) : null}
                 {active.createdAt && formatTime(active.createdAt) ? (
                   <>
                     <span aria-hidden="true">·</span>
@@ -413,6 +472,7 @@ export function TaskDetailView({
               </p>
               {/* The body is not printed in this pane. Reading and reviewing it stays here, one press away, over the one
                   shared draft store - so nothing typed is lost by folding it. */}
+              {active.status !== "open" && active.decision ? <DecisionReceipt item={active} /> : null}
               <div>
                 <button
                   aria-controls={reportBodyId}
@@ -438,7 +498,13 @@ export function TaskDetailView({
                     decision={
                       active.status === "open"
                         ? {
-                            item: { id: active.id, kind: active.kind, title: active.title },
+                            item: {
+                              id: active.id,
+                              kind: active.kind,
+                              title: active.title,
+                              ...(active.choices && { choices: active.choices }),
+                              ...(active.offerRevision && { offerRevision: active.offerRevision }),
+                            },
                             onResponded: () => {
                               // The response is recorded, so this item's draft is forgotten rather than shown against the item
                               // the Task opens next. The re-read is `verify` below, awaited before the form opens again - one
@@ -473,7 +539,14 @@ export function TaskDetailView({
           ) : (
             <>
               <p className="break-words text-sm font-medium">{active.title}</p>
-              <p className="text-xs text-muted-foreground">{`Question · ${active.status}`}</p>
+              <p className="text-xs text-muted-foreground" data-question-state="true">
+                {`Question · ${active.status === "fenced" ? fencedLabel(active.supersededBy) : active.status}`}
+              </p>
+              {active.status === "open" && offerAuthor ? (
+                <p className="text-xs text-muted-foreground" data-offer-author="true">
+                  {offerAuthor}
+                </p>
+              ) : null}
               {bodyView}
               {active.status === "open" ? (
                 <TaskItemForm
@@ -490,6 +563,8 @@ export function TaskDetailView({
                   taskId={task.id}
                   verify={onSettled}
                 />
+              ) : active.decision ? (
+                <DecisionReceipt item={active} />
               ) : typeof active.response === "string" ? (
                 <p className="whitespace-pre-wrap break-words text-sm text-muted-foreground">
                   {`Your response: ${active.response}`}
