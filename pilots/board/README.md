@@ -30,6 +30,7 @@ npm run admission      # opt-in #100 slice C: 77 checks, ~33 s (real 30 s lease 
 npm run plans          # opt-in #95/#97 slice D: 19 checks, ~1 s (declarative plan compiler + 5-impl benchmark)
 npm run fairness       # opt-in #99 slice: 82 checks, ~1 s (two real Boards, one worker, Pi Durable)
 npm run decision       # opt-in #100/#92 slice: 64 checks, ~1 s (real Board + real ledger, under `timeout`)
+npm run hold           # opt-in #96/#100 slice: 25 checks, ~2 s (Board execution-hold + #99 capacity + Pi fencing)
 ```
 
 Every `npm run decision` execution is wrapped in `timeout -k 5s 60s`, and its output goes to a log file,
@@ -58,7 +59,9 @@ install); it is opt-in the same way. `npm run fairness` needs both
 installs, because it opens the real Task ledger and drives real Pi Durable; it is opt-in in the same way,
 and `test/board-fairness.test.mjs` proves its decision procedure without a Board, a store or a clock.
 `npm run decision` also needs both installs - it imports `src/task-store.mjs` for the parked Task, its
-offer and its first-wins receipt - and it is opt-in in exactly the same way. If `pilots/board/node_modules`
+offer and its first-wins receipt - and it is opt-in in exactly the same way. `npm run hold` also needs
+both installs - it imports `src/task-store.mjs`, `src/execution-health.mjs` and `@earendil-works/pi-durable` -
+and is opt-in under `timeout -k 5s 60s` in the same way. If `pilots/board/node_modules`
 is a symlink to another checkout, remove it with `unlink` and run `npm ci` here; a shared pilot install is
 not evidence about this revision.
 
@@ -503,6 +506,35 @@ clock. It locks the two failures this slice found:
 - **Not exercised:** renewal scheduling, delivery to the Conversation, the #89 projection and any
   workspace view. The receipt file is disposable pilot state and must be recreated when its schema moves.
 
+## Shared hold recovery and `#99` admission gate (`#96` / `#100`, isolated)
+
+`npm run hold` is an opt-in fault-injection run for **hold → release → unblock → `#99` admission gate**
+under `timeout -k 5s 60s`. It drives the real pinned `@vercel/board` `0.75.0` over loopback HTTP, the real
+`openTaskStore` (`src/task-store.mjs` with `#99` `maxRunningTasks`), real `executionHealthReport`
+(`src/execution-health.mjs`), and real `@earendil-works/pi-durable` (`Harness`, `openNodeSqliteStorage`,
+`fauxProvider`). No shared dispatch is enabled, and `src/` and `web/` are untouched.
+
+| Fact | Value |
+| --- | --- |
+| Helper | `hold-receipts.mjs`: `openHoldReceipts()`, `holdReleaseOperationIdentity()`, `holdCommitment()`, `operatorChoicesFor()`, `reconcileHoldRelease()`, `admitAfterRelease()` |
+| Board hold | `kind: 'execution-hold'`, `reason: pilot-exec-hold <taskId> exec <executionId> class <failureClass>`; zero local `#99` slots held while waiting |
+| Receipt store | Its own temporary SQLite file (`holds.sqlite`) — never the Board's `local.db`, never `tasks.sqlite`, never `pi.sqlite` |
+| Closed `operatorChoices` | `retry-reconcile`, `inspect-board-hold`, `keep-held`, `cancel-obligation`, `wait-for-capacity`, `verify-prior-execution`, `abort-prior-execution` — bound to `(operationId, holdEpoch, boardEpoch)` with zero untrusted error strings |
+| Deterministic unit tests | `test/board-hold-receipts.test.mjs` (runs in `npm run check`, no Board or clock required) |
+| Invoked by | Nothing automatic. `npm run hold` only; not `npm run check`, not `npm run pilot` |
+
+### What the run proves
+
+| Scenario | Observed |
+| --- | --- |
+| Confirmed stall / hold | Places one Board `execution-hold`, keeps retained Pi repetition evidence (`3/3`), releases local `#99` capacity (`slot_held = 0`), serves another Task in the freed slot, and never silently retries the held Task |
+| Owner `releaseHold` + `#99` capacity gate | Owner `releaseHold` increments `hold_epoch` with `slot_held = 0`; `reconcileHoldRelease` unblocks the Board once (`proved-by-unblock`); full `#99` capacity defers cleanly (`capacity-full`) without dropping the release or double-unblocking; once a slot frees, `admitAfterRelease` admits once (`hold_admissions` PK guard) |
+| Board outage + `retry-reconcile` | Real Board outage fails closed (`board-unreachable`) with zero `publish` reservations and structured `operatorChoices`, while private local Task work finishes unaffected on the same pod; Board restarts on a **new port** with the same `operationId`, and operator `retry-reconcile` recovers with 1 unblock and 1 admission |
+| Stale `publishing` crash & lost ack | A crash mid-`publishing` with `task.blocked` intact cleans the stale marker and completes with 1 unblock; a lost unblock ack recovers via `proved-by-read` with 0 duplicate writes and 0 leaked secrets |
+| Foreign or missing local release | Board unblock without local `releaseHold` fails closed (`hold-release-missing`) with 0 admissions; non-owner unblock gets `403 task_not_owned`; foreign-actor unblock fails closed (`unblock-foreign`) with safe `operatorChoices` and 0 admissions |
+| Live Pi submission after lease expiry | Expired local lease while prior Pi submission is still live fences replacement admission (`prior-execution-live`) even after Board hold lift, and admits once only after the prior Pi submission settles |
+| Injected-failure lifecycle | A throw inside `try` still closes the Board listener (`listening === false`), SQLite handles, Pi Harness, and timers in `finally`, leaving zero open event-loop resources |
+
 ## Two-Board fairness (#99, isolated)
 
 `npm run fairness` runs **one worker against two real Boards** and proves the thing #99 asks that a
@@ -938,4 +970,7 @@ backend or a new protocol.
 | `test/board-fairness.test.mjs` | The decision procedure's clock-free guard cases: capacity before read (including a branch-filled worker), strict rotation, skip-on-empty/outage, local-first, cancel-before-release with no stale row, displacement, a failed or throwing cancellation keeping the lead with no release, the rotation past a Board that keeps failing, the per-obligation skip of an unresolved claim, an unconfirmed release counted as none, a lost release reply that closes the pending handback without a second release or a stall, an attempt started by another handle, both lost-reply cases, and the persisted cursor. Part of `npm run check` |
 | `test/board-plan-evidence.test.mjs` | The snapshot's guard cases: every step, all 7 accepted bindings and their verdicts, the real Inbox body gate, planted markers absent, unsafe values refused with no file, `not observed` honesty, the 16 KiB cap, and the `0444` exclusive write. Part of `npm run check` |
 | `test/board-completion-receipts.test.mjs` | The helper's deterministic guard cases: one write under competing settlements, two handles on one file, and the post-write checks. Part of `npm run check` |
+| `hold-receipts.mjs` | The #96/#100 isolated hold-recovery helper: `openHoldReceipts()`, `reconcileHoldRelease()`, `admitAfterRelease()`, closed `operatorChoicesFor()` |
+| `hold-recovery.mjs` | The opt-in #96/#100 hold-recovery fault-injection run across 7 scenarios (real Board, real ledger, real Pi Durable), with `--json` and `--keep` |
+| `test/board-hold-receipts.test.mjs` | Deterministic unit suite for `hold-receipts.mjs`: identity, commitment, closed `operatorChoices`, stale `publishing` crash recovery, multi-handle isolation, `#99` capacity deferral, live-Pi fencing, and single-admission guard. Part of `npm run check` |
 | `package.json`, `package-lock.json` | `@vercel/board` `0.75.0`, exact and independently locked |

@@ -318,6 +318,7 @@ failure class, attempt count and permitted recovery actions. The browser path is
 | Task health, history, last progress, model requests, tools, pending calls, repetition streak and timing findings (#104) | **Delivered** as the Task detail's bounded health projection over the supported evidence |
 | Failure class, durable holds without `#99` slots, and permitted recovery actions (`release_hold`, `cancel`) (#96/#104) | **Delivered** for bounded failure recovery (`repeated_refusal_hold`, `unexpected_stop_hold`, `context_overflow_hold`); omitted when unheld |
 | Automatic hold/abort directly from repetition or timing diagnostics | **Not delivered.** Diagnostics remain pure evidence without side effects |
+| Shared Board `execution-hold` recovery, `#99` admission gate, and closed `operatorChoices` (#96/#100) | **Isolated pilot only** (`npm --prefix pilots/board run hold`, [`pilots/board/README.md`](../pilots/board/README.md#shared-hold-recovery-and-99-admission-gate-96--100-isolated)); not wired into the worker runtime |
 | An attempt count, a lease input, a Board hold or a Board disclosure on the health read | **None.** The projection carries the streak's identical attempts and no lease, Board or slot fact |
 | A change to slot, inference, admission or dispatch behaviour | **None** |
 
