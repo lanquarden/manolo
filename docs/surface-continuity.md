@@ -17,7 +17,8 @@ Cross-surface correlation is stored in the `identity_links` table (`src/surface-
 
 - `linkIdentity({ personId, agent, principal, surface, verifiedAt, verifiedBy })` explicitly binds a verified personal
   principal (such as browser owner `alice`, `telegram:1001`, `discord:2002`, or `whatsapp:3003`) to one `personId` on one
-  `agent`.
+  `agent`. Every link and relink increments that row's `generation`, which is what makes a later authorization
+  distinguishable from the one a pinned reference was resolved under.
 - `revokeIdentityLink({ personId, agent, principal, revokedAt })` sets `revoked_at` and **immediately** invalidates
   cross-surface resolution, including for outbound notifications recorded before revocation.
 - **No heuristic linking:** Manolo never infers ownership from matching bare IDs (for example `1001` vs
@@ -50,10 +51,11 @@ When an agent sends a DM notification via `POST /v1/notify` with optional `corre
 
 ## What the user sees
 
-A resolved reference is not only a hidden prompt line. When a DM turn resolves, the relay records the reference's
-identity - work kind, work id, and whether it matched `reply_to` or `recent` - on that job
-(`telegram_jobs.continuity_reference` / `discord_jobs.continuity_reference`), and the answer delivered back to the same
-DM begins with one plain line:
+A resolved reference is not only a hidden prompt line. When a DM turn resolves, the relay pins the resolution on that
+job (`telegram_jobs` / `discord_jobs`): `continuity_prompt` is the exact banner the worker was sent, and
+`continuity_reference` is the immutable identity the delivery re-check is bound to - the recorded correlation row
+(`surface`, `chat_id`, `message_id`), the principals, the person, and the generation of each identity link. The answer
+delivered back to the same DM begins with one plain line:
 
 ```
 Re: task task-web-1 "Fix billing webhook" (web; matched by your reply; context only, not approval)
@@ -61,18 +63,41 @@ Re: task task-web-1 "Fix billing webhook" (web; matched by your reply; context o
 <the agent's answer>
 ```
 
+- **Bound to one row, not to an id.** `recheckReference(...)` reads that exact row by its `(surface, chat_id,
+  message_id)` key and requires the same work kind and id, the same owner principal and the same inbound principal. A
+  later notification that reuses the work id is a different row and **never** stands in for the pinned one, and deleting
+  the original keeps the pin closed even if a replacement row for that id is live.
+- **Bound to a link generation.** `identity_links.generation` increments on every link and relink. The pin records the
+  generation of both the inbound and the owner link, so revoking a link, re-linking the same person and re-linking a
+  different person all fail closed; a reference resolved without a cross-surface link is only ever shown to the same
+  principal that owns the work.
 - **Shown, then re-checked.** The line is composed at delivery, not at submission, so it survives a relay restart and a
-  queue retry: re-delivering the same answer renders the same single line. Before the line is written, the relay calls
-  `recheckReference(...)`, which re-reads the link, the correlation row, its deletion mark and its expiry. A link revoked
-  between the question and the delivery yields **no** line; the answer is still delivered exactly as the agent wrote it.
+  queue retry: re-delivering the same answer renders the same single line. Revocation, deletion and expiry between the
+  question and the delivery yield **no** line; the answer is still delivered exactly as the agent wrote it. A `recent`
+  line also stops being shown once the correlation leaves `MAX_CONTINUITY_RECENT_WINDOW_MS`, so a long-delayed delivery
+  cannot revive context the store no longer treats as recent.
 - **Plain, never someone else's markup.** The title comes from agent-supplied `correlation.title` and is reduced to plain
   text before it is shown: control characters, invisible joiners, URLs and every character that starts formatting, a
   mention or a link on Telegram, Discord or WhatsApp are removed. `formatContinuityReference(...)` is a pure function of
   the resolution, bounded by `MAX_CONTINUITY_REFERENCE_CHARS`.
+- **The disclaimer wins the budget.** When the id and the title cannot fit beside the trailing
+  `context only, not approval`, the line drops the title and then the id - shown whole or not at all, because a clipped
+  id names different work - rather than clipping the sentence that says this is context and not approval.
 - **Names the work, nothing else.** The line carries no summary, no transcript, no prompt banner and no approval. The
   internal `formatContinuityContext(...)` banner still goes to the agent only.
 - **Only where the resolution applied.** Notifications never carry the line (they have no reference), rooms never receive
   it, and an ambiguous turn names nothing because it resolved nothing.
+
+## A submit pins its resolution once
+
+`store.claimContinuity(...)` pins the resolution **before the first admission**, in one conditional `UPDATE` that only
+succeeds while the job is unpinned. The banner it sends and the identity it later shows therefore come from the same
+claim, and a job that resolved nothing pins that absence explicitly (`{"status":"none"}`).
+
+A submit retried after a lost acknowledgement - the worker admitted the turn but the relay never saw the answer -
+reuses the pin verbatim instead of resolving again. It cannot switch to a correlation that arrived in between, cannot
+invent a reference for a turn that resolved nothing, and re-sends a byte-identical banner so the replay is the same
+turn the worker may already hold. Once the turn is terminal the pin is cleared with the rest of the job.
 
 ## Retention and budget limits
 

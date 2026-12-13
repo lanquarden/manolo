@@ -207,15 +207,20 @@ export function formatContinuityReference(resolution) {
   if (!resolution || resolution.status !== 'resolved' || !resolution.reference) return '';
   const ref = resolution.reference;
   const kind = CONTINUITY_WORK_KINDS.includes(ref.workKind) ? ref.workKind : 'work';
-  const id = typeof ref.workId === 'string' && WORK_ID.test(ref.workId) ? ref.workId : '';
   const source = CONTINUITY_SURFACES.includes(ref.sourceSurface) ? ref.sourceSurface : 'another surface';
   const how = resolution.matchedBy === 'recent' ? 'recent context' : 'your reply';
-  const head = id ? `Re: ${kind} ${id}` : `Re: ${kind}`;
+  const head = `Re: ${kind}`;
+  // The disclaimer is the part of the line that must always survive: whatever does not fit around it is what gets dropped,
+  // never the sentence that says this is context and not approval.
   const tail = ` (${source}; matched by ${how}; context only, not approval)`;
-  // The title gets only what the reference budget leaves, so the whole line is one bounded plain sentence.
-  const room = MAX_CONTINUITY_REFERENCE_CHARS - head.length - tail.length - 3;
-  const title = room >= 8 ? clipSafe(plainVisibleTitle(ref.title), room).trim() : '';
-  return clipSafe(`${head}${title ? ` "${title}"` : ''}${tail}`, MAX_CONTINUITY_REFERENCE_CHARS);
+  const room = MAX_CONTINUITY_REFERENCE_CHARS - head.length - tail.length - 1;
+  const id = typeof ref.workId === 'string' && WORK_ID.test(ref.workId) ? ref.workId : '';
+  const title = plainVisibleTitle(ref.title);
+  // An id is shown whole or not at all: a clipped id names a different work. The title takes what is left.
+  let label = id && room > id.length ? id : '';
+  const titleRoom = room - (label ? label.length + 1 : 0);
+  if (title && titleRoom >= 10) label += `${label ? ' ' : ''}"${clipSafe(title, titleRoom - 2).trim()}"`;
+  return `${head}${label ? ` ${label}` : ''}${tail}`;
 }
 
 /**
@@ -241,6 +246,7 @@ export function openSurfaceContinuity(pathOrDb, {
       verified_at TEXT NOT NULL,
       verified_by TEXT NOT NULL,
       revoked_at TEXT,
+      generation INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (agent, principal)
     );
     CREATE INDEX IF NOT EXISTS identity_links_person ON identity_links(agent, person_id, revoked_at);
@@ -267,19 +273,24 @@ export function openSurfaceContinuity(pathOrDb, {
       ON outbound_correlations(agent, audience, expires_at, created_at, seq);
     CREATE INDEX IF NOT EXISTS outbound_correlations_work ON outbound_correlations(work_id);
   `);
+  // A store written before link generations existed is migrated in place: generation 0 is a link with no recorded
+  // relink, and the next `linkIdentity` moves it to 1.
+  const linkColumns = new Set(db.prepare('PRAGMA table_info(identity_links)').all().map(row => row.name));
+  if (!linkColumns.has('generation')) db.exec('ALTER TABLE identity_links ADD COLUMN generation INTEGER NOT NULL DEFAULT 0');
 
   const upsertLinkStmt = db.prepare(`
-    INSERT INTO identity_links (person_id, agent, principal, surface, verified_at, verified_by, revoked_at)
-    VALUES (?, ?, ?, ?, ?, ?, NULL)
+    INSERT INTO identity_links (person_id, agent, principal, surface, verified_at, verified_by, revoked_at, generation)
+    VALUES (?, ?, ?, ?, ?, ?, NULL, 1)
     ON CONFLICT(agent, principal) DO UPDATE SET
       person_id = excluded.person_id,
       surface = excluded.surface,
       verified_at = excluded.verified_at,
       verified_by = excluded.verified_by,
-      revoked_at = NULL
+      revoked_at = NULL,
+      generation = identity_links.generation + 1
   `);
   const activeLinkStmt = db.prepare(`
-    SELECT person_id, surface, verified_at, verified_by
+    SELECT person_id, surface, verified_at, verified_by, generation
     FROM identity_links
     WHERE agent = ? AND principal = ? AND revoked_at IS NULL
   `);
@@ -308,13 +319,36 @@ export function openSurfaceContinuity(pathOrDb, {
   `);
 
   function isAuthorizedPair(agent, inboundPrincipal, outboundOwnerPrincipal) {
-    if (inboundPrincipal === outboundOwnerPrincipal) return { authorized: true, ownerLink: activeLinkStmt.get(agent, outboundOwnerPrincipal) };
-    const inboundLink = activeLinkStmt.get(agent, inboundPrincipal);
-    const outboundLink = activeLinkStmt.get(agent, outboundOwnerPrincipal);
-    if (!inboundLink || !outboundLink || inboundLink.person_id !== outboundLink.person_id) {
-      return { authorized: false, ownerLink: outboundLink };
+    const ownerLink = activeLinkStmt.get(agent, outboundOwnerPrincipal);
+    if (inboundPrincipal === outboundOwnerPrincipal) {
+      // One principal addressing its own outbound work needs no link at all, and a link it does have is the same link.
+      return { authorized: true, ownerLink, inboundLink: ownerLink, personId: ownerLink?.person_id ?? null };
     }
-    return { authorized: true, ownerLink: outboundLink };
+    const inboundLink = activeLinkStmt.get(agent, inboundPrincipal);
+    if (!inboundLink || !ownerLink || inboundLink.person_id !== ownerLink.person_id) {
+      return { authorized: false, ownerLink, inboundLink, personId: ownerLink?.person_id ?? null };
+    }
+    return { authorized: true, ownerLink, inboundLink, personId: ownerLink.person_id };
+  }
+
+  /**
+   * The immutable identity a resolution rests on: which recorded correlation row, whose work, under which principals,
+   * for which person, under which generation of each identity link. A later row for the same work id, a relink or a
+   * revocation cannot satisfy it, because none of those reproduce this row under these links.
+   */
+  function correlationIdentity(row, principal, auth) {
+    return {
+      surface: row.surface,
+      chatId: row.chat_id,
+      messageId: row.message_id,
+      ownerPrincipal: row.owner_principal,
+      inboundPrincipal: principal,
+      personId: auth.personId ?? null,
+      inboundLinkGeneration: auth.inboundLink?.generation ?? null,
+      ownerLinkGeneration: auth.ownerLink?.generation ?? null,
+      workKind: row.work_kind,
+      workId: row.work_id,
+    };
   }
 
   function toReference(row, ownerLink) {
@@ -349,6 +383,7 @@ export function openSurfaceContinuity(pathOrDb, {
       verifiedAt: verifiedAtIso,
       verifiedBy: validVerifier,
       revokedAt: null,
+      generation: activeLinkStmt.get(validAgent, validPrincipal)?.generation ?? null,
     };
   }
 
@@ -487,6 +522,7 @@ export function openSurfaceContinuity(pathOrDb, {
         contextOnly: true,
         grantsConsent: false,
         reference: toReference(row, auth.ownerLink),
+        identity: correlationIdentity(row, validPrincipal, auth),
       };
     }
 
@@ -495,7 +531,7 @@ export function openSurfaceContinuity(pathOrDb, {
     const authorizedRows = [];
     for (const row of rows) {
       const auth = isAuthorizedPair(validAgent, validPrincipal, row.owner_principal);
-      if (auth.authorized) authorizedRows.push({ row, ownerLink: auth.ownerLink });
+      if (auth.authorized) authorizedRows.push({ row, auth });
     }
 
     const activeRecent = [];
@@ -528,13 +564,14 @@ export function openSurfaceContinuity(pathOrDb, {
     }
 
     if (activeRecent.length === 1) {
-      const [{ row, ownerLink }] = activeRecent;
+      const [{ row, auth }] = activeRecent;
       return {
         status: 'resolved',
         matchedBy: 'recent',
         contextOnly: true,
         grantsConsent: false,
-        reference: toReference(row, ownerLink),
+        reference: toReference(row, auth.ownerLink),
+        identity: correlationIdentity(row, validPrincipal, auth),
       };
     }
 
@@ -543,8 +580,8 @@ export function openSurfaceContinuity(pathOrDb, {
       reason: 'multiple_recent_references',
       contextOnly: true,
       grantsConsent: false,
-      candidates: activeRecent.slice(0, MAX_CANDIDATES).map(({ row, ownerLink }) => {
-        const ref = toReference(row, ownerLink);
+      candidates: activeRecent.slice(0, MAX_CANDIDATES).map(({ row, auth }) => {
+        const ref = toReference(row, auth.ownerLink);
         return {
           workKind: ref.workKind,
           workId: ref.workId,
@@ -563,72 +600,71 @@ export function openSurfaceContinuity(pathOrDb, {
   }
 
   /**
-   * Re-check, at delivery time, that a reference resolved earlier is still one this principal may be shown. A queued reply
-   * can be delivered after a restart, so the only safe rule is that the link, the row's state and its expiry are read
-   * again now: a revoked link, a deleted work item or an expired correlation yields nothing rather than a stale line.
+   * Re-check, at delivery time, that the reference pinned when the question was resolved is still one this principal may
+   * be shown. The pin names the exact recorded correlation row and the link generation it was authorized under, so a
+   * later row that reuses the same work id, a relink to the same or another person, a revocation, a deletion and an
+   * expiry all fail closed: none of them reproduce that row under those links.
    */
-  function recheckReference({
-    agent,
-    surface,
-    principal,
-    chatId,
-    workKind,
-    workId,
-    matchedBy = 'reply_to',
-    replyToMessageId,
-    isRoom = false,
-    now: nowOverride,
-  }) {
+  function recheckReference(pin, { agent, surface, principal, chatId, isRoom = false, now: nowOverride } = {}) {
     if (isRoom === true) return null;
-    if (matchedBy !== 'reply_to' && matchedBy !== 'recent') return null;
-    if (!CONTINUITY_WORK_KINDS.includes(workKind)) return null;
-    if (typeof workId !== 'string' || !WORK_ID.test(workId)) return null;
+    if (!pin || typeof pin !== 'object' || pin.status !== 'resolved') return null;
+    if (pin.matchedBy !== 'reply_to' && pin.matchedBy !== 'recent') return null;
+    if (!CONTINUITY_WORK_KINDS.includes(pin.workKind)) return null;
+    if (typeof pin.workId !== 'string' || !WORK_ID.test(pin.workId)) return null;
     let validAgent;
     let validSurface;
     let validPrincipal;
-    let validChatId;
+    let row;
     try {
       validAgent = assertIdentifier(agent, 'agent');
       validSurface = assertSurface(surface);
       validPrincipal = assertPrincipal(principal, validSurface);
-      validChatId = assertSafeTextId(chatId, 'chatId');
+      // The delivery chat is not the identity: the pin names the row, and the row names its own chat. The chat is
+      // validated only so a malformed call cannot read as a resolved reference.
+      assertSafeTextId(chatId, 'chatId');
+      row = lookupReplyToStmt.get(
+        assertSurface(pin.surface),
+        assertSafeTextId(pin.chatId, 'chatId'),
+        assertSafeTextId(pin.messageId, 'messageId'),
+      );
+      assertPrincipal(pin.ownerPrincipal, undefined, 'ownerPrincipal');
+      assertPrincipal(pin.inboundPrincipal, undefined, 'inboundPrincipal');
     } catch {
       return null;
     }
+    if (!row) return null;
+    // The pinned row itself has to be the work the pin names, in the account and chat the pin was made for.
+    if (row.agent !== validAgent || row.audience !== 'dm') return null;
+    if (row.work_kind !== pin.workKind || row.work_id !== pin.workId) return null;
+    if (row.owner_principal !== pin.ownerPrincipal) return null;
+    if (pin.inboundPrincipal !== validPrincipal) return null;
+    if (row.deleted_at !== null) return null;
     const currentNow = parseTimestampMs(nowOverride, now());
-    const usable = row => row.agent === validAgent && row.audience === 'dm' &&
-      row.work_kind === workKind && row.work_id === workId &&
-      row.deleted_at === null && currentNow <= row.expires_at &&
-      isAuthorizedPair(validAgent, validPrincipal, row.owner_principal);
+    if (currentNow > row.expires_at) return null;
+    // A recent reference lives inside the same window as the recency it came from, so a long-delayed delivery stops
+    // naming it rather than reviving context the store no longer considers recent.
+    if (pin.matchedBy === 'recent' && currentNow - row.created_at > recentWindowMs) return null;
 
-    if (replyToMessageId !== undefined && replyToMessageId !== null) {
-      let msgId;
-      try { msgId = assertSafeTextId(replyToMessageId, 'replyToMessageId'); } catch { return null; }
-      const row = lookupReplyToStmt.get(validSurface, validChatId, msgId);
-      if (!row) return null;
-      const auth = usable(row);
-      if (!auth.authorized) return null;
-      return {
-        status: 'resolved',
-        matchedBy,
-        contextOnly: true,
-        grantsConsent: false,
-        reference: toReference(row, auth.ownerLink),
-      };
+    const auth = isAuthorizedPair(validAgent, validPrincipal, row.owner_principal);
+    if (!auth.authorized) return null;
+    const pinnedPerson = pin.personId ?? null;
+    if (pinnedPerson === null) {
+      // Resolved without a verified cross-surface link: only that same principal may be shown its own work.
+      if (row.owner_principal !== validPrincipal) return null;
+    } else {
+      if (auth.personId !== pinnedPerson) return null;
+      if (!auth.inboundLink || !auth.ownerLink) return null;
+      if (auth.inboundLink.person_id !== pinnedPerson || auth.ownerLink.person_id !== pinnedPerson) return null;
+      if ((auth.inboundLink.generation ?? null) !== (pin.inboundLinkGeneration ?? null)) return null;
+      if ((auth.ownerLink.generation ?? null) !== (pin.ownerLinkGeneration ?? null)) return null;
     }
-    for (const row of listAgentDmStmt.all(validAgent)) {
-      if (row.work_kind !== workKind || row.work_id !== workId) continue;
-      const auth = usable(row);
-      if (!auth.authorized) continue;
-      return {
-        status: 'resolved',
-        matchedBy,
-        contextOnly: true,
-        grantsConsent: false,
-        reference: toReference(row, auth.ownerLink),
-      };
-    }
-    return null;
+    return {
+      status: 'resolved',
+      matchedBy: pin.matchedBy,
+      contextOnly: true,
+      grantsConsent: false,
+      reference: toReference(row, auth.ownerLink),
+    };
   }
 
   return {

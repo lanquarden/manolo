@@ -2196,22 +2196,21 @@ function parseNotifyCorrelation(raw, isRoom, agent) {
 
 const isFinal = err => err.permanent || (err.statusCode >= 400 && err.statusCode < 500 && ![408, 429].includes(err.statusCode));
 // A queued reply may be delivered long after the question, and to a principal whose link has since been revoked. The row
-// says what was resolved; the continuity store decides whether it may still be named to this person in this chat.
+// says what was resolved; the continuity store decides whether that exact row, under those links, may still be named.
 function deliverableContinuityReference(stored, { agent, surface, principal, chatId }) {
   if (!stored) return null;
-  let parsed;
-  try { parsed = JSON.parse(stored); } catch { return null; }
-  if (!parsed || typeof parsed !== 'object') return null;
-  return continuity.recheckReference({
-    agent,
-    surface,
-    principal,
-    chatId,
-    workKind: parsed.workKind,
-    workId: parsed.workId,
-    matchedBy: parsed.matchedBy,
-    ...(parsed.replyToMessageId !== undefined && { replyToMessageId: parsed.replyToMessageId }),
-  });
+  let pin;
+  try { pin = JSON.parse(stored); } catch { return null; }
+  return continuity.recheckReference(pin, { agent, surface, principal, chatId });
+}
+
+// The durable, immutable half of a resolution: which correlation row, whose work, for which person under which link
+// generations. An unresolved turn pins `{status:'none'}` too, so a retry cannot acquire a reference it never had.
+function pinContinuityReference(resolution) {
+  if (resolution?.status === 'resolved' && resolution.identity) {
+    return JSON.stringify({ status: 'resolved', matchedBy: resolution.matchedBy, ...resolution.identity });
+  }
+  return JSON.stringify({ status: 'none' });
 }
 // The relay's own Inbox-answer turns. A browser cannot submit one: its submission is refused before admission.
 const INBOX_CONTINUATION = /^inbox-answer-[0-9a-f]{64}$/;
@@ -2232,8 +2231,8 @@ async function runMessage(transport, adapter, job) {
   const notify = job.notify_digest != null;
   // Recheck durable jobs against the current config before worker admission and before every delivery.
   const isRoom = transport === 'telegram' && job.room_mentioned != null;
-  // What this turn resolved earlier in the queue, re-read from the job: a reply is delivered in a later pass than the turn
-  // that answered it, so the job row is the only durable place to remember the reference across a restart.
+  // What this turn resolved, re-read from the job: a reply is delivered in a later pass than the turn that answered it, and
+  // a retry re-admits the same turn, so the job row is the only durable place to remember it across both.
   let continuityReference = typeof job.continuity_reference === 'string' && job.continuity_reference
     ? job.continuity_reference
     : '';
@@ -2306,30 +2305,25 @@ async function runMessage(transport, adapter, job) {
     // generated from the update id and the bytes' own signature, so a retry is the same file rather than a second copy.
     const hasVoicePrefix = !job.document_file_id && typeof job.input === 'string' && job.input.startsWith(VOICE_TURN_SOURCE);
     const userText = hasVoicePrefix ? job.input.slice(VOICE_TURN_SOURCE.length) : job.input;
-    const resolution = !isRoom && job.state === 'submit'
-      ? continuity.resolveContinuity({
-        agent,
-        surface: transport,
-        principal: owner,
-        chatId: String(chatId),
-        isRoom: false,
-        ...(job.reply_to_message_id != null && { replyToMessageId: job.reply_to_message_id }),
-        text: userText,
+    // The resolution is pinned once, before the first admission, and every retry reuses that same pin. A retry after a
+    // lost acknowledgement therefore re-sends the identical banner rather than re-resolving against correlations that
+    // arrived in between, and a turn that resolved nothing stays resolving nothing.
+    const pinned = !isRoom && job.state === 'submit'
+      ? store.claimContinuity(transport, job, () => {
+        const resolution = continuity.resolveContinuity({
+          agent,
+          surface: transport,
+          principal: owner,
+          chatId: String(chatId),
+          isRoom: false,
+          ...(job.reply_to_message_id != null && { replyToMessageId: job.reply_to_message_id }),
+          text: userText,
+        });
+        return { prompt: formatContinuityContext(resolution), reference: pinContinuityReference(resolution) };
       })
-      : null;
-    const banner = resolution ? formatContinuityContext(resolution) : '';
-    // A resolved reference is remembered as identity alone - which work, how it matched, and the message it replied to.
-    // Naming it to the user happens at delivery, from the continuity store and under a fresh access check, so this row
-    // can neither carry a title nor outlive a revocation.
-    if (resolution?.status === 'resolved' && resolution.reference) {
-      continuityReference = JSON.stringify({
-        workKind: resolution.reference.workKind,
-        workId: resolution.reference.workId,
-        matchedBy: resolution.matchedBy,
-        ...(job.reply_to_message_id != null && { replyToMessageId: String(job.reply_to_message_id) }),
-      });
-      store.setContinuityReference(transport, job, continuityReference);
-    }
+      : { prompt: '', reference: null };
+    const banner = pinned.prompt;
+    if (pinned.reference) continuityReference = pinned.reference;
     let text = job.input;
     let documents;
     if (job.document_file_id && job.state === 'submit') {

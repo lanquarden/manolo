@@ -82,6 +82,12 @@ export function openRelayStore(path, { feed } = {}) {
     // id, how it matched); the title and any summary are read back from continuity.sqlite at delivery time and never
     // copied into the relay's queue.
     if (!columns.has('continuity_reference')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN continuity_reference TEXT');
+    // The resolution a submit was *given*, pinned once before the first admission and reused verbatim on every retry, so
+    // a lost acknowledgement cannot make a retry answer a different reference than the turn the worker may already hold.
+    // `continuity_pin` is the claim (NULL-resolution included), and `continuity_prompt` is the exact banner the worker was
+    // sent, which is the only way a replay can be byte-identical after the continuity store moved on.
+    if (!columns.has('continuity_pin')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN continuity_pin INTEGER NOT NULL DEFAULT 0');
+    if (!columns.has('continuity_prompt')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN continuity_prompt TEXT');
     const discordColumns = new Set(db.prepare('PRAGMA table_info(discord_jobs)').all().map(row => row.name));
     if (!discordColumns.has('notify_digest')) db.exec('ALTER TABLE discord_jobs ADD COLUMN notify_digest TEXT');
     if (!discordColumns.has('created_at')) db.exec('ALTER TABLE discord_jobs ADD COLUMN created_at TEXT');
@@ -89,6 +95,8 @@ export function openRelayStore(path, { feed } = {}) {
     if (!discordColumns.has('notify_correlation')) db.exec('ALTER TABLE discord_jobs ADD COLUMN notify_correlation TEXT');
     if (!discordColumns.has('outbound_message_id')) db.exec('ALTER TABLE discord_jobs ADD COLUMN outbound_message_id TEXT');
     if (!discordColumns.has('continuity_reference')) db.exec('ALTER TABLE discord_jobs ADD COLUMN continuity_reference TEXT');
+    if (!discordColumns.has('continuity_pin')) db.exec('ALTER TABLE discord_jobs ADD COLUMN continuity_pin INTEGER NOT NULL DEFAULT 0');
+    if (!discordColumns.has('continuity_prompt')) db.exec('ALTER TABLE discord_jobs ADD COLUMN continuity_prompt TEXT');
     // The Conversations browser reads one agent's rows in queue time order. These indexes are created after the column is
     // known to exist, so opening a store written before this column was added is a migration and not an error.
     db.exec(`CREATE INDEX IF NOT EXISTS telegram_agent ON telegram_jobs(agent, created_at);
@@ -249,7 +257,7 @@ export function openRelayStore(path, { feed } = {}) {
       // reference to somebody's picture could outlive the turn. A resolved work reference is cleared with it: a delivered
       // answer owns nothing, and the continuity store - not the queue - is where a reference may still be re-checked.
       const cleanup = terminal
-        ? ", input=''" + (transport === 'telegram' ? ', voice_file_id=NULL, reply_message_id=NULL, voice_reply=0, image_file_id=NULL, image_mime=NULL, image_size=NULL, document_file_id=NULL, document_size=NULL' : '') + ', continuity_reference=NULL'
+        ? ", input=''" + (transport === 'telegram' ? ', voice_file_id=NULL, reply_message_id=NULL, voice_reply=0, image_file_id=NULL, image_mime=NULL, image_size=NULL, document_file_id=NULL, document_size=NULL' : '') + ', continuity_reference=NULL, continuity_prompt=NULL, continuity_pin=0'
         : '';
       if (outboundMessageId !== undefined) {
         db.prepare(`UPDATE ${table} SET state=?, output=?, next_at=?, attempts=?, outbound_message_id=?${cleanup} WHERE ${column}=?`)
@@ -259,10 +267,22 @@ export function openRelayStore(path, { feed } = {}) {
           .run(state, terminal ? null : output, next, attempts, id);
       }
     },
-    setContinuityReference(transport, job, value) {
+    // Pin the resolution this submit is given, once. `create` is only asked on the first attempt; every later attempt - a
+    // retry after a lost acknowledgement, or a duplicate delivery - reads back what the first attempt pinned, including a
+    // pin that resolved nothing. The claim is a single conditional UPDATE, so two writers cannot both win it.
+    claimContinuity(transport, job, create) {
       const [table, column, id] = transport === 'telegram'
         ? ['telegram_jobs', 'update_id', job.update_id] : ['discord_jobs', 'seq', job.seq];
-      db.prepare(`UPDATE ${table} SET continuity_reference=? WHERE ${column}=?`).run(value, id);
+      const read = db.prepare(`SELECT continuity_pin AS pinned, continuity_prompt AS prompt, continuity_reference AS reference
+        FROM ${table} WHERE ${column}=?`);
+      const current = read.get(id);
+      if (current?.pinned === 1) return { prompt: current.prompt ?? '', reference: current.reference ?? null };
+      const claimed = create();
+      const changes = db.prepare(`UPDATE ${table} SET continuity_pin=1, continuity_prompt=?, continuity_reference=?
+        WHERE ${column}=? AND continuity_pin=0`).run(claimed.prompt ?? '', claimed.reference ?? null, id).changes;
+      if (changes === 1) return { prompt: claimed.prompt ?? '', reference: claimed.reference ?? null };
+      const settled = read.get(id);
+      return { prompt: settled?.prompt ?? '', reference: settled?.reference ?? null };
     },
     webSession,
     // The note log's revision, for the relay's stream: a read, so a frame is never made dirty by being observed.
