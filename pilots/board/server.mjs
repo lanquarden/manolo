@@ -122,6 +122,13 @@ export async function startBoard({ dir, tokens }) {
     tokens,
     team,
     backend,
+    /** The listener's own state, so a pilot can prove a failed scenario really closed it. */
+    get listening() {
+      return server.listening
+    },
+    get closed() {
+      return closed
+    },
     async close() {
       if (closed) return
       closed = true

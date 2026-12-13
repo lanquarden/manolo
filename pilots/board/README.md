@@ -29,7 +29,14 @@ npm run filing         # opt-in #100 slice: 89 checks, ~2 s, no root install nee
 npm run admission      # opt-in #100 slice C: 77 checks, ~33 s (real 30 s lease expiry + Pi Durable)
 npm run plans          # opt-in #95/#97 slice D: 19 checks, ~1 s (declarative plan compiler + 5-impl benchmark)
 npm run fairness       # opt-in #99 slice: 82 checks, ~1 s (two real Boards, one worker, Pi Durable)
+npm run decision       # opt-in #100/#92 slice: 64 checks, ~1 s (real Board + real ledger, under `timeout`)
 ```
+
+Every `npm run decision` execution is wrapped in `timeout -k 5s 60s`, and its output goes to a log file,
+never a pipe to `tail`: an earlier revision of the slice leaked a Board listener, finished its 23
+passing checks, and then held the process alive for five hours. GNU coreutils `timeout` is a
+prerequisite of that script (`timeout --version`); the other pilots inherit the same discipline from
+the caller.
 
 `npm run pilot -- --json` prints one JSON summary; `--keep` leaves the temporary Board directories
 for inspection. `npm run conformance -- --report-dir /tmp/board-reports` writes the two kit reports.
@@ -50,6 +57,10 @@ pilot's install, `chromium` and the root `fixtures/workspace-chromium.mjs` (plai
 install); it is opt-in the same way. `npm run fairness` needs both
 installs, because it opens the real Task ledger and drives real Pi Durable; it is opt-in in the same way,
 and `test/board-fairness.test.mjs` proves its decision procedure without a Board, a store or a clock.
+`npm run decision` also needs both installs - it imports `src/task-store.mjs` for the parked Task, its
+offer and its first-wins receipt - and it is opt-in in exactly the same way. If `pilots/board/node_modules`
+is a symlink to another checkout, remove it with `unlink` and run `npm ci` here; a shared pilot install is
+not evidence about this revision.
 
 ## What the pilot proves
 
@@ -425,6 +436,72 @@ change**, and **delivery receipt reconciliation / Board outage exposure**. It dr
 - **Still an isolated pilot.** No worker runtime (`src/worker.mjs`, `src/task-loop.mjs`, `src/task-tools.mjs`), web UI (`web/`), or Helm chart was modified, and no shared dispatch is enabled.
 - **Not a multi-process lock.** Like the earlier pilot slices, `liveReservations` coordinates concurrent reconcilers in one process; a cold restart repairs interrupted `admitting` / `delivering` rows by reading Pi and the local ledger first.
 - **Not real LLM or production cluster traffic.** Model responses come from `fauxProvider`, and Board/Pod storage uses temporary loopback SQLite files removed after the run unless `--keep` is set.
+
+## Decision → unblock → resume (#100, fourth slice; #92 authority)
+
+`npm run decision` is an opt-in fault-injection run for **decision → unblock → resume**. It uses two real
+authorities and no imitation of either: the pod's Task ledger (`src/task-store.mjs` on its own temporary
+SQLite file) keeps the parked Task, the immutable offer revision, the first-wins typed response and its
+`task_inbox_receipts` row, and the pinned `@vercel/board` `0.75.0` over loopback HTTP keeps the real
+task, claim, hold and unblock. Nothing here dispatches work, admits an execution or changes `src/`.
+
+| Fact | Value |
+| --- | --- |
+| Helper | `decision-receipts.mjs`: `openDecisionReceipts()`, `reconcile()`, `resumeOnce()`, `decisionFromItem()` |
+| Identities | `decisionCommitment = sha256(canonical(ledger receipt + offer revision))`; `operationId = sha256(canonical(board, boardTask, task, item, receipt, offer))`, where `board` is a stable caller name, never the loopback URL or port |
+| Receipt store | Its own temporary SQLite file - never the Board's `local.db` and never the Task ledger |
+| Hold | only `kind: awaiting-decision` with exactly `pilot-offer <item> rev <offerRevision>` is ever lifted |
+| Invoked by | Nothing automatic. `npm run decision` only; not `npm run check`, not `npm run pilot` |
+| Side effects | Temporary directories and run-only loopback tokens only |
+
+### What the run proves
+
+| Fault injected | Observed |
+| --- | --- |
+| Two authorized responders race one offer | one ledger receipt (`grace`), the loser `409`; the responder may decide and still cannot unblock (`403 task_not_owned`); one unblock POST, one `task.unblocked` naming `pilot:user:ada` at the hold epoch, one resume, and a repeat admits nothing |
+| Crash between the admitted response and the unblock | 0 unblock POSTs; the receipt survives `prepared` with one operation identity; a replayed `prepare` is the same operation; the gate stays shut; a cold retry lifts the hold exactly once |
+| The Board committed the unblock and the reply was lost | `unresolved`/`unblock-outcome-unknown`, 1 POST, the Board reads back unblocked; a cold reconcile proves it **by reading** with 0 writes, then the gate admits one resume |
+| Board unreachable at reconcile time | the receipt stays `prepared` and repairable with no `publish` reservation and 0 POSTs; after the same Board restarts on the same data the identity is unchanged, it publishes once and resumes once |
+| Unauthorized, revoked and self-approving responders | `unauthorized_actor`, `membership_revoked`, `self_approval_forbidden`; 0 consent receipts, nothing to prepare, the hold untouched |
+| A superseded offer and a stale revision | `offer_superseded`, `offer_revision_mismatch`; no consent, no unblock, the old hold still names the old offer |
+| A thread reply, and two different forged operations | the reply changes nothing; an operation whose receipt the ledger never issued is `decision-receipt-missing`, and one that binds different facts from the issued receipt is `decision-receipt-mismatch` - both take no publication reservation, send 0 POSTs and admit no resume |
+| An unblock with no consent, then consent afterwards | the lift predates the decision: `unblock-predates-decision`, `unresolved`, 0 POSTs, and the gate stays shut |
+| A throw after every resource is open | the failure is caught and cleanup runs from `finally`: the listener reads `listening === false`, both SQLite handles refuse a query, the interval cannot tick again, and the group holds no open resource |
+
+### Lifecycle is part of the proof
+
+Every Board, ledger handle, receipt handle and timer the run opens is registered and closed from
+`finally` - per group for the injected failure, then once more for the whole run. There is no
+`process.exit`: a leak would hang the run and `timeout` reports it, so no check can pass on top of a live
+resource. The `npm run decision` script itself is `timeout -k 5s 60s node decision-recovery.mjs`; run its
+output into a file rather than into `tail`.
+
+### Deterministic guard cases
+
+`test/board-decision-receipts.test.mjs` runs in `npm run check` and needs no Board, no ledger and no
+clock. It locks the two failures this slice found:
+
+| Case | What it settles |
+| --- | --- |
+| The ledger projection | `status` and `response` are read from the item, and a `status` inside `item.decision` never wins; an item with no receipt projects `null` |
+| A receipt the ledger never issued, versus one that disagrees | the first is `decision-receipt-missing`, the second `decision-receipt-mismatch`; neither reserves a publication, writes, or opens the gate |
+| Durability and replay | a prepared receipt survives a closed handle with the same commitment, and a replayed `prepare` is the same operation while a conflicting one is `409` |
+| One reservation, monotone states | a second claim is `null`, only the reservation's own token settles, and a settled receipt refuses to move |
+| Lost acknowledgement | `unresolved` after the write, then `published` by reading with 0 further writes |
+| A foreign unblock, and an untrusted thrown string | a lift by another actor is `unblock-foreign`; a claim token in a thrown message reaches no receipt, note or attempt row |
+
+### Limitations and what this does not prove
+
+- **The receipt is not a second copy of the decision.** The ledger's `task_inbox_receipts` row is the
+  consent; this receipt records which exact ledger receipt and hold epoch this pod is reconciling.
+- **A responder is not an owner.** Deciding an offer grants no Board management authority, so the
+  unblock is the owner's action and the reconciler is always the owner.
+- **Text and unblocks are not consent.** A thread reply, a schema block and an unblock can each happen
+  with no decision; consent that arrives afterwards never owns an earlier lift.
+- **One process, not two.** The live-reservation registry coordinates reconcilers inside one process;
+  a second process sees the durable marker and repairs by reading first.
+- **Not exercised:** renewal scheduling, delivery to the Conversation, the #89 projection and any
+  workspace view. The receipt file is disposable pilot state and must be recreated when its schema moves.
 
 ## Two-Board fairness (#99, isolated)
 
