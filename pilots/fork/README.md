@@ -6,9 +6,11 @@ This is an isolated prototype of the first two acceptance criteria of
 [#102](https://github.com/lanquarden/manolo/issues/102), plus the measurable half of the third: two Pi Durable fork
 branches and a new main-line turn proceed concurrently, and cancelling one branch leaves the others untouched; a routine
 plan edge advances with no model call, and a rejected review routes exactly one scoped exception; the handoff from a
-branch request to a durable, usable receipt is timed apart from the branch's work, and the run reports what the real
-[#99](https://github.com/lanquarden/manolo/issues/99) capacity policy can and cannot say about a branch. It is **not**
-the running system. Nothing here is wired into a worker, relay, workspace route, deployment chart or the root package.
+branch request to a durable, usable receipt is timed apart from the branch's work; and a branch is admitted through the
+real [#99](https://github.com/lanquarden/manolo/issues/99) capacity policy: it reserves one of the worker's slots before
+the submit and returns it only on Pi's confirmed terminal evidence. It is **not** the running system. Nothing here is
+wired into a worker, relay, workspace route, deployment chart or the root package, and production still has no branch
+execution to charge.
 
 The pilot reuses existing mechanisms instead of proposing a new execution table:
 
@@ -20,14 +22,14 @@ The pilot reuses existing mechanisms instead of proposing a new execution table:
 | Pi Durable conversation admission (`whenBusy: 'reject'`) | The branch's placed entry, its stable request ID and its only refusal: a busy branch refuses a second input |
 | The real `src/plan-declaration.mjs` `evaluateOutcomeConditions()` | Gates a review outcome deterministically, with no worker, scheduler or model call |
 | A `manolo.plan-exception-delivery` document per (board, plan instance, step, originating place, outcome revision) | Durable dedupe record for exactly one routed exception |
-| The real `src/task-store.mjs` `openTaskStore` with `maxRunningTasks` | The #99 capacity policy a branch is *not* charged to, and the private-work claim, refusal, cancellation and confirmed-stop contract beside it |
+| The real `src/task-store.mjs` `openTaskStore` with `maxRunningTasks` | The #99 capacity policy the branch now reserves a slot from (before submit, bound to the exact submission), and the private-work claim, refusal, cancellation and confirmed-stop contract beside it |
 
 ## Run it
 
 From the repository root, with the root dependencies installed:
 
 ```sh
-node pilots/fork/pilot.mjs          # 87 checks, temporary SQLite under /tmp, removed on exit
+node pilots/fork/pilot.mjs          # 92 checks, temporary SQLite under /tmp, removed on exit
 node pilots/fork/pilot.mjs --json   # one JSON summary
 node pilots/fork/pilot.mjs --keep   # leave the temporary SQLite directories for inspection
 ```
@@ -92,11 +94,16 @@ transcripts, SQLite reopen and the Task ledger (`openTaskStore`) are real.
 | capacity | Cancelling the running Task keeps its slot while the stop is unconfirmed | `abortPending`, reserved 1, the other Task still waits |
 | capacity | A cancelled-but-unconfirmed slot admits no claim | no claim, reserved 1 |
 | capacity | The confirmed stop returns the slot, and only then does the waiting Task claim it | reserved 0 -> 1, the waiting Task |
-| capacity | The interactive main-line turn and the branch both run while the private slot stays with private work | both `placed`, reserved 1 |
-| capacity | The branch is charged no ledger slot: this capacity policy cannot admit branch work | reserved 1 while the branch runs |
-| capacity | A busy branch refuses a second input instead of queueing another run | `ConversationBusy`, 0 model calls |
-| capacity | The branch completes while the ledger still holds its slot for private work | `done`, reserved 1 |
-| capacity | Aborting a fork returns no ledger slot because the fork never held one | `unanswered/aborted`, reserved unchanged |
+| capacity | The branch reserves the worker slot before submit and binds the exact submission after admission | reserved `pending` -> `bound`, total 1 |
+| capacity | A full worker refuses a second branch before submit, with no Task created for either | `capacity`, used 1/1, no row |
+| capacity | The branch holds the slot against the private Task, and the Task names the branch-held capacity | claim refused, `capacity` used 1, limit 1 |
+| capacity | A duplicate reservation and submit replay the one submission instead of relaunching | same submission, 0 added calls |
+| capacity | An uncertain submission keeps its slot through every settlement that is not Pi-conferred evidence | `unknown`, `mismatch`, `not_terminal`, `unknown`, reserved 1 |
+| capacity | The interactive main-line turn completes while the branch holds the worker slot | `done`, reserved 1 |
+| capacity | The confirmed terminal submission returns the branch slot, and only then does the Task claim | `done`, released, the waiting Task |
+| capacity | Cancelling a branch does not release its slot; Pi's confirmed stopped submission does | `cancelled` kept it, `unanswered` released it |
+| capacity | An unbound reservation survives a restart, keeps its slot, and is named for reconciliation | 1 pending, reserved 1 |
+| capacity | A definite non-admission for the exact request returns the restarted slot | released, the waiting Task |
 | capacity | The whole private-work capacity sequence makes no model call | 0 -> 0 |
 
 The trace entry is a host-only `manolo.branch-trace` entry appended to the originating Conversation. It carries no model
@@ -154,13 +161,13 @@ criteria.
   already make (the execution document and the submission); there is no production handoff route, acknowledgement
   message or freshness event, and the ~2 ms figure is a local SQLite commit, not a relay, transport or workspace round
   trip.
-- **Branches do not obey #99, and cannot yet.** The real capacity policy counts ledger rows with `slot_held=1`. A branch
-  has no Task row, so the run measures the opposite of obedience: the branch and the interactive main-line turn both run
-  beside a saturated ledger and are charged nothing, and a fork never holds a slot to give back. Making a branch obey #99
-  needs a worker-level admission policy that owns branch and Task admission together - that primitive does not exist
-  here, and this slice does not manufacture a Task for a branch, add a parallel scheduler, or call the result shared
-  capacity. The only refusal a branch has today is Pi's per-conversation `ConversationBusy`, which is not a capacity
-  bound.
+- **The reservation ships in the store; no worker calls it yet.** `src/task-store.mjs` now owns branch reservations
+  beside `task_ledger` (unit-tested in `test/branch-reservations.test.mjs`): one durable row per branch execution and
+  exact Pi request identity, counted in the same total and per-profile reads as a Task's slot, bound to the admitted
+  submission, and released only by Pi's confirmed terminal evidence or a definite non-admission. This pilot is its only
+  caller. Production has no branch execution, no fork route and no worker dispatch that reserves one, so a production
+  branch is not charged because it does not exist - not because the store cannot. Interactive capacity is still merely
+  ungoverned rather than reserved, and nothing here turns a branch into a Task or adds a second scheduler.
 - **Interactive capacity is not reserved either.** The main-line turn completing beside a full ledger shows that the
   ledger's bound does not govern interactive work, not that a reservation exists for it.
 - **Acceptance 4 is only the transcript link.** The trace entry can be read and resolved from the Conversation with

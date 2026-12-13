@@ -10,11 +10,13 @@
 //     exception for a rejected review, deduplicated by qualified work and outcome revision across restart;
 //   - the handoff from a branch request to a durable, usable receipt is timed apart from the branch's work and adds no
 //     classification call;
-//   - a branch runs beside the real #99 task ledger without being charged one of its execution slots. That is recorded
-//     as the gap, not as shared capacity: no ledger row is created for a branch and no second scheduler is added.
+//   - a branch takes one of the real #99 execution slots through the store's own durable branch reservation: reserved
+//     before submit under the branch execution and exact request identity, bound to the admitted submission, released only
+//     by Pi's confirmed terminal evidence; a Task waits behind it, an unbound reservation survives a restart, and a local
+//     cancellation or an uncertain submission keeps the slot. No Task is fabricated and no second scheduler is added.
 //
 // It reuses the pod's `manolo.task-execution` document family, Pi's `ConversationTranscript` reader and the real
-// `openTaskStore` capacity policy. It does not touch a worker, relay, route, schema, chart or the root package.
+// `openTaskStore` capacity policy. It does not touch a worker, relay, route, chart or the root package.
 // Everything is temporary and opt-in:
 //
 //   node pilots/fork/pilot.mjs [--json] [--keep]
@@ -363,12 +365,13 @@ async function readBranchReceipt(harness, { branchId, conversationId, requestId 
 }
 
 // The pod's real Task ledger (`src/task-store.mjs`) on its own temporary SQLite file, opened with the #99 capacity
-// option. This is the private-work side of the shared-admission question: filing, claiming, the waiting derivation,
-// cancellation and the confirmed stop are the real policy. A branch has no row here and none is created for it - the
-// run measures that absence instead of manufacturing a Task to make the numbers line up.
-function openCapacityLedger(dir, { maxRunningTasks }) {
+// option. This is the shared-admission side: filing, claiming, the waiting derivation, cancellation and the confirmed
+// stop are the real policy, and a fork branch takes one of the same slots through the store's own branch reservations
+// rather than a fabricated Task. The store's shape is reused unchanged, so a branch here is exactly what a worker would
+// reserve - the pilot only supplies the branch execution and the Pi request identity.
+function openCapacityLedger(dir, { maxRunningTasks, maxRunningTasksByProfile } = {}) {
   const db = new DatabaseSync(join(dir, 'tasks.sqlite'))
-  const store = openTaskStore(db, { maxRunningTasks })
+  const store = openTaskStore(db, { maxRunningTasks, ...(maxRunningTasksByProfile && { maxRunningTasksByProfile }) })
   const scope = 'pilot-private'
   const base = { owner: 'pilot:owner', agent: 'pilot:agent', scope, originTurnId: 'turn-capacity' }
   return {
@@ -382,10 +385,26 @@ function openCapacityLedger(dir, { maxRunningTasks }) {
     view(id) {
       return store.get(scope, id)
     },
-    // The ledger's own reservation count. One slot is one row with `slot_held=1`, the column the claim writes and the
-    // confirmed stop clears, so this is the policy's count rather than the pilot's.
+    // The policy's own reservation count: one slot per Task row with `slot_held=1` plus one per live branch reservation,
+    // the two halves every capacity decision reads in the same immediate transaction.
     reserved() {
-      return db.prepare('SELECT COUNT(*) AS n FROM task_ledger WHERE slot_held=1').get().n
+      return db.prepare(`SELECT (SELECT COUNT(*) FROM task_ledger WHERE slot_held=1) +
+        (SELECT COUNT(*) FROM branch_reservations WHERE settled_at IS NULL) AS n`).get().n
+    },
+    reserveBranch({ branchExecutionId, requestId, profileId, now = Date.now() }) {
+      return store.reserveBranch({ branchExecutionId, requestId, ...(profileId && { profileId }), now })
+    },
+    bindBranchSubmission({ branchExecutionId, requestId, submissionId, now = Date.now() }) {
+      return store.bindBranchSubmission({ branchExecutionId, requestId, submissionId, now })
+    },
+    settleBranchReservation({ branchExecutionId, requestId, evidence, now = Date.now() }) {
+      return store.settleBranchReservation({ branchExecutionId, requestId, ...(evidence !== undefined && { evidence }), now })
+    },
+    branchReservation(branchExecutionId) {
+      return store.branchReservation(branchExecutionId)
+    },
+    pendingBranchReservations() {
+      return store.pendingBranchReservations()
     },
     cancel(id, now) {
       return store.cancel(scope, id, now)
@@ -397,6 +416,26 @@ function openCapacityLedger(dir, { maxRunningTasks }) {
       db.close()
     },
   }
+}
+
+// A branch admission through the real reservation path: the slot is reserved under the branch's stable execution and the
+// exact Pi request identity *before* the submit, and the exact submission is bound once Pi admits it. A refused
+// reservation means the branch was never submitted at all, which is the difference between a deferral and a rounded-down
+// gap.
+async function submitReservedBranch(harness, ledger, branch, { prompt, label }) {
+  const requestId = `branch:${label}:${branch.branchId}`
+  const branchExecutionId = branch.executionId
+  const reserved = ledger.reserveBranch({ branchExecutionId, requestId })
+  if (!reserved.admitted) return { requestId, branchExecutionId, reserved }
+  const run = await submitBranch(harness, branch, { prompt, label })
+  if (run.requestId !== requestId) throw new Error('The submitted request identity moved after the reservation')
+  const bound = ledger.bindBranchSubmission({ branchExecutionId, requestId, submissionId: run.submissionId })
+  return { ...run, branchExecutionId, reserved, bound }
+}
+
+// Pi's own terminal submission evidence for one exact submission, or `undefined` while the submission is still placed.
+function terminalEvidence(submissionId, status) {
+  return status === 'done' || status === 'unanswered' ? { kind: 'submission', submissionId, status } : undefined
 }
 
 async function cancelBranch(harness, branchId, { beforeCommit } = {}) {
@@ -1181,18 +1220,20 @@ async function handoffReceiptScenario() {
   }
 }
 
-// #102 third acceptance, second half: what the real #99 capacity policy can and cannot say about a branch. The ledger is
-// the real `openTaskStore` with one slot. Private work fills it and is refused a second claim; the interactive main-line
-// turn and a fork branch both run beside the full ledger, which is the measured gap: neither is charged to it. Cancelling
-// the running Task keeps its slot until the stop is confirmed. No Task is created for a branch and no second scheduler is
-// added - the branch has no row, and the run records that instead of implying shared production capacity.
+// #102 third acceptance, second half: branches obey #99. The ledger is the real `openTaskStore` with one slot, and a fork
+// branch now takes one of those slots through the store's own durable reservation - before the submit, under the branch's
+// stable execution and the exact Pi request identity - so the full worker refuses the branch without inventing a Task, and
+// the branch holds the slot against the next Task claim. The interactive main-line turn still runs, because interactive
+// turns never queue behind this bound. A slot returns only when Pi confirms the exact bound submission ended; a local
+// cancellation, an expiry, a wrong submission or a live status keeps it. The run also reopens the ledger to prove an
+// unbound reservation survives a restart, keeps its slot, and is named for reconciliation.
 async function capacityScenario() {
   const dir = await scratchDir('capacity')
   const provider = createProvider()
   const harness = await openHarness(join(dir, 'pi.sqlite'), provider.provider)
   const ledger = openCapacityLedger(dir, { maxRunningTasks: 1 })
   try {
-    // Private work first: the ledger's own bound, refusal and cancellation, with no Pi turn in the picture.
+    // Private work first, unchanged: the Task half of the policy still claims, waits, cancels and confirms on its own.
     const firstWork = ledger.file('Fix the billing webhook', 'capacity-first')
     const secondWork = ledger.file('Rotate the staging secret', 'capacity-second')
     const callsBeforeLedger = provider.calls.length
@@ -1220,70 +1261,143 @@ async function capacityScenario() {
       `confirmed ${String(stopConfirmed)}, reserved ${reservedAfterConfirm} -> ${ledger.reserved()}`)
     check('capacity', 'the whole private-work capacity sequence made no model call',
       provider.calls.length === callsBeforeLedger, `${callsBeforeLedger} -> ${provider.calls.length}`)
+    // Free the Task slot on the ledger's own terms so the branch can be the one that holds it.
+    ledger.cancel(secondWork.id)
+    ledger.discharge(secondWork.id, 'settled')
 
-    // A fork branch and an interactive turn beside the full ledger. A third private Task is filed so the ledger has
-    // waiting work to name while both of them run.
-    const thirdWork = ledger.file('Reindex the docs volume', 'capacity-third')
+    // A fork branch reserves the worker's only slot before Pi is asked, then runs under that reservation.
     const parent = await newParent(harness)
     const root = await parent.submit({ type: 'input', content: 'ROOT:CAPACITY', requestId: 'turn-capacity-root' }, context)
     await root.wait(context)
-    const mainGate = deferred()
-    provider.gates.set('MAIN:CAPACITY', mainGate)
-    const main = await parent.submit({ type: 'input', content: 'MAIN:CAPACITY stay interactive', requestId: 'turn-capacity-main' }, context)
-    await until(() => provider.entered.has('MAIN:CAPACITY'), 'the interactive main turn to start')
     const branchGate = deferred()
     provider.gates.set('BRANCH:CAPACITY', branchGate)
     const branch = await createBranch(harness, parent, { originRequestId: 'turn-capacity-root', key: 'capacity', label: 'capacity' })
-    const run = await submitBranch(harness, branch, { prompt: 'BRANCH:CAPACITY bounded work', label: 'capacity' })
+    const run = await submitReservedBranch(harness, ledger, branch, { prompt: 'BRANCH:CAPACITY bounded work', label: 'capacity' })
     await until(() => provider.entered.has('BRANCH:CAPACITY'), 'the branch work to start')
+    check('capacity', 'the branch reserves the worker slot before submit and binds the exact submission after admission',
+      run.reserved.admitted === true && run.bound.bound === true &&
+      ledger.branchReservation(branch.executionId)?.submissionId === String(run.submissionId) &&
+      ledger.branchReservation(branch.executionId)?.state === 'bound' && ledger.reserved() === 1,
+      `reserved ${JSON.stringify(run.reserved.reservation?.state)}, bound ${run.bound.bound}, total ${ledger.reserved()}`)
 
-    check('capacity', 'the interactive main turn and the branch both run while the private slot stays with private work',
-      (await submissionStatus(harness, main.id)).status === 'placed' &&
-      (await submissionStatus(harness, run.submissionId)).status === 'placed' && ledger.reserved() === 1,
-      `main placed, branch placed, reserved ${ledger.reserved()}`)
-    check('capacity', 'the branch is charged no ledger slot: this capacity policy cannot admit branch work at all',
-      ledger.reserved() === 1 && ledger.view(thirdWork.id)?.waiting?.reason === 'capacity',
-      `reserved ${ledger.reserved()}, third waits on ${JSON.stringify(ledger.view(thirdWork.id)?.waiting)}`)
+    // A full worker refuses another branch before it is submitted, and creates no Task to say so.
+    const refusedExecution = sha(['manolo.branch.execution', 'capacity-refused'])
+    const refusedBranch = ledger.reserveBranch({ branchExecutionId: refusedExecution, requestId: 'branch:refused:1' })
+    check('capacity', 'a full worker refuses a second branch before submit, with no Task created for either',
+      refusedBranch.admitted === false && refusedBranch.reason === 'capacity' &&
+      ledger.branchReservation(refusedExecution) === undefined && ledger.reserved() === 1,
+      `${refusedBranch.reason} used ${refusedBranch.used}/${refusedBranch.limit}`)
+
+    // The branch holds its slot against Tasks, and the waiting note names the same count the refusal used.
+    const thirdWork = ledger.file('Reindex the docs volume', 'capacity-third')
+    const waitingNote = ledger.view(thirdWork.id)?.waiting
+    check('capacity', 'the branch holds the slot against the private Task, and the Task names the branch-held capacity',
+      ledger.claim() === undefined && waitingNote?.reason === 'capacity' && waitingNote?.used === 1 && waitingNote?.limit === 1,
+      `claim refused, Task waits on ${JSON.stringify(waitingNote)}`)
     metrics.capacity = {
       maxRunningTasks: ledger.maxRunningTasks,
       reservedWhileBranchRan: ledger.reserved(),
-      waitingReason: ledger.view(thirdWork.id)?.waiting?.reason,
-      branchChargedToLedger: false,
+      waitingReason: waitingNote?.reason,
+      branchChargedToLedger: true,
+      refusedBranchWithoutTask: refusedBranch.reason,
     }
 
-    const callsBeforeBusy = provider.calls.length
-    const busyRefusal = await harness.commit(tx => branch.conversation.admit(tx, {
-      type: 'input', content: 'BRANCH:CAPACITY second input', requestId: 'branch:capacity:second', whenBusy: 'reject',
-    }), context).then(() => undefined, error => error)
-    check('capacity', 'a busy branch refuses a second input instead of queueing another run',
-      busyRefusal?.name === 'ConversationBusy' && provider.calls.length === callsBeforeBusy &&
-      (await submissionStatus(harness, run.submissionId)).status === 'placed', String(busyRefusal?.name))
+    // A duplicate request is a replay, not a second launch: the same submission comes back and no model call is added.
+    const callsBeforeReplay = provider.calls.length
+    const replaySubmit = await submitBranch(harness, branch, { prompt: 'BRANCH:CAPACITY bounded work', label: 'capacity' })
+    const replayReservation = ledger.reserveBranch({ branchExecutionId: branch.executionId, requestId: run.requestId })
+    check('capacity', 'a duplicate reservation and submit replay the one submission instead of relaunching',
+      replayReservation.admitted === true && replayReservation.replay === true &&
+      replaySubmit.submissionId === run.submissionId && provider.calls.length === callsBeforeReplay &&
+      (await submissionStatus(harness, run.submissionId)).status === 'placed',
+      `same ${replaySubmit.submissionId}, ${provider.calls.length - callsBeforeReplay} added calls`)
 
+    // Nothing local settles the slot: no evidence, another submission, a live status or a cancellation request all keep it.
+    const uncertain = [
+      ['no evidence', undefined],
+      ['another submission', { kind: 'submission', submissionId: 'not-this-submission', status: 'done' }],
+      ['a live submission', { kind: 'submission', submissionId: run.submissionId, status: 'placed' }],
+      ['a cancellation request', { kind: 'cancelled' }],
+    ].map(([label, evidence]) => {
+      const outcome = ledger.settleBranchReservation({
+        branchExecutionId: branch.executionId, requestId: run.requestId, evidence,
+      })
+      return `${label}: ${outcome.released ? 'released' : outcome.reason}`
+    })
+    check('capacity', 'an uncertain submission keeps its slot through every settlement that is not Pi-conferred evidence',
+      uncertain.every(entry => !entry.includes(': released')) &&
+      ledger.reserved() === 1 && ledger.claim() === undefined, uncertain.join('; '))
+
+    // The interactive main-line turn still runs while the branch holds the only slot.
+    const main = await parent.submit({ type: 'input', content: 'MAIN:CAPACITY stay interactive', requestId: 'turn-capacity-main' }, context)
+    const mainSettled = await main.wait(context)
+    check('capacity', 'the interactive main-line turn completes while the branch holds the worker slot',
+      mainSettled.status === 'done' && ledger.reserved() === 1, `${mainSettled.status}, reserved ${ledger.reserved()}`)
+
+    // Pi finishes the exact bound submission: only that evidence returns the slot, and the waiting Task takes it.
     branchGate.resolve()
     const branchSettled = await waitSubmission(harness, run.submissionId)
-    check('capacity', 'the branch completes while the ledger still holds its one slot for private work',
-      branchSettled.status === 'done' && ledger.reserved() === 1, `${branchSettled.status}, reserved ${ledger.reserved()}`)
-    mainGate.resolve()
-    const mainSettled = await main.wait(context)
-    check('capacity', 'the interactive main-line turn completes while the ledger is full',
-      mainSettled.status === 'done', mainSettled.status)
+    const evidence = terminalEvidence(run.submissionId, branchSettled.status)
+    const released = ledger.settleBranchReservation({
+      branchExecutionId: branch.executionId, requestId: run.requestId, evidence,
+    })
+    const claimedThird = ledger.claim()
+    check('capacity', 'the confirmed terminal submission returns the branch slot, and only then does the Task claim',
+      branchSettled.status === 'done' && released.released === true &&
+      ledger.branchReservation(branch.executionId)?.state === 'settled' &&
+      claimedThird?.id === thirdWork.id, `${branchSettled.status}, released ${released.released}, claimed ${claimedThird?.id}`)
 
-    // Aborting a fork: the ledger's reservation is untouched because the fork never held one.
-    const reservedBeforeAbort = ledger.reserved()
+    // Cancelling a branch is not evidence its execution stopped: the slot stays until Pi's own terminal answer.
+    ledger.cancel(thirdWork.id)
+    ledger.discharge(thirdWork.id, 'settled')
     const abortBranch = await createBranch(harness, parent, {
       originRequestId: 'turn-capacity-root', key: 'capacity-abort', label: 'capacity-abort',
     })
     const abortGate = deferred()
     provider.gates.set('BRANCH:CAPACITY-ABORT', abortGate)
-    const abortRun = await submitBranch(harness, abortBranch, { prompt: 'BRANCH:CAPACITY-ABORT long work', label: 'capacity-abort' })
+    const abortRun = await submitReservedBranch(harness, ledger, abortBranch, {
+      prompt: 'BRANCH:CAPACITY-ABORT long work', label: 'capacity-abort',
+    })
     await until(() => provider.entered.has('BRANCH:CAPACITY-ABORT'), 'the second branch work to start')
     await cancelBranch(harness, abortBranch.branchId)
     await abortBranch.conversation.abort(context)
+    const afterCancellation = ledger.settleBranchReservation({
+      branchExecutionId: abortBranch.executionId, requestId: abortRun.requestId, evidence: { kind: 'cancelled' },
+    })
     const abortedSettled = await waitSubmission(harness, abortRun.submissionId)
-    check('capacity', 'aborting a fork returns no ledger slot because the fork never held one',
-      abortedSettled.status === 'unanswered' && ledger.reserved() === reservedBeforeAbort &&
-      (await harness.snapshot(TaskExecution, abortBranch.branchId, context))?.status === 'cancelled',
-      `${abortedSettled.status}/${abortedSettled.reason}, reserved ${ledger.reserved()}`)
+    const abortConfirmed = ledger.settleBranchReservation({
+      branchExecutionId: abortBranch.executionId, requestId: abortRun.requestId,
+      evidence: terminalEvidence(abortRun.submissionId, abortedSettled.status),
+    })
+    check('capacity', 'cancelling a branch does not release its slot; Pi’s confirmed stopped submission does',
+      afterCancellation.released === false && abortedSettled.status === 'unanswered' &&
+      abortConfirmed.released === true && ledger.reserved() === 0,
+      `cancel kept ${afterCancellation.reason}, Pi ${abortedSettled.status}/${abortedSettled.reason}, released ${abortConfirmed.released}`)
+
+    // Restart: an unbound reservation is an unknown that keeps its slot across a reopen and is named for reconciliation.
+    const restartDir = await scratchDir('capacity-restart')
+    const restartLedger = openCapacityLedger(restartDir, { maxRunningTasks: 1 })
+    const restartWork = restartLedger.file('Restart the capacity probe', 'capacity-restart')
+    restartLedger.reserveBranch({ branchExecutionId: 'branch-restart-execution', requestId: 'branch:restart:1' })
+    restartLedger.close()
+    const reopened = openCapacityLedger(restartDir, { maxRunningTasks: 1 })
+    try {
+      const pending = reopened.pendingBranchReservations()
+      check('capacity', 'an unbound reservation survives a restart, keeps its slot, and is named for reconciliation',
+        pending.length === 1 && pending[0].requestId === 'branch:restart:1' &&
+        reopened.claim() === undefined && reopened.reserved() === 1,
+        `${pending.length} pending, reserved ${reopened.reserved()}`)
+      check('capacity', 'the restarted worker still refuses a second branch beside the pending one',
+        reopened.reserveBranch({ branchExecutionId: 'branch-restart-2', requestId: 'branch:restart:2' }).reason === 'capacity')
+      const notAdmitted = reopened.settleBranchReservation({
+        branchExecutionId: 'branch-restart-execution', requestId: 'branch:restart:1',
+        evidence: { kind: 'not_admitted', requestId: 'branch:restart:1' },
+      })
+      const claimedRestart = reopened.claim()
+      check('capacity', 'a definite non-admission for the exact request returns the restarted slot',
+        notAdmitted.released === true && reopened.reserved() === 1 && claimedRestart?.id === restartWork.id,
+        `released ${notAdmitted.released}, claimed ${claimedRestart?.id ?? 'none'}`)
+    } finally { reopened.close() }
   } finally {
     ledger.close()
     await harness.close(context)
