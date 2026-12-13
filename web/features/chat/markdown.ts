@@ -74,6 +74,17 @@ export type MarkdownInstance = {
 
 export type MarkdownItFactory = (options: MarkdownOptions) => MarkdownInstance;
 
+// The env markdown-it's own parse expects. It writes a source's link reference definitions into `references`, and the
+// inline link rule reads that property whenever it meets a `[` run - but only once `env` itself exists. A parse given no
+// env throws there on bracketed inline code such as `[\`go\`, \`no_go\`]`, so no document reaches the page.
+type MarkdownParseEnv = {
+  references?: Record<string, { href: string; title: string }>;
+};
+
+// A parse env of its own for every call: markdown-it writes the body's link reference definitions into it, and one object
+// shared between bodies would let a definition in one body resolve a reference in the next.
+const parseEnv = (): MarkdownParseEnv => ({ references: {} });
+
 // The engine as the view sees it: bounded input in, HTML out.
 export type MarkdownEngine = {
   render: (source: string) => string;
@@ -509,7 +520,7 @@ export function createInboxMarkdownEngine(factory: MarkdownItFactory): InboxMark
       const text = normalizeMarkdownSource(source);
       // The place of each block in the body's own tree comes from the very parse that draws it, so a review anchor can never
       // be a screen position and the block list is exactly the document's.
-      const indexed = indexInboxBlocks(markdown.parse(text));
+      const indexed = indexInboxBlocks(markdown.parse(text, parseEnv()));
       env.slots = indexed.slots;
       env.index = indexed.blocks;
       const html = markdown.render(text, env);

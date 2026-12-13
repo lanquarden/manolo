@@ -112,6 +112,22 @@ Three properties are enforced by the helper, not by convention:
   execution, approves no review, answers no Inbox item, and grants no merge or deploy authority. No generated snapshot
   is committed.
 
+## Verify
+
+```sh
+node --test test/board-plan-evidence.test.mjs
+# the browser proof, against a built export and a snapshot this pilot generated
+npm --prefix web run build
+CHROMIUM_BIN=/usr/bin/chromium MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" \
+  MANOLO_PLAN_EVIDENCE_FILE=/path/to/manolo-97-plan.md \
+  node --test test/plan-evidence-browser.test.mjs
+```
+
+The first command is part of `npm test`. The browser proof is opt-in twice over: it skips without the built export and
+without the generated file, and it reads that file's exact bytes rather than regenerating it. The snapshot reaches the
+page through the shipped Inbox Markdown profile, so the proof also covers bracketed inline code such as
+``[`go`, `go_with_nits`]`` drawing as text rather than failing the parse.
+
 ## Not yet shipped
 
 - Worker runtime integration (`src/worker.mjs`, `src/task-loop.mjs`, `src/relay.mjs`, Helm chart configuration) and shared Board dispatch remain disabled and untouched.

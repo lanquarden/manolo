@@ -10,6 +10,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import {
+  createInboxMarkdownEngine,
   createMarkdownEngine,
   LINK_SCHEME,
   MARKDOWN_VENDOR_PATH,
@@ -139,4 +140,32 @@ test('a reply is bounded before it reaches the renderer', () => {
   assert.equal(normalizeMarkdownSource(oversized).length, MAX_MARKDOWN);
   // The renderer applies the bound too, so every path into it is bounded, and an oversized reply still renders.
   assert.match(render(oversized), /^<p>x+<\/p>\n$/);
+});
+
+// The #97 snapshot writes a gate's accepted verdicts as `[`go`, `no_go`]`, and markdown-it's inline link rule reads
+// `env.references` the moment it meets a `[`. The Inbox profile parses a body before drawing it, so the prepass needs an
+// env of its own: without one the parser throws on this line and the report never draws. Checked against the exact bundle
+// the relay serves, not the install's default entry point.
+const vendorMarkdownIt = require('../../../node_modules/markdown-it/dist/markdown-it.min.js');
+// One engine for the whole test: the second render below would see the first body's definitions if the parse env were
+// shared between calls rather than made per call.
+const inboxEngine = createInboxMarkdownEngine(vendorMarkdownIt);
+const inbox = source => inboxEngine.render(source);
+
+test('bracketed inline code and reference links draw in the inert Inbox profile', () => {
+  const bracketed = inbox('- `review-1.verdict` in [`go`, `go_with_nits`]: observed `go`, satisfied');
+  assert.match(bracketed.html, /\[<code>go<\/code>, <code>go_with_nits<\/code>\]/);
+  assert.doesNotMatch(bracketed.html, /<a\b|href=/);
+
+  // A definition makes the reference a link token; this profile still draws no `<a>` and keeps no destination, so the
+  // label is the whole output and the sanitisation the profile guarantees is unchanged.
+  const defined = inbox('[the review][r]\n\n[r]: javascript:alert(1)');
+  assert.match(defined.html, /the review/);
+  assert.doesNotMatch(defined.html, /<a\b|href=|javascript:/);
+
+  // A reference the body does not define stays literal text, and a definition from one body never resolves the next body's
+  // reference: each parse gets a fresh env.
+  const undefinedReference = inbox('[the review][r]');
+  assert.match(undefinedReference.html, /\[the review\]\[r\]/);
+  assert.doesNotMatch(undefinedReference.html, /<a\b|href=/);
 });
