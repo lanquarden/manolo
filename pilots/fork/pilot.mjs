@@ -1,0 +1,657 @@
+// Isolated #102 first-acceptance pilot: fork branches beside a live Conversation.
+//
+// Proves, with real @earendil-works/pi-durable forks over SQLite:
+//   - a branch is created only at the exact placed entry of its originating turn; queued input fails closed;
+//   - the association between originating turn, placed entry, fork and execution is durable across reopen;
+//   - two branches and a new main-line turn run concurrently, and cancelling one leaves the others untouched;
+//   - a duplicate completion publishes exactly one host-recorded trace link;
+//   - cancellation racing publication has one outcome: no publication, or one retained publication.
+//
+// It reuses the pod's `manolo.task-execution` document family and Pi's `ConversationTranscript` reader. It does not
+// touch a worker, relay, route, schema, chart or the root package. Everything is temporary and opt-in:
+//
+//   node pilots/fork/pilot.mjs [--json] [--keep]
+
+import { createHash } from 'node:crypto'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context'
+import { createModels, fauxAssistantMessage, fauxProvider } from '@earendil-works/pi-ai'
+import { getCurrentSystemPrompt, getCurrentTools } from '@earendil-works/pi-ai/utils/transcript'
+import {
+  AgentDoc,
+  ConversationTranscript,
+  Harness,
+  configure,
+  createRegistry,
+  defineDocFamily,
+  defineEntry,
+  defineExtension,
+  defineTool,
+} from '@earendil-works/pi-durable'
+import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node'
+
+const args = new Set(process.argv.slice(2))
+const keep = args.has('--keep')
+const asJson = args.has('--json')
+
+const PARENT_MODEL = { provider: 'manolo-pilot', modelId: 'pilot-parent' }
+const BRANCH_MODEL = { provider: 'manolo-pilot', modelId: 'pilot-branch' }
+const PARENT_RULES = 'PARENT-RULES-MARKER: answer routine requests in the main Conversation.'
+const BRANCH_RULES = 'BRANCH-RULES-MARKER: this is a bounded quick branch with no inherited tools, memory or approval.'
+const WAIT_MS = 10_000
+
+// The pod's existing execution document family. The branch association is one record in this family, not a new
+// execution table; a TaskExecution key is the Task ID in production and the branch ID here.
+const TaskExecution = defineDocFamily({
+  kind: 'manolo.task-execution',
+  scope: 'session',
+  version: 1,
+  family: true,
+  initial: () => ({}),
+  checkpointWhen: () => true,
+})
+
+// A host-recorded trace link, appended to the originating Conversation. It carries no model message, so it is
+// bookkeeping and never a branch instruction.
+const BranchTrace = defineEntry('manolo.branch-trace')
+
+const parentTool = defineTool({
+  name: 'parent_secret',
+  callers: ['model'],
+  replay: 'safe',
+  description: 'A parent-only tool. It must never be offered in a fork branch.',
+  parameters: { type: 'object', properties: {}, additionalProperties: false },
+  execute: async () => ({ output: [{ type: 'text', text: 'parent-only-result' }] }),
+})
+
+const parentExtension = defineExtension({
+  name: 'pilot-parent-only',
+  tools: [parentTool],
+})
+
+const results = []
+const scratch = []
+const metrics = {
+  modelCalls: 0,
+  branchHandoffMs: {},
+  branchWorkMs: {},
+}
+
+function check(scope, name, ok, detail) {
+  results.push({ scope, name, ok: Boolean(ok), ...(detail === undefined ? {} : { detail: String(detail).slice(0, 600) }) })
+}
+
+async function scenario(name, body) {
+  try {
+    await body()
+  } catch (error) {
+    check(name, 'scenario ran to the end', false, error.stack ?? error)
+  }
+}
+
+function sha(value) {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex')
+}
+
+function deferred() {
+  let resolve
+  let reject
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
+}
+
+async function until(predicate, label, timeoutMs = WAIT_MS) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const value = await predicate()
+    if (value) return value
+    await sleep(10)
+  }
+  throw new Error(`Timed out waiting for: ${label}`)
+}
+
+function abortable(promise, signal) {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(signal.reason ?? new Error('aborted'))
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new Error('aborted'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort))
+  })
+}
+
+function lastUserText(messages) {
+  const last = messages.findLast(message => message.role === 'user')
+  if (typeof last?.content === 'string') return last.content
+  return (last?.content ?? []).filter(block => block.type === 'text').map(block => block.text).join('\n')
+}
+
+function markerOf(text) {
+  return /^(ROOT|MAIN|BRANCH):[A-Z0-9_-]+/.exec(text)?.[0] ?? 'UNKNOWN'
+}
+
+function createProvider() {
+  const faux = fauxProvider({
+    provider: 'manolo-pilot',
+    models: [
+      { id: 'pilot-parent', name: 'pilot-parent', reasoning: false, input: ['text'] },
+      { id: 'pilot-branch', name: 'pilot-branch', reasoning: false, input: ['text'] },
+    ],
+  })
+  const provider = { ...faux.provider }
+  const calls = []
+  const entered = new Set()
+  const gates = new Map()
+
+  const respond = async (transcript, options, _state, model) => {
+    const text = lastUserText(transcript.messages)
+    const marker = markerOf(text)
+    const tools = getCurrentTools(transcript.messages).map(tool => tool.name)
+    const prompt = getCurrentSystemPrompt(transcript.messages)
+    calls.push({ marker, model: model.id, tools, prompt })
+    metrics.modelCalls += 1
+    entered.add(marker)
+    const gate = gates.get(marker)
+    if (gate) await abortable(gate.promise, options?.signal)
+    return fauxAssistantMessage(`${marker} answer`)
+  }
+
+  for (const method of ['stream', 'streamSimple']) {
+    provider[method] = (model, transcript, options) => {
+      faux.appendResponses([respond])
+      return faux.provider[method](model, transcript, options)
+    }
+  }
+  return { provider, calls, entered, gates }
+}
+
+async function openHarness(file, provider) {
+  const models = createModels()
+  models.setProvider(provider)
+  const registry = createRegistry()
+  registry.install(parentExtension)
+  const harness = await Harness.open(await openNodeSqliteStorage(file), { models, registry }, context)
+  harness.resume()
+  return harness
+}
+
+async function newParent(harness, { init } = {}) {
+  return harness.createConversation({
+    ownership: { kind: 'ownerless' },
+    agent: {
+      model: PARENT_MODEL,
+      instructions: PARENT_RULES,
+      extensions: { add: [parentExtension] },
+      tools: [parentTool],
+      modelTools: [parentTool],
+      compaction: { enabled: false },
+    },
+    ...(init ? { init } : {}),
+  }, context)
+}
+
+async function submissionStatus(harness, submissionId) {
+  const handle = await harness.submission(submissionId, context)
+  if (!handle) throw new Error(`Submission ${submissionId} is unavailable`)
+  return handle.status(context)
+}
+
+async function waitSubmission(harness, submissionId) {
+  const handle = await harness.submission(submissionId, context)
+  if (!handle) throw new Error(`Submission ${submissionId} is unavailable`)
+  return handle.wait(context)
+}
+
+async function conversationCount(harness) {
+  return harness.commit(tx => tx.scanConversations({}, 100), context).then(page => page.items.length)
+}
+
+// Create a branch at the exact entry that placed `originRequestId`. A queued input is not a usable origin: the call
+// returns `queued` and creates no conversation, no fork and no execution document. The fork, its agent configuration and
+// the association record are written in one commit, and that commit re-reads the same submission and entry, so a
+// placement race cannot silently move the fork to a later entry.
+async function createBranch(harness, parent, { originRequestId, key, label }) {
+  const started = Date.now()
+  const branchId = sha(['manolo.branch', parent.id, originRequestId, key])
+  const existing = await harness.snapshot(TaskExecution, branchId, context)
+  if (existing?.forkConversationId !== undefined) {
+    return { status: 'existing', branchId, record: existing, conversation: await harness.conversation(existing.forkConversationId, context) }
+  }
+  const branchAgent = {
+    model: BRANCH_MODEL,
+    extensions: { remove: [parentExtension] },
+    tools: [],
+    modelTools: [],
+    instructions: BRANCH_RULES,
+    maxTurns: 3,
+    compaction: { enabled: false },
+  }
+  const executionId = sha(['manolo.branch.execution', branchId])
+  const created = await harness.commit(async tx => {
+    const current = await tx.submissionByRequest(parent.id, originRequestId)
+    if (!current) throw new Error('Originating submission is missing')
+    if (current.type !== 'input') throw new Error('Originating submission is not input')
+    if (current.status === 'queued' || current.entry === undefined) return { status: 'queued' }
+    const originEntry = current.entry
+    const doc = await tx.doc(TaskExecution, branchId, null)
+    if (doc.forkConversationId !== undefined) return { status: 'existing', conversationId: doc.forkConversationId, originEntry }
+    const fork = await tx.forkConversation(parent.id, originEntry, { ownership: { kind: 'ownerless' } })
+    await configure(tx, fork.id, branchAgent)
+    Object.assign(doc, {
+      branchId,
+      executionId,
+      document: 'branch',
+      label,
+      origin: { conversationId: parent.id, turnRequestId: originRequestId, entryId: originEntry },
+      forkEntryId: originEntry,
+      forkConversationId: fork.id,
+      authority: {
+        blueprint: 'pilot-branch-probe',
+        memoryScope: `branch:${branchId}`,
+        tools: [],
+        permissions: [],
+        inheritedFromParent: false,
+      },
+      status: 'forked',
+      createdAt: Date.now(),
+    })
+    return { status: 'created', conversationId: fork.id, originEntry }
+  }, context)
+  if (created.status === 'queued') return { status: 'queued', branchId }
+  const conversation = await harness.conversation(created.conversationId, context)
+  metrics.branchHandoffMs[label] = Date.now() - started
+  return {
+    status: created.status, branchId, executionId, conversation, originEntry: created.originEntry,
+    record: await harness.snapshot(TaskExecution, branchId, context),
+  }
+}
+
+async function submitBranch(harness, branch, { prompt, label }) {
+  const started = Date.now()
+  const requestId = `branch:${label}:${branch.branchId}`
+  const submissionId = await harness.commit(async tx => {
+    const record = await tx.doc(TaskExecution, branch.branchId, null)
+    if (record.forkConversationId !== branch.conversation.id) throw new Error('Branch conversation mismatch')
+    if (record.cancellation !== undefined) throw new Error('Branch is cancelled')
+    record.submissionId ??= await branch.conversation.admit(tx, {
+      type: 'input', content: prompt, requestId, whenBusy: 'reject',
+    })
+    record.status = 'running'
+    return record.submissionId
+  }, context)
+  return { submissionId, requestId, started }
+}
+
+async function markBranch(harness, branchId, patch) {
+  return harness.commit(async tx => {
+    const record = await tx.doc(TaskExecution, branchId, null)
+    if (record.branchId === undefined) throw new Error('Branch record is missing')
+    Object.assign(record, patch)
+    return { ...record }
+  }, context)
+}
+
+async function cancelBranch(harness, branchId, { beforeCommit } = {}) {
+  if (beforeCommit) await beforeCommit()
+  return harness.commit(async tx => {
+    const record = await tx.doc(TaskExecution, branchId, null)
+    if (record.branchId === undefined) throw new Error('Branch record is missing')
+    record.cancellation ??= { at: Date.now(), reason: 'cancelled by owner' }
+    record.status = 'cancelled'
+    return { publicationRetained: record.publication !== undefined, publication: record.publication }
+  }, context)
+}
+
+// The only publication path in this pilot. One operation key per (branch, outcome revision); a replay after a crash
+// returns the entry the first call committed instead of appending another trace link.
+async function publishBranch(harness, { branchId, outcomeRevision, summary, beforeCommit }) {
+  if (beforeCommit) await beforeCommit()
+  const key = sha(['manolo.branch.publication', branchId, String(outcomeRevision)])
+  return harness.commit(async tx => {
+    const record = await tx.doc(TaskExecution, branchId, null)
+    if (record.branchId === undefined) throw new Error('Branch record is missing')
+    if (record.publication?.key === key) {
+      return { traceEntryId: record.publication.traceEntryId, conversationId: record.publication.traceConversationId, deduplicated: true }
+    }
+    if (record.publication !== undefined) throw new Error('Branch already published with another outcome revision')
+    if (record.cancellation !== undefined) throw new Error('Branch is cancelled')
+    const submission = await tx.submission(record.submissionId)
+    if (submission?.type !== 'input' || submission.status !== 'done') throw new Error('Branch is not complete')
+    const entry = await tx.appendEntry(BranchTrace, record.origin.conversationId, {
+      data: {
+        branchId,
+        executionId: record.executionId,
+        originTurnId: record.origin.turnRequestId,
+        originEntryId: record.origin.entryId,
+        traceConversationId: record.forkConversationId,
+        outcomeRevision: String(outcomeRevision),
+        summary,
+      },
+    })
+    record.publication = {
+      key,
+      outcomeRevision: String(outcomeRevision),
+      traceEntryId: entry.id,
+      traceConversationId: record.forkConversationId,
+      summary,
+      publishedAt: Date.now(),
+    }
+    record.status = 'published'
+    return { traceEntryId: entry.id, conversationId: entry.conversationId, deduplicated: false }
+  }, context)
+}
+
+async function readTranscript(conversation) {
+  const transcript = new ConversationTranscript(
+    (query, limit, ctx) => conversation.entries(query, limit, undefined, ctx),
+    { pageSize: 100 },
+  )
+  const watch = await conversation.watch(context)
+  let view = transcript.merge(watch.value)
+  await watch.stop()
+  while (view.items[0]?.kind === 'earlier') view = await transcript.loadEarlier(context)
+  return view.items.filter(item => item.kind === 'entry').map(item => item.entry)
+}
+
+function entryText(entry) {
+  const message = entry.model?.[0]
+  if (!message) return ''
+  if (typeof message.content === 'string') return message.content
+  return (message.content ?? []).filter(block => block.type === 'text').map(block => block.text).join('')
+}
+
+async function traceCount(harness, parent) {
+  const entries = await readTranscript(parent)
+  return entries.filter(entry => entry.kind === BranchTrace.kind).length
+}
+
+async function scratchDir(name) {
+  const dir = await mkdtemp(join(tmpdir(), `manolo-fork-${name}-`))
+  scratch.push(dir)
+  return dir
+}
+
+function publicationGate() {
+  const signal = deferred()
+  const entered = deferred()
+  return {
+    beforeCommit: async () => { entered.resolve(); await signal.promise },
+    entered: entered.promise,
+    release: signal.resolve,
+  }
+}
+
+async function concurrentScenario() {
+  const dir = await scratchDir('concurrent')
+  const provider = createProvider()
+  const harness = await openHarness(join(dir, 'pi.sqlite'), provider.provider)
+  try {
+    const parent = await newParent(harness)
+    const before = await conversationCount(harness)
+
+    const slowGate = deferred()
+    provider.gates.set('MAIN:SLOW', slowGate)
+    const slow = await parent.submit({ type: 'input', content: 'MAIN:SLOW', requestId: 'turn-slow' }, context)
+    await until(() => provider.entered.has('MAIN:SLOW'), 'the slow main run to start')
+    const queued = await parent.submit({ type: 'input', content: 'MAIN:QUEUED', requestId: 'turn-queued' }, context)
+    const queuedStatus = await submissionStatus(harness, queued.id)
+    check('origin', 'input submitted behind a busy Conversation is queued', queuedStatus.status === 'queued', queuedStatus.status)
+
+    const refused = await createBranch(harness, parent, { originRequestId: 'turn-queued', key: 'queued-probe', label: 'queued-probe' })
+    check('origin', 'a queued originating input fails closed instead of forking at a latest entry', refused.status === 'queued', refused.status)
+    check('origin', 'the refused branch created no execution document', await harness.snapshot(TaskExecution, refused.branchId, context) === undefined)
+    check('origin', 'the refused branch created no conversation or fork', await conversationCount(harness) === before, `${before} -> ${await conversationCount(harness)}`)
+
+    slowGate.resolve()
+    await slow.wait(context)
+    await queued.wait(context)
+    const placed = await harness.commit(tx => tx.submissionByRequest(parent.id, 'turn-queued'), context)
+    check('origin', 'the queued input becomes done with its own placed user entry', placed?.status === 'done' && placed.entry !== undefined, placed?.status)
+
+    const branchA = await createBranch(harness, parent, { originRequestId: 'turn-queued', key: 'A', label: 'A' })
+    const branchB = await createBranch(harness, parent, { originRequestId: 'turn-queued', key: 'B', label: 'B' })
+    check('origin', 'two branches fork at the exact placed entry of the originating turn',
+      branchA.status === 'created' && branchB.status === 'created' && branchA.originEntry === placed.entry && branchB.originEntry === placed.entry,
+      `${branchA.status}/${branchB.status} entry ${placed.entry}`)
+    check('association', 'each branch has its own conversation and execution identity',
+      branchA.conversation.id !== branchB.conversation.id && branchA.executionId !== branchB.executionId,
+      `${branchA.conversation.id} / ${branchB.conversation.id}`)
+    const storedA = await harness.snapshot(TaskExecution, branchA.branchId, context)
+    check('association', 'the durable record names originating turn, placed entry, fork and execution',
+      storedA?.origin?.turnRequestId === 'turn-queued' && storedA?.origin?.entryId === placed.entry &&
+      storedA?.forkConversationId === branchA.conversation.id && storedA?.executionId === branchA.executionId)
+
+    const agentA = await harness.snapshot(AgentDoc, branchA.conversation.id, context)
+    check('authority', 'the branch is configured with no inherited tools', Array.isArray(agentA?.tools) && agentA.tools.length === 0, JSON.stringify(agentA?.tools))
+    check('authority', 'the parent extension is removed from the branch', agentA?.extensions?.remove?.includes(parentExtension.name) === true, JSON.stringify(agentA?.extensions))
+    check('authority', 'the branch pins its own model and instructions', agentA?.model?.modelId === BRANCH_MODEL.modelId && agentA?.instructions === BRANCH_RULES)
+
+    const gateA = deferred()
+    const gateB = deferred()
+    provider.gates.set('BRANCH:A', gateA)
+    provider.gates.set('BRANCH:B', gateB)
+    const runA = await submitBranch(harness, branchA, { prompt: 'BRANCH:A do the quick work', label: 'A' })
+    const runB = await submitBranch(harness, branchB, { prompt: 'BRANCH:B do the quick work', label: 'B' })
+    await until(() => provider.entered.has('BRANCH:A') && provider.entered.has('BRANCH:B'), 'both branches to start')
+
+    const main = await parent.submit({ type: 'input', content: 'MAIN:AFTER', requestId: 'turn-after' }, context)
+    const mainSettled = await main.wait(context)
+    check('concurrency', 'a new main-line turn completes while both branches are still running', mainSettled.status === 'done', mainSettled.status)
+    check('concurrency', 'both branches were independently placed and running', (await submissionStatus(harness, runA.submissionId)).status === 'placed' &&
+      (await submissionStatus(harness, runB.submissionId)).status === 'placed')
+    const parentCalls = provider.calls.filter(call => call.marker.startsWith('MAIN:'))
+    const branchCalls = provider.calls.filter(call => call.marker.startsWith('BRANCH:'))
+    check('authority', 'the parent request still carries its own tool and prompt', parentCalls.some(call => call.tools.includes(parentTool.name)) &&
+      parentCalls.some(call => call.prompt.includes(PARENT_RULES)))
+    check('authority', 'branch requests carry no parent tool, no parent rules and the branch model',
+      branchCalls.length === 2 && branchCalls.every(call => call.tools.length === 0 && !call.prompt.includes('PARENT-RULES-MARKER') &&
+        call.model === BRANCH_MODEL.modelId && call.prompt.includes(BRANCH_RULES)), JSON.stringify(branchCalls))
+
+    await cancelBranch(harness, branchB.branchId)
+    await branchB.conversation.abort(context)
+    const settledB = await waitSubmission(harness, runB.submissionId)
+    const recordB = await harness.snapshot(TaskExecution, branchB.branchId, context)
+    check('isolation', 'cancelling one branch ends that branch', settledB.status === 'unanswered' && settledB.reason !== undefined, `${settledB.status}/${settledB.reason}`)
+    check('isolation', 'the cancelled branch records cancellation', recordB?.cancellation !== undefined && recordB?.status === 'cancelled')
+    check('isolation', 'the other branch is still running after the cancellation', (await submissionStatus(harness, runA.submissionId)).status === 'placed')
+
+    gateA.resolve()
+    const settledA = await waitSubmission(harness, runA.submissionId)
+    metrics.branchWorkMs[runA.requestId] = Date.now() - runA.started
+    check('isolation', 'the untouched branch still completes after the other one is cancelled', settledA.status === 'done', settledA.status)
+    check('isolation', 'the main-line turn is still complete', (await submissionStatus(harness, main.id)).status === 'done')
+    await markBranch(harness, branchA.branchId, { status: 'completed', answerEntryId: settledA.answer })
+    await markBranch(harness, branchB.branchId, { status: 'cancelled' })
+
+    const parentEntries = await readTranscript(parent)
+    const transcriptA = await readTranscript(branchA.conversation)
+    const transcriptB = await readTranscript(branchB.conversation)
+    check('transcript', 'the fork transcript starts from the exact originating entry',
+      transcriptA.some(entry => entry.id === placed.entry && entryText(entry).includes('MAIN:QUEUED')))
+    check('transcript', 'branch A keeps its own work and not branch B work',
+      transcriptA.some(entry => entryText(entry).includes('BRANCH:A')) && !transcriptA.some(entry => entryText(entry).includes('BRANCH:B')))
+    check('transcript', 'branch B never received an answer', !transcriptB.some(entry => entryText(entry).includes('BRANCH:B answer')))
+    check('transcript', 'the main transcript keeps the main turn and no branch content',
+      parentEntries.some(entry => entryText(entry).includes('MAIN:AFTER')) && !parentEntries.some(entry => entryText(entry).includes('BRANCH:')))
+
+    const callCountBefore = provider.calls.length
+    const finalA = await harness.snapshot(TaskExecution, branchA.branchId, context)
+    check('association', 'the completed branch record still names its exact origin and execution',
+      finalA?.origin?.entryId === placed.entry && finalA?.executionId === branchA.executionId && finalA?.status === 'completed')
+    check('routing', 'no extra classification or supervisory model call was made for a branch',
+      provider.calls.length === callCountBefore, `${callCountBefore} -> ${provider.calls.length}`)
+  } finally {
+    await harness.close(context)
+  }
+}
+
+async function restartAndPublicationScenario() {
+  const dir = await scratchDir('restart')
+  const file = join(dir, 'pi.sqlite')
+  const firstProvider = createProvider()
+  let harness = await openHarness(file, firstProvider.provider)
+  let parent
+  let branch
+  let run
+  try {
+    parent = await newParent(harness)
+    const origin = await parent.submit({ type: 'input', content: 'ROOT:RESTART', requestId: 'turn-restart' }, context)
+    await origin.wait(context)
+    branch = await createBranch(harness, parent, { originRequestId: 'turn-restart', key: 'restart', label: 'restart' })
+    run = await submitBranch(harness, branch, { prompt: 'BRANCH:RESTART finish once', label: 'restart' })
+    const settled = await waitSubmission(harness, run.submissionId)
+    metrics.branchWorkMs[run.requestId] = Date.now() - run.started
+    check('restart', 'the branch answer is durable before the host closes', settled.status === 'done')
+  } finally {
+    await harness.close(context)
+  }
+
+  const secondProvider = createProvider()
+  harness = await openHarness(file, secondProvider.provider)
+  try {
+    const stored = await harness.snapshot(TaskExecution, branch.branchId, context)
+    check('restart', 'the association survives a process restart',
+      stored?.forkConversationId === branch.conversation.id && stored?.origin?.turnRequestId === 'turn-restart' &&
+      stored?.origin?.entryId === branch.originEntry && stored?.executionId === branch.executionId)
+    const reopenedParent = await harness.conversation(parent.id, context)
+    const reopenedBranch = await harness.conversation(branch.conversation.id, context)
+    const branchEntries = await readTranscript(reopenedBranch)
+    check('restart', 'the branch transcript and answer survive the restart',
+      branchEntries.some(entry => entryText(entry).includes('BRANCH:RESTART answer')))
+
+    const [first, second] = await Promise.all([
+      publishBranch(harness, { branchId: branch.branchId, outcomeRevision: 1, summary: 'quick branch finished' }),
+      publishBranch(harness, { branchId: branch.branchId, outcomeRevision: 1, summary: 'quick branch finished' }),
+    ])
+    check('publication', 'two duplicate completions publish one trace link',
+      first.traceEntryId === second.traceEntryId && (first.deduplicated === true || second.deduplicated === true),
+      `${first.traceEntryId}/${second.traceEntryId} ${first.deduplicated}/${second.deduplicated}`)
+    check('publication', 'the originating Conversation holds exactly one host-recorded trace entry',
+      await traceCount(harness, reopenedParent) === 1)
+    const entries = await readTranscript(reopenedParent)
+    const trace = entries.find(entry => entry.kind === BranchTrace.kind)
+    check('publication', 'the trace entry is a link to the branch and its originating turn',
+      trace?.data?.traceConversationId === branch.conversation.id && trace?.data?.originEntryId === branch.originEntry &&
+      trace?.data?.executionId === branch.executionId && trace?.data?.summary === 'quick branch finished', JSON.stringify(trace?.data))
+    check('publication', 'the branch trace is readable from the Conversation transcript', trace !== undefined)
+    const opened = await harness.conversation(trace.data.traceConversationId, context)
+    check('publication', 'the trace link opens the separate branch transcript', opened !== undefined &&
+      (await readTranscript(opened)).some(entry => entryText(entry).includes('BRANCH:RESTART answer')))
+  } finally {
+    await harness.close(context)
+  }
+
+  const thirdProvider = createProvider()
+  harness = await openHarness(file, thirdProvider.provider)
+  try {
+    const replay = await publishBranch(harness, { branchId: branch.branchId, outcomeRevision: 1, summary: 'quick branch finished' })
+    const reopenedParent = await harness.conversation(parent.id, context)
+    check('publication', 'a replayed publication after another restart returns the first trace link',
+      replay.deduplicated === true && await traceCount(harness, reopenedParent) === 1)
+    check('publication', 'the replay adds no model or supervisory call', thirdProvider.calls.length === 0, thirdProvider.calls.length)
+  } finally {
+    await harness.close(context)
+  }
+}
+
+async function quickBranch(harness, provider, parent, label) {
+  const origin = await parent.submit({ type: 'input', content: `ROOT:${label}`, requestId: `turn-${label}` }, context)
+  await origin.wait(context)
+  const branch = await createBranch(harness, parent, { originRequestId: `turn-${label}`, key: label, label })
+  const run = await submitBranch(harness, branch, { prompt: `BRANCH:${label} work`, label })
+  const settled = await waitSubmission(harness, run.submissionId)
+  metrics.branchWorkMs[run.requestId] = Date.now() - run.started
+  if (settled.status !== 'done') throw new Error(`Quick branch ${label} did not finish`)
+  return { parent, branch, run, settled }
+}
+
+async function cancellationRaceScenario() {
+  const dir = await scratchDir('races')
+  const provider = createProvider()
+  const harness = await openHarness(join(dir, 'pi.sqlite'), provider.provider)
+  try {
+    // Cancellation commits while publication is waiting to commit: the branch is cancelled, no trace is written.
+    const parentCancel = await newParent(harness)
+    const cancelled = await quickBranch(harness, provider, parentCancel, 'CANCELWINS')
+    const publishGate = publicationGate()
+    const pendingPublish = publishBranch(harness, {
+      branchId: cancelled.branch.branchId,
+      outcomeRevision: 1,
+      summary: 'cancelled before publication',
+      beforeCommit: publishGate.beforeCommit,
+    })
+    await publishGate.entered
+    const cancellation = await cancelBranch(harness, cancelled.branch.branchId)
+    publishGate.release()
+    let refused = false
+    try {
+      await pendingPublish
+    } catch (error) {
+      refused = /cancelled/i.test(String(error?.message ?? error))
+    }
+    const afterCancel = await harness.snapshot(TaskExecution, cancelled.branch.branchId, context)
+    check('race', 'cancellation racing publication stops the pending publication', refused && cancellation.publicationRetained === false, String(refused))
+    check('race', 'the cancelled race leaves no trace entry and no publication',
+      afterCancel?.publication === undefined && await traceCount(harness, parentCancel) === 0)
+
+    // Publication commits first; cancellation afterwards cannot undo the trace link or publish a second one.
+    const parentPublish = await newParent(harness)
+    const published = await quickBranch(harness, provider, parentPublish, 'PUBLISHWINS')
+    const cancelGate = publicationGate()
+    const pendingCancel = cancelBranch(harness, published.branch.branchId, { beforeCommit: cancelGate.beforeCommit })
+    await cancelGate.entered
+    const publication = await publishBranch(harness, {
+      branchId: published.branch.branchId, outcomeRevision: 1, summary: 'published before cancellation',
+    })
+    cancelGate.release()
+    const cancelResult = await pendingCancel
+    const afterPublish = await harness.snapshot(TaskExecution, published.branch.branchId, context)
+    check('race', 'a committed publication survives the cancellation that follows it',
+      cancelResult.publicationRetained === true && afterPublish?.publication?.traceEntryId === publication.traceEntryId &&
+      await traceCount(harness, parentPublish) === 1)
+    const replay = await publishBranch(harness, {
+      branchId: published.branch.branchId, outcomeRevision: 1, summary: 'published before cancellation',
+    })
+    check('race', 'cancellation after publication does not create a duplicate trace',
+      replay.deduplicated === true && replay.traceEntryId === publication.traceEntryId && await traceCount(harness, parentPublish) === 1)
+  } finally {
+    await harness.close(context)
+  }
+}
+
+await scenario('queued origin, two concurrent branches, isolated cancellation', concurrentScenario)
+await scenario('restart and idempotent publication', restartAndPublicationScenario)
+await scenario('cancellation racing publication', cancellationRaceScenario)
+
+if (!keep) {
+  await Promise.all(scratch.map(dir => rm(dir, { recursive: true, force: true })))
+}
+
+const failed = results.filter(result => !result.ok)
+const summary = {
+  checks: results.length,
+  passed: results.length - failed.length,
+  failed: failed.length,
+  modelCalls: metrics.modelCalls,
+  branchHandoffMs: metrics.branchHandoffMs,
+  branchWorkMs: metrics.branchWorkMs,
+  ...(keep && { kept: scratch }),
+  ...(failed.length > 0 && { failures: failed }),
+}
+
+if (asJson) {
+  process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`)
+} else {
+  for (const result of results) {
+    process.stdout.write(`${result.ok ? 'PASS' : 'FAIL'} [${result.scope}] ${result.name}${result.detail ? ` - ${result.detail}` : ''}\n`)
+  }
+  process.stdout.write(`\n${summary.passed}/${summary.checks} checks passed, ${summary.failed} failed; ` +
+    `${summary.modelCalls} model calls; branch handoff ${JSON.stringify(summary.branchHandoffMs)} ms; ` +
+    `branch work ${JSON.stringify(summary.branchWorkMs)} ms\n`)
+  if (keep) process.stdout.write(`Kept temporary state: ${scratch.join(', ')}\n`)
+}
+
+if (failed.length > 0) process.exitCode = 1
