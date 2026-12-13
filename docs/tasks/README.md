@@ -289,13 +289,18 @@ so the store keeps one durable **branch reservation** beside `task_ledger` - key
 Pi request identity - and every capacity decision above counts it: the total, the profile bucket, the waiting note and
 the atomic reacquisition read the Task rows and the live branch rows together, in one `BEGIN IMMEDIATE` transaction. The
 row is written *before* Pi is asked to place the request, so a crash in between is a recorded unknown rather than a lost
-slot; the admitted submission is then bound to it. A replay of the same request finds its own row and is never launched
-twice, and a different identity sharing either half is refused. Nothing expires it and no local reason releases it: the
-slot returns only when Pi confirms the exact bound submission ended, or when Pi confirms the exact request was never
-admitted (`{kind: 'submission', submissionId, status}` for the bound one, `{kind: 'not_admitted', requestId}` for the
-unbound one). An unbound reservation is never settled by naming some submission, an uncertain answer keeps the slot
-(fail closed), and a cancellation of the branch is not evidence that its execution stopped. `pendingBranchReservations()` is the
-restart read: it names the unbound rows so a caller can ask Pi about that exact request, and it schedules nothing. A store
+slot; the admitted submission is then bound to it. A replay of the same request finds its own row and never submits
+again: a bound duplicate returns its existing receipt, a pending duplicate says the original request must be reconciled
+with Pi and bound before anything else runs, and a settled duplicate is never admitted at all - that request already
+spent its identity, so re-admitting it would launch without holding a slot. A different identity sharing either half, or
+the same request under another profile, is a typed conflict that writes nothing. One Pi submission binds exactly one
+reservation, before and after that reservation settled, so a finished branch's identity cannot be adopted by a later one.
+Nothing expires a reservation and no local reason releases it: the slot returns only when Pi confirms the exact bound
+submission ended, or when Pi confirms the exact request was never admitted (`{kind: 'submission', submissionId, status}`
+for the bound one, `{kind: 'not_admitted', requestId}` for the unbound one). An unbound reservation is never settled by
+naming some submission, an uncertain answer keeps the slot (fail closed), and a cancellation of the branch is not
+evidence that its execution stopped. `pendingBranchReservations()` is the restart read: it names every unsettled row,
+pending and bound alike, so a caller can ask Pi about that exact request or submission, and it schedules nothing. A store
 opened without capacity options leaves branch reservations unbounded, exactly as the legacy claim is.
 
 Scope, again: what ships is this store API and its test. No worker, route or tool calls it, because production has no

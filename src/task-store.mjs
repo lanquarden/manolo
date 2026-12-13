@@ -647,6 +647,12 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     -- sharing either half is refused instead of launching a second run.
     CREATE UNIQUE INDEX IF NOT EXISTS branch_reservations_execution ON branch_reservations(branch_execution_id);
     CREATE UNIQUE INDEX IF NOT EXISTS branch_reservations_request ON branch_reservations(request_id);
+    -- One Pi submission belongs to one reservation. The partial index is the durable half of the fence (settled rows keep
+    -- their identity, so a later branch cannot bind a submission that already ran); bindBranchSubmission is the typed half
+    -- that answers a conflict without a write. Pi's ids are unique inside this worker's storage, which is the namespace all
+    -- these rows share, so no extra namespace column is needed here.
+    CREATE UNIQUE INDEX IF NOT EXISTS branch_reservations_submission ON branch_reservations(submission_id)
+      WHERE submission_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS branch_reservations_live ON branch_reservations(settled_at);
   `);
 
@@ -876,8 +882,11 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
   // it never schedules anything itself.
   const branchByExecution = db.prepare('SELECT * FROM branch_reservations WHERE branch_execution_id=?');
   const branchByRequest = db.prepare('SELECT * FROM branch_reservations WHERE request_id=?');
-  const branchUnbound = db.prepare(`SELECT * FROM branch_reservations
-    WHERE settled_at IS NULL AND submission_id IS NULL ORDER BY created_at, rowid`);
+  const branchBySubmission = db.prepare('SELECT * FROM branch_reservations WHERE submission_id IS NOT NULL AND submission_id=?');
+  // Every reservation nobody has released: a pending one that has no submission yet and a bound one that has a submission
+  // Pi has not confirmed ended. Both owe an answer before they can be settled, so the restart read returns both.
+  const branchUnsettled = db.prepare(`SELECT * FROM branch_reservations
+    WHERE settled_at IS NULL ORDER BY created_at, rowid`);
   const branchActiveRows = db.prepare('SELECT resolved_profile FROM branch_reservations WHERE settled_at IS NULL');
   const addBranchReservation = db.prepare(`INSERT INTO branch_reservations
     (id, branch_execution_id, request_id, resolved_profile, submission_id, created_at, updated_at)
@@ -2380,15 +2389,35 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       }
       const profile = profileId === undefined || profileId === null || profileId === '' ? undefined : String(profileId);
       return transaction(() => {
-        // A key already on file is answered from the file. The same pair is the same request and therefore a replay; a
-        // different pair sharing either half is a conflicting identity, refused because one slot cannot belong to two
-        // executions and one request identity cannot name two submissions.
+        // A key already on file is answered from the file. The same pair is the same request, so it is a replay and never a
+        // second admission; a different pair sharing either half is a conflicting identity, refused because one slot cannot
+        // belong to two executions and one request identity cannot name two submissions.
         const existing = branchByExecution.get(execution) ?? branchByRequest.get(request);
         if (existing) {
-          const same = existing.branch_execution_id === execution && existing.request_id === request;
-          return same
-            ? { admitted: true, replay: true, reservation: branchView(existing) }
-            : { admitted: false, reason: 'conflict', reservation: branchView(existing) };
+          if (existing.branch_execution_id !== execution) {
+            return { admitted: false, reason: 'conflict', field: 'execution', reservation: branchView(existing) };
+          }
+          if (existing.request_id !== request) {
+            return { admitted: false, reason: 'conflict', field: 'request', reservation: branchView(existing) };
+          }
+          // The same request cannot be admitted under a different profile: the slot it holds is charged to the profile it
+          // was reserved for, and letting a duplicate move it would silently move another reader's waiting note.
+          if ((existing.resolved_profile ?? null) !== (profile ?? null)) {
+            return { admitted: false, reason: 'conflict', field: 'profile', reservation: branchView(existing) };
+          }
+          // A settled reservation has already spent its request. It is never admitted again - otherwise a settled
+          // `not_admitted` replay would launch a submission while holding no slot at all - so the caller is told the row is
+          // settled and must not submit.
+          if (existing.settled_at !== null) {
+            return { admitted: false, reason: 'settled', replay: true, submit: false, reservation: branchView(existing) };
+          }
+          // A live duplicate returns the row that already holds the slot and never submits. A bound one carries the receipt
+          // Pi gave the first admission; a pending one has no submission yet, so the caller reconciles that exact request
+          // with Pi and binds the original instead of launching a second run.
+          return {
+            admitted: true, replay: true, submit: false, ...(existing.submission_id === null && { reason: 'pending' }),
+            reservation: branchView(existing),
+          };
         }
         // The bound `claim` applies, in the same order: the worker total first, then the reservation's own profile bucket,
         // over every durable holder of a slot. A refusal writes nothing, so it is a deferral and not an answer.
@@ -2410,14 +2439,16 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         addBranchReservation.run(newId(), execution, request, profile ?? null, iso(now), iso(now));
         // A branch taking a slot is news to every owner whose row can carry a capacity note, exactly as a Task claim is.
         announceWaiting();
-        return { admitted: true, replay: false, reservation: branchView(branchByExecution.get(execution)) };
+        return { admitted: true, replay: false, submit: true, reservation: branchView(branchByExecution.get(execution)) };
       });
     },
 
     // The exact submission Pi admitted for a reserved request, recorded once. The binding is what a settlement may name: an
     // unbound reservation is an unknown (the request may or may not have been placed) and can only be released by a
     // definite non-admission. A second, different submission for the same reservation is a conflict and is refused; the same
-    // one is a replay. Neither path can move a settled reservation.
+    // one is a replay. A submission already bound to *another* reservation is a conflict too, even after that reservation
+    // settled: one Pi submission may hold one branch slot, and the durable unique index is the final authority. Every
+    // conflict is answered before anything is written.
     bindBranchSubmission({ branchExecutionId, requestId, submissionId, now = Date.now() } = {}) {
       const execution = submissionIdentity(branchExecutionId);
       const request = submissionIdentity(requestId);
@@ -2434,10 +2465,24 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         if (existing.submission_id !== null) {
           return existing.submission_id === submission
             ? { bound: true, replay: true, reservation: branchView(existing) }
-            : { bound: false, reason: 'conflict', reservation: branchView(existing) };
+            : { bound: false, reason: 'conflict', field: 'submission', reservation: branchView(existing) };
         }
-        db.prepare('UPDATE branch_reservations SET submission_id=?, updated_at=? WHERE id=? AND submission_id IS NULL')
-          .run(submission, iso(now), existing.id);
+        // The same identity already on another row is not this reservation's submission, whichever state that row is in.
+        const owner = branchBySubmission.get(submission);
+        if (owner && owner.id !== existing.id) {
+          return { bound: false, reason: 'conflict', field: 'submission', reservation: branchView(existing) };
+        }
+        try {
+          db.prepare('UPDATE branch_reservations SET submission_id=?, updated_at=? WHERE id=? AND submission_id IS NULL')
+            .run(submission, iso(now), existing.id);
+        } catch (error) {
+          // The unique index is the final authority: a race between two bindings loses here as a typed conflict rather than
+          // as a raw constraint error, and the losing row keeps no submission.
+          if (/UNIQUE constraint failed/i.test(String(error?.message ?? ''))) {
+            return { bound: false, reason: 'conflict', field: 'submission', reservation: branchView(existing) };
+          }
+          throw error;
+        }
         return { bound: true, replay: false, reservation: branchView(branchByExecution.get(execution)) };
       });
     },
@@ -2487,11 +2532,12 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       });
     },
 
-    // The live reservations that were taken but never bound to a submission. They are the restart reconciliation's input:
-    // the worker asks Pi about the exact request identity before deciding anything, and the slot stays held meanwhile. The
-    // read is bounded by what this pod's branches owe; it authorises no admission and launches nothing.
+    // Every reservation nobody has released - pending (no submission bound) and bound (a submission Pi has not confirmed
+    // ended). They are the restart reconciliation's input: the caller asks Pi about the exact request or the exact
+    // submission before deciding anything, and the slot stays held meanwhile. The read is bounded by what this pod's
+    // branches owe; it authorises no admission and launches nothing.
     pendingBranchReservations() {
-      return branchUnbound.all().map(branchView);
+      return branchUnsettled.all().map(branchView);
     },
 
     // One reservation by its branch execution, for a caller that already knows the branch. Store-only: no route and no

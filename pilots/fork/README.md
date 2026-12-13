@@ -29,7 +29,7 @@ The pilot reuses existing mechanisms instead of proposing a new execution table:
 From the repository root, with the root dependencies installed:
 
 ```sh
-node pilots/fork/pilot.mjs          # 92 checks, temporary SQLite under /tmp, removed on exit
+node pilots/fork/pilot.mjs          # 96 checks, temporary SQLite under /tmp, removed on exit
 node pilots/fork/pilot.mjs --json   # one JSON summary
 node pilots/fork/pilot.mjs --keep   # leave the temporary SQLite directories for inspection
 ```
@@ -97,13 +97,17 @@ transcripts, SQLite reopen and the Task ledger (`openTaskStore`) are real.
 | capacity | The branch reserves the worker slot before submit and binds the exact submission after admission | reserved `pending` -> `bound`, total 1 |
 | capacity | A full worker refuses a second branch before submit, with no Task created for either | `capacity`, used 1/1, no row |
 | capacity | The branch holds the slot against the private Task, and the Task names the branch-held capacity | claim refused, `capacity` used 1, limit 1 |
-| capacity | A duplicate reservation and submit replay the one submission instead of relaunching | same submission, 0 added calls |
+| capacity | A duplicate bound request returns its receipt and submits nothing | same submission, 0 added calls |
 | capacity | An uncertain submission keeps its slot through every settlement that is not Pi-conferred evidence | `unknown`, `mismatch`, `not_terminal`, `unknown`, reserved 1 |
 | capacity | The interactive main-line turn completes while the branch holds the worker slot | `done`, reserved 1 |
 | capacity | The confirmed terminal submission returns the branch slot, and only then does the Task claim | `done`, released, the waiting Task |
 | capacity | Cancelling a branch does not release its slot; Pi's confirmed stopped submission does | `cancelled` kept it, `unanswered` released it |
+| capacity | A settled `not_admitted` replay is refused while the worker is full and launches no Pi submission | `settled`, no submission, 0 added calls |
 | capacity | An unbound reservation survives a restart, keeps its slot, and is named for reconciliation | 1 pending, reserved 1 |
+| capacity | A pending duplicate replays the row and is told not to submit | `submit: false`, `pending` |
 | capacity | A definite non-admission for the exact request returns the restarted slot | released, the waiting Task |
+| capacity | A bound reservation survives a restart, is enumerated, and an unknown answer keeps its slot | 1 bound, `not_terminal`, reserved 1 |
+| capacity | Pi's exact terminal status releases the restarted bound reservation | `done`, released |
 | capacity | The whole private-work capacity sequence makes no model call | 0 -> 0 |
 
 The trace entry is a host-only `manolo.branch-trace` entry appended to the originating Conversation. It carries no model

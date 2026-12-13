@@ -419,14 +419,15 @@ function openCapacityLedger(dir, { maxRunningTasks, maxRunningTasksByProfile } =
 }
 
 // A branch admission through the real reservation path: the slot is reserved under the branch's stable execution and the
-// exact Pi request identity *before* the submit, and the exact submission is bound once Pi admits it. A refused
-// reservation means the branch was never submitted at all, which is the difference between a deferral and a rounded-down
-// gap.
+// exact Pi request identity *before* the submit, and the exact submission is bound once Pi admits it. Only a *fresh*
+// reservation submits. A duplicate is the row already on file - bound (its receipt) or pending (reconcile that exact
+// request before binding) - and a settled one is never admitted, so neither can launch a second run. A refused
+// reservation means the branch was never submitted at all.
 async function submitReservedBranch(harness, ledger, branch, { prompt, label }) {
   const requestId = `branch:${label}:${branch.branchId}`
   const branchExecutionId = branch.executionId
   const reserved = ledger.reserveBranch({ branchExecutionId, requestId })
-  if (!reserved.admitted) return { requestId, branchExecutionId, reserved }
+  if (!reserved.admitted || reserved.submit !== true) return { requestId, branchExecutionId, reserved }
   const run = await submitBranch(harness, branch, { prompt, label })
   if (run.requestId !== requestId) throw new Error('The submitted request identity moved after the reservation')
   const bound = ledger.bindBranchSubmission({ branchExecutionId, requestId, submissionId: run.submissionId })
@@ -1302,15 +1303,19 @@ async function capacityScenario() {
       refusedBranchWithoutTask: refusedBranch.reason,
     }
 
-    // A duplicate request is a replay, not a second launch: the same submission comes back and no model call is added.
+    // A duplicate request returns the row already on file instead of submitting again: the bound one carries the receipt,
+    // and no model call or second admission is added.
     const callsBeforeReplay = provider.calls.length
-    const replaySubmit = await submitBranch(harness, branch, { prompt: 'BRANCH:CAPACITY bounded work', label: 'capacity' })
-    const replayReservation = ledger.reserveBranch({ branchExecutionId: branch.executionId, requestId: run.requestId })
-    check('capacity', 'a duplicate reservation and submit replay the one submission instead of relaunching',
-      replayReservation.admitted === true && replayReservation.replay === true &&
-      replaySubmit.submissionId === run.submissionId && provider.calls.length === callsBeforeReplay &&
+    const replayRun = await submitReservedBranch(harness, ledger, branch, {
+      prompt: 'BRANCH:CAPACITY bounded work', label: 'capacity',
+    })
+    check('capacity', 'a duplicate bound request returns its receipt and submits nothing',
+      replayRun.reserved.admitted === true && replayRun.reserved.replay === true &&
+      replayRun.reserved.submit === false &&
+      replayRun.reserved.reservation.submissionId === String(run.submissionId) &&
+      replayRun.submissionId === undefined && provider.calls.length === callsBeforeReplay &&
       (await submissionStatus(harness, run.submissionId)).status === 'placed',
-      `same ${replaySubmit.submissionId}, ${provider.calls.length - callsBeforeReplay} added calls`)
+      `same ${replayRun.reserved.reservation.submissionId}, ${provider.calls.length - callsBeforeReplay} added calls`)
 
     // Nothing local settles the slot: no evidence, another submission, a live status or a cancellation request all keep it.
     const uncertain = [
@@ -1374,19 +1379,66 @@ async function capacityScenario() {
       abortConfirmed.released === true && ledger.reserved() === 0,
       `cancel kept ${afterCancellation.reason}, Pi ${abortedSettled.status}/${abortedSettled.reason}, released ${abortConfirmed.released}`)
 
+    // A settled `not_admitted` request has already spent its identity. A replay must never be admitted, because admitting
+    // it would launch a submission while holding no slot. The worker is filled by a Task first, and Pi is asked afterwards
+    // for the exact request: no submission and no model call may exist under it.
+    const settledBranch = await createBranch(harness, parent, {
+      originRequestId: 'turn-capacity-root', key: 'capacity-settled-replay', label: 'capacity-settled',
+    })
+    const settledRequestId = `branch:capacity-settled:${settledBranch.branchId}`
+    const settledReservation = ledger.reserveBranch({
+      branchExecutionId: settledBranch.executionId, requestId: settledRequestId,
+    })
+    const settledNotAdmitted = ledger.settleBranchReservation({
+      branchExecutionId: settledBranch.executionId, requestId: settledRequestId,
+      evidence: { kind: 'not_admitted', requestId: settledRequestId },
+    })
+    const holdWork = ledger.file('Hold the slot for the settled replay', 'capacity-settled-hold')
+    const heldTask = ledger.claim()
+    const conversationsBeforeSettledReplay = await conversationCount(harness)
+    const callsBeforeSettledReplay = provider.calls.length
+    const settledReplayRun = await submitReservedBranch(harness, ledger, settledBranch, {
+      prompt: 'BRANCH:CAPACITY-SETTLED must never run', label: 'capacity-settled',
+    })
+    const submissionForSettled = await harness.commit(
+      tx => tx.submissionByRequest(settledBranch.conversation.id, settledRequestId), context)
+    check('capacity', 'a settled not_admitted replay is refused while the worker is full and launches no Pi submission',
+      settledReservation.submit === true && settledNotAdmitted.released === true &&
+      settledReplayRun.reserved.admitted === false && settledReplayRun.reserved.reason === 'settled' &&
+      settledReplayRun.reserved.submit === false && settledReplayRun.submissionId === undefined &&
+      submissionForSettled === undefined &&
+      provider.calls.length === callsBeforeSettledReplay &&
+      await conversationCount(harness) === conversationsBeforeSettledReplay && heldTask?.id === holdWork.id,
+      `replay ${settledReplayRun.reserved.reason}, submission ${submissionForSettled === undefined ? 'none' : 'found'}, ` +
+      `${provider.calls.length - callsBeforeSettledReplay} added calls`)
+    // Free the held slot on the ledger's own terms for the restart paths.
+    ledger.cancel(holdWork.id)
+    ledger.discharge(holdWork.id, 'settled')
+
     // Restart: an unbound reservation is an unknown that keeps its slot across a reopen and is named for reconciliation.
     const restartDir = await scratchDir('capacity-restart')
     const restartLedger = openCapacityLedger(restartDir, { maxRunningTasks: 1 })
     const restartWork = restartLedger.file('Restart the capacity probe', 'capacity-restart')
     restartLedger.reserveBranch({ branchExecutionId: 'branch-restart-execution', requestId: 'branch:restart:1' })
     restartLedger.close()
-    const reopened = openCapacityLedger(restartDir, { maxRunningTasks: 1 })
+    let reopened = openCapacityLedger(restartDir, { maxRunningTasks: 1 })
+    let boundReopen
+    let restartGate
+    let restartBranch
+    let restartRun
     try {
       const pending = reopened.pendingBranchReservations()
       check('capacity', 'an unbound reservation survives a restart, keeps its slot, and is named for reconciliation',
         pending.length === 1 && pending[0].requestId === 'branch:restart:1' &&
         reopened.claim() === undefined && reopened.reserved() === 1,
         `${pending.length} pending, reserved ${reopened.reserved()}`)
+      const pendingReplay = reopened.reserveBranch({
+        branchExecutionId: 'branch-restart-execution', requestId: 'branch:restart:1',
+      })
+      check('capacity', 'a pending duplicate replays the row and is told not to submit',
+        pendingReplay.admitted === true && pendingReplay.replay === true && pendingReplay.submit === false &&
+        pendingReplay.reason === 'pending' && pendingReplay.reservation.id === pending[0].id,
+        `submit ${pendingReplay.submit}, ${pendingReplay.reason}`)
       check('capacity', 'the restarted worker still refuses a second branch beside the pending one',
         reopened.reserveBranch({ branchExecutionId: 'branch-restart-2', requestId: 'branch:restart:2' }).reason === 'capacity')
       const notAdmitted = reopened.settleBranchReservation({
@@ -1397,7 +1449,48 @@ async function capacityScenario() {
       check('capacity', 'a definite non-admission for the exact request returns the restarted slot',
         notAdmitted.released === true && reopened.reserved() === 1 && claimedRestart?.id === restartWork.id,
         `released ${notAdmitted.released}, claimed ${claimedRestart?.id ?? 'none'}`)
-    } finally { reopened.close() }
+
+      // A real bound reservation, taken and admitted against Pi, then reopened: the restart read must enumerate it and an
+      // unknown answer must keep its slot until Pi's exact terminal status releases it.
+      reopened.cancel(restartWork.id)
+      reopened.discharge(restartWork.id, 'settled')
+      restartBranch = await createBranch(harness, parent, {
+        originRequestId: 'turn-capacity-root', key: 'capacity-restart-bound', label: 'capacity-restart',
+      })
+      restartGate = deferred()
+      provider.gates.set('BRANCH:CAPACITY-RESTART', restartGate)
+      restartRun = await submitReservedBranch(harness, reopened, restartBranch, {
+        prompt: 'BRANCH:CAPACITY-RESTART bounded work', label: 'capacity-restart',
+      })
+      await until(() => provider.entered.has('BRANCH:CAPACITY-RESTART'), 'the restarted bound branch to start')
+      reopened.close()
+      reopened = undefined
+      boundReopen = openCapacityLedger(restartDir, { maxRunningTasks: 1 })
+      const boundPending = boundReopen.pendingBranchReservations()
+      const unknown = boundReopen.settleBranchReservation({
+        branchExecutionId: restartBranch.executionId, requestId: restartRun.requestId,
+        evidence: { kind: 'submission', submissionId: restartRun.submissionId, status: 'placed' },
+      })
+      check('capacity', 'a bound reservation survives a restart, is enumerated, and an unknown answer keeps its slot',
+        boundPending.length === 1 && boundPending[0].state === 'bound' &&
+        boundPending[0].submissionId === String(restartRun.submissionId) &&
+        unknown.released === false && unknown.reason === 'not_terminal' &&
+        boundReopen.reserved() === 1 && boundReopen.claim() === undefined,
+        `${boundPending.length} live/${boundPending[0]?.state}, unknown ${unknown.reason}, reserved ${boundReopen.reserved()}`)
+      restartGate.resolve()
+      const restartSettled = await waitSubmission(harness, restartRun.submissionId)
+      const restartReleased = boundReopen.settleBranchReservation({
+        branchExecutionId: restartBranch.executionId, requestId: restartRun.requestId,
+        evidence: terminalEvidence(restartRun.submissionId, restartSettled.status),
+      })
+      check('capacity', 'Pi’s exact terminal status releases the restarted bound reservation',
+        restartSettled.status === 'done' && restartReleased.released === true &&
+        boundReopen.pendingBranchReservations().length === 0 && boundReopen.reserved() === 0,
+        `${restartSettled.status}, released ${restartReleased.released}`)
+    } finally {
+      reopened?.close()
+      boundReopen?.close()
+    }
   } finally {
     ledger.close()
     await harness.close(context)
