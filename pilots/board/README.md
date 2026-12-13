@@ -27,6 +27,7 @@ npm run recovery       # opt-in #100 slice: 79 checks, ~2 s, no root install nee
 npm run filing         # opt-in #100 slice: 89 checks, ~2 s, no root install needed
 npm run admission      # opt-in #100 slice C: 77 checks, ~33 s (real 30 s lease expiry + Pi Durable)
 npm run plans          # opt-in #95/#97 slice D: 19 checks, ~1 s (declarative plan compiler + 5-impl benchmark)
+npm run fairness       # opt-in #99 slice: 36 checks, ~1 s (two real Boards, one worker, Pi Durable)
 ```
 
 `npm run pilot -- --json` prints one JSON summary; `--keep` leaves the temporary Board directories
@@ -43,7 +44,9 @@ non-zero on any failure. Two installs are required for the pilot: the pilot has 
 the private-work check opens the real Task ledger from the root `src/` (with `markdown-it` from the
 root install). `npm run recovery` and `npm run filing` need only the pilot's own install. `npm run assignment` also needs
 only the pilot's install: it imports the pure metadata module and the loopback host, never the root
-`src/`. It is opt-in: neither `npm run check` nor `npm run pilot` invokes it.
+`src/`. It is opt-in: neither `npm run check` nor `npm run pilot` invokes it. `npm run fairness` needs both
+installs, because it opens the real Task ledger and drives real Pi Durable; it is opt-in in the same way,
+and `test/board-fairness.test.mjs` proves its decision procedure without a Board, a store or a clock.
 
 ## What the pilot proves
 
@@ -420,6 +423,93 @@ change**, and **delivery receipt reconciliation / Board outage exposure**. It dr
 - **Not a multi-process lock.** Like the earlier pilot slices, `liveReservations` coordinates concurrent reconcilers in one process; a cold restart repairs interrupted `admitting` / `delivering` rows by reading Pi and the local ledger first.
 - **Not real LLM or production cluster traffic.** Model responses come from `fauxProvider`, and Board/Pod storage uses temporary loopback SQLite files removed after the run unless `--keep` is set.
 
+## Two-Board fairness (#99, isolated)
+
+`npm run fairness` runs **one worker against two real Boards** and proves the one thing #99 asks that a
+single-Board pilot cannot: sustained eligible load on two shared Boards advances both, without a full
+worker accumulating idle claims, and without either Board being able to take the other's turn or the
+worker's own private work. It is a pilot: nothing in `src/`, `web/` or `deploy/` imports it, it adds no
+scheduler and no dispatch, and every Board claim in it is leadership of a synthetic task.
+
+| Fact | Value |
+| --- | --- |
+| Helper | `board-fairness.mjs`: the capacity-first step, the durable rotation cursor and the keyed filings. Clock-free, so `test/board-fairness.test.mjs` decides every interleaving explicitly and runs in `npm run check` |
+| Runner | `fairness.mjs`, four scenarios, `--json` and `--keep` |
+| Boards | two isolated `@vercel/board` `0.75.0` instances, each over `local()` on its own temporary `local.db`, loopback only |
+| Worker | real `openTaskStore` (`src/task-store.mjs`) with `maxRunningTasks: 3`, and real `@earendil-works/pi-durable` (`Harness` + `fauxProvider`): every admitted execution and the interactive turn is a real durable submission |
+| Board-visible result | synthetic pilot text, posted with the claim's own epoch and token so the task really reaches `completed`; nothing was executed and no artifact was verified |
+| Fairness state | `fairness.sqlite` in the pod's temporary directory - never the Board's `local.db`, never `tasks.sqlite`: rotation cursor, per-Board turns/claims/outages/releases, and one filing row per obligation |
+| Invoked by | nothing automatic. `npm run fairness` only; not `npm run check`, not `npm run pilot` |
+| Side effects | temporary directories and loopback requests only. No production secret, route, cluster or live action |
+
+### Two qualified keys, because a claim epoch is not an obligation
+
+```
+localTaskKey     = board-task:<board>:<task>          one obligation, one local Task
+executionKey     = board-exec:<board>:<task>:<epoch>  one execution, one claim epoch
+```
+
+The board part is the caller's stable identifier, never the loopback URL: the pilot's Boards bind a new
+port on every start, and a key that moved with the port could not survive the reopen below. The local key
+is deliberately epoch-free, so a claim that was handed back and taken again at epoch 2 is the *same* local
+Task - a second row there would be the duplicate execution #99 exists to prevent. The execution key names
+the epoch, because that is what a Board claim, its lease and its result are scoped by. Two Boards holding a
+task with the same id are two obligations, which is why the Board is in both keys.
+
+### The policy, in the order it is applied
+
+1. **Capacity before anything.** A full worker returns `capacity` having read no Board and claimed
+   nothing. This is the "no idle Board claims" rule as a decision, not a cleanup: a claim taken while
+   there is no slot would be work held on somebody else's ledger that this worker cannot start.
+2. **The worker's own queue first.** A private or owner-filed Task is served before the rotation reaches
+   a Board, so a busy shared Board cannot starve local work, and an obligation whose lead was handed back
+   is not runnable until a new claim admits it.
+3. **One rotation, one claim.** The step scans the joined Boards starting at the durable cursor, at most
+   one Board is claimed, and a Board that answers "nothing eligible", "unreadable" or "unreachable" is
+   skipped *inside the same step* so its silence cannot block the other. The cursor moves past the served
+   Board, so sustained load alternates rather than draining the first one.
+4. **A Board claim never outlives its slot.** If the local claim is refused - or a queued row that got
+   there first takes the slot - the Board lead is released immediately, the obligation is marked released,
+   and the next attempt is a new epoch of the same local Task.
+
+### What the run observes
+
+| Scenario | Check | Observed |
+| --- | --- | --- |
+| capacity | Three slots held by admitted executions; eight further steps | eight `capacity` refusals, **0** Board reads and **0** Board claims, 0 new filings |
+| sustained load | 16 eligible tasks, 8 per Board, capacity 3, the worker kept full | A=8 B=8 claims, `ready`,`claimed` 0 on both Boards, every task `completed` by its own Board, max observed running **3** of 3 |
+| rotation | The order the Boards were served | `A,B,A,B,...` - strict alternation, so the difference in served share is 0 |
+| keys | The filings and the executions | 16 obligations, 16 distinct local keys, 16 distinct execution keys, each naming its Board and epoch; a replayed filing of one key returns the same local Task |
+| idle claims | Releases during the sustained run | 0 - nothing was claimed and handed back |
+| interactive | One real turn on a separate Conversation while 3/3 slots are held | `done` in a few ms (bound 10 s), no slot, no filing, no Board read or claim |
+| private work | A private Task filed while 3/3 slots are held | filed and reads `waiting.reason = capacity` in ~1 ms; claimed **first**, as `source:'local'`, the moment a slot frees |
+| private work, Board down | Filing, claiming and a progress note while Board A is unreachable | all three in ~1 ms; no slot moved |
+| recovery | Cold reopen of the Task ledger, Pi and the fairness state | cursor, counters and filings byte-identical; the two running rows keep their executions and hold both slots, so `claim()` admits nothing; the recorded execution finishes once and returns its slot once, a stale execution is fenced; the rotation resumes at the persisted cursor, not at the first Board |
+| outage | Board A's server closed for four steps | four claims, all from B; each step bounded (worst ~6 ms); A records four outages and **0** claims; after A restarts on the same data at a new port it is served again, and its already-filed obligations are not duplicated |
+
+Observed total: **36 checks passed, 0 failed**, `steps=25 claims=13 maxRunning=3 releases=0`.
+
+### Limitations, stated rather than papered over
+
+- **It is not a scheduler.** There is no timer, no lease renewal, no multi-worker arc and no cluster-wide
+  view: one process drives one worker's queue, and a second worker would need its own cursor and its own
+  copy of this policy. The rotation is a worker-local fact, not a shared one.
+- **The capacity gate is a read before the fact.** `slot_held` is the authority and the local claim is
+  what reserves it; the gate reads the same rows first so the Board is not touched, and the compensating
+  release is what makes the narrow race harmless. The released path is proved in
+  `test/board-fairness.test.mjs` and never fires in the integrated run (0 releases); making it
+  production-grade needs a ledger operation that withdraws the local row, which this pilot does not have.
+- **The result is pilot text.** Nothing was built, run or verified; the Board's `completed` state proves
+  the claim protocol, not an execution. Workspace, artifact and approval checks are other slices.
+- **The Boards are single-process SQLite.** `local()` has no HA, failover or backup story, and "survives a
+  reopen" here means one file on one disk, re-opened in the same process - not a restarted pod.
+- **A cursor is not a promise of fairness across time.** It alternates per step; a Board whose tasks are
+  all in flight legitimately gets no turn. Starvation is excluded by the alternation and the outage
+  handling, not by a rate or a share.
+- **Not exercised here:** Board lease expiry and fencing (Slice C above), profile buckets and cooldowns,
+  quota accounting at the proxy, Inbox delivery, the #89 projection, the workspace view, and any real
+  model turn.
+
 ## Assignment metadata on a shared task (#98, isolated)
 
 `npm run assignment` publishes a versioned assignment block on a real Board task and reads it back.
@@ -643,6 +733,9 @@ backend or a new protocol.
 | `assignment.mjs` | The 86-check #98 run: real Board publishes, filters, denials, forgeries, two-worker refusals and the no-admission scan, with `--json` and `--keep` |
 | `plan-pilot.mjs` | The opt-in Slice D (#95/#97) run: pure plan validation/compilation, batch idempotency, `#97` 5-implementation benchmark (`maxRunningTasks: 2`, 0 supervisory turns), outcome gates, and fail-closed bindings, with `--json`, `--keep` and `--evidence PATH` |
 | `plan-evidence.mjs` | The snapshot's closed-shape renderer and exclusive read-only writer: bounded Markdown, validated values, refusal codes, and `writePlanEvidence()` |
+| `board-fairness.mjs` | The #99 slice's decision procedure: the qualified keys, the durable rotation cursor and filings, and the capacity-first `createFairRotator().step()` |
+| `fairness.mjs` | The opt-in #99 two-Board run: capacity before claim, sustained alternating load, private work and an interactive turn, a cold reopen, and one Board's outage, with `--json` and `--keep` |
+| `test/board-fairness.test.mjs` | The decision procedure's clock-free guard cases: capacity before read, strict rotation, skip-on-empty/outage, local-first, the compensating release, displacement, dedupe across epochs, and the persisted cursor. Part of `npm run check` |
 | `test/board-plan-evidence.test.mjs` | The snapshot's guard cases: every step, all 7 accepted bindings and their verdicts, the real Inbox body gate, planted markers absent, unsafe values refused with no file, `not observed` honesty, the 16 KiB cap, and the `0444` exclusive write. Part of `npm run check` |
 | `test/board-completion-receipts.test.mjs` | The helper's deterministic guard cases: one write under competing settlements, two handles on one file, and the post-write checks. Part of `npm run check` |
 | `package.json`, `package-lock.json` | `@vercel/board` `0.75.0`, exact and independently locked |
