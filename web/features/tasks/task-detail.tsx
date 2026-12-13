@@ -24,7 +24,7 @@ import { EMPTY_REVIEW, reviewDraftKey } from "@/features/review/model";
 import { ReviewSurface } from "@/features/review/ReviewSurface";
 import { useReviewDrafts, type ReviewAttemptToken } from "@/features/review/drafts";
 import { useDocumentVisible } from "@/features/workspace/visibility";
-import { fencedLabel, offerAuthorLabel } from "@/features/tasks/offer";
+import { fencedLabel, offerAudienceLabel, offerAuthorLabel } from "@/features/tasks/offer";
 import { TaskItemForm } from "@/features/tasks/task-item-form";
 import { TaskMeta } from "@/features/tasks/task-meta";
 import { TaskStateBadge } from "@/features/tasks/task-row";
@@ -90,6 +90,69 @@ function JumpLink({ target, children }: { target: string; children: ReactNode })
   );
 }
 
+function OfferMetadata({ item }: { item: TaskItem }) {
+  const audience = offerAudienceLabel(item.offerAudience);
+  if (!item.offerRevision && !audience) return null;
+  return (
+    <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground" data-offer-meta="true">
+      {item.offerRevision ? (
+        <span className="font-mono" data-offer-revision={item.offerRevision} title={item.offerRevision}>
+          {`Offer ${item.offerRevision.slice(0, 12)}`}
+        </span>
+      ) : null}
+      {audience ? <span data-offer-audience="true">{audience}</span> : null}
+    </p>
+  );
+}
+
+function OfferChoicesSummary({ item }: { item: TaskItem }) {
+  if (!item.choices || item.choices.length === 0 || item.status === "open") return null;
+  const chosenId = item.decision?.choiceId;
+  return (
+    <ul className="flex flex-col gap-1 rounded-md border bg-background px-2.5 py-2 text-xs" data-offer-choices="true">
+      {item.choices.map((choice) => {
+        const chosen = chosenId === choice.id;
+        return (
+          <li className="flex items-center justify-between gap-2" data-offer-choice={choice.id} key={choice.id}>
+            <span className={chosen ? "font-medium text-foreground" : "text-muted-foreground"}>
+              {`${choice.label} (${choice.id})`}
+            </span>
+            <span className="flex items-center gap-1.5">
+              {choice.recommended ? (
+                <span
+                  className="rounded-full border border-border px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground"
+                  data-choice-recommended="true"
+                >
+                  Recommended
+                </span>
+              ) : null}
+              {chosen ? (
+                <span
+                  className="rounded-full border border-primary/40 bg-primary/10 px-1.5 py-0.5 text-[11px] font-medium text-foreground"
+                  data-choice-selected="true"
+                >
+                  Selected
+                </span>
+              ) : null}
+            </span>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+function OfferFencedBanner({ item }: { item: TaskItem }) {
+  if (item.status !== "fenced") return null;
+  return (
+    <p className="rounded-md border border-border bg-muted/40 px-2.5 py-2 text-xs text-muted-foreground" data-offer-fenced="true">
+      {item.supersededBy === "withdrawn"
+        ? "This offer was withdrawn and cannot be answered or resumed."
+        : "This offer was replaced by a newer offer and cannot be answered."}
+    </p>
+  );
+}
+
 function DecisionReceipt({ item }: { item: TaskItem }) {
   const decision = item.decision;
   if (!decision) return null;
@@ -124,7 +187,7 @@ function DecisionReceipt({ item }: { item: TaskItem }) {
           {`Receipt ${decision.receiptId}`}
         </span>
         {decision.executionId ? (
-          <span className="font-mono" data-decision-execution="true">
+          <span className="font-mono" data-decision-execution={decision.executionId} title={decision.executionId}>
             {`Exec ${decision.executionId.slice(0, 12)}`}
           </span>
         ) : null}
@@ -470,6 +533,9 @@ export function TaskDetailView({
                   </>
                 ) : null}
               </p>
+              <OfferMetadata item={active} />
+              <OfferFencedBanner item={active} />
+              <OfferChoicesSummary item={active} />
               {/* The body is not printed in this pane. Reading and reviewing it stays here, one press away, over the one
                   shared draft store - so nothing typed is lost by folding it. */}
               {active.status !== "open" && active.decision ? <DecisionReceipt item={active} /> : null}
@@ -547,6 +613,9 @@ export function TaskDetailView({
                   {offerAuthor}
                 </p>
               ) : null}
+              <OfferMetadata item={active} />
+              <OfferFencedBanner item={active} />
+              <OfferChoicesSummary item={active} />
               {bodyView}
               {active.status === "open" ? (
                 <TaskItemForm
@@ -572,6 +641,37 @@ export function TaskDetailView({
               ) : null}
             </>
           )}
+          {task.items.length > 1 ? (
+            <div className="flex flex-col gap-2 pt-1" data-offer-history="true">
+              <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                Earlier offers
+              </h4>
+              <ul className="flex flex-col gap-2">
+                {task.items
+                  .filter((entry) => entry.id !== active.id)
+                  .map((entry) => (
+                    <li
+                      className="flex flex-col gap-1.5 rounded-md border bg-background px-2.5 py-2"
+                      data-history-item={entry.id}
+                      key={entry.id}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="font-medium text-foreground">{entry.title}</span>
+                        <span className="text-muted-foreground" data-history-item-state="true">
+                          {`${entry.kind === "report" ? "Report" : "Question"} · ${
+                            entry.status === "fenced" ? fencedLabel(entry.supersededBy) : entry.status
+                          }`}
+                        </span>
+                      </div>
+                      <OfferMetadata item={entry} />
+                      <OfferFencedBanner item={entry} />
+                      <OfferChoicesSummary item={entry} />
+                      {entry.decision ? <DecisionReceipt item={entry} /> : null}
+                    </li>
+                  ))}
+              </ul>
+            </div>
+          ) : null}
         </section>
       ) : null}
       {task ? (

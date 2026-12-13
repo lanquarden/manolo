@@ -135,9 +135,87 @@ function seed(dir) {
   });
   const withdrawing = fencedTask("fenced-withdraw", "Which cache should we warm?", T0 + 400);
   store.withdrawOffer({ scope, itemId: withdrawing.item.itemId, reason: "Context changed", now: T0 + 410 });
+
+  // Seed an item restricted to ['coowner'] on owner's Task: Web Inbox and #104 detail must never leak it to owner.
+  const hiddenTask = fencedTask("hidden-coowner", "Confidential delegation task", T0 + 412);
+  // fencedTask parked a default item; supersede it with a coowner-only offer so offer_audience excludes 'owner'.
+  const hiddenOffer = store.supersedeOffer({
+    scope,
+    taskId: hiddenTask.taskId,
+    itemId: hiddenTask.item.itemId,
+    kind: "question",
+    title: "Secret coowner offer",
+    body: "Confidential body",
+    choices: [
+      { id: "co_yes", label: "Coowner approve", recommended: true },
+      { id: "co_no", label: "Coowner reject" },
+    ],
+    audience: ["coowner"],
+    key: "sup-hidden-co",
+    now: T0 + 413,
+  });
+
+  // Seed a Task whose offer was superseded and then answered with multi-owner audience so #104 shows offer history + audience.
+  const chainBase = store.create({
+    owner: "owner",
+    agent: AGENT,
+    scope,
+    originTurnId: "turn-chain",
+    input: "Cutover chain",
+    title: "Cutover chain",
+    finishRequired: false,
+    key: "seed-chain",
+    now: T0 + 415,
+  });
+  const chainClaim = store.claim(T0 + 416);
+  assert.equal(chainClaim.id, chainBase.id);
+  store.recordAdmission({
+    taskId: chainBase.id,
+    executionId: chainClaim.execution_id,
+    submissionId: "submission-chain",
+    now: T0 + 417,
+  });
+  const chainOrig = store.park({
+    taskId: chainBase.id,
+    executionId: chainClaim.execution_id,
+    submissionId: "submission-chain",
+    kind: "question",
+    title: "Original cutover window?",
+    body: "Original body",
+    choices: [
+      { id: "win_am", label: "Morning window", recommended: true },
+      { id: "win_pm", label: "Evening window" },
+    ],
+    audience: ["coowner", "owner"],
+    key: "park-chain-1",
+    now: T0 + 418,
+  });
+  const chainReplaced = store.supersedeOffer({
+    scope,
+    taskId: chainBase.id,
+    itemId: chainOrig.itemId,
+    executionId: chainClaim.execution_id,
+    submissionId: "submission-chain",
+    kind: "question",
+    title: "Updated cutover window?",
+    body: "Updated body",
+    choices: [
+      { id: "win_now", label: "Deploy now", recommended: true },
+      { id: "win_later", label: "Wait for midnight" },
+    ],
+    audience: ["coowner", "owner"],
+    key: "sup-chain-1",
+    now: T0 + 419,
+  });
+  const chainReceipt = store.respond(scope, chainReplaced.itemId, "Proceed at midnight.", T0 + 425, {
+    choiceId: "win_later",
+    offerRevision: chainReplaced.offerRevision,
+    actor: "owner",
+  });
+
   // The report's answer queues its Task, which the next `claim` would take instead of the Task being seeded, so the decision
   // is recorded only once every Task that has to be claimed has been parked.
-  const reportReceipt = store.respond(scope, reportParked.itemId, "Looks solid.", T0 + 420, {
+  const reportReceipt = store.respond(scope, reportParked.itemId, "Looks solid.", T0 + 430, {
     choiceId: "approve_ship",
     offerRevision: reportParked.offerRevision,
     actor: "owner",
@@ -151,9 +229,17 @@ function seed(dir) {
     reportItemId: reportParked.itemId,
     reportReceiptId: reportReceipt.receiptId,
     reportOfferRevision: reportParked.offerRevision,
+    withdrawnTaskId: withdrawing.taskId,
     withdrawnItemId: withdrawing.item.itemId,
     supersededItemId: superseding.item.itemId,
     replacementItemId,
+    hiddenTaskId: hiddenTask.taskId,
+    hiddenItemId: hiddenOffer.itemId,
+    chainTaskId: chainBase.id,
+    chainOrigItemId: chainOrig.itemId,
+    chainReplacedItemId: chainReplaced.itemId,
+    chainReceiptId: chainReceipt.receiptId,
+    chainExecutionId: chainClaim.execution_id,
   };
 }
 
@@ -315,13 +401,13 @@ test(
       "Offered by primary",
     );
 
-    // Triggering a 403 on GET /api/inbox clears stale offers and decision receipts from the DOM.
+    // Triggering a 403 membership_revoked on GET /api/inbox clears stale offers/receipts and renders explicit 403 banner.
     await run(`(() => {
       const origFetch = window.fetch.bind(window);
       window.fetch = async (input, init) => {
         const url = typeof input === 'string' ? input : input?.url ?? '';
         if (url.endsWith('/api/inbox') || url.includes('/api/inbox?')) {
-          return new Response(JSON.stringify({ error: 'Forbidden' }), {
+          return new Response(JSON.stringify({ error: 'Request rejected', code: 'membership_revoked' }), {
             status: 403,
             headers: { 'content-type': 'application/json' },
           });
@@ -332,9 +418,11 @@ test(
     })()`);
     await run(`([...document.querySelectorAll('#inbox-panel button')].find(b => b.textContent.includes('Refresh')))?.click()`);
     await wait(
-      `document.querySelectorAll('#inbox-panel [data-decision-receipt="true"]').length === 0 && document.querySelectorAll('#inbox-panel [data-choice-group="true"]').length === 0`,
-      "403 Inbox error should clear stale offers and decision receipts",
+      `document.querySelectorAll('#inbox-panel [data-decision-receipt="true"]').length === 0 && document.querySelectorAll('#inbox-panel [data-choice-group="true"]').length === 0 && Boolean(document.querySelector('#inbox-panel [data-inbox-forbidden="true"]'))`,
+      "403 Inbox error should clear stale offers/receipts and display forbidden banner",
     );
+    const forbiddenBanner = await run(`document.querySelector('#inbox-panel [data-inbox-forbidden="true"]')?.textContent ?? ''`);
+    assert.match(forbiddenBanner, /Access revoked \(403\)/);
 
     // 5. A fenced offer is one of two different facts under one status, and neither of them is an answer: a withdrawn offer
     // says so, an offer replaced by a newer one says so, and neither draws a receipt or a control.
@@ -348,6 +436,7 @@ test(
         const item = document.querySelector('#inbox-panel [data-reader-item]');
         return {
           state: item?.querySelector('[data-offer-state]')?.textContent ?? '',
+          fencedBanner: item?.querySelector('[data-offer-fenced="true"]')?.textContent ?? '',
           controls: item?.querySelectorAll('form, [data-choice-group="true"]').length ?? 0,
           receipts: item?.querySelectorAll('[data-decision-receipt="true"]').length ?? 0,
         };
@@ -355,13 +444,50 @@ test(
     };
     const withdrawnDom = await readFenced(seeded.withdrawnItemId, "a withdrawn offer");
     assert.match(withdrawnDom.state, /Withdrawn/);
+    assert.match(withdrawnDom.fencedBanner, /withdrawn and cannot be answered or resumed/);
     assert.doesNotMatch(withdrawnDom.state, /Replaced/);
     const supersededDom = await readFenced(seeded.supersededItemId, "a superseded offer");
     assert.match(supersededDom.state, /Replaced by a newer offer/);
+    assert.match(supersededDom.fencedBanner, /replaced by a newer offer/);
     assert.doesNotMatch(supersededDom.state, /Withdrawn/);
     for (const row of [withdrawnDom, supersededDom]) {
       assert.equal(row.controls, 0, "a fenced offer has no response control");
       assert.equal(row.receipts, 0, "a fenced offer is not a recorded decision");
     }
+
+    // 6. Audience filtering in Web Inbox & #104 Task detail: coowner-only item never appears for owner.
+    await command("Page.navigate", { url: `${relay.base}/?inbox=task:${seeded.hiddenItemId}` });
+    await wait(`Boolean(document.querySelector('#inbox-panel [data-inbox-missing]'))`, "hidden coowner item should be missing in owner Inbox");
+    assert.equal(await run(`document.body.innerText.includes('Secret coowner offer')`), false);
+    assert.equal(await run(`document.body.innerText.includes('Coowner approve')`), false);
+    await command("Page.navigate", { url: `${relay.base}/?task=${seeded.hiddenTaskId}` });
+    await wait(`Boolean(document.querySelector('[data-task-heading="true"]'))`, "hidden task detail did not load");
+    assert.equal(await run(`document.body.innerText.includes('Secret coowner offer')`), false);
+    assert.equal(await run(`document.body.innerText.includes('Coowner approve')`), false);
+
+    // 7. #104 Task detail displays withdrawn banner on withdrawn task, and full offer history + audience + choices + receipt + execution on superseded+answered task.
+    await command("Page.navigate", { url: `${relay.base}/?task=${seeded.withdrawnTaskId}` });
+    await wait(`Boolean(document.querySelector('[data-offer-fenced="true"]'))`, "withdrawn banner did not render in Task detail");
+    assert.match(await run(`document.querySelector('[data-offer-fenced="true"]')?.textContent ?? ''`), /withdrawn and cannot be answered/);
+
+    await command("Page.navigate", { url: `${relay.base}/?task=${seeded.chainTaskId}` });
+    await wait(`Boolean(document.querySelector('[data-offer-history="true"]'))`, "offer history did not render in Task detail");
+    const chainDom = await run(`(() => ({
+      audience: document.querySelector('[data-offer-audience="true"]')?.textContent ?? '',
+      choices: document.querySelector('[data-offer-choices="true"]')?.textContent ?? '',
+      recommended: document.querySelector('[data-offer-choices="true"] [data-choice-recommended="true"]')?.textContent ?? '',
+      selected: document.querySelector('[data-offer-choices="true"] [data-choice-selected="true"]')?.textContent ?? '',
+      execution: document.querySelector('[data-decision-execution]')?.dataset.decisionExecution ?? '',
+      receiptId: document.querySelector('[data-decision-receipt="true"]')?.dataset.receiptId ?? '',
+      historyState: document.querySelector('[data-offer-history="true"] [data-history-item-state="true"]')?.textContent ?? '',
+    }))()`);
+    assert.equal(chainDom.audience, "Audience: coowner, owner");
+    assert.match(chainDom.choices, /Deploy now \(win_now\)/);
+    assert.match(chainDom.choices, /Wait for midnight \(win_later\)/);
+    assert.equal(chainDom.recommended, "Recommended");
+    assert.equal(chainDom.selected, "Selected");
+    assert.equal(chainDom.execution, seeded.chainExecutionId);
+    assert.equal(chainDom.receiptId, seeded.chainReceiptId);
+    assert.match(chainDom.historyState, /Replaced by a newer offer/);
   },
 );

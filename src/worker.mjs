@@ -957,7 +957,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
   // authentication and the browser-owner check - and makes one call for the rest: route, method, parsed query, asserted
   // owner. The session key is the store's own derivation, so the scope here is the scope every other owner route uses.
   const ownerWorkspaceApi = createOwnerWorkspace({
-    ledger, inbox, agentId, sessionKey: ({ owner, agent }) => store.sessionKey({ owner, agent }),
+    ledger, inbox, agentId, sessionKey: ({ owner, agent }) => store.sessionKey({ owner, agent }), activeOwners: owners,
   });
   // The delegated API refuses a bad filter the way the stores do (`statusCode` + message). That is the caller's answer, not
   // this process's fault, so it becomes the worker's own error body without restating the API's rules here - and the legacy
@@ -966,7 +966,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
     try {
       return run();
     } catch (error) {
-      if (Number.isInteger(error?.statusCode)) throw new RequestError(error.statusCode, error.message);
+      if (Number.isInteger(error?.statusCode)) throw new RequestError(error.statusCode, error.message, error?.code);
       throw error;
     }
   }
@@ -1482,7 +1482,11 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
             res.setHeader('allow', 'GET');
             throw new RequestError(405, 'method not allowed');
           }
-          return reply(res, 200, { items: ledger.openItems(scope), resolved: ledger.resolvedItems(scope) });
+          const viewerOpts = { viewer: owner, activeOwners: owners };
+          return reply(res, 200, delegatedAnswer(() => ({
+            items: ledger.openItems(scope, viewerOpts),
+            resolved: ledger.resolvedItems(scope, viewerOpts),
+          })));
         }
         if (taskEvents) {
           if (req.method !== 'GET') {
@@ -1500,9 +1504,10 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
           // History is filtered and paged by the ledger rather than by the browser. The filters are parsed by the delegated
           // owner API's own parser, so the legacy route and `/v1/owner-workspace/tasks` accept the same query.
           const { status, blueprint, text, cursor } = delegatedAnswer(() => parseTaskListQuery(query));
-          const history = ledger.history(scope, { status, blueprint, text, cursor });
+          const viewerOpts = { viewer: owner, activeOwners: owners };
+          const history = delegatedAnswer(() => ledger.history(scope, { status, blueprint, text, cursor, ...viewerOpts }));
           return reply(res, 200, {
-            active: ledger.active(scope),
+            active: delegatedAnswer(() => ledger.active(scope, Date.now(), viewerOpts)),
             history: history.tasks,
             ...(history.nextCursor && { historyCursor: history.nextCursor }),
             blueprints: ledger.blueprints(scope),
@@ -1514,7 +1519,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
             res.setHeader('allow', 'GET');
             throw new RequestError(405, 'method not allowed');
           }
-          const detail = ledger.get(scope, taskId);
+          const detail = delegatedAnswer(() => ledger.get(scope, taskId, Date.now(), { viewer: owner, activeOwners: owners }));
           if (!detail) throw new RequestError(404, 'task not found');
           if (query.get('details') === '1') {
             // The execution view and its prompt evidence are one read of the same execution: the composition a model was
@@ -1602,11 +1607,8 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         }
         const targetTask = ledger.task(taskId);
         const targetItem = ledger.inboxItem(itemId);
-        if (!targetTask || targetTask.scope !== scope || !targetItem || targetItem.task_id !== taskId) {
+        if (!targetTask || !targetItem || targetItem.task_id !== taskId) {
           throw new RequestError(404, 'task request rejected');
-        }
-        if (targetItem.choices_json !== null && targetItem.offer_revision !== null && parsed.offerRevision === undefined) {
-          throw new RequestError(409, 'task request rejected', 'offer_revision_mismatch');
         }
         try {
           return reply(

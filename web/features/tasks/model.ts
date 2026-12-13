@@ -148,6 +148,7 @@ export type TaskItem = {
   choices?: TaskItemChoice[];
   offerRevision?: string;
   offerAuthor?: string;
+  offerAudience?: string[];
   supersededBy?: string;
   decision?: TaskItemDecision;
 };
@@ -319,6 +320,12 @@ export function parseTaskItemDecision(raw: unknown): TaskItemDecision | undefine
   };
 }
 
+export function parseTaskItemOfferAudience(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 16) return undefined;
+  const members = raw.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
+  return members.length === raw.length ? members : undefined;
+}
+
 export function parseTaskItem(raw: unknown): TaskItem | undefined {
   if (!isObject(raw)) return undefined;
   const id = typeof raw.id === "string" && TASK_ID.test(raw.id) ? raw.id : undefined;
@@ -337,6 +344,7 @@ export function parseTaskItem(raw: unknown): TaskItem | undefined {
   const offerRevision =
     typeof raw.offerRevision === "string" && SHA256_HEX.test(raw.offerRevision) ? raw.offerRevision : undefined;
   const offerAuthor = nonEmptyText(raw.offerAuthor);
+  const offerAudience = parseTaskItemOfferAudience(raw.offerAudience);
   const supersededBy = nonEmptyText(raw.supersededBy);
   const decision = parseTaskItemDecision(raw.decision);
   return {
@@ -353,6 +361,7 @@ export function parseTaskItem(raw: unknown): TaskItem | undefined {
     ...(choices && { choices }),
     ...(offerRevision && { offerRevision }),
     ...(offerAuthor && { offerAuthor }),
+    ...(offerAudience && { offerAudience }),
     ...(supersededBy && { supersededBy }),
     ...(decision && { decision }),
   };

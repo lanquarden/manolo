@@ -304,6 +304,47 @@ const parseJsonArray = text => {
   } catch { return undefined; }
 };
 
+const effectiveAudience = (item, taskOwner) => parseJsonArray(item.offer_audience) ?? [taskOwner];
+const hasNonDefaultExplicitAudience = (item, taskOwner) => {
+  const explicit = parseJsonArray(item.offer_audience);
+  if (!explicit) return false;
+  return !(explicit.length === 1 && explicit[0] === taskOwner);
+};
+const isViewerAllowedInScope = (item, taskScope, taskOwner, scope, viewer) => {
+  const explicit = parseJsonArray(item.offer_audience);
+  const audience = explicit ?? [taskOwner];
+  if (!audience.includes(viewer)) return false;
+  if (taskScope === scope) return true;
+  return explicit !== null;
+};
+
+function assertActiveMember(viewer, activeOwners) {
+  if (typeof viewer !== 'string' || viewer.trim().length === 0) {
+    throw Object.assign(bad(403, 'Unauthorized responder'), { code: 'unauthorized_actor' });
+  }
+  if (activeOwners !== undefined) {
+    const active = activeOwners instanceof Set ? activeOwners : new Set(activeOwners);
+    if (!active.has(viewer)) {
+      throw Object.assign(bad(403, 'Responder membership has been revoked'), { code: 'membership_revoked' });
+    }
+  }
+}
+
+function assertItemAudienceAccess({ scope, itemRow, taskScope, taskOwner, viewer, activeOwners }) {
+  if (viewer === undefined) return taskScope === scope;
+  assertActiveMember(viewer, activeOwners);
+  const explicit = parseJsonArray(itemRow.offer_audience);
+  const audience = explicit ?? [taskOwner];
+  const inScope = taskScope === scope;
+  const inAudience = audience.includes(viewer);
+  if (inScope && inAudience) return true;
+  if (!inScope && explicit !== undefined && inAudience) return true;
+  if (inScope || hasNonDefaultExplicitAudience(itemRow, taskOwner)) {
+    throw Object.assign(bad(403, 'Viewer is not in the offer audience'), { code: 'unauthorized_actor' });
+  }
+  return false;
+}
+
 const itemDecision = (item, receiptRow) => {
   if (!item.receipt_id || !['answered', 'declined'].includes(item.status)) return undefined;
   const actor = item.responder_actor ?? receiptRow?.actor;
@@ -324,6 +365,7 @@ const itemDecision = (item, receiptRow) => {
 // item and never the Markdown body, which is read through its own scoped route (`inboxBody`).
 const itemView = (item, receiptsById) => {
   const choices = parseJsonArray(item.choices_json);
+  const offerAudience = parseJsonArray(item.offer_audience);
   const receiptRow = item.receipt_id && receiptsById ? receiptsById.get(item.receipt_id) : undefined;
   const decision = itemDecision(item, receiptRow);
   return {
@@ -335,6 +377,7 @@ const itemView = (item, receiptsById) => {
     ...(choices && { choices }),
     ...(item.offer_revision && { offerRevision: item.offer_revision }),
     ...(item.offer_author && { offerAuthor: item.offer_author }),
+    ...(offerAudience && { offerAudience }),
     ...(item.superseded_by && { supersededBy: item.superseded_by }),
     ...(decision && { decision }),
   };
@@ -1140,7 +1183,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         ON newest.task_id = p.task_id AND newest.seq = p.seq`).all(...ids)) {
       progress.set(note.task_id, note.note);
     }
-    for (const item of db.prepare(`SELECT i.id, i.task_id, i.kind, i.title, i.status FROM task_inbox_items i
+    for (const item of db.prepare(`SELECT i.id, i.task_id, i.kind, i.title, i.status, i.offer_audience FROM task_inbox_items i
       JOIN (SELECT task_id, MAX(rowid) AS rowid FROM task_inbox_items WHERE task_id IN (${marks(ids.length)}) GROUP BY task_id) newest
         ON newest.rowid = i.rowid`).all(...ids)) {
       items.set(item.task_id, item);
@@ -1264,16 +1307,11 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
   const item = db.prepare('SELECT * FROM task_inbox_items WHERE id=?');
   // The three-way read for the item's Markdown body. It is its own statement because it is its own route: a routine list or
   // detail never selects it, and the body is only ever answered to the owner, Task and item that name it.
-  const ownedBody = db.prepare(`SELECT i.body FROM task_inbox_items i JOIN task_ledger t ON t.id=i.task_id
-    WHERE t.scope=? AND i.task_id=? AND i.id=?`);
-  // A picture is resolved through all three: the owner's scope, the Task, and the item whose stored body names it. The blob
-  // is only ever selected by this join, so an id from another Task, another item or another owner has no row here. The last
-  // predicate is the review window: an asset past its retention is *not served* whether or not the sweep has reached its
-  // row yet, so the documented lifetime holds on a pod that has been idle for weeks.
-  const ownedBodyAsset = db.prepare(`SELECT a.mime, a.width, a.height, a.data, i.body AS item_body
-    FROM task_preview_assets a JOIN task_inbox_items i ON i.id=? AND i.task_id=a.task_id
-    JOIN task_ledger t ON t.id=i.task_id
-    WHERE t.scope=? AND a.task_id=? AND a.id=? AND a.created_at >= ?`);
+  const ownedBody = db.prepare(`SELECT i.body, i.offer_audience, t.scope AS task_scope, t.owner AS task_owner
+    FROM task_inbox_items i JOIN task_ledger t ON t.id=i.task_id
+    WHERE i.task_id=? AND i.id=?`);
+  const ownedAsset = db.prepare(`SELECT a.mime, a.width, a.height, a.data
+    FROM task_preview_assets a WHERE a.task_id=? AND a.id=? AND a.created_at >= ?`);
   const addPreviewAsset = db.prepare(`INSERT INTO task_preview_assets(id,task_id,mime,width,height,bytes,data,created_at,attached_item_id)
     VALUES(?,?,?,?,?,?,?,?,?)`);
   const assetAttachment = db.prepare('SELECT 1 AS held FROM task_preview_assets WHERE id=? AND task_id=?');
@@ -1380,13 +1418,16 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
 
   // One page of rows, projected by the page's batched reads: a list costs the same handful of statements whether it carries
   // one row or a hundred.
-  const project = (tasks, now) => {
+  const project = (tasks, now, opts) => {
+    const viewer = opts?.viewer;
     const page = pageReads(tasks);
     // One read of the reservations for the whole page, not one per row: the count is a pod-wide fact and the page's rows
     // all share the same instant.
     const usage = capacityUsage();
     return tasks.map(task => {
-      const last = page.items.get(task.id);
+      const rawLast = page.items.get(task.id);
+      const last = rawLast && (viewer === undefined || effectiveAudience(rawLast, task.owner).includes(viewer))
+        ? rawLast : undefined;
       const note = page.progress.get(task.id);
       const waiting = waitingFor(task, usage, now);
       return {
@@ -1730,7 +1771,11 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       hold_code=NULL, hold_reason=NULL, hold_at=NULL, hold_failure_class=NULL, hold_attempts=NULL,
       admission_pending=0, claim_at=NULL, claim_expires=NULL, next_at=0, blocked_reason=NULL,
       abort_pending=?, updated_at=? WHERE id=?`).run(owed, iso(now), task.id);
-    return { owed, closedItem: open !== undefined };
+    return {
+      owed,
+      closedItem: open !== undefined,
+      closedAudience: open ? effectiveAudience(open, task.owner) : [],
+    };
   }
 
   // Cancelling a parent cancels the work it started, in the same transaction that writes its own tombstone: a child left
@@ -1743,6 +1788,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     const seen = new Set([task.id]);
     const queue = [task];
     let closedItem = false;
+    const closedAudience = new Set();
     while (queue.length > 0) {
       const current = queue.shift();
       const session = sessionIdentity(current.task_session_id);
@@ -1752,14 +1798,18 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         seen.add(child.id);
         if (TERMINAL.has(child.status)) continue;
         // A descendant can hold the owner's Inbox turn just as the cancelled Task can: its item closes with the tombstone.
-        if (cancelRow(child, now).closedItem) closedItem = true;
+        const childTombstone = cancelRow(child, now);
+        if (childTombstone.closedItem) {
+          closedItem = true;
+          for (const member of childTombstone.closedAudience) closedAudience.add(member);
+        }
         addEvent.run(child.id, child.scope, 'outcome',
           `Task “${child.title}” was cancelled with its parent Task.`, iso(now));
         cancelled.push(child.id);
         queue.push(child);
       }
     }
-    return { cancelled, closedItem };
+    return { cancelled, closedItem, closedAudience: [...closedAudience] };
   }
 
   // The parent-outcome boundary: the child terminal an Orchestrator yields for, read through the ledger's own lineage and
@@ -2143,23 +2193,27 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
 
     // The Orchestrator's own read. The web view uses active() and history() so terminal traffic can never crowd out
     // active work and History can page without loading everything.
-    list(scope, { status, blueprint, text, limit = MAX_LIST } = {}, now = Date.now()) {
+    list(scope, { status, blueprint, text, limit = MAX_LIST, viewer, activeOwners } = {}, now = Date.now()) {
+      if (viewer !== undefined) assertActiveMember(viewer, activeOwners);
       const query = taskQuery(scope, { status, blueprint, text, limit, order: 'created_at DESC, rowid DESC' });
-      return project(db.prepare(query.sql).all(...query.values), now);
+      return project(db.prepare(query.sql).all(...query.values), now, { viewer });
     },
 
-    active(scope, now = Date.now()) {
+    active(scope, now = Date.now(), opts) {
+      const viewer = opts?.viewer;
+      if (viewer !== undefined) assertActiveMember(viewer, opts?.activeOwners);
       const query = taskQuery(scope, { status: 'active', limit: ACTIVE_LIMIT, order: 'rowid DESC' });
-      return project(db.prepare(query.sql).all(...query.values), now);
+      return project(db.prepare(query.sql).all(...query.values), now, { viewer });
     },
 
-    history(scope, { status = 'history', blueprint, text, cursor, limit = HISTORY_PAGE } = {}, now = Date.now()) {
+    history(scope, { status = 'history', blueprint, text, cursor, limit = HISTORY_PAGE, viewer, activeOwners } = {}, now = Date.now()) {
+      if (viewer !== undefined) assertActiveMember(viewer, activeOwners);
       const before = typeof cursor === 'string' && /^[0-9]{1,16}$/.test(cursor) ? Number(cursor) : undefined;
       const query = taskQuery(scope, { status, blueprint, text, limit, before, order: 'rowid DESC' });
       const rows = db.prepare(query.sql).all(...query.values);
       const last = rows.at(-1)?.seqrowid;
       return {
-        tasks: project(rows, now),
+        tasks: project(rows, now, { viewer }),
         ...(rows.length === Math.min(Math.max(limit, 1), MAX_LIST) && last !== undefined ? { nextCursor: String(last) } : {}),
       };
     },
@@ -2218,98 +2272,136 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         ORDER BY blueprint_id LIMIT 32`).all(scope).map(row => row.blueprint_id);
     },
 
-    get(scope, id, now = Date.now()) {
+    get(scope, id, now = Date.now(), opts) {
+      if (typeof now === 'object' && now !== null && opts === undefined) {
+        opts = now;
+        now = Date.now();
+      }
+      const viewer = opts?.viewer;
+      if (viewer !== undefined) assertActiveMember(viewer, opts?.activeOwners);
       const task = scoped.get(id, scope);
       if (!task) return undefined;
+      const allItems = itemList.all(id, MAX_ITEMS);
+      const visibleItems = viewer === undefined
+        ? allItems
+        : allItems.filter(entry => effectiveAudience(entry, task.owner).includes(viewer));
       const receiptsById = new Map(
         db.prepare('SELECT * FROM task_inbox_receipts WHERE task_id=?').all(id).map(entry => [entry.receipt_id, entry]),
       );
-      const view = detailView(task, itemList.all(id, MAX_ITEMS), progressList.all(id, MAX_PROGRESS), now, receiptsById);
+      const view = detailView(task, visibleItems, progressList.all(id, MAX_PROGRESS), now, receiptsById);
       // The detail carries the same waiting derivation a list row does, from the same policy and the same instant: the
       // owner reads one reason for a wait, not a list's reason and a detail's silence.
       const waiting = waitingFor(task, capacityUsage(), now);
       return { ...view, ...(waiting && { waiting }) };
     },
 
-    // Open Inbox items of one conversation, for the web Inbox. Only the owner's own scope is visible, and the Markdown body
-    // never travels with the list: it is a read of its own (`inboxBody`), so this list and the sidebar counts stay small.
-    openItems(scope) {
-      return db.prepare(`SELECT i.id, i.task_id, i.kind, i.title, i.created_at, i.choices_json, i.offer_revision, i.offer_author,
-        t.title AS task_title FROM task_inbox_items i
-        JOIN task_ledger t ON t.id=i.task_id WHERE t.scope=? AND i.status='open' ORDER BY i.rowid DESC LIMIT ?`)
-        .all(scope, MAX_ITEMS).map(item => {
-          const choices = parseJsonArray(item.choices_json);
-          return {
-            id: item.id, taskId: item.task_id, taskTitle: item.task_title, kind: item.kind, title: item.title,
-            createdAt: item.created_at,
-            ...(choices && { choices }),
-            ...(item.offer_revision && { offerRevision: item.offer_revision }),
-            ...(item.offer_author && { offerAuthor: item.offer_author }),
-          };
-        });
+    // Open Inbox items visible to the authenticated viewer. Only items in the caller's scope or explicitly addressed to
+    // the caller's principal via `offer_audience` are visible, and the Markdown body never travels with the list.
+    openItems(scope, opts) {
+      const viewer = opts?.viewer;
+      if (viewer !== undefined) assertActiveMember(viewer, opts?.activeOwners);
+      const rows = viewer === undefined
+        ? db.prepare(`SELECT i.id, i.task_id, i.kind, i.title, i.created_at, i.choices_json, i.offer_revision, i.offer_author,
+            i.offer_audience, t.title AS task_title, t.scope AS task_scope, t.owner AS task_owner FROM task_inbox_items i
+            JOIN task_ledger t ON t.id=i.task_id WHERE t.scope=? AND i.status='open' ORDER BY i.rowid DESC LIMIT ?`)
+            .all(scope, MAX_ITEMS)
+        : db.prepare(`SELECT i.id, i.task_id, i.kind, i.title, i.created_at, i.choices_json, i.offer_revision, i.offer_author,
+            i.offer_audience, t.title AS task_title, t.scope AS task_scope, t.owner AS task_owner FROM task_inbox_items i
+            JOIN task_ledger t ON t.id=i.task_id WHERE (t.scope=? OR i.offer_audience IS NOT NULL) AND i.status='open'
+            ORDER BY i.rowid DESC`)
+            .all(scope)
+            .filter(entry => isViewerAllowedInScope(entry, entry.task_scope, entry.task_owner, scope, viewer))
+            .slice(0, MAX_ITEMS);
+      return rows.map(item => {
+        const choices = parseJsonArray(item.choices_json);
+        const offerAudience = parseJsonArray(item.offer_audience);
+        return {
+          id: item.id, taskId: item.task_id, taskTitle: item.task_title, kind: item.kind, title: item.title,
+          createdAt: item.created_at,
+          ...(choices && { choices }),
+          ...(item.offer_revision && { offerRevision: item.offer_revision }),
+          ...(item.offer_author && { offerAuthor: item.offer_author }),
+          ...(offerAudience && { offerAudience }),
+        };
+      });
     },
 
-    // The Inbox's closed half: the items this owner's Tasks have already had answered, declined or cancelled. It is a read of
-    // its own - additive, read-only and bounded by `MAX_RESOLVED_ITEMS` - so the open list keeps the meaning it had (a list of
-    // what is waiting) and a caller that never asks for this one pays nothing. `status` and `respondedAt` are the row's own
-    // record: this read never infers that an item was answered, it reports the item that says it was.
-    //
-    // The sort has no index behind it, and none can serve it here: the query is pinned to this owner's Tasks by
-    // `task_ledger_scope` *before* the item join, so the rows a temp B-tree sorts are this owner's closed items and nothing
-    // else - the whole table is never in play. `ORDER BY COALESCE(responded_at, created_at)` is also not an expression a
-    // bounded index can answer across the join: measured on a synthetic ledger of 35,000 items (4 of every 5 closed), the read
-    // is 1.8 ms median at 1,600 closed rows for the owner, 8.3 ms at 8,000 and 18.6 ms at 20,000; adding
-    // `task_inbox_items(status, responded_at, created_at)` and a partial `COALESCE(responded_at, created_at)` index changed
-    // neither the plan nor the time, so this schema is left without one rather than carrying a write cost nothing reads.
-    resolvedItems(scope) {
-      return db.prepare(`SELECT i.id, i.task_id, i.kind, i.title, i.status, i.created_at, i.responded_at,
-        i.choices_json, i.offer_revision, i.offer_author, i.choice_id, i.responder_actor, i.responder_kind, i.receipt_id, i.superseded_by,
-        r.execution_id AS receipt_execution_id,
-        t.title AS task_title FROM task_inbox_items i
-        JOIN task_ledger t ON t.id=i.task_id
-        LEFT JOIN task_inbox_receipts r ON r.receipt_id=i.receipt_id
-        WHERE t.scope=? AND i.status<>'open'
-        ORDER BY COALESCE(i.responded_at, i.created_at) DESC, i.rowid DESC LIMIT ?`)
-        .all(scope, MAX_RESOLVED_ITEMS).map(item => {
-          const choices = parseJsonArray(item.choices_json);
-          const decision = itemDecision(item, item.receipt_execution_id ? { execution_id: item.receipt_execution_id } : undefined);
-          return {
-            id: item.id, taskId: item.task_id, taskTitle: item.task_title, kind: item.kind, title: item.title,
-            status: item.status, createdAt: item.created_at, respondedAt: item.responded_at,
-            ...(choices && { choices }),
-            ...(item.offer_revision && { offerRevision: item.offer_revision }),
-            ...(item.offer_author && { offerAuthor: item.offer_author }),
-            ...(item.superseded_by && { supersededBy: item.superseded_by }),
-            ...(decision && { decision }),
-          };
-        });
+    // The Inbox's closed half: the items visible to this viewer that have already been answered, declined, fenced or cancelled.
+    resolvedItems(scope, opts) {
+      const viewer = opts?.viewer;
+      if (viewer !== undefined) assertActiveMember(viewer, opts?.activeOwners);
+      const rows = viewer === undefined
+        ? db.prepare(`SELECT i.id, i.task_id, i.kind, i.title, i.status, i.created_at, i.responded_at,
+            i.choices_json, i.offer_revision, i.offer_author, i.offer_audience, i.choice_id, i.responder_actor, i.responder_kind,
+            i.receipt_id, i.superseded_by, r.execution_id AS receipt_execution_id,
+            t.title AS task_title, t.scope AS task_scope, t.owner AS task_owner FROM task_inbox_items i
+            JOIN task_ledger t ON t.id=i.task_id
+            LEFT JOIN task_inbox_receipts r ON r.receipt_id=i.receipt_id
+            WHERE t.scope=? AND i.status<>'open'
+            ORDER BY COALESCE(i.responded_at, i.created_at) DESC, i.rowid DESC LIMIT ?`)
+            .all(scope, MAX_RESOLVED_ITEMS)
+        : db.prepare(`SELECT i.id, i.task_id, i.kind, i.title, i.status, i.created_at, i.responded_at,
+            i.choices_json, i.offer_revision, i.offer_author, i.offer_audience, i.choice_id, i.responder_actor, i.responder_kind,
+            i.receipt_id, i.superseded_by, r.execution_id AS receipt_execution_id,
+            t.title AS task_title, t.scope AS task_scope, t.owner AS task_owner FROM task_inbox_items i
+            JOIN task_ledger t ON t.id=i.task_id
+            LEFT JOIN task_inbox_receipts r ON r.receipt_id=i.receipt_id
+            WHERE (t.scope=? OR i.offer_audience IS NOT NULL) AND i.status<>'open'
+            ORDER BY COALESCE(i.responded_at, i.created_at) DESC, i.rowid DESC`)
+            .all(scope)
+            .filter(entry => isViewerAllowedInScope(entry, entry.task_scope, entry.task_owner, scope, viewer))
+            .slice(0, MAX_RESOLVED_ITEMS);
+      return rows.map(item => {
+        const choices = parseJsonArray(item.choices_json);
+        const offerAudience = parseJsonArray(item.offer_audience);
+        const decision = itemDecision(item, item.receipt_execution_id ? { execution_id: item.receipt_execution_id } : undefined);
+        return {
+          id: item.id, taskId: item.task_id, taskTitle: item.task_title, kind: item.kind, title: item.title,
+          status: item.status, createdAt: item.created_at, respondedAt: item.responded_at,
+          ...(choices && { choices }),
+          ...(item.offer_revision && { offerRevision: item.offer_revision }),
+          ...(item.offer_author && { offerAuthor: item.offer_author }),
+          ...(offerAudience && { offerAudience }),
+          ...(item.superseded_by && { supersededBy: item.superseded_by }),
+          ...(decision && { decision }),
+        };
+      });
     },
 
-    // One item's Markdown body, under the three-way reference of this owner's scope, this Task and this item. An item that
-    // never had a body, a body that no longer passes the gate, and another owner's item are one answer - no body - so the
-    // route that calls this cannot be used to probe for somebody else's report.
-    inboxBody(scope, taskId, itemId) {
+    // One item's Markdown body, under the three-way reference of scope/viewer, Task and item.
+    // Fails closed with 403 when the item exists in scope or has an explicit non-default audience that excludes the viewer.
+    inboxBody(scope, taskId, itemId, opts) {
+      const viewer = opts?.viewer;
+      if (viewer !== undefined) assertActiveMember(viewer, opts?.activeOwners);
       if (typeof taskId !== 'string' || typeof itemId !== 'string') return undefined;
-      const owned = ownedBody.get(scope, taskId, itemId);
-      return owned ? storedInboxBody(owned.body) : undefined;
+      const found = ownedBody.get(taskId, itemId);
+      if (!found) return undefined;
+      if (!assertItemAudienceAccess({
+        scope, itemRow: found, taskScope: found.task_scope, taskOwner: found.task_owner, viewer, activeOwners: opts?.activeOwners,
+      })) {
+        return undefined;
+      }
+      return storedInboxBody(found.body);
     },
 
-    // One picture of one item's body, as bytes, and only when *this item's stored body* names it: the asset exists for the
-    // Task, the Task belongs to the owner's scope, the item belongs to that Task, the stored body references the id, and the
-    // picture is still inside its retention. Every other combination - another owner, another Task's asset, another item's
-    // asset, an id that was never attached, a body that no longer passes the gate, a picture past the review window - is the
-    // same `undefined`, exactly like a picture that never existed, so a caller cannot probe for the difference. Expiry is a
-    // *logical* deletion first: the row may still be on disk when it stops being answerable here, and the sweep below is what
-    // removes the bytes.
-    inboxAsset(scope, taskId, itemId, assetId, { now = Date.now() } = {}) {
+    // One picture of one item's body, as bytes, enforcing audience and active membership before reading the asset.
+    inboxAsset(scope, taskId, itemId, assetId, { now = Date.now(), viewer, activeOwners } = {}) {
+      if (viewer !== undefined) assertActiveMember(viewer, activeOwners);
       if (typeof taskId !== 'string' || typeof itemId !== 'string' || !validPreviewAssetId(assetId)) return undefined;
+      const found = ownedBody.get(taskId, itemId);
+      if (!found) return undefined;
+      if (!assertItemAudienceAccess({
+        scope, itemRow: found, taskScope: found.task_scope, taskOwner: found.task_owner, viewer, activeOwners,
+      })) {
+        return undefined;
+      }
+      const body = storedInboxBody(found.body);
+      if (body === undefined || !inboxBodyImageRefs(body).includes(assetId)) return undefined;
       // A read is also where an idle pod notices that its volume should shrink: at most once an hour, never per request.
       sweepPreviewAssets(now);
-      const row = ownedBodyAsset.get(itemId, scope, taskId, assetId, iso(now - PREVIEW_ASSET_TTL_MS));
-      if (!row) return undefined;
-      const body = storedInboxBody(row.item_body);
-      if (body === undefined || !inboxBodyImageRefs(body).includes(assetId)) return undefined;
-      return { mime: row.mime, width: Number(row.width), height: Number(row.height), data: Buffer.from(row.data) };
+      const assetRow = ownedAsset.get(taskId, assetId, iso(now - PREVIEW_ASSET_TTL_MS));
+      if (!assetRow) return undefined;
+      return { mime: assetRow.mime, width: Number(assetRow.width), height: Number(assetRow.height), data: Buffer.from(assetRow.data) };
     },
 
     // Whether this Task holds that picture at all. A Task child that named another Task's asset is told to name its own, and
@@ -2331,17 +2423,30 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     // The sidebar's Task counts, as one aggregate over this scope: `running` is actively running work, `paused` is work
     // waiting for the owner plus the running work the ledger recorded a block for. A Task is in exactly one of the two
     // (the SQL predicates are disjoint), and queued/scheduled work is in neither: it is not paused on a person.
-    counts(scope) {
+    counts(scope, opts) {
+      if (opts?.viewer !== undefined) assertActiveMember(opts.viewer, opts?.activeOwners);
       const counts = countTasks.get(scope);
       return { running: Number(counts?.running ?? 0), paused: Number(counts?.paused ?? 0) };
     },
 
-    // The open Inbox items of this scope by kind - questions and reports - as the Inbox sidebar counts them. History
+    // The open Inbox items of this scope/viewer by kind - questions and reports - as the Inbox sidebar counts them. History
     // (answered, declined, cancelled, fenced) and the agent notes the relay still holds are not part of it.
-    openItemCounts(scope) {
+    openItemCounts(scope, opts) {
+      const viewer = opts?.viewer;
+      if (viewer !== undefined) assertActiveMember(viewer, opts?.activeOwners);
       const counts = { questions: 0, reports: 0 };
-      for (const row of countOpenItems.all(scope)) {
-        if (row.kind === 'question' || row.kind === 'report') counts[`${row.kind}s`] = Number(row.count ?? 0);
+      if (viewer === undefined) {
+        for (const row of countOpenItems.all(scope)) {
+          if (row.kind === 'question' || row.kind === 'report') counts[`${row.kind}s`] = Number(row.count ?? 0);
+        }
+        return counts;
+      }
+      const rows = db.prepare(`SELECT i.kind, i.offer_audience, t.scope AS task_scope, t.owner AS task_owner
+        FROM task_inbox_items i JOIN task_ledger t ON t.id=i.task_id
+        WHERE (t.scope=? OR i.offer_audience IS NOT NULL) AND i.status='open'`).all(scope);
+      for (const row of rows) {
+        if (!isViewerAllowedInScope(row, row.task_scope, row.task_owner, scope, viewer)) continue;
+        if (row.kind === 'question' || row.kind === 'report') counts[`${row.kind}s`] += 1;
       }
       return counts;
     },
@@ -2872,6 +2977,9 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         // One parked item is two visible things: the Task left the running list for "waiting for input", and the Inbox gained
         // an open item with a badge count. The question also leaves the slot free, which every waiting reader can see.
         publisher.bump(task.owner, [TASKS_TOPIC, INBOX_TOPIC]);
+        for (const member of normalizedAudience) {
+          if (member !== task.owner) publisher.bump(member, INBOX_TOPIC);
+        }
         announceWaiting(task.owner);
         return remember(key, taskId, 'inbox', {
           itemId: id,
@@ -2929,6 +3037,9 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         db.prepare(`UPDATE task_ledger SET resume_item_id = CASE WHEN resume_item_id=? THEN NULL ELSE resume_item_id END,
           updated_at=? WHERE id=?`).run(itemId, withdrawnAt, task.id);
         publisher.bump(task.owner, [TASKS_TOPIC, INBOX_TOPIC]);
+        for (const member of effectiveAudience(record, task.owner)) {
+          if (member !== task.owner) publisher.bump(member, INBOX_TOPIC);
+        }
         return {
           itemId,
           taskId: task.id,
@@ -3066,6 +3177,9 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
           : `Task “${task.title}” submitted a report for review: ${storedTitle.slice(0, MAX_NOTE)}`;
         addEvent.run(taskId, task.scope, 'inbox', text, at);
         publisher.bump(task.owner, [TASKS_TOPIC, INBOX_TOPIC]);
+        for (const member of new Set([...effectiveAudience(prior, task.owner), ...normalizedAudience])) {
+          if (member !== task.owner) publisher.bump(member, INBOX_TOPIC);
+        }
         announceWaiting(task.owner);
         const out = {
           itemId: newItemId,
@@ -3402,7 +3516,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       return transaction(() => {
         const record = item.get(itemId);
         if (!record) throw bad(404, 'Inbox item not found');
-        const task = scoped.get(record.task_id, scope);
+        const task = row.get(record.task_id);
         if (!task) throw bad(404, 'Inbox item not found');
 
         const hasOpts = opts !== undefined;
@@ -3414,13 +3528,11 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         if (typeof actor !== 'string' || actor.trim().length === 0) {
           throw Object.assign(bad(403, 'Unauthorized responder'), { code: 'unauthorized_actor' });
         }
-        // NEVER allow agent self-approval — a Task/agent actor cannot approve its own offer.
-        if (actorKind === 'agent' && (actor === record.offer_author || actor === task.agent || actor === task.id)) {
-          throw Object.assign(bad(403, 'An agent cannot approve its own offer'), { code: 'self_approval_forbidden' });
-        }
-        const audience = parseJsonArray(record.offer_audience) ?? [task.owner];
-        if (!audience.includes(actor)) {
-          throw Object.assign(bad(403, 'Responder is not in the offer audience'), { code: 'unauthorized_actor' });
+        // NEVER allow agent or Blueprint self-approval — a different Blueprint is not an independent approver.
+        if (actorKind === 'agent') {
+          throw Object.assign(bad(403, 'An agent or Blueprint cannot approve an offer; human approval is required'), {
+            code: 'self_approval_forbidden',
+          });
         }
         if (opts?.activeOwners !== undefined) {
           const active = opts.activeOwners instanceof Set ? opts.activeOwners : new Set(opts.activeOwners);
@@ -3428,6 +3540,17 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
             throw Object.assign(bad(403, 'Responder membership has been revoked'), { code: 'membership_revoked' });
           }
         }
+        if (!assertItemAudienceAccess({
+          scope,
+          itemRow: record,
+          taskScope: task.scope,
+          taskOwner: task.owner,
+          viewer: actor,
+          activeOwners: opts?.activeOwners,
+        })) {
+          throw bad(404, 'Inbox item not found');
+        }
+        const audience = effectiveAudience(record, task.owner);
 
         const requestedChoiceId = opts?.choiceId;
         if (opts?.decline === true && requestedChoiceId !== undefined) {
@@ -3551,6 +3674,9 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         // The item closed (Inbox) and the Task is queued to resume on the same execution (Tasks). Both are visible, and a
         // conflicting or repeated response returned above without reaching this line.
         publisher.bump(task.owner, [TASKS_TOPIC, INBOX_TOPIC]);
+        for (const member of audience) {
+          if (member !== task.owner) publisher.bump(member, INBOX_TOPIC);
+        }
         return receiptFor(receiptId, respondedAt);
       });
     },
@@ -3605,6 +3731,9 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         // closed with a tombstone is the Inbox's own change. Both topics move in this commit or the card outlives its badge.
         publisher.bump(task.owner,
           tombstone.closedItem || descendants.closedItem ? [TASKS_TOPIC, INBOX_TOPIC] : TASKS_TOPIC);
+        for (const member of new Set([...tombstone.closedAudience, ...descendants.closedAudience])) {
+          if (member !== task.owner) publisher.bump(member, INBOX_TOPIC);
+        }
         return {
           task: taskView(row.get(id), now), executionId: task.execution_id ?? null, abortPending: tombstone.owed === 1,
           ...(descendants.cancelled.length > 0 && { descendants: descendants.cancelled }),

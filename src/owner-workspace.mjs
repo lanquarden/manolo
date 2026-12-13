@@ -170,17 +170,18 @@ const rowList = rows => rows.slice(0, LIMITS.tasks).map(taskListRow).filter(Bool
  * that make a scope: this worker's agent id and the store's own session-key derivation. It reads nothing else and holds
  * nothing: every call is scoped by the owner the caller asserted.
  */
-export function createOwnerWorkspace({ ledger, inbox, agentId, sessionKey }) {
+export function createOwnerWorkspace({ ledger, inbox, agentId, sessionKey, activeOwners }) {
   const scopeOf = owner => sessionKey({ owner, agent: agentId });
 
   // The sidebar's counts: one aggregate over this owner's scope for each store this pod owns, so a count is a total for
   // the scope rather than the length of a bounded page. The Task counts come from the ledger (running work and work
-  // waiting on the owner) and the Inbox counts from the ledger's open items plus this owner's own open questions.
+  // waiting on the owner) and the Inbox counts from the ledger's open items visible to this viewer plus this owner's own
+  // open questions.
   function counts(owner) {
     const scope = scopeOf(owner);
-    const items = ledger.openItemCounts(scope);
+    const items = ledger.openItemCounts(scope, { viewer: owner, activeOwners });
     return {
-      tasks: ledger.counts(scope),
+      tasks: ledger.counts(scope, { viewer: owner, activeOwners }),
       inbox: {
         questions: items.questions + inbox.openCount({ owner, agent: agentId }),
         reports: items.reports,
@@ -194,9 +195,9 @@ export function createOwnerWorkspace({ ledger, inbox, agentId, sessionKey }) {
   function tasks(owner, query) {
     const { status, blueprint, text, cursor } = parseTaskListQuery(query);
     const scope = scopeOf(owner);
-    const history = ledger.history(scope, { status, blueprint, text, cursor });
+    const history = ledger.history(scope, { status, blueprint, text, cursor, viewer: owner, activeOwners });
     return {
-      active: rowList(ledger.active(scope)),
+      active: rowList(ledger.active(scope, Date.now(), { viewer: owner, activeOwners })),
       history: rowList(history.tasks),
       ...(typeof history.nextCursor === 'string' && TASK_CURSOR.test(history.nextCursor) && { historyCursor: history.nextCursor }),
       blueprints: ledger.blueprints(scope).filter(id => typeof id === 'string' && BLUEPRINT_ID.test(id)).slice(0, LIMITS.blueprints),
@@ -213,13 +214,12 @@ export function createOwnerWorkspace({ ledger, inbox, agentId, sessionKey }) {
   }
 
   // One item's Markdown body: the text the Task child wrote, the version of the shape, and the ledger's own asset id for each
-  // picture the text names, in the order it names them. The ledger applies the gate (scope, Task, item, the stored value's own
-  // bounds and a source list that matches the Markdown), and the caps are applied again here so the document that leaves this
-  // process is the one the contract declares. Everything this API cannot answer is the same 404: a missing item, another
-  // owner's item, an item without a body and a body that no longer passes the gate.
+  // picture the text names, in the order it names them. The ledger applies the gate (scope, audience, membership, Task,
+  // item, the stored value's own bounds and a source list that matches the Markdown), and the caps are applied again here so
+  // the document that leaves this process is the one the contract declares.
   function body(owner, params, query) {
     const itemId = itemParam(query);
-    const value = boundedInboxBody(ledger.inboxBody(scopeOf(owner), params.taskId, itemId));
+    const value = boundedInboxBody(ledger.inboxBody(scopeOf(owner), params.taskId, itemId, { viewer: owner, activeOwners }));
     if (!value) throw statusError(404, 'body not found');
     const document = { body: value };
     if (Buffer.byteLength(JSON.stringify(document), 'utf8') > LIMITS.bodyPayload) throw statusError(404, 'body not found');
@@ -227,13 +227,11 @@ export function createOwnerWorkspace({ ledger, inbox, agentId, sessionKey }) {
   }
 
   // One picture that this item's stored body names, as the JSON envelope the generic passthrough can carry: a type, the
-  // two dimensions the ledger read from the header, the byte count and the bytes as base64. `inboxAsset` is the whole
-  // scoping answer - the asset exists for this Task, this item's own stored body names it, and it is still inside its
-  // review window - so every other combination is one 404. The caps are re-applied here rather than trusted: a row that no
-  // longer fits the declared envelope is not served, half-encoded or truncated.
+  // two dimensions the ledger read from the header, the byte count and the bytes as base64. `inboxAsset` enforces scope,
+  // audience, active membership, and retention before returning bytes.
   function asset(owner, params, query) {
     const itemId = itemParam(query);
-    const picture = ledger.inboxAsset(scopeOf(owner), params.taskId, itemId, params.assetId);
+    const picture = ledger.inboxAsset(scopeOf(owner), params.taskId, itemId, params.assetId, { viewer: owner, activeOwners });
     if (!picture || !PREVIEW_ASSET_MIMES.includes(picture.mime) || !Buffer.isBuffer(picture.data) ||
         picture.data.length === 0 || picture.data.length > LIMITS.previewAssetBytes ||
         !Number.isSafeInteger(picture.width) || !Number.isSafeInteger(picture.height)) {

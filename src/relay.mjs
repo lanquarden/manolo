@@ -7,7 +7,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { LIVE_TOOL_STATUSES, liveOutput } from './live-tool-output.mjs';
 import { ADMISSION_HEADER, APPROVAL_HEADER, OWNER_HEADER, createAdmission } from './authority.mjs';
 import {
-  MAX_CHOICE_LABEL, MAX_INBOX_CHOICES, MIN_INBOX_CHOICES,
+  MAX_CHOICE_LABEL, MAX_INBOX_CHOICES, MAX_OFFER_AUDIENCE, MIN_INBOX_CHOICES,
   inboxDecisionDigest, isValidChoiceId, isValidOfferRevision, normalizeRespondPayload,
 } from './inbox-decision.mjs';
 import { createConversationBrowser } from './conversations.mjs';
@@ -646,6 +646,11 @@ function relayChoices(raw) {
   }
   return recommendedCount === 1 ? choices : undefined;
 }
+function relayOfferAudience(raw) {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_OFFER_AUDIENCE) return undefined;
+  const members = raw.filter(entry => isPrincipal(entry));
+  return members.length === raw.length ? members : undefined;
+}
 function relayDecision(raw) {
   if (!isObject(raw) || typeof raw.receiptId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(raw.receiptId)) return undefined;
   const choiceId = raw.choiceId !== undefined ? (isValidChoiceId(raw.choiceId) ? raw.choiceId : undefined) : undefined;
@@ -671,6 +676,7 @@ const taskItemView = item => {
   const choices = relayChoices(item.choices);
   const offerRevision = isValidOfferRevision(item.offerRevision) ? item.offerRevision : undefined;
   const offerAuthor = clipText(item.offerAuthor, 128);
+  const offerAudience = relayOfferAudience(item.offerAudience);
   const supersededBy = clipText(item.supersededBy, 64);
   const decision = relayDecision(item.decision);
   // `taskId` is part of the Inbox list's shape, not of a Task's own item rows, so it is passed through when the worker sends
@@ -685,6 +691,7 @@ const taskItemView = item => {
     ...(choices && { choices }),
     ...(offerRevision && { offerRevision }),
     ...(offerAuthor && { offerAuthor }),
+    ...(offerAudience && { offerAudience }),
     ...(supersededBy && { supersededBy }),
     ...(decision && { decision }),
   };
@@ -806,6 +813,7 @@ function relayTaskItems(payload) {
     const choices = relayChoices(item.choices);
     const offerRevision = isValidOfferRevision(item.offerRevision) ? item.offerRevision : undefined;
     const offerAuthor = clipText(item.offerAuthor, 128);
+    const offerAudience = relayOfferAudience(item.offerAudience);
     // `taskTitle` is the Task the item belongs to and `title` the item itself: two different lines, never one field doing
     // both jobs. The body of the item is a read of its own and is never part of this list.
     return [{
@@ -814,6 +822,7 @@ function relayTaskItems(payload) {
       ...(choices && { choices }),
       ...(offerRevision && { offerRevision }),
       ...(offerAuthor && { offerAuthor }),
+      ...(offerAudience && { offerAudience }),
     }];
   });
 }
@@ -834,6 +843,7 @@ function relayResolvedTaskItems(payload) {
     const choices = relayChoices(item.choices);
     const offerRevision = isValidOfferRevision(item.offerRevision) ? item.offerRevision : undefined;
     const offerAuthor = clipText(item.offerAuthor, 128);
+    const offerAudience = relayOfferAudience(item.offerAudience);
     const supersededBy = clipText(item.supersededBy, 64);
     const decision = relayDecision(item.decision);
     return [{
@@ -844,6 +854,7 @@ function relayResolvedTaskItems(payload) {
       ...(choices && { choices }),
       ...(offerRevision && { offerRevision }),
       ...(offerAuthor && { offerAuthor }),
+      ...(offerAudience && { offerAudience }),
       ...(supersededBy && { supersededBy }),
       ...(decision && { decision }),
     }];
@@ -1318,7 +1329,7 @@ async function workerApi(agent, path, { method = 'GET', body, maxBytes = 256 * 1
   } catch { throw fail(503); }
   if (!response.ok) {
     const status = response.status >= 400 && response.status < 500 ? response.status : 503;
-    const code = status === 409 && typeof result?.code === 'string' && /^[a-z0-9_]{1,40}$/.test(result.code)
+    const code = (status === 403 || status === 409) && typeof result?.code === 'string' && /^[a-z0-9_]{1,40}$/.test(result.code)
       ? result.code : undefined;
     throw fail(status, code ? { error: 'Request rejected', code } : undefined);
   }
@@ -1628,7 +1639,10 @@ async function agentWorkspace(req, res, path, search, owner) {
     // and a route the worker does not have - including one this build has never heard of - is that worker's 404. Everything
     // else is a 503, keeping the protocol-skew body when that is what refused it.
     const status = error?.statusCode;
-    throw status === 404 ? fail(404) : status === 400 ? fail(400) : fail(503, status === 503 ? error.body : undefined);
+    throw status === 404 ? fail(404)
+      : status === 400 ? fail(400)
+      : status === 403 && error?.body?.code ? fail(403, error.body)
+      : fail(503, status === 503 ? error.body : undefined);
   }
   // The worker's answer is a single JSON object and nothing else. A list, a string, a null or a number is a contract this
   // relay does not have with that worker, so it is a 503 rather than a body the workspace would be the first to interpret.

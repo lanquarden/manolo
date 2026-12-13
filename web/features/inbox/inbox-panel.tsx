@@ -55,7 +55,7 @@ import {
   type ReviewReadStamp,
 } from "@/features/review/drafts";
 import { formatTime } from "@/features/tasks/model";
-import { fencedLabel, offerAuthorLabel } from "@/features/tasks/offer";
+import { fencedLabel, offerAudienceLabel, offerAuthorLabel } from "@/features/tasks/offer";
 import { TaskItemForm } from "@/features/tasks/task-item-form";
 import { DEGRADED_INBOX_POLL_MS, type WorkspaceEventFeed } from "@/features/workspace/events";
 import { useDocumentVisible } from "@/features/workspace/visibility";
@@ -252,6 +252,14 @@ function ReaderItem({
       {/* Attribution, never agreement: the agent that offered a typed item, beside the Task whose receipt names whoever
           answered it. Absent on a plain question, whose author is the Task's own agent. */}
       {offerAuthorLabel(card) ? <span data-offer-author="true">{offerAuthorLabel(card)}</span> : null}
+      {offerAudienceLabel(card.offerAudience) ? (
+        <span data-offer-audience="true">{offerAudienceLabel(card.offerAudience)}</span>
+      ) : null}
+      {card.offerRevision ? (
+        <span className="font-mono" data-offer-revision={card.offerRevision} title={card.offerRevision}>
+          {`Offer ${card.offerRevision.slice(0, 12)}`}
+        </span>
+      ) : null}
       {card.createdAt ? (
         <time dateTime={card.createdAt}>{formatTime(card.createdAt)}</time>
       ) : null}
@@ -343,11 +351,53 @@ function ReaderItem({
           ) : null}
         </>
       )}
+      {!open && card.status === "fenced" ? (
+        <p className="rounded-md border border-border bg-muted/40 px-2.5 py-2 text-xs text-muted-foreground" data-offer-fenced="true">
+          {card.supersededBy === "withdrawn"
+            ? "This offer was withdrawn and cannot be answered or resumed."
+            : "This offer was replaced by a newer offer and cannot be answered."}
+        </p>
+      ) : null}
+      {!open && card.choices && card.choices.length > 0 ? (
+        <ul className="flex flex-col gap-1 rounded-md border bg-background px-2.5 py-2 text-xs" data-offer-choices="true">
+          {card.choices.map((choice) => {
+            const chosen = card.decision?.choiceId === choice.id;
+            return (
+              <li className="flex items-center justify-between gap-2" data-offer-choice={choice.id} key={choice.id}>
+                <span className={chosen ? "font-medium text-foreground" : "text-muted-foreground"}>
+                  {`${choice.label} (${choice.id})`}
+                </span>
+                <span className="flex items-center gap-1.5">
+                  {choice.recommended ? (
+                    <span
+                      className="rounded-full border border-border px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground"
+                      data-choice-recommended="true"
+                    >
+                      Recommended
+                    </span>
+                  ) : null}
+                  {chosen ? (
+                    <span
+                      className="rounded-full border border-primary/40 bg-primary/10 px-1.5 py-0.5 text-[11px] font-medium text-foreground"
+                      data-choice-selected="true"
+                    >
+                      Selected
+                    </span>
+                  ) : null}
+                </span>
+              </li>
+            );
+          })}
+        </ul>
+      ) : null}
       {!open && card.decision ? (
         <div
           className="flex flex-col gap-1 rounded-md border bg-background px-2.5 py-2 text-xs"
           data-decision-receipt="true"
           data-receipt-id={card.decision.receiptId}
+          {...((card.decision.offerRevision ?? card.offerRevision)
+            ? { "data-offer-revision": card.decision.offerRevision ?? card.offerRevision }
+            : {})}
         >
           <p className="font-medium text-foreground">
             {card.decision.choiceId
@@ -357,13 +407,18 @@ function ReaderItem({
                 : "Decision recorded"}
           </p>
           <p className="flex flex-wrap items-center gap-x-2 text-muted-foreground">
-            <span>{`Actor: ${card.decision.actor} (${card.decision.actorKind})`}</span>
+            <span data-decision-actor="true">{`Actor: ${card.decision.actor} (${card.decision.actorKind})`}</span>
             {(card.decision.offerRevision ?? card.offerRevision) ? (
-              <span className="font-mono">
+              <span className="font-mono" data-decision-revision="true">
                 {`Offer ${(card.decision.offerRevision ?? card.offerRevision ?? "").slice(0, 12)}`}
               </span>
             ) : null}
-            <span className="font-mono">{`Receipt ${card.decision.receiptId}`}</span>
+            <span className="font-mono" data-decision-receipt-id="true">{`Receipt ${card.decision.receiptId}`}</span>
+            {card.decision.executionId ? (
+              <span className="font-mono" data-decision-execution={card.decision.executionId}>
+                {`Exec ${card.decision.executionId.slice(0, 12)}`}
+              </span>
+            ) : null}
           </p>
         </div>
       ) : null}
@@ -397,6 +452,7 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
   // the same fact as "nothing has been resolved": the reader only draws the group it was actually given.
   const [resolvedTaskItems, setResolvedTaskItems] = useState<TaskInboxItem[] | undefined>(undefined);
   const [status, setStatus] = useState("");
+  const [forbiddenMessage, setForbiddenMessage] = useState<string | undefined>(undefined);
   const [loading, setLoading] = useState(true);
   // Whether a real read has answered at all. A link is only ever reported as "not available" against an answer: a failed
   // read is not evidence that the row is gone, and the reader must not say it is.
@@ -508,6 +564,7 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
     } else if (!silent) {
       setStatus("");
     }
+    setForbiddenMessage(undefined);
     setLoading(false);
     setInboxRead(true);
     // The sidebar's badges are an aggregate of open items: a read that moved nothing they count (a note, a re-read of the
@@ -532,6 +589,7 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
       setResolvedTaskItems(undefined);
       setInboxRead(false);
     }
+    setForbiddenMessage(httpStatus === 403 ? failure(error) : undefined);
     // An ended sign-in is not something a refresh can fix, so it is named once instead of being wrapped in a retry hint.
     setStatus(isSignInExpired(error) ? SIGN_IN_EXPIRED : `${failure(error)} Use “Refresh inbox” to try again.`);
     setLoading(false);
@@ -820,6 +878,15 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
       <p className="min-h-4 text-xs text-muted-foreground" role="status">
         {ended ? SIGN_IN_EXPIRED : status}
       </p>
+      {forbiddenMessage && !ended ? (
+        <div
+          className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-foreground"
+          data-inbox-forbidden="true"
+          role="alert"
+        >
+          {forbiddenMessage}
+        </div>
+      ) : null}
       <InboxReader
         cards={cardsShown}
         empty={empty}

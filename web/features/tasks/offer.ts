@@ -22,3 +22,8 @@ export function fencedLabel(supersededBy?: string): string {
   if (supersededBy !== undefined && REPLACEMENT_ITEM.test(supersededBy)) return "Replaced by a newer offer";
   return "Set aside";
 }
+
+export function offerAudienceLabel(audience?: readonly string[]): string | undefined {
+  if (!Array.isArray(audience) || audience.length === 0) return undefined;
+  return `Audience: ${audience.join(", ")}`;
+}
