@@ -9,16 +9,22 @@
 // runtime imports.
 //
 // What it is evidence for:
+//   * capacity is *every* live reservation - Task slots and unsettled branch reservations (#155) alike - and a
+//     worker filled by real branches reads no Board and claims nothing;
 //   * sustained eligible load on two Boards advances both, in a strict rotation, never past the capacity;
-//   * every claimed execution carries a distinct qualified key (board, task, epoch) and files one local
-//     Task per obligation, so a re-claimed epoch is not a second execution;
-//   * capacity is checked before any Board read or claim, so a full worker accumulates no idle claim;
+//   * each obligation files one local Task attempt, and an attempt whose lead is handed back is cancelled in the
+//     real ledger *before* the release, so no stale queued row can ever be claimed;
+//   * a claim whose reply is lost is reported, executed nowhere and released nowhere, and is reconciled by
+//     reading the Board; a lead this pod cannot name is reported, never guessed;
 //   * the worker's own private work and an interactive turn stay responsive under that load;
-//   * the rotation, the filings and the slot accounting survive a cold reopen;
-//   * one Board that is unreachable delays nothing on the other, and the outage is not turned into a claim.
+//   * the rotation, the attempts and the slot accounting survive a cold reopen;
+//   * one Board that is unreachable delays nothing on the other.
 //
-// It is not evidence for a real scheduler: there is no timer, no multi-worker arc, no quota accounting and
-// no workspace. Every Board claim in this run is leadership of a synthetic task whose result is pilot text.
+// "No idle claim" is checked against the Board's own answers: every task the Board reports as `claimed` must
+// have exactly one running local row holding a slot, and no Board claim may outlive the run.
+//
+// It is not evidence for a real scheduler: there is no timer, no multi-worker arc, no quota accounting and no
+// workspace. Every Board claim in this run is leadership of a synthetic task whose result is pilot text.
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -49,16 +55,24 @@ const SCENARIO_DEADLINE_MS = 180_000
 const results = []
 const scratch = []
 const submissions = new Map()
+// Board-side counters shared by every adapter this run opens, including the ones a Board outage replaces: a
+// reconnected adapter continues the same totals, so the run's numbers are never a partial view of one handle.
+const totals = { claimAttempts: 0, grants: 0, releases: 0, completes: 0, readAttempts: 0, readFailures: 0 }
 const metrics = {
   steps: 0,
-  claims: 0,
-  releases: 0,
+  boardGrants: 0,
+  boardReleases: 0,
+  ledgerClaims: 0,
+  uncertainGrants: 0,
+  abandonedLeads: 0,
+  branchesReserved: 0,
   maxObservedRunning: 0,
   capacityRefusals: 0,
   capacityRefusalsWithoutRead: 0,
   interactiveTurnMs: null,
   privateFileMs: null,
   outageStepMs: null,
+  contentionReleaseMs: null,
 }
 
 function check(scope, name, ok, detail) {
@@ -92,22 +106,16 @@ async function scratchDir(name) {
   return dir
 }
 
-async function until(predicate, label, timeoutMs = 15_000) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    const value = await predicate()
-    if (value) return value
-    await sleep(10)
-  }
-  throw new Error(`Timed out waiting for: ${label}`)
-}
-
 // ---------------------------------------------------------------------------
 // Real Boards over loopback, addressed only through their own HTTP routes.
 // ---------------------------------------------------------------------------
 function connectBoard(running, { boardId, who = 'ada' }) {
-  const counters = { reads: 0, claims: 0, releases: 0, completes: 0, posts: 0 }
+  const counters = { reads: 0, claimAttempts: 0, grants: 0, releases: 0, completes: 0, posts: 0, claimFailures: 0 }
   const granted = new Map()
+  const bump = (counter, total, by = 1) => {
+    counters[counter] += by
+    totals[total] += by
+  }
   const call = async (method, path, body) => {
     const response = await fetch(`${running.url}${path}`, {
       method,
@@ -145,34 +153,56 @@ function connectBoard(running, { boardId, who = 'ada' }) {
     },
     // The eligibility read a worker makes: the Board's own ready tasks, one bounded page.
     async readEligible() {
-      counters.reads += 1
-      const listed = await call('GET', `/tasks?channel=${CHANNEL}&state=ready&limit=100`)
-      if (listed.status !== 200) throw new Error(`board ${boardId} read ${listed.status}`)
-      return (listed.json.tasks ?? []).map((entry) => ({ boardTaskId: entry.message.id }))
+      bump('reads', 'readAttempts')
+      try {
+        const listed = await call('GET', `/tasks?channel=${CHANNEL}&state=ready&limit=100`)
+        if (listed.status !== 200) throw new Error(`board ${boardId} read ${listed.status}`)
+        return (listed.json.tasks ?? []).map((entry) => ({ boardTaskId: entry.message.id }))
+      } catch (error) {
+        totals.readFailures += 1
+        throw error
+      }
     },
     async claimTask(boardTaskId) {
-      counters.claims += 1
+      bump('claimAttempts', 'claimAttempts')
       const claimed = await call('POST', `/tasks/${boardTaskId}/claim`, { lease: 300 })
-      if (claimed.status === 200) granted.set(boardTaskId, claimed.json.claim)
+      if (claimed.status === 200) {
+        bump('grants', 'grants')
+        granted.set(boardTaskId, claimed.json.claim)
+      }
       return { ok: claimed.status === 200, status: claimed.status, claim: claimed.json.claim }
     },
     async releaseTask(boardTaskId, claim) {
-      counters.releases += 1
       const released = await call('POST', `/tasks/${boardTaskId}/release`, { epoch: claim?.epoch, token: claim?.token })
+      if (released.status === 200) bump('releases', 'releases')
       return { ok: released.status === 200, status: released.status }
     },
     async completeTask(boardTaskId, result) {
       const claim = granted.get(boardTaskId)
       if (claim === undefined) return { ok: false, status: 0 }
-      counters.completes += 1
       const completed = await call('POST', `/tasks/${boardTaskId}/complete`, { epoch: claim.epoch, token: claim.token, result })
+      if (completed.status === 200) bump('completes', 'completes')
       return { ok: completed.status === 200, status: completed.status }
     },
+    async readTask(boardTaskId) {
+      bump('reads', 'readAttempts')
+      try {
+        const read = await call('GET', `/messages/${boardTaskId}`)
+        if (read.status !== 200) throw new Error(`board ${boardId} read ${read.status}`)
+        return { id: read.json.message.id, ...read.json.message.task }
+      } catch (error) {
+        totals.readFailures += 1
+        throw error
+      }
+    },
     async tasksInState(state) {
-      counters.reads += 1
+      bump('reads', 'readAttempts')
       const listed = await call('GET', `/tasks?channel=${CHANNEL}&state=${state}&limit=100`)
       if (listed.status !== 200) throw new Error(`board ${boardId} read ${listed.status}`)
       return listed.json.tasks ?? []
+    },
+    claimFor(boardTaskId) {
+      return granted.get(boardTaskId)
     },
   }
   return board
@@ -248,19 +278,34 @@ async function openPod(dir, { maxRunningTasks }) {
       this.store = undefined
       this.conversations = new Map()
     },
-    // The durable slot count: one row fact, the same reservation every other handle sees.
-    slots() {
+    // Every live reservation the worker holds: Task rows that took a slot, plus every branch reservation nobody
+    // has released yet (#155). One number, because the store itself checks capacity over both.
+    taskSlots() {
       return Number(this.tasksDb.prepare('SELECT COUNT(*) AS n FROM task_ledger WHERE slot_held=1').get().n)
+    },
+    branchSlots() {
+      return Number(this.tasksDb.prepare('SELECT COUNT(*) AS n FROM branch_reservations WHERE settled_at IS NULL').get().n)
+    },
+    slots() {
+      return this.taskSlots() + this.branchSlots()
     },
     queuedHead() {
       const row = this.tasksDb.prepare(`SELECT id FROM task_ledger
         WHERE status='queued' AND hold_code IS NULL AND next_at<=?
         ORDER BY not_before, rowid LIMIT 1`).get(Date.now())
       if (row === undefined) return undefined
-      return { id: row.id, key: this.ledger.keyForTask(row.id) }
+      return { id: row.id, key: this.ledger.filingForTask(row.id)?.obligation_key }
     },
     row(taskId) {
-      return this.tasksDb.prepare('SELECT id, status, execution_id, slot_held FROM task_ledger WHERE id=?').get(taskId)
+      return this.tasksDb.prepare('SELECT id, scope, status, execution_id, slot_held FROM task_ledger WHERE id=?').get(taskId)
+    },
+    // A real branch reservation, taken and released through the store's own #99/#155 API. It holds one of the same
+    // worker slots a Task claim does, and only Pi evidence (or a definite non-admission of the exact request) returns it.
+    reserveBranch({ branchExecutionId, requestId }) {
+      return this.store.reserveBranch({ branchExecutionId, requestId, now: Date.now() })
+    },
+    settleBranch({ branchExecutionId, requestId }) {
+      return this.store.settleBranchReservation({ branchExecutionId, requestId, evidence: { kind: 'not_admitted', requestId }, now: Date.now() })
     },
     async conversationFor(name) {
       const cached = this.conversations.get(name)
@@ -288,8 +333,9 @@ async function openPod(dir, { maxRunningTasks }) {
   return pod.open()
 }
 
-// The worker the rotator drives: capacity and filing are the real ledger's, the queue read is its own.
-function workerOf(pod) {
+// The worker the rotator drives: capacity and filing are the real ledger's. `beforeFile` is the seam a real race
+// needs - another handle taking the last slot between this worker's eligibility read and its own filing + claim.
+function workerOf(pod, { beforeFile = null } = {}) {
   return {
     capacity() {
       const used = pod.slots()
@@ -301,25 +347,34 @@ function workerOf(pod) {
     claim() {
       return pod.store.claim(Date.now())
     },
-    file({ key, boardId, boardTaskId, epoch }) {
+    file({ key, boardId, boardTaskId, epoch, attempt }) {
+      beforeFile?.()
       return pod.store.create({
         owner: OWNER,
         agent: AGENT,
         scope: `${PRIVATE_SCOPE}:${boardId}`,
-        originTurnId: `board:${boardId}:${boardTaskId}:epoch:${epoch}`,
+        originTurnId: `board:${boardId}:${boardTaskId}:attempt:${attempt}:epoch:${epoch}`,
         title: `Board ${boardId} task ${boardTaskId}`,
         input: `Run the claimed obligation ${boardTaskId} on ${boardId}`,
         key,
         now: Date.now(),
       })
     },
+    // The real ledger's cancellation, before the Board lead is handed back. It is terminal: no `claim()` can ever
+    // select the row again, which is what makes "no stale queued row" a durable fact rather than a policy promise.
+    abandon(taskId) {
+      const row = pod.row(taskId)
+      if (row === undefined) return { ok: false, status: 'missing' }
+      if (row.status === 'cancelled') return { ok: true, status: 'cancelled' }
+      const cancelled = pod.store.cancel(row.scope, taskId, Date.now())
+      return { ok: cancelled.task?.status === 'cancelled', status: cancelled.task?.status }
+    },
   }
 }
 
 /**
- * One admitted execution, through real Pi: beginAdmission -> Pi input -> recordAdmission. The submission is
- * a real durable submission with a faux model answer, so a slot is only released by the sequence a worker
- * uses. `hold` leaves the Task running so the slot stays held by admitted work.
+ * One admitted execution, through real Pi: beginAdmission -> Pi input -> recordAdmission. The submission is a real
+ * durable submission with a faux model answer, so a slot is only released by the sequence a worker uses.
  */
 async function admit(pod, claimed, { prompt = 'Execute the claimed obligation.' } = {}) {
   const begun = pod.store.beginAdmission({ taskId: claimed.id, executionId: claimed.execution_id, now: Date.now() })
@@ -337,10 +392,42 @@ async function finish(pod, claimed) {
   pod.store.settle({ taskId: claimed.id, executionId: claimed.execution_id, outcome: 'done', summary: 'board work done (pilot)', key: `pilot-settle:${claimed.execution_id}`, submissionId, now: Date.now() })
 }
 
+// Every decision step in the run is counted, in every scenario: the number is the run's, not one phase's.
+async function step(rotator) {
+  metrics.steps += 1
+  return rotator.step()
+}
+
 const claimedOf = (outcome) => ({ id: outcome.localTaskId, execution_id: outcome.executionId })
 
+// The real Board evidence for "no idle claim": every task the Board reports as claimed must be exactly one running
+// local execution holding a slot, and the slot count must match the number of claims still held.
+async function assertClaimsBackedByRows(scope, pod, boards, { expectSlots }) {
+  const idle = []
+  let held = 0
+  for (const board of boards) {
+    for (const entry of await board.tasksInState('claimed')) {
+      held += 1
+      const boardTaskId = entry.message.id
+      const filing = pod.ledger.filings().find((candidate) => candidate.board_id === board.boardId && candidate.board_task_id === boardTaskId)
+      const row = filing?.local_task_id == null ? undefined : pod.row(filing.local_task_id)
+      const backed = filing?.state === 'admitted' && row?.status === 'running' && row.slot_held === 1
+      if (!backed) idle.push(`${board.boardId}:${boardTaskId}`)
+    }
+  }
+  check(scope, 'every Board claim is backed by one running local execution (Board evidence, not the local count)',
+    idle.length === 0 && held === expectSlots && pod.taskSlots() === expectSlots,
+    `claims on the Boards=${held} localTaskSlots=${pod.taskSlots()} expected=${expectSlots}${idle.length ? ` idle=${idle.join(',')}` : ''}`)
+  return held
+}
+
+function accountScenario(pod) {
+  metrics.ledgerClaims += pod.ledger.board(BOARD_A).claims + pod.ledger.board(BOARD_B).claims
+  metrics.abandonedLeads += pod.ledger.abandonedLeads().length
+}
+
 // ---------------------------------------------------------------------------
-// S1: sustained two-Board load, capacity before claim, distinct qualified keys
+// S1: capacity over real branches, then sustained two-Board load
 // ---------------------------------------------------------------------------
 async function sustainedTwoBoardLoad() {
   const scope = 's1-sustained'
@@ -355,27 +442,55 @@ async function sustainedTwoBoardLoad() {
     pod = await openPod(dirs[2], { maxRunningTasks: MAX_RUNNING })
     const rotator = createFairRotator({ boards: [boardA, boardB], worker: workerOf(pod), ledger: pod.ledger })
     const served = []
-    const held = []
 
-    // ---- Phase 1: capacity before claim. Three slots are held by admitted work; the Boards are not asked.
+    // ---- Phase 0: capacity is every live reservation. Three real branch reservations fill the worker; no Task may
+    //      claim, and the policy reads no Board at all.
+    const branches = [1, 2, 3].map((index) => {
+      const branchExecutionId = `${index}`.repeat(32)
+      const requestId = `pilot-branch-request-${index}`
+      const reserved = pod.reserveBranch({ branchExecutionId, requestId })
+      metrics.branchesReserved += reserved.admitted === true ? 1 : 0
+      return { branchExecutionId, requestId, reserved }
+    })
+    check(scope, 'three real branch reservations take every slot the store will give', pod.branchSlots() === MAX_RUNNING && pod.taskSlots() === 0 && pod.slots() === MAX_RUNNING, `branches=${pod.branchSlots()} tasks=${pod.taskSlots()}`)
+    check(scope, 'the store itself refuses a Task claim while branches hold all the capacity', pod.store.claim(Date.now()) === undefined && pod.slots() === MAX_RUNNING, `slots=${pod.slots()}`)
+    const branchReads = boardA.counters.reads + boardB.counters.reads
+    const branchClaims = boardA.counters.claimAttempts + boardB.counters.claimAttempts
+    let branchBlockedSteps = 0
+    for (let index = 0; index < 4; index += 1) {
+      const outcome = await step(rotator)
+      if (outcome.status === 'capacity' && outcome.boardReads === 0 && outcome.boardClaims === 0) branchBlockedSteps += 1
+    }
+    check(scope, 'a worker filled by branches reads and claims no Board', branchBlockedSteps === 4
+      && boardA.counters.reads + boardB.counters.reads === branchReads
+      && boardA.counters.claimAttempts + boardB.counters.claimAttempts === branchClaims,
+      `${branchBlockedSteps}/4 capacity steps, reads=${boardA.counters.reads + boardB.counters.reads - branchReads} claims=${boardA.counters.claimAttempts + boardB.counters.claimAttempts - branchClaims}`)
+    // The branch API releases only on a definite non-admission of that exact request - the truth here, because no
+    // submission was ever placed for these reservations.
+    const branchReleases = branches.map((branch) => pod.settleBranch(branch).released)
+    check(scope, 'each branch reservation is released by the definite non-admission of its own request',
+      branchReleases.every((released) => released === true), branchReleases.join(','))
+    check(scope, 'released branches return every slot', pod.slots() === 0, `slots=${pod.slots()}`)
+
+    // ---- Phase 1: capacity before claim. Three Task slots held by admitted work; the Boards are not asked.
+    const held = []
     for (let index = 0; index < MAX_RUNNING; index += 1) {
-      const outcome = await rotator.step()
-      metrics.steps += 1
+      const outcome = await step(rotator)
       if (outcome.status !== 'claimed' || outcome.source !== 'board') throw new Error(`expected a Board claim while filling capacity: ${outcome.status}/${outcome.source}`)
       served.push(outcome.boardId)
       await admit(pod, claimedOf(outcome))
       held.push(outcome)
     }
     check(scope, 'three admitted executions hold all three slots', pod.slots() === MAX_RUNNING, `slots=${pod.slots()}`)
+    await assertClaimsBackedByRows(scope, pod, [boardA, boardB], { expectSlots: MAX_RUNNING })
 
     const beforeReads = boardA.counters.reads + boardB.counters.reads
-    const beforeClaims = boardA.counters.claims + boardB.counters.claims
-    const beforeRows = pod.ledger.filings().length
+    const beforeClaims = boardA.counters.claimAttempts + boardB.counters.claimAttempts
+    const beforeFilings = pod.ledger.filings().length
     let fullSteps = 0
     let fullStepsWithoutRead = 0
     for (let index = 0; index < 8; index += 1) {
-      const outcome = await rotator.step()
-      metrics.steps += 1
+      const outcome = await step(rotator)
       if (outcome.status !== 'capacity') throw new Error(`expected a capacity refusal, got ${outcome.status}`)
       fullSteps += 1
       if (outcome.boardReads === 0 && outcome.boardClaims === 0) fullStepsWithoutRead += 1
@@ -385,12 +500,12 @@ async function sustainedTwoBoardLoad() {
     check(scope, 'a full worker admits nothing for eight consecutive steps', fullSteps === 8, `capacity steps=${fullSteps}`)
     check(scope, 'a full worker reads and claims no Board at all, so no idle claim accumulates',
       boardA.counters.reads + boardB.counters.reads === beforeReads
-      && boardA.counters.claims + boardB.counters.claims === beforeClaims
-      && pod.ledger.filings().length === beforeRows,
-      `reads=${boardA.counters.reads + boardB.counters.reads - beforeReads} claims=${boardA.counters.claims + boardB.counters.claims - beforeClaims}`)
+      && boardA.counters.claimAttempts + boardB.counters.claimAttempts === beforeClaims
+      && pod.ledger.filings().length === beforeFilings,
+      `reads=${boardA.counters.reads + boardB.counters.reads - beforeReads} claims=${boardA.counters.claimAttempts + boardB.counters.claimAttempts - beforeClaims}`)
     check(scope, 'every capacity refusal was decided before any Board read', fullStepsWithoutRead === 8, `${fullStepsWithoutRead}/8`)
 
-    // ---- Phase 2: sustained load. Free the slots and let the rotation serve both Boards.
+    // ---- Phase 2: sustained load. Free the slots and let the rotation serve both Boards, staying at capacity.
     for (const outcome of held) {
       await finish(pod, claimedOf(outcome))
       const owning = outcome.boardId === BOARD_A ? boardA : boardB
@@ -398,18 +513,14 @@ async function sustainedTwoBoardLoad() {
       if (!completed.ok) throw new Error(`board refused the completion of ${outcome.boardTaskId}`)
     }
 
-    // The worker stays full: claim and admit up to capacity, then finish the oldest and admit the next, so the
-    // load is sustained rather than a claim-then-finish chain that never runs two executions at once.
     const inFlight = []
     let maxRunning = pod.slots()
     let drained = false
-    for (let step = 0; step < 120 && (inFlight.length > 0 || !drained); step += 1) {
+    for (let round = 0; round < 120 && (inFlight.length > 0 || !drained); round += 1) {
       if (inFlight.length < MAX_RUNNING && !drained) {
-        const outcome = await rotator.step()
-        metrics.steps += 1
-        if (outcome.status === 'claimed') {
+        const outcome = await step(rotator)
+          if (outcome.status === 'claimed') {
           if (outcome.source === 'board') served.push(outcome.boardId)
-          metrics.claims += 1
           if (pod.slots() > MAX_RUNNING) throw new Error(`capacity exceeded: ${pod.slots()} > ${MAX_RUNNING}`)
           await admit(pod, claimedOf(outcome))
           inFlight.push(outcome)
@@ -432,14 +543,14 @@ async function sustainedTwoBoardLoad() {
     metrics.maxObservedRunning = Math.max(metrics.maxObservedRunning, maxRunning)
 
     const filings = pod.ledger.filings()
-    const keys = filings.map((filing) => filing.local_key)
+    const obligations = filings.map((filing) => filing.obligation_key)
+    const attempts = filings.map((filing) => filing.local_key)
     const executions = filings.map((filing) => filing.execution_key).filter((key) => key !== null)
     const claimsA = pod.ledger.board(BOARD_A).claims
     const claimsB = pod.ledger.board(BOARD_B).claims
     const alternating = served.every((boardId, index) => index === 0 || boardId !== served[index - 1])
 
-    check(scope, 'both Boards advance under sustained load, and neither is starved',
-      claimsA === 8 && claimsB === 8, `A=${claimsA} B=${claimsB}`)
+    check(scope, 'both Boards advance under sustained load, and neither is starved', claimsA === 8 && claimsB === 8, `A=${claimsA} B=${claimsB}`)
     check(scope, 'the rotation alternates Boards instead of draining one', alternating && served.length === 16, served.join(','))
     check(scope, 'the served share of the two Boards differs by at most one', Math.abs(claimsA - claimsB) <= 1, `A=${claimsA} B=${claimsB}`)
     check(scope, 'the worker never runs more executions than its configured capacity',
@@ -449,16 +560,16 @@ async function sustainedTwoBoardLoad() {
       && (await boardA.tasksInState('claimed')).length === 0 && (await boardB.tasksInState('claimed')).length === 0
       && boardA.counters.completes === 8 && boardB.counters.completes === 8,
       `A completes=${boardA.counters.completes} B completes=${boardB.counters.completes}`)
-    check(scope, 'sixteen obligations became sixteen local Tasks under sixteen distinct qualified keys',
-      keys.length === 16 && new Set(keys).size === 16
-      && new Set(keys.filter((key) => key.startsWith(`board-task:${BOARD_A}:`))).size === 8
-      && new Set(keys.filter((key) => key.startsWith(`board-task:${BOARD_B}:`))).size === 8,
-      `${keys.length} rows, ${new Set(keys).size} keys`)
-    check(scope, 'every execution key names its Board and its epoch, and no two executions share one',
+    check(scope, 'sixteen obligations became sixteen local Task attempts under sixteen distinct keys',
+      obligations.length === 16 && new Set(obligations).size === 16 && new Set(attempts).size === 16
+      && new Set(obligations.filter((key) => key.startsWith(`board-task:${BOARD_A}:`))).size === 8
+      && new Set(obligations.filter((key) => key.startsWith(`board-task:${BOARD_B}:`))).size === 8,
+      `${obligations.length} rows, ${new Set(obligations).size} obligations, ${new Set(attempts).size} attempts`)
+    check(scope, 'one admitted execution per obligation, named by its Board and epoch',
       executions.length === 16 && new Set(executions).size === 16
       && executions.every((key) => /^board-exec:pilot-board-[ab]:\d+:\d+$/.test(key)),
       executions.slice(0, 2).join(' '))
-    check(scope, 'a replayed filing of the same obligation returns the same local Task',
+    check(scope, 'a replayed filing of the same attempt key returns the same local Task',
       (() => {
         const filing = filings[0]
         const replayed = pod.store.create({
@@ -467,10 +578,12 @@ async function sustainedTwoBoardLoad() {
         })
         return replayed.id === filing.local_task_id
       })())
-    check(scope, 'no Board claim was handed back during the sustained run',
-      boardA.counters.releases + boardB.counters.releases === 0,
+    check(scope, 'no Board claim was handed back and nothing was cancelled on the happy path',
+      boardA.counters.releases + boardB.counters.releases === 0 && pod.ledger.filings().every((filing) => filing.state === 'admitted'),
       `A releases=${boardA.counters.releases} B releases=${boardB.counters.releases}`)
-    metrics.releases += boardA.counters.releases + boardB.counters.releases
+    await assertClaimsBackedByRows(scope, pod, [boardA, boardB], { expectSlots: 0 })
+    accountScenario(pod)
+    check(scope, 'the ledger counted exactly the claims the Boards granted', pod.ledger.board(BOARD_A).claims + pod.ledger.board(BOARD_B).claims === 16, `ledger=${pod.ledger.board(BOARD_A).claims + pod.ledger.board(BOARD_B).claims}`)
   } finally {
     await pod?.close()
     await shutdownBoards()
@@ -487,24 +600,23 @@ async function privateWorkAndInteractiveTurn() {
   let pod
   try {
     const { boards: [boardA, boardB], running } = await openScenarioBoards(dirs[0], dirs[1], tokens)
-    await boardA.createTasks(8, 'a')
-    await boardB.createTasks(8, 'b')
+    await boardA.createTasks(6, 'a')
+    await boardB.createTasks(6, 'b')
 
     pod = await openPod(dirs[2], { maxRunningTasks: MAX_RUNNING })
     const rotator = createFairRotator({ boards: [boardA, boardB], worker: workerOf(pod), ledger: pod.ledger })
     const holders = []
     for (let index = 0; index < MAX_RUNNING; index += 1) {
-      const outcome = await rotator.step()
+      const outcome = await step(rotator)
       await admit(pod, claimedOf(outcome))
       holders.push(outcome)
     }
     check(scope, 'three real admitted executions fill the worker', pod.slots() === MAX_RUNNING, `slots=${pod.slots()}`)
 
     const beforeReads = boardA.counters.reads + boardB.counters.reads
-    const beforeClaims = boardA.counters.claims + boardB.counters.claims
-    const tasksBefore = pod.ledger.filings().length
+    const beforeClaims = boardA.counters.claimAttempts + boardB.counters.claimAttempts
+    const beforeFilings = pod.ledger.filings().length
 
-    // The interactive turn: a real Conversation, not a Task, and not a background slot.
     const startedAt = Date.now()
     const turn = await withDeadline(20_000, 'interactive turn', () => pod.turn('main', 'INTERACTIVE: what is waiting?', 'pilot-interactive:1'))
     const interactiveMs = Date.now() - startedAt
@@ -512,12 +624,11 @@ async function privateWorkAndInteractiveTurn() {
     check(scope, 'an interactive turn completes while every background slot is held',
       turn.status === 'done' && interactiveMs < 10_000, `${turn.status} in ${interactiveMs} ms`)
     check(scope, 'the interactive turn consumed no background slot, Board read or Board claim',
-      pod.slots() === MAX_RUNNING && pod.ledger.filings().length === tasksBefore
-      && boardA.counters.claims + boardB.counters.claims === beforeClaims
+      pod.slots() === MAX_RUNNING && pod.ledger.filings().length === beforeFilings
+      && boardA.counters.claimAttempts + boardB.counters.claimAttempts === beforeClaims
       && boardA.counters.reads + boardB.counters.reads === beforeReads,
-      `slots=${pod.slots()} claims=${boardA.counters.claims + boardB.counters.claims - beforeClaims}`)
+      `slots=${pod.slots()} claims=${boardA.counters.claimAttempts + boardB.counters.claimAttempts - beforeClaims}`)
 
-    // Private work: filed, explained and claimed without a Board.
     const privateStart = Date.now()
     const privateTask = pod.store.create({
       owner: OWNER, agent: AGENT, scope: PRIVATE_SCOPE, originTurnId: 'private-turn-1',
@@ -535,7 +646,7 @@ async function privateWorkAndInteractiveTurn() {
     const owning = holders[0].boardId === BOARD_A ? boardA : boardB
     await owning.completeTask(holders[0].boardTaskId, 'holder result')
     const resumeStart = Date.now()
-    const resumed = await rotator.step()
+    const resumed = await step(rotator)
     const resumeMs = Date.now() - resumeStart
     check(scope, 'the queued private obligation is claimed before the Boards, as soon as a slot frees',
       resumed.status === 'claimed' && resumed.source === 'local' && resumed.localTaskId === privateTask.id && resumeMs < 2_000,
@@ -562,6 +673,9 @@ async function privateWorkAndInteractiveTurn() {
     check(scope, 'private filing, claiming and progress do not wait on an unreachable Board',
       outageMs < 2_000 && claimedSecond?.id === second.id && note !== undefined, `${outageMs} ms`)
     check(scope, 'an unreachable Board takes no slot from private work', pod.slots() <= MAX_RUNNING, `slots=${pod.slots()}`)
+    const privateClaims = pod.ledger.board(BOARD_A).claims + pod.ledger.board(BOARD_B).claims
+    accountScenario(pod)
+    check(scope, 'the ledger counted exactly the claims this scenario took', privateClaims === 3, `ledger=${privateClaims}`)
   } finally {
     await pod?.close()
     await shutdownBoards()
@@ -569,7 +683,7 @@ async function privateWorkAndInteractiveTurn() {
 }
 
 // ---------------------------------------------------------------------------
-// S3: recovery across a cold reopen - rotation, filings and slots
+// S3: recovery across a cold reopen - rotation, attempts and slots
 // ---------------------------------------------------------------------------
 async function recoveryAcrossReopen() {
   const scope = 's3-recovery'
@@ -585,7 +699,7 @@ async function recoveryAcrossReopen() {
     let rotator = createFairRotator({ boards: [boardA, boardB], worker: workerOf(pod), ledger: pod.ledger })
     const running = []
     for (let index = 0; index < 2; index += 1) {
-      const outcome = await rotator.step()
+      const outcome = await step(rotator)
       if (outcome.status !== 'claimed') throw new Error(`expected a claim: ${outcome.status}`)
       await admit(pod, claimedOf(outcome))
       running.push(outcome)
@@ -601,26 +715,23 @@ async function recoveryAcrossReopen() {
     const snapshotBefore = pod.ledger.snapshot([BOARD_B, BOARD_A])
     const cursorBefore = snapshotBefore.cursor
     const executionsBefore = running.map((outcome) => pod.row(outcome.localTaskId).execution_id)
-    const rowsBefore = pod.ledger.filings().length
+    const filingsBefore = pod.ledger.filings().length
 
-    // Cold reopen: the Task ledger, Pi and the fairness state all come back from their files.
     await pod.close()
     pod = await openPod(dirs[2], { maxRunningTasks: 2 })
     rotator = createFairRotator({ boards: [boardA, boardB], worker: workerOf(pod), ledger: pod.ledger })
     const snapshotAfter = pod.ledger.snapshot([BOARD_B, BOARD_A])
 
-    check(scope, 'the rotation cursor, counters and filings survive the reopen',
+    check(scope, 'the rotation cursor, counters, attempts and unresolved state survive the reopen',
       JSON.stringify(snapshotAfter) === JSON.stringify(snapshotBefore), `cursor ${cursorBefore} -> ${snapshotAfter.cursor}`)
     check(scope, 'the reopened worker still holds exactly the slots its running rows reserved',
       pod.slots() === 2 && pod.store.claim(Date.now()) === undefined, `slots=${pod.slots()}`)
     check(scope, 'reopening does not start a second execution for a running row',
-      pod.ledger.filings().length === rowsBefore
+      pod.ledger.filings().length === filingsBefore
       && pod.row(running[0].localTaskId).execution_id === executionsBefore[0]
       && pod.row(running[1].localTaskId).execution_id === executionsBefore[1],
-      `rows=${pod.ledger.filings().length}`)
+      `filings=${pod.ledger.filings().length}`)
 
-    // The recorded execution is still the one that may finish; a replayed finish is refused rather than
-    // handing the slot back twice.
     await finish(pod, claimedOf(running[0]))
     await finish(pod, claimedOf(running[0]))
     let staleRefused = false
@@ -631,12 +742,11 @@ async function recoveryAcrossReopen() {
     }
     check(scope, 'the running row finishes once after reopen and gives its slot back once',
       staleRefused && pod.slots() === 1 && pod.row(running[0].localTaskId).status === 'done',
-      `slots=${pod.slots()} status=${pod.row(running[0].localTaskId).status} staleRefused=${staleRefused}`)
+      `slots=${pod.slots()} status=${pod.row(running[0].localTaskId).status}`)
     const ownerOf = (outcome) => (outcome.boardId === BOARD_A ? boardA : boardB)
     await ownerOf(running[0]).completeTask(running[0].boardTaskId, 'result after recovery')
 
-    // The waiting private obligation is served, not the Board the cursor names next: local first.
-    const next = await rotator.step()
+    const next = await step(rotator)
     check(scope, 'the waiting private obligation is claimed first after recovery',
       next.status === 'claimed' && next.source === 'local' && next.localTaskId === privateQueued.id, `${next.status}/${next.source}`)
     await admit(pod, claimedOf(next))
@@ -645,15 +755,16 @@ async function recoveryAcrossReopen() {
     await ownerOf(running[1]).completeTask(running[1].boardTaskId, 'result after recovery')
     check(scope, 'every slot is free again after recovery', pod.slots() === 0, `slots=${pod.slots()}`)
 
-    // The rotation resumes at the persisted cursor, not at the first Board in the list.
-    const resumed = await rotator.step()
+    const resumed = await step(rotator)
     const expectedBoard = [BOARD_B, BOARD_A][cursorBefore]
     check(scope, 'the rotation resumes at the persisted cursor after the reopen',
       resumed.status === 'claimed' && resumed.boardId === expectedBoard, `${resumed.boardId} (expected ${expectedBoard})`)
     await admit(pod, claimedOf(resumed))
     await finish(pod, claimedOf(resumed))
-    check(scope, 'no slot leaked across the reopen',
-      pod.slots() === 0 && pod.store.claim(Date.now()) === undefined, `slots=${pod.slots()}`)
+    check(scope, 'no slot leaked across the reopen', pod.slots() === 0 && pod.store.claim(Date.now()) === undefined, `slots=${pod.slots()}`)
+    const recoveredClaims = pod.ledger.board(BOARD_A).claims + pod.ledger.board(BOARD_B).claims
+    accountScenario(pod)
+    check(scope, 'the ledger counted every claim across the reopen', recoveredClaims === 3, `ledger=${recoveredClaims}`)
   } finally {
     await pod?.close()
     await shutdownBoards()
@@ -684,27 +795,25 @@ async function boardOutageIsolation() {
     }
 
     const servedFirst = []
-    for (let step = 0; step < 2; step += 1) {
-      const outcome = await rotator.step()
+    for (let round = 0; round < 2; round += 1) {
+      const outcome = await step(rotator)
       servedFirst.push(outcome.boardId)
       await admit(pod, claimedOf(outcome))
       await finish(pod, claimedOf(outcome))
       await completeOn(outcome)
     }
-    check(scope, 'the two Boards alternate before the outage',
-      servedFirst.join(',') === `${BOARD_A},${BOARD_B}`, servedFirst.join(','))
+    check(scope, 'the two Boards alternate before the outage', servedFirst.join(',') === `${BOARD_A},${BOARD_B}`, servedFirst.join(','))
 
-    // Board A goes away. Its server is closed; its data stays on disk for the restart below.
     await started.running[0].close()
-    const frozenClaims = boardA.counters.claims
+    const frozenClaims = boardA.counters.claimAttempts
     const frozenReads = boardA.counters.reads
     let worstStep = 0
     const servedDuringOutage = []
-    for (let step = 0; step < 4; step += 1) {
+    for (let round = 0; round < 4; round += 1) {
       const startedAt = Date.now()
-      const outcome = await withDeadline(10_000, 'step during outage', () => rotator.step())
+      const outcome = await withDeadline(10_000, 'step during outage', () => step(rotator))
       worstStep = Math.max(worstStep, Date.now() - startedAt)
-      if (outcome.status !== 'claimed') throw new Error(`outage step ${step} did not claim: ${outcome.status}`)
+      if (outcome.status !== 'claimed') throw new Error(`outage round ${round} did not claim: ${outcome.status}`)
       servedDuringOutage.push(outcome.boardId)
       await admit(pod, claimedOf(outcome))
       await finish(pod, claimedOf(outcome))
@@ -717,18 +826,17 @@ async function boardOutageIsolation() {
     check(scope, 'a step against an unreachable Board is bounded, not a hang', worstStep < 3_000, `worst=${worstStep} ms`)
     check(scope, 'the unreachable Board is recorded as an outage, not as a claim',
       pod.ledger.board(BOARD_A).outages >= 4
-      && boardA.counters.claims === frozenClaims
+      && boardA.counters.claimAttempts === frozenClaims
       && boardA.counters.reads - frozenReads === 4,
-      `outages=${pod.ledger.board(BOARD_A).outages} claims=${boardA.counters.claims - frozenClaims} failed reads=${boardA.counters.reads - frozenReads}`)
+      `outages=${pod.ledger.board(BOARD_A).outages} claims=${boardA.counters.claimAttempts - frozenClaims} failed reads=${boardA.counters.reads - frozenReads}`)
 
-    // Board A returns on the same data, a new loopback port and the same channel.
     const restarted = await startBoard({ dir: dirs[0], tokens })
     runningBoards.push(restarted)
     boardA = connectBoard(restarted, { boardId: BOARD_A })
     const rotatorAfter = createFairRotator({ boards: [boardA, boardB], worker: workerOf(pod), ledger: pod.ledger })
     const servedAfter = []
-    for (let step = 0; step < 3; step += 1) {
-      const outcome = await rotatorAfter.step()
+    for (let round = 0; round < 3; round += 1) {
+      const outcome = await step(rotatorAfter)
       servedAfter.push(outcome.boardId)
       await admit(pod, claimedOf(outcome))
       await finish(pod, claimedOf(outcome))
@@ -738,13 +846,255 @@ async function boardOutageIsolation() {
       servedAfter.includes(BOARD_A) && servedAfter.length === 3, servedAfter.join(','))
     const filingsA = pod.ledger.filings().filter((filing) => filing.board_id === BOARD_A)
     check(scope, 'the outage left no duplicate local Task for an already-filed obligation',
-      filingsA.length === new Set(filingsA.map((filing) => filing.local_key)).size
+      filingsA.length === new Set(filingsA.map((filing) => filing.obligation_key)).size
       && filingsA.length === pod.ledger.board(BOARD_A).claims,
       `A filings=${filingsA.length} claims=${pod.ledger.board(BOARD_A).claims}`)
-    check(scope, 'no Board claim is left idle at the end of the run',
+    await assertClaimsBackedByRows(scope, pod, [boardA, boardB], { expectSlots: 0 })
+    accountScenario(pod)
+  } finally {
+    await pod?.close()
+    await shutdownBoards()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// S5: a real late capacity race, a lost claim reply, and reconciliation
+// ---------------------------------------------------------------------------
+async function contentionAndUncertainty() {
+  const scope = 's5-contention'
+  const dirs = await Promise.all([scratchDir('s5-a'), scratchDir('s5-b'), scratchDir('s5-pod')])
+  const tokens = newTokens(['ada'])
+  let pod
+  try {
+    const { boards: [boardA, boardB] } = await openScenarioBoards(dirs[0], dirs[1], tokens)
+    await boardA.createTasks(1, 'a')
+    await boardB.createTasks(3, 'b')
+
+    pod = await openPod(dirs[2], { maxRunningTasks: 1 })
+    let raced = false
+    let raceHolder
+    const worker = workerOf(pod, {
+      // The real race: after this step's capacity read and its Board claim, another handle files and claims a
+      // private obligation, so the slot is gone by the time this step files its own Task.
+      beforeFile: () => {
+        if (raced) return
+        raced = true
+        pod.store.create({
+          owner: OWNER, agent: AGENT, scope: PRIVATE_SCOPE, originTurnId: 'race-holder',
+          title: 'Private obligation that wins the last slot', input: 'takes the slot', key: 'race-holder-1', now: Date.now(),
+        })
+        raceHolder = pod.store.claim(Date.now())
+      },
+    })
+    const rotator = createFairRotator({ boards: [boardA, boardB], worker, ledger: pod.ledger })
+
+    // 1. The race: the Board grants the lead, the local claim is refused, the attempt is cancelled, the lead released.
+    const racedAt = Date.now()
+    const released = await step(rotator)
+    const raceMs = Date.now() - racedAt
+    metrics.contentionReleaseMs = raceMs
+    check(scope, 'a real late capacity race releases the claim instead of dispatching',
+      released.status === 'released' && released.reason === 'local-capacity' && raceHolder?.id !== undefined,
+      `${released.status}/${released.reason} in ${raceMs} ms`)
+    check(scope, 'the attempt was cancelled in the real ledger before the lead went back',
+      released.cancelled?.ok === true && pod.row(released.localTaskId).status === 'cancelled',
+      `cancelled=${released.cancelled?.ok} status=${pod.row(released.localTaskId).status}`)
+    const releasedTask = await boardA.readTask(released.boardTaskId)
+    check(scope, 'the Board-side release is real: the task is ready again and no completion was posted',
+      released.released === true && releasedTask.state === 'ready' && boardA.counters.completes === 0,
+      `state=${releasedTask.state} releases=${boardA.counters.releases}`)
+    check(scope, 'the cancelled attempt holds no slot; the only slot is the obligation that won the race',
+      pod.taskSlots() === 1 && pod.row(released.localTaskId).slot_held === 0
+      && pod.row(raceHolder.id).slot_held === 1,
+      `taskSlots=${pod.taskSlots()} cancelledSlot=${pod.row(released.localTaskId).slot_held}`)
+
+    // Give the slot back and ask the store directly: the cancelled row is never a candidate.
+    await admit(pod, { id: raceHolder.id, execution_id: raceHolder.execution_id })
+    await finish(pod, { id: raceHolder.id, execution_id: raceHolder.execution_id })
+    const bareClaim = pod.store.claim(Date.now())
+    check(scope, 'no stale dispatch: after the release a bare claim finds nothing, not the cancelled row',
+      bareClaim === undefined && pod.taskSlots() === 0, `claim=${bareClaim?.id ?? 'none'}`)
+
+    // 2. The same obligation comes back as epoch 2 and attempt 2, and only that attempt is admitted.
+    const attemptOneKey = pod.ledger.filingForTask(released.localTaskId).local_key
+    const retried = await step(rotator)
+    check(scope, 'the re-offered obligation is claimed again as a new epoch and a new attempt',
+      retried.status === 'claimed' && retried.boardId === BOARD_A && retried.epoch === 2 && retried.attempt === 2,
+      `${retried.status} ${retried.boardId} epoch=${retried.epoch} attempt=${retried.attempt}`)
+    check(scope, 'the abandoned attempt and the new attempt are two distinct local Tasks',
+      retried.localTaskId !== released.localTaskId
+      && pod.ledger.filing(retried.obligation).local_key !== attemptOneKey
+      && pod.ledger.filing(retried.obligation).attempt === 2,
+      `${released.localTaskId} -> ${retried.localTaskId}`)
+    await admit(pod, claimedOf(retried))
+    await finish(pod, claimedOf(retried))
+    await boardA.completeTask(retried.boardTaskId, 'result after the race')
+    check(scope, 'only one execution exists for the obligation, and it is the epoch 2 attempt',
+      pod.ledger.filing(retried.obligation).claimed_epoch === 2
+      && pod.row(released.localTaskId).status === 'cancelled' && pod.row(retried.localTaskId).status === 'done',
+      `cancelled=${pod.row(released.localTaskId).status} admitted=${pod.row(retried.localTaskId).status}`)
+
+    // 3. A claim whose reply was lost *before* anything committed: reported, nothing local, reconciled by reading.
+    let throwBefore = true
+    const flakyBefore = {
+      boardId: BOARD_B,
+      readEligible: () => boardB.readEligible(),
+      claimTask: async (boardTaskId) => {
+        if (!throwBefore) return boardB.claimTask(boardTaskId)
+        throwBefore = false
+        boardB.counters.claimFailures += 1
+        throw new Error('injected: claim reply lost before commit')
+      },
+      releaseTask: (boardTaskId, claim) => boardB.releaseTask(boardTaskId, claim),
+      readTask: (boardTaskId) => boardB.readTask(boardTaskId),
+    }
+    const beforeRotator = createFairRotator({ boards: [flakyBefore], worker: workerOf(pod), ledger: pod.ledger })
+    const uncertainBefore = await step(beforeRotator)
+    check(scope, 'a claim that threw before committing is reported and nothing is filed or released',
+      uncertainBefore.status === 'claim-uncertain' && pod.ledger.uncertainAll().length === 1
+      && pod.ledger.filings().filter((filing) => filing.board_id === BOARD_B).length === 0 && pod.taskSlots() === 0,
+      `${uncertainBefore.status} uncertain=${pod.ledger.uncertainAll().length} filings=${pod.ledger.filings().length}`)
+    const reconciledReady = await beforeRotator.reconcile()
+    check(scope, 'reconciliation reads the Board and clears an uncommitted claim without a release',
+      reconciledReady.reconciled.length === 1 && reconciledReady.reconciled[0].observed === 'ready'
+      && boardB.counters.releases === 0,
+      JSON.stringify(reconciledReady.reconciled))
+    const claimedOnce = await step(beforeRotator)
+    check(scope, 'the task is then claimed once, as a fresh attempt',
+      claimedOnce.status === 'claimed' && claimedOnce.attempt === 1 && pod.ledger.uncertainAll().length === 0,
+      `${claimedOnce.status} attempt=${claimedOnce.attempt}`)
+    await admit(pod, claimedOf(claimedOnce))
+    await finish(pod, claimedOf(claimedOnce))
+    await boardB.completeTask(claimedOnce.boardTaskId, 'result after the recovered claim')
+
+    // 4. A claim whose reply was lost *after* committing: the Board holds a lead this pod cannot name. Reported as an
+    //    abandoned lead - never executed, never released blindly - and the operator releases it with the token the
+    //    Board granted on that request.
+    let throwAfter = true
+    const flakyAfter = {
+      boardId: BOARD_B,
+      readEligible: () => boardB.readEligible(),
+      claimTask: async (boardTaskId) => {
+        const granted = await boardB.claimTask(boardTaskId)
+        if (!throwAfter) return granted
+        throwAfter = false
+        boardB.counters.claimFailures += 1
+        throw new Error('injected: claim reply lost after commit')
+      },
+      releaseTask: (boardTaskId, claim) => boardB.releaseTask(boardTaskId, claim),
+      readTask: (boardTaskId) => boardB.readTask(boardTaskId),
+    }
+    const afterRotator = createFairRotator({ boards: [flakyAfter], worker: workerOf(pod), ledger: pod.ledger })
+    const uncertainAfter = await step(afterRotator)
+    check(scope, 'a committed claim whose reply was lost creates no local Task and no execution',
+      uncertainAfter.status === 'claim-uncertain' && pod.taskSlots() === 0
+      && pod.ledger.filings().filter((filing) => filing.state === 'filed').length === 0,
+      `${uncertainAfter.status} taskSlots=${pod.taskSlots()}`)
+    const reconciledClaimed = await afterRotator.reconcile()
+    const abandoned = pod.ledger.abandonedLeads()
+    check(scope, 'reconciliation reports the lead it cannot name, with its epoch, and releases nothing',
+      reconciledClaimed.reconciled[0]?.observed === 'claimed' && abandoned.length === 1 && abandoned[0].claim_epoch === 1
+      && boardB.counters.releases === 0,
+      `observed=${reconciledClaimed.reconciled[0]?.observed} epoch=${abandoned[0]?.claim_epoch} releases=${boardB.counters.releases}`)
+    const heldByUs = await boardB.readTask(uncertainAfter.boardTaskId)
+    check(scope, 'the Board really holds the unnamed lead', heldByUs.state === 'claimed', `state=${heldByUs.state}`)
+    const operatorRelease = await boardB.releaseTask(uncertainAfter.boardTaskId, boardB.claimFor(uncertainAfter.boardTaskId))
+    check(scope, 'the operator path releases the abandoned lead, so the run leaves no idle claim',
+      operatorRelease.ok === true && (await boardB.readTask(uncertainAfter.boardTaskId)).state === 'ready',
+      `released=${operatorRelease.ok}`)
+    metrics.uncertainGrants = 1
+
+    const finalClaim = await step(afterRotator)
+    check(scope, 'after the operator release the task is claimed at epoch 2 as its first local attempt',
+      finalClaim.status === 'claimed' && finalClaim.attempt === 1 && finalClaim.epoch === 2
+      && finalClaim.localTaskId !== undefined,
+      `${finalClaim.status} attempt=${finalClaim.attempt} epoch=${finalClaim.epoch}`)
+    await admit(pod, claimedOf(finalClaim))
+    await finish(pod, claimedOf(finalClaim))
+    await boardB.completeTask(finalClaim.boardTaskId, 'result after the abandoned lead')
+
+    // 5. Board evidence at the end, and the claim arithmetic: one grant was lost to the reply that never came.
+    check(scope, 'no idle claim survives the run: no Board task is left claimed and no slot is held',
       (await boardA.tasksInState('claimed')).length === 0 && (await boardB.tasksInState('claimed')).length === 0
-      && pod.slots() === 0,
-      `slots=${pod.slots()}`)
+      && pod.taskSlots() === 0, `slots=${pod.taskSlots()}`)
+    const ledgerClaims = pod.ledger.board(BOARD_A).claims + pod.ledger.board(BOARD_B).claims
+    const boardGrants = boardA.counters.grants + boardB.counters.grants
+    accountScenario(pod)
+    const releaseCount = boardA.counters.releases + boardB.counters.releases
+    check(scope, 'the claim arithmetic is whole: every Board grant is either a ledger claim or a release',
+      boardGrants === ledgerClaims + releaseCount && boardB.counters.claimFailures === 2
+      && pod.ledger.abandonedLeads().length === 1,
+      `grants=${boardGrants} ledger=${ledgerClaims} releases=${releaseCount} uncertainty=1 injectedFailures=${boardB.counters.claimFailures}`)
+  } finally {
+    await pod?.close()
+    await shutdownBoards()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// S6: a real Board outage between the eligibility read and the claim
+// ---------------------------------------------------------------------------
+async function outageBetweenReadAndClaim() {
+  const scope = 's6-read-then-down'
+  const dirs = await Promise.all([scratchDir('s6-a'), scratchDir('s6-pod')])
+  const tokens = newTokens(['ada'])
+  let pod
+  try {
+    const runningA = await startBoard({ dir: dirs[0], tokens })
+    runningBoards.push(runningA)
+    let boardA = connectBoard(runningA, { boardId: BOARD_A })
+    await boardA.setup()
+    await boardA.createTasks(1, 'a')
+
+    pod = await openPod(dirs[1], { maxRunningTasks: 1 })
+    // The real fault: the Board answers the eligibility read and then goes away before the claim is sent.
+    const dyingBoard = {
+      boardId: BOARD_A,
+      readEligible: () => boardA.readEligible(),
+      claimTask: async (boardTaskId) => {
+        await runningA.close()
+        return boardA.claimTask(boardTaskId)
+      },
+      releaseTask: (boardTaskId, claim) => boardA.releaseTask(boardTaskId, claim),
+      readTask: (boardTaskId) => boardA.readTask(boardTaskId),
+    }
+    const rotator = createFairRotator({ boards: [dyingBoard], worker: workerOf(pod), ledger: pod.ledger })
+    const submissionsBefore = submissions.size
+    const uncertain = await withDeadline(10_000, 'claim against a Board that just went down', () => step(rotator))
+    check(scope, 'a Board that dies between the read and the claim is reported as an uncertain claim',
+      uncertain.status === 'claim-uncertain' && pod.ledger.filings().length === 0 && pod.taskSlots() === 0,
+      `${uncertain.status} filings=${pod.ledger.filings().length} slots=${pod.taskSlots()}`)
+    check(scope, 'an uncertain claim executes nothing and releases nothing',
+      pod.ledger.filings().length === 0 && boardA.counters.releases === 0 && submissions.size === submissionsBefore,
+      `releases=${boardA.counters.releases}`)
+
+    // The read that would resolve it cannot be made either: the entry stays, because an unanswered read is not
+    // evidence that nothing was claimed.
+    const unread = await rotator.reconcile()
+    check(scope, 'reconciliation while the Board is still down keeps the claim unresolved',
+      unread.reconciled.length === 1 && unread.reconciled[0].observed === 'unreadable'
+      && pod.ledger.uncertainAll().length === 1,
+      JSON.stringify(unread.reconciled))
+
+    // The Board comes back on the same data: the request never reached it, so the task is ready and is claimed once.
+    const restarted = await startBoard({ dir: dirs[0], tokens })
+    runningBoards.push(restarted)
+    boardA = connectBoard(restarted, { boardId: BOARD_A })
+    const resumed = createFairRotator({ boards: [boardA], worker: workerOf(pod), ledger: pod.ledger })
+    const reconciled = await resumed.reconcile()
+    check(scope, 'once the Board is readable the uncommitted claim clears without a release',
+      reconciled.reconciled[0]?.observed === 'ready' && pod.ledger.uncertainAll().length === 0
+      && pod.ledger.abandonedLeads().length === 0,
+      JSON.stringify(reconciled.reconciled))
+    const claimed = await step(resumed)
+    check(scope, 'the task is then claimed exactly once and admitted',
+      claimed.status === 'claimed' && claimed.attempt === 1 && claimed.epoch === 1 && pod.taskSlots() === 1,
+      `${claimed.status} attempt=${claimed.attempt} epoch=${claimed.epoch} slots=${pod.taskSlots()}`)
+    await admit(pod, claimedOf(claimed))
+    await finish(pod, claimedOf(claimed))
+    await boardA.completeTask(claimed.boardTaskId, 'result after the outage')
+    await assertClaimsBackedByRows(scope, pod, [boardA], { expectSlots: 0 })
+    accountScenario(pod)
   } finally {
     await pod?.close()
     await shutdownBoards()
@@ -756,11 +1106,21 @@ try {
   await scenario('s2-responsive', privateWorkAndInteractiveTurn)
   await scenario('s3-recovery', recoveryAcrossReopen)
   await scenario('s4-outage', boardOutageIsolation)
+  await scenario('s5-contention', contentionAndUncertainty)
+  await scenario('s6-read-then-down', outageBetweenReadAndClaim)
 } finally {
   await shutdownBoards().catch(() => {})
   if (!keep) await Promise.all(scratch.map((dir) => rm(dir, { recursive: true, force: true })))
 }
 
+metrics.boardGrants = totals.grants
+metrics.boardClaimAttempts = totals.claimAttempts
+metrics.boardReleases = totals.releases
+// One arithmetic for the whole run, across every scenario, reopen and reconnected Board: a grant is either a
+// ledger claim or a release, and a claim nobody could name is reported rather than silently missing.
+check('run', 'every Board grant across the run is a ledger claim or a release (no partial counters)',
+  metrics.boardGrants === metrics.ledgerClaims + metrics.boardReleases,
+  `grants=${metrics.boardGrants} attempts=${metrics.boardClaimAttempts} ledgerClaims=${metrics.ledgerClaims} releases=${metrics.boardReleases} uncertaintyReported=${metrics.uncertainGrants}`)
 const failed = results.filter((result) => !result.ok)
 if (asJson) {
   console.log(JSON.stringify({ passed: results.length - failed.length, failed: failed.length, metrics, results }, null, 2))
@@ -769,6 +1129,6 @@ if (asJson) {
     console.log(`${result.ok ? 'PASS' : 'FAIL'}  ${result.scope.padEnd(13)} ${result.name}${result.detail ? `\n      ${result.detail}` : ''}`)
   }
   console.log(`\n${results.length - failed.length} passed, ${failed.length} failed`)
-  console.log(`metrics: steps=${metrics.steps} claims=${metrics.claims} maxRunning=${metrics.maxObservedRunning} releases=${metrics.releases} interactive=${metrics.interactiveTurnMs}ms privateFile=${metrics.privateFileMs}ms outageStep=${metrics.outageStepMs}ms${keep ? ' (temporary directories kept)' : ''}`)
+  console.log(`metrics: steps=${metrics.steps} boardGrants=${metrics.boardGrants} boardClaimAttempts=${metrics.boardClaimAttempts} ledgerClaims=${metrics.ledgerClaims} uncertainGrants=${metrics.uncertainGrants} boardReleases=${metrics.boardReleases} abandonedLeads=${metrics.abandonedLeads} maxRunning=${metrics.maxObservedRunning} branchesReserved=${metrics.branchesReserved} interactive=${metrics.interactiveTurnMs}ms privateFile=${metrics.privateFileMs}ms outageStep=${metrics.outageStepMs}ms${keep ? ' (temporary directories kept)' : ''}`)
 }
 if (failed.length > 0) process.exitCode = 1

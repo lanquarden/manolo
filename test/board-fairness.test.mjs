@@ -4,16 +4,18 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import {
+  attemptKey,
   createFairRotator,
   executionKey,
-  localTaskKey,
+  obligationKey,
   openFairnessLedger,
 } from '../pilots/board/board-fairness.mjs'
 
 // The #99 two-Board fairness policy, proved without a Board, without Pi and without a clock: capacity comes
 // before any Board read, the worker's own queue comes before a shared Board, the rotation serves both Boards,
-// and a Board claim never outlives the slot it was taken for. Every interleaving is decided by the scripted
-// fakes below, so each case is the same on every run.
+// a Board claim never outlives the slot it was taken for, an attempt is cancelled in the ledger *before* its
+// lead is handed back, and an unresolved claim is reported instead of executed or released. Every interleaving
+// is decided by the scripted fakes below, so each case is the same on every run.
 
 const A = 'pilot-board-a'
 const B = 'pilot-board-b'
@@ -28,6 +30,9 @@ function fakeBoard(boardId, script = []) {
     eligible: [],
     claimRefused: false,
     claimsWithoutEpoch: false,
+    claimThrows: false,
+    onClaim: null,
+    tasks: new Map(),
     async readEligible() {
       board.reads += 1
       const step = script.shift()
@@ -38,29 +43,49 @@ function fakeBoard(boardId, script = []) {
     },
     async claimTask(boardTaskId) {
       board.claims += 1
+      board.onClaim?.(boardTaskId)
+      if (board.claimThrows) {
+        // A claimed request whose reply was lost: the Board committed, the caller never learns the token.
+        if (board.claimThrows === 'after-commit') {
+          board.claimed.push(boardTaskId)
+          board.tasks.set(boardTaskId, { id: boardTaskId, state: 'claimed', epoch: board.claimed.length })
+        }
+        throw new Error('claim reply lost')
+      }
       if (board.claimRefused) return { ok: false, status: 409 }
       const claim = board.claimsWithoutEpoch ? {} : { epoch: board.claimed.length + 1, token: `token-${board.claimed.length + 1}` }
       board.claimed.push(boardTaskId)
+      board.tasks.set(boardTaskId, { id: boardTaskId, state: 'claimed', epoch: claim.epoch })
       return { ok: true, status: 200, claim }
     },
     async releaseTask(boardTaskId, claim) {
       board.releases += 1
-      return { ok: claim?.token !== undefined, status: 200 }
+      board.trace?.push('release')
+      const ok = claim?.token !== undefined
+      if (ok) board.tasks.set(boardTaskId, { id: boardTaskId, state: 'ready', epoch: 0 })
+      return { ok, status: ok ? 200 : 0 }
+    },
+    async readTask(boardTaskId) {
+      board.reads += 1
+      return board.tasks.get(boardTaskId)
     },
   }
   return board
 }
 
-function fakeWorker({ free = 2, queued = [], fileId } = {}) {
+function fakeWorker({ free = 2, queued = [], ids = 0 } = {}) {
   const worker = {
     free,
     limit: free,
     used: 0,
+    ids,
     rows: new Map(),
+    runnable: [],
     claimed: [],
-    filed: [],
-    files: 0,
+    cancelled: [],
+    trace: [],
     claimRefuses: false,
+    claimTarget: null,
     capacity() {
       return { free: worker.free, used: worker.used, limit: worker.limit }
     },
@@ -68,24 +93,46 @@ function fakeWorker({ free = 2, queued = [], fileId } = {}) {
       return queued[0]
     },
     claim() {
-      if (worker.claimRefuses || worker.free <= 0) return undefined
-      const next = queued.shift() ?? worker.filed.shift()
-      if (next === undefined) return undefined
+      if (worker.claimRefuses || worker.free <= 0) {
+        worker.trace.push('claim-refused')
+        return undefined
+      }
+      const index = worker.claimTarget === null
+        ? worker.runnable.findIndex((row) => row.status === 'queued')
+        : worker.runnable.findIndex((row) => row.id === worker.claimTarget)
+      if (index === -1) {
+        worker.trace.push('claim-refused')
+        return undefined
+      }
+      const row = worker.runnable.splice(index, 1)[0]
+      row.status = 'running'
       worker.free -= 1
       worker.used += 1
-      worker.claimed.push(next.id)
-      return { id: next.id, execution_id: next.executionId ?? `exec-${next.id}` }
+      worker.claimed.push(row.id)
+      worker.trace.push('claim')
+      return { id: row.id, execution_id: `exec-${row.id}` }
     },
     file({ key }) {
-      worker.files += 1
+      worker.trace.push('file')
       const existing = worker.rows.get(key)
       if (existing) return existing
-      const row = { id: fileId ?? `local-${worker.rows.size + 1}`, key }
+      const row = { id: `local-${(worker.ids += 1)}`, key, status: 'queued' }
       worker.rows.set(key, row)
-      worker.filed.push(row)
+      worker.runnable.push(row)
       return row
     },
+    async abandon(taskId) {
+      worker.trace.push('cancel')
+      const row = worker.runnable.find((candidate) => candidate.id === taskId)
+      if (row === undefined) return { ok: false }
+      if (row.status !== 'queued') return { ok: false }
+      row.status = 'cancelled'
+      worker.cancelled.push(taskId)
+      worker.runnable = worker.runnable.filter((candidate) => candidate !== row)
+      return { ok: true, status: 'cancelled' }
+    },
   }
+  for (const entry of queued) worker.runnable.push({ id: entry.id, key: entry.key, status: 'queued' })
   return worker
 }
 
@@ -100,47 +147,46 @@ async function withLedger(body) {
   }
 }
 
-test('a qualified key names its Board, so the same task id on two Boards is never one obligation', () => {
+test('the three keys qualify by Board, attempt and claim epoch, and refuse an ambiguous value', () => {
   const shared = { boardTaskId: '7' }
-  assert.notEqual(localTaskKey({ boardId: A, ...shared }), localTaskKey({ boardId: B, ...shared }))
-  assert.notEqual(executionKey({ boardId: A, ...shared, claimEpoch: 1 }), executionKey({ boardId: B, ...shared, claimEpoch: 1 }))
-  // A released claim comes back as a new epoch of the same obligation: the execution identity moves, the local one does not.
-  assert.equal(localTaskKey({ boardId: A, ...shared }), localTaskKey({ boardId: A, ...shared }))
-  assert.notEqual(executionKey({ boardId: A, ...shared, claimEpoch: 1 }), executionKey({ boardId: A, ...shared, claimEpoch: 2 }))
-  assert.match(localTaskKey({ boardId: A, ...shared }), /^board-task:pilot-board-a:7$/)
+  assert.notEqual(obligationKey({ boardId: A, ...shared }), obligationKey({ boardId: B, ...shared }))
+  assert.match(obligationKey({ boardId: A, ...shared }), /^board-task:pilot-board-a:7$/)
+  assert.match(attemptKey({ boardId: A, ...shared, attempt: 2 }), /^board-attempt:pilot-board-a:7:2$/)
   assert.match(executionKey({ boardId: A, ...shared, claimEpoch: 3 }), /^board-exec:pilot-board-a:7:3$/)
-  // A value that would make the key ambiguous, or an epoch that is not a claim, is refused rather than encoded.
+  assert.notEqual(attemptKey({ boardId: A, ...shared, attempt: 1 }), attemptKey({ boardId: A, ...shared, attempt: 2 }))
   for (const bad of [{ boardId: 'a:b', boardTaskId: '7' }, { boardId: '', boardTaskId: '7' }, { boardId: A, boardTaskId: ' 7' }, { boardId: A, boardTaskId: 7 }]) {
-    assert.throws(() => localTaskKey(bad), TypeError)
+    assert.throws(() => obligationKey(bad), TypeError)
+  }
+  for (const badAttempt of [0, -1, 1.5, '1', Number.NaN]) {
+    assert.throws(() => attemptKey({ boardId: A, boardTaskId: '7', attempt: badAttempt }), TypeError)
   }
   for (const badEpoch of [0, -1, 1.5, '1', Number.NaN]) {
     assert.throws(() => executionKey({ boardId: A, boardTaskId: '7', claimEpoch: badEpoch }), TypeError)
   }
 })
 
-test('a full worker admits nothing and reads no Board at all', async () => {
+test('a full worker admits nothing, reads no Board and files no local Task', async () => {
   await withLedger(async (ledger) => {
     const boardA = fakeBoard(A, [['1']])
     const boardB = fakeBoard(B, [['1']])
+    // Capacity is every live reservation: here a branch reservation has taken the last slot, so no Task may run.
     const worker = fakeWorker({ free: 0 })
     const rotator = createFairRotator({ boards: [boardA, boardB], worker, ledger })
     const outcome = await rotator.step()
     assert.equal(outcome.status, 'capacity')
     assert.equal(outcome.boardReads, 0)
     assert.equal(outcome.boardClaims, 0)
-    // The invariant, stated as the counters a Board would have seen: no idle claim while capacity is full,
-    // even though both Boards have eligible work waiting.
+    assert.deepEqual(outcome.turns, [])
     assert.equal(boardA.reads, 0)
     assert.equal(boardA.claims, 0)
     assert.equal(boardB.reads, 0)
     assert.equal(boardB.claims, 0)
-    assert.equal(worker.files, 0)
-    assert.equal(worker.claimed.length, 0)
-    assert.deepEqual(outcome.turns, [])
+    assert.equal(worker.trace.length, 0, 'nothing was filed, claimed or cancelled')
+    assert.deepEqual(ledger.filings(), [])
   })
 })
 
-test('sustained load advances both Boards in a strict rotation, one claim per step', async () => {
+test('sustained load advances both Boards in a strict rotation, one claim and one attempt per step', async () => {
   await withLedger(async (ledger) => {
     const boardA = fakeBoard(A, [])
     const boardB = fakeBoard(B, [])
@@ -151,7 +197,7 @@ test('sustained load advances both Boards in a strict rotation, one claim per st
 
     const served = []
     for (let step = 0; step < 8; step += 1) {
-      // A claimed obligation is finished between steps, so the slot count is the only limit, not the queue.
+      // Each admitted obligation is finished between steps, so the slot count is not what stops the next one.
       worker.free = 3
       worker.used = 0
       const outcome = await rotator.step()
@@ -159,11 +205,15 @@ test('sustained load advances both Boards in a strict rotation, one claim per st
       assert.equal(outcome.source, 'board')
       assert.equal(outcome.boardClaims, 1, 'one claim per step, never a batch of idle claims')
       served.push(outcome.boardId)
-      assert.equal(ledger.filed(outcome.qualifiedKey === undefined ? '' : localTaskKey({ boardId: outcome.boardId, boardTaskId: outcome.boardTaskId })).local_task_id, outcome.localTaskId)
+      const filing = ledger.filing(outcome.obligation)
+      assert.equal(filing.state, 'admitted')
+      assert.equal(filing.local_task_id, outcome.localTaskId)
+      assert.equal(filing.claimed_epoch, outcome.epoch)
+      assert.equal(filing.local_key, attemptKey({ boardId: outcome.boardId, boardTaskId: outcome.boardTaskId, attempt: 1 }))
     }
-    // Strict alternation: neither Board waits behind the other for a turn, and every obligation is served once.
     assert.deepEqual(served, [A, B, A, B, A, B, A, B])
-    assert.equal(new Set(worker.rows.keys()).size, 8, 'eight obligations, eight distinct local keys')
+    assert.equal(worker.rows.size, 8, 'eight obligations, eight distinct attempt keys')
+    assert.deepEqual(worker.cancelled, [], 'nothing was abandoned on the happy path')
     assert.equal(boardA.claimed.length, 4)
     assert.equal(boardB.claimed.length, 4)
     assert.equal(ledger.board(A).claims, 4)
@@ -185,13 +235,10 @@ test('one Board with nothing eligible does not cost the other its turn, and an o
     assert.deepEqual(first.turns.map((turn) => turn.outcome), ['empty', 'eligible'])
     assert.equal(boardA.claims, 0)
 
-    // Now A is unreachable and B has the next obligation: the step still serves B, and A's outage is recorded
-    // rather than thrown at the caller.
     const outageA = fakeBoard(A, ['outage'])
     const boardB2 = fakeBoard(B, [])
     boardB2.eligible = ['10']
-    const worker2 = fakeWorker({ free: 2 })
-    const rotator2 = createFairRotator({ boards: [outageA, boardB2], worker: worker2, ledger })
+    const rotator2 = createFairRotator({ boards: [outageA, boardB2], worker: fakeWorker({ free: 2 }), ledger })
     const second = await rotator2.step()
     assert.equal(second.status, 'claimed')
     assert.equal(second.boardId, B)
@@ -199,22 +246,18 @@ test('one Board with nothing eligible does not cost the other its turn, and an o
     assert.equal(ledger.board(A).outages, 1)
     assert.equal(outageA.claims, 0)
 
-    // Both Boards unreachable is reported as an outage, not as "nothing to do".
     const deadA = fakeBoard(A, ['outage'])
     const deadB = fakeBoard(B, ['outage'])
-    const rotator3 = createFairRotator({ boards: [deadA, deadB], worker: fakeWorker({ free: 2 }), ledger })
-    const third = await rotator3.step()
+    const third = await createFairRotator({ boards: [deadA, deadB], worker: fakeWorker({ free: 2 }), ledger }).step()
     assert.equal(third.status, 'outage')
     assert.equal(third.boardClaims, 0)
   })
 })
 
-test('the worker-served local queue comes before a shared Board, so private work is not starved by rotation', async () => {
+test('the worker-served local queue comes before a shared Board, and an abandoned attempt is never dispatched', async () => {
   await withLedger(async (ledger) => {
     const boardA = fakeBoard(A, [['1']])
-    // A private Task is already queued on the worker while the Board also has eligible work.
-    const worker = fakeWorker({ free: 2, queued: [{ id: 'local-private', executionId: 'exec-private', key: 'private-obligation' }], fileId: 'unused' })
-    worker.rows.set('private-obligation', { id: 'local-private', key: 'private-obligation' })
+    const worker = fakeWorker({ free: 2, queued: [{ id: 'local-private', executionId: 'exec-private' }] })
     const rotator = createFairRotator({ boards: [boardA], worker, ledger })
     const outcome = await rotator.step()
     assert.equal(outcome.status, 'claimed')
@@ -223,9 +266,65 @@ test('the worker-served local queue comes before a shared Board, so private work
     assert.equal(outcome.boardReads, 0, 'the Board is not even read while local work is queued')
     assert.equal(boardA.claims, 0)
   })
+
+  // An attempt the ledger already cancelled is never served as local work and never dispatched, even though the
+  // obligation is claimable again on the Board.
+  await withLedger(async (ledger) => {
+    const obligation = obligationKey({ boardId: A, boardTaskId: '5' })
+    ledger.beginAttempt({ obligation, boardId: A, boardTaskId: '5' })
+    ledger.recordAttemptTask({ obligation, localTaskId: 'local-stale' })
+    ledger.abandonAttempt(obligation)
+    const worker = fakeWorker({ free: 2 })
+    worker.runnable.push({ id: 'local-stale', key: attemptKey({ boardId: A, boardTaskId: '5', attempt: 1 }), status: 'cancelled' })
+    const board = fakeBoard(A, [])
+    board.eligible = ['5']
+    const rotator = createFairRotator({ boards: [board], worker, ledger })
+    const next = await rotator.step()
+    assert.equal(next.status, 'claimed')
+    assert.equal(next.source, 'board', 'the cancelled row is not served as local work')
+    assert.notEqual(next.localTaskId, 'local-stale')
+    assert.equal(worker.claimed.includes('local-stale'), false, 'the cancelled row is never dispatched')
+    assert.equal(next.attempt, 2, 'a re-offered obligation is a new attempt')
+  })
+
+  // A cancellation that did not take stops admission: the row may still be claimable, so nothing is read, claimed or
+  // dispatched until it is really terminal. This is the "safely stop and reconcile" half of the release rule.
+  await withLedger(async (ledger) => {
+    const obligation = obligationKey({ boardId: A, boardTaskId: '6' })
+    ledger.beginAttempt({ obligation, boardId: A, boardTaskId: '6' })
+    ledger.recordAttemptTask({ obligation, localTaskId: 'local-unstoppable' })
+    ledger.abandonAttempt(obligation)
+    ledger.noteAbandonPending({ obligation, boardId: A, boardTaskId: '6', localTaskId: 'local-unstoppable' })
+    const worker = fakeWorker({ free: 2 })
+    const stuck = { id: 'local-unstoppable', key: 'stuck', status: 'queued' }
+    worker.runnable.push(stuck)
+    worker.abandon = async () => ({ ok: false })
+    const board = fakeBoard(A, [])
+    board.eligible = ['6', '7']
+    const rotator = createFairRotator({ boards: [board], worker, ledger })
+    const blocked = await rotator.step()
+    assert.equal(blocked.status, 'blocked')
+    assert.deepEqual(blocked.pending, [obligation])
+    assert.equal(blocked.boardReads, 0, 'a worker holding an uncancellable row reads no Board')
+    assert.equal(blocked.boardClaims, 0)
+    assert.equal(board.reads, 0)
+
+    // The reconciliation retries the cancellation; once it takes, admission resumes from the rotation.
+    worker.abandon = async (taskId) => {
+      stuck.status = 'cancelled'
+      worker.runnable = worker.runnable.filter((row) => row.id !== taskId)
+      return { ok: true }
+    }
+    const reconciled = await rotator.reconcile()
+    assert.deepEqual(reconciled.abandonPending, [])
+    const resumed = await rotator.step()
+    assert.equal(resumed.status, 'claimed')
+    assert.equal(resumed.boardId, A)
+    assert.deepEqual(worker.claimed, [resumed.localTaskId])
+  })
 })
 
-test('a local capacity refusal after the Board claim hands the lead back exactly once', async () => {
+test('a local capacity refusal cancels the attempt before releasing the lead, so no stale row stays claimable', async () => {
   await withLedger(async (ledger) => {
     const boardA = fakeBoard(A, [['1']])
     const worker = fakeWorker({ free: 1 })
@@ -233,86 +332,144 @@ test('a local capacity refusal after the Board claim hands the lead back exactly
     // The Board grants the claim, then the local ledger refuses the slot (another handle took it first).
     worker.claimRefuses = true
     const outcome = await rotator.step()
-    assert.equal(outcome.status, 'capacity')
+    assert.equal(outcome.status, 'released')
+    assert.equal(outcome.reason, 'local-capacity')
     assert.equal(outcome.boardClaims, 1)
-    assert.deepEqual(outcome.released, { boardId: A, boardTaskId: '1', ok: true })
+    assert.equal(outcome.boardReleases, 1)
+    assert.equal(outcome.released, true)
+    assert.deepEqual(outcome.cancelled, { ok: true, status: 'cancelled' })
+    // The order is the fix: the Task is terminal before the lead goes back.
+    assert.deepEqual(worker.trace, ['file', 'claim-refused', 'cancel'])
     assert.equal(boardA.claims, 1)
-    assert.equal(boardA.releases, 1, 'one claim, one release - no idle Board claim is left behind')
-    const localKey = localTaskKey({ boardId: A, boardTaskId: '1' })
-    assert.equal(worker.rows.size, 1, 'the local row is filed and stays queued for the next step, not duplicated')
-    assert.equal(ledger.filed(localKey).local_key, localKey)
-    assert.equal(ledger.released(localKey), true, 'a handed-back lead is marked, so the row is not runnable locally')
+    assert.equal(boardA.releases, 1)
+    assert.equal(worker.cancelled.length, 1)
+    assert.equal(ledger.filing(outcome.obligation).state, 'abandoned')
     assert.equal(ledger.board(A).releases, 1)
-    assert.equal(worker.claimed.length, 0)
 
-    // The released obligation is offered to the Board again - and the same Board task at a new epoch files the
-    // same local key, so one obligation is one Task however many leads it took.
+    // A bare `store.claim()` after the release can never return the abandoned row: the fake worker's queue is empty
+    // of it, which is what a terminal Task means in the real ledger.
     worker.claimRefuses = false
+    assert.equal(worker.claim(), undefined)
+    assert.equal(worker.claimed.length, 0, 'no stale dispatch, whatever the Board grants later')
+
+    // The same obligation comes back as a new epoch and a new local Task attempt, not a replay of the cancelled one.
+    worker.free = 1
     boardA.eligible = ['1']
     const retry = await rotator.step()
     assert.equal(retry.status, 'claimed')
     assert.equal(retry.source, 'board')
     assert.equal(retry.epoch, 2)
+    assert.equal(retry.attempt, 2)
     assert.equal(retry.qualifiedKey, executionKey({ boardId: A, boardTaskId: '1', claimEpoch: 2 }))
-    assert.equal(worker.rows.size, 1, 'the retry reuses the one local Task')
-    assert.equal(ledger.released(localKey), false, 'the new lead makes the obligation runnable again')
+    assert.equal(worker.rows.size, 2, 'a second attempt is a second local Task, never the cancelled one')
+    assert.notEqual(retry.localTaskId, outcome.localTaskId)
+    assert.equal(ledger.filing(outcome.obligation).claimed_epoch, 2)
   })
 })
 
-test('a queued row that wins the slot displaces the Board claim instead of idling on it', async () => {
+test('a queued row that wins the slot cancels this attempt and reports the displaced Task instead of idling', async () => {
   await withLedger(async (ledger) => {
     const boardA = fakeBoard(A, [['1']])
     const worker = fakeWorker({ free: 2 })
     const rotator = createFairRotator({ boards: [boardA], worker, ledger })
-    // Between the capacity check and the local claim, another local obligation becomes claimable.
-    const queued = { id: 'local-other', key: 'other' }
-    const originalFile = worker.file
-    worker.file = (args) => {
-      const row = originalFile(args)
-      worker.filed.unshift(queued)
-      return row
-    }
+    // Between the capacity check and the local claim, another local obligation becomes claimable and takes the slot.
+    const other = { id: 'local-other', key: 'other', status: 'queued' }
+    worker.runnable.push(other)
+    worker.claimTarget = 'local-other'
     const outcome = await rotator.step()
     assert.equal(outcome.status, 'claimed')
     assert.equal(outcome.source, 'displaced')
     assert.equal(outcome.localTaskId, 'local-other')
-    assert.equal(boardA.releases, 1, 'the Board claim is released because it has no execution on this worker')
+    assert.notEqual(outcome.displacedTaskId, 'local-other')
+    assert.deepEqual(worker.cancelled, [outcome.displacedTaskId], 'this attempt is cancelled, the running Task is not')
+    assert.equal(boardA.releases, 1, 'the lead is handed back because it has no execution on this worker')
     assert.equal(boardA.claims, 1)
-    assert.equal(ledger.released(localTaskKey({ boardId: A, boardTaskId: '1' })), true)
+    assert.equal(ledger.filing(outcome.obligation).state, 'abandoned')
   })
 })
 
-test('an obligation already filed is not claimed again, and an unreadable claim is released', async () => {
+test('an attempt that started in another handle is not adopted: the lead is released without a local Task', async () => {
   await withLedger(async (ledger) => {
-    const boardA = fakeBoard(A, [['7']])
-    const boardB = fakeBoard(B, [['7']])
-    const worker = fakeWorker({ free: 2, fileId: 'local-seven' })
-    const rotator = createFairRotator({ boards: [boardA, boardB], worker, ledger })
-    assert.equal((await rotator.step()).boardId, A)
-    assert.equal(worker.rows.size, 1)
-    // Each step finishes its obligation first, so the slot count is not what stops the next one.
-    worker.free = 2
-    assert.equal((await rotator.step()).boardId, B)
-    assert.equal(worker.rows.size, 2)
-    // Both are known now: a third step has nothing new to claim on either Board.
-    worker.free = 2
-    const idle = await rotator.step()
-    assert.equal(idle.status, 'idle')
-    assert.equal(boardA.claims, 1)
-    assert.equal(boardB.claims, 1)
-
-    // A Board that answers a claim without a readable epoch is refused and released, never adopted.
-    const oddBoard = fakeBoard(A, [['8']])
-    oddBoard.claimsWithoutEpoch = true
-    const rotator2 = createFairRotator({ boards: [oddBoard], worker: fakeWorker({ free: 2 }), ledger })
-    const refused = await rotator2.step()
-    assert.equal(refused.status, 'idle')
-    assert.deepEqual(refused.turns.map((turn) => turn.outcome), ['claim-unreadable'])
-    assert.equal(oddBoard.releases, 1)
+    const boardA = fakeBoard(A, [['1']])
+    const worker = fakeWorker({ free: 2 })
+    const rotator = createFairRotator({ boards: [boardA], worker, ledger })
+    boardA.onClaim = () => {
+      // A competing handle starts the attempt for this obligation between our eligibility read and our write.
+      ledger.beginAttempt({ obligation: obligationKey({ boardId: A, boardTaskId: '1' }), boardId: A, boardTaskId: '1' })
+      ledger.recordAttemptTask({ obligation: obligationKey({ boardId: A, boardTaskId: '1' }), localTaskId: 'local-other-handle' })
+    }
+    const outcome = await rotator.step()
+    assert.equal(outcome.status, 'released')
+    assert.equal(outcome.reason, 'attempt-in-flight')
+    assert.equal(boardA.releases, 1)
+    assert.equal(worker.rows.size, 0, 'no second local Task for one attempt')
+    assert.equal(ledger.filing(outcome.obligation).local_task_id, 'local-other-handle')
   })
 })
 
-test('the cursor and the counters survive a reopen, so a restart resumes the rotation', async () => {
+test('a claim whose reply was lost is reported, executed nowhere, released nowhere, and reconciled by reading', async () => {
+  await withLedger(async (ledger) => {
+    // 1. The request never reached the Board: the read afterwards says the task is still ready.
+    const boardA = fakeBoard(A, [])
+    boardA.eligible = ['1']
+    boardA.claimThrows = true
+    const worker = fakeWorker({ free: 2 })
+    const rotator = createFairRotator({ boards: [boardA], worker, ledger })
+    const uncertain = await rotator.step()
+    assert.equal(uncertain.status, 'claim-uncertain')
+    assert.equal(worker.trace.length, 0, 'no filing, no claim, no cancellation')
+    assert.deepEqual(worker.rows.size, 0)
+    assert.equal(boardA.releases, 0, 'an unnameable claim is not released')
+    assert.equal(ledger.uncertainAll().length, 1)
+    assert.equal(ledger.board(A).uncertain, 1)
+
+    boardA.claimThrows = false
+    boardA.tasks.set('1', { id: '1', state: 'ready', epoch: 0 })
+    const reconciled = await rotator.reconcile()
+    assert.deepEqual(reconciled.reconciled.map((entry) => entry.observed), ['ready'])
+    assert.equal(ledger.uncertainAll().length, 0)
+    assert.equal(ledger.abandonedLeads().length, 0)
+    // The task was never claimed, so the next step claims it exactly once, as attempt 1.
+    const claimed = await rotator.step()
+    assert.equal(claimed.status, 'claimed')
+    assert.equal(claimed.attempt, 1)
+    assert.equal(boardA.claims, 2, 'one thrown claim and one real one, and only the real one filed a Task')
+  })
+
+  await withLedger(async (ledger) => {
+    // 2. The request *did* commit and the reply was lost: the Board holds a lead this pod cannot name.
+    const boardA = fakeBoard(A, [])
+    boardA.eligible = ['1']
+    boardA.claimThrows = 'after-commit'
+    const worker = fakeWorker({ free: 2 })
+    const rotator = createFairRotator({ boards: [boardA], worker, ledger })
+    const uncertain = await rotator.step()
+    assert.equal(uncertain.status, 'claim-uncertain')
+    assert.equal(boardA.releases, 0)
+    assert.equal(worker.rows.size, 0, 'a claim we cannot name never becomes a local execution')
+    assert.equal(worker.claimed.length, 0)
+
+    const reconciled = await rotator.reconcile()
+    assert.deepEqual(reconciled.reconciled.map((entry) => entry.observed), ['claimed'])
+    assert.equal(ledger.uncertainAll().length, 0)
+    const leads = ledger.abandonedLeads()
+    assert.equal(leads.length, 1)
+    assert.equal(leads[0].claim_epoch, 1)
+    assert.equal(leads[0].observed, 'claimed')
+    assert.equal(boardA.releases, 0, 'reconciliation reports the lead; it does not pretend to release it')
+
+    // An unreadable Board leaves the entry in place: an unanswered read is not evidence that nothing was claimed.
+    boardA.readTask = async () => {
+      throw new Error('unreachable')
+    }
+    ledger.noteUncertain({ obligation: obligationKey({ boardId: A, boardTaskId: '2' }), boardId: A, boardTaskId: '2' })
+    const unread = await rotator.reconcile()
+    assert.deepEqual(unread.reconciled.map((entry) => entry.observed), ['unreadable'])
+    assert.equal(ledger.uncertainAll().length, 1, 'an unanswered read leaves the claim unresolved')
+  })
+})
+
+test('the cursor, the counters, the attempts, the unresolved claim and the abandoned lead survive a reopen', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'manolo-board-fairness-reopen-'))
   const file = join(dir, 'fairness.sqlite')
   try {
@@ -324,6 +481,7 @@ test('the cursor and the counters survive a reopen, so a restart resumes the rot
     const worker = fakeWorker({ free: 2 })
     const rotator = createFairRotator({ boards: [boardA, boardB], worker, ledger: first })
     assert.equal((await rotator.step()).boardId, A)
+    first.noteUncertain({ obligation: obligationKey({ boardId: B, boardTaskId: '9' }), boardId: B, boardTaskId: '9' })
     const before = first.snapshot([A, B])
     first.close()
 
@@ -333,13 +491,13 @@ test('the cursor and the counters survive a reopen, so a restart resumes the rot
       assert.deepEqual(after, before)
       assert.equal(after.cursor, 1, 'B is next, as it was before the restart')
       assert.equal(after.filings.length, 1)
-      // A new handle on the same Board task knows it is already filed; the rotation starts at B and claims B's.
+      assert.equal(after.uncertain.length, 1)
+      // A is not claimed a second time for the same obligation; the rotation starts at B.
       const worker2 = fakeWorker({ free: 2 })
-      for (const filing of after.filings) worker2.rows.set(filing.local_key, { id: filing.local_task_id, key: filing.local_key })
       const rotator2 = createFairRotator({ boards: [boardA, boardB], worker: worker2, ledger: reopened })
       const resumed = await rotator2.step()
       assert.equal(resumed.boardId, B)
-      assert.equal(reopened.board(A).claims, 1, 'A is not claimed a second time for the same obligation')
+      assert.equal(reopened.board(A).claims, 1)
       assert.equal(reopened.board(B).claims, 1)
     } finally {
       reopened.close()
@@ -352,8 +510,9 @@ test('the cursor and the counters survive a reopen, so a restart resumes the rot
 test('the rotator refuses a shape it cannot reason about', () => {
   assert.throws(() => createFairRotator({ boards: [], worker: fakeWorker(), ledger: {} }), TypeError)
   assert.throws(() => createFairRotator({ boards: [fakeBoard(A), fakeBoard(A)], worker: fakeWorker(), ledger: {} }), TypeError)
-  assert.throws(() => createFairRotator({ boards: [{ boardId: 'a:b', readEligible() {}, claimTask() {}, releaseTask() {} }], worker: fakeWorker(), ledger: {} }), TypeError)
+  assert.throws(() => createFairRotator({ boards: [{ boardId: 'a:b', readEligible() {}, claimTask() {}, releaseTask() {}, readTask() {} }], worker: fakeWorker(), ledger: {} }), TypeError)
+  assert.throws(() => createFairRotator({ boards: [{ boardId: A, readEligible() {}, claimTask() {}, releaseTask() {} }], worker: fakeWorker(), ledger: {} }), TypeError)
   assert.throws(() => createFairRotator({ boards: [fakeBoard(A)], worker: {}, ledger: {} }), TypeError)
-  assert.throws(() => createFairRotator({ boards: [fakeBoard(A)], worker: fakeWorker(), ledger: {} }), TypeError)
+  assert.throws(() => createFairRotator({ boards: [fakeBoard(A)], worker: { capacity() {}, queuedHead() {}, claim() {}, file() {} }, ledger: {} }), TypeError)
   assert.throws(() => createFairRotator({ boards: [fakeBoard(A)], worker: fakeWorker(), ledger: {} }), TypeError)
 })
