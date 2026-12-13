@@ -25,12 +25,16 @@ npm run assignment     # #98 metadata on a real Board: 86 checks, ~1 s, pilot in
 npm run conformance    # both upstream kit runs, ~8 s
 npm run recovery       # opt-in #100 slice: 79 checks, ~2 s, no root install needed
 npm run filing         # opt-in #100 slice: 89 checks, ~2 s, no root install needed
+npm run admission      # opt-in #100 slice C: 72 checks, ~33 s (real 30 s lease expiry + Pi Durable)
 ```
 
 `npm run pilot -- --json` prints one JSON summary; `--keep` leaves the temporary Board directories
 for inspection. `npm run conformance -- --report-dir /tmp/board-reports` writes the two kit reports.
 `npm run recovery [-- --json] [-- --keep]` runs the lost-completion-acknowledgement slice described
-below; `npm run filing [-- --json] [-- --keep]` runs the filing-to-linking slice. Both are opt-in and
+below; `npm run filing [-- --json] [-- --keep]` runs the filing-to-linking slice; `npm run admission
+[-- --json] [-- --keep]` runs the claim-to-admission, live Pi fencing, and delivery/outage slice
+(imports root `src/task-store.mjs`, `src/task-update.mjs`, and `@earendil-works/pi-durable`, so root
+dependencies must be installed). All are opt-in and
 neither `npm run check` nor the pilot run invokes them. All commands exit
 non-zero on any failure. Two installs are required for the pilot: the pilot has its own lockfile, and
 the private-work check opens the real Task ledger from the root `src/` (with `markdown-it` from the
@@ -371,6 +375,48 @@ is a crash: it is repaired by reading the key first. `linked` and `conflict` are
 - **The receipt file is disposable pilot state.** A file written by an earlier revision must be
   recreated rather than migrated.
 
+## Claim → admission, live Pi fencing, and delivery reconciliation (#100, third slice)
+
+`npm run admission` is an opt-in fault-injection run for the remaining #100 boundaries in the isolated
+pilot: **claim → admission reconciliation**, **live Pi fencing through stale Board lease & ownership
+change**, and **delivery receipt reconciliation / Board outage exposure**. It drives the real pinned
+`@vercel/board` `0.75.0` over loopback HTTP, the real `openTaskStore` (`src/task-store.mjs`, with
+#99 `maxRunningTasks`), and real `@earendil-works/pi-durable` (`Harness`, `openNodeSqliteStorage`,
+`fauxProvider`). No shared dispatch is enabled, and `src/`, `web/`, and Helm charts are untouched.
+
+| Fact | Value |
+| --- | --- |
+| Helper | `admission-receipts.mjs`: durable SQLite admission & delivery receipts, `reconcileClaimAdmission()`, `reconcileLostClaim()`, `reconcileDelivery()`, `reconcileBoardOutage()` |
+| Receipt store | Its own temporary SQLite file (`receipts.sqlite`) — never the Board's `local.db`, never `tasks.sqlite`, never `pi.sqlite` |
+| Runner | `admission-recovery.mjs`, over loopback `startBoard`, real `openTaskStore`, and real `Harness` |
+| Deterministic Pi key | `requestId = pilot-admit:<sha256(['board-admission-request', 1, boardId, boardTaskId, claimEpoch]).slice(0, 32)>` |
+| Invoked by | Nothing automatic. `npm run admission` only; not `npm run check`, not `npm run pilot` |
+| Side effects | Temporary directories and run-only loopback tokens only. No shared dispatch enabled, no worker runtime edits |
+
+### Fault-injection matrix and verified guarantees
+
+| Boundary | Fault / condition injected | Verified guarantee |
+| --- | --- | --- |
+| Boundary 1 | Crash after Board `POST /tasks/:id/claim`, before local `store.claim()` + `beginAdmission()` | Cold recovery binds receipt, claims once locally, admits once to Pi (`1` Task, `1` Pi input, `1` model run) |
+| Boundary 1 | Crash after local `store.claim()` + `beginAdmission()`, before Pi `conversation.admit()` | Cold recovery preserves original `executionId`, admits once under deterministic `requestId`, records admission |
+| Boundary 1 | Crash after Pi `conversation.admit()`, before `store.recordAdmission()` | Cold recovery reads existing Pi submission via deterministic `requestId`, settles ledger and receipt to the exact same `submissionId` with zero second runs (`reconciled-from-pi`) |
+| Boundary 1 | Crash after `store.recordAdmission()`, before settling receipt | Cold recovery repairs receipt from ledger proof (`reconciled-from-ledger`) with zero new Pi calls; replays are no-ops |
+| Boundary 1 | Local `#99` `maxRunningTasks=1` saturated while holding a Board claim | Board claim never bypasses `#99`: defers as `deferred-capacity` with `0` orphan Pi submissions (`waiting.reason === 'capacity'`), and admits once the local slot frees |
+| Boundary 2 | Real `30 s` Board lease expiry while worker 1 (`ada`, `epoch 1`) holds a live Pi `hold` tool submission | Board emits `task.expired` and grants `epoch 2` to worker 2 (`grace`), while worker 1's Pi submission remains live (`placed`) — proving lease expiry alone never proves Pi stopped |
+| Boundary 2 | Stale `epoch 1` completion/settlement after lease loss | Fenced at both boundaries: local `submissionFence` rejects `acceptFinish`/`settle` (`409`), and Board rejects `POST /complete` with `409 claim_lost` while leaving `epoch 2` intact |
+| Boundary 2 | Worker 2 (`grace`, `epoch 2`) attempts to resume worker 1's parked local session | Refused explicitly (`worker-ownership-mismatch`); no cross-worker session hijack, worker 2 admits its own independent `epoch 2` execution |
+| Boundary 2 | Reconnecting worker 1 reconciles and aborts stale `epoch 1` submission | Worker 1's local Task cancels and Pi submission aborts cleanly (`superseded`); worker 2's `epoch 2` Board claim and execution remain completely untouched and complete on the Board |
+| Boundary 2 | Concurrent finish vs cancel race (both orders locally + `Promise.all` on real Board) | Exactly one winner settles (`done` or `cancelled`/`completed`); conflicting write is rejected `409` |
+| Boundary 3 | Reading Board Inbox / message alone vs lost acknowledgement after Pi `manolo.task-update` admission | Board Inbox read alone is refused (`board-inbox-not-delivery-proof`); lost ack stays unresolved in `task_conversation_receipts`, then cold replay repairs from Pi submission proof (`updateEntries=1`, zero duplicates) |
+| Boundary 3 | Board `503` and real unreachable Board during renewal/completion | Verified local outcome and `task_conversation_receipts` stay preserved without replaying completed side effects; receipt enters `unresolved` with explicit safe `operatorChoices` instead of silent infinite retries, and recovers cleanly once Board restarts |
+| Security | Claim tokens and untrusted thrown error strings | Zero claim tokens or untrusted error messages reach the receipt SQLite file, WAL, attempts, or returned notes; closed reason & operator-choice vocabularies enforced |
+
+### Explicit non-claims (Slice C)
+
+- **Still an isolated pilot.** No worker runtime (`src/worker.mjs`, `src/task-loop.mjs`, `src/task-tools.mjs`), web UI (`web/`), or Helm chart was modified, and no shared dispatch is enabled.
+- **Not a multi-process lock.** Like the earlier pilot slices, `liveReservations` coordinates concurrent reconcilers in one process; a cold restart repairs interrupted `admitting` / `delivering` rows by reading Pi and the local ledger first.
+- **Not real LLM or production cluster traffic.** Model responses come from `fauxProvider`, and Board/Pod storage uses temporary loopback SQLite files removed after the run unless `--keep` is set.
+
 ## Assignment metadata on a shared task (#98, isolated)
 
 `npm run assignment` publishes a versioned assignment block on a real Board task and reads it back.
@@ -545,6 +591,8 @@ backend or a new protocol.
 | `recovery.mjs` | The opt-in lost-completion-acknowledgement fault-injection run, with `--json` and `--keep` |
 | `filing-receipts.mjs` | The #100 filing slice's narrow helper: durable filing receipts, the qualified native key, `reconcileFiling()` |
 | `filing-recovery.mjs` | The opt-in filing-to-linking fault-injection run, including a real separate-process crash, with `--json` and `--keep` |
+| `admission-receipts.mjs` | The #100 Slice C helper: claim-to-admission receipts, deterministic Pi `requestId`, live fencing, worker-ownership enforcement, delivery & outage receipts |
+| `admission-recovery.mjs` | The opt-in Slice C fault-injection run across Boundaries 1–3, with `--json` and `--keep` |
 | `assignment-metadata.mjs` | The #98 report: the closed v1 block and label, the fixture pin and the catalog/identity verification, and the trusted-versus-reported display |
 | `assignment.mjs` | The 86-check #98 run: real Board publishes, filters, denials, forgeries, two-worker refusals and the no-admission scan, with `--json` and `--keep` |
 | `test/board-completion-receipts.test.mjs` | The helper's deterministic guard cases: one write under competing settlements, two handles on one file, and the post-write checks. Part of `npm run check` |
