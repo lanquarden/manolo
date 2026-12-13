@@ -242,7 +242,7 @@ function planSafeTaskContextCut(view) {
   let droppedTokens = 0;
   for (let index = 0; index < entries.length; index += 1) {
     const entry = entries[index];
-    if (index > start && entry.id > (view.head?.id ?? 0) &&
+    if (index > start && entry.id > (view.head?.head ?? 0) &&
         (entry.kind === 'pi.assistant' || (entry.kind === 'pi.user' && pendingCalls.size === 0)) &&
         droppedTokens > 0) {
       candidates.push({ index, id: entry.id, droppedTokens });
@@ -2211,11 +2211,28 @@ export function installTasks(registry, {
     }
   }
 
+  function applyRecoveryState(record, recovery) {
+    if (!recovery) return;
+    if (recovery.kind === 'unexpected_stop') {
+      record.unexpectedStops = recovery.count;
+      record.lastFailureClass = 'unexpected_stop';
+      delete record.refusalStreak;
+    } else if (recovery.kind === 'context_overflow') {
+      record.contextRecoveries = recovery.count;
+      record.lastFailureClass = 'context_overflow';
+      delete record.refusalStreak;
+    } else if (recovery.kind === 'provider_refusal') {
+      record.refusalStreak = { signature: recovery.signature, count: recovery.count };
+      record.lastFailureClass = 'provider_refusal';
+    }
+  }
+
   // Admit one bounded recovery turn inside the existing bound conversation. When `cutPlan` is supplied (1st
-  // context_overflow), commits the durable `ContextCutEntry` head marker before admitting so older turns are shed
-  // while system instructions and the Task's goal remain intact.
+  // context_overflow of the active hold epoch), commits the durable `ContextCutEntry` head marker once admission opens
+  // so older turns are shed while system instructions and the Task's goal remain intact. Durable counters only advance
+  // inside the admitting commit itself — never inside a deferred `pendingRecovery` park.
   async function admitBoundedRecovery({
-    taskId, executionId, expectedSubmissionId, content, cutPlan, updateExecution, latestEntryId,
+    taskId, executionId, expectedSubmissionId, content, cutPlan, recovery, latestEntryId,
   }) {
     const before = await harness.snapshot(TaskExecution, taskId, context);
     if (!isLiveOwner(before, executionId, expectedSubmissionId) || before.finishAccepted || !before.conversationId) {
@@ -2224,39 +2241,56 @@ export function installTasks(registry, {
     const conversation = await harness.conversation(before.conversationId, context);
     if (!conversation) return undefined;
 
-    // Apply the safe context cut once before opening admission if requested for this recovery.
-    if (cutPlan?.head !== undefined) {
+    const parkPending = async () => {
       await harness.commit(async tx => {
         const record = await tx.doc(TaskExecution, taskId, null);
-        if (!isLiveOwner(record, executionId, expectedSubmissionId) || record.finishAccepted) return false;
-        if ((record.contextRecoveries ?? 0) >= MAX_CONTEXT_RECOVERIES) return false;
-        const head = await tx.latestHeadMarker(before.conversationId);
-        if (head?.id === cutPlan.head || head?.data?.taskRecovery === true) return false;
-        await tx.appendEntry(ContextCutEntry, before.conversationId, {
-          head: cutPlan.head,
-          model: cutPlan.carrier,
-          data: { cut: true, taskRecovery: true, head: cutPlan.head, before: cutPlan.before, estimate: cutPlan.after },
-        });
-        await tx.appendEntry(ContextCutBaseline, before.conversationId, { model: [] });
-        return true;
-      }, context);
-    }
+        if (!isLiveOwner(record, executionId, expectedSubmissionId) || record.finishAccepted) return;
+        record.pendingRecovery = {
+          content,
+          ...(recovery !== undefined && { recovery }),
+          ...(cutPlan?.head !== undefined && { cutPlan }),
+          ...(latestEntryId !== undefined && { baselineEntryId: latestEntryId }),
+        };
+      }, context).catch(() => {});
+    };
 
     const authorised = store.beginAdmission({ taskId, executionId, now: now() });
     if (!authorised.allowed) {
       if (authorised.reason === 'capacity') {
-        // Capacity was lowered mid-run: park recovery intent on TaskExecution and withdraw submission so dueIntents
-        // resumes it once a #99 slot opens.
-        await harness.commit(async tx => {
-          const record = await tx.doc(TaskExecution, taskId, null);
-          if (!isLiveOwner(record, executionId, expectedSubmissionId) || record.finishAccepted) return;
-          record.pendingRecovery = { content, ...(latestEntryId !== undefined && { baselineEntryId: latestEntryId }) };
-          if (typeof updateExecution === 'function') updateExecution(record);
-        }, context).catch(() => {});
+        // Capacity was lowered mid-run: park recovery spec (without mutating counters) and withdraw submission so
+        // dueIntents resumes it once a #99 slot opens.
+        await parkPending();
         store.reclaimResubmit({ taskId, executionId, expectedSubmissionId, now: now() });
         return { outcome: 'deferred' };
       }
       return undefined;
+    }
+
+    // Apply the safe context cut once admission is authorized and before admitting the trimmed recovery prompt.
+    if (cutPlan?.head !== undefined) {
+      try {
+        await harness.commit(async tx => {
+          const record = await tx.doc(TaskExecution, taskId, null);
+          if (!isLiveOwner(record, executionId, expectedSubmissionId) || record.finishAccepted) return false;
+          if ((record.contextRecoveries ?? 0) >= MAX_CONTEXT_RECOVERIES) return false;
+          const holdEpoch = Number(record.holdEpoch ?? 0);
+          const head = await tx.latestHeadMarker(before.conversationId);
+          if (head?.head === cutPlan.head || (head?.data?.taskRecovery === true && Number(head?.data?.holdEpoch ?? 0) === holdEpoch)) {
+            return false;
+          }
+          await tx.appendEntry(ContextCutEntry, before.conversationId, {
+            head: cutPlan.head,
+            model: cutPlan.carrier,
+            data: { cut: true, taskRecovery: true, holdEpoch, head: cutPlan.head, before: cutPlan.before, estimate: cutPlan.after },
+          });
+          await tx.appendEntry(ContextCutBaseline, before.conversationId, { model: [] });
+          return true;
+        }, context);
+      } catch {
+        await parkPending();
+        store.reclaimResubmit({ taskId, executionId, expectedSubmissionId: undefined, now: now() });
+        return { outcome: 'deferred' };
+      }
     }
 
     const nextSeq = (before.recoverySeq ?? 0) + 1;
@@ -2282,18 +2316,30 @@ export function installTasks(registry, {
         execution.state = 'running';
         if (latestEntryId !== undefined) execution.recoveryBaselineEntryId = latestEntryId;
         delete execution.pendingRecovery;
-        if (typeof updateExecution === 'function') updateExecution(execution);
+        applyRecoveryState(execution, recovery);
         Object.assign(run, { taskId, executionId, state: 'running' });
         delete run.yielded;
         delete run.itemId;
         return { submissionId: id };
       }, context);
-    } catch (error) {
+    } catch {
       releaseSteers(taskId, requestId);
-      throw error;
+      if (store.admissionTarget({ taskId, executionId }).allowed) {
+        await parkPending();
+        store.reclaimResubmit({ taskId, executionId, expectedSubmissionId: undefined, now: now() });
+        return { outcome: 'deferred' };
+      }
+      return undefined;
     }
     if (!placed) {
       releaseSteers(taskId, requestId);
+      const after = await harness.snapshot(TaskExecution, taskId, context).catch(() => undefined);
+      if (after && isLiveOwner(after, executionId, expectedSubmissionId) && !after.finishAccepted &&
+          store.admissionTarget({ taskId, executionId }).allowed) {
+        await parkPending();
+        store.reclaimResubmit({ taskId, executionId, expectedSubmissionId: undefined, now: now() });
+        return { outcome: 'deferred' };
+      }
       return undefined;
     }
     store.recordAdmission({ taskId, executionId, submissionId: placed.submissionId, now: now() });
@@ -2301,12 +2347,13 @@ export function installTasks(registry, {
     return { outcome: 'admitted', submissionId: placed.submissionId };
   }
 
-  // Resume an explicitly released held Task (`hold_epoch` > `record.holdEpoch` or `record.state === 'held'`),
+  // Resume an explicitly released held Task (`hold_epoch` > `record.holdEpoch`),
   // resetting the bounded recovery counters for the new attempt while preserving conversation history and receipts.
   async function resumeHeldExecution(task, executionId, existing) {
     const taskId = task.id;
     const holdEpoch = Number(task.hold_epoch ?? 0);
-    if (!existing?.conversationId) return undefined;
+    if (!existing?.conversationId || existing.executionId !== executionId) return undefined;
+    if (holdEpoch <= Number(existing.holdEpoch ?? 0)) return 'refused';
     const conversation = await harness.conversation(existing.conversationId, context);
     if (!conversation) return 'retry';
     const authorised = store.beginAdmission({ taskId, executionId, now: now() });
@@ -2322,8 +2369,11 @@ export function installTasks(registry, {
       placed = await harness.commit(async tx => {
         const record = await tx.doc(TaskExecution, taskId, null);
         if (record.executionId !== executionId || record.state === 'cancelled') return { refused: 'task_cancelled' };
-        if (Number(record.holdEpoch ?? 0) >= holdEpoch && record.state === 'running' && record.submissionId) {
-          return { submissionId: record.submissionId };
+        if (Number(record.holdEpoch ?? 0) >= holdEpoch) {
+          if (holdEpoch > 0 && Number(record.holdEpoch ?? 0) === holdEpoch && record.state === 'running' && record.submissionId) {
+            return { submissionId: record.submissionId };
+          }
+          return { refused: 'not_held_release' };
         }
         const run = await tx.doc(TaskRun, existing.conversationId, null);
         if (run.yielded !== undefined) return { refused: 'not_current' };
@@ -2675,11 +2725,7 @@ export function installTasks(registry, {
               const { latestEntryId } = await progressSince(execution.conversationId, execution.recoveryBaselineEntryId);
               const next = await admitBoundedRecovery({
                 taskId, executionId, expectedSubmissionId: current, content: UNEXPECTED_STOP_TEXT, latestEntryId,
-                updateExecution(record) {
-                  record.unexpectedStops = stopCount;
-                  record.lastFailureClass = 'unexpected_stop';
-                  delete record.refusalStreak;
-                },
+                recovery: { kind: 'unexpected_stop', count: stopCount },
               }).catch(() => undefined);
               if (next?.outcome === 'admitted') {
                 watch(taskId, executionId, next.submissionId);
@@ -2712,11 +2758,7 @@ export function installTasks(registry, {
                 taskId, executionId, expectedSubmissionId: current,
                 content: `${goalPrefix}${OVERFLOW_RECOVERY_TEXT}`,
                 cutPlan, latestEntryId,
-                updateExecution(record) {
-                  record.contextRecoveries = used + 1;
-                  record.lastFailureClass = 'context_overflow';
-                  delete record.refusalStreak;
-                },
+                recovery: { kind: 'context_overflow', count: used + 1 },
               }).catch(() => undefined);
               if (next?.outcome === 'admitted') {
                 watch(taskId, executionId, next.submissionId);
@@ -2742,10 +2784,7 @@ export function installTasks(registry, {
             if (count <= MAX_REFUSAL_RETRIES) {
               const next = await admitBoundedRecovery({
                 taskId, executionId, expectedSubmissionId: current, content: REFUSAL_RETRY_TEXT, latestEntryId,
-                updateExecution(record) {
-                  record.refusalStreak = { signature, count };
-                  record.lastFailureClass = 'provider_refusal';
-                },
+                recovery: { kind: 'provider_refusal', signature, count },
               }).catch(() => undefined);
               if (next?.outcome === 'admitted') {
                 watch(taskId, executionId, next.submissionId);
@@ -3543,19 +3582,41 @@ export function installTasks(registry, {
         store.block({ taskId, executionId, reason: continued.message ?? 'The Task execution is blocked; restore its workspace.', withdraw: true, now: now() });
         return { outcome: 'blocked' };
       }
-      if (current?.state === 'held' || (current?.executionId === executionId && Number(target.task.hold_epoch ?? 0) > Number(current.holdEpoch ?? 0))) {
+      if (current?.executionId === executionId && Number(target.task.hold_epoch ?? 0) > Number(current.holdEpoch ?? 0)) {
         const outcome = await resumeHeldExecution(target.task, executionId, current);
         if (outcome) return { outcome };
+      }
+      if (current?.state === 'held') {
+        if (current.hold && current.submissionId) {
+          try {
+            const held = store.hold({
+              taskId, executionId, submissionId: current.submissionId,
+              code: current.hold.code, reason: current.hold.reason,
+              failureClass: current.hold.failureClass, attempts: current.hold.attempts,
+              key: idempotency('hold', taskId, executionId, current.submissionId, current.hold.code), now: now(),
+            });
+            if (held) return { outcome: 'held' };
+          } catch {
+            // Do not silently resume a held Task when hold_epoch did not advance.
+          }
+        }
+        store.deferIntent({ taskId, executionId, ms: START_BACKOFF_MS, now: now() });
+        return { outcome: 'refused' };
       }
       if (current?.pendingRecovery !== undefined && current.conversationId) {
         const next = await admitBoundedRecovery({
           taskId, executionId, expectedSubmissionId: current.submissionId,
           content: current.pendingRecovery.content,
+          recovery: current.pendingRecovery.recovery,
+          cutPlan: current.pendingRecovery.cutPlan,
           latestEntryId: current.pendingRecovery.baselineEntryId,
         }).catch(() => undefined);
         if (next?.outcome === 'admitted') {
           watch(taskId, executionId, next.submissionId);
           return { outcome: 'admitted' };
+        }
+        if (next?.outcome !== 'deferred') {
+          store.deferIntent({ taskId, executionId, ms: START_BACKOFF_MS, now: now() });
         }
         return { outcome: 'retry' };
       }

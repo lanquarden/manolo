@@ -20,9 +20,12 @@ import { RELAY_ENV, workerEnv } from '../fixtures/admission.mjs';
 
 const durable = name => import(pathToFileURL(join(import.meta.dirname, `../node_modules/@earendil-works/pi-durable/dist/${name}`)));
 const { BACKGROUND_CONTEXT: context } = await import(pathToFileURL(join(import.meta.dirname, '../node_modules/@earendil-works/chord/dist/context/index.js')));
-const { Harness, createRegistry } = await durable('index.js');
+const { Harness, createRegistry, defineDocFamily } = await durable('index.js');
 const { MemoryStorage } = await durable('storage/memory.js');
 const { openNodeSqliteStorage } = await durable('storage/sqlite/node.js');
+const executionDoc = defineDocFamily({
+  kind: 'manolo.task-execution', scope: 'session', version: 1, family: true, initial: () => ({}), checkpointWhen: () => true,
+});
 
 const workerPath = fileURLToPath(new URL('../src/worker.mjs', import.meta.url));
 const relayPath = fileURLToPath(new URL('../src/relay.mjs', import.meta.url));
@@ -233,6 +236,8 @@ test('1a. context_overflow triggers 1 safe context cut preserving system instruc
   // Verify the recovery request (callIndex === 3) trimmed older history via ContextCutEntry while preserving system
   // instructions and the original Task goal.
   const recoveryReq = pod.requests[3];
+  assert.ok(recoveryReq.messages.length < pod.requests[2].messages.length, 'context cut must reduce message count');
+  assert.equal(JSON.stringify(recoveryReq.messages).includes('turn 1 heavy work'), false, 'older round must be shed by cut');
   const systemText = [
     recoveryReq.systemPrompt ?? '',
     JSON.stringify(recoveryReq.messages.filter(m => m.role === 'system')),
@@ -822,4 +827,171 @@ test('9. restart preserves refusal streak & hold state without extra retries and
     return r?.status === 'done' ? r : undefined;
   }, 'final cycle completes');
   assert.equal(finished.outcome, 'Done after restart cycles');
+});
+
+test('10. context_overflow in epoch 1 after releaseHold commits a second ContextCutEntry cleanly', async t => {
+  let inEpoch1 = false;
+  const pod = await openPod(t, {
+    handler({ ctx }) {
+      if (hasToolCall(ctx, 'finish')) return fauxAssistantMessage('Done');
+      if (!inEpoch1) {
+        if (!hasToolCall(ctx, 'report_progress')) {
+          return fauxAssistantMessage(fauxToolCall('report_progress', { note: 'epoch0-heavy '.repeat(25) }), { stopReason: 'toolUse' });
+        }
+        return errorReply('400 prompt is too long: 240000 tokens > 128000 maximum');
+      }
+      // Epoch 1 after releaseHold: check overflow recovery prompt first (because ContextCutEntry #2 drops earlier turns!)
+      const lastUser = ctx.messages.findLast(m => m.role === 'user');
+      if (lastUser && JSON.stringify(lastUser).includes('exceeded the model context window')) {
+        return fauxAssistantMessage(fauxToolCall('finish', { summary: 'Epoch 1 cut and recovered' }), { stopReason: 'toolUse' });
+      }
+      // Before overflow in epoch 1: log two heavy turns so planSafeTaskContextCut has prior turns to trim.
+      const epoch1Notes = ctx.messages.filter(
+        m => m.role === 'assistant' && JSON.stringify(m).includes('epoch1-heavy-'),
+      ).length;
+      if (epoch1Notes === 0) {
+        return fauxAssistantMessage(fauxToolCall('report_progress', { note: 'epoch1-heavy-one '.repeat(25) }), { stopReason: 'toolUse' });
+      }
+      if (epoch1Notes === 1) {
+        return fauxAssistantMessage(fauxToolCall('report_progress', { note: 'epoch1-heavy-two '.repeat(25) }), { stopReason: 'toolUse' });
+      }
+      return errorReply('400 prompt is too long: 250000 tokens > 128000 maximum');
+    },
+  });
+
+  const task = seedTask(pod.store, { title: 'Multi-epoch overflow', input: 'EPOCH_GOAL_MARKER', now: pod.now() });
+  await until(() => pod.store.get('scope', task.id)?.hold, 'epoch 0 hits context_overflow_hold');
+
+  const ledgerRow0 = pod.store.task(task.id);
+  const conv0 = await pod.harness.conversation(Number(ledgerRow0.task_session_id), context);
+  const page0 = await conv0.entries({ order: 'descending' }, 50, undefined, context);
+  const cuts0 = page0.items.filter(entry => entry.kind === 'pi.system' && entry.data?.taskRecovery === true);
+  assert.equal(cuts0.length, 1);
+  assert.equal(cuts0[0].data.holdEpoch, 0);
+
+  // Release hold -> epoch 1 hits context_overflow after heavy turns -> MUST commit a second ContextCutEntry for epoch 1!
+  inEpoch1 = true;
+  pod.store.releaseHold({ taskId: task.id, scope: 'scope', now: pod.now() });
+  const done = await until(() => {
+    const r = pod.store.get('scope', task.id);
+    return r?.status === 'done' ? r : undefined;
+  }, 'epoch 1 recovers from context overflow and finishes');
+  assert.equal(done.outcome, 'Epoch 1 cut and recovered');
+
+  const page1 = await conv0.entries({ order: 'descending' }, 100, undefined, context);
+  const cuts1 = page1.items
+    .filter(entry => entry.kind === 'pi.system' && entry.data?.taskRecovery === true)
+    .sort((a, b) => a.id - b.id);
+  assert.equal(cuts1.length, 2, 'epoch 1 must commit its own ContextCutEntry instead of being blocked by epoch 0');
+  assert.deepEqual(cuts1.map(c => c.data.holdEpoch), [0, 1]);
+  assert.ok(cuts1[1].head > cuts1[0].head, 'epoch 1 cut head must advance past epoch 0 cut head');
+});
+
+test('11. dispatch refuses resuming a held Task when hold_epoch has not advanced, and deferred pendingRecovery never burns counters or hot-loops', async t => {
+  // Part A: hold_epoch guard prevents silent resume from a held TaskExecution doc
+  const pod = await openPod(t, {
+    handler() {
+      return errorReply('Provider returned error: blocked by our safety system');
+    },
+  });
+  const task = seedTask(pod.store, { title: 'Hold epoch guard', input: 'GUARD_CASE', now: pod.now() });
+  await until(() => pod.store.get('scope', task.id)?.hold, 'task enters repeated_refusal_hold');
+  await pod.loop.stop();
+
+  const requestsBefore = pod.requests.length;
+  // Simulate the exact crash window from Defect 1: TaskExecution.state === 'held' (no store.hold receipt yet),
+  // hold_epoch === 0, and ledger has admission_pending = 1 / admitted_submission_id = NULL.
+  pod.store.db.prepare(`UPDATE task_ledger SET status='running', hold_code=NULL, hold_reason=NULL, hold_at=NULL,
+    hold_failure_class=NULL, hold_attempts=NULL, admission_pending=1, admitted_submission_id=NULL WHERE id=?`)
+    .run(task.id);
+  pod.store.db.prepare(`DELETE FROM task_operations WHERE task_id=? AND kind='hold'`).run(task.id);
+  const rowBefore = pod.store.task(task.id);
+  const outcome = await pod.tasks.dispatch(rowBefore);
+  assert.equal(outcome.outcome, 'refused', 'dispatch must refuse rather than silently resuming hold_epoch === 0');
+  assert.equal(pod.requests.length, requestsBefore, 'zero model turns may run when hold_epoch has not advanced');
+  const rowAfter = pod.store.task(task.id);
+  assert.ok(rowAfter.next_at > 0, 'refused held dispatch sets deferred next_at instead of hot-looping at 0');
+
+  // Part B: deferred pendingRecovery under #99 capacity does not increment bounded counters until admitted,
+  // and dispatch sets deferIntent (next_at > 0) rather than hot-looping if pendingRecovery cannot admit yet.
+  let unblockDeferRefusal;
+  const deferGate = new Promise(resolve => { unblockDeferRefusal = resolve; });
+  let unblockOccupant;
+  const occupantBlocked = new Promise(resolve => { unblockOccupant = resolve; });
+  t.after(() => { unblockDeferRefusal?.(); unblockOccupant?.(); });
+  const podCap = await openPod(t, {
+    capacity: { maxRunningTasks: 1 },
+    handler({ ctx }) {
+      const body = JSON.stringify(ctx.messages);
+      if (hasToolCall(ctx, 'finish')) return fauxAssistantMessage('Done');
+      if (body.includes('OCCUPANT_TASK')) {
+        return occupantBlocked.then(() => fauxAssistantMessage(fauxToolCall('finish', { summary: 'Occupant done' }), { stopReason: 'toolUse' }));
+      }
+      if (body.includes('DEFER_COUNTER_TASK')) {
+        if (ctx.messages.filter(m => m.role === 'user').length === 1) {
+          return deferGate.then(() => errorReply('Provider returned error: blocked by our safety system'));
+        }
+        return fauxAssistantMessage(fauxToolCall('finish', { summary: 'Recovered after defer' }), { stopReason: 'toolUse' });
+      }
+      return fauxAssistantMessage(fauxToolCall('finish', { summary: 'ok' }), { stopReason: 'toolUse' });
+    },
+  });
+  await podCap.loop.stop();
+  const tDefer = seedTask(podCap.store, { title: 'Defer task', input: 'DEFER_COUNTER_TASK', now: podCap.now() });
+  const tOcc = seedTask(podCap.store, { title: 'Occupant', input: 'OCCUPANT_TASK', now: podCap.now() + 1 });
+  const c1 = podCap.store.claim(podCap.now());
+  assert.equal(c1.id, tDefer.id);
+  await podCap.tasks.dispatch(c1);
+  await until(async () => (await podCap.harness.snapshot(executionDoc, tDefer.id, context))?.submissionId, 'tDefer admitted');
+  // Simulate lowered capacity so tOcc acquires the single #99 slot while tDefer is in flight:
+  podCap.store.db.prepare('UPDATE task_ledger SET slot_held=0 WHERE id=?').run(tDefer.id);
+  const c2 = podCap.store.claim(podCap.now());
+  assert.equal(c2.id, tOcc.id);
+  await podCap.tasks.dispatch(c2);
+  unblockDeferRefusal();
+  // Wait for tDefer's watch() to process refusal -> beginAdmission fails on capacity -> parks pendingRecovery WITHOUT incrementing refusalStreak!
+  await until(async () => {
+    const doc = await podCap.harness.snapshot(executionDoc, tDefer.id, context);
+    return doc?.pendingRecovery !== undefined ? doc : undefined;
+  }, 'pendingRecovery parked on capacity deferral');
+  const parkedDoc = await podCap.harness.snapshot(executionDoc, tDefer.id, context);
+  assert.equal(parkedDoc.refusalStreak, undefined, 'refusalStreak must NOT increment while deferred in pendingRecovery');
+  assert.equal(parkedDoc.pendingRecovery.recovery.kind, 'provider_refusal');
+  assert.equal(parkedDoc.pendingRecovery.recovery.count, 1);
+
+  // Also prove dispatch(tDefer) defers next_at (> 0) instead of hot-looping when admitBoundedRecovery returns undefined:
+  unblockOccupant();
+  await podCap.loop.idle();
+  await until(async () => {
+    const res = await podCap.loop.tick();
+    void res;
+    return podCap.store.get('scope', tOcc.id)?.status === 'done';
+  }, 'occupant finishes and frees slot');
+
+  const savedConvId = parkedDoc.conversationId;
+  await podCap.harness.commit(async tx => {
+    const doc = await tx.doc(executionDoc, tDefer.id, null);
+    delete doc.conversationId;
+  }, context);
+  // Simulate a case where pendingRecovery has no conversation or returns undefined -> dispatch hits deferIntent!
+  await podCap.harness.commit(async tx => {
+    const doc = await tx.doc(executionDoc, tDefer.id, null);
+    doc.conversationId = '99999999';
+  }, context);
+  const retryMismatch = await podCap.tasks.dispatch(podCap.store.task(tDefer.id));
+  assert.equal(retryMismatch.outcome, 'retry');
+  assert.ok(podCap.store.task(tDefer.id).next_at > 0, 'failed pendingRecovery admission must defer next_at instead of hot-looping');
+  await podCap.harness.commit(async tx => {
+    const doc = await tx.doc(executionDoc, tDefer.id, null);
+    doc.conversationId = savedConvId;
+  }, context);
+  // Clear next_at and drive dispatch cleanly once slot is free:
+  podCap.store.db.prepare('UPDATE task_ledger SET next_at=0 WHERE id=?').run(tDefer.id);
+  const res = await podCap.tasks.dispatch(podCap.store.task(tDefer.id));
+  assert.equal(res.outcome, 'admitted');
+  const doneDefer = await until(() => {
+    const r = podCap.store.get('scope', tDefer.id);
+    return r?.status === 'done' ? r : undefined;
+  }, 'defer task recovers and finishes once slot frees');
+  assert.equal(doneDefer.outcome, 'Recovered after defer');
 });
