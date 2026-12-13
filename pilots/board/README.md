@@ -25,7 +25,7 @@ npm run assignment     # #98 metadata on a real Board: 86 checks, ~1 s, pilot in
 npm run conformance    # both upstream kit runs, ~8 s
 npm run recovery       # opt-in #100 slice: 79 checks, ~2 s, no root install needed
 npm run filing         # opt-in #100 slice: 89 checks, ~2 s, no root install needed
-npm run admission      # opt-in #100 slice C: 72 checks, ~33 s (real 30 s lease expiry + Pi Durable)
+npm run admission      # opt-in #100 slice C: 77 checks, ~33 s (real 30 s lease expiry + Pi Durable)
 ```
 
 `npm run pilot -- --json` prints one JSON summary; `--keep` leaves the temporary Board directories

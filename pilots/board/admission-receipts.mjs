@@ -106,6 +106,8 @@ const NOTES = {
   'no-board-reader': () => 'no authoritative Board reader was supplied; nothing was admitted',
   'board-unreachable': () => 'the Board could not be reached; verified local state is preserved and operator choices are exposed',
   'board-503': () => 'the Board answered 503 during renewal or delivery; verified local state is preserved without replaying side effects',
+  'board-claim-lost': ({ epoch }) => `the Board refused epoch ${epoch} with claim_lost; local verified state is preserved and this epoch is superseded`,
+  'board-client-refused': ({ epoch }) => `the Board refused the request for epoch ${epoch}; kept unresolved without claiming completion`,
   'board-empty': () => 'the Board returned no task; nothing was admitted',
   'task-identity-mismatch': () => 'the authoritative Board task id does not match this receipt; nothing was admitted',
   'task-epoch-unreadable': () => 'the authoritative Board task carries no readable claim epoch; nothing was admitted',
@@ -432,8 +434,45 @@ export function openAdmissionReceipts(file) {
       return shared.admission.has(operationId)
     },
 
+    /**
+     * Acquires an exclusive in-process + durable reservation across any non-settled state
+     * (including `admitted`) so fencing/outage checks cannot race with an in-flight admission.
+     */
+    claimFence(operationId, { workerId, actor, now = Date.now() }) {
+      return transaction(() => {
+        const current = getAdm.get(operationId)
+        if (!current) throw new Error('no such admission receipt')
+        if (current.worker_id !== workerId || current.actor !== actor) return { refused: 'worker-ownership-mismatch' }
+        if (ADMISSION_SETTLED.has(current.state)) return { settled: current.state }
+        if (shared.admission.has(operationId)) return false
+        const reserve = randomUUID()
+        const result = db.prepare(`UPDATE admission_operations SET reserve=?, updated_at=?
+          WHERE operation_id=? AND state IN ('prepared','deferred-capacity','admitting','unresolved','admitted')`)
+          .run(reserve, iso(now), operationId)
+        if (result.changes !== 1) return false
+        shared.admission.set(operationId, reserve)
+        ownedAdmission.add(operationId)
+        return reserve
+      })
+    },
+
+    /**
+     * Releases only this handle's matching in-process reservation if an operation exited via an
+     * exception before settling. Durable `admitting` state stays behind for read-first recovery;
+     * non-admitting rows also clear the transient `reserve` column.
+     */
+    releaseAdmissionReservation(operationId, reserve) {
+      if (reserve === undefined || shared.admission.get(operationId) !== reserve) return false
+      shared.admission.delete(operationId)
+      ownedAdmission.delete(operationId)
+      db.prepare(`UPDATE admission_operations SET reserve=NULL WHERE operation_id=? AND reserve=? AND state<>'admitting'`)
+        .run(operationId, reserve)
+      return true
+    },
+
     recordAdmission(operationId, state, {
       reason = state,
+      taskEpoch,
       workerId,
       actor,
       localTaskId = null,
@@ -468,7 +507,8 @@ export function openAdmissionReceipts(file) {
         if (submissionId !== null && current.submission_id !== null && current.submission_id !== String(submissionId)) {
           throw new Error('submissionId mismatch on admission receipt')
         }
-        const note = noteFor(reason, { state, epoch: current.claim_epoch, taskEpoch: current.claim_epoch })
+        const authoritativeEpoch = isEpoch(taskEpoch) ? taskEpoch : current.claim_epoch
+        const note = noteFor(reason, { state, epoch: current.claim_epoch, taskEpoch: authoritativeEpoch })
         updateAdm.run(
           state, reason, note, choicesJson,
           localTaskId === null ? null : String(localTaskId),
@@ -540,6 +580,14 @@ export function openAdmissionReceipts(file) {
 
     inFlightDelivery(deliveryId) {
       return shared.delivery.has(deliveryId)
+    },
+
+    /** Releases only this handle's matching in-process delivery reservation on exception. */
+    releaseDeliveryReservation(deliveryId, reserve) {
+      if (reserve === undefined || shared.delivery.get(deliveryId) !== reserve) return false
+      shared.delivery.delete(deliveryId)
+      ownedDelivery.delete(deliveryId)
+      return true
     },
 
     recordDelivery(deliveryId, state, {
@@ -687,6 +735,7 @@ export async function reconcileClaimAdmission(store, operationId, {
   const settle = (state, reason, extra = {}) => {
     const updated = store.recordAdmission(operationId, state, {
       reason,
+      taskEpoch: extra.taskEpoch,
       workerId,
       actor,
       localTaskId: extra.localTaskId ?? null,
@@ -715,107 +764,127 @@ export async function reconcileClaimAdmission(store, operationId, {
     }
   }
 
-  if (typeof readBoardTask !== 'function') {
-    return settle('unresolved', 'no-board-reader', { operatorChoices: ['inspect-board-state'] })
-  }
-
-  let boardTask
   try {
-    boardTask = await readBoardTask()
-  } catch {
-    return settle('unresolved', 'board-unreachable', {
-      operatorChoices: ['inspect-board-state', 'reconcile-on-recovery', 'abandon-epoch-if-expired'],
-    })
-  }
-  if (!boardTask || typeof boardTask !== 'object') {
-    return settle('unresolved', 'board-empty', { operatorChoices: ['inspect-board-state'] })
-  }
-  if (String(boardTask.id) !== record.board_task_id) {
-    return settle('unresolved', 'task-identity-mismatch', { operatorChoices: ['inspect-board-state'] })
-  }
-  if (!isEpoch(boardTask.epoch)) {
-    return settle('unresolved', 'task-epoch-unreadable', { operatorChoices: ['inspect-board-state'] })
-  }
+    if (typeof readBoardTask !== 'function') {
+      return settle('unresolved', 'no-board-reader', { operatorChoices: ['inspect-board-state'] })
+    }
 
-  const leaseError = validateLeaseMeta(lease, record, boardTask, now)
-  if (leaseError === 'claim-not-held') {
-    return settle('superseded', 'claim-not-held', { taskEpoch: boardTask.epoch })
-  }
-  if (leaseError) {
-    return settle('unresolved', leaseError, {
-      operatorChoices: ['inspect-board-state', 'abandon-epoch-if-expired'],
-    })
-  }
-
-  // Step (b): ensure local Task exists and hold a local execution + #99 capacity slot.
-  let localTask = record.local_task_id ? localStore.task(record.local_task_id) : null
-  if (!localTask) {
-    const ensured = ensureLocalTask({ boardTask, record, now })
-    localTask = localStore.task(ensured.id)
-  }
-  if (!localTask) {
-    return settle('unresolved', 'local-admission-refused', { operatorChoices: ['inspect-board-state'] })
-  }
-  if (localTask.status === 'cancelled') {
-    return settle('aborted', 'local-task-cancelled', { localTaskId: localTask.id })
-  }
-  if (localTask.status === 'done' || localTask.status === 'failed') {
-    return settle('aborted', 'local-task-terminal', { localTaskId: localTask.id })
-  }
-
-  if (localTask.status === 'queued') {
-    const claimed = localStore.claim(now)
-    if (!claimed) {
-      // #99 capacity sovereignty: never bypass maxRunningTasks, bind localTaskId and defer cleanly.
-      return settle('deferred-capacity', 'local-capacity-saturated', {
-        localTaskId: localTask.id,
-        kind: 'capacity-check',
-        outcome: 'deferred-capacity',
+    let boardTask
+    try {
+      boardTask = await readBoardTask()
+    } catch {
+      return settle('unresolved', 'board-unreachable', {
+        operatorChoices: ['inspect-board-state', 'reconcile-on-recovery', 'abandon-epoch-if-expired'],
       })
     }
-    localTask = localStore.task(localTask.id)
-    if (!localTask || localTask.status !== 'running' || !localTask.execution_id) {
-      // Another queued task took the slot; this task is still queued, so capacity for it is saturated.
-      return settle('deferred-capacity', 'local-capacity-saturated', {
-        localTaskId: localTask?.id ?? null,
-        kind: 'capacity-check',
-        outcome: 'deferred-capacity',
+    if (!boardTask || typeof boardTask !== 'object') {
+      return settle('unresolved', 'board-empty', { operatorChoices: ['inspect-board-state'] })
+    }
+    if (String(boardTask.id) !== record.board_task_id) {
+      return settle('unresolved', 'task-identity-mismatch', { operatorChoices: ['inspect-board-state'] })
+    }
+    if (!isEpoch(boardTask.epoch)) {
+      return settle('unresolved', 'task-epoch-unreadable', { operatorChoices: ['inspect-board-state'] })
+    }
+
+    const leaseError = validateLeaseMeta(lease, record, boardTask, now)
+    if (leaseError === 'claim-not-held') {
+      return settle('superseded', 'claim-not-held', { taskEpoch: boardTask.epoch })
+    }
+    if (leaseError) {
+      return settle('unresolved', leaseError, {
+        operatorChoices: ['inspect-board-state', 'abandon-epoch-if-expired'],
       })
     }
-  }
 
-  const executionId = localTask.execution_id
-  store.bindLocalExecution(operationId, {
-    workerId, actor, localTaskId: localTask.id, executionId, now,
-  })
-  if (fault === 'after-local-claim') {
-    throw new Error('fault:crash-after-local-claim')
-  }
+    // Step (b): ensure local Task exists and hold a local execution + #99 capacity slot.
+    let localTask = record.local_task_id ? localStore.task(record.local_task_id) : null
+    if (!localTask) {
+      const ensured = ensureLocalTask({ boardTask, record, now })
+      localTask = localStore.task(ensured.id)
+    }
+    if (!localTask) {
+      return settle('unresolved', 'local-admission-refused', { operatorChoices: ['inspect-board-state'] })
+    }
+    if (localTask.status === 'cancelled') {
+      return settle('aborted', 'local-task-cancelled', { localTaskId: localTask.id })
+    }
+    if (localTask.status === 'done' || localTask.status === 'failed') {
+      return settle('aborted', 'local-task-terminal', { localTaskId: localTask.id })
+    }
 
-  // Crash recovery after step (d): localStore.recordAdmission already persisted the submissionId.
-  if (localTask.admitted_submission_id) {
-    const existingSub = await harness.submission(Number(localTask.admitted_submission_id), context).catch(() => undefined)
-    if (!existingSub) {
-      return settle('unresolved', 'pi-submission-missing', {
+    if (localTask.status === 'queued') {
+      const claimed = localStore.claim(now)
+      if (!claimed) {
+        // #99 capacity sovereignty: never bypass maxRunningTasks, bind localTaskId and defer cleanly.
+        return settle('deferred-capacity', 'local-capacity-saturated', {
+          localTaskId: localTask.id,
+          kind: 'capacity-check',
+          outcome: 'deferred-capacity',
+        })
+      }
+      localTask = localStore.task(localTask.id)
+      if (!localTask || localTask.status !== 'running' || !localTask.execution_id) {
+        // Another queued task took the slot; this task is still queued, so capacity for it is saturated.
+        return settle('deferred-capacity', 'local-capacity-saturated', {
+          localTaskId: localTask?.id ?? null,
+          kind: 'capacity-check',
+          outcome: 'deferred-capacity',
+        })
+      }
+    }
+
+    const executionId = localTask.execution_id
+    store.bindLocalExecution(operationId, {
+      workerId, actor, localTaskId: localTask.id, executionId, now,
+    })
+    if (fault === 'after-local-claim') {
+      throw new Error('fault:crash-after-local-claim')
+    }
+
+    // Crash recovery after step (d): localStore.recordAdmission already persisted the submissionId.
+    if (localTask.admitted_submission_id) {
+      const existingSub = await harness.submission(Number(localTask.admitted_submission_id), context).catch(() => undefined)
+      if (!existingSub) {
+        return settle('unresolved', 'pi-submission-missing', {
+          localTaskId: localTask.id,
+          executionId,
+          operatorChoices: ['verify-pi-submission', 'abort-stale-submission'],
+        })
+      }
+      return settle('admitted', 'reconciled-from-ledger', {
         localTaskId: localTask.id,
         executionId,
-        operatorChoices: ['verify-pi-submission', 'abort-stale-submission'],
+        conversationId: localTask.task_session_id ?? record.conversation_id,
+        submissionId: String(localTask.admitted_submission_id),
+        outcome: 'admitted',
       })
     }
-    return settle('admitted', 'reconciled-from-ledger', {
-      localTaskId: localTask.id,
-      executionId,
-      conversationId: localTask.task_session_id ?? record.conversation_id,
-      submissionId: String(localTask.admitted_submission_id),
-      outcome: 'admitted',
-    })
-  }
 
-  // Open local admission window & check #99 capacity slot atomically.
-  if ((localTask.admission_pending ?? 0) === 0) {
-    const auth = localStore.beginAdmission({ taskId: localTask.id, executionId, now })
-    if (!auth.allowed) {
-      if (auth.reason === 'capacity') {
+    // Open local admission window & check #99 capacity slot atomically.
+    if ((localTask.admission_pending ?? 0) === 0) {
+      const auth = localStore.beginAdmission({ taskId: localTask.id, executionId, now })
+      if (!auth.allowed) {
+        if (auth.reason === 'capacity') {
+          return settle('deferred-capacity', 'local-capacity-saturated', {
+            localTaskId: localTask.id,
+            executionId,
+            kind: 'capacity-check',
+            outcome: 'deferred-capacity',
+          })
+        }
+        if (auth.reason === 'cancelled') {
+          return settle('aborted', 'local-task-cancelled', { localTaskId: localTask.id, executionId })
+        }
+        return settle('unresolved', 'local-admission-refused', {
+          localTaskId: localTask.id,
+          executionId,
+          operatorChoices: ['inspect-board-state'],
+        })
+      }
+    } else {
+      const slot = localStore.acquireSlot({ taskId: localTask.id, executionId, now })
+      if (!slot.held) {
         return settle('deferred-capacity', 'local-capacity-saturated', {
           localTaskId: localTask.id,
           executionId,
@@ -823,119 +892,103 @@ export async function reconcileClaimAdmission(store, operationId, {
           outcome: 'deferred-capacity',
         })
       }
-      if (auth.reason === 'cancelled') {
-        return settle('aborted', 'local-task-cancelled', { localTaskId: localTask.id, executionId })
-      }
-      return settle('unresolved', 'local-admission-refused', {
-        localTaskId: localTask.id,
-        executionId,
-        operatorChoices: ['inspect-board-state'],
-      })
     }
-  } else {
-    const slot = localStore.acquireSlot({ taskId: localTask.id, executionId, now })
-    if (!slot.held) {
-      return settle('deferred-capacity', 'local-capacity-saturated', {
-        localTaskId: localTask.id,
-        executionId,
-        kind: 'capacity-check',
-        outcome: 'deferred-capacity',
-      })
+
+    if (fault === 'after-begin-admission') {
+      throw new Error('fault:crash-after-begin-admission')
     }
-  }
 
-  if (fault === 'after-begin-admission') {
-    throw new Error('fault:crash-after-begin-admission')
-  }
-
-  // Step (c): ensure deterministic conversation binding, then admit under deterministic requestId.
-  const conversationId = await ensureConversation({ localTask, executionId, record })
-  localStore.bindTaskSession({ taskId: localTask.id, executionId, sessionId: String(conversationId), now })
-  store.bindLocalExecution(operationId, {
-    workerId, actor, localTaskId: localTask.id, executionId, conversationId: String(conversationId), now,
-  })
-  if (fault === 'after-bind-session') {
-    throw new Error('fault:crash-after-bind-session')
-  }
-
-  const conversation = await harness.conversation(Number(conversationId), context)
-  if (!conversation) {
-    return settle('unresolved', 'pi-admit-failed', {
-      localTaskId: localTask.id,
-      executionId,
-      conversationId: String(conversationId),
-      operatorChoices: ['reconcile-on-recovery', 'abort-stale-submission'],
+    // Step (c): ensure deterministic conversation binding, then admit under deterministic requestId.
+    const conversationId = await ensureConversation({ localTask, executionId, record })
+    localStore.bindTaskSession({ taskId: localTask.id, executionId, sessionId: String(conversationId), now })
+    store.bindLocalExecution(operationId, {
+      workerId, actor, localTaskId: localTask.id, executionId, conversationId: String(conversationId), now,
     })
-  }
+    if (fault === 'after-bind-session') {
+      throw new Error('fault:crash-after-bind-session')
+    }
 
-  // Check whether Pi already holds a submission for this deterministic requestId (read-first on crash recovery).
-  let priorSubmission = await harness.commit(
-    (tx) => tx.submissionByRequest(Number(conversationId), record.request_id),
-    context,
-  ).catch(() => undefined)
-
-  let submissionId = priorSubmission?.id
-  let newlyAdmitted = 0
-  if (submissionId === undefined) {
-    try {
-      const content = typeof admitPrompt === 'function'
-        ? admitPrompt({ boardTask, localTask, record })
-        : `Execute Board task ${record.board_task_id} at epoch ${record.claim_epoch}`
-      submissionId = await harness.commit(
-        (tx) => conversation.admit(tx, {
-          type: 'input',
-          content,
-          requestId: record.request_id,
-          whenBusy: 'reject',
-        }),
-        context,
-      )
-      newlyAdmitted = 1
-    } catch {
+    const conversation = await harness.conversation(Number(conversationId), context)
+    if (!conversation) {
       return settle('unresolved', 'pi-admit-failed', {
+        localTaskId: localTask.id,
+        executionId,
+        conversationId: String(conversationId),
+        operatorChoices: ['reconcile-on-recovery', 'abort-stale-submission'],
+      })
+    }
+
+    // Check whether Pi already holds a submission for this deterministic requestId (read-first on crash recovery).
+    let priorSubmission = await harness.commit(
+      (tx) => tx.submissionByRequest(Number(conversationId), record.request_id),
+      context,
+    ).catch(() => undefined)
+
+    let submissionId = priorSubmission?.id
+    let newlyAdmitted = 0
+    if (submissionId === undefined) {
+      try {
+        const content = typeof admitPrompt === 'function'
+          ? admitPrompt({ boardTask, localTask, record })
+          : `Execute Board task ${record.board_task_id} at epoch ${record.claim_epoch}`
+        submissionId = await harness.commit(
+          (tx) => conversation.admit(tx, {
+            type: 'input',
+            content,
+            requestId: record.request_id,
+            whenBusy: 'reject',
+          }),
+          context,
+        )
+        newlyAdmitted = 1
+      } catch {
+        return settle('unresolved', 'pi-admit-failed', {
+          localTaskId: localTask.id,
+          executionId,
+          conversationId: String(conversationId),
+          operatorChoices: ['reconcile-on-recovery', 'verify-pi-submission'],
+        })
+      }
+    }
+
+    if (fault === 'after-pi-admit') {
+      throw new Error('fault:crash-after-pi-admit')
+    }
+
+    // Step (d): record Pi submissionId into local Task ledger.
+    const recorded = localStore.recordAdmission({
+      taskId: localTask.id,
+      executionId,
+      submissionId: String(submissionId),
+      clearBlock: true,
+      now,
+    })
+    if (!recorded) {
+      return settle('unresolved', 'ledger-record-failed', {
         localTaskId: localTask.id,
         executionId,
         conversationId: String(conversationId),
         operatorChoices: ['reconcile-on-recovery', 'verify-pi-submission'],
       })
     }
-  }
 
-  if (fault === 'after-pi-admit') {
-    throw new Error('fault:crash-after-pi-admit')
-  }
+    if (fault === 'after-record-admission') {
+      throw new Error('fault:crash-after-record-admission')
+    }
 
-  // Step (d): record Pi submissionId into local Task ledger.
-  const recorded = localStore.recordAdmission({
-    taskId: localTask.id,
-    executionId,
-    submissionId: String(submissionId),
-    clearBlock: true,
-    now,
-  })
-  if (!recorded) {
-    return settle('unresolved', 'ledger-record-failed', {
+    const reason = interrupted || priorSubmission !== undefined ? 'reconciled-from-pi' : 'admitted'
+    return settle('admitted', reason, {
       localTaskId: localTask.id,
       executionId,
       conversationId: String(conversationId),
-      operatorChoices: ['reconcile-on-recovery', 'verify-pi-submission'],
+      submissionId: String(submissionId),
+      admitted: newlyAdmitted,
+      kind: 'admit',
+      outcome: 'admitted',
     })
+  } finally {
+    store.releaseAdmissionReservation(operationId, reserve)
   }
-
-  if (fault === 'after-record-admission') {
-    throw new Error('fault:crash-after-record-admission')
-  }
-
-  const reason = interrupted || priorSubmission !== undefined ? 'reconciled-from-pi' : 'admitted'
-  return settle('admitted', reason, {
-    localTaskId: localTask.id,
-    executionId,
-    conversationId: String(conversationId),
-    submissionId: String(submissionId),
-    admitted: newlyAdmitted,
-    kind: 'admit',
-    outcome: 'admitted',
-  })
 }
 
 /**
@@ -956,79 +1009,110 @@ export async function reconcileLostClaim(store, operationId, {
 } = {}) {
   const record = store.readAdmission(operationId)
   if (!record) throw new Error('no such admission receipt')
-  if (boardId !== record.board_id) return { operationId, state: record.state, reason: 'board-identity-mismatch', aborted: false }
-  if (actor !== record.actor || workerId !== record.worker_id) {
-    return { operationId, state: record.state, reason: 'worker-ownership-mismatch', aborted: false }
-  }
-  if (ADMISSION_SETTLED.has(record.state)) return { operationId, state: record.state, reason: 'settled', aborted: false }
+  const reply = (state, reason, extra = {}) => ({
+    operationId,
+    state,
+    reason,
+    aborted: extra.aborted ?? false,
+    ...(extra.operatorChoices !== undefined ? { operatorChoices: extra.operatorChoices } : {}),
+    note: extra.note ?? noteFor(reason, {
+      state,
+      epoch: record.claim_epoch,
+      taskEpoch: extra.taskEpoch ?? record.claim_epoch,
+    }),
+  })
 
-  let boardTask
+  if (!isIdentifier(boardId, 512)) return reply(record.state, 'board-identity-missing')
+  if (boardId !== record.board_id) return reply(record.state, 'board-identity-mismatch')
+  if (actor !== record.actor || workerId !== record.worker_id) return reply(record.state, 'worker-ownership-mismatch')
+  if (ADMISSION_SETTLED.has(record.state)) return reply(record.state, 'settled')
+  if (record.state === 'admitting' && store.inFlightAdmission(operationId)) {
+    return reply('admitting', 'admission-in-flight')
+  }
+
+  const reserve = store.claimFence(operationId, { workerId, actor, now })
+  if (reserve?.refused === 'worker-ownership-mismatch') return reply(record.state, 'worker-ownership-mismatch')
+  if (reserve?.settled) return reply(reserve.settled, 'settled')
+  if (!reserve) return reply('admitting', 'admission-in-flight')
+
   try {
-    boardTask = await readBoardTask()
-  } catch {
-    return store.recordAdmission(operationId, 'unresolved', {
-      reason: 'board-unreachable',
+    let boardTask
+    try {
+      boardTask = await readBoardTask()
+    } catch {
+      const updated = store.recordAdmission(operationId, 'unresolved', {
+        reason: 'board-unreachable',
+        workerId,
+        actor,
+        operatorChoices: ['inspect-board-state', 'reconcile-on-recovery', 'abort-stale-submission'],
+        now,
+        reserve,
+      })
+      if (updated === false) return reply('admitting', 'admission-in-flight')
+      return reply(updated.state, updated.reason, {
+        operatorChoices: parseChoices(updated.operator_choices),
+        note: updated.note,
+      })
+    }
+    if (!boardTask || String(boardTask.id) !== record.board_task_id || !isEpoch(boardTask.epoch)) {
+      return reply(record.state, 'task-identity-mismatch')
+    }
+
+    const expiredOrForeign = boardTask.epoch !== record.claim_epoch
+      || boardTask.state !== 'claimed'
+      || boardTask.claim?.actor !== record.actor
+      || (instant(boardTask.claim?.until) ?? 0) <= now
+    if (!expiredOrForeign) {
+      return reply(record.state, 'already-admitted')
+    }
+
+    // Cancel local Task if non-terminal, withdraw/abort Pi submission, and discharge local abort debt.
+    let abortedPi = false
+    if (record.local_task_id && localStore) {
+      const localTask = localStore.task(record.local_task_id)
+      if (localTask && !['done', 'failed', 'cancelled'].includes(localTask.status)) {
+        localStore.cancel(scope, localTask.id, now)
+      }
+    }
+    if (harness && record.submission_id) {
+      const sub = await harness.submission(Number(record.submission_id), context).catch(() => undefined)
+      if (sub) {
+        await sub.abort(context).catch(() => {})
+        abortedPi = true
+      }
+    }
+    if (harness && record.conversation_id) {
+      const conv = await harness.conversation(Number(record.conversation_id), context).catch(() => undefined)
+      if (conv) {
+        await conv.abort(context).catch(() => {})
+        abortedPi = true
+      }
+    }
+    if (record.local_task_id && localStore) {
+      const afterCancel = localStore.task(record.local_task_id)
+      if (afterCancel?.status === 'cancelled' && afterCancel.abort_pending === 1) {
+        localStore.dischargeAbort({ taskId: afterCancel.id, reason: 'aborted', now })
+      }
+    }
+
+    const updated = store.recordAdmission(operationId, 'superseded', {
+      reason: 'claim-superseded',
+      taskEpoch: boardTask.epoch,
       workerId,
       actor,
-      operatorChoices: ['inspect-board-state', 'reconcile-on-recovery', 'abort-stale-submission'],
+      kind: 'fence',
+      outcome: 'superseded',
       now,
+      reserve,
     })
-  }
-  if (!boardTask || String(boardTask.id) !== record.board_task_id || !isEpoch(boardTask.epoch)) {
-    return { operationId, state: record.state, reason: 'task-identity-mismatch', aborted: false }
-  }
-
-  const expiredOrForeign = boardTask.epoch !== record.claim_epoch
-    || boardTask.state !== 'claimed'
-    || boardTask.claim?.actor !== record.actor
-    || (instant(boardTask.claim?.until) ?? 0) <= now
-  if (!expiredOrForeign) {
-    return { operationId, state: record.state, reason: 'already-admitted', aborted: false }
-  }
-
-  // Cancel local Task if non-terminal, withdraw/abort Pi submission, and discharge local abort debt.
-  let abortedPi = false
-  if (record.local_task_id && localStore) {
-    const localTask = localStore.task(record.local_task_id)
-    if (localTask && !['done', 'failed', 'cancelled'].includes(localTask.status)) {
-      localStore.cancel(scope, localTask.id, now)
-    }
-  }
-  if (harness && record.submission_id) {
-    const sub = await harness.submission(Number(record.submission_id), context).catch(() => undefined)
-    if (sub) {
-      await sub.abort(context).catch(() => {})
-      abortedPi = true
-    }
-  }
-  if (harness && record.conversation_id) {
-    const conv = await harness.conversation(Number(record.conversation_id), context).catch(() => undefined)
-    if (conv) {
-      await conv.abort(context).catch(() => {})
-      abortedPi = true
-    }
-  }
-  if (record.local_task_id && localStore) {
-    const afterCancel = localStore.task(record.local_task_id)
-    if (afterCancel?.status === 'cancelled' && afterCancel.abort_pending === 1) {
-      localStore.dischargeAbort({ taskId: afterCancel.id, reason: 'aborted', now })
-    }
-  }
-
-  const updated = store.recordAdmission(operationId, 'superseded', {
-    reason: 'claim-superseded',
-    workerId,
-    actor,
-    kind: 'fence',
-    outcome: 'superseded',
-    now,
-  })
-  return {
-    operationId,
-    state: updated.state,
-    reason: updated.reason,
-    aborted: abortedPi,
-    note: noteFor('claim-superseded', { epoch: record.claim_epoch, taskEpoch: boardTask.epoch }),
+    if (updated === false) return reply('admitting', 'admission-in-flight')
+    return reply(updated.state, updated.reason, {
+      aborted: abortedPi,
+      taskEpoch: boardTask.epoch,
+      note: updated.note,
+    })
+  } finally {
+    store.releaseAdmissionReservation(operationId, reserve)
   }
 }
 
@@ -1095,76 +1179,80 @@ export async function reconcileDelivery(store, deliveryId, {
     }
   }
 
-  // Board Inbox visibility is NEVER delivery proof for a Manolo Conversation outcome.
-  if (boardInboxOnly === true) {
-    return settle('unresolved', 'board-inbox-not-delivery-proof', {
-      operatorChoices: ['confirm-delivery-via-pi', 'verify-pi-submission'],
-    })
-  }
+  try {
+    // Board Inbox visibility is NEVER delivery proof for a Manolo Conversation outcome.
+    if (boardInboxOnly === true) {
+      return settle('unresolved', 'board-inbox-not-delivery-proof', {
+        operatorChoices: ['confirm-delivery-via-pi', 'verify-pi-submission'],
+      })
+    }
 
-  // Read Pi's durable submission proof by deterministic requestId (eventId) first.
-  const conversationId = Number(record.conversation_id)
-  let existing = await harness.commit(
-    (tx) => tx.submissionByRequest(conversationId, record.event_id),
-    context,
-  ).catch(() => undefined)
+    // Read Pi's durable submission proof by deterministic requestId (eventId) first.
+    const conversationId = Number(record.conversation_id)
+    let existing = await harness.commit(
+      (tx) => tx.submissionByRequest(conversationId, record.event_id),
+      context,
+    ).catch(() => undefined)
 
-  let submissionId = existing?.id
-  let admitted = 0
-  if (submissionId === undefined) {
-    if (interrupted) {
-      // An interrupted delivery without Pi proof falls back to read-only unresolved unless caller explicitly drives delivery.
+    let submissionId = existing?.id
+    let admitted = 0
+    if (submissionId === undefined) {
+      if (interrupted) {
+        // An interrupted delivery without Pi proof falls back to read-only unresolved unless caller explicitly drives delivery.
+        if (typeof deliverToPi !== 'function') {
+          return settle('unresolved', 'interrupted-delivery', {
+            operatorChoices: ['confirm-delivery-via-pi', 'verify-pi-submission'],
+          })
+        }
+      }
       if (typeof deliverToPi !== 'function') {
-        return settle('unresolved', 'interrupted-delivery', {
+        return settle('unresolved', 'pi-submission-missing', {
+          operatorChoices: ['confirm-delivery-via-pi', 'verify-pi-submission'],
+        })
+      }
+      try {
+        const answer = await deliverToPi(outcomeEvent, record)
+        submissionId = answer?.submissionId
+        admitted = answer?.admitted ?? 1
+      } catch {
+        return settle('unresolved', 'delivery-ack-lost', {
           operatorChoices: ['confirm-delivery-via-pi', 'verify-pi-submission'],
         })
       }
     }
-    if (typeof deliverToPi !== 'function') {
+
+    if (submissionId === undefined || submissionId === null || submissionId === '') {
       return settle('unresolved', 'pi-submission-missing', {
         operatorChoices: ['confirm-delivery-via-pi', 'verify-pi-submission'],
       })
     }
-    try {
-      const answer = await deliverToPi(outcomeEvent, record)
-      submissionId = answer?.submissionId
-      admitted = answer?.admitted ?? 1
-    } catch {
+
+    if (fault === 'lose-delivery-ack') {
+      // Leaves receipt in `delivering` (or moves to `unresolved`) WITHOUT recording task_conversation_receipts.
       return settle('unresolved', 'delivery-ack-lost', {
+        admitted,
         operatorChoices: ['confirm-delivery-via-pi', 'verify-pi-submission'],
       })
     }
-  }
 
-  if (submissionId === undefined || submissionId === null || submissionId === '') {
-    return settle('unresolved', 'pi-submission-missing', {
-      operatorChoices: ['confirm-delivery-via-pi', 'verify-pi-submission'],
+    // Commit into local Task ledger's task_conversation_receipts using the verified Pi submissionId.
+    localStore.recordConversationOutcome({
+      seq: record.event_seq,
+      sessionId: outcomeEvent.sessionId,
+      conversationId,
+      submissionId: String(submissionId),
+      now,
     })
-  }
 
-  if (fault === 'lose-delivery-ack') {
-    // Leaves receipt in `delivering` (or moves to `unresolved`) WITHOUT recording task_conversation_receipts.
-    return settle('unresolved', 'delivery-ack-lost', {
+    const reason = existing !== undefined ? 'delivered-from-pi-proof' : 'delivered'
+    return settle('delivered', reason, {
+      submissionId: String(submissionId),
       admitted,
-      operatorChoices: ['confirm-delivery-via-pi', 'verify-pi-submission'],
+      outcome: 'delivered',
     })
+  } finally {
+    store.releaseDeliveryReservation(deliveryId, reserve)
   }
-
-  // Commit into local Task ledger's task_conversation_receipts using the verified Pi submissionId.
-  localStore.recordConversationOutcome({
-    seq: record.event_seq,
-    sessionId: outcomeEvent.sessionId,
-    conversationId,
-    submissionId: String(submissionId),
-    now,
-  })
-
-  const reason = existing !== undefined ? 'delivered-from-pi-proof' : 'delivered'
-  return settle('delivered', reason, {
-    submissionId: String(submissionId),
-    admitted,
-    outcome: 'delivered',
-  })
 }
 
 /**
@@ -1182,82 +1270,147 @@ export async function reconcileBoardOutage(store, operationId, {
 } = {}) {
   const record = store.readAdmission(operationId)
   if (!record) throw new Error('no such admission receipt')
-  if (boardId !== record.board_id) return { operationId, state: record.state, reason: 'board-identity-mismatch', operatorChoices: [] }
-  if (actor !== record.actor || workerId !== record.worker_id) {
-    return { operationId, state: record.state, reason: 'worker-ownership-mismatch', operatorChoices: [] }
-  }
-
   const localTask = record.local_task_id && localStore ? localStore.task(record.local_task_id) : null
   const localVerifiedDone = localTask?.status === 'done' && Boolean(localTask.finish_accepted_at)
-
-  let response
-  try {
-    response = await callBoard(record)
-  } catch {
-    const updated = store.recordAdmission(operationId, 'unresolved', {
-      reason: localVerifiedDone ? 'outage-preserved-local-outcome' : 'board-unreachable',
-      workerId,
-      actor,
-      operatorChoices: ['inspect-board-state', 'reconcile-on-recovery', 'abandon-epoch-if-expired'],
-      kind: 'outage-probe',
-      outcome: 'unresolved',
-      now,
-    })
-    return {
-      operationId,
-      state: updated.state,
-      reason: updated.reason,
-      localPreserved: localVerifiedDone,
-      operatorChoices: parseChoices(updated.operator_choices),
-      note: updated.note,
-    }
-  }
-
-  if (response?.status === 503 || (response?.status ?? 0) >= 500) {
-    const updated = store.recordAdmission(operationId, 'unresolved', {
-      reason: 'board-503',
-      workerId,
-      actor,
-      operatorChoices: ['inspect-board-state', 'reconcile-on-recovery', 'abandon-epoch-if-expired'],
-      kind: 'outage-probe',
-      outcome: 'unresolved',
-      now,
-    })
-    return {
-      operationId,
-      state: updated.state,
-      reason: updated.reason,
-      localPreserved: localVerifiedDone,
-      operatorChoices: parseChoices(updated.operator_choices),
-      note: updated.note,
-    }
-  }
-
-  if (record.state === 'unresolved') {
-    const updated = store.recordAdmission(operationId, 'admitted', {
-      reason: 'already-admitted',
-      workerId,
-      actor,
-      kind: 'outage-recover',
-      outcome: 'admitted',
-      now,
-    })
-    return {
-      operationId,
-      state: updated.state,
-      reason: 'already-admitted',
-      localPreserved: localVerifiedDone,
-      response,
-      operatorChoices: [],
-    }
-  }
-
-  return {
+  const reply = (state, reason, extra = {}) => ({
     operationId,
-    state: record.state,
-    reason: 'already-admitted',
-    localPreserved: localVerifiedDone,
-    response,
-    operatorChoices: [],
+    state,
+    reason,
+    localPreserved: extra.localPreserved ?? localVerifiedDone,
+    ...(extra.response !== undefined ? { response: extra.response } : {}),
+    operatorChoices: extra.operatorChoices ?? [],
+    note: extra.note ?? noteFor(reason, { state, epoch: record.claim_epoch }),
+  })
+
+  if (!isIdentifier(boardId, 512)) return reply(record.state, 'board-identity-missing', { localPreserved: false })
+  if (boardId !== record.board_id) return reply(record.state, 'board-identity-mismatch', { localPreserved: false })
+  if (actor !== record.actor || workerId !== record.worker_id) {
+    return reply(record.state, 'worker-ownership-mismatch', { localPreserved: false })
+  }
+  if (ADMISSION_SETTLED.has(record.state)) return reply(record.state, 'settled')
+  if (record.state === 'admitting' && store.inFlightAdmission(operationId)) {
+    return reply('admitting', 'admission-in-flight')
+  }
+
+  const reserve = store.claimFence(operationId, { workerId, actor, now })
+  if (reserve?.refused === 'worker-ownership-mismatch') return reply(record.state, 'worker-ownership-mismatch', { localPreserved: false })
+  if (reserve?.settled) return reply(reserve.settled, 'settled')
+  if (!reserve) return reply('admitting', 'admission-in-flight')
+
+  try {
+    let response
+    try {
+      response = await callBoard(record)
+    } catch {
+      const updated = store.recordAdmission(operationId, 'unresolved', {
+        reason: localVerifiedDone ? 'outage-preserved-local-outcome' : 'board-unreachable',
+        workerId,
+        actor,
+        operatorChoices: ['inspect-board-state', 'reconcile-on-recovery', 'abandon-epoch-if-expired'],
+        kind: 'outage-probe',
+        outcome: 'unresolved',
+        now,
+        reserve,
+      })
+      if (updated === false) return reply('admitting', 'admission-in-flight')
+      return reply(updated.state, updated.reason, {
+        operatorChoices: parseChoices(updated.operator_choices),
+        note: updated.note,
+      })
+    }
+
+    if (response?.status === 503 || (response?.status ?? 0) >= 500) {
+      const updated = store.recordAdmission(operationId, 'unresolved', {
+        reason: 'board-503',
+        workerId,
+        actor,
+        operatorChoices: ['inspect-board-state', 'reconcile-on-recovery', 'abandon-epoch-if-expired'],
+        kind: 'outage-probe',
+        outcome: 'unresolved',
+        now,
+        reserve,
+      })
+      if (updated === false) return reply('admitting', 'admission-in-flight')
+      return reply(updated.state, updated.reason, {
+        operatorChoices: parseChoices(updated.operator_choices),
+        note: updated.note,
+      })
+    }
+
+    if (response?.status === 409 && response?.json?.error?.code === 'claim_lost') {
+      const updated = store.recordAdmission(operationId, 'superseded', {
+        reason: 'board-claim-lost',
+        workerId,
+        actor,
+        kind: 'outage-probe',
+        outcome: 'superseded',
+        now,
+        reserve,
+      })
+      if (updated === false) return reply('admitting', 'admission-in-flight')
+      return reply(updated.state, updated.reason, {
+        response,
+        note: updated.note,
+      })
+    }
+
+    const ok = response?.ok === true || (typeof response?.status === 'number' && response.status >= 200 && response.status < 300)
+    if (!ok) {
+      const updated = store.recordAdmission(operationId, 'unresolved', {
+        reason: 'board-client-refused',
+        workerId,
+        actor,
+        operatorChoices: ['inspect-board-state', 'abandon-epoch-if-expired'],
+        kind: 'outage-probe',
+        outcome: 'unresolved',
+        now,
+        reserve,
+      })
+      if (updated === false) return reply('admitting', 'admission-in-flight')
+      return reply(updated.state, updated.reason, {
+        response,
+        operatorChoices: parseChoices(updated.operator_choices),
+        note: updated.note,
+      })
+    }
+
+    // 2xx answer alone is not enough to promote `unresolved` -> `admitted`; require verified local/Pi proof.
+    const hasLocalProof = Boolean(localTask?.admitted_submission_id) && Boolean(record.submission_id)
+    if (!hasLocalProof) {
+      const updated = store.recordAdmission(operationId, 'unresolved', {
+        reason: 'pi-submission-missing',
+        workerId,
+        actor,
+        operatorChoices: ['verify-pi-submission', 'reconcile-on-recovery'],
+        kind: 'outage-probe',
+        outcome: 'unresolved',
+        now,
+        reserve,
+      })
+      if (updated === false) return reply('admitting', 'admission-in-flight')
+      return reply(updated.state, updated.reason, {
+        response,
+        operatorChoices: parseChoices(updated.operator_choices),
+        note: updated.note,
+      })
+    }
+
+    if (record.state !== 'admitted') {
+      const updated = store.recordAdmission(operationId, 'admitted', {
+        reason: 'already-admitted',
+        workerId,
+        actor,
+        kind: 'outage-recover',
+        outcome: 'admitted',
+        now,
+        reserve,
+      })
+      if (updated === false) return reply('admitting', 'admission-in-flight')
+      return reply(updated.state, 'already-admitted', { response, note: updated.note })
+    }
+
+    return reply(record.state, 'already-admitted', { response })
+  } finally {
+    store.releaseAdmissionReservation(operationId, reserve)
   }
 }

@@ -424,6 +424,44 @@ async function boundary1CrashWindows() {
         await pod.close()
       }
     }
+
+    // Same-process exception-then-retry regression (no pod.close()): reservation must release on throw.
+    const sameProcDir = await scratchDir('b1-same-proc-throw')
+    const sameProcPod = await openWorkerPod(sameProcDir)
+    try {
+      const { taskId: spBoardId, claim: spClaim } = await createAndClaimBoardTask(client, 'ada', 'b1: same-process throw')
+      const spRec = sameProcPod.receipts.prepareAdmission({
+        boardId: BOARD, boardTaskId: spBoardId, claimEpoch: spClaim.epoch, actor: ADA, workerId: 'worker-ada',
+      })
+      const spEnsureLocal = ({ boardTask }) => sameProcPod.localStore.create({
+        owner: ADA, agent: 'ada', scope: SCOPE_ADA, originTurnId: `board:${boardTask.id}`,
+        title: `Board ${boardTask.id}`, input: 'same-proc retry', key: `b1-sp:${boardTask.id}`,
+      })
+      let threw = false
+      try {
+        await reconcileClaimAdmission(sameProcPod.receipts, spRec.operation_id, {
+          boardId: BOARD, actor: ADA, workerId: 'worker-ada', lease: leaseMeta(spClaim, ADA),
+          readBoardTask: () => client.readTask(spBoardId),
+          localStore: sameProcPod.localStore, harness: sameProcPod.harness, context,
+          ensureLocalTask: spEnsureLocal,
+          ensureConversation: async () => { throw new Error('simulated transient ensureConversation throw') },
+        })
+      } catch {
+        threw = true
+      }
+      const afterThrowRow = sameProcPod.receipts.readAdmission(spRec.operation_id)
+      const sameProcRetry = await reconcileClaimAdmission(sameProcPod.receipts, spRec.operation_id, {
+        boardId: BOARD, actor: ADA, workerId: 'worker-ada', lease: leaseMeta(spClaim, ADA),
+        readBoardTask: () => client.readTask(spBoardId),
+        localStore: sameProcPod.localStore, harness: sameProcPod.harness, context,
+        ensureLocalTask: spEnsureLocal,
+        ensureConversation: makeEnsureConversation(sameProcPod),
+      })
+      await (await sameProcPod.harness.conversation(Number(sameProcRetry.conversationId), context)).waitForIdle(context)
+      check(scope, 'same-process exception releases reservation so immediate retry recovers without wedging', threw && afterThrowRow.state === 'admitting' && !sameProcPod.receipts.inFlightAdmission(spRec.operation_id) && sameProcRetry.state === 'admitted' && sameProcPod.localStore.list(SCOPE_ADA).length === 1, `${afterThrowRow.state} -> ${sameProcRetry.state}`)
+    } finally {
+      await sameProcPod.close()
+    }
   } finally {
     await running.close()
   }
@@ -661,8 +699,29 @@ async function boundary2LiveFencingAndRace() {
     const board2StillClaimed = await client.readTask(boardTaskId, 'grace')
     const local2StillRunning = pod2.localStore.task(adm2.localTaskId)
 
+    const persistedLostRow = pod1.receipts.readAdmission(rec1.operation_id)
     check(scope, 'reconciling and aborting worker 1 stale epoch 1 stops local task + Pi submission cleanly', lostReconciled.state === 'superseded' && lostReconciled.aborted === true && local1AfterAbort.status === 'cancelled' && local1AfterAbort.abort_pending === 0 && pi1InspectAfterAbort.submissions.length === 0, `${lostReconciled.state} cancel=${local1AfterAbort.status}`)
+    check(scope, 'persisted superseded note in SQLite names authoritative epoch 2', persistedLostRow.state === 'superseded' && /superseded at epoch 2\b/.test(persistedLostRow.note ?? ''), persistedLostRow.note)
     check(scope, 'aborting worker 1 leaves worker 2 epoch 2 claim and execution completely untouched', board2StillClaimed?.state === 'claimed' && board2StillClaimed?.epoch === 2 && board2StillClaimed?.claim?.actor === GRACE && local2StillRunning?.status === 'running' && local2StillRunning?.admitted_submission_id === adm2.submissionId)
+
+    // Guard regressions for reconcileLostClaim: active in-flight admission refused, and board-unreachable normalized.
+    const { taskId: inflightBoardId, claim: inflightClaim } = await createAndClaimBoardTask(client, 'ada', 'b2: in-flight fence guard', 300)
+    const inflightRec = pod1.receipts.prepareAdmission({
+      boardId: BOARD, boardTaskId: inflightBoardId, claimEpoch: inflightClaim.epoch, actor: ADA, workerId: 'worker-ada',
+    })
+    const heldReserve = pod1.receipts.claimAdmission(inflightRec.operation_id, { workerId: 'worker-ada', actor: ADA })
+    const lostWhileInFlight = await reconcileLostClaim(pod1.receipts, inflightRec.operation_id, {
+      boardId: BOARD, actor: ADA, workerId: 'worker-ada',
+      readBoardTask: () => client.readTask(inflightBoardId),
+      localStore: pod1.localStore, scope: SCOPE_ADA, harness: pod1.harness, context,
+    })
+    pod1.receipts.releaseAdmissionReservation(inflightRec.operation_id, heldReserve)
+    const lostUnreachable = await reconcileLostClaim(pod1.receipts, inflightRec.operation_id, {
+      boardId: BOARD, actor: ADA, workerId: 'worker-ada',
+      readBoardTask: async () => { throw new Error('board down during lost-claim read') },
+      localStore: pod1.localStore, scope: SCOPE_ADA, harness: pod1.harness, context,
+    })
+    check(scope, 'reconcileLostClaim refuses active in-flight admission and normalizes board-unreachable shape', Boolean(heldReserve) && lostWhileInFlight.state === 'admitting' && lostWhileInFlight.reason === 'admission-in-flight' && lostWhileInFlight.aborted === false && lostUnreachable.state === 'unresolved' && lostUnreachable.reason === 'board-unreachable' && lostUnreachable.aborted === false && Array.isArray(lostUnreachable.operatorChoices), `${lostWhileInFlight.reason} / ${lostUnreachable.reason}`)
 
     // Worker 2 finishes and settles epoch 2 cleanly on both local ledger and Board.
     pod2.localStore.acceptFinish({
@@ -870,6 +929,77 @@ async function boundary3DeliveryAndOutage() {
     const boardFinal = await client.readTask(boardTaskId)
     const originEntriesAfter = (await (await pod.harness.conversation(originConvId, context)).entries({ order: 'ascending' }, 200, undefined, context)).items
     check(scope, 'after Board restart, operator recovery completes Board once with zero local or summary replay', recoveredBoard.state === 'admitted' && recoveredBoard.response?.status === 200 && boardFinal?.state === 'completed' && originEntriesAfter.filter((e) => e.kind === TASK_UPDATE_KIND).length === 1, `board=${boardFinal?.state} summaries=${originEntriesAfter.filter((e) => e.kind === TASK_UPDATE_KIND).length}`)
+
+    // Same-process delivery exception-then-retry regression (no pod.close()): reservation must release on throw.
+    const spDeliveryTask = pod.localStore.create({
+      owner: ADA, agent: 'ada', scope: SCOPE_ADA, originTurnId: 'origin-turn-sp', parentSessionId: String(originConvId),
+      title: 'Same-proc delivery throw', input: 'deliver throw test',
+    })
+    const spClaimed = pod.localStore.claim(Date.now())
+    pod.localStore.beginAdmission({ taskId: spClaimed.id, executionId: spClaimed.execution_id, now: Date.now() })
+    pod.localStore.recordAdmission({ taskId: spClaimed.id, executionId: spClaimed.execution_id, submissionId: 'sp-sub-1', now: Date.now() })
+    pod.localStore.acceptFinish({ taskId: spClaimed.id, executionId: spClaimed.execution_id, summary: 'done sp', key: 'sp-fin', submissionId: 'sp-sub-1', now: Date.now() })
+    pod.localStore.settle({ taskId: spClaimed.id, executionId: spClaimed.execution_id, outcome: 'done', summary: 'done sp', key: 'sp-set', submissionId: 'sp-sub-1', now: Date.now() })
+    const spOutcome = pod.localStore.dueConversationOutcomes(Date.now())[0]
+    const spDelRec = pod.receipts.prepareDelivery({
+      boardId: BOARD, boardTaskId: 'sp-board-task', claimEpoch: 1, localTaskId: spDeliveryTask.id,
+      eventSeq: spOutcome.seq, eventId: spOutcome.eventId, conversationId: String(originConvId),
+    })
+    let deliveryThrew = false
+    try {
+      await reconcileDelivery(pod.receipts, spDelRec.delivery_id, {
+        boardId: BOARD, localStore: pod.localStore, harness: pod.harness, context,
+        outcomeEvent: { ...spOutcome, sessionId: 'wrong-session-causes-409-throw' },
+        deliverToPi,
+      })
+    } catch {
+      deliveryThrew = true
+    }
+    const delRowAfterThrow = pod.receipts.readDelivery(spDelRec.delivery_id)
+    const delRetry = await reconcileDelivery(pod.receipts, spDelRec.delivery_id, {
+      boardId: BOARD, localStore: pod.localStore, harness: pod.harness, context,
+      outcomeEvent: spOutcome,
+      deliverToPi,
+    })
+    await (await pod.harness.conversation(originConvId, context)).waitForIdle(context)
+    check(scope, 'reconcileDelivery exception releases in-process reservation so immediate same-process retry delivers cleanly', deliveryThrew && delRowAfterThrow.state === 'delivering' && !pod.receipts.inFlightDelivery(spDelRec.delivery_id) && delRetry.state === 'delivered' && delRetry.reason === 'delivered-from-pi-proof', `${delRowAfterThrow.state} -> ${delRetry.state} (${delRetry.reason})`)
+
+    // Outage 409 claim_lost & 4xx refusal regression: unresolved NEVER promotes to admitted without 2xx + proof.
+    const { taskId: out409BoardId, claim: out409Claim } = await createAndClaimBoardTask(client, 'ada', 'b3: 409 claim_lost outage', 300)
+    const out409Rec = pod.receipts.prepareAdmission({
+      boardId: BOARD, boardTaskId: out409BoardId, claimEpoch: out409Claim.epoch, actor: ADA, workerId: 'worker-ada',
+    })
+    const out409Adm = await reconcileClaimAdmission(pod.receipts, out409Rec.operation_id, {
+      boardId: BOARD, actor: ADA, workerId: 'worker-ada', lease: leaseMeta(out409Claim, ADA),
+      readBoardTask: () => client.readTask(out409BoardId),
+      localStore: pod.localStore, harness: pod.harness, context,
+      ensureLocalTask: ({ boardTask }) => pod.localStore.create({
+        owner: ADA, agent: 'ada', scope: SCOPE_ADA, originTurnId: `board:${boardTask.id}`,
+        title: 'Outage 409 task', input: 'verify 409 gating', key: `b3-409:${boardTask.id}`,
+      }),
+      ensureConversation: makeEnsureConversation(pod),
+    })
+    await (await pod.harness.conversation(Number(out409Adm.conversationId), context)).waitForIdle(context)
+    pod.localStore.acceptFinish({ taskId: out409Adm.localTaskId, executionId: out409Adm.executionId, summary: 'done 409', key: 'fin-409', submissionId: out409Adm.submissionId, now: Date.now() })
+    pod.localStore.settle({ taskId: out409Adm.localTaskId, executionId: out409Adm.executionId, outcome: 'done', summary: 'done 409', key: 'set-409', submissionId: out409Adm.submissionId, now: Date.now() })
+
+    const outDuring503 = await reconcileBoardOutage(pod.receipts, out409Rec.operation_id, {
+      boardId: BOARD, actor: ADA, workerId: 'worker-ada', localStore: pod.localStore,
+      callBoard: async () => ({ status: 503, json: { error: { code: 'service_unavailable' } } }),
+    })
+    const out403Refused = await reconcileBoardOutage(pod.receipts, out409Rec.operation_id, {
+      boardId: BOARD, actor: ADA, workerId: 'worker-ada', localStore: pod.localStore,
+      callBoard: async () => ({ status: 403, json: { error: { code: 'forbidden' } } }),
+    })
+    const out409ClaimLost = await reconcileBoardOutage(pod.receipts, out409Rec.operation_id, {
+      boardId: BOARD, actor: ADA, workerId: 'worker-ada', localStore: pod.localStore,
+      callBoard: async () => ({ status: 409, json: { error: { code: 'claim_lost' } } }),
+    })
+    const outAfterSettled = await reconcileBoardOutage(pod.receipts, out409Rec.operation_id, {
+      boardId: BOARD, actor: ADA, workerId: 'worker-ada', localStore: pod.localStore,
+      callBoard: async () => { throw new Error('should not callBoard on settled receipt') },
+    })
+    check(scope, 'reconcileBoardOutage refuses 403 and supersedes 409 claim_lost without promoting to admitted', outDuring503.state === 'unresolved' && out403Refused.state === 'unresolved' && out403Refused.reason === 'board-client-refused' && out409ClaimLost.state === 'superseded' && out409ClaimLost.reason === 'board-claim-lost' && out409ClaimLost.localPreserved === true && outAfterSettled.state === 'superseded' && outAfterSettled.reason === 'settled', `${out403Refused.state}:${out403Refused.reason} / ${out409ClaimLost.state}:${out409ClaimLost.reason} / ${outAfterSettled.reason}`)
 
     // 4. Untrusted thrown messages & closed vocabulary enforcement.
     const { taskId: guardBoardId, claim: guardClaim } = await createAndClaimBoardTask(client, 'ada', 'b3: untrusted guard', 300)
