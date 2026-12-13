@@ -157,6 +157,8 @@ function canonical(value) {
   return JSON.stringify(value) ?? 'null';
 }
 
+export const canonicalJson = canonical;
+
 const digest = value => sha256(canonical(value));
 
 /** One digest for a piece of the composition: what changed, without storing the text or the name it was filed under. */

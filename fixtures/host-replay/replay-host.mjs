@@ -13,6 +13,7 @@ import { createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCal
 import { Harness, LiveDoc, createRegistry, defineDocFamily, defineExtension, defineTool } from '@earendil-works/pi-durable';
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
 import { key } from '../../src/relay-config.mjs';
+import { promptFingerprint } from '../../src/prompt-evidence.mjs';
 import { openTaskStore } from '../../src/task-store.mjs';
 import { installTasks } from '../../src/task-tools.mjs';
 import { Sessions, turnService } from '../../src/worker.mjs';
@@ -287,6 +288,8 @@ function scenarioProvider(recording, state) {
   const answer = ({ messages }) => {
     const instructions = getCurrentSystemMessage(messages)?.sections?.instructions ?? '';
     const lane = instructions.includes(TASK_CHILD_MARKER) ? 'task' : 'conversation';
+    const fp = promptFingerprint(messages);
+    state.compositions[lane] = { promptSha256: fp.prompt.sha256, toolsSha256: fp.tools.sha256 };
     const steps = recording.lanes[lane] ?? [];
     const position = state.consumed[lane] ?? 0;
     state.consumed[lane] = position + 1;
@@ -330,6 +333,7 @@ export async function openReplayHost(t, recording, { dir } = {}) {
   installNetworkGuard();
   const state = {
     requests: { conversation: 0, task: 0 }, consumed: { conversation: 0, task: 0 },
+    compositions: {},
     unrecorded: [],
   };
 
@@ -678,6 +682,7 @@ async function collect(host, recording, { conversationId, taskId, receipts }) {
   return {
     scenario: recording.scenario,
     counts,
+    compositions: { ...host.state.compositions },
     modelRequests: { ...host.state.requests },
     toolCalls: observed,
     toolCallCounts: toolCallCounts(observed),

@@ -14,15 +14,17 @@
 import { BehavioralEvalError, behavioralExitCode, composeHostCompositions, loadBaseline, loadScenarios,
   planBehavioralEvaluation, renderBehavioralReport, runBehavioralEvaluation } from '../src/behavioral-eval.mjs';
 import { openBlueprintSource } from '../src/blueprint-source.mjs';
+import { recordBehavioralEvaluation } from '../src/eval-evidence.mjs';
 import { createWorkerModels } from '../src/worker-runtime.mjs';
 
 export const USAGE = `Usage: node scripts/evaluate-behavior.mjs [--live] [--json]
   [--scenarios <file>] [--baseline <file>] [--profile <name>] [--max-output-tokens <n>]
+  [--record <file>]
 
 Without --live this prints the offline plan and makes no provider request; every scenario reads unmeasured.
 A live run additionally requires MANOLO_BEHAVIOR_EVAL=1 and the worker's MANOLO_PROVIDER/MANOLO_MODEL.`;
 
-const VALUE_FLAGS = new Set(['--scenarios', '--baseline', '--profile', '--max-output-tokens']);
+const VALUE_FLAGS = new Set(['--scenarios', '--baseline', '--profile', '--max-output-tokens', '--record']);
 
 export function parseArgs(argv = []) {
   const options = { live: false, json: false, profile: undefined, maxOutputTokens: undefined,
@@ -43,6 +45,7 @@ export function parseArgs(argv = []) {
         if (!/^[1-9]\d{0,6}$/.test(value)) throw new BehavioralEvalError('--max-output-tokens needs a positive integer.');
         options.maxOutputTokens = Number(value);
       }
+      if (argument === '--record') options.record = value;
       continue;
     }
     throw new BehavioralEvalError(`Unknown argument ${argument}. Try --help.`);
@@ -89,6 +92,7 @@ export async function main(argv = process.argv.slice(2), { env = process.env } =
   if (!options.live) {
     const report = await planBehavioralEvaluation({ scenarios, baseline, compositions,
       model: baseline.model, profile, profiles: catalog.profiles });
+    if (options.record !== undefined) await recordBehavioralEvaluation({ path: options.record, report });
     process.stdout.write(options.json ? `${JSON.stringify(report, null, 2)}\n` : `${renderBehavioralReport(report)}\n`);
     return behavioralExitCode(report);
   }
@@ -102,6 +106,7 @@ export async function main(argv = process.argv.slice(2), { env = process.env } =
     scenarios, baseline, compositions, models: runtime.models, model, profile, profiles: catalog.profiles,
     ...(options.maxOutputTokens && { maxOutputTokens: options.maxOutputTokens }),
   });
+  if (options.record !== undefined) await recordBehavioralEvaluation({ path: options.record, report });
   process.stdout.write(options.json ? `${JSON.stringify(report, null, 2)}\n` : `${renderBehavioralReport(report)}\n`);
   return behavioralExitCode(report);
 }

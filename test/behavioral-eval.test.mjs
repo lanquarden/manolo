@@ -1,16 +1,20 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from '@earendil-works/pi-ai';
-import { toToolDeclaration } from '@earendil-works/pi-ai/utils/transcript';
+import { normalizeContext, toToolDeclaration } from '@earendil-works/pi-ai/utils/transcript';
 import {
   BehavioralEvalError, DEFAULT_BASELINE, DEFAULT_SCENARIOS, DEFAULT_PROFILE, behavioralExitCode, callProblems, classifyOutcome,
   composeHostCompositions, loadBaseline, loadScenarios, planBehavioralEvaluation, renderBehavioralReport,
   resolveProfileSelection, runBehavioralEvaluation, scenarioFingerprint, validateBaseline, validateScenarios,
 } from '../src/behavioral-eval.mjs';
+import { promptFingerprint } from '../src/prompt-evidence.mjs';
+import { readEvaluationStore, recordBehavioralEvaluation } from '../src/eval-evidence.mjs';
 import { TASK_WORKER_TOOLS } from '../src/task-tools.mjs';
-import { loadDeclaredCatalog, parseArgs, requireLiveOptIn } from '../scripts/evaluate-behavior.mjs';
+import { loadDeclaredCatalog, main as evaluateBehaviorMain, parseArgs, requireLiveOptIn } from '../scripts/evaluate-behavior.mjs';
 
 // #90 scope 5, the behavioral evaluation lane: fresh provider answers classified against a reviewed baseline. The prompt is
 // the host's current composition, not a fixture copy, and the provider here is synthetic: this file never reaches a live
@@ -572,4 +576,58 @@ test('the shipped fixtures are the reviewed synthetic set, not a recording', asy
   // The labels are the three behaviors the issue names, and every fixture scenario has a baseline entry.
   assert.deepEqual([...new Set(rawScenarios.scenarios.map(scenario => scenario.kind))], ['routing', 'clarification', 'completion']);
   for (const scenario of rawScenarios.scenarios) assert.ok(rawBaseline.scenarios[scenario.id], `${scenario.id} has a baseline`);
+});
+
+test('composition fingerprints match prompt-evidence SHA-256 digests and --record stays opt-in and honest offline', async t => {
+  for (const surface of ['conversation', 'task']) {
+    const comp = compositions[surface];
+    const messages = normalizeContext({ systemPrompt: comp.instructions, tools: comp.tools, messages: [] }).messages;
+    const fp = promptFingerprint(messages);
+    assert.equal(comp.fingerprint.instructionsSha256, fp.prompt.sha256, `${surface} prompt sha256 matches prompt-evidence`);
+    assert.equal(comp.fingerprint.toolsSha256, fp.tools.sha256, `${surface} tools sha256 matches prompt-evidence`);
+  }
+
+  assert.equal(parseArgs(['--record', '/tmp/eval.json']).record, '/tmp/eval.json');
+  assert.throws(() => parseArgs(['--record']), /--record needs a value/);
+
+  const dir = await mkdtemp(join(tmpdir(), 'manolo-behavioral-record-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const defaultStore = join(dir, 'eval-evidence.json');
+  const explicitStore = join(dir, 'recorded.json');
+
+  // Offline run without --record writes nothing to MANOLO_DATA_DIR and returns exit 2 (unmeasured).
+  const chunks = [];
+  const origWrite = process.stdout.write.bind(process.stdout);
+  process.stdout.write = chunk => { chunks.push(String(chunk)); return true; };
+  try {
+    const code = await evaluateBehaviorMain(['--json'], { env: { MANOLO_DATA_DIR: dir } });
+    assert.equal(code, 2);
+    const offlineReport = JSON.parse(chunks.join(''));
+    assert.equal(offlineReport.status, 'unmeasured');
+    assert.equal(offlineReport.providerCalls, 0);
+    assert.equal(existsSync(defaultStore), false);
+
+    // Offline run with --record records status: 'unmeasured' (never auto-passes) and exits 2.
+    chunks.length = 0;
+    const recordCode = await evaluateBehaviorMain(['--json', '--record', explicitStore], { env: {} });
+    assert.equal(recordCode, 2);
+  } finally {
+    process.stdout.write = origWrite;
+  }
+
+  const offlineStore = readEvaluationStore({ path: explicitStore });
+  assert.equal(offlineStore.entries.length, 2);
+  assert.ok(offlineStore.entries.every(entry => entry.type === 'behavioral' && entry.status === 'unmeasured'));
+
+  // Recording a passing synthetic live run stores redacted digests and never raw prompts/answers.
+  const { report } = await runWith();
+  const liveStorePath = join(dir, 'live-recorded.json');
+  await recordBehavioralEvaluation({ path: liveStorePath, report });
+  const rawStored = await readFile(liveStorePath, 'utf8');
+  const liveStore = readEvaluationStore({ path: liveStorePath });
+  assert.equal(liveStore.entries.length, 2);
+  assert.ok(liveStore.entries.every(entry => entry.status === 'pass' && entry.type === 'behavioral'));
+  for (const scenario of shipped.scenarios.scenarios) {
+    assert.equal(rawStored.includes(scenario.prompt), false);
+  }
 });

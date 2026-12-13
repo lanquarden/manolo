@@ -10,6 +10,7 @@ import { installRuntimeTools } from '../src/worker-runtime.mjs';
 import {
   RECORDINGS, ReplayFixtureError, ReplayMismatch, assertReplay, loadRecording, openReplayHost, runReplay, validateRecording,
 } from '../fixtures/host-replay/replay-host.mjs';
+import { readEvaluationStore, recordHostReplayEvaluation } from '../src/eval-evidence.mjs';
 
 // #90 scope 4, the offline host replay slice: the current host, driven by recorded model outputs with its effects stubbed.
 // This is not a behavioral evaluation (scope 5). A replay cannot say whether a prompt produces better answers - the answers
@@ -87,6 +88,24 @@ test('host replay: a scenario replayed twice from the same evidence is the same 
   assert.deepEqual(second.counts, first.counts);
   assert.deepEqual(second.modelRequests, first.modelRequests);
   assert.deepEqual(second.toolCallCounts, first.toolCallCounts);
+});
+
+test('host replay: reports surface composition SHA-256 digests and records host-replay without a model pin', { timeout: 120_000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'manolo-host-replay-eval-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const recording = loadRecording('completion');
+  const report = await runReplay(t, recording);
+  assertReplay(report, recording);
+  assert.match(report.compositions.conversation.promptSha256, /^[0-9a-f]{64}$/);
+  assert.match(report.compositions.conversation.toolsSha256, /^[0-9a-f]{64}$/);
+  assert.match(report.compositions.task.promptSha256, /^[0-9a-f]{64}$/);
+  assert.match(report.compositions.task.toolsSha256, /^[0-9a-f]{64}$/);
+
+  const storePath = join(dir, 'eval-evidence.json');
+  await recordHostReplayEvaluation({ path: storePath, report, recording });
+  const store = readEvaluationStore({ path: storePath });
+  assert.equal(store.entries.length, 2);
+  assert.ok(store.entries.every(entry => entry.type === 'host-replay' && entry.status === 'pass' && entry.model === undefined));
 });
 
 // ---------------------------------------------------------------------------------------------------------------

@@ -61,10 +61,35 @@ export const CLASSIFIED = {
     rationale: 'Bound the reasoning level label carried with a pin; the levels are the model catalog\'s own names.',
     wayOut: 'Drop the field; the level is attribution and is never re-parsed from this projection.',
   },
+  'src/prompt-evidence-view.mjs::PROMPT_EVIDENCE_VIEW_LIMITS.evaluationModel': {
+    class: 'external-fact', kind: 'display-budget', owner: 'Worker prompt evidence view',
+    rationale: 'Bound the evaluated model label projected for a matched behavioral evaluation, matching the UI display limit.',
+    wayOut: 'Read the full model pin from the request pin or the behavioral evaluation report; never raise to embed prose.',
+  },
+  'src/prompt-evidence-view.mjs::PROMPT_EVIDENCE_VIEW_LIMITS.evaluationBaseline': {
+    class: 'discretionary', kind: 'display-budget', owner: 'Worker prompt evidence view',
+    rationale: 'Bound the reviewed baseline label carried on a matched evaluation summary, matching the UI display limit.',
+    wayOut: 'Use a short baseline reference or schema label; full reviewed notes stay in the baseline fixture.',
+  },
+  'src/prompt-evidence-view.mjs::PROMPT_EVIDENCE_VIEW_LIMITS.evaluationDetail': {
+    class: 'discretionary', kind: 'display-budget', owner: 'Worker prompt evidence view',
+    rationale: 'Bound the redacted count-based status note projected on a matched evaluation reading, matching the UI display limit.',
+    wayOut: 'Keep the detail to measured pass/fail/unmeasured counts; detailed per-scenario reports stay outside the wire view.',
+  },
   'src/prompt-evidence-view.mjs::PROMPT_EVIDENCE_VIEW_LIMITS.bytes': {
     class: 'physical-resource', kind: 'transport-budget', owner: 'Worker prompt evidence view',
     rationale: 'Keep one execution detail answer small beside a maximal transcript under the relay\'s 1 MiB answer cap.',
     wayOut: 'Read the composition list on its own; never raise this to make one detail carry more evidence.',
+  },
+  'src/eval-evidence.mjs::MAX_EVAL_ENTRIES': {
+    class: 'physical-resource', kind: 'retention-budget', owner: 'Evaluation evidence store',
+    rationale: 'Bound the number of recorded behavioral and host-replay evaluation summaries retained per store file so reads stay constant-bounded.',
+    wayOut: 'Deduplicate by composition and model; re-run evaluation after changing prompts or baselines rather than keeping unbounded history.',
+  },
+  'src/eval-evidence.mjs::MAX_EVAL_FILE_BYTES': {
+    class: 'physical-resource', kind: 'parse-budget', owner: 'Evaluation evidence store',
+    rationale: 'Cap the evaluation evidence JSON file read by the worker so a corrupted or oversized file fails closed immediately.',
+    wayOut: 'Prune entries within MAX_EVAL_ENTRIES or point MANOLO_EVAL_EVIDENCE_PATH at a clean compact summary file.',
   },
   'src/task-store.mjs::CLAIM_CANDIDATE_BATCH': {
     class: 'physical-resource', kind: 'query-page-size', owner: 'Worker Task ledger',

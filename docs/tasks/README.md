@@ -43,7 +43,8 @@ conversation and is recorded in the worker's SQLite ledger.
   offers no wake, cancellation, hold or recovery control, and it says when the
   evidence is partial or unavailable rather than drawing "healthy".
   Open **Evidence** to inspect retained prompt and tool fingerprints, model
-  request budgets and dispatch attempts without revealing prompt text.
+  request budgets, dispatch attempts and any matching evaluation reading without
+  revealing prompt text.
 - A Task that is eligible but not being admitted says why, and what releases
   it: the worker's execution slots in use against the bound, or the model
   profile bucket it is short of, or the time of its next admission attempt.
@@ -159,6 +160,7 @@ shipped tool in the Orchestrator row below has its own named behavior test in th
 | A retained tool refusal in the Task detail's Execution pane: its code, rule, measured values and typed moves as text, and nothing that is not exactly one contract | [`src/refusals.mjs`](../../src/refusals.mjs), [`src/tool-transcript.mjs`](../../src/tool-transcript.mjs), [`src/relay.mjs`](../../src/relay.mjs), [`web/lib/refusal.ts`](../../web/lib/refusal.ts), [what an owner reads](tools.md#a-refusal-an-owner-can-read) | [`test/refusal-detail.test.mjs`](../../test/refusal-detail.test.mjs), [`test/task-refusal-browser.test.mjs`](../../test/task-refusal-browser.test.mjs) |
 | Inbox Markdown bodies, image references, and the scoped read | [`src/inbox-body.mjs`](../../src/inbox-body.mjs), [`web/features/inbox/inbox-body.tsx`](../../web/features/inbox/inbox-body.tsx), [authoring](tools.md#write-an-inbox-item) | [`test/inbox-body.test.mjs`](../../test/inbox-body.test.mjs), [`test/inbox-body-relay.test.mjs`](../../test/inbox-body-relay.test.mjs) |
 | Quota circuit breaker: a profile in cooldown is skipped at admission, one probe at expiry, clamped on write and on read, and counted from the ledger | [`src/profile-health.mjs`](../../src/profile-health.mjs), [`src/model-retry.mjs`](../../src/model-retry.mjs), [the breaker](#a-profile-that-is-cooling-is-skipped-not-retried) | [`test/task-profile-cooldown.test.mjs`](../../test/task-profile-cooldown.test.mjs), [`test/model-retry.test.mjs`](../../test/model-retry.test.mjs) |
+| Authorized execution prompt evidence and evaluation reading (`#104` / `#90`): composition fingerprints, dispatch facts, budget and fail-closed `behavioral`/`host-replay` match | [`src/prompt-evidence.mjs`](../../src/prompt-evidence.mjs), [`src/prompt-evidence-view.mjs`](../../src/prompt-evidence-view.mjs), [`src/eval-evidence.mjs`](../../src/eval-evidence.mjs), [`web/features/tasks/execution-evidence.tsx`](../../web/features/tasks/execution-evidence.tsx), [prompt evidence](../prompt-evidence.md#the-authorized-view-104) | [`test/prompt-evidence.test.mjs`](../../test/prompt-evidence.test.mjs), [`test/prompt-evidence-view.test.mjs`](../../test/prompt-evidence-view.test.mjs), [`test/behavioral-eval.test.mjs`](../../test/behavioral-eval.test.mjs), [`test/task-execution-evidence-browser.test.mjs`](../../test/task-execution-evidence-browser.test.mjs) |
 
 ### Flow, as implemented
 

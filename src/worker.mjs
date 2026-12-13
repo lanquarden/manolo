@@ -24,7 +24,8 @@ import { installRtkRewrite } from './rtk-rewrite.mjs';
 import { ConversationContext, installConversationContext } from './conversation-context-extension.mjs';
 import { readConversationContextConfig } from './conversation-context.mjs';
 import { PromptEvidence, installPromptEvidence } from './prompt-evidence.mjs';
-import { PROMPT_EVIDENCE_VIEW_REASON, promptEvidenceUnavailable, promptEvidenceView } from './prompt-evidence-view.mjs';
+import { PROMPT_EVIDENCE_VIEW_REASON, attachPromptEvaluation, promptEvidenceUnavailable, promptEvidenceView } from './prompt-evidence-view.mjs';
+import { createEvaluationLookup } from './eval-evidence.mjs';
 import {
   WORKER_RULES, conversationInstructions, roomInstructions, shellInstructions, turnGuidance,
 } from './prompt-composition.mjs';
@@ -334,11 +335,14 @@ function loadConfig(env) {
       throw new ConfigurationError('MANOLO_BROWSER_CDP must be a loopback http origin.');
     }
   }
+  const evalEvidencePath = typeof env.MANOLO_EVAL_EVIDENCE_PATH === 'string' && env.MANOLO_EVAL_EVIDENCE_PATH.trim().length > 0
+    ? env.MANOLO_EVAL_EVIDENCE_PATH.trim()
+    : undefined;
   return {
     agentId, token, dataDir, mode, relay, fixtureDelay, instructions, codingTools: codingTools === '1', host: env.HOST ?? '127.0.0.1', port,
     workspaceDir: join(dataDir, 'workspace'), bashEnv: loadBashEnv(env.MANOLO_BASH_ENV), timeoutSeconds, browserCdp, publicUrl,
     codemode: codemode === '1', remoteTargets, owners, admission, device, runtimeAgent, inboxDrainMs, taskTickMs,
-    runtimeExec: rawExec === 'on', contextPrune, board, boardTickMs, taskSlots: taskSlots(env),
+    runtimeExec: rawExec === 'on', contextPrune, board, boardTickMs, taskSlots: taskSlots(env), evalEvidencePath,
   };
 }
 
@@ -414,7 +418,7 @@ function redactSecrets(secrets) {
   return text => text.replace(pattern, '[redacted]');
 }
 
-export function turnService(harness, model, thinkingLevel, instructions, redact, runtimeExec, workExtension, taskExtension, readSkillSection, conversationSelection, models, subscriptionGuidance, attachments, contextPrune, memini) {
+export function turnService(harness, model, thinkingLevel, instructions, redact, runtimeExec, workExtension, taskExtension, readSkillSection, conversationSelection, models, subscriptionGuidance, attachments, contextPrune, memini, evaluationFor) {
   async function status(id, turn) {
     const submission = await harness.commit(async tx => {
       const result = await tx.submission(turn.submissionId);
@@ -552,7 +556,12 @@ export function turnService(harness, model, thinkingLevel, instructions, redact,
       let doc;
       try { doc = await harness.snapshot(PromptEvidence, turn.conversationId, context); }
       catch { return promptEvidenceUnavailable(PROMPT_EVIDENCE_VIEW_REASON.unreadable); }
-      return promptEvidenceView({ doc, submissions: [turn.submissionId], legacy: terminal === true });
+      const view = promptEvidenceView({ doc, submissions: [turn.submissionId], legacy: terminal === true });
+      if (view.availability !== 'available' || typeof evaluationFor !== 'function') return view;
+      let evaluation;
+      try { evaluation = await evaluationFor({ view, surface: 'conversation' }); }
+      catch { evaluation = undefined; }
+      return attachPromptEvaluation(view, evaluation);
     },
     // The observer receives only Pi's committed identity and notice receipt, including on a replay. The optional claim
     // runs only for a fresh admission, inside the same Pi mutation that decides whether the turn exists.
@@ -2012,8 +2021,9 @@ async function main() {
       return meta?.finishAccepted ? meta.finishSummary : undefined;
     },
   });
+  const evaluationFor = createEvaluationLookup({ dataDir: cfg.dataDir, path: cfg.evalEvidencePath });
   const tasks = installTasks(registry, {
-    cfg, model, thinkingLevel, models, profiles, Turns, redact, taskGit, store: ledger,
+    cfg, model, thinkingLevel, models, profiles, Turns, redact, taskGit, store: ledger, evaluationFor,
     // Read per call, so a Task created after an owner publish pins the Blueprint and profile of the bundle in force then.
     // A running Task never consults either: its ledger row carries the snapshot it was created with.
     blueprints: () => blueprintBundles.current().blueprints,
@@ -2190,7 +2200,7 @@ async function main() {
     // nobody can open.
     cfg.codingTools ? createDocumentStore({ workspaceDir: cfg.workspaceDir, remoteTargets }) : undefined,
     // The Conversation context cut: the admission marks the conversations it owns and reports its marks.
-    contextPrune, memini);
+    contextPrune, memini, evaluationFor);
   const server = httpWorker(
     turns,
     workSessions, tasks, cfg.token, mcp,

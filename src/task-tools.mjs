@@ -21,7 +21,7 @@ import { refusal, refusalError, refusalResult } from './refusals.mjs';
 import { conversationUsage, modelLabel } from './model-usage.mjs';
 import { placedUserInput } from './run-inputs.mjs';
 import { PROMPT_EVIDENCE_BOUNDS, PromptEvidence } from './prompt-evidence.mjs';
-import { PROMPT_EVIDENCE_VIEW_REASON, promptEvidenceUnavailable, promptEvidenceView } from './prompt-evidence-view.mjs';
+import { PROMPT_EVIDENCE_VIEW_REASON, attachPromptEvaluation, promptEvidenceUnavailable, promptEvidenceView } from './prompt-evidence-view.mjs';
 import { bindMemini, markMeminiTaskInput, MEMINI_EXTENSION } from './memini.mjs';
 import { SHELL_GUIDANCE } from './rtk-rewrite.mjs';
 import { BLUEPRINT_ID, blueprintSnapshot, sealBlueprintSnapshot, verifyBlueprintSnapshot, verifyProfileSnapshot } from './work-blueprints.mjs';
@@ -225,7 +225,7 @@ function boundToLedger(execution, row) {
 export function installTasks(registry, {
   store, scopeOfTurn, scopeOfOwner, cfg, model, thinkingLevel, models, profiles = new Map(), Turns, redact,
   blueprints = new Map(), blueprintReason, taskGit, activeGlobalContext, readGlobalContext, subscriptionUsage,
-  parentEvents, memini, now = () => Date.now(),
+  parentEvents, memini, evaluationFor, now = () => Date.now(),
 }) {
   let harness;
   // The Blueprint catalog and the model profiles may be given once (a Map, as a fixture or a worker with no local bundle
@@ -3431,7 +3431,12 @@ export function installTasks(registry, {
     try { doc = await harness.snapshot(PromptEvidence, execution.conversationId, context); }
     catch { return promptEvidenceUnavailable(PROMPT_EVIDENCE_VIEW_REASON.unreadable); }
     // A settled execution that retained nothing is the legacy/eviction reading, not an execution that has not asked yet.
-    return promptEvidenceView({ doc, submissions, legacy: TERMINAL_TASK.has(execution.state) });
+    const view = promptEvidenceView({ doc, submissions, legacy: TERMINAL_TASK.has(execution.state) });
+    if (view.availability !== 'available' || typeof evaluationFor !== 'function') return view;
+    let evaluation;
+    try { evaluation = await evaluationFor({ view, surface: 'task' }); }
+    catch { evaluation = undefined; }
+    return attachPromptEvaluation(view, evaluation);
   }
 
   async function transcriptImage(taskId, entryId, index) {

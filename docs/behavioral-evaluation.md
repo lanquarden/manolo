@@ -13,6 +13,7 @@ no automatic release step: a person runs it when they want a behavioural compari
 | Piece | Where |
 | --- | --- |
 | Composition, classification, baseline comparison and report | [`src/behavioral-eval.mjs`](../src/behavioral-eval.mjs) |
+| Redacted evaluation summary store for `#104` (`--record`) | [`src/eval-evidence.mjs`](../src/eval-evidence.mjs) |
 | Explicit opt-in CLI and offline plan | [`scripts/evaluate-behavior.mjs`](../scripts/evaluate-behavior.mjs) |
 | Synthetic scenario labels (routing, clarification, completion) | [`fixtures/behavioral-eval/scenarios.json`](../fixtures/behavioral-eval/scenarios.json) |
 | Reviewed comparison baseline and model/profile | [`fixtures/behavioral-eval/baseline.json`](../fixtures/behavioral-eval/baseline.json) |
@@ -104,11 +105,14 @@ MANOLO_PROVIDER=opencode-go MANOLO_MODEL=deepseek-v4.1-flash MANOLO_THINKING_LEV
   node scripts/evaluate-behavior.mjs --live
 ```
 
-Useful options: `--scenarios <file>`, `--baseline <file>`, `--profile <name>`, `--max-output-tokens <n>` and `--json`.
+Useful options: `--scenarios <file>`, `--baseline <file>`, `--profile <name>`, `--max-output-tokens <n>`, `--record <file>` and `--json`.
 `--profile` defaults to the baseline's own label. `default` resolves to the worker's base selection; any other label must
 be declared by the readable Blueprint catalog and resolve to the run's exact model and thinking level, or the command
 refuses. The live run spends one provider request per scenario; `--max-output-tokens` bounds each response (default 4096,
-capped by the model's own ceiling).
+capped by the model's own ceiling). `--record <file>` optionally persists only the redacted summary and canonical
+composition digests (`prompt.sha256` and `tools.sha256` matching [`src/prompt-evidence.mjs`](../src/prompt-evidence.mjs))
+to an evaluation evidence store so `#104` can surface it when the running composition and pinned model match; nothing is
+written unless `--record` is passed explicitly, and an offline run still records `unmeasured`.
 
 Exit codes:
 

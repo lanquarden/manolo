@@ -38,6 +38,7 @@ import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
 import { createModels, fauxProvider } from '@earendil-works/pi-ai';
 import { normalizeContext, toToolDeclaration } from '@earendil-works/pi-ai/utils/transcript';
 import { Harness, MemoryStorage, configure, createRegistry, defineDocFamily } from '@earendil-works/pi-durable';
+import { canonicalJson } from './prompt-evidence.mjs';
 import { conversationInstructions, shellInstructions, turnGuidance } from './prompt-composition.mjs';
 import { openTaskStore } from './task-store.mjs';
 import { installTasks, taskInstructions } from './task-tools.mjs';
@@ -253,7 +254,7 @@ function openCompositionHost({ blueprints = new Map(), profiles = new Map() } = 
 
 function fingerprintOf(agent) {
   const declarations = agent.tools.map(toToolDeclaration);
-  const canonical = JSON.stringify(declarations);
+  const canonical = canonicalJson(declarations);
   return {
     instructionsSha256: sha256(agent.instructions),
     instructionsBytes: Buffer.byteLength(agent.instructions, 'utf8'),
