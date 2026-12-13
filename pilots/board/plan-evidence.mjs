@@ -14,12 +14,14 @@
 //   - **Bounded for Inbox rendering.** The output is capped at `MAX_PLAN_EVIDENCE_BYTES`, the same 16 KiB UTF-8 Markdown
 //     limit `src/inbox-body.mjs` enforces for a `post_inbox` body, and it contains no images, links or raw HTML, which is
 //     what that renderer bounds and never follows. It is not posted by anything here.
-//   - **Read-only, and not authority.** The file is written mode `0444`; and the document says what it is - a pilot
+//   - **Read-only, and not authority.** The file is created exclusively (`wx`) mode `0444`; an existing path - a regular
+//     file, a directory or a symlink - is refused rather than replaced, so every run names a fresh path. The document
+//     says what it is - a pilot
 //     snapshot. It dispatches no Task, admits no execution, approves nothing and grants no merge or deploy authority.
 //
 // The snapshot is opt-in via `node plan-pilot.mjs --evidence PATH`. Nothing in the worker, relay, scheduler, Board
 // projection, Helm chart or web workspace imports it, and no generated snapshot is committed.
-import { chmod, lstat, unlink, writeFile } from 'node:fs/promises'
+import { open } from 'node:fs/promises'
 
 export const PLAN_EVIDENCE_VERSION = 1
 // The `post_inbox` body limit (`MAX_INBOX_BODY_BYTES` in `src/inbox-body.mjs`): one owner-facing report, not a file dump.
@@ -28,7 +30,7 @@ export const MAX_PLAN_EVIDENCE_BYTES = 16 * 1024
 export const MAX_PLAN_EVIDENCE_STEPS = 100
 // `MAX_PLAN_NEEDS`: the most needs, or required verdicts, one step may carry.
 export const MAX_PLAN_EVIDENCE_EDGES = 20
-// Written, then made read-only: the artifact is evidence, not a working file.
+// Created, then made read-only: the artifact is evidence, not a working file. Exclusive creation means a path is used once.
 export const PLAN_EVIDENCE_MODE = 0o444
 
 // The closed vocabularies this page may print. A value outside them is a refusal, not a guess.
@@ -248,11 +250,14 @@ function renderBindings(bindings) {
   for (const binding of accepted) {
     if (!isObject(binding)) throw refusal('invalid_binding_observation')
     const sourceKey = keyOf(binding.sourceKey, 'unsafe_source_key')
+    const reviewKey = keyOf(binding.reviewKey, 'unsafe_review_key')
     if (typeof binding.repository !== 'string' || !SAFE_REPOSITORY.test(binding.repository)) {
       throw refusal('unsafe_repository')
     }
     const repository = binding.repository
-    lines.push(`- Review of \`${sourceKey}\`: repository \`${repository}\`, base \`${hexOf(binding.base, 40, 'unsafe_base_commit')}\`, commit \`${hexOf(binding.commit, 40, 'unsafe_commit')}\`.`)
+    const verdict = oneOf(binding.verdict, EVIDENCE_VERDICTS, 'unsafe_binding_verdict')
+    const corrected = binding.corrected === undefined ? false : boolOf(binding.corrected, 'invalid_binding_observation')
+    lines.push(`- Review \`${reviewKey}\` of \`${sourceKey}\`${corrected ? ' (re-review after a corrected commit)' : ''}: repository \`${repository}\`, base \`${hexOf(binding.base, 40, 'unsafe_base_commit')}\`, commit \`${hexOf(binding.commit, 40, 'unsafe_commit')}\`, recorded verdict \`${verdict}\`.`)
   }
   lines.push('', '### Refused handoffs', '')
   if (refused.length === 0) lines.push('- not observed in this run.')
@@ -380,21 +385,26 @@ export function renderPlanEvidence(observations) {
 }
 
 /**
- * Write the rendered snapshot read-only. An existing regular file at `path` is replaced; a directory or a symlink is
- * refused, because a snapshot must not be written through something else. Returns the bytes written and the mode.
+ * Write the rendered snapshot read-only at a path that must not exist yet: the file is created exclusively (`wx`) and
+ * made `0444` through the open handle. A regular file, a directory or a symlink already at `path` is refused with
+ * `evidence_path_exists` and nothing is unlinked or overwritten, so each run takes a fresh path.
  */
 export async function writePlanEvidence(path, observations) {
   if (typeof path !== 'string' || path.length === 0) throw refusal('evidence_path_missing')
   const markdown = renderPlanEvidence(observations)
-  const existing = await lstat(path).catch((error) => {
-    if (error.code === 'ENOENT') return undefined
+  const bytes = Buffer.byteLength(markdown, 'utf8')
+  let handle
+  try {
+    handle = await open(path, 'wx', PLAN_EVIDENCE_MODE)
+  } catch (error) {
+    if (error.code === 'EEXIST' || error.code === 'EISDIR') throw refusal('evidence_path_exists')
     throw error
-  })
-  if (existing !== undefined) {
-    if (!existing.isFile()) throw refusal('evidence_path_unsafe')
-    await unlink(path)
   }
-  await writeFile(path, markdown, { encoding: 'utf8', mode: PLAN_EVIDENCE_MODE, flag: 'w' })
-  await chmod(path, PLAN_EVIDENCE_MODE)
-  return { path, bytes: Buffer.byteLength(markdown, 'utf8'), mode: PLAN_EVIDENCE_MODE }
+  try {
+    await handle.writeFile(markdown, 'utf8')
+    await handle.chmod(PLAN_EVIDENCE_MODE)
+  } finally {
+    await handle.close()
+  }
+  return { path, bytes, mode: PLAN_EVIDENCE_MODE }
 }

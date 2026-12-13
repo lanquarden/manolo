@@ -89,12 +89,36 @@ function observations(overrides = {}) {
       },
     ],
     bindings: {
-      accepted: [1, 2, 3, 4, 5].map((index) => ({
-        sourceKey: `impl-${index}`,
-        repository: REPOSITORY,
-        base: BASE,
-        commit: COMMIT(index),
-      })),
+      // Five first-round reviews plus the two re-reviews of corrected commits: 7 bindings, each named by its own review
+      // key and carrying the verdict that review actually recorded.
+      accepted: [
+        ...[1, 2, 3, 4, 5].map((index) => ({
+          sourceKey: `impl-${index}`,
+          reviewKey: `review-${index}`,
+          repository: REPOSITORY,
+          base: BASE,
+          commit: COMMIT(index),
+          verdict: ['go', 'go_with_nits', 'no_go', 'go', 'unstated'][index - 1],
+        })),
+        {
+          sourceKey: 'impl-3',
+          reviewKey: 'review-3-r2',
+          repository: REPOSITORY,
+          base: BASE,
+          commit: 'c'.repeat(40),
+          verdict: 'go',
+          corrected: true,
+        },
+        {
+          sourceKey: 'impl-5',
+          reviewKey: 'review-5-r2',
+          repository: REPOSITORY,
+          base: BASE,
+          commit: 'e'.repeat(40),
+          verdict: 'go_with_nits',
+          corrected: true,
+        },
+      ],
       refused: [
         { case: 'missing_handoff', code: 'handoff_missing' },
         { case: 'mutable_base', code: 'invalid_handoff_base' },
@@ -140,9 +164,22 @@ test('every step, its needs edge, the exact bound handoff and the required verdi
     assert.ok(markdown.includes(`\`impl-${index}\``), `impl-${index} is listed`)
     assert.ok(markdown.includes(`- \`review-${index}\` — blueprint \`review\`; needs \`impl-${index}\``),
       `review-${index} names its needs edge`)
-    assert.ok(markdown.includes(`- Review of \`impl-${index}\`: repository \`${REPOSITORY}\`, base \`${BASE}\`, commit \`${COMMIT(index)}\``),
+    assert.ok(markdown.includes(`- Review \`review-${index}\` of \`impl-${index}\`: repository \`${REPOSITORY}\`, base \`${BASE}\`, commit \`${COMMIT(index)}\``),
       `impl-${index} shows the exact bound repository, base and commit`)
   }
+  // Every accepted binding is on the page, and there are 7: 5 first-round reviews and both corrected re-reviews.
+  assert.equal(markdown.split('- Review `').length - 1, 7, '7 accepted bindings')
+  assert.ok(markdown.includes(
+    `- Review \`review-3-r2\` of \`impl-3\` (re-review after a corrected commit): repository \`${REPOSITORY}\`, `
+    + `base \`${BASE}\`, commit \`${'c'.repeat(40)}\`, recorded verdict \`go\`.`,
+  ))
+  assert.ok(markdown.includes(
+    `- Review \`review-5-r2\` of \`impl-5\` (re-review after a corrected commit): repository \`${REPOSITORY}\`, `
+    + `base \`${BASE}\`, commit \`${'e'.repeat(40)}\`, recorded verdict \`go_with_nits\`.`,
+  ))
+  // The first-round verdicts are the ones those reviews recorded, including the corrected-away `no_go` and `unstated`.
+  assert.ok(markdown.includes(`- Review \`review-3\` of \`impl-3\`: repository \`${REPOSITORY}\`, base \`${BASE}\`, commit \`${COMMIT(3)}\`, recorded verdict \`no_go\`.`))
+  assert.ok(markdown.includes(`- Review \`review-5\` of \`impl-5\`: repository \`${REPOSITORY}\`, base \`${BASE}\`, commit \`${COMMIT(5)}\`, recorded verdict \`unstated\`.`))
   assert.ok(markdown.includes(
     '- `integration` — blueprint `integrate`; needs `review-1`, `review-2`, `review-3`, `review-4`, `review-5`; '
     + 'requires `review-1.verdict` in [`go`, `go_with_nits`], `review-2.verdict` in [`go`, `go_with_nits`], '
@@ -211,7 +248,13 @@ test('an unsafe value in a rendered field is refused, and the refusal writes not
     ['unsafe_step_key', observations({ steps: [{ key: '../../home/ada', blueprint: 'impl' }] })],
     ['unsafe_payload_digest', observations({ plan: { board: 'private/plan', stepCount: 11, payloadDigest: '/home/ada/secret' } })],
     ['unsafe_repository', observations({
-      bindings: { accepted: [{ sourceKey: 'impl-1', repository: '/home/ada/private', base: BASE, commit: COMMIT(1) }], refused: [] },
+      bindings: { accepted: [{ sourceKey: 'impl-1', reviewKey: 'review-1', repository: '/home/ada/private', base: BASE, commit: COMMIT(1), verdict: 'go' }], refused: [] },
+    })],
+    ['unsafe_review_key', observations({
+      bindings: { accepted: [{ sourceKey: 'impl-1', reviewKey: '../../home/ada', repository: REPOSITORY, base: BASE, commit: COMMIT(1), verdict: 'go' }], refused: [] },
+    })],
+    ['unsafe_binding_verdict', observations({
+      bindings: { accepted: [{ sourceKey: 'impl-1', reviewKey: 'review-1', repository: REPOSITORY, base: BASE, commit: COMMIT(1), verdict: 'PRIVATE-PROMPT-MARKER' }], refused: [] },
     })],
     ['unsafe_board_channel', observations({ plan: { board: 'private/../plan', stepCount: 11, payloadDigest: 'a'.repeat(64) } })],
     ['unsafe_dependency_reason', observations({
@@ -266,7 +309,7 @@ test('the 16 KiB body bound is enforced, not truncated', () => {
   )
 })
 
-test('the file is written read-only, and a second run replaces its own snapshot', async (t) => {
+test('the file is created read-only and a path is used once, never overwritten', async (t) => {
   const dir = await scratch(t)
   const path = join(dir, 'manolo-97-plan.md')
   const snapshot = observations()
@@ -279,9 +322,14 @@ test('the file is written read-only, and a second run replaces its own snapshot'
   assert.equal(first.bytes, Buffer.byteLength(written, 'utf8'))
   assert.equal((await stat(path)).mode & 0o222, 0, 'no write bit for anyone')
 
-  const second = await writePlanEvidence(path, snapshot)
-  assert.equal(second.bytes, first.bytes)
+  // The exclusive create is the refusal: a second run must take a fresh path, and it leaves the first snapshot alone.
+  await assert.rejects(() => writePlanEvidence(path, snapshot), (error) => error.code === 'evidence_path_exists')
+  assert.equal(await readFile(path, 'utf8'), written)
   assert.equal((await stat(path)).mode & 0o777, PLAN_EVIDENCE_MODE)
+
+  const fresh = await writePlanEvidence(join(dir, 'manolo-97-plan-run2.md'), snapshot)
+  assert.equal(fresh.bytes, first.bytes)
+  assert.equal((await stat(fresh.path)).mode & 0o777, PLAN_EVIDENCE_MODE)
 })
 
 test('a snapshot is never written through a symlink or into a directory', async (t) => {
@@ -290,10 +338,11 @@ test('a snapshot is never written through a symlink or into a directory', async 
   await writeFile(target, 'do not overwrite me\n', 'utf8')
   const link = join(dir, 'link.md')
   await symlink(target, link)
-  await assert.rejects(() => writePlanEvidence(link, observations()), (error) => error.code === 'evidence_path_unsafe')
+  await assert.rejects(() => writePlanEvidence(link, observations()), (error) => error.code === 'evidence_path_exists')
   assert.equal(await readFile(target, 'utf8'), 'do not overwrite me\n')
 
   const directory = join(dir, 'directory.md')
   await mkdir(directory)
-  await assert.rejects(() => writePlanEvidence(directory, observations()), (error) => error.code === 'evidence_path_unsafe')
+  await assert.rejects(() => writePlanEvidence(directory, observations()), (error) => error.code === 'evidence_path_exists')
+  assert.ok((await stat(directory)).isDirectory(), 'the directory is still a directory')
 })

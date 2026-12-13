@@ -71,9 +71,9 @@ Three pure evaluators advance plan edges and enforce immutable bindings without 
 
 ## Read-only evidence snapshot (#95/#104 pilot slice)
 
-`npm --prefix pilots/board run plans -- --evidence /tmp/manolo-97-plan.md` writes one Markdown snapshot of the
-observations that run actually made. It is opt-in, it is the only file the pilot produces, and nothing in the worker,
-relay, scheduler, Board projection, web workspace or Helm chart reads it.
+`npm --prefix pilots/board run plans -- --evidence "$(mktemp -d)/manolo-97-plan.md"` writes one Markdown snapshot of
+the observations that run actually made. It is opt-in, it is the only file the pilot produces, it must name a path that
+does not exist yet, and nothing in the worker, relay, scheduler, Board projection, web workspace or Helm chart reads it.
 
 The page is rendered by [`pilots/board/plan-evidence.mjs`](../pilots/board/plan-evidence.mjs) from the real compiled plan
 and the real evaluator returns, not from the request that produced them:
@@ -82,9 +82,11 @@ and the real evaluator returns, not from the request that produced them:
   Board state observed for it at the end of the run;
 - three real `evaluateDependencies` results: before the run (5 ready, 6 waiting on `prerequisite_pending`), after the five
   implementations (5 reviews ready, `integration` waiting), and the negative failed-prerequisite case;
-- five accepted `materializeReviewBinding` handoffs with their exact repository, base commit and commit, and the five
-  refusals (`handoff_missing`, `invalid_handoff_base`, `branch_tip_moved`, `repository_mismatch`,
-  `duplicate_review_replay`);
+- seven accepted bindings with their exact repository, base commit, commit and recorded verdict: the five first-round
+  reviews (`review-1`..`review-5`, including the `no_go` and `unstated` the gate blocked on) and both re-reviews of
+  corrected commits (`review-3-r2`, `review-5-r2`), each named by its own review key so a correction is never read as a
+  rerun of the old commit; and the five refusals (`handoff_missing`, `invalid_handoff_base`, `branch_tip_moved`,
+  `repository_mismatch`, `duplicate_review_replay`);
 - both real `evaluateOutcomeConditions` results for `integration`: the blocked gate with its blocking keys (`review-3`,
   `review-5`), scoped exception id and per-condition observed verdicts (`no_go`, `unstated`), and the released gate after
   remediation - each reporting its own `authority: { merge: false, deploy: false }`.
@@ -103,10 +105,12 @@ Three properties are enforced by the helper, not by convention:
   HTML. [`test/board-plan-evidence.test.mjs`](../test/board-plan-evidence.test.mjs) asserts that the real
   `normaliseInboxBody` gate accepts the rendered snapshot unchanged, so an owner can post it as an Inbox `report` body;
   nothing in this slice posts it.
-- **Read-only, and not authority.** The file is written mode `0444` (an existing regular file at that path is replaced; a
-  directory or a symlink is refused), the page opens with `# Pilot snapshot: #97 declarative plan` and closes with its
-  non-claims, and it dispatches no Task, admits no execution, approves no review, answers no Inbox item, and grants no
-  merge or deploy authority. No generated snapshot is committed.
+- **Read-only, and not authority.** The file is created exclusively (`wx`) with mode `0444`, set through the open
+  handle: a path that already exists - a regular file, a directory or a symlink - is refused with `evidence_path_exists`
+  and nothing is unlinked or overwritten, so every run takes a fresh path. The page opens with
+  `# Pilot snapshot: #97 declarative plan` and closes with its non-claims, and it dispatches no Task, admits no
+  execution, approves no review, answers no Inbox item, and grants no merge or deploy authority. No generated snapshot
+  is committed.
 
 ## Not yet shipped
 

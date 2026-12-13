@@ -821,7 +821,6 @@ await scenario('s3-97-five-impl-benchmark', async () => {
         observedBranchTip: handoff.commit,
       })
       if (!binding.ok) throw new Error(`materializeReviewBinding failed for ${reviewKey}: ${binding.code}`)
-      observations.bindings.accepted.push(binding.binding)
 
       const boardTaskId = boardIdByKey.get(reviewKey)
       const boardClaim = await client.call('ada', 'POST', `/tasks/${boardTaskId}/claim`, { lease: 300 }, { 'x-board-profile': 'review' })
@@ -847,6 +846,7 @@ await scenario('s3-97-five-impl-benchmark', async () => {
       }, { 'x-board-profile': 'review' })
       recordedReviews.push({ sourceKey, commit: handoff.commit, status: 'done', verdict: recordedVerdict, reviewKey })
       reviewOutcomes[reviewKey] = { status: 'done', verdict: recordedVerdict }
+      observations.bindings.accepted.push({ ...binding.binding, reviewKey, verdict: recordedVerdict })
     }
 
     // Even though Board `needs` marks `integration` `ready` when all 5 reviews complete,
@@ -906,6 +906,14 @@ await scenario('s3-97-five-impl-benchmark', async () => {
       })
       recordedReviews.push({ sourceKey, commit: newCommit, status: 'done', verdict: recordedVerdict, reviewKey: `${reviewKey}-r2` })
       reviewOutcomes[reviewKey] = { status: 'done', verdict: recordedVerdict }
+      // The corrected commit's own binding is evidence too, named as the second review so it cannot be read as a rerun of
+      // the first one or as another review of the old commit.
+      observations.bindings.accepted.push({
+        ...freshBinding.binding,
+        reviewKey: `${reviewKey}-r2`,
+        verdict: recordedVerdict,
+        corrected: true,
+      })
     }
 
     const gateReleased = evaluateOutcomeConditions(compiled.steps.integration, reviewOutcomes)
@@ -1062,6 +1070,7 @@ if (evidencePath !== undefined) {
       const evidenceLeaks = MARKERS.filter((marker) => written.includes(marker))
       check('evidence', 'the --evidence snapshot is read-only, bounded, free of private markers and Inbox-report-shaped',
         mode === PLAN_EVIDENCE_MODE
+        && observations.bindings.accepted.length === 7
         && evidenceReport.bytes === Buffer.byteLength(written, 'utf8')
         && evidenceReport.bytes <= MAX_PLAN_EVIDENCE_BYTES
         && evidenceLeaks.length === 0
@@ -1072,7 +1081,7 @@ if (evidencePath !== undefined) {
         && written.includes('## Outcome-gate evaluations')
         && written.includes('## Non-claims')
         && !written.includes('![') && !written.includes('](') && !/https?:\/\//.test(written),
-        `path=${evidencePath}, bytes=${evidenceReport.bytes}, mode=${mode.toString(8)}, leaked=${evidenceLeaks.length}`)
+        `path=${evidencePath}, bytes=${evidenceReport.bytes}, mode=${mode.toString(8)}, bindings=${observations.bindings.accepted.length}/7, leaked=${evidenceLeaks.length}`)
     } catch (error) {
       check('evidence', 'the --evidence snapshot is written', false, `refused: ${error.code ?? error.message}`)
     }
