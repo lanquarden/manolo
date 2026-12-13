@@ -74,9 +74,15 @@ export function openRelayStore(path, { feed } = {}) {
     // becomes terminal. Rows written before this column existed stay NULL and are reported as an unknown time rather than
     // guessed from a Telegram update id or a queue position.
     if (!columns.has('created_at')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN created_at TEXT');
+    if (!columns.has('reply_to_message_id')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN reply_to_message_id INTEGER');
+    if (!columns.has('notify_correlation')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN notify_correlation TEXT');
+    if (!columns.has('outbound_message_id')) db.exec('ALTER TABLE telegram_jobs ADD COLUMN outbound_message_id TEXT');
     const discordColumns = new Set(db.prepare('PRAGMA table_info(discord_jobs)').all().map(row => row.name));
     if (!discordColumns.has('notify_digest')) db.exec('ALTER TABLE discord_jobs ADD COLUMN notify_digest TEXT');
     if (!discordColumns.has('created_at')) db.exec('ALTER TABLE discord_jobs ADD COLUMN created_at TEXT');
+    if (!discordColumns.has('reply_to_message_id')) db.exec('ALTER TABLE discord_jobs ADD COLUMN reply_to_message_id TEXT');
+    if (!discordColumns.has('notify_correlation')) db.exec('ALTER TABLE discord_jobs ADD COLUMN notify_correlation TEXT');
+    if (!discordColumns.has('outbound_message_id')) db.exec('ALTER TABLE discord_jobs ADD COLUMN outbound_message_id TEXT');
     // The Conversations browser reads one agent's rows in queue time order. These indexes are created after the column is
     // known to exist, so opening a store written before this column was added is a migration and not an error.
     db.exec(`CREATE INDEX IF NOT EXISTS telegram_agent ON telegram_jobs(agent, created_at);
@@ -109,8 +115,8 @@ export function openRelayStore(path, { feed } = {}) {
   const publisher = bindRevisionPublisher(db, { revisions, feed });
   const queuedAt = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
   const add = db.prepare(`INSERT INTO telegram_jobs
-    (update_id,turn_id,session_id,user_id,chat_id,agent,input,voice_file_id,reply_message_id,voice_reply,room_mentioned,image_file_id,image_mime,image_size,document_file_id,document_size,state,created_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'submit',${queuedAt})`);
+    (update_id,turn_id,session_id,user_id,chat_id,agent,input,voice_file_id,reply_message_id,voice_reply,room_mentioned,image_file_id,image_mime,image_size,document_file_id,document_size,reply_to_message_id,state,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'submit',${queuedAt})`);
   const roomBacklog = db.prepare(`SELECT count(*) AS n FROM telegram_jobs WHERE session_id=? AND state IN ${active}`);
   const selection = (table, extra, sequence, states) => db.prepare(`SELECT j.* FROM ${table} j WHERE j.state IN ${states} AND j.next_at<=? ${extra}
     AND NOT EXISTS(SELECT 1 FROM ${table} p WHERE p.session_id=j.session_id AND p.${sequence}<j.${sequence} AND p.state IN ${states})
@@ -120,11 +126,11 @@ export function openRelayStore(path, { feed } = {}) {
     UNION ALL SELECT notify_digest AS digest FROM discord_jobs WHERE turn_id=?`);
   const nextNotifyUpdateId = db.prepare('SELECT COALESCE(MIN(update_id), 0) - 1 AS id FROM telegram_jobs');
   const addNotifyTelegram = db.prepare(`INSERT INTO telegram_jobs
-    (update_id,turn_id,session_id,user_id,chat_id,agent,input,state,output,next_at,attempts,notify_digest,created_at)
-    VALUES (?,?,?,?,?,?,'','send',?,0,0,?,${queuedAt})`);
+    (update_id,turn_id,session_id,user_id,chat_id,agent,input,state,output,next_at,attempts,notify_digest,notify_correlation,created_at)
+    VALUES (?,?,?,?,?,?,'','send',?,0,0,?,?,${queuedAt})`);
   const addNotifyDiscord = db.prepare(`INSERT INTO discord_jobs
-    (event_id,bot,turn_id,session_id,user_id,chat_id,agent,input,state,output,next_at,attempts,notify_digest,created_at)
-    VALUES (?,?,?,?,?,?,?,'','send',?,0,0,?,${queuedAt})`);
+    (event_id,bot,turn_id,session_id,user_id,chat_id,agent,input,state,output,next_at,attempts,notify_digest,notify_correlation,created_at)
+    VALUES (?,?,?,?,?,?,?,'','send',?,0,0,?,?,${queuedAt})`);
   const webSession = (owner, agent) => key('web-session', owner, agent);
 
   return {
@@ -160,15 +166,17 @@ export function openRelayStore(path, { feed } = {}) {
             // Drop overflow silently, still advancing the Telegram cursor.
             if (roomBacklog.get(session).n >= ROOM_BACKLOG_LIMIT) continue;
             add.run(updateId, key(session, updateId), session, userId, chatId, room.agent,
-              input, null, messageId, 0, Number(mentioned), null, null, null, null, null);
+              input, null, messageId, 0, Number(mentioned), null, null, null, null, null, null);
             continue;
           }
           const agent = routes.get(routeKey(envelope));
           if (agent) {
             const session = key('telegram', botScope, userId, chatId, agent);
             const { imageFileId, imageMime, imageSize, documentFileId, documentSize } = envelope;
+            const replyToMessageId = Number.isSafeInteger(envelope.replyToMessageId) && envelope.replyToMessageId > 0
+              ? envelope.replyToMessageId : null;
             if (validVoiceFileId(voiceFileId) && envelope.userId === envelope.chatId && Number.isSafeInteger(messageId) && messageId > 0) {
-              add.run(updateId, key(session, updateId), session, userId, chatId, agent, '', voiceFileId, messageId, 1, null, null, null, null, null, null);
+              add.run(updateId, key(session, updateId), session, userId, chatId, agent, '', voiceFileId, messageId, 1, null, null, null, null, null, null, replyToMessageId);
             } else if (validImageFileId(imageFileId) && validImageMime(imageMime) && envelope.userId === envelope.chatId &&
                 typeof text === 'string' && text.trim() && text.length <= 4000 &&
                 Number.isSafeInteger(messageId) && messageId > 0 &&
@@ -176,7 +184,7 @@ export function openRelayStore(path, { feed } = {}) {
               // The image is queued by reference. Its bytes are fetched when the turn is submitted, so the queue holds no
               // picture and a restart costs one download rather than a lost attachment.
               add.run(updateId, key(session, updateId), session, userId, chatId, agent, text, null, messageId, 0, null,
-                imageFileId, imageMime, imageSize ?? null, null, null);
+                imageFileId, imageMime, imageSize ?? null, null, null, replyToMessageId);
             } else if (validDocumentFileId(documentFileId) && envelope.userId === envelope.chatId &&
                 typeof text === 'string' && text.length <= 4000 && text.toWellFormed() === text &&
                 Number.isSafeInteger(messageId) && messageId > 0 &&
@@ -184,9 +192,9 @@ export function openRelayStore(path, { feed } = {}) {
               // A document is queued the same way: a file id survives a restart, and the caption is stored as the sender
               // wrote it. The path the turn names does not exist yet, so it is not invented here.
               add.run(updateId, key(session, updateId), session, userId, chatId, agent, text, null, messageId, 0, null,
-                null, null, null, documentFileId, documentSize ?? null);
+                null, null, null, documentFileId, documentSize ?? null, replyToMessageId);
             } else if (typeof text === 'string' && text.length > 0 && text.length <= 4000) {
-              add.run(updateId, key(session, updateId), session, userId, chatId, agent, text, null, null, 0, null, null, null, null, null, null);
+              add.run(updateId, key(session, updateId), session, userId, chatId, agent, text, null, null, 0, null, null, null, null, null, null, replyToMessageId);
             }
           }
         }
@@ -194,15 +202,16 @@ export function openRelayStore(path, { feed } = {}) {
       });
     },
     ingestDiscord(envelope, routes, bot) {
-      const { transport, eventId, userId, chatId, text } = envelope;
+      const { transport, eventId, userId, chatId, text, replyToMessageId } = envelope;
       if (transport !== 'discord' || ![eventId, userId, chatId, bot].every(value => typeof value === 'string' && SNOWFLAKE.test(value)) ||
           typeof text !== 'string' || !text.trim() || text.length > 4000) return false;
       const agent = routes.get(routeKey(envelope));
       if (!agent) return false;
       const session = key(transport, bot, userId, chatId, agent);
+      const replyTo = typeof replyToMessageId === 'string' && SNOWFLAKE.test(replyToMessageId) ? replyToMessageId : null;
       return db.prepare(`INSERT INTO discord_jobs
-        (event_id,bot,turn_id,session_id,user_id,chat_id,agent,input,state,created_at) VALUES (?,?,?,?,?,?,?,?,'submit',${queuedAt})
-        ON CONFLICT(bot,event_id) DO NOTHING`).run(eventId, bot, key(session, eventId), session, userId, chatId, agent, text).changes === 1;
+        (event_id,bot,turn_id,session_id,user_id,chat_id,agent,input,reply_to_message_id,state,created_at) VALUES (?,?,?,?,?,?,?,?,?,'submit',${queuedAt})
+        ON CONFLICT(bot,event_id) DO NOTHING`).run(eventId, bot, key(session, eventId), session, userId, chatId, agent, text, replyTo).changes === 1;
     },
     due(now) {
       return db.prepare(`SELECT j.* FROM telegram_jobs j WHERE j.state IN ${active} AND j.next_at<=?
@@ -221,17 +230,27 @@ export function openRelayStore(path, { feed } = {}) {
       db.prepare(`UPDATE telegram_jobs SET state='send', voice_file_id=NULL, voice_reply=0, output=?, next_at=0, attempts=0 WHERE update_id=?`)
         .run(text, job.update_id);
     },
-    advance(transport, job, state, output = null, next = 0, attempts = 0) {
+    advance(transport, job, state, outputOrOptions = null, next = 0, attempts = 0, extra = undefined) {
       const [table, column, id] = transport === 'telegram'
         ? ['telegram_jobs', 'update_id', job.update_id] : ['discord_jobs', 'seq', job.seq];
+      const hasOptions = outputOrOptions !== null && typeof outputOrOptions === 'object' && !Array.isArray(outputOrOptions);
+      const output = hasOptions ? null : outputOrOptions;
+      const options = hasOptions ? outputOrOptions : (extra ?? {});
       const terminal = ['sent', 'dead'].includes(state);
+      const outboundMessageId = state === 'sent' && options?.outboundMessageId != null
+        ? String(options.outboundMessageId) : undefined;
       // A finished job keeps its file ids for nothing: the attachment is spent, and the column is the only place a stale
       // reference to somebody's picture could outlive the turn.
       const cleanup = terminal
         ? ", input=''" + (transport === 'telegram' ? ', voice_file_id=NULL, reply_message_id=NULL, voice_reply=0, image_file_id=NULL, image_mime=NULL, image_size=NULL, document_file_id=NULL, document_size=NULL' : '')
         : '';
-      db.prepare(`UPDATE ${table} SET state=?, output=?, next_at=?, attempts=?${cleanup} WHERE ${column}=?`)
-        .run(state, terminal ? null : output, next, attempts, id);
+      if (outboundMessageId !== undefined) {
+        db.prepare(`UPDATE ${table} SET state=?, output=?, next_at=?, attempts=?, outbound_message_id=?${cleanup} WHERE ${column}=?`)
+          .run(state, terminal ? null : output, next, attempts, outboundMessageId, id);
+      } else {
+        db.prepare(`UPDATE ${table} SET state=?, output=?, next_at=?, attempts=?${cleanup} WHERE ${column}=?`)
+          .run(state, terminal ? null : output, next, attempts, id);
+      }
     },
     webSession,
     // The note log's revision, for the relay's stream: a read, so a frame is never made dirty by being observed.
@@ -305,7 +324,7 @@ export function openRelayStore(path, { feed } = {}) {
     // An agent-initiated notification, enqueued into the transport queue the messaging loop already drains. Nothing is
     // invented here: a notification is an outbound job (`state='send'` with its text as `output`) in the table that
     // transport already uses, marked by `notify_digest` so the enqueue is idempotent by key across transports.
-    enqueueNotification({ agent, transport, key: notifyKey, digest, text, sessionId, userId, chatId, bot, room = false }) {
+    enqueueNotification({ agent, transport, key: notifyKey, digest, text, sessionId, userId, chatId, bot, room = false, correlation = null }) {
       return withImmediateTransaction(db, () => {
         const turnId = key('notify', agent, notifyKey);
         const previous = notifyLookup.get(turnId, turnId);
@@ -313,18 +332,19 @@ export function openRelayStore(path, { feed } = {}) {
           if (previous.digest !== digest) throw notifyConflict();
           return { duplicate: true };
         }
+        const serializedCorrelation = !room && correlation ? JSON.stringify(correlation) : null;
         if (transport === 'telegram') {
           // Telegram update IDs are positive and durable, so a notification takes the next negative one: it can never be
           // mistaken for an inbound update or collide with one. A room notification is not a room *job* - there is no
           // message it woke on and none it replies to - so `room_mentioned` and `reply_message_id` stay NULL and the
           // room is named by `chat_id` alone.
           addNotifyTelegram.run(nextNotifyUpdateId.get().id, turnId, sessionId, room ? chatId : userId, chatId, agent,
-            text, digest);
+            text, digest, serializedCorrelation);
         } else {
           // Discord carries a per-message idempotency nonce and requires it to be a snowflake, so one is derived from
           // the key. It is stable across retries of the same key, which is the only property the nonce needs.
           const eventId = `1${BigInt(`0x${key('notify-event', turnId).slice(0, 15)}`).toString().padStart(18, '0').slice(0, 18)}`;
-          addNotifyDiscord.run(eventId, bot, turnId, sessionId, userId, chatId, agent, text, digest);
+          addNotifyDiscord.run(eventId, bot, turnId, sessionId, userId, chatId, agent, text, digest, serializedCorrelation);
         }
         return { duplicate: false };
       });

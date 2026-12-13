@@ -27,7 +27,7 @@ function checkSignal(signal) {
   }
 }
 
-function envelopeFrom(message) {
+export function envelopeFrom(message) {
   const { author, channel, channelId, id, content } = message ?? {};
   if (channel?.type !== ChannelType.DM || channel.id !== channelId || message.guildId != null ||
     ![author?.id, channelId, id].every(isSnowflake) || author.bot || author.system ||
@@ -35,7 +35,12 @@ function envelopeFrom(message) {
     ![MessageType.Default, MessageType.Reply].includes(message.type) ||
     message.reference?.type === MessageReferenceType.Forward || message.messageSnapshots?.size ||
     !hasText(content) || content.length > MAX_INPUT_UNITS) return;
-  return { transport: 'discord', userId: author.id, chatId: channelId, eventId: id, text: content };
+  const replyToMessageId = message.type === MessageType.Reply && isSnowflake(message.reference?.messageId)
+    ? message.reference.messageId : undefined;
+  return {
+    transport: 'discord', userId: author.id, chatId: channelId, eventId: id, text: content,
+    ...(replyToMessageId !== undefined && { replyToMessageId }),
+  };
 }
 
 function boundedText(text) {
@@ -167,11 +172,12 @@ export function createDiscordTransport({ token, createClient = options => new Cl
         throw new DiscordTransportError('Discord DM route mismatch', true);
       }
       requestSignal.throwIfAborted();
-      await client.rest.post(Routes.channelMessages(chatId), {
+      const sent = await client.rest.post(Routes.channelMessages(chatId), {
         signal: requestSignal,
         body: { content: boundedText(text), allowed_mentions: { parse: [] }, nonce: eventId, enforce_nonce: true },
       });
       requestSignal.throwIfAborted();
+      return isSnowflake(sent?.id) ? { messageId: sent.id } : {};
     } catch (error) {
       if (requestSignal.aborted) throw new DiscordTransportError('Discord delivery cancelled or timed out');
       if (error instanceof DiscordTransportError) throw error;

@@ -380,6 +380,36 @@ export const CLASSIFIED = {
     rationale: 'Bounds the caller-supplied plan idempotencyKey to 128 printable characters, matching src/inbox-store.mjs MAX_IDEMPOTENCY_KEY.',
     wayOut: 'Pass a compact opaque key or hash up to 128 characters.',
   },
+  'src/surface-continuity.mjs::MAX_CONTINUITY_AGE_MS': {
+    class: 'discretionary', kind: 'retention-window', owner: 'Cross-surface continuity store (src/surface-continuity.mjs)',
+    rationale: 'Maximum age (24h) for which an outbound notification/message correlation remains valid for reply-to resolution before failing closed as expired.',
+    wayOut: 'Pass an explicit expiresAt when recording an entry or adjust MAX_CONTINUITY_AGE_MS deliberately with a continuity expiry test.',
+  },
+  'src/surface-continuity.mjs::MAX_CONTINUITY_RECENT_WINDOW_MS': {
+    class: 'discretionary', kind: 'recency-window', owner: 'Cross-surface continuity store (src/surface-continuity.mjs)',
+    rationale: 'Bounded recency window (30m) for resolving follow-up DMs when explicit reply-to metadata is absent; strictly shorter than the 24h reply-to window so stale references are never guessed.',
+    wayOut: 'Reply directly to the outbound notification message to use the 24h reply-to window, or pass recentWindowMs at store open.',
+  },
+  'src/surface-continuity.mjs::MAX_CONTINUITY_RECORDS': {
+    class: 'physical-resource', kind: 'retention-budget', owner: 'Cross-surface continuity store (src/surface-continuity.mjs)',
+    rationale: 'Caps retained outbound correlation rows in continuity.sqlite so durable storage stays bounded regardless of messaging volume.',
+    wayOut: 'Treat evicted older correlations as unavailable (no_reference); adjust maxRecords at store open if higher retention is required.',
+  },
+  'src/surface-continuity.mjs::MAX_CONTINUITY_SUMMARY_CHARS': {
+    class: 'physical-resource', kind: 'model-input-budget', owner: 'Cross-surface continuity store (src/surface-continuity.mjs)',
+    rationale: 'Bounds each stored redacted summary line so outbound correlation records never mirror full transcripts across surfaces.',
+    wayOut: 'Open the originating Task or Inbox item directly on its authorized surface for full detail.',
+  },
+  'src/surface-continuity.mjs::MAX_CONTINUITY_CONTEXT_CHARS': {
+    class: 'physical-resource', kind: 'model-input-budget', owner: 'Cross-surface continuity store (src/surface-continuity.mjs)',
+    rationale: 'Bounds the context-only continuity banner prepended to an inbound DM turn before admission signing.',
+    wayOut: 'Keep referenced titles concise; full transcripts are never copied into the banner.',
+  },
+  'src/surface-continuity.mjs::MAX_CANDIDATES': {
+    class: 'discretionary', kind: 'display-cap', owner: 'Cross-surface continuity store (src/surface-continuity.mjs)',
+    rationale: 'Caps the number of candidate titles/IDs returned in an ambiguous-continuity clarification note.',
+    wayOut: 'Reply directly to the specific outbound notification message when many notifications are active at once.',
+  },
 };
 
 // Known bounds the name pattern cannot see. Each is a deliberate, named exception with the reason it exists.

@@ -1,0 +1,1147 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { EventEmitter, once } from 'node:events';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { ChannelType, Events, MessageReferenceType, MessageType } from 'discord.js';
+import { ADMISSION_HEADER, OWNER_HEADER, createAdmission } from '../src/authority.mjs';
+import { createDiscordTransport, envelopeFrom } from '../src/discord.mjs';
+import { key, routeKey } from '../src/relay-config.mjs';
+import { openRelayStore } from '../src/relay-store.mjs';
+import {
+  CONTINUITY_SURFACES,
+  MAX_CONTINUITY_AGE_MS,
+  MAX_CONTINUITY_CONTEXT_CHARS,
+  MAX_CONTINUITY_RECENT_WINDOW_MS,
+  MAX_CONTINUITY_RECORDS,
+  MAX_CONTINUITY_SUMMARY_CHARS,
+  formatContinuityContext,
+  isContinuityPrincipal,
+  openSurfaceContinuity,
+} from '../src/surface-continuity.mjs';
+import { VOICE_TURN_SOURCE } from '../src/speech.mjs';
+import { splitDocumentReference } from '../src/telegram-document.mjs';
+import { toEnvelope } from '../src/telegram.mjs';
+import { KID, RELAY_ENV, publicKeysJwk } from '../fixtures/admission.mjs';
+
+const addr = port => `http://127.0.0.1:${port}`;
+const secret = () => `fixture-credential-${Math.random().toString(36).slice(2)}${'x'.repeat(20)}`;
+const verifier = createAdmission({ publicKeys: publicKeysJwk, kid: KID });
+const BOT = '123456';
+
+async function until(check, description) {
+  for (const deadline = Date.now() + 12_000; Date.now() < deadline; await sleep(40)) {
+    const result = await check();
+    if (result) return result;
+  }
+  assert.fail(`Timed out: ${description}`);
+}
+
+function launchRelay(t, { config, dir, extra = {} }) {
+  const child = spawn(process.execPath, ['src/relay.mjs'], {
+    cwd: new URL('../', import.meta.url),
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: {
+      PATH: process.env.PATH,
+      ...RELAY_ENV,
+      MANOLO_RELAY_CONFIG: config,
+      MANOLO_DATA_DIR: dir,
+      PORT: '0',
+      MANOLO_INTERNAL_PORT: '0',
+      ...extra,
+    },
+  });
+  const exited = once(child, 'close');
+  let logs = '';
+  child.stdout.setEncoding('utf8').on('data', chunk => { logs += chunk; });
+  child.stderr.setEncoding('utf8').on('data', chunk => { logs += chunk; });
+  const stop = async () => {
+    if (child.exitCode !== null) return;
+    child.kill('SIGTERM');
+    await Promise.race([exited, sleep(3000)]);
+    if (child.exitCode === null) {
+      child.kill('SIGKILL');
+      await exited;
+    }
+  };
+  t.after(stop);
+  const listener = name => until(() => {
+    assert.equal(child.exitCode, null, logs);
+    return new RegExp(`${name} listening on .*:(\\d+)`).exec(logs)?.[1];
+  }, `${name} listener`);
+  return { logs: () => logs, web: listener('web'), internal: listener('internal'), stop };
+}
+
+async function telegramServer(t, { transcribe = 'Can you check that?' } = {}) {
+  const sent = [];
+  const queue = [];
+  const files = new Map();
+  let nextMessageId = 70;
+  const server = createServer(async (req, res) => {
+    if (req.url.includes('/file/bot')) {
+      const path = req.url.split(`/file/bot${BOT}:fixture-key-not-real/`)[1];
+      const bytes = files.get(path);
+      if (!bytes) return res.writeHead(404).end();
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      res.end(bytes);
+      return;
+    }
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const data = raw ? JSON.parse(raw) : {};
+    res.setHeader('content-type', 'application/json');
+    if (req.url.endsWith('/getUpdates')) {
+      const served = queue.filter(update => update.update_id >= data.offset);
+      queue.length = 0;
+      res.end(JSON.stringify({ ok: true, result: served }));
+      return;
+    }
+    if (req.url.endsWith('/getFile')) {
+      const filePath = files.has(`doc/${data.file_id}`) ? `doc/${data.file_id}` : `voice/${data.file_id}`;
+      res.end(JSON.stringify({ ok: true, result: { file_path: filePath, file_size: files.get(filePath)?.length ?? 16 } }));
+      return;
+    }
+    if (req.url.endsWith('/sendMessage')) {
+      const messageId = ++nextMessageId;
+      sent.push({ ...data, message_id: messageId });
+      res.end(JSON.stringify({ ok: true, result: { message_id: messageId } }));
+      return;
+    }
+    if (req.url.endsWith('/sendChatAction')) {
+      res.end(JSON.stringify({ ok: true, result: true }));
+      return;
+    }
+    res.writeHead(404).end(JSON.stringify({ ok: false }));
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  return {
+    base: addr(server.address().port),
+    sent,
+    files,
+    transcribe,
+    pushUpdate(update) { queue.push(update); },
+  };
+}
+
+async function workerServer(t, { reply = 'Acknowledged.' } = {}) {
+  const turns = [];
+  const server = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const body = raw ? JSON.parse(raw) : undefined;
+    const owner = req.headers[OWNER_HEADER];
+    res.setHeader('content-type', 'application/json');
+    const match = /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})$/.exec(req.url);
+    if (!match) return res.writeHead(404).end(JSON.stringify({ error: 'not found' }));
+    if (req.method === 'PUT') {
+      let claims;
+      try {
+        claims = verifier.verify({
+          token: req.headers[ADMISSION_HEADER],
+          turn: match[1],
+          agent: 'primary',
+          input: body.text,
+        });
+      } catch {
+        return res.writeHead(403).end(JSON.stringify({ error: 'admission refused' }));
+      }
+      if (claims.owner !== owner) return res.writeHead(403).end(JSON.stringify({ error: 'admission refused' }));
+      turns.push({ turn: match[1], owner, body });
+      return res.end(JSON.stringify({ status: 'done', text: reply }));
+    }
+    res.writeHead(404).end(JSON.stringify({ error: 'turn not found' }));
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  return { base: addr(server.address().port), turns };
+}
+
+test('1. end-to-end Web -> Telegram notify -> relay restart -> intervening DMs -> reply-to wins over recency without mirroring Web transcript', { timeout: 25_000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'manolo-continuity-e2e-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const telegram = await telegramServer(t);
+  const worker = await workerServer(t, { reply: 'Checked fix for billing webhook.' });
+  const env = { PRIMARY_TOKEN: secret(), OWNER_PASSWORD: secret() };
+  const config = join(dir, 'relay.json');
+  await writeFile(config, JSON.stringify({
+    agents: { primary: { url: worker.base, tokenEnv: 'PRIMARY_TOKEN' } },
+    owners: { alice: { agent: 'primary', passwordEnv: 'OWNER_PASSWORD' } },
+    routes: [{ transport: 'telegram', userId: '101', chatId: '101', agent: 'primary' }],
+    rooms: [{ transport: 'telegram', chatId: '-1001', agent: 'primary', wake: 'all', members: ['101'] }],
+    inbox: [],
+  }));
+
+  // Explicitly link verified personal principals for alice (web) and telegram:101.
+  const seeded = openSurfaceContinuity(join(dir, 'continuity.sqlite'));
+  seeded.linkIdentity({
+    personId: 'person-alice',
+    agent: 'primary',
+    principal: 'alice',
+    surface: 'web',
+    verifiedBy: 'operator-test',
+  });
+  seeded.linkIdentity({
+    personId: 'person-alice',
+    agent: 'primary',
+    principal: 'telegram:101',
+    surface: 'telegram',
+    verifiedBy: 'operator-test',
+  });
+  seeded.db.close();
+
+  const relayEnv = {
+    ...env,
+    MANOLO_TELEGRAM_TOKEN: `${BOT}:fixture-key-not-real`,
+    MANOLO_TELEGRAM_BASE_URL: telegram.base,
+    MANOLO_TELEGRAM_BOT_USERNAME: 'Manolo_Bot',
+  };
+
+  let relay = launchRelay(t, { config, dir, extra: relayEnv });
+  let internal = addr(await relay.internal);
+  const postNotify = body => fetch(`${internal}/v1/notify`, {
+    method: 'POST',
+    signal: AbortSignal.timeout(3000),
+    headers: { authorization: `Bearer ${env.PRIMARY_TOKEN}`, 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+
+  // Room destinations must reject private work correlation.
+  const roomReject = await postNotify({
+    key: 'room-private-leak',
+    transport: 'telegram',
+    target: '-1001',
+    text: 'Room alert',
+    correlation: {
+      ownerPrincipal: 'alice',
+      workKind: 'task',
+      workId: 'task-web-1',
+      title: 'Secret web task',
+    },
+  });
+  assert.equal(roomReject.status, 400);
+
+  // Send Web -> Telegram notification with correlation.
+  const firstNotice = {
+    key: 'web-task-1-notice',
+    transport: 'telegram',
+    target: '101',
+    text: 'Task "Fix billing webhook" failed on invoice.paid.',
+    correlation: {
+      ownerPrincipal: 'alice',
+      workKind: 'task',
+      workId: 'task-web-1',
+      conversationRef: 'web-conv-1',
+      title: 'Fix billing webhook',
+      summary: 'Webhook returned 500; secret token Bearer sk_live_1234567890abcdef should be redacted',
+    },
+  };
+  const n1 = await postNotify(firstNotice);
+  assert.equal(n1.status, 202);
+  assert.deepEqual(await n1.json(), { ok: true, duplicate: false });
+
+  // Duplicate notification delivery under same key+correlation is idempotent; mismatched correlation is 409.
+  const n1Dup = await postNotify(firstNotice);
+  assert.equal(n1Dup.status, 202);
+  assert.deepEqual(await n1Dup.json(), { ok: true, duplicate: true });
+  const n1Conflict = await postNotify({
+    ...firstNotice,
+    correlation: { ...firstNotice.correlation, workId: 'task-web-other' },
+  });
+  assert.equal(n1Conflict.status, 409);
+
+  await until(() => telegram.sent.length === 1, 'first notification delivered');
+  const firstMessageId = telegram.sent[0].message_id;
+
+  // Send a second, newer notification so recency points to task-web-2, not task-web-1.
+  const n2 = await postNotify({
+    key: 'web-task-2-notice',
+    transport: 'telegram',
+    target: '101',
+    text: 'Task "Rotate CDN cache" finished.',
+    correlation: {
+      ownerPrincipal: 'alice',
+      workKind: 'task',
+      workId: 'task-web-2',
+      title: 'Rotate CDN cache',
+    },
+  });
+  assert.equal(n2.status, 202);
+  await until(() => telegram.sent.length === 2, 'second notification delivered');
+
+  // Verify outbound_message_id persisted in relay.sqlite and single correlation row in continuity.sqlite.
+  const relayDb = new DatabaseSync(join(dir, 'relay.sqlite'), { readOnly: true });
+  assert.equal(
+    relayDb.prepare("SELECT outbound_message_id FROM telegram_jobs WHERE turn_id=?").get(key('notify', 'primary', 'web-task-1-notice')).outbound_message_id,
+    String(firstMessageId),
+  );
+  relayDb.close();
+
+  // Restart the relay process before the inbound Telegram messages arrive.
+  await relay.stop();
+  relay = launchRelay(t, { config, dir, extra: relayEnv });
+  await relay.internal;
+
+  // Intervening unrelated DM message (not a follow-up) and then a reply-to targeting the first notification.
+  telegram.pushUpdate({
+    update_id: 500,
+    message: {
+      message_id: 500,
+      from: { id: 101, is_bot: false },
+      chat: { id: 101, type: 'private' },
+      text: 'Good morning',
+    },
+  });
+  await until(() => worker.turns.length === 1, 'unrelated DM delivered');
+  assert.equal(worker.turns[0].owner, 'telegram:101');
+  assert.equal(worker.turns[0].body.text, 'Good morning');
+
+  // Reply directly to firstMessageId ("Can you fix that?"). Reply-to MUST win over task-web-2 recency!
+  telegram.pushUpdate({
+    update_id: 501,
+    message: {
+      message_id: 501,
+      from: { id: 101, is_bot: false },
+      chat: { id: 101, type: 'private' },
+      text: 'Can you fix that?',
+      reply_to_message: { message_id: firstMessageId },
+    },
+  });
+  await until(() => worker.turns.length === 2, 'reply-to DM delivered');
+  const replyTurn = worker.turns[1];
+  // Principal isolation: owner remains telegram:101, never swapped to alice!
+  assert.equal(replyTurn.owner, 'telegram:101');
+  assert.match(replyTurn.body.text, /Fix billing webhook/);
+  assert.match(replyTurn.body.text, /task-web-1/);
+  assert.match(replyTurn.body.text, /matched by reply_to/);
+  assert.match(replyTurn.body.text, /context-only; not approval/);
+  assert.match(replyTurn.body.text, /Can you fix that\?$/);
+  assert.doesNotMatch(replyTurn.body.text, /task-web-2/);
+  assert.doesNotMatch(replyTurn.body.text, /sk_live_1234567890abcdef/);
+  assert.match(replyTurn.body.text, /\[redacted\]/);
+
+  // Room message from the same linked user must NEVER receive private continuity context.
+  telegram.pushUpdate({
+    update_id: 502,
+    message: {
+      message_id: 502,
+      from: { id: 101, is_bot: false },
+      chat: { id: -1001, type: 'supergroup' },
+      text: 'Can you fix that?',
+    },
+  });
+  await until(() => worker.turns.length === 3, 'room message delivered');
+  assert.equal(worker.turns[2].owner, 'telegram:101');
+  assert.equal(worker.turns[2].body.text, 'Can you fix that?');
+
+  // Follow-up DM WITHOUT reply-to when 2 distinct recent notifications exist must pass clarification banner.
+  telegram.pushUpdate({
+    update_id: 503,
+    message: {
+      message_id: 503,
+      from: { id: 101, is_bot: false },
+      chat: { id: 101, type: 'private' },
+      text: 'Can you check that?',
+    },
+  });
+  await until(() => worker.turns.length === 4, 'ambiguous recent DM delivered');
+  assert.equal(worker.turns[3].owner, 'telegram:101');
+  assert.match(worker.turns[3].body.text, /Continuity ambiguous \(context-only; not approval\)/);
+  assert.match(worker.turns[3].body.text, /Fix billing webhook/);
+  assert.match(worker.turns[3].body.text, /Rotate CDN cache/);
+});
+
+test('2. Discord MessageType.Reply outbound and inbound correlation through envelopeFrom and relay store', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'manolo-continuity-discord-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const USER = '1550000000000000001';
+  const BOT_ID = '1550000000000000003';
+  const CHAT = '1550000000000000004';
+  const OUTBOUND_ID = '1550000000000000088';
+  const INBOUND_ID = '1550000000000000089';
+
+  const client = new EventEmitter();
+  client.user = { id: BOT_ID };
+  client.login = async () => client.emit(Events.ClientReady, client);
+  client.destroy = async () => {};
+  client.rest = {
+    get: async () => ({ type: ChannelType.DM, id: CHAT, recipients: [{ id: USER }] }),
+    post: async () => ({ id: OUTBOUND_ID }),
+  };
+
+  const discord = createDiscordTransport({ token: 'mock.token.fixture', createClient: () => client });
+  t.after(() => discord.stop());
+  const received = [];
+  await discord.start(env => received.push(env));
+
+  const sent = await discord.send({ chatId: CHAT, userId: USER, eventId: '1550000000000000077', text: 'Report ready' });
+  assert.deepEqual(sent, { messageId: OUTBOUND_ID });
+
+  const replyMessage = {
+    id: INBOUND_ID,
+    channelId: CHAT,
+    channel: { type: ChannelType.DM, id: CHAT },
+    author: { id: USER },
+    type: MessageType.Reply,
+    reference: { type: MessageReferenceType.Default, messageId: OUTBOUND_ID },
+    content: 'Please re-run that check',
+  };
+  const directEnvelope = envelopeFrom(replyMessage);
+  assert.equal(directEnvelope.replyToMessageId, OUTBOUND_ID);
+  client.emit(Events.MessageCreate, replyMessage);
+  assert.equal(received.length, 1);
+  assert.equal(received[0].replyToMessageId, OUTBOUND_ID);
+
+  // Verify relay-store persistence for Discord notification correlation + reply_to_message_id across reopen.
+  const storePath = join(dir, 'relay.sqlite');
+  let store = openRelayStore(storePath);
+  const correlation = {
+    ownerPrincipal: 'alice',
+    workKind: 'inbox',
+    workId: 'inbox-dc-1',
+    title: 'Approve staging deploy',
+  };
+  store.enqueueNotification({
+    agent: 'primary',
+    transport: 'discord',
+    key: 'dc-notify-1',
+    digest: 'd'.repeat(64),
+    text: 'Approve staging deploy?',
+    sessionId: key('discord', BOT_ID, USER, CHAT, 'primary'),
+    userId: USER,
+    chatId: CHAT,
+    bot: BOT_ID,
+    correlation,
+  });
+  const [notifyJob] = store.discordReady(Date.now(), BOT_ID);
+  assert.equal(JSON.parse(notifyJob.notify_correlation).workId, 'inbox-dc-1');
+  store.advance('discord', notifyJob, 'sent', { outboundMessageId: OUTBOUND_ID });
+
+  const routes = new Map([[routeKey({ transport: 'discord', userId: USER, chatId: CHAT }), 'primary']]);
+  assert.equal(store.ingestDiscord(directEnvelope, routes, BOT_ID), true);
+  store.db.close();
+
+  store = openRelayStore(storePath);
+  try {
+    const [inboundJob] = store.discordReady(Date.now(), BOT_ID);
+    assert.equal(inboundJob.reply_to_message_id, OUTBOUND_ID);
+    assert.equal(
+      store.db.prepare('SELECT outbound_message_id FROM discord_jobs WHERE seq=?').get(notifyJob.seq).outbound_message_id,
+      OUTBOUND_ID,
+    );
+  } finally {
+    store.db.close();
+  }
+
+  // Verify continuity resolution across Web -> Discord.
+  const continuity = openSurfaceContinuity(new DatabaseSync(':memory:'));
+  continuity.linkIdentity({ personId: 'p-alice', agent: 'primary', principal: 'alice', surface: 'web', verifiedBy: 'cli' });
+  continuity.linkIdentity({ personId: 'p-alice', agent: 'primary', principal: `discord:${USER}`, surface: 'discord', verifiedBy: 'cli' });
+  continuity.recordOutbound({
+    surface: 'discord',
+    chatId: CHAT,
+    messageId: OUTBOUND_ID,
+    agent: 'primary',
+    ownerPrincipal: 'alice',
+    workKind: 'inbox',
+    workId: 'inbox-dc-1',
+    title: 'Approve staging deploy',
+  });
+  const res = continuity.resolveContinuity({
+    agent: 'primary',
+    surface: 'discord',
+    principal: `discord:${USER}`,
+    chatId: CHAT,
+    isRoom: false,
+    replyToMessageId: OUTBOUND_ID,
+    text: 'Please re-run that check',
+  });
+  assert.equal(res.status, 'resolved');
+  assert.equal(res.matchedBy, 'reply_to');
+  assert.equal(res.contextOnly, true);
+  assert.equal(res.grantsConsent, false);
+  assert.equal(res.reference.workId, 'inbox-dc-1');
+  assert.equal(res.reference.sourceSurface, 'web');
+  continuity.db.close();
+});
+
+test('3. WhatsApp contract fixture exercises surface-continuity.mjs contract', () => {
+  assert.deepEqual(CONTINUITY_SURFACES, ['web', 'telegram', 'discord', 'whatsapp']);
+  const continuity = openSurfaceContinuity(new DatabaseSync(':memory:'));
+  try {
+    continuity.linkIdentity({ personId: 'p-wa', agent: 'primary', principal: 'alice', surface: 'web', verifiedBy: 'fixture' });
+    continuity.linkIdentity({ personId: 'p-wa', agent: 'primary', principal: 'whatsapp:3003', surface: 'whatsapp', verifiedBy: 'fixture' });
+
+    continuity.recordOutbound({
+      surface: 'whatsapp',
+      chatId: 'wa-dm-3003',
+      messageId: 'wamid.HBgLMzAwMxAA',
+      agent: 'primary',
+      ownerPrincipal: 'alice',
+      workKind: 'conversation',
+      workId: 'conv-web-42',
+      conversationRef: 'web-session-42',
+      title: 'Quarterly tax prep',
+      summary: 'Collected 3 PDFs for Q4 review',
+    });
+
+    // Direct reply-to via WhatsApp contract fixture.
+    const replyRes = continuity.resolveContinuity({
+      agent: 'primary',
+      surface: 'whatsapp',
+      principal: 'whatsapp:3003',
+      chatId: 'wa-dm-3003',
+      isRoom: false,
+      replyToMessageId: 'wamid.HBgLMzAwMxAA',
+      text: 'Did you check the third PDF?',
+    });
+    assert.deepEqual(replyRes, {
+      status: 'resolved',
+      matchedBy: 'reply_to',
+      contextOnly: true,
+      grantsConsent: false,
+      reference: {
+        workKind: 'conversation',
+        workId: 'conv-web-42',
+        conversationRef: 'web-session-42',
+        title: 'Quarterly tax prep',
+        summary: 'Collected 3 PDFs for Q4 review',
+        sourceSurface: 'web',
+      },
+    });
+
+    // Room boundary on WhatsApp contract fixture must refuse continuity.
+    const roomRes = continuity.resolveContinuity({
+      agent: 'primary',
+      surface: 'whatsapp',
+      principal: 'whatsapp:3003',
+      chatId: 'wa-group-99',
+      isRoom: true,
+      replyToMessageId: 'wamid.HBgLMzAwMxAA',
+      text: 'Did you check the third PDF?',
+    });
+    assert.deepEqual(roomRes, { status: 'none', reason: 'room_boundary', contextOnly: true, grantsConsent: false });
+  } finally {
+    continuity.db.close();
+  }
+});
+
+test('4. absent reply metadata: bounded recent resolution when unambiguous, ambiguous clarification when >1', () => {
+  let clock = 1_700_000_000_000;
+  const continuity = openSurfaceContinuity(new DatabaseSync(':memory:'), { now: () => clock });
+  try {
+    continuity.linkIdentity({ personId: 'p1', agent: 'primary', principal: 'alice', surface: 'web', verifiedBy: 'test' });
+    continuity.linkIdentity({ personId: 'p1', agent: 'primary', principal: 'telegram:1001', surface: 'telegram', verifiedBy: 'test' });
+
+    continuity.recordOutbound({
+      surface: 'telegram',
+      chatId: '1001',
+      messageId: '10',
+      agent: 'primary',
+      ownerPrincipal: 'alice',
+      workKind: 'task',
+      workId: 'task-a',
+      title: 'Deploy relay canary',
+      createdAt: clock,
+    });
+    // Duplicate notification for the SAME workId does not cause ambiguity.
+    continuity.recordOutbound({
+      surface: 'discord',
+      chatId: '1550000000000000004',
+      messageId: '1550000000000000010',
+      agent: 'primary',
+      ownerPrincipal: 'alice',
+      workKind: 'task',
+      workId: 'task-a',
+      title: 'Deploy relay canary',
+      createdAt: clock + 5_000,
+    });
+
+    clock += 60_000;
+    // Unrelated everyday messages (even with "why", "it", "there") do not falsely trigger continuity.
+    for (const text of ['Hello there', 'Why is it raining?', 'It seems sunny outside', 'This coffee is hot']) {
+      assert.deepEqual(
+        continuity.resolveContinuity({
+          agent: 'primary',
+          surface: 'telegram',
+          principal: 'telegram:1001',
+          chatId: '1001',
+          isRoom: false,
+          text,
+        }),
+        { status: 'none', reason: 'no_reference', contextOnly: true, grantsConsent: false },
+        `unexpected match for ${JSON.stringify(text)}`,
+      );
+    }
+
+    // Follow-up resolves the single unambiguous work reference.
+    const recent = continuity.resolveContinuity({
+      agent: 'primary',
+      surface: 'telegram',
+      principal: 'telegram:1001',
+      chatId: '1001',
+      isRoom: false,
+      text: 'Can you check the status of that?',
+    });
+    assert.equal(recent.status, 'resolved');
+    assert.equal(recent.matchedBy, 'recent');
+    assert.equal(recent.contextOnly, true);
+    assert.equal(recent.grantsConsent, false);
+    assert.equal(recent.reference.workId, 'task-a');
+
+    // Second distinct recent work triggers explicit ambiguous clarification instead of guessing.
+    continuity.recordOutbound({
+      surface: 'telegram',
+      chatId: '1001',
+      messageId: '11',
+      agent: 'primary',
+      ownerPrincipal: 'alice',
+      workKind: 'inbox',
+      workId: 'inbox-b',
+      title: 'Review database migration',
+      createdAt: clock,
+    });
+    const ambiguous = continuity.resolveContinuity({
+      agent: 'primary',
+      surface: 'telegram',
+      principal: 'telegram:1001',
+      chatId: '1001',
+      isRoom: false,
+      text: 'Yes, go ahead with that',
+    });
+    assert.equal(ambiguous.status, 'ambiguous');
+    assert.equal(ambiguous.reason, 'multiple_recent_references');
+    assert.equal(ambiguous.contextOnly, true);
+    assert.equal(ambiguous.grantsConsent, false);
+    assert.equal(ambiguous.candidates.length, 2);
+    assert.deepEqual(ambiguous.candidates.map(c => c.workId), ['inbox-b', 'task-a']);
+
+    const banner = formatContinuityContext(ambiguous);
+    assert.match(banner, /Continuity ambiguous/);
+    assert.match(banner, /context-only; not approval/);
+    assert.match(banner, /Review database migration/);
+    assert.match(banner, /Deploy relay canary/);
+    assert.ok(banner.length <= MAX_CONTINUITY_CONTEXT_CHARS);
+  } finally {
+    continuity.db.close();
+  }
+});
+
+test('5. expired context and deleted work fail closed cleanly', () => {
+  const base = 1_700_000_000_000;
+  const continuity = openSurfaceContinuity(new DatabaseSync(':memory:'), { now: () => base });
+  try {
+    continuity.linkIdentity({ personId: 'p1', agent: 'primary', principal: 'alice', surface: 'web', verifiedBy: 'test' });
+    continuity.linkIdentity({ personId: 'p1', agent: 'primary', principal: 'telegram:1001', surface: 'telegram', verifiedBy: 'test' });
+
+    continuity.recordOutbound({
+      surface: 'telegram',
+      chatId: '1001',
+      messageId: '20',
+      agent: 'primary',
+      ownerPrincipal: 'alice',
+      workKind: 'task',
+      workId: 'task-expiring',
+      title: 'Expiring work',
+      createdAt: base,
+    });
+
+    // After 30m recent window but before 24h expiry: absent reply-to gives none; reply-to still resolves!
+    const afterRecent = base + MAX_CONTINUITY_RECENT_WINDOW_MS + 1000;
+    assert.deepEqual(
+      continuity.resolveContinuity({
+        agent: 'primary',
+        surface: 'telegram',
+        principal: 'telegram:1001',
+        chatId: '1001',
+        text: 'Can you fix that?',
+        now: afterRecent,
+      }),
+      { status: 'none', reason: 'no_reference', contextOnly: true, grantsConsent: false },
+    );
+    assert.equal(
+      continuity.resolveContinuity({
+        agent: 'primary',
+        surface: 'telegram',
+        principal: 'telegram:1001',
+        chatId: '1001',
+        replyToMessageId: '20',
+        text: 'Can you fix that?',
+        now: afterRecent,
+      }).status,
+      'resolved',
+    );
+
+    // After 24h expiry: both reply-to and absent reply-to fail closed as expired.
+    const afterExpiry = base + MAX_CONTINUITY_AGE_MS + 1;
+    assert.deepEqual(
+      continuity.resolveContinuity({
+        agent: 'primary',
+        surface: 'telegram',
+        principal: 'telegram:1001',
+        chatId: '1001',
+        replyToMessageId: '20',
+        text: 'Can you fix that?',
+        now: afterExpiry,
+      }),
+      { status: 'unavailable', reason: 'expired', contextOnly: true, grantsConsent: false },
+    );
+    assert.deepEqual(
+      continuity.resolveContinuity({
+        agent: 'primary',
+        surface: 'telegram',
+        principal: 'telegram:1001',
+        chatId: '1001',
+        text: 'Can you fix that?',
+        now: afterExpiry,
+      }),
+      { status: 'none', reason: 'expired', contextOnly: true, grantsConsent: false },
+    );
+
+    // Deleted work fails closed with reason: 'deleted' rather than returning stale text.
+    continuity.recordOutbound({
+      surface: 'telegram',
+      chatId: '1001',
+      messageId: '21',
+      agent: 'primary',
+      ownerPrincipal: 'alice',
+      workKind: 'task',
+      workId: 'task-deleted',
+      title: 'Sensitive deleted task',
+      summary: 'Must never appear after deletion',
+      createdAt: base,
+    });
+    continuity.markDeleted({ workId: 'task-deleted', deletedAt: base + 1000 });
+    const deletedRes = continuity.resolveContinuity({
+      agent: 'primary',
+      surface: 'telegram',
+      principal: 'telegram:1001',
+      chatId: '1001',
+      replyToMessageId: '21',
+      text: 'Status?',
+      now: base + 2000,
+    });
+    assert.deepEqual(deletedRes, { status: 'unavailable', reason: 'deleted', contextOnly: true, grantsConsent: false });
+    assert.doesNotMatch(formatContinuityContext(deletedRes), /Sensitive deleted task/);
+  } finally {
+    continuity.db.close();
+  }
+});
+
+test('6. duplicate notification delivery is idempotent and retention cap bounds stored rows', () => {
+  const continuity = openSurfaceContinuity(new DatabaseSync(':memory:'));
+  try {
+    const first = continuity.recordOutbound({
+      surface: 'telegram',
+      chatId: '1001',
+      messageId: '30',
+      agent: 'primary',
+      ownerPrincipal: 'alice',
+      workKind: 'task',
+      workId: 'task-dup',
+      title: 'Idempotent task',
+    });
+    const dup = continuity.recordOutbound({
+      surface: 'telegram',
+      chatId: '1001',
+      messageId: '30',
+      agent: 'primary',
+      ownerPrincipal: 'alice',
+      workKind: 'task',
+      workId: 'task-dup',
+      title: 'Idempotent task',
+    });
+    assert.equal(first.recorded, true);
+    assert.equal(first.duplicate, false);
+    assert.equal(dup.recorded, false);
+    assert.equal(dup.duplicate, true);
+    assert.equal(continuity.db.prepare('SELECT count(*) AS n FROM outbound_correlations').get().n, 1);
+
+    // Inserting beyond MAX_CONTINUITY_RECORDS keeps table bounded to MAX_CONTINUITY_RECORDS.
+    for (let i = 1; i <= MAX_CONTINUITY_RECORDS + 25; i += 1) {
+      continuity.recordOutbound({
+        surface: 'telegram',
+        chatId: '1001',
+        messageId: String(1000 + i),
+        agent: 'primary',
+        ownerPrincipal: 'alice',
+        workKind: 'task',
+        workId: `task-cap-${i}`,
+        title: `Task ${i}`,
+      });
+    }
+    assert.equal(continuity.db.prepare('SELECT count(*) AS n FROM outbound_correlations').get().n, MAX_CONTINUITY_RECORDS);
+  } finally {
+    continuity.db.close();
+  }
+});
+
+test('7 & 8. revocation immediately blocks resolution, and equal bare IDs across surfaces are never inferred', () => {
+  const continuity = openSurfaceContinuity(new DatabaseSync(':memory:'));
+  try {
+    // 8. Equal bare IDs ('1001' vs 'telegram:1001', 'alice' vs 'discord:alice') without explicit link are refused.
+    continuity.recordOutbound({
+      surface: 'telegram',
+      chatId: '1001',
+      messageId: '40',
+      agent: 'primary',
+      ownerPrincipal: '1001',
+      workKind: 'task',
+      workId: 'task-bare-1001',
+      title: 'Browser owner 1001 work',
+    });
+    assert.deepEqual(
+      continuity.resolveContinuity({
+        agent: 'primary',
+        surface: 'telegram',
+        principal: 'telegram:1001',
+        chatId: '1001',
+        replyToMessageId: '40',
+        text: 'Can you fix that?',
+      }),
+      { status: 'unavailable', reason: 'unlinked_or_revoked', contextOnly: true, grantsConsent: false },
+    );
+
+    continuity.recordOutbound({
+      surface: 'discord',
+      chatId: '1550000000000000004',
+      messageId: '1550000000000000040',
+      agent: 'primary',
+      ownerPrincipal: 'alice',
+      workKind: 'task',
+      workId: 'task-alice',
+      title: 'Browser owner alice work',
+    });
+    assert.deepEqual(
+      continuity.resolveContinuity({
+        agent: 'primary',
+        surface: 'discord',
+        principal: 'discord:alice',
+        chatId: '1550000000000000004',
+        replyToMessageId: '1550000000000000040',
+        text: 'Can you fix that?',
+      }),
+      { status: 'unavailable', reason: 'unlinked_or_revoked', contextOnly: true, grantsConsent: false },
+    );
+
+    // Cross-surface principal spoofing on linkIdentity is rejected.
+    assert.throws(
+      () => continuity.linkIdentity({ personId: 'p1', agent: 'primary', principal: 'telegram:1001', surface: 'web', verifiedBy: 'test' }),
+      TypeError,
+    );
+
+    // 7. Explicit link works, and revokeIdentityLink immediately blocks even previously recorded outbound references.
+    continuity.linkIdentity({ personId: 'p-alice', agent: 'primary', principal: 'alice', surface: 'web', verifiedBy: 'admin' });
+    continuity.linkIdentity({ personId: 'p-alice', agent: 'primary', principal: 'discord:alice', surface: 'discord', verifiedBy: 'admin' });
+    assert.equal(
+      continuity.resolveContinuity({
+        agent: 'primary',
+        surface: 'discord',
+        principal: 'discord:alice',
+        chatId: '1550000000000000004',
+        replyToMessageId: '1550000000000000040',
+        text: 'Can you fix that?',
+      }).status,
+      'resolved',
+    );
+
+    const revoked = continuity.revokeIdentityLink({ personId: 'p-alice', agent: 'primary', principal: 'discord:alice' });
+    assert.equal(revoked.revoked, true);
+    assert.deepEqual(
+      continuity.resolveContinuity({
+        agent: 'primary',
+        surface: 'discord',
+        principal: 'discord:alice',
+        chatId: '1550000000000000004',
+        replyToMessageId: '1550000000000000040',
+        text: 'Can you fix that?',
+      }),
+      { status: 'unavailable', reason: 'unlinked_or_revoked', contextOnly: true, grantsConsent: false },
+    );
+    assert.deepEqual(
+      continuity.resolveContinuity({
+        agent: 'primary',
+        surface: 'discord',
+        principal: 'discord:alice',
+        chatId: '1550000000000000004',
+        text: 'Can you fix that?',
+      }),
+      { status: 'none', reason: 'no_reference', contextOnly: true, grantsConsent: false },
+    );
+  } finally {
+    continuity.db.close();
+  }
+});
+
+test('9 & 10. room boundary, context-only/never-consent guarantees, summary/context caps, and adapter replyToMessageId extraction', () => {
+  const continuity = openSurfaceContinuity(new DatabaseSync(':memory:'));
+  try {
+    continuity.linkIdentity({ personId: 'p1', agent: 'primary', principal: 'alice', surface: 'web', verifiedBy: 'admin' });
+    continuity.linkIdentity({ personId: 'p1', agent: 'primary', principal: 'telegram:1001', surface: 'telegram', verifiedBy: 'admin' });
+
+    continuity.recordOutbound({
+      surface: 'telegram',
+      chatId: '1001',
+      messageId: '60',
+      agent: 'primary',
+      ownerPrincipal: 'alice',
+      workKind: 'task',
+      workId: 'task-long-summary',
+      title: 'A'.repeat(200),
+      summary: `${'S'.repeat(300)} Bearer secret_token_1234567890abcdef`,
+    });
+
+    const resolved = continuity.resolveContinuity({
+      agent: 'primary',
+      surface: 'telegram',
+      principal: 'telegram:1001',
+      chatId: '1001',
+      isRoom: false,
+      replyToMessageId: '60',
+      text: 'Yes, approve that',
+    });
+    assert.equal(resolved.status, 'resolved');
+    assert.equal(resolved.contextOnly, true);
+    assert.equal(resolved.grantsConsent, false);
+    assert.ok(resolved.reference.summary.length <= MAX_CONTINUITY_SUMMARY_CHARS);
+    const banner = formatContinuityContext(resolved);
+    assert.ok(banner.length <= MAX_CONTINUITY_CONTEXT_CHARS);
+    assert.match(banner, /context-only; not approval/);
+
+    // Hard room boundary refuses private continuity regardless of link or replyToMessageId.
+    const roomRes = continuity.resolveContinuity({
+      agent: 'primary',
+      surface: 'telegram',
+      principal: 'telegram:1001',
+      chatId: '-100999',
+      isRoom: true,
+      replyToMessageId: '60',
+      text: 'Yes, approve that',
+    });
+    assert.deepEqual(roomRes, { status: 'none', reason: 'room_boundary', contextOnly: true, grantsConsent: false });
+    assert.equal(formatContinuityContext(roomRes), '');
+
+    // Even a row recorded with audience='room' is refused for DM resolution.
+    continuity.recordOutbound({
+      surface: 'telegram',
+      chatId: '-100999',
+      messageId: '61',
+      agent: 'primary',
+      ownerPrincipal: 'alice',
+      workKind: 'task',
+      workId: 'task-room-row',
+      title: 'Room-marked row',
+      audience: 'room',
+    });
+    assert.deepEqual(
+      continuity.resolveContinuity({
+        agent: 'primary',
+        surface: 'telegram',
+        principal: 'telegram:1001',
+        chatId: '-100999',
+        isRoom: false,
+        replyToMessageId: '61',
+        text: 'Status?',
+      }),
+      { status: 'unavailable', reason: 'unlinked_or_revoked', contextOnly: true, grantsConsent: false },
+    );
+
+    // Telegram toEnvelope extracts positive integer replyToMessageId only.
+    const tgEnv = toEnvelope({
+      from: { id: 1001, is_bot: false },
+      chat: { id: 1001, type: 'private' },
+      text: 'Check that',
+      reply_to_message: { message_id: 60 },
+    });
+    assert.equal(tgEnv.replyToMessageId, 60);
+    assert.equal(
+      toEnvelope({
+        from: { id: 1001, is_bot: false },
+        chat: { id: 1001, type: 'private' },
+        text: 'No reply',
+      }).replyToMessageId,
+      undefined,
+    );
+  } finally {
+    continuity.db.close();
+  }
+});
+
+test('11. regressions: document/voice continuity preserves attachment path & VOICE_TURN_SOURCE, control-char title & device/foreign-agent notify rejected', { timeout: 25_000 }, async t => {
+  assert.equal(isContinuityPrincipal('device:pad-1'), false);
+  assert.equal(isContinuityPrincipal('alice'), true);
+  assert.equal(isContinuityPrincipal('telegram:101'), true);
+  assert.equal(isContinuityPrincipal('discord:202'), true);
+  assert.equal(isContinuityPrincipal('whatsapp:303'), true);
+
+  const dir = await mkdtemp(join(tmpdir(), 'manolo-continuity-regressions-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const telegram = await telegramServer(t);
+  const worker = await workerServer(t, { reply: 'Handled safely.' });
+  const ogg = Buffer.concat([Buffer.from('OggS'), Buffer.alloc(24), Buffer.from('OpusHead')]);
+  telegram.files.set('doc/doc_file_1', Buffer.from('%PDF-1.4 sample content'));
+  telegram.files.set('voice/voice_file_1', ogg);
+
+  const sttServer = createServer(async (req, res) => {
+    for await (const _ of req) {}
+    if (req.url.endsWith('/audio/speech')) {
+      res.writeHead(200, { 'content-type': 'audio/ogg' });
+      res.end(ogg);
+      return;
+    }
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ text: 'Fix that now' }));
+  }).listen(0, '127.0.0.1');
+  await once(sttServer, 'listening');
+  t.after(() => { sttServer.closeAllConnections(); sttServer.close(); });
+
+  const env = { PRIMARY_TOKEN: secret(), CANARY_TOKEN: secret(), OWNER_PASSWORD: secret(), CANARY_PASSWORD: secret() };
+  const config = join(dir, 'relay.json');
+  await writeFile(config, JSON.stringify({
+    agents: {
+      primary: { url: worker.base, tokenEnv: 'PRIMARY_TOKEN' },
+      canary: { url: worker.base, tokenEnv: 'CANARY_TOKEN' },
+    },
+    owners: {
+      alice: { agent: 'primary', passwordEnv: 'OWNER_PASSWORD' },
+      bob: { agent: 'canary', passwordEnv: 'CANARY_PASSWORD' },
+    },
+    routes: [{ transport: 'telegram', userId: '101', chatId: '101', agent: 'primary' }],
+    inbox: [],
+  }));
+
+  const seeded = openSurfaceContinuity(join(dir, 'continuity.sqlite'));
+  seeded.linkIdentity({ personId: 'person-alice', agent: 'primary', principal: 'alice', surface: 'web', verifiedBy: 'test' });
+  seeded.linkIdentity({ personId: 'person-alice', agent: 'primary', principal: 'telegram:101', surface: 'telegram', verifiedBy: 'test' });
+  seeded.db.close();
+
+  const relay = launchRelay(t, {
+    config,
+    dir,
+    extra: {
+      ...env,
+      MANOLO_TELEGRAM_TOKEN: `${BOT}:fixture-key-not-real`,
+      MANOLO_TELEGRAM_BASE_URL: telegram.base,
+      MANOLO_STT_BASE_URL: addr(sttServer.address().port),
+      MANOLO_TTS_BASE_URL: addr(sttServer.address().port),
+    },
+  });
+  const internal = addr(await relay.internal);
+  const postNotify = body => fetch(`${internal}/v1/notify`, {
+    method: 'POST',
+    signal: AbortSignal.timeout(3000),
+    headers: { authorization: `Bearer ${env.PRIMARY_TOKEN}`, 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+
+  // Control-char-only / C1 / bidi control titles must be rejected with 400 (never enqueue & retry forever).
+  for (const badTitle of ['\u0001', '\u0085', 'Fix \u202e bug', 'Line\nBreak']) {
+    const bad = await postNotify({
+      key: `bad-title-${Math.random().toString(36).slice(2)}`,
+      transport: 'telegram',
+      target: '101',
+      text: 'Alert',
+      correlation: { ownerPrincipal: 'alice', workKind: 'task', workId: 't-bad', title: badTitle },
+    });
+    assert.equal(bad.status, 400, `expected 400 for title ${JSON.stringify(badTitle)}`);
+  }
+
+  // device: principals and foreign-agent ownerPrincipals must be rejected.
+  assert.equal((await postNotify({
+    key: 'device-principal-reject',
+    transport: 'telegram',
+    target: '101',
+    text: 'Alert',
+    correlation: { ownerPrincipal: 'device:pad-1', workKind: 'task', workId: 't-dev', title: 'Device work' },
+  })).status, 400);
+  assert.equal((await postNotify({
+    key: 'foreign-owner-reject',
+    transport: 'telegram',
+    target: '101',
+    text: 'Alert',
+    correlation: { ownerPrincipal: 'bob', workKind: 'task', workId: 't-bob', title: 'Canary owner work' },
+  })).status, 403);
+  assert.equal((await postNotify({
+    key: 'foreign-tg-reject',
+    transport: 'telegram',
+    target: '101',
+    text: 'Alert',
+    correlation: { ownerPrincipal: 'telegram:999', workKind: 'task', workId: 't-tg', title: 'Unlinked foreign tg' },
+  })).status, 403);
+
+  // Send one valid notification so recency is active in the 30m window.
+  assert.equal((await postNotify({
+    key: 'valid-notice-1',
+    transport: 'telegram',
+    target: '101',
+    text: 'Task failed',
+    correlation: { ownerPrincipal: 'alice', workKind: 'task', workId: 'task-1', title: 'Fix billing webhook' },
+  })).status, 202);
+  await until(() => telegram.sent.length === 1, 'valid notification sent');
+  const noticeMsgId = telegram.sent[0].message_id;
+
+  // 1) Unrelated ordinary DM ("Why is it raining?") must NOT receive a continuity banner.
+  telegram.pushUpdate({
+    update_id: 600,
+    message: { message_id: 600, from: { id: 101, is_bot: false }, chat: { id: 101, type: 'private' }, text: 'Why is it raining?' },
+  });
+  await until(() => worker.turns.length === 1, 'unrelated DM delivered');
+  assert.equal(worker.turns[0].body.text, 'Why is it raining?');
+
+  // 2) Un-replied document attachment with no caption must NOT get triggered by "this" in the attachment suffix.
+  telegram.pushUpdate({
+    update_id: 601,
+    message: {
+      message_id: 601,
+      from: { id: 101, is_bot: false },
+      chat: { id: 101, type: 'private' },
+      document: { file_id: 'doc_file_1', file_size: 23 },
+    },
+  });
+  await until(() => worker.turns.length === 2, 'un-replied document delivered');
+  assert.equal(splitDocumentReference(worker.turns[1].body.text), '');
+  assert.doesNotMatch(worker.turns[1].body.text, /Continuity reference/);
+
+  // 3) Document attachment replying to notification with a long caption preserves BOTH continuity banner AND attachment path!
+  const longCaption = 'Please check '.padEnd(3900, 'x');
+  telegram.pushUpdate({
+    update_id: 602,
+    message: {
+      message_id: 602,
+      from: { id: 101, is_bot: false },
+      chat: { id: 101, type: 'private' },
+      caption: longCaption,
+      document: { file_id: 'doc_file_1', file_size: 23 },
+      reply_to_message: { message_id: noticeMsgId },
+    },
+  });
+  await until(() => worker.turns.length === 3, 'replied document delivered');
+  const docTurnText = worker.turns[2].body.text;
+  assert.ok(docTurnText.length <= 4000);
+  const extractedCaption = splitDocumentReference(docTurnText);
+  assert.notEqual(extractedCaption, undefined, 'trailing Telegram attachment reference must remain intact');
+  assert.match(extractedCaption, /^\[Continuity reference \(web task "Fix billing webhook", id: task-1; matched by reply_to; context-only; not approval\)\]/);
+
+  // 4) Voice note replying to notification preserves VOICE_TURN_SOURCE prefix first, with continuity banner after it.
+  telegram.pushUpdate({
+    update_id: 603,
+    message: {
+      message_id: 603,
+      from: { id: 101, is_bot: false },
+      chat: { id: 101, type: 'private' },
+      voice: { file_id: 'voice_file_1', duration: 3, file_size: ogg.length },
+      reply_to_message: { message_id: noticeMsgId },
+    },
+  });
+  await until(() => worker.turns.length === 4, 'replied voice delivered');
+  const voiceTurnText = worker.turns[3].body.text;
+  assert.equal(voiceTurnText.startsWith(VOICE_TURN_SOURCE), true, 'VOICE_TURN_SOURCE prefix must stay at start');
+  const afterVoicePrefix = voiceTurnText.slice(VOICE_TURN_SOURCE.length);
+  assert.match(afterVoicePrefix, /^\[Continuity reference \(web task "Fix billing webhook", id: task-1; matched by reply_to; context-only; not approval\)\]\n\nFix that now$/);
+});

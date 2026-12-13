@@ -73,12 +73,14 @@ function withoutBotMentions(text, entities, username) {
   return text.trim();
 }
 
-function toEnvelope(message, roomsEnabled, username) {
+export function toEnvelope(message, roomsEnabled, username) {
   const { from, chat, text, voice, message_id: messageId } = message ?? {};
   if (!positiveSafeInteger(from?.id) || from.is_bot === true ||
     message.is_automatic_forward === true || FORWARD_FIELDS.some((key) => Object.hasOwn(message, key))) {
     return null;
   }
+  const replyToMessageId = positiveSafeInteger(message?.reply_to_message?.message_id)
+    ? message.reply_to_message.message_id : undefined;
   if (roomsEnabled && ['group', 'supergroup'].includes(chat?.type) && Number.isSafeInteger(chat.id) && chat.id < 0) {
     // Only human-authored standalone text. Anonymous senders, bot-via messages and forum topics are unsupported.
     if (from.is_bot !== false || message.sender_chat || message.via_bot || chat.is_forum ||
@@ -87,10 +89,16 @@ function toEnvelope(message, roomsEnabled, username) {
         message.video_note || message.sticker ||
         !positiveSafeInteger(messageId) || typeof text !== 'string' || !text.trim() || text.length > MAX_INPUT_UNITS) return null;
     const mentionedText = withoutBotMentions(text, message.entities, username);
-    return { transport: 'telegram', kind: 'room', userId: String(from.id), chatId: String(chat.id), messageId, text, mentionedText };
+    return {
+      transport: 'telegram', kind: 'room', userId: String(from.id), chatId: String(chat.id), messageId, text, mentionedText,
+      ...(replyToMessageId !== undefined && { replyToMessageId }),
+    };
   }
   if (chat?.type !== 'private' || !positiveSafeInteger(chat.id)) return null;
-  const dm = { transport: 'telegram', userId: String(from.id), chatId: String(chat.id) };
+  const dm = {
+    transport: 'telegram', userId: String(from.id), chatId: String(chat.id),
+    ...(replyToMessageId !== undefined && { replyToMessageId }),
+  };
   if (typeof text === 'string' && text.length > 0 && text.length <= MAX_INPUT_UNITS) return { ...dm, text };
   if (chat.id === from.id && positiveSafeInteger(messageId) && validVoiceFileId(voice?.file_id) &&
       Number.isInteger(voice.duration) && voice.duration >= 0 && voice.duration <= MAX_VOICE_SECONDS &&
@@ -329,9 +337,10 @@ export function createTelegramTransport({ token, baseUrl = 'https://api.telegram
 
     async send({ chatId, text, messageId }, signal) {
       if (typeof text !== 'string' || !text) throw new TypeError('Invalid Telegram text');
-      await request('sendMessage', { chat_id: telegramChatId(chatId), text: boundedText(text),
+      const result = await request('sendMessage', { chat_id: telegramChatId(chatId), text: boundedText(text),
         ...(messageId !== undefined && { reply_parameters: replyParameters(messageId) }),
       }, signal, SEND_DEADLINE_MS);
+      return positiveSafeInteger(result?.message_id) ? { messageId: result.message_id } : {};
     },
 
     async typing({ chatId }, signal) {
@@ -375,7 +384,8 @@ export function createTelegramTransport({ token, baseUrl = 'https://api.telegram
       form.set('chat_id', id);
       form.set('reply_parameters', JSON.stringify(reply));
       form.set('voice', new Blob([audio], { type: 'audio/ogg' }), 'reply.ogg');
-      await request('sendVoice', form, signal, SEND_DEADLINE_MS);
+      const result = await request('sendVoice', form, signal, SEND_DEADLINE_MS);
+      return positiveSafeInteger(result?.message_id) ? { messageId: result.message_id } : {};
     },
   };
 }

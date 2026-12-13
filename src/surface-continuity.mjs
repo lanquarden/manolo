@@ -1,0 +1,532 @@
+import { DatabaseSync } from 'node:sqlite';
+import { isBrowserOwner } from './principal.mjs';
+import { withImmediateTransaction } from './sqlite.mjs';
+import { MAX_TASK_TITLE } from './view-limits.mjs';
+
+export const CONTINUITY_SURFACES = Object.freeze(['web', 'telegram', 'discord', 'whatsapp']);
+export const CONTINUITY_WORK_KINDS = Object.freeze(['task', 'inbox', 'conversation']);
+export const CONTINUITY_AUDIENCES = Object.freeze(['dm', 'room']);
+
+export const MAX_CONTINUITY_AGE_MS = 24 * 60 * 60_000;
+export const MAX_CONTINUITY_RECENT_WINDOW_MS = 30 * 60_000;
+export const MAX_CONTINUITY_RECORDS = 500;
+export const MAX_CONTINUITY_SUMMARY_CHARS = 240;
+export const MAX_CONTINUITY_CONTEXT_CHARS = 600;
+
+const IDENTIFIER = /^[A-Za-z0-9_-]{1,128}$/;
+const WORK_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
+const TRANSPORT_CONTINUITY_PRINCIPAL = /^(?:telegram|discord|whatsapp):[A-Za-z0-9_-]{1,128}$/;
+export const UNSAFE_CONTINUITY_CONTROLS = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
+const CONTROL_CHARS_GLOBAL = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
+const COLLAPSE_SPACE = /\s+/g;
+const MAX_CANDIDATES = 5;
+
+const SECRET_PATTERNS = [
+  /Bearer\s+[A-Za-z0-9._~+/=-]{12,}/gi,
+  /\b[1-9][0-9]{4,15}:[A-Za-z0-9_-]{20,}\b/g,
+  /\b[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{20,}\b/g,
+  /\b(?:sk|pk|ghp|gho|xoxb|xoxp|manolo)[_-][A-Za-z0-9_-]{10,}\b/gi,
+  /https?:\/\/[^/\s:@]+:[^/\s@]+@/gi,
+];
+
+const FOLLOW_UP_PHRASE = /\b(?:(?:fix|retry|re-?run|check|explain|describe|summarize|summarise|continue|resume|approve|decline|confirm|cancel|abort|ship|deploy|investigate|debug|update|status\s+of|progress\s+on|details?\s+(?:on|of|about)|follow[- ]?up(?:\s+on)?|what\s+about|how\s+about|about)\s+(?:that|this|it|those|these|them|the\s+(?:task|inbox|report|issue|error|failure|build|pr|deploy|one))|(?:that|this|the)\s+(?:task|inbox|report|conversation)|go\s+ahead|sounds\s+good|looks\s+good|do\s+it|ship\s+it|same\s+one|the\s+previous\s+one|that\s+one|this\s+one|any\s+update\??|what\s+happened\??|why\s+did\s+(?:it|that|this)\s+fail)\b|^\s*(?:status|update|progress|details)\??\s*$/i;
+const TITLE_STOPWORDS = new Set(['about', 'after', 'before', 'could', 'from', 'have', 'into', 'just', 'more', 'need', 'only', 'other', 'over', 'some', 'such', 'than', 'that', 'their', 'them', 'then', 'there', 'these', 'they', 'this', 'those', 'very', 'want', 'were', 'what', 'when', 'where', 'which', 'while', 'will', 'with', 'work', 'would', 'your']);
+
+function clipSafe(text, limit) {
+  if (typeof text !== 'string') return '';
+  const wellFormed = text.toWellFormed();
+  if (wellFormed.length <= limit) return wellFormed;
+  return wellFormed.slice(0, limit).replace(/[\uD800-\uDBFF]$/u, '');
+}
+
+export function redactContinuityText(value) {
+  let text = String(value ?? '').toWellFormed();
+  for (const pattern of SECRET_PATTERNS) {
+    text = text.replace(pattern, '[redacted]');
+  }
+  return text;
+}
+
+export function normalizeContinuityPlain(value, maxChars, { redact = false } = {}) {
+  if (typeof value !== 'string') return '';
+  const raw = redact ? redactContinuityText(value) : value;
+  const cleaned = raw.toWellFormed().replace(CONTROL_CHARS_GLOBAL, ' ').replace(COLLAPSE_SPACE, ' ').trim();
+  return clipSafe(cleaned, maxChars).trim();
+}
+
+function assertSurface(surface) {
+  if (!CONTINUITY_SURFACES.includes(surface)) {
+    throw new TypeError(`Unsupported continuity surface: ${String(surface)}`);
+  }
+  return surface;
+}
+
+function assertIdentifier(value, label) {
+  if (typeof value !== 'string' || !IDENTIFIER.test(value)) {
+    throw new TypeError(`Invalid ${label}`);
+  }
+  return value;
+}
+
+function assertSafeTextId(value, label) {
+  const text = typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+    ? String(value)
+    : value;
+  if (typeof text !== 'string' || text.length === 0 || text.length > 128 || UNSAFE_CONTINUITY_CONTROLS.test(text) || !text.trim()) {
+    throw new TypeError(`Invalid ${label}`);
+  }
+  return text.toWellFormed();
+}
+
+export function isContinuityPrincipal(principal, surface) {
+  if (typeof principal !== 'string') return false;
+  if (surface === undefined) {
+    return isBrowserOwner(principal) || TRANSPORT_CONTINUITY_PRINCIPAL.test(principal);
+  }
+  assertSurface(surface);
+  if (surface === 'web') return isBrowserOwner(principal);
+  return new RegExp(`^${surface}:[A-Za-z0-9_-]{1,128}$`).test(principal);
+}
+
+function assertPrincipal(principal, surface, label = 'principal') {
+  if (!isContinuityPrincipal(principal, surface)) {
+    throw new TypeError(`Invalid ${label}`);
+  }
+  return principal;
+}
+
+function parseTimestampMs(value, fallbackMs) {
+  if (value === undefined) return fallbackMs;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value < 0) throw new TypeError('Invalid timestamp');
+    return Math.trunc(value);
+  }
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value);
+    if (!Number.isFinite(parsed) || parsed < 0) throw new TypeError('Invalid timestamp');
+    return Math.trunc(parsed);
+  }
+  throw new TypeError('Invalid timestamp');
+}
+
+function inferSurfaceFromPrincipal(principal) {
+  if (typeof principal !== 'string') return undefined;
+  if (isBrowserOwner(principal)) return 'web';
+  const colon = principal.indexOf(':');
+  if (colon <= 0) return undefined;
+  const prefix = principal.slice(0, colon);
+  return CONTINUITY_SURFACES.includes(prefix) ? prefix : undefined;
+}
+
+function looksLikeFollowUp(text, references) {
+  if (text === undefined) return true;
+  if (typeof text !== 'string') return false;
+  const normalized = text.trim();
+  if (!normalized) return false;
+  if (FOLLOW_UP_PHRASE.test(normalized)) return true;
+  const tokens = new Set((normalized.toLowerCase().match(/[a-z0-9_-]{2,}/g) ?? []));
+  for (const ref of references) {
+    const workIdPattern = new RegExp(`(?<![A-Za-z0-9_.:-])${RegExp.escape(ref.work_id)}(?![A-Za-z0-9_.:-])`, 'i');
+    if (workIdPattern.test(normalized)) return true;
+    const words = ref.title.toLowerCase().split(/[^a-z0-9_-]+/).filter(word => word.length >= 4 && !TITLE_STOPWORDS.has(word));
+    if (words.some(word => tokens.has(word))) return true;
+  }
+  return false;
+}
+
+/**
+ * Format a compact, bounded, context-only continuity banner for a resolved or ambiguous
+ * cross-surface reference. Never includes full transcripts and never implies consent.
+ */
+export function formatContinuityContext(resolution) {
+  if (!resolution || resolution.status === 'none') return '';
+  if (resolution.status === 'resolved' && resolution.reference) {
+    const ref = resolution.reference;
+    const summaryPart = ref.summary ? ` — ${ref.summary}` : '';
+    const line = `[Continuity reference (${ref.sourceSurface} ${ref.workKind} "${ref.title}", id: ${ref.workId}; matched by ${resolution.matchedBy}; context-only; not approval)${summaryPart}]`;
+    if (line.length <= MAX_CONTINUITY_CONTEXT_CHARS) return line;
+    const base = `[Continuity reference (${ref.sourceSurface} ${ref.workKind} "${ref.title}", id: ${ref.workId}; matched by ${resolution.matchedBy}; context-only; not approval)]`;
+    if (base.length <= MAX_CONTINUITY_CONTEXT_CHARS && ref.summary) {
+      const room = MAX_CONTINUITY_CONTEXT_CHARS - base.length - 3;
+      if (room > 16) {
+        const clippedSummary = clipSafe(ref.summary, room);
+        return `[Continuity reference (${ref.sourceSurface} ${ref.workKind} "${ref.title}", id: ${ref.workId}; matched by ${resolution.matchedBy}; context-only; not approval) — ${clippedSummary}]`;
+      }
+      return base;
+    }
+    return clipSafe(line, MAX_CONTINUITY_CONTEXT_CHARS);
+  }
+  if (resolution.status === 'ambiguous') {
+    const candidates = Array.isArray(resolution.candidates) ? resolution.candidates : [];
+    const list = candidates
+      .slice(0, MAX_CANDIDATES)
+      .map(candidate => `${candidate.workKind} "${candidate.title}" [${candidate.workId}]`)
+      .join('; ');
+    const note = `[Continuity ambiguous (context-only; not approval): multiple recent references found (${list}). Ask the user to clarify which one they mean before acting.]`;
+    return clipSafe(note, MAX_CONTINUITY_CONTEXT_CHARS);
+  }
+  if (resolution.status === 'unavailable') {
+    const detail = resolution.reason === 'deleted'
+      ? 'the referenced item has been deleted and is no longer available'
+      : resolution.reason === 'expired'
+        ? 'the referenced context has expired'
+        : 'cross-surface identity link is missing or revoked';
+    return clipSafe(`[Continuity unavailable (${resolution.reason}): ${detail}; context-only; not approval]`, MAX_CONTINUITY_CONTEXT_CHARS);
+  }
+  return '';
+}
+
+/**
+ * Open or initialize the durable SQLite cross-surface continuity store.
+ */
+export function openSurfaceContinuity(pathOrDb, {
+  maxAgeMs = MAX_CONTINUITY_AGE_MS,
+  recentWindowMs = MAX_CONTINUITY_RECENT_WINDOW_MS,
+  maxRecords = MAX_CONTINUITY_RECORDS,
+  now = () => Date.now(),
+} = {}) {
+  const db = typeof pathOrDb === 'string' ? new DatabaseSync(pathOrDb) : pathOrDb;
+  if (!(db instanceof DatabaseSync)) throw new TypeError('Expected a SQLite path or DatabaseSync instance');
+
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = FULL;
+    CREATE TABLE IF NOT EXISTS identity_links (
+      person_id TEXT NOT NULL,
+      agent TEXT NOT NULL,
+      principal TEXT NOT NULL,
+      surface TEXT NOT NULL CHECK(surface IN ('web', 'telegram', 'discord', 'whatsapp')),
+      verified_at TEXT NOT NULL,
+      verified_by TEXT NOT NULL,
+      revoked_at TEXT,
+      PRIMARY KEY (agent, principal)
+    );
+    CREATE INDEX IF NOT EXISTS identity_links_person ON identity_links(agent, person_id, revoked_at);
+    CREATE TABLE IF NOT EXISTS outbound_correlations (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      surface TEXT NOT NULL CHECK(surface IN ('web', 'telegram', 'discord', 'whatsapp')),
+      chat_id TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      agent TEXT NOT NULL,
+      owner_principal TEXT NOT NULL,
+      person_id TEXT,
+      work_kind TEXT NOT NULL CHECK(work_kind IN ('task', 'inbox', 'conversation')),
+      work_id TEXT NOT NULL,
+      conversation_ref TEXT,
+      title TEXT NOT NULL,
+      summary TEXT,
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      deleted_at INTEGER,
+      audience TEXT NOT NULL CHECK(audience IN ('dm', 'room')),
+      UNIQUE(surface, chat_id, message_id)
+    );
+    CREATE INDEX IF NOT EXISTS outbound_correlations_recent
+      ON outbound_correlations(agent, audience, expires_at, created_at, seq);
+    CREATE INDEX IF NOT EXISTS outbound_correlations_work ON outbound_correlations(work_id);
+  `);
+
+  const upsertLinkStmt = db.prepare(`
+    INSERT INTO identity_links (person_id, agent, principal, surface, verified_at, verified_by, revoked_at)
+    VALUES (?, ?, ?, ?, ?, ?, NULL)
+    ON CONFLICT(agent, principal) DO UPDATE SET
+      person_id = excluded.person_id,
+      surface = excluded.surface,
+      verified_at = excluded.verified_at,
+      verified_by = excluded.verified_by,
+      revoked_at = NULL
+  `);
+  const activeLinkStmt = db.prepare(`
+    SELECT person_id, surface, verified_at, verified_by
+    FROM identity_links
+    WHERE agent = ? AND principal = ? AND revoked_at IS NULL
+  `);
+  const insertOutboundStmt = db.prepare(`
+    INSERT INTO outbound_correlations (
+      surface, chat_id, message_id, agent, owner_principal, person_id,
+      work_kind, work_id, conversation_ref, title, summary,
+      created_at, expires_at, deleted_at, audience
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+    ON CONFLICT(surface, chat_id, message_id) DO NOTHING
+  `);
+  const pruneCapacityStmt = db.prepare(`
+    DELETE FROM outbound_correlations
+    WHERE seq NOT IN (
+      SELECT seq FROM outbound_correlations ORDER BY seq DESC LIMIT ?
+    )
+  `);
+  const lookupReplyToStmt = db.prepare(`
+    SELECT * FROM outbound_correlations
+    WHERE surface = ? AND chat_id = ? AND message_id = ?
+  `);
+  const listAgentDmStmt = db.prepare(`
+    SELECT * FROM outbound_correlations
+    WHERE agent = ? AND audience = 'dm' AND deleted_at IS NULL
+    ORDER BY created_at DESC, seq DESC
+  `);
+
+  function isAuthorizedPair(agent, inboundPrincipal, outboundOwnerPrincipal) {
+    if (inboundPrincipal === outboundOwnerPrincipal) return { authorized: true, ownerLink: activeLinkStmt.get(agent, outboundOwnerPrincipal) };
+    const inboundLink = activeLinkStmt.get(agent, inboundPrincipal);
+    const outboundLink = activeLinkStmt.get(agent, outboundOwnerPrincipal);
+    if (!inboundLink || !outboundLink || inboundLink.person_id !== outboundLink.person_id) {
+      return { authorized: false, ownerLink: outboundLink };
+    }
+    return { authorized: true, ownerLink: outboundLink };
+  }
+
+  function toReference(row, ownerLink) {
+    const sourceSurface = ownerLink?.surface ?? inferSurfaceFromPrincipal(row.owner_principal) ?? row.surface;
+    return {
+      workKind: row.work_kind,
+      workId: row.work_id,
+      ...(row.conversation_ref !== null && { conversationRef: row.conversation_ref }),
+      title: row.title,
+      ...(row.summary !== null && { summary: row.summary }),
+      sourceSurface,
+    };
+  }
+
+  function linkIdentity({ personId, agent, principal, surface, verifiedAt, verifiedBy = 'explicit' }) {
+    const validPerson = assertIdentifier(personId, 'personId');
+    const validAgent = assertIdentifier(agent, 'agent');
+    const validSurface = assertSurface(surface);
+    const validPrincipal = assertPrincipal(principal, validSurface);
+    const validVerifier = normalizeContinuityPlain(verifiedBy, 128);
+    if (!validVerifier) throw new TypeError('Invalid verifiedBy');
+    const verifiedAtIso = new Date(parseTimestampMs(verifiedAt, now())).toISOString();
+
+    withImmediateTransaction(db, () => {
+      upsertLinkStmt.run(validPerson, validAgent, validPrincipal, validSurface, verifiedAtIso, validVerifier);
+    });
+    return {
+      personId: validPerson,
+      agent: validAgent,
+      principal: validPrincipal,
+      surface: validSurface,
+      verifiedAt: verifiedAtIso,
+      verifiedBy: validVerifier,
+      revokedAt: null,
+    };
+  }
+
+  function revokeIdentityLink({ personId, agent, principal, revokedAt }) {
+    if (personId !== undefined) assertIdentifier(personId, 'personId');
+    const validAgent = assertIdentifier(agent, 'agent');
+    const validPrincipal = assertPrincipal(principal);
+    const revokedAtIso = new Date(parseTimestampMs(revokedAt, now())).toISOString();
+
+    const changes = withImmediateTransaction(db, () => {
+      if (personId !== undefined) {
+        return db.prepare(`
+          UPDATE identity_links SET revoked_at = ?
+          WHERE agent = ? AND principal = ? AND person_id = ? AND revoked_at IS NULL
+        `).run(revokedAtIso, validAgent, validPrincipal, personId).changes;
+      }
+      return db.prepare(`
+        UPDATE identity_links SET revoked_at = ?
+        WHERE agent = ? AND principal = ? AND revoked_at IS NULL
+      `).run(revokedAtIso, validAgent, validPrincipal).changes;
+    });
+
+    return {
+      revoked: changes > 0,
+      ...(personId !== undefined && { personId }),
+      agent: validAgent,
+      principal: validPrincipal,
+      revokedAt: revokedAtIso,
+    };
+  }
+
+  function recordOutbound(entry) {
+    if (!entry || typeof entry !== 'object') throw new TypeError('Invalid outbound correlation entry');
+    const surface = assertSurface(entry.surface);
+    const chatId = assertSafeTextId(entry.chatId, 'chatId');
+    const messageId = assertSafeTextId(entry.messageId, 'messageId');
+    const agent = assertIdentifier(entry.agent, 'agent');
+    const ownerPrincipal = assertPrincipal(entry.ownerPrincipal, undefined, 'ownerPrincipal');
+    if (!CONTINUITY_WORK_KINDS.includes(entry.workKind)) throw new TypeError('Invalid workKind');
+    if (typeof entry.workId !== 'string' || !WORK_ID.test(entry.workId)) throw new TypeError('Invalid workId');
+    const conversationRef = entry.conversationRef === undefined || entry.conversationRef === null
+      ? null
+      : assertSafeTextId(entry.conversationRef, 'conversationRef');
+    const title = normalizeContinuityPlain(entry.title, MAX_TASK_TITLE, { redact: true });
+    if (!title) throw new TypeError('Invalid title');
+    const summary = entry.summary === undefined || entry.summary === null
+      ? null
+      : (normalizeContinuityPlain(entry.summary, MAX_CONTINUITY_SUMMARY_CHARS, { redact: true }) || null);
+    const audience = entry.audience ?? 'dm';
+    if (!CONTINUITY_AUDIENCES.includes(audience)) throw new TypeError('Invalid audience');
+
+    const createdAt = parseTimestampMs(entry.createdAt, now());
+    const expiresAt = parseTimestampMs(entry.expiresAt, createdAt + maxAgeMs);
+
+    return withImmediateTransaction(db, () => {
+      let personId = entry.personId !== undefined && entry.personId !== null
+        ? assertIdentifier(entry.personId, 'personId')
+        : null;
+      if (personId === null) {
+        personId = activeLinkStmt.get(agent, ownerPrincipal)?.person_id ?? null;
+      }
+      const result = insertOutboundStmt.run(
+        surface, chatId, messageId, agent, ownerPrincipal, personId,
+        entry.workKind, entry.workId, conversationRef, title, summary,
+        createdAt, expiresAt, audience,
+      );
+      if (result.changes === 1) {
+        pruneCapacityStmt.run(maxRecords);
+      }
+      return {
+        recorded: result.changes === 1,
+        duplicate: result.changes === 0,
+        surface,
+        chatId,
+        messageId,
+        workId: entry.workId,
+      };
+    });
+  }
+
+  function markDeleted({ workId, deletedAt }) {
+    if (typeof workId !== 'string' || !WORK_ID.test(workId)) throw new TypeError('Invalid workId');
+    const deletedAtMs = parseTimestampMs(deletedAt, now());
+    const result = withImmediateTransaction(db, () => db.prepare(`
+      UPDATE outbound_correlations
+      SET deleted_at = COALESCE(deleted_at, ?)
+      WHERE work_id = ?
+    `).run(deletedAtMs, workId));
+    return { updated: result.changes, workId, deletedAt: deletedAtMs };
+  }
+
+  function resolveContinuity({
+    agent,
+    surface,
+    principal,
+    chatId,
+    isRoom = false,
+    replyToMessageId,
+    text,
+    now: nowOverride,
+  }) {
+    const validAgent = assertIdentifier(agent, 'agent');
+    const validSurface = assertSurface(surface);
+    const validPrincipal = assertPrincipal(principal, validSurface);
+    const validChatId = assertSafeTextId(chatId, 'chatId');
+    const currentNow = parseTimestampMs(nowOverride, now());
+
+    // Hard room boundary: shared rooms never inherit private context, history, or tools.
+    if (isRoom === true) {
+      return { status: 'none', reason: 'room_boundary', contextOnly: true, grantsConsent: false };
+    }
+
+    // 1. Direct reply-to ALWAYS takes precedence over recency.
+    if (replyToMessageId !== undefined && replyToMessageId !== null) {
+      const msgId = assertSafeTextId(replyToMessageId, 'replyToMessageId');
+      const row = lookupReplyToStmt.get(validSurface, validChatId, msgId);
+      if (!row) {
+        return { status: 'none', reason: 'no_reference', contextOnly: true, grantsConsent: false };
+      }
+      if (row.agent !== validAgent || row.audience !== 'dm') {
+        return { status: 'unavailable', reason: 'unlinked_or_revoked', contextOnly: true, grantsConsent: false };
+      }
+      const auth = isAuthorizedPair(validAgent, validPrincipal, row.owner_principal);
+      if (!auth.authorized) {
+        return { status: 'unavailable', reason: 'unlinked_or_revoked', contextOnly: true, grantsConsent: false };
+      }
+      if (row.deleted_at !== null) {
+        return { status: 'unavailable', reason: 'deleted', contextOnly: true, grantsConsent: false };
+      }
+      if (currentNow > row.expires_at) {
+        return { status: 'unavailable', reason: 'expired', contextOnly: true, grantsConsent: false };
+      }
+      return {
+        status: 'resolved',
+        matchedBy: 'reply_to',
+        contextOnly: true,
+        grantsConsent: false,
+        reference: toReference(row, auth.ownerLink),
+      };
+    }
+
+    // 2. Bounded recent relevant context (when replyToMessageId is absent).
+    const rows = listAgentDmStmt.all(validAgent);
+    const authorizedRows = [];
+    for (const row of rows) {
+      const auth = isAuthorizedPair(validAgent, validPrincipal, row.owner_principal);
+      if (auth.authorized) authorizedRows.push({ row, ownerLink: auth.ownerLink });
+    }
+
+    const activeRecent = [];
+    let sawExpired = false;
+    const seenWork = new Set();
+    for (const item of authorizedRows) {
+      const { row } = item;
+      if (currentNow > row.expires_at) {
+        sawExpired = true;
+        continue;
+      }
+      if (currentNow - row.created_at > recentWindowMs) continue;
+      const workKey = `${row.work_kind}:${row.work_id}`;
+      if (seenWork.has(workKey)) continue;
+      seenWork.add(workKey);
+      activeRecent.push(item);
+    }
+
+    if (activeRecent.length === 0) {
+      return {
+        status: 'none',
+        reason: sawExpired ? 'expired' : 'no_reference',
+        contextOnly: true,
+        grantsConsent: false,
+      };
+    }
+
+    if (!looksLikeFollowUp(text, activeRecent.map(item => item.row))) {
+      return { status: 'none', reason: 'no_reference', contextOnly: true, grantsConsent: false };
+    }
+
+    if (activeRecent.length === 1) {
+      const [{ row, ownerLink }] = activeRecent;
+      return {
+        status: 'resolved',
+        matchedBy: 'recent',
+        contextOnly: true,
+        grantsConsent: false,
+        reference: toReference(row, ownerLink),
+      };
+    }
+
+    return {
+      status: 'ambiguous',
+      reason: 'multiple_recent_references',
+      contextOnly: true,
+      grantsConsent: false,
+      candidates: activeRecent.slice(0, MAX_CANDIDATES).map(({ row, ownerLink }) => {
+        const ref = toReference(row, ownerLink);
+        return {
+          workKind: ref.workKind,
+          workId: ref.workId,
+          ...(ref.conversationRef !== undefined && { conversationRef: ref.conversationRef }),
+          title: ref.title,
+          sourceSurface: ref.sourceSurface,
+        };
+      }),
+    };
+  }
+
+  function hasActiveLink({ agent, principal }) {
+    const validAgent = assertIdentifier(agent, 'agent');
+    if (!isContinuityPrincipal(principal)) return false;
+    return activeLinkStmt.get(validAgent, principal) !== undefined;
+  }
+
+  return {
+    db,
+    hasActiveLink,
+    linkIdentity,
+    revokeIdentityLink,
+    recordOutbound,
+    markDeleted,
+    resolveContinuity,
+  };
+}
