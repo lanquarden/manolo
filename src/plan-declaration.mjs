@@ -23,6 +23,7 @@ export const ALLOWED_INPUT_BINDINGS = Object.freeze(['reviewOf']);
 export const DEFAULT_ACCEPTED_VERDICTS = Object.freeze(['go', 'go_with_nits']);
 
 const PLAN_KEY_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/;
+const RESERVED_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype', 'toString', 'valueOf', 'hasOwnProperty']);
 const PLAN_BOARD_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const CHANNEL_PATTERN = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
 const BLUEPRINT_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
@@ -68,7 +69,11 @@ const isPlainObject = value => {
 const freeze = value => {
   if (Array.isArray(value)) return Object.freeze(value.map(freeze));
   if (isObject(value)) {
-    return Object.freeze(Object.fromEntries(Object.entries(value).map(([k, v]) => [k, freeze(v)])));
+    const out = Object.getPrototypeOf(value) === null ? Object.create(null) : {};
+    for (const [k, v] of Object.entries(value)) {
+      Object.defineProperty(out, k, { value: freeze(v), enumerable: true, writable: false, configurable: false });
+    }
+    return Object.freeze(out);
   }
   return value;
 };
@@ -98,6 +103,13 @@ function cleanSafeText(value, max, { allowSlash = true } = {}) {
     return null;
   }
   return normalized;
+}
+
+function isSafePlanKey(value) {
+  return typeof value === 'string'
+    && PLAN_KEY_PATTERN.test(value)
+    && !RESERVED_PROTO_KEYS.has(value)
+    && !UNSAFE_VALUE.test(value);
 }
 
 function isValidChannel(value) {
@@ -337,19 +349,20 @@ function validatePolicy(policy) {
 }
 
 function validateLabels(rawLabels, key) {
-  if (rawLabels === undefined) return { ok: true, labels: {} };
+  if (rawLabels === undefined) return { ok: true, labels: Object.create(null) };
   if (!isPlainObject(rawLabels)) return refuse('invalid_labels', { key });
-  const labels = {};
+  const labels = Object.create(null);
   for (const [labelKey, labelValue] of Object.entries(rawLabels)) {
     if (labelKey.startsWith('board.')) return refuse('reserved_label', { key, label: labelKey });
-    if (typeof labelKey !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(labelKey) || UNSAFE_VALUE.test(labelKey)) {
+    if (typeof labelKey !== 'string' || RESERVED_PROTO_KEYS.has(labelKey)
+        || !/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(labelKey) || UNSAFE_VALUE.test(labelKey)) {
       return refuse('invalid_labels', { key, label: labelKey });
     }
     if (typeof labelValue !== 'string' || labelValue.length < 1 || labelValue.length > 128
         || STORABLE_UNSAFE.test(labelValue) || UNSAFE_VALUE.test(labelValue)) {
       return refuse('invalid_labels', { key, label: labelKey });
     }
-    labels[labelKey] = labelValue;
+    Object.defineProperty(labels, labelKey, { value: labelValue, enumerable: true, writable: true, configurable: true });
   }
   return { ok: true, labels };
 }
@@ -443,7 +456,7 @@ export function validatePlanDeclaration(plan, options = {}) {
     for (const field of Object.keys(raw)) {
       if (!PLAN_TASK_FIELDS.has(field)) return refuse('unknown_task_field', { index, field });
     }
-    if (typeof raw.key !== 'string' || !PLAN_KEY_PATTERN.test(raw.key) || UNSAFE_VALUE.test(raw.key)) {
+    if (!isSafePlanKey(raw.key)) {
       return refuse('invalid_task_key', { index });
     }
     if (seenKeys.has(raw.key)) {
@@ -490,7 +503,7 @@ export function validatePlanDeclaration(plan, options = {}) {
     const needSet = new Set();
     const needs = [];
     for (const dep of needsRaw) {
-      if (typeof dep !== 'string' || !PLAN_KEY_PATTERN.test(dep)) {
+      if (!isSafePlanKey(dep)) {
         return refuse('invalid_dependency_reference', { key });
       }
       if (dep === key) return refuse('self_dependency', { key });
@@ -621,11 +634,10 @@ export function compilePlanBatch(plan, options = {}) {
       };
     }
 
-    const labels = {
-      ...task.labels,
+    const labels = Object.assign(Object.create(null), task.labels, {
       'manolo.blueprint': task.blueprint,
       'manolo.plan_key': task.key,
-    };
+    });
 
     const text = embedBlock && assignmentBlock
       ? `${task.assignment}\n\n${formatAssignmentBlock(assignmentBlock)}`
@@ -669,6 +681,7 @@ export function compilePlanBatch(plan, options = {}) {
       needs: s.needs,
       inputs: s.inputs,
       requires: s.requires,
+      assignmentBlock: s.assignmentBlock ?? null,
     })),
   });
 
@@ -760,24 +773,40 @@ export function evaluateDependencies(planOrCompiled, taskStates = {}) {
   const ready = [];
   const waiting = [];
   const blocked = [];
-  const byKey = {};
+  const byKey = Object.create(null);
 
   for (const step of rawSteps) {
+    if (!isObject(step) || !isSafePlanKey(step.key)) {
+      return refuse('invalid_plan');
+    }
+    if (step.needs !== undefined && !Array.isArray(step.needs)) {
+      return refuse('invalid_plan');
+    }
+    for (const depKey of step.needs ?? []) {
+      if (!isSafePlanKey(depKey)) {
+        return refuse('invalid_plan');
+      }
+    }
     const key = step.key;
     const own = readTaskState(taskStates, key);
     if (DONE_STATES.has(own.status) || FAILED_STATES.has(own.status) || CANCELLED_STATES.has(own.status)) {
-      byKey[key] = {
-        key,
-        released: false,
-        status: 'terminal',
-        ownStatus: own.status,
-        reason: 'already_terminal',
-        satisfiedNeeds: [],
-        pendingNeeds: [],
-        failedNeeds: [],
-        cancelledNeeds: [],
-        crossBoardNeeds: [],
-      };
+      Object.defineProperty(byKey, key, {
+        value: {
+          key,
+          released: false,
+          status: 'terminal',
+          ownStatus: own.status,
+          reason: 'already_terminal',
+          satisfiedNeeds: [],
+          pendingNeeds: [],
+          failedNeeds: [],
+          cancelledNeeds: [],
+          crossBoardNeeds: [],
+        },
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
       continue;
     }
 
@@ -829,18 +858,23 @@ export function evaluateDependencies(planOrCompiled, taskStates = {}) {
       ready.push(key);
     }
 
-    byKey[key] = {
-      key,
-      released,
-      status,
-      ownStatus: own.status,
-      reason,
-      satisfiedNeeds,
-      pendingNeeds,
-      failedNeeds,
-      cancelledNeeds,
-      crossBoardNeeds,
-    };
+    Object.defineProperty(byKey, key, {
+      value: {
+        key,
+        released,
+        status,
+        ownStatus: own.status,
+        reason,
+        satisfiedNeeds,
+        pendingNeeds,
+        failedNeeds,
+        cancelledNeeds,
+        crossBoardNeeds,
+      },
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
 
   return freeze({
@@ -856,26 +890,33 @@ export function evaluateDependencies(planOrCompiled, taskStates = {}) {
 function normalizeRepositorySpec(repo) {
   if (typeof repo === 'string') {
     const trimmed = cleanSafeText(repo, 256, { allowSlash: true });
-    if (!trimmed || trimmed.startsWith('/') || trimmed.startsWith('file://') || trimmed.includes('..')) return null;
+    if (!trimmed || trimmed.startsWith('/') || /^file:/i.test(trimmed) || trimmed.includes('..')) return null;
     return { repository: trimmed };
   }
   if (isPlainObject(repo)) {
     const remoteOrName = repo.remote ?? repo.repository ?? repo.name;
     if (typeof remoteOrName !== 'string') return null;
     const trimmed = cleanSafeText(remoteOrName, 256, { allowSlash: true });
-    if (!trimmed || trimmed.startsWith('/') || trimmed.startsWith('file://') || trimmed.includes('..')) return null;
+    if (!trimmed || trimmed.startsWith('/') || /^file:/i.test(trimmed) || trimmed.includes('..')) return null;
     const base = repo.base === undefined ? undefined : cleanSafeText(repo.base, 128, { allowSlash: true });
     if (repo.base !== undefined && (!base || (!COMMIT_PATTERN.test(base) && !isSafeBranch(base)))) return null;
-    return { repository: trimmed, ...(base !== undefined ? { base } : {}) };
+    const baseSha = repo.baseSha === undefined ? undefined : cleanSafeText(repo.baseSha, 64, { allowSlash: false });
+    if (repo.baseSha !== undefined && (!baseSha || !COMMIT_PATTERN.test(baseSha))) return null;
+    return {
+      repository: trimmed,
+      ...(base !== undefined ? { base } : {}),
+      ...(baseSha !== undefined ? { baseSha } : {}),
+    };
   }
   return null;
 }
 
 /**
  * Verifies an immutable `{ repository, base, commit }` handoff binding for a review step.
- * Fails closed on missing handoff, private workspace paths, mutable branch refs, moved branch tip,
- * wrong repository, or duplicate `(sourceKey, commit)` replay; allows a fresh review when corrected
- * work produces a new commit.
+ * Both `commit` and `base` must be exact immutable commit hashes (`COMMIT_PATTERN`); mutable branch
+ * names are never accepted. Fails closed on missing handoff, private workspace paths, moved branch
+ * tip, wrong repository, or duplicate `(sourceKey, commit)` replay; allows a fresh review when
+ * corrected work produces a new commit.
  */
 export function materializeReviewBinding({
   sourceKey,
@@ -885,7 +926,7 @@ export function materializeReviewBinding({
   observedBranchTip,
   liveHead,
 } = {}) {
-  if (typeof sourceKey !== 'string' || !PLAN_KEY_PATTERN.test(sourceKey) || UNSAFE_VALUE.test(sourceKey)) {
+  if (!isSafePlanKey(sourceKey)) {
     return refuse('invalid_source_key');
   }
   if (!isPlainObject(handoff)) {
@@ -900,8 +941,7 @@ export function materializeReviewBinding({
   if (!repoSpec) {
     return refuse('invalid_handoff_repository', { sourceKey });
   }
-  if (typeof handoff.base !== 'string' || UNSAFE_VALUE.test(handoff.base)
-      || (!COMMIT_PATTERN.test(handoff.base) && !isSafeBranch(handoff.base))) {
+  if (typeof handoff.base !== 'string' || !COMMIT_PATTERN.test(handoff.base)) {
     return refuse('invalid_handoff_base', { sourceKey });
   }
   if (typeof handoff.commit !== 'string' || !COMMIT_PATTERN.test(handoff.commit)) {
@@ -918,10 +958,12 @@ export function materializeReviewBinding({
         observed: repoSpec.repository,
       });
     }
-    if (expected.base !== undefined && handoff.base !== expected.base) {
+    const expectedBaseSha = expected.baseSha
+      ?? (expected.base !== undefined && COMMIT_PATTERN.test(expected.base) ? expected.base : undefined);
+    if (expectedBaseSha !== undefined && handoff.base !== expectedBaseSha) {
       return refuse('base_mismatch', {
         sourceKey,
-        expected: expected.base,
+        expected: expectedBaseSha,
         observed: handoff.base,
       });
     }
@@ -968,10 +1010,18 @@ export function materializeReviewBinding({
  * never granting merge or deploy authority.
  */
 export function evaluateOutcomeConditions(step, upstreamOutcomes = {}) {
-  if (!isObject(step) || typeof step.key !== 'string' || !PLAN_KEY_PATTERN.test(step.key)) {
+  if (!isObject(step) || !isSafePlanKey(step.key)) {
     return refuse('invalid_step');
   }
-  const needs = Array.isArray(step.needs) ? step.needs : [];
+  if (step.needs !== undefined && !Array.isArray(step.needs)) {
+    return refuse('invalid_needs', { stepKey: step.key });
+  }
+  const needs = step.needs ?? [];
+  for (const depKey of needs) {
+    if (!isSafePlanKey(depKey)) {
+      return refuse('invalid_needs', { stepKey: step.key });
+    }
+  }
   const needSet = new Set(needs);
   const requires = step.requires ?? {};
   if (!isPlainObject(requires)) {
@@ -984,7 +1034,9 @@ export function evaluateOutcomeConditions(step, upstreamOutcomes = {}) {
 
   for (const depKey of needs) {
     const outcome = mapLookup(upstreamOutcomes, depKey);
-    const status = typeof outcome === 'string' ? 'done' : outcome?.status ?? outcome?.state ?? 'missing';
+    const status = typeof outcome === 'string'
+      ? ((REVIEW_VERDICTS.includes(outcome) || outcome === REVIEW_VERDICT_UNSTATED) ? 'done' : outcome)
+      : (outcome?.status ?? outcome?.state ?? 'missing');
     if (!DONE_STATES.has(status)) {
       blockingKeys.add(depKey);
       failures.push({
@@ -1033,7 +1085,7 @@ export function evaluateOutcomeConditions(step, upstreamOutcomes = {}) {
 
     const outcome = mapLookup(upstreamOutcomes, depKey);
     const verdict = typeof outcome === 'string'
-      ? outcome
+      ? ((REVIEW_VERDICTS.includes(outcome) || outcome === REVIEW_VERDICT_UNSTATED) ? outcome : undefined)
       : (outcome?.verdict ?? outcome?.reviewVerdict);
 
     if (verdict === undefined || verdict === null || verdict === '') {

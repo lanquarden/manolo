@@ -20,6 +20,7 @@ const COMMIT_3 = '3'.repeat(40);
 const COMMIT_4 = '4'.repeat(40);
 const COMMIT_5 = '5'.repeat(40);
 const COMMIT_3_FIXED = 'c'.repeat(40);
+const BASE_SHA = '0'.repeat(40);
 
 const IDENTITIES = Object.freeze({
   agents: ['pilot:user:ada', 'pilot:user:grace'],
@@ -418,11 +419,11 @@ test('evaluateDependencies enforces success-only same-Board edges with explicit 
 });
 
 test('materializeReviewBinding verifies immutable handoffs and rejects missing, moved, wrong-repo, and duplicate replays', () => {
-  const validHandoff = { repository: 'lanquarden/manolo', base: 'main', commit: COMMIT_1 };
+  const validHandoff = { repository: 'lanquarden/manolo', base: BASE_SHA, commit: COMMIT_1 };
   const okBinding = materializeReviewBinding({
     sourceKey: 'impl-1',
     handoff: validHandoff,
-    expectedRepository: { remote: 'lanquarden/manolo', base: 'main' },
+    expectedRepository: { remote: 'lanquarden/manolo', base: 'main', baseSha: BASE_SHA },
     existingReviews: [],
     observedBranchTip: COMMIT_1,
   });
@@ -430,10 +431,34 @@ test('materializeReviewBinding verifies immutable handoffs and rejects missing, 
   assert.deepEqual(okBinding.binding, {
     sourceKey: 'impl-1',
     repository: 'lanquarden/manolo',
-    base: 'main',
+    base: BASE_SHA,
     commit: COMMIT_1,
     immutable: true,
   });
+
+  // Mutable branch name in handoff.base is rejected (AGENTS.md invariant: commit + base SHA only).
+  assert.equal(materializeReviewBinding({
+    sourceKey: 'impl-1',
+    handoff: { repository: 'lanquarden/manolo', base: 'main', commit: COMMIT_1 },
+    expectedRepository: { remote: 'lanquarden/manolo', baseSha: BASE_SHA },
+  }).code, 'invalid_handoff_base');
+
+  // Base SHA mismatch fails closed.
+  assert.equal(materializeReviewBinding({
+    sourceKey: 'impl-1',
+    handoff: { repository: 'lanquarden/manolo', base: 'f'.repeat(40), commit: COMMIT_1 },
+    expectedRepository: { remote: 'lanquarden/manolo', baseSha: BASE_SHA },
+  }).code, 'base_mismatch');
+
+  // Case-insensitive file: URLs rejected.
+  assert.equal(materializeReviewBinding({
+    sourceKey: 'impl-1',
+    handoff: { repository: 'FILE:///tmp/repo', base: BASE_SHA, commit: COMMIT_1 },
+  }).code, 'invalid_handoff_repository');
+  assert.equal(materializeReviewBinding({
+    sourceKey: 'impl-1',
+    handoff: { repository: 'file:/workspace/repo', base: BASE_SHA, commit: COMMIT_1 },
+  }).code, 'invalid_handoff_repository');
 
   // Missing handoff.
   assert.equal(materializeReviewBinding({ sourceKey: 'impl-1', handoff: null }).code, 'handoff_missing');
@@ -447,7 +472,7 @@ test('materializeReviewBinding verifies immutable handoffs and rejects missing, 
   // Mutable branch tip as commit rejected.
   assert.equal(materializeReviewBinding({
     sourceKey: 'impl-1',
-    handoff: { repository: 'lanquarden/manolo', base: 'main', commit: 'main' },
+    handoff: { repository: 'lanquarden/manolo', base: BASE_SHA, commit: 'main' },
   }).code, 'invalid_handoff_commit');
 
   // Moved branch tip rejected.
@@ -460,7 +485,7 @@ test('materializeReviewBinding verifies immutable handoffs and rejects missing, 
   // Wrong repository rejected.
   assert.equal(materializeReviewBinding({
     sourceKey: 'impl-1',
-    handoff: { repository: 'other/repo', base: 'main', commit: COMMIT_1 },
+    handoff: { repository: 'other/repo', base: BASE_SHA, commit: COMMIT_1 },
     expectedRepository: 'lanquarden/manolo',
   }).code, 'repository_mismatch');
 
@@ -474,7 +499,7 @@ test('materializeReviewBinding verifies immutable handoffs and rejects missing, 
   // Corrected work producing a new commit allows a fresh review.
   const freshReview = materializeReviewBinding({
     sourceKey: 'impl-3',
-    handoff: { repository: 'lanquarden/manolo', base: 'main', commit: COMMIT_3_FIXED },
+    handoff: { repository: 'lanquarden/manolo', base: BASE_SHA, commit: COMMIT_3_FIXED },
     expectedRepository: 'lanquarden/manolo',
     existingReviews: [{ sourceKey: 'impl-3', commit: COMMIT_3, status: 'done', verdict: 'no_go' }],
     observedBranchTip: COMMIT_3_FIXED,
@@ -573,7 +598,7 @@ test('supports Map-based blueprint catalogs and advances full #97 DAG with 0 sup
     states[`impl-${i}`] = 'done';
     const b = materializeReviewBinding({
       sourceKey: `impl-${i}`,
-      handoff: { repository: 'lanquarden/manolo', base: 'main', commit: commits[i - 1] },
+      handoff: { repository: 'lanquarden/manolo', base: BASE_SHA, commit: commits[i - 1] },
       expectedRepository: 'lanquarden/manolo',
       existingReviews: bindings,
       observedBranchTip: commits[i - 1],
@@ -596,4 +621,77 @@ test('supports Map-based blueprint catalogs and advances full #97 DAG with 0 sup
   assert.equal(step3Gate.ok, true);
   assert.equal(step3Gate.released, true);
   assert.equal(supervisoryModelCalls, 0);
+});
+
+test('regression guards: string status in upstreamOutcomes, non-array needs, proto keys, and assignmentBlock in digest', () => {
+  // 1. evaluateOutcomeConditions must treat string status like 'failed' as status, not 'done', and reject non-array needs.
+  const step = { key: 'integration', needs: ['impl-1'], requires: {} };
+  const strFailed = evaluateOutcomeConditions(step, { 'impl-1': 'failed' });
+  assert.equal(strFailed.ok, false);
+  assert.equal(strFailed.released, false);
+  assert.equal(strFailed.code, 'prerequisite_failed');
+
+  const strDoneNoVerdict = evaluateOutcomeConditions(
+    { key: 'integration', needs: ['review-1'], requires: { 'review-1.verdict': ['go'] } },
+    { 'review-1': 'done' },
+  );
+  assert.equal(strDoneNoVerdict.ok, false);
+  assert.equal(strDoneNoVerdict.code, 'missing_verdict');
+
+  const nonArrayNeeds = evaluateOutcomeConditions({ key: 'integration', needs: 'review-1', requires: {} }, {});
+  assert.equal(nonArrayNeeds.ok, false);
+  assert.equal(nonArrayNeeds.code, 'invalid_needs');
+
+  // 2. evaluateDependencies validates step.key/step.needs and uses null-prototype byKey.
+  assert.equal(evaluateDependencies({ board: 'private/plan', tasks: [null] }, {}).code, 'invalid_plan');
+  assert.equal(evaluateDependencies({ board: 'private/plan', tasks: [{ key: 'constructor', needs: [] }] }, {}).code, 'invalid_plan');
+  assert.equal(evaluateDependencies({ board: 'private/plan', tasks: [{ key: 'impl-1', needs: 'bad' }] }, {}).code, 'invalid_plan');
+  const depOk = evaluateDependencies({ board: 'private/plan', tasks: [{ key: 'impl-1', needs: [] }] }, {});
+  assert.equal(depOk.ok, true);
+  assert.equal(Object.getPrototypeOf(depOk.byKey), null);
+
+  // 3. Reserved prototype keys rejected in plan task keys and labels, and compiled labels have null prototype.
+  for (const badKey of ['constructor', 'toString', 'valueOf', 'hasOwnProperty', 'prototype', '__proto__']) {
+    const resKey = validatePlanDeclaration({
+      board: 'private/plan',
+      idempotencyKey: 'proto-key-test',
+      tasks: [{ key: badKey, blueprint: 'impl', assignment: 'test' }],
+    }, trustedOptions());
+    assert.equal(resKey.ok, false);
+    assert.equal(resKey.code, 'invalid_task_key');
+
+    const labelObj = Object.create(null);
+    Object.defineProperty(labelObj, badKey, { value: 'x', enumerable: true });
+    const resLabel = validatePlanDeclaration({
+      board: 'private/plan',
+      idempotencyKey: 'proto-label-test',
+      tasks: [{ key: 'impl-1', blueprint: 'impl', assignment: 'test', labels: labelObj }],
+    }, trustedOptions());
+    assert.equal(resLabel.ok, false);
+    assert.equal(resLabel.code, 'invalid_labels');
+  }
+
+  // 4. Changing plan.agent under same idempotencyKey changes payloadDigest even when embedAssignmentBlock is false.
+  const basePlan = {
+    board: 'private/plan',
+    idempotencyKey: 'agent-digest-test',
+    agent: 'pilot:user:ada',
+    actor: 'pilot:user:ada+impl',
+    tasks: [{ key: 'impl-1', blueprint: 'impl', assignment: 'Do work' }],
+  };
+  const cAda = compilePlanBatch(basePlan, trustedOptions({ embedAssignmentBlock: false }));
+  assert.equal(cAda.ok, true);
+  assert.equal(Object.getPrototypeOf(cAda.batch.tasks[0].labels), null);
+
+  const recorded = new Map([[cAda.idempotencyKey, { batchId: cAda.batchId, payloadDigest: cAda.payloadDigest }]]);
+  const cGrace = compilePlanBatch(
+    { ...basePlan, agent: 'pilot:user:grace', actor: 'pilot:user:grace+impl' },
+    trustedOptions({
+      embedAssignmentBlock: false,
+      access: { authorized: true, principal: 'pilot:user:ada', board: 'private/plan', canPost: true, canLabel: true },
+      recordedBatches: recorded,
+    }),
+  );
+  assert.equal(cGrace.ok, false);
+  assert.equal(cGrace.code, 'idempotency_payload_mismatch');
 });

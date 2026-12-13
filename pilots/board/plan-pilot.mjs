@@ -40,6 +40,7 @@ const BOARD = 'private/plan'
 const CHANNEL = 'private/plan'
 const REPOSITORY = 'lanquarden/manolo'
 const BASE_BRANCH = 'main'
+const BASE_SHA = '0'.repeat(40)
 const ADA = 'pilot:user:ada'
 const SCOPE_ADA = 'pilot:scope:ada'
 const MAX_RUNNING = 2
@@ -671,7 +672,7 @@ await scenario('s3-97-five-impl-benchmark', async () => {
       await conv.waitForIdle(context)
 
       const commit = implCommits.get(index)
-      const evidence = { repository: REPOSITORY, base: BASE_BRANCH, commit }
+      const evidence = { repository: REPOSITORY, base: BASE_SHA, commit }
       handoffs.set(stepKey, evidence)
 
       pod.localStore.acceptFinish({
@@ -740,7 +741,7 @@ await scenario('s3-97-five-impl-benchmark', async () => {
       const binding = materializeReviewBinding({
         sourceKey,
         handoff,
-        expectedRepository: { remote: REPOSITORY, base: BASE_BRANCH },
+        expectedRepository: { remote: REPOSITORY, baseSha: BASE_SHA },
         existingReviews: recordedReviews,
         observedBranchTip: handoff.commit,
       })
@@ -757,7 +758,7 @@ await scenario('s3-97-five-impl-benchmark', async () => {
         profileId: 'deep',
         modelId: 'pilot-review',
         assignment: `${compiled.steps[reviewKey].assignment} (commit=${handoff.commit})`,
-        review: { sourceTaskId: sourceKey, commit: handoff.commit, baseSha: BASE_BRANCH, handoff: REPOSITORY },
+        review: { sourceTaskId: sourceKey, commit: handoff.commit, baseSha: BASE_SHA, handoff: REPOSITORY },
         finishVerdict: verdict,
         onSettled: async ({ accepted }) => {
           recordedVerdict = accepted.verdict
@@ -806,11 +807,11 @@ await scenario('s3-97-five-impl-benchmark', async () => {
     for (const [idx, newCommit, newVerdict] of [[3, c3Fixed, 'go'], [5, c5Fixed, 'go_with_nits']]) {
       const sourceKey = `impl-${idx}`
       const reviewKey = `review-${idx}`
-      const newHandoff = { repository: REPOSITORY, base: BASE_BRANCH, commit: newCommit }
+      const newHandoff = { repository: REPOSITORY, base: BASE_SHA, commit: newCommit }
       const freshBinding = materializeReviewBinding({
         sourceKey,
         handoff: newHandoff,
-        expectedRepository: { remote: REPOSITORY, base: BASE_BRANCH },
+        expectedRepository: { remote: REPOSITORY, baseSha: BASE_SHA },
         existingReviews: recordedReviews,
         observedBranchTip: newCommit,
       })
@@ -822,7 +823,7 @@ await scenario('s3-97-five-impl-benchmark', async () => {
         profileId: 'deep',
         modelId: 'pilot-review',
         assignment: `Fresh review for ${sourceKey} commit ${newCommit}`,
-        review: { sourceTaskId: sourceKey, commit: newCommit, baseSha: BASE_BRANCH, handoff: REPOSITORY },
+        review: { sourceTaskId: sourceKey, commit: newCommit, baseSha: BASE_SHA, handoff: REPOSITORY },
         finishVerdict: newVerdict,
         onSettled: async ({ accepted }) => { recordedVerdict = accepted.verdict },
       })
@@ -879,27 +880,32 @@ await scenario('s4-fail-closed-bindings-and-failed-prereq', async () => {
     const c1 = 'a'.repeat(40)
     const c2 = 'b'.repeat(40)
     const rMissing = materializeReviewBinding({ sourceKey: 'impl-1', handoff: undefined, expectedRepository: REPOSITORY })
-    const rMoved = materializeReviewBinding({
+    const rMutableBase = materializeReviewBinding({
       sourceKey: 'impl-1',
       handoff: { repository: REPOSITORY, base: BASE_BRANCH, commit: c1 },
+      expectedRepository: REPOSITORY,
+    })
+    const rMoved = materializeReviewBinding({
+      sourceKey: 'impl-1',
+      handoff: { repository: REPOSITORY, base: BASE_SHA, commit: c1 },
       expectedRepository: REPOSITORY,
       observedBranchTip: c2,
     })
     const rRepo = materializeReviewBinding({
       sourceKey: 'impl-1',
-      handoff: { repository: 'other/fork', base: BASE_BRANCH, commit: c1 },
+      handoff: { repository: 'other/fork', base: BASE_SHA, commit: c1 },
       expectedRepository: REPOSITORY,
     })
     const rDup = materializeReviewBinding({
       sourceKey: 'impl-1',
-      handoff: { repository: REPOSITORY, base: BASE_BRANCH, commit: c1 },
+      handoff: { repository: REPOSITORY, base: BASE_SHA, commit: c1 },
       expectedRepository: REPOSITORY,
       existingReviews: [{ sourceKey: 'impl-1', commit: c1, status: 'done', verdict: 'go' }],
     })
-    check('s4-bindings', 'missing handoff, moved branch tip, wrong repository, and duplicate review replay all fail closed',
-      rMissing.code === 'handoff_missing' && rMoved.code === 'branch_tip_moved'
+    check('s4-bindings', 'missing handoff, mutable base branch, moved branch tip, wrong repository, and duplicate review replay all fail closed',
+      rMissing.code === 'handoff_missing' && rMutableBase.code === 'invalid_handoff_base' && rMoved.code === 'branch_tip_moved'
       && rRepo.code === 'repository_mismatch' && rDup.code === 'duplicate_review_replay',
-      `${rMissing.code}/${rMoved.code}/${rRepo.code}/${rDup.code}`)
+      `${rMissing.code}/${rMutableBase.code}/${rMoved.code}/${rRepo.code}/${rDup.code}`)
 
     // Real Board failed prerequisite keeps downstream waiting & unclaimable.
     const compiled = compilePlanBatch({
