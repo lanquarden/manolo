@@ -299,6 +299,22 @@ The gates are sequential on the Board side and independent on the private side:
 3. **Reconcile** every boundary in #100 before removing any receipt: filing → linking, claim → admission, verified
    finish → publication, decision → unblock → resume, outcome → conversation delivery.
 
+### Pilot slices and their prerequisites
+
+Each slice under [`pilots/board`](../pilots/board/README.md) is opt-in: `npm run check` and the root test suite
+never invoke them. Before running one:
+
+- Install both trees: `npm ci` at the root (the slices open the real `src/task-store.mjs`) and `npm ci` inside
+  `pilots/board` (its own lockfile for the pinned `@vercel/board`). Replace `pilots/board/node_modules` with
+  `unlink` and a fresh `npm ci` when it is a symlink to another checkout; a shared install proves nothing about
+  this revision.
+- Run under GNU `timeout` - `timeout -k 5s 60s npm run decision -- --json` - and write the output to a file, never
+  into a pipe to `tail`. A leaked Board listener outlives its own checks, so an unbounded run can hang for hours.
+- The `#100`/`#92` decision slice is `npm run decision` (real Board plus the real Task ledger, ~1 s). It proves
+  decision → unblock → resume: one first-wins ledger receipt, at most one unblock by the owner at the bound hold
+  epoch, and one resume. A reply, a schema block or an unblock is never consent, and the run asserts that rather
+  than assuming it.
+
 Rollback is per boundary and requires no data migration:
 
 - **Projection:** unset `MANOLO_BOARD_TASK_URL`, `MANOLO_BOARD_TASK_TOKEN` and `MANOLO_BOARD_TASK_OWNER` together;
