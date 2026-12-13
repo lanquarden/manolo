@@ -3,10 +3,13 @@
 Manolo keeps conversational continuity across surfaces (`web`, `telegram`, `discord`, `whatsapp`) bounded, explicit,
 and strictly isolated per principal.
 
-> **WhatsApp status:** WhatsApp is included in the `CONTINUITY_SURFACES` contract (`src/surface-continuity.mjs`) and
-> verified via a contract fixture in [`test/surface-continuity.test.mjs`](../test/surface-continuity.test.mjs). It is
-> **not** a shipped live relay transport adapter (`src/principal.mjs` and `src/relay.mjs` ship live Web, Telegram, and
-> Discord surfaces).
+> **Implementation status:** `linkIdentity`, `revokeIdentityLink`, `markDeleted`, and `POST /v1/notify`
+> `correlation` intake currently ship as store and relay intake APIs (`src/surface-continuity.mjs`, `src/relay.mjs`).
+> There is no `relay.json`/Helm config, CLI/UI/HTTP link-management surface, or worker-side notification emitter wired
+> yet. WhatsApp is included in the `CONTINUITY_SURFACES` contract (`src/surface-continuity.mjs`) and verified via a
+> contract fixture in [`test/surface-continuity.test.mjs`](../test/surface-continuity.test.mjs), and is **not** a
+> shipped live relay transport adapter (`src/principal.mjs` and `src/relay.mjs` ship live Web, Telegram, and Discord
+> surfaces).
 
 ## Explicit verified identity links
 

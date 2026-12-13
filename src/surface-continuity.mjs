@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { isBrowserOwner, isPrincipal } from './principal.mjs';
+import { isBrowserOwner } from './principal.mjs';
 import { withImmediateTransaction } from './sqlite.mjs';
 import { MAX_TASK_TITLE } from './view-limits.mjs';
 
@@ -15,8 +15,9 @@ export const MAX_CONTINUITY_CONTEXT_CHARS = 600;
 
 const IDENTIFIER = /^[A-Za-z0-9_-]{1,128}$/;
 const WORK_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
-const WHATSAPP_PRINCIPAL = /^whatsapp:[A-Za-z0-9_-]{1,128}$/;
-const CONTROL_CHARS = /[\u0000-\u001f\u007f]/g;
+const TRANSPORT_CONTINUITY_PRINCIPAL = /^(?:telegram|discord|whatsapp):[A-Za-z0-9_-]{1,128}$/;
+export const UNSAFE_CONTINUITY_CONTROLS = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
+const CONTROL_CHARS_GLOBAL = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
 const COLLAPSE_SPACE = /\s+/g;
 const MAX_CANDIDATES = 5;
 
@@ -28,7 +29,8 @@ const SECRET_PATTERNS = [
   /https?:\/\/[^/\s:@]+:[^/\s@]+@/gi,
 ];
 
-const FOLLOW_UP_HINT = /\b(it|its|that|this|those|these|them|the one|same one|fix|retry|check|status|progress|update|continue|resume|follow[- ]?up|details?|explain|why|approve|decline|confirm|proceed|go ahead|looks good|sounds good|do it|ship it|task|inbox|report|conversation)\b/i;
+const FOLLOW_UP_PHRASE = /\b(?:(?:fix|retry|re-?run|check|explain|describe|summarize|summarise|continue|resume|approve|decline|confirm|cancel|abort|ship|deploy|investigate|debug|update|status\s+of|progress\s+on|details?\s+(?:on|of|about)|follow[- ]?up(?:\s+on)?|what\s+about|how\s+about|about)\s+(?:that|this|it|those|these|them|the\s+(?:task|inbox|report|issue|error|failure|build|pr|deploy|one))|(?:that|this|the)\s+(?:task|inbox|report|conversation)|go\s+ahead|sounds\s+good|looks\s+good|do\s+it|ship\s+it|same\s+one|the\s+previous\s+one|that\s+one|this\s+one|any\s+update\??|what\s+happened\??|why\s+did\s+(?:it|that|this)\s+fail)\b|^\s*(?:status|update|progress|details)\??\s*$/i;
+const TITLE_STOPWORDS = new Set(['about', 'after', 'before', 'could', 'from', 'have', 'into', 'just', 'more', 'need', 'only', 'other', 'over', 'some', 'such', 'than', 'that', 'their', 'them', 'then', 'there', 'these', 'they', 'this', 'those', 'very', 'want', 'were', 'what', 'when', 'where', 'which', 'while', 'will', 'with', 'work', 'would', 'your']);
 
 function clipSafe(text, limit) {
   if (typeof text !== 'string') return '';
@@ -45,10 +47,10 @@ export function redactContinuityText(value) {
   return text;
 }
 
-function normalizePlain(value, maxChars, { redact = false } = {}) {
+export function normalizeContinuityPlain(value, maxChars, { redact = false } = {}) {
   if (typeof value !== 'string') return '';
   const raw = redact ? redactContinuityText(value) : value;
-  const cleaned = raw.toWellFormed().replace(CONTROL_CHARS, ' ').replace(COLLAPSE_SPACE, ' ').trim();
+  const cleaned = raw.toWellFormed().replace(CONTROL_CHARS_GLOBAL, ' ').replace(COLLAPSE_SPACE, ' ').trim();
   return clipSafe(cleaned, maxChars).trim();
 }
 
@@ -70,7 +72,7 @@ function assertSafeTextId(value, label) {
   const text = typeof value === 'number' && Number.isSafeInteger(value) && value > 0
     ? String(value)
     : value;
-  if (typeof text !== 'string' || text.length === 0 || text.length > 128 || CONTROL_CHARS.test(text) || !text.trim()) {
+  if (typeof text !== 'string' || text.length === 0 || text.length > 128 || UNSAFE_CONTINUITY_CONTROLS.test(text) || !text.trim()) {
     throw new TypeError(`Invalid ${label}`);
   }
   return text.toWellFormed();
@@ -78,7 +80,9 @@ function assertSafeTextId(value, label) {
 
 export function isContinuityPrincipal(principal, surface) {
   if (typeof principal !== 'string') return false;
-  if (surface === undefined) return isPrincipal(principal) || WHATSAPP_PRINCIPAL.test(principal);
+  if (surface === undefined) {
+    return isBrowserOwner(principal) || TRANSPORT_CONTINUITY_PRINCIPAL.test(principal);
+  }
   assertSurface(surface);
   if (surface === 'web') return isBrowserOwner(principal);
   return new RegExp(`^${surface}:[A-Za-z0-9_-]{1,128}$`).test(principal);
@@ -119,12 +123,13 @@ function looksLikeFollowUp(text, references) {
   if (typeof text !== 'string') return false;
   const normalized = text.trim();
   if (!normalized) return false;
-  if (FOLLOW_UP_HINT.test(normalized)) return true;
-  const lower = normalized.toLowerCase();
+  if (FOLLOW_UP_PHRASE.test(normalized)) return true;
+  const tokens = new Set((normalized.toLowerCase().match(/[a-z0-9_-]{2,}/g) ?? []));
   for (const ref of references) {
-    if (lower.includes(ref.work_id.toLowerCase())) return true;
-    const words = ref.title.toLowerCase().split(/[^a-z0-9_-]+/).filter(word => word.length >= 4);
-    if (words.some(word => lower.includes(word))) return true;
+    const workIdPattern = new RegExp(`(?<![A-Za-z0-9_.:-])${RegExp.escape(ref.work_id)}(?![A-Za-z0-9_.:-])`, 'i');
+    if (workIdPattern.test(normalized)) return true;
+    const words = ref.title.toLowerCase().split(/[^a-z0-9_-]+/).filter(word => word.length >= 4 && !TITLE_STOPWORDS.has(word));
+    if (words.some(word => tokens.has(word))) return true;
   }
   return false;
 }
@@ -287,7 +292,7 @@ export function openSurfaceContinuity(pathOrDb, {
     const validAgent = assertIdentifier(agent, 'agent');
     const validSurface = assertSurface(surface);
     const validPrincipal = assertPrincipal(principal, validSurface);
-    const validVerifier = normalizePlain(verifiedBy, 128);
+    const validVerifier = normalizeContinuityPlain(verifiedBy, 128);
     if (!validVerifier) throw new TypeError('Invalid verifiedBy');
     const verifiedAtIso = new Date(parseTimestampMs(verifiedAt, now())).toISOString();
 
@@ -345,11 +350,11 @@ export function openSurfaceContinuity(pathOrDb, {
     const conversationRef = entry.conversationRef === undefined || entry.conversationRef === null
       ? null
       : assertSafeTextId(entry.conversationRef, 'conversationRef');
-    const title = normalizePlain(entry.title, MAX_TASK_TITLE, { redact: true });
+    const title = normalizeContinuityPlain(entry.title, MAX_TASK_TITLE, { redact: true });
     if (!title) throw new TypeError('Invalid title');
     const summary = entry.summary === undefined || entry.summary === null
       ? null
-      : (normalizePlain(entry.summary, MAX_CONTINUITY_SUMMARY_CHARS, { redact: true }) || null);
+      : (normalizeContinuityPlain(entry.summary, MAX_CONTINUITY_SUMMARY_CHARS, { redact: true }) || null);
     const audience = entry.audience ?? 'dm';
     if (!CONTINUITY_AUDIENCES.includes(audience)) throw new TypeError('Invalid audience');
 
@@ -509,8 +514,15 @@ export function openSurfaceContinuity(pathOrDb, {
     };
   }
 
+  function hasActiveLink({ agent, principal }) {
+    const validAgent = assertIdentifier(agent, 'agent');
+    if (!isContinuityPrincipal(principal)) return false;
+    return activeLinkStmt.get(validAgent, principal) !== undefined;
+  }
+
   return {
     db,
+    hasActiveLink,
     linkIdentity,
     revokeIdentityLink,
     recordOutbound,

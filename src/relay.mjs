@@ -13,7 +13,7 @@ import { edgeKey, ID, key, loadRelayConfig, routeKey, SNOWFLAKE } from './relay-
 import { openRelayStore } from './relay-store.mjs';
 import { createDeviceIngress, createRuntimeIngress } from './relay-proxy.mjs';
 import { isBrowserOwner, isPrincipal, transportPrincipal } from './principal.mjs';
-import { createSpeechFromEnv, readBounded } from './speech.mjs';
+import { createSpeechFromEnv, readBounded, VOICE_TURN_SOURCE } from './speech.mjs';
 import { COMPONENT, healthz, protocolWatch } from './protocol.mjs';
 import { isObject, matchingContentType, ownFields, parseUtf8Json, readBoundedBody } from './http-body.mjs';
 import {
@@ -51,7 +51,8 @@ import { BLUEPRINT_WIRE_LIMIT, MAX_REVISIONS, validateBlueprintFiles } from './b
 import { WORKSPACE_NEXT_WIRE_LIMIT, WORKSPACE_PATH } from './workspace-release.mjs';
 import { BLUEPRINT_ID, TASK_CATALOG_LIMIT, TASK_PROFILE_LIMIT } from './work-blueprints.mjs';
 import {
-  CONTINUITY_WORK_KINDS, formatContinuityContext, isContinuityPrincipal, openSurfaceContinuity,
+  CONTINUITY_WORK_KINDS, formatContinuityContext, isContinuityPrincipal,
+  normalizeContinuityPlain, openSurfaceContinuity, UNSAFE_CONTINUITY_CONTROLS,
 } from './surface-continuity.mjs';
 
 const webHost = process.env.HOST ?? '127.0.0.1';
@@ -1960,7 +1961,7 @@ async function internal(req, res, path) {
         typeof body.target !== 'string' || !ID.test(body.target) || !isText(body.text)) throw fail(400);
     const destination = notifyDestinations.get(`${body.transport}:${body.target}`);
     if (!destination || destination.agent !== agent) throw fail(400);
-    const correlation = parseNotifyCorrelation(body.correlation, destination.room);
+    const correlation = parseNotifyCorrelation(body.correlation, destination.room, agent);
     const digestPayload = correlation
       ? [body.transport, body.target, body.text, correlation]
       : [body.transport, body.target, body.text];
@@ -2076,7 +2077,19 @@ async function pollTelegram() {
 }
 
 const CORRELATION_FIELDS = new Set(['ownerPrincipal', 'workKind', 'workId', 'conversationRef', 'title', 'summary']);
-function parseNotifyCorrelation(raw, isRoom) {
+function isAgentContinuityOwner(agent, ownerPrincipal) {
+  if (isBrowserOwner(ownerPrincipal)) {
+    return config.owners.get(ownerPrincipal)?.agent === agent;
+  }
+  for (const [rk, routeAgent] of config.routes) {
+    if (routeAgent !== agent) continue;
+    const [transport, userId] = JSON.parse(rk);
+    if (`${transport}:${userId}` === ownerPrincipal) return true;
+  }
+  return continuity.hasActiveLink({ agent, principal: ownerPrincipal });
+}
+
+function parseNotifyCorrelation(raw, isRoom, agent) {
   if (raw === undefined) return null;
   if (isRoom || !isObject(raw)) throw fail(400);
   if (!Object.keys(raw).every(field => CORRELATION_FIELDS.has(field)) ||
@@ -2087,17 +2100,20 @@ function parseNotifyCorrelation(raw, isRoom) {
   if (!CONTINUITY_WORK_KINDS.includes(raw.workKind)) throw fail(400);
   if (typeof raw.workId !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(raw.workId)) throw fail(400);
   if (raw.conversationRef !== undefined && (typeof raw.conversationRef !== 'string' ||
-      !raw.conversationRef.trim() || raw.conversationRef.length > 128 || /[\u0000-\u001f\u007f]/.test(raw.conversationRef))) {
+      !raw.conversationRef.trim() || raw.conversationRef.length > 128 || UNSAFE_CONTINUITY_CONTROLS.test(raw.conversationRef))) {
     throw fail(400);
   }
-  if (typeof raw.title !== 'string' || !raw.title.trim() || raw.title.length > 240) throw fail(400);
+  if (typeof raw.title !== 'string' || UNSAFE_CONTINUITY_CONTROLS.test(raw.title) || raw.title.length > 240) throw fail(400);
+  const title = normalizeContinuityPlain(raw.title, MAX_TASK_TITLE, { redact: true });
+  if (!title) throw fail(400);
   if (raw.summary !== undefined && (typeof raw.summary !== 'string' || raw.summary.length > 1000)) throw fail(400);
+  if (!isAgentContinuityOwner(agent, raw.ownerPrincipal)) throw fail(403);
   return {
     ownerPrincipal: raw.ownerPrincipal,
     workKind: raw.workKind,
     workId: raw.workId,
     ...(raw.conversationRef !== undefined && { conversationRef: raw.conversationRef.trim() }),
-    title: raw.title.trim(),
+    title,
     ...(raw.summary !== undefined && { summary: raw.summary }),
   };
 }
@@ -2154,20 +2170,24 @@ async function runMessage(transport, adapter, job) {
         : await adapter.send(delivery, stop.signal);
       const outboundMessageId = sent?.messageId != null ? String(sent.messageId) : undefined;
       if (notify && !isRoom && job.notify_correlation && outboundMessageId) {
-        const correlation = JSON.parse(job.notify_correlation);
-        continuity.recordOutbound({
-          surface: transport,
-          chatId: String(chatId),
-          messageId: outboundMessageId,
-          agent,
-          ownerPrincipal: correlation.ownerPrincipal,
-          workKind: correlation.workKind,
-          workId: correlation.workId,
-          ...(correlation.conversationRef !== undefined && { conversationRef: correlation.conversationRef }),
-          title: correlation.title,
-          ...(correlation.summary !== undefined && { summary: correlation.summary }),
-          audience: 'dm',
-        });
+        try {
+          const correlation = JSON.parse(job.notify_correlation);
+          continuity.recordOutbound({
+            surface: transport,
+            chatId: String(chatId),
+            messageId: outboundMessageId,
+            agent,
+            ownerPrincipal: correlation.ownerPrincipal,
+            workKind: correlation.workKind,
+            workId: correlation.workId,
+            ...(correlation.conversationRef !== undefined && { conversationRef: correlation.conversationRef }),
+            title: correlation.title,
+            ...(correlation.summary !== undefined && { summary: correlation.summary }),
+            audience: 'dm',
+          });
+        } catch {
+          console.error('Failed to record continuity correlation');
+        }
       }
       return advance('sent', outboundMessageId ? { outboundMessageId } : undefined);
     }
@@ -2179,31 +2199,41 @@ async function runMessage(transport, adapter, job) {
     // A document is fetched the same way, but its bytes do not ride the turn as content: they are written into the receiving
     // agent's workspace before the turn is admitted, and the turn text names the exact workspace-relative path. The name is
     // generated from the update id and the bytes' own signature, so a retry is the same file rather than a second copy.
-    let text = job.input;
-    let documents;
-    if (job.document_file_id && job.state === 'submit') {
-      const bytes = await adapter.fetchDocument({ fileId: job.document_file_id }, stop.signal);
-      const name = documentName(job.update_id, sniffDocumentExtension(bytes));
-      const relativePath = documentRelativePath(name);
-      text = documentTurnText(job.input, relativePath);
-      documents = [{ name, data: bytes.toString('base64') }];
-    }
-    if (!isRoom && job.state === 'submit') {
-      const resolution = continuity.resolveContinuity({
+    const hasVoicePrefix = !job.document_file_id && typeof job.input === 'string' && job.input.startsWith(VOICE_TURN_SOURCE);
+    const userText = hasVoicePrefix ? job.input.slice(VOICE_TURN_SOURCE.length) : job.input;
+    const banner = !isRoom && job.state === 'submit'
+      ? formatContinuityContext(continuity.resolveContinuity({
         agent,
         surface: transport,
         principal: owner,
         chatId: String(chatId),
         isRoom: false,
         ...(job.reply_to_message_id != null && { replyToMessageId: job.reply_to_message_id }),
-        text,
-      });
-      const banner = formatContinuityContext(resolution);
-      if (banner) {
-        const joined = `${banner}\n\n${text}`;
+        text: userText,
+      }))
+      : '';
+    let text = job.input;
+    let documents;
+    if (job.document_file_id && job.state === 'submit') {
+      const bytes = await adapter.fetchDocument({ fileId: job.document_file_id }, stop.signal);
+      const name = documentName(job.update_id, sniffDocumentExtension(bytes));
+      const relativePath = documentRelativePath(name);
+      const captionWithBanner = banner
+        ? (userText.trim() ? `${banner}\n\n${userText}` : banner)
+        : job.input;
+      text = documentTurnText(captionWithBanner, relativePath);
+      documents = [{ name, data: bytes.toString('base64') }];
+    } else if (banner) {
+      if (hasVoicePrefix) {
+        const body = `${banner}\n\n${userText}`;
+        const room = MAX_TURN_INPUT - VOICE_TURN_SOURCE.length;
+        const boundedBody = body.length <= room ? body : body.slice(0, room).replace(/[\uD800-\uDBFF]$/u, '');
+        text = `${VOICE_TURN_SOURCE}${boundedBody}`;
+      } else {
+        const joined = `${banner}\n\n${userText}`;
         text = joined.length <= MAX_TURN_INPUT
           ? joined
-          : `${banner}\n\n${text.slice(0, MAX_TURN_INPUT - banner.length - 2).replace(/[\uD800-\uDBFF]$/u, '')}`;
+          : `${banner}\n\n${userText.slice(0, MAX_TURN_INPUT - banner.length - 2).replace(/[\uD800-\uDBFF]$/u, '')}`;
       }
     }
     // A messaging turn names the same two IDs a web turn does (design §4 "Two turn ids"). The durable job's id is the turn

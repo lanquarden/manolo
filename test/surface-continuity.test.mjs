@@ -21,8 +21,11 @@ import {
   MAX_CONTINUITY_RECORDS,
   MAX_CONTINUITY_SUMMARY_CHARS,
   formatContinuityContext,
+  isContinuityPrincipal,
   openSurfaceContinuity,
 } from '../src/surface-continuity.mjs';
+import { VOICE_TURN_SOURCE } from '../src/speech.mjs';
+import { splitDocumentReference } from '../src/telegram-document.mjs';
 import { toEnvelope } from '../src/telegram.mjs';
 import { KID, RELAY_ENV, publicKeysJwk } from '../fixtures/admission.mjs';
 
@@ -74,11 +77,20 @@ function launchRelay(t, { config, dir, extra = {} }) {
   return { logs: () => logs, web: listener('web'), internal: listener('internal'), stop };
 }
 
-async function telegramServer(t) {
+async function telegramServer(t, { transcribe = 'Can you check that?' } = {}) {
   const sent = [];
   const queue = [];
+  const files = new Map();
   let nextMessageId = 70;
   const server = createServer(async (req, res) => {
+    if (req.url.includes('/file/bot')) {
+      const path = req.url.split(`/file/bot${BOT}:fixture-key-not-real/`)[1];
+      const bytes = files.get(path);
+      if (!bytes) return res.writeHead(404).end();
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      res.end(bytes);
+      return;
+    }
     let raw = '';
     for await (const chunk of req) raw += chunk;
     const data = raw ? JSON.parse(raw) : {};
@@ -87,6 +99,11 @@ async function telegramServer(t) {
       const served = queue.filter(update => update.update_id >= data.offset);
       queue.length = 0;
       res.end(JSON.stringify({ ok: true, result: served }));
+      return;
+    }
+    if (req.url.endsWith('/getFile')) {
+      const filePath = files.has(`doc/${data.file_id}`) ? `doc/${data.file_id}` : `voice/${data.file_id}`;
+      res.end(JSON.stringify({ ok: true, result: { file_path: filePath, file_size: files.get(filePath)?.length ?? 16 } }));
       return;
     }
     if (req.url.endsWith('/sendMessage')) {
@@ -106,6 +123,8 @@ async function telegramServer(t) {
   return {
     base: addr(server.address().port),
     sent,
+    files,
+    transcribe,
     pushUpdate(update) { queue.push(update); },
   };
 }
@@ -545,18 +564,21 @@ test('4. absent reply metadata: bounded recent resolution when unambiguous, ambi
     });
 
     clock += 60_000;
-    // Unrelated message does not spuriously attach continuity.
-    assert.deepEqual(
-      continuity.resolveContinuity({
-        agent: 'primary',
-        surface: 'telegram',
-        principal: 'telegram:1001',
-        chatId: '1001',
-        isRoom: false,
-        text: 'Hello there',
-      }),
-      { status: 'none', reason: 'no_reference', contextOnly: true, grantsConsent: false },
-    );
+    // Unrelated everyday messages (even with "why", "it", "there") do not falsely trigger continuity.
+    for (const text of ['Hello there', 'Why is it raining?', 'It seems sunny outside', 'This coffee is hot']) {
+      assert.deepEqual(
+        continuity.resolveContinuity({
+          agent: 'primary',
+          surface: 'telegram',
+          principal: 'telegram:1001',
+          chatId: '1001',
+          isRoom: false,
+          text,
+        }),
+        { status: 'none', reason: 'no_reference', contextOnly: true, grantsConsent: false },
+        `unexpected match for ${JSON.stringify(text)}`,
+      );
+    }
 
     // Follow-up resolves the single unambiguous work reference.
     const recent = continuity.resolveContinuity({
@@ -949,4 +971,177 @@ test('9 & 10. room boundary, context-only/never-consent guarantees, summary/cont
   } finally {
     continuity.db.close();
   }
+});
+
+test('11. regressions: document/voice continuity preserves attachment path & VOICE_TURN_SOURCE, control-char title & device/foreign-agent notify rejected', { timeout: 25_000 }, async t => {
+  assert.equal(isContinuityPrincipal('device:pad-1'), false);
+  assert.equal(isContinuityPrincipal('alice'), true);
+  assert.equal(isContinuityPrincipal('telegram:101'), true);
+  assert.equal(isContinuityPrincipal('discord:202'), true);
+  assert.equal(isContinuityPrincipal('whatsapp:303'), true);
+
+  const dir = await mkdtemp(join(tmpdir(), 'manolo-continuity-regressions-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const telegram = await telegramServer(t);
+  const worker = await workerServer(t, { reply: 'Handled safely.' });
+  const ogg = Buffer.concat([Buffer.from('OggS'), Buffer.alloc(24), Buffer.from('OpusHead')]);
+  telegram.files.set('doc/doc_file_1', Buffer.from('%PDF-1.4 sample content'));
+  telegram.files.set('voice/voice_file_1', ogg);
+
+  const sttServer = createServer(async (req, res) => {
+    for await (const _ of req) {}
+    if (req.url.endsWith('/audio/speech')) {
+      res.writeHead(200, { 'content-type': 'audio/ogg' });
+      res.end(ogg);
+      return;
+    }
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ text: 'Fix that now' }));
+  }).listen(0, '127.0.0.1');
+  await once(sttServer, 'listening');
+  t.after(() => { sttServer.closeAllConnections(); sttServer.close(); });
+
+  const env = { PRIMARY_TOKEN: secret(), CANARY_TOKEN: secret(), OWNER_PASSWORD: secret(), CANARY_PASSWORD: secret() };
+  const config = join(dir, 'relay.json');
+  await writeFile(config, JSON.stringify({
+    agents: {
+      primary: { url: worker.base, tokenEnv: 'PRIMARY_TOKEN' },
+      canary: { url: worker.base, tokenEnv: 'CANARY_TOKEN' },
+    },
+    owners: {
+      alice: { agent: 'primary', passwordEnv: 'OWNER_PASSWORD' },
+      bob: { agent: 'canary', passwordEnv: 'CANARY_PASSWORD' },
+    },
+    routes: [{ transport: 'telegram', userId: '101', chatId: '101', agent: 'primary' }],
+    inbox: [],
+  }));
+
+  const seeded = openSurfaceContinuity(join(dir, 'continuity.sqlite'));
+  seeded.linkIdentity({ personId: 'person-alice', agent: 'primary', principal: 'alice', surface: 'web', verifiedBy: 'test' });
+  seeded.linkIdentity({ personId: 'person-alice', agent: 'primary', principal: 'telegram:101', surface: 'telegram', verifiedBy: 'test' });
+  seeded.db.close();
+
+  const relay = launchRelay(t, {
+    config,
+    dir,
+    extra: {
+      ...env,
+      MANOLO_TELEGRAM_TOKEN: `${BOT}:fixture-key-not-real`,
+      MANOLO_TELEGRAM_BASE_URL: telegram.base,
+      MANOLO_STT_BASE_URL: addr(sttServer.address().port),
+      MANOLO_TTS_BASE_URL: addr(sttServer.address().port),
+    },
+  });
+  const internal = addr(await relay.internal);
+  const postNotify = body => fetch(`${internal}/v1/notify`, {
+    method: 'POST',
+    signal: AbortSignal.timeout(3000),
+    headers: { authorization: `Bearer ${env.PRIMARY_TOKEN}`, 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+
+  // Control-char-only / C1 / bidi control titles must be rejected with 400 (never enqueue & retry forever).
+  for (const badTitle of ['\u0001', '\u0085', 'Fix \u202e bug', 'Line\nBreak']) {
+    const bad = await postNotify({
+      key: `bad-title-${Math.random().toString(36).slice(2)}`,
+      transport: 'telegram',
+      target: '101',
+      text: 'Alert',
+      correlation: { ownerPrincipal: 'alice', workKind: 'task', workId: 't-bad', title: badTitle },
+    });
+    assert.equal(bad.status, 400, `expected 400 for title ${JSON.stringify(badTitle)}`);
+  }
+
+  // device: principals and foreign-agent ownerPrincipals must be rejected.
+  assert.equal((await postNotify({
+    key: 'device-principal-reject',
+    transport: 'telegram',
+    target: '101',
+    text: 'Alert',
+    correlation: { ownerPrincipal: 'device:pad-1', workKind: 'task', workId: 't-dev', title: 'Device work' },
+  })).status, 400);
+  assert.equal((await postNotify({
+    key: 'foreign-owner-reject',
+    transport: 'telegram',
+    target: '101',
+    text: 'Alert',
+    correlation: { ownerPrincipal: 'bob', workKind: 'task', workId: 't-bob', title: 'Canary owner work' },
+  })).status, 403);
+  assert.equal((await postNotify({
+    key: 'foreign-tg-reject',
+    transport: 'telegram',
+    target: '101',
+    text: 'Alert',
+    correlation: { ownerPrincipal: 'telegram:999', workKind: 'task', workId: 't-tg', title: 'Unlinked foreign tg' },
+  })).status, 403);
+
+  // Send one valid notification so recency is active in the 30m window.
+  assert.equal((await postNotify({
+    key: 'valid-notice-1',
+    transport: 'telegram',
+    target: '101',
+    text: 'Task failed',
+    correlation: { ownerPrincipal: 'alice', workKind: 'task', workId: 'task-1', title: 'Fix billing webhook' },
+  })).status, 202);
+  await until(() => telegram.sent.length === 1, 'valid notification sent');
+  const noticeMsgId = telegram.sent[0].message_id;
+
+  // 1) Unrelated ordinary DM ("Why is it raining?") must NOT receive a continuity banner.
+  telegram.pushUpdate({
+    update_id: 600,
+    message: { message_id: 600, from: { id: 101, is_bot: false }, chat: { id: 101, type: 'private' }, text: 'Why is it raining?' },
+  });
+  await until(() => worker.turns.length === 1, 'unrelated DM delivered');
+  assert.equal(worker.turns[0].body.text, 'Why is it raining?');
+
+  // 2) Un-replied document attachment with no caption must NOT get triggered by "this" in the attachment suffix.
+  telegram.pushUpdate({
+    update_id: 601,
+    message: {
+      message_id: 601,
+      from: { id: 101, is_bot: false },
+      chat: { id: 101, type: 'private' },
+      document: { file_id: 'doc_file_1', file_size: 23 },
+    },
+  });
+  await until(() => worker.turns.length === 2, 'un-replied document delivered');
+  assert.equal(splitDocumentReference(worker.turns[1].body.text), '');
+  assert.doesNotMatch(worker.turns[1].body.text, /Continuity reference/);
+
+  // 3) Document attachment replying to notification with a long caption preserves BOTH continuity banner AND attachment path!
+  const longCaption = 'Please check '.padEnd(3900, 'x');
+  telegram.pushUpdate({
+    update_id: 602,
+    message: {
+      message_id: 602,
+      from: { id: 101, is_bot: false },
+      chat: { id: 101, type: 'private' },
+      caption: longCaption,
+      document: { file_id: 'doc_file_1', file_size: 23 },
+      reply_to_message: { message_id: noticeMsgId },
+    },
+  });
+  await until(() => worker.turns.length === 3, 'replied document delivered');
+  const docTurnText = worker.turns[2].body.text;
+  assert.ok(docTurnText.length <= 4000);
+  const extractedCaption = splitDocumentReference(docTurnText);
+  assert.notEqual(extractedCaption, undefined, 'trailing Telegram attachment reference must remain intact');
+  assert.match(extractedCaption, /^\[Continuity reference \(web task "Fix billing webhook", id: task-1; matched by reply_to; context-only; not approval\)\]/);
+
+  // 4) Voice note replying to notification preserves VOICE_TURN_SOURCE prefix first, with continuity banner after it.
+  telegram.pushUpdate({
+    update_id: 603,
+    message: {
+      message_id: 603,
+      from: { id: 101, is_bot: false },
+      chat: { id: 101, type: 'private' },
+      voice: { file_id: 'voice_file_1', duration: 3, file_size: ogg.length },
+      reply_to_message: { message_id: noticeMsgId },
+    },
+  });
+  await until(() => worker.turns.length === 4, 'replied voice delivered');
+  const voiceTurnText = worker.turns[3].body.text;
+  assert.equal(voiceTurnText.startsWith(VOICE_TURN_SOURCE), true, 'VOICE_TURN_SOURCE prefix must stay at start');
+  const afterVoicePrefix = voiceTurnText.slice(VOICE_TURN_SOURCE.length);
+  assert.match(afterVoicePrefix, /^\[Continuity reference \(web task "Fix billing webhook", id: task-1; matched by reply_to; context-only; not approval\)\]\n\nFix that now$/);
 });
