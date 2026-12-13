@@ -1,4 +1,4 @@
-// Isolated #102 first- and second-acceptance pilot: fork branches beside a live Conversation.
+// Isolated #102 first-, second- and third-acceptance pilot: fork branches beside a live Conversation.
 //
 // Proves, with real @earendil-works/pi-durable forks over SQLite:
 //   - a branch is created only at the exact placed entry of its originating turn; queued input fails closed;
@@ -7,10 +7,15 @@
 //   - a duplicate completion publishes exactly one host-recorded trace link;
 //   - cancellation racing publication has one outcome: no publication, or one retained publication;
 //   - the real evaluateOutcomeConditions() gates a routine review with zero model calls, and routes one scoped
-//     exception for a rejected review, deduplicated by qualified work and outcome revision across restart.
+//     exception for a rejected review, deduplicated by qualified work and outcome revision across restart;
+//   - the handoff from a branch request to a durable, usable receipt is timed apart from the branch's work and adds no
+//     classification call;
+//   - a branch runs beside the real #99 task ledger without being charged one of its execution slots. That is recorded
+//     as the gap, not as shared capacity: no ledger row is created for a branch and no second scheduler is added.
 //
-// It reuses the pod's `manolo.task-execution` document family and Pi's `ConversationTranscript` reader. It does not
-// touch a worker, relay, route, schema, chart or the root package. Everything is temporary and opt-in:
+// It reuses the pod's `manolo.task-execution` document family, Pi's `ConversationTranscript` reader and the real
+// `openTaskStore` capacity policy. It does not touch a worker, relay, route, schema, chart or the root package.
+// Everything is temporary and opt-in:
 //
 //   node pilots/fork/pilot.mjs [--json] [--keep]
 
@@ -18,6 +23,7 @@ import { createHash } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context'
 import { createModels, fauxAssistantMessage, fauxProvider } from '@earendil-works/pi-ai'
@@ -35,6 +41,7 @@ import {
 } from '@earendil-works/pi-durable'
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node'
 import { PLAN_VERSION, REVIEW_VERDICTS, REVIEW_VERDICT_UNSTATED, evaluateOutcomeConditions } from '../../src/plan-declaration.mjs'
+import { openTaskStore } from '../../src/task-store.mjs'
 
 const args = new Set(process.argv.slice(2))
 const keep = args.has('--keep')
@@ -103,7 +110,9 @@ const scratch = []
 const metrics = {
   modelCalls: 0,
   branchHandoffMs: {},
+  handoffReceiptMs: {},
   branchWorkMs: {},
+  capacity: {},
 }
 
 function check(scope, name, ok, detail) {
@@ -325,6 +334,69 @@ async function markBranch(harness, branchId, patch) {
     Object.assign(record, patch)
     return { ...record }
   }, context)
+}
+
+// The caller's receipt for one branch handoff, read back from a fresh commit the way a caller would read it: the
+// branch's own submission plus the association the fork committed. It is assembled from two independent durable reads -
+// the execution document and the submission - so a receipt cannot be a promise the ledger did not keep. Reading it
+// costs no model call, which is what makes it the acknowledgement rather than a turn.
+async function readBranchReceipt(harness, { branchId, conversationId, requestId }) {
+  return harness.commit(async tx => {
+    const record = await tx.doc(TaskExecution, branchId, null)
+    if (record.branchId === undefined) return { usable: false, reason: 'no_record' }
+    const submission = await tx.submissionByRequest(conversationId, requestId)
+    if (!submission) return { usable: false, reason: 'no_submission' }
+    return {
+      usable: record.forkConversationId === conversationId && record.submissionId === submission.id &&
+        record.origin?.entryId === record.forkEntryId && submission.entry !== undefined,
+      branchId,
+      executionId: record.executionId,
+      requestId,
+      submissionId: submission.id,
+      submissionStatus: submission.status,
+      placedEntryId: submission.entry,
+      originEntryId: record.origin?.entryId,
+      originTurnRequestId: record.origin?.turnRequestId,
+      forkConversationId: record.forkConversationId,
+    }
+  }, context)
+}
+
+// The pod's real Task ledger (`src/task-store.mjs`) on its own temporary SQLite file, opened with the #99 capacity
+// option. This is the private-work side of the shared-admission question: filing, claiming, the waiting derivation,
+// cancellation and the confirmed stop are the real policy. A branch has no row here and none is created for it - the
+// run measures that absence instead of manufacturing a Task to make the numbers line up.
+function openCapacityLedger(dir, { maxRunningTasks }) {
+  const db = new DatabaseSync(join(dir, 'tasks.sqlite'))
+  const store = openTaskStore(db, { maxRunningTasks })
+  const scope = 'pilot-private'
+  const base = { owner: 'pilot:owner', agent: 'pilot:agent', scope, originTurnId: 'turn-capacity' }
+  return {
+    maxRunningTasks,
+    file(title, key) {
+      return store.create({ ...base, title, input: `${title} input`, key })
+    },
+    claim(now = Date.now()) {
+      return store.claim(now)
+    },
+    view(id) {
+      return store.get(scope, id)
+    },
+    // The ledger's own reservation count. One slot is one row with `slot_held=1`, the column the claim writes and the
+    // confirmed stop clears, so this is the policy's count rather than the pilot's.
+    reserved() {
+      return db.prepare('SELECT COUNT(*) AS n FROM task_ledger WHERE slot_held=1').get().n
+    },
+    cancel(id, now) {
+      return store.cancel(scope, id, now)
+    },
+    discharge(taskId, reason, now) {
+      return store.dischargeAbort({ taskId, reason, now })
+    },
+    close() {
+      db.close()
+    },
+  }
 }
 
 async function cancelBranch(harness, branchId, { beforeCommit } = {}) {
@@ -1011,10 +1083,219 @@ async function outcomeGateScenario() {
   }
 }
 
+// #102 third acceptance, first half: the handoff from a branch request to a durable, usable receipt is timed
+// separately from the branch's work. The branch's model call is held open, so the caller's receipt is observed while the
+// work is still blocked, and every model call the handoff path made before that acknowledgement is counted.
+async function handoffReceiptScenario() {
+  const dir = await scratchDir('handoff')
+  const file = join(dir, 'pi.sqlite')
+  const provider = createProvider()
+  let harness = await openHarness(file, provider.provider)
+  let branch
+  let run
+  let receipt
+  try {
+    const parent = await newParent(harness)
+    const origin = await parent.submit({ type: 'input', content: 'ROOT:HANDOFF', requestId: 'turn-handoff' }, context)
+    await origin.wait(context)
+
+    // The branch's own work is blocked on this gate for the whole handoff, so a receipt returned early cannot be hiding a
+    // completed turn. Check the actual submission before releasing the provider.
+    const workGate = deferred()
+    provider.gates.set('BRANCH:HANDOFF', workGate)
+
+    const callsBeforeRequest = provider.calls.length
+    const requestAt = Date.now()
+    branch = await createBranch(harness, parent, { originRequestId: 'turn-handoff', key: 'handoff', label: 'handoff' })
+    run = await submitBranch(harness, branch, { prompt: 'BRANCH:HANDOFF do the bounded quick work', label: 'handoff' })
+    receipt = await readBranchReceipt(harness, {
+      branchId: branch.branchId, conversationId: branch.conversation.id, requestId: run.requestId,
+    })
+    const receiptAt = Date.now()
+    metrics.handoffReceiptMs.handoff = receiptAt - requestAt
+    // Sampled at the acknowledgement itself, before anything else can run: the receipt is what the caller was given, so
+    // this is the call count that acknowledgement can be charged with.
+    const callsAtReceipt = provider.calls.length
+    const callsAddedBeforeReceipt = provider.calls.slice(callsBeforeRequest)
+
+    // The work is provably still live: its model call has entered the provider, the gate it waits on is still held and
+    // the submission is still `placed`. A second fresh read is bracketed only now, once the work call is already entered
+    // and gated, so no concurrent call can be mistaken for one the read made.
+    await until(() => provider.entered.has('BRANCH:HANDOFF'), 'the branch work to start')
+    const placedWhileGated = await submissionStatus(harness, run.submissionId)
+    const callsBeforeSecondRead = provider.calls.length
+    const reread = await readBranchReceipt(harness, {
+      branchId: branch.branchId, conversationId: branch.conversation.id, requestId: run.requestId,
+    })
+    const callsAfterSecondRead = provider.calls.length
+
+    check('handoff', 'the caller holds a usable receipt while the branch work is still blocked',
+      receipt.usable === true && receipt.submissionStatus === 'placed' && receipt.placedEntryId !== undefined &&
+      placedWhileGated.status === 'placed',
+      `${receipt.submissionStatus} placed entry ${receipt.placedEntryId}, work still ${placedWhileGated.status}`)
+    check('handoff', 'the receipt agrees with the durable branch association',
+      receipt.submissionId === run.submissionId && receipt.requestId === run.requestId &&
+      receipt.executionId === branch.executionId && receipt.originEntryId === branch.originEntry &&
+      receipt.forkConversationId === branch.conversation.id && receipt.originTurnRequestId === 'turn-handoff',
+      `${receipt.requestId} -> ${receipt.submissionId}`)
+    check('handoff', 'acknowledging the handoff added no classification call: the only new call is the branch work itself',
+      callsAddedBeforeReceipt.length <= 1 && callsAddedBeforeReceipt.every(call => call.marker === 'BRANCH:HANDOFF'),
+      `${callsBeforeRequest} -> ${callsAtReceipt} ${JSON.stringify(callsAddedBeforeReceipt.map(call => call.marker))}`)
+    check('handoff', 'a second fresh read while the work is still gated returns the identical receipt and adds no model call',
+      JSON.stringify(reread) === JSON.stringify(receipt) && callsAfterSecondRead === callsBeforeSecondRead,
+      `${callsBeforeSecondRead} -> ${callsAfterSecondRead}, identical ${JSON.stringify(reread) === JSON.stringify(receipt)}`)
+
+    workGate.resolve()
+    const settled = await waitSubmission(harness, run.submissionId)
+    const settledAt = Date.now()
+    metrics.branchWorkMs[run.requestId] = settledAt - run.started
+    const workCalls = provider.calls.filter(call => call.marker === 'BRANCH:HANDOFF')
+    // The ordering is causal, not a comparison of two durations that start at different points: the receipt was read
+    // while the submission was `placed` and the work was gated, and settlement exists only after the gate was released.
+    check('handoff', 'the receipt was obtained while the work was gated, and settlement followed only after release',
+      receipt.submissionStatus === 'placed' && placedWhileGated.status === 'placed' && settled.status === 'done',
+      `receipt ${metrics.handoffReceiptMs.handoff} ms at ${placedWhileGated.status}/gated, ` +
+      `work ${metrics.branchWorkMs[run.requestId]} ms to ${settled.status}`)
+    check('handoff', 'the branch work itself is one model call and the handoff added none',
+      settled.status === 'done' && workCalls.length === 1 && provider.calls.length === callsBeforeRequest + 1,
+      `${workCalls.length} work calls, ${provider.calls.length - callsBeforeRequest} added`)
+  } finally {
+    await harness.close(context)
+  }
+
+  // Restart: the receipt a caller was handed still resolves to the same work, with no model call.
+  const secondProvider = createProvider()
+  harness = await openHarness(file, secondProvider.provider)
+  try {
+    const reopened = await readBranchReceipt(harness, {
+      branchId: branch.branchId, conversationId: branch.conversation.id, requestId: run.requestId,
+    })
+    check('handoff', 'the receipt re-reads identically after a restart',
+      reopened.usable === true && reopened.submissionId === receipt.submissionId &&
+      reopened.placedEntryId === receipt.placedEntryId && reopened.executionId === receipt.executionId &&
+      reopened.originEntryId === receipt.originEntryId && reopened.submissionStatus === 'done',
+      `${reopened.submissionStatus} ${reopened.submissionId}`)
+    check('handoff', 'the restarted receipt read makes no model call', secondProvider.calls.length === 0, secondProvider.calls.length)
+  } finally {
+    await harness.close(context)
+  }
+}
+
+// #102 third acceptance, second half: what the real #99 capacity policy can and cannot say about a branch. The ledger is
+// the real `openTaskStore` with one slot. Private work fills it and is refused a second claim; the interactive main-line
+// turn and a fork branch both run beside the full ledger, which is the measured gap: neither is charged to it. Cancelling
+// the running Task keeps its slot until the stop is confirmed. No Task is created for a branch and no second scheduler is
+// added - the branch has no row, and the run records that instead of implying shared production capacity.
+async function capacityScenario() {
+  const dir = await scratchDir('capacity')
+  const provider = createProvider()
+  const harness = await openHarness(join(dir, 'pi.sqlite'), provider.provider)
+  const ledger = openCapacityLedger(dir, { maxRunningTasks: 1 })
+  try {
+    // Private work first: the ledger's own bound, refusal and cancellation, with no Pi turn in the picture.
+    const firstWork = ledger.file('Fix the billing webhook', 'capacity-first')
+    const secondWork = ledger.file('Rotate the staging secret', 'capacity-second')
+    const callsBeforeLedger = provider.calls.length
+    const claimedFirst = ledger.claim()
+    const refusedSecond = ledger.claim()
+    check('capacity', 'the real #99 ledger claims its one slot and refuses the next claim',
+      claimedFirst?.id === firstWork.id && claimedFirst?.slot_held === 1 && refusedSecond === undefined &&
+      ledger.reserved() === 1, `claimed ${claimedFirst?.id ?? 'none'}, refused ${String(refusedSecond)}`)
+    check('capacity', 'the waiting private Task names the capacity that holds it back',
+      ledger.view(secondWork.id)?.waiting?.reason === 'capacity' &&
+      ledger.view(secondWork.id)?.waiting?.used === 1 && ledger.view(secondWork.id)?.waiting?.limit === 1,
+      JSON.stringify(ledger.view(secondWork.id)?.waiting))
+    const cancelledFirst = ledger.cancel(firstWork.id)
+    check('capacity', 'cancelling the running Task keeps its slot while the stop is unconfirmed',
+      cancelledFirst.abortPending === true && ledger.view(firstWork.id)?.abortPending === true &&
+      ledger.reserved() === 1 && ledger.view(secondWork.id)?.waiting?.reason === 'capacity',
+      `reserved ${ledger.reserved()}, abortPending ${cancelledFirst.abortPending}`)
+    check('capacity', 'the cancelled-but-unconfirmed slot admits no claim',
+      ledger.claim() === undefined && ledger.reserved() === 1, `reserved ${ledger.reserved()}`)
+    const stopConfirmed = ledger.discharge(firstWork.id, 'settled')
+    const reservedAfterConfirm = ledger.reserved()
+    const claimedSecond = ledger.claim()
+    check('capacity', 'the confirmed stop returns the slot, and only then does the waiting Task claim it',
+      stopConfirmed === true && reservedAfterConfirm === 0 && claimedSecond?.id === secondWork.id && ledger.reserved() === 1,
+      `confirmed ${String(stopConfirmed)}, reserved ${reservedAfterConfirm} -> ${ledger.reserved()}`)
+    check('capacity', 'the whole private-work capacity sequence made no model call',
+      provider.calls.length === callsBeforeLedger, `${callsBeforeLedger} -> ${provider.calls.length}`)
+
+    // A fork branch and an interactive turn beside the full ledger. A third private Task is filed so the ledger has
+    // waiting work to name while both of them run.
+    const thirdWork = ledger.file('Reindex the docs volume', 'capacity-third')
+    const parent = await newParent(harness)
+    const root = await parent.submit({ type: 'input', content: 'ROOT:CAPACITY', requestId: 'turn-capacity-root' }, context)
+    await root.wait(context)
+    const mainGate = deferred()
+    provider.gates.set('MAIN:CAPACITY', mainGate)
+    const main = await parent.submit({ type: 'input', content: 'MAIN:CAPACITY stay interactive', requestId: 'turn-capacity-main' }, context)
+    await until(() => provider.entered.has('MAIN:CAPACITY'), 'the interactive main turn to start')
+    const branchGate = deferred()
+    provider.gates.set('BRANCH:CAPACITY', branchGate)
+    const branch = await createBranch(harness, parent, { originRequestId: 'turn-capacity-root', key: 'capacity', label: 'capacity' })
+    const run = await submitBranch(harness, branch, { prompt: 'BRANCH:CAPACITY bounded work', label: 'capacity' })
+    await until(() => provider.entered.has('BRANCH:CAPACITY'), 'the branch work to start')
+
+    check('capacity', 'the interactive main turn and the branch both run while the private slot stays with private work',
+      (await submissionStatus(harness, main.id)).status === 'placed' &&
+      (await submissionStatus(harness, run.submissionId)).status === 'placed' && ledger.reserved() === 1,
+      `main placed, branch placed, reserved ${ledger.reserved()}`)
+    check('capacity', 'the branch is charged no ledger slot: this capacity policy cannot admit branch work at all',
+      ledger.reserved() === 1 && ledger.view(thirdWork.id)?.waiting?.reason === 'capacity',
+      `reserved ${ledger.reserved()}, third waits on ${JSON.stringify(ledger.view(thirdWork.id)?.waiting)}`)
+    metrics.capacity = {
+      maxRunningTasks: ledger.maxRunningTasks,
+      reservedWhileBranchRan: ledger.reserved(),
+      waitingReason: ledger.view(thirdWork.id)?.waiting?.reason,
+      branchChargedToLedger: false,
+    }
+
+    const callsBeforeBusy = provider.calls.length
+    const busyRefusal = await harness.commit(tx => branch.conversation.admit(tx, {
+      type: 'input', content: 'BRANCH:CAPACITY second input', requestId: 'branch:capacity:second', whenBusy: 'reject',
+    }), context).then(() => undefined, error => error)
+    check('capacity', 'a busy branch refuses a second input instead of queueing another run',
+      busyRefusal?.name === 'ConversationBusy' && provider.calls.length === callsBeforeBusy &&
+      (await submissionStatus(harness, run.submissionId)).status === 'placed', String(busyRefusal?.name))
+
+    branchGate.resolve()
+    const branchSettled = await waitSubmission(harness, run.submissionId)
+    check('capacity', 'the branch completes while the ledger still holds its one slot for private work',
+      branchSettled.status === 'done' && ledger.reserved() === 1, `${branchSettled.status}, reserved ${ledger.reserved()}`)
+    mainGate.resolve()
+    const mainSettled = await main.wait(context)
+    check('capacity', 'the interactive main-line turn completes while the ledger is full',
+      mainSettled.status === 'done', mainSettled.status)
+
+    // Aborting a fork: the ledger's reservation is untouched because the fork never held one.
+    const reservedBeforeAbort = ledger.reserved()
+    const abortBranch = await createBranch(harness, parent, {
+      originRequestId: 'turn-capacity-root', key: 'capacity-abort', label: 'capacity-abort',
+    })
+    const abortGate = deferred()
+    provider.gates.set('BRANCH:CAPACITY-ABORT', abortGate)
+    const abortRun = await submitBranch(harness, abortBranch, { prompt: 'BRANCH:CAPACITY-ABORT long work', label: 'capacity-abort' })
+    await until(() => provider.entered.has('BRANCH:CAPACITY-ABORT'), 'the second branch work to start')
+    await cancelBranch(harness, abortBranch.branchId)
+    await abortBranch.conversation.abort(context)
+    const abortedSettled = await waitSubmission(harness, abortRun.submissionId)
+    check('capacity', 'aborting a fork returns no ledger slot because the fork never held one',
+      abortedSettled.status === 'unanswered' && ledger.reserved() === reservedBeforeAbort &&
+      (await harness.snapshot(TaskExecution, abortBranch.branchId, context))?.status === 'cancelled',
+      `${abortedSettled.status}/${abortedSettled.reason}, reserved ${ledger.reserved()}`)
+  } finally {
+    ledger.close()
+    await harness.close(context)
+  }
+}
+
 await scenario('queued origin, two concurrent branches, isolated cancellation', concurrentScenario)
 await scenario('restart and idempotent publication', restartAndPublicationScenario)
 await scenario('cancellation racing publication', cancellationRaceScenario)
 await scenario('routine and rejected outcome gates with one durable scoped exception', outcomeGateScenario)
+await scenario('handoff receipt timed apart from branch work', handoffReceiptScenario)
+await scenario('fork branch beside the real #99 capacity policy', capacityScenario)
 
 if (!keep) {
   await Promise.all(scratch.map(dir => rm(dir, { recursive: true, force: true })))
@@ -1027,7 +1308,9 @@ const summary = {
   failed: failed.length,
   modelCalls: metrics.modelCalls,
   branchHandoffMs: metrics.branchHandoffMs,
+  handoffReceiptMs: metrics.handoffReceiptMs,
   branchWorkMs: metrics.branchWorkMs,
+  capacity: metrics.capacity,
   ...(keep && { kept: scratch }),
   ...(failed.length > 0 && { failures: failed }),
 }
@@ -1040,7 +1323,9 @@ if (asJson) {
   }
   process.stdout.write(`\n${summary.passed}/${summary.checks} checks passed, ${summary.failed} failed; ` +
     `${summary.modelCalls} model calls; branch handoff ${JSON.stringify(summary.branchHandoffMs)} ms; ` +
-    `branch work ${JSON.stringify(summary.branchWorkMs)} ms\n`)
+    `receipt ${JSON.stringify(summary.handoffReceiptMs)} ms; ` +
+    `branch work ${JSON.stringify(summary.branchWorkMs)} ms; ` +
+    `#99 capacity ${JSON.stringify(summary.capacity)}\n`)
   if (keep) process.stdout.write(`Kept temporary state: ${scratch.join(', ')}\n`)
 }
 
