@@ -10,9 +10,9 @@
 //
 // Nothing here decides what a failure did to the work: that is `requestVerdict` in the shared module.
 
-import { failureMessage, requestStatus } from "@/lib/workspace-api";
+import { failureMessage, requestCode, requestStatus } from "@/lib/workspace-api";
 
-export { requestStatus };
+export { requestCode, requestStatus };
 
 export function failure(error: unknown): string {
   return failureMessage(error);

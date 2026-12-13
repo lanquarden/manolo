@@ -69,6 +69,7 @@ export type TaskInboxItem = {
   choices?: TaskItemChoice[];
   offerRevision?: string;
   offerAuthor?: string;
+  offerAudience?: string[];
   supersededBy?: string;
   decision?: TaskItemDecision;
 };
@@ -187,6 +188,12 @@ function parseDecision(raw: unknown): TaskItemDecision | undefined {
   };
 }
 
+function parseOfferAudience(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 16) return undefined;
+  const members = raw.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
+  return members.length === raw.length ? members : undefined;
+}
+
 function taskItemRow(row: Record<string, unknown>, status: TaskItemStatus): TaskInboxItem | undefined {
   if (
     typeof row.id !== "string" ||
@@ -203,6 +210,7 @@ function taskItemRow(row: Record<string, unknown>, status: TaskItemStatus): Task
   const offerRevision =
     typeof row.offerRevision === "string" && SHA256_HEX.test(row.offerRevision) ? row.offerRevision : undefined;
   const offerAuthor = typeof row.offerAuthor === "string" && row.offerAuthor.length > 0 ? row.offerAuthor : undefined;
+  const offerAudience = parseOfferAudience(row.offerAudience);
   const supersededBy = typeof row.supersededBy === "string" && row.supersededBy.length > 0 ? row.supersededBy : undefined;
   const decision = parseDecision(row.decision);
   return {
@@ -217,6 +225,7 @@ function taskItemRow(row: Record<string, unknown>, status: TaskItemStatus): Task
     ...(choices && { choices }),
     ...(offerRevision && { offerRevision }),
     ...(offerAuthor && { offerAuthor }),
+    ...(offerAudience && { offerAudience }),
     ...(supersededBy && { supersededBy }),
     ...(decision && { decision }),
   };
@@ -283,6 +292,7 @@ export type InboxCard = {
   choices?: TaskItemChoice[];
   offerRevision?: string;
   offerAuthor?: string;
+  offerAudience?: string[];
   supersededBy?: string;
   decision?: TaskItemDecision;
 };
@@ -353,6 +363,7 @@ export function buildInboxCards(inbox: {
       ...(item.choices && { choices: item.choices }),
       ...(item.offerRevision && { offerRevision: item.offerRevision }),
       ...(item.offerAuthor && { offerAuthor: item.offerAuthor }),
+      ...(item.offerAudience && { offerAudience: item.offerAudience }),
       ...(item.supersededBy && { supersededBy: item.supersededBy }),
       ...(item.decision && { decision: item.decision }),
     };

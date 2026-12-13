@@ -21,6 +21,7 @@ import {
   ageLabel, defaultQueueKey, isOpen, orderQueue, resolvedAt, resolvedCards, type InboxCard, type InboxCards,
 } from "@/features/inbox/model";
 import { formatTime, type TaskItemStatus } from "@/features/tasks/model";
+import { fencedLabel } from "@/features/tasks/offer";
 
 // The state a row reports once it is no longer open: the word the row itself carries - a Chat question the question store
 // answered or declined, and a Task item the ledger recorded an answer, a decline or a cancellation for. It is never inferred
@@ -263,7 +264,10 @@ export function InboxReader({
               {kindLabel(card)}
             </span>
             <span className="min-w-0 truncate">
-              {[card.source === "task" ? card.taskTitle ?? "Task" : "Asked in Chat", isOpen(card) ? "" : CARD_STATE[card.status]]
+              {[
+                card.source === "task" ? card.taskTitle ?? "Task" : "Asked in Chat",
+                isOpen(card) ? "" : card.status === "fenced" ? fencedLabel(card.supersededBy) : CARD_STATE[card.status],
+              ]
                 .filter(Boolean)
                 .join(" · ")}
             </span>
@@ -284,7 +288,7 @@ export function InboxReader({
           ref={queue}
         >
           {ordered.length === 0 ? (
-            <p className="text-xs text-muted-foreground">{empty ?? "Nothing is waiting for a response."}</p>
+            empty === "" ? null : <p className="text-xs text-muted-foreground">{empty ?? "Nothing is waiting for a response."}</p>
           ) : (
             <ul className="flex flex-col gap-1" data-queue="">
               {ordered.map(row)}

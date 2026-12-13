@@ -323,3 +323,18 @@ test('an item both reads name is one card, and the closed row is the one that wi
   const keys = [...cards.questions, ...cards.reports].map(card => card.key);
   assert.equal(new Set(keys).size, keys.length, `no card is listed twice (${keys.join(', ')})`);
 });
+
+test('parseInbox and buildInboxCards preserve offerAudience on open and resolved items', () => {
+  const cards = buildInboxCards(parseInbox({
+    messages: [],
+    taskItems: [
+      { ...taskItem({ id: TASK_QUESTION, kind: 'question', createdAt: '2026-01-03T09:00:00.000Z' }), offerAudience: ['owner', 'coowner'] },
+    ],
+    resolvedTaskItems: [
+      { ...resolvedItem({ id: TASK_REPORT, kind: 'report', status: 'fenced', respondedAt: '2026-01-08T09:00:00.000Z' }), offerAudience: ['coowner'], supersededBy: 'withdrawn' },
+    ],
+  }));
+  assert.deepEqual(cards.questions[0].offerAudience, ['owner', 'coowner']);
+  assert.deepEqual(cards.reports[0].offerAudience, ['coowner']);
+  assert.equal(cards.reports[0].supersededBy, 'withdrawn');
+});

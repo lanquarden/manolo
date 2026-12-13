@@ -254,3 +254,34 @@ test('a 403 is a refusal, and a path that is not a workspace route never leaves 
   await assert.rejects(() => workspace.workspaceRequest('https://accounts.google.example/collect'), /Not a workspace API path/);
   assert.equal(edge.calls.length, callsBefore, 'a foreign destination is refused before any request is built');
 });
+
+test('typed 403 and 409 error codes are preserved and formatted clearly by failureMessage', async (t) => {
+  const { workspace } = await freshTab(t, {
+    answer: (path) => {
+      if (path === '/api/inbox') return { status: 403, body: { error: 'Request rejected', code: 'membership_revoked' } };
+      if (path.endsWith('/respond')) return { status: 409, body: { error: 'Request rejected', code: 'offer_superseded' } };
+      return { status: 403, body: { error: 'Request rejected', code: 'unauthorized_actor' } };
+    },
+  });
+  const revoked = await workspace.workspaceRequest('/api/inbox').then(
+    () => assert.fail('expected 403'),
+    (rejection) => rejection,
+  );
+  assert.equal(workspace.requestStatus(revoked), 403);
+  assert.equal(workspace.requestCode(revoked), 'membership_revoked');
+  assert.match(workspace.failureMessage(revoked), /revoked/i);
+
+  const unauthorized = await workspace.workspaceRequest('/api/tasks/other').then(
+    () => assert.fail('expected 403'),
+    (rejection) => rejection,
+  );
+  assert.equal(workspace.requestCode(unauthorized), 'unauthorized_actor');
+  assert.match(workspace.failureMessage(unauthorized), /audience/i);
+
+  const superseded = await workspace.workspaceRequest('/api/tasks/t/inbox/i/respond', { method: 'POST', body: {} }).then(
+    () => assert.fail('expected 409'),
+    (rejection) => rejection,
+  );
+  assert.equal(workspace.requestCode(superseded), 'offer_superseded');
+  assert.match(workspace.failureMessage(superseded), /withdrawn or replaced/i);
+});

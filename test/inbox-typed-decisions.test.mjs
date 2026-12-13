@@ -10,8 +10,10 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createTaskPod, POD_T0 } from '../fixtures/task-pod-harness.mjs';
+import { pngBytes } from '../fixtures/preview-assets.mjs';
 import { APPROVAL_HEADER, OWNER_HEADER } from '../src/authority.mjs';
 import { RELAY_ENV, authority, workerEnv } from '../fixtures/admission.mjs';
+import { normaliseInboxBody } from '../src/inbox-body.mjs';
 import {
   MAX_CHOICE_LABEL,
   MAX_INBOX_CHOICES,
@@ -21,6 +23,8 @@ import {
   validateInboxChoices,
 } from '../src/inbox-decision.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
+import { WORKER_WORKSPACE_TOPICS } from '../src/worker-workspace-topics.mjs';
+import { createRevisionFeed, openRevisions } from '../src/workspace-revisions.mjs';
 import { parseTaskDetail } from '../web/features/tasks/model.ts';
 import { parseInbox } from '../web/features/inbox/model.ts';
 
@@ -1180,4 +1184,597 @@ test('relay and worker enforce exact-action x-manolo-approval signing and projec
   assert.equal(resolvedInbox.taskItems.length, 1);
   assert.equal(resolvedInbox.resolvedTaskItems.length, 1);
   assert.equal(resolvedInbox.resolvedTaskItems[0].decision.receiptId, receipt.receiptId);
+});
+
+test('server-side audience filtering, self-approval (including different Blueprint), membership revocation, and freshness revisions in ledger', () => {
+  const db = new DatabaseSync(':memory:');
+  const revisions = openRevisions(db, { topics: WORKER_WORKSPACE_TOPICS });
+  const feed = createRevisionFeed({ epoch: 'feed-epoch-92', topics: WORKER_WORKSPACE_TOPICS });
+  const seen = [];
+  const unsubscribe = feed.subscribe(event => {
+    if (event.scope === 'coowner') seen.push(event);
+  });
+  const store = openTaskStore(db, { feed });
+  try {
+    const scope = createHash('sha256').update(JSON.stringify(['web-session', 'owner', 'canary'])).digest('hex');
+    const coownerScope = createHash('sha256').update(JSON.stringify(['web-session', 'coowner', 'canary'])).digest('hex');
+    const strangerScope = createHash('sha256').update(JSON.stringify(['web-session', 'stranger', 'canary'])).digest('hex');
+
+    // Task 1: offer restricted to ['coowner'] (excluding Task owner 'owner'), with an attached image asset.
+    const t1 = createAdmittedTask(store, { owner: 'owner', scope, key: 'aud-t1', now: T0 });
+    const chartBytes = pngBytes(4, 3, [10, 120, 200]);
+    const p1 = store.park({
+      ...t1,
+      kind: 'report',
+      title: 'Coowner-only report',
+      body: normaliseInboxBody('## Secret report\n\n![Chart](./chart.png)'),
+      readImage: () => chartBytes,
+      choices: TWO_CHOICES,
+      audience: ['coowner'],
+      author: 'blueprint-a',
+      key: 'aud-p1',
+      now: T0 + 10,
+    });
+    const asset1 = store.inboxBody(scope, t1.taskId, p1.itemId, { viewer: 'coowner' }).images[0].asset;
+
+    // Legacy item (NULL offer_audience) still visible to Task owner, invisible to stranger.
+    const tLegacy = admitAnotherTask(store, { owner: 'owner', scope, key: 'aud-legacy', now: T0 + 20 });
+    const pLegacy = store.park({
+      ...tLegacy,
+      kind: 'question',
+      title: 'Legacy item',
+      body: 'Legacy body',
+      key: 'aud-p-legacy',
+      now: T0 + 21,
+    });
+    db.prepare('UPDATE task_inbox_items SET offer_audience=NULL WHERE id=?').run(pLegacy.itemId);
+
+    // Owner sees legacy item only; coowner sees coowner-only item only; stranger sees neither.
+    assert.deepEqual(store.openItems(scope, { viewer: 'owner' }).map(i => i.id), [pLegacy.itemId]);
+    assert.deepEqual(store.openItems(coownerScope, { viewer: 'coowner' }).map(i => i.id), [p1.itemId]);
+    assert.deepEqual(store.openItems(coownerScope, { viewer: 'coowner' })[0].offerAudience, ['coowner']);
+    assert.deepEqual(store.openItems(strangerScope, { viewer: 'stranger' }), []);
+    assert.deepEqual(store.openItemCounts(scope, { viewer: 'owner' }), { questions: 1, reports: 0 });
+    assert.deepEqual(store.openItemCounts(coownerScope, { viewer: 'coowner' }), { questions: 0, reports: 1 });
+    assert.deepEqual(store.openItemCounts(strangerScope, { viewer: 'stranger' }), { questions: 0, reports: 0 });
+
+    // #104 Task detail & active list omit items outside viewer's audience.
+    const detailOwner = store.get(scope, t1.taskId, T0 + 25, { viewer: 'owner' });
+    assert.deepEqual(detailOwner.items, []);
+    assert.equal(detailOwner.activeItem, undefined);
+    assert.equal(store.active(scope, T0 + 25, { viewer: 'owner' }).find(t => t.id === t1.taskId).inboxItem, undefined);
+    // Shared Inbox visibility never opens another owner's private Task trace (#66).
+    assert.equal(store.get(coownerScope, t1.taskId, T0 + 25, { viewer: 'coowner' }), undefined);
+
+    // Direct body/asset/respond for out-of-audience callers fail closed with 403 unauthorized_actor.
+    for (const [viewer, viewerScope] of [['owner', scope], ['stranger', strangerScope]]) {
+      assert.throws(
+        () => store.inboxBody(viewerScope, t1.taskId, p1.itemId, { viewer }),
+        err => err.statusCode === 403 && err.code === 'unauthorized_actor',
+      );
+      assert.throws(
+        () => store.inboxAsset(viewerScope, t1.taskId, p1.itemId, asset1, { viewer }),
+        err => err.statusCode === 403 && err.code === 'unauthorized_actor',
+      );
+      assert.throws(
+        () => store.respond(viewerScope, p1.itemId, undefined, T0 + 30, {
+          choiceId: 'use_blue', offerRevision: p1.offerRevision, actor: viewer, actorKind: 'human',
+        }),
+        err => err.statusCode === 403 && err.code === 'unauthorized_actor',
+      );
+    }
+
+    // Legacy/default item for foreign owner still returns undefined (404) without leaking existence.
+    assert.equal(store.inboxBody(strangerScope, tLegacy.taskId, pLegacy.itemId, { viewer: 'stranger' }), undefined);
+
+    // Agent self-approval — including a DIFFERENT Blueprint — is always refused 403 self_approval_forbidden.
+    const tSelf = admitAnotherTask(store, { owner: 'owner', scope, key: 'aud-self', now: T0 + 40 });
+    const pSelf = store.park({
+      ...tSelf,
+      kind: 'question',
+      title: 'Blueprint check',
+      body: 'Approve?',
+      choices: TWO_CHOICES,
+      audience: ['owner', 'reviewer-blueprint'],
+      author: 'coder-blueprint',
+      key: 'aud-p-self',
+      now: T0 + 41,
+    });
+    assert.throws(
+      () => store.respond(scope, pSelf.itemId, undefined, T0 + 42, {
+        choiceId: 'use_blue',
+        offerRevision: pSelf.offerRevision,
+        actor: 'reviewer-blueprint',
+        actorKind: 'agent',
+      }),
+      err => err.statusCode === 403 && err.code === 'self_approval_forbidden',
+    );
+
+    // Revoking membership fails closed 403 membership_revoked across list, counts, detail, body, asset, respond.
+    const activeOwners = new Set(['owner']);
+    for (const fn of [
+      () => store.openItems(coownerScope, { viewer: 'coowner', activeOwners }),
+      () => store.resolvedItems(coownerScope, { viewer: 'coowner', activeOwners }),
+      () => store.openItemCounts(coownerScope, { viewer: 'coowner', activeOwners }),
+      () => store.counts(coownerScope, { viewer: 'coowner', activeOwners }),
+      () => store.get(scope, t1.taskId, T0 + 45, { viewer: 'coowner', activeOwners }),
+      () => store.inboxBody(coownerScope, t1.taskId, p1.itemId, { viewer: 'coowner', activeOwners }),
+      () => store.inboxAsset(coownerScope, t1.taskId, p1.itemId, asset1, { viewer: 'coowner', activeOwners }),
+      () => store.respond(coownerScope, p1.itemId, undefined, T0 + 45, {
+        choiceId: 'use_blue', offerRevision: p1.offerRevision, actor: 'coowner', actorKind: 'human', activeOwners,
+      }),
+    ]) {
+      assert.throws(fn, err => err.statusCode === 403 && err.code === 'membership_revoked');
+    }
+
+    // Freshness revisions bumped for coowner on park, supersedeOffer, withdrawOffer, and respond (never stranger).
+    const beforeCoownerInbox = revisions.read('coowner').inbox;
+    assert.ok(beforeCoownerInbox >= 1);
+    assert.equal(revisions.read('stranger').inbox, 0);
+    assert.ok(seen.length >= 1);
+
+    const sup = store.supersedeOffer({
+      scope, taskId: t1.taskId, itemId: p1.itemId, kind: 'report', title: 'Updated report',
+      body: 'Updated body', choices: THREE_CHOICES, audience: ['coowner'], key: 'aud-sup-1', now: T0 + 50,
+    });
+    assert.equal(revisions.read('coowner').inbox, beforeCoownerInbox + 1);
+    const withdrawn = store.withdrawOffer({ scope, itemId: sup.itemId, reason: 'Withdrawn for check', now: T0 + 55 });
+    assert.equal(withdrawn.supersededBy, 'withdrawn');
+    assert.equal(revisions.read('coowner').inbox, beforeCoownerInbox + 2);
+    const reopened = store.supersedeOffer({
+      scope, taskId: t1.taskId, itemId: sup.itemId, executionId: t1.executionId, submissionId: t1.submissionId,
+      kind: 'report', title: 'Final report', body: 'Final body', choices: THREE_CHOICES, audience: ['coowner'],
+      key: 'aud-sup-2', now: T0 + 60,
+    });
+    assert.equal(revisions.read('coowner').inbox, beforeCoownerInbox + 3);
+    store.respond(coownerScope, reopened.itemId, 'Approved', T0 + 65, {
+      choiceId: 'opt_b', offerRevision: reopened.offerRevision, actor: 'coowner', actorKind: 'human',
+      activeOwners: new Set(['owner', 'coowner']),
+    });
+    assert.equal(revisions.read('coowner').inbox, beforeCoownerInbox + 4);
+    assert.equal(revisions.read('stranger').inbox, 0);
+
+    // Resolved view includes offerAudience + decision for coowner and excludes it for owner.
+    const coResolved = store.resolvedItems(coownerScope, { viewer: 'coowner' });
+    assert.equal(coResolved.length, 3);
+    assert.deepEqual(coResolved[0].offerAudience, ['coowner']);
+    assert.equal(coResolved[0].decision.actor, 'coowner');
+    assert.deepEqual(store.resolvedItems(scope, { viewer: 'owner' }), []);
+  } finally {
+    unsubscribe();
+    db.close();
+  }
+});
+
+test('multi-owner worker + relay HTTP enforces audience 403, race 409, replay idempotency, offer lifecycle, membership revocation, and #66 503 outage', { timeout: 60_000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'manolo-inbox-audience-http-'));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const workerData = join(root, 'worker');
+  const relayData = join(root, 'relay');
+  await mkdir(workerData, { recursive: true });
+  await mkdir(relayData, { recursive: true });
+  const relayConfig = join(root, 'relay.json');
+  const agentToken = randomBytes(24).toString('hex');
+  const ownerPass = randomBytes(24).toString('hex');
+  const coownerPass = randomBytes(24).toString('hex');
+  const strangerPass = randomBytes(24).toString('hex');
+  const authOf = (user, pass) => `Basic ${Buffer.from(`${user}:${pass}`).toString('base64')}`;
+  const ownerAuth = authOf('owner', ownerPass);
+  const coownerAuth = authOf('coowner', coownerPass);
+  const strangerAuth = authOf('stranger', strangerPass);
+
+  const NOW = Date.now();
+  const scopeOwner = createHash('sha256').update(JSON.stringify(['web-session', 'owner', 'canary'])).digest('hex');
+  const store = openTaskStore(new DatabaseSync(join(workerData, 'harness.sqlite')));
+
+  // Task 1: shared audience ['owner', 'coowner'] with PNG attachment (for race + replay + direct 403 for stranger).
+  const t1 = store.create({
+    owner: 'owner', agent: 'canary', scope: scopeOwner, originTurnId: 'turn-1',
+    title: 'Shared migration decision', input: 'Migrate DB', key: 'http-aud-1', now: NOW,
+  });
+  const c1 = store.claim(NOW);
+  store.recordAdmission({ taskId: t1.id, executionId: c1.execution_id, submissionId: 'sub-aud-1', now: NOW });
+  const p1 = store.park({
+    taskId: t1.id, executionId: c1.execution_id, submissionId: 'sub-aud-1',
+    kind: 'report', title: 'Shared migration report',
+    body: normaliseInboxBody('## Migration\n\n![Plan](./plan.png)'),
+    readImage: () => pngBytes(4, 4, [50, 150, 90]),
+    choices: TWO_CHOICES, audience: ['owner', 'coowner'], author: 'canary',
+    key: 'park-aud-1', now: NOW + 10,
+  });
+  const asset1 = store.inboxBody(scopeOwner, t1.id, p1.itemId, { viewer: 'owner' }).images[0].asset;
+
+  // Task 2: coowner-only on owner's Task (excludes owner & stranger).
+  const t2 = store.create({
+    owner: 'owner', agent: 'canary', scope: scopeOwner, originTurnId: 'turn-2',
+    title: 'Coowner secret review', input: 'Secret review', key: 'http-aud-2', now: NOW + 1,
+  });
+  const c2 = store.claim(NOW + 1);
+  store.recordAdmission({ taskId: t2.id, executionId: c2.execution_id, submissionId: 'sub-aud-2', now: NOW + 1 });
+  const p2 = store.park({
+    taskId: t2.id, executionId: c2.execution_id, submissionId: 'sub-aud-2',
+    kind: 'report', title: 'Only coowner may see this',
+    body: normaliseInboxBody('## Coowner only\n\n![Secret](./secret.png)'),
+    readImage: () => pngBytes(4, 4, [200, 40, 40]),
+    choices: TWO_CHOICES, audience: ['coowner'], author: 'canary',
+    key: 'park-aud-2', now: NOW + 11,
+  });
+  const asset2 = store.inboxBody(scopeOwner, t2.id, p2.itemId, { viewer: 'coowner' }).images[0].asset;
+
+  // Task 3: offer superseded -> replaced; Task 4: offer withdrawn.
+  const t3 = store.create({
+    owner: 'owner', agent: 'canary', scope: scopeOwner, originTurnId: 'turn-3',
+    title: 'Superseded decision', input: 'Cutover', key: 'http-aud-3', now: NOW + 2,
+  });
+  const c3 = store.claim(NOW + 2);
+  store.recordAdmission({ taskId: t3.id, executionId: c3.execution_id, submissionId: 'sub-aud-3', now: NOW + 2 });
+  const p3 = store.park({
+    taskId: t3.id, executionId: c3.execution_id, submissionId: 'sub-aud-3',
+    kind: 'question', title: 'Old cutover choice', body: 'Old body', choices: TWO_CHOICES,
+    audience: ['owner'], key: 'park-aud-3', now: NOW + 12,
+  });
+  const p3Replacement = store.supersedeOffer({
+    scope: scopeOwner, taskId: t3.id, itemId: p3.itemId, executionId: c3.execution_id, submissionId: 'sub-aud-3',
+    kind: 'question', title: 'New cutover choice', body: 'New body', choices: THREE_CHOICES,
+    audience: ['owner'], key: 'sup-aud-3', now: NOW + 13,
+  });
+
+  const t4 = store.create({
+    owner: 'owner', agent: 'canary', scope: scopeOwner, originTurnId: 'turn-4',
+    title: 'Withdrawn decision', input: 'Warmup', key: 'http-aud-4', now: NOW + 3,
+  });
+  const c4 = store.claim(NOW + 3);
+  store.recordAdmission({ taskId: t4.id, executionId: c4.execution_id, submissionId: 'sub-aud-4', now: NOW + 3 });
+  const p4 = store.park({
+    taskId: t4.id, executionId: c4.execution_id, submissionId: 'sub-aud-4',
+    kind: 'question', title: 'Withdrawn warmup', body: 'Warmup body', choices: TWO_CHOICES,
+    audience: ['owner'], key: 'park-aud-4', now: NOW + 14,
+  });
+  store.withdrawOffer({ scope: scopeOwner, itemId: p4.itemId, reason: 'No longer needed', now: NOW + 15 });
+  store.db.close();
+
+  const startProc = async (file, env) => {
+    const child = spawn(process.execPath, [file], {
+      env: { PATH: process.env.PATH, ...env },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let logs = '';
+    child.stdout.setEncoding('utf8').on('data', c => { logs += c; });
+    child.stderr.setEncoding('utf8').on('data', c => { logs += c; });
+    const closed = once(child, 'exit');
+    const stop = async () => {
+      if (child.exitCode === null) child.kill('SIGKILL');
+      await closed.catch(() => {});
+    };
+    t.after(stop);
+    return {
+      stop,
+      port: async re => until(() => {
+        assert.equal(child.exitCode, null, logs);
+        return Number(re.exec(logs)?.[1]) || undefined;
+      }, `${file} listen`),
+    };
+  };
+
+  let workerProc = await startProc(workerPath, {
+    ...workerEnv(['owner', 'coowner', 'stranger']),
+    MANOLO_DATA_DIR: workerData,
+    MANOLO_MODE: 'fixture',
+    MANOLO_AGENT_ID: 'canary',
+    MANOLO_AGENT_TOKEN: agentToken,
+    MANOLO_CODING_TOOLS: '0',
+    MANOLO_TASK_TICK_MS: '0',
+    MANOLO_INBOX_DRAIN_MS: '0',
+    PORT: '0',
+  });
+  let workerPort = await workerProc.port(/Manolo worker listening on (\d+)/);
+  let workerBase = `http://127.0.0.1:${workerPort}`;
+
+  const startRelayFor = async (name, pass) => {
+    const dir = join(root, `relay-${name}`);
+    await mkdir(dir, { recursive: true });
+    const cfg = join(dir, 'relay.json');
+    await writeFile(cfg, JSON.stringify({
+      agents: { canary: { url: workerBase, tokenEnv: 'CANARY_TOKEN' } },
+      owners: { [name]: { agent: 'canary', passwordEnv: 'OWNER_PASSWORD' } },
+      routes: [],
+      inbox: [],
+    }));
+    const proc = await startProc(relayPath, {
+      ...RELAY_ENV,
+      MANOLO_RELAY_CONFIG: cfg,
+      MANOLO_DATA_DIR: dir,
+      MANOLO_DEMO: '1',
+      MANOLO_COOKIE_SECURE: '0',
+      MANOLO_WORK_SESSION_AGENT: 'canary',
+      CANARY_TOKEN: agentToken,
+      OWNER_PASSWORD: pass,
+      PORT: '0',
+      MANOLO_INTERNAL_PORT: '0',
+    });
+    const port = await proc.port(/web listening on .*:(\d+)/);
+    return `http://127.0.0.1:${port}`;
+  };
+
+  const ownerRelay = await startRelayFor('owner', ownerPass);
+  const coownerRelay = await startRelayFor('coowner', coownerPass);
+  const strangerRelay = await startRelayFor('stranger', strangerPass);
+
+  // 1. Audience filtering on /api/inbox and /api/workspace/counts.
+  const ownerInbox = parseInbox(await (await fetch(`${ownerRelay}/api/inbox`, { headers: { authorization: ownerAuth } })).json());
+  assert.deepEqual(ownerInbox.taskItems.map(i => i.id).sort(), [p1.itemId, p3Replacement.itemId].sort());
+  assert.deepEqual(ownerInbox.resolvedTaskItems.map(i => [i.id, i.status, i.supersededBy]), [
+    [p4.itemId, 'fenced', 'withdrawn'],
+    [p3.itemId, 'fenced', p3Replacement.itemId],
+  ]);
+  const ownerCounts = await (await fetch(`${ownerRelay}/api/workspace/counts`, { headers: { authorization: ownerAuth } })).json();
+  assert.deepEqual(ownerCounts.inbox, { questions: 1, reports: 1 });
+
+  const coownerInbox = parseInbox(await (await fetch(`${coownerRelay}/api/inbox`, { headers: { authorization: coownerAuth } })).json());
+  assert.deepEqual(coownerInbox.taskItems.map(i => i.id).sort(), [p1.itemId, p2.itemId].sort());
+  const coownerCounts = await (await fetch(`${coownerRelay}/api/workspace/counts`, { headers: { authorization: coownerAuth } })).json();
+  assert.deepEqual(coownerCounts.inbox, { questions: 0, reports: 2 });
+
+  const strangerInbox = parseInbox(await (await fetch(`${strangerRelay}/api/inbox`, { headers: { authorization: strangerAuth } })).json());
+  assert.deepEqual(strangerInbox.taskItems, []);
+  assert.deepEqual(strangerInbox.resolvedTaskItems, []);
+  const strangerCounts = await (await fetch(`${strangerRelay}/api/workspace/counts`, { headers: { authorization: strangerAuth } })).json();
+  assert.deepEqual(strangerCounts.inbox, { questions: 0, reports: 0 });
+
+  // 2. Direct-request 403 enforcement on body, asset, and respond for out-of-audience callers (no content leak).
+  for (const [base, auth, taskId, itemId, assetId, label] of [
+    [ownerRelay, ownerAuth, t2.id, p2.itemId, asset2, 'owner excluded from coowner-only item'],
+    [strangerRelay, strangerAuth, t1.id, p1.itemId, asset1, 'stranger outside shared audience'],
+    [strangerRelay, strangerAuth, t2.id, p2.itemId, asset2, 'stranger outside coowner-only audience'],
+  ]) {
+    const bodyRes = await fetch(`${base}/api/agent-workspace/v2/inbox/${taskId}/body?item=${itemId}`, {
+      headers: { authorization: auth },
+    });
+    assert.equal(bodyRes.status, 403, `${label}: body`);
+    const bodyJson = await bodyRes.json();
+    assert.equal(bodyJson.code, 'unauthorized_actor');
+    assert.equal(JSON.stringify(bodyJson).includes('Migration'), false);
+    assert.equal(JSON.stringify(bodyJson).includes('Coowner only'), false);
+
+    const assetRes = await fetch(`${base}/api/agent-workspace/v2/inbox/${taskId}/assets/${assetId}?item=${itemId}`, {
+      headers: { authorization: auth },
+    });
+    assert.equal(assetRes.status, 403, `${label}: asset`);
+    assert.equal((await assetRes.json()).code, 'unauthorized_actor');
+
+    const respondRes = await fetch(`${base}/api/tasks/${taskId}/inbox/${itemId}/respond`, {
+      method: 'POST',
+      headers: { authorization: auth, 'x-manolo-request': '1', 'content-type': 'application/json' },
+      body: JSON.stringify({ choiceId: 'use_blue', offerRevision: itemId === p1.itemId ? p1.offerRevision : p2.offerRevision }),
+    });
+    assert.equal(respondRes.status, 403, `${label}: respond`);
+    assert.equal((await respondRes.json()).code, 'unauthorized_actor');
+  }
+
+  // #104 detail redacts excluded items in owner's Task and isolates private traces (#66) for coowner.
+  const t2OwnerDetail = parseTaskDetail(await (await fetch(`${ownerRelay}/api/tasks/${t2.id}`, { headers: { authorization: ownerAuth } })).json());
+  assert.deepEqual(t2OwnerDetail.task.items, []);
+  assert.equal(t2OwnerDetail.task.activeItem, undefined);
+  assert.equal((await fetch(`${coownerRelay}/api/tasks/${t1.id}`, { headers: { authorization: coownerAuth } })).status, 404);
+
+  // /api/tasks/events must not leak excluded inbox item titles even for the Task owner.
+  const ownerEventsRes = await fetch(`${ownerRelay}/api/tasks/events`, { headers: { authorization: ownerAuth } });
+  assert.equal(ownerEventsRes.status, 200);
+  const ownerEventsJson = await ownerEventsRes.json();
+  assert.equal(JSON.stringify(ownerEventsJson).includes('Only coowner may see this'), false);
+
+  // Authorized body + asset reads succeed for coowner on Task 2.
+  const coBody = await fetch(`${coownerRelay}/api/agent-workspace/v2/inbox/${t2.id}/body?item=${p2.itemId}`, {
+    headers: { authorization: coownerAuth },
+  });
+  assert.equal(coBody.status, 200);
+  const coAsset = await fetch(`${coownerRelay}/api/agent-workspace/v2/inbox/${t2.id}/assets/${asset2}?item=${p2.itemId}`, {
+    headers: { authorization: coownerAuth },
+  });
+  assert.equal(coAsset.status, 200);
+
+  // 3. Superseded and withdrawn offers refuse with 409 offer_superseded and never resume.
+  for (const [taskId, staleItem] of [[t3.id, p3], [t4.id, p4]]) {
+    const res = await fetch(`${ownerRelay}/api/tasks/${taskId}/inbox/${staleItem.itemId}/respond`, {
+      method: 'POST',
+      headers: { authorization: ownerAuth, 'x-manolo-request': '1', 'content-type': 'application/json' },
+      body: JSON.stringify({ choiceId: 'use_blue', offerRevision: staleItem.offerRevision }),
+    });
+    assert.equal(res.status, 409);
+    assert.equal((await res.json()).code, 'offer_superseded');
+  }
+
+  // 4. Race two authorized responders (owner vs coowner) on Task 1 concurrently.
+  const [raceOwner, raceCoowner] = await Promise.all([
+    fetch(`${ownerRelay}/api/tasks/${t1.id}/inbox/${p1.itemId}/respond`, {
+      method: 'POST',
+      headers: { authorization: ownerAuth, 'x-manolo-request': '1', 'content-type': 'application/json' },
+      body: JSON.stringify({ choiceId: 'use_blue', offerRevision: p1.offerRevision, answer: 'Owner picks blue' }),
+    }),
+    fetch(`${coownerRelay}/api/tasks/${t1.id}/inbox/${p1.itemId}/respond`, {
+      method: 'POST',
+      headers: { authorization: coownerAuth, 'x-manolo-request': '1', 'content-type': 'application/json' },
+      body: JSON.stringify({ choiceId: 'use_canary', offerRevision: p1.offerRevision, answer: 'Coowner picks canary' }),
+    }),
+  ]);
+  const statuses = [raceOwner.status, raceCoowner.status].sort((a, b) => a - b);
+  assert.deepEqual(statuses, [200, 409], 'atomic first-wins: one 200 and one 409');
+  const winnerRes = raceOwner.status === 200 ? raceOwner : raceCoowner;
+  const winnerRelay = raceOwner.status === 200 ? ownerRelay : coownerRelay;
+  const winnerAuth = raceOwner.status === 200 ? ownerAuth : coownerAuth;
+  const winnerBody = raceOwner.status === 200
+    ? { choiceId: 'use_blue', offerRevision: p1.offerRevision, answer: 'Owner picks blue' }
+    : { choiceId: 'use_canary', offerRevision: p1.offerRevision, answer: 'Coowner picks canary' };
+  const winnerReceipt = await winnerRes.json();
+
+  // 5. Replaying identical click returns the exact same receipt idempotently with zero duplicate resumes.
+  const replayRes = await fetch(`${winnerRelay}/api/tasks/${t1.id}/inbox/${p1.itemId}/respond`, {
+    method: 'POST',
+    headers: { authorization: winnerAuth, 'x-manolo-request': '1', 'content-type': 'application/json' },
+    body: JSON.stringify(winnerBody),
+  });
+  assert.equal(replayRes.status, 200);
+  assert.deepEqual(await replayRes.json(), winnerReceipt);
+
+  // Visible winner in #104 Task detail & Inbox resolved view.
+  const t1Detail = parseTaskDetail(await (await fetch(`${ownerRelay}/api/tasks/${t1.id}`, { headers: { authorization: ownerAuth } })).json());
+  assert.equal(t1Detail.task.activeItem.decision.receiptId, winnerReceipt.receiptId);
+  assert.equal(t1Detail.task.activeItem.decision.actor, winnerReceipt.actor);
+  assert.equal(t1Detail.task.activeItem.decision.actorKind, 'human');
+  assert.equal(t1Detail.task.activeItem.decision.executionId, c1.execution_id);
+  assert.deepEqual(t1Detail.task.activeItem.offerAudience, ['coowner', 'owner']);
+
+  // 6. Revoking coowner membership on the worker (restarting worker with MANOLO_OWNERS="owner") rejects coowner 403.
+  await workerProc.stop();
+  workerProc = await startProc(workerPath, {
+    ...workerEnv(['owner']),
+    MANOLO_DATA_DIR: workerData,
+    MANOLO_MODE: 'fixture',
+    MANOLO_AGENT_ID: 'canary',
+    MANOLO_AGENT_TOKEN: agentToken,
+    MANOLO_CODING_TOOLS: '0',
+    MANOLO_TASK_TICK_MS: '0',
+    MANOLO_INBOX_DRAIN_MS: '0',
+    PORT: String(workerPort),
+  });
+  await workerProc.port(/Manolo worker listening on (\d+)/);
+
+  const revInbox = await fetch(`${coownerRelay}/api/inbox`, { headers: { authorization: coownerAuth } });
+  assert.equal(revInbox.status, 403);
+  assert.equal((await revInbox.json()).code, 'membership_revoked');
+
+  const revCounts = await fetch(`${coownerRelay}/api/workspace/counts`, { headers: { authorization: coownerAuth } });
+  assert.equal(revCounts.status, 403);
+  assert.equal((await revCounts.json()).code, 'membership_revoked');
+
+  const revEvents = await fetch(`${coownerRelay}/api/tasks/events`, { headers: { authorization: coownerAuth } });
+  assert.equal(revEvents.status, 403);
+  assert.equal((await revEvents.json()).code, 'membership_revoked');
+
+  const revV2Counts = await fetch(`${coownerRelay}/api/agent-workspace/v2/counts`, { headers: { authorization: coownerAuth } });
+  assert.equal(revV2Counts.status, 403);
+  assert.equal((await revV2Counts.json()).code, 'membership_revoked');
+
+  const revV2Body = await fetch(`${coownerRelay}/api/agent-workspace/v2/inbox/${t2.id}/body?item=${p2.itemId}`, {
+    headers: { authorization: coownerAuth },
+  });
+  assert.equal(revV2Body.status, 403);
+  assert.equal((await revV2Body.json()).code, 'membership_revoked');
+
+  const revRespond = await fetch(`${coownerRelay}/api/tasks/${t2.id}/inbox/${p2.itemId}/respond`, {
+    method: 'POST',
+    headers: { authorization: coownerAuth, 'x-manolo-request': '1', 'content-type': 'application/json' },
+    body: JSON.stringify({ choiceId: 'use_blue', offerRevision: p2.offerRevision }),
+  });
+  assert.equal(revRespond.status, 403);
+  assert.equal((await revRespond.json()).code, 'membership_revoked');
+
+  assert.equal((await fetch(`${workerBase}/v2/owner-workspace/inbox/${t2.id}/body?item=${p2.itemId}`, {
+    headers: { authorization: `Bearer ${agentToken}`, [OWNER_HEADER]: 'coowner' },
+  })).status, 403);
+  assert.equal((await fetch(`${workerBase}/v2/owner-workspace/inbox/${t2.id}/assets/${asset2}?item=${p2.itemId}`, {
+    headers: { authorization: `Bearer ${agentToken}`, [OWNER_HEADER]: 'coowner' },
+  })).status, 403);
+
+  // 7. #66 worker outage returns 503 (never []).
+  await workerProc.stop();
+  const outageInbox = await fetch(`${ownerRelay}/api/inbox`, { headers: { authorization: ownerAuth } });
+  assert.equal(outageInbox.status, 503);
+  const outageCounts = await fetch(`${ownerRelay}/api/workspace/counts`, { headers: { authorization: ownerAuth } });
+  assert.equal(outageCounts.status, 503);
+});
+
+test('empty or malformed offer_audience DB rows fail closed across list, counts, detail, body, and respond', t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const store = openTaskStore(db);
+  const scopeOwner = 'web:owner:canary:main';
+  const scopeCoowner = 'web:coowner:canary:main';
+  const task = store.create({
+    owner: 'owner', agent: 'canary', scope: scopeOwner, originTurnId: 'turn-empty-aud',
+    title: 'Fail closed task', input: 'Check empty audience', key: 'empty-aud-1', now: T0,
+  });
+  const claim = store.claim(T0);
+  store.recordAdmission({ taskId: task.id, executionId: claim.execution_id, submissionId: 'sub-empty-1', now: T0 });
+  const parkedEmpty = store.park({
+    taskId: task.id, executionId: claim.execution_id, submissionId: 'sub-empty-1',
+    kind: 'question', title: 'Empty audience item', body: 'Secret body', choices: TWO_CHOICES,
+    audience: ['owner'], key: 'park-empty-1', now: T0 + 1,
+  });
+  db.prepare(`UPDATE task_inbox_items SET offer_audience = '[]' WHERE id = ?`).run(parkedEmpty.itemId);
+
+  assert.deepEqual(store.openItems(scopeOwner, { viewer: 'owner' }), []);
+  assert.deepEqual(store.openItems(scopeOwner), []);
+  assert.deepEqual(store.openItems(scopeCoowner, { viewer: 'coowner' }), []);
+  assert.deepEqual(store.openItemCounts(scopeOwner, { viewer: 'owner' }), { questions: 0, reports: 0 });
+  assert.deepEqual(store.openItemCounts(scopeOwner), { questions: 0, reports: 0 });
+  assert.deepEqual(store.get(scopeOwner, task.id, T0 + 2, { viewer: 'owner' }).items, []);
+  assert.deepEqual(store.get(scopeOwner, task.id, T0 + 2).items, []);
+
+  assert.throws(
+    () => store.inboxBody(scopeOwner, task.id, parkedEmpty.itemId, { viewer: 'owner' }),
+    err => err?.statusCode === 403 && err?.code === 'unauthorized_actor',
+  );
+  assert.throws(
+    () => store.inboxBody(scopeOwner, task.id, parkedEmpty.itemId),
+    err => err?.statusCode === 403 && err?.code === 'unauthorized_actor',
+  );
+  assert.throws(
+    () => store.respond(scopeOwner, parkedEmpty.itemId, undefined, T0 + 3, {
+      choiceId: 'use_blue', offerRevision: parkedEmpty.offerRevision,
+      actor: 'owner', actorKind: 'human', activeOwners: ['owner', 'coowner'],
+    }),
+    err => err?.statusCode === 403 && err?.code === 'unauthorized_actor',
+  );
+
+  db.prepare(`UPDATE task_inbox_items SET offer_audience = 'not-valid-json' WHERE id = ?`).run(parkedEmpty.itemId);
+  assert.deepEqual(store.openItems(scopeOwner, { viewer: 'owner' }), []);
+  assert.throws(
+    () => store.inboxBody(scopeOwner, task.id, parkedEmpty.itemId, { viewer: 'owner' }),
+    err => err?.statusCode === 403 && err?.code === 'unauthorized_actor',
+  );
+});
+
+test('excluded Task owner does not receive Inbox item title leaks via notices, pendingNotices, or claimNotices', t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const store = openTaskStore(db);
+  const scopeOwner = 'web:owner:canary:main';
+  const task = store.create({
+    owner: 'owner', agent: 'canary', scope: scopeOwner, originTurnId: 'turn-notice-leak',
+    title: 'Coowner gated task', input: 'Run audit', key: 'notice-leak-1', now: T0,
+  });
+  const claim = store.claim(T0);
+  store.recordAdmission({ taskId: task.id, executionId: claim.execution_id, submissionId: 'sub-notice-1', now: T0 });
+  const parked = store.park({
+    taskId: task.id, executionId: claim.execution_id, submissionId: 'sub-notice-1',
+    kind: 'question', title: 'TOP_SECRET_ITEM_TITLE', body: 'Hidden body', choices: TWO_CHOICES,
+    audience: ['coowner'], key: 'park-notice-1', now: T0 + 1,
+  });
+  store.supersedeOffer({
+    scope: scopeOwner, taskId: task.id, itemId: parked.itemId,
+    executionId: claim.execution_id, submissionId: 'sub-notice-1',
+    kind: 'question', title: 'TOP_SECRET_SUP_TITLE', body: 'Hidden body 2', choices: TWO_CHOICES,
+    audience: ['coowner'], key: 'sup-notice-1', now: T0 + 2,
+  });
+
+  const ownerNotices = store.notices(scopeOwner, { viewer: 'owner', activeOwners: ['owner', 'coowner'] });
+  const defaultNotices = store.notices(scopeOwner);
+  for (const list of [ownerNotices, defaultNotices]) {
+    assert.equal(list.some(e => e.text.includes('TOP_SECRET_ITEM_TITLE')), false);
+    assert.equal(list.some(e => e.text.includes('TOP_SECRET_SUP_TITLE')), false);
+  }
+
+  const pendingOwner = store.pendingNotices(scopeOwner, { viewer: 'owner', activeOwners: ['owner', 'coowner'] });
+  const pendingDefault = store.pendingNotices(scopeOwner);
+  for (const list of [pendingOwner, pendingDefault]) {
+    assert.equal(list.some(e => e.text.includes('TOP_SECRET_ITEM_TITLE')), false);
+    assert.equal(list.some(e => e.text.includes('TOP_SECRET_SUP_TITLE')), false);
+  }
+
+  const claimed = store.claimNotices(scopeOwner, {
+    turn: 'turn-owner-claim', beforeAdmission: true, now: T0 + 3,
+    viewer: 'owner', activeOwners: ['owner', 'coowner'],
+  });
+  assert.deepEqual(claimed, []);
 });

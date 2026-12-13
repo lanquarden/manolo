@@ -28,13 +28,15 @@ export const SIGN_IN_EXPIRED = "Your Manolo sign-in expired. Sign in again to ke
 // `node --test` files under `web/` run under) refuses that syntax, and this module is checked by them.
 export class WorkspaceRequestError extends Error {
   readonly status: number;
+  readonly code?: string;
 
-  constructor(status: number) {
+  constructor(status: number, code?: string) {
     super(status === 401 ? "Sign-in required. Open Manolo and sign in again." : status === 503
       ? "The Manolo worker is unavailable. Try again in a moment."
       : `Manolo could not complete the request (${status}).`);
     this.name = "WorkspaceRequestError";
     this.status = status;
+    if (code !== undefined) this.code = code;
   }
 }
 
@@ -199,12 +201,30 @@ export async function workspaceEventStream(signal: AbortSignal): Promise<Respons
 
 export async function workspaceRequest<T>(path: string, options: WorkspaceRequestOptions = {}): Promise<T> {
   const response = await workspaceFetch(path, options);
-  if (!response.ok) throw new WorkspaceRequestError(response.status);
+  if (!response.ok) {
+    let code: string | undefined;
+    try {
+      const contentType = response.headers?.get?.("content-type") ?? "";
+      if (contentType.includes("json") && typeof response.json === "function") {
+        const body = (await response.json()) as { code?: unknown } | null;
+        if (body && typeof body.code === "string" && /^[a-z0-9_]{1,40}$/.test(body.code)) {
+          code = body.code;
+        }
+      }
+    } catch {
+      // Malformed or empty error bodies must never hide the HTTP status.
+    }
+    throw new WorkspaceRequestError(response.status, code);
+  }
   return response.json() as Promise<T>;
 }
 
 export function requestStatus(error: unknown): number | undefined {
   return error instanceof WorkspaceRequestError ? error.status : undefined;
+}
+
+export function requestCode(error: unknown): string | undefined {
+  return error instanceof WorkspaceRequestError ? error.code : undefined;
 }
 
 // What a failed request means, in the wording the workspace uses everywhere. A transport rejection (offline, DNS, a
@@ -213,7 +233,23 @@ export function requestStatus(error: unknown): number | undefined {
 export function failureMessage(error: unknown): string {
   if (isSignInExpired(error)) return SIGN_IN_EXPIRED;
   const status = requestStatus(error);
+  const code = requestCode(error);
+  if (status === 403 && code === "membership_revoked") {
+    return "Access revoked (403): your membership is no longer active for this workspace.";
+  }
+  if (status === 403 && code === "unauthorized_actor") {
+    return "Access denied (403): you are not in the authorized audience for this offer.";
+  }
+  if (status === 403 && code === "self_approval_forbidden") {
+    return "Action refused (403): an agent or Blueprint cannot approve its own offer.";
+  }
   if (status === 401 || status === 403) return "Sign in as an owner and try again.";
+  if (status === 409 && code === "offer_superseded") {
+    return "This offer was withdrawn or replaced by a newer offer.";
+  }
+  if (status === 409 && code === "offer_revision_mismatch") {
+    return "This offer changed (revision mismatch).";
+  }
   if (status === 503) return "Manolo is unreachable right now. Try again in a moment.";
   if ((error as { name?: unknown } | null)?.name === "TimeoutError") return "The request timed out.";
   if (status !== undefined) return `Request failed (${status}).`;
