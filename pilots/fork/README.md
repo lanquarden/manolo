@@ -1,23 +1,26 @@
-# Fork branch pilot — #102 first, second and third acceptance
+# Fork branch pilot — #102 first, second, third and fourth acceptance
 
 [Back to the documentation index](../../docs/README.md) · [Pilot runs from the repository root](#run-it)
 
 This is an isolated prototype of the first two acceptance criteria of
-[#102](https://github.com/lanquarden/manolo/issues/102), plus the measurable half of the third: two Pi Durable fork
-branches and a new main-line turn proceed concurrently, and cancelling one branch leaves the others untouched; a routine
-plan edge advances with no model call, and a rejected review routes exactly one scoped exception; the handoff from a
-branch request to a durable, usable receipt is timed apart from the branch's work; and a branch is admitted through the
-real [#99](https://github.com/lanquarden/manolo/issues/99) capacity policy: it reserves one of the worker's slots before
-the submit and returns it only on Pi's confirmed terminal evidence. It is **not** the running system. Nothing here is
-wired into a worker, relay, workspace route, deployment chart or the root package, and production still has no branch
-execution to charge.
+[#102](https://github.com/lanquarden/manolo/issues/102), plus the measurable half of the third and the trace half of the
+fourth: two Pi Durable fork branches and a new main-line turn proceed concurrently, and cancelling one branch leaves the
+others untouched; a routine plan edge advances with no model call, and a rejected review routes exactly one scoped
+exception; the handoff from a branch request to a durable, usable receipt is timed apart from the branch's work; a branch
+is admitted through the real [#99](https://github.com/lanquarden/manolo/issues/99) capacity policy, reserving one of the
+worker's slots before the submit and returning it only on Pi's confirmed terminal evidence; and the trace a finished
+branch publishes is opened from the Conversation through the real transcript reader with the process's redactor,
+resolved from the durable association and Pi's own fork record rather than from the pointer. It is **not** the running
+system. Nothing here is wired into a worker, relay, workspace route, deployment chart or the root package, and production
+still has no branch execution to charge.
 
 The pilot reuses existing mechanisms instead of proposing a new execution table:
 
 | Existing mechanism | Use here |
 | --- | --- |
 | The pod's `manolo.task-execution` document family | One branch record carries originating turn, placed entry, fork conversation, execution identity and publication state |
-| Pi's `ConversationTranscript` reader | Reads the originating Conversation and each branch transcript as a renderer sees them |
+| Pi's `ConversationTranscript` reader and the real `src/tool-transcript.mjs` `conversationTranscript()` | Read the originating Conversation and each branch transcript as a renderer sees them; the trace result is that projection, not the raw entry text |
+| A `manolo.branch-trace-access` document per branch | The host's own answer to "who may open this trace", committed with the publication and re-read on every open, so the pointer itself grants nothing |
 | Pi Durable `Tx.forkConversation()` | A real history fork at one concrete visible entry, not a copy of a latest turn |
 | Pi Durable conversation admission (`whenBusy: 'reject'`) | The branch's placed entry, its stable request ID and its only refusal: a busy branch refuses a second input |
 | The real `src/plan-declaration.mjs` `evaluateOutcomeConditions()` | Gates a review outcome deterministically, with no worker, scheduler or model call |
@@ -29,7 +32,7 @@ The pilot reuses existing mechanisms instead of proposing a new execution table:
 From the repository root, with the root dependencies installed:
 
 ```sh
-node pilots/fork/pilot.mjs          # 96 checks, temporary SQLite under /tmp, removed on exit
+node pilots/fork/pilot.mjs          # 121 checks, temporary SQLite under /tmp, removed on exit
 node pilots/fork/pilot.mjs --json   # one JSON summary
 node pilots/fork/pilot.mjs --keep   # leave the temporary SQLite directories for inspection
 ```
@@ -89,6 +92,27 @@ transcripts, SQLite reopen and the Task ledger (`openTaskStore`) are real.
 | handoff | The ordering is causal, not a comparison of durations: the receipt is read while the submission is `placed` and the work is gated, and settlement exists only after release | receipt 2 ms at `placed`/gated, work 12 ms to `done` |
 | handoff | The branch work is one model call and the handoff path added none | 1 work call |
 | handoff | The receipt re-reads identically after a restart, with no model call | same submission, entry and execution; 0 calls |
+| trace | The origin holds one host-recorded pointer with no model message, and publishing left no branch text in it | one pointer, `model` absent, no secret or `branch body` in any origin entry |
+| trace | The pointer carries no branch body, no secret and no reader identity | no `reader` or `access` field |
+| trace | The authorized origin resolves that pointer to the exact branch, turn, placed entry, fork and execution | origin entry 8, fork conversation 18, `turn-trace`, revision 1, Pi's own `parent` edge `{2, 8}` |
+| trace | The delivered result is the real `conversationTranscript()` projection, byte-identical to a direct read of the same page | 3 rows |
+| trace | The branch result is rendered as transcript rows, not the raw entry text or a history dump | `role`/`text`/`entryId` rows, assistant row present |
+| trace | The rendered result is redacted while the stored entry still holds the secret | `[redacted]` in the row, the secret still in the branch answer entry |
+| trace | Opening the trace invents no Conversation and makes no model call | 4 conversations, 5 calls, both unchanged |
+| storage | The reader bounds one row instead of publishing a whole branch answer | 16,001 characters, ending in the ellipsis |
+| storage | A long branch renders only the page a renderer reads, says it was truncated, and loses the older work | 50 of the newest 134 entries, `truncated: true`, the old answer row gone |
+| leak | A different Conversation cannot open the pointer, and learns no branch identity or summary | `no_trace_entry`, no fork ID, no summary |
+| leak | A copied pointer opens nothing, whether appended to another Conversation or beside the real one | `association_mismatch` / `publication_mismatch` |
+| leak | A forged pointer opens nothing: execution, fork and association are each re-read | `association_mismatch` / `association_mismatch` / `no_association` |
+| leak | A pointer to a completed branch whose outcome was never committed opens nothing | `uncommitted_outcome` |
+| leak | Another reader at the same authorized origin and the same pointer is refused | `access_denied`, no rows, no fork ID |
+| leak | Identifiers supplied by a caller are ignored: only the durable association and the grant decide | a forged `branchId`/`executionId`/`forkConversationId` changes nothing |
+| leak | The inherited prefix renders exactly the origin entries through the placed entry, and nothing after it | inherited IDs `[8]`, no `MAIN:PRIVATE-AFTER` |
+| leak | A revocation committed while the read is in flight discards the render | grant revision 1 -> 2, `access_changed`, no rows |
+| leak | After revocation the granted reader is refused on every later open, and the branch and pointer still exist | `access_denied`; record still `published`, pointer still committed |
+| restart | The pointer re-resolves to the same turn, entry, fork, execution and rendered result after a restart | identical identity and identical rows |
+| restart | Re-opening the trace after a restart makes no model call | 0 calls |
+| restart | The revocation is durable: the revoked pointer stays closed after the restart | `access_denied` |
 | capacity | The real #99 ledger claims its one slot and refuses the next claim | claimed, then `undefined` |
 | capacity | The waiting private Task names the capacity that holds it back | `capacity`, used 1, limit 1 |
 | capacity | Cancelling the running Task keeps its slot while the stop is unconfirmed | `abortPending`, reserved 1, the other Task still waits |
@@ -111,9 +135,16 @@ transcripts, SQLite reopen and the Task ledger (`openTaskStore`) are real.
 | capacity | The whole private-work capacity sequence makes no model call | 0 -> 0 |
 
 The trace entry is a host-only `manolo.branch-trace` entry appended to the originating Conversation. It carries no model
-message, so it is bookkeeping for the transcript reader and not new instructions. A routed exception is likewise a
-host-only `manolo.plan-exception` entry with no model message. Private branch history stays in the branch conversation;
-this pilot has no Board write path at all.
+message, so it is bookkeeping for the transcript reader and not new instructions, and it names the branch without
+carrying any of its text: no body, no summary of the work, no reader. A routed exception is likewise a host-only
+`manolo.plan-exception` entry with no model message. Private branch history stays in the branch conversation; this pilot
+has no Board write path at all.
+
+Opening a trace takes an already-authorized Conversation handle, the entry ID and the host's reader identity. It trusts
+nothing else: the branch, execution, fork, originating turn and placed entry are all re-read from the durable association
+and required to agree with Pi's own fork record, the pointer must be committed in that Conversation, and the publication
+must name that exact entry. The result is the real `src/tool-transcript.mjs` projection of the branch page, not the raw
+entry text, so it is redacted, clipped and bounded the way every other owner transcript is.
 
 ## Storage guarantees demonstrated
 
@@ -139,12 +170,46 @@ this pilot has no Board write path at all.
 - The ledger's slot is released by the confirmed stop, not by the cancellation. `cancel` tombstones the row and leaves
   `slot_held=1` with `abort_pending=1`; only `dischargeAbort` clears the slot, and until then the next claim is refused
   and the waiting Task still states `capacity`.
+- The publication commit appends the trace entry, stores the publication key and entry ID, and writes the host's access
+grant in one transaction. A pointer therefore cannot exist without the grant that decides who may open it, and a replayed
+publication returns the same pointer with the grant untouched.
+- Revocation is one committed field on that grant. The open path reads it twice - in the transaction that resolves the
+identity, and again after the render - so a revocation committed while the read was in flight discards the result rather
+than returning rows the host had just withdrawn.
+
+## Storage limits this slice demonstrates
+
+These are limits the prototype *showed*, not limits it removed. The trace open is a read of a bounded page, not the
+branch.
+
+- **A trace open is one page, and it says so.** The render reads the newest 50 committed entries in descending order, the
+same page the Task detail reads, with Pi's own `next` cursor as `truncated`. A branch of 134 entries renders 50 rows and
+reports `truncated: true`; the branch's own earlier answer is then not reachable through the open at all. The trace open
+offers no cursor, no "load earlier" and no continuation, so a long branch is permanently partly unreadable from the
+Conversation.
+- **The projection bounds the page a second time.** `conversationTranscript()` keeps at most 100 rows and about 768 KB of
+JSON, clips one row to 16,000 characters, tool arguments to 2,000, tool output and diffs to 6,000, and projections to 100
+tool calls. Only the per-row clip is measured here: a 20,000-character answer arrives as 16,001 characters ending in an
+ellipsis. The row and byte caps are the projection's constants, read from the source, not exercised by this run.
+- **Nothing bounds what a branch contains.** Entries are immutable and unbounded, and this prototype has no retention,
+eviction or per-branch size policy, so the part of a branch beyond the page above is kept but unreadable.
+- **A render is not a snapshot.** Every open re-reads and re-renders, so nothing stores what an owner was shown, and the
+same pointer can render differently later as the branch grows - which is exactly what the truncation check demonstrates.
+- **There is no `Conversation -> traces` index.** The pilot scans the originating Conversation's own page for the entry
+kind; the durable one-directional lookup is the branch record's `publication.traceEntryId`, which is exact but is only
+reachable from the branch record, not from a Conversation.
+- **The pointer is bounded only by what the host writes into it.** The pilot stores a fixed summary string and no body;
+nothing checks its length beyond the entry itself.
 
 ## Gaps this slice does not close
 
-These are deliberate. The pilot is evidence for the first two acceptance criteria, not a proposal for the remaining
-criteria.
+These are deliberate. The pilot is evidence for the measured halves of the four acceptance criteria it names, and a
+proposal for nothing.
 
+- **The trace access grant is a pilot invention.** `manolo.branch-trace-access`, the reader identity and the revocation
+  are here only to show what an open has to check and re-check; nothing in production records them, and no route or tool
+  consults them. Where a real grant lives, who may revoke it and what an owner sees after revocation are open decisions
+  for the shipped surface.
 - **A quick branch is not a Task.** No Task, plan (#95), Inbox decision (#92), Steer, Board projection or shared
   schedule is filed. Cancelling an already-filed obligation is therefore not implemented and remains a separate
   contract from aborting a fork.
@@ -174,9 +239,12 @@ criteria.
   ungoverned rather than reserved, and nothing here turns a branch into a Task or adds a second scheduler.
 - **Interactive capacity is not reserved either.** The main-line turn completing beside a full ledger shows that the
   ledger's bound does not govern interactive work, not that a reservation exists for it.
-- **Acceptance 4 is only the transcript link.** The trace entry can be read and resolved from the Conversation with
-  `ConversationTranscript`. Opening it in the web workspace, on the Board or through a route/UI is not implemented and no
-  private branch history is published.
+- **Acceptance 4 is the trace open, not workspace navigation.** The pointer resolves from an already-authorized
+  Conversation, through the real transcript reader, and delivers a redacted, bounded render. Opening it *in the web
+  workspace* - a Tasks or Chat view, a Board link, a route, a freshness event, or a URL that carries the entry ID - is
+  [#104](https://github.com/lanquarden/manolo/issues/104) and is not implemented here. The open takes a Conversation
+  handle the host already authorized; there is no route, no public path and nothing that would read a reader identity
+  or a branch ID out of a link, so this is evidence about resolution and refusal, not about an authenticated surface.
 - **Timings are process-local.** They are wall-clock observations of faux-model work, not provider or workspace latency,
   and a restart is a close/reopen of SQLite, not a pod restart under a scheduler.
 - **The document key is borrowed.** Production `manolo.task-execution` records are keyed by Task ID. This pilot keys a

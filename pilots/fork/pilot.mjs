@@ -13,7 +13,12 @@
 //   - a branch takes one of the real #99 execution slots through the store's own durable branch reservation: reserved
 //     before submit under the branch execution and exact request identity, bound to the admitted submission, released only
 //     by Pi's confirmed terminal evidence; a Task waits behind it, an unbound reservation survives a restart, and a local
-//     cancellation or an uncertain submission keeps the slot. No Task is fabricated and no second scheduler is added.
+//     cancellation or an uncertain submission keeps the slot. No Task is fabricated and no second scheduler is added;
+//   - the trace a branch publishes is opened from an already-authorized Conversation through the real
+//     `src/tool-transcript.mjs` `conversationTranscript()` with the process's redactor, resolved from the durable
+//     association and Pi's own fork record rather than from the pointer, and re-authorized after the read. A wrong
+//     Conversation, a copied or forged pointer, an uncommitted outcome, a changed grant and the inherited private prefix
+//     each yield a refusal with no identity and no row, after a restart too.
 //
 // It reuses the pod's `manolo.task-execution` document family, Pi's `ConversationTranscript` reader and the real
 // `openTaskStore` capacity policy. It does not touch a worker, relay, route, chart or the root package.
@@ -34,6 +39,7 @@ import {
   AgentDoc,
   ConversationTranscript,
   Harness,
+  UserEntry,
   configure,
   createRegistry,
   defineDocFamily,
@@ -44,6 +50,7 @@ import {
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node'
 import { PLAN_VERSION, REVIEW_VERDICTS, REVIEW_VERDICT_UNSTATED, evaluateOutcomeConditions } from '../../src/plan-declaration.mjs'
 import { openTaskStore } from '../../src/task-store.mjs'
+import { conversationTranscript } from '../../src/tool-transcript.mjs'
 
 const args = new Set(process.argv.slice(2))
 const keep = args.has('--keep')
@@ -83,6 +90,25 @@ const PlanExceptionDelivery = defineDocFamily({
 
 // A scoped exception routed to the originating Conversation. Host-recorded, no model message, and report-only.
 const PlanException = defineEntry('manolo.plan-exception')
+
+// The fourth acceptance's access grant, one per branch. A trace entry is a pointer, not a credential: it names no reader
+// and grants nothing, so who may open the branch is a separate host decision, committed with the publication and re-read
+// on every open. Revoking it is a second host decision that takes effect on the next read.
+const BranchTraceAccess = defineDocFamily({
+  kind: 'manolo.branch-trace-access',
+  scope: 'session',
+  version: 1,
+  family: true,
+  initial: () => ({}),
+  checkpointWhen: () => true,
+})
+
+// Prototype identity of the reader the host authorized. It is never read from an entry or a link.
+const PILOT_READER = 'pilot:owner'
+const OTHER_READER = 'pilot:stranger'
+// A stand-in for a worker secret, mirrored the way `redactSecrets()` in `src/worker.mjs` builds one: the raw text and its
+// JSON-escaped form, because a tool argument or result may carry the secret inside JSON.
+const TRACE_SECRET = 'sk-pilot-trace-secret-8842'
 
 // No automatic replanning. A rejected gate reports; it never starts another branch, plan or model turn by itself.
 const AUTOMATIC_REPLAN_BUDGET = 0
@@ -183,6 +209,7 @@ function createProvider() {
   const entered = new Set()
   const gates = new Map()
   const reviewVerdicts = new Map()
+  const answers = new Map()
 
   const respond = async (transcript, options, _state, model) => {
     const text = lastUserText(transcript.messages)
@@ -194,6 +221,8 @@ function createProvider() {
     entered.add(marker)
     const gate = gates.get(marker)
     if (gate) await abortable(gate.promise, options?.signal)
+    const answer = answers.get(marker)
+    if (answer) return fauxAssistantMessage(answer)
     const verdict = reviewVerdicts.get(marker)
     if (verdict) {
       return fauxAssistantMessage(
@@ -209,7 +238,7 @@ function createProvider() {
       return faux.provider[method](model, transcript, options)
     }
   }
-  return { provider, calls, entered, gates, reviewVerdicts }
+  return { provider, calls, entered, gates, reviewVerdicts, answers }
 }
 
 async function openHarness(file, provider) {
@@ -451,8 +480,9 @@ async function cancelBranch(harness, branchId, { beforeCommit } = {}) {
 }
 
 // The only publication path in this pilot. One operation key per (branch, outcome revision); a replay after a crash
-// returns the entry the first call committed instead of appending another trace link.
-async function publishBranch(harness, { branchId, outcomeRevision, summary, beforeCommit }) {
+// returns the entry the first call committed instead of appending another trace link. The host's access grant is written
+// in the same commit as the entry, so a trace link can never exist without the grant that decides who may open it.
+async function publishBranch(harness, { branchId, outcomeRevision, summary, reader = PILOT_READER, beforeCommit }) {
   if (beforeCommit) await beforeCommit()
   const key = sha(['manolo.branch.publication', branchId, String(outcomeRevision)])
   return harness.commit(async tx => {
@@ -484,9 +514,118 @@ async function publishBranch(harness, { branchId, outcomeRevision, summary, befo
       summary,
       publishedAt: Date.now(),
     }
+    const access = await tx.doc(BranchTraceAccess, branchId, null)
+    Object.assign(access, {
+      branchId,
+      originConversationId: record.origin.conversationId,
+      reader,
+      revision: 1,
+      grantedAt: Date.now(),
+    })
     record.status = 'published'
     return { traceEntryId: entry.id, conversationId: entry.conversationId, deduplicated: false }
   }, context)
+}
+
+// The process's own redactor, in the shape `redactSecrets()` builds one: every rendering below goes through it before a
+// single character leaves the worker.
+function pilotRedact(text) {
+  const raw = String(text ?? '')
+  const escaped = JSON.stringify(TRACE_SECRET).slice(1, -1)
+  return raw.split(TRACE_SECRET).join('[redacted]').split(escaped).join('[redacted]')
+}
+
+// The branch page a renderer reads, exactly the way the Task detail reads one (`src/task-tools.mjs`): the newest committed
+// entries in descending order, with Pi's own `next` cursor as the truncation flag. `conversationTranscript()` bounds that
+// page again on every read, so a long branch is only ever partly visible and says so.
+const TRACE_PAGE = 50
+
+function tracePage(conversation) {
+  return conversation.entries({ order: 'descending' }, TRACE_PAGE, undefined, context)
+}
+
+// A revocation is one host decision, durable in the same record the open path reads. It changes nothing about the branch,
+// its trace entry or the origin Conversation: only who may open it.
+async function revokeBranchTraceAccess(harness, branchId) {
+  return harness.commit(async tx => {
+    const access = await tx.doc(BranchTraceAccess, branchId, null)
+    if (access.branchId === undefined) throw new Error('Trace access grant is missing')
+    access.revokedAt ??= Date.now()
+    access.revision = (access.revision ?? 1) + 1
+    return { branchId, revokedAt: access.revokedAt, revision: access.revision }
+  }, context)
+}
+
+// Resolve one host-recorded trace entry to the exact branch it names, from a Conversation the host has already authorized.
+//
+// Nothing the entry (or a link built from it) says is taken as authority. The origin is the handle's own ID, the reader is
+// the host's, and every other identity is re-read from the durable association and required to agree with the entry *and*
+// with Pi's own fork record: the allocation document, the publication, the fork point and the execution. A wrong
+// Conversation, a copied entry, an entry naming something else, a branch with no committed outcome and a reader who is not
+// the granted one are all refusals that return no identity and no text.
+async function resolveBranchTrace(harness, origin, { entryId, reader }) {
+  return harness.commit(async tx => {
+    if (entryId === undefined || entryId === null) return { opened: false, reason: 'no_trace_entry' }
+    const entry = await tx.entry(BranchTrace, entryId)
+    // The entry has to be committed *in this authorized Conversation*. An ID alone is not a place.
+    if (!entry || entry.conversationId !== origin.id) return { opened: false, reason: 'no_trace_entry' }
+    const data = entry.data ?? {}
+    if (typeof data.branchId !== 'string' || typeof data.executionId !== 'string') {
+      return { opened: false, reason: 'no_association' }
+    }
+    const record = await tx.doc(TaskExecution, data.branchId, null)
+    if (record.branchId === undefined) return { opened: false, reason: 'no_association' }
+    const originEntry = record.origin?.entryId
+    if (record.executionId !== data.executionId ||
+      record.forkConversationId !== data.traceConversationId ||
+      record.origin?.conversationId !== origin.id ||
+      record.origin?.turnRequestId !== data.originTurnId ||
+      originEntry !== data.originEntryId ||
+      record.forkEntryId !== originEntry) return { opened: false, reason: 'association_mismatch' }
+    // Pi's own fork record, not the document's claim: this branch really is a fork of this Conversation at this entry.
+    const fork = await tx.conversation(record.forkConversationId)
+    if (fork?.parent?.conversationId !== origin.id || fork.parent.at !== originEntry) {
+      return { opened: false, reason: 'fork_mismatch' }
+    }
+    const publication = record.publication
+    if (publication === undefined) return { opened: false, reason: 'uncommitted_outcome' }
+    if (publication.traceEntryId !== entry.id ||
+      publication.traceConversationId !== record.forkConversationId ||
+      String(publication.outcomeRevision) !== String(data.outcomeRevision)) {
+      return { opened: false, reason: 'publication_mismatch' }
+    }
+    const access = await tx.doc(BranchTraceAccess, record.branchId, null)
+    if (access.branchId === undefined || access.revokedAt !== undefined ||
+      access.originConversationId !== origin.id || access.reader !== reader) {
+      return { opened: false, reason: 'access_denied' }
+    }
+    return {
+      opened: true,
+      branchId: record.branchId,
+      executionId: record.executionId,
+      forkConversationId: record.forkConversationId,
+      forkParent: fork.parent,
+      originEntryId: originEntry,
+      turnRequestId: record.origin.turnRequestId,
+      outcomeRevision: String(publication.outcomeRevision),
+      summary: publication.summary,
+    }
+  }, context)
+}
+
+// Open the trace: resolve, render the branch through the real `src/tool-transcript.mjs` reader with the process's redactor,
+// then re-read the authorization so a revocation committed while the render was in flight discards it. A refusal never
+// reads the branch at all, so a wrong Conversation, a forged pointer or an ungranted reader cannot receive a single row.
+async function openBranchTrace(harness, origin, { entryId, reader, redact = pilotRedact, beforeRender }) {
+  const resolved = await resolveBranchTrace(harness, origin, { entryId, reader })
+  if (!resolved.opened) return resolved
+  if (beforeRender) await beforeRender()
+  const conversation = await harness.conversation(resolved.forkConversationId, context)
+  if (!conversation) return { opened: false, reason: 'fork_unavailable' }
+  const rendered = conversationTranscript(await tracePage(conversation), redact)
+  const confirmed = await resolveBranchTrace(harness, origin, { entryId, reader })
+  if (!confirmed.opened) return { opened: false, reason: 'access_changed' }
+  return { ...resolved, rendered }
 }
 
 // Qualified work is what an exception is about. Board, plan instance and step are the explicit work identity, and the
@@ -1221,6 +1360,246 @@ async function handoffReceiptScenario() {
   }
 }
 
+// #102 fourth acceptance: open the resulting trace from the Conversation, through the real transcript reader, and prove
+// what cannot be opened. The trace entry is a pointer the host wrote, not a credential and not a place. The branch is
+// resolved from the durable association and Pi's own fork record, rendered by the real `conversationTranscript()` with the
+// process's redactor, and re-authorized after the read, so a revocation committed mid-read discards the render. A wrong
+// Conversation, a copied or forged pointer, an uncommitted outcome, a changed grant and the inherited private prefix each
+// end in a refusal that carries no identity and no row. No route, Task, Board projection or link-supplied identity is
+// invented here.
+async function traceNavigationScenario() {
+  const dir = await scratchDir('trace')
+  const file = join(dir, 'pi.sqlite')
+  const provider = createProvider()
+  let harness = await openHarness(file, provider.provider)
+  let parent
+  let traceEntry
+  let accessTraceId
+  let branch
+  let accessBranch
+  let unpublished
+  let beforeRestart
+  try {
+    parent = await newParent(harness)
+    const origin = await parent.submit({ type: 'input', content: 'ROOT:TRACE', requestId: 'turn-trace' }, context)
+    await origin.wait(context)
+    const placed = await harness.commit(tx => tx.submissionByRequest(parent.id, 'turn-trace'), context)
+    // A private parent turn settled after the fork point: inherited by nothing, published by nothing, absent from every
+    // entry the trace path returns and from every row it renders.
+    const later = await parent.submit({ type: 'input', content: 'MAIN:PRIVATE-AFTER', requestId: 'turn-trace-later' }, context)
+    await later.wait(context)
+
+    provider.answers.set('BRANCH:TRACE', `${TRACE_SECRET} BRANCH:TRACE branch body ${'y'.repeat(20_000)}`)
+    provider.answers.set('BRANCH:TRACE-ACCESS', 'BRANCH:TRACE-ACCESS answer')
+    provider.answers.set('BRANCH:TRACE-UNPUBLISHED', 'BRANCH:TRACE-UNPUBLISHED answer')
+
+    branch = await createBranch(harness, parent, { originRequestId: 'turn-trace', key: 'trace', label: 'trace' })
+    const run = await submitBranch(harness, branch, { prompt: 'BRANCH:TRACE finish the quick work', label: 'trace' })
+    const settled = await waitSubmission(harness, run.submissionId)
+    await markBranch(harness, branch.branchId, { status: 'completed', answerEntryId: settled.answer })
+    check('trace', 'the branch settles one long answer that contains a worker-style secret',
+      settled.status === 'done' &&
+      (await readTranscript(branch.conversation)).some(entry => entryText(entry).includes(TRACE_SECRET)))
+
+    accessBranch = await createBranch(harness, parent, { originRequestId: 'turn-trace', key: 'trace-access', label: 'trace-access' })
+    const accessRun = await submitBranch(harness, accessBranch, { prompt: 'BRANCH:TRACE-ACCESS bounded work', label: 'trace-access' })
+    const accessSettled = await waitSubmission(harness, accessRun.submissionId)
+    await markBranch(harness, accessBranch.branchId, { status: 'completed', answerEntryId: accessSettled.answer })
+
+    // A branch whose work is settled and marked complete but whose outcome was never committed. No publication exists, so
+    // the pointer the checks below forge for it has nothing to bind to.
+    unpublished = await createBranch(harness, parent, { originRequestId: 'turn-trace', key: 'trace-unpublished', label: 'trace-unpublished' })
+    const unpublishedRun = await submitBranch(harness, unpublished, { prompt: 'BRANCH:TRACE-UNPUBLISHED bounded work', label: 'trace-unpublished' })
+    const unpublishedSettled = await waitSubmission(harness, unpublishedRun.submissionId)
+    await markBranch(harness, unpublished.branchId, { status: 'completed', answerEntryId: unpublishedSettled.answer })
+
+    const publication = await publishBranch(harness, { branchId: branch.branchId, outcomeRevision: 1, summary: 'quick trace branch finished' })
+    traceEntry = (await committedEntries(parent)).find(entry => entry.id === publication.traceEntryId)
+    check('trace', 'the origin holds one host-recorded pointer, with no model message',
+      traceEntry?.kind === BranchTrace.kind && traceEntry?.model === undefined && await traceCount(harness, parent) === 1)
+    check('trace', 'the pointer carries no branch body, no secret and no reader identity',
+      !JSON.stringify(traceEntry.data).includes(TRACE_SECRET) &&
+      !JSON.stringify(traceEntry.data).includes('branch body') &&
+      !JSON.stringify(traceEntry.data).includes('MAIN:PRIVATE-AFTER') &&
+      traceEntry.data.reader === undefined && traceEntry.data.access === undefined)
+    // Nothing the publication committed into the origin carries the branch's own text either: the private history stays in
+    // the branch and the origin gets a pointer.
+    check('trace', 'publishing left no branch text in the originating Conversation',
+      (await committedEntries(parent)).every(entry => !entryText(entry).includes(TRACE_SECRET) &&
+        !entryText(entry).includes('branch body')))
+
+    const conversationsBeforeOpen = await conversationCount(harness)
+    const callsBeforeOpen = provider.calls.length
+    const opened = await openBranchTrace(harness, parent, { entryId: traceEntry.id, reader: PILOT_READER })
+    check('trace', 'the authorized origin resolves its pointer to the exact branch, turn, placed entry and execution',
+      opened.opened === true && opened.branchId === branch.branchId && opened.executionId === branch.executionId &&
+      opened.forkConversationId === branch.conversation.id && opened.originEntryId === placed.entry &&
+      opened.forkParent?.conversationId === parent.id && opened.forkParent?.at === placed.entry &&
+      opened.turnRequestId === 'turn-trace' && opened.outcomeRevision === '1' &&
+      opened.summary === 'quick trace branch finished',
+      JSON.stringify({ ...opened, rendered: undefined }))
+    check('trace', 'the branch result is rendered as transcript rows, not as raw entry text or a history dump',
+      opened.rendered.entries.length > 0 &&
+      opened.rendered.entries.every(row => typeof row.role === 'string' && typeof row.text === 'string' && row.entryId !== undefined) &&
+      opened.rendered.entries.some(row => row.role === 'assistant'))
+    // The open path is the pod's own projection, not a second renderer: the same page read directly gives the same bytes.
+    check('trace', 'the delivered result is exactly the real conversationTranscript() projection of the branch page',
+      JSON.stringify(conversationTranscript(await tracePage(branch.conversation), pilotRedact)) ===
+      JSON.stringify(opened.rendered), `${opened.rendered.entries.length} rows`)
+    const renderedText = opened.rendered.entries.map(row => row.text).join('\n')
+    check('trace', 'the rendered result is redacted while the stored entry still holds the secret',
+      renderedText.includes('[redacted]') && !renderedText.includes(TRACE_SECRET))
+    const longRow = opened.rendered.entries.find(row => row.role === 'assistant' && row.text.includes('[redacted]'))
+    check('storage', 'the reader bounds one row instead of publishing the whole branch answer',
+      longRow !== undefined && longRow.text.length === 16_001 && longRow.text.endsWith('…'),
+      `${longRow?.text.length} chars`)
+    check('trace', 'opening the trace invents no Conversation and makes no model call',
+      await conversationCount(harness) === conversationsBeforeOpen && provider.calls.length === callsBeforeOpen,
+      `${conversationsBeforeOpen} -> ${await conversationCount(harness)}, ${callsBeforeOpen} -> ${provider.calls.length}`)
+
+    // The inherited prefix is the origin's own history, so the render may only re-show entries the authorized origin
+    // already holds up to the placed entry - never the later private turn, and never the pointer itself.
+    const originEntries = await readTranscript(parent)
+    const originAt = originEntries.findIndex(entry => entry.id === placed.entry)
+    const allowed = new Set(originEntries.slice(0, originAt + 1).map(entry => entry.id))
+    const originIds = new Set(originEntries.map(entry => entry.id))
+    const renderedIds = opened.rendered.entries.map(row => row.entryId)
+    const inheritedRendered = renderedIds.filter(id => originIds.has(id))
+    check('leak', 'the inherited prefix renders exactly the origin entries through the placed entry and nothing later',
+      inheritedRendered.length > 0 && inheritedRendered.every(id => allowed.has(id)) &&
+      !renderedIds.includes(traceEntry.id) && !renderedText.includes('MAIN:PRIVATE-AFTER'),
+      JSON.stringify(inheritedRendered))
+
+    // A wrong Conversation: the same entry ID resolved against another authorized origin. The entry is not committed
+    // there, so the refusal carries no branch identity and no summary.
+    const otherParent = await newParent(harness)
+    const wrongOrigin = await openBranchTrace(harness, otherParent, { entryId: traceEntry.id, reader: PILOT_READER })
+    check('leak', 'a different Conversation cannot open the pointer, and learns no branch identity',
+      wrongOrigin.opened === false && wrongOrigin.reason === 'no_trace_entry' && wrongOrigin.rendered === undefined &&
+      !JSON.stringify(wrongOrigin).includes(branch.conversation.id) &&
+      !JSON.stringify(wrongOrigin).includes('quick trace branch finished'),
+      JSON.stringify(wrongOrigin))
+
+    const claim = (conversationId, data) =>
+      harness.commit(tx => tx.appendEntry(BranchTrace, conversationId, { data }), context)
+    // A copied pointer: the same data appended to another Conversation, and again inside the right Conversation.
+    const copiedEntry = await claim(otherParent.id, traceEntry.data)
+    const copied = await openBranchTrace(harness, otherParent, { entryId: copiedEntry.id, reader: PILOT_READER })
+    const duplicatedEntry = await claim(parent.id, traceEntry.data)
+    const duplicated = await openBranchTrace(harness, parent, { entryId: duplicatedEntry.id, reader: PILOT_READER })
+    check('leak', 'a copied pointer opens nothing, in another Conversation or beside the real one',
+      copied.opened === false && copied.reason === 'association_mismatch' && copied.rendered === undefined &&
+      duplicated.opened === false && duplicated.reason === 'publication_mismatch' && duplicated.rendered === undefined,
+      `${copied.reason}/${duplicated.reason}`)
+
+    // A forged pointer: right conversation and right branch name, wrong execution, wrong fork, or no association at all.
+    const forgedExecution = await claim(parent.id, { ...traceEntry.data, executionId: 'sha-forged' })
+    const forgedFork = await claim(parent.id, { ...traceEntry.data, traceConversationId: otherParent.id })
+    const forgedAbsent = await claim(parent.id, { ...traceEntry.data, branchId: 'branch-that-does-not-exist' })
+    const forged = await Promise.all([forgedExecution, forgedFork, forgedAbsent].map(entry =>
+      openBranchTrace(harness, parent, { entryId: entry.id, reader: PILOT_READER })))
+    check('leak', 'a forged pointer opens nothing: execution, fork and association are each re-read',
+      forged.every(result => result.opened === false && result.rendered === undefined) &&
+      forged[0].reason === 'association_mismatch' && forged[1].reason === 'association_mismatch' &&
+      forged[2].reason === 'no_association',
+      forged.map(result => result.reason).join('/'))
+
+    // An uncommitted outcome: a pointer whose identities are exactly right, for a branch that never published.
+    const unpublishedClaim = await claim(parent.id, {
+      branchId: unpublished.branchId,
+      executionId: unpublished.executionId,
+      originTurnId: 'turn-trace',
+      originEntryId: unpublished.originEntry,
+      traceConversationId: unpublished.conversation.id,
+      outcomeRevision: '1',
+      summary: 'never committed',
+    })
+    const uncommitted = await openBranchTrace(harness, parent, { entryId: unpublishedClaim.id, reader: PILOT_READER })
+    check('leak', 'a pointer to a completed branch with no committed outcome opens nothing',
+      uncommitted.opened === false && uncommitted.reason === 'uncommitted_outcome' && uncommitted.rendered === undefined,
+      JSON.stringify(uncommitted))
+
+    // A changed grant: the reader is the host's, never the entry's, and revocation is re-read on open.
+    const stranger = await openBranchTrace(harness, parent, { entryId: traceEntry.id, reader: OTHER_READER })
+    check('leak', 'another reader at the same authorized origin and pointer is refused and sees no branch identity',
+      stranger.opened === false && stranger.reason === 'access_denied' && stranger.rendered === undefined &&
+      !JSON.stringify(stranger).includes(branch.conversation.id), JSON.stringify(stranger))
+    check('leak', 'identifiers supplied by a caller are ignored: only the durable association and the grant decide',
+      (await openBranchTrace(harness, parent, {
+        entryId: traceEntry.id, reader: PILOT_READER, branchId: 'sha-forged', executionId: 'sha-forged',
+        forkConversationId: otherParent.id,
+      })).branchId === branch.branchId)
+
+    // Storage: the reader's own bound, demonstrated once the branch grows past it.
+    await harness.commit(async tx => {
+      for (let index = 0; index < 130; index += 1) {
+        await tx.appendEntry(UserEntry, branch.conversation.id, { model: [{ role: 'user', content: `HOST:FILLER ${index}` }] })
+      }
+    }, context)
+    const bounded = await openBranchTrace(harness, parent, { entryId: traceEntry.id, reader: PILOT_READER })
+    check('storage', 'a long branch renders only the page a renderer reads, says it was truncated, and loses the older work',
+      bounded.opened === true && bounded.rendered.truncated === true &&
+      bounded.rendered.entries.length === TRACE_PAGE &&
+      bounded.rendered.entries.at(-1).text === 'HOST:FILLER 129' &&
+      !bounded.rendered.entries.some(row => row.text.includes('[redacted]')),
+      `${bounded.rendered?.entries?.length} rows, truncated ${bounded.rendered?.truncated}, ` +
+      `newest ${bounded.rendered?.entries.at(-1)?.text}`)
+    beforeRestart = { ...bounded, rendered: bounded.rendered }
+
+    // The access probe: a granted branch, then the same branch after the host revokes the grant.
+    const accessPublication = await publishBranch(harness, {
+      branchId: accessBranch.branchId, outcomeRevision: 1, summary: 'access probe finished',
+    })
+    accessTraceId = accessPublication.traceEntryId
+    const accessOpened = await openBranchTrace(harness, parent, { entryId: accessTraceId, reader: PILOT_READER })
+    const accessStranger = await openBranchTrace(harness, parent, { entryId: accessTraceId, reader: OTHER_READER })
+    check('leak', 'one branch is open to its granted reader and closed to another, from the same origin',
+      accessOpened.opened === true && accessStranger.opened === false && accessStranger.reason === 'access_denied')
+
+    const revocationGate = publicationGate()
+    const midOpen = openBranchTrace(harness, parent, {
+      entryId: accessTraceId, reader: PILOT_READER, beforeRender: revocationGate.beforeCommit,
+    })
+    await revocationGate.entered
+    const revocation = await revokeBranchTraceAccess(harness, accessBranch.branchId)
+    revocationGate.release()
+    const afterRevocation = await midOpen
+    check('leak', 'a revocation committed while the read is in flight discards the render',
+      revocation.revision === 2 && afterRevocation.opened === false && afterRevocation.reason === 'access_changed' &&
+      afterRevocation.rendered === undefined, JSON.stringify(afterRevocation))
+    const revokedAgain = await openBranchTrace(harness, parent, { entryId: accessTraceId, reader: PILOT_READER })
+    check('leak', 'after revocation the granted reader is refused on every later open',
+      revokedAgain.opened === false && revokedAgain.reason === 'access_denied' && revokedAgain.rendered === undefined)
+    check('leak', 'the revoked branch and its trace entry still exist untouched: only the grant changed',
+      await harness.snapshot(TaskExecution, accessBranch.branchId, context).then(record => record?.status === 'published') &&
+      (await committedEntries(parent)).some(entry => entry.id === accessTraceId))
+  } finally {
+    await harness.close(context)
+  }
+
+  const secondProvider = createProvider()
+  harness = await openHarness(file, secondProvider.provider)
+  try {
+    const reopenedParent = await harness.conversation(parent.id, context)
+    const reopened = await openBranchTrace(harness, reopenedParent, { entryId: traceEntry.id, reader: PILOT_READER })
+    check('restart', 'the pointer re-resolves to the same turn, entry, fork, execution and rendered result after a restart',
+      reopened.opened === true && reopened.branchId === beforeRestart.branchId &&
+      reopened.executionId === beforeRestart.executionId &&
+      reopened.forkConversationId === beforeRestart.forkConversationId &&
+      reopened.originEntryId === beforeRestart.originEntryId &&
+      reopened.outcomeRevision === beforeRestart.outcomeRevision && reopened.summary === beforeRestart.summary &&
+      JSON.stringify(reopened.rendered) === JSON.stringify(beforeRestart.rendered),
+      `${reopened.branchId} rows ${reopened.rendered?.entries?.length}`)
+    check('restart', 're-opening the trace after a restart makes no model call',
+      secondProvider.calls.length === 0, secondProvider.calls.length)
+    const revokedAfterRestart = await openBranchTrace(harness, reopenedParent, { entryId: accessTraceId, reader: PILOT_READER })
+    check('restart', 'the revocation is durable: the revoked pointer stays closed after the restart',
+      revokedAfterRestart.opened === false && revokedAfterRestart.reason === 'access_denied')
+  } finally {
+    await harness.close(context)
+  }
+}
+
 // #102 third acceptance, second half: branches obey #99. The ledger is the real `openTaskStore` with one slot, and a fork
 // branch now takes one of those slots through the store's own durable reservation - before the submit, under the branch's
 // stable execution and the exact Pi request identity - so the full worker refuses the branch without inventing a Task, and
@@ -1502,6 +1881,7 @@ await scenario('restart and idempotent publication', restartAndPublicationScenar
 await scenario('cancellation racing publication', cancellationRaceScenario)
 await scenario('routine and rejected outcome gates with one durable scoped exception', outcomeGateScenario)
 await scenario('handoff receipt timed apart from branch work', handoffReceiptScenario)
+await scenario('trace opened from the Conversation through the real transcript reader', traceNavigationScenario)
 await scenario('fork branch beside the real #99 capacity policy', capacityScenario)
 
 if (!keep) {
