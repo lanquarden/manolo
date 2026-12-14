@@ -64,13 +64,17 @@ test('a signed approval files one plan and records the decision receipt', () => 
 
   const plan = db.prepare('SELECT * FROM task_plans WHERE plan_id=?').get(decided.planId);
   assert.equal(plan.scope, input.scope);
-  assert.equal(plan.owner, authority.planOwner);
-  assert.equal(plan.agent, authority.planAgent);
+  // The mapped identities are for the declaration, not the worker's execution and delivery fences.
+  const mapped = db.prepare('SELECT owner, agent FROM task_plan_offers WHERE offer_id=?').get(offer.offerId);
+  assert.equal(mapped.owner, authority.planOwner);
+  assert.equal(mapped.agent, authority.planAgent);
+  assert.equal(plan.owner, authority.owner);
+  assert.equal(plan.agent, authority.agent);
   assert.equal(plan.idempotency_key, input.declaration.idempotencyKey);
   const step = db.prepare('SELECT * FROM task_plan_steps WHERE plan_id=?').get(decided.planId);
   const task = db.prepare('SELECT * FROM task_ledger WHERE id=?').get(step.task_id);
-  assert.equal(task.owner, authority.planOwner);
-  assert.equal(task.agent, authority.planAgent);
+  assert.equal(task.owner, authority.owner);
+  assert.equal(task.agent, authority.agent);
 });
 
 test('offers are immutable: an identical reoffer replays and a changed payload is refused', () => {

@@ -439,6 +439,11 @@ export function validatePlanDeclaration(plan, options = {}) {
 
   const policy = validatePolicy(options.policy);
   if (!policy.ok) return policy;
+  // `options.channel` only supplies a default. A host restriction must also cover a stored declaration
+  // carrying its own channel when a decision arrives under a narrower policy.
+  if (options.policy?.requiredChannel !== undefined && options.policy.requiredChannel !== channel) {
+    return refuse('channel_not_allowed', { statusCode: 403 });
+  }
 
   if (!Array.isArray(plan.tasks) || plan.tasks.length < 1) {
     return refuse('empty_plan_tasks');

@@ -64,6 +64,18 @@ test('a signed decision cannot move across identities, actions, offers or revisi
   assert.ok(store.decidePlan(approval).planId, 'refusals do not spend the valid decision');
 });
 
+test('narrowing the channel applies to a stored offer even if the declaration specified a channel', t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const { authority, input, answer } = fixture();
+  const store = openTaskStore(db, { planAuthority: authority });
+  input.declaration.channel = 'other/channel';
+  const approval = answer(store.offerPlan(input));
+  approval.options.policy = { requiredChannel: 'private/plan' };
+  assert.throws(() => store.decidePlan(approval), { statusCode: 403, code: 'channel_not_allowed' });
+  noWork(db, 1);
+});
+
 test('the signed offer cannot override changed execution inputs, revoked access or policy', t => {
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
