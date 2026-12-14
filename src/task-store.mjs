@@ -21,9 +21,9 @@ import {
   MAX_TASK_ITEMS as MAX_ITEMS, MAX_TASK_PROGRESS as MAX_PROGRESS,
 } from './view-limits.mjs';
 import {
-  digestOf, evaluateDependencies, evaluateOutcomeConditions, materializeReviewBinding, validatePlanDeclaration,
+  digestOf, evaluateDependencies, evaluateOutcomeConditions, materializeReviewBinding, planDeclarationDigest,
+  preparePlanFiling, resolvePlanFilingExecution,
 } from './plan-declaration.mjs';
-import { blueprintSnapshot as buildBlueprintSnapshot, sealBlueprintSnapshot, verifyBlueprintSnapshot } from './work-blueprints.mjs';
 
 export { TASK_STATUSES, REVIEW_VERDICTS, REVIEW_VERDICT_UNSTATED } from './view-limits.mjs';
 
@@ -1010,34 +1010,6 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     return typeof text === 'string' && text.length > 0 ? { code: 'blocked', message: text } : undefined;
   };
 
-  const mapCollectionLookup = (collection, key) => {
-    if (!collection || typeof key !== 'string') return undefined;
-    if (collection instanceof Map) return collection.get(key);
-    if (typeof collection === 'object' && Object.hasOwn(collection, key)) return collection[key];
-    return undefined;
-  };
-
-  function resolvePlanProfileSnapshot(recipe, pin, catalog) {
-    const rawProfile = typeof recipe?.profile === 'object' && recipe.profile !== null
-      ? recipe.profile
-      : typeof recipe?.profile === 'string'
-        ? mapCollectionLookup(catalog?.profiles, recipe.profile)
-        : mapCollectionLookup(catalog?.profiles, pin?.model?.profile);
-    const id = pin?.model?.profile ?? rawProfile?.id;
-    const model = pin?.model?.model ?? rawProfile?.model;
-    if (typeof id !== 'string' || typeof model !== 'string') return undefined;
-    const description = typeof rawProfile?.description === 'string' ? rawProfile.description : '';
-    const provider = typeof rawProfile?.provider === 'string' ? rawProfile.provider : undefined;
-    const thinkingLevel = pin?.model?.thinkingLevel ?? (typeof rawProfile?.thinkingLevel === 'string' ? rawProfile.thinkingLevel : undefined);
-    return {
-      id,
-      description,
-      model,
-      ...(provider && { provider }),
-      ...(thinkingLevel && { thinkingLevel }),
-    };
-  }
-
   const clipPlanMessage = text => {
     if (typeof text !== 'string') return '';
     const normalized = text.replace(/\r\n?/g, '\n').replace(unsafe, '').trim();
@@ -1046,92 +1018,6 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     if (!cut.isWellFormed()) cut = cut.slice(0, -1);
     return `${cut.trimEnd()}…`;
   };
-
-  function resolvePlanBlueprintSnapshot(step, recipe, pin, profileSnapshot, options) {
-    const provided = mapCollectionLookup(options?.blueprintSnapshots, step.blueprint);
-    if (provided !== undefined && provided !== null) {
-      try {
-        const candidate = {
-          ...provided,
-          ...(profileSnapshot && { profile: profileSnapshot }),
-          ...(pin.catalogRevision && { catalogRevision: pin.catalogRevision }),
-        };
-        return verifyBlueprintSnapshot(sealBlueprintSnapshot(candidate));
-      } catch (err) {
-        throw Object.assign(bad(400, err?.message || `Blueprint "${step.blueprint}" has an invalid pinned snapshot.`), {
-          code: 'invalid_blueprint',
-        });
-      }
-    }
-    if (!recipe || typeof recipe !== 'object') {
-      throw Object.assign(bad(400, `Unknown Blueprint "${step.blueprint}" in plan catalog.`), {
-        code: 'invalid_blueprint',
-      });
-    }
-    try {
-      const hasRepoObj = recipe.repository && typeof recipe.repository === 'object';
-      const repositoryConfig = recipe.repositoryConfig ?? (hasRepoObj
-        ? {
-            name: typeof recipe.repository.name === 'string' ? recipe.repository.name : step.blueprint,
-            remote: recipe.repository.remote ?? recipe.repository.repository,
-            base: recipe.repository.base,
-            ...(recipe.repository.handoff !== undefined && { handoff: recipe.repository.handoff }),
-          }
-        : undefined);
-      const normalizedBlueprint = {
-        id: step.blueprint,
-        role: recipe.role ?? 'task',
-        revision: typeof recipe.revision === 'string' && SHA256.test(recipe.revision)
-          ? recipe.revision
-          : digestOf({
-              id: step.blueprint,
-              description: recipe.description,
-              instructions: recipe.instructions,
-              tools: recipe.tools,
-              profile: recipe.profile,
-              repositoryConfig,
-              files: recipe.files,
-            }),
-        description: typeof recipe.description === 'string' ? recipe.description : step.blueprint,
-        instructions: recipe.instructions,
-        tools: recipe.tools === undefined ? null : recipe.tools,
-        ...(profileSnapshot ? { profile: profileSnapshot } : (typeof recipe.profile === 'object' && recipe.profile !== null ? { profile: recipe.profile } : {})),
-        ...(repositoryConfig !== undefined && { repositoryConfig }),
-        files: recipe.files === undefined ? [] : recipe.files,
-        ...(recipe.legacy !== undefined && { legacy: recipe.legacy }),
-        ...(recipe.orchestrator !== undefined && { orchestrator: recipe.orchestrator }),
-        ...(recipe.memoryNamespace !== undefined && { memoryNamespace: recipe.memoryNamespace }),
-        ...(recipe.globalContext !== undefined && { globalContext: recipe.globalContext }),
-      };
-      const base = buildBlueprintSnapshot(
-        normalizedBlueprint,
-        ...(normalizedBlueprint.globalContext === true
-          ? [{ globalContextRevision: options?.globalContextRevision ?? null }]
-          : []),
-      );
-      const sealed = sealBlueprintSnapshot({
-        ...base,
-        ...(profileSnapshot && { profile: profileSnapshot }),
-        ...(pin.catalogRevision && { catalogRevision: pin.catalogRevision }),
-      });
-      return verifyBlueprintSnapshot(sealed);
-    } catch (err) {
-      throw Object.assign(bad(400, err?.message || `Blueprint "${step.blueprint}" cannot produce a valid pinned snapshot.`), {
-        code: 'invalid_blueprint',
-      });
-    }
-  }
-
-  function expectedRepositoryForStep(step, stepByKey, catalog) {
-    if (typeof step.inputs?.reviewOf !== 'string') return null;
-    const sourceKey = step.inputs.reviewOf.replace(/\.handoff$/, '');
-    const sourceStep = stepByKey.get(sourceKey);
-    const reviewRecipe = mapCollectionLookup(catalog?.blueprints, step.blueprint);
-    const sourceRecipe = sourceStep ? mapCollectionLookup(catalog?.blueprints, sourceStep.blueprint) : undefined;
-    const repo = reviewRecipe?.repositoryConfig ?? reviewRecipe?.repository ?? sourceRecipe?.repositoryConfig ?? sourceRecipe?.repository;
-    if (repo === undefined || repo === null) return null;
-    return JSON.stringify(repo);
-  }
 
   function formatDependencyReason(depInfo) {
     if (depInfo.reason === 'prerequisite_failed') {
@@ -4651,7 +4537,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       return db.prepare('SELECT * FROM task_inbox_receipts WHERE item_id=? ORDER BY created_at, rowid').all(itemId);
     },
 
-    // File a declarative plan atomically (#95): validates via `validatePlanDeclaration` and #98 pins before writing
+    // File a declarative plan atomically (#95): the shared pure preparation validates and resolves #98 pins before writing
     // anything, enforces idempotency per `(scope, idempotencyKey)`, creates root steps `queued` and dependent steps
     // `waiting` with structured `gate_state: 'waiting_dependencies'`. A plan is root-only: it is filed by a Conversation,
     // and a supplied parent execution or a session bound to a Task is refused before any write.
@@ -4659,13 +4545,17 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       if (typeof scope !== 'string' || scope.length === 0) {
         throw bad(400, 'A scope is required to file a plan');
       }
-      const validated = validatePlanDeclaration(declaration, options);
-      if (!validated.ok) {
-        throw Object.assign(bad(validated.statusCode ?? 400, `Plan validation failed: ${validated.code}`), {
-          code: validated.code,
-          refusal: validated,
+      // The shared pure preparation validates the declaration and resolves the filing identities once, so the proposed
+      // approval digest and this ledger hash the same inputs. Snapshot/profile/repository resolution stays lazy (below)
+      // because a replay must still answer without resolving a catalog it does not need.
+      const prepared = preparePlanFiling(declaration, options);
+      if (!prepared.ok) {
+        throw Object.assign(bad(prepared.statusCode ?? 400, `Plan validation failed: ${prepared.code}`), {
+          code: prepared.code,
+          refusal: prepared,
         });
       }
+      const validated = prepared.validated;
       const now = options.now ?? Date.now();
       const createdAt = iso(now);
       const owner = options.owner ?? options.access?.principal ?? declaration.agent ?? 'owner';
@@ -4676,25 +4566,10 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         throw bad(400, 'A parent session id cannot be empty');
       }
 
-      const declarationHash = digestOf({
-        version: validated.version,
-        board: validated.board,
-        channel: validated.channel,
-        idempotencyKey: validated.idempotencyKey,
-        tasks: validated.plan.tasks.map(t => ({
-          key: t.key,
-          blueprint: t.blueprint,
-          catalogRevision: t.catalogRevision,
-          blueprintRevision: t.blueprintRevision,
-          model: t.model,
-          assignment: t.assignment,
-          ...(t.for !== undefined ? { for: t.for } : {}),
-          labels: t.labels,
-          needs: t.needs,
-          inputs: t.inputs,
-          requires: t.requires,
-        })),
-      });
+      // The declaration hash is the legacy bytes extracted to `planDeclarationDigest` unchanged (#95), so a receipt a
+      // pre-extraction ledger recorded still replays; `planFilingDigest` binds the parent, identity, origin turn and pins
+      // for a future approval and is deliberately not consulted by this filing path.
+      const declarationHash = planDeclarationDigest(validated);
 
       return transaction(() => {
         // A plan is filed by a Conversation, never by a Task (#95): its steps are root Tasks, so a parent execution would be a
@@ -4755,9 +4630,17 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
           return { ...replayed.view, idempotentReplay: true };
         }
 
+        // This is the create path only: a replay above has already answered without resolving snapshots, exactly as it did
+        // before the resolvers moved. A refusal here is the filing's existing 400 `invalid_blueprint`.
+        const resolved = resolvePlanFilingExecution(prepared, options);
+        if (!resolved.ok) {
+          throw Object.assign(
+            bad(resolved.statusCode ?? 400, resolved.message ?? `Plan filing preparation failed: ${resolved.code}`),
+            { code: resolved.code },
+          );
+        }
         const planId = newId();
-        const stepByKey = new Map(validated.plan.tasks.map(step => [step.key, step]));
-        const finishRequired = options.finishRequired === false ? 0 : 1;
+        const finishRequired = prepared.finishRequired;
 
         const insertTask = db.prepare(`INSERT INTO task_ledger(id,scope,owner,agent,origin_turn_id,title,input,parent_session_id,
           blueprint_id,blueprint_revision,blueprint_snapshot,profile_snapshot,requires_pr,status,finish_required,
@@ -4768,21 +4651,12 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
           gate_state,gate_reason,bound_handoff_json)
           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)`);
 
-        const preparedSteps = validated.plan.tasks.map((step, index) => {
-          const pin = validated.pins[step.key];
-          const recipe = mapCollectionLookup(options.catalog?.blueprints, step.blueprint);
-          const profileSnapshot = resolvePlanProfileSnapshot(recipe, pin, options.catalog);
-          const blueprintSnapshot = resolvePlanBlueprintSnapshot(step, recipe, pin, profileSnapshot, options);
-          const expectedRepository = expectedRepositoryForStep(step, stepByKey, options.catalog);
-          return { index, step, pin, profileSnapshot, blueprintSnapshot, expectedRepository };
-        });
-
         const taskStatusByKey = new Map();
         for (const step of validated.plan.tasks) {
           taskStatusByKey.set(step.key, step.needs.length === 0 ? 'queued' : 'waiting');
         }
 
-        for (const { index, step, pin, profileSnapshot, blueprintSnapshot, expectedRepository } of preparedSteps) {
+        for (const { index, step, pin, profileSnapshot, blueprintSnapshot, expectedRepository } of resolved.steps) {
           const taskId = newId();
           const status = taskStatusByKey.get(step.key);
           const isRoot = step.needs.length === 0;

@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { MAX_TASK_NOTE, REVIEW_VERDICTS, REVIEW_VERDICT_UNSTATED, TASK_STATUSES } from './view-limits.mjs';
-import { isSafeBranch } from './work-blueprints.mjs';
+import {
+  blueprintSnapshot as buildBlueprintSnapshot, isSafeBranch, sealBlueprintSnapshot, verifyBlueprintSnapshot,
+} from './work-blueprints.mjs';
 
 export { REVIEW_VERDICTS, REVIEW_VERDICT_UNSTATED };
 
@@ -11,6 +13,13 @@ export { REVIEW_VERDICTS, REVIEW_VERDICT_UNSTATED };
 // oversized, cyclic, unpinned, or unauthorized plan produces zero Board tasks.
 
 export const PLAN_VERSION = 1;
+// The pure filing digest below is preparation for an exact private approval, not an approval itself. These names are the
+// domain separation that keeps it from being confused with any other Manolo digest; the action name is the one a future
+// `mintApproval`/`verifyApproval` call would carry, and `PLAN_FILING_ACTION` is exported so a test can name it without
+// copying the literal. Nothing in this module mints, verifies, stores or spends an approval.
+export const PLAN_FILING_ACTION = 'plan.file';
+export const PLAN_FILING_DIGEST_DOMAIN = 'manolo.plan.filing';
+export const PLAN_FILING_DIGEST_VERSION = 1;
 export const MAX_PLAN_TASKS = 100;
 export const MAX_PLAN_NEEDS = 20;
 export const MAX_PLAN_ASSIGNMENT = 4000;
@@ -601,6 +610,521 @@ export function validatePlanDeclaration(plan, options = {}) {
     },
     pins,
   });
+}
+
+const invalidValidatedPlan = field => new TypeError(`A validated plan declaration is required (${field})`);
+
+// The shape `validatePlanDeclaration` hands back, checked structurally. The legacy receipt binds the top-level envelope,
+// so a `plan` object that contradicts it - or repeats a step key, or omits one from `order` - refuses instead of hashing
+// one of the two answers. This runs on validator output on every path, so it must accept exactly what validation emits.
+function validatedPlanTasks(validated) {
+  if (!isPlainObject(validated) || !isPlainObject(validated.plan)) throw invalidValidatedPlan('plan');
+  if (validated.version !== PLAN_VERSION || validated.plan.version !== validated.version) {
+    throw invalidValidatedPlan('version');
+  }
+  if (typeof validated.board !== 'string' || validated.board.length === 0 || validated.plan.board !== validated.board) {
+    throw invalidValidatedPlan('board');
+  }
+  if (typeof validated.channel !== 'string' || validated.channel.length === 0 || validated.plan.channel !== validated.channel) {
+    throw invalidValidatedPlan('channel');
+  }
+  if (typeof validated.idempotencyKey !== 'string' || validated.idempotencyKey.length === 0
+      || validated.plan.idempotencyKey !== validated.idempotencyKey) {
+    throw invalidValidatedPlan('idempotencyKey');
+  }
+  const tasks = validated.plan.tasks;
+  if (!Array.isArray(tasks) || tasks.length === 0) throw invalidValidatedPlan('plan.tasks');
+  const seen = new Set();
+  for (const task of tasks) {
+    if (!isPlainObject(task)) throw invalidValidatedPlan('plan.tasks[]');
+    if (!isSafePlanKey(task.key)) throw invalidValidatedPlan('plan.tasks[].key');
+    if (seen.has(task.key)) throw invalidValidatedPlan('plan.tasks[].key');
+    seen.add(task.key);
+    if (typeof task.blueprint !== 'string' || task.blueprint.length === 0) {
+      throw invalidValidatedPlan('plan.tasks[].blueprint');
+    }
+    if (typeof task.catalogRevision !== 'string' || !SHA256_PATTERN.test(task.catalogRevision)) {
+      throw invalidValidatedPlan('plan.tasks[].catalogRevision');
+    }
+    if (typeof task.blueprintRevision !== 'string' || !SHA256_PATTERN.test(task.blueprintRevision)) {
+      throw invalidValidatedPlan('plan.tasks[].blueprintRevision');
+    }
+    if (!isPlainObject(task.model) || typeof task.model.profile !== 'string' || task.model.profile.length === 0
+        || typeof task.model.model !== 'string' || task.model.model.length === 0
+        || (task.model.thinkingLevel !== undefined
+          && (typeof task.model.thinkingLevel !== 'string' || !THINKING_LEVELS.has(task.model.thinkingLevel)))) {
+      throw invalidValidatedPlan('plan.tasks[].model');
+    }
+    if (typeof task.assignment !== 'string' || task.assignment.length === 0) {
+      throw invalidValidatedPlan('plan.tasks[].assignment');
+    }
+    if (task.for !== undefined && (typeof task.for !== 'string' || task.for.length === 0)) {
+      throw invalidValidatedPlan('plan.tasks[].for');
+    }
+    if (!isPlainObject(task.labels) || Object.values(task.labels).some(label => typeof label !== 'string')) {
+      throw invalidValidatedPlan('plan.tasks[].labels');
+    }
+    if (!Array.isArray(task.needs) || task.needs.some(need => !isSafePlanKey(need))) {
+      throw invalidValidatedPlan('plan.tasks[].needs');
+    }
+    if (!isPlainObject(task.inputs)) throw invalidValidatedPlan('plan.tasks[].inputs');
+    if (!isPlainObject(task.requires)) throw invalidValidatedPlan('plan.tasks[].requires');
+  }
+  const order = validated.order;
+  if (!Array.isArray(order) || order.length !== tasks.length || new Set(order).size !== order.length
+      || order.some(key => !seen.has(key))) {
+    throw invalidValidatedPlan('order');
+  }
+  return tasks;
+}
+
+function declarationDigest(validated, tasks) {
+  return digestOf({
+    version: validated.version,
+    board: validated.board,
+    channel: validated.channel,
+    idempotencyKey: validated.idempotencyKey,
+    tasks: declarationDigestPayload(tasks),
+  });
+}
+
+function declarationDigestPayload(tasks) {
+  return tasks.map(t => ({
+    key: t.key,
+    blueprint: t.blueprint,
+    catalogRevision: t.catalogRevision,
+    blueprintRevision: t.blueprintRevision,
+    model: t.model,
+    assignment: t.assignment,
+    ...(t.for !== undefined ? { for: t.for } : {}),
+    labels: t.labels,
+    needs: t.needs,
+    inputs: t.inputs,
+    requires: t.requires,
+  }));
+}
+
+/**
+ * The declaration hash `filePlan` has recorded since the local plan runtime shipped (#95), extracted byte for byte.
+ *
+ * It is deliberately *not* domain-separated and carries no version wrapper of its own: a receipt written by the
+ * pre-extraction code and a receipt computed now have to compare equal, or a legacy ledger's idempotent replay would
+ * turn into a payload mismatch. The object below is therefore the exact expression that used to sit inside `filePlan` -
+ * version, board, channel, idempotency key and the steps (including each `labels`/`needs`/`inputs`/`requires`) - with
+ * no pins, no parent session, no origin turn, no identity and no resolved execution. `planFilingDigest` binds those.
+ */
+export function planDeclarationDigest(validated) {
+  return declarationDigest(validated, validatedPlanTasks(validated));
+}
+
+// The `#98` pins the validator resolved, checked against their steps. The legacy declaration hash already carries each
+// step's catalog and blueprint revision and its whole model object (profile, model name, thinking level), so those
+// overlap on purpose. What it has never covered is the rest of a pin: the `manolo.assignment@1` block, and the sealed
+// snapshot/profile/repository resolution below. Canonicalising the whole pins object means a field added to a pin changes
+// the digest rather than slipping past it.
+function planPinBinding(validated, tasks) {
+  const pins = validated.pins;
+  if (!isPlainObject(pins)) throw invalidValidatedPlan('pins');
+  const taskByKey = new Map(tasks.map(task => [task.key, task]));
+  const keys = Object.keys(pins);
+  if (keys.length !== taskByKey.size) throw invalidValidatedPlan('pins');
+  for (const key of keys) {
+    const task = taskByKey.get(key);
+    if (task === undefined) throw invalidValidatedPlan(`pins.${key}`);
+    const pin = pins[key];
+    if (!isPlainObject(pin)) throw invalidValidatedPlan(`pins.${key}`);
+    if (pin.blueprint !== task.blueprint) throw invalidValidatedPlan(`pins.${key}.blueprint`);
+    if (pin.catalogRevision !== task.catalogRevision) throw invalidValidatedPlan(`pins.${key}.catalogRevision`);
+    if (pin.revision !== task.blueprintRevision) throw invalidValidatedPlan(`pins.${key}.revision`);
+    const model = pin.model;
+    if (!isPlainObject(model) || typeof model.profile !== 'string' || model.profile.length === 0) {
+      throw invalidValidatedPlan(`pins.${key}.model.profile`);
+    }
+    // The validator hands the same frozen model object to the step and to the pin; an approval that bound one and not the
+    // other would let a profile or thinking level move under an unchanged declaration hash.
+    if (digestOf(model) !== digestOf(task.model)) throw invalidValidatedPlan(`pins.${key}.model`);
+    if (model.thinkingLevel !== undefined && (typeof model.thinkingLevel !== 'string' || !THINKING_LEVELS.has(model.thinkingLevel))) {
+      throw invalidValidatedPlan(`pins.${key}.model.thinkingLevel`);
+    }
+    if (pin.assignmentBlock !== undefined) {
+      if (!isPlainObject(pin.assignmentBlock)) throw invalidValidatedPlan(`pins.${key}.assignmentBlock`);
+      if (typeof pin.digest !== 'string' || !SHA256_PATTERN.test(pin.digest) || pin.digest !== digestOf(pin.assignmentBlock)) {
+        throw invalidValidatedPlan(`pins.${key}.digest`);
+      }
+    } else if (pin.digest !== undefined) {
+      throw invalidValidatedPlan(`pins.${key}.digest`);
+    }
+  }
+  return pins;
+}
+
+// The assignment block is the part of a pin the legacy hash never covered, so sha256(digest-of-block) is not enough: a
+// caller that recomputes the digest over a moved agent, actor or assignment would pass. Each identity in it must still be
+// the one the plan resolved, and the assignment must still name the pinned Blueprint revision.
+const assignmentBlockProblem = (step, pin, pinAgent) => {
+  const block = pin.assignmentBlock;
+  if (block === undefined) return null;
+  if (block.version !== PLAN_ASSIGNMENT_SCHEMA_VERSION) return 'version';
+  if (typeof block.agent !== 'string' || block.agent !== pinAgent) return 'agent';
+  if (block.actor !== step.for) return 'actor';
+  if (!isPlainObject(block.assignment)) return 'assignment';
+  if (block.assignment.blueprint !== step.blueprint) return 'assignment.blueprint';
+  if (block.assignment.catalogRevision !== step.catalogRevision) return 'assignment.catalogRevision';
+  if (block.assignment.revision !== pin.revision) return 'assignment.revision';
+  if (!isPlainObject(block.model) || digestOf(block.model) !== digestOf(pin.model)) return 'model';
+  return null;
+};
+
+// The execution resolvers `filePlan` already used, moved here so the proposed digest hashes the exact sealed snapshot,
+// profile snapshot, expected repository and finish policy the ledger would store, rather than a caller's claim about
+// them. They stay pure: no store, no clock, no network.
+function planProfileSnapshot(recipe, pin, catalog) {
+  const rawProfile = typeof recipe?.profile === 'object' && recipe.profile !== null
+    ? recipe.profile
+    : typeof recipe?.profile === 'string'
+      ? mapLookup(catalog?.profiles, recipe.profile)
+      : mapLookup(catalog?.profiles, pin?.model?.profile);
+  const id = pin?.model?.profile ?? rawProfile?.id;
+  const model = pin?.model?.model ?? rawProfile?.model;
+  if (typeof id !== 'string' || typeof model !== 'string') return undefined;
+  const description = typeof rawProfile?.description === 'string' ? rawProfile.description : '';
+  const provider = typeof rawProfile?.provider === 'string' ? rawProfile.provider : undefined;
+  const thinkingLevel = pin?.model?.thinkingLevel ?? (typeof rawProfile?.thinkingLevel === 'string' ? rawProfile.thinkingLevel : undefined);
+  return {
+    id,
+    description,
+    model,
+    ...(provider && { provider }),
+    ...(thinkingLevel && { thinkingLevel }),
+  };
+}
+
+function planBlueprintSnapshotFor(step, recipe, pin, profileSnapshot, options) {
+  const provided = mapLookup(options?.blueprintSnapshots, step.blueprint);
+  if (provided !== undefined && provided !== null) {
+    try {
+      const candidate = {
+        ...provided,
+        ...(profileSnapshot && { profile: profileSnapshot }),
+        ...(pin.catalogRevision && { catalogRevision: pin.catalogRevision }),
+      };
+      return verifyBlueprintSnapshot(sealBlueprintSnapshot(candidate));
+    } catch (err) {
+      throw new Error(err?.message || `Blueprint "${step.blueprint}" has an invalid pinned snapshot.`);
+    }
+  }
+  if (!recipe || typeof recipe !== 'object') {
+    throw new Error(`Unknown Blueprint "${step.blueprint}" in plan catalog.`);
+  }
+  const hasRepoObj = recipe.repository && typeof recipe.repository === 'object';
+  const repositoryConfig = recipe.repositoryConfig ?? (hasRepoObj
+    ? {
+        name: typeof recipe.repository.name === 'string' ? recipe.repository.name : step.blueprint,
+        remote: recipe.repository.remote ?? recipe.repository.repository,
+        base: recipe.repository.base,
+        ...(recipe.repository.handoff !== undefined && { handoff: recipe.repository.handoff }),
+      }
+    : undefined);
+  const normalizedBlueprint = {
+    id: step.blueprint,
+    role: recipe.role ?? 'task',
+    revision: typeof recipe.revision === 'string' && SHA256_PATTERN.test(recipe.revision)
+      ? recipe.revision
+      : digestOf({
+          id: step.blueprint,
+          description: recipe.description,
+          instructions: recipe.instructions,
+          tools: recipe.tools,
+          profile: recipe.profile,
+          repositoryConfig,
+          files: recipe.files,
+        }),
+    description: typeof recipe.description === 'string' ? recipe.description : step.blueprint,
+    instructions: recipe.instructions,
+    tools: recipe.tools === undefined ? null : recipe.tools,
+    ...(profileSnapshot ? { profile: profileSnapshot } : (typeof recipe.profile === 'object' && recipe.profile !== null ? { profile: recipe.profile } : {})),
+    ...(repositoryConfig !== undefined && { repositoryConfig }),
+    files: recipe.files === undefined ? [] : recipe.files,
+    ...(recipe.legacy !== undefined && { legacy: recipe.legacy }),
+    ...(recipe.orchestrator !== undefined && { orchestrator: recipe.orchestrator }),
+    ...(recipe.memoryNamespace !== undefined && { memoryNamespace: recipe.memoryNamespace }),
+    ...(recipe.globalContext !== undefined && { globalContext: recipe.globalContext }),
+  };
+  const base = buildBlueprintSnapshot(
+    normalizedBlueprint,
+    ...(normalizedBlueprint.globalContext === true
+      ? [{ globalContextRevision: options?.globalContextRevision ?? null }]
+      : []),
+  );
+  const sealed = sealBlueprintSnapshot({
+    ...base,
+    ...(profileSnapshot && { profile: profileSnapshot }),
+    ...(pin.catalogRevision && { catalogRevision: pin.catalogRevision }),
+  });
+  return verifyBlueprintSnapshot(sealed);
+}
+
+function planExpectedRepository(step, stepByKey, catalog) {
+  if (typeof step.inputs?.reviewOf !== 'string') return null;
+  const sourceKey = step.inputs.reviewOf.replace(/\.handoff$/, '');
+  const sourceStep = stepByKey.get(sourceKey);
+  const reviewRecipe = mapLookup(catalog?.blueprints, step.blueprint);
+  const sourceRecipe = sourceStep ? mapLookup(catalog?.blueprints, sourceStep.blueprint) : undefined;
+  const repo = reviewRecipe?.repositoryConfig ?? reviewRecipe?.repository ?? sourceRecipe?.repositoryConfig ?? sourceRecipe?.repository;
+  if (repo === undefined || repo === null) return null;
+  return JSON.stringify(repo);
+}
+
+/**
+ * Validates a raw declaration against trusted filing options and resolves the identities the ledger would record. This is
+ * stage one of the shared preparation: `filePlan` uses it where it used to call `validatePlanDeclaration`, and
+ * `planFilingDigest` uses it rather than trusting a prevalidated object. It performs no store, network or clock work.
+ */
+export function preparePlanFiling(declaration, options = {}) {
+  const validated = validatePlanDeclaration(declaration, options);
+  if (!validated.ok) return validated;
+  const pinAgent = declaration.agent ?? options.agent ?? options.access?.principal;
+  const filingAgent = options.agent ?? declaration.agent ?? options.access?.principal;
+  const owner = options.owner ?? options.access?.principal ?? declaration.agent;
+  return freeze({
+    ok: true,
+    validated,
+    pinAgent: pinAgent ?? null,
+    filingAgent: filingAgent ?? null,
+    owner: owner ?? null,
+    finishRequired: options.finishRequired === false ? 0 : 1,
+  });
+}
+
+/**
+ * Stage two: resolves the exact execution each step would be filed with - the sealed Blueprint snapshot, the model profile
+ * snapshot, the expected review repository and the immutable pins - from a prepared filing. `filePlan` calls this inside
+ * its transaction after the idempotency receipt check, so a replay still answers without resolving anything; the proposed
+ * digest calls it before hashing. A refusal carries the same status and code the filing path already threw.
+ */
+export function resolvePlanFilingExecution(prepared, options = {}) {
+  if (!isPlainObject(prepared) || prepared.ok !== true || !isPlainObject(prepared.validated)) {
+    return refuse('invalid_prepared_plan');
+  }
+  let validated;
+  let tasks;
+  let pins;
+  try {
+    validated = prepared.validated;
+    tasks = validatedPlanTasks(validated);
+    pins = planPinBinding(validated, tasks);
+  } catch {
+    return refuse('inconsistent_validated_plan');
+  }
+  const stepByKey = new Map(tasks.map(step => [step.key, step]));
+  const steps = [];
+  for (const [index, step] of tasks.entries()) {
+    const pin = pins[step.key];
+    const blockProblem = assignmentBlockProblem(step, pin, prepared.pinAgent);
+    if (blockProblem !== null) {
+      return refuse('inconsistent_assignment_block', { key: step.key, field: blockProblem });
+    }
+    let profileSnapshot;
+    let blueprintSnapshot;
+    let expectedRepository;
+    try {
+      const recipe = mapLookup(options.catalog?.blueprints, step.blueprint);
+      profileSnapshot = planProfileSnapshot(recipe, pin, options.catalog);
+      blueprintSnapshot = planBlueprintSnapshotFor(step, recipe, pin, profileSnapshot, options);
+      expectedRepository = planExpectedRepository(step, stepByKey, options.catalog);
+    } catch (err) {
+      return refuse('invalid_blueprint', {
+        statusCode: 400,
+        key: step.key,
+        message: err?.message || `Blueprint "${step.blueprint}" cannot produce a valid pinned snapshot.`,
+      });
+    }
+    steps.push({
+      index, key: step.key, step, pin, profileSnapshot, blueprintSnapshot, expectedRepository,
+    });
+  }
+  // Deliberately shallow: `freeze` deep-clones nested values into plain objects, which would turn a caller's Date or Map
+  // inside a supplied snapshot into `{}` before the proposed digest could refuse it as lossy. The snapshot objects are
+  // already sealed and verified, and every consumer only reads them.
+  return Object.freeze({ ok: true, steps: Object.freeze(steps) });
+}
+
+const FILING_SCOPE_CHARS = 512;
+const FILING_TEXT_CHARS = 128;
+const FILING_CONTROL = /[\u0000-\u001f\u007f]/;
+
+function filingText(value, max) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > max || !value.isWellFormed()
+      || STORABLE_UNSAFE.test(value) || FILING_CONTROL.test(value)) {
+    return null;
+  }
+  return value;
+}
+
+// The filing bindings the proposed approval is about, checked against the exact options the worker would file with: the
+// same owner, agent, Conversation session and origin turn, not a caller's copy of them (the finish policy is derived by
+// the preparation and bound in the payload). A defaulted or conflicting identity refuses rather than hashing a value the
+// ledger would not record.
+function filingBindings({ prepared, options, scope, parentSessionId, originTurnId, owner, agent, offerId }) {
+  if (options.parentExecution !== undefined && options.parentExecution !== null) {
+    return refuse('plan_parent_not_root', { statusCode: 409 });
+  }
+  const scopeText = filingText(scope, FILING_SCOPE_CHARS);
+  if (scopeText === null) return refuse('invalid_filing_binding', { field: 'scope' });
+  const sessionText = filingText(parentSessionId, FILING_TEXT_CHARS);
+  if (sessionText === null) return refuse('invalid_filing_binding', { field: 'parentSessionId' });
+  // A plan is filed from a Conversation, and the proposed path has to name the same one the worker would pass.
+  if (options.parentSessionId === undefined || options.parentSessionId === null
+      || String(options.parentSessionId) !== sessionText) {
+    return refuse('invalid_filing_binding', { field: 'parentSessionId' });
+  }
+  const turnText = filingText(originTurnId, FILING_TEXT_CHARS);
+  if (turnText === null || options.originTurnId !== turnText) {
+    return refuse('invalid_filing_binding', { field: 'originTurnId' });
+  }
+  const ownerText = filingText(owner, FILING_TEXT_CHARS);
+  if (ownerText === null) return refuse('invalid_filing_binding', { field: 'owner' });
+  const agentText = filingText(agent, FILING_TEXT_CHARS);
+  if (agentText === null) return refuse('invalid_filing_binding', { field: 'agent' });
+  const offerText = filingText(offerId, FILING_TEXT_CHARS);
+  if (offerText === null) return refuse('invalid_filing_binding', { field: 'offerId' });
+  if (options.globalContextRevision !== undefined && options.globalContextRevision !== null
+      && (typeof options.globalContextRevision !== 'string' || !SHA256_PATTERN.test(options.globalContextRevision))) {
+    return refuse('invalid_filing_binding', { field: 'globalContextRevision' });
+  }
+  if (prepared.owner === null || ownerText !== prepared.owner) {
+    return refuse('filing_identity_mismatch', { field: 'owner' });
+  }
+  if (prepared.filingAgent === null || prepared.pinAgent === null
+      || agentText !== prepared.filingAgent || agentText !== prepared.pinAgent) {
+    return refuse('filing_identity_mismatch', { field: 'agent' });
+  }
+  return freeze({
+    ok: true, scope: scopeText, parentSessionId: sessionText, originTurnId: turnText,
+    owner: ownerText, agent: agentText, offerId: offerText,
+  });
+}
+
+// A strict encoder for the proposed path only. The shared `canonical`/`digestOf` are the legacy receipt's bytes and stay
+// untouched; here an explicit `undefined`, a hole, a symbol, a function, a bigint, `NaN`, `Infinity`, `-0`, a non-plain
+// object or a malformed string refuses instead of collapsing to a canonical value another input also produces.
+function losslessCanonical(value, path) {
+  if (value === null) return 'null';
+  if (typeof value === 'string') {
+    if (!value.isWellFormed()) throw new Error(path);
+    return JSON.stringify(value);
+  }
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || Object.is(value, -0)) throw new Error(path);
+    return JSON.stringify(value);
+  }
+  if (typeof value !== 'object') throw new Error(path);
+  if (Object.getOwnPropertySymbols(value).length > 0) throw new Error(path);
+  if (Array.isArray(value)) {
+    if (Object.keys(value).length !== value.length) throw new Error(path);
+    const items = [];
+    for (let index = 0; index < value.length; index += 1) {
+      if (!Object.hasOwn(value, index)) throw new Error(`${path}[${index}]`);
+      items.push(losslessCanonical(value[index], `${path}[${index}]`));
+    }
+    return `[${items.join(',')}]`;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) throw new Error(path);
+  const keys = Object.keys(value);
+  for (const key of keys) {
+    if (value[key] === undefined) throw new Error(`${path}.${key}`);
+  }
+  keys.sort();
+  return `{${keys.map(key => `${JSON.stringify(key)}:${losslessCanonical(value[key], `${path}.${key}`)}`).join(',')}}`;
+}
+
+function losslessDigestOf(value) {
+  return createHash('sha256').update(losslessCanonical(value, '$'), 'utf8').digest('hex');
+}
+
+/**
+ * The pure digest a future exact private approval for `plan.file` would be minted over (#95 preparation). It takes the
+ * raw declaration and the worker's trusted filing options, re-validates the declaration itself, and resolves the exact
+ * execution the ledger would store - it does not accept a prevalidated object or a caller's claim about a snapshot.
+ *
+ * It is domain-separated (`manolo.plan.filing`), versioned and carries the `plan.file` action, and binds:
+ *
+ * - the legacy `planDeclarationDigest` bytes, so an approval cannot move to another declaration;
+ * - the exact owner, agent, Conversation session, origin turn, trusted scope and immutable offer/question id the worker
+ *   would file with, refusing when the supplied values disagree with those options;
+ * - the resolved execution for every step: the sealed Blueprint snapshot *and* its revision, the catalog pin's revision
+ *   and catalog revision (two different algorithms, both bound), the `manolo.assignment@1` block, the model profile
+ *   snapshot, and the expected review repository;
+ * - the finish policy and the active global context revision the steps were resolved against.
+ *
+ * A malformed declaration, an inconsistent identity or assignment block, a torn pin, an unresolvable Blueprint, or a
+ * canonical value that would be lossy returns a refusal; no digest is produced. Nothing here reads or writes a store,
+ * mints a token, consults access or consent, or proves any boolean the caller holds - and no route, tool or caller uses
+ * it. It is preparation for an approval contract that does not exist yet, not an approval.
+ */
+export function planFilingDigest({
+  declaration,
+  options = {},
+  scope,
+  parentSessionId,
+  originTurnId,
+  owner,
+  agent,
+  offerId,
+} = {}) {
+  if (!isPlainObject(options)) return refuse('invalid_filing_options');
+  const prepared = preparePlanFiling(declaration, options);
+  if (!prepared.ok) return prepared;
+  const bindings = filingBindings({
+    prepared, options, scope, parentSessionId, originTurnId, owner, agent, offerId,
+  });
+  if (!bindings.ok) return bindings;
+  const resolved = resolvePlanFilingExecution(prepared, options);
+  if (!resolved.ok) return resolved;
+  let declarationHash;
+  try {
+    declarationHash = planDeclarationDigest(prepared.validated);
+  } catch {
+    return refuse('inconsistent_validated_plan');
+  }
+  const payload = {
+    domain: PLAN_FILING_DIGEST_DOMAIN,
+    version: PLAN_FILING_DIGEST_VERSION,
+    action: PLAN_FILING_ACTION,
+    declaration: declarationHash,
+    scope: bindings.scope,
+    parentSessionId: bindings.parentSessionId,
+    originTurnId: bindings.originTurnId,
+    owner: bindings.owner,
+    agent: bindings.agent,
+    offerId: bindings.offerId,
+    finishRequired: prepared.finishRequired,
+    globalContextRevision: options.globalContextRevision ?? null,
+    order: prepared.validated.order,
+    steps: resolved.steps.map(({ index, key, step, pin, profileSnapshot, blueprintSnapshot, expectedRepository }) => ({
+      index,
+      key,
+      for: step.for ?? null,
+      catalogRevision: pin.catalogRevision,
+      pinRevision: pin.revision,
+      snapshotRevision: blueprintSnapshot.revision,
+      pin: {
+        assignmentBlock: pin.assignmentBlock ?? null,
+        digest: pin.digest ?? null,
+        model: pin.model,
+      },
+      profile: profileSnapshot ?? null,
+      snapshot: blueprintSnapshot,
+      expectedRepository: expectedRepository ?? null,
+    })),
+  };
+  try {
+    return freeze({ ok: true, digest: losslessDigestOf(payload), declarationDigest: declarationHash });
+  } catch (err) {
+    return refuse('lossy_filing_value', { field: typeof err?.message === 'string' ? err.message : 'value' });
+  }
 }
 
 function formatAssignmentBlock(assignmentBlock) {
