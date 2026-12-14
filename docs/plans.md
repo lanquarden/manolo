@@ -53,6 +53,25 @@ A Manolo plan declaration has the shape:
 - Replaying the same `idempotencyKey` with an **identical** `payloadDigest` after a lost acknowledgement replays cleanly to the same Board batch without creating duplicate tasks;
 - Reusing the same `idempotencyKey` with a **changed** payload fails closed with `idempotency_payload_mismatch` (`409`) locally and `409 duplicate_id` on `@vercel/board`.
 
+## Plan filing is root-only
+
+`filePlan` files a plan from a Conversation, never from a Task. Both refusals happen inside the filing transaction, before
+the idempotency read and before any write, so a refused filing stores no plan, step or Task row and spends no
+`(scope, idempotencyKey)`:
+
+- a supplied `parentExecution` is refused with `409 plan_parent_not_root` — `filePlan` verifies no execution fence, so it
+  accepts no parent execution to trust;
+- a `parentSessionId` that names a session bound to a Task row — running, stale or settled — is refused with the same code.
+  That is the `create` parent fence and the fan-out cap this path would otherwise bypass; a Task's own Pi session is not a
+  Conversation.
+
+A Conversation's session is still recorded on every step as its `parent_session_id`, and an identical replay from that
+same parent answers the same receipt. A replay from another parent — a different Conversation, or none — is refused with
+`409 idempotency_parent_mismatch` rather than answered with a plan it did not file, and the refusal names only the key the
+caller already supplied. [`test/plan-runtime.test.mjs`](../test/plan-runtime.test.mjs) exercises the real store: refused
+filings leave 0 plan, step and Task rows, the normal retry then files and replays from the Conversation, and a settled
+Task's session stays refused.
+
 ## Deterministic runtime gates (zero model turns)
 
 Three pure evaluators advance plan edges and enforce immutable bindings without invoking a supervisory or orchestrator model:

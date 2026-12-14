@@ -975,6 +975,10 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
   const planById = db.prepare('SELECT * FROM task_plans WHERE plan_id=?');
   const planByScope = db.prepare('SELECT * FROM task_plans WHERE plan_id=? AND scope=?');
   const planByIdempotency = db.prepare('SELECT * FROM task_plans WHERE scope=? AND idempotency_key=?');
+  // The lineage a filed plan recorded: the parent session every step's Task row names. It is read only on replay, to answer
+  // the receipt to the parent that filed it and refuse another one.
+  const planParentSessions = db.prepare(`SELECT DISTINCT t.parent_session_id AS session
+    FROM task_plan_steps s JOIN task_ledger t ON t.id = s.task_id WHERE s.plan_id=?`);
   const stepsByPlan = db.prepare(`SELECT s.*, t.status AS task_status, t.blueprint_snapshot AS task_blueprint_snapshot,
       t.handoff_evidence AS task_handoff_evidence, t.review_snapshot AS task_review_snapshot,
       t.review_verdict AS task_review_verdict, t.resume_item_id AS task_resume_item_id,
@@ -4649,7 +4653,8 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
 
     // File a declarative plan atomically (#95): validates via `validatePlanDeclaration` and #98 pins before writing
     // anything, enforces idempotency per `(scope, idempotencyKey)`, creates root steps `queued` and dependent steps
-    // `waiting` with structured `gate_state: 'waiting_dependencies'`.
+    // `waiting` with structured `gate_state: 'waiting_dependencies'`. A plan is root-only: it is filed by a Conversation,
+    // and a supplied parent execution or a session bound to a Task is refused before any write.
     filePlan(scope, declaration, options = {}) {
       if (typeof scope !== 'string' || scope.length === 0) {
         throw bad(400, 'A scope is required to file a plan');
@@ -4692,6 +4697,23 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       });
 
       return transaction(() => {
+        // A plan is filed by a Conversation, never by a Task (#95): its steps are root Tasks, so a parent execution would be a
+        // fence this call does not verify and a Task session would make every step a child of that Task - bypassing the
+        // `create` execution fence and the fan-out cap. Both refusals are inside the immediate transaction and before the
+        // idempotency read and every write, so nothing is stored, no operation key is spent, and a Task row cannot appear or
+        // settle between the check and the insert. The Task-session refusal matches any row the store holds for that session,
+        // including a stale or settled one: a finished Task is still not a Conversation.
+        if (options.parentExecution !== undefined && options.parentExecution !== null) {
+          throw Object.assign(bad(409, 'A plan can only be filed from a Conversation, never from a parent Task execution'), {
+            code: 'plan_parent_not_root',
+          });
+        }
+        if (parentSession !== undefined && taskBySession.get(parentSession)) {
+          throw Object.assign(bad(409, 'A session that belongs to a Task cannot file a plan'), {
+            code: 'plan_parent_not_root',
+          });
+        }
+
         const existing = planByIdempotency.get(scope, validated.idempotencyKey);
         if (existing) {
           if (existing.declaration_hash !== declarationHash) {
@@ -4704,6 +4726,16 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
                 expectedDigest: existing.declaration_hash,
                 observedDigest: declarationHash,
               },
+            );
+          }
+          // The receipt belongs to the parent that filed it. A replay from another parent - another Conversation, or no
+          // parent at all - is refused instead of being handed a plan it did not file; the refusal names the key the caller
+          // already supplied and never the existing plan.
+          if (!planParentSessions.all(existing.plan_id)
+            .every(entry => (entry.session ?? null) === (parentSession ?? null))) {
+            throw Object.assign(
+              bad(409, `Plan idempotency key "${validated.idempotencyKey}" already exists for a different parent`),
+              { code: 'idempotency_parent_mismatch', idempotencyKey: validated.idempotencyKey },
             );
           }
           const replayed = readPlanView(scope, existing.plan_id);
