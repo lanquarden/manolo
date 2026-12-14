@@ -19,8 +19,8 @@ import { createTaskLoop } from '../src/task-loop.mjs';
 // Recovery is driven through the real loop passes (`repairNotices`, `promoteWaits`, `reconcilePlans`,
 // `pumpConversationOutcomes`) in the order `src/task-loop.mjs` uses, and through the real ledger writes a pod would make
 // (claim, admission, answer, finish, settle). The executor boundary is not faked: this test holds no Pi, so the claim and
-// admission steps are named explicitly rather than hidden behind a `dispatch` that would invent a submission. No outcome
-// counter is kept here; every assertion is a row or a receipt the ledger wrote.
+// admission steps are named explicitly. Record delivery attempts separately from receipts so that a duplicate send
+// cannot hide behind an idempotent write.
 
 const SCOPE = 'scope';
 const OWNER = 'owner';
@@ -181,17 +181,20 @@ async function seed(t) {
 // The passes `src/task-loop.mjs` runs at start, in its order, over a reopened ledger. The executor-facing passes
 // (`reAbort`, `reattach`, `claimNew`) are not run: this test holds no Pi, so it claims and admits explicitly below instead of
 // letting a fake dispatch invent a submission.
-function recoveredLoop(h) {
+function recoveredLoop(h, attempts = []) {
   return createTaskLoop({
     store: h.store,
     tasks: {},
     intervalMs: 0,
     now: () => h.clock.now,
-    conversationOutcome: async event => ({
-      eventId: event.eventId,
-      conversationId: event.conversationId,
-      submissionId: `conversation-${event.seq}`,
-    }),
+    conversationOutcome: async event => {
+      attempts.push(event.seq);
+      return {
+        eventId: event.eventId,
+        conversationId: event.conversationId,
+        submissionId: `conversation-${event.seq}`,
+      };
+    },
   });
 }
 
@@ -231,7 +234,8 @@ test('a restart over a legacy family, a pending answer, an undelivered outcome a
   assert.ok(!h.store.pendingNotices(SCOPE).some(note => note.seq === childOutcomeSeq));
   assert.ok(!h.store.dueConversationOutcomes(h.clock.now).some(outcome => outcome.taskId === f.childFinished));
 
-  const loop = recoveredLoop(h);
+  const attempts = [];
+  const loop = recoveredLoop(h, attempts);
 
   // Startup's notice repair reads the turn authority; this ledger has no turn store, so it repairs nothing and asks Pi
   // nothing (`tasks` is empty and no admission lookup is reached).
@@ -386,6 +390,8 @@ test('a restart over a legacy family, a pending answer, an undelivered outcome a
   }, before);
   assert.deepEqual(h.store.pendingNotices(SCOPE), []);
   assert.deepEqual(h.store.dueConversationOutcomes(h.clock.now), []);
+  assert.deepEqual(await recoveredLoop(h, attempts).pumpConversationOutcomes(), []);
+  assert.deepEqual(attempts, [rootOutcomeSeq, buildOutcomeSeq, checkOutcomeSeq]);
   assert.deepEqual(h.store.dueIntents(h.clock.now), []);
   assert.deepEqual(h.store.dueAbort(h.clock.now), []);
   assert.equal(h.store.db.prepare('SELECT count(*) AS n FROM task_notice_claims').get().n, 0, 'the delivered notice left no claim behind');
