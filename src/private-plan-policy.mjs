@@ -1,5 +1,5 @@
 import { isBrowserOwner } from './principal.mjs';
-import { BLUEPRINT_ID } from './work-blueprints.mjs';
+import { BLUEPRINT_ID, TASK_CATALOG_LIMIT } from './work-blueprints.mjs';
 import { MAX_PLAN_TASKS } from './plan-declaration.mjs';
 
 // Host-only adapter. `current(key)` reads the Pi turn, local grant and active execution inputs for that
@@ -21,6 +21,43 @@ const exactFields = (value, allowed) => isPlain(value)
 const validId = value => typeof value === 'number'
   ? Number.isSafeInteger(value) && value > 0
   : typeof value === 'string' && value.trim().length > 0 && !/[\u0000-\u001f\u007f]/.test(value);
+
+function validGrant(grant) {
+  if (!exactFields(grant, GRANT_FIELDS) || !isBrowserOwner(grant.owner)
+      || typeof grant.agent !== 'string' || !WORKER_ID.test(grant.agent)
+      || typeof grant.planAgent !== 'string' || !BOARD_PRINCIPAL.test(grant.planAgent)
+      || grant.board !== BOARD || grant.canPost !== true || grant.canLabel !== true
+      || !Number.isSafeInteger(grant.maxTasks) || grant.maxTasks < 1 || grant.maxTasks > MAX_PLAN_TASKS
+      || !Array.isArray(grant.allowedBlueprints) || grant.allowedBlueprints.length === 0
+      || grant.allowedBlueprints.length > TASK_CATALOG_LIMIT) return false;
+  const seen = new Set();
+  for (const id of grant.allowedBlueprints) {
+    if (typeof id !== 'string' || !BLUEPRINT_ID.test(id) || seen.has(id)) return false;
+    seen.add(id);
+  }
+  return true;
+}
+
+// Read the worker's opt-in MANOLO_PRIVATE_PLAN_GRANT environment value. Invalid input fails closed
+// without echoing any raw grant data; the returned grant is immutable.
+export function readPrivatePlanGrant(raw, { owners, agent } = {}) {
+  if (raw === undefined || raw === '') return undefined;
+  if (typeof raw !== 'string') fail('MANOLO_PRIVATE_PLAN_GRANT must be JSON text');
+  if (Buffer.byteLength(raw, 'utf8') > 4096) fail('MANOLO_PRIVATE_PLAN_GRANT is too large');
+  if (!(owners instanceof Set)) fail('private plan grant owners must be a Set');
+  if (typeof agent !== 'string' || !WORKER_ID.test(agent)) fail('private plan grant worker agent is invalid');
+  let grant;
+  try { grant = JSON.parse(raw); } catch { fail('MANOLO_PRIVATE_PLAN_GRANT is not valid JSON'); }
+  if (!validGrant(grant) || !owners.has(grant.owner) || grant.agent !== agent) {
+    fail('MANOLO_PRIVATE_PLAN_GRANT is not a valid private plan grant for this worker');
+  }
+  // The validated shape is flat: one object and one array of strings. JSON.parse drops duplicate
+  // members, but each still contributes a colon outside a JSON string (even for escaped key names).
+  const separators = raw.replace(/"(?:[^"\\]|\\.)*"/g, '').match(/:/g);
+  if (separators?.length !== GRANT_FIELDS.length) fail('MANOLO_PRIVATE_PLAN_GRANT repeats a member name');
+  Object.freeze(grant.allowedBlueprints);
+  return Object.freeze(grant);
+}
 
 export function createPrivatePlanPolicy({ owner, agent, planAgent, admission, turnStore, current } = {}) {
   if (!isBrowserOwner(owner) || typeof agent !== 'string' || !WORKER_ID.test(agent)
@@ -53,14 +90,8 @@ export function createPrivatePlanPolicy({ owner, agent, planAgent, admission, tu
         && (typeof globalContextRevision !== 'string' || !SHA256.test(globalContextRevision))) {
       fail('globalContextRevision must be sha256 or null');
     }
-    if (!exactFields(grant, GRANT_FIELDS) || grant.owner !== owner || grant.agent !== agent
-        || grant.planAgent !== planAgent || grant.board !== BOARD || grant.canPost !== true
-        || grant.canLabel !== true || !Number.isSafeInteger(grant.maxTasks)
-        || grant.maxTasks < 1 || grant.maxTasks > MAX_PLAN_TASKS
-        || !Array.isArray(grant.allowedBlueprints) || grant.allowedBlueprints.length === 0
-        || grant.allowedBlueprints.some(id => typeof id !== 'string' || !BLUEPRINT_ID.test(id))) {
-      fail('plan grant is invalid or revoked');
-    }
+    if (!validGrant(grant) || grant.owner !== owner || grant.agent !== agent
+        || grant.planAgent !== planAgent) fail('plan grant is invalid or revoked');
     if (!isObject(catalog) || !(catalog.blueprints instanceof Map || isPlain(catalog.blueprints))) {
       fail('catalog blueprints are required');
     }
