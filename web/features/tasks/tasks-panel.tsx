@@ -123,7 +123,7 @@ type CancelAttempt = { taskId: string; attempt: number };
 export type TaskSurfaceMode = "tasks" | "activity";
 
 export function TasksPanel({
-  mode = "tasks", taskRequest, visible = true, events, onTaskShown,
+  mode = "tasks", taskRequest, visible = true, events, onTaskShown, onOpenBlueprint,
 }: {
   /** Which view of this surface the rail is on. Switching it keeps the list, the pages, the filters and the selected
    * detail: the shell moves one panel between two tabs, and only the Activity feed's presentation differs. */
@@ -138,6 +138,7 @@ export function TasksPanel({
   /** The detail this pane shows, or `undefined` once it is back on the list: the shell keeps the address bar's direct link in
    * step with it. The selection stays this pane's - the report is a statement, not a controlled value. */
   onTaskShown?: (taskId: string | undefined) => void;
+  onOpenBlueprint?: (blueprintId: string, revision?: string) => void;
 } = {}) {
   const [active, setActive] = useState<TaskSummary[] | undefined>(undefined);
   const [history, setHistory] = useState<TaskSummary[] | undefined>(undefined);
@@ -1417,6 +1418,8 @@ export function TasksPanel({
                 void cancelTask();
               }}
               onNotice={setDetailStatus}
+              onOpenBlueprint={onOpenBlueprint}
+              onOpenTask={openTask}
               onReleaseHold={() => {
                 void releaseHoldTask();
               }}

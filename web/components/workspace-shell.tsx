@@ -9,6 +9,9 @@ import type { KeyboardEvent } from "react";
 import { Chat } from "@/components/chat";
 import { Button } from "@/components/ui/button";
 import { WorkspaceBrandMark } from "@/components/workspace-brand-mark";
+import {
+  BLUEPRINT_PARAM, capabilitiesLink, capabilitiesTarget, REVISION_PARAM, SECTION_PARAM,
+} from "@/app/capabilities-target";
 import { inboxKey, inboxLinkRequest, INBOX_LINK_EVENT } from "@/app/inbox-target";
 import { executionLinks, namesExecution } from "@/app/execution-link";
 import { isSessionId, sessionKey, sessionLink } from "@/app/session-target";
@@ -128,6 +131,7 @@ export function WorkspaceShell() {
   // a press from Chat moves it without rebuilding it. The panel's own row presses and its Back are reported back through
   // `taskShown`; this only decides what to ask for and keeps the address bar true to it.
   const [taskPanel, setTaskPanel] = useState<{ id?: string; nav: number }>({ nav: 0 });
+  const [capabilitiesRequest, setCapabilitiesRequest] = useState<{ blueprint?: string; revision?: string; nav: number }>({ nav: 0 });
   // The Task detail the panel is actually showing (its own row presses included) and the Task the shell has already answered
   // from a location. A location that names the Task already answered is not evidence the owner asked for it now - the same
   // rule the Inbox target follows - and a location that names nothing closes only a detail something was showing.
@@ -227,7 +231,7 @@ export function WorkspaceShell() {
           return;
         }
         // Back from the detail a press opened: the surface the owner left is theirs, once.
-        if (previous !== undefined) setView(previous);
+        if (previous !== undefined && capabilitiesTarget(search) === undefined) setView(previous);
         return;
       }
       // The same Task the panel already shows is not a new selection: the link only brings its tab forward.
@@ -340,6 +344,23 @@ export function WorkspaceShell() {
       window.removeEventListener("popstate", readAddress);
       window.removeEventListener(INBOX_LINK_EVENT, onLink);
     };
+  }, []);
+
+  useEffect(() => {
+    const readAddress = () => {
+      if (namesExecution(window.location.search)) return;
+      const target = capabilitiesTarget(window.location.search);
+      if (!target) {
+        setCapabilitiesRequest((current) => (current.blueprint === undefined && current.revision === undefined ? current : { nav: current.nav }));
+        return;
+      }
+      setRetained((current) => (current.capabilities ? current : { ...current, capabilities: true }));
+      setView("capabilities");
+      setCapabilitiesRequest((current) => ({ blueprint: target.blueprint, revision: target.revision, nav: current.nav + 1 }));
+    };
+    readAddress();
+    window.addEventListener("popstate", readAddress);
+    return () => window.removeEventListener("popstate", readAddress);
   }, []);
 
   useEffect(() => {
@@ -502,9 +523,29 @@ export function WorkspaceShell() {
     }
   }
 
+  function stripCapabilitiesParams(search: string): string {
+    const params = new URLSearchParams(search);
+    let changed = false;
+    for (const key of [SECTION_PARAM, BLUEPRINT_PARAM, REVISION_PARAM]) {
+      if (params.has(key)) {
+        params.delete(key);
+        changed = true;
+      }
+    }
+    if (!changed) return search;
+    const query = params.toString();
+    return query ? `?${query}` : "";
+  }
+
   function selectTab(next: View) {
     // Choosing a tab is the owner moving on: a Task link's previous surface is not waiting behind the next history event.
     taskReturnView.current = undefined;
+    if (next !== "capabilities" && capabilitiesTarget(window.location.search) !== undefined) {
+      const cleaned = stripCapabilitiesParams(window.location.search);
+      if (cleaned !== window.location.search) {
+        window.history.replaceState(window.history.state, "", `${window.location.pathname}${cleaned}${window.location.hash}`);
+      }
+    }
     // The desktop is a live stream: leaving its tab releases it, as the legacy page did, so it is never retained.
     if (next !== "browser") setRetained(current => (current[next] ? current : { ...current, [next]: true }));
     setView(next);
@@ -545,6 +586,22 @@ export function WorkspaceShell() {
     if (closing?.kind !== "work-session") return;
     shownSession.current = undefined;
     writeSessionLink(undefined, "replace");
+  }
+
+  function openCapabilities(blueprintId: string, revision?: string) {
+    const href = capabilitiesLink(blueprintId, revision);
+    if (!href) return;
+    shownTask.current = undefined;
+    handledTask.current = undefined;
+    shownSession.current = undefined;
+    handledSession.current = undefined;
+    taskReturnView.current = undefined;
+    setTaskPanel((current) => ({ nav: current.nav + 1 }));
+    window.history.pushState(window.history.state, "", `${window.location.pathname}${href}${window.location.hash}`);
+    setRetained((current) => (current.capabilities ? current : { ...current, capabilities: true }));
+    setView("capabilities");
+    setCapabilitiesRequest((current) => ({ blueprint: blueprintId, revision, nav: current.nav + 1 }));
+    (mobile ? menuButton.current : tabs.current.capabilities)?.focus();
   }
 
   function openChat() {
@@ -601,7 +658,8 @@ export function WorkspaceShell() {
   // touched: an Inbox key beside it is the link the owner arrived on. `push` for a detail just opened, so the surface it was
   // opened from is one Back away; `replace` for one the panel closed itself, which is not a navigation the owner asked for.
   function writeTaskLink(id: string | undefined, mode: "push" | "replace") {
-    const search = taskLink(window.location.search, id);
+    const baseSearch = taskLink(window.location.search, id);
+    const search = id !== undefined ? stripCapabilitiesParams(baseSearch) : baseSearch;
     const links = markAnswered(search, "task");
     if (search === window.location.search) return;
     // The app router's own history state is carried across untouched: without its mark a traversal is a full page reload, and
@@ -767,10 +825,10 @@ export function WorkspaceShell() {
               <div className="workspace-view" data-view={panelKey}>
                 {key === "conversations" ? <ConversationsPanel active={view === "conversations"} selected={selectedConversation}
                   sessions={sessionList.sessions} onOpen={chooseConversation} onBack={closeConversation} />
-                  : key === "tasks" ? <TasksPanel events={eventFeed} mode={taskSurface} taskRequest={taskPanel}
-                    onTaskShown={taskShown} visible={panelShown} />
+                  : key === "tasks" ? <TasksPanel events={eventFeed} mode={taskSurface} onOpenBlueprint={openCapabilities}
+                    onTaskShown={taskShown} taskRequest={taskPanel} visible={panelShown} />
                     : key === "dashboard" ? <DashboardPanel active={view === "dashboard"} /> : key === "browser" ? <BrowserPanel />
-                      : key === "inbox" ? <InboxPanel events={eventFeed} visible={view === "inbox"} inboxTarget={inboxLink.target} inboxTargetNav={inboxLink.nav} onOpenTask={openTask} onOpenChat={openChat} onCountsChanged={refreshCounts} /> : <CapabilitiesPanel />}
+                      : key === "inbox" ? <InboxPanel events={eventFeed} visible={view === "inbox"} inboxTarget={inboxLink.target} inboxTargetNav={inboxLink.nav} onOpenTask={openTask} onOpenChat={openChat} onCountsChanged={refreshCounts} /> : <CapabilitiesPanel target={capabilitiesRequest} />}
               </div>
             </> : null}
           </section>;

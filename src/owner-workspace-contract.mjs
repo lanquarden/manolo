@@ -41,6 +41,8 @@ export const OWNER_WORKSPACE_VERSION = 2;
 export const OWNER_WORKSPACE_PREFIX = '/v2/owner-workspace';
 export const OWNER_WORKSPACE_COUNTS_PATH = `${OWNER_WORKSPACE_PREFIX}/counts`;
 export const OWNER_WORKSPACE_TASKS_PATH = `${OWNER_WORKSPACE_PREFIX}/tasks`;
+export const OWNER_WORKSPACE_TASK_DETAIL_PATH = `${OWNER_WORKSPACE_TASKS_PATH}/{taskId}`;
+const TASK_DETAIL_ROUTE = new RegExp(`^${OWNER_WORKSPACE_TASKS_PATH}/([0-9a-f]{32})$`);
 // Every route is a read. A method other than GET on a known route is a 405 with `allow: GET`; anything else under the
 // prefix, including a body, is not part of the contract and is a 404.
 export const OWNER_WORKSPACE_METHOD = 'GET';
@@ -128,6 +130,7 @@ const CONTRACT = deepFreeze({
   method: OWNER_WORKSPACE_METHOD,
   routes: {
     counts: OWNER_WORKSPACE_COUNTS_PATH, tasks: OWNER_WORKSPACE_TASKS_PATH,
+    taskDetail: OWNER_WORKSPACE_TASK_DETAIL_PATH,
     inboxBody: `${OWNER_WORKSPACE_BODY_PATH}?${OWNER_WORKSPACE_ITEM_PARAM}={itemId}`,
     inboxAsset: `${OWNER_WORKSPACE_ASSET_PATH}?${OWNER_WORKSPACE_ITEM_PARAM}={itemId}`,
   },
@@ -158,6 +161,8 @@ function deepFreeze(value) {
 export function ownerWorkspaceRoute(path) {
   if (path === OWNER_WORKSPACE_COUNTS_PATH) return { route: 'counts' };
   if (path === OWNER_WORKSPACE_TASKS_PATH) return { route: 'tasks' };
+  const taskDetail = TASK_DETAIL_ROUTE.exec(path);
+  if (taskDetail !== null) return { route: 'task-detail', taskId: taskDetail[1] };
   const body = BODY_ROUTE.exec(path);
   if (body !== null) return { route: 'inbox-body', taskId: body[1] };
   const asset = ASSET_ROUTE.exec(path);

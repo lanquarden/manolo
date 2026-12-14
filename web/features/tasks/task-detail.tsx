@@ -27,6 +27,7 @@ import { useDocumentVisible } from "@/features/workspace/visibility";
 import { fencedLabel, offerAudienceLabel, offerAuthorLabel } from "@/features/tasks/offer";
 import { TaskItemForm } from "@/features/tasks/task-item-form";
 import { TaskMeta } from "@/features/tasks/task-meta";
+import { PlanView } from "@/features/tasks/plan-view";
 import { TaskStateBadge } from "@/features/tasks/task-row";
 import {
   deliveryCue,
@@ -64,6 +65,8 @@ export type TaskDetailViewProps = {
   onBack: () => void;
   onCancel: () => void;
   onReleaseHold?: () => void;
+  onOpenTask?: (taskId: string) => void;
+  onOpenBlueprint?: (blueprintId: string, revision?: string) => void;
   onNotice: (message: string) => void;
   // The authoritative re-read after a response. It is awaited by the form, which holds its own lock and the shared
   // per-item one until this read lands - see `TaskItemForm`. It is handed the attempt that wrote, so this read can open
@@ -226,10 +229,13 @@ export function TaskDetailView({
   onBack,
   onCancel,
   onReleaseHold,
+  onOpenTask,
+  onOpenBlueprint,
   onNotice,
   onSettled,
 }: TaskDetailViewProps) {
   const inboxHeadingId = useId();
+  const planHeadingId = useId();
   const timelineHeadingId = useId();
   const executionHeadingId = useId();
   const reportBodyId = useId();
@@ -435,7 +441,12 @@ export function TaskDetailView({
       {outsideResults ? (
         <p className="text-xs text-muted-foreground">Outside current results.</p>
       ) : null}
-      {task ? <TaskMeta task={task} variant="facts" revisions /> : null}
+      {task ? <TaskMeta onOpenBlueprint={onOpenBlueprint} revisions task={task} variant="facts" /> : null}
+      {task && !task.plan ? (
+        <p className="text-xs text-muted-foreground" data-plan-metadata="unavailable">
+          Standalone or legacy Task — no declarative plan metadata recorded.
+        </p>
+      ) : null}
       {task && activity ? (
         <section
           aria-label="Current activity"
@@ -676,9 +687,19 @@ export function TaskDetailView({
       ) : null}
       {task ? (
         <nav aria-label="Jump within task" className="flex flex-wrap gap-x-4 border-t pt-2">
+          {task.plan ? <JumpLink target={planHeadingId}>Plan</JumpLink> : null}
           <JumpLink target={timelineHeadingId}>Timeline</JumpLink>
           <JumpLink target={executionHeadingId}>Execution</JumpLink>
         </nav>
+      ) : null}
+      {task?.plan ? (
+        <PlanView
+          currentTaskId={task.id}
+          headingId={planHeadingId}
+          onOpenBlueprint={onOpenBlueprint}
+          onOpenTask={onOpenTask}
+          plan={task.plan}
+        />
       ) : null}
       {task ? (
         <section aria-labelledby={timelineHeadingId} className="flex flex-col gap-1.5 border-t pt-2">

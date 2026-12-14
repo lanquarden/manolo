@@ -27,6 +27,7 @@ import {
   MAX_TASK_LIST, MAX_TASK_ITEMS, MAX_TASK_PROGRESS, MAX_LIVE_STREAM, tailText,
 } from './view-limits.mjs';
 import { OWNER_WORKSPACE_LIMITS, OWNER_WORKSPACE_PREFIX, OWNER_WORKSPACE_VERSION } from './owner-workspace-contract.mjs';
+import { boundedTaskPlan } from './plan-declaration.mjs';
 import { boundedPromptEvidence } from './prompt-evidence-view.mjs';
 import { refusalFacts, refusalRuleSupported } from './refusals.mjs';
 import { EXECUTION_HISTORY_ISSUES } from './execution-health.mjs';
@@ -791,6 +792,7 @@ function taskRowView(row, detail = false) {
   const items = Array.isArray(row.items) ? row.items.slice(0, MAX_TASK_ITEMS).map(taskItemView).filter(Boolean) : [];
   const activeItem = taskItemView(row.activeItem);
   const permittedActions = relayPermittedActions(row.permittedActions, hold);
+  const plan = row.plan !== undefined ? boundedTaskPlan(row.plan) : undefined;
   return {
     ...summary,
     ...(permittedActions !== undefined && { permittedActions }),
@@ -802,6 +804,7 @@ function taskRowView(row, detail = false) {
       ? row.progress.slice(0, MAX_TASK_PROGRESS).flatMap(note => (note && typeof note.note === 'string' && typeof note.at === 'string'
         ? [{ note: note.note.slice(0, MAX_TASK_NOTE), at: note.at.slice(0, 40) }] : []))
       : [],
+    ...(plan !== undefined && { plan }),
   };
 }
 // The Tasks half of the browser Inbox: the open items of this owner's own conversation, in the shape the panel already

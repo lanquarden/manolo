@@ -2,13 +2,15 @@
 
 This page documents the shipped pure validator/compiler contract in [`src/plan-declaration.mjs`](../src/plan-declaration.mjs), the isolated `#97` 5-implementation benchmark and `#99` capacity-admission run in [`pilots/board/plan-pilot.mjs`](../pilots/board/plan-pilot.mjs), and its opt-in read-only evidence snapshot in [`pilots/board/plan-evidence.mjs`](../pilots/board/plan-evidence.mjs).
 
-> **Scope and non-claims:** Production worker runtime plan dispatch, `src/worker.mjs` / `src/relay.mjs` integration, shared Board dispatch, and the `#104` workspace plan view are **not** shipped in this slice and remain deferred. Nothing in `src/plan-declaration.mjs` touches SQLite, the network, or worker admission, and nothing grants merge or deploy authority.
+> **Scope and non-claims:** Shared Board dispatch, Helm chart changes, and a conversational `file_plan` agent tool remain **not** shipped in this slice. Local worker plan filing (`filePlan` in `src/task-store.mjs`), deterministic edge/binding/condition progression (`reconcilePlanSteps` in `src/task-store.mjs` and `src/task-loop.mjs`), authorized worker/relay read projections (`GET /v1/tasks/:id`, `/v2/owner-workspace/tasks/:id`, `GET /api/tasks/:id`), and `#104` live Plan & `#98` Blueprint inspection in the web workspace are shipped and verified by tests; nothing grants merge or deploy authority.
 
 ## What ships in this slice
 
 | Piece | Where | Verified by |
 | --- | --- | --- |
-| Pure plan validator, `#98` pin resolver, deterministic Board batch compiler, and outcome gates | [`src/plan-declaration.mjs`](../src/plan-declaration.mjs) | [`test/plan-declaration.test.mjs`](../test/plan-declaration.test.mjs) |
+| Pure plan validator, `#98` pin resolver, deterministic Board batch compiler, outcome gates, and bounded read validator | [`src/plan-declaration.mjs`](../src/plan-declaration.mjs) | [`test/plan-declaration.test.mjs`](../test/plan-declaration.test.mjs) |
+| Local worker declarative plan ledger (`task_plans`, `task_plan_steps`), idempotent `filePlan`, deterministic `reconcilePlanSteps` (0 supervisory model calls), and scheduler reconciliation | [`src/task-store.mjs`](../src/task-store.mjs), [`src/task-loop.mjs`](../src/task-loop.mjs) | [`test/plan-runtime.test.mjs`](../test/plan-runtime.test.mjs) |
+| Authorized owner-scoped plan read projections (`GET /v1/tasks/:id`, `/v2/owner-workspace/tasks/:id`, `GET /api/tasks/:id`) and `#104` Plan view + `#98` Capabilities link | [`src/owner-workspace.mjs`](../src/owner-workspace.mjs), [`src/relay.mjs`](../src/relay.mjs), [`web/features/tasks/plan-view.tsx`](../web/features/tasks/plan-view.tsx), [`web/features/tasks/task-detail.tsx`](../web/features/tasks/task-detail.tsx), [`web/features/tasks/task-meta.tsx`](../web/features/tasks/task-meta.tsx), [`web/app/capabilities-target.ts`](../web/app/capabilities-target.ts) | [`test/plan-runtime.test.mjs`](../test/plan-runtime.test.mjs), [`test/task-plan-browser.test.mjs`](../test/task-plan-browser.test.mjs) |
 | Named plan limits (`MAX_PLAN_TASKS`, `MAX_PLAN_NEEDS`, `MAX_PLAN_ASSIGNMENT`, `MAX_PLAN_IDEMPOTENCY_KEY`) | [`scripts/limit-inventory.data.mjs`](../scripts/limit-inventory.data.mjs) | [`test/limit-inventory.test.mjs`](../test/limit-inventory.test.mjs) |
 | Isolated Board pilot & `#97` benchmark + `#99` capacity admission (`npm --prefix pilots/board run plans`) | [`pilots/board/plan-pilot.mjs`](../pilots/board/plan-pilot.mjs) | Loopback `@vercel/board` `0.75.0`, `openTaskStore` (`maxRunningTasks: 2`), Pi Durable `fauxProvider` |
 | Opt-in read-only evidence snapshot (`npm --prefix pilots/board run plans -- --evidence PATH`) | [`pilots/board/plan-evidence.mjs`](../pilots/board/plan-evidence.mjs) | [`test/board-plan-evidence.test.mjs`](../test/board-plan-evidence.test.mjs) |
@@ -131,7 +133,5 @@ page through the shipped Inbox Markdown profile, so the proof also covers bracke
 
 ## Not yet shipped
 
-- Worker runtime integration (`src/worker.mjs`, `src/task-loop.mjs`, `src/relay.mjs`, Helm chart configuration) and shared Board dispatch remain disabled and untouched.
-- Production plan persistence does not exist: the pilot holds its plan in memory for one run, so a restart has no plan to recover and no scheduler step reads a plan.
-- Workspace `#104` plan graph / dependency inspection UI is deferred to its own slice, and it does not read the pilot's evidence snapshot.
+- Shared Board dispatch (`@vercel/board` multi-worker routing), Helm chart configuration for shared Boards, and a conversational `file_plan` agent tool remain unshipped.
 - The evidence snapshot is produced on request only: nothing schedules it, posts it as an Inbox item, or commits it.

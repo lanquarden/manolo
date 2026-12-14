@@ -144,6 +144,18 @@ export function createTaskLoop({ store, tasks, now = Date.now, intervalMs = 500,
     return recorded;
   }
 
+  // Deterministic plan edge/binding/condition advancement (#95) with 0 model calls: runs inside terminal ledger commits
+  // and here before claimNew so a crash or restart also reconciles any pending plan steps before claiming queued work.
+  async function reconcilePlans() {
+    if (typeof store.reconcilePlanSteps !== 'function') return { updated: 0, released: [], blocked: [] };
+    try {
+      return store.reconcilePlanSteps({ now: now() });
+    } catch (error) {
+      onError(error);
+      return { updated: 0, released: [], blocked: [] };
+    }
+  }
+
   // New work. The claim is one transaction that mints the execution and records the admission it owes, so this pass only
   // has to hand each claimed row to the executor; a failure there leaves the obligation durable for the next pass.
   async function claimNew() {
@@ -167,6 +179,7 @@ export function createTaskLoop({ store, tasks, now = Date.now, intervalMs = 500,
     // Before claims: a parked parent with a pending outcome becomes a queued wake, and the claim below picks it up in this same
     // pass. Nothing is promoted while the `waiting` row still holds a person's Inbox turn.
     await promoteWaits();
+    await reconcilePlans();
     await claimNew();
     // Last, so a root this pass settled is offered in the same pass rather than waiting a whole interval.
     await pumpConversationOutcomes();
@@ -180,6 +193,7 @@ export function createTaskLoop({ store, tasks, now = Date.now, intervalMs = 500,
       // A child that finished while this pod was down is now a pending outcome; promoting it here means the restart re-drives
       // the wake instead of leaving the parent parked until the first tick.
       await promoteWaits();
+      await reconcilePlans();
       // A root that finished while this pod was down is owed to its Conversation now, exactly as its recovery passes left it.
       await pumpConversationOutcomes();
       const beat = () => { if (!paused()) void guarded(tick); };
@@ -203,6 +217,7 @@ export function createTaskLoop({ store, tasks, now = Date.now, intervalMs = 500,
     reconcileIntents,
     reattach,
     promoteWaits,
+    reconcilePlans,
     pumpConversationOutcomes,
     repairNotices,
     stop() {
