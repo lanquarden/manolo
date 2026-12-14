@@ -319,6 +319,12 @@ never invoke them. Before running one:
   owner `releaseHold` → Board unblock → `#99` capacity admission gate, live-Pi fencing after lease expiry, and
   fail-closed Board outage/conflict recovery exposing closed structured `operatorChoices` instead of silent infinite
   retries. It is an isolated pilot slice only; no worker runtime path imports it.
+- The `#100` cancellation-vs-finish race slice is `npm run cancel` (real Board and real Task ledger, ~1 s, under
+  `timeout -k 5s 60s`). It proves atomic single-winner enforcement between `finish` (with exact commit/base hashes) and
+  `cancel`, rejecting the opposing outcome with `409` (`outcome-conflict`) while keeping both winner and rejected
+  attempt visible in `outcome_attempts`, preserving `externalEffectCommitted` / `abortPending` visibility when `cancel`
+  wins after an external commit, and failing closed with closed `operatorChoices` on Board conflict, foreign settlement,
+  lost claim, lost ack, and outage. It is an isolated pilot slice only; no worker runtime path imports it.
 
 Rollback is per boundary and requires no data migration:
 
