@@ -12,6 +12,7 @@ This page documents the shipped pure validator/compiler contract in [`src/plan-d
 | Local worker declarative plan ledger (`task_plans`, `task_plan_steps`), idempotent `filePlan`, deterministic `reconcilePlanSteps` (0 supervisory model calls), and scheduler reconciliation | [`src/task-store.mjs`](../src/task-store.mjs), [`src/task-loop.mjs`](../src/task-loop.mjs) | [`test/plan-runtime.test.mjs`](../test/plan-runtime.test.mjs) |
 | Authorized owner-scoped plan read projections (`GET /v1/tasks/:id`, `/v2/owner-workspace/tasks/:id`, `GET /api/tasks/:id`) and `#104` Plan view + `#98` Capabilities link | [`src/owner-workspace.mjs`](../src/owner-workspace.mjs), [`src/relay.mjs`](../src/relay.mjs), [`web/features/tasks/plan-view.tsx`](../web/features/tasks/plan-view.tsx), [`web/features/tasks/task-detail.tsx`](../web/features/tasks/task-detail.tsx), [`web/features/tasks/task-meta.tsx`](../web/features/tasks/task-meta.tsx), [`web/app/capabilities-target.ts`](../web/app/capabilities-target.ts) | [`test/plan-runtime.test.mjs`](../test/plan-runtime.test.mjs), [`test/task-plan-browser.test.mjs`](../test/task-plan-browser.test.mjs) |
 | Named plan limits (`MAX_PLAN_TASKS`, `MAX_PLAN_NEEDS`, `MAX_PLAN_ASSIGNMENT`, `MAX_PLAN_IDEMPOTENCY_KEY`) | [`scripts/limit-inventory.data.mjs`](../scripts/limit-inventory.data.mjs) | [`test/limit-inventory.test.mjs`](../test/limit-inventory.test.mjs) |
+| Pure plan declaration digest (the exact legacy receipt bytes) and the preparatory `plan.file` filing digest; no approval path, no caller | [`src/plan-declaration.mjs`](../src/plan-declaration.mjs) | [`test/plan-filing-digest.test.mjs`](../test/plan-filing-digest.test.mjs) |
 | Isolated Board pilot & `#97` benchmark + `#99` capacity admission (`npm --prefix pilots/board run plans`) | [`pilots/board/plan-pilot.mjs`](../pilots/board/plan-pilot.mjs) | Loopback `@vercel/board` `0.75.0`, `openTaskStore` (`maxRunningTasks: 2`), Pi Durable `fauxProvider` |
 | Opt-in read-only evidence snapshot (`npm --prefix pilots/board run plans -- --evidence PATH`) | [`pilots/board/plan-evidence.mjs`](../pilots/board/plan-evidence.mjs) | [`test/board-plan-evidence.test.mjs`](../test/board-plan-evidence.test.mjs) |
 
@@ -90,6 +91,48 @@ lineage gate and a different owner or agent by the identity gate, rather than by
 and Task rows, the normal retry then files and replays from the Conversation, a changed payload from another parent or
 another owner/agent carries no plan id, step task id or digest, a same-identity replay across turns still answers, and a
 settled Task's session stays refused.
+
+## Plan filing digest preparation (pure, no approval path)
+
+Two pure functions in [`src/plan-declaration.mjs`](../src/plan-declaration.mjs) prepare an exact private approval for
+plan filing, and nothing else happens yet: neither is a route, a tool, a store caller or an approval, and `filePlan`
+does not take, mint, verify or spend one. They exist so a future approval binds a filing exactly, and so the shipped
+receipt is never redefined to make that convenient.
+
+`planDeclarationDigest(validated)` is the declaration hash `filePlan` has recorded since the local plan runtime
+shipped, extracted from `src/task-store.mjs` byte for byte. It is deliberately not domain-separated and has no version
+wrapper of its own: version, board, channel, idempotency key and the steps (including `labels`, `needs`, `inputs`,
+`requires` and the whole model object), and nothing else. A receipt written before the extraction and one computed now
+therefore compare equal, so a legacy ledger's idempotent replay stays a replay rather than becoming a payload mismatch.
+
+`planFilingDigest({ declaration, scope, parentSessionId, originTurnId, owner, agent, offerId })` is domain-separated
+(`manolo.plan.filing`), versioned, and carries the action name `plan.file`. It binds:
+
+- the legacy declaration digest above, so an approval cannot be moved onto another declaration;
+- the resolved `#98` pins, bound whole. The legacy hash already includes each step's catalog/blueprint revision and its
+  whole model object (profile, model name, thinking level), but it never covered the rest of a pin - the
+  `manolo.assignment@1` block's agent, actor, pinned assignment and model, and its digest. Those reach the Board payload
+  and the profile snapshot, and the pin must agree with its own step, so a changed or torn pin refuses instead of hashing;
+- the trusted scope, the owning Conversation's session, the origin turn, the owner, the agent, and the immutable Inbox
+  offer/question id the filing answers.
+
+Every field is required. A missing, empty, non-string, control-character, unpaired-surrogate or over-bound value throws
+a `TypeError` instead of hashing `undefined`; a parent session is required because a plan is filed from a Conversation,
+never from nowhere. No pins means no digest: `pins` must name exactly the plan's steps. The function reads no store,
+network or clock, mints no token, consults no access or consent, and proves no boolean - a caller's `authorized` or
+`granted` flag is not evidence here, and this digest is not consent, a receipt or an admission.
+
+One boundary is named rather than closed: `filePlan` accepts caller-supplied `blueprintSnapshots`, whose contents are
+overwritten only for `catalogRevision`/profile and are otherwise not bound by either digest, and a `finishRequired`
+option that is not part of a declaration at all. A future approval that keeps accepting either must bind the resolved
+values separately before `planFilingDigest` can stand for the exact filing. `validated.order` is derived from the steps
+and their `needs`, and the steps array order is already bound.
+
+[`test/plan-filing-digest.test.mjs`](../test/plan-filing-digest.test.mjs) proves the extracted bytes against a fixed
+pre-extraction digest and a real ledger receipt, fixes the new digest's canonical form, refuses missing/malformed and
+moved/torn pins, and runs a real Ed25519 `mintApproval`/`verifyApproval` roundtrip for `plan.file` that refuses a changed
+owner, agent, action, scope, origin turn, parent session, offer id, declaration or pins. Signing and verifying write no
+ledger row, and the shipped `filePlan` still succeeds with no approval at all.
 
 ## Deterministic runtime gates (zero model turns)
 
@@ -181,3 +224,5 @@ page through the shipped Inbox Markdown profile, so the proof also covers bracke
 
 - Shared Board dispatch (`@vercel/board` multi-worker routing), Helm chart configuration for shared Boards, and a conversational `file_plan` agent tool remain unshipped.
 - The evidence snapshot is produced on request only: nothing schedules it, posts it as an Inbox item, or commits it.
+- No plan-filing approval path ships: there is no `plan.file` mint or verify caller, no route asks for one, no offer is
+  created for a filing, and `planFilingDigest` grants and proves nothing on its own.

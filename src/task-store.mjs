@@ -21,7 +21,8 @@ import {
   MAX_TASK_ITEMS as MAX_ITEMS, MAX_TASK_PROGRESS as MAX_PROGRESS,
 } from './view-limits.mjs';
 import {
-  digestOf, evaluateDependencies, evaluateOutcomeConditions, materializeReviewBinding, validatePlanDeclaration,
+  digestOf, evaluateDependencies, evaluateOutcomeConditions, materializeReviewBinding, planDeclarationDigest,
+  validatePlanDeclaration,
 } from './plan-declaration.mjs';
 import { blueprintSnapshot as buildBlueprintSnapshot, sealBlueprintSnapshot, verifyBlueprintSnapshot } from './work-blueprints.mjs';
 
@@ -4676,25 +4677,10 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         throw bad(400, 'A parent session id cannot be empty');
       }
 
-      const declarationHash = digestOf({
-        version: validated.version,
-        board: validated.board,
-        channel: validated.channel,
-        idempotencyKey: validated.idempotencyKey,
-        tasks: validated.plan.tasks.map(t => ({
-          key: t.key,
-          blueprint: t.blueprint,
-          catalogRevision: t.catalogRevision,
-          blueprintRevision: t.blueprintRevision,
-          model: t.model,
-          assignment: t.assignment,
-          ...(t.for !== undefined ? { for: t.for } : {}),
-          labels: t.labels,
-          needs: t.needs,
-          inputs: t.inputs,
-          requires: t.requires,
-        })),
-      });
+      // The declaration hash is the legacy bytes extracted to `planDeclarationDigest` unchanged (#95), so a receipt a
+      // pre-extraction ledger recorded still replays; `planFilingDigest` binds the parent, identity, origin turn and pins
+      // for a future approval and is deliberately not consulted by this filing path.
+      const declarationHash = planDeclarationDigest(validated);
 
       return transaction(() => {
         // A plan is filed by a Conversation, never by a Task (#95): its steps are root Tasks, so a parent execution would be a

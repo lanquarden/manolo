@@ -11,6 +11,13 @@ export { REVIEW_VERDICTS, REVIEW_VERDICT_UNSTATED };
 // oversized, cyclic, unpinned, or unauthorized plan produces zero Board tasks.
 
 export const PLAN_VERSION = 1;
+// The pure filing digest below is preparation for an exact private approval, not an approval itself. These names are the
+// domain separation that keeps it from being confused with any other Manolo digest; the action name is the one a future
+// `mintApproval`/`verifyApproval` call would carry, and `PLAN_FILING_ACTION` is exported so a test can name it without
+// copying the literal. Nothing in this module mints, verifies, stores or spends an approval.
+export const PLAN_FILING_ACTION = 'plan.file';
+export const PLAN_FILING_DIGEST_DOMAIN = 'manolo.plan.filing';
+export const PLAN_FILING_DIGEST_VERSION = 1;
 export const MAX_PLAN_TASKS = 100;
 export const MAX_PLAN_NEEDS = 20;
 export const MAX_PLAN_ASSIGNMENT = 4000;
@@ -600,6 +607,187 @@ export function validatePlanDeclaration(plan, options = {}) {
       tasks: normalizedTasks,
     },
     pins,
+  });
+}
+
+const invalidValidatedPlan = field => new TypeError(`A validated plan declaration is required (${field})`);
+const invalidFilingField = field => new TypeError(`A plan filing digest requires ${field} as a bounded, non-empty string`);
+
+// The shape `validatePlanDeclaration` hands back, checked shallowly: the digest binds the values, so the fields it reads
+// have to be present and of the type the validator produces, and a malformed object refuses instead of hashing a
+// declaration nobody validated.
+function validatedPlanTasks(validated) {
+  if (!isPlainObject(validated) || !isPlainObject(validated.plan)) throw invalidValidatedPlan('plan');
+  if (validated.version !== PLAN_VERSION) throw invalidValidatedPlan('version');
+  if (typeof validated.board !== 'string' || validated.board.length === 0) throw invalidValidatedPlan('board');
+  if (typeof validated.channel !== 'string' || validated.channel.length === 0) throw invalidValidatedPlan('channel');
+  if (typeof validated.idempotencyKey !== 'string' || validated.idempotencyKey.length === 0) {
+    throw invalidValidatedPlan('idempotencyKey');
+  }
+  const tasks = validated.plan.tasks;
+  if (!Array.isArray(tasks) || tasks.length === 0) throw invalidValidatedPlan('plan.tasks');
+  for (const task of tasks) {
+    if (!isPlainObject(task)) throw invalidValidatedPlan('plan.tasks[]');
+    if (!isSafePlanKey(task.key)) throw invalidValidatedPlan('plan.tasks[].key');
+    if (typeof task.blueprint !== 'string' || task.blueprint.length === 0) {
+      throw invalidValidatedPlan('plan.tasks[].blueprint');
+    }
+    if (typeof task.catalogRevision !== 'string' || !SHA256_PATTERN.test(task.catalogRevision)) {
+      throw invalidValidatedPlan('plan.tasks[].catalogRevision');
+    }
+    if (typeof task.blueprintRevision !== 'string' || !SHA256_PATTERN.test(task.blueprintRevision)) {
+      throw invalidValidatedPlan('plan.tasks[].blueprintRevision');
+    }
+    if (!isPlainObject(task.model) || typeof task.model.profile !== 'string' || task.model.profile.length === 0
+        || typeof task.model.model !== 'string' || task.model.model.length === 0
+        || (task.model.thinkingLevel !== undefined
+          && (typeof task.model.thinkingLevel !== 'string' || !THINKING_LEVELS.has(task.model.thinkingLevel)))) {
+      throw invalidValidatedPlan('plan.tasks[].model');
+    }
+    if (typeof task.assignment !== 'string' || task.assignment.length === 0) {
+      throw invalidValidatedPlan('plan.tasks[].assignment');
+    }
+    if (task.for !== undefined && (typeof task.for !== 'string' || task.for.length === 0)) {
+      throw invalidValidatedPlan('plan.tasks[].for');
+    }
+    if (!isPlainObject(task.labels) || Object.values(task.labels).some(label => typeof label !== 'string')) {
+      throw invalidValidatedPlan('plan.tasks[].labels');
+    }
+    if (!Array.isArray(task.needs) || task.needs.some(need => !isSafePlanKey(need))) {
+      throw invalidValidatedPlan('plan.tasks[].needs');
+    }
+    if (!isPlainObject(task.inputs)) throw invalidValidatedPlan('plan.tasks[].inputs');
+    if (!isPlainObject(task.requires)) throw invalidValidatedPlan('plan.tasks[].requires');
+  }
+  return tasks;
+}
+
+function declarationDigest(validated, tasks) {
+  return digestOf({
+    version: validated.version,
+    board: validated.board,
+    channel: validated.channel,
+    idempotencyKey: validated.idempotencyKey,
+    tasks: declarationDigestPayload(tasks),
+  });
+}
+
+function declarationDigestPayload(tasks) {
+  return tasks.map(t => ({
+    key: t.key,
+    blueprint: t.blueprint,
+    catalogRevision: t.catalogRevision,
+    blueprintRevision: t.blueprintRevision,
+    model: t.model,
+    assignment: t.assignment,
+    ...(t.for !== undefined ? { for: t.for } : {}),
+    labels: t.labels,
+    needs: t.needs,
+    inputs: t.inputs,
+    requires: t.requires,
+  }));
+}
+
+/**
+ * The declaration hash `filePlan` has recorded since the local plan runtime shipped (#95), extracted byte for byte.
+ *
+ * It is deliberately *not* domain-separated and carries no version wrapper of its own: a receipt written by the
+ * pre-extraction code and a receipt computed now have to compare equal, or a legacy ledger's idempotent replay would
+ * turn into a payload mismatch. The object below is therefore the exact expression that used to sit inside `filePlan` -
+ * version, board, channel, idempotency key and the steps (including each `labels`/`needs`/`inputs`/`requires`) - with
+ * no pins, no parent session, no origin turn and no identity. `planFilingDigest` is where those are bound instead.
+ */
+export function planDeclarationDigest(validated) {
+  return declarationDigest(validated, validatedPlanTasks(validated));
+}
+
+// The `#98` pins the validator resolved, bound whole. The legacy declaration hash already carries each step's catalog
+// and blueprint revision and its whole model object (profile, model name, thinking level), so those overlap on purpose.
+// What it has never covered is the rest of a pin: the `manolo.assignment@1` block - agent, actor, pinned assignment and
+// model - and its digest, which reach the Board payload (and, through the same pin, the profile snapshot) without
+// appearing in the declaration hash. Canonicalising the whole pins object means a field added to a pin changes the digest
+// rather than slipping past it.
+function planPinBinding(validated, tasks) {
+  const pins = validated.pins;
+  if (!isPlainObject(pins)) throw invalidValidatedPlan('pins');
+  const taskByKey = new Map(tasks.map(task => [task.key, task]));
+  const keys = Object.keys(pins);
+  if (keys.length !== taskByKey.size) throw invalidValidatedPlan('pins');
+  for (const key of keys) {
+    const task = taskByKey.get(key);
+    if (task === undefined) throw invalidValidatedPlan(`pins.${key}`);
+    const pin = pins[key];
+    if (!isPlainObject(pin)) throw invalidValidatedPlan(`pins.${key}`);
+    if (pin.blueprint !== task.blueprint) throw invalidValidatedPlan(`pins.${key}.blueprint`);
+    if (pin.catalogRevision !== task.catalogRevision) throw invalidValidatedPlan(`pins.${key}.catalogRevision`);
+    if (pin.revision !== task.blueprintRevision) throw invalidValidatedPlan(`pins.${key}.revision`);
+    const model = pin.model;
+    if (!isPlainObject(model) || typeof model.profile !== 'string' || model.profile.length === 0) {
+      throw invalidValidatedPlan(`pins.${key}.model.profile`);
+    }
+    // The validator hands the same frozen model object to the step and to the pin; an approval that bound one and not the
+    // other would let a profile or thinking level move under an unchanged declaration hash.
+    if (digestOf(model) !== digestOf(task.model)) throw invalidValidatedPlan(`pins.${key}.model`);
+    if (model.thinkingLevel !== undefined && (typeof model.thinkingLevel !== 'string' || !THINKING_LEVELS.has(model.thinkingLevel))) {
+      throw invalidValidatedPlan(`pins.${key}.model.thinkingLevel`);
+    }
+    if (pin.assignmentBlock !== undefined) {
+      if (!isPlainObject(pin.assignmentBlock)) throw invalidValidatedPlan(`pins.${key}.assignmentBlock`);
+      if (typeof pin.digest !== 'string' || !SHA256_PATTERN.test(pin.digest) || pin.digest !== digestOf(pin.assignmentBlock)) {
+        throw invalidValidatedPlan(`pins.${key}.digest`);
+      }
+    } else if (pin.digest !== undefined) {
+      throw invalidValidatedPlan(`pins.${key}.digest`);
+    }
+  }
+  return pins;
+}
+
+function filingText(value, field, max = 128) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > max || !value.isWellFormed()
+      || STORABLE_UNSAFE.test(value) || /[\u0000-\u001f\u007f]/.test(value)) {
+    throw invalidFilingField(field);
+  }
+  return value;
+}
+
+/**
+ * The pure digest a future exact private approval for `plan.file` would be minted over (#95 preparation). It is
+ * domain-separated and versioned, and binds:
+ *
+ * - the legacy `planDeclarationDigest` bytes, so an approval cannot be replayed onto another declaration;
+ * - the resolved `#98` pins, so a changed assignment block (agent, actor, pinned assignment or model) is a different
+ *   filing even when the legacy hash is unchanged, and a future pin field cannot be added outside the binding;
+ * - the trusted scope, the owning Conversation's session, the origin turn, the owner, the agent, and the immutable Inbox
+ *   offer/question the filing answers.
+ *
+ * Every field is required and shape-checked: a missing or malformed value throws instead of hashing `undefined`, and a
+ * parent session is required because a plan is filed from a Conversation, never from nowhere. Nothing here reads or
+ * writes a store, mints a token, consults access or consent, or proves that any boolean the caller holds is true - the
+ * digest only says *which* filing a signature would be about. It is not wired into any route, tool or caller.
+ */
+export function planFilingDigest({
+  declaration,
+  scope,
+  parentSessionId,
+  originTurnId,
+  owner,
+  agent,
+  offerId,
+} = {}) {
+  const tasks = validatedPlanTasks(declaration);
+  return digestOf({
+    domain: PLAN_FILING_DIGEST_DOMAIN,
+    version: PLAN_FILING_DIGEST_VERSION,
+    action: PLAN_FILING_ACTION,
+    declaration: declarationDigest(declaration, tasks),
+    pins: planPinBinding(declaration, tasks),
+    scope: filingText(scope, 'scope', 512),
+    parentSessionId: filingText(parentSessionId, 'parentSessionId'),
+    originTurnId: filingText(originTurnId, 'originTurnId'),
+    owner: filingText(owner, 'owner'),
+    agent: filingText(agent, 'agent'),
+    offerId: filingText(offerId, 'offerId'),
   });
 }
 
