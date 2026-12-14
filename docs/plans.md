@@ -12,7 +12,7 @@ This page documents the shipped pure validator/compiler contract in [`src/plan-d
 | Local worker declarative plan ledger (`task_plans`, `task_plan_steps`), idempotent `filePlan`, deterministic `reconcilePlanSteps` (0 supervisory model calls), and scheduler reconciliation | [`src/task-store.mjs`](../src/task-store.mjs), [`src/task-loop.mjs`](../src/task-loop.mjs) | [`test/plan-runtime.test.mjs`](../test/plan-runtime.test.mjs) |
 | Authorized owner-scoped plan read projections (`GET /v1/tasks/:id`, `/v2/owner-workspace/tasks/:id`, `GET /api/tasks/:id`) and `#104` Plan view + `#98` Capabilities link | [`src/owner-workspace.mjs`](../src/owner-workspace.mjs), [`src/relay.mjs`](../src/relay.mjs), [`web/features/tasks/plan-view.tsx`](../web/features/tasks/plan-view.tsx), [`web/features/tasks/task-detail.tsx`](../web/features/tasks/task-detail.tsx), [`web/features/tasks/task-meta.tsx`](../web/features/tasks/task-meta.tsx), [`web/app/capabilities-target.ts`](../web/app/capabilities-target.ts) | [`test/plan-runtime.test.mjs`](../test/plan-runtime.test.mjs), [`test/task-plan-browser.test.mjs`](../test/task-plan-browser.test.mjs) |
 | Named plan limits (`MAX_PLAN_TASKS`, `MAX_PLAN_NEEDS`, `MAX_PLAN_ASSIGNMENT`, `MAX_PLAN_IDEMPOTENCY_KEY`) | [`scripts/limit-inventory.data.mjs`](../scripts/limit-inventory.data.mjs) | [`test/limit-inventory.test.mjs`](../test/limit-inventory.test.mjs) |
-| Pure plan declaration digest (the exact legacy receipt bytes) and the preparatory `plan.file` filing digest; no approval path, no caller | [`src/plan-declaration.mjs`](../src/plan-declaration.mjs) | [`test/plan-filing-digest.test.mjs`](../test/plan-filing-digest.test.mjs) |
+| Pure plan declaration digest (the exact legacy receipt bytes), the preparatory `plan.file` filing digest and the shared execution preparation used by `filePlan`; no approval path, no caller | [`src/plan-declaration.mjs`](../src/plan-declaration.mjs) | [`test/plan-filing-digest.test.mjs`](../test/plan-filing-digest.test.mjs) |
 | Isolated Board pilot & `#97` benchmark + `#99` capacity admission (`npm --prefix pilots/board run plans`) | [`pilots/board/plan-pilot.mjs`](../pilots/board/plan-pilot.mjs) | Loopback `@vercel/board` `0.75.0`, `openTaskStore` (`maxRunningTasks: 2`), Pi Durable `fauxProvider` |
 | Opt-in read-only evidence snapshot (`npm --prefix pilots/board run plans -- --evidence PATH`) | [`pilots/board/plan-evidence.mjs`](../pilots/board/plan-evidence.mjs) | [`test/board-plan-evidence.test.mjs`](../test/board-plan-evidence.test.mjs) |
 
@@ -94,45 +94,53 @@ settled Task's session stays refused.
 
 ## Plan filing digest preparation (pure, no approval path)
 
-Two pure functions in [`src/plan-declaration.mjs`](../src/plan-declaration.mjs) prepare an exact private approval for
-plan filing, and nothing else happens yet: neither is a route, a tool, a store caller or an approval, and `filePlan`
-does not take, mint, verify or spend one. They exist so a future approval binds a filing exactly, and so the shipped
-receipt is never redefined to make that convenient.
+Two pure exports in [`src/plan-declaration.mjs`](../src/plan-declaration.mjs) prepare an exact private approval for plan
+filing, and nothing else happens yet: neither is a route, a tool, a store caller or an approval, and `filePlan` does not
+take, mint, verify or spend one. `planDeclarationDigest(validated)` is the declaration hash `filePlan` has recorded since
+the local plan runtime shipped, extracted from `src/task-store.mjs` byte for byte: not domain-separated, no version
+wrapper, version/board/channel/idempotency key and the steps only. A receipt written before the extraction and one
+computed now compare equal, so a legacy ledger's idempotent replay stays a replay.
 
-`planDeclarationDigest(validated)` is the declaration hash `filePlan` has recorded since the local plan runtime
-shipped, extracted from `src/task-store.mjs` byte for byte. It is deliberately not domain-separated and has no version
-wrapper of its own: version, board, channel, idempotency key and the steps (including `labels`, `needs`, `inputs`,
-`requires` and the whole model object), and nothing else. A receipt written before the extraction and one computed now
-therefore compare equal, so a legacy ledger's idempotent replay stays a replay rather than becoming a payload mismatch.
+`planFilingDigest({ declaration, options, scope, parentSessionId, originTurnId, owner, agent, offerId })` takes the
+**raw** declaration and the worker's trusted filing options, re-runs `validatePlanDeclaration` itself, and returns
+`{ ok: true, digest, declarationDigest }` or a refusal. It never accepts a prevalidated object or a caller's claim about
+execution. It is domain-separated (`manolo.plan.filing`), versioned and carries the `plan.file` action, and binds:
 
-`planFilingDigest({ declaration, scope, parentSessionId, originTurnId, owner, agent, offerId })` is domain-separated
-(`manolo.plan.filing`), versioned, and carries the action name `plan.file`. It binds:
+- the legacy declaration digest above, so an approval cannot move to another declaration;
+- the exact owner, agent, Conversation session, origin turn, trusted scope and immutable offer/question id the worker
+  would file with. Each is required, and the owner/agent/session/turn must equal what the trusted options resolve - a
+  disagreement is `invalid_filing_binding` or `filing_identity_mismatch`, not a second valid answer;
+- the resolved execution for every step, through the same `preparePlanFiling` / `resolvePlanFilingExecution` pair
+  `filePlan` now uses: the sealed Blueprint snapshot *and* its sealed revision, the catalog pin's `catalogRevision` and
+  its resolved `revision` (two different algorithms, both bound), the `manolo.assignment@1` block with its digest, the
+  model profile snapshot, and the expected review repository;
+- the finish policy and the global context revision the resolution was given (`null` when absent).
 
-- the legacy declaration digest above, so an approval cannot be moved onto another declaration;
-- the resolved `#98` pins, bound whole. The legacy hash already includes each step's catalog/blueprint revision and its
-  whole model object (profile, model name, thinking level), but it never covered the rest of a pin - the
-  `manolo.assignment@1` block's agent, actor, pinned assignment and model, and its digest. Those reach the Board payload
-  and the profile snapshot, and the pin must agree with its own step, so a changed or torn pin refuses instead of hashing;
-- the trusted scope, the owning Conversation's session, the origin turn, the owner, the agent, and the immutable Inbox
-  offer/question id the filing answers.
+The shared preparation also makes `filePlan` hash what it would store. `preparePlanFiling` validates and resolves the
+filing identities once; `resolvePlanFilingExecution` resolves the sealed snapshot, profile and repository only on the
+create path, after the idempotency receipt check, so a replay still answers without resolving a catalog it does not need.
+Blueprint resolution moved out of the store closure into these pure functions, so the digest and the ledger cannot
+diverge. The legacy declaration bytes, the replay answers and the `400 invalid_blueprint` failure are unchanged.
 
-Every field is required. A missing, empty, non-string, control-character, unpaired-surrogate or over-bound value throws
-a `TypeError` instead of hashing `undefined`; a parent session is required because a plan is filed from a Conversation,
-never from nowhere. No pins means no digest: `pins` must name exactly the plan's steps. The function reads no store,
-network or clock, mints no token, consults no access or consent, and proves no boolean - a caller's `authorized` or
-`granted` flag is not evidence here, and this digest is not consent, a receipt or an admission.
+Every proposed-path input fails closed rather than becoming a digest: a duplicate task key, an unknown field, a nested
+`plan` that contradicts the top-level envelope, a pin whose revisions disagree with its step, an assignment block whose
+agent/actor/assignment no longer matches the step even after its digest is recomputed, and a canonical value that would
+be lossy (an explicit `undefined`, a hole, `-0`, `NaN`, `Infinity`, a symbol or a non-plain object) all refuse. A strict, proposed-path-only encoder is
+used; the shared `canonical`/`digestOf` remain the legacy receipt's bytes and are untouched.
 
-One boundary is named rather than closed: `filePlan` accepts caller-supplied `blueprintSnapshots`, whose contents are
-overwritten only for `catalogRevision`/profile and are otherwise not bound by either digest, and a `finishRequired`
-option that is not part of a declaration at all. A future approval that keeps accepting either must bind the resolved
-values separately before `planFilingDigest` can stand for the exact filing. `validated.order` is derived from the steps
-and their `needs`, and the steps array order is already bound.
+One boundary remains: `filePlan` still accepts caller-supplied `blueprintSnapshots`, and the digest binds the *sealed
+snapshot they produce*, not the catalog content they replace. A future approval that keeps accepting them therefore
+approves the exact substituted execution - which is the intended binding, not a promise that the snapshot came from the
+trusted catalog. `validated.order` is derived from the steps and their `needs`, and the steps array order is bound.
 
 [`test/plan-filing-digest.test.mjs`](../test/plan-filing-digest.test.mjs) proves the extracted bytes against a fixed
-pre-extraction digest and a real ledger receipt, fixes the new digest's canonical form, refuses missing/malformed and
-moved/torn pins, and runs a real Ed25519 `mintApproval`/`verifyApproval` roundtrip for `plan.file` that refuses a changed
-owner, agent, action, scope, origin turn, parent session, offer id, declaration or pins. Signing and verifying write no
-ledger row, and the shipped `filePlan` still succeeds with no approval at all.
+pre-extraction digest and a real ledger receipt, fixes the proposed digest's canonical form, and files real ledgers to
+show a substituted snapshot, a changed catalog repository, a changed finish policy and a changed global context revision
+each move the proposed digest while the legacy declaration hash does not. It also reproduces inconsistent pins,
+identities and assignment blocks, duplicate keys and lossy values as refusals, and runs a real Ed25519
+`mintApproval`/`verifyApproval` roundtrip for `plan.file` that refuses a changed owner, agent, action, scope, origin
+turn, session, offer, declaration, snapshot or finish policy. Signing and verifying write no ledger row, and the shipped
+`filePlan` still succeeds with no approval at all.
 
 ## Deterministic runtime gates (zero model turns)
 
