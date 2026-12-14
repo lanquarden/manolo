@@ -116,17 +116,16 @@ execution. It is domain-separated (`manolo.plan.filing`), versioned and carries 
   model profile snapshot, and the expected review repository;
 - the finish policy and the global context revision the resolution was given (`null` when absent).
 
-The shared preparation also makes `filePlan` hash what it would store. `preparePlanFiling` validates and resolves the
-filing identities once; `resolvePlanFilingExecution` resolves the sealed snapshot, profile and repository only on the
-create path, after the idempotency receipt check, so a replay still answers without resolving a catalog it does not need.
-Blueprint resolution moved out of the store closure into these pure functions, so the digest and the ledger cannot
-diverge. The legacy declaration bytes, the replay answers and the `400 invalid_blueprint` failure are unchanged.
+`filePlan` still stores only the legacy declaration hash. It validates the declaration against the catalog before
+checking for replay. On a new filing it uses the same `resolvePlanFilingExecution` helper as the proposed digest to
+resolve the sealed snapshot, profile and repository. A replay skips this second resolution. A future approval path
+must recompute the filing digest against the current trusted inputs before creating any rows.
 
-Every proposed-path input fails closed rather than becoming a digest: a duplicate task key, an unknown field, a nested
+The checks reject a duplicate task key, an unknown declaration field, a nested
 `plan` that contradicts the top-level envelope, a pin whose revisions disagree with its step, an assignment block whose
-agent/actor/assignment no longer matches the step even after its digest is recomputed, and a canonical value that would
-be lossy (an explicit `undefined`, a hole, `-0`, `NaN`, `Infinity`, a symbol or a non-plain object) all refuse. A strict, proposed-path-only encoder is
-used; the shared `canonical`/`digestOf` remain the legacy receipt's bytes and are untouched.
+agent/actor/assignment no longer matches the step even after its digest is recomputed, and lossy values in the
+resolved signing payload (such as an explicit `undefined`, a hole, `-0`, `NaN` or a non-plain object). The strict
+encoder applies only to this payload; `canonical` and `digestOf` still produce the legacy receipt bytes.
 
 One boundary remains: `filePlan` still accepts caller-supplied `blueprintSnapshots`, and the digest binds the *sealed
 snapshot they produce*, not the catalog content they replace. A future approval that keeps accepting them therefore
