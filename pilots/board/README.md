@@ -33,6 +33,7 @@ npm run decision       # opt-in #100/#92 slice: 64 checks, ~1 s (real Board + re
 npm run hold           # opt-in #96/#100 slice: 25 checks, ~2 s (Board execution-hold + #99 capacity + Pi fencing)
 npm run cancel         # opt-in #100 slice: 18 checks, ~1 s (cancellation-vs-finish race on real Board + ledger)
 npm run e2e            # opt-in #101 end-to-end two-agent pilot: 29 checks, ~33 s (Board + 2 pods + Chromium)
+npm run benchmark97    # opt-in #97 §6 / #106 before-vs-after benchmark on #101 path: 19 checks, ~32 s (Board + Pi + Chromium)
 ```
 
 Every `npm run decision` execution is wrapped in `timeout -k 5s 60s`, and its output goes to a log file,
@@ -71,7 +72,13 @@ and `grace`, each with its own `src/task-store.mjs` ledger and Pi Durable `Harne
 Ed25519 signed admission, `cancel-finish-receipts.mjs` / `admission-receipts.mjs`, and per-principal
 read-only `card-viewer.mjs` inspection in headless Chromium. Like the other pilot scripts, it is an
 isolated proof only: shared Board dispatch remains disabled in production, and no `src/`, `web/`, or
-Helm chart runtime path imports it. If `pilots/board/node_modules`
+Helm chart runtime path imports it. `npm run benchmark97` is the opt-in `#97` §6 / `#106` before-vs-after
+five-implementation benchmark (`benchmark-97.mjs`, under `timeout -k 5s 120s`, supporting `--json`, `--keep`,
+and `--evidence <fresh-path>`): it needs both installs and Chromium, and runs both the legacy persistent
+Orchestrator Task workflow and the declarative plan on the `#101` shared Board path back-to-back on the
+same 5-implementation + 5-review (with `no_go` remediation) + 1-integration workload. Like the other pilot
+scripts, both are isolated pilot proofs only: shared Board dispatch remains disabled in production, no `src/`,
+`web/`, or Helm chart runtime path imports them, and no legacy coordination paths are deleted. If `pilots/board/node_modules`
 is a symlink to another checkout, remove it with `unlink` and run `npm ci` here; a shared pilot install is
 not evidence about this revision.
 
@@ -893,6 +900,26 @@ each run takes a fresh path. `test/board-plan-evidence.test.mjs` proves the real
 gate accepts the rendered page and that a used path is refused untouched. Nothing posts it, and it
 grants no dispatch, approval, merge or deploy authority.
 
+### `#97` §6 / `#106` before-vs-after benchmark on `#101` path (`npm run benchmark97`, isolated)
+
+`npm run benchmark97` runs `benchmark-97.mjs` (19 checks, `--json`, `--keep`, `--evidence <fresh-path>`) back-to-back on the same 5-implementation + 5-review (with `rev-3` `no_go` -> corrective `impl-3b` -> `rev-3b` `go`) + 1-integration workload using real `openTaskStore` (`maxRunningTasks: 2`), real Pi Durable (`Harness` + `fauxProvider`), real git worktrees/commits, real loopback `@vercel/board` `0.75.0`, direct `src/authority.mjs` Ed25519 signed admission, `cancel-finish-receipts.mjs`, and headless Chromium (`card-viewer.mjs`).
+
+Actual measured results observed from running `npm run benchmark97` (`EXIT=0`, 19/19 checks passed, 0 leaked event-loop resources):
+
+| Metric | Before (Legacy Orchestrator) | After (Declarative Plan on `#101`) |
+| --- | --- | --- |
+| Coordination-only model turns | `28` (`14` wakes) | `0` |
+| Persistent orchestrator executions | `1` | `0` |
+| Handoff latency (assignment → 1st active child) | `56 ms` (`61 ms` in `--json` run) | `97 ms` (`92 ms` in `--json` run) |
+| Total workload steps completed | `13` | `13` (11-step plan + 2 remediation) |
+| Max concurrent active workers (`maxRunningTasks: 2`) | `1/2` (`2/2` slots held incl. parked parent) | `2/2` (`2/2` slots held) |
+| Interactive Conversation turn served while `2/2` busy | `false` | `true` (`5 ms`) |
+| Scoped exceptions on `no_go` verdict | `0` | `1` (deduplicated, `merge: false`, `deploy: false`) |
+| Duplicate effects (batch/completion replay + claim loss) | `0` | `0` |
+| Lost outcomes (Board outage/restart + cold pod reopen) | `0` | `0` |
+
+This is an isolated pilot proof only: shared Board dispatch remains disabled in production, and candidate custom paths listed in [Board migration: candidates for deletion](../../docs/board-migration.md#candidates-for-deletion-and-their-gates) remain retained until their migration gates pass.
+
 ## Principal → actor mapping, and eligibility
 
 - A bearer token is verified by the host verifier and becomes `{ id: 'pilot:user:<name>', kind:
@@ -1011,4 +1038,5 @@ backend or a new protocol.
 | `cancel-finish-recovery.mjs` | The opt-in #100 cancellation-vs-finish fault-injection run across 5 scenarios (real Board + real Task ledger), with `--json` and `--keep` |
 | `test/board-cancel-finish-receipts.test.mjs` | Deterministic unit suite for `cancel-finish-receipts.mjs`: single-winner `409` enforcement both ways, visible `outcome_attempts`, external-effect visibility, commit/base validation, stale `publishing` recovery, multi-handle isolation, concurrent `Promise.all` races, and persisted `operatorChoices` alignment. Part of `npm run check` |
 | `e2e-pilot.mjs` | The opt-in `#101` end-to-end two-agent pilot (29 checks, `--json` and `--keep`): real Board, two separate personal pods (`openTaskStore` + Pi Durable `Harness`), `src/authority.mjs` signed admission, real git handoff commit, Chromium card/thread inspection (owner vs contributor vs denied non-member, revocation, off-catalog refusal), outage independence, lease-expiry claim loss without duplicate execution, rollback, and zero leaked event-loop resources. Isolated pilot only; shared dispatch remains off in production |
+| `benchmark-97.mjs` | The opt-in `#97` §6 / `#106` before-vs-after five-implementation benchmark on the `#101` path (19 checks, `--json`, `--keep`, `--evidence <fresh-path>`): runs the legacy persistent Orchestrator Task workflow and the declarative plan back-to-back over real `openTaskStore` (`maxRunningTasks: 2`), Pi Durable `Harness`, real git commits, `@vercel/board` `0.75.0`, `src/authority.mjs`, `cancel-finish-receipts.mjs`, and Chromium (`card-viewer.mjs`), measuring coordination turns, persistent orchestrator executions, handoff latency, bounded concurrency + interactive turn responsiveness, scoped `no_go` exception gating, outage/restart/replay/claim-loss resilience, and candidate custom paths without deleting any code. Isolated pilot only; shared dispatch remains off in production |
 | `package.json`, `package-lock.json` | `@vercel/board` `0.75.0`, exact and independently locked |

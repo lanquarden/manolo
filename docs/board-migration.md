@@ -336,6 +336,18 @@ never invoke them. Before running one:
   restart on a new port after lease expiry without duplicate execution across two personal pods (`claim-lost` /
   `outcome-foreign`), rollback with zero migration, and zero leaked event-loop resources. It is an isolated pilot proof
   only: shared Board dispatch remains disabled in production, and no `src/` or `web/` runtime path imports it.
+- The `#97` §6 / `#106` before-vs-after benchmark on `#101`'s path is `npm run benchmark97`
+  (`pilots/board/benchmark-97.mjs`, ~32 s, under `timeout -k 5s 120s`, requiring root + pilot installs and Chromium;
+  supports `--json`, `--keep`, and `--evidence <fresh-path>`). It runs both the legacy persistent Orchestrator Task
+  workflow ("Before": `28` coordination-only model turns across `14` wakes, `1` persistent orchestrator execution, `56 ms`
+  handoff latency, `1/2` active workers while `2/2` slots are held) and the declarative plan on `#101`'s shared Board
+  path ("After": `0` coordination-only model turns, `0` persistent orchestrator executions, `97 ms` handoff latency,
+  `2/2` active workers under `maxRunningTasks: 2`, interactive Conversation turn served in `5 ms` while `2/2` slots are
+  busy, `1` deduplicated scoped exception on `no_go` with `merge: false, deploy: false`, `0` duplicate effects and `0`
+  lost outcomes across Board outage/restart, cold pod reopen, batch/completion replay, and real 30 s claim loss, plus
+  owner vs contributor Chromium inspection via `card-viewer.mjs` and zero leaked event-loop resources). It is an isolated
+  pilot proof only: shared Board dispatch remains disabled in production, and no candidate custom path above is deleted
+  by this benchmark.
 
 Rollback is per boundary and requires no data migration:
 

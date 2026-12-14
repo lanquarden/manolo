@@ -72,6 +72,23 @@ Three pure evaluators advance plan edges and enforce immutable bindings without 
 - `no_go` and `unstated` review verdicts block `integration` with **1** deterministic scoped exception despite `@vercel/board` marking `integration` `ready`, while corrected work at new commits triggers fresh reviews and then releases `integration` (still with zero merge/deploy authority);
 - Missing handoff, moved branch tip, wrong repository, replayed review dedupe, and failed prerequisites on the real Board all fail closed cleanly.
 
+### Isolated `#97` before-vs-after benchmark on `#101` path (`npm --prefix pilots/board run benchmark97`)
+
+[`pilots/board/benchmark-97.mjs`](../pilots/board/benchmark-97.mjs) (19 checks, `--json`, `--keep`, `--evidence <fresh-path>`) compares the legacy persistent parent Orchestrator Task workflow ("Before") back-to-back against the declarative plan on `#101`'s shared Board path ("After") across the same 5-implementation + 5-review (with `rev-3` `no_go` -> corrective `impl-3b` -> `rev-3b` `go`) + 1-integration workload using real `openTaskStore` (`maxRunningTasks: 2`), Pi Durable (`Harness` + `fauxProvider`), real git commits, `@vercel/board` `0.75.0`, direct `src/authority.mjs` Ed25519 signed admission, `cancel-finish-receipts.mjs`, and headless Chromium (`card-viewer.mjs`):
+
+| Metric | Before (Legacy Orchestrator) | After (Declarative Plan on `#101`) |
+| --- | --- | --- |
+| Coordination-only model turns | `28` (`14` wakes) | `0` |
+| Persistent orchestrator executions | `1` | `0` |
+| Handoff latency (assignment → 1st active child) | `56 ms` (`61 ms` in `--json` run) | `97 ms` (`92 ms` in `--json` run) |
+| Max concurrent active workers (`maxRunningTasks: 2`) | `1/2` (`2/2` slots held incl. parked parent) | `2/2` (`2/2` slots held) |
+| Interactive Conversation turn served while `2/2` busy | `false` | `true` (`5 ms`) |
+| Scoped exceptions on `no_go` verdict | `0` | `1` (deduplicated, `merge: false`, `deploy: false`) |
+| Duplicate effects / lost outcomes (outage, restart, replay, claim loss) | `0` / `0` | `0` / `0` |
+| Total workload steps completed | `13` | `13` |
+
+This remains an **isolated pilot proof only**: shared Board dispatch remains disabled in production, and candidate legacy paths listed in [Board migration: candidates for deletion](board-migration.md#candidates-for-deletion-and-their-gates) are not deleted by this slice.
+
 ## Read-only evidence snapshot (#95/#104 pilot slice)
 
 `npm --prefix pilots/board run plans -- --evidence "$(mktemp -d)/manolo-97-plan.md"` writes one Markdown snapshot of
