@@ -8,6 +8,7 @@ const BOARD = 'private/plan';
 const WORKER_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const BOARD_PRINCIPAL = /^[a-z][a-z0-9_-]{0,31}:[a-z][a-z0-9_-]{0,31}:[a-z][a-z0-9_-]{0,63}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
+const PLAN_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const OFFER_FIELDS = ['offerId', 'declaration'];
 const DECISION_FIELDS = ['offerId', 'digest', 'decision', 'token'];
 const CURRENT_FIELDS = ['turn', 'grant', 'catalog', 'globalContextRevision'];
@@ -59,10 +60,15 @@ export function readPrivatePlanGrant(raw, { owners, agent } = {}) {
   return Object.freeze(grant);
 }
 
-export function createPrivatePlanPolicy({ owner, agent, planAgent, admission, turnStore, current } = {}) {
+export function createPrivatePlanAuthority({ owner, agent, planAgent, admission } = {}) {
   if (!isBrowserOwner(owner) || typeof agent !== 'string' || !WORKER_ID.test(agent)
       || typeof planAgent !== 'string' || !BOARD_PRINCIPAL.test(planAgent)) fail('invalid private plan identities');
   if (!admission || typeof admission.verifyApproval !== 'function') fail('admission verifier is required');
+  return Object.freeze({ owner, agent, planOwner: owner, planAgent, admission });
+}
+
+export function createPrivatePlanPolicy({ owner, agent, planAgent, admission, turnStore, current } = {}) {
+  const planAuthority = createPrivatePlanAuthority({ owner, agent, planAgent, admission });
   if (!turnStore || ['scopeOf', 'sessionKey', 'row', 'piTurn'].some(key => typeof turnStore[key] !== 'function')) {
     fail('turnStore is required');
   }
@@ -135,10 +141,18 @@ export function createPrivatePlanPolicy({ owner, agent, planAgent, admission, tu
     if (arguments.length !== 2) fail('offerInput takes originTurnId and request data only');
     const state = live(originTurnId);
     if (!exactFields(request, OFFER_FIELDS)) fail('offer data has unknown or missing fields');
-    if (typeof request.offerId !== 'string' || request.offerId.length === 0) fail('offerId is required');
+    if (typeof request.offerId !== 'string' || !PLAN_ID.test(request.offerId)) fail('offerId is invalid');
     checkDeclaration(request.declaration);
     return { declaration: request.declaration, options: optionsFor(state), scope: state.scope,
       parentSessionId: state.parentSessionId, originTurnId, owner, agent: planAgent, offerId: request.offerId };
+  }
+
+  // Reviewing a stored offer reuses the same live turn, grant, catalog and revision checks as an offer.
+  function reviewInput(originTurnId, offerId) {
+    if (arguments.length !== 2) fail('reviewInput takes originTurnId and offerId only');
+    const state = live(originTurnId);
+    if (typeof offerId !== 'string' || !PLAN_ID.test(offerId)) fail('offerId is invalid');
+    return { scope: state.scope, options: optionsFor(state), offerId };
   }
 
   function decisionInput(originTurnId, request) {
@@ -153,8 +167,9 @@ export function createPrivatePlanPolicy({ owner, agent, planAgent, admission, tu
   }
 
   return Object.freeze({
-    planAuthority: Object.freeze({ owner, agent, planOwner: owner, planAgent, admission }),
+    planAuthority,
     offerInput,
+    reviewInput,
     decisionInput,
   });
 }

@@ -1619,6 +1619,64 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     return result;
   }
 
+  function verifyPlanAction(authority, action, digest, token) {
+    const evidence = authority.verify({ token, action, owner: authority.owner, agent: authority.agent, digest });
+    if (evidence?.owner !== authority.owner || evidence.action !== action || !evidence.kid
+        || !Number.isSafeInteger(evidence.exp)) throw bad(403, 'Missing plan approval evidence');
+    return evidence;
+  }
+
+  // The trusted ledger API predates the worker route. Only the latter requires a signed proposal,
+  // verified over the exact resolution before any insert or replay. It is never a plan.file decision.
+  function recordOffer(input, authorize) {
+    const { declaration, options, scope, parentSessionId, originTurnId, owner, agent, offerId } = input;
+    const authority = requirePlanAuthority(options);
+    return transaction(() => {
+      const { digest } = evaluateOffer({
+        declaration, options, scope, parentSessionId, originTurnId, owner, agent, offerId,
+      });
+      authorize(authority, digest);
+      const existing = planOfferById.get(offerId);
+      if (existing) {
+        if (existing.digest !== digest || existing.authority_owner !== authority.owner
+            || existing.authority_agent !== authority.agent) {
+          throw Object.assign(bad(409, 'This offer already exists with a different payload or authority'), {
+            code: 'offer_revision_mismatch',
+          });
+        }
+        return { offerId, digest };
+      }
+      db.prepare(`INSERT INTO task_plan_offers(offer_id,scope,owner,agent,authority_owner,authority_agent,
+        parent_session_id,origin_turn_id,declaration_json,digest,created_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
+        .run(offerId, scope, owner, agent, authority.owner, authority.agent, parentSessionId, originTurnId,
+          JSON.stringify(declaration), digest, iso(options.now ?? Date.now()));
+      return { offerId, digest };
+    });
+  }
+
+  function scopedOffer(authority, scope, offerId) {
+    const offer = planOfferById.get(offerId);
+    if (!offer || offer.scope !== scope || offer.authority_owner !== authority.owner
+        || offer.authority_agent !== authority.agent || offer.owner !== authority.planOwner
+        || offer.agent !== authority.planAgent) {
+      throw Object.assign(bad(404, 'Plan offer not found'), { code: 'plan_offer_not_found' });
+    }
+    return offer;
+  }
+
+  function revalidateOffer(offer, options) {
+    const evaluation = evaluateOffer({
+      declaration: JSON.parse(offer.declaration_json), options, scope: offer.scope, offerId: offer.offer_id,
+      owner: offer.owner, agent: offer.agent, parentSessionId: offer.parent_session_id,
+      originTurnId: offer.origin_turn_id,
+    });
+    if (evaluation.digest !== offer.digest) {
+      throw Object.assign(bad(409, 'Plan offer revision mismatch'), { code: 'offer_revision_mismatch' });
+    }
+    return evaluation;
+  }
+
   // The three lineage reads. The relation is a column: a child is found by the session it was created from, and a Task's
   // own Pi conversation resolves back to the one row bound to it - never by looking at turns.
   const taskBySession = db.prepare('SELECT * FROM task_ledger WHERE task_session_id=?');
@@ -4793,30 +4851,34 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       }));
     },
 
-    // Only the declaration is persisted. Re-read policy and execution inputs from the trusted host on decision.
     offerPlan(input = {}) {
-      const { declaration, options, scope, parentSessionId, originTurnId, owner, agent, offerId } = input;
+      return recordOffer(input, () => {});
+    },
+
+    offerSignedPlan(input, token) {
+      return recordOffer(input, (authority, digest) => verifyPlanAction(authority, 'plan.offer', digest, token));
+    },
+
+    // Project the revalidated execution, never the raw declaration, Blueprint files or repository credentials.
+    reviewPlanOffer({ scope, offerId, options } = {}) {
       const authority = requirePlanAuthority(options);
       return transaction(() => {
-        const { digest } = evaluateOffer({
-          declaration, options, scope, parentSessionId, originTurnId, owner, agent, offerId,
-        });
-        const existing = planOfferById.get(offerId);
-        if (existing) {
-          if (existing.digest !== digest || existing.authority_owner !== authority.owner
-              || existing.authority_agent !== authority.agent) {
-            throw Object.assign(bad(409, 'This offer already exists with a different payload or authority'), {
-              code: 'offer_revision_mismatch',
-            });
-          }
-          return { offerId, digest };
+        const offer = scopedOffer(authority, scope, offerId);
+        if (offer.origin_turn_id !== options.originTurnId || offer.parent_session_id !== sessionIdentity(options.parentSessionId)) {
+          throw Object.assign(bad(404, 'Plan offer not found'), { code: 'plan_offer_not_found' });
         }
-        db.prepare(`INSERT INTO task_plan_offers(offer_id,scope,owner,agent,authority_owner,authority_agent,
-          parent_session_id,origin_turn_id,declaration_json,digest,created_at)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
-          .run(offerId, scope, owner, agent, authority.owner, authority.agent, parentSessionId, originTurnId,
-            JSON.stringify(declaration), digest, iso(options.now ?? Date.now()));
-        return { offerId, digest };
+        const { digest, prepared, resolved } = revalidateOffer(offer, options);
+        const { board, channel } = prepared.validated;
+        return {
+          offerId, digest, board, channel, finishRequired: Boolean(prepared.finishRequired),
+          decision: planDecisionByOffer.get(offerId)?.decision ?? null,
+          steps: resolved.steps.map(({ step, blueprintSnapshot: snapshot }) => ({
+            key: step.key, assignment: step.assignment, blueprint: step.blueprint,
+            needs: step.needs, inputs: step.inputs, requires: step.requires,
+            model: step.model, catalogRevision: step.catalogRevision, snapshotRevision: snapshot.revision,
+            tools: snapshot.tools, repository: snapshot.repository?.name ?? null,
+          })),
+        };
       });
     },
 
@@ -4829,23 +4891,12 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       if (decision !== 'approve' && decision !== 'decline') throw bad(400, 'Invalid plan decision');
       const action = decision === 'approve' ? PLAN_FILING_ACTION : 'plan.decline';
       return transaction(() => {
-        const offer = planOfferById.get(offerId);
-        if (!offer || offer.scope !== scope || offer.authority_owner !== authority.owner
-            || offer.authority_agent !== authority.agent || offer.owner !== authority.planOwner
-            || offer.agent !== authority.planAgent) {
-          throw Object.assign(bad(404, 'Plan offer not found'), { code: 'plan_offer_not_found' });
-        }
-        const evaluation = evaluateOffer({
-          declaration: JSON.parse(offer.declaration_json), options, scope, offerId,
-          owner: offer.owner, agent: offer.agent, parentSessionId: offer.parent_session_id,
-          originTurnId: offer.origin_turn_id,
-        });
-        if (offer.digest !== digest || evaluation.digest !== digest) {
+        const offer = scopedOffer(authority, scope, offerId);
+        const evaluation = revalidateOffer(offer, options);
+        if (offer.digest !== digest) {
           throw Object.assign(bad(409, 'Plan offer revision mismatch'), { code: 'offer_revision_mismatch' });
         }
-        const evidence = authority.verify({ token, action, owner: authority.owner, agent: authority.agent, digest });
-        if (evidence?.owner !== authority.owner || evidence.action !== action || !evidence.kid
-            || !Number.isSafeInteger(evidence.exp)) throw bad(403, 'Missing plan approval evidence');
+        const evidence = verifyPlanAction(authority, action, digest, token);
         const prior = planDecisionByOffer.get(offerId);
         if (prior) {
           if (prior.digest !== digest || prior.decision !== decision) {

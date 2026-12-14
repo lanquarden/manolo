@@ -160,7 +160,8 @@ from a model request. The existing access and consent checks are policy prerequi
   and a pre-existing plan cannot be adopted as the result of a new approval.
 
 See [decision lifecycle tests](../test/plan-decisions.test.mjs) and
-[authority refusals](../test/plan-decision-authority.test.mjs). No running worker configures this path.
+[authority refusals](../test/plan-decision-authority.test.mjs). The worker can store and review offers, but no
+worker route calls `decidePlan`.
 
 ### Private filing policy
 
@@ -196,8 +197,7 @@ like this and restart the worker. Use an existing browser owner from `MANOLO_OWN
 
 The grant is limited to 4 KiB. Use the exact fields above, a Task limit between 1 and 100 and a nonempty
 list of distinct Blueprint IDs. [Invalid configuration](../test/private-plan-grant.test.mjs) stops startup.
-Remove the variable and restart
-to disable previews. This setting does not configure the Task store's signing or decision path.
+Remove the variable and restart to disable preview, storage and review. This does not erase existing offers.
 
 The internal worker endpoint `POST /v1/turns/:clientId/plan-preview` requires the worker bearer and the
 configured browser owner assertion. Send JSON containing only `offerId` and `declaration` (256 KiB maximum).
@@ -208,6 +208,25 @@ active catalog, filtered by available model profiles, and the active global cont
 The [response](../test/worker-private-plan-preview.test.mjs) contains only `offerId` and the filing `digest`.
 It reserves no ID, stores no offer, starts no Task and authorizes nothing. The relay does not expose this
 endpoint. Never sign a digest supplied by a client or use a preview as a substitute for an immutable offer.
+
+### Worker offers and owner review
+
+The same grant, worker bearer, browser owner and original turn checks apply to both internal routes.
+Use an offer ID of 1–128 ASCII letters, digits, underscores or hyphens.
+
+- `POST /v1/turns/:clientId/plan-offers` takes the same JSON as preview, plus an Ed25519
+  `x-manolo-approval` for **`plan.offer`**. The worker recomputes the digest before checking the
+  signature, even on retry. Saving the same offer returns the same `{offerId, digest}`. A different
+  proposal cannot replace it. The signature permits storing that offer only, never filing work.
+- `GET /v1/turns/:clientId/plan-offers/:offerId` returns the stored offer's digest and a review of its
+  normalized steps, assignments, dependencies, input bindings, conditions, Blueprint revisions, tools
+  and models. It omits raw instructions, repository paths, approval tokens and internal policy.
+  Another turn cannot retrieve the offer. If current permissions or execution pins no longer match,
+  the worker refuses review rather than silently showing different work under the original digest.
+
+[Ledger tests](../test/signed-plan-offers.test.mjs) cover action separation and scoped review.
+[Worker tests](../test/worker-private-plan-preview.test.mjs) use a fixture signer. No relay endpoint
+issues a proposal or decision signature, and neither worker route creates a Task.
 
 ## Deterministic runtime gates (zero model turns)
 
@@ -299,4 +318,4 @@ page through the shipped Inbox Markdown profile, so the proof also covers bracke
 
 - Shared Board dispatch (`@vercel/board` multi-worker routing), Helm chart configuration for shared Boards, and a conversational `file_plan` agent tool remain unshipped.
 - The evidence snapshot is produced on request only: nothing schedules it, posts it as an Inbox item, or commits it.
-- No relay route mints a plan decision, and no UI, tool or worker caller creates or answers offers.
+- No relay route mints a plan signature, no UI or model tool creates an offer, and no worker endpoint answers one.

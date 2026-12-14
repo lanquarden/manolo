@@ -150,9 +150,12 @@ test('the policy refuses wrong actors, blueprint roles, widening and oversize de
   const many = Array.from({ length: 101 }, (_, i) => step({ key: `impl-${i + 1}` }));
   refusesOffer(oversized, 'oversize plan', { plan: declaration(many) });
 });
-test('the policy re-reads catalog, Conversation and global context before a decision', t => {
+test('the policy re-reads catalog, Conversation and global context before review and decision', t => {
   const s = make(t);
   const offer = s.store.offerPlan(s.policy.offerInput(s.turnKey, { offerId: 'offer-recheck', declaration: declaration() }));
+  const review = () => s.store.reviewPlanOffer(s.policy.reviewInput(s.turnKey, offer.offerId));
+  assert.equal(review().digest, offer.digest);
+  assert.equal(review().decision, null);
   const baseline = structuredClone(s.state);
   const restore = () => { Object.assign(s.state, structuredClone(baseline)); };
   const token = signed(s, offer.digest);
@@ -168,9 +171,11 @@ test('the policy re-reads catalog, Conversation and global context before a deci
     ['revoked grant', () => { s.state.grant.canPost = false; }],
   ]) {
     patch();
+    assert.throws(review, label);
     assert.throws(() => s.store.decidePlan(s.policy.decisionInput(s.turnKey, input({}))), label);
     assert.equal(count(s.db, 'task_plan_decisions'), 0, `${label}: no decision written`);
     restore();
   }
   assert.ok(s.store.decidePlan(s.policy.decisionInput(s.turnKey, input({}))).planId);
+  assert.equal(review().decision, 'approve');
 });
