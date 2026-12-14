@@ -32,6 +32,7 @@ npm run fairness       # opt-in #99 slice: 82 checks, ~1 s (two real Boards, one
 npm run decision       # opt-in #100/#92 slice: 64 checks, ~1 s (real Board + real ledger, under `timeout`)
 npm run hold           # opt-in #96/#100 slice: 25 checks, ~2 s (Board execution-hold + #99 capacity + Pi fencing)
 npm run cancel         # opt-in #100 slice: 18 checks, ~1 s (cancellation-vs-finish race on real Board + ledger)
+npm run e2e            # opt-in #101 end-to-end two-agent pilot: 29 checks, ~33 s (Board + 2 pods + Chromium)
 ```
 
 Every `npm run decision` execution is wrapped in `timeout -k 5s 60s`, and its output goes to a log file,
@@ -64,7 +65,13 @@ offer and its first-wins receipt - and it is opt-in in exactly the same way. `np
 both installs - it imports `src/task-store.mjs`, `src/execution-health.mjs` and `@earendil-works/pi-durable` -
 and is opt-in under `timeout -k 5s 60s` in the same way. `npm run cancel` also needs both installs - it
 imports `src/task-store.mjs` over the real Board - and is opt-in under `timeout -k 5s 60s` in the same
-way. If `pilots/board/node_modules`
+way. `npm run e2e` is the opt-in `#101` end-to-end two-agent pilot (`e2e-pilot.mjs`, under
+`timeout -k 5s 90s`): it needs both installs and Chromium, and drives two separate personal pods (`ada`
+and `grace`, each with its own `src/task-store.mjs` ledger and Pi Durable `Harness`), `src/authority.mjs`
+Ed25519 signed admission, `cancel-finish-receipts.mjs` / `admission-receipts.mjs`, and per-principal
+read-only `card-viewer.mjs` inspection in headless Chromium. Like the other pilot scripts, it is an
+isolated proof only: shared Board dispatch remains disabled in production, and no `src/`, `web/`, or
+Helm chart runtime path imports it. If `pilots/board/node_modules`
 is a symlink to another checkout, remove it with `unlink` and run `npm ci` here; a shared pilot install is
 not evidence about this revision.
 
@@ -1003,4 +1010,5 @@ backend or a new protocol.
 | `cancel-finish-receipts.mjs` | The #100 isolated cancellation-vs-finish helper: `openCancelFinishReceipts()`, `outcomeOperationIdentity()`, `outcomeCommitment()`, `reconcileOutcome()`, closed `operatorChoicesFor()` |
 | `cancel-finish-recovery.mjs` | The opt-in #100 cancellation-vs-finish fault-injection run across 5 scenarios (real Board + real Task ledger), with `--json` and `--keep` |
 | `test/board-cancel-finish-receipts.test.mjs` | Deterministic unit suite for `cancel-finish-receipts.mjs`: single-winner `409` enforcement both ways, visible `outcome_attempts`, external-effect visibility, commit/base validation, stale `publishing` recovery, multi-handle isolation, concurrent `Promise.all` races, and persisted `operatorChoices` alignment. Part of `npm run check` |
+| `e2e-pilot.mjs` | The opt-in `#101` end-to-end two-agent pilot (29 checks, `--json` and `--keep`): real Board, two separate personal pods (`openTaskStore` + Pi Durable `Harness`), `src/authority.mjs` signed admission, real git handoff commit, Chromium card/thread inspection (owner vs contributor vs denied non-member, revocation, off-catalog refusal), outage independence, lease-expiry claim loss without duplicate execution, rollback, and zero leaked event-loop resources. Isolated pilot only; shared dispatch remains off in production |
 | `package.json`, `package-lock.json` | `@vercel/board` `0.75.0`, exact and independently locked |

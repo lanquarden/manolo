@@ -97,8 +97,10 @@ const leadText = (lead) => lead.actor === null
 /** The rows every view shares: the Board's own task record, never the pin. */
 function boardRows(root) {
   const requested = blueprintFromLabels(root.labels)
+  const outcome = root.task?.result ?? (root.task?.reason ? `canceled: ${root.task.reason}` : 'none')
   return `<dl>
 <dt>state</dt><dd data-field="state">${esc(root.task?.state ?? 'unknown')}</dd>
+<dt>shared outcome</dt><dd data-field="outcome">${esc(outcome)}</dd>
 <dt>lead (Board claim)</dt><dd data-field="lead">${esc(leadText(leadOf(root)))}</dd>
 <dt>requested Blueprint (label)</dt><dd data-field="requested-blueprint">${esc(requested ?? 'none')}</dd>
 <dt>requested Board assignment</dt><dd data-field="requested-assignment">${esc(root.task?.for ?? 'none')}</dd>
