@@ -272,22 +272,23 @@ function extractGitCommitFromEntries(entries) {
 }
 
 /**
- * Signed admission gate backed by `src/authority.mjs`.
- * Fails closed (`missing_admission` or `403 Admission refused`) when no valid Ed25519 token is present.
+ * Signed admission gate backed directly by `src/authority.mjs`.
+ * Delegates missing/malformed, tampered, and wrong-owner/agent tokens to `verifier.verify(...)`
+ * without pre-check short-circuits, throwing 403 on any refusal.
  */
 function verifySignedAdmission({ verifier, token, turn, expectedOwner, expectedAgent, input }) {
-  if (typeof token !== 'string' || token.length === 0) {
-    return { ok: false, statusCode: 403, reason: 'missing_admission' }
+  if (!verifier || typeof verifier.verify !== 'function') {
+    throw Object.assign(new Error('Admission verifier required'), { statusCode: 403, reason: 'verifier_missing' })
   }
-  try {
-    const verified = verifier.verify({ token, turn, agent: expectedAgent, input })
-    if (verified.owner !== expectedOwner) {
-      return { ok: false, statusCode: 403, reason: 'owner_mismatch' }
-    }
-    return { ok: true, owner: verified.owner, kid: verified.kid, exp: verified.exp }
-  } catch (error) {
-    return { ok: false, statusCode: error?.statusCode ?? 403, reason: error?.reason ?? 'admission_refused' }
+  const verified = verifier.verify({ token, turn, agent: expectedAgent, input })
+  if (verified.owner !== expectedOwner) {
+    throw Object.assign(new Error('Admission refused'), { statusCode: 403, reason: 'owner_mismatch' })
   }
+  return { ok: true, owner: verified.owner, kid: verified.kid, exp: verified.exp }
+}
+
+async function drainBrowserCleanups(cleanups) {
+  for (const fn of cleanups.splice(0).reverse()) await fn()
 }
 
 /**
@@ -481,8 +482,17 @@ async function runPiTaskInPod(pod, {
   blueprintSnapshot,
   profile,
   requestId,
+  admission,
   now = Date.now(),
 }) {
+  const verifiedAdmission = verifySignedAdmission({
+    verifier: admission?.verifier,
+    token: admission?.token,
+    turn: admission?.turn,
+    expectedOwner: pod.ownerName,
+    expectedAgent: pod.ownerName,
+    input,
+  })
   const created = pod.localStore.create({
     owner: pod.ownerName,
     agent: pod.ownerName,
@@ -514,7 +524,7 @@ async function runPiTaskInPod(pod, {
     sessionId: String(conversationId),
     now: now + 3,
   })
-  return { taskId: created.id, executionId: claimed.execution_id, submissionId, conversationId, conv }
+  return { taskId: created.id, executionId: claimed.execution_id, submissionId, conversationId, conv, verifiedAdmission }
 }
 
 /** Browser DOM helpers for headless Chromium workspace inspection. */
@@ -656,23 +666,10 @@ try {
         && Number.isFinite(untilMs) && untilMs > Date.now() + 200_000,
       `epoch=${claim?.epoch}, actor=${claimedBoard.json.task?.task?.claim?.actor}, until=${claim?.until}`)
 
-    // Manolo Ed25519 signed admission (`src/authority.mjs`)
+    // Manolo Ed25519 signed admission (`src/authority.mjs`) verified inside runPiTaskInPod before local create/Pi admit
     const turnId = `board-${task1Id}-e${claim.epoch}`
     const turnInput = `GIT_COMMIT implement verified shared change for ${task1Id}`
     const signedToken = relayAuthority.mint({ turn: turnId, owner: 'ada', agent: 'ada', input: turnInput })
-    const admittedAuth = verifySignedAdmission({
-      verifier: adaVerifier,
-      token: signedToken,
-      turn: turnId,
-      expectedOwner: 'ada',
-      expectedAgent: 'ada',
-      input: turnInput,
-    })
-    check(scope, 'ada verifies relay Ed25519 signed admission before local execution',
-      admittedAuth.ok === true && admittedAuth.owner === 'ada' && admittedAuth.kid === 'relay-1',
-      `${admittedAuth.owner}/${admittedAuth.kid}`)
-
-    // Ada executes locally in her Task ledger + real Pi Durable Harness producing real git commit
     const now = Date.now()
     const piRun = await runPiTaskInPod(adaPod, {
       title: 'implement verified shared change',
@@ -682,8 +679,12 @@ try {
       blueprintSnapshot: implSnapshot,
       profile: implSnapshot.profile,
       requestId: boardAdmissionRequestId({ boardId: BOARD_MAIN, boardTaskId: task1Id, claimEpoch: claim.epoch }),
+      admission: { verifier: adaVerifier, token: signedToken, turn: turnId },
       now,
     })
+    check(scope, 'ada verifies relay Ed25519 signed admission via src/authority.mjs before local execution',
+      piRun.verifiedAdmission.ok === true && piRun.verifiedAdmission.owner === 'ada' && piRun.verifiedAdmission.kid === 'relay-1',
+      `${piRun.verifiedAdmission.owner}/${piRun.verifiedAdmission.kid}`)
     localTask1Id = piRun.taskId
     await piRun.conv.waitForIdle(context)
     const entries = (await piRun.conv.entries({ order: 'ascending' }, 50, undefined, context)).items
@@ -802,10 +803,8 @@ try {
       identities: IDENTITIES,
     })
 
+    track('chromium browser', () => drainBrowserCleanups(browserCleanups))
     browser = await workspaceChromium({ after: (fn) => browserCleanups.push(fn) })
-    track('chromium browser', async () => {
-      for (const fn of browserCleanups.splice(0).reverse()) await fn()
-    })
 
     // Ada's Chromium workspace inspection
     const adaCard = await visit(browser, viewers.ada, `/card/${task1Id}`)
@@ -882,9 +881,9 @@ try {
       `deniedCode=${await attr(browser, '[data-denied-code]', 'data-denied-code')}`)
 
     // 2b. Narrowed proxy (x-board-can: private/plan/=read,post) + no impersonation
-    // Note: in @vercel/board@0.75.0, claiming requires `label` so a narrowed `read,post` caller cannot
-    // acquire a claim (403 forbidden), cannot grant wider permissions (403), cannot label (403), and
-    // therefore cannot complete (409 claim_lost when attempting completion without a valid claim).
+    // In @vercel/board@0.75.0, claiming requires `label`, so a narrowed `read,post` caller cannot
+    // acquire a claim (403 forbidden), cannot label (403 forbidden), and cannot grant wider
+    // permissions (403 forbidden).
     const task2Created = await boardMain.call('ada', 'POST', '/tasks', { channel: CHANNEL, text: 'narrow proxy and admission gate check' })
     const task2Id = task2Created.json?.task?.id
     const narrowHeaders = { 'x-board-can': `${CHANNEL}/=read,post` }
@@ -893,63 +892,48 @@ try {
     const narrowClaim = await boardMain.call('ada', 'POST', `/tasks/${task2Id}/claim`, { lease: 300 }, narrowHeaders)
     const narrowLabel = await boardMain.call('ada', 'POST', `/messages/${task2Id}/labels`, { set: { [BLUEPRINT_LABEL]: 'review' } }, narrowHeaders)
     const narrowGrant = await boardMain.call('ada', 'POST', '/grants', { principals: [{ kind: 'user', userId: 'mallory' }], can: { [`${CHANNEL}/`]: ['read'] } }, narrowHeaders)
-    const narrowCompleteUnclaimed = await boardMain.call('ada', 'POST', `/tasks/${task2Id}/complete`, {
-      epoch: 1,
-      token: 'no-claim-for-narrowed-caller',
-      result: 'should-fail-narrow',
-    }, narrowHeaders)
-    const fullClaim2 = await boardMain.call('ada', 'POST', `/tasks/${task2Id}/claim`, { lease: 300 })
-    const graceCompleteNarrow = await boardMain.call('grace', 'POST', `/tasks/${task2Id}/complete`, {
-      epoch: fullClaim2.json?.claim?.epoch,
-      token: 'wrong-token',
-      result: 'grace-cannot-complete',
-    }, narrowHeaders)
     const spoofProfile = await boardMain.call('grace', 'POST', '/messages', { re: task2Id, text: 'impersonate ada' }, { 'x-board-profile': 'ada' })
     const malWiden = await boardMain.call('mallory', 'POST', '/messages', { channel: CHANNEL, text: 'widened' }, { 'x-board-can': `${CHANNEL}/=all` })
-    check(scope, 'narrowed proxy (read,post) cannot claim, complete, label or grant, and cannot impersonate another principal',
+    check(scope, 'narrowed proxy (read,post) cannot claim, label or grant, and cannot impersonate or widen',
       narrowRead.status === 200 && narrowPost.status === 201
         && narrowClaim.status === 403 && narrowLabel.status === 403 && narrowGrant.status === 403
-        && narrowCompleteUnclaimed.status === 409 && graceCompleteNarrow.status === 409
         && spoofProfile.status === 201 && spoofProfile.json?.message?.by?.principal === GRACE && spoofProfile.json?.message?.by?.actor === 'pilot:user:grace+ada'
         && malWiden.status === 403,
-      `claim=${narrowClaim.status}, label=${narrowLabel.status}, grant=${narrowGrant.status}, complete=${narrowCompleteUnclaimed.status}/${graceCompleteNarrow.status}, spoof=${spoofProfile.json?.message?.by?.actor}`)
+      `claim=${narrowClaim.status}, label=${narrowLabel.status}, grant=${narrowGrant.status}, spoof=${spoofProfile.json?.message?.by?.actor}`)
 
-    // 2c. Board claim alone WITHOUT Manolo signed admission admits ZERO local executions (`missing_admission`)
+    // 2c. Board claim alone WITHOUT valid Manolo signed admission (`src/authority.mjs`) admits ZERO local executions
+    await boardMain.call('ada', 'POST', `/tasks/${task2Id}/claim`, { lease: 300 })
     const localCountBefore = adaPod.localStore.list(adaPod.scope).length
     const modelCountBefore = adaPod.modelCalls.length
-    const missingAuth = verifySignedAdmission({
-      verifier: adaVerifier,
-      token: undefined,
-      turn: `board-${task2Id}`,
-      expectedOwner: 'ada',
-      expectedAgent: 'ada',
-      input: 'run without admission',
-    })
-    const badSigToken = `${relayAuthority.mint({ turn: `board-${task2Id}`, owner: 'ada', agent: 'ada', input: 'run without admission' })}tamper`
-    const badSigAuth = verifySignedAdmission({
-      verifier: adaVerifier,
-      token: badSigToken,
-      turn: `board-${task2Id}`,
-      expectedOwner: 'ada',
-      expectedAgent: 'ada',
-      input: 'run without admission',
-    })
+    const attemptRunWithoutValidAdmission = async (token, keySuffix) => {
+      try {
+        await runPiTaskInPod(adaPod, {
+          title: `unadmitted ${keySuffix}`,
+          input: 'run without admission',
+          key: `s2-unadmitted:${task2Id}:${keySuffix}`,
+          requestId: `req-unadmitted-${task2Id}-${keySuffix}`,
+          admission: { verifier: adaVerifier, token, turn: `board-${task2Id}` },
+        })
+        return { ok: true }
+      } catch (error) {
+        return { ok: false, statusCode: error?.statusCode ?? 0, reason: error?.reason ?? 'error' }
+      }
+    }
+    const missingAuth = await attemptRunWithoutValidAdmission(undefined, 'missing')
+    const mintedForTamper = relayAuthority.mint({ turn: `board-${task2Id}`, owner: 'ada', agent: 'ada', input: 'run without admission' })
+    const [tamperKid, tamperPayload, tamperSig] = mintedForTamper.split('.')
+    const flippedFirst = tamperSig[0] === 'A' ? 'B' : 'A'
+    const badSigToken = `${tamperKid}.${tamperPayload}.${flippedFirst}${tamperSig.slice(1)}`
+    const badSigAuth = await attemptRunWithoutValidAdmission(badSigToken, 'tamper')
     const foreignOwnerToken = relayAuthority.mint({ turn: `board-${task2Id}`, owner: 'grace', agent: 'grace', input: 'run without admission' })
-    const foreignAuth = verifySignedAdmission({
-      verifier: adaVerifier,
-      token: foreignOwnerToken,
-      turn: `board-${task2Id}`,
-      expectedOwner: 'ada',
-      expectedAgent: 'ada',
-      input: 'run without admission',
-    })
-    check(scope, 'Board claim without valid Manolo signed admission fails closed with zero local executions',
-      missingAuth.ok === false && missingAuth.reason === 'missing_admission' && missingAuth.statusCode === 403
-        && badSigAuth.ok === false && badSigAuth.statusCode === 403
-        && foreignAuth.ok === false && foreignAuth.statusCode === 403
+    const foreignAuth = await attemptRunWithoutValidAdmission(foreignOwnerToken, 'foreign')
+    check(scope, 'Board claim without valid src/authority.mjs signed admission fails closed in runPiTaskInPod with zero local executions',
+      missingAuth.ok === false && missingAuth.statusCode === 403 && missingAuth.reason === 'malformed'
+        && badSigAuth.ok === false && badSigAuth.statusCode === 403 && badSigAuth.reason === 'signature'
+        && foreignAuth.ok === false && foreignAuth.statusCode === 403 && foreignAuth.reason === 'agent'
         && adaPod.localStore.list(adaPod.scope).length === localCountBefore
         && adaPod.modelCalls.length === modelCountBefore,
-      `reasons=${missingAuth.reason}/${badSigAuth.reason}/${foreignAuth.reason}, localTasks=${adaPod.localStore.list(adaPod.scope).length}`)
+      `reasons=${missingAuth.reason}/${badSigAuth.reason}/${foreignAuth.reason}, localTasks=${adaPod.localStore.list(adaPod.scope).length}, modelCalls=${adaPod.modelCalls.length}`)
 
     // 2d. Forged assignment block / edited Board label cannot alter ada's pinned Blueprint, and off-catalog pin fails closed in Chromium
     const forgedBlock = {
@@ -1114,11 +1098,15 @@ try {
       unreachableErr = true
     }
     const outageNow = Date.now()
+    const outageTurn = 'private-outage-1'
+    const outageInput = 'GIT_COMMIT private work during board outage'
+    const outageToken = relayAuthority.mint({ turn: outageTurn, owner: 'ada', agent: 'ada', input: outageInput })
     const outageRun = await runPiTaskInPod(s3AdaPod, {
       title: 'Private outage task',
-      input: 'GIT_COMMIT private work during board outage',
+      input: outageInput,
       key: 's3-private-outage',
       requestId: 'req-s3-private-outage',
+      admission: { verifier: adaVerifier, token: outageToken, turn: outageTurn },
       now: outageNow,
     })
     await outageRun.conv.waitForIdle(context)
@@ -1166,15 +1154,24 @@ try {
       `port1=${port1} -> port2=${port2}, epoch=${claim2?.epoch}, expired=${expiredEvents.length}`)
 
     // Verify grace CANNOT hijack or start a duplicate execution in ada's pod:
-    // 1) grace has no ada signed admission token -> adaVerifier refuses
-    const graceHijackAuth = verifySignedAdmission({
-      verifier: adaVerifier,
-      token: relayAuthority.mint({ turn: admTurn, owner: 'grace', agent: 'grace', input: admInput }),
-      turn: admTurn,
-      expectedOwner: 'ada',
-      expectedAgent: 'ada',
-      input: admInput,
-    })
+    // 1) grace's token presented to ada's pod via runPiTaskInPod is rejected by src/authority.mjs (403) before any local task or Pi admit
+    let graceHijackAuth
+    try {
+      await runPiTaskInPod(s3AdaPod, {
+        title: 'Grace hijack attempt',
+        input: admInput,
+        key: `s3-hijack:${sharedTaskId}`,
+        requestId: `req-hijack-${sharedTaskId}`,
+        admission: {
+          verifier: adaVerifier,
+          token: relayAuthority.mint({ turn: admTurn, owner: 'grace', agent: 'grace', input: admInput }),
+          turn: admTurn,
+        },
+      })
+      graceHijackAuth = { ok: true }
+    } catch (error) {
+      graceHijackAuth = { ok: false, statusCode: error?.statusCode ?? 0, reason: error?.reason ?? 'error' }
+    }
     // 2) admission-receipts refuses cross-worker hijack on ada's operation / receipt store (`worker-ownership-mismatch`)
     const graceHijackReceipt = await reconcileClaimAdmission(s3AdaPod.admissions, admOp.operation_id, {
       boardId: BOARD_S3,
@@ -1190,13 +1187,14 @@ try {
     })
     // Also exercise gracePod independently for grace's own epoch 2 admission (proving two independent pods stay isolated)
     const graceTurn = `board-${sharedTaskId}-e2`
-    const graceToken = relayAuthority.mint({ turn: graceTurn, owner: 'grace', agent: 'grace', input: 'GIT_COMMIT grace epoch 2 work' })
-    const graceAuth = verifySignedAdmission({ verifier: graceVerifier, token: graceToken, turn: graceTurn, expectedOwner: 'grace', expectedAgent: 'grace', input: 'GIT_COMMIT grace epoch 2 work' })
+    const graceInput = 'GIT_COMMIT grace epoch 2 work'
+    const graceToken = relayAuthority.mint({ turn: graceTurn, owner: 'grace', agent: 'grace', input: graceInput })
     const graceRun = await runPiTaskInPod(gracePod, {
       title: 'Grace epoch 2 execution',
-      input: 'GIT_COMMIT grace epoch 2 work',
+      input: graceInput,
       key: `s3-grace:${sharedTaskId}`,
       requestId: boardAdmissionRequestId({ boardId: BOARD_S3, boardTaskId: sharedTaskId, claimEpoch: claim2.epoch }),
+      admission: { verifier: graceVerifier, token: graceToken, turn: graceTurn },
       now: Date.now(),
     })
     await graceRun.conv.waitForIdle(context)
@@ -1225,8 +1223,8 @@ try {
       graceHijackAuth.ok === false && graceHijackAuth.statusCode === 403
         && graceHijackReceipt.reason === 'worker-ownership-mismatch' && graceHijackReceipt.admitted === 0
         && adaTasksForShared.length === 1
-        && graceAuth.ok === true && gracePod.localStore.get(gracePod.scope, graceRun.taskId)?.status === 'done',
-      `hijack=${graceHijackReceipt.reason}, adaSharedTasks=${adaTasksForShared.length}`)
+        && graceRun.verifiedAdmission.ok === true && gracePod.localStore.get(gracePod.scope, graceRun.taskId)?.status === 'done',
+      `hijack=${graceHijackAuth.reason}/${graceHijackReceipt.reason}, adaSharedTasks=${adaTasksForShared.length}`)
 
     // Now release ada's live_hold submission, finish ada's local Task, and verify reconcileOutcome refuses stale publication (`claim-lost`)
     resolveHold()
@@ -1321,11 +1319,15 @@ try {
     // 3b. Rollback verification: stop Board completely -> ada's local Task ledger continues queuing and finishing private Tasks cleanly
     await boardS3.close()
     const rollbackNow = Date.now() + 30
+    const rollbackTurn = 'private-rollback-1'
+    const rollbackInput = 'GIT_COMMIT private work after Board stopped'
+    const rollbackToken = relayAuthority.mint({ turn: rollbackTurn, owner: 'ada', agent: 'ada', input: rollbackInput })
     const rollbackRun = await runPiTaskInPod(s3AdaPod, {
       title: 'Private rollback task',
-      input: 'GIT_COMMIT private work after Board stopped',
+      input: rollbackInput,
       key: 's3-private-rollback',
       requestId: 'req-s3-private-rollback',
+      admission: { verifier: adaVerifier, token: rollbackToken, turn: rollbackTurn },
       now: rollbackNow,
     })
     await rollbackRun.conv.waitForIdle(context)

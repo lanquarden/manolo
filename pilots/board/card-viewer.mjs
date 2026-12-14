@@ -94,10 +94,19 @@ const leadText = (lead) => lead.actor === null
   ? 'none'
   : `${lead.actor} (epoch ${lead.epoch}${lead.until === null ? '' : `, until ${lead.until}`})`
 
+function outcomeOf(task) {
+  if (typeof task?.result === 'string' && task.result.trim().length > 0) return task.result
+  if (typeof task?.reason === 'string' && task.reason.trim().length > 0) {
+    const state = typeof task?.state === 'string' && task.state.trim().length > 0 ? task.state.trim() : 'stopped'
+    return `${state}: ${task.reason.trim()}`
+  }
+  return 'none'
+}
+
 /** The rows every view shares: the Board's own task record, never the pin. */
 function boardRows(root) {
   const requested = blueprintFromLabels(root.labels)
-  const outcome = root.task?.result ?? (root.task?.reason ? `canceled: ${root.task.reason}` : 'none')
+  const outcome = outcomeOf(root.task)
   return `<dl>
 <dt>state</dt><dd data-field="state">${esc(root.task?.state ?? 'unknown')}</dd>
 <dt>shared outcome</dt><dd data-field="outcome">${esc(outcome)}</dd>

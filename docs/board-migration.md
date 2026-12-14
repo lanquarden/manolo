@@ -330,8 +330,9 @@ never invoke them. Before running one:
   sandbox: filing, claiming, `src/authority.mjs` Ed25519 signed admission, Pi Durable execution with a real git handoff
   commit, publication via `cancel-finish-receipts.mjs`, contributor replies leaving leadership and pinned Blueprints
   untouched, and per-principal headless Chromium inspection via `card-viewer.mjs` (no CLI); fail-closed denial for
-  non-members, `x-board-can` narrowed proxies, immediate revocation on next write and reload, `missing_admission`
-  refusal with zero local executions, and forged-metadata/off-catalog pin refusal; and Board outage independence,
+  non-members, `x-board-can` narrowed proxies, immediate revocation on next write and reload, direct `src/authority.mjs`
+  `403` refusal for missing/malformed, tampered, and wrong-owner/agent admission tokens with zero local executions,
+  and forged-metadata/off-catalog pin refusal; and Board outage independence,
   restart on a new port after lease expiry without duplicate execution across two personal pods (`claim-lost` /
   `outcome-foreign`), rollback with zero migration, and zero leaked event-loop resources. It is an isolated pilot proof
   only: shared Board dispatch remains disabled in production, and no `src/` or `web/` runtime path imports it.
