@@ -71,6 +71,7 @@ export type TaskSummary = {
   blueprint?: TaskBlueprint;
   profile?: TaskProfile;
   originTurnId?: string;
+  executionId?: string;
   outcome?: string;
   failure?: string;
   // The newest progress note, as a list row carries it. A detail replaces this field with the full note array.
@@ -310,6 +311,7 @@ export function parseTask(raw: unknown): TaskSummary | undefined {
   const waiting = parseWaiting(raw.waiting);
   const parsedHold = status === "waiting" ? parseTaskHold(raw.hold) : { ok: true as const, value: undefined };
   const hold = parsedHold.ok ? parsedHold.value : undefined;
+  const executionId = typeof raw.executionId === "string" && TASK_ID.test(raw.executionId) ? raw.executionId : undefined;
   return {
     id,
     title: nonEmptyText(raw.title)?.trim() ? (raw.title as string) : "Untitled task",
@@ -321,6 +323,7 @@ export function parseTask(raw: unknown): TaskSummary | undefined {
     blueprint,
     profile,
     originTurnId: historicalText(raw.originTurnId),
+    ...(executionId !== undefined && { executionId }),
     outcome: historicalText(raw.outcome),
     failure: historicalText(raw.failure),
     progress: historicalText(raw.progress),
@@ -1642,6 +1645,7 @@ export function sameTaskRow(left: TaskSummary, right: TaskSummary): boolean {
     left.profile?.id === right.profile?.id && left.profile?.model === right.profile?.model &&
     left.profile?.thinkingLevel === right.profile?.thinkingLevel &&
     left.outcome === right.outcome && left.failure === right.failure && left.progress === right.progress &&
+    left.executionId === right.executionId &&
     left.blocked === right.blocked &&
     left.hold?.code === right.hold?.code && left.hold?.reason === right.hold?.reason &&
     left.hold?.at === right.hold?.at && left.hold?.failureClass === right.hold?.failureClass &&

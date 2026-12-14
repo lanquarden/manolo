@@ -57,6 +57,8 @@ import {
 } from "@/features/chat/turn";
 import { TurnView } from "@/features/chat/turn-view";
 import type { SessionSummary } from "@/features/sessions/session-list";
+import type { WorkspaceEventFeed } from "@/features/workspace/events";
+import { useDocumentVisible } from "@/features/workspace/visibility";
 import {
   failureMessage,
   isSignInExpired,
@@ -87,6 +89,7 @@ type Scope = { owner: string; agent: string };
 const notExpired = () => false;
 
 export function Chat({
+  events,
   refreshToken = 0,
   visible = true,
   onOpenTask,
@@ -94,6 +97,7 @@ export function Chat({
   onOpenSession,
   onRefreshSessionsForTurn,
 }: {
+  events?: WorkspaceEventFeed;
   refreshToken?: number;
   // Whether this panel is the one the owner is looking at. The shell keeps a visited panel mounted behind another tab and
   // hides it, so a panel that assumed it was on screen kept a reading nobody could see; the default is the same one the Tasks
@@ -288,6 +292,15 @@ export function Chat({
   // The shell and this panel read the same one-way transition: once the sign-in is known to be over the composer stops
   // offering to send, and this panel says the same sentence the shell's prompt does instead of its own guess.
   const expired = useSyncExternalStore(subscribeSignInExpired, signInExpired, notExpired);
+  const documentShown = useDocumentVisible();
+  useEffect(() => {
+    if (!events) return;
+    return events.subscribe((topics) => {
+      if (!topics.includes("tasks") || !session || !visible || !documentShown || events.ended) return true;
+      void refreshNotices();
+      return true;
+    });
+  }, [documentShown, events, refreshNotices, session, visible]);
   const idleStatus = expired ? SIGN_IN_EXPIRED : pending ? PENDING_HINT : "Ready.";
   const shownStatus = status || idleStatus;
   // Turns and notices are one chronology: a notice belongs where it fell between the turns, not above the composer.

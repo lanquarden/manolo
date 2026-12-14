@@ -10,7 +10,8 @@ import { Chat } from "@/components/chat";
 import { Button } from "@/components/ui/button";
 import { WorkspaceBrandMark } from "@/components/workspace-brand-mark";
 import {
-  BLUEPRINT_PARAM, capabilitiesLink, capabilitiesTarget, REVISION_PARAM, SECTION_PARAM,
+  ACTIVITY_SECTION, BLUEPRINT_PARAM, capabilitiesLink, capabilitiesTarget, CAPABILITIES_SECTION,
+  REVISION_PARAM, SECTION_PARAM, sectionTarget, TASKS_SECTION,
 } from "@/app/capabilities-target";
 import { inboxKey, inboxLinkRequest, INBOX_LINK_EVENT } from "@/app/inbox-target";
 import { executionLinks, namesExecution } from "@/app/execution-link";
@@ -231,7 +232,7 @@ export function WorkspaceShell() {
           return;
         }
         // Back from the detail a press opened: the surface the owner left is theirs, once.
-        if (previous !== undefined && capabilitiesTarget(search) === undefined) setView(previous);
+        if (previous !== undefined && sectionTarget(search) === undefined) setView(previous);
         return;
       }
       // The same Task the panel already shows is not a new selection: the link only brings its tab forward.
@@ -242,7 +243,8 @@ export function WorkspaceShell() {
       setRetained(current => (current.tasks ? current : { ...current, tasks: true }));
       // The surface stays: Tasks and Activity are one panel, so a Task link opened from the Activity feed returns to the
       // feed rather than moving the owner to the other tab. Anywhere else, a Task detail is the Tasks tab's.
-      setView(current => (current === "activity" ? "activity" : "tasks"));
+      const section = sectionTarget(search);
+      setView(current => (section === ACTIVITY_SECTION || current === "activity" ? "activity" : "tasks"));
     };
     const readAddress = () => {
       const key = taskKey(window.location.search);
@@ -348,7 +350,19 @@ export function WorkspaceShell() {
 
   useEffect(() => {
     const readAddress = () => {
-      if (namesExecution(window.location.search)) return;
+      const section = sectionTarget(window.location.search);
+      if (namesExecution(window.location.search)) {
+        if (section !== CAPABILITIES_SECTION) {
+          setCapabilitiesRequest((current) => (current.blueprint === undefined && current.revision === undefined ? current : { nav: current.nav }));
+        }
+        return;
+      }
+      if (section === ACTIVITY_SECTION || section === TASKS_SECTION) {
+        setRetained((current) => (current[section] ? current : { ...current, [section]: true }));
+        setView(section);
+        setCapabilitiesRequest((current) => (current.blueprint === undefined && current.revision === undefined ? current : { nav: current.nav }));
+        return;
+      }
       const target = capabilitiesTarget(window.location.search);
       if (!target) {
         setCapabilitiesRequest((current) => (current.blueprint === undefined && current.revision === undefined ? current : { nav: current.nav }));
@@ -540,7 +554,8 @@ export function WorkspaceShell() {
   function selectTab(next: View) {
     // Choosing a tab is the owner moving on: a Task link's previous surface is not waiting behind the next history event.
     taskReturnView.current = undefined;
-    if (next !== "capabilities" && capabilitiesTarget(window.location.search) !== undefined) {
+    const section = sectionTarget(window.location.search);
+    if (section !== undefined && next !== section) {
       const cleaned = stripCapabilitiesParams(window.location.search);
       if (cleaned !== window.location.search) {
         window.history.replaceState(window.history.state, "", `${window.location.pathname}${cleaned}${window.location.hash}`);
@@ -659,7 +674,9 @@ export function WorkspaceShell() {
   // opened from is one Back away; `replace` for one the panel closed itself, which is not a navigation the owner asked for.
   function writeTaskLink(id: string | undefined, mode: "push" | "replace") {
     const baseSearch = taskLink(window.location.search, id);
-    const search = id !== undefined ? stripCapabilitiesParams(baseSearch) : baseSearch;
+    const search = id !== undefined && capabilitiesTarget(baseSearch) !== undefined
+      ? stripCapabilitiesParams(baseSearch)
+      : baseSearch;
     const links = markAnswered(search, "task");
     if (search === window.location.search) return;
     // The app router's own history state is carried across untouched: without its mark a traversal is a full page reload, and
@@ -819,7 +836,7 @@ export function WorkspaceShell() {
           return <section key={key} id={`${panelKey}-panel`} role="tabpanel"
             aria-labelledby={`${panelKey}-tab`} tabIndex={panelShown ? 0 : -1} hidden={!panelShown}
             className={key === "tasks" || key === "inbox" ? "workspace-panel workspace-panel-own-header" : "workspace-panel"}>
-            {key === "chat" ? <Chat refreshToken={chatRefresh} visible={panelShown} onOpenTask={openTask} sessionsByTurn={sessionsByTurn}
+            {key === "chat" ? <Chat events={eventFeed} refreshToken={chatRefresh} visible={panelShown} onOpenTask={openTask} sessionsByTurn={sessionsByTurn}
               onOpenSession={openChatSession} onRefreshSessionsForTurn={refreshSessionsForTurn} /> : panelShown || panelLoaded ? <>
               {key !== "tasks" && key !== "inbox" && <header className="workspace-toolbar"><h1>{label}</h1></header>}
               <div className="workspace-view" data-view={panelKey}>

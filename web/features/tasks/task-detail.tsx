@@ -50,10 +50,17 @@ const INBOX_LINK_CLASS =
 const DISCLOSURE_BUTTON_CLASS =
   "inline-flex min-h-9 items-center rounded-sm text-xs font-medium text-primary underline-offset-4 outline-none hover:underline focus-visible:ring-[3px] focus-visible:ring-ring/50 max-[47rem]:min-h-[44px]";
 
+export type TaskReadFailure = {
+  kind: "forbidden" | "unavailable" | "not_found" | "error";
+  code?: string;
+  message: string;
+};
+
 export type TaskDetailViewProps = {
   task: TaskDetail | undefined;
   transcript: TranscriptEntry[];
   status: string;
+  readFailure?: TaskReadFailure;
   visible: boolean;
   canceling: boolean;
   releasingHold?: boolean;
@@ -220,6 +227,7 @@ export function TaskDetailView({
   task,
   transcript,
   status,
+  readFailure,
   visible,
   canceling,
   releasingHold = false,
@@ -434,9 +442,33 @@ export function TaskDetailView({
           </span>
         ) : null}
       </div>
+      {readFailure?.kind === "forbidden" ? (
+        <div
+          className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-foreground"
+          data-forbidden-code={readFailure.code}
+          data-task-forbidden="true"
+          role="alert"
+        >
+          {readFailure.message}
+        </div>
+      ) : readFailure?.kind === "unavailable" ? (
+        <div
+          className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-foreground"
+          data-worker-unavailable="true"
+          role="alert"
+        >
+          {`Worker unavailable — ${readFailure.message}`}
+        </div>
+      ) : readFailure?.kind === "not_found" ? (
+        <p className="text-xs text-muted-foreground" data-task-not-found="true" role="status">
+          {readFailure.message}
+        </p>
+      ) : null}
       <p className="min-h-4 text-xs text-muted-foreground" role="status">
         {/* A status the owner is waiting on (a receipt, a refusal) wins; otherwise an absent Task is a read in flight. */}
-        {status || (task === undefined ? "Loading task…" : "")}
+        {readFailure && (readFailure.kind === "forbidden" || readFailure.kind === "unavailable" || readFailure.kind === "not_found")
+          ? (status !== readFailure.message ? status : "")
+          : status || (task === undefined ? "Loading task…" : "")}
       </p>
       {outsideResults ? (
         <p className="text-xs text-muted-foreground">Outside current results.</p>

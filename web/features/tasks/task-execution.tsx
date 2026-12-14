@@ -20,6 +20,7 @@
 
 import { ChevronRight } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { ArtifactImage } from "@/components/artifact-image";
 import { ToolActivity } from "@/components/tool-activity";
 import { ActivityLine } from "@/features/activity/line";
 import { foldActivity, nextToolHistory, type ToolHistory } from "@/features/activity/model";
@@ -173,14 +174,15 @@ export function TaskExecution({
     ? transcript?.entries.findLast((entry) => entry.tools.some((tool) => tool.status === "pending"))
     : undefined;
 
+  const errorStatus = state.status === "error" ? requestStatus(state.error) : undefined;
   let status = "";
   if (open && (state.status === "loading" || state.status === "closed")) {
     status = "Loading detailed transcript…";
   } else if (open && state.status === "error") {
-    const message = requestStatus(state.error) === 404
+    const message = errorStatus === 404
       ? "Detailed execution history is unavailable for this task."
       : failure(state.error);
-    status = `${message} Reopen Execution to try again.`;
+    status = errorStatus === 403 ? message : `${message} Reopen Execution to try again.`;
   } else if (open && transcript) {
     status = transcript.truncated
       ? "This transcript is limited to recent execution history."
@@ -241,7 +243,12 @@ export function TaskExecution({
         ) : null}
       </summary>
       <div className="flex min-w-0 flex-col gap-1.5 border-t px-2 py-1.5">
-        <p className="min-h-4 text-xs text-muted-foreground" role="status">
+        <p
+          className="min-h-4 text-xs text-muted-foreground"
+          data-execution-forbidden={errorStatus === 403 ? "true" : undefined}
+          data-worker-unavailable={errorStatus === 502 || errorStatus === 503 ? "true" : undefined}
+          role={errorStatus === 403 || errorStatus === 502 || errorStatus === 503 ? "alert" : "status"}
+        >
           {status}
         </p>
         {/* #96/#104: the health half of the same authorized read. It is its own component so the transcript, the prompt
@@ -296,15 +303,11 @@ export function TaskExecution({
 }
 
 function ExecutionImage({ src }: { src: string }) {
-  const [failed, setFailed] = useState(false);
-  if (failed) return <p className="text-muted-foreground">Tool image unavailable.</p>;
   return (
-    // eslint-disable-next-line @next/next/no-img-element -- load the owner-authenticated relay image directly from the static export
-    <img
+    <ArtifactImage
       alt="Image returned by a tool"
       className="max-h-64 w-fit max-w-full rounded border object-contain"
-      loading="lazy"
-      onError={() => setFailed(true)}
+      label="Tool image"
       src={src}
     />
   );

@@ -1260,7 +1260,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         return reply(res, 200, preview ?? { format: 'bundled' });
       }
       if (chatSettings || turnUsage) {
-        const owner = ownerOf(req);
+        const owner = ownerOf(req, { code: 'membership_revoked' });
         if (!isBrowserOwner(owner)) throw new RequestError(403, 'forbidden');
         const sessionId = store.sessionKey({ owner, agent: agentId });
         if (req.method === 'GET') return reply(res, 200, chatSettings ? await turns.settings(sessionId)
@@ -1666,7 +1666,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
           res.setHeader('allow', 'POST');
           throw new RequestError(405, 'method not allowed');
         }
-        const owner = ownerOf(req);
+        const owner = ownerOf(req, { code: 'membership_revoked' });
         const body = await readJsonBody(req, 64 * 1024);
         if (!ownFields(body, 'ids') || !Array.isArray(body.ids) || body.ids.length === 0 || body.ids.length > MAX_TURN_ENTRY_BATCH) {
           throw new RequestError(400, 'invalid turn entries request');
@@ -1688,7 +1688,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
           res.setHeader('allow', 'GET');
           throw new RequestError(405, 'method not allowed');
         }
-        const owner = ownerOf(req);
+        const owner = ownerOf(req, { code: 'membership_revoked' });
         if (conversationsPath) {
           // The same projection the relay served from its own store: this owner's turns, newest last, bounded. A turn that
           // is still pending is reconciled with Pi first, because the row is a projection and nothing else polls a turn
@@ -1864,7 +1864,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         void drainInbox();
         reply(res, result.status === 'pending' ? 202 : 200, result);
       } else if (req.method === 'GET') {
-        const owner = ownerOf(req);
+        const owner = ownerOf(req, { code: 'membership_revoked' });
         // A client-facing read names the turn the way its owner knows it; the stored row holds the scoped key Pi admitted
         // it under, so Pi is read first and its state recorded. The reply is then the projection itself, which is what the
         // store is authoritative for: the transcript keeps image references and the bytes are served by the image route.

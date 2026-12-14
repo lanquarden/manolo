@@ -26,10 +26,13 @@ import { MAX_INBOX_PICTURES } from "@/features/chat/markdown";
 import { parseBodyAsset, decodeBodyAsset } from "@/features/inbox/body-image";
 import { bodyAssetPath } from "@/features/inbox/body-model";
 import type { InboxMarkdownPicture } from "@/features/chat/markdown";
-import { failure } from "@/features/tasks/failure";
+import { failure, requestStatus } from "@/features/tasks/failure";
 import { isSignInExpired, SIGN_IN_EXPIRED, workspaceRequest } from "@/lib/workspace-api";
 
 export const BODY_PICTURE_FAILED = "This picture could not be loaded. Its description stays above it.";
+export const BODY_PICTURE_EXPIRED = "This picture has expired or is no longer available (past its retention window). Its description stays above it.";
+export const BODY_PICTURE_UNAVAILABLE = "Worker unavailable — this picture could not be loaded right now. Its description stays above it.";
+export const BODY_PICTURE_FORBIDDEN = "Access denied — you may not view this picture. Its description stays above it.";
 const CANVAS_CLASS = "block max-w-full rounded-md border border-border bg-muted/40";
 const CAPTION_CLASS = "text-xs text-muted-foreground";
 const FAILURE_CLASS = "text-xs text-muted-foreground";
@@ -125,7 +128,22 @@ function paintOne(container: HTMLElement, scope: InboxPictureScope, picture: Inb
     } catch (error) {
       release();
       if (signal.aborted) return;
-      fail(isSignInExpired(error) ? SIGN_IN_EXPIRED : `${failure(error)} ${BODY_PICTURE_FAILED}`);
+      const status = requestStatus(error);
+      if (status === 404 || status === 410) {
+        holder.dataset.artifactState = "expired";
+        fail(BODY_PICTURE_EXPIRED);
+      } else if (status === 403) {
+        holder.dataset.artifactState = "forbidden";
+        fail(BODY_PICTURE_FORBIDDEN);
+      } else if (status === 502 || status === 503) {
+        holder.dataset.artifactState = "unavailable";
+        fail(BODY_PICTURE_UNAVAILABLE);
+      } else if (isSignInExpired(error)) {
+        fail(SIGN_IN_EXPIRED);
+      } else {
+        holder.dataset.artifactState = "unavailable";
+        fail(`${failure(error)} ${BODY_PICTURE_FAILED}`);
+      }
     }
   })();
 

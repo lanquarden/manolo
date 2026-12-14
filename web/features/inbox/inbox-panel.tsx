@@ -453,6 +453,7 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
   const [resolvedTaskItems, setResolvedTaskItems] = useState<TaskInboxItem[] | undefined>(undefined);
   const [status, setStatus] = useState("");
   const [forbiddenMessage, setForbiddenMessage] = useState<string | undefined>(undefined);
+  const [unavailableMessage, setUnavailableMessage] = useState<string | undefined>(undefined);
   const [loading, setLoading] = useState(true);
   // Whether a real read has answered at all. A link is only ever reported as "not available" against an answer: a failed
   // read is not evidence that the row is gone, and the reader must not say it is.
@@ -565,6 +566,7 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
       setStatus("");
     }
     setForbiddenMessage(undefined);
+    setUnavailableMessage(undefined);
     setLoading(false);
     setInboxRead(true);
     // The sidebar's badges are an aggregate of open items: a read that moved nothing they count (a note, a re-read of the
@@ -594,6 +596,7 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
       onCountsChanged?.();
     }
     setForbiddenMessage(httpStatus === 403 ? failure(error) : undefined);
+    setUnavailableMessage(httpStatus === 502 || httpStatus === 503 ? failure(error) : undefined);
     // An ended sign-in is not something a refresh can fix, so it is named once instead of being wrapped in a retry hint.
     setStatus(isSignInExpired(error) ? SIGN_IN_EXPIRED : `${failure(error)} Use “Refresh inbox” to try again.`);
     setLoading(false);
@@ -857,7 +860,7 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
   // What the queue says when it is empty. A relay that does not list questions or items at all says that instead: "nothing to
   // answer" and "this relay does not have that feature" must not look the same.
   const empty =
-    forbiddenMessage && !ended
+    (forbiddenMessage || unavailableMessage) && !ended
       ? ""
       : questionsShown === undefined && taskItemsShown === undefined
         ? "This relay does not list questions or Task items for this workspace."
@@ -891,6 +894,14 @@ export function InboxPanel({ onOpenTask, onOpenChat, onCountsChanged, events, vi
           role="alert"
         >
           {forbiddenMessage}
+        </div>
+      ) : unavailableMessage && !ended ? (
+        <div
+          className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-foreground"
+          data-worker-unavailable="true"
+          role="alert"
+        >
+          {`Worker unavailable — ${unavailableMessage}`}
         </div>
       ) : null}
       <InboxReader

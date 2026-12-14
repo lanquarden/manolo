@@ -29,13 +29,18 @@ conversation and is recorded in the worker's SQLite ledger.
   is never presented as an execution or a run - the ledger records an
   execution only for work it admitted - so a queued Task appears here as
   queued, with no run invented for it. A row opens the same detail and leaves
-  the same `/?task=` link. Back returns to the feed with its filters, loaded
-  pages and keyboard; a reload of that link opens the same detail on the Tasks
+  the same `/?task=` link. A direct `/?section=activity` link opens Activity directly
+  (and `/?section=activity&task=<taskId>` opens that Task inside Activity). Back
+  returns to the feed with its filters, loaded
+  pages and keyboard; a reload of a bare `/?task=<taskId>` link opens the same detail on the Tasks
   tab, because the link names the Task and not the tab it was opened from.
 - Open a Task to see progress, a blocked reason if any, the Inbox item, and
   the outcome. The facts at the top name the Blueprint and its resolved
-  revision, the catalog revision a create requested when it recorded one, and
-  the pinned profile and model. Choose **Execution → Details** for retained
+  revision, the catalog revision a create requested when it recorded one,
+  the pinned profile and model, and the recorded `executionId` across pause,
+  resume, restart, and settlement (or explicit non-fabricated unavailable notices
+  when a legacy or standalone Task lacks Blueprint, plan, or execution metadata).
+  Choose **Execution → Details** for retained
   messages and tool calls, including across resumes and model-context
   compaction, and for the health line: history completeness, last
   progress, model requests, tools, pending calls, a repetition streak, any
@@ -74,9 +79,12 @@ conversation and is recorded in the worker's SQLite ledger.
   out of `/?task=<taskId>&session=<sessionId>` leaves that session's link and
   opens the session, and a session closed over a Task opens the Task. A Back
   that leaves an Inbox card as the address's only link opens the Inbox.
-- A Task whose record the ledger no longer answers for this owner, or one this
-  session may not read, is cleared rather than left on screen: the pane says so
-  and stops the one-second running read behind the summary.
+- A Task whose record the ledger no longer answers for this owner (`404`), or one this
+  session may not read (`403 membership_revoked` / `unauthorized_actor`), clears any stale
+  list or detail on screen rather than leaving prior data visible, states the reason, and stops
+  the one-second running read behind the summary. Worker unavailability (`502`/`503`) renders an
+  explicit outage notice distinct from an empty list or `404`, and expired Inbox or execution
+  images (`404`/`410`) render an explicit expired/unavailable artifact notice instead of a broken image.
 - In **Inbox**, answer a question or review a report to resume the same Task.
   The Task releases its execution slot while waiting. The response does not
   add a new chat turn; the originating chat gets durable Task notices. Every
@@ -174,6 +182,7 @@ shipped tool in the Orchestrator row below has its own named behavior test in th
 | Typed Inbox choices, immutable offer revisions, server-side audience & active-membership enforcement (`openItems`, `resolvedItems`, `openItemCounts`, `inboxBody`, `inboxAsset`, Task detail, `respond`), unconditional non-self-approval (`403`), exact-action `inbox.respond` approval signing, durable decision receipts (`task_inbox_receipts`), and `#104` offer/decision/receipt display (`#92`) | [`src/inbox-decision.mjs`](../../src/inbox-decision.mjs), [`src/task-store.mjs`](../../src/task-store.mjs), [`src/task-tools.mjs`](../../src/task-tools.mjs), [`src/owner-workspace.mjs`](../../src/owner-workspace.mjs), [`src/relay.mjs`](../../src/relay.mjs), [`src/worker.mjs`](../../src/worker.mjs), [`web/features/inbox/inbox-panel.tsx`](../../web/features/inbox/inbox-panel.tsx), [`web/features/tasks/task-item-form.tsx`](../../web/features/tasks/task-item-form.tsx), [`web/features/tasks/task-detail.tsx`](../../web/features/tasks/task-detail.tsx) | [`test/inbox-typed-decisions.test.mjs`](../../test/inbox-typed-decisions.test.mjs), [`test/inbox-typed-decisions-browser.test.mjs`](../../test/inbox-typed-decisions-browser.test.mjs) |
 | Store-only offer replacement and withdrawal: `supersedeOffer` replaces an offer with a fresh immutable row whose `wait_item_id` inherits the parked wait, and `withdrawOffer` retires one; a withdrawn wait is reopened only by one replacement for that exact offer on the same waiting execution and submission. **No route and no tool calls either** - they are the ledger's own API, exercised by its tests | [`src/task-store.mjs`](../../src/task-store.mjs), [`src/task-tools.mjs`](../../src/task-tools.mjs) | [`test/inbox-typed-decisions.test.mjs`](../../test/inbox-typed-decisions.test.mjs), [`test/inbox-offer-resume.test.mjs`](../../test/inbox-offer-resume.test.mjs) |
 | Local worker declarative plan ledger (`task_plans`, `task_plan_steps`), `filePlan`, deterministic `reconcilePlanSteps` (0 supervisory model calls), authorized `plan` projections (`GET /v1/tasks/:id`, `/v2/owner-workspace/tasks/:id`, `GET /api/tasks/:id`), `#104` Plan view, and `#98` Capabilities Blueprint link ([plans](../plans.md)) | [`src/plan-declaration.mjs`](../../src/plan-declaration.mjs), [`src/task-store.mjs`](../../src/task-store.mjs), [`src/task-loop.mjs`](../../src/task-loop.mjs), [`src/owner-workspace.mjs`](../../src/owner-workspace.mjs), [`src/relay.mjs`](../../src/relay.mjs), [`web/features/tasks/plan-view.tsx`](../../web/features/tasks/plan-view.tsx), [`web/features/tasks/task-detail.tsx`](../../web/features/tasks/task-detail.tsx), [`web/features/tasks/task-meta.tsx`](../../web/features/tasks/task-meta.tsx), [`web/app/capabilities-target.ts`](../../web/app/capabilities-target.ts) | [`test/plan-runtime.test.mjs`](../../test/plan-runtime.test.mjs), [`test/task-plan-browser.test.mjs`](../../test/task-plan-browser.test.mjs) |
+| Unified `#104` execution detail across Conversation (`Chat` notices), Work (`Tasks` / `Plan`), and `Activity` (`?task=`, `?section=activity`, `?section=capabilities`), preserving continuity across restart, Inbox resume, and Conversation context cuts; server-side `403`/`404` authorization; and explicit `403`/`502`/`503`/legacy/expired-artifact UI states | [`src/task-store.mjs`](../../src/task-store.mjs), [`src/worker.mjs`](../../src/worker.mjs), [`src/relay.mjs`](../../src/relay.mjs), [`web/components/workspace-shell.tsx`](../../web/components/workspace-shell.tsx), [`web/features/tasks/tasks-panel.tsx`](../../web/features/tasks/tasks-panel.tsx), [`web/features/tasks/task-detail.tsx`](../../web/features/tasks/task-detail.tsx), [`web/features/tasks/task-meta.tsx`](../../web/features/tasks/task-meta.tsx), [`web/components/artifact-image.tsx`](../../web/components/artifact-image.tsx), [`web/features/inbox/body-pictures.ts`](../../web/features/inbox/body-pictures.ts) | [`test/execution-detail-unified-browser.test.mjs`](../../test/execution-detail-unified-browser.test.mjs) |
 
 ### Flow, as implemented
 

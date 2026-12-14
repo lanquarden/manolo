@@ -14,6 +14,7 @@
 // the legacy workspace renders Markdown in a separate module, which this export does not ship.
 
 import { ActivityLine } from "@/features/activity/line";
+import { ArtifactImage } from "@/components/artifact-image";
 import { Message, MessageContent } from "@/components/ai-elements/message";
 import { Button } from "@/components/ui/button";
 import { TURN_IMAGE_PATH, type ToolImage } from "@/features/chat/api";
@@ -105,11 +106,10 @@ function PromptImages({ turnId, images }: { turnId: string; images: PromptImage[
         <ul className="flex flex-wrap gap-2">
           {stored.map((image, position) => (
             <li key={`${image.mimeType}-${image.index}-${position}`}>
-              {/* eslint-disable-next-line @next/next/no-img-element -- a static export with `images.unoptimized`; next/image needs a loader this page has no server for */}
-              <img
+              <ArtifactImage
                 alt="Image attached to this message"
                 className="max-h-40 w-auto rounded border"
-                loading="lazy"
+                label="Attached image"
                 src={`${TURN_IMAGE_PATH}/${encodeURIComponent(turnId)}/${image.index}`}
               />
             </li>
@@ -135,11 +135,10 @@ function ToolImageBlock({ image, turnId }: { image: ToolImage; turnId: string })
   if (!Number.isSafeInteger(image.index)) return null;
   return (
     <figure>
-      {/* eslint-disable-next-line @next/next/no-img-element -- a static export with `images.unoptimized`; next/image needs a loader this page has no server for */}
-      <img
+      <ArtifactImage
         alt="Image returned by a tool"
         className="max-h-64 w-auto rounded border"
-        loading="lazy"
+        label="Tool image"
         src={`${TURN_IMAGE_PATH}/${encodeURIComponent(turnId)}/${image.index}`}
       />
     </figure>

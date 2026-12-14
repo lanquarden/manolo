@@ -31,7 +31,7 @@ export class WorkspaceRequestError extends Error {
   readonly code?: string;
 
   constructor(status: number, code?: string) {
-    super(status === 401 ? "Sign-in required. Open Manolo and sign in again." : status === 503
+    super(status === 401 ? "Sign-in required. Open Manolo and sign in again." : status === 502 || status === 503
       ? "The Manolo worker is unavailable. Try again in a moment."
       : `Manolo could not complete the request (${status}).`);
     this.name = "WorkspaceRequestError";
@@ -250,7 +250,7 @@ export function failureMessage(error: unknown): string {
   if (status === 409 && code === "offer_revision_mismatch") {
     return "This offer changed (revision mismatch).";
   }
-  if (status === 503) return "Manolo is unreachable right now. Try again in a moment.";
+  if (status === 502 || status === 503) return "Manolo is unreachable right now. Try again in a moment.";
   if ((error as { name?: unknown } | null)?.name === "TimeoutError") return "The request timed out.";
   if (status !== undefined) return `Request failed (${status}).`;
   return "Could not complete the request.";

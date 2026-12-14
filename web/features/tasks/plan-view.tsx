@@ -88,7 +88,7 @@ function StepBinding({ step }: { step: TaskPlanStep }) {
         data-bound-commit={b.commit}
       >
         <span className="font-medium text-foreground">{`Bound reviewOf (${b.sourceKey}):`}</span>
-        <span className="font-mono">{b.repository}</span>
+        <span className="min-w-0 break-all font-mono">{b.repository}</span>
         <span className="font-mono" title={b.base}>{`base ${b.base.slice(0, 12)}`}</span>
         <span className="font-mono" title={b.commit}>{`commit ${b.commit.slice(0, 12)}`}</span>
       </p>
@@ -179,7 +179,7 @@ export function PlanView({
           return (
             <li
               aria-current={isCurrent ? "step" : undefined}
-              className={`flex flex-col gap-1.5 rounded-md border bg-background px-2.5 py-2 ${
+              className={`flex min-w-0 flex-col gap-1.5 rounded-md border bg-background px-2.5 py-2 ${
                 isCurrent ? "border-primary/60" : ""
               }`}
               data-current-step={isCurrent ? "true" : undefined}

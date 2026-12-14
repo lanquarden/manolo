@@ -1115,7 +1115,7 @@ async function workerImage(owner, path, { limit = MAX_TURN_BLOB_BYTES, types = T
   } catch { throw fail(503); }
   if (!result.ok) {
     await result.body?.cancel();
-    throw fail(result.status === 404 ? 404 : 503);
+    throw fail(result.status === 404 || result.status === 410 ? result.status : 503);
   }
   const type = result.headers.get('content-type') ?? '';
   if (!types.test(type)) {
@@ -1181,8 +1181,19 @@ async function worker(agent, id, input, owner, clientId = id, inspect = false) {
   } catch { throw fail(503); }
   // A refusal is not a success: the worker's 4xx is final for this turn and the caller reports the turn as failed.
   if (!result.ok) {
-    await result.body?.cancel();
-    throw fail(result.status >= 400 && result.status < 500 ? result.status : 503);
+    const status = result.status >= 400 && result.status < 500 ? result.status : 503;
+    let body;
+    if (status === 403 || status === 409) {
+      try {
+        const parsed = JSON.parse((await readBounded(result, 4096, AbortSignal.timeout(2000))).toString('utf8'));
+        if (typeof parsed?.code === 'string' && /^[a-z0-9_]{1,40}$/.test(parsed.code)) {
+          body = { error: 'Request rejected', code: parsed.code };
+        }
+      } catch { /* Bounded error body only; status still governs. */ }
+    } else {
+      await result.body?.cancel();
+    }
+    throw fail(status, body);
   }
   let turn;
   try { turn = await result.json(); } catch { throw fail(503); }
@@ -1643,6 +1654,7 @@ async function agentWorkspace(req, res, path, search, owner) {
     // else is a 503, keeping the protocol-skew body when that is what refused it.
     const status = error?.statusCode;
     throw status === 404 ? fail(404)
+      : status === 410 ? fail(410)
       : status === 400 ? fail(400)
       : status === 403 && error?.body?.code ? fail(403, error.body)
       : fail(503, status === 503 ? error.body : undefined);
