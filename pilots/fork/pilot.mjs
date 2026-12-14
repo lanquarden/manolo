@@ -51,6 +51,7 @@ import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite
 import { PLAN_VERSION, REVIEW_VERDICTS, REVIEW_VERDICT_UNSTATED, evaluateOutcomeConditions } from '../../src/plan-declaration.mjs'
 import { openTaskStore } from '../../src/task-store.mjs'
 import { conversationTranscript } from '../../src/tool-transcript.mjs'
+import { runHangRecoveryScenarios } from './hang-recovery.mjs'
 
 const args = new Set(process.argv.slice(2))
 const keep = args.has('--keep')
@@ -196,7 +197,7 @@ function markerOf(text) {
   return /^(ROOT|MAIN|BRANCH):[A-Z0-9_-]+/.exec(text)?.[0] ?? 'UNKNOWN'
 }
 
-function createProvider() {
+function createProvider({ gates = new Map(), toolCalls = new Map(), slowDurations = new Map(), getClock } = {}) {
   const faux = fauxProvider({
     provider: 'manolo-pilot',
     models: [
@@ -207,7 +208,7 @@ function createProvider() {
   const provider = { ...faux.provider }
   const calls = []
   const entered = new Set()
-  const gates = new Map()
+  const aborted = new Set()
   const reviewVerdicts = new Map()
   const answers = new Map()
 
@@ -220,16 +221,41 @@ function createProvider() {
     metrics.modelCalls += 1
     entered.add(marker)
     const gate = gates.get(marker)
-    if (gate) await abortable(gate.promise, options?.signal)
+    if (gate) {
+      try {
+        await abortable(gate.promise, options?.signal)
+      } catch (error) {
+        if (options?.signal?.aborted) aborted.add(marker)
+        throw error
+      }
+    }
+    const timestamp = getClock ? getClock() : Date.now()
+    const slowMs = slowDurations.get(marker)
+    const scripted = toolCalls.get(marker)
+    if (Array.isArray(scripted) && scripted.length > 0) {
+      const step = scripted.shift()
+      const msg = typeof step === 'function' ? step(timestamp) : step
+      if (slowMs !== undefined && msg.durationMs === undefined) msg.durationMs = slowMs
+      return msg
+    }
     const answer = answers.get(marker)
-    if (answer) return fauxAssistantMessage(answer)
+    if (answer) {
+      const msg = fauxAssistantMessage(answer, { timestamp })
+      if (slowMs !== undefined) msg.durationMs = slowMs
+      return msg
+    }
     const verdict = reviewVerdicts.get(marker)
     if (verdict) {
-      return fauxAssistantMessage(
+      const msg = fauxAssistantMessage(
         `${marker} review complete\n\n\`\`\`json\n${JSON.stringify({ kind: 'manolo.review', verdict })}\n\`\`\``,
+        { timestamp },
       )
+      if (slowMs !== undefined) msg.durationMs = slowMs
+      return msg
     }
-    return fauxAssistantMessage(`${marker} answer`)
+    const msg = fauxAssistantMessage(`${marker} answer`, { timestamp })
+    if (slowMs !== undefined) msg.durationMs = slowMs
+    return msg
   }
 
   for (const method of ['stream', 'streamSimple']) {
@@ -238,15 +264,20 @@ function createProvider() {
       return faux.provider[method](model, transcript, options)
     }
   }
-  return { provider, calls, entered, gates, reviewVerdicts, answers }
+  return { provider, calls, entered, aborted, gates, reviewVerdicts, answers }
 }
 
-async function openHarness(file, provider) {
+async function openHarness(file, provider, { extraExtensions = [], now } = {}) {
   const models = createModels()
   models.setProvider(provider)
   const registry = createRegistry()
   registry.install(parentExtension)
-  const harness = await Harness.open(await openNodeSqliteStorage(file), { models, registry }, context)
+  for (const ext of extraExtensions) registry.install(ext)
+  const harness = await Harness.open(
+    await openNodeSqliteStorage(file),
+    { models, registry, ...(now !== undefined && { now }) },
+    context,
+  )
   harness.resume()
   return harness
 }
@@ -286,7 +317,7 @@ async function conversationCount(harness) {
 // returns `queued` and creates no conversation, no fork and no execution document. The fork, its agent configuration and
 // the association record are written in one commit, and that commit re-reads the same submission and entry, so a
 // placement race cannot silently move the fork to a later entry.
-async function createBranch(harness, parent, { originRequestId, key, label }) {
+async function createBranch(harness, parent, { originRequestId, key, label, branchTools = [], branchExtensions = [] }) {
   const started = Date.now()
   const branchId = sha(['manolo.branch', parent.id, originRequestId, key])
   const existing = await harness.snapshot(TaskExecution, branchId, context)
@@ -295,9 +326,9 @@ async function createBranch(harness, parent, { originRequestId, key, label }) {
   }
   const branchAgent = {
     model: BRANCH_MODEL,
-    extensions: { remove: [parentExtension] },
-    tools: [],
-    modelTools: [],
+    extensions: { remove: [parentExtension], ...(branchExtensions.length > 0 && { add: branchExtensions }) },
+    tools: branchTools,
+    modelTools: branchTools,
     instructions: BRANCH_RULES,
     maxTurns: 3,
     compaction: { enabled: false },
@@ -452,10 +483,10 @@ function openCapacityLedger(dir, { maxRunningTasks, maxRunningTasksByProfile } =
 // reservation submits. A duplicate is the row already on file - bound (its receipt) or pending (reconcile that exact
 // request before binding) - and a settled one is never admitted, so neither can launch a second run. A refused
 // reservation means the branch was never submitted at all.
-async function submitReservedBranch(harness, ledger, branch, { prompt, label }) {
+async function submitReservedBranch(harness, ledger, branch, { prompt, label, profileId }) {
   const requestId = `branch:${label}:${branch.branchId}`
   const branchExecutionId = branch.executionId
-  const reserved = ledger.reserveBranch({ branchExecutionId, requestId })
+  const reserved = ledger.reserveBranch({ branchExecutionId, requestId, ...(profileId && { profileId }) })
   if (!reserved.admitted || reserved.submit !== true) return { requestId, branchExecutionId, reserved }
   const run = await submitBranch(harness, branch, { prompt, label })
   if (run.requestId !== requestId) throw new Error('The submitted request identity moved after the reservation')
@@ -1883,6 +1914,35 @@ await scenario('routine and rejected outcome gates with one durable scoped excep
 await scenario('handoff receipt timed apart from branch work', handoffReceiptScenario)
 await scenario('trace opened from the Conversation through the real transcript reader', traceNavigationScenario)
 await scenario('fork branch beside the real #99 capacity policy', capacityScenario)
+await runHangRecoveryScenarios({
+  check,
+  scenario,
+  scratchDir,
+  deferred,
+  until,
+  createProvider,
+  openHarness,
+  newParent,
+  createBranch,
+  submitReservedBranch,
+  terminalEvidence,
+  openBranchTrace,
+  readTranscript,
+  committedEntries,
+  submissionStatus,
+  waitSubmission,
+  entryText,
+  pilotRedact,
+  sha,
+  TaskExecution,
+  BranchTrace,
+  BranchTraceAccess,
+  PARENT_RULES,
+  parentTool,
+  PILOT_READER,
+  OTHER_READER,
+  TRACE_SECRET,
+})
 
 if (!keep) {
   await Promise.all(scratch.map(dir => rm(dir, { recursive: true, force: true })))

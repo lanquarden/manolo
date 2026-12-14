@@ -26,13 +26,14 @@ The pilot reuses existing mechanisms instead of proposing a new execution table:
 | The real `src/plan-declaration.mjs` `evaluateOutcomeConditions()` | Gates a review outcome deterministically, with no worker, scheduler or model call |
 | A `manolo.plan-exception-delivery` document per (board, plan instance, step, originating place, outcome revision) | Durable dedupe record for exactly one routed exception |
 | The real `src/task-store.mjs` `openTaskStore` with `maxRunningTasks` | The #99 capacity policy the branch now reserves a slot from (before submit, bound to the exact submission), and the private-work claim, refusal, cancellation and confirmed-stop contract beside it |
+| The real `src/execution-health.mjs` `detectTiming()` and `detectRepetitions()` | Evaluates retained Pi branch entries against `HUNG_TOOL_MS` (60 min), `SLOW_INFERENCE_MS` (10 min), and `WHOLE_TURN_BACKSTOP_MS` (2 hours), keeping legitimate 30-minute tools distinct from confirmed hangs |
 
 ## Run it
 
 From the repository root, with the root dependencies installed:
 
 ```sh
-node pilots/fork/pilot.mjs          # 121 checks, temporary SQLite under /tmp, removed on exit
+node pilots/fork/pilot.mjs          # 144 checks, temporary SQLite under /tmp, removed on exit
 node pilots/fork/pilot.mjs --json   # one JSON summary
 node pilots/fork/pilot.mjs --keep   # leave the temporary SQLite directories for inspection
 ```
@@ -133,6 +134,29 @@ transcripts, SQLite reopen and the Task ledger (`openTaskStore`) are real.
 | capacity | A bound reservation survives a restart, is enumerated, and an unknown answer keeps its slot | 1 bound, `not_terminal`, reserved 1 |
 | capacity | Pi's exact terminal status releases the restarted bound reservation | `done`, released |
 | capacity | The whole private-work capacity sequence makes no model call | 0 -> 0 |
+| hang | Parent turn settles before forking concurrent quick branches | `done` |
+| hang | Both quick branches hold #99 profile slots and refuse excess work before submit | reserved 2, `profile` refusal |
+| hang | Branch probe requests never inherit parent tool or parent rules | `branch_probe` only, no `parent_secret` or parent rules |
+| hang | Parent Conversation stays intact and serves turns while branches run | `done` |
+| hang | Omitting `asOf` leaves pending wait `unknown` with zero findings | `unknown`, 0 findings |
+| hang | At 30m both pending tools are `observed`, not hung, with zero findings | `observed`, 0 findings |
+| hang | Legitimate 30m tool finishes with Pi-measured duration and zero hang findings | `done`, longest >= 1,800,000 ms, reserved 1 |
+| hang | `detectTiming()` keeps 1 ms below `HUNG_TOOL_MS` unconfirmed and confirms `hung-tool` at exact threshold | `observed` -> `hung-tool` |
+| hang | Confirmed hang cancels ONLY hung branch via `abortSignal` and releases #99 slot on Pi terminal stop | `abortSignal` true, premature false, waiting Task claimed |
+| hang | Zero #99 slots leaked after hung branch cancellation | reserved 0 |
+| hang | Parent Conversation serves new turns after hung branch cancellation | `done` |
+| hang | Concurrent hang report emits one report entry and one trace entry with zero model calls | 1 report, 1 trace, 0 calls |
+| hang | Report entry is host-only, redacted, report-only, and starts zero formal escalation ladder | `model` absent, `ladderStarted: false`, 0 epochs/holds/offers/re-admissions |
+| hang | Authorized trace link opens redacted hung branch transcript and refuses unauthorized reader | opened true, stranger `access_denied`, secret redacted |
+| hang | Real `openTaskStore` confirms zero hold epochs, zero Task holds, zero Inbox offers, zero re-admissions | all 0 in `task_ledger`/`task_inbox_items`; 1 settled `branch_reservations` row |
+| hang | Hang report replay after SQLite restart deduplicates to the first entry with zero model calls | deduplicated, 1 entry, 0 calls |
+| hang | `detectTiming()` detects `slow-inference` at exact `SLOW_INFERENCE_MS` threshold | `slow-inference`, >= 600,000 ms |
+| hang | In-flight inference at 30m does not prematurely trigger whole-turn backstop | `open: true`, `backstop: false`, 0 findings |
+| hang | Uninterrupted inference crossing `WHOLE_TURN_BACKSTOP_MS` confirms hang | `whole-turn-backstop`, 7,200,000 ms |
+| hang | Cancelling uninterrupted slow inference aborts stream signal, settles `aborted`, and releases #99 slot | `signalAborted: true`, `unanswered/aborted`, reserved 0 |
+| notice | Wrong-conversation or nonexistent submission receipt cannot stamp notice delivered | refused `receipt_invalid`, `delivered: false`, `ignoredCount: 0` |
+| notice | Undelivered notice stays `ignoredCount=0`, `escalationCount=0`, and emits no duplicates across monitor re-checks and restart | 3 monitor checks, `ignoredCount: 0`, 1 report, 0 calls |
+| notice | Valid parent Conversation submission receipt proves delivery idempotently with zero escalation | `delivered: true`, receipt stamped, 0 epochs/holds/offers/slots |
 
 The trace entry is a host-only `manolo.branch-trace` entry appended to the originating Conversation. It carries no model
 message, so it is bookkeeping for the transcript reader and not new instructions, and it names the branch without
@@ -176,6 +200,25 @@ publication returns the same pointer with the grant untouched.
 - Revocation is one committed field on that grant. The open path reads it twice - in the transaction that resolves the
 identity, and again after the render - so a revocation committed while the read was in flight discards the result rather
 than returning rows the host had just withdrawn.
+
+### Quick-branch confirmed-hang cancellation and undelivered-notice non-escalation (#96, isolated)
+
+Implemented in [`hang-recovery.mjs`](hang-recovery.mjs) and wired into [`pilot.mjs`](pilot.mjs), still isolated from the
+worker runtime:
+
+- **Legitimate long tools stay distinct:** a 30-minute branch tool (`1,800,000 ms`, the worker's bash ceiling) reads as
+  `observed` while running and completes with zero `detectTiming()` findings.
+- **Confirmed hang cancels only the hung branch and skips any escalation ladder:** when `detectTiming()` reports
+  `hung-tool` (`HUNG_TOOL_MS`), `slow-inference` (`SLOW_INFERENCE_MS`), or `whole-turn-backstop`
+  (`WHOLE_TURN_BACKSTOP_MS`), only the hung branch is aborted via Pi's cancellation signal. Its `#99` worker/profile
+  reservation releases only on Pi's terminal `unanswered` status (`0` slots leaked), the parent Conversation keeps
+  serving turns, one host-only redacted `manolo.branch-hang-report` plus authorized `manolo.branch-trace` pointer are
+  committed idempotently, and `openTaskStore` records `0` hold epochs, `0` Task holds, `0` Inbox offers, and `0`
+  corrective re-admissions.
+- **Undelivered notices never count as ignored:** while `manolo.branch-notice` has no valid parent Conversation
+  submission receipt (`delivered: false`), repeated monitor passes across advancing time and SQLite restarts never
+  increment `ignoredCount` or `escalationCount` and never emit duplicate notices; only a verified parent Conversation
+  submission receipt stamps delivery.
 
 ## Storage limits this slice demonstrates
 
@@ -255,5 +298,6 @@ proposal for nothing.
 
 | File | Role |
 | --- | --- |
-| [`pilot.mjs`](pilot.mjs) | The whole runnable pilot: real forks, two concurrent branches, isolated cancellation, restart, publication, race checks, the routine/rejected outcome gates, the timed handoff receipt and the fork beside the real #99 ledger |
+| [`pilot.mjs`](pilot.mjs) | The runnable pilot: real forks, two concurrent branches, isolated cancellation, restart, publication, race checks, the routine/rejected outcome gates, the timed handoff receipt, the fork beside the real #99 ledger, and the #96 hang/notice scenarios |
+| [`hang-recovery.mjs`](hang-recovery.mjs) | Isolated #96 Slice 8 helper and scenarios: quick-branch confirmed-hang detection via `src/execution-health.mjs`, branch cancellation + `#99` reservation release, idempotent hang report + authorized trace link, zero escalation ladder checks, and undelivered-notice non-escalation |
 | [`README.md`](README.md) | This page |
