@@ -307,6 +307,16 @@ Retained deliberately, with the reason and the proof that still runs:
 - **Private workspace and traces**, because shared task visibility must not open another owner's execution detail.
   `test/activity-surfaces.test.mjs`, `test/web-workspace-records.test.mjs`.
 
+### Local coexistence after a restart
+
+`test/task-coexistence-restart.test.mjs` reopens a ledger with a legacy Orchestrator waiting on children, an unanswered
+Inbox item, an undelivered notice and root outcome, and a declarative plan. It checks the parent wake, exact submission
+receipts, delivery, same-execution resume and dependent step release, then reopens the ledger again to check for repeats.
+It also tests that the plan and the legacy family cannot settle each other's obligations.
+
+This exercises local store and loop recovery, not Pi, a live worker or a shared Board. It does not establish Board
+equivalence or authorize removal of any legacy path.
+
 ## Rollout and rollback
 
 The gates are sequential on the Board side and independent on the private side:
