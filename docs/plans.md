@@ -72,6 +72,14 @@ Three pure evaluators advance plan edges and enforce immutable bindings without 
 - `no_go` and `unstated` review verdicts block `integration` with **1** deterministic scoped exception despite `@vercel/board` marking `integration` `ready`, while corrected work at new commits triggers fresh reviews and then releases `integration` (still with zero merge/deploy authority);
 - Missing handoff, moved branch tip, wrong repository, replayed review dedupe, and failed prerequisites on the real Board all fail closed cleanly.
 
+### Isolated `#97` before-vs-after benchmark on `#101` path (`npm --prefix pilots/board run benchmark97`)
+
+The [benchmark method and results](../pilots/board/README.md#coordination-benchmark) compare two scripted workloads on real ledgers. The parent uses one of two slots while waiting; the plan uses both for workers. Both serve a Conversation turn while full. The 28 versus 0 coordination calls count scripted provider invocations, not production cost.
+
+A negative review leaves the original integration blocked. A separate three-step remediation plan runs a correction, review and integration. Settlement releases the next eligible step; an explicit `reconcilePlanSteps` immediately afterwards releases nothing further.
+
+This remains an **isolated pilot proof only**: shared Board dispatch remains disabled in production, and candidate legacy paths listed in [Board migration: candidates for deletion](board-migration.md#candidates-for-deletion-and-their-gates) are not deleted by this slice.
+
 ## Read-only evidence snapshot (#95/#104 pilot slice)
 
 `npm --prefix pilots/board run plans -- --evidence "$(mktemp -d)/manolo-97-plan.md"` writes one Markdown snapshot of

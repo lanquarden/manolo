@@ -268,25 +268,44 @@ What that run implies:
 
 ## Candidates for deletion and their gates
 
-This is the checklist [#106](https://github.com/lanquarden/manolo/issues/106) starts from. Nothing here is deleted by
-#94, and no candidate may be removed on the strength of a successful pilot alone.
+This is the checklist [#106](https://github.com/lanquarden/manolo/issues/106) starts from. It inventories the paths that
+still exist at this revision; nothing here is deleted by #94, and no candidate may be removed on the strength of a
+successful pilot alone. Each row names its remaining caller and the test that proves the guarantee today, because a
+replacement has to reproduce that proof, not only the visible behavior.
 
-| Path | Guarantee it carries today | Replacement | Gate before removal | Rollback |
-| --- | --- | --- | --- | --- |
-| Board projection (#89): outbox, triggers, drain, snapshot | One operator can watch Task activity; ledger stays authoritative. | Board-native coordination events, or a retained read-only projection. | #101 pilot passes and the owner's inspection shows the same lifecycle without the mirror; a period with the projection disabled proves no decision depended on it. | Unset the three variables: startup removes the queue and triggers, and the Board is untouched. |
-| Notice selection, stamping and repair (`task-notices.mjs`, `task_notice_claims`) | An undelivered notice reaches the next Conversation turn exactly once, bound to a submission. | Board Inbox for discovery plus a submission-named receipt. | #95/#102 parity tests; no model turn per edge; restart with an undelivered outcome loses and duplicates nothing. | Keep the module; the ledger columns are additive. |
-| Child-wait and parent wake (`task-wait.mjs`, `task_child_waits`, `workflow_wake_seq`) | A parked parent wakes once for a pending child event, even after a lost acknowledgement. | Plan edges (#95) that need no wake; #102 for judgment. | #97 benchmark shows zero orchestration-only model turns and no stranded wait; legacy Orchestrator Tasks still supported while draining. | Re-arm waits; the frozen sequence is durable. |
-| Directed inter-agent Inbox edges (`relayConfig.inbox`, `send_inbox`) | Two configured agents can exchange notes, which both sides' owners can read, without starting a turn; none is configured in the fetched state, so the path is inert today. | Shared Board thread. | #101 proves audience boundaries and that a reply changes no state; no private message becomes visible to a wider audience. | Keep the edges configured; they are inert if unused. |
-| Orchestrator Tasks as the routine coordination path | A parent owns multi-step work, delegates and reads outcomes. | Declarative plans (#95) for known work, exception branches (#102) for judgment. | #97 five-implementation benchmark before and after; existing Orchestrator Tasks drain or migrate; no automatic re-drive of orphans is added. | Legacy rows stay readable; the tools stay available. |
-| Per-worker local Board (rejected proposal, never built) | Nothing. | The pod's ledger, behind the work interface. | Do not build it. | n/a. |
-| Any custom Board protocol or second scheduler | Nothing. | Upstream Board plus the local scheduler. | Do not build it. | n/a. |
+| Path | Guarantee it carries today | Replacement | Gate before removal | Rollback | Remaining caller and today's proof |
+| --- | --- | --- | --- | --- | --- |
+| Board projection (#89): outbox, triggers, drain, snapshot | One operator can watch Task activity; ledger stays authoritative. | **pilot-only:** Board-native coordination events (#101), or a retained read-only projection. | The #101 pilot passes - and it states it is not a replacement for this projection - then a period with the projection disabled proves no decision depended on it. | Unset the three variables: startup removes the queue and triggers, and the Board is untouched. | `src/worker.mjs` opens it beside the Task loop, starts it unawaited and clears it on a boot with no config; no scheduler pass reads or awaits it. `test/board-projection.test.mjs` covers off-by-default, owner scope, ordering, bounded retry and removal on disable. |
+| Notice selection, stamping and repair (`task-notices.mjs`, `task_notice_claims`) | An undelivered notice reaches the next Conversation turn exactly once, bound to a submission. | Board Inbox for discovery plus a submission-named receipt (**open:** a Board cursor proves a read, not consumption). | #95/#102 parity on the #97 benchmark; no model turn per edge; restart with an undelivered outcome loses and duplicates nothing. | Keep the module; the ledger columns are additive. | `src/worker.mjs` selects and stamps at admission; `src/task-loop.mjs` repairs from the turn authority at boot. `test/task-invariants.test.mjs` (claim once, stamp from the receipt, repair after a crash), `test/turn-notices.test.mjs`, `test/task-notice-partition.test.mjs`, `test/task-update-receiver.test.mjs`. |
+| Child-wait and parent wake (`task-wait.mjs`, `task_child_waits`, `workflow_wake_seq`) | A parked parent wakes once for a pending child event, even after a lost acknowledgement, and never over a person's Inbox turn or a hold. | Plan edges (#95, shipped) that need no wake; #102 (pilot-only) for judgment. | #97 benchmark shows zero orchestration-only model turns and no stranded wait; legacy Orchestrator Tasks still supported while draining. | Re-arm waits; the frozen sequence is durable. | `src/task-store.mjs` owns the waits and arms and completes them; `src/task-loop.mjs` promotes them on each pass; `src/task-tools.mjs` arms from `wait_for_children`. `test/task-child-wait.test.mjs`, `test/task-parent-events.test.mjs`, `test/task-wake-dispatch.test.mjs`, `test/task-wait-wiring.test.mjs`, `test/task-pod-wake-integration.test.mjs`. |
+| Directed inter-agent Inbox edges (`relayConfig.inbox`, `send_inbox`) | Two configured agents can exchange one-way notes that the recipient's owner can read, without starting a turn. The chart's sample edge is `primary` to `canary`; only explicitly configured edges are active. | **pilot-only:** shared Board thread. | #101 proves audience boundaries and that a reply changes no state; no private message becomes visible to a wider audience. | Remove the edge from the relay config; no message row needs migrating. | `src/relay.mjs` checks the edge on `POST /v1/inbox`; `src/worker-runtime.mjs` installs `send_inbox`; `src/relay-config.mjs` parses the edges; `deploy/helm/manolo/values.yaml` ships the sample. `test/relay.test.mjs` (real relay and worker: one-way edge, reverse edge `403`, forged sender `400`, identical replay `200`, conflicting `409`, the recipient's owner reads it and the sender's does not). |
+| Orchestrator Tasks as the routine coordination path | A parent owns multi-step work, delegates and reads outcomes. | Declarative plans (#95) for known work, exception branches (#102, pilot-only) for judgment. Neither is a production caller path yet: `filePlan` ships on the store with no caller in `src/`, no `file_plan` tool ships, and no runtime imports the #102 pilot. | #97 five-implementation benchmark before and after; a shipped way to file a plan; existing Orchestrator Tasks drain or migrate; no automatic re-drive of orphans is added. | Legacy rows stay readable; the tools stay available. | `src/task-tools.mjs` lets a verified pinned Orchestrator select `create_task` and `steer_task`, installs `wait_for_children` only with a ready parent-event transport, and keeps `report_progress`, `post_inbox` and `finish` mandatory; `src/task-store.mjs` refuses a child from a non-orchestrator and an Orchestrator child. `test/blueprint-orchestrator.test.mjs`, `test/task-fanout-cap.test.mjs`, `test/task-invariants.test.mjs` (invariants 8 and 8b), `test/task-failure-codes.test.mjs` (`orphans()` reports, never re-drives). |
+| Per-worker local Board (rejected proposal, never built) | Nothing. | The pod's ledger, behind the work interface. | Do not build it. | n/a. | No such code in `src/`; `src/board-projection.mjs` posts outbound only and is the sole Board path. |
+| Any custom Board protocol or second scheduler | Nothing. | Upstream Board plus the local scheduler. | Do not build it. | n/a. | `src/task-loop.mjs` is the only scheduler, and the one Board write is the #89 outbox. A2A ([#3](https://github.com/lanquarden/manolo/issues/3)) stays a separate evaluation and replaces none of the paths above. |
 
-Retained deliberately, with the reason:
+The replacements are not at the same maturity, and that difference is the gate:
 
-- **Exact-submission receipts** until a Board cursor can prove Pi consumed an update (#100).
+- #95's ledger and deterministic reconcile ship (`test/plan-runtime.test.mjs`), but nothing in the running worker files a
+  plan, so it cannot stand in for an Orchestrator caller yet.
+- #101 and #102 are opt-in pilots: no `src/` or `web/` path imports them, and shared Board dispatch remains disabled in
+  production.
+- The notice, child-wait and directed-inbox paths keep their guarantees with the shipped tests above. Nothing in this
+  revision deletes one.
+
+Retained deliberately, with the reason and the proof that still runs:
+
+- **Admission fences and recovery** until #100 demonstrates equivalence: a lease is not evidence of death, and a Board
+  claim admits no submission. `test/admission-authority.test.mjs`, `test/task-invariants.test.mjs` (lease, reclaim, abort
+  debt), `test/task-pod-wake-integration.test.mjs`.
+- **Exact-submission receipts** until a Board cursor can prove Pi consumed an update (#100): a settlement names the child
+  submission. `test/task-invariants.test.mjs` (invariant 3), `test/task-wake-dispatch.test.mjs` (a cut between Pi's
+  commit and the receipt is the same wake).
 - **Verified handoff and `finish` gating**, because a Board completion is a record, not a verification.
+  `test/github-policy.test.mjs`, `test/task-review-dedupe.test.mjs`.
 - **Approval evidence** in Manolo (#92), because a Board discussion, schema block or unblock is not consent.
+  `test/inbox-store.test.mjs`, `test/inbox-typed-decisions.test.mjs`, `test/inbox-questions.test.mjs`.
 - **Private workspace and traces**, because shared task visibility must not open another owner's execution detail.
+  `test/activity-surfaces.test.mjs`, `test/web-workspace-records.test.mjs`.
 
 ## Rollout and rollback
 
@@ -336,6 +355,11 @@ never invoke them. Before running one:
   restart on a new port after lease expiry without duplicate execution across two personal pods (`claim-lost` /
   `outcome-foreign`), rollback with zero migration, and zero leaked event-loop resources. It is an isolated pilot proof
   only: shared Board dispatch remains disabled in production, and no `src/` or `web/` runtime path imports it.
+- The `#97` §6 / `#106` before-vs-after benchmark on `#101`'s path is `npm run benchmark97`
+  (see [benchmark method and results](../pilots/board/README.md#coordination-benchmark)). The scripted parent uses direct ledger calls, not the production tool path.
+  The plan uses both worker slots without supervisory calls. Only the plan arm exercises Board replay, outage,
+  restart and claim loss. Its wall time includes waiting for a real 30-second lease expiry and browser inspection.
+  This pilot does not enable shared dispatch or retire any path.
 
 Rollback is per boundary and requires no data migration:
 
