@@ -33,7 +33,7 @@ The pilot reuses existing mechanisms instead of proposing a new execution table:
 From the repository root, with the root dependencies installed:
 
 ```sh
-node pilots/fork/pilot.mjs          # 146 checks, temporary SQLite under /tmp, removed on exit
+node pilots/fork/pilot.mjs          # 154 checks, temporary SQLite under /tmp, removed on exit
 node pilots/fork/pilot.mjs --json   # one JSON summary
 node pilots/fork/pilot.mjs --keep   # leave the temporary SQLite directories for inspection
 ```
@@ -138,27 +138,35 @@ transcripts, SQLite reopen and the Task ledger (`openTaskStore`) are real.
 | hang | Both quick branches hold #99 profile slots and refuse excess work before submit | reserved 2, `profile` refusal |
 | hang | Branch probe requests never inherit parent tool or parent rules | `branch_probe` only, no `parent_secret` or parent rules |
 | hang | Parent Conversation stays intact and serves turns while branches run | `done` |
+| hang | A healthy sibling branch holds its own profile slot while both quick branches still run | reserved 3, sibling `bound`/`placed` |
 | hang | Omitting `asOf` leaves pending wait `unknown` with zero findings | `unknown`, 0 findings |
 | hang | At 30m both pending tools are `observed`, not hung, with zero findings | `observed`, 0 findings |
-| hang | Legitimate 30m tool finishes with Pi-measured duration and zero hang findings | `done`, longest >= 1,800,000 ms, reserved 1 |
-| hang | `detectTiming()` keeps 1 ms below `HUNG_TOOL_MS` unconfirmed and confirms `hung-tool` at exact threshold | `observed` -> `hung-tool` |
-| hang | Confirmed hang cancels ONLY hung branch via `abortSignal` and releases #99 slot on Pi terminal stop | `abortSignal` true, premature false, waiting Task claimed |
-| hang | Zero #99 slots leaked after hung branch cancellation | reserved 0 |
+| hang | Legitimate 30m tool finishes with Pi-measured duration and zero hang findings | `done`, longest >= 1,800,000 ms, reserved 2 |
+| hang | `detectTiming()` keeps 1 ms below `HUNG_TOOL_MS` unconfirmed and confirms `hung-tool` at exact threshold | `observed` -> `hung-tool`, sibling still `observed` |
+| hang | Confirmed hang cancels only the hung branch while a healthy sibling is still live in the same worker | `abortSignal` hung only, sibling `placed`/`bound`, premature false |
+| hang | The slot the hung branch returned is claimable while the sibling keeps its own reservation | waiting Task claimed, sibling `placed`, reserved 2 |
+| hang | The hung branch leaks no #99 slot: only the still-live sibling holds one | reserved 1 |
 | hang | Parent Conversation serves new turns after hung branch cancellation | `done` |
+| hang | The concurrent healthy sibling completes with its own answer and returns its own slot | `done`, no cancellation record, reserved 0 |
+| hang | Parent Conversation still serves turns after the hung branch is gone and the sibling finished | `done` |
 | hang | `reportHungBranch()` refuses missing or empty reader without writing `BranchTraceAccess` | `TypeError`, no grant written |
 | hang | Concurrent hang report emits one report entry and one trace entry with zero model calls | 1 report, 1 trace, 0 calls |
-| hang | Report entry is host-only, actively redacted, report-only, and starts zero formal escalation ladder | `model` absent, `[redacted]` present, `ladderStarted: false`, 0 epochs/holds/offers/re-admissions |
+| hang | Report entry is host-only, actively redacted and report-only | `model` absent, `[redacted]` present, `reportOnly: true`, zero ladder block serialized |
 | hang | Authorized trace link opens redacted hung branch transcript and refuses unauthorized or empty reader | opened true, `[redacted]` present, stranger/empty `access_denied` |
 | hang | `detectRepetitions()` flags 3 identical failed calls distinctly with zero timing hang findings | `done`, 1 candidate, streak 3, 0 timing findings |
-| hang | Real `openTaskStore` confirms zero hold epochs, zero Task holds, zero Inbox offers, zero re-admissions | all 0 in `task_ledger`/`task_inbox_items`; 1 settled `branch_reservations` row |
+| hang | The hang path wrote no hold, Inbox, steer, plan or re-admission row to the real ledger | `task_ledger`/`task_inbox_items` hold nothing, 4 settled `branch_reservations`, 0 live |
 | hang | Hang report replay after SQLite restart deduplicates to the first entry with zero model calls | deduplicated, 1 entry, 0 calls |
 | hang | `detectTiming()` detects `slow-inference` at exact `SLOW_INFERENCE_MS` threshold | `slow-inference`, >= 600,000 ms |
 | hang | In-flight open turn at 30m does not prematurely trigger whole-turn backstop | `open: true`, `backstop: false`, 0 findings |
 | hang | In-flight open turn crossing `WHOLE_TURN_BACKSTOP_MS` confirms `whole-turn-backstop` hang | `whole-turn-backstop`, 7,200,000 ms |
 | hang | Cancelling `whole-turn-backstop` hang aborts stream signal, settles `aborted`, and releases #99 slot | `signalAborted: true`, `unanswered/aborted`, reserved 0 |
 | notice | Wrong-conversation, nonexistent, and pre-notice submissions cannot stamp notice delivered | refused `wrong_conversation`/`receipt_invalid`/`pre_notice_submission` |
-| notice | Undelivered notice stays `ignoredCount=0`, `escalationCount=0`, and emits no duplicates across monitor re-checks and restart | 3 monitor checks, `ignoredCount: 0`, 1 report, 0 calls |
+| notice | Two monitor passes persist only the check itself, with no extra report, trace, turn, call, hold, Inbox or ledger row | 2 checks, `lastCheckedAt` advanced, every other field and row identical |
+| notice | A persisted count with no receipt is reported by the monitor and left on disk, not zeroed | `counted_without_receipt`, persisted `2`/`1` |
+| notice | The undelivered notice and every measured effect come back identical after a SQLite restart | 2 checks, `lastCheckedAt` intact, 0 calls |
+| notice | A third pass after the restart adds nothing but the check, and no duplicate report or trace | 3 checks, 1 report, 1 trace |
 | notice | Valid parent Conversation submission receipt proves delivery idempotently and rejects mismatch/wrong-conv/overwrite | `delivered: true`, receipt immutable, `already_delivered_by_other` refused |
+| notice | The delivery receipt survives a restart and a later pass advances only the check counter | same receipt ID and `deliveredAt`, 5 checks, 0 calls |
 
 The trace entry is a host-only `manolo.branch-trace` entry appended to the originating Conversation. It carries no model
 message, so it is bookkeeping for the transcript reader and not new instructions, and it names the branch without
@@ -210,17 +218,41 @@ worker runtime:
 
 - **Legitimate long tools stay distinct:** a 30-minute branch tool (`1,800,000 ms`, the worker's bash ceiling) reads as
   `observed` while running and completes with zero `detectTiming()` findings.
-- **Confirmed hang cancels only the hung branch and skips any escalation ladder:** when `detectTiming()` reports
-  `hung-tool` (`HUNG_TOOL_MS`), `slow-inference` (`SLOW_INFERENCE_MS`), or `whole-turn-backstop`
-  (`WHOLE_TURN_BACKSTOP_MS`), only the hung branch is aborted via Pi's cancellation signal. Its `#99` worker/profile
-  reservation releases only on Pi's terminal `unanswered` status (`0` slots leaked), the parent Conversation keeps
-  serving turns, one host-only redacted `manolo.branch-hang-report` plus authorized `manolo.branch-trace` pointer are
-  committed idempotently, and `openTaskStore` records `0` hold epochs, `0` Task holds, `0` Inbox offers, and `0`
-  corrective re-admissions.
-- **Undelivered notices never count as ignored:** while `manolo.branch-notice` has no valid parent Conversation
-  submission receipt (`delivered: false`), repeated monitor passes across advancing time and SQLite restarts never
-  increment `ignoredCount` or `escalationCount` and never emit duplicate notices; only a verified parent Conversation
-  submission receipt stamps delivery.
+- **The hang is cancelled next to a live sibling, not in an empty worker:** a healthy branch is parked inside a real tool
+  call on its own profile bucket before the hung branch crosses its threshold. Immediately after the hung branch's
+  cancellation commits and Pi reports `unanswered`, that sibling's submission is still `placed`, its
+  `branch_reservations` row is still `bound` with `settled_at` null, its branch record carries no cancellation, its tool
+  call was never aborted, and it is the only holder of a slot the worker still has. Only after the cancellation does the
+  scenario release it, and it finishes `done` with its own answer, untouched by the sibling that died beside it. The
+  worker slot the hung branch returned is claimed by a waiting Task while the sibling keeps its own, so "the slot came
+  back" and "the other branch kept running" are both measured, in that order, against the real `#99` tables.
+- **Confirmed hangs skip any escalation ladder:** when `detectTiming()` reports `hung-tool` (`HUNG_TOOL_MS`),
+  `slow-inference` (`SLOW_INFERENCE_MS`) or `whole-turn-backstop` (`WHOLE_TURN_BACKSTOP_MS`), only the hung branch is
+  aborted via Pi's cancellation signal. Its reservation releases only on Pi's terminal `unanswered` status - never on
+  the local cancellation - and the parent Conversation keeps serving turns before, during and after. One host-only
+  redacted `manolo.branch-hang-report` plus an authorized `manolo.branch-trace` pointer are committed idempotently. The
+  real ledger is then read back: no hold epoch, no hold code, no held slot, no Inbox row or receipt, no steer, no plan
+  row, no conversation receipt, no notice claim, and no live reservation - four settled `branch_reservations` rows are
+  the whole record of the branch work.
+- **Undelivered notices stay uncounted, and that is measured, not asserted:** while `manolo.branch-notice` has no valid
+  parent Conversation submission receipt, every monitor pass writes exactly one thing - that the pass happened - and
+  `monitorChecks`/`lastCheckedAt` advancing is the only difference between two full reads of the durable state. The
+  comparison covers the notice's identity and receipt fields, every entry of the parent and branch Conversations, the
+  branch's own submission status, the model call total and every row of the real ledger, across advancing time, repeated
+  passes and a SQLite restart. A pass that finds `ignoredCount` or `escalationCount` set without a receipt reports
+  `counted_without_receipt` and leaves the number on disk: erasing it would erase the only evidence that something
+  counted an undelivered notice. The pilot drives that path with a deliberately corrupted notice, so the absence of a
+  count is a finding rather than a value the monitor wrote for itself. Only a verified post-notice parent Conversation
+  submission receipt stamps delivery, the receipt is idempotent and cannot be overwritten, and it survives a restart.
+
+**Scope, stated plainly.** Nothing in this bullet list exists in the running system. There is no production hang monitor,
+no production escalation ladder, no production hold or Inbox offer for a hung branch, and no production branch dispatch -
+so these checks are evidence about this prototype's own behaviour and about the real `#99` ledger tables it drives, not
+evidence that a shipped ladder was observed refraining from something. The `escalation` block the report entry carries is
+the pilot serializing its own refusal, and the zero rows in `openTaskStore` are what this path wrote, measured in SQLite.
+The point of the slice is that the shape it would need - cancel one, keep the others, report once, count nothing that has
+no receipt - has been exercised against real forks, real submissions, real reservations and real restarts, so that
+whoever ships it has a test to fail against.
 
 ## Storage limits this slice demonstrates
 
@@ -301,5 +333,5 @@ proposal for nothing.
 | File | Role |
 | --- | --- |
 | [`pilot.mjs`](pilot.mjs) | The runnable pilot: real forks, two concurrent branches, isolated cancellation, restart, publication, race checks, the routine/rejected outcome gates, the timed handoff receipt, the fork beside the real #99 ledger, and the #96 hang/notice scenarios |
-| [`hang-recovery.mjs`](hang-recovery.mjs) | Isolated #96 Slice 8 helper and scenarios: quick-branch confirmed-hang detection via `src/execution-health.mjs`, branch cancellation + `#99` reservation release, idempotent hang report + authorized trace link, zero escalation ladder checks, and undelivered-notice non-escalation |
+| [`hang-recovery.mjs`](hang-recovery.mjs) | Isolated #96 Slice 8 helper and scenarios: quick-branch confirmed-hang detection via `src/execution-health.mjs`, cancellation of the hung branch beside a live healthy sibling, `#99` reservation release and the slot's reuse, idempotent hang report + authorized trace link, real-ledger row reads, and undelivered-notice monitoring that measures its own effects instead of zeroing counters |
 | [`README.md`](README.md) | This page |
