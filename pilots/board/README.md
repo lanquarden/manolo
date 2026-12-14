@@ -33,7 +33,7 @@ npm run decision       # opt-in #100/#92 slice: 64 checks, ~1 s (real Board + re
 npm run hold           # opt-in #96/#100 slice: 25 checks, ~2 s (Board execution-hold + #99 capacity + Pi fencing)
 npm run cancel         # opt-in #100 slice: 18 checks, ~1 s (cancellation-vs-finish race on real Board + ledger)
 npm run e2e            # opt-in #101 end-to-end two-agent pilot: 29 checks, ~33 s (Board + 2 pods + Chromium)
-npm run benchmark97    # opt-in #97 §6 / #106 before-vs-after benchmark on #101 path: 22 checks (23 with --evidence), ~32 s (Board + Pi + Chromium)
+npm run benchmark97    # opt-in #97 §6 / #106 before-vs-after benchmark on #101 path: 26 checks (27 with --evidence), ~32 s (Board + Pi + Chromium)
 ```
 
 Every `npm run decision` execution is wrapped in `timeout -k 5s 60s`, and its output goes to a log file,
@@ -902,7 +902,7 @@ grants no dispatch, approval, merge or deploy authority.
 
 ### Coordination benchmark
 
-`npm run benchmark97` runs `benchmark-97.mjs` (22 checks, 23 with `--evidence`; `--json`, `--keep`, `--evidence <fresh-path>`) back-to-back on the same 5-implementation + 5-review (with `rev-3` `no_go` -> corrective `impl-3b` -> `rev-3b` `go`) + 1-integration workload using real `openTaskStore` (`maxRunningTasks: 2`), real Pi Durable (`Harness` + `fauxProvider`), real git worktrees/commits, real loopback `@vercel/board` `0.75.0`, direct `src/authority.mjs` Ed25519 signed admission, `cancel-finish-receipts.mjs`, and headless Chromium (`card-viewer.mjs`).
+`npm run benchmark97` runs `benchmark-97.mjs` (26 checks, 27 with `--evidence`; `--json`, `--keep`, `--evidence <fresh-path>`) back-to-back on the same 5-implementation + 5-review (with `rev-3` `no_go` -> corrective `impl-3b` -> `rev-3b` `go`) + 1-integration workload using real `openTaskStore` (`maxRunningTasks: 2`), real Pi Durable (`Harness` + `fauxProvider`), real git worktrees/commits, real loopback `@vercel/board` `0.75.0`, direct `src/authority.mjs` Ed25519 signed admission, `cancel-finish-receipts.mjs`, and headless Chromium (`card-viewer.mjs`).
 
 Both arms use scripted Pi responses. The baseline drives the Task ledger directly, not the production Orchestrator tools. A fixed queue chooses the next delegation, with two provider calls per parent submission. The 28 calls describe this script, not a general estimate of cost. The driver attempts a concurrent claim to test the slot limit independently of that queue.
 
@@ -912,21 +912,49 @@ Only the plan arm waits for an actual 30-second lease expiry and runs Chromium. 
 | --- | --- | --- |
 | Coordination-only model turns | `28` (initial submission + `13` wakes) | `0` |
 | Persistent orchestrator executions | `1` | `0` |
-| Handoff latency (assignment → 1st active child) | `43 ms` | `61 ms` |
+| Handoff latency (assignment → 1st active child) | `42 ms` | `65 ms` |
 | Reviewed commits integrated locally | 5 | 5 |
 | Total workload executions completed | `13` | `13` (11-step plan + 3-step remediation; the original `integrate` never executed) |
 | Max concurrent active workers (`maxRunningTasks: 2`) | `1/2` (`2/2` slots held: parked parent + 1 worker) | `2/2` (`2/2` slots held) |
 | Interactive Conversation turn served while `2/2` busy | `true` (`4 ms`; ledger sampled `2/2` before and after the turn) | `true` (`3 ms`; same sampling, 0 Board claims taken for the turn) |
 | Scoped exceptions on `no_go` verdict | `n/a (not fault-injected)` | `1` (deduplicated, `merge: false`, `deploy: false`) |
-| Duplicate effects (batch/completion replay + claim loss) | `n/a (not fault-injected)` | `0` |
+| Duplicate effects, one completion delivered twice (matched scenario) | `0` | `0` |
+| Same completion delivered twice through the arm's own receipt path | 26 delivery attempts over 13 child completions, `13 -> 13` committed receipts (parent-outcome receipt, `task_parent_receipts`) | 2 delivery attempts over 1 completion, `1 -> 1` committed event (Board `task.completed`, reconciled from the local outcome receipt) |
+| Board-only fault scenarios (after arm only, never compared with legacy) | `n/a (not injected)` | cold-restart duplicate Board writes `0`, stale-claim duplicate Board writes `0` |
 | Lost outcomes (Board outage/restart + cold pod reopen) | `n/a (not fault-injected)` | `0` |
 
 Both arms merge the five approved commits in isolated git worktrees. The checks verify the resulting tree and ancestry, including the corrected `impl-3b` and excluding the rejected `impl-3`. The plan arm checks the exact integration commit and base on the Board and in Chromium. No remote branch is merged.
 
 What each arm measures:
 
-- **Before** models a persistent parent Orchestrator: 1 execution across the initial submission and 13 wakes. Child waits park the parent while it keeps one of the two slots. At the first child's first tool call the probe reads the ledger (`slot_held=2`), attempts a second concurrent claim and records both the refusal and the `waiting.reason = 'capacity'` note the already-created `impl-2` then carries. It serves one real `pilot-chat` turn on its own Conversation while `2/2` Task slots are held, counting the model call and sampling `2/2` before and after. It runs **no** Board rescue, replay or stale-claim fault injection, so its exception, duplicate-effect and lost-outcome cells are `n/a`, not `0`.
+- **Before** models a persistent parent Orchestrator: 1 execution across the initial submission and 13 wakes. Child waits park the parent while it keeps one of the two slots. At the first child's first tool call the probe reads the ledger (`slot_held=2`), attempts a second concurrent claim and records both the refusal and the `waiting.reason = 'capacity'` note the already-created `impl-2` then carries. It serves one real `pilot-chat` turn on its own Conversation while `2/2` Task slots are held, counting the model call and sampling `2/2` before and after. It runs **no** Board rescue or stale-claim fault injection, so its exception, Board-fault and lost-outcome cells are `n/a`, not `0`. It does run the matched delivery replay described below.
 - **After** releases every plan edge from the ledger's own reconciliation inside the `settle` transaction (`0` model turns); the explicit `reconcilePlanSteps` call that follows reports `released: []`, which the check asserts rather than assumes. `rev-3`'s `no_go` leaves the original `integrate` permanently `blocked_condition` (the Board still projects it `ready`, which is why the projection is advisory) while the 3-step remediation plan `impl-3b -> rev-3b -> integrate-remediated` is filed, claimed and executed on the same ledger.
+
+### The matched delivery/replay scenario (#106)
+
+`#106` asks for duplicate effects to be compared, not assumed. Both arms therefore run **one identical scenario on the same
+step**: the verified completion of `impl-1` is delivered a second time through the arm's own admission and receipt paths,
+with no tool call and no model turn.
+
+- **The ledger half is the same code in both arms.** The exact submission that produced `impl-1` is re-presented to
+  `recordAdmission`, the accepted `acceptFinish` is replayed under its own operation key and under a fresh one (the
+  lost-acknowledgement retry), and the `settle` is replayed the same two ways. The first two calls are answered by the
+  stored receipt, the retries are refused at the terminal fence, and `recordAdmission` returns `false`. Five counters are
+  read before and after each run: commits on the step's branch (`git rev-list --count`), the terminal `task_ledger` row,
+  its `task_events` outcome row, and its `task_operations` finish and settle receipts. The check requires all five to be
+  unchanged, the branch tip to be identical, both receipt replays to answer, and both retries to refuse.
+- **The consumer half uses each arm's own delivery receipt, and the mechanisms are not claimed to be the same.** The
+  legacy arm re-presents each frozen child outcome to the Orchestrator wake it already received: 13 re-deliveries, each
+  answered by the `task_parent_receipts` row it already had (13 receipts, 0 second receipts), and no consumed event owed
+  again. The plan arm replays
+  the Board completion it published for `impl-1` through `reconcileOutcome`: 2 attempts, `0` additional writes, still
+  exactly one `task.completed` event. Both counts are `1 -> 1`.
+- **The Board is not a shared fault surface.** Outage, cold restart and stale-claim injection stay in the plan arm and are
+  reported in their own `boardFaultScenarios` block with their own counters; the legacy arm reports `n/a` for those and
+  the two are never subtracted from one another. Lost outcomes remain `n/a` in the legacy arm for the same reason.
+
+This proves the *receipt-guarded delivery* claim for this scenario in both arms. It does not prove that every legacy
+delivery path is retired, and it says nothing about a delivery whose receipt was never written in the first place.
 
 This is an isolated pilot proof only: shared Board dispatch remains disabled in production, and candidate custom paths listed in [Board migration: candidates for deletion](../../docs/board-migration.md#candidates-for-deletion-and-their-gates) remain retained until their migration gates pass.
 
@@ -1048,5 +1076,5 @@ backend or a new protocol.
 | `cancel-finish-recovery.mjs` | The opt-in #100 cancellation-vs-finish fault-injection run across 5 scenarios (real Board + real Task ledger), with `--json` and `--keep` |
 | `test/board-cancel-finish-receipts.test.mjs` | Deterministic unit suite for `cancel-finish-receipts.mjs`: single-winner `409` enforcement both ways, visible `outcome_attempts`, external-effect visibility, commit/base validation, stale `publishing` recovery, multi-handle isolation, concurrent `Promise.all` races, and persisted `operatorChoices` alignment. Part of `npm run check` |
 | `e2e-pilot.mjs` | The opt-in `#101` end-to-end two-agent pilot (29 checks, `--json` and `--keep`): real Board, two separate personal pods (`openTaskStore` + Pi Durable `Harness`), `src/authority.mjs` signed admission, real git handoff commit, Chromium card/thread inspection (owner vs contributor vs denied non-member, revocation, off-catalog refusal), outage independence, lease-expiry claim loss without duplicate execution, rollback, and zero leaked event-loop resources. Isolated pilot only; shared dispatch remains off in production |
-| `benchmark-97.mjs` | The opt-in `#97` §6 / `#106` before-vs-after five-implementation benchmark on the `#101` path (22 checks, 23 with `--evidence`; `--json`, `--keep`, `--evidence <fresh-path>`): runs a scripted parent and a declarative plan back-to-back over real `openTaskStore` (`maxRunningTasks: 2`), Pi Durable `Harness`, real git commits, `@vercel/board` `0.75.0`, `src/authority.mjs`, `cancel-finish-receipts.mjs`, and Chromium (`card-viewer.mjs`), measuring coordination turns, persistent orchestrator executions, handoff latency, a concurrent claim refused at `2/2` slots, a busy interactive turn in both arms, scoped `no_go` exception gating with a 3-step remediation plan, outage/restart/replay/claim-loss resilience, and candidate custom paths without deleting any code. Isolated pilot only; shared dispatch remains off in production |
+| `benchmark-97.mjs` | The opt-in `#97` §6 / `#106` before-vs-after five-implementation benchmark on the `#101` path (26 checks, 27 with `--evidence`; `--json`, `--keep`, `--evidence <fresh-path>`): runs a scripted parent and a declarative plan back-to-back over real `openTaskStore` (`maxRunningTasks: 2`), Pi Durable `Harness`, real git commits, `@vercel/board` `0.75.0`, `src/authority.mjs`, `cancel-finish-receipts.mjs`, and Chromium (`card-viewer.mjs`), measuring coordination turns, persistent orchestrator executions, handoff latency, a concurrent claim refused at `2/2` slots, a busy interactive turn in both arms, one matched completion-delivered-twice replay in both arms counted from git and durable receipts, scoped `no_go` exception gating with a 3-step remediation plan, plan-arm-only outage/restart/claim-loss faults reported apart from that replay, and candidate custom paths without deleting any code. Isolated pilot only; shared dispatch remains off in production |
 | `package.json`, `package-lock.json` | `@vercel/board` `0.75.0`, exact and independently locked |

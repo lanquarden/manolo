@@ -14,7 +14,11 @@
 //   - real local git integration of *exactly* the reviewed commits (1, 2, the corrected 3b, 4 and 5 - never the
 //     rejected 3) by `git merge --no-ff` in a scratch worktree, with merged-tree and ancestry proof against the
 //     review that approved each commit, in both arms,
-//   - per-principal read-only `card-viewer.mjs` inspection in headless Chromium (no CLI).
+//   - per-principal read-only `card-viewer.mjs` inspection in headless Chromium (no CLI),
+//   - one matched delivery/replay scenario in both arms: the verified completion of the same step (`impl-1`) is delivered a
+//     second time through that arm's own admission and receipt paths (and through its own consumer delivery: the legacy
+//     arm's parent-outcome receipt, the plan arm's Board completion), counting the effects actually committed in git and in
+//     the durable ledger before and after, so a duplicate is a query result rather than an assumption.
 //
 // How to read the numbers: every model turn comes from Pi Durable `fauxProvider` with a scripted responder, and this
 // process is the only scheduler - it claims, admits, records, finishes, settles and reconciles the ledger directly, so a
@@ -461,6 +465,109 @@ function measurePersistentOrchestratorExecutions(tasksDb) {
     blueprintExecutions,
     parentExecutions,
     parentReceipts,
+  }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Matched delivery replay: one verified completion delivered twice, in each arm, by the arm's own receipt paths
+// -------------------------------------------------------------------------------------------------
+
+/**
+ * The effects one workload step actually committed, read back from git and the pod's own ledger instead of restated from
+ * the call that made them: the step's branch history, its terminal row, its outcome event, its finish and settle
+ * receipts, and - in a ledger with a parent Task - the parent-outcome receipt its completion earned. Two of these reads,
+ * before and after a replay, are what separate a duplicate from a deduplicated delivery.
+ */
+function committedEffectCounts({ pod, repo, step, taskId }) {
+  const count = (sql, ...params) => Number(pod.tasksDb.prepare(sql).get(...params)?.n ?? 0)
+  let gitCommits = 0
+  let gitTip = null
+  try {
+    gitCommits = Number(gitAt(repo.dir, ['rev-list', '--count', `${repo.baseSha}..bench/${step}`]))
+    gitTip = gitAt(repo.dir, ['rev-parse', `bench/${step}`])
+  } catch {
+    gitCommits = 0
+    gitTip = null
+  }
+  return {
+    gitCommits,
+    gitTip,
+    ledgerRows: count('SELECT COUNT(*) AS n FROM task_ledger WHERE id = ?', taskId),
+    outcomeEvents: count("SELECT COUNT(*) AS n FROM task_events WHERE task_id = ? AND kind = 'outcome'", taskId),
+    finishReceipts: count("SELECT COUNT(*) AS n FROM task_operations WHERE task_id = ? AND kind = 'finish'", taskId),
+    settleReceipts: count("SELECT COUNT(*) AS n FROM task_operations WHERE task_id = ? AND kind = 'settle'", taskId),
+    parentReceipts: count('SELECT COUNT(*) AS n FROM task_parent_receipts WHERE child_task_id = ?', taskId),
+  }
+}
+
+const numericEffectKeys = (counts) => Object.keys(counts).filter((key) => typeof counts[key] === 'number')
+
+/** Small, stable rendering of what a replay call answered, so a refusal is evidence rather than a missing row. */
+function summariseReplayAnswer(answer) {
+  if (answer === true || answer === false) return answer
+  if (answer === undefined) return 'undefined'
+  if (answer === null || typeof answer !== 'object') return String(answer)
+  const fields = ['accepted', 'replay', 'status', 'state', 'kind', 'reason', 'submissionId', 'verdict']
+  const out = {}
+  for (const field of fields) {
+    if (answer[field] === undefined || answer[field] === null) continue
+    out[field] = typeof answer[field] === 'string' ? answer[field].slice(0, 40) : answer[field]
+  }
+  return out
+}
+
+/**
+ * The same completion delivered twice through the arm's own admission and receipt paths, with no tool and no model turn:
+ * the exact submission that produced the step is re-presented to the admission fence, the accepted finish is replayed
+ * under its own operation key and under a fresh one (the lost-acknowledgement retry), and the settle is replayed the same
+ * two ways. Both arms call this identical sequence against their own `openTaskStore`, and the effect counters are read
+ * before and after, so `duplicateEffects` is a query result: a delivery that repeats is answered by its receipt.
+ */
+function replayOneCompletion({ pod, repo, step, delivery, now }) {
+  const read = () => committedEffectCounts({ pod, repo, step, taskId: delivery.taskId })
+  const before = read()
+  const answers = []
+  const attempt = (label, fn) => {
+    try {
+      answers.push({ label, answered: true, result: summariseReplayAnswer(fn()) })
+    } catch (error) {
+      answers.push({ label, answered: false, refusal: String(error?.message ?? error).slice(0, 120), statusCode: error?.statusCode ?? null })
+    }
+  }
+  const summary = `Verified completion of ${step}`
+  const base = {
+    taskId: delivery.taskId,
+    executionId: delivery.executionId,
+    submissionId: delivery.submissionId,
+  }
+  attempt('recordAdmission:sameSubmission', () => pod.localStore.recordAdmission({ ...base, now }))
+  attempt('acceptFinish:originalKey', () => pod.localStore.acceptFinish({
+    ...base, summary, key: delivery.finishKey, now,
+  }))
+  attempt('acceptFinish:freshKey', () => pod.localStore.acceptFinish({
+    ...base, summary, key: `${delivery.finishKey}:lost-ack`, now,
+  }))
+  attempt('settle:originalKey', () => pod.localStore.settle({
+    ...base, outcome: 'done', summary, key: delivery.settleKey, now,
+  }))
+  attempt('settle:freshKey', () => pod.localStore.settle({
+    ...base, outcome: 'done', summary, key: `${delivery.settleKey}:lost-ack`, now,
+  }))
+  const after = read()
+  const increased = numericEffectKeys(before).filter((key) => after[key] > before[key])
+  const decreased = numericEffectKeys(before).filter((key) => after[key] < before[key])
+  return {
+    step,
+    delivery: { taskId: delivery.taskId, executionId: delivery.executionId, submissionId: delivery.submissionId },
+    attempts: answers.length,
+    before,
+    after,
+    answers,
+    gitTipChanged: before.gitTip !== after.gitTip,
+    duplicateEffects: increased.length + (before.gitTip !== after.gitTip ? 1 : 0),
+    lostEffects: decreased.length,
+    increased,
+    decreased,
   }
 }
 
@@ -942,9 +1049,20 @@ async function runLegacyBaseline(catalog) {
   let legacyBusyGate = null
   const completedSteps = new Map()
   const reviewVerdicts = new Map()
+  // One workload step's exact delivery identity, kept so the matched replay can re-present the submission that produced it
+  // instead of inventing one: the Task, its execution, the Pi submission, and the operation keys its finish and settle used.
+  const stepDeliveries = new Map()
   const activeStepNames = new Set()
   let nextSeq = 0
   let stepCounter = 0
+  // The legacy arm's own consumer delivery: the parent-outcome receipt (`task_parent_receipts`) an Orchestrator wake
+  // consumes. It is re-presented once per wake, so `received twice -> still one receipt` is measured here and never
+  // inferred from the Board, which this arm does not use.
+  const parentReceiptsForSeq = (seq) => Number(pod.tasksDb.prepare('SELECT COUNT(*) AS n FROM task_parent_receipts WHERE seq = ?').get(Number(seq))?.n ?? 0)
+  let wakeDeliveries = 0
+  let wakeAnsweredByReceipt = 0
+  let wakeDuplicateReceipts = 0
+  let wakeOwedAgain = 0
 
   // Deterministic queue of supervisory actions the persistent parent Orchestrator drives across wakes.
   const pendingDelegations = [
@@ -1165,6 +1283,25 @@ async function runLegacyBaseline(catalog) {
         ...(wakeSeq !== null && wakeSeq !== undefined ? { workflowWakeSeq: wakeSeq } : {}),
         now: ++now,
       })
+      // The same frozen child outcome delivered a second time. This re-presents the wake the execution already received,
+      // with the same submission, and the ledger's answer must be the receipt it already wrote: no second
+      // `task_parent_receipts` row, and the consumed event is not owed again. Nothing here re-runs the child or a tool.
+      if (wakeSeq !== null && wakeSeq !== undefined) {
+        wakeDeliveries += 1
+        const receiptsBefore = parentReceiptsForSeq(wakeSeq)
+        const replayAnswer = pod.localStore.recordAdmission({
+          taskId: orchCreated.id,
+          executionId: orchExecutionId,
+          submissionId: currentOrchSubId,
+          workflowWakeSeq: wakeSeq,
+          now: ++now,
+        })
+        const receiptsAfter = parentReceiptsForSeq(wakeSeq)
+        if (receiptsAfter > receiptsBefore) wakeDuplicateReceipts += receiptsAfter - receiptsBefore
+        if (replayAnswer === true && receiptsAfter === receiptsBefore) wakeAnsweredByReceipt += 1
+        const stillOwed = pod.localStore.parentEvents.pending({ taskId: orchCreated.id, scope: pod.scope, executionId: orchExecutionId })
+        if (stillOwed !== undefined && Number(stillOwed.seq) === Number(wakeSeq)) wakeOwedAgain += 1
+      }
       pod.sampleConcurrency()
       await orchConv.waitForIdle(context)
 
@@ -1297,6 +1434,13 @@ async function runLegacyBaseline(catalog) {
     })
     if (stepEvidence) completedSteps.set(stepKey, { taskId: claimed.id, ...stepEvidence })
     else completedSteps.set(stepKey, { taskId: claimed.id })
+    stepDeliveries.set(stepKey, {
+      taskId: claimed.id,
+      executionId: claimed.execution_id,
+      submissionId: childSubId,
+      finishKey: `legacy-finish:${stepKey}`,
+      settleKey: `legacy-settle:${stepKey}`,
+    })
     if (verdict) reviewVerdicts.set(stepKey, verdict)
 
     pod.localStore.waits.promoteChildWaits({ now: ++now })
@@ -1339,6 +1483,36 @@ async function runLegacyBaseline(catalog) {
     && baselineHandoffs.rejected[0].key === 'impl-3',
     `commit=${String(baselineIntegration?.commit ?? 'none').slice(0, 10)}, base=${String(baselineIntegration?.base ?? 'none').slice(0, 10)}, merged=${baselineAudit.verified.map((one) => one.key).join(',')}, rejected=${baselineHandoffs.rejected.map((one) => one.key).join(',')}, problems=${baselineAudit.problems.join('|') || 'none'}`)
 
+  // The matched delivery/replay scenario, on the same step in both arms: the verified completion of `impl-1` is delivered
+  // a second time through this arm's own admission and receipt paths. The arm's own consumer receipt is measured beside it
+  // - here the parent-outcome receipt an Orchestrator wake consumes, which is the only delivery receipt this arm has.
+  const impl1Replay = replayOneCompletion({
+    pod, repo, step: 'impl-1', delivery: stepDeliveries.get('impl-1'), now: ++now,
+  })
+  const answerFor = (label) => impl1Replay.answers.find((entry) => entry.label === label)
+  check(scope, 'the same verified completion delivered twice commits no second effect in the legacy ledger (branch history, terminal row, outcome event and finish/settle receipts unchanged)',
+    impl1Replay.attempts === 5
+    && impl1Replay.before.gitCommits === 1 && impl1Replay.before.ledgerRows === 1
+    && impl1Replay.before.outcomeEvents === 1
+    && impl1Replay.before.finishReceipts === 1 && impl1Replay.before.settleReceipts === 1
+    && impl1Replay.before.parentReceipts === 1
+    && impl1Replay.duplicateEffects === 0 && impl1Replay.lostEffects === 0 && impl1Replay.gitTipChanged === false
+    && JSON.stringify(impl1Replay.before) === JSON.stringify(impl1Replay.after)
+    // The two replays that are answered by a stored receipt, and the two that are refused at the terminal fence.
+    && answerFor('acceptFinish:originalKey')?.answered === true
+    && answerFor('settle:originalKey')?.answered === true
+    && answerFor('acceptFinish:freshKey')?.answered === false
+    && answerFor('settle:freshKey')?.answered === false
+    && answerFor('recordAdmission:sameSubmission')?.result === false,
+    `step=${impl1Replay.step}, attempts=${impl1Replay.attempts}, git=${impl1Replay.before.gitCommits}->${impl1Replay.after.gitCommits} (tip ${String(impl1Replay.before.gitTip).slice(0, 10)}), outcomeEvents=${impl1Replay.before.outcomeEvents}->${impl1Replay.after.outcomeEvents}, finishReceipts=${impl1Replay.before.finishReceipts}->${impl1Replay.after.finishReceipts}, settleReceipts=${impl1Replay.before.settleReceipts}->${impl1Replay.after.settleReceipts}, parentReceipts=${impl1Replay.before.parentReceipts}->${impl1Replay.after.parentReceipts}, duplicates=${impl1Replay.duplicateEffects}, lost=${impl1Replay.lostEffects}`)
+
+  check(scope, 're-presenting each frozen child outcome is answered by its parent-outcome receipt: one receipt per delivery, none owed again',
+    wakeDeliveries === wakeCount && wakeCount === 13
+    && wakeAnsweredByReceipt === wakeDeliveries
+    && wakeDuplicateReceipts === 0 && wakeOwedAgain === 0
+    && parentReceipts === wakeCount,
+    `deliveries=${wakeDeliveries}/${wakeCount}, answeredByReceipt=${wakeAnsweredByReceipt}, secondReceipts=${wakeDuplicateReceipts}, owedAgain=${wakeOwedAgain}, parentReceipts=${parentReceipts}`)
+
   await closeTracked(group)
   check(scope, 'baseline pod closed cleanly before replacement benchmark', alive(group).length === 0 && pod.closed, `alive=${alive(group).length}`)
 
@@ -1357,10 +1531,27 @@ async function runLegacyBaseline(catalog) {
     maxSlotsHeld: pod.counters.maxSlotsHeld,
     interactiveTurnServedWhileBusy: legacyInteractiveServed,
     interactiveTurnMs: legacyInteractiveMs,
-    // The legacy arm runs no outage, replay or stale-claim fault injection, so these are not measured here:
-    // `null` renders as `n/a (not fault-injected)` and no number is implied.
+    // The matched delivery/replay scenario both arms run, plus this arm's own consumer receipts. `duplicateEffects` is
+    // measured here rather than left `null`: the same completion delivered twice produces the same committed effects.
+    ledgerReplay: impl1Replay,
+    deliveryReplay: {
+      scenario: 'the same consumed completion delivered twice',
+      step: 'each child outcome consumed by an Orchestrator wake',
+      mechanism: 'parent-outcome receipt (task_parent_receipts)',
+      // Each of the 13 child completions reached one wake and was then re-presented once: 26 attempts, 13 receipts.
+      outcomes: wakeCount,
+      attempts: wakeCount + wakeDeliveries,
+      committedBefore: wakeCount,
+      committedAfter: parentReceipts,
+      answeredByReceipt: wakeAnsweredByReceipt,
+      duplicateEffects: wakeDuplicateReceipts + wakeOwedAgain,
+      lostEffects: Math.max(0, wakeCount - parentReceipts),
+    },
+    duplicateEffects: impl1Replay.duplicateEffects + wakeDuplicateReceipts + wakeOwedAgain,
+    // No scoped-outcome exception, Board outage or stale-claim fault is injected in this arm, so those stay `null`:
+    // `null` renders as `n/a` and implies no number. The Board-only fault scenarios are the other arm's, never this one's.
     scopedExceptions: null,
-    duplicateEffects: null,
+    boardFaultScenarios: null,
     lostOutcomes: null,
     wallMs,
     wallIncludes: { leaseWaitMs: 0, browserAfterMs: 0, measuredWorkloadMs: wallMs },
@@ -1500,7 +1691,9 @@ async function runDeclarativeReplacement(catalog) {
 
   let handoffLatencyMs = null
   let workloadExecutions = 0
-  let duplicateEffects = 0
+  // Board-only fault injection (cold restart, outage, stale claim) is counted apart from the matched delivery replay, so a
+  // Board refusal is never reported as if the legacy arm had run the same fault.
+  const boardFaultCounters = { coldRestartDuplicateWrites: 0, outageDuplicateWrites: 0, staleClaimDuplicateWrites: 0 }
   let lostOutcomes = 0
   let interactiveTurnServedWhileBusy = false
   let interactiveTurnMs = null
@@ -1689,7 +1882,7 @@ async function runDeclarativeReplacement(catalog) {
 
   impl1Gate.resolve()
   impl2Gate.resolve()
-  await Promise.all([p1, p2])
+  const [impl1Run] = await Promise.all([p1, p2])
 
   // Pump impl-3, impl-4, impl-5 at bounded concurrency <= 2.
   const claim3a = adaPod.localStore.claim(++now)
@@ -2110,6 +2303,85 @@ async function runDeclarativeReplacement(catalog) {
   const reopenedIntTask = reopenedAdaPod.localStore.get(adaPod.scope, intLocalClaim.id)
   if (reopenedIntTask?.status !== 'done') lostOutcomes += 1
 
+  // The matched delivery/replay scenario both arms run, on the same step: `impl-1`'s verified completion is delivered a
+  // second time - first through the arm's own admission and receipt paths in the reopened ledger, then through this arm's
+  // own consumer delivery, the Board completion it published. Both are counted before and after, so the cell is a query
+  // result rather than an absence of faults.
+  const impl1Delivery = localSubmissions.get('impl-1')
+  const impl1LedgerReplay = replayOneCompletion({
+    pod: reopenedAdaPod,
+    repo,
+    step: 'impl-1',
+    delivery: {
+      taskId: impl1Delivery.localTaskId,
+      executionId: impl1Delivery.executionId,
+      submissionId: impl1Delivery.submissionId,
+      finishKey: `bench97-fin:impl-1:${impl1Delivery.executionId}`,
+      settleKey: `bench97-done:impl-1:${impl1Delivery.executionId}`,
+    },
+    now: ++now,
+  })
+  const impl1AnswerFor = (label) => impl1LedgerReplay.answers.find((entry) => entry.label === label)
+  check(scope, 'the same verified completion delivered twice commits no second effect in the declaration arm ledger (branch history, terminal row, outcome event and finish/settle receipts unchanged)',
+    impl1LedgerReplay.attempts === 5
+    && impl1LedgerReplay.before.gitCommits === 1 && impl1LedgerReplay.before.ledgerRows === 1
+    && impl1LedgerReplay.before.outcomeEvents === 1
+    && impl1LedgerReplay.before.finishReceipts === 1 && impl1LedgerReplay.before.settleReceipts === 1
+    && impl1LedgerReplay.before.parentReceipts === 0
+    && impl1LedgerReplay.duplicateEffects === 0 && impl1LedgerReplay.lostEffects === 0 && impl1LedgerReplay.gitTipChanged === false
+    && JSON.stringify(impl1LedgerReplay.before) === JSON.stringify(impl1LedgerReplay.after)
+    && impl1AnswerFor('acceptFinish:originalKey')?.answered === true
+    && impl1AnswerFor('settle:originalKey')?.answered === true
+    && impl1AnswerFor('acceptFinish:freshKey')?.answered === false
+    && impl1AnswerFor('settle:freshKey')?.answered === false
+    && impl1AnswerFor('recordAdmission:sameSubmission')?.result === false,
+    `step=${impl1LedgerReplay.step}, attempts=${impl1LedgerReplay.attempts}, git=${impl1LedgerReplay.before.gitCommits}->${impl1LedgerReplay.after.gitCommits} (tip ${String(impl1LedgerReplay.before.gitTip).slice(0, 10)}), outcomeEvents=${impl1LedgerReplay.before.outcomeEvents}->${impl1LedgerReplay.after.outcomeEvents}, finishReceipts=${impl1LedgerReplay.before.finishReceipts}->${impl1LedgerReplay.after.finishReceipts}, settleReceipts=${impl1LedgerReplay.before.settleReceipts}->${impl1LedgerReplay.after.settleReceipts}, parentReceipts=${impl1LedgerReplay.before.parentReceipts}, duplicates=${impl1LedgerReplay.duplicateEffects}, lost=${impl1LedgerReplay.lostEffects}`)
+
+  const impl1BoardId = boardIdByKey.get('impl-1')
+  const impl1CompletedEvents = async () => (await client.readEvents('ada', CHANNEL))
+    .filter((e) => e.type === 'task.completed' && String(e.payload?.id) === String(impl1BoardId)).length
+  const impl1CompletedBefore = await impl1CompletedEvents()
+  const completesBeforeImpl1Replay = client.counter.completes
+  const impl1PubReplay = await reconcileOutcome(reopenedAdaPod.outcomes, impl1Run.op.operationId, {
+    board: BOARD_ID,
+    readTask: () => client.readTask(impl1BoardId),
+    readEvents: () => client.readEvents('ada', CHANNEL),
+    readLedgerOutcome: async () => ledgerOutcomeFromTask(reopenedAdaPod.localStore.get(adaPod.scope, impl1Delivery.localTaskId), {
+      executionId: impl1Delivery.executionId,
+      submissionId: impl1Delivery.submissionId,
+      commitSha: impl1Run.binding.commitSha,
+      baseSha: impl1Run.binding.baseSha,
+      externalEffectCommitted: impl1Run.binding.externalEffectCommitted,
+      claimGeneration: 1,
+      boardEpoch: impl1Delivery.claim.epoch,
+    }),
+    publishOutcome: async () => { throw new Error('a replayed completion must never publish again') },
+    now: Date.now(),
+  })
+  const impl1CompletedAfter = await impl1CompletedEvents()
+  const impl1DeliveryReplay = {
+    scenario: 'the same consumed completion delivered twice',
+    step: 'impl-1',
+    mechanism: 'Board completion event, reconciled from the local outcome receipt (task.completed)',
+    outcomes: 1,
+    attempts: 2,
+    committedBefore: impl1CompletedBefore,
+    committedAfter: impl1CompletedAfter,
+    boardWritesBefore: completesBeforeImpl1Replay,
+    boardWritesAfter: client.counter.completes,
+    answeredByReceipt: impl1PubReplay.reason ?? null,
+    duplicateEffects: impl1PubReplay.posted !== 0
+      || client.counter.completes !== completesBeforeImpl1Replay
+      || impl1CompletedAfter !== impl1CompletedBefore ? 1 : 0,
+    lostEffects: impl1CompletedAfter < impl1CompletedBefore ? 1 : 0,
+  }
+  check(scope, 'replaying impl-1\'s published completion produces 0 additional Board writes and still exactly one task.completed event',
+    impl1DeliveryReplay.committedBefore === 1 && impl1DeliveryReplay.committedAfter === 1
+    && impl1PubReplay.state === 'published' && impl1PubReplay.posted === 0
+    && client.counter.completes === completesBeforeImpl1Replay
+    && impl1DeliveryReplay.duplicateEffects === 0 && impl1DeliveryReplay.lostEffects === 0,
+    `events=${impl1DeliveryReplay.committedBefore}->${impl1DeliveryReplay.committedAfter}, state=${impl1PubReplay.state}/${impl1PubReplay.reason}, posted=${impl1PubReplay.posted}, completes=${completesBeforeImpl1Replay}->${client.counter.completes}`)
+
   const completesBeforeReplay = client.counter.completes
   const replayPub = await reconcileOutcome(reopenedAdaPod.outcomes, intRun.op.operationId, {
     board: BOARD_ID,
@@ -2130,7 +2402,7 @@ async function runDeclarativeReplacement(catalog) {
   const intCompletedEvents = (await client.readEvents('ada', CHANNEL))
     .filter((e) => e.type === 'task.completed' && String(e.payload?.id) === String(intRemBoardId))
   if (replayPub.posted !== 0 || client.counter.completes !== completesBeforeReplay || intCompletedEvents.length !== 1) {
-    duplicateEffects += 1
+    boardFaultCounters.coldRestartDuplicateWrites += 1
   }
   check(scope, 'cold pod restart & duplicate completion replay produce 0 duplicate Board writes, 0 lost outcomes and 0 spurious Inbox asks',
     reopenedOrigPlan?.steps?.find((s) => s.key === 'integrate')?.gateState === 'blocked_condition'
@@ -2224,7 +2496,7 @@ async function runDeclarativeReplacement(catalog) {
     now: Date.now() + 13,
   })
   const faultSaved = adaFaultPod.localStore.get(adaFaultPod.scope, faultLocal.id)
-  if (staleRes.posted !== 0 || client.counter.completes !== completesBeforeStale) duplicateEffects += 1
+  if (staleRes.posted !== 0 || client.counter.completes !== completesBeforeStale) boardFaultCounters.staleClaimDuplicateWrites += 1
   if (faultSaved?.status !== 'done') lostOutcomes += 1
   check(scope, 'stale claim loss (epoch 1 -> 2) refuses publication with claim-lost, preserves local outcome and emits 0 duplicates',
     faultClaim2Res.status === 200 && faultClaim2?.epoch === 2
@@ -2357,9 +2629,10 @@ async function runDeclarativeReplacement(catalog) {
     && finalBoardStates.integrate === 'ready'
     && adaPod.counters.orchestratorModelCalls === 0
     && adaPod.counters.maxSlotsHeld <= MAX_RUNNING
-    && duplicateEffects === 0
+    && impl1LedgerReplay.duplicateEffects === 0 && impl1DeliveryReplay.duplicateEffects === 0
+    && boardFaultCounters.coldRestartDuplicateWrites === 0 && boardFaultCounters.staleClaimDuplicateWrites === 0
     && lostOutcomes === 0,
-    `completed=${completedCount}/13, workloadExecs=${workloadExecutions}, origIntBoard=${finalBoardStates.integrate}, orchCalls=${adaPod.counters.orchestratorModelCalls}, maxSlots=${adaPod.counters.maxSlotsHeld}/${MAX_RUNNING}`)
+    `completed=${completedCount}/13, workloadExecs=${workloadExecutions}, origIntBoard=${finalBoardStates.integrate}, orchCalls=${adaPod.counters.orchestratorModelCalls}, maxSlots=${adaPod.counters.maxSlotsHeld}/${MAX_RUNNING}, ledgerReplayDup=${impl1LedgerReplay.duplicateEffects}, deliveryReplayDup=${impl1DeliveryReplay.duplicateEffects}, boardFaultDup=${boardFaultCounters.coldRestartDuplicateWrites}/${boardFaultCounters.staleClaimDuplicateWrites}`)
 
   const groupCleanupFailures = await closeTracked(group)
   check(scope, 'replacement Boards, viewers, pods and Chromium closed cleanly',
@@ -2384,7 +2657,29 @@ async function runDeclarativeReplacement(catalog) {
     maxConcurrentRunning: adaPod.counters.maxActiveWorkers,
     maxSlotsHeld: adaPod.counters.maxSlotsHeld,
     scopedExceptions,
-    duplicateEffects,
+    // The matched delivery/replay scenario, measured the same way in both arms, and this arm's Board-only fault counters
+    // kept apart: a Board refusal or a stale claim is a fault this arm injected, not a duplicate the legacy arm also ran.
+    ledgerReplay: impl1LedgerReplay,
+    deliveryReplay: impl1DeliveryReplay,
+    duplicateEffects: impl1LedgerReplay.duplicateEffects + impl1DeliveryReplay.duplicateEffects,
+    boardFaultScenarios: {
+      coldRestart: {
+        reopenedOnSameLedger: true,
+        localOutcomePreserved: reopenedIntTask?.status === 'done',
+        completionEventsForIntegrate: intCompletedEvents.length,
+        boardDuplicateWrites: boardFaultCounters.coldRestartDuplicateWrites,
+      },
+      outage: {
+        boardUnreachable: outageFetchFailed,
+        restartedOnNewPort: port1 !== port2,
+        localWorkCompleted: graceDone?.status === 'done',
+      },
+      staleClaim: {
+        boardEpoch: faultClaim2?.epoch ?? null,
+        refusedReason: staleRes.reason ?? null,
+        boardDuplicateWrites: boardFaultCounters.staleClaimDuplicateWrites,
+      },
+    },
     lostOutcomes,
     wallMs,
     wallIncludes,
@@ -2421,7 +2716,10 @@ function renderEvidenceSnapshot(report) {
   const fmtIntegration = (one) => (one?.commit
     ? `commit \`${one.commit}\` base \`${one.base}\` from ${one.integrated.map((each) => `${each.key}@${each.commit.slice(0, 10)}`).join(', ')}; rejected and never merged: ${one.rejected.map((each) => `${each.key}@${String(each.commit).slice(0, 10)}`).join(', ')}`
     : 'n/a (no verified integration commit)')
-  const fmtWall = (one) => `total \`${one.wallMs} ms\` = measured workload \`${one.wallIncludes.measuredWorkloadMs} ms\` + claim-lease wait \`${one.wallIncludes.leaseWaitMs} ms\` + Chromium after-run \`${one.wallIncludes.browserAfterMs} ms\``
+  const fmtWall = (one) => `total ${one.wallMs} ms = measured workload ${one.wallIncludes.measuredWorkloadMs} ms + claim-lease wait ${one.wallIncludes.leaseWaitMs} ms + Chromium after-run ${one.wallIncludes.browserAfterMs} ms`
+  const fmtReplay = (one) => (one
+    ? `${one.attempts} delivery attempts over ${one.outcomes} completion(s) (${one.step}) via ${one.mechanism}: committed effects ${one.committedBefore} -> ${one.committedAfter}, duplicates ${one.duplicateEffects}, lost ${one.lostEffects}`
+    : 'n/a (not measured)')
   const lines = [
     '# Pilot snapshot: #97 scripted-provider benchmark on the #101 path',
     '',
@@ -2453,7 +2751,10 @@ function renderEvidenceSnapshot(report) {
     `- Max concurrent active worker executions (limit \`${MAX_RUNNING}\`): before \`${before.maxConcurrentRunning}\`, after \`${after.maxConcurrentRunning}\``,
     `- Interactive conversation turn served while 2/2 slots busy: before \`${before.interactiveTurnServedWhileBusy}\` (\`${fmtOpt(before.interactiveTurnMs, ' ms')}\`), after \`${after.interactiveTurnServedWhileBusy}\` (\`${fmtOpt(after.interactiveTurnMs, ' ms')}\`)`,
     `- Scoped outcome exceptions on negative verdict: before \`${fmtNotInjected(before.scopedExceptions)}\`, after \`${after.scopedExceptions}\``,
-    `- Duplicate effects across replay and claim loss: before \`${fmtNotInjected(before.duplicateEffects)}\`, after \`${after.duplicateEffects}\``,
+    `- Duplicate effects on replaying one completion (matched scenario): before \`${fmtNotInjected(before.duplicateEffects)}\`, after \`${after.duplicateEffects}\``,
+    `- Same completion delivered twice through the arm's own receipt path: before ${fmtReplay(before.deliveryReplay)}`,
+    `- Same completion delivered twice through the arm's own receipt path: after ${fmtReplay(after.deliveryReplay)}`,
+    `- Board-only fault scenarios (after arm only, never compared with the legacy arm): ${after.boardFaultScenarios ? `cold restart duplicate writes \`${after.boardFaultScenarios.coldRestart.boardDuplicateWrites}\`, stale-claim duplicate writes \`${after.boardFaultScenarios.staleClaim.boardDuplicateWrites}\`` : 'n/a'}`,
     `- Lost outcomes across outage and restart: before \`${fmtNotInjected(before.lostOutcomes)}\`, after \`${after.lostOutcomes}\``,
     `- Total workload executions completed: before \`${before.workloadExecutions}\`, after \`${after.workloadExecutions}\``,
     `- Integrated commits (before): ${fmtIntegration(before.integration)}`,
@@ -2536,7 +2837,14 @@ const comparison = {
   interactiveTurnMs: { before: beforeMetrics.interactiveTurnMs, after: afterMetrics.interactiveTurnMs },
   maxSlotsHeld: { before: beforeMetrics.maxSlotsHeld, after: afterMetrics.maxSlotsHeld, limit: MAX_RUNNING },
   scopedExceptions: { before: beforeMetrics.scopedExceptions, after: afterMetrics.scopedExceptions },
-  duplicateEffects: { before: beforeMetrics.duplicateEffects, after: afterMetrics.duplicateEffects },
+  duplicateEffects: { before: beforeMetrics.duplicateEffects, after: afterMetrics.duplicateEffects, scenario: 'one verified completion delivered twice' },
+  deliveryReplay: {
+    before: beforeMetrics.deliveryReplay?.mechanism ?? null,
+    after: afterMetrics.deliveryReplay?.mechanism ?? null,
+    duplicateEffects: { before: beforeMetrics.deliveryReplay?.duplicateEffects ?? null, after: afterMetrics.deliveryReplay?.duplicateEffects ?? null },
+  },
+  // Board-only faults stay in their own block so no reader compares them with the legacy arm, which does not inject them.
+  boardFaultScenarios: { before: null, after: afterMetrics.boardFaultScenarios ?? null },
   lostOutcomes: { before: beforeMetrics.lostOutcomes, after: afterMetrics.lostOutcomes },
   totalSteps: { before: beforeMetrics.totalSteps, after: afterMetrics.totalSteps },
   workloadExecutions: { before: beforeMetrics.workloadExecutions, after: afterMetrics.workloadExecutions },
@@ -2599,7 +2907,9 @@ if (asJson) {
   console.log(`| Max concurrent active workers (cap=${MAX_RUNNING}) | ${beforeMetrics.maxConcurrentRunning}/${MAX_RUNNING} (${beforeMetrics.maxSlotsHeld} slots held incl. parent) | ${afterMetrics.maxConcurrentRunning}/${MAX_RUNNING} (${afterMetrics.maxSlotsHeld} slots held) |`)
   console.log(`| Interactive turn served while 2/2 busy | ${beforeMetrics.interactiveTurnServedWhileBusy} (${fmtOpt(beforeMetrics.interactiveTurnMs, ' ms')}) | ${afterMetrics.interactiveTurnServedWhileBusy} (${fmtOpt(afterMetrics.interactiveTurnMs, ' ms')}) |`)
   console.log(`| Scoped exceptions on no_go verdict | ${fmtNotInjected(beforeMetrics.scopedExceptions)} | ${afterMetrics.scopedExceptions} (deduplicated, merge=false/deploy=false) |`)
-  console.log(`| Duplicate effects | ${fmtNotInjected(beforeMetrics.duplicateEffects)} | ${afterMetrics.duplicateEffects} |`)
+  console.log(`| Duplicate effects, one completion delivered twice (matched) | ${beforeMetrics.duplicateEffects} | ${afterMetrics.duplicateEffects} |`)
+  console.log(`| Same completion delivered twice through the arm's own receipt path | ${beforeMetrics.deliveryReplay.attempts} attempts over ${beforeMetrics.deliveryReplay.outcomes} completions, ${beforeMetrics.deliveryReplay.committedBefore}->${beforeMetrics.deliveryReplay.committedAfter} committed receipts (${beforeMetrics.deliveryReplay.mechanism}) | ${afterMetrics.deliveryReplay.attempts} attempts over ${afterMetrics.deliveryReplay.outcomes} completion, ${afterMetrics.deliveryReplay.committedBefore}->${afterMetrics.deliveryReplay.committedAfter} committed event (${afterMetrics.deliveryReplay.mechanism}) |`)
+  console.log(`| Board-only fault scenarios (after arm only; never compared with legacy) | n/a (not injected) | cold restart duplicate writes ${afterMetrics.boardFaultScenarios.coldRestart.boardDuplicateWrites}, stale-claim duplicate writes ${afterMetrics.boardFaultScenarios.staleClaim.boardDuplicateWrites} |`)
   console.log(`| Lost outcomes | ${fmtNotInjected(beforeMetrics.lostOutcomes)} | ${afterMetrics.lostOutcomes} |`)
   console.log('\nWall clock is a runtime bound, NOT a speed comparison: the after total includes a fixed claim-lease wait and the Chromium after-run.')
   console.log(`- Before: ${beforeMetrics.wallMs} ms = workload ${beforeMetrics.wallIncludes.measuredWorkloadMs} ms + lease wait ${beforeMetrics.wallIncludes.leaseWaitMs} ms + Chromium after ${beforeMetrics.wallIncludes.browserAfterMs} ms`)
