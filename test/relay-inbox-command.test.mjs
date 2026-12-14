@@ -37,7 +37,7 @@ async function until(check, description) {
   assert.fail(`Timed out: ${description}`);
 }
 
-function launch(t, { config, dir, extra = {} }) {
+function launch({ config, dir, extra = {} }) {
   const child = spawn(process.execPath, ['src/relay.mjs'], {
     cwd: new URL('../', import.meta.url), stdio: ['ignore', 'pipe', 'pipe'],
     env: { PATH: process.env.PATH, ...RELAY_ENV, MANOLO_RELAY_CONFIG: config, MANOLO_DATA_DIR: dir,
@@ -47,29 +47,44 @@ function launch(t, { config, dir, extra = {} }) {
   let logs = '';
   child.stdout.setEncoding('utf8').on('data', chunk => { logs += chunk; });
   child.stderr.setEncoding('utf8').on('data', chunk => { logs += chunk; });
-  t.after(async () => { child.kill('SIGKILL'); await exited; });
+  const stop = async () => { child.kill('SIGKILL'); await exited; };
   const listener = name => until(() => {
     assert.equal(child.exitCode, null, logs);
     return new RegExp(`${name} listening on .*:(\\d+)`).exec(logs)?.[1];
   }, `${name} listener`);
-  return { logs: () => logs, web: listener('web'), internal: listener('internal') };
+  return { logs: () => logs, web: listener('web'), internal: listener('internal'), stop };
 }
 
 // The transport queue the relay wrote, read from outside it: a command leaves no notification row and no job waiting on a
-// worker once it is delivered.
+// worker once it is delivered. The cursor is the Telegram offset the relay has consumed to, so it also says whether an
+// update that was never routed - the one that must be answered by nothing - has been read and passed over.
 function queued(dir) {
   const db = new DatabaseSync(join(dir, 'relay.sqlite'), { readOnly: true });
   try {
     const rows = table => (db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(table)
       ? db.prepare(`SELECT state, (notify_digest IS NOT NULL) AS notify, input FROM ${table}`).all() : []);
-    return { telegram: rows('telegram_jobs'), discord: rows('discord_jobs') };
+    const cursor = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='telegram_state'").get()
+      ? db.prepare('SELECT cursor FROM telegram_state WHERE id=1').get()?.cursor ?? 0 : 0;
+    return { telegram: rows('telegram_jobs'), discord: rows('discord_jobs'), cursor };
   } finally {
     db.close();
   }
 }
 
+// A delivery is observed by a fixture the moment that fixture receives it; the relay writes its own durable acknowledgement
+// only after the transport call returns. Waiting for the queue's terminal state - not for the delivery - is what keeps a
+// read out of that gap. The snapshot is returned once the named transport has settled, so the checks that follow it are
+// made against evidence the relay has finished with.
+async function settled(dir, transport, description) {
+  return until(() => {
+    const state = queued(dir);
+    const rows = state[transport];
+    return rows.length > 0 && rows.every(row => row.state === 'sent') ? state : null;
+  }, description);
+}
+
 // A Telegram Bot API stand-in: it serves the given inbound updates once, records every sendMessage and typing action.
-async function telegramApi(t, updates) {
+async function telegramApi(updates) {
   const sent = [];
   const typing = [];
   let pending = updates;
@@ -97,12 +112,12 @@ async function telegramApi(t, updates) {
     res.writeHead(404).end(JSON.stringify({ ok: false }));
   }).listen(0, '127.0.0.1');
   await once(server, 'listening');
-  t.after(() => { server.closeAllConnections(); server.close(); });
-  return { base: addr(server.address().port), sent, typing };
+  const stop = () => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); };
+  return { base: addr(server.address().port), sent, typing, stop };
 }
 
 // The agent's pod as the relay sees it: verifies the relay's admission, asserts the owner it was given, answers a turn.
-async function workerApi(t, { reply }) {
+async function workerApi({ reply }) {
   const turns = [];
   const server = createServer(async (req, res) => {
     let raw = '';
@@ -127,26 +142,30 @@ async function workerApi(t, { reply }) {
     res.writeHead(404).end(JSON.stringify({ error: 'turn not found' }));
   }).listen(0, '127.0.0.1');
   await once(server, 'listening');
-  t.after(() => { server.closeAllConnections(); server.close(); });
-  return { base: addr(server.address().port), turns };
+  const stop = () => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); };
+  return { base: addr(server.address().port), turns, stop };
 }
 
 // A Discord adapter stand-in, substituted by a resolve hook in the relay child exactly as the relay's own test does. It
 // hands the relay the envelopes a gateway would hand it and posts every delivery back to this process.
-async function discordFixture(t, { dir, envelopes }) {
+async function discordFixture({ dir, envelopes }) {
   const sent = [];
+  // The stand-in acknowledges late, as a send that waits on the network does. The relay's own 'sent' is written only after
+  // that acknowledgement, so this holds the gap a queue read must not land in open on every run.
+  const ACK_DELAY_MS = 250;
   const server = createServer(async (req, res) => {
     let raw = '';
     for await (const chunk of req) raw += chunk;
     if (req.url === '/mock-discord-reply') {
       sent.push(JSON.parse(raw));
+      await sleep(ACK_DELAY_MS);
       res.end(JSON.stringify({ ok: true }));
       return;
     }
     res.writeHead(404).end('{}');
   }).listen(0, '127.0.0.1');
   await once(server, 'listening');
-  t.after(() => { server.closeAllConnections(); server.close(); });
+  const stop = () => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); };
   const loader = join(dir, 'load-fixture.mjs');
   await writeFile(loader, `import { registerHooks } from 'node:module';
     registerHooks({ resolve(specifier, context, next) {
@@ -167,7 +186,7 @@ async function discordFixture(t, { dir, envelopes }) {
       });
     } };
   }`);
-  return { sent, NODE_OPTIONS: `--import=${loader}` };
+  return { sent, stop, NODE_OPTIONS: `--import=${loader}` };
 }
 
 // A room update needs its own message id (the room reply is threaded to it); a private text message does not, so the same
@@ -189,14 +208,13 @@ test('an admitted Telegram DM asking for /inbox is answered by the relay, not by
   timeout: 30000,
 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'manolo-inbox-command-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
   // The owner's own DM, an unrouted user's DM asking the same thing, and the same request in a room.
-  const telegram = await telegramApi(t, [
+  const telegram = await telegramApi([
     telegramUpdate(1, 101, '/inbox'),
     telegramUpdate(2, 999, '/inbox'),
     telegramUpdate(3, 101, '/inbox', 'group'),
   ]);
-  const worker = await workerApi(t, { reply: 'The agent answered.' });
+  const worker = await workerApi({ reply: 'The agent answered.' });
   const env = { PRIMARY_TOKEN: secret(), OWNER_PASSWORD: secret() };
   const config = join(dir, 'relay.json');
   await writeFile(config, JSON.stringify({
@@ -206,8 +224,13 @@ test('an admitted Telegram DM asking for /inbox is answered by the relay, not by
     rooms: [{ transport: 'telegram', chatId: '-1001', agent: 'primary', wake: 'all', members: ['101'] }],
     inbox: [],
   }));
-  launch(t, { config, dir, extra: { ...env, MANOLO_TELEGRAM_TOKEN: `${BOT}:fixture-key-not-real`,
+  const relay = launch({ config, dir, extra: { ...env, MANOLO_TELEGRAM_TOKEN: `${BOT}:fixture-key-not-real`,
     MANOLO_TELEGRAM_BASE_URL: telegram.base, MANOLO_PUBLIC_URL: INBOX_ORIGIN } });
+  // Registration order is teardown order: the relay stops before the stand-ins that served it close, and the directory it
+  // wrote is removed last.
+  t.after(() => relay.stop());
+  t.after(async () => { await Promise.all([telegram.stop(), worker.stop()]); });
+  t.after(() => rm(dir, { recursive: true, force: true }));
 
   // The DM's answer is text this process wrote, delivered by the same queue a turn's reply uses.
   await until(() => telegram.sent.some(message => String(message.chat_id) === '101' && message.text === INBOX_TEXT),
@@ -215,6 +238,13 @@ test('an admitted Telegram DM asking for /inbox is answered by the relay, not by
   // The room's identical message is an ordinary turn: the agent answers it, and the answer is the agent's.
   await until(() => telegram.sent.some(message => String(message.chat_id) === '-1001'), 'the room turn is delivered');
   assert.equal(telegram.sent.find(message => String(message.chat_id) === '-1001').text, 'The agent answered.');
+  // Both jobs settle, and the cursor is past all three updates: the unrouted user's request was read and answered by
+  // nothing at all, rather than still waiting to be read when the other two deliveries were made.
+  const rows = await until(() => {
+    const state = queued(dir);
+    return state.cursor >= 4 && state.telegram.length === 2 && state.telegram.every(row => row.state === 'sent')
+      ? state : null;
+  }, 'both jobs settle after the unrouted update was consumed');
   // Exactly two deliveries: the unrouted user's request was answered by nothing at all.
   assert.deepEqual(telegram.sent.map(telegramMessage).sort((a, b) => a.chat_id.localeCompare(b.chat_id)), [
     { chat_id: '-1001', text: 'The agent answered.' },
@@ -223,24 +253,21 @@ test('an admitted Telegram DM asking for /inbox is answered by the relay, not by
   // The command asked no model: the one turn admitted is the room's message, word for word.
   assert.deepEqual(worker.turns.map(turn => [turn.owner, turn.body.text]), [['telegram:101', '/inbox']]);
   // It is not a notification either, and it named no card: the answer is the workspace origin alone.
-  const rows = queued(dir);
   assert.equal(rows.telegram.some(row => row.notify), false);
-  assert.equal(rows.telegram.every(row => row.state === 'sent'), true);
   assert.equal(telegram.sent.find(message => String(message.chat_id) === '101').text.includes('inbox=task:'), false);
 });
 
 test('an admitted Discord DM asking for /inbox is answered by the relay, not by a turn', { timeout: 30000 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'manolo-inbox-command-discord-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
   const userId = '123456789012345678';
-  const discord = await discordFixture(t, {
+  const discord = await discordFixture({
     dir,
     envelopes: [
       discordEnvelope(userId, '623456789012345671', '/inbox'),
       discordEnvelope('123456789012345679', '623456789012345672', '/inbox'),
     ],
   });
-  const worker = await workerApi(t, { reply: 'The agent answered.' });
+  const worker = await workerApi({ reply: 'The agent answered.' });
   const env = { PRIMARY_TOKEN: secret(), OWNER_PASSWORD: secret() };
   const config = join(dir, 'relay.json');
   await writeFile(config, JSON.stringify({
@@ -249,22 +276,26 @@ test('an admitted Discord DM asking for /inbox is answered by the relay, not by 
     routes: [{ transport: 'discord', userId, chatId: '223456789012345678', agent: 'primary' }],
     inbox: [],
   }));
-  launch(t, { config, dir, extra: { ...env, MANOLO_PUBLIC_URL: INBOX_ORIGIN,
-    MANOLO_DISCORD_TOKEN: `${Buffer.from('999456789012345678').toString('base64url')}.fake.token`, ...discord } });
+  const relay = launch({ config, dir, extra: { ...env, MANOLO_PUBLIC_URL: INBOX_ORIGIN,
+    MANOLO_DISCORD_TOKEN: `${Buffer.from('999456789012345678').toString('base64url')}.fake.token`, NODE_OPTIONS: discord.NODE_OPTIONS } });
+  t.after(() => relay.stop());
+  t.after(async () => { await Promise.all([discord.stop(), worker.stop()]); });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
   await until(() => discord.sent.length >= 1, 'the /inbox answer is delivered');
-  // One delivery, for the routed user, with the same text Telegram gets; the unrouted sender is answered by nothing.
+  // The transport hands both envelopes over inside its own start call, before the relay can deliver anything, so the
+  // settled queue holding exactly one row is the unrouted sender's whole trace: no job, and no answer.
+  const rows = await settled(dir, 'discord', 'the delivered job is settled in the queue');
   assert.deepEqual(discord.sent.map(delivery => [delivery.userId, delivery.text]), [[userId, INBOX_TEXT]]);
   assert.equal(worker.turns.length, 0, 'a command is answered without a model turn');
-  const rows = queued(dir);
+  assert.equal(rows.discord.length, 1, 'the unrouted sender queued nothing');
   assert.equal(rows.discord.some(row => row.notify), false);
-  assert.equal(rows.discord.every(row => row.state === 'sent'), true);
 });
 
 test('/inbox is answered neutrally when the deployment has no public workspace address', { timeout: 30000 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'manolo-inbox-command-none-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const telegram = await telegramApi(t, [telegramUpdate(1, 101, '/inbox')]);
-  const worker = await workerApi(t, { reply: 'The agent answered.' });
+  const telegram = await telegramApi([telegramUpdate(1, 101, '/inbox')]);
+  const worker = await workerApi({ reply: 'The agent answered.' });
   const env = { PRIMARY_TOKEN: secret(), OWNER_PASSWORD: secret() };
   const config = join(dir, 'relay.json');
   await writeFile(config, JSON.stringify({
@@ -273,11 +304,17 @@ test('/inbox is answered neutrally when the deployment has no public workspace a
     routes: [{ transport: 'telegram', userId: '101', chatId: '101', agent: 'primary' }],
     inbox: [],
   }));
-  launch(t, { config, dir, extra: { ...env, MANOLO_TELEGRAM_TOKEN: `${BOT}:fixture-key-not-real`,
+  const relay = launch({ config, dir, extra: { ...env, MANOLO_TELEGRAM_TOKEN: `${BOT}:fixture-key-not-real`,
     MANOLO_TELEGRAM_BASE_URL: telegram.base } });
+  t.after(() => relay.stop());
+  t.after(async () => { await Promise.all([telegram.stop(), worker.stop()]); });
+  t.after(() => rm(dir, { recursive: true, force: true }));
   await until(() => telegram.sent.length >= 1, 'the neutral answer is delivered');
   assert.deepEqual(telegram.sent.map(telegramMessage), [{ chat_id: '101', text: INBOX_UNAVAILABLE_TEXT }]);
   assert.equal(telegram.sent[0].text.includes('http'), false, 'no link is promised');
   assert.equal(worker.turns.length, 0, 'a command is answered without a model turn');
-  assert.equal(queued(dir).telegram.some(row => row.notify), false);
+  // Read where the job has settled, so the row this check is about exists rather than being absent because the answer had
+  // not been acknowledged yet.
+  const rows = await settled(dir, 'telegram', 'the neutral answer is settled in the queue');
+  assert.equal(rows.telegram.some(row => row.notify), false);
 });
