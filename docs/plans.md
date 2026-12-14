@@ -70,15 +70,26 @@ same parent answers the same receipt. The lineage gate is asked **before** the p
 another parent — a different Conversation, or none at all — is refused with `409 idempotency_parent_mismatch` even when
 the declaration changed, and the refusal names only the key the caller already supplied: no plan id and no digest of a
 plan that parent did not file. The plan must record exactly one parent session; a plan whose steps were removed matches
-nobody, including the parent that filed it, rather than matching an empty set. Replaying from the parent that did file it
-keeps the answer a payload mismatch always gave (`409 idempotency_payload_mismatch` with the plan id and both digests).
+nobody, including the parent that filed it, rather than matching an empty set.
+
+The plan header also records the `owner` and `agent` the filing named, and that identity gate is asked next — still
+**before** the payload comparison and still disclosing only the key. A caller that names the same scope, key and
+Conversation but another owner or agent is refused with `409 idempotency_identity_mismatch`: it receives no plan id, no
+step task id and no digest of a plan that identity did not file, and a changed payload is no way to ask for one. The
+comparison is exact against the stored values — no alias, default or fallback is resolved on replay, so a caller must
+supply the same `owner` and `agent` the first filing recorded, including when the first filing took them from
+`options.access.principal` or the declaration. A scope is a key, not proof of the identity inside it. Replaying from the
+parent **and** identity that did file the plan keeps the answer a payload mismatch always gave
+(`409 idempotency_payload_mismatch` with the plan id and both digests).
 
 The declaration hash covers the version, board, channel, idempotency key and the steps — not `originTurnId` and not the
-parent session. A same-parent replay therefore still answers when the origin turn differs, and the plan keeps the origin
-turn recorded by the first filing, while a different parent is refused by the lineage gate rather than by the hash.
+parent session, and identity is not the turn. A same-parent, same-identity replay therefore still answers when the origin
+turn differs, and the plan keeps the origin turn recorded by the first filing, while a different parent is refused by the
+lineage gate and a different owner or agent by the identity gate, rather than by the hash.
 [`test/plan-runtime.test.mjs`](../test/plan-runtime.test.mjs) exercises the real store: refused filings leave 0 plan, step
-and Task rows, the normal retry then files and replays from the Conversation, a changed payload from another parent
-carries no plan id or digest, and a settled Task's session stays refused.
+and Task rows, the normal retry then files and replays from the Conversation, a changed payload from another parent or
+another owner/agent carries no plan id, step task id or digest, a same-identity replay across turns still answers, and a
+settled Task's session stays refused.
 
 ## Deterministic runtime gates (zero model turns)
 
