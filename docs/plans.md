@@ -178,8 +178,36 @@ and finish requirement. The declaration cannot supply its own actor, snapshots o
 offering work, not executing it: the separate signed decision is still required.
 
 [Policy tests](../test/private-plan-policy.test.mjs) exercise this boundary with the real turn and Task stores.
-The grant source and Pi record lookup are host dependencies, not a running worker integration. Neither a Board
-mirror nor a Conversation message supplies a grant.
+Neither a Board mirror nor a Conversation message supplies a grant.
+
+### Worker preview (read only)
+
+The worker has no preview route by default. To enable it, set `MANOLO_PRIVATE_PLAN_GRANT` to a JSON object
+like this and restart the worker. Use an existing browser owner from `MANOLO_OWNERS`, the worker's
+`MANOLO_AGENT_ID`, and the corresponding assignment principal. The example is not a default grant.
+
+```json
+{
+  "owner": "ada", "agent": "primary", "planAgent": "local:user:ada",
+  "board": "private/plan", "canPost": true, "canLabel": true,
+  "maxTasks": 3, "allowedBlueprints": ["implementation", "review"]
+}
+```
+
+The grant is limited to 4 KiB. Use the exact fields above, a Task limit between 1 and 100 and a nonempty
+list of distinct Blueprint IDs. [Invalid configuration](../test/private-plan-grant.test.mjs) stops startup.
+Remove the variable and restart
+to disable previews. This setting does not configure the Task store's signing or decision path.
+
+The internal worker endpoint `POST /v1/turns/:clientId/plan-preview` requires the worker bearer and the
+configured browser owner assertion. Send JSON containing only `offerId` and `declaration` (256 KiB maximum).
+The worker looks up the owner's stored turn and [checks its Pi submission and user entry](../test/plan-placement.test.mjs) in the original
+Conversation. A placed or completed input can be previewed; a queued input cannot. Each request uses the
+active catalog, filtered by available model profiles, and the active global context revision.
+
+The [response](../test/worker-private-plan-preview.test.mjs) contains only `offerId` and the filing `digest`.
+It reserves no ID, stores no offer, starts no Task and authorizes nothing. The relay does not expose this
+endpoint. Never sign a digest supplied by a client or use a preview as a substitute for an immutable offer.
 
 ## Deterministic runtime gates (zero model turns)
 

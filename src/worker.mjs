@@ -53,6 +53,8 @@ import { openTurnStore, promptImages } from './turn-store.mjs';
 import { openInboxStore } from './inbox-store.mjs';
 import { createInboxDrainer } from './inbox-drain.mjs';
 import { openTaskStore } from './task-store.mjs';
+import { createPrivatePlanPolicy, readPrivatePlanGrant } from './private-plan-policy.mjs';
+import { planFilingDigest } from './plan-declaration.mjs';
 import { createTaskLoop } from './task-loop.mjs';
 import { clearBoardProjection, openBoardProjection, readBoardConfig } from './board-projection.mjs';
 import { createOwnerWorkspace, parseTaskListQuery } from './owner-workspace.mjs';
@@ -77,6 +79,7 @@ const ID = /^[A-Za-z0-9_-]{1,128}$/;
 const MAX_OWNERS = 64;
 const TURN_PATH = /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})$/;
 const TURN_LIVE_PATH = /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})\/live$/;
+const PLAN_PREVIEW_PATH = /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})\/plan-preview$/;
 const TURN_USAGE_PATH = /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})\/usage$/;
 const TURN_IMAGE_PATH = /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})\/images\/(0|[1-9][0-9]{0,2})$/;
 // The scope of one relay-scoped turn key. It is answered by the key alone because the key *is* the question: the relay
@@ -299,6 +302,9 @@ function loadConfig(env) {
   const codemode = env.MANOLO_CODEMODE ?? '0';
   if (codemode !== '0' && codemode !== '1') throw new ConfigurationError('MANOLO_CODEMODE must be 0 or 1.');
   const owners = loadOwners(env.MANOLO_OWNERS);
+  let planGrant;
+  try { planGrant = readPrivatePlanGrant(env.MANOLO_PRIVATE_PLAN_GRANT, { owners, agent: agentId }); }
+  catch { throw new ConfigurationError('MANOLO_PRIVATE_PLAN_GRANT is invalid.'); }
   // The Board projection (off by default) is a one-way mirror of one owner's Task lifecycle. Its token is a write-only
   // credential, and its owner is one exact principal: the deployment chooses a scope rather than a list, which is what keeps
   // this pod from exporting work that belongs to somebody else.
@@ -344,7 +350,7 @@ function loadConfig(env) {
     agentId, token, dataDir, mode, relay, fixtureDelay, instructions, codingTools: codingTools === '1', host: env.HOST ?? '127.0.0.1', port,
     workspaceDir: join(dataDir, 'workspace'), bashEnv: loadBashEnv(env.MANOLO_BASH_ENV), timeoutSeconds, browserCdp, publicUrl,
     codemode: codemode === '1', remoteTargets, owners, admission, device, runtimeAgent, inboxDrainMs, taskTickMs,
-    runtimeExec: rawExec === 'on', contextPrune, board, boardTickMs, taskSlots: taskSlots(env), evalEvidencePath,
+    runtimeExec: rawExec === 'on', contextPrune, board, boardTickMs, planGrant, taskSlots: taskSlots(env), evalEvidencePath,
   };
 }
 
@@ -514,6 +520,21 @@ export function turnService(harness, model, thinkingLevel, instructions, redact,
         else session.modelProfile = profile;
       }, context);
       return { profile };
+    },
+    // A stored turn key alone does not establish placement. Match the user entry and its exact Pi
+    // submission, including after the originating turn has finished. Never substitute the latest turn.
+    async planPlacement(id) {
+      const turn = await harness.snapshot(Turns, id, context);
+      if (!turn?.submissionId || !turn.conversationId || !turn.workSessions || turn.isRoom !== false) return;
+      return harness.commit(async tx => {
+        const input = await tx.submission(turn.submissionId);
+        if (input?.id !== turn.submissionId || input.type !== 'input' || input.requestId !== id
+            || input.conversationId !== turn.conversationId || input.entry === undefined
+            || !['placed', 'done'].includes(input.status)) return;
+        const entry = await tx.entry(UserEntry, input.entry);
+        if (entry?.id !== input.entry || entry.conversationId !== turn.conversationId || !UserEntry.is(entry)) return;
+        return turn;
+      }, context);
     },
     async usage(id) {
       const turn = await harness.snapshot(Turns, id, context);
@@ -915,7 +936,7 @@ async function readJsonBody(req, maxBytes = 32 * 1024) {
 }
 
 function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
-  store, ledger, dashboard, globalContext, blueprintBundles, admission, owners, agentId, device, runtimeAgent, signal, runtimeHost, inboxDrainMs = 1000, execEnabled = false, maintenance, feed,
+  store, ledger, dashboard, globalContext, blueprintBundles, planGrant, admission, owners, agentId, device, runtimeAgent, signal, runtimeHost, inboxDrainMs = 1000, execEnabled = false, maintenance, feed,
 }) {
   const expected = digest(token);
   // Inbox questions are pod state, opened on the turn store's own connection: a question is scoped to a turn this pod
@@ -1180,6 +1201,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       const match = TURN_PATH.exec(path);
       const live = TURN_LIVE_PATH.exec(req.url);
       const turnUsage = TURN_USAGE_PATH.exec(req.url);
+      const planPreview = planGrant && PLAN_PREVIEW_PATH.exec(req.url);
       const chatSettings = req.url === '/v1/chat/settings';
       const image = TURN_IMAGE_PATH.exec(req.url);
       const scope = TURN_SCOPE_PATH.exec(req.url);
@@ -1215,7 +1237,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       const executePath = runtimeSurface && path === '/v1/runtime/execute';
       const ownerRuntimes = runtimeSurface && (path === '/api/runtimes' || path === '/api/runtimes/enroll' ||
         /^\/api\/runtimes\/[0-9a-f-]{36}\/revoke$/.test(path) || /^\/api\/runtimes\/pending\/[0-9a-f-]{36}\/deny$/.test(path));
-      if (!match && !live && !turnUsage && !chatSettings && !image && !scope && !conversationsPath && !turnEntriesPath && !sessionsPath && !sessionPath && !work && !anyTaskPath &&
+      if (!match && !live && !turnUsage && !planPreview && !chatSettings && !image && !scope && !conversationsPath && !turnEntriesPath && !sessionsPath && !sessionPath && !work && !anyTaskPath &&
           !mcpMatch && !capabilitiesPath && !workspacePath && !dashboardPath && !globalPath && !blueprintPath && !executePath && !ownerRuntimes &&
           !inboxPath && !inboxAsk && !inboxRespond && !countsPath && !ownerWorkspace && !eventsPath) {
         throw new RequestError(404, 'not found');
@@ -1258,6 +1280,34 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         // no legacy shell bytes are reachable from this route.
         const preview = workspacePreview ? workspacePreview.serve() : undefined;
         return reply(res, 200, preview ?? { format: 'bundled' });
+      }
+      // A read with a bounded JSON body. There is no offer write or signing authority on this route.
+      if (planPreview) {
+        const owner = ownerOf(req);
+        if (owner !== planGrant.owner) throw new RequestError(403, 'forbidden');
+        if (req.method !== 'POST') {
+          res.setHeader('allow', 'POST');
+          throw new RequestError(405, 'method not allowed');
+        }
+        const body = await readJsonBody(req, 256 * 1024);
+        const row = storedTurn(owner, planPreview[1]);
+        const origin = store.key({ owner, agent: agentId, id: planPreview[1] });
+        if (store.piTurn(row) !== origin) throw new RequestError(404, 'turn not found');
+        const turn = await turns.planPlacement(origin);
+        if (!turn) throw new RequestError(403, 'plan preview unavailable');
+        let result;
+        try {
+          const policy = createPrivatePlanPolicy({
+            owner, agent: agentId, planAgent: planGrant.planAgent, admission, turnStore: store,
+            current: () => ({ turn, grant: planGrant, catalog: blueprintBundles.current(),
+              globalContextRevision: globalContext.activeRevision() }),
+          });
+          result = planFilingDigest(policy.offerInput(origin, body));
+        } catch {
+          throw new RequestError(400, 'plan preview refused');
+        }
+        if (!result.ok) throw new RequestError(400, 'plan preview refused');
+        return reply(res, 200, { offerId: body.offerId, digest: result.digest });
       }
       if (chatSettings || turnUsage) {
         const owner = ownerOf(req, { code: 'membership_revoked' });
@@ -2273,7 +2323,7 @@ async function main() {
         workSessionRules: WORK_PARENT_RULES, redact: capabilityRedact });
     },
     {
-      store: turnStore, ledger, dashboard, globalContext, blueprintBundles, admission: cfg.admission, owners: cfg.owners, agentId: cfg.agentId,
+      store: turnStore, ledger, dashboard, globalContext, blueprintBundles, planGrant: cfg.planGrant, admission: cfg.admission, owners: cfg.owners, agentId: cfg.agentId,
       device: cfg.device, runtimeAgent: cfg.runtimeAgent, signal: runtimeStop.signal, runtimeHost,
       inboxDrainMs: cfg.inboxDrainMs, execEnabled: cfg.runtimeExec, maintenance, feed,
     },
