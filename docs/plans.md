@@ -78,7 +78,7 @@ Three pure evaluators advance plan edges and enforce immutable bindings without 
 
 | Metric | Before (Legacy Orchestrator) | After (Declarative Plan on `#101`) |
 | --- | --- | --- |
-| Coordination-only model turns | `28` (`14` wakes) | `0` |
+| Coordination-only model turns | `28` (initial submission + `13` wakes) | `0` |
 | Persistent orchestrator executions | `1` | `0` |
 | Handoff latency (assignment → 1st active child) | `44 ms` | `67 ms` |
 | Max concurrent active workers (`maxRunningTasks: 2`) | `1/2` (`2/2` slots held: parked parent + 1 worker) | `2/2` (`2/2` slots held) |

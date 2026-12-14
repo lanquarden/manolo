@@ -908,7 +908,7 @@ Actual measured results observed from running `npm run benchmark97 -- --json --e
 
 | Metric | Before (Legacy Orchestrator) | After (Declarative Plan on `#101`) |
 | --- | --- | --- |
-| Coordination-only model turns | `28` (`14` wakes) | `0` |
+| Coordination-only model turns | `28` (initial submission + `13` wakes) | `0` |
 | Persistent orchestrator executions | `1` | `0` |
 | Handoff latency (assignment → 1st active child) | `44 ms` | `67 ms` |
 | Total workload executions completed | `13` | `13` (11-step plan + 3-step remediation; the original `integrate` never executed) |
@@ -920,7 +920,7 @@ Actual measured results observed from running `npm run benchmark97 -- --json --e
 
 What each arm actually measures, so the comparison is read for what it is:
 
-- **Before** runs the legacy persistent parent Orchestrator: 1 execution across 14 wakes, child waits that park it while it keeps its slot, and 2 active-child slots. At the first child's first tool call the probe reads the ledger (`slot_held=2`), attempts a second concurrent claim and records both the refusal and the `waiting.reason = 'capacity'` note the already-created `impl-2` then carries. It serves one real `pilot-chat` turn on its own Conversation while `2/2` Task slots are held, counting the model call and sampling `2/2` before and after. It runs **no** Board rescue, replay or stale-claim fault injection, so its exception, duplicate-effect and lost-outcome cells are `n/a`, not `0`.
+- **Before** runs the legacy persistent parent Orchestrator: 1 execution across the initial submission and 13 wakes. Child waits park the parent while it keeps one of the two slots. At the first child's first tool call the probe reads the ledger (`slot_held=2`), attempts a second concurrent claim and records both the refusal and the `waiting.reason = 'capacity'` note the already-created `impl-2` then carries. It serves one real `pilot-chat` turn on its own Conversation while `2/2` Task slots are held, counting the model call and sampling `2/2` before and after. It runs **no** Board rescue, replay or stale-claim fault injection, so its exception, duplicate-effect and lost-outcome cells are `n/a`, not `0`.
 - **After** releases every plan edge from the ledger's own reconciliation inside the `settle` transaction (`0` model turns); the explicit `reconcilePlanSteps` call that follows reports `released: []`, which the check asserts rather than assumes. `rev-3`'s `no_go` leaves the original `integrate` permanently `blocked_condition` (the Board still projects it `ready`, which is why the projection is advisory) while the 3-step remediation plan `impl-3b -> rev-3b -> integrate-remediated` is filed, claimed and executed on the same ledger.
 
 This is an isolated pilot proof only: shared Board dispatch remains disabled in production, and candidate custom paths listed in [Board migration: candidates for deletion](../../docs/board-migration.md#candidates-for-deletion-and-their-gates) remain retained until their migration gates pass.

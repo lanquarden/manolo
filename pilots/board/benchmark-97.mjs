@@ -1045,7 +1045,7 @@ async function runLegacyBaseline(catalog) {
     && legacySlotsAtProbe?.slotsHeld === MAX_RUNNING && legacySlotsAtProbe?.activeWorkers === 1
     && legacySecondClaimRefused && legacyCapacityReason === 'capacity' && legacyInteractiveServed
     && pod.counters.maxActiveWorkers === 1 && pod.counters.maxSlotsHeld === MAX_RUNNING
-    && pod.counters.orchestratorModelCalls > 0 && parentReceipts > 0,
+    && wakeCount === doneChildren && pod.counters.orchestratorModelCalls === 2 * (1 + wakeCount) && parentReceipts > 0,
     `orchExecs=${distinctParentExecs}, orchModelTurns=${pod.counters.orchestratorModelCalls}, wakes=${wakeCount}, slotsAtProbe=${legacySlotsAtProbe?.slotsHeld}/${MAX_RUNNING}, secondClaim=${legacySecondClaimRefused}, queuedReason=${legacyCapacityReason}, activeWorkers=${pod.counters.maxActiveWorkers}/${MAX_RUNNING}, interactiveMs=${legacyInteractiveMs}, steps=${doneChildren}`)
 
   await closeTracked(group)
@@ -1054,7 +1054,7 @@ async function runLegacyBaseline(catalog) {
   return {
     workflow: 'legacy-orchestrator',
     orchestratorModelTurns: pod.counters.orchestratorModelCalls,
-    orchestratorWakes: wakeCount + 1,
+    orchestratorWakes: wakeCount,
     persistentOrchestratorExecutions: distinctParentExecs,
     handoffLatencyMs,
     totalSteps: doneChildren,
@@ -2137,7 +2137,7 @@ if (asJson) {
   console.log('\n=== #97 Before vs After Benchmark (Actual Measured Results) ===')
   console.log('| Metric | Before (Legacy Orchestrator) | After (Declarative Plan on #101) |')
   console.log('| --- | --- | --- |')
-  console.log(`| Coordination-only model turns | ${beforeMetrics.orchestratorModelTurns} (${beforeMetrics.orchestratorWakes} wakes) | ${afterMetrics.orchestratorModelTurns} |`)
+  console.log(`| Coordination-only model turns | ${beforeMetrics.orchestratorModelTurns} (initial submission + ${beforeMetrics.orchestratorWakes} wakes) | ${afterMetrics.orchestratorModelTurns} |`)
   console.log(`| Persistent orchestrator executions | ${beforeMetrics.persistentOrchestratorExecutions} | ${afterMetrics.persistentOrchestratorExecutions} |`)
   console.log(`| Handoff latency (assignment -> 1st active child) | ${beforeMetrics.handoffLatencyMs} ms | ${afterMetrics.handoffLatencyMs} ms |`)
   console.log(`| Total workload executions completed | ${beforeMetrics.workloadExecutions} | ${afterMetrics.workloadExecutions} (11-step plan + 3-step remediation, orig integrate kept blocked) |`)
