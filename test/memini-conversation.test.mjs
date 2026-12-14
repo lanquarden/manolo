@@ -56,7 +56,12 @@ test('only bound private Conversations and Tasks recall and capture, each in its
   t.after(() => { releaseCapture(); memini.closeAllConnections(); memini.close(); });
 
   const root = await mkdtemp(join(tmpdir(), 'manolo-memini-conversation-'));
-  t.after(() => rm(root, { force: true, recursive: true }));
+  let stopWorker;
+  t.after(async () => {
+    // The scheduler can still write task-worktrees until the worker exits.
+    await stopWorker?.();
+    await rm(root, { force: true, recursive: true });
+  });
   const blueprints = join(root, 'blueprints');
   await mkdir(blueprints);
   await writeFile(join(blueprints, 'CHAT.md'), 'Private conversation.');
@@ -78,7 +83,8 @@ test('only bound private Conversations and Tasks recall and capture, each in its
   const owner = 'owner';
   const agentId = 'canary';
   const child = spawn(process.execPath, ['src/worker.mjs'], {
-    cwd: new URL('../', import.meta.url), stdio: ['ignore', 'pipe', 'pipe'], env: {
+    cwd: new URL('../', import.meta.url), stdio: ['ignore', 'pipe', 'pipe'],
+    env: {
       PATH: process.env.PATH, PORT: '0', MANOLO_MODE: 'fixture', MANOLO_AGENT_ID: agentId, MANOLO_AGENT_TOKEN: token,
       MANOLO_DATA_DIR: join(root, 'data'), MANOLO_BLUEPRINTS_DIR: blueprints, MANOLO_TASK_TICK_MS: '50', ...workerEnv(),
       MEMINI_BASE_URL: `http://127.0.0.1:${memini.address().port}`, MEMINI_API_KEY: key,
@@ -88,7 +94,10 @@ test('only bound private Conversations and Tasks recall and capture, each in its
   child.stdout.on('data', chunk => { log += chunk; });
   child.stderr.on('data', chunk => { log += chunk; });
   const exited = once(child, 'exit');
-  t.after(async () => { if (child.exitCode === null) child.kill('SIGTERM'); await exited; });
+  stopWorker = async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+    await exited;
+  };
   const port = await until(() => {
     assert.equal(child.exitCode, null, log);
     return /worker listening on (\d+)/.exec(log)?.[1];
