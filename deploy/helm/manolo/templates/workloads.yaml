@@ -367,6 +367,11 @@ spec:
             {{- end }}
             {{- if eq $w.kind "relay" }}
             - {name: MANOLO_RELAY_CONFIG, value: /config/relay.json}
+            # The workspace's public origin. The relay answers `/inbox` in a private chat with it, so it is rendered on this
+            # container rather than only on the workers that use it for MCP OAuth.
+            {{- if $publicUrl }}
+            - {name: MANOLO_PUBLIC_URL, value: {{ $publicUrl | quote }}}
+            {{- end }}
             # The kid the relay signs admission under; the private half only ever arrives from the Secret above.
             - {name: MANOLO_ADMISSION_KID, value: {{ $admissionKid | quote }}}
             {{- if $workSessionAgent }}

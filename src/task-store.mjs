@@ -1,6 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { computeOfferRevision, inboxDecisionUrl, inboxTransportHint, validateInboxChoices, validateOfferAudience } from './inbox-decision.mjs';
-import { isTransportPrincipal } from './principal.mjs';
+import { computeOfferRevision, validateInboxChoices, validateOfferAudience } from './inbox-decision.mjs';
 import { githubRepository, validatePullRequestEvidence } from './github-policy.mjs';
 import {
   INBOX_BODY_VERSION, MAX_INBOX_BODY_BYTES, MAX_INBOX_BODY_IMAGES, MAX_INBOX_BODY_PAYLOAD, MAX_INBOX_BODY_SOURCE,
@@ -454,25 +453,7 @@ function detailView(row, items, progress, now, receiptsById, plan) {
 }
 
 export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_ACTIVE_CHILDREN, quotaCooldownMs,
-  maxRunningTasks, maxRunningTasksByProfile, publicUrl } = {}) {
-  // The workspace's public origin, used for the one thing a notice has to say to a messaging surface: where the Inbox is.
-  // It is checked here rather than at the point of use, because a value that is not an origin is a wiring error that should
-  // stop the open. `inboxDecisionUrl` already refuses anything that is not one, so this only decides when it is noticed.
-  if (publicUrl !== undefined && inboxDecisionUrl(publicUrl, '0'.repeat(32)) === undefined) {
-    throw new TypeError('publicUrl must be an HTTP(S) origin');
-  }
-  // What one notice says to the principal reading it. A notice is a row the ledger recorded, and it stays that row: the
-  // only thing decided here is whether the reader needs to be told where the decision is. A messaging principal reads it
-  // over a chat surface, which carries text and nothing else, so the sentence and the card's link have to be in the text -
-  // otherwise the only thing a person could do with the notice is reply in chat, which is discussion and never approval
-  // (`docs/surface-continuity.md`, "Context is never consent"). A browser owner does not get it: the Inbox is one press
-  // away, the notice wire is clipped at 500 characters, and the web chat already holds the row's Task identity. Nothing of
-  // the offer - body, choices, revision - travels in either case.
-  const noticeTextFor = (event, viewer) => {
-    const reader = viewer ?? event.task_owner;
-    if (event.kind !== 'inbox' || typeof event.item_id !== 'string' || !isTransportPrincipal(reader)) return event.text;
-    return event.text + inboxTransportHint(publicUrl, event.item_id);
-  };
+  maxRunningTasks, maxRunningTasksByProfile } = {}) {
   // The fan-out cap is a boundary's setting, not a Task's: one number for this pod, read here once so a create cannot see a
   // different one halfway through. A value that is not a positive integer is a wiring error and stops the open, rather than
   // silently becoming a cap nobody expects.
@@ -3626,9 +3607,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
           claim_expires=NULL, slot_held=0, next_at=0, updated_at=? WHERE id=?`)
           .run(id, null, iso(now), taskId);
         // The notice carries the title only: the body is owner-facing prose, read through its own scoped route, and an
-        // event is a routine read of the conversation. The row is written once and read many times, so anything that
-        // depends on the reader - the Web Inbox pointer a messaging surface needs - is added by the read (`noticeTextFor`),
-        // never stored here.
+        // event is a routine read of the conversation.
         const text = kind === 'question'
           ? `Task “${task.title}” is waiting for input: ${storedTitle.slice(0, MAX_NOTE)}`
           : `Task “${task.title}” submitted a report for review: ${storedTitle.slice(0, MAX_NOTE)}`;
@@ -4469,7 +4448,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         .filter(event => isNoticeVisibleToViewer(event, scope, viewer))
         .slice(0, limit)
         .map(event => ({
-          seq: event.seq, task_id: event.task_id, kind: event.kind, text: noticeTextFor(event, viewer), created_at: event.created_at,
+          seq: event.seq, task_id: event.task_id, kind: event.kind, text: event.text, created_at: event.created_at,
         }));
     },
 
@@ -4493,7 +4472,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         .slice(0, limit)
         .reverse()
         .map(event => ({
-          taskId: event.task_id, kind: event.kind, text: noticeTextFor(event, viewer), createdAt: event.created_at,
+          taskId: event.task_id, kind: event.kind, text: event.text, createdAt: event.created_at,
         }));
     },
 
@@ -4538,7 +4517,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
             .filter(event => isNoticeVisibleToViewer(event, scope, viewer))
             .slice(0, boundedLimit)
             .map(event => ({
-              seq: event.seq, task_id: event.task_id, kind: event.kind, text: noticeTextFor(event, viewer), created_at: event.created_at,
+              seq: event.seq, task_id: event.task_id, kind: event.kind, text: event.text, created_at: event.created_at,
             }));
         }
         const claim = db.prepare('INSERT OR IGNORE INTO task_notice_claims(seq, turn, created_at, before_admission, pi_turn) VALUES(?,?,?,1,?)');
@@ -4554,7 +4533,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
           .slice(0, boundedLimit);
         for (const event of offered) claim.run(event.seq, turn, iso(now), piTurn);
         return offered.map(event => ({
-          seq: event.seq, task_id: event.task_id, kind: event.kind, text: noticeTextFor(event, viewer), created_at: event.created_at,
+          seq: event.seq, task_id: event.task_id, kind: event.kind, text: event.text, created_at: event.created_at,
         }));
       });
     },

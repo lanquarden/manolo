@@ -7,9 +7,6 @@ export const MAX_CHOICE_LABEL = 80;
 export const MAX_OFFER_AUDIENCE = 16;
 
 const CHOICE_ID = /^[a-z0-9][a-z0-9_-]{0,39}$/;
-// The ledger's own item ID (a Task Inbox item is `task_inbox_items.id`), which is also the second half of the Inbox's card
-// key for that row (`cardKey` in `web/features/inbox/model.ts`).
-const ITEM_ID = /^[0-9a-f]{32}$/;
 const CHOICE_KEYS = new Set(['id', 'label', 'recommended']);
 const RESPOND_KEYS = new Set(['answer', 'decline', 'choiceId', 'offerRevision']);
 const OFFER_REVISION = /^[0-9a-f]{64}$/;
@@ -223,37 +220,4 @@ export function isValidChoiceId(value) {
 
 export function isValidOfferRevision(value) {
   return typeof value === 'string' && OFFER_REVISION.test(value);
-}
-
-/**
- * The Web Inbox card that carries one offer: `/?inbox=task:<itemId>`, the key the Inbox itself mints for a Task item
- * (`cardKey` in `web/features/inbox/model.ts`, read back by `web/app/inbox-target.ts`). Only the configured **origin** is
- * used, so a value that is not an origin produces no link at all rather than a link somewhere else. The URL names a card
- * and grants nothing: the page still asks for an owner session, and every read and the response itself still apply the
- * offer's audience, active membership and non-self-approval.
- */
-export function inboxDecisionUrl(origin, itemId) {
-  if (typeof itemId !== 'string' || !ITEM_ID.test(itemId)) return undefined;
-  if (typeof origin !== 'string' || origin.length === 0) return undefined;
-  let url;
-  try {
-    url = new URL(origin);
-  } catch {
-    return undefined;
-  }
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash ||
-      (url.pathname !== '/' && url.pathname !== '')) return undefined;
-  return `${url.origin}/?inbox=task:${itemId}`;
-}
-
-/**
- * What a messaging surface adds to an Inbox notice: one sentence that says where the offer is decided and that a reply in
- * chat is not that decision, then the exact card's link. It carries nothing of the offer - no body, no choices, no
- * revision, no receipt - because a transport shows text to whoever is in that chat, and the offer is answered on the
- * authenticated page the link names. An origin that is not one produces no sentence, so a pod without a public URL keeps
- * the notice it always wrote instead of pointing a reader at a half-built address.
- */
-export function inboxTransportHint(origin, itemId) {
-  const url = inboxDecisionUrl(origin, itemId);
-  return url === undefined ? '' : ` Decide in the Web Inbox (a reply here is not a decision): ${url}`;
 }

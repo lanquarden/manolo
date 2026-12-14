@@ -9,6 +9,8 @@ const REV = "a".repeat(64);
 test("sectionTarget parses validated workspace section deep links", () => {
   assert.equal(sectionTarget("?section=activity"), "activity");
   assert.equal(sectionTarget("?section=tasks"), "tasks");
+  // The Inbox tab's own section: the surface, and no card (`?inbox=` names a row; this names the tab).
+  assert.equal(sectionTarget("?section=inbox"), "inbox");
   assert.equal(sectionTarget("?section=capabilities&blueprint=impl"), "capabilities");
   assert.equal(sectionTarget("?section=unknown"), undefined);
   assert.equal(sectionTarget(""), undefined);

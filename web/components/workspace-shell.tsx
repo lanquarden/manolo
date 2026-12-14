@@ -10,7 +10,7 @@ import { Chat } from "@/components/chat";
 import { Button } from "@/components/ui/button";
 import { WorkspaceBrandMark } from "@/components/workspace-brand-mark";
 import {
-  ACTIVITY_SECTION, BLUEPRINT_PARAM, capabilitiesLink, capabilitiesTarget, CAPABILITIES_SECTION,
+  ACTIVITY_SECTION, BLUEPRINT_PARAM, capabilitiesLink, capabilitiesTarget, CAPABILITIES_SECTION, INBOX_SECTION,
   REVISION_PARAM, SECTION_PARAM, sectionTarget, TASKS_SECTION,
 } from "@/app/capabilities-target";
 import { inboxKey, inboxLinkRequest, INBOX_LINK_EVENT } from "@/app/inbox-target";
@@ -355,6 +355,14 @@ export function WorkspaceShell() {
         if (section !== CAPABILITIES_SECTION) {
           setCapabilitiesRequest((current) => (current.blueprint === undefined && current.revision === undefined ? current : { nav: current.nav }));
         }
+        return;
+      }
+      // The Inbox tab's own section: `/?section=inbox` shows the queue and names no card, which is the one link a surface
+      // outside this workspace may write (see `messaging.md#inbox-decisions-over-chat`).
+      if (section === INBOX_SECTION) {
+        setRetained((current) => (current.inbox ? current : { ...current, inbox: true }));
+        setView("inbox");
+        setCapabilitiesRequest((current) => (current.blueprint === undefined && current.revision === undefined ? current : { nav: current.nav }));
         return;
       }
       if (section === ACTIVITY_SECTION || section === TASKS_SECTION) {

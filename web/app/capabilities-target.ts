@@ -7,6 +7,9 @@ export const SECTION_PARAM = "section";
 export const CAPABILITIES_SECTION = "capabilities";
 export const ACTIVITY_SECTION = "activity";
 export const TASKS_SECTION = "tasks";
+// The Inbox tab's own section. It names the surface and nothing in it: a URL cannot select an item the way `?inbox=` does,
+// which is exactly what a link written for somebody else - `messaging.md#inbox-decisions-over-chat` - needs.
+export const INBOX_SECTION = "inbox";
 export const BLUEPRINT_PARAM = "blueprint";
 export const REVISION_PARAM = "revision";
 
@@ -18,11 +21,12 @@ export type CapabilitiesTarget = {
   revision?: string;
 };
 
-export type SectionTarget = "activity" | "tasks" | "capabilities";
+export type SectionTarget = "activity" | "tasks" | "inbox" | "capabilities";
 
 export function sectionTarget(search: string): SectionTarget | undefined {
   const value = new URLSearchParams(search).get(SECTION_PARAM);
-  if (value === ACTIVITY_SECTION || value === TASKS_SECTION || value === CAPABILITIES_SECTION) return value;
+  if (value === ACTIVITY_SECTION || value === TASKS_SECTION || value === INBOX_SECTION ||
+      value === CAPABILITIES_SECTION) return value;
   return undefined;
 }
 

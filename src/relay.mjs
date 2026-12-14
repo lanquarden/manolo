@@ -11,6 +11,7 @@ import {
   inboxDecisionDigest, isValidChoiceId, isValidOfferRevision, normalizeRespondPayload,
 } from './inbox-decision.mjs';
 import { createConversationBrowser } from './conversations.mjs';
+import { inboxCommandText, isInboxCommand } from './inbox-command.mjs';
 import { dashboardApprovalDigest, dashboardConfirmation, dashboardView } from './dashboard.mjs';
 import { DESKTOP_PATH, isDesktopPath, proxyDesktop, readBrowserUrls, upgradeDesktop } from './browser-proxy.mjs';
 import { edgeKey, ID, key, loadRelayConfig, routeKey, SNOWFLAKE } from './relay-config.mjs';
@@ -62,6 +63,11 @@ import {
 
 const webHost = process.env.HOST ?? '127.0.0.1';
 const internalHost = process.env.MANOLO_INTERNAL_HOST ?? '127.0.0.1';
+// The workspace's public origin, used by the one answer this process writes by itself (a `/inbox` request in a private
+// chat). It stays optional: a relay may serve messaging on a host it does not know its own public name for, and the
+// command then says so neutrally instead of pointing at an address this deployment cannot promise. `inbox-command.mjs`
+// owns what counts as an origin, so a malformed value is the same neutral answer rather than a startup refusal.
+const publicOrigin = process.env.MANOLO_PUBLIC_URL;
 const deviceHost = process.env.MANOLO_DEVICE_HOST ?? '127.0.0.1';
 const runtimeAgent = process.env.MANOLO_RUNTIME_AGENT;
 const runtimeHost = process.env.MANOLO_RUNTIME_HOST ?? '127.0.0.1';
@@ -2294,6 +2300,17 @@ async function runMessage(transport, adapter, job) {
   if (!allowed) {
     typing?.end(chatId);
     return advance('dead');
+  }
+  // An explicitly requested Web Inbox. A private chat whose whole message is `/inbox` is answered here, in the process
+  // that already holds the route: no worker, no model turn, no Task or item read and no notification queue. The answer is
+  // the workspace's own origin, so nothing about an offer - its title, its body, its audience, its revision - can travel
+  // to a chat that may not be the audience, and nothing is decided: the page is where a decision is made, against an
+  // authenticated offer and a durable receipt. A room is not this surface (its messages are its members' conversation and
+  // `/inbox` there stays an ordinary turn), and a notification job has no author to answer.
+  if (!notify && !isRoom && job.state === 'submit' && !job.voice_file_id && !job.image_file_id && !job.document_file_id &&
+      isInboxCommand(job.input)) {
+    typing?.end(chatId);
+    return advance('send', inboxCommandText(publicOrigin));
   }
   if (notify || job.state === 'send') typing?.end(chatId);
   else typing?.begin(chatId);
