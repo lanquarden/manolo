@@ -3,22 +3,24 @@
 // Isolated prototype inside `pilots/fork/`. Drives:
 //   - real Pi Durable `Harness` + `openNodeSqliteStorage` (with an injectable clock `now` so Pi records real durations);
 //   - real `src/execution-health.mjs` (`detectTiming`, `detectRepetitions`, `HUNG_TOOL_MS`, `SLOW_INFERENCE_MS`,
-//     `WHOLE_TURN_BACKSTOP_MS`);
+//     `WHOLE_TURN_BACKSTOP_MS`, `REPEAT_FAILURE_THRESHOLD`);
 //   - real `src/task-store.mjs` (`openTaskStore` with `#99` worker + per-profile reservations);
 //   - real `src/tool-transcript.mjs` (`conversationTranscript`) + `BranchTraceAccess` grant checks.
 //
 // Proves:
 //   1. Legitimate long tools (e.g. 30 min = 1,800,000 ms) stay distinct from confirmed hangs (`findings: []`) and
-//      complete without cancellation.
+//      complete without cancellation; `detectRepetitions()` stays distinct from timing hangs and flags 3 identical
+//      failing operations (`REPEAT_FAILURE_THRESHOLD`).
 //   2. A quick branch hitting a confirmed hang (`hung-tool`, `slow-inference`, or `whole-turn-backstop`) cancels ONLY
 //      the hung branch via Pi's abort signal, releases its `#99` shared worker/profile reservation (`0` slots leaked),
-//      leaves the parent Conversation intact and serving turns, and emits ONE concise report-only summary + authorized
-//      trace link (idempotent across concurrent replay and SQLite restart) with ZERO formal escalation ladder steps
-//      (0 hold epochs, 0 Task holds, 0 Inbox offers, 0 corrective re-admissions).
+//      leaves the parent Conversation intact and serving turns, and emits ONE concise redacted report-only summary +
+//      authorized trace link (idempotent across concurrent replay and SQLite restart) with ZERO formal escalation ladder
+//      steps (0 hold epochs, 0 Task holds, 0 Inbox offers, 0 corrective re-admissions).
 //   3. While a parent Conversation has an undelivered hang notice (not yet stamped by a Conversation submission receipt),
 //      re-checking health or re-running the monitor NEVER counts the undelivered notice as ignored, NEVER increments
 //      escalation counts, and NEVER emits duplicate notices — even across advancing time and SQLite reopen — until a
-//      valid parent Conversation submission receipt proves delivery.
+//      valid post-notice parent Conversation submission receipt proves delivery (refusing wrong-conversation,
+//      pre-notice, and second-submission overwrite attempts).
 
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -27,6 +29,7 @@ import { fauxAssistantMessage, fauxToolCall } from '@earendil-works/pi-ai'
 import { defineDocFamily, defineEntry, defineExtension, defineTool } from '@earendil-works/pi-durable'
 import {
   HUNG_TOOL_MS,
+  REPEAT_FAILURE_THRESHOLD,
   SLOW_INFERENCE_MS,
   WHOLE_TURN_BACKSTOP_MS,
   detectRepetitions,
@@ -119,7 +122,7 @@ function conciseHangSummary(finding, redact) {
     ? `hung tool (${finding.evidence?.tool ?? 'tool'}, waited ${Math.round((finding.evidence?.waitingMs ?? finding.thresholdMs) / 60_000)}m)`
     : finding.kind === 'slow-inference'
       ? `slow inference (longest ${Math.round((finding.evidence?.longestMs ?? finding.thresholdMs) / 60_000)}m)`
-      : `open turn exceeded backstop (${Math.round((finding.evidence?.elapsedMs ?? finding.thresholdMs) / 60_000)}m)`
+      : `open turn exceeded whole-turn-backstop (${Math.round((finding.evidence?.elapsedMs ?? finding.thresholdMs) / 60_000)}m)`
   return redact(`Quick branch cancelled after confirmed ${kindLabel}; report-only (no hold or escalation ladder).`)
 }
 
@@ -137,6 +140,9 @@ export async function reportHungBranch(harness, {
 }) {
   if (!finding || !CONFIRMED_HANG_FINDINGS.has(finding.kind)) {
     throw new Error('reportHungBranch requires a confirmed hang finding')
+  }
+  if (typeof reader !== 'string' || reader.trim().length === 0) {
+    throw new TypeError('reportHungBranch requires a non-empty reader identity')
   }
   const revision = String(outcomeRevision)
   const key = sha(['manolo.branch.hang-report', branchId, revision])
@@ -316,28 +322,85 @@ export async function stampHangNoticeDelivery(harness, {
   return harness.commit(async tx => {
     const notice = await tx.doc(BranchNoticeState, noticeId, null)
     if (notice.noticeId === undefined) throw new Error(`Notice ${noticeId} is missing`)
-    if (notice.delivered === true && notice.deliverySubmissionId === String(submissionId)) {
+    // Check origin conversation BEFORE checking `delivered === true`, so a wrong-conversation replay never returns
+    // `alreadyDelivered: true`.
+    if (conversationId === undefined || conversationId !== notice.originConversationId) {
       return {
-        stamped: true,
-        alreadyDelivered: true,
-        delivered: true,
-        deliverySubmissionId: notice.deliverySubmissionId,
-        deliveryReceiptId: notice.deliveryReceiptId,
+        stamped: false,
+        reason: 'wrong_conversation',
+        delivered: notice.delivered === true,
         ignoredCount: notice.ignoredCount,
         escalationCount: notice.escalationCount,
       }
     }
     if (submissionId === undefined || submissionId === null) {
-      return { stamped: false, reason: 'receipt_invalid', delivered: notice.delivered === true }
+      return {
+        stamped: false,
+        reason: 'receipt_invalid',
+        delivered: notice.delivered === true,
+        ignoredCount: notice.ignoredCount,
+        escalationCount: notice.escalationCount,
+      }
     }
     const submission = await tx.submission(submissionId)
     if (!submission || submission.conversationId !== conversationId ||
-      conversationId !== notice.originConversationId ||
       (submission.status !== 'placed' && submission.status !== 'done')) {
       return {
         stamped: false,
         reason: 'receipt_invalid',
         delivered: notice.delivered === true,
+        ignoredCount: notice.ignoredCount,
+        escalationCount: notice.escalationCount,
+      }
+    }
+    if (submission.requestId !== undefined && turnRequestId !== undefined && turnRequestId !== submission.requestId) {
+      return {
+        stamped: false,
+        reason: 'receipt_invalid',
+        delivered: notice.delivered === true,
+        ignoredCount: notice.ignoredCount,
+        escalationCount: notice.escalationCount,
+      }
+    }
+    if (submission.requestId === undefined && turnRequestId !== undefined) {
+      return {
+        stamped: false,
+        reason: 'receipt_invalid',
+        delivered: notice.delivered === true,
+        ignoredCount: notice.ignoredCount,
+        escalationCount: notice.escalationCount,
+      }
+    }
+    // Reject pre-notice submissions: the receipt must represent a turn placed strictly AFTER the hang report entry.
+    if (submission.entry === undefined || submission.entry <= notice.reportEntryId) {
+      return {
+        stamped: false,
+        reason: 'pre_notice_submission',
+        delivered: notice.delivered === true,
+        ignoredCount: notice.ignoredCount,
+        escalationCount: notice.escalationCount,
+      }
+    }
+    if (notice.delivered === true) {
+      if (String(submission.id) === notice.deliverySubmissionId &&
+        (turnRequestId === undefined || turnRequestId === notice.deliveryTurnRequestId)) {
+        return {
+          stamped: true,
+          alreadyDelivered: true,
+          delivered: true,
+          deliverySubmissionId: notice.deliverySubmissionId,
+          deliveryReceiptId: notice.deliveryReceiptId,
+          ignoredCount: notice.ignoredCount,
+          escalationCount: notice.escalationCount,
+        }
+      }
+      // Once stamped, a different submission can never overwrite the original delivery receipt.
+      return {
+        stamped: false,
+        reason: 'already_delivered_by_other',
+        delivered: true,
+        deliverySubmissionId: notice.deliverySubmissionId,
+        deliveryReceiptId: notice.deliveryReceiptId,
         ignoredCount: notice.ignoredCount,
         escalationCount: notice.escalationCount,
       }
@@ -372,9 +435,9 @@ function inspectFormalEscalationState(ledgerDb, branchExecutionId) {
   return { holdEpochs, taskHolds, inboxOffers, liveReservations, branchReservations, branchTasks }
 }
 
-function createProbeExtension({ getClock, probeGates, probeSignals, probeEntered }) {
-  const tool = defineTool({
-    name: 'branch_probe',
+function createProbeExtension({ getClock, probeGates, probeSignals, probeEntered, toolName = 'branch_probe', failTargets = new Set() }) {
+  const makeTool = name => defineTool({
+    name,
     callers: ['model'],
     replay: 'safe',
     description: 'Branch-only diagnostic probe for hang vs legitimate long tool simulation.',
@@ -412,12 +475,20 @@ function createProbeExtension({ getClock, probeGates, probeSignals, probeEntered
           )
         })
       }
-      return { output: [{ type: 'text', text: `branch_probe ok at ${getClock()}` }], isError: false }
+      if (failTargets.has(args.target)) {
+        return { output: [{ type: 'text', text: 'constant probe failure' }], isError: true }
+      }
+      return { output: [{ type: 'text', text: `${name} ok at ${getClock()}` }], isError: false }
     },
   })
+  const tool = makeTool(toolName)
+  const extraTool = toolName === 'branch_probe' ? undefined : makeTool('branch_probe')
+  const tools = extraTool ? [tool, extraTool] : [tool]
   return {
     tool,
-    extension: defineExtension({ name: 'pilot-branch-probe', tools: [tool] }),
+    extraTool,
+    tools,
+    extension: defineExtension({ name: 'pilot-branch-probe', tools }),
   }
 }
 
@@ -437,9 +508,7 @@ export async function runHangRecoveryScenarios(shared) {
     openBranchTrace,
     readTranscript,
     committedEntries,
-    submissionStatus,
     waitSubmission,
-    entryText,
     pilotRedact,
     sha,
     TaskExecution,
@@ -461,35 +530,37 @@ export async function runHangRecoveryScenarios(shared) {
     const probeGates = new Map()
     const probeSignals = new Map()
     const probeEntered = new Set()
-    const { tool: branchProbeTool, extension: branchProbeExtension } = createProbeExtension({
-      getClock, probeGates, probeSignals, probeEntered,
+    const failTargets = new Set(['repeat-fail'])
+    const secretToolName = `branch_probe_${TRACE_SECRET}`
+    const { tool: secretProbeTool, extraTool: plainProbeTool, tools: probeTools, extension: branchProbeExtension } = createProbeExtension({
+      getClock, probeGates, probeSignals, probeEntered, toolName: secretToolName, failTargets,
     })
 
     const toolCalls = new Map()
     const provider = createProvider({ toolCalls, getClock })
-    let harness = await openHarness(piFile, provider.provider, {
-      extraExtensions: [branchProbeExtension],
-      now: getClock,
-    })
-    const ledgerDb = new DatabaseSync(tasksFile)
-    const store = openTaskStore(ledgerDb, { maxRunningTasks: 3, maxRunningTasksByProfile: { default: 2 } })
-    const ledger = {
-      file: (title, key) => store.create({ owner: 'pilot:owner', agent: 'pilot:agent', scope: 'pilot-private', originTurnId: 'turn-hang', title, input: `${title} input`, key }),
-      claim: (now = getClock()) => store.claim(now),
-      view: id => store.get('pilot-private', id),
-      reserved: () => ledgerDb.prepare('SELECT (SELECT COUNT(*) FROM task_ledger WHERE slot_held=1) + (SELECT COUNT(*) FROM branch_reservations WHERE settled_at IS NULL) AS n').get().n,
-      reserveBranch: opts => store.reserveBranch({ now: getClock(), ...opts }),
-      bindBranchSubmission: opts => store.bindBranchSubmission({ now: getClock(), ...opts }),
-      settleBranchReservation: opts => store.settleBranchReservation({ now: getClock(), ...opts }),
-      branchReservation: execId => store.branchReservation(execId),
-    }
+    let harness
+    let ledgerDb
+    let store
 
-    let parent
-    let hungBranch
-    let hungReport
-    let legitBranch
     try {
-      parent = await newParent(harness)
+      harness = await openHarness(piFile, provider.provider, {
+        extraExtensions: [branchProbeExtension],
+        now: getClock,
+      })
+      ledgerDb = new DatabaseSync(tasksFile)
+      store = openTaskStore(ledgerDb, { maxRunningTasks: 3, maxRunningTasksByProfile: { default: 2 } })
+      const ledger = {
+        file: (title, key) => store.create({ owner: 'pilot:owner', agent: 'pilot:agent', scope: 'pilot-private', originTurnId: 'turn-hang', title, input: `${title} input`, key }),
+        claim: (now = getClock()) => store.claim(now),
+        view: id => store.get('pilot-private', id),
+        reserved: () => ledgerDb.prepare('SELECT (SELECT COUNT(*) FROM task_ledger WHERE slot_held=1) + (SELECT COUNT(*) FROM branch_reservations WHERE settled_at IS NULL) AS n').get().n,
+        reserveBranch: opts => store.reserveBranch({ now: getClock(), ...opts }),
+        bindBranchSubmission: opts => store.bindBranchSubmission({ now: getClock(), ...opts }),
+        settleBranchReservation: opts => store.settleBranchReservation({ now: getClock(), ...opts }),
+        branchReservation: execId => store.branchReservation(execId),
+      }
+
+      const parent = await newParent(harness)
       const rootTurn = await parent.submit({ type: 'input', content: 'ROOT:HANG-TOOL', requestId: 'turn-hang-root' }, context)
       const rootSettled = await rootTurn.wait(context)
       check('hang', 'parent turn settles before forking concurrent quick branches', rootSettled.status === 'done', rootSettled.status)
@@ -514,7 +585,7 @@ export async function runHangRecoveryScenarios(shared) {
       ])
       toolCalls.set('BRANCH:HUNG_TOOL', [
         () => {
-          const msg = fauxAssistantMessage([fauxToolCall('branch_probe', { target: hungTarget })], {
+          const msg = fauxAssistantMessage([fauxToolCall(secretToolName, { target: hungTarget })], {
             stopReason: 'toolUse',
             timestamp: clock,
           })
@@ -523,18 +594,18 @@ export async function runHangRecoveryScenarios(shared) {
         },
       ])
 
-      legitBranch = await createBranch(harness, parent, {
+      const legitBranch = await createBranch(harness, parent, {
         originRequestId: 'turn-hang-root',
         key: 'legit-long',
         label: 'legit-long',
-        branchTools: [branchProbeTool],
+        branchTools: [plainProbeTool],
         branchExtensions: [branchProbeExtension],
       })
-      hungBranch = await createBranch(harness, parent, {
+      const hungBranch = await createBranch(harness, parent, {
         originRequestId: 'turn-hang-root',
         key: 'hung-tool',
         label: 'hung-tool',
-        branchTools: [branchProbeTool],
+        branchTools: [secretProbeTool],
         branchExtensions: [branchProbeExtension],
       })
 
@@ -564,10 +635,11 @@ export async function runHangRecoveryScenarios(shared) {
         ledger.claim() === undefined && ledger.view(waitingTask.id)?.waiting?.reason === 'profile',
         `reserved ${ledger.reserved()}, excess ${excessBranch.reason}`)
 
-      // Authority isolation: branch requests carry branch_probe but never parentTool or PARENT_RULES.
+      // Authority isolation: branch requests carry branch probe tools but never parentTool or PARENT_RULES.
       const branchCalls = provider.calls.filter(c => c.marker.startsWith('BRANCH:'))
       check('hang', 'branch probe requests never inherit parent tool or parent rules',
-        branchCalls.every(c => c.tools.includes('branch_probe') && !c.tools.includes(parentTool.name) && !c.prompt.includes(PARENT_RULES)))
+        branchCalls.every(c => c.tools.some(t => probeTools.some(pt => pt.name === t)) &&
+          !c.tools.includes(parentTool.name) && !c.prompt.includes(PARENT_RULES)))
 
       // Parent stays completely interactive while both branches hold all #99 slots.
       const mainDuring = await parent.submit({ type: 'input', content: 'MAIN:DURING-HANG', requestId: 'turn-during-hang' }, context)
@@ -633,8 +705,8 @@ export async function runHangRecoveryScenarios(shared) {
       check('hang', 'detectTiming keeps 1ms below HUNG_TOOL_MS unconfirmed and confirms hung-tool at exact threshold',
         belowThreshold.confirmedHang === false && belowThreshold.timing.pending[0]?.status === 'observed' &&
         atThreshold.confirmedHang === true && atThreshold.primaryFinding?.kind === 'hung-tool' &&
-        atThreshold.timing.pending[0]?.status === 'hung',
-        `below ${belowThreshold.timing.pending[0]?.status}, at ${atThreshold.primaryFinding?.kind}`)
+        atThreshold.timing.pending[0]?.status === 'hung' && atThreshold.candidates.length === 0,
+        `below ${belowThreshold.timing.pending[0]?.status}, at ${atThreshold.primaryFinding?.kind}, rep ${atThreshold.candidates.length}`)
 
       // Cancel ONLY the hung branch, verify AbortSignal fired, release #99 reservation only on Pi terminal evidence.
       const cancellation = await cancelConfirmedHungBranch({
@@ -666,6 +738,35 @@ export async function runHangRecoveryScenarios(shared) {
       const mainAfterSettled = await mainAfter.wait(context)
       check('hang', 'parent Conversation serves new turns after hung branch cancellation', mainAfterSettled.status === 'done')
 
+      // Missing/empty reader must fail closed before writing BranchTraceAccess.
+      const emptyReaderErr = await reportHungBranch(harness, {
+        branchId: hungBranch.branchId,
+        finding: atThreshold.primaryFinding,
+        outcomeRevision: 1,
+        reader: '',
+        redact: pilotRedact,
+        now: getClock,
+        TaskExecution,
+        BranchTrace,
+        BranchTraceAccess,
+        sha,
+      }).then(() => undefined, err => err)
+      const missingReaderErr = await reportHungBranch(harness, {
+        branchId: hungBranch.branchId,
+        finding: atThreshold.primaryFinding,
+        outcomeRevision: 1,
+        reader: undefined,
+        redact: pilotRedact,
+        now: getClock,
+        TaskExecution,
+        BranchTrace,
+        BranchTraceAccess,
+        sha,
+      }).then(() => undefined, err => err)
+      check('hang', 'reportHungBranch refuses missing or empty reader without writing BranchTraceAccess',
+        emptyReaderErr instanceof TypeError && missingReaderErr instanceof TypeError &&
+        await harness.snapshot(BranchTraceAccess, hungBranch.branchId, context) === undefined)
+
       // Emit ONE concise report-only summary + authorized trace link (concurrent idempotency!).
       const callsBeforeReport = provider.calls.length
       const [rep1, rep2] = await Promise.all([
@@ -694,7 +795,7 @@ export async function runHangRecoveryScenarios(shared) {
           sha,
         }),
       ])
-      hungReport = rep1.deduplicated === false ? rep1 : rep2
+      const hungReport = rep1.deduplicated === false ? rep1 : rep2
       const parentEntries = await committedEntries(parent)
       const hangReports = parentEntries.filter(e => e.kind === BranchHangReport.kind)
       const branchTraces = parentEntries.filter(e => e.kind === BranchTrace.kind)
@@ -705,20 +806,64 @@ export async function runHangRecoveryScenarios(shared) {
         `reports ${hangReports.length}, traces ${branchTraces.length}, calls ${provider.calls.length - callsBeforeReport}`)
 
       const reportData = hangReports[0].data
-      check('hang', 'report entry is host-only, redacted, report-only, and starts zero formal escalation ladder',
+      check('hang', 'report entry is host-only, actively redacted, report-only, and starts zero formal escalation ladder',
         hangReports[0].model === undefined && reportData.reportOnly === true &&
-        !JSON.stringify(reportData).includes(TRACE_SECRET) &&
+        reportData.summary.includes('[redacted]') && !JSON.stringify(reportData).includes(TRACE_SECRET) &&
         reportData.escalation?.ladderStarted === false && reportData.escalation?.holdEpochs === 0 &&
         reportData.escalation?.taskHolds === 0 && reportData.escalation?.inboxOffers === 0 &&
-        reportData.escalation?.correctiveReadmissions === 0 && reportData.escalation?.automaticReplans === 0)
+        reportData.escalation?.correctiveReadmissions === 0 && reportData.escalation?.automaticReplans === 0,
+        reportData.summary)
 
-      // Authorized trace link opens hung branch via real conversationTranscript() with redaction; stranger refused.
+      // Authorized trace link opens hung branch via real conversationTranscript() with active redaction; stranger & empty reader refused.
       const authorizedOpen = await openBranchTrace(harness, parent, { entryId: hungReport.traceEntryId, reader: PILOT_READER })
       const strangerOpen = await openBranchTrace(harness, parent, { entryId: hungReport.traceEntryId, reader: OTHER_READER })
-      check('hang', 'authorized trace link opens redacted hung branch transcript and refuses unauthorized reader',
-        authorizedOpen.opened === true && strangerOpen.opened === false && strangerOpen.reason === 'access_denied' &&
-        !JSON.stringify(authorizedOpen.rendered).includes(TRACE_SECRET),
-        `auth ${authorizedOpen.opened}, stranger ${strangerOpen.reason}`)
+      const emptyReaderOpen = await openBranchTrace(harness, parent, { entryId: hungReport.traceEntryId, reader: '' })
+      check('hang', 'authorized trace link opens redacted hung branch transcript and refuses unauthorized or empty reader',
+        authorizedOpen.opened === true &&
+        JSON.stringify(authorizedOpen.rendered).includes('[redacted]') &&
+        !JSON.stringify(authorizedOpen.rendered).includes(TRACE_SECRET) &&
+        strangerOpen.opened === false && strangerOpen.reason === 'access_denied' &&
+        emptyReaderOpen.opened === false && emptyReaderOpen.reason === 'access_denied',
+        `auth ${authorizedOpen.opened}, stranger ${strangerOpen.reason}, empty ${emptyReaderOpen.reason}`)
+
+      // Verify detectRepetitions() works distinctly on a branch with 3 identical failing probe calls (no timing hang).
+      toolCalls.set('BRANCH:REPEAT_FAIL', [
+        () => fauxAssistantMessage([fauxToolCall('branch_probe', { target: 'repeat-fail' })], { stopReason: 'toolUse', timestamp: clock }),
+        () => fauxAssistantMessage([fauxToolCall('branch_probe', { target: 'repeat-fail' })], { stopReason: 'toolUse', timestamp: clock }),
+        () => fauxAssistantMessage([fauxToolCall('branch_probe', { target: 'repeat-fail' })], { stopReason: 'toolUse', timestamp: clock }),
+        () => fauxAssistantMessage('BRANCH:REPEAT_FAIL stopped after failures', { timestamp: clock }),
+      ])
+      const repeatBranch = await createBranch(harness, parent, {
+        originRequestId: 'turn-hang-root',
+        key: 'repeat-fail',
+        label: 'repeat-fail',
+        branchTools: [plainProbeTool],
+        branchExtensions: [branchProbeExtension],
+        maxTurns: 5,
+      })
+      const repeatRun = await submitReservedBranch(harness, ledger, repeatBranch, {
+        prompt: 'BRANCH:REPEAT_FAIL run failing probes',
+        label: 'repeat-fail',
+        profileId: 'default',
+      })
+      const repeatSettled = await waitSubmission(harness, repeatRun.submissionId)
+      ledger.settleBranchReservation({
+        branchExecutionId: repeatBranch.executionId,
+        requestId: repeatRun.requestId,
+        evidence: terminalEvidence(repeatRun.submissionId, repeatSettled.status),
+      })
+      const repeatHealth = evaluateQuickBranchHealth({
+        branchId: repeatBranch.branchId,
+        entries: await readTranscript(repeatBranch.conversation),
+        asOf: clock,
+      })
+      check('hang', 'detectRepetitions flags 3 identical failed calls distinctly with zero timing hang findings',
+        repeatSettled.status === 'done' && repeatHealth.confirmedHang === false &&
+        repeatHealth.findings.length === 0 && repeatHealth.candidates.length === 1 &&
+        repeatHealth.candidates[0].operation.tool === 'branch_probe' &&
+        repeatHealth.candidates[0].outcome.status === 'failed' &&
+        repeatHealth.candidates[0].streak.length === REPEAT_FAILURE_THRESHOLD,
+        `candidates ${repeatHealth.candidates.length}, streak ${repeatHealth.candidates[0]?.streak?.length}`)
 
       // Verify zero formal escalation ladder rows directly against real openTaskStore SQLite DB.
       const escalationState = inspectFormalEscalationState(ledgerDb, hungBranch.executionId)
@@ -729,6 +874,7 @@ export async function runHangRecoveryScenarios(shared) {
 
       // Close and reopen SQLite Harness to verify replay idempotency across restart.
       await harness.close(context)
+      harness = undefined
       const secondProvider = createProvider({ getClock })
       harness = await openHarness(piFile, secondProvider.provider, {
         extraExtensions: [branchProbeExtension],
@@ -753,12 +899,12 @@ export async function runHangRecoveryScenarios(shared) {
         afterRestartReports.length === 1 && secondProvider.calls.length === 0)
     } finally {
       for (const gate of probeGates.values()) gate.resolve()
-      try { ledgerDb.close() } catch { /* already closed */ }
-      await harness.close(context).catch(() => {})
+      try { ledgerDb?.close() } catch { /* already closed */ }
+      if (harness) await harness.close(context).catch(() => {})
     }
   })
 
-  await scenario('uninterrupted slow inference cancels + undelivered notices never count as ignored before receipt', async () => {
+  await scenario('whole-turn-backstop & slow-inference cancel + undelivered notices never count as ignored before receipt', async () => {
     const dir = await scratchDir('hang-undelivered')
     const piFile = join(dir, 'pi.sqlite')
     const tasksFile = join(dir, 'tasks.sqlite')
@@ -769,17 +915,21 @@ export async function runHangRecoveryScenarios(shared) {
     const slowDurations = new Map()
     const toolCalls = new Map()
     const provider = createProvider({ gates, slowDurations, toolCalls, getClock })
-    let harness = await openHarness(piFile, provider.provider, { now: getClock })
-    const ledgerDb = new DatabaseSync(tasksFile)
-    const store = openTaskStore(ledgerDb, { maxRunningTasks: 1, maxRunningTasksByProfile: { default: 1 } })
-    const ledger = {
-      reserved: () => ledgerDb.prepare('SELECT (SELECT COUNT(*) FROM task_ledger WHERE slot_held=1) + (SELECT COUNT(*) FROM branch_reservations WHERE settled_at IS NULL) AS n').get().n,
-      reserveBranch: opts => store.reserveBranch({ now: getClock(), ...opts }),
-      bindBranchSubmission: opts => store.bindBranchSubmission({ now: getClock(), ...opts }),
-      settleBranchReservation: opts => store.settleBranchReservation({ now: getClock(), ...opts }),
-    }
+    let harness
+    let ledgerDb
+    let store
 
     try {
+      harness = await openHarness(piFile, provider.provider, { now: getClock })
+      ledgerDb = new DatabaseSync(tasksFile)
+      store = openTaskStore(ledgerDb, { maxRunningTasks: 1, maxRunningTasksByProfile: { default: 1 } })
+      const ledger = {
+        reserved: () => ledgerDb.prepare('SELECT (SELECT COUNT(*) FROM task_ledger WHERE slot_held=1) + (SELECT COUNT(*) FROM branch_reservations WHERE settled_at IS NULL) AS n').get().n,
+        reserveBranch: opts => store.reserveBranch({ now: getClock(), ...opts }),
+        bindBranchSubmission: opts => store.bindBranchSubmission({ now: getClock(), ...opts }),
+        settleBranchReservation: opts => store.settleBranchReservation({ now: getClock(), ...opts }),
+      }
+
       const parent = await newParent(harness)
       const otherParent = await newParent(harness)
       const rootTurn = await parent.submit({ type: 'input', content: 'ROOT:SLOW-INF', requestId: 'turn-slow-root' }, context)
@@ -814,22 +964,22 @@ export async function runHangRecoveryScenarios(shared) {
         slowHealth.timing.inference.longestMs >= SLOW_INFERENCE_MS,
         `kind ${slowHealth.primaryFinding?.kind}, longest ${slowHealth.timing.inference.longestMs}ms`)
 
-      // 2) Live uninterrupted slow inference (in-flight stream blocked, no assistant entry committed yet).
+      // 2) Live in-flight open turn blocked in provider (no assistant entry committed yet) crossing WHOLE_TURN_BACKSTOP_MS.
       const stuckBranch = await createBranch(harness, parent, {
         originRequestId: 'turn-slow-root',
-        key: 'uninterrupted-slow',
-        label: 'uninterrupted-slow',
+        key: 'whole-turn-backstop-branch',
+        label: 'whole-turn-backstop',
       })
       const streamGate = deferred()
-      gates.set('BRANCH:UNINTERRUPTED_SLOW', streamGate)
+      gates.set('BRANCH:UNINTERRUPTED_BACKSTOP', streamGate)
       const stuckRun = await submitReservedBranch(harness, ledger, stuckBranch, {
-        prompt: 'BRANCH:UNINTERRUPTED_SLOW hang inside inference',
-        label: 'uninterrupted-slow',
+        prompt: 'BRANCH:UNINTERRUPTED_BACKSTOP hang inside open turn',
+        label: 'whole-turn-backstop',
         profileId: 'default',
       })
-      await until(() => provider.entered.has('BRANCH:UNINTERRUPTED_SLOW'), 'uninterrupted slow inference to enter provider')
+      await until(() => provider.entered.has('BRANCH:UNINTERRUPTED_BACKSTOP'), 'in-flight open turn to enter provider')
 
-      // Advance 30 minutes: open turn, backstop not crossed yet.
+      // Advance 30 minutes: open turn, whole-turn-backstop not crossed yet.
       clock += 30 * 60_000
       const stuckEntries = await readTranscript(stuckBranch.conversation)
       const midInfHealth = evaluateQuickBranchHealth({
@@ -837,11 +987,11 @@ export async function runHangRecoveryScenarios(shared) {
         entries: stuckEntries,
         asOf: clock,
       })
-      check('hang', 'in-flight inference at 30m does not prematurely trigger whole-turn backstop',
+      check('hang', 'in-flight open turn at 30m does not prematurely trigger whole-turn-backstop',
         midInfHealth.confirmedHang === false && midInfHealth.timing.turn.last?.open === true &&
         midInfHealth.timing.turn.last?.backstop === false)
 
-      // Advance to WHOLE_TURN_BACKSTOP_MS (2 hours) from turn start: confirmed hang!
+      // Advance to WHOLE_TURN_BACKSTOP_MS (2 hours) from turn start: confirmed whole-turn-backstop hang!
       const turnStartedAt = midInfHealth.timing.turn.last.startedAt
       clock = turnStartedAt + WHOLE_TURN_BACKSTOP_MS
       const backstopHealth = evaluateQuickBranchHealth({
@@ -849,7 +999,7 @@ export async function runHangRecoveryScenarios(shared) {
         entries: stuckEntries,
         asOf: clock,
       })
-      check('hang', 'uninterrupted inference crossing WHOLE_TURN_BACKSTOP_MS confirms hang',
+      check('hang', 'in-flight open turn crossing WHOLE_TURN_BACKSTOP_MS confirms whole-turn-backstop hang',
         backstopHealth.confirmedHang === true && backstopHealth.primaryFinding?.kind === 'whole-turn-backstop',
         `${backstopHealth.primaryFinding?.kind} elapsed ${backstopHealth.timing.turn.last?.elapsedMs}`)
 
@@ -865,11 +1015,11 @@ export async function runHangRecoveryScenarios(shared) {
         terminalEvidence,
         waitSubmission,
       })
-      const streamAborted = provider.aborted.has('BRANCH:UNINTERRUPTED_SLOW') &&
+      const streamAborted = provider.aborted.has('BRANCH:UNINTERRUPTED_BACKSTOP') &&
         stuckCancel.settled.status === 'unanswered' && stuckCancel.settled.reason === 'aborted'
-      check('hang', 'cancelling uninterrupted slow inference aborts stream signal, settles aborted, and releases #99 slot',
+      check('hang', 'cancelling whole-turn-backstop hang aborts stream signal, settles aborted, and releases #99 slot',
         streamAborted && stuckCancel.reservationReleased === true && ledger.reserved() === 0,
-        `signalAborted ${provider.aborted.has('BRANCH:UNINTERRUPTED_SLOW')}, ${stuckCancel.settled.status}/${stuckCancel.settled.reason}, reserved ${ledger.reserved()}`)
+        `signalAborted ${provider.aborted.has('BRANCH:UNINTERRUPTED_BACKSTOP')}, ${stuckCancel.settled.status}/${stuckCancel.settled.reason}, reserved ${ledger.reserved()}`)
 
       // Report creates an UNDIVERED hang notice on parent Conversation.
       const report = await reportHungBranch(harness, {
@@ -885,7 +1035,7 @@ export async function runHangRecoveryScenarios(shared) {
         sha,
       })
 
-      // Attempting to stamp delivery with a forged or wrong-conversation submission receipt must refuse.
+      // Attempting to stamp delivery with a forged, wrong-conversation, nonexistent, or pre-notice submission receipt must refuse.
       const otherTurn = await otherParent.submit({ type: 'input', content: 'MAIN:OTHER-CONV', requestId: 'turn-other-conv' }, context)
       await otherTurn.wait(context)
       const callsBeforeMonitor = provider.calls.length
@@ -906,6 +1056,13 @@ export async function runHangRecoveryScenarios(shared) {
         sha,
       })
 
+      const wrongConvStamp = await stampHangNoticeDelivery(harness, {
+        branchId: stuckBranch.branchId,
+        conversationId: otherParent.id,
+        submissionId: otherTurn.id,
+        now: getClock,
+        sha,
+      })
       const forgedStamp = await stampHangNoticeDelivery(harness, {
         branchId: stuckBranch.branchId,
         conversationId: parent.id,
@@ -920,16 +1077,29 @@ export async function runHangRecoveryScenarios(shared) {
         now: getClock,
         sha,
       })
-      check('notice', 'wrong-conversation or nonexistent submission receipt cannot stamp notice delivered',
+      const preNoticeStamp = await stampHangNoticeDelivery(harness, {
+        branchId: stuckBranch.branchId,
+        conversationId: parent.id,
+        submissionId: rootTurn.id,
+        turnRequestId: 'turn-slow-root',
+        now: getClock,
+        sha,
+      })
+      check('notice', 'wrong-conversation, nonexistent, and pre-notice submissions cannot stamp notice delivered',
+        wrongConvStamp.stamped === false && wrongConvStamp.reason === 'wrong_conversation' &&
         forgedStamp.stamped === false && forgedStamp.reason === 'receipt_invalid' &&
         missingStamp.stamped === false && missingStamp.reason === 'receipt_invalid' &&
-        forgedStamp.delivered === false && forgedStamp.ignoredCount === 0)
+        preNoticeStamp.stamped === false && preNoticeStamp.reason === 'pre_notice_submission' &&
+        preNoticeStamp.delivered === false && preNoticeStamp.ignoredCount === 0,
+        `${wrongConvStamp.reason}/${forgedStamp.reason}/${preNoticeStamp.reason}`)
 
       // Restart Harness while notice is STILL undelivered and re-run monitor a 3rd time.
       await harness.close(context)
+      harness = undefined
       const secondProvider = createProvider({ getClock })
       harness = await openHarness(piFile, secondProvider.provider, { now: getClock })
       const reopenedParent = await harness.conversation(parent.id, context)
+      const reopenedOther = await harness.conversation(otherParent.id, context)
       const reopenedStuck = await harness.conversation(stuckBranch.conversation.id, context)
       clock += 2 * 60 * 60_000
       const check3 = await monitorUndeliveredHangNotice(harness, {
@@ -952,13 +1122,22 @@ export async function runHangRecoveryScenarios(shared) {
         escalationBeforeReceipt.inboxOffers === 0,
         `checks ${check3.monitorChecks}, ignored ${check3.ignoredCount}, reports ${reportsBeforeReceipt.length}`)
 
-      // Now parent Conversation admits a real turn and stamps the notice delivered with its submission receipt.
+      // Now parent Conversation admits a real post-notice turn and stamps the notice delivered with its submission receipt.
       const deliverTurn = await reopenedParent.submit({
         type: 'input',
         content: 'MAIN:CONSUME-NOTICE',
         requestId: 'turn-consume-hang-notice',
       }, context)
       const deliverSettled = await deliverTurn.wait(context)
+
+      const badRequestIdStamp = await stampHangNoticeDelivery(harness, {
+        branchId: stuckBranch.branchId,
+        conversationId: reopenedParent.id,
+        submissionId: deliverTurn.id,
+        turnRequestId: 'wrong-request-id',
+        now: getClock,
+        sha,
+      })
       const stamped = await stampHangNoticeDelivery(harness, {
         branchId: stuckBranch.branchId,
         conversationId: reopenedParent.id,
@@ -975,6 +1154,32 @@ export async function runHangRecoveryScenarios(shared) {
         now: getClock,
         sha,
       })
+
+      // After delivery is stamped: wrong-conversation replay is STILL rejected, and a second valid post-notice
+      // submission on parent CANNOT overwrite the already-stamped delivery receipt!
+      const wrongConvAfterDelivery = await stampHangNoticeDelivery(harness, {
+        branchId: stuckBranch.branchId,
+        conversationId: reopenedOther.id,
+        submissionId: deliverTurn.id,
+        turnRequestId: 'turn-consume-hang-notice',
+        now: getClock,
+        sha,
+      })
+      const secondTurn = await reopenedParent.submit({
+        type: 'input',
+        content: 'MAIN:SECOND-POST-NOTICE',
+        requestId: 'turn-second-post-notice',
+      }, context)
+      await secondTurn.wait(context)
+      const overwriteAttempt = await stampHangNoticeDelivery(harness, {
+        branchId: stuckBranch.branchId,
+        conversationId: reopenedParent.id,
+        submissionId: secondTurn.id,
+        turnRequestId: 'turn-second-post-notice',
+        now: getClock,
+        sha,
+      })
+
       const checkAfterDelivery = await monitorUndeliveredHangNotice(harness, {
         branchId: stuckBranch.branchId,
         entries: await readTranscript(reopenedStuck),
@@ -983,20 +1188,26 @@ export async function runHangRecoveryScenarios(shared) {
         sha,
       })
       const escalationAfterDelivery = inspectFormalEscalationState(ledgerDb, stuckBranch.executionId)
-      check('notice', 'valid parent Conversation submission receipt proves delivery idempotently with zero escalation',
-        deliverSettled.status === 'done' && stamped.stamped === true && stamped.delivered === true &&
+      check('notice', 'valid parent Conversation submission receipt proves delivery idempotently and rejects mismatch/wrong-conv/overwrite',
+        deliverSettled.status === 'done' &&
+        badRequestIdStamp.stamped === false && badRequestIdStamp.reason === 'receipt_invalid' &&
+        stamped.stamped === true && stamped.delivered === true &&
         stamped.deliverySubmissionId === String(deliverTurn.id) && typeof stamped.deliveryReceiptId === 'string' &&
         replayStamp.alreadyDelivered === true && replayStamp.deliveryReceiptId === stamped.deliveryReceiptId &&
+        wrongConvAfterDelivery.stamped === false && wrongConvAfterDelivery.reason === 'wrong_conversation' &&
+        overwriteAttempt.stamped === false && overwriteAttempt.reason === 'already_delivered_by_other' &&
+        overwriteAttempt.deliverySubmissionId === stamped.deliverySubmissionId &&
+        overwriteAttempt.deliveryReceiptId === stamped.deliveryReceiptId &&
         checkAfterDelivery.delivered === true && checkAfterDelivery.ignoredCount === 0 &&
         checkAfterDelivery.escalationCount === 0 && checkAfterDelivery.monitorChecks === 4 &&
         (await committedEntries(reopenedParent)).filter(e => e.kind === BranchHangReport.kind).length === 1 &&
         escalationAfterDelivery.holdEpochs === 0 && escalationAfterDelivery.taskHolds === 0 &&
         escalationAfterDelivery.inboxOffers === 0 && escalationAfterDelivery.liveReservations === 0,
-        `receipt ${stamped.deliveryReceiptId?.slice(0, 12)}, checks ${checkAfterDelivery.monitorChecks}, reportId ${report.reportEntryId}`)
+        `receipt ${stamped.deliveryReceiptId?.slice(0, 12)}, wrongConv ${wrongConvAfterDelivery.reason}, overwrite ${overwriteAttempt.reason}, reportId ${report.reportEntryId}`)
     } finally {
       for (const gate of gates.values()) gate.resolve()
-      try { ledgerDb.close() } catch { /* already closed */ }
-      await harness.close(context).catch(() => {})
+      try { ledgerDb?.close() } catch { /* already closed */ }
+      if (harness) await harness.close(context).catch(() => {})
     }
   })
 }

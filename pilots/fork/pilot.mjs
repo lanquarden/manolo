@@ -317,7 +317,7 @@ async function conversationCount(harness) {
 // returns `queued` and creates no conversation, no fork and no execution document. The fork, its agent configuration and
 // the association record are written in one commit, and that commit re-reads the same submission and entry, so a
 // placement race cannot silently move the fork to a later entry.
-async function createBranch(harness, parent, { originRequestId, key, label, branchTools = [], branchExtensions = [] }) {
+async function createBranch(harness, parent, { originRequestId, key, label, branchTools = [], branchExtensions = [], maxTurns = 3 }) {
   const started = Date.now()
   const branchId = sha(['manolo.branch', parent.id, originRequestId, key])
   const existing = await harness.snapshot(TaskExecution, branchId, context)
@@ -330,7 +330,7 @@ async function createBranch(harness, parent, { originRequestId, key, label, bran
     tools: branchTools,
     modelTools: branchTools,
     instructions: BRANCH_RULES,
-    maxTurns: 3,
+    maxTurns,
     compaction: { enabled: false },
   }
   const executionId = sha(['manolo.branch.execution', branchId])
@@ -626,7 +626,9 @@ async function resolveBranchTrace(harness, origin, { entryId, reader }) {
       return { opened: false, reason: 'publication_mismatch' }
     }
     const access = await tx.doc(BranchTraceAccess, record.branchId, null)
-    if (access.branchId === undefined || access.revokedAt !== undefined ||
+    if (typeof access.reader !== 'string' || access.reader.trim().length === 0 ||
+      typeof reader !== 'string' || reader.trim().length === 0 ||
+      access.branchId === undefined || access.revokedAt !== undefined ||
       access.originConversationId !== origin.id || access.reader !== reader) {
       return { opened: false, reason: 'access_denied' }
     }

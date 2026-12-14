@@ -33,7 +33,7 @@ The pilot reuses existing mechanisms instead of proposing a new execution table:
 From the repository root, with the root dependencies installed:
 
 ```sh
-node pilots/fork/pilot.mjs          # 144 checks, temporary SQLite under /tmp, removed on exit
+node pilots/fork/pilot.mjs          # 146 checks, temporary SQLite under /tmp, removed on exit
 node pilots/fork/pilot.mjs --json   # one JSON summary
 node pilots/fork/pilot.mjs --keep   # leave the temporary SQLite directories for inspection
 ```
@@ -145,18 +145,20 @@ transcripts, SQLite reopen and the Task ledger (`openTaskStore`) are real.
 | hang | Confirmed hang cancels ONLY hung branch via `abortSignal` and releases #99 slot on Pi terminal stop | `abortSignal` true, premature false, waiting Task claimed |
 | hang | Zero #99 slots leaked after hung branch cancellation | reserved 0 |
 | hang | Parent Conversation serves new turns after hung branch cancellation | `done` |
+| hang | `reportHungBranch()` refuses missing or empty reader without writing `BranchTraceAccess` | `TypeError`, no grant written |
 | hang | Concurrent hang report emits one report entry and one trace entry with zero model calls | 1 report, 1 trace, 0 calls |
-| hang | Report entry is host-only, redacted, report-only, and starts zero formal escalation ladder | `model` absent, `ladderStarted: false`, 0 epochs/holds/offers/re-admissions |
-| hang | Authorized trace link opens redacted hung branch transcript and refuses unauthorized reader | opened true, stranger `access_denied`, secret redacted |
+| hang | Report entry is host-only, actively redacted, report-only, and starts zero formal escalation ladder | `model` absent, `[redacted]` present, `ladderStarted: false`, 0 epochs/holds/offers/re-admissions |
+| hang | Authorized trace link opens redacted hung branch transcript and refuses unauthorized or empty reader | opened true, `[redacted]` present, stranger/empty `access_denied` |
+| hang | `detectRepetitions()` flags 3 identical failed calls distinctly with zero timing hang findings | `done`, 1 candidate, streak 3, 0 timing findings |
 | hang | Real `openTaskStore` confirms zero hold epochs, zero Task holds, zero Inbox offers, zero re-admissions | all 0 in `task_ledger`/`task_inbox_items`; 1 settled `branch_reservations` row |
 | hang | Hang report replay after SQLite restart deduplicates to the first entry with zero model calls | deduplicated, 1 entry, 0 calls |
 | hang | `detectTiming()` detects `slow-inference` at exact `SLOW_INFERENCE_MS` threshold | `slow-inference`, >= 600,000 ms |
-| hang | In-flight inference at 30m does not prematurely trigger whole-turn backstop | `open: true`, `backstop: false`, 0 findings |
-| hang | Uninterrupted inference crossing `WHOLE_TURN_BACKSTOP_MS` confirms hang | `whole-turn-backstop`, 7,200,000 ms |
-| hang | Cancelling uninterrupted slow inference aborts stream signal, settles `aborted`, and releases #99 slot | `signalAborted: true`, `unanswered/aborted`, reserved 0 |
-| notice | Wrong-conversation or nonexistent submission receipt cannot stamp notice delivered | refused `receipt_invalid`, `delivered: false`, `ignoredCount: 0` |
+| hang | In-flight open turn at 30m does not prematurely trigger whole-turn backstop | `open: true`, `backstop: false`, 0 findings |
+| hang | In-flight open turn crossing `WHOLE_TURN_BACKSTOP_MS` confirms `whole-turn-backstop` hang | `whole-turn-backstop`, 7,200,000 ms |
+| hang | Cancelling `whole-turn-backstop` hang aborts stream signal, settles `aborted`, and releases #99 slot | `signalAborted: true`, `unanswered/aborted`, reserved 0 |
+| notice | Wrong-conversation, nonexistent, and pre-notice submissions cannot stamp notice delivered | refused `wrong_conversation`/`receipt_invalid`/`pre_notice_submission` |
 | notice | Undelivered notice stays `ignoredCount=0`, `escalationCount=0`, and emits no duplicates across monitor re-checks and restart | 3 monitor checks, `ignoredCount: 0`, 1 report, 0 calls |
-| notice | Valid parent Conversation submission receipt proves delivery idempotently with zero escalation | `delivered: true`, receipt stamped, 0 epochs/holds/offers/slots |
+| notice | Valid parent Conversation submission receipt proves delivery idempotently and rejects mismatch/wrong-conv/overwrite | `delivered: true`, receipt immutable, `already_delivered_by_other` refused |
 
 The trace entry is a host-only `manolo.branch-trace` entry appended to the originating Conversation. It carries no model
 message, so it is bookkeeping for the transcript reader and not new instructions, and it names the branch without
