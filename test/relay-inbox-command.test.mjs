@@ -277,7 +277,7 @@ test('an admitted Discord DM asking for /inbox is answered by the relay, not by 
     inbox: [],
   }));
   const relay = launch({ config, dir, extra: { ...env, MANOLO_PUBLIC_URL: INBOX_ORIGIN,
-    MANOLO_DISCORD_TOKEN: `${Buffer.from('999456789012345678').toString('base64url')}.fake.token`, ...discord } });
+    MANOLO_DISCORD_TOKEN: `${Buffer.from('999456789012345678').toString('base64url')}.fake.token`, NODE_OPTIONS: discord.NODE_OPTIONS } });
   t.after(() => relay.stop());
   t.after(async () => { await Promise.all([discord.stop(), worker.stop()]); });
   t.after(() => rm(dir, { recursive: true, force: true }));
