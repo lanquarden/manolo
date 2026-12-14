@@ -293,13 +293,28 @@ export function Chat({
   // offering to send, and this panel says the same sentence the shell's prompt does instead of its own guess.
   const expired = useSyncExternalStore(subscribeSignInExpired, signInExpired, notExpired);
   const documentShown = useDocumentVisible();
+  const noticesDirtyRef = useRef(false);
   useEffect(() => {
     if (!events) return;
     return events.subscribe((topics) => {
-      if (!topics.includes("tasks") || !session || !visible || !documentShown || events.ended) return true;
+      if (!topics.includes("tasks") || !session || events.ended) return true;
+      if (!visible || !documentShown) {
+        noticesDirtyRef.current = true;
+        return true;
+      }
+      noticesDirtyRef.current = false;
       void refreshNotices();
       return true;
     });
+  }, [documentShown, events, refreshNotices, session, visible]);
+  useEffect(() => {
+    if (!noticesDirtyRef.current || !session || !visible || !documentShown || events?.ended) return;
+    const controller = new AbortController();
+    noticesDirtyRef.current = false;
+    void refreshNotices(controller.signal).then(() => {
+      if (controller.signal.aborted) noticesDirtyRef.current = true;
+    });
+    return () => controller.abort();
   }, [documentShown, events, refreshNotices, session, visible]);
   const idleStatus = expired ? SIGN_IN_EXPIRED : pending ? PENDING_HINT : "Ready.";
   const shownStatus = status || idleStatus;

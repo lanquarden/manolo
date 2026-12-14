@@ -488,6 +488,44 @@ test(
     assert.equal(postRestartActivity.receiptId, postRestartConversation.receiptId);
     assert.equal(postRestartActivity.compositionId, postRestartConversation.compositionId);
 
+    // 4b. While Chat is hidden (browser is on Activity), create another Task so a `tasks` freshness invalidation lands off-tab,
+    //     then switch back to #chat-tab and confirm Chat flushes refreshNotices() and displays the new notice immediately.
+    const hiddenNoticeScriptPath = join(root, 'hidden-notice.fixture.json');
+    await writeFile(hiddenNoticeScriptPath, JSON.stringify({
+      steps: [
+        {
+          name: 'create_task',
+          args: {
+            title: 'Deferred notice task',
+            blueprint: 'review',
+            task: 'fixture:finish',
+          },
+        },
+      ],
+    }));
+    const hiddenTurnRes = await fetch(`${relay.base}/api/turns`, {
+      method: 'POST',
+      headers: {
+        ...basicFor(OWNER),
+        'content-type': 'application/json',
+        'x-manolo-request': '1',
+      },
+      body: JSON.stringify({ id: 'turn-hidden-notice', text: `fixture-tool-script:${hiddenNoticeScriptPath}` }),
+    });
+    assert.equal(hiddenTurnRes.status, 200);
+    await until(async () => {
+      const evRes = await fetch(`${relay.base}/api/tasks/events`, { headers: basicFor(OWNER) });
+      if (!evRes.ok) return false;
+      const body = await evRes.json();
+      return Array.isArray(body.events) && body.events.some((row) => typeof row.text === 'string' && row.text.includes('Deferred notice task'));
+    }, 'deferred task notice was not recorded while on Activity');
+    await sleep(300);
+    await run(`document.querySelector('#chat-tab')?.click()`);
+    await wait(
+      `document.querySelector('#chat-panel')?.innerText.includes('Deferred notice task')`,
+      'Chat did not flush deferred Task notice after returning from Activity tab',
+    );
+
     // 5. MOBILE (390x844) direct links (?task=, ?section=activity, ?section=capabilities&blueprint=) + Back round-trip + no horizontal overflow.
     await command('Emulation.setDeviceMetricsOverride', MOBILE);
     await command('Page.navigate', { url: `${relay.base}/?task=${taskId}` });
@@ -616,6 +654,22 @@ test(
         "UPDATE task_ledger SET status='done', outcome='Completed legacy work.', execution_id=NULL WHERE id=?",
       ).run(legacyTaskId);
 
+      // Seed 26 done tasks (> HISTORY_PAGE=25) so History/Activity render a pagination cursor ("Load more history").
+      for (let i = 0; i < 26; i += 1) {
+        const pagedItem = setup.create({
+          key: `edge-paged-task-${i}`,
+          owner: OWNER,
+          agent: AGENT,
+          scope: scopeOf(OWNER),
+          originTurnId: `origin-paged-${i}`,
+          title: `Paged history task ${i}`,
+          input: 'Done legacy item.',
+          finishRequired: false,
+          now: now - (30 - i) * 1000,
+        });
+        setup.db.prepare("UPDATE task_ledger SET status='done', outcome='Done.' WHERE id=?").run(pagedItem.id);
+      }
+
       // Seed a foreign owner's task with sensitive marker text.
       const foreign = setup.create({
         key: 'edge-foreign-task',
@@ -680,11 +734,13 @@ test(
       '/api/tasks',
       `/api/tasks/${ownerTaskId}`,
       `/api/tasks/${ownerTaskId}?details=1`,
+      `/api/tasks/${ownerTaskId}?image=1.0`,
       '/api/agent-workspace/v2/tasks',
       `/api/agent-workspace/v2/tasks/${ownerTaskId}`,
       '/api/sessions',
       '/api/turns',
       '/api/turns/any-turn',
+      '/api/turn-image/any-turn/0',
       '/api/tasks/events',
     ]) {
       const res = await fetch(`${revokedRelay.base}${path}`, { headers: basicFor(REVOKED) });
@@ -769,11 +825,19 @@ test(
       /expired or no longer available/i,
     );
 
-    // 3. Revoked access (403 membership_revoked): restart worker without OWNER -> click Refresh -> clears stale detail & lists!
+    // 3. Revoked access (403 membership_revoked): load History with pagination ("Load more history"), then restart worker
+    //    without OWNER and click a History row (triggers applyDetail without loadTasks) -> must clear stale detail, rows, AND Load more history!
+    await command('Page.navigate', { url: `${relay.base}/?section=tasks` });
+    await wait(`Boolean(document.querySelector('#tasks-panel [aria-label="Task scope"]'))`, 'Tasks panel did not open');
+    await run(`([...document.querySelectorAll('#tasks-panel [aria-label="Task scope"] button')].find(b => b.textContent?.trim() === 'History'))?.click()`);
+    await wait(
+      `Boolean([...document.querySelectorAll('#tasks-panel button')].find(b => b.textContent?.includes('Load more history')))`,
+      'Load more history button did not appear for 26+ done tasks',
+    );
     await worker.stop();
     worker = startWorker(t, workerDir, { blueprintsDir, owners: [OTHER], port: listening.port, taskTickMs: 0 });
     await worker.waitListening();
-    await run(`([...document.querySelectorAll('#tasks-panel button')].find(b => b.textContent?.includes('Refresh')))?.click()`);
+    await run(`document.querySelector('#tasks-panel [data-task-list-pane] [data-task-id] [data-task-title]')?.click()`);
     await wait(`Boolean(document.querySelector('#tasks-panel [data-task-forbidden="true"][data-forbidden-code="membership_revoked"]'))`, '403 membership_revoked banner did not appear');
     const afterRevoked = await run(`(() => {
       const p = document.querySelector('#tasks-panel');
@@ -782,6 +846,7 @@ test(
         hasDetailState: Boolean(p?.querySelector('[data-detail-state]')),
         hasExecutionId: Boolean(p?.querySelector('[data-task-execution-id]')),
         listRowCount: p?.querySelectorAll('[data-task-list-pane] [data-task-id]').length ?? 0,
+        hasLoadMore: Boolean([...(p?.querySelectorAll('button') ?? [])].find(b => b.textContent?.includes('Load more history') || b.textContent?.includes('Load older activity'))),
         taskForbidden: p?.querySelector('[data-task-forbidden="true"]')?.textContent ?? '',
         tasksForbidden: p?.querySelector('[data-tasks-forbidden="true"]')?.textContent ?? '',
       };
@@ -789,6 +854,7 @@ test(
     assert.equal(afterRevoked.hasDetailState, false, '403 must clear stale detail state');
     assert.equal(afterRevoked.hasExecutionId, false, '403 must clear stale executionId');
     assert.equal(afterRevoked.listRowCount, 0, '403 membership_revoked must clear stale list rows');
+    assert.equal(afterRevoked.hasLoadMore, false, '403 membership_revoked in applyDetail must clear Load more history pagination');
     assert.match(afterRevoked.taskForbidden, /Access revoked \(403\)/);
     assert.match(afterRevoked.tasksForbidden, /Access revoked \(403\)/);
 

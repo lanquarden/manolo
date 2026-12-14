@@ -309,6 +309,13 @@ export function TasksPanel({
   // It answers whether the detail this pane shows **is** what was read. A payload this build cannot parse is a failed read,
   // not an applied one: reporting it as applied is how a tab tells the coordinator it holds a detail it never rendered, and
   // then never asks again.
+  const clearPagedHistory = useCallback(() => {
+    paged.current = false;
+    cursorRef.current = undefined;
+    pagesQuery.current = undefined;
+    setHistoryPage(undefined);
+  }, []);
+
   const applyDetail = useCallback(
     (id: string, outcome: { payload: unknown } | { error: unknown }): TaskDetail | undefined => {
       if (selectedIdRef.current !== id) return undefined;
@@ -328,6 +335,7 @@ export function TasksPanel({
         if (status === 403 && code === "membership_revoked") {
           setActive(undefined);
           setHistory(undefined);
+          clearPagedHistory();
           setListError(failure(outcome.error));
           setListErrorKind("forbidden");
           setListErrorCode(code);
@@ -366,7 +374,7 @@ export function TasksPanel({
         return undefined;
       }
     },
-    []
+    [clearPagedHistory]
   );
 
   const loadDetail = useCallback(
@@ -454,10 +462,7 @@ export function TasksPanel({
         if (unavailable || denied) {
           setActive(undefined);
           setHistory(undefined);
-          paged.current = false;
-          cursorRef.current = undefined;
-          pagesQuery.current = undefined;
-          setHistoryPage(undefined);
+          clearPagedHistory();
           // The detail has nothing left to read either. The pane stays open with the reason, as the legacy workspace does.
           if (selectedIdRef.current) {
             detailGone.current = selectedIdRef.current;
@@ -500,7 +505,7 @@ export function TasksPanel({
       if (!selected) return true;
       return loadDetail(selected, undefined, attempt);
     },
-    [loadDetail]
+    [clearPagedHistory, loadDetail]
   );
 
   // The History query is the only one the server sees, and it does not change with the visible scope: Active narrows the

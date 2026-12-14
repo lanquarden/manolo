@@ -12,17 +12,24 @@ function artifactFallbackText(state: ArtifactErrorState, label: string): string 
   return `Checking ${label.toLowerCase()} availability…`;
 }
 
-export function ArtifactImage({
-  src,
-  alt,
-  className,
-  label = "Artifact",
-}: {
+type ArtifactImageProps = {
   src: string;
   alt: string;
   className?: string;
   label?: string;
-}) {
+};
+
+export function ArtifactImage(props: ArtifactImageProps) {
+  // Key by `src` so a new URL clears any prior error fallback and unmounts/aborts any in-flight status probe.
+  return <ArtifactImageView key={props.src} {...props} />;
+}
+
+function ArtifactImageView({
+  src,
+  alt,
+  className,
+  label = "Artifact",
+}: ArtifactImageProps) {
   const [failedState, setFailedState] = useState<ArtifactErrorState | undefined>(undefined);
 
   useEffect(() => {
