@@ -14,9 +14,8 @@ export { REVIEW_VERDICTS, REVIEW_VERDICT_UNSTATED };
 
 export const PLAN_VERSION = 1;
 // The pure filing digest below is preparation for an exact private approval, not an approval itself. These names are the
-// domain separation that keeps it from being confused with any other Manolo digest; the action name is the one a future
-// `mintApproval`/`verifyApproval` call would carry, and `PLAN_FILING_ACTION` is exported so a test can name it without
-// copying the literal. Nothing in this module mints, verifies, stores or spends an approval.
+// domain separation that keeps it from being confused with any other Manolo digest; the decision ledger uses the same
+// action name for signature verification. Nothing in this module mints, verifies, stores or spends an approval.
 export const PLAN_FILING_ACTION = 'plan.file';
 export const PLAN_FILING_DIGEST_DOMAIN = 'manolo.plan.filing';
 export const PLAN_FILING_DIGEST_VERSION = 1;
@@ -1045,7 +1044,7 @@ function losslessDigestOf(value) {
 }
 
 /**
- * The pure digest a future exact private approval for `plan.file` would be minted over (#95 preparation). It takes the
+ * The pure digest for an exact private `plan.file` approval (#95). It takes the
  * raw declaration and the worker's trusted filing options, re-validates the declaration itself, and resolves the exact
  * execution the ledger would store - it does not accept a prevalidated object or a caller's claim about a snapshot.
  *
@@ -1061,10 +1060,16 @@ function losslessDigestOf(value) {
  *
  * A malformed declaration, an inconsistent identity or assignment block, a torn pin, an unresolvable Blueprint, or a
  * canonical value that would be lossy returns a refusal; no digest is produced. Nothing here reads or writes a store,
- * mints a token, consults access or consent, or proves any boolean the caller holds - and no route, tool or caller uses
- * it. It is preparation for an approval contract that does not exist yet, not an approval.
+ * mints a token or proves the access or consent booleans supplied by the caller. A digest is not an approval.
  */
-export function planFilingDigest({
+export function planFilingDigest(input) {
+  const result = preparePlanFilingForDecision(input);
+  if (!result.ok) return result;
+  return Object.freeze({ ok: true, digest: result.digest, declarationDigest: result.declarationDigest });
+}
+
+// The ledger must write the same resolution it hashed, not resolve a second time after verification.
+export function preparePlanFilingForDecision({
   declaration,
   options = {},
   scope,
@@ -1121,7 +1126,9 @@ export function planFilingDigest({
     })),
   };
   try {
-    return freeze({ ok: true, digest: losslessDigestOf(payload), declarationDigest: declarationHash });
+    return Object.freeze({
+      ok: true, digest: losslessDigestOf(payload), declarationDigest: declarationHash, prepared, resolved, bindings,
+    });
   } catch (err) {
     return refuse('lossy_filing_value', { field: typeof err?.message === 'string' ? err.message : 'value' });
   }
