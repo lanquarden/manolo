@@ -19,6 +19,9 @@
 //     association and Pi's own fork record rather than from the pointer, and re-authorized after the read. A wrong
 //     Conversation, a copied or forged pointer, an uncommitted outcome, a changed grant and the inherited private prefix
 //     each yield a refusal with no identity and no row, after a restart too.
+//   - the isolated #96 hang scenarios beside it: one hung quick branch is cancelled while a genuinely live healthy
+//     sibling keeps running and then completes on its own slot, and an undelivered hang notice is monitored only by
+//     measuring what a pass changed - no production hang monitor, escalation ladder or branch dispatch exists.
 //
 // It reuses the pod's `manolo.task-execution` document family, Pi's `ConversationTranscript` reader and the real
 // `openTaskStore` capacity policy. It does not touch a worker, relay, route, chart or the root package.
