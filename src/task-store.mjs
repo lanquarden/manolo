@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { computeOfferRevision, validateInboxChoices, validateOfferAudience } from './inbox-decision.mjs';
 import { githubRepository, validatePullRequestEvidence } from './github-policy.mjs';
+import { isPrincipal } from './principal.mjs';
 import {
   INBOX_BODY_VERSION, MAX_INBOX_BODY_BYTES, MAX_INBOX_BODY_IMAGES, MAX_INBOX_BODY_PAYLOAD, MAX_INBOX_BODY_SOURCE,
   inboxBodyImageRefs, normaliseInboxBody, storedInboxBody,
@@ -22,7 +23,7 @@ import {
 } from './view-limits.mjs';
 import {
   digestOf, evaluateDependencies, evaluateOutcomeConditions, materializeReviewBinding, planDeclarationDigest,
-  preparePlanFiling, resolvePlanFilingExecution,
+  PLAN_FILING_ACTION, preparePlanFiling, preparePlanFilingForDecision, resolvePlanFilingExecution,
 } from './plan-declaration.mjs';
 
 export { TASK_STATUSES, REVIEW_VERDICTS, REVIEW_VERDICT_UNSTATED } from './view-limits.mjs';
@@ -229,6 +230,14 @@ function taskCapacity({ maxRunningTasks, maxRunningTasksByProfile } = {}) {
     ...(maxRunningTasks !== undefined && { maxRunningTasks }),
     ...(named && { profileLimits: limits }),
   };
+}
+// The mapping is deployment configuration, never part of a decision request. Invalid or absent means disabled.
+function planAuthorityConfig(value) {
+  const { admission, owner, agent, planOwner, planAgent } = value ?? {};
+  if (typeof admission?.verifyApproval !== 'function' || !isPrincipal(owner)
+      || typeof agent !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(agent)
+      || typeof planOwner !== 'string' || !planOwner || typeof planAgent !== 'string' || !planAgent) return null;
+  return Object.freeze({ verify: admission.verifyApproval.bind(admission), owner, agent, planOwner, planAgent });
 }
 // A content-addressed revision is exactly 64 lowercase hex digits. The owner detail reports the snapshot's optional
 // `catalogRevision` only when it is one this ledger sealed, never a value a malformed row could carry into a read.
@@ -453,7 +462,7 @@ function detailView(row, items, progress, now, receiptsById, plan) {
 }
 
 export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_ACTIVE_CHILDREN, quotaCooldownMs,
-  maxRunningTasks, maxRunningTasksByProfile } = {}) {
+  maxRunningTasks, maxRunningTasksByProfile, planAuthority } = {}) {
   // The fan-out cap is a boundary's setting, not a Task's: one number for this pod, read here once so a create cannot see a
   // different one halfway through. A value that is not a positive integer is a wiring error and stops the open, rather than
   // silently becoming a cap nobody expects.
@@ -463,6 +472,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
   // The execution-slot options are validated the same way and before anything is written, so a bad number is a failed open
   // rather than a ledger that silently applied a different policy. No option means the legacy selection, unchanged.
   const capacity = taskCapacity({ maxRunningTasks, maxRunningTasksByProfile });
+  const configuredPlanAuthority = planAuthorityConfig(planAuthority);
   // Design §11 D6: one busy timeout, set by whoever opens the ledger. `PRAGMA busy_timeout` is per connection, so this
   // has to run on the handle the store is opening with, before the first write - and `openRevisions` below creates its
   // table, which is already a write. Setting it later let a second handle opening one file fail with `SQLITE_BUSY`
@@ -778,6 +788,38 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     );
     CREATE UNIQUE INDEX IF NOT EXISTS task_plan_steps_task ON task_plan_steps(task_id);
     CREATE INDEX IF NOT EXISTS task_plan_steps_plan ON task_plan_steps(plan_id, step_order);
+    -- Immutable plan offers and their one decision receipt (#95). An offer binds the configured relay owner/agent that
+    -- offered it as well as the plan identities, so reopening the ledger with another authority mapping never transfers
+    -- an outstanding offer. A decision receipt records the verified approval evidence and a token hash, never the token.
+    CREATE TABLE IF NOT EXISTS task_plan_offers (
+      offer_id TEXT PRIMARY KEY NOT NULL,
+      scope TEXT NOT NULL,
+      owner TEXT NOT NULL,
+      agent TEXT NOT NULL,
+      authority_owner TEXT NOT NULL,
+      authority_agent TEXT NOT NULL,
+      parent_session_id TEXT NOT NULL,
+      origin_turn_id TEXT NOT NULL,
+      declaration_json TEXT NOT NULL,
+      digest TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS task_plan_decisions (
+      offer_id TEXT PRIMARY KEY NOT NULL,
+      scope TEXT NOT NULL,
+      digest TEXT NOT NULL,
+      decision TEXT NOT NULL CHECK(decision IN ('approve','decline')),
+      plan_id TEXT,
+      signer_owner TEXT NOT NULL,
+      signer_agent TEXT NOT NULL,
+      kid TEXT NOT NULL,
+      approval_action TEXT NOT NULL,
+      approval_exp INTEGER NOT NULL,
+      token_hash TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      CHECK ((decision='approve') = (plan_id IS NOT NULL)),
+      FOREIGN KEY (offer_id) REFERENCES task_plan_offers(offer_id)
+    );
   `);
 
   // A ledger written by an earlier slice keeps its Tasks. The columns below are additive; the ones the relay's wire needed
@@ -975,6 +1017,8 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
   const planById = db.prepare('SELECT * FROM task_plans WHERE plan_id=?');
   const planByScope = db.prepare('SELECT * FROM task_plans WHERE plan_id=? AND scope=?');
   const planByIdempotency = db.prepare('SELECT * FROM task_plans WHERE scope=? AND idempotency_key=?');
+  const planOfferById = db.prepare('SELECT * FROM task_plan_offers WHERE offer_id=?');
+  const planDecisionByOffer = db.prepare('SELECT * FROM task_plan_decisions WHERE offer_id=?');
   // The lineage a filed plan recorded: the parent session every step's Task row names. It is read only on replay, to answer
   // the receipt to the parent that filed it and refuse another one.
   const planParentSessions = db.prepare(`SELECT DISTINCT t.parent_session_id AS session
@@ -1401,6 +1445,180 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     if (!step) return undefined;
     return reconcilePlanStepsInTransaction(step.plan_id, now);
   }
+
+  // The one in-transaction filing body shared by the public `filePlan` and an approved plan decision. It never opens its
+  // own transaction, so a decision receipt and the plan it authorises commit or roll back together. A caller that already
+  // resolved the exact execution (the decision path) passes `resolved` and it is filed unchanged; the legacy `filePlan`
+  // path keeps its lazy resolution after the idempotency replay.
+  function filePlanInTransaction({
+    scope, options, prepared, resolved, declarationHash,
+    owner, agent, originTurnId, parentSession, now, rejectExisting = false,
+  }) {
+    const validated = prepared.validated;
+    if (options.parentExecution !== undefined && options.parentExecution !== null) {
+      throw Object.assign(bad(409, 'A plan can only be filed from a Conversation, never from a parent Task execution'), {
+        code: 'plan_parent_not_root',
+      });
+    }
+    if (parentSession !== undefined && taskBySession.get(parentSession)) {
+      throw Object.assign(bad(409, 'A session that belongs to a Task cannot file a plan'), {
+        code: 'plan_parent_not_root',
+      });
+    }
+
+    const existing = planByIdempotency.get(scope, validated.idempotencyKey);
+    if (existing) {
+      if (rejectExisting) {
+        throw Object.assign(bad(409, 'A plan already exists for this idempotency key'), {
+          code: 'plan_already_filed',
+          idempotencyKey: validated.idempotencyKey,
+        });
+      }
+      const recordedParents = planParentSessions.all(existing.plan_id).map(entry => entry.session ?? null);
+      if (recordedParents.length !== 1 || recordedParents[0] !== (parentSession ?? null)) {
+        throw Object.assign(
+          bad(409, `Plan idempotency key "${validated.idempotencyKey}" already exists for a different parent`),
+          { code: 'idempotency_parent_mismatch', idempotencyKey: validated.idempotencyKey },
+        );
+      }
+      if (existing.owner !== owner || existing.agent !== agent) {
+        throw Object.assign(
+          bad(409, `Plan idempotency key "${validated.idempotencyKey}" already exists for a different owner or agent`),
+          { code: 'idempotency_identity_mismatch', idempotencyKey: validated.idempotencyKey },
+        );
+      }
+      if (existing.declaration_hash !== declarationHash) {
+        throw Object.assign(
+          bad(409, `Plan idempotency key "${validated.idempotencyKey}" already exists with a different payload`),
+          {
+            code: 'idempotency_payload_mismatch',
+            idempotencyKey: validated.idempotencyKey,
+            planId: existing.plan_id,
+            expectedDigest: existing.declaration_hash,
+            observedDigest: declarationHash,
+          },
+        );
+      }
+      const replayed = readPlanView(scope, existing.plan_id);
+      return { ...replayed.view, idempotentReplay: true };
+    }
+
+    const execution = resolved ?? resolvePlanFilingExecution(prepared, options);
+    if (!execution.ok) {
+      throw Object.assign(
+        bad(execution.statusCode ?? 400, execution.message ?? `Plan filing preparation failed: ${execution.code}`),
+        { code: execution.code },
+      );
+    }
+    const createdAt = iso(now);
+    const planId = newId();
+    const finishRequired = prepared.finishRequired;
+
+    const insertTask = db.prepare(`INSERT INTO task_ledger(id,scope,owner,agent,origin_turn_id,title,input,parent_session_id,
+      blueprint_id,blueprint_revision,blueprint_snapshot,profile_snapshot,requires_pr,status,finish_required,
+      not_before,execution_kind,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'start', ?, ?)`);
+    const insertStep = db.prepare(`INSERT INTO task_plan_steps(plan_id,step_key,step_order,task_id,blueprint,
+      catalog_revision,blueprint_revision,expected_repository,needs_json,inputs_json,requires_json,
+      gate_state,gate_reason,bound_handoff_json)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)`);
+
+    const taskStatusByKey = new Map();
+    for (const step of validated.plan.tasks) {
+      taskStatusByKey.set(step.key, step.needs.length === 0 ? 'queued' : 'waiting');
+    }
+
+    for (const { index, step, pin, profileSnapshot, blueprintSnapshot, expectedRepository } of execution.steps) {
+      const taskId = newId();
+      const status = taskStatusByKey.get(step.key);
+      const isRoot = step.needs.length === 0;
+      const gateState = isRoot ? 'ready' : 'waiting_dependencies';
+      const pending = isRoot ? [] : step.needs.map(dep => ({ key: dep, status: taskStatusByKey.get(dep) ?? 'queued' }));
+      const gateReason = isRoot ? null : JSON.stringify({
+        code: 'prerequisite_pending',
+        message: clipPlanMessage(`Waiting for prerequisite step(s): ${pending.map(p => `${p.key} (${p.status})`).join(', ')}.`),
+        blockingKeys: [...step.needs],
+        pending,
+      });
+      const title = plain(step.assignment.split('\n')[0] || step.key, MAX_TITLE);
+      insertTask.run(
+        taskId,
+        scope,
+        owner,
+        agent,
+        originTurnId,
+        title,
+        plain(step.assignment, MAX_INPUT),
+        parentSession ?? null,
+        step.blueprint,
+        blueprintSnapshot.revision,
+        JSON.stringify(blueprintSnapshot),
+        profileSnapshot ? JSON.stringify(profileSnapshot) : null,
+        0,
+        status,
+        finishRequired,
+        0,
+        createdAt,
+        createdAt,
+      );
+      insertStep.run(
+        planId,
+        step.key,
+        index,
+        taskId,
+        step.blueprint,
+        pin.catalogRevision ?? null,
+        blueprintSnapshot.revision,
+        expectedRepository,
+        JSON.stringify(step.needs),
+        JSON.stringify(step.inputs),
+        JSON.stringify(step.requires),
+        gateState,
+        gateReason,
+      );
+    }
+
+    db.prepare(`INSERT INTO task_plans(plan_id,scope,owner,agent,origin_turn_id,board,channel,idempotency_key,
+      declaration_hash,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
+      .run(planId, scope, owner, agent, originTurnId, validated.board, validated.channel,
+        validated.idempotencyKey, declarationHash, createdAt, createdAt);
+
+    publisher.bump(owner, TASKS_TOPIC);
+    announceWaiting(owner);
+    const created = readPlanView(scope, planId);
+    return { ...created.view, idempotentReplay: false };
+  }
+
+  function requirePlanAuthority(options) {
+    const authority = configuredPlanAuthority;
+    if (!authority) {
+      throw Object.assign(bad(403, 'Plan decision authority is not configured'), { code: 'plan_authority_unavailable' });
+    }
+    if (options?.owner !== authority.planOwner || options?.agent !== authority.planAgent
+        || options?.access?.principal !== authority.planAgent
+        || (options.consent?.grantedBy !== undefined && options.consent.grantedBy !== authority.planOwner)) {
+      throw Object.assign(bad(403, 'Plan identity does not match the configured authority'), {
+        code: 'plan_identity_mismatch',
+      });
+    }
+    return authority;
+  }
+
+  function evaluateOffer(input) {
+    const result = preparePlanFilingForDecision(input);
+    if (!result.ok) {
+      throw Object.assign(bad(result.statusCode ?? 400, `Invalid plan offer: ${result.code}`), {
+        code: result.code, refusal: result,
+      });
+    }
+    if (taskBySession.get(result.bindings.parentSessionId)) {
+      throw Object.assign(bad(409, 'A session that belongs to a Task cannot file a plan'), {
+        code: 'plan_parent_not_root',
+      });
+    }
+    return result;
+  }
+
   // The three lineage reads. The relation is a column: a child is found by the session it was created from, and a Task's
   // own Pi conversation resolves back to the one row bound to it - never by looking at turns.
   const taskBySession = db.prepare('SELECT * FROM task_ledger WHERE task_session_id=?');
@@ -4557,7 +4775,6 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       }
       const validated = prepared.validated;
       const now = options.now ?? Date.now();
-      const createdAt = iso(now);
       const owner = options.owner ?? options.access?.principal ?? declaration.agent ?? 'owner';
       const agent = options.agent ?? declaration.agent ?? options.access?.principal ?? 'agent';
       const originTurnId = options.originTurnId ?? 'plan';
@@ -4568,153 +4785,92 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
 
       // The declaration hash is the legacy bytes extracted to `planDeclarationDigest` unchanged (#95), so a receipt a
       // pre-extraction ledger recorded still replays; `planFilingDigest` binds the parent, identity, origin turn and pins
-      // for a future approval and is deliberately not consulted by this filing path.
+      // for an exact approval and is deliberately not consulted by this filing path.
       const declarationHash = planDeclarationDigest(validated);
 
+      return transaction(() => filePlanInTransaction({
+        scope, options, prepared, declarationHash, owner, agent, originTurnId, parentSession, now,
+      }));
+    },
+
+    // Only the declaration is persisted. Re-read policy and execution inputs from the trusted host on decision.
+    offerPlan(input = {}) {
+      const { declaration, options, scope, parentSessionId, originTurnId, owner, agent, offerId } = input;
+      const authority = requirePlanAuthority(options);
       return transaction(() => {
-        // A plan is filed by a Conversation, never by a Task (#95): its steps are root Tasks, so a parent execution would be a
-        // fence this call does not verify and a Task session would make every step a child of that Task - bypassing the
-        // `create` execution fence and the fan-out cap. Both refusals are inside the immediate transaction and before the
-        // idempotency read and every write, so nothing is stored, no operation key is spent, and a Task row cannot appear or
-        // settle between the check and the insert. The Task-session refusal matches any row the store holds for that session,
-        // including a stale or settled one: a finished Task is still not a Conversation.
-        if (options.parentExecution !== undefined && options.parentExecution !== null) {
-          throw Object.assign(bad(409, 'A plan can only be filed from a Conversation, never from a parent Task execution'), {
-            code: 'plan_parent_not_root',
-          });
-        }
-        if (parentSession !== undefined && taskBySession.get(parentSession)) {
-          throw Object.assign(bad(409, 'A session that belongs to a Task cannot file a plan'), {
-            code: 'plan_parent_not_root',
-          });
-        }
-
-        const existing = planByIdempotency.get(scope, validated.idempotencyKey);
+        const { digest } = evaluateOffer({
+          declaration, options, scope, parentSessionId, originTurnId, owner, agent, offerId,
+        });
+        const existing = planOfferById.get(offerId);
         if (existing) {
-          // The receipt belongs to the parent that filed it, so the lineage gate is asked *before* the payload comparison: a
-          // mismatched parent must not learn the plan id or the expected digest of a plan it did not file, and a changed
-          // payload is no way to ask. Exactly one parent session has to be recorded - an empty lineage (a plan whose steps
-          // were removed) is a refusal for every caller rather than a match for none.
-          const recordedParents = planParentSessions.all(existing.plan_id).map(entry => entry.session ?? null);
-          if (recordedParents.length !== 1 || recordedParents[0] !== (parentSession ?? null)) {
-            throw Object.assign(
-              bad(409, `Plan idempotency key "${validated.idempotencyKey}" already exists for a different parent`),
-              { code: 'idempotency_parent_mismatch', idempotencyKey: validated.idempotencyKey },
-            );
+          if (existing.digest !== digest || existing.authority_owner !== authority.owner
+              || existing.authority_agent !== authority.agent) {
+            throw Object.assign(bad(409, 'This offer already exists with a different payload or authority'), {
+              code: 'offer_revision_mismatch',
+            });
           }
-          // The plan header records the owner and agent that filed it, and a scope and Conversation can be named by a caller
-          // that supplies another identity. The receipt is that identity's, so the identity gate is asked before the payload
-          // comparison too: a different owner or agent must not learn the plan id, a step task id or a digest of a plan it did
-          // not file. An exact match is required - no alias, default or fallback is resolved here.
-          if (existing.owner !== owner || existing.agent !== agent) {
-            throw Object.assign(
-              bad(409, `Plan idempotency key "${validated.idempotencyKey}" already exists for a different owner or agent`),
-              { code: 'idempotency_identity_mismatch', idempotencyKey: validated.idempotencyKey },
-            );
+          return { offerId, digest };
+        }
+        db.prepare(`INSERT INTO task_plan_offers(offer_id,scope,owner,agent,authority_owner,authority_agent,
+          parent_session_id,origin_turn_id,declaration_json,digest,created_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
+          .run(offerId, scope, owner, agent, authority.owner, authority.agent, parentSessionId, originTurnId,
+            JSON.stringify(declaration), digest, iso(options.now ?? Date.now()));
+        return { offerId, digest };
+      });
+    },
+
+    // Revalidate even on replay. A receipt is not a grant. A decline cannot spend the plan idempotency key.
+    decidePlan({ offerId, digest, decision, token, scope, options } = {}) {
+      const authority = requirePlanAuthority(options);
+      if (typeof offerId !== 'string' || !offerId || typeof digest !== 'string' || !SHA256.test(digest)) {
+        throw bad(400, 'A plan offer id and revision are required');
+      }
+      if (decision !== 'approve' && decision !== 'decline') throw bad(400, 'Invalid plan decision');
+      const action = decision === 'approve' ? PLAN_FILING_ACTION : 'plan.decline';
+      return transaction(() => {
+        const offer = planOfferById.get(offerId);
+        if (!offer || offer.scope !== scope || offer.authority_owner !== authority.owner
+            || offer.authority_agent !== authority.agent || offer.owner !== authority.planOwner
+            || offer.agent !== authority.planAgent) {
+          throw Object.assign(bad(404, 'Plan offer not found'), { code: 'plan_offer_not_found' });
+        }
+        const evaluation = evaluateOffer({
+          declaration: JSON.parse(offer.declaration_json), options, scope, offerId,
+          owner: offer.owner, agent: offer.agent, parentSessionId: offer.parent_session_id,
+          originTurnId: offer.origin_turn_id,
+        });
+        if (offer.digest !== digest || evaluation.digest !== digest) {
+          throw Object.assign(bad(409, 'Plan offer revision mismatch'), { code: 'offer_revision_mismatch' });
+        }
+        const evidence = authority.verify({ token, action, owner: authority.owner, agent: authority.agent, digest });
+        if (evidence?.owner !== authority.owner || evidence.action !== action || !evidence.kid
+            || !Number.isSafeInteger(evidence.exp)) throw bad(403, 'Missing plan approval evidence');
+        const prior = planDecisionByOffer.get(offerId);
+        if (prior) {
+          if (prior.digest !== digest || prior.decision !== decision) {
+            throw Object.assign(bad(409, 'This plan offer already has a different decision'), {
+              code: 'plan_decision_conflict',
+            });
           }
-          // The parent and identity are the ones that filed it, so a changed payload is answered with the difference it asked
-          // about - the plan id and both digests - exactly as a first filing's mismatch would be.
-          if (existing.declaration_hash !== declarationHash) {
-            throw Object.assign(
-              bad(409, `Plan idempotency key "${validated.idempotencyKey}" already exists with a different payload`),
-              {
-                code: 'idempotency_payload_mismatch',
-                idempotencyKey: validated.idempotencyKey,
-                planId: existing.plan_id,
-                expectedDigest: existing.declaration_hash,
-                observedDigest: declarationHash,
-              },
-            );
-          }
-          const replayed = readPlanView(scope, existing.plan_id);
-          return { ...replayed.view, idempotentReplay: true };
+          return { offerId, digest, decision, planId: prior.plan_id };
         }
-
-        // This is the create path only: a replay above has already answered without resolving snapshots, exactly as it did
-        // before the resolvers moved. A refusal here is the filing's existing 400 `invalid_blueprint`.
-        const resolved = resolvePlanFilingExecution(prepared, options);
-        if (!resolved.ok) {
-          throw Object.assign(
-            bad(resolved.statusCode ?? 400, resolved.message ?? `Plan filing preparation failed: ${resolved.code}`),
-            { code: resolved.code },
-          );
-        }
-        const planId = newId();
-        const finishRequired = prepared.finishRequired;
-
-        const insertTask = db.prepare(`INSERT INTO task_ledger(id,scope,owner,agent,origin_turn_id,title,input,parent_session_id,
-          blueprint_id,blueprint_revision,blueprint_snapshot,profile_snapshot,requires_pr,status,finish_required,
-          not_before,execution_kind,created_at,updated_at)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'start', ?, ?)`);
-        const insertStep = db.prepare(`INSERT INTO task_plan_steps(plan_id,step_key,step_order,task_id,blueprint,
-          catalog_revision,blueprint_revision,expected_repository,needs_json,inputs_json,requires_json,
-          gate_state,gate_reason,bound_handoff_json)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)`);
-
-        const taskStatusByKey = new Map();
-        for (const step of validated.plan.tasks) {
-          taskStatusByKey.set(step.key, step.needs.length === 0 ? 'queued' : 'waiting');
-        }
-
-        for (const { index, step, pin, profileSnapshot, blueprintSnapshot, expectedRepository } of resolved.steps) {
-          const taskId = newId();
-          const status = taskStatusByKey.get(step.key);
-          const isRoot = step.needs.length === 0;
-          const gateState = isRoot ? 'ready' : 'waiting_dependencies';
-          const pending = isRoot ? [] : step.needs.map(dep => ({ key: dep, status: taskStatusByKey.get(dep) ?? 'queued' }));
-          const gateReason = isRoot ? null : JSON.stringify({
-            code: 'prerequisite_pending',
-            message: clipPlanMessage(`Waiting for prerequisite step(s): ${pending.map(p => `${p.key} (${p.status})`).join(', ')}.`),
-            blockingKeys: [...step.needs],
-            pending,
+        const now = options.now ?? Date.now();
+        let planId = null;
+        if (decision === 'approve') {
+          const filed = filePlanInTransaction({
+            scope, options, prepared: evaluation.prepared, resolved: evaluation.resolved,
+            declarationHash: evaluation.declarationDigest, owner: offer.owner, agent: offer.agent,
+            originTurnId: offer.origin_turn_id, parentSession: offer.parent_session_id, now, rejectExisting: true,
           });
-          const title = plain(step.assignment.split('\n')[0] || step.key, MAX_TITLE);
-          insertTask.run(
-            taskId,
-            scope,
-            owner,
-            agent,
-            originTurnId,
-            title,
-            plain(step.assignment, MAX_INPUT),
-            parentSession ?? null,
-            step.blueprint,
-            blueprintSnapshot.revision,
-            JSON.stringify(blueprintSnapshot),
-            profileSnapshot ? JSON.stringify(profileSnapshot) : null,
-            0,
-            status,
-            finishRequired,
-            0,
-            createdAt,
-            createdAt,
-          );
-          insertStep.run(
-            planId,
-            step.key,
-            index,
-            taskId,
-            step.blueprint,
-            pin.catalogRevision ?? null,
-            blueprintSnapshot.revision,
-            expectedRepository,
-            JSON.stringify(step.needs),
-            JSON.stringify(step.inputs),
-            JSON.stringify(step.requires),
-            gateState,
-            gateReason,
-          );
+          planId = filed.planId;
         }
-
-        db.prepare(`INSERT INTO task_plans(plan_id,scope,owner,agent,origin_turn_id,board,channel,idempotency_key,
-          declaration_hash,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
-          .run(planId, scope, owner, agent, originTurnId, validated.board, validated.channel,
-            validated.idempotencyKey, declarationHash, createdAt, createdAt);
-
-        publisher.bump(owner, TASKS_TOPIC);
-        announceWaiting(owner);
-        const created = readPlanView(scope, planId);
-        return { ...created.view, idempotentReplay: false };
+        db.prepare(`INSERT INTO task_plan_decisions(offer_id,scope,digest,decision,plan_id,
+          signer_owner,signer_agent,kid,approval_action,approval_exp,token_hash,created_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`)
+          .run(offerId, scope, digest, decision, planId, authority.owner, authority.agent, evidence.kid,
+            action, evidence.exp, createHash('sha256').update(token).digest('hex'), iso(now));
+        return { offerId, digest, decision, planId };
       });
     },
 

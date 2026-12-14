@@ -12,7 +12,7 @@ This page documents the shipped pure validator/compiler contract in [`src/plan-d
 | Local worker declarative plan ledger (`task_plans`, `task_plan_steps`), idempotent `filePlan`, deterministic `reconcilePlanSteps` (0 supervisory model calls), and scheduler reconciliation | [`src/task-store.mjs`](../src/task-store.mjs), [`src/task-loop.mjs`](../src/task-loop.mjs) | [`test/plan-runtime.test.mjs`](../test/plan-runtime.test.mjs) |
 | Authorized owner-scoped plan read projections (`GET /v1/tasks/:id`, `/v2/owner-workspace/tasks/:id`, `GET /api/tasks/:id`) and `#104` Plan view + `#98` Capabilities link | [`src/owner-workspace.mjs`](../src/owner-workspace.mjs), [`src/relay.mjs`](../src/relay.mjs), [`web/features/tasks/plan-view.tsx`](../web/features/tasks/plan-view.tsx), [`web/features/tasks/task-detail.tsx`](../web/features/tasks/task-detail.tsx), [`web/features/tasks/task-meta.tsx`](../web/features/tasks/task-meta.tsx), [`web/app/capabilities-target.ts`](../web/app/capabilities-target.ts) | [`test/plan-runtime.test.mjs`](../test/plan-runtime.test.mjs), [`test/task-plan-browser.test.mjs`](../test/task-plan-browser.test.mjs) |
 | Named plan limits (`MAX_PLAN_TASKS`, `MAX_PLAN_NEEDS`, `MAX_PLAN_ASSIGNMENT`, `MAX_PLAN_IDEMPOTENCY_KEY`) | [`scripts/limit-inventory.data.mjs`](../scripts/limit-inventory.data.mjs) | [`test/limit-inventory.test.mjs`](../test/limit-inventory.test.mjs) |
-| Pure plan declaration digest (the exact legacy receipt bytes), the preparatory `plan.file` filing digest and the shared execution preparation used by `filePlan`; no approval path, no caller | [`src/plan-declaration.mjs`](../src/plan-declaration.mjs) | [`test/plan-filing-digest.test.mjs`](../test/plan-filing-digest.test.mjs) |
+| Pure plan declaration digest (the exact legacy receipt bytes), the `plan.file` filing digest and the shared execution preparation used by `filePlan` | [`src/plan-declaration.mjs`](../src/plan-declaration.mjs) | [`test/plan-filing-digest.test.mjs`](../test/plan-filing-digest.test.mjs) |
 | Isolated Board pilot & `#97` benchmark + `#99` capacity admission (`npm --prefix pilots/board run plans`) | [`pilots/board/plan-pilot.mjs`](../pilots/board/plan-pilot.mjs) | Loopback `@vercel/board` `0.75.0`, `openTaskStore` (`maxRunningTasks: 2`), Pi Durable `fauxProvider` |
 | Opt-in read-only evidence snapshot (`npm --prefix pilots/board run plans -- --evidence PATH`) | [`pilots/board/plan-evidence.mjs`](../pilots/board/plan-evidence.mjs) | [`test/board-plan-evidence.test.mjs`](../test/board-plan-evidence.test.mjs) |
 
@@ -92,10 +92,10 @@ and Task rows, the normal retry then files and replays from the Conversation, a 
 another owner/agent carries no plan id, step task id or digest, a same-identity replay across turns still answers, and a
 settled Task's session stays refused.
 
-## Plan filing digest preparation (pure, no approval path)
+## Plan filing digest preparation
 
 Two pure exports in [`src/plan-declaration.mjs`](../src/plan-declaration.mjs) prepare an exact private approval for plan
-filing, and nothing else happens yet: neither is a route, a tool, a store caller or an approval, and `filePlan` does not
+filing. Neither digest is an approval. The existing trusted `filePlan` entry point does not
 take, mint, verify or spend one. `planDeclarationDigest(validated)` is the declaration hash `filePlan` has recorded since
 the local plan runtime shipped, extracted from `src/task-store.mjs` byte for byte: not domain-separated, no version
 wrapper, version/board/channel/idempotency key and the steps only. A receipt written before the extraction and one
@@ -118,8 +118,8 @@ execution. It is domain-separated (`manolo.plan.filing`), versioned and carries 
 
 `filePlan` still stores only the legacy declaration hash. It validates the declaration against the catalog before
 checking for replay. On a new filing it uses the same `resolvePlanFilingExecution` helper as the proposed digest to
-resolve the sealed snapshot, profile and repository. A replay skips this second resolution. A future approval path
-must recompute the filing digest against the current trusted inputs before creating any rows.
+resolve the sealed snapshot, profile and repository. A replay skips this second resolution. The separate decision path below
+recomputes the filing digest against current trusted inputs before creating work.
 
 The checks reject a duplicate task key, an unknown declaration field, a nested
 `plan` that contradicts the top-level envelope, a pin whose revisions disagree with its step, an assignment block whose
@@ -128,7 +128,7 @@ resolved signing payload (such as an explicit `undefined`, a hole, `-0`, `NaN` o
 encoder applies only to this payload; `canonical` and `digestOf` still produce the legacy receipt bytes.
 
 One boundary remains: `filePlan` still accepts caller-supplied `blueprintSnapshots`, and the digest binds the *sealed
-snapshot they produce*, not the catalog content they replace. A future approval that keeps accepting them therefore
+snapshot they produce*, not the catalog content they replace. An approval over those inputs therefore
 approves the exact substituted execution - which is the intended binding, not a promise that the snapshot came from the
 trusted catalog. `validated.order` is derived from the steps and their `needs`, and the steps array order is bound.
 
@@ -140,6 +140,26 @@ identities and assignment blocks, duplicate keys and lossy values as refusals, a
 `mintApproval`/`verifyApproval` roundtrip for `plan.file` that refuses a changed owner, agent, action, scope, origin
 turn, session, offer, declaration, snapshot or finish policy. Signing and verifying write no ledger row, and the shipped
 `filePlan` still succeeds with no approval at all.
+
+## Private decisions (ledger only)
+
+The Task store has no decision authority by default. A trusted host must configure `planAuthority` when opening
+the store. It pairs an admission verifier and its relay `owner` and `agent` with the ledger's `planOwner` and
+`planAgent`. These identities use different formats. The access principal must be the mapped plan agent and
+any named policy grantor must be the mapped plan owner. Never derive the mapping, catalog, access or consent limits
+from a model request. The existing access and consent checks are policy prerequisites, not evidence of a human decision.
+
+- `offerPlan` records the declaration for one Conversation. Its filing digest is the immutable revision.
+  Reusing the offer ID for different work fails. An offer creates no Task.
+- `decidePlan` checks the stored declaration against current trusted options and verifies a signature for the
+  configured identity and exact digest. `plan.file` approves; `plan.decline` cannot file work. A decline leaves a
+  receipt only. Neither discussion nor an Inbox answer can substitute for the signature.
+- Approval writes the decision receipt, plan, steps and Tasks in one immediate SQLite transaction. A failed
+  receipt write rolls everything back. A valid retry returns the original result, a conflicting answer fails,
+  and a pre-existing plan cannot be adopted as the result of a new approval.
+
+See [decision lifecycle tests](../test/plan-decisions.test.mjs) and
+[authority refusals](../test/plan-decision-authority.test.mjs). No running worker configures this path.
 
 ## Deterministic runtime gates (zero model turns)
 
@@ -231,5 +251,4 @@ page through the shipped Inbox Markdown profile, so the proof also covers bracke
 
 - Shared Board dispatch (`@vercel/board` multi-worker routing), Helm chart configuration for shared Boards, and a conversational `file_plan` agent tool remain unshipped.
 - The evidence snapshot is produced on request only: nothing schedules it, posts it as an Inbox item, or commits it.
-- No plan-filing approval path ships: there is no `plan.file` mint or verify caller, no route asks for one, no offer is
-  created for a filing, and `planFilingDigest` grants and proves nothing on its own.
+- No relay route mints a plan decision, and no UI, tool or worker caller creates or answers offers.
