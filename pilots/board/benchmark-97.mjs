@@ -11,7 +11,17 @@
 //   - direct `src/authority.mjs` Ed25519 signed admission verification,
 //   - real `src/plan-declaration.mjs` plan validation, compilation & deterministic outcome gates,
 //   - real `cancel-finish-receipts.mjs` terminal outcome reconciliation,
+//   - real local git integration of *exactly* the reviewed commits (1, 2, the corrected 3b, 4 and 5 - never the
+//     rejected 3) by `git merge --no-ff` in a scratch worktree, with merged-tree and ancestry proof against the
+//     review that approved each commit, in both arms,
 //   - per-principal read-only `card-viewer.mjs` inspection in headless Chromium (no CLI).
+//
+// How to read the numbers: every model turn comes from Pi Durable `fauxProvider` with a scripted responder, and this
+// process is the only scheduler - it claims, admits, records, finishes, settles and reconciles the ledger directly, so a
+// count here is a ledger query result and never a production scheduler's behaviour. The git objects are real (worktrees,
+// commits, and merge commits), but nothing is pushed and no merge, deploy or approval authority is used or claimed. The
+// reported wall clock deliberately includes two fixed costs: a ~30 s claim-lease expiry wait and the Chromium after-run.
+// It therefore bounds this pilot's runtime and is NOT a speed comparison between the two workflows.
 //
 // Standalone opt-in pilot only: no `src/`, `web/`, or Helm chart runtime path imports it,
 // shared Board dispatch remains disabled in production, and no legacy paths are deleted here.
@@ -228,7 +238,7 @@ function makeCatalog() {
       },
       integrate: {
         description: 'Integrate all verified slices',
-        instructions: `Integrate verified slices without merging. ${MARKERS.prompt}`,
+        instructions: `Integrate the verified slices locally, and never merge, push or deploy outside the workspace. ${MARKERS.prompt}`,
         tools: ['read', 'bash', 'finish'],
         profile: 'standard',
       },
@@ -257,6 +267,201 @@ function createTaskWorktree(repo, stepKey) {
   const branch = `bench/${stepKey}`
   execFileSync('git', ['worktree', 'add', '-q', '-b', branch, wtDir, repo.baseSha], { cwd: repo.dir, encoding: 'utf8' })
   return wtDir
+}
+
+const COMMIT_SHA = /^[0-9a-f]{40}$/
+const APPROVED_VERDICTS = new Set(['go', 'go_with_nits'])
+/**
+ * The exact, closed order the approved slices are integrated in: 1, 2, the corrected 3b, then 4 and 5. It is a constant
+ * rather than a sort, so a set that differs from it fails closed instead of quietly dropping or reordering a slice.
+ */
+const APPROVED_INTEGRATION_ORDER = Object.freeze(['impl-1', 'impl-2', 'impl-3b', 'impl-4', 'impl-5'])
+const REVIEWED_SOURCE = (reviewKey) => `impl-${String(reviewKey).replace(/^rev-/, '')}`
+
+function gitAt(dir, argvList) {
+  return execFileSync('git', argvList, { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+}
+
+function gitSucceeds(dir, argvList) {
+  try {
+    gitAt(dir, argvList)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function blobAt(dir, rev, path) {
+  try {
+    return gitAt(dir, ['rev-parse', `${rev}:${path}`])
+  } catch {
+    return null
+  }
+}
+
+/** Orders a reviewed set into the one closed integration order, refusing a set that is not exactly a subset of it. */
+function inIntegrationOrder(entries) {
+  const byKey = new Map(entries.map((entry) => [entry.key, entry]))
+  const ordered = APPROVED_INTEGRATION_ORDER.filter((key) => byKey.has(key)).map((key) => byKey.get(key))
+  const unknown = entries.filter((entry) => !APPROVED_INTEGRATION_ORDER.includes(entry.key)).map((entry) => entry.key)
+  if (unknown.length > 0) {
+    throw new Error(`refusing to integrate: ${unknown.join(',')} is not one of the approved slices`)
+  }
+  if (ordered.length !== entries.length) {
+    throw new Error(`refusing to integrate: ${entries.length} approved handoffs collapsed to ${ordered.length} slices`)
+  }
+  return ordered
+}
+
+/**
+ * The integration itself, in this pod's own scratch repository: `git merge --no-ff` each reviewed commit onto
+ * `repo.baseSha` inside a throwaway worktree, then prove the merged tree and ancestry against the review that approved it.
+ *
+ * It merges exactly the commits it is handed and nothing else: no branch tip, no remote, no fetch, no push, no merge or
+ * deploy authority. A missing handoff, a commit that is not exactly the reviewed one, or a commit that is not a direct
+ * child of the base throws *before* anything is merged, so the caller fails closed instead of naming a placeholder.
+ */
+function integrateApprovedCommits({ repo, stepKey, approved, rejected }) {
+  const approvedList = Array.isArray(approved) ? approved : []
+  const rejectedList = Array.isArray(rejected) ? rejected : []
+  if (approvedList.length === 0) throw new Error('integration refused: no approved commit was handed over')
+  const seen = new Set()
+  for (const entry of approvedList) {
+    const key = String(entry?.key ?? '')
+    if (!/^impl-[0-9]+[a-z]?$/.test(key)) throw new Error(`integration refused: ${key} is not an implementation slice`)
+    if (seen.has(key)) throw new Error(`integration refused: ${key} was handed over twice`)
+    seen.add(key)
+    if (!COMMIT_SHA.test(String(entry?.commit ?? ''))) throw new Error(`integration refused: ${key} has no commit`)
+    if (entry.reviewedCommit !== undefined && entry.reviewedCommit !== entry.commit) {
+      throw new Error(`integration refused: ${key} hands over ${entry.commit}, not the reviewed commit ${entry.reviewedCommit}`)
+    }
+    if (!gitSucceeds(repo.dir, ['cat-file', '-e', `${entry.commit}^{commit}`])) {
+      throw new Error(`integration refused: ${key} commit ${entry.commit} is not in this repository`)
+    }
+    let parent = null
+    try {
+      parent = gitAt(repo.dir, ['rev-parse', `${entry.commit}^`])
+    } catch {
+      parent = null
+    }
+    if (parent !== repo.baseSha) {
+      throw new Error(`integration refused: ${key} commit ${entry.commit} is not based on ${repo.baseSha}`)
+    }
+  }
+  const wtDir = createTaskWorktree(repo, stepKey)
+  const integrated = []
+  for (const entry of approvedList) {
+    gitAt(wtDir, ['merge', '--no-ff', '--no-edit', '-m', `integrate ${entry.key} ${entry.commit}`, entry.commit])
+    const head = gitAt(wtDir, ['rev-parse', 'HEAD'])
+    if (!gitSucceeds(wtDir, ['merge-base', '--is-ancestor', entry.commit, head])) {
+      throw new Error(`integration failed: ${entry.key} ${entry.commit} is not an ancestor of ${head}`)
+    }
+    const mergedBlob = blobAt(wtDir, head, `${entry.key}.txt`)
+    const reviewedBlob = blobAt(wtDir, entry.commit, `${entry.key}.txt`)
+    if (!mergedBlob || mergedBlob !== reviewedBlob) {
+      throw new Error(`integration failed: the merged tree for ${entry.key} does not carry the reviewed blob`)
+    }
+    integrated.push({ key: entry.key, commit: entry.commit, ancestor: true, treeBlob: mergedBlob, treeVerified: true })
+  }
+  const commit = gitAt(wtDir, ['rev-parse', 'HEAD'])
+  const tree = gitAt(wtDir, ['rev-parse', `${commit}^{tree}`])
+  const rejectedEvidence = rejectedList.map((entry) => {
+    if (!COMMIT_SHA.test(String(entry?.commit ?? ''))) throw new Error(`integration refused: rejected ${entry?.key} has no commit`)
+    if (gitSucceeds(wtDir, ['merge-base', '--is-ancestor', entry.commit, commit])) {
+      throw new Error(`integration failed: the rejected ${entry.key} ${entry.commit} is reachable from ${commit}`)
+    }
+    if (blobAt(wtDir, commit, `${entry.key}.txt`) !== null) {
+      throw new Error(`integration failed: the rejected ${entry.key} content is in the integrated tree`)
+    }
+    return { key: entry.key, commit: entry.commit, ancestor: false, present: false }
+  })
+  return {
+    scope: 'local-git-integration',
+    repository: REPOSITORY,
+    base: repo.baseSha,
+    commit,
+    tree,
+    merge: 'merge --no-ff, one merge commit per reviewed commit',
+    integrated,
+    rejected: rejectedEvidence,
+    remoteOperations: 0,
+    pushed: false,
+    authority: { merge: false, deploy: false },
+  }
+}
+
+/**
+ * Re-reads an integration commit straight out of the scratch repository, so a check proves the claim instead of restating
+ * the tool's own JSON: every reviewed commit must be an ancestor of the integration commit, its file in the merged tree
+ * must be exactly the reviewed blob, and no rejected commit (or its content) may be reachable from it.
+ */
+function auditIntegratedTree({ repo, evidence, approved, rejected }) {
+  const problems = []
+  const commit = String(evidence?.commit ?? '')
+  if (!COMMIT_SHA.test(commit)) return { ok: false, problems: ['no_verified_integration_commit'], verified: [], commit }
+  if (evidence.base !== repo.baseSha) problems.push(`base_mismatch:${evidence.base}`)
+  if (commit === repo.baseSha) problems.push('integration_commit_is_base')
+  if (!gitSucceeds(repo.dir, ['cat-file', '-e', `${commit}^{commit}`])) problems.push('integration_commit_missing')
+  const verified = []
+  for (const [key, reviewedCommit] of approved) {
+    const ancestor = gitSucceeds(repo.dir, ['merge-base', '--is-ancestor', reviewedCommit, commit])
+    const mergedBlob = blobAt(repo.dir, commit, `${key}.txt`)
+    const reviewedBlob = blobAt(repo.dir, reviewedCommit, `${key}.txt`)
+    if (!ancestor) problems.push(`reviewed_commit_not_ancestor:${key}`)
+    if (!mergedBlob || mergedBlob !== reviewedBlob) problems.push(`merged_tree_mismatch:${key}`)
+    const claimed = (evidence.integrated ?? []).find((one) => one?.key === key)
+    if (claimed?.commit !== reviewedCommit) problems.push(`evidence_commit_mismatch:${key}`)
+    verified.push({ key, commit: reviewedCommit, ancestor, tree: Boolean(mergedBlob) && mergedBlob === reviewedBlob })
+  }
+  const order = (evidence.integrated ?? []).map((one) => one?.key)
+  if (JSON.stringify(order) !== JSON.stringify(APPROVED_INTEGRATION_ORDER)) {
+    problems.push(`integrated_order:${order.join(',')}`)
+  }
+  for (const [key, rejectedCommit] of rejected) {
+    if (gitSucceeds(repo.dir, ['merge-base', '--is-ancestor', rejectedCommit, commit])) {
+      problems.push(`rejected_commit_merged:${key}`)
+    }
+    if (blobAt(repo.dir, commit, `${key}.txt`) !== null) problems.push(`rejected_content_merged:${key}`)
+  }
+  return { ok: problems.length === 0, problems, verified, commit }
+}
+
+/**
+ * The exact commit and base a step's terminal outcome binds, or a throw. It never falls back to the base commit: an
+ * outcome that names a commit it did not produce would tell the Board an effect happened that never did.
+ */
+function outcomeBindingFor({ stepKey, evidence, reviewed }) {
+  if (evidence?.commit && evidence?.base) {
+    return { commitSha: evidence.commit, baseSha: evidence.base, externalEffectCommitted: true }
+  }
+  // A review binds the commit it reviewed; any other step binds nothing but its own handoff, and never the base commit.
+  const subject = stepKey.startsWith('rev-') ? REVIEWED_SOURCE(stepKey) : stepKey
+  const handoff = reviewed.get(subject)
+  if (!handoff?.commit || !handoff?.base) {
+    throw new Error(`refusing to record ${stepKey}: no verified handoff exists for ${subject}`)
+  }
+  return { commitSha: handoff.commit, baseSha: handoff.base, externalEffectCommitted: false }
+}
+
+/**
+ * Measured from a pod's own Task ledger, never assumed: a persistent orchestrator execution is an execution that is
+ * registered as the parent of another Task, or that ran the `orchestrator` Blueprint. Counted per pod and summed by the
+ * caller, so a declarative arm's claim is a query result rather than a literal in this file.
+ */
+function measurePersistentOrchestratorExecutions(tasksDb) {
+  const blueprintExecutions = Number(tasksDb.prepare(
+    "SELECT COUNT(DISTINCT execution_id) AS n FROM task_ledger WHERE blueprint_id = 'orchestrator' AND execution_id IS NOT NULL",
+  ).get()?.n ?? 0)
+  const parentExecutions = Number(tasksDb.prepare(`SELECT COUNT(DISTINCT parent.execution_id) AS n FROM task_ledger parent
+    WHERE parent.execution_id IS NOT NULL
+      AND EXISTS (SELECT 1 FROM task_ledger child WHERE child.parent_session_id = parent.task_session_id)`).get()?.n ?? 0)
+  const parentReceipts = Number(tasksDb.prepare('SELECT COUNT(*) AS n FROM task_parent_receipts').get()?.n ?? 0)
+  return {
+    executions: Math.max(blueprintExecutions, parentExecutions),
+    blueprintExecutions,
+    parentExecutions,
+    parentReceipts,
+  }
 }
 
 function extractToolJson(entries, toolName) {
@@ -418,6 +623,13 @@ async function openBenchPod(dir, {
         { stopReason: 'toolUse' },
       )
     }
+    const integrateMatch = /GIT_INTEGRATE:([a-z0-9_-]+)/.exec(text)
+    if (!hasToolResult && integrateMatch) {
+      return fauxAssistantMessage(
+        fauxToolCall('git_integrate', { stepKey: integrateMatch[1] }),
+        { stopReason: 'toolUse' },
+      )
+    }
     const orchMatch = /ORCH_ACTION:([^\n]+)/.exec(text)
     if (!hasToolResult && orchMatch) {
       return fauxAssistantMessage(
@@ -443,6 +655,8 @@ async function openBenchPod(dir, {
 
   // Handler wired by Part A for the Orchestrator's tool execution inside Pi Durable.
   let orchestratorToolHandler = null
+  // Handler wired by either arm: it answers with the exact reviewed commits to integrate, or throws (fail closed).
+  let integrationHandler = null
 
   const registry = createRegistry()
   const extension = defineExtension({
@@ -501,6 +715,31 @@ async function openBenchPod(dir, {
         },
       }),
       defineTool({
+        name: 'git_integrate',
+        callers: ['model'],
+        replay: 'unsafe',
+        description: 'Merge exactly the reviewed commits in an isolated worktree and prove the merged tree',
+        parameters: {
+          type: 'object',
+          properties: { stepKey: { type: 'string' } },
+          required: ['stepKey'],
+          additionalProperties: false,
+        },
+        execute: async ({ stepKey }) => {
+          if (!repo) throw new Error('git repo not configured')
+          if (!integrationHandler) {
+            throw new Error('no reviewed handoffs are registered: refusing to integrate without a review')
+          }
+          enteredSteps.add(stepKey)
+          onStepEntered?.(stepKey)
+          const gate = stepGates.get(stepKey)
+          if (gate) await gate.promise
+          const { approved, rejected } = await integrationHandler(stepKey)
+          const evidence = integrateApprovedCommits({ repo, stepKey, approved, rejected })
+          return { output: [{ type: 'text', text: JSON.stringify(evidence) }] }
+        },
+      }),
+      defineTool({
         name: 'orchestrator_step',
         callers: ['model'],
         replay: 'unsafe',
@@ -546,6 +785,9 @@ async function openBenchPod(dir, {
     closed: false,
     setOrchestratorHandler(fn) {
       orchestratorToolHandler = fn
+    },
+    setIntegrationHandler(fn) {
+      integrationHandler = fn
     },
     sampleConcurrency() {
       const slotsHeld = Number(tasksDb.prepare('SELECT COUNT(*) AS cnt FROM task_ledger WHERE slot_held = 1').get()?.cnt ?? 0)
@@ -776,6 +1018,9 @@ async function runLegacyBaseline(catalog) {
         childInput = `GIT_COMMIT:${next.key}`
       } else if (next.type === 'review') {
         const handoff = completedSteps.get(next.sourceKey)
+        if (!handoff?.commit || !handoff?.base) {
+          throw new Error(`refusing to delegate ${next.key}: ${next.sourceKey} handed off no verified commit`)
+        }
         childInput = `Review ${next.sourceKey} at ${handoff.commit}`
         reviewSpec = {
           sourceTaskId: handoff.taskId,
@@ -784,7 +1029,7 @@ async function runLegacyBaseline(catalog) {
           handoff: REPOSITORY,
         }
       } else {
-        childInput = 'Integrate verified slices 1..5'
+        childInput = 'GIT_INTEGRATE:integrate'
       }
       const created = pod.localStore.create({
         owner: ADA,
@@ -834,6 +1079,27 @@ async function runLegacyBaseline(catalog) {
     }
     return { action, status: 'idle', spawned }
   })
+
+  /**
+   * The reviewed handoffs this arm may integrate: the sources of reviews that came back go/go_with_nits, each with the
+   * exact commit that review bound. A source whose handoff is missing throws, so the integrate step fails closed rather
+   * than naming a placeholder commit.
+   */
+  const reviewedHandoffs = () => {
+    const approved = []
+    const rejected = []
+    for (const [reviewKey, verdict] of reviewVerdicts) {
+      const key = REVIEWED_SOURCE(reviewKey)
+      const handoff = completedSteps.get(key)
+      if (!handoff?.commit || !handoff?.base) {
+        throw new Error(`refusing to integrate: review ${reviewKey} has no recorded handoff for ${key}`)
+      }
+      if (APPROVED_VERDICTS.has(verdict)) approved.push({ key, commit: handoff.commit, reviewedCommit: handoff.commit })
+      else rejected.push({ key, commit: handoff.commit })
+    }
+    return { approved: inIntegrationOrder(approved), rejected }
+  }
+  pod.setIntegrationHandler(async () => reviewedHandoffs())
 
   // Turn 1 of persistent Orchestrator
   currentOrchSubId = String(await pod.harness.commit(
@@ -1003,6 +1269,11 @@ async function runLegacyBaseline(catalog) {
     await childConv.waitForIdle(context)
     const entries = (await childConv.entries({ order: 'ascending' }, 50, undefined, context)).items
     const gitInfo = extractToolJson(entries, 'git_commit')
+    const integration = extractToolJson(entries, 'git_integrate')
+    if (stepKey === 'integrate' && !integration?.commit) {
+      throw new Error('refusing to finish the baseline integrate step: no verified local git integration was produced')
+    }
+    const stepEvidence = integration ?? gitInfo
     const verdict = verdictByKey.get(stepKey)
 
     pod.localStore.acceptFinish({
@@ -1010,7 +1281,7 @@ async function runLegacyBaseline(catalog) {
       executionId: claimed.execution_id,
       submissionId: childSubId,
       summary: `Finished ${stepKey}`,
-      ...(gitInfo ? { evidence: gitInfo } : {}),
+      ...(stepEvidence ? { evidence: stepEvidence } : {}),
       ...(verdict ? { verdict } : {}),
       key: `legacy-finish:${stepKey}`,
       now: ++now,
@@ -1024,7 +1295,7 @@ async function runLegacyBaseline(catalog) {
       key: `legacy-settle:${stepKey}`,
       now: ++now,
     })
-    if (gitInfo) completedSteps.set(stepKey, { taskId: claimed.id, ...gitInfo })
+    if (stepEvidence) completedSteps.set(stepKey, { taskId: claimed.id, ...stepEvidence })
     else completedSteps.set(stepKey, { taskId: claimed.id })
     if (verdict) reviewVerdicts.set(stepKey, verdict)
 
@@ -1039,14 +1310,34 @@ async function runLegacyBaseline(catalog) {
     pod.tasksDb.prepare("SELECT COUNT(*) AS n FROM task_ledger WHERE id<>? AND status='done'").get(orchCreated.id)?.n ?? 0,
   )
   const parentReceipts = Number(pod.tasksDb.prepare('SELECT COUNT(*) AS n FROM task_parent_receipts').get()?.n ?? 0)
+  const orchestratorExecutions = measurePersistentOrchestratorExecutions(pod.tasksDb)
+  const baselineHandoffs = reviewedHandoffs()
+  const baselineIntegration = completedSteps.get('integrate')
+  const baselineAudit = auditIntegratedTree({
+    repo,
+    evidence: baselineIntegration,
+    approved: new Map(baselineHandoffs.approved.map((one) => [one.key, one.commit])),
+    rejected: new Map(baselineHandoffs.rejected.map((one) => [one.key, one.commit])),
+  })
 
   check(scope, 'baseline runs 1 persistent parent Orchestrator execution, refuses a concurrent claim at 2/2 slots, serves a busy interactive turn, bounds active workers to 1/2 and completes all 13 steps',
     distinctParentExecs === 1 && doneChildren === 13 && stepCounter === 13 && orchFinished
     && legacySlotsAtProbe?.slotsHeld === MAX_RUNNING && legacySlotsAtProbe?.activeWorkers === 1
     && legacySecondClaimRefused && legacyCapacityReason === 'capacity' && legacyInteractiveServed
     && pod.counters.maxActiveWorkers === 1 && pod.counters.maxSlotsHeld === MAX_RUNNING
-    && wakeCount === doneChildren && pod.counters.orchestratorModelCalls === 2 * (1 + wakeCount) && parentReceipts > 0,
-    `orchExecs=${distinctParentExecs}, orchModelTurns=${pod.counters.orchestratorModelCalls}, wakes=${wakeCount}, slotsAtProbe=${legacySlotsAtProbe?.slotsHeld}/${MAX_RUNNING}, secondClaim=${legacySecondClaimRefused}, queuedReason=${legacyCapacityReason}, activeWorkers=${pod.counters.maxActiveWorkers}/${MAX_RUNNING}, interactiveMs=${legacyInteractiveMs}, steps=${doneChildren}`)
+    && wakeCount === doneChildren && pod.counters.orchestratorModelCalls === 2 * (1 + wakeCount) && parentReceipts > 0
+    && orchestratorExecutions.executions === distinctParentExecs && orchestratorExecutions.executions === 1,
+    `orchExecs=${distinctParentExecs}/${orchestratorExecutions.executions} (measured: blueprint=${orchestratorExecutions.blueprintExecutions}, parent-of-children=${orchestratorExecutions.parentExecutions}), orchModelTurns=${pod.counters.orchestratorModelCalls}, wakes=${wakeCount}, slotsAtProbe=${legacySlotsAtProbe?.slotsHeld}/${MAX_RUNNING}, secondClaim=${legacySecondClaimRefused}, queuedReason=${legacyCapacityReason}, activeWorkers=${pod.counters.maxActiveWorkers}/${MAX_RUNNING}, interactiveMs=${legacyInteractiveMs}, steps=${doneChildren}`)
+
+  // The integrate step's own Task is the only place the slices are put together, and it is a real local merge: the five
+  // commits its reviews approved must be its ancestors with their exact blobs, and the rejected impl-3 must not be in it.
+  check(scope, 'legacy integrate step performs a real local git merge of exactly the reviewed commits 1,2,3b,4,5 and never the rejected 3',
+    baselineAudit.ok
+    && baselineAudit.commit === baselineIntegration?.commit
+    && baselineHandoffs.approved.length === 5
+    && baselineHandoffs.rejected.length === 1
+    && baselineHandoffs.rejected[0].key === 'impl-3',
+    `commit=${String(baselineIntegration?.commit ?? 'none').slice(0, 10)}, base=${String(baselineIntegration?.base ?? 'none').slice(0, 10)}, merged=${baselineAudit.verified.map((one) => one.key).join(',')}, rejected=${baselineHandoffs.rejected.map((one) => one.key).join(',')}, problems=${baselineAudit.problems.join('|') || 'none'}`)
 
   await closeTracked(group)
   check(scope, 'baseline pod closed cleanly before replacement benchmark', alive(group).length === 0 && pod.closed, `alive=${alive(group).length}`)
@@ -1055,7 +1346,8 @@ async function runLegacyBaseline(catalog) {
     workflow: 'legacy-orchestrator',
     orchestratorModelTurns: pod.counters.orchestratorModelCalls,
     orchestratorWakes: wakeCount,
-    persistentOrchestratorExecutions: distinctParentExecs,
+    persistentOrchestratorExecutions: orchestratorExecutions.executions,
+    orchestratorExecutionsMeasured: orchestratorExecutions,
     handoffLatencyMs,
     totalSteps: doneChildren,
     workloadExecutions: stepCounter,
@@ -1071,6 +1363,15 @@ async function runLegacyBaseline(catalog) {
     duplicateEffects: null,
     lostOutcomes: null,
     wallMs,
+    wallIncludes: { leaseWaitMs: 0, browserAfterMs: 0, measuredWorkloadMs: wallMs },
+    integration: {
+      commit: baselineIntegration?.commit ?? null,
+      base: baselineIntegration?.base ?? null,
+      tree: baselineIntegration?.tree ?? null,
+      integrated: baselineAudit.verified,
+      rejected: baselineHandoffs.rejected,
+      auditProblems: baselineAudit.problems,
+    },
     observations: {
       slotsHeldAtConcurrentClaim: legacySlotsAtProbe?.slotsHeld ?? null,
       secondClaimRefused: legacySecondClaimRefused,
@@ -1206,7 +1507,7 @@ async function runDeclarativeReplacement(catalog) {
   const handoffs = new Map()
   const localSubmissions = new Map()
 
-  async function admitAndRunBoardStep({ stepKey, boardTaskId, localTaskId, executionId, profile, modelId, content, verdict, onFinish }) {
+  async function admitAndRunBoardStep({ stepKey, boardTaskId, localTaskId, executionId, profile, modelId, content, verdict, expectIntegration = false, onFinish }) {
     workloadExecutions += 1
     const boardActor = `pilot:user:ada+${profile}`
     const boardClaim = await client.call('ada', 'POST', `/tasks/${boardTaskId}/claim`, { lease: 300 }, { 'x-board-profile': profile })
@@ -1249,15 +1550,26 @@ async function runDeclarativeReplacement(catalog) {
 
     await conv.waitForIdle(context)
     const entries = (await conv.entries({ order: 'ascending' }, 50, undefined, context)).items
-    const gitInfo = extractToolJson(entries, 'git_commit')
-    if (gitInfo) handoffs.set(stepKey, gitInfo)
+    const gitCommitInfo = extractToolJson(entries, 'git_commit')
+    const integrationInfo = extractToolJson(entries, 'git_integrate')
+    if (expectIntegration && !integrationInfo?.commit) {
+      const toolText = (entries ?? []).flatMap((entry) => entry.model ?? [])
+        .filter((msg) => msg?.role === 'toolResult' && msg?.toolName === 'git_integrate')
+        .map((msg) => msg.content?.find((block) => block?.type === 'text')?.text ?? '')
+        .join(' | ')
+      throw new Error(`refusing to publish ${stepKey}: the step produced no verified local git integration (${toolText.slice(0, 300) || 'the integration tool never ran'})`)
+    }
+    const stepEvidence = integrationInfo ?? gitCommitInfo
+    if (stepEvidence) handoffs.set(stepKey, stepEvidence)
+    // The exact commit and base this outcome binds, or a throw: never a fallback to the base commit.
+    const binding = outcomeBindingFor({ stepKey, evidence: stepEvidence, reviewed: handoffs })
 
     adaPod.localStore.acceptFinish({
       taskId: localTaskId,
       executionId,
       submissionId,
       summary: `Verified completion of ${stepKey}`,
-      ...(gitInfo ? { evidence: gitInfo } : {}),
+      ...(stepEvidence ? { evidence: stepEvidence } : {}),
       ...(verdict !== undefined ? { verdict } : {}),
       key: `bench97-fin:${stepKey}:${executionId}`,
       now: ++now,
@@ -1279,9 +1591,9 @@ async function runDeclarativeReplacement(catalog) {
       executionId,
       submissionId,
       outcomeKind: 'finish',
-      commitSha: gitInfo?.commit ?? handoffs.get(`impl-${stepKey.replace(/^rev-/, '')}`)?.commit ?? repo.baseSha,
-      baseSha: gitInfo?.base ?? repo.baseSha,
-      externalEffectCommitted: Boolean(gitInfo),
+      commitSha: binding.commitSha,
+      baseSha: binding.baseSha,
+      externalEffectCommitted: binding.externalEffectCommitted,
       claimGeneration: 1,
       boardEpoch: claim.epoch,
       reconciler: boardActor,
@@ -1294,9 +1606,9 @@ async function runDeclarativeReplacement(catalog) {
       readLedgerOutcome: async () => ledgerOutcomeFromTask(adaPod.localStore.get(adaPod.scope, localTaskId), {
         executionId,
         submissionId,
-        commitSha: gitInfo?.commit ?? handoffs.get(`impl-${stepKey.replace(/^rev-/, '')}`)?.commit ?? repo.baseSha,
-        baseSha: gitInfo?.base ?? repo.baseSha,
-        externalEffectCommitted: Boolean(gitInfo),
+        commitSha: binding.commitSha,
+        baseSha: binding.baseSha,
+        externalEffectCommitted: binding.externalEffectCommitted,
         claimGeneration: 1,
         boardEpoch: claim.epoch,
       }),
@@ -1305,8 +1617,8 @@ async function runDeclarativeReplacement(catalog) {
       now: Date.now(),
     })
     if (pub.state !== 'published') throw new Error(`reconcileOutcome failed for ${stepKey}: ${pub.state}/${pub.reason}`)
-    if (onFinish) await onFinish({ gitInfo, op, pub })
-    return { gitInfo, op, pub }
+    if (onFinish) await onFinish({ evidence: stepEvidence, binding, op, pub })
+    return { stepKey, evidence: stepEvidence, binding, op, pub }
   }
 
   // 2. Claim 2/2 roots (`impl-1`, `impl-2`), hold both busy in Pi Durable, verify 3rd claim blocked (`capacity`),
@@ -1550,6 +1862,9 @@ async function runDeclarativeReplacement(catalog) {
       const idx = reviewKey.replace('rev-', '')
       const sourceKey = `impl-${idx}`
       const handoff = handoffs.get(sourceKey)
+      if (!handoff?.commit || !handoff?.base) {
+        throw new Error(`refusing to review ${reviewKey}: ${sourceKey} handed off no verified commit`)
+      }
       const binding = materializeReviewBinding({
         sourceKey,
         handoff,
@@ -1596,12 +1911,16 @@ async function runDeclarativeReplacement(catalog) {
     `boardState=${boardIntBeforeFix.state}, gate=${intStepBlocked?.gateState}, exc=${excId1}, scoped=${scopedExceptions}`)
 
   // 5. Corrective remediation (`impl-3b` -> `rev-3b`) + re-review dedupe refusal on old commit -> `integrate` releases!
+  const rejectedImpl3 = handoffs.get('impl-3')
+  if (!rejectedImpl3?.commit || !rejectedImpl3?.base) {
+    throw new Error('refusing to continue: impl-3 handed off no verified commit')
+  }
   const replayOldCommit3 = materializeReviewBinding({
     sourceKey: 'impl-3',
-    handoff: handoffs.get('impl-3'),
+    handoff: rejectedImpl3,
     expectedRepository: REPOSITORY,
     existingReviews: recordedReviews,
-    observedBranchTip: handoffs.get('impl-3').commit,
+    observedBranchTip: rejectedImpl3.commit,
   })
   check(scope, 'replaying review on old impl-3 commit fails closed (duplicate_review_replay)',
     !replayOldCommit3.ok && replayOldCommit3.code === 'duplicate_review_replay', replayOldCommit3.code)
@@ -1655,6 +1974,9 @@ async function runDeclarativeReplacement(catalog) {
     content: 'GIT_COMMIT:impl-3b',
   })
   const commit3b = handoffs.get('impl-3b')
+  if (!commit3b?.commit || !commit3b?.base) {
+    throw new Error('refusing to continue remediation: impl-3b handed off no verified commit')
+  }
   // Read the plan once straight after `settle('done')` wrote the terminal outcome, then once after the explicit
   // `reconcilePlanSteps` call: the edge is the ledger's own deterministic write, and the reconcile must find nothing
   // left to release. Both reads are recorded, so the claim is measured rather than assumed.
@@ -1698,7 +2020,7 @@ async function runDeclarativeReplacement(catalog) {
     'rev-3b': { status: 'done', verdict: 'go' },
   })
   check(scope, '3-step remediation plan advances via the ledger\'s own plan reconciliation (settle -> reconcilePlanSteps, 0 model turns) while the original integrate stays blocked_condition',
-    commit3b.commit !== handoffs.get('impl-3').commit
+    commit3b.commit !== rejectedImpl3.commit
     && rev3bStepAfterSettle?.gateState === 'released'
     && rev3bStepAfterImpl?.gateState === 'released'
     && recImpl.released.length === 0
@@ -1714,6 +2036,32 @@ async function runDeclarativeReplacement(catalog) {
     && adaPod.counters.orchestratorModelCalls === 0,
     `newCommit=${commit3b.commit.slice(0, 10)}, rev3bAtSettle=${rev3bStepAfterSettle?.gateState}, recImplReleased=${recImpl.released.length}, intRemAtSettle=${intRemStepAfterRevSettle?.gateState}, recRevReleased=${recRev.released.length}, origInt=${origIntStepAfterRem?.gateState}, authority=${JSON.stringify(remGateEval.authority)}`)
 
+  /**
+   * The reviewed handoffs the remediation arm may integrate: the exact commit each review bound, resolved back to the
+   * handoff that produced it (so the re-review of slice 3 binds `impl-3b`, not the rejected `impl-3`). A review whose
+   * commit has no handoff throws, so the integrate step fails closed rather than naming a placeholder commit.
+   */
+  const reviewedHandoffs = () => {
+    const byCommit = new Map([...handoffs.entries()]
+      .filter(([, one]) => one?.commit && one?.base)
+      .map(([key, one]) => [one.commit, { key, commit: one.commit }]))
+    const approved = []
+    const rejected = []
+    for (const review of recordedReviews) {
+      const handoff = byCommit.get(review.commit)
+      if (!handoff) {
+        throw new Error(`refusing to integrate: review ${review.reviewKey} bound ${review.commit}, which no handoff matches`)
+      }
+      if (APPROVED_VERDICTS.has(review.verdict)) {
+        approved.push({ key: handoff.key, commit: handoff.commit, reviewedCommit: review.commit })
+      } else {
+        rejected.push({ key: handoff.key, commit: review.commit })
+      }
+    }
+    return { approved: inIntegrationOrder(approved), rejected }
+  }
+  adaPod.setIntegrationHandler(async () => reviewedHandoffs())
+
   const intLocalClaim = adaPod.localStore.claim(++now)
   if (!intLocalClaim || intLocalClaim.id !== remStepIdByKey.get('integrate-remediated')) {
     throw new Error(`failed to claim integrate-remediated from remPlan: got ${intLocalClaim?.id}`)
@@ -1725,13 +2073,38 @@ async function runDeclarativeReplacement(catalog) {
     executionId: intLocalClaim.execution_id,
     profile: 'integrate',
     modelId: 'pilot-model',
-    content: remCompiled.steps['integrate-remediated'].assignment,
+    content: 'GIT_INTEGRATE:integrate-remediated',
+    expectIntegration: true,
   })
+
+  // The integrate step is a real local merge, and its Board outcome must name that exact integrated commit and base.
+  const intHandoffs = reviewedHandoffs()
+  const intIntegration = intRun.evidence
+  const intAudit = auditIntegratedTree({
+    repo,
+    evidence: intIntegration,
+    approved: new Map(intHandoffs.approved.map((one) => [one.key, one.commit])),
+    rejected: new Map(intHandoffs.rejected.map((one) => [one.key, one.commit])),
+  })
+  const intBoardTask = await client.readTask(intRemBoardId)
+  const intExpectedOutcome = publishedTextFor(intRun.op.operationId, intIntegration.commit, intIntegration.base)
+  check(scope, 'integrate-remediated merges exactly the reviewed commits 1,2,3b,4,5 locally (never the rejected 3) and the Board records that exact integrated commit and base',
+    intAudit.ok
+    && intIntegration.base === repo.baseSha
+    && intHandoffs.approved.length === 5
+    && intHandoffs.rejected.length === 1 && intHandoffs.rejected[0].key === 'impl-3'
+    && intBoardTask?.result === intExpectedOutcome
+    && intExpectedOutcome.includes(`commit=${intAudit.commit}`)
+    && intExpectedOutcome.includes(`base=${repo.baseSha}`),
+    `commit=${intIntegration.commit.slice(0, 10)}, base=${intIntegration.base.slice(0, 10)}, merged=${intAudit.verified.map((one) => one.key).join(',')}, rejected=${intHandoffs.rejected.map((one) => one.key).join(',')}, boardResultExact=${intBoardTask?.result === intExpectedOutcome}, boardState=${intBoardTask?.state}, problems=${intAudit.problems.join('|') || 'none'}`)
 
   // 6. Fault injection: Cold pod restart + Duplicate completion/reconcile replay + Stale claim loss (`epoch` advance).
   const inboxBeforeRestart = adaPod.localStore.openItemCounts(adaPod.scope)
+  const orchestratorExecsAdaBeforeRestart = measurePersistentOrchestratorExecutions(adaPod.tasksDb)
   await adaPod.close()
   const reopenedAdaPod = await openBenchPod(adaDir, { ownerName: 'ada', maxRunningTasks: MAX_RUNNING, repo, group })
+  // The restarted pod reads the same ledger: no persistent orchestrator execution may appear across the restart.
+  const orchestratorExecsAdaAfterRestart = measurePersistentOrchestratorExecutions(reopenedAdaPod.tasksDb)
   const reopenedOrigPlan = reopenedAdaPod.localStore.getPlan(adaPod.scope, filedPlan.planId)
   const reopenedRemPlan = reopenedAdaPod.localStore.getPlan(adaPod.scope, remFiled.planId)
   const reopenedIntTask = reopenedAdaPod.localStore.get(adaPod.scope, intLocalClaim.id)
@@ -1745,9 +2118,9 @@ async function runDeclarativeReplacement(catalog) {
     readLedgerOutcome: async () => ledgerOutcomeFromTask(reopenedAdaPod.localStore.get(adaPod.scope, intLocalClaim.id), {
       executionId: intLocalClaim.execution_id,
       submissionId: localSubmissions.get('integrate-remediated').submissionId,
-      commitSha: repo.baseSha,
-      baseSha: repo.baseSha,
-      externalEffectCommitted: false,
+      commitSha: intIntegration.commit,
+      baseSha: intIntegration.base,
+      externalEffectCommitted: true,
       claimGeneration: 1,
       boardEpoch: localSubmissions.get('integrate-remediated').claim.epoch,
     }),
@@ -1768,9 +2141,36 @@ async function runDeclarativeReplacement(catalog) {
     && client.counter.completes === completesBeforeReplay && intCompletedEvents.length === 1,
     `reopenedStatus=${reopenedIntTask?.status}, origIntGate=${reopenedOrigPlan?.steps?.find((s) => s.key === 'integrate')?.gateState}, questions=${inboxBeforeRestart.questions}, posted=${replayPub.posted}, events=${intCompletedEvents.length}`)
 
+  // A persistent orchestrator execution is measured from every pod's own ledger, before and after the cold restart, rather
+  // than asserted as a literal: none may exist, because every step is its own execution and the plan owns the edges.
+  const orchestratorExecsOtherPods = {
+    adaFault: measurePersistentOrchestratorExecutions(adaFaultPod.tasksDb),
+    grace: measurePersistentOrchestratorExecutions(gracePod.tasksDb),
+  }
+  const orchestratorExecutionsMeasured = {
+    adaBeforeRestart: orchestratorExecsAdaBeforeRestart,
+    adaAfterRestart: orchestratorExecsAdaAfterRestart,
+    adaFaultPod: orchestratorExecsOtherPods.adaFault,
+    gracePod: orchestratorExecsOtherPods.grace,
+  }
+  const persistentOrchestratorExecutions = Math.max(
+    orchestratorExecsAdaBeforeRestart.executions,
+    orchestratorExecsAdaAfterRestart.executions,
+  ) + orchestratorExecsOtherPods.adaFault.executions + orchestratorExecsOtherPods.grace.executions
+  check(scope, 'no persistent orchestrator execution exists in any pod ledger, measured before and after the cold restart',
+    persistentOrchestratorExecutions === 0
+    && orchestratorExecsAdaAfterRestart.executions === orchestratorExecsAdaBeforeRestart.executions
+    && orchestratorExecsAdaAfterRestart.parentReceipts === 0
+    && orchestratorExecsAdaAfterRestart.blueprintExecutions === 0
+    && orchestratorExecsOtherPods.adaFault.parentReceipts === 0
+    && orchestratorExecsOtherPods.grace.parentReceipts === 0,
+    `measuredTotal=${persistentOrchestratorExecutions}, adaBefore=${orchestratorExecsAdaBeforeRestart.executions}, adaAfter=${orchestratorExecsAdaAfterRestart.executions}, faultPod=${orchestratorExecsOtherPods.adaFault.executions}, gracePod=${orchestratorExecsOtherPods.grace.executions}, parentReceipts=${orchestratorExecsAdaAfterRestart.parentReceipts}/${orchestratorExecsOtherPods.adaFault.parentReceipts}/${orchestratorExecsOtherPods.grace.parentReceipts}`)
+
   // Wait for real 30s lease expiry on `faultTaskId`, let `grace` claim epoch 2, then verify `adaFaultPod` refuses stale write (`claim-lost`).
   const remainingLeaseMs = Math.max(0, Date.parse(faultClaim1.until) - Date.now()) + 1_200
+  const leaseWaitStart = performance.now()
   await sleep(remainingLeaseMs)
+  const leaseWaitMs = Math.max(1, Math.round(performance.now() - leaseWaitStart))
   const faultClaim2Res = await client.call('grace', 'POST', `/tasks/${faultTaskId}/claim`, { lease: 300 }, { 'x-board-profile': 'impl' })
   const faultClaim2 = faultClaim2Res.json?.claim
   resolveFaultHold()
@@ -1834,6 +2234,7 @@ async function runDeclarativeReplacement(catalog) {
     `epoch=${faultClaim2?.epoch}, reason=${staleRes.reason}, posted=${staleRes.posted}, localStatus=${faultSaved?.status}`)
 
   // 7. Owner (`ada`) vs Contributor (`grace`) Chromium inspection (no CLI).
+  const browserPhaseStart = performance.now()
   const adaViewer = await startCardViewer({
     url: board.url,
     token: tokens.ada,
@@ -1898,10 +2299,10 @@ async function runDeclarativeReplacement(catalog) {
     adaList.text.includes('Integrate remediated slice 3 with verified slices')
     && adaImpl1State === 'completed' && adaImpl1Bp === 'impl' && adaImpl1Agree === 'agree (impl)'
     && adaIntState === 'completed' && adaIntBp === 'integrate'
-    && adaIntOutcome.startsWith('pilot-finish commit=')
+    && adaIntOutcome === intExpectedOutcome
     && adaIntCard.anchors.includes(`/card/${intRemBoardId}/thread`)
     && adaIntThread.text.includes('Integrate remediated slice 3 with verified slices'),
-    `impl1=${adaImpl1State}/${adaImpl1Bp}, int=${adaIntState}/${adaIntBp}`)
+    `impl1=${adaImpl1State}/${adaImpl1Bp}, int=${adaIntState}/${adaIntBp}, outcomeExact=${adaIntOutcome === intExpectedOutcome}, commit=${String(intIntegration.commit).slice(0, 10)}, base=${String(intIntegration.base).slice(0, 10)}`)
 
   const graceIntCard = await visit(graceViewer, `/card/${intRemBoardId}`)
   const graceIntState = await field('state')
@@ -1928,6 +2329,13 @@ async function runDeclarativeReplacement(catalog) {
     `state=${graceIntState}, leaks=${graceLeaks.length}, anchors=${graceIntCard.anchors.join(',')}`)
 
   const wallMs = Math.max(1, Math.round(performance.now() - startMs))
+  // This wall clock deliberately includes two fixed costs, so it is a runtime bound and never a speed comparison.
+  const browserAfterMs = Math.max(1, Math.round(performance.now() - browserPhaseStart))
+  const wallIncludes = {
+    leaseWaitMs,
+    browserAfterMs,
+    measuredWorkloadMs: Math.max(0, wallMs - leaseWaitMs - browserAfterMs),
+  }
 
   // Verify the 10 non-blocked original steps + 3 remediation steps (13 executed steps) reached `completed` on the Board,
   // while the original `integrate` task on `filedPlan` remained unexecuted (`ready`) due to `rev-3` `no_go`.
@@ -1962,7 +2370,8 @@ async function runDeclarativeReplacement(catalog) {
   return {
     workflow: 'declarative-plan-101',
     orchestratorModelTurns: adaPod.counters.orchestratorModelCalls,
-    persistentOrchestratorExecutions: 0,
+    persistentOrchestratorExecutions,
+    orchestratorExecutionsMeasured,
     handoffLatencyMs,
     totalSteps: completedCount,
     planBatchSteps: compiled.batch.tasks.length,
@@ -1978,6 +2387,16 @@ async function runDeclarativeReplacement(catalog) {
     duplicateEffects,
     lostOutcomes,
     wallMs,
+    wallIncludes,
+    integration: {
+      commit: intIntegration.commit,
+      base: intIntegration.base,
+      tree: intIntegration.tree,
+      integrated: intAudit.verified,
+      rejected: intHandoffs.rejected,
+      boardResult: intBoardTask?.result ?? null,
+      auditProblems: intAudit.problems,
+    },
     observations: {
       boardStatesAfterImpls,
       finalBoardStates,
@@ -1999,31 +2418,59 @@ function fmtNotInjected(value, suffix = '') {
 
 function renderEvidenceSnapshot(report) {
   const { before, after } = report
+  const fmtIntegration = (one) => (one?.commit
+    ? `commit \`${one.commit}\` base \`${one.base}\` from ${one.integrated.map((each) => `${each.key}@${each.commit.slice(0, 10)}`).join(', ')}; rejected and never merged: ${one.rejected.map((each) => `${each.key}@${String(each.commit).slice(0, 10)}`).join(', ')}`
+    : 'n/a (no verified integration commit)')
+  const fmtWall = (one) => `total \`${one.wallMs} ms\` = measured workload \`${one.wallIncludes.measuredWorkloadMs} ms\` + claim-lease wait \`${one.wallIncludes.leaseWaitMs} ms\` + Chromium after-run \`${one.wallIncludes.browserAfterMs} ms\``
   const lines = [
-    '# Pilot snapshot: #97 before-vs-after benchmark on #101 path',
+    '# Pilot snapshot: #97 scripted-provider benchmark on the #101 path',
     '',
-    '**Read-only pilot snapshot.** Records the actual measured before-vs-after comparison from',
-    '`pilots/board/benchmark-97.mjs` running against loopback `@vercel/board` `0.75.0`,',
-    '`src/task-store.mjs` (`maxRunningTasks: 2`), `src/plan-declaration.mjs`, `src/authority.mjs`,',
-    'and Pi Durable `fauxProvider`. Isolated pilot evidence only: shared Board dispatch remains off',
+    '**Read-only pilot snapshot.** These numbers come from `pilots/board/benchmark-97.mjs` on loopback',
+    '`@vercel/board` `0.75.0`, `src/task-store.mjs` (`maxRunningTasks: 2`), `src/plan-declaration.mjs`,',
+    '`src/authority.mjs` and Pi Durable `fauxProvider`. Isolated pilot evidence only: shared Board dispatch stays off',
     'in production and no legacy code was deleted.',
     '',
-    '## Before vs After (Measured)',
+    '## What produced these numbers (read this before the table)',
     '',
-    `- Coordination-only orchestrator model turns: before \`${before.orchestratorModelTurns}\`, after \`${after.orchestratorModelTurns}\``,
-    `- Persistent orchestrator executions: before \`${before.persistentOrchestratorExecutions}\`, after \`${after.persistentOrchestratorExecutions}\``,
-    `- Handoff latency (ms): before \`${before.handoffLatencyMs}\`, after \`${after.handoffLatencyMs}\``,
+    '- **Scripted provider.** Every model turn comes from `fauxProvider` with a scripted responder. No real model ran, so',
+    '  no turn count, latency or token figure here says anything about model quality or speed.',
+    '- **Direct ledger driver.** The benchmark process is the only scheduler: it calls `openTaskStore` directly',
+    '  (`claim`, `beginAdmission`, `recordAdmission`, `acceptFinish`, `settle`, `reconcilePlanSteps`). No scheduler,',
+    '  dispatcher, relay or worker runtime is running, so an execution count is a ledger query result, not observed',
+    '  production behaviour.',
+    '- **Real local git integration, no external authority.** Both arms build real commits in scratch worktrees and the',
+    '  integrate step is a real `merge --no-ff` of exactly the reviewed commits 1, 2, 3b, 4 and 5, proved by ancestry and',
+    '  merged-blob comparison against the review that approved each one. The rejected 3 is never merged. Nothing is',
+    '  pushed, and no merge, deploy or approval authority is granted or claimed (`merge: false`, `deploy: false`).',
+    '- **The wall clock is a runtime bound, never a speed comparison.** The after-arm total deliberately contains a',
+    '  fixed ~30 s claim-lease expiry wait and the Chromium after-run; both are broken out below.',
+    '',
+    '## Before vs After (measured)',
+    '',
+    `- Coordination-only orchestrator model turns (scripted): before \`${before.orchestratorModelTurns}\` (initial submission + ${before.orchestratorWakes} wakes), after \`${after.orchestratorModelTurns}\``,
+    `- Persistent orchestrator executions (measured per pod ledger: parent-of-children or \`orchestrator\` Blueprint): before \`${before.persistentOrchestratorExecutions}\`, after \`${after.persistentOrchestratorExecutions}\``,
+    `- Handoff latency (ms, this process only): before \`${before.handoffLatencyMs}\`, after \`${after.handoffLatencyMs}\``,
     `- Max concurrent active worker executions (limit \`${MAX_RUNNING}\`): before \`${before.maxConcurrentRunning}\`, after \`${after.maxConcurrentRunning}\``,
     `- Interactive conversation turn served while 2/2 slots busy: before \`${before.interactiveTurnServedWhileBusy}\` (\`${fmtOpt(before.interactiveTurnMs, ' ms')}\`), after \`${after.interactiveTurnServedWhileBusy}\` (\`${fmtOpt(after.interactiveTurnMs, ' ms')}\`)`,
     `- Scoped outcome exceptions on negative verdict: before \`${fmtNotInjected(before.scopedExceptions)}\`, after \`${after.scopedExceptions}\``,
     `- Duplicate effects across replay and claim loss: before \`${fmtNotInjected(before.duplicateEffects)}\`, after \`${after.duplicateEffects}\``,
     `- Lost outcomes across outage and restart: before \`${fmtNotInjected(before.lostOutcomes)}\`, after \`${after.lostOutcomes}\``,
     `- Total workload executions completed: before \`${before.workloadExecutions}\`, after \`${after.workloadExecutions}\``,
+    `- Integrated commits (before): ${fmtIntegration(before.integration)}`,
+    `- Integrated commits (after): ${fmtIntegration(after.integration)}`,
+    `- Board integrate outcome (after, exact): \`${after.integration?.boardResult ?? 'n/a'}\``,
+    '',
+    '## Wall clock breakdown (a bound, not a speed comparison)',
+    '',
+    `- Before: ${fmtWall(before)}`,
+    `- After: ${fmtWall(after)}`,
     '',
     '## Non-claims',
     '',
     '- Isolated loopback pilot only; shared Board dispatch and chart changes remain unshipped.',
-    '- No merge or deploy authority was granted (`merge: false`, `deploy: false`).',
+    '- Scripted provider and direct ledger driver: this is not a scheduler measurement and not a speed comparison.',
+    '- No merge or deploy authority was granted (`merge: false`, `deploy: false`); the merges are local git objects in a',
+    '  scratch repository and nothing was pushed.',
     '- Candidate custom paths listed in `docs/board-migration.md` remain retained until their gates pass.',
     '',
   ]
@@ -2093,7 +2540,12 @@ const comparison = {
   lostOutcomes: { before: beforeMetrics.lostOutcomes, after: afterMetrics.lostOutcomes },
   totalSteps: { before: beforeMetrics.totalSteps, after: afterMetrics.totalSteps },
   workloadExecutions: { before: beforeMetrics.workloadExecutions, after: afterMetrics.workloadExecutions },
-  wallMs: { before: beforeMetrics.wallMs, after: afterMetrics.wallMs },
+  wallMs: {
+    before: beforeMetrics.wallMs,
+    after: afterMetrics.wallMs,
+    afterIncludes: { leaseWaitMs: afterMetrics.wallIncludes.leaseWaitMs, browserAfterMs: afterMetrics.wallIncludes.browserAfterMs },
+    speedComparison: false,
+  },
 }
 
 const reportPayload = {
@@ -2134,19 +2586,24 @@ if (asJson) {
   for (const r of results) {
     console.log(`${r.ok ? 'PASS' : 'FAIL'} [${r.scope}] ${r.name}${r.detail ? ` — ${r.detail}` : ''}`)
   }
-  console.log('\n=== #97 Before vs After Benchmark (Actual Measured Results) ===')
-  console.log('| Metric | Before (Legacy Orchestrator) | After (Declarative Plan on #101) |')
+  console.log('\n=== #97 scripted-provider benchmark on the #101 path (measured) ===')
+  console.log('Provider: Pi Durable fauxProvider (scripted turns). Driver: this process, calling the Task ledger directly.')
+  console.log('Git: real local commits and merge --no-ff integration in scratch repos. Nothing pushed; no merge/deploy authority.')
+  console.log('| Metric | Before (scripted legacy Orchestrator) | After (declarative plan on #101) |')
   console.log('| --- | --- | --- |')
-  console.log(`| Coordination-only model turns | ${beforeMetrics.orchestratorModelTurns} (initial submission + ${beforeMetrics.orchestratorWakes} wakes) | ${afterMetrics.orchestratorModelTurns} |`)
-  console.log(`| Persistent orchestrator executions | ${beforeMetrics.persistentOrchestratorExecutions} | ${afterMetrics.persistentOrchestratorExecutions} |`)
+  console.log(`| Coordination-only model turns (scripted) | ${beforeMetrics.orchestratorModelTurns} (initial submission + ${beforeMetrics.orchestratorWakes} wakes) | ${afterMetrics.orchestratorModelTurns} |`)
+  console.log(`| Persistent orchestrator executions (measured per pod ledger) | ${beforeMetrics.persistentOrchestratorExecutions} | ${afterMetrics.persistentOrchestratorExecutions} |`)
   console.log(`| Handoff latency (assignment -> 1st active child) | ${beforeMetrics.handoffLatencyMs} ms | ${afterMetrics.handoffLatencyMs} ms |`)
   console.log(`| Total workload executions completed | ${beforeMetrics.workloadExecutions} | ${afterMetrics.workloadExecutions} (11-step plan + 3-step remediation, orig integrate kept blocked) |`)
+  console.log(`| Integrated commits (merge --no-ff) | ${beforeMetrics.integration?.integrated?.length ?? 0} reviewed, commit ${String(beforeMetrics.integration?.commit ?? 'none').slice(0, 10)} | ${afterMetrics.integration?.integrated?.length ?? 0} reviewed, commit ${String(afterMetrics.integration?.commit ?? 'none').slice(0, 10)} (rejected impl-3 never merged) |`)
   console.log(`| Max concurrent active workers (cap=${MAX_RUNNING}) | ${beforeMetrics.maxConcurrentRunning}/${MAX_RUNNING} (${beforeMetrics.maxSlotsHeld} slots held incl. parent) | ${afterMetrics.maxConcurrentRunning}/${MAX_RUNNING} (${afterMetrics.maxSlotsHeld} slots held) |`)
   console.log(`| Interactive turn served while 2/2 busy | ${beforeMetrics.interactiveTurnServedWhileBusy} (${fmtOpt(beforeMetrics.interactiveTurnMs, ' ms')}) | ${afterMetrics.interactiveTurnServedWhileBusy} (${fmtOpt(afterMetrics.interactiveTurnMs, ' ms')}) |`)
   console.log(`| Scoped exceptions on no_go verdict | ${fmtNotInjected(beforeMetrics.scopedExceptions)} | ${afterMetrics.scopedExceptions} (deduplicated, merge=false/deploy=false) |`)
   console.log(`| Duplicate effects | ${fmtNotInjected(beforeMetrics.duplicateEffects)} | ${afterMetrics.duplicateEffects} |`)
   console.log(`| Lost outcomes | ${fmtNotInjected(beforeMetrics.lostOutcomes)} | ${afterMetrics.lostOutcomes} |`)
-  console.log(`| Total benchmark wall time | ${beforeMetrics.wallMs} ms | ${afterMetrics.wallMs} ms |`)
+  console.log('\nWall clock is a runtime bound, NOT a speed comparison: the after total includes a fixed claim-lease wait and the Chromium after-run.')
+  console.log(`- Before: ${beforeMetrics.wallMs} ms = workload ${beforeMetrics.wallIncludes.measuredWorkloadMs} ms + lease wait ${beforeMetrics.wallIncludes.leaseWaitMs} ms + Chromium after ${beforeMetrics.wallIncludes.browserAfterMs} ms`)
+  console.log(`- After: ${afterMetrics.wallMs} ms = workload ${afterMetrics.wallIncludes.measuredWorkloadMs} ms + lease wait ${afterMetrics.wallIncludes.leaseWaitMs} ms + Chromium after ${afterMetrics.wallIncludes.browserAfterMs} ms`)
   console.log('\nCandidate custom paths for later deletion (per docs/board-migration.md gates; none deleted here):')
   for (const entry of CANDIDATE_CUSTOM_PATHS) {
     console.log(`- ${entry.path} -> ${entry.replacement} (gate: ${entry.gate})`)
