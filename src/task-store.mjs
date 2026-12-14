@@ -439,6 +439,7 @@ function detailView(row, items, progress, now, receiptsById, plan) {
   const requested = pinnedSnapshot(row.blueprint_snapshot)?.catalogRevision ?? plan?.currentStepCatalogRevision;
   return {
     ...view,
+    ...(row.execution_id && { executionId: row.execution_id }),
     ...(view.hold && { permittedActions: [...PERMITTED_HOLD_ACTIONS] }),
     ...(view.blueprint && typeof requested === 'string' && SHA256.test(requested) && {
       blueprint: { ...view.blueprint, catalogRevision: requested },

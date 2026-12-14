@@ -5,6 +5,8 @@
 
 export const SECTION_PARAM = "section";
 export const CAPABILITIES_SECTION = "capabilities";
+export const ACTIVITY_SECTION = "activity";
+export const TASKS_SECTION = "tasks";
 export const BLUEPRINT_PARAM = "blueprint";
 export const REVISION_PARAM = "revision";
 
@@ -15,6 +17,14 @@ export type CapabilitiesTarget = {
   blueprint?: string;
   revision?: string;
 };
+
+export type SectionTarget = "activity" | "tasks" | "capabilities";
+
+export function sectionTarget(search: string): SectionTarget | undefined {
+  const value = new URLSearchParams(search).get(SECTION_PARAM);
+  if (value === ACTIVITY_SECTION || value === TASKS_SECTION || value === CAPABILITIES_SECTION) return value;
+  return undefined;
+}
 
 export function isBlueprintId(value: unknown): value is string {
   return typeof value === "string" && BLUEPRINT_ID.test(value);

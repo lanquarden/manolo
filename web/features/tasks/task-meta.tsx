@@ -67,6 +67,17 @@ export function TaskMeta({
           No Blueprint pinned — legacy or standalone Task (Blueprint metadata unavailable).
         </p>
       ) : null}
+      {revisions && task.executionId ? (
+        <p className="break-all font-mono text-xs text-muted-foreground" data-task-execution-id={task.executionId}>
+          {`Execution: ${task.executionId}`}
+        </p>
+      ) : revisions ? (
+        <p className="text-xs text-muted-foreground" data-execution-metadata="unavailable">
+          {task.status === "queued" || task.status === "cancelled"
+            ? "Execution: not yet admitted."
+            : "Execution metadata unavailable (legacy or unrecorded run)."}
+        </p>
+      ) : null}
     </div>
   );
 }

@@ -27,7 +27,8 @@ the relay.
 - While the agent runs, chat shows streamed text, a collapsed reasoning block,
   tool status and output, and model retry notices. Live snapshots are bounded,
   redacted, and not stored. Completed turns keep bounded tool details (including
-  edit patches and images) in expandable cards.
+  edit patches and images) in expandable cards; an expired or unavailable image
+  renders an explicit fallback instead of a broken image.
 - Reload to see the latest 30 web turns. Telegram, Discord and peer-agent
   conversations are in **Conversations**, not here.
   Finished replies render Markdown and [Mermaid diagrams](https://github.com/obsidianmd/pele).
@@ -93,7 +94,7 @@ If an agent has [Chromium enabled](worker-tools.md#shared-chromium), open
 
 ## Capabilities
 
-Open **Capabilities** for one list of Blueprints: the conversation Blueprint first, then the Task
+Open **Capabilities** (or `/?section=capabilities&blueprint=<id>`) for one list of Blueprints: the conversation Blueprint first, then the Task
 catalog `create_task` can pin. Open a row - with a pointer, or with Enter or Space on its summary - for
 everything that goes into that Blueprint: its profile and the model this worker resolved for it, the
 exact tool names, its instruction files, the Global context opt-in and any repository binding. Every

@@ -32,7 +32,7 @@ import { RefreshCwIcon } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { Button } from "@/components/ui/button";
-import { TaskDetailView } from "@/features/tasks/task-detail";
+import { TaskDetailView, type TaskReadFailure } from "@/features/tasks/task-detail";
 import { TaskRow } from "@/features/tasks/task-row";
 import { requestTaskList } from "@/features/tasks/task-list";
 import {
@@ -62,7 +62,7 @@ import { useReviewDrafts, type ReviewAttemptToken } from "@/features/review/draf
 import { DEGRADED_TASKS_POLL_MS, type WorkspaceEventFeed } from "@/features/workspace/events";
 import { documentVisible, useDocumentVisible } from "@/features/workspace/visibility";
 import { isSignInExpired, SIGN_IN_EXPIRED, workspaceRequest } from "@/lib/workspace-api";
-import { failure, requestStatus } from "@/features/tasks/failure";
+import { failure, requestCode, requestStatus } from "@/features/tasks/failure";
 import { cn } from "@/lib/utils";
 
 const TASKS_PATH = "/api/tasks";
@@ -150,6 +150,8 @@ export function TasksPanel({
   const [historyPage, setHistoryPage] = useState<{ query: string; generation: number; cursor?: string } | undefined>(undefined);
   const [blueprints, setBlueprints] = useState<string[]>([]);
   const [listError, setListError] = useState("");
+  const [listErrorKind, setListErrorKind] = useState<"" | "forbidden" | "unavailable" | "error">("");
+  const [listErrorCode, setListErrorCode] = useState<string | undefined>(undefined);
   // The append in flight, if any. What the Load more control shows is derived from this record *and* the transition on
   // screen, so a query change stops offering the previous append's progress without waiting for it to answer.
   const [appendRequest, setAppendRequest] = useState<AppendRequest | undefined>(undefined);
@@ -188,6 +190,7 @@ export function TasksPanel({
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
   const [detailStatus, setDetailStatus] = useState("");
   const [detailReadError, setDetailReadError] = useState("");
+  const [detailReadFailure, setDetailReadFailure] = useState<TaskReadFailure | undefined>(undefined);
   // The last shell request this pane answered. A request is answered once: the count is what tells a new one from the prop
   // being handed over again on the shell's next render.
   const answeredRequest = useRef(taskRequest?.nav ?? 0);
@@ -306,11 +309,19 @@ export function TasksPanel({
   // It answers whether the detail this pane shows **is** what was read. A payload this build cannot parse is a failed read,
   // not an applied one: reporting it as applied is how a tab tells the coordinator it holds a detail it never rendered, and
   // then never asks again.
+  const clearPagedHistory = useCallback(() => {
+    paged.current = false;
+    cursorRef.current = undefined;
+    pagesQuery.current = undefined;
+    setHistoryPage(undefined);
+  }, []);
+
   const applyDetail = useCallback(
     (id: string, outcome: { payload: unknown } | { error: unknown }): TaskDetail | undefined => {
       if (selectedIdRef.current !== id) return undefined;
       if ("error" in outcome) {
         const status = requestStatus(outcome.error);
+        const code = requestCode(outcome.error);
         // A Task this read can no longer show at all: the ledger does not hold it for this owner (404 - it never existed, or it
         // is gone), or this session may not read it (401/403, including an ended sign-in). The detail read is the only
         // authority on that, so the summary it last showed and the transcript that belongs to it go with it: what stays is the
@@ -321,12 +332,30 @@ export function TasksPanel({
           setDetail(undefined);
           setTranscript([]);
         }
-        setDetailReadError(
-          status === 404
-            ? "This task is no longer available."
-            : isSignInExpired(outcome.error)
+        if (status === 403 && code === "membership_revoked") {
+          setActive(undefined);
+          setHistory(undefined);
+          clearPagedHistory();
+          setListError(failure(outcome.error));
+          setListErrorKind("forbidden");
+          setListErrorCode(code);
+        }
+        const message = status === 404
+          ? "This task is no longer available."
+          : isSignInExpired(outcome.error)
+            ? failure(outcome.error)
+            : status === 403
               ? failure(outcome.error)
-              : `${failure(outcome.error)} Use “Refresh” to try again.`
+              : `${failure(outcome.error)} Use “Refresh” to try again.`;
+        setDetailReadError(message);
+        setDetailReadFailure(
+          status === 403
+            ? { kind: "forbidden", code, message }
+            : status === 404
+              ? { kind: "not_found", message }
+              : status === 502 || status === 503
+                ? { kind: "unavailable", message }
+                : { kind: "error", message }
         );
         return undefined;
       }
@@ -336,13 +365,16 @@ export function TasksPanel({
         setDetail(parsed.task);
         setTranscript(parsed.transcript);
         setDetailReadError("");
+        setDetailReadFailure(undefined);
         return parsed.task;
       } catch (error) {
-        setDetailReadError(`${failure(error)} Use “Refresh” to try again.`);
+        const message = `${failure(error)} Use “Refresh” to try again.`;
+        setDetailReadError(message);
+        setDetailReadFailure({ kind: "error", message });
         return undefined;
       }
     },
-    []
+    [clearPagedHistory]
   );
 
   const loadDetail = useCallback(
@@ -413,28 +445,31 @@ export function TasksPanel({
     (outcome: ListOutcome, mode: ListMode, attempt?: ReviewAttemptToken): boolean | Promise<boolean> => {
       if ("error" in outcome) {
         const status = requestStatus(outcome.error);
+        const code = requestCode(outcome.error);
         const unavailable = status === 404 || status === 405 || status === 501;
         // An ended sign-in leaves nothing to list: the stale rows must go, because a ledger that looks live while the
         // session is over is the shape of the bug this prompt exists to end.
         const denied = status === 401 || status === 403 || isSignInExpired(outcome.error);
+        const workerOutage = status === 502 || status === 503;
         const message = unavailable
           ? "Tasks are not available on this relay."
           : denied
             ? failure(outcome.error)
             : `${failure(outcome.error)} Use “Refresh” to try again.`;
         setListError(message);
+        setListErrorKind(status === 403 ? "forbidden" : workerOutage ? "unavailable" : "error");
+        setListErrorCode(status === 403 ? code : undefined);
         if (unavailable || denied) {
           setActive(undefined);
           setHistory(undefined);
-          paged.current = false;
-          cursorRef.current = undefined;
-          pagesQuery.current = undefined;
-          setHistoryPage(undefined);
+          clearPagedHistory();
           // The detail has nothing left to read either. The pane stays open with the reason, as the legacy workspace does.
           if (selectedIdRef.current) {
+            detailGone.current = selectedIdRef.current;
             setDetail(undefined);
             setTranscript([]);
             setDetailStatus(message);
+            if (status === 403) setDetailReadFailure({ kind: "forbidden", code, message });
           }
         }
         return false;
@@ -462,13 +497,15 @@ export function TasksPanel({
       setHistoryBlueprint((current) => (current && !list.blueprints.includes(current) ? "" : current));
       setActivityBlueprint((current) => (current && !list.blueprints.includes(current) ? "" : current));
       setListError("");
+      setListErrorKind("");
+      setListErrorCode(undefined);
       const selected = selectedIdRef.current;
       // The selected detail is part of this read. Returning its promise keeps the answer honest: `true` means the list *and*
       // the detail this pane shows are the state the batch named.
       if (!selected) return true;
       return loadDetail(selected, undefined, attempt);
     },
-    [loadDetail]
+    [clearPagedHistory, loadDetail]
   );
 
   // The History query is the only one the server sees, and it does not change with the visible scope: Active narrows the
@@ -740,6 +777,7 @@ export function TasksPanel({
     setTranscript([]);
     setDetailStatus("");
     setDetailReadError("");
+    setDetailReadFailure(undefined);
     // The detail this is about to draw is a new one: the notice another Task's attempt left is not read on it, and a notice
     // this Task was left with belongs to the reading it was made in.
     setCancelNotices((current) => {
@@ -767,6 +805,8 @@ export function TasksPanel({
     setDetail(undefined);
     setTranscript([]);
     setDetailStatus("");
+    setDetailReadError("");
+    setDetailReadFailure(undefined);
   }, []);
 
   const backToList = useCallback(() => closeDetail(true), [closeDetail]);
@@ -1282,8 +1322,26 @@ export function TasksPanel({
           </>
         ) : null}
       </div>
+      {!ended && listErrorKind === "forbidden" && listError ? (
+        <div
+          className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-foreground"
+          data-forbidden-code={listErrorCode}
+          data-tasks-forbidden="true"
+          role="alert"
+        >
+          {listError}
+        </div>
+      ) : !ended && listErrorKind === "unavailable" && listError ? (
+        <div
+          className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-foreground"
+          data-worker-unavailable="true"
+          role="alert"
+        >
+          {`Worker unavailable — ${listError}`}
+        </div>
+      ) : null}
       <p className="min-h-4 text-xs text-muted-foreground" role="status">
-        {statusText}
+        {!ended && (listErrorKind === "forbidden" || listErrorKind === "unavailable") ? "" : statusText}
       </p>
       <div
         className={cn(
@@ -1432,6 +1490,7 @@ export function TasksPanel({
                 return Promise.resolve(loadTasks({ attempt }));
               }}
               outsideResults={resultsLoaded && !selectedInResults}
+              readFailure={ended ? undefined : detailReadFailure}
               releasingHold={releasingHold}
               // A notice belongs to the Task that produced it: this Task's own cancellation or hold-release attempt, then
               // this detail's own read and form notices.
