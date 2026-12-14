@@ -20,8 +20,11 @@ import {
   MIN_INBOX_CHOICES,
   computeOfferRevision,
   inboxDecisionDigest,
+  inboxDecisionUrl,
+  inboxTransportHint,
   validateInboxChoices,
 } from '../src/inbox-decision.mjs';
+import { isTransportPrincipal } from '../src/principal.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
 import { WORKER_WORKSPACE_TOPICS } from '../src/worker-workspace-topics.mjs';
 import { createRevisionFeed, openRevisions } from '../src/workspace-revisions.mjs';
@@ -1777,4 +1780,116 @@ test('excluded Task owner does not receive Inbox item title leaks via notices, p
     viewer: 'owner', activeOwners: ['owner', 'coowner'],
   });
   assert.deepEqual(claimed, []);
+});
+
+// A messaging surface has no page and no buttons: what it carries is text, and a reply there is discussion. So the one
+// thing a transport notice must add is where the decision actually happens, and the sentence that says so - no offer, no
+// choices, no revision, and no approval. The link names the card the Inbox itself mints (`?inbox=task:<itemId>`); it is a
+// pointer, and every read and the response behind it still apply the audience on the authenticated page.
+test('a messaging notice points at the offer\'s exact Web Inbox card and says a reply in chat is not a decision', t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const store = openTaskStore(db, { publicUrl: 'https://manolo.example' });
+  const owner = 'telegram:123456';
+  const scope = 'telegram:canary:123456:main';
+  const task = store.create({
+    owner, agent: 'canary', scope, originTurnId: 'turn-transport',
+    title: 'Deploy cutover', input: 'Pick a strategy', key: 'transport-1', now: T0,
+  });
+  const claimed = store.claim(T0);
+  assert.equal(claimed.id, task.id);
+  store.recordAdmission({ taskId: task.id, executionId: claimed.execution_id, submissionId: 'sub-transport-1', now: T0 });
+  const parked = store.park({
+    taskId: task.id, executionId: claimed.execution_id, submissionId: 'sub-transport-1',
+    kind: 'question', title: 'Which cutover?', body: 'SECRET_BODY_PROSE', choices: TWO_CHOICES,
+    audience: [owner], key: 'park-transport-1', now: T0 + 1,
+  });
+
+  const forTransport = store.pendingNotices(scope, { viewer: owner, activeOwners: [owner] });
+  const notice = forTransport.find(entry => entry.kind === 'inbox');
+  assert.ok(notice, 'the offer is a notice this conversation carries');
+  assert.ok(notice.text.includes(`https://manolo.example/?inbox=task:${parked.itemId}`),
+    'the notice names the exact card, by the key the Inbox mints for the item');
+  assert.ok(notice.text.includes('a reply here is not a decision'));
+  // The pointer carries the offer's identity and nothing of the offer.
+  for (const secret of ['SECRET_BODY_PROSE', 'use_blue', 'Deploy blue/green cutover', parked.offerRevision, 'OPTIONS']) {
+    assert.equal(notice.text.includes(secret), false, `${secret} is not in a transport notice`);
+  }
+  // The same sentence reaches the model path a messaging turn is admitted with.
+  const claimedNotice = store.claimNotices(scope, {
+    turn: 'turn-transport-admission', beforeAdmission: true, now: T0 + 2, viewer: owner, activeOwners: [owner],
+  }).find(entry => entry.kind === 'inbox');
+  assert.ok(claimedNotice.text.includes(`https://manolo.example/?inbox=task:${parked.itemId}`));
+
+  // Reading the notice decides nothing: the offer is still open and still waits.
+  assert.equal(store.inboxItem(parked.itemId).status, 'open');
+  assert.deepEqual(store.openItems(scope, { viewer: owner }).map(item => item.id), [parked.itemId]);
+
+  // A browser owner's notice is unchanged: the Inbox is one press away and the notice wire is clipped at 500 characters.
+  const webScope = 'web:owner:canary:main';
+  const webTask = store.create({
+    owner: 'owner', agent: 'canary', scope: webScope, originTurnId: 'turn-web',
+    title: 'Deploy cutover', input: 'Pick a strategy', key: 'transport-web-1', now: T0 + 10,
+  });
+  const webClaimed = store.claim(T0 + 10);
+  assert.equal(webClaimed.id, webTask.id);
+  store.recordAdmission({ taskId: webTask.id, executionId: webClaimed.execution_id, submissionId: 'sub-transport-web', now: T0 + 10 });
+  const webParked = store.park({
+    taskId: webTask.id, executionId: webClaimed.execution_id, submissionId: 'sub-transport-web',
+    kind: 'question', title: 'Which cutover?', body: 'Owner prose', choices: TWO_CHOICES,
+    audience: ['owner'], key: 'park-transport-web', now: T0 + 11,
+  });
+  const webNotice = store.pendingNotices(webScope, { viewer: 'owner', activeOwners: ['owner'] })
+    .find(entry => entry.kind === 'inbox');
+  assert.equal(webNotice.text, 'Task “Deploy cutover” is waiting for input: Which cutover?');
+  assert.equal(webNotice.text.includes('?inbox='), false);
+  assert.equal(store.notices(webScope, { viewer: 'owner', activeOwners: ['owner'] })
+    .some(entry => entry.text.includes(webParked.itemId)), false);
+});
+
+// A pod without a public URL keeps the notice it always wrote rather than pointing a reader at a half-built address, and
+// a link builder is only ever an origin: anything else produces no link at all.
+test('the Web Inbox pointer needs a configured origin and a real item id', t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const store = openTaskStore(db);
+  const owner = 'telegram:123456';
+  const scope = 'telegram:canary:123456:none';
+  const task = store.create({
+    owner, agent: 'canary', scope, originTurnId: 'turn-transport-none',
+    title: 'No public URL', input: 'Pick', key: 'transport-none-1', now: T0,
+  });
+  const claimed = store.claim(T0);
+  store.recordAdmission({ taskId: task.id, executionId: claimed.execution_id, submissionId: 'sub-none-1', now: T0 });
+  store.park({
+    taskId: task.id, executionId: claimed.execution_id, submissionId: 'sub-none-1',
+    kind: 'report', title: 'Review this', body: 'Prose', choices: TWO_CHOICES,
+    audience: [owner], key: 'park-none-1', now: T0 + 1,
+  });
+  const notice = store.pendingNotices(scope, { viewer: owner, activeOwners: [owner] }).find(entry => entry.kind === 'inbox');
+  assert.equal(notice.text, 'Task “No public URL” submitted a report for review: Review this');
+  assert.equal(notice.text.includes('?inbox='), false);
+
+  const itemId = 'a'.repeat(32);
+  assert.equal(inboxDecisionUrl('https://manolo.example', itemId), `https://manolo.example/?inbox=task:${itemId}`);
+  assert.equal(inboxDecisionUrl('https://manolo.example/', itemId), `https://manolo.example/?inbox=task:${itemId}`);
+  for (const origin of [undefined, '', 'manolo.example', 'https://user:pw@manolo.example', 'https://manolo.example/app',
+    'https://manolo.example?x=1', 'https://manolo.example#top', 'file:///etc/passwd', 'javascript:alert(1)']) {
+    assert.equal(inboxDecisionUrl(origin, itemId), undefined, `${String(origin)} is not an origin`);
+    assert.equal(inboxTransportHint(origin, itemId), '');
+  }
+  for (const bad of [undefined, '', 'short', 'A'.repeat(32), `${'a'.repeat(32)}0`, `../${'a'.repeat(32)}`]) {
+    assert.equal(inboxDecisionUrl('https://manolo.example', bad), undefined, `${String(bad)} is not an item id`);
+  }
+  const badOriginDb = new DatabaseSync(':memory:');
+  t.after(() => badOriginDb.close());
+  assert.throws(() => openTaskStore(badOriginDb, { publicUrl: 'https://user:pw@manolo.example' }),
+    /publicUrl must be an HTTP\(S\) origin/);
+
+  // The principal test the notice read uses: a transport reads text, a browser owner and a device do not.
+  assert.equal(isTransportPrincipal('telegram:123456'), true);
+  assert.equal(isTransportPrincipal('discord:123456789012345678'), true);
+  assert.equal(isTransportPrincipal('owner'), false);
+  assert.equal(isTransportPrincipal('device:laptop'), false);
+  assert.equal(isTransportPrincipal(undefined), false);
 });

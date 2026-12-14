@@ -2059,7 +2059,9 @@ async function main() {
     // One feed for the whole process: it carries the epoch a restart changes, and every store that commits a visible change
     // publishes into it after its own transaction commits (`src/workspace-revisions.mjs`).
     feed = createRevisionFeed({ epoch: mintEpoch(), topics: WORKER_WORKSPACE_TOPICS });
-    ledger = openTaskStore(new DatabaseSync(join(cfg.dataDir, 'harness.sqlite')), { feed, ...cfg.taskSlots });
+    ledger = openTaskStore(new DatabaseSync(join(cfg.dataDir, 'harness.sqlite')), {
+      feed, publicUrl: cfg.publicUrl, ...cfg.taskSlots,
+    });
     // Retention, once per start: a capture nothing attached is dropped after a day, an attached one after the review
     // window, and every asset of a Task row that is gone. The same statement runs on every capture and, at most once an
     // hour, on a picture read, so a crash between them cannot leave the volume growing and an idle pod still shrinks. A

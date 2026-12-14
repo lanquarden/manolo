@@ -116,7 +116,7 @@ function setTheme(value: string) {
 
 export function WorkspaceShell() {
   const [view, setView] = useState<View>("chat");
-  // The card a link named (`/?inbox=task:<taskId>`). It is shell state because the tab the owner is on is: the link opens
+  // The card a link named (`/?inbox=task:<itemId>`). It is shell state because the tab the owner is on is: the link opens
   // the Inbox, and the panel only has to say whether it holds that row. What is tracked is exactly what the address bar
   // says, including *nothing*: a URL without a link clears the target, so going back to `/` cannot leave the tab naming a row
   // no address names. `nav` is what makes a repeat link a new request - a sender that asks for the same key again pressed

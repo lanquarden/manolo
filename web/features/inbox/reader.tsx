@@ -71,7 +71,7 @@ export function InboxReader({
   // The reading pane for one row. Drawn only for the selected item, which is what keeps a body read tied to one item.
   renderItem: (card: InboxCard) => ReactNode;
   empty?: ReactNode;
-  // The card a deep link named (`/?inbox=task:<taskId>`). It is opened and highlighted when it is here, and named honestly as
+  // The card a deep link named (`/?inbox=task:<itemId>`). It is opened and highlighted when it is here, and named honestly as
   // missing when it is not; the URL is only ever a key, never a card, so nothing is invented from it.
   target?: string;
   // Whether the Inbox has been read. A link is answered once a read can speak: before that, "not here" would be a guess.

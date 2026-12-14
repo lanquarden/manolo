@@ -126,6 +126,28 @@ Admitted replies survive relay restart. Gateway resumption is best effort;
 messages the relay never received aren't backfilled. Discord's short nonce
 window reduces duplicates but does not guarantee exactly-once delivery.
 
+## Inbox decisions over chat
+
+A Task's Inbox question or report can reach one of these conversations as a
+notice. A messaging surface carries text and nothing else, so the notice names
+the exact Web Inbox card - `<publicUrl>/?inbox=task:<itemId>`, the key the Inbox
+itself mints for that row - and says that a reply in chat is not a decision. No
+transport ships approval buttons: a button would have to resolve through the
+same authenticated offer and durable receipt as the page, and until one does,
+the link is the whole fallback.
+
+The link carries the offer's identity, never its body, choices, revision or
+receipt, and opening it grants nothing. The page still asks for an owner session
+and applies `offerAudience`, current membership and non-self-approval on every
+read and on the response itself; the response is the exact-action `inbox.respond`
+decision described in [Tasks](tasks/README.md). A chat reply stays an ordinary
+turn, and the continuity line that precedes it says `context only, not
+approval`.
+
+Set Helm `publicUrl` (`MANOLO_PUBLIC_URL` on the worker) for the pointer to
+appear. Unset, the notice is the sentence it always was, so a pod without a
+public address points nowhere rather than at a half-built one.
+
 ## Cross-surface continuity
 
 DM notifications can carry bounded work correlation metadata so replies on

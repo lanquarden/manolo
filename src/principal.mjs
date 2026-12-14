@@ -47,3 +47,12 @@ export function transportPrincipal(transport, userId) {
 export function deviceSubject(owner) {
   return typeof owner === 'string' ? DEVICE.exec(owner)?.[1] : undefined;
 }
+
+/**
+ * Whether this principal reads and writes through a messaging transport. A transport carries text and nothing else - no
+ * page, no card, no button - so a surface that has to name somewhere else to act says so in words (an Inbox notice
+ * points at the Web Inbox and states that a reply is not a decision). A browser owner and a paired device are not
+ * transports: neither needs the pointer, and neither may be told that a message it sends is an approval.
+ */
+export const isTransportPrincipal = value => typeof value === 'string' &&
+  TRANSPORTS.some(transport => value.startsWith(`${transport}:`));
