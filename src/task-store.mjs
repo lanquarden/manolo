@@ -4716,6 +4716,19 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
 
         const existing = planByIdempotency.get(scope, validated.idempotencyKey);
         if (existing) {
+          // The receipt belongs to the parent that filed it, so the lineage gate is asked *before* the payload comparison: a
+          // mismatched parent must not learn the plan id or the expected digest of a plan it did not file, and a changed
+          // payload is no way to ask. Exactly one parent session has to be recorded - an empty lineage (a plan whose steps
+          // were removed) is a refusal for every caller rather than a match for none.
+          const recordedParents = planParentSessions.all(existing.plan_id).map(entry => entry.session ?? null);
+          if (recordedParents.length !== 1 || recordedParents[0] !== (parentSession ?? null)) {
+            throw Object.assign(
+              bad(409, `Plan idempotency key "${validated.idempotencyKey}" already exists for a different parent`),
+              { code: 'idempotency_parent_mismatch', idempotencyKey: validated.idempotencyKey },
+            );
+          }
+          // The parent is the one that filed it, so a changed payload is answered with the difference it asked about - the
+          // plan id and both digests - exactly as a first filing's mismatch would be.
           if (existing.declaration_hash !== declarationHash) {
             throw Object.assign(
               bad(409, `Plan idempotency key "${validated.idempotencyKey}" already exists with a different payload`),
@@ -4726,16 +4739,6 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
                 expectedDigest: existing.declaration_hash,
                 observedDigest: declarationHash,
               },
-            );
-          }
-          // The receipt belongs to the parent that filed it. A replay from another parent - another Conversation, or no
-          // parent at all - is refused instead of being handed a plan it did not file; the refusal names the key the caller
-          // already supplied and never the existing plan.
-          if (!planParentSessions.all(existing.plan_id)
-            .every(entry => (entry.session ?? null) === (parentSession ?? null))) {
-            throw Object.assign(
-              bad(409, `Plan idempotency key "${validated.idempotencyKey}" already exists for a different parent`),
-              { code: 'idempotency_parent_mismatch', idempotencyKey: validated.idempotencyKey },
             );
           }
           const replayed = readPlanView(scope, existing.plan_id);

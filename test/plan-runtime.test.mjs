@@ -299,8 +299,40 @@ test('a plan is root-only: a Task parent execution or Task session is refused be
   for (const override of [{ parentSessionId: '777' }, {}, { parentSessionId: undefined }]) {
     assert.throws(() => store.filePlan(scope, plan, planOptions(catalog, override)), otherParent);
   }
+  // A changed payload is not a way around the lineage gate: the parent is asked first, so the refusal still carries no plan
+  // id and no digest of the plan this parent did not file.
+  const mutated = make97Plan(catalog, { idempotencyKey: 'plan-root-only-1' });
+  mutated.tasks[0].assignment = 'Mutated slice 1 assignment';
+  for (const override of [{ parentSessionId: '777' }, {}]) {
+    assert.throws(() => store.filePlan(scope, mutated, planOptions(catalog, override)), (err) => {
+      assert.equal(err.statusCode, 409);
+      assert.equal(err.code, 'idempotency_parent_mismatch');
+      assert.equal(err.planId, undefined);
+      assert.equal(err.expectedDigest, undefined);
+      assert.equal(err.observedDigest, undefined);
+      assert.ok(!JSON.stringify({ ...err, message: err.message }).includes(filed.planId), 'the refusal never names the plan');
+      return true;
+    });
+  }
+  // The parent that did file it keeps the answer a payload mismatch always gave: the plan id and both digests.
+  assert.throws(() => store.filePlan(scope, mutated, planOptions(catalog, { parentSessionId: conversation })), (err) => {
+    assert.equal(err.code, 'idempotency_payload_mismatch');
+    assert.equal(err.planId, filed.planId);
+    assert.equal(err.expectedDigest.length, 64);
+    assert.equal(err.observedDigest.length, 64);
+    assert.notEqual(err.expectedDigest, err.observedDigest);
+    return true;
+  });
   assert.throws(() => store.filePlan(scope, plan, planOptions(catalog, { parentSessionId: taskSession })), refused);
   assert.deepEqual(counts(), { plans: 1, steps: 11, tasks: before.tasks + 11 });
+
+  // 5b. The declaration hash covers version, board, channel, key and the steps - not `originTurnId` and not the parent
+  //     session. A replay from the same parent therefore still answers when the origin turn differs, and the recorded plan
+  //     keeps the origin turn of the first filing rather than being rewritten.
+  const originReplay = store.filePlan(scope, plan, planOptions(catalog, { parentSessionId: conversation, originTurnId: 'turn-plan-retry' }));
+  assert.equal(originReplay.idempotentReplay, true);
+  assert.equal(originReplay.planId, filed.planId);
+  assert.equal(db.prepare('SELECT origin_turn_id AS turn FROM task_plans WHERE plan_id=?').get(filed.planId).turn, 'turn-plan-origin');
 
   // 6. A settled Task is still not a Conversation: its session is refused after the row is terminal, and nothing is written.
   store.cancel(scope, parent.id, T0 + 10);
@@ -311,6 +343,14 @@ test('a plan is root-only: a Task parent execution or Task session is refused be
     refused,
   );
   assert.deepEqual(counts(), { plans: 1, steps: 11, tasks: before.tasks + 11 });
+
+  // 7. A plan whose recorded lineage is gone matches no parent - not even the one that filed it - instead of failing open on
+  //    an empty set. The row is damaged by hand here, which is the only way a plan can lose its steps.
+  db.prepare('DELETE FROM task_plan_steps WHERE plan_id=?').run(filed.planId);
+  assert.throws(
+    () => store.filePlan(scope, plan, planOptions(catalog, { parentSessionId: conversation })),
+    otherParent,
+  );
 });
 
 test('5-impl + 5-review + integration #97 plan progresses deterministically under #99 concurrency with 0 supervisory model turns', async (t) => {
