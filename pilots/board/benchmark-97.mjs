@@ -534,7 +534,7 @@ function replayOneCompletion({ pod, repo, step, delivery, now }) {
       answers.push({ label, answered: false, refusal: String(error?.message ?? error).slice(0, 120), statusCode: error?.statusCode ?? null })
     }
   }
-  const summary = `Verified completion of ${step}`
+  const { finishRequest, settleRequest } = delivery
   const base = {
     taskId: delivery.taskId,
     executionId: delivery.executionId,
@@ -542,16 +542,16 @@ function replayOneCompletion({ pod, repo, step, delivery, now }) {
   }
   attempt('recordAdmission:sameSubmission', () => pod.localStore.recordAdmission({ ...base, now }))
   attempt('acceptFinish:originalKey', () => pod.localStore.acceptFinish({
-    ...base, summary, key: delivery.finishKey, now,
+    ...finishRequest, now,
   }))
   attempt('acceptFinish:freshKey', () => pod.localStore.acceptFinish({
-    ...base, summary, key: `${delivery.finishKey}:lost-ack`, now,
+    ...finishRequest, key: `${finishRequest.key}:lost-ack`, now,
   }))
   attempt('settle:originalKey', () => pod.localStore.settle({
-    ...base, outcome: 'done', summary, key: delivery.settleKey, now,
+    ...settleRequest, now,
   }))
   attempt('settle:freshKey', () => pod.localStore.settle({
-    ...base, outcome: 'done', summary, key: `${delivery.settleKey}:lost-ack`, now,
+    ...settleRequest, key: `${settleRequest.key}:lost-ack`, now,
   }))
   const after = read()
   const increased = numericEffectKeys(before).filter((key) => after[key] > before[key])
@@ -1413,7 +1413,7 @@ async function runLegacyBaseline(catalog) {
     const stepEvidence = integration ?? gitInfo
     const verdict = verdictByKey.get(stepKey)
 
-    pod.localStore.acceptFinish({
+    const finishRequest = {
       taskId: claimed.id,
       executionId: claimed.execution_id,
       submissionId: childSubId,
@@ -1422,8 +1422,9 @@ async function runLegacyBaseline(catalog) {
       ...(verdict ? { verdict } : {}),
       key: `legacy-finish:${stepKey}`,
       now: ++now,
-    })
-    pod.localStore.settle({
+    }
+    pod.localStore.acceptFinish(finishRequest)
+    const settleRequest = {
       taskId: claimed.id,
       executionId: claimed.execution_id,
       submissionId: childSubId,
@@ -1431,15 +1432,15 @@ async function runLegacyBaseline(catalog) {
       summary: `Done ${stepKey}`,
       key: `legacy-settle:${stepKey}`,
       now: ++now,
-    })
+    }
+    pod.localStore.settle(settleRequest)
     if (stepEvidence) completedSteps.set(stepKey, { taskId: claimed.id, ...stepEvidence })
     else completedSteps.set(stepKey, { taskId: claimed.id })
     stepDeliveries.set(stepKey, {
       taskId: claimed.id,
       executionId: claimed.execution_id,
       submissionId: childSubId,
-      finishKey: `legacy-finish:${stepKey}`,
-      settleKey: `legacy-settle:${stepKey}`,
+      finishRequest, settleRequest,
     })
     if (verdict) reviewVerdicts.set(stepKey, verdict)
 
@@ -1499,10 +1500,11 @@ async function runLegacyBaseline(catalog) {
     && impl1Replay.duplicateEffects === 0 && impl1Replay.lostEffects === 0 && impl1Replay.gitTipChanged === false
     && JSON.stringify(impl1Replay.before) === JSON.stringify(impl1Replay.after)
     // The two replays that are answered by a stored receipt, and the two that are refused at the terminal fence.
-    && answerFor('acceptFinish:originalKey')?.answered === true
-    && answerFor('settle:originalKey')?.answered === true
-    && answerFor('acceptFinish:freshKey')?.answered === false
-    && answerFor('settle:freshKey')?.answered === false
+    && answerFor('acceptFinish:originalKey')?.result?.accepted === true
+    && answerFor('settle:originalKey')?.result?.status === 'done'
+    && answerFor('settle:originalKey')?.result?.submissionId === impl1Replay.delivery.submissionId
+    && answerFor('acceptFinish:freshKey')?.statusCode === 409
+    && answerFor('settle:freshKey')?.statusCode === 409
     && answerFor('recordAdmission:sameSubmission')?.result === false,
     `step=${impl1Replay.step}, attempts=${impl1Replay.attempts}, git=${impl1Replay.before.gitCommits}->${impl1Replay.after.gitCommits} (tip ${String(impl1Replay.before.gitTip).slice(0, 10)}), outcomeEvents=${impl1Replay.before.outcomeEvents}->${impl1Replay.after.outcomeEvents}, finishReceipts=${impl1Replay.before.finishReceipts}->${impl1Replay.after.finishReceipts}, settleReceipts=${impl1Replay.before.settleReceipts}->${impl1Replay.after.settleReceipts}, parentReceipts=${impl1Replay.before.parentReceipts}->${impl1Replay.after.parentReceipts}, duplicates=${impl1Replay.duplicateEffects}, lost=${impl1Replay.lostEffects}`)
 
@@ -1757,7 +1759,7 @@ async function runDeclarativeReplacement(catalog) {
     // The exact commit and base this outcome binds, or a throw: never a fallback to the base commit.
     const binding = outcomeBindingFor({ stepKey, evidence: stepEvidence, reviewed: handoffs })
 
-    adaPod.localStore.acceptFinish({
+    const finishRequest = {
       taskId: localTaskId,
       executionId,
       submissionId,
@@ -1766,8 +1768,9 @@ async function runDeclarativeReplacement(catalog) {
       ...(verdict !== undefined ? { verdict } : {}),
       key: `bench97-fin:${stepKey}:${executionId}`,
       now: ++now,
-    })
-    adaPod.localStore.settle({
+    }
+    adaPod.localStore.acceptFinish(finishRequest)
+    const settleRequest = {
       taskId: localTaskId,
       executionId,
       submissionId,
@@ -1775,7 +1778,8 @@ async function runDeclarativeReplacement(catalog) {
       summary: `Done ${stepKey}`,
       key: `bench97-done:${stepKey}:${executionId}`,
       now: ++now,
-    })
+    }
+    adaPod.localStore.settle(settleRequest)
 
     const op = adaPod.outcomes.prepare({
       board: BOARD_ID,
@@ -1811,7 +1815,7 @@ async function runDeclarativeReplacement(catalog) {
     })
     if (pub.state !== 'published') throw new Error(`reconcileOutcome failed for ${stepKey}: ${pub.state}/${pub.reason}`)
     if (onFinish) await onFinish({ evidence: stepEvidence, binding, op, pub })
-    return { stepKey, evidence: stepEvidence, binding, op, pub }
+    return { stepKey, evidence: stepEvidence, binding, op, pub, finishRequest, settleRequest }
   }
 
   // 2. Claim 2/2 roots (`impl-1`, `impl-2`), hold both busy in Pi Durable, verify 3rd claim blocked (`capacity`),
@@ -2316,8 +2320,7 @@ async function runDeclarativeReplacement(catalog) {
       taskId: impl1Delivery.localTaskId,
       executionId: impl1Delivery.executionId,
       submissionId: impl1Delivery.submissionId,
-      finishKey: `bench97-fin:impl-1:${impl1Delivery.executionId}`,
-      settleKey: `bench97-done:impl-1:${impl1Delivery.executionId}`,
+      finishRequest: impl1Run.finishRequest, settleRequest: impl1Run.settleRequest,
     },
     now: ++now,
   })
@@ -2330,10 +2333,11 @@ async function runDeclarativeReplacement(catalog) {
     && impl1LedgerReplay.before.parentReceipts === 0
     && impl1LedgerReplay.duplicateEffects === 0 && impl1LedgerReplay.lostEffects === 0 && impl1LedgerReplay.gitTipChanged === false
     && JSON.stringify(impl1LedgerReplay.before) === JSON.stringify(impl1LedgerReplay.after)
-    && impl1AnswerFor('acceptFinish:originalKey')?.answered === true
-    && impl1AnswerFor('settle:originalKey')?.answered === true
-    && impl1AnswerFor('acceptFinish:freshKey')?.answered === false
-    && impl1AnswerFor('settle:freshKey')?.answered === false
+    && impl1AnswerFor('acceptFinish:originalKey')?.result?.accepted === true
+    && impl1AnswerFor('settle:originalKey')?.result?.status === 'done'
+    && impl1AnswerFor('settle:originalKey')?.result?.submissionId === impl1LedgerReplay.delivery.submissionId
+    && impl1AnswerFor('acceptFinish:freshKey')?.statusCode === 409
+    && impl1AnswerFor('settle:freshKey')?.statusCode === 409
     && impl1AnswerFor('recordAdmission:sameSubmission')?.result === false,
     `step=${impl1LedgerReplay.step}, attempts=${impl1LedgerReplay.attempts}, git=${impl1LedgerReplay.before.gitCommits}->${impl1LedgerReplay.after.gitCommits} (tip ${String(impl1LedgerReplay.before.gitTip).slice(0, 10)}), outcomeEvents=${impl1LedgerReplay.before.outcomeEvents}->${impl1LedgerReplay.after.outcomeEvents}, finishReceipts=${impl1LedgerReplay.before.finishReceipts}->${impl1LedgerReplay.after.finishReceipts}, settleReceipts=${impl1LedgerReplay.before.settleReceipts}->${impl1LedgerReplay.after.settleReceipts}, parentReceipts=${impl1LedgerReplay.before.parentReceipts}, duplicates=${impl1LedgerReplay.duplicateEffects}, lost=${impl1LedgerReplay.lostEffects}`)
 
