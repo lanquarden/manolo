@@ -24,9 +24,9 @@ jobs:
     name: Tests
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    # A green run takes about two minutes. The per-test timeout in the Test step is what fails a hang by name, so this is
-    # only the backstop for a process that the runner cannot report at all; 40 minutes let one silent hang consume a job.
-    timeout-minutes: 15
+    # The full browser sequence can take the job past 15 minutes (#177). Keep the per-test timeouts
+    # to identify hangs by name; this backstop covers the whole job, including setup and cleanup.
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
